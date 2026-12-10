@@ -89,11 +89,16 @@ struct PanelContent: View {
                         showMultiMonitorSync: state.controllers.count >= 2,
                         hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
                         syncInputSwitch: $state.syncInputSwitchInPanel,
+                        canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
+                        bleRepairState: state.bleRepairStates[controller.id],
                         onSwitchInput: { source in
                             state.setInputFromPanel(source, for: controller)
                         },
                         onOpenLocalNetwork: { state.openLocalNetworkSettings() },
-                        onRestartAdb: { state.restartAdbServerAndRefresh() }
+                        onRestartAdb: { state.restartAdbServerAndRefresh() },
+                        onRepairBleViaAdb: {
+                            state.repairBluetoothAuthViaAdb(for: controller)
+                        }
                     )
                     .id(controller.id)
                 } else {
@@ -127,6 +132,7 @@ struct PanelContent: View {
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
 
             Spacer(minLength: 8)
@@ -192,6 +198,11 @@ struct PanelContent: View {
     private var displayPowerCard: some View {
         let p = palette
         let activeCount = state.systemDisplays.filter(\.isActive).count
+        let identityEntries = state.displayIdentityEntries
+        let identityMapping = DisplayIdentityMapper.resolvedMonitorMap(
+            displays: state.systemDisplays,
+            monitors: identityEntries
+        )
 
         return AirCard {
             VStack(alignment: .leading, spacing: 10) {
@@ -216,21 +227,32 @@ struct PanelContent: View {
                 VStack(spacing: 8) {
                     ForEach(state.systemDisplays) { display in
                         let isLastActive = display.isActive && !state.canDisableSystemDisplay(display.id)
+                        let displayTitle = DisplayIdentityMapper.resolvedDisplayTitle(
+                            for: display,
+                            monitors: identityEntries,
+                            mapping: identityMapping
+                        )
                         HStack(spacing: 10) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
                                     .fill(p.tile)
-                                Image(systemName: display.isBuiltin ? "laptopcomputer" : "display")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(display.isActive ? p.ink : p.titanium2)
+                                MonitorOrientationIcon(
+                                    isBuiltin: display.isBuiltin,
+                                    isPortrait: display.isPortrait,
+                                    rotationDegrees: display.rotationDegrees,
+                                    isActive: display.isActive,
+                                    size: 16
+                                )
+                                .foregroundStyle(display.isActive ? p.ink : p.titanium2)
                             }
                             .frame(width: 32, height: 32)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(display.name)
+                                Text(displayTitle)
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(display.isActive ? p.ink : p.titanium)
                                     .lineLimit(1)
+                                    .truncationMode(.middle)
                                 Text(display.subtitle)
                                     .font(.system(size: 11.5).monospacedDigit())
                                     .foregroundStyle(p.titanium)
@@ -249,12 +271,12 @@ struct PanelContent: View {
                                 useJadeWhenOn: false,
                                 isDisabled: !state.displayPowerSupported || isLastActive
                             )
-                            .accessibilityLabel("\(display.name)屏幕开关")
+                            .accessibilityLabel("\(displayTitle)屏幕开关")
                             .accessibilityValue(display.isActive ? "已开启" : "已关闭")
                             .help(
                                 isLastActive
                                     ? "至少需保留一台开启的显示器"
-                                    : (display.isActive ? "关闭（断开）\(display.name)" : "开启（重连）\(display.name)")
+                                    : (display.isActive ? "关闭（断开）\(displayTitle)" : "开启（重连）\(displayTitle)")
                             )
                         }
                         .padding(.horizontal, 10)
@@ -361,6 +383,7 @@ private struct SegmentedMonitorTab: View {
                     .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity)
             .frame(height: 30)
@@ -387,9 +410,12 @@ private struct MonitorPanelBody: View {
     let showMultiMonitorSync: Bool
     let hasAnyOnlineMonitor: Bool
     @Binding var syncInputSwitch: Bool
+    let canRepairBleViaAdb: Bool
+    let bleRepairState: AppState.BleRepairState?
     let onSwitchInput: (InputSource) -> Void
     let onOpenLocalNetwork: () -> Void
     let onRestartAdb: () -> Void
+    let onRepairBleViaAdb: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -410,6 +436,10 @@ private struct MonitorPanelBody: View {
         VStack(alignment: .leading, spacing: 12) {
             if !controller.online && controller.adbNeedsLocalNetwork {
                 localNetworkBanner(p)
+            }
+
+            if controller.profile.hasBluetooth && (controller.bluetoothStatus == .authFailed || bleRepairState != nil) {
+                bluetoothAuthRepairBanner(p)
             }
 
             // 卡片 1：信号源（22 pt 白卡 + 10 pt 同心内嵌瓷片，选中态为墨黑）
@@ -749,6 +779,55 @@ private struct MonitorPanelBody: View {
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                     Button("重启 ADB", action: onRestartAdb)
                         .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                }
+            }
+        }
+    }
+
+    private func bluetoothAuthRepairBanner(_ p: DS.Palette) -> some View {
+        AirCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                switch bleRepairState {
+                case .repairing(let step):
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(step)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .succeeded(let deviceId):
+                    Label(
+                        "已通过 ADB 同步配对 Token（设备 ID \(Config.formatDeviceId(deviceId))），正在自动重连蓝牙…",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(p.jade)
+                    .fixedSize(horizontal: false, vertical: true)
+                case .failed(let message):
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.ember)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if canRepairBleViaAdb {
+                        Button("通过 ADB 同步修复配对", action: onRepairBleViaAdb)
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                    }
+                case .none:
+                    Label(
+                        canRepairBleViaAdb
+                            ? "蓝牙 Token 验证失败，可通过已配置的无线 ADB 将当前 Token 重新写入显示器并自动重连。"
+                            : controller.bluetoothStatus.label,
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.ember)
+                    .fixedSize(horizontal: false, vertical: true)
+                    if canRepairBleViaAdb {
+                        Button("通过 ADB 同步修复配对", action: onRepairBleViaAdb)
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                    }
                 }
             }
         }

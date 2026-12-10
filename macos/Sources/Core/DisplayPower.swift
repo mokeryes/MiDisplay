@@ -12,6 +12,52 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let isMain: Bool
     let width: Int
     let height: Int
+    let rotationDegrees: Int
+    let refreshRateHz: Int?
+
+    init(
+        id: CGDirectDisplayID,
+        name: String,
+        isBuiltin: Bool,
+        isActive: Bool,
+        isOnline: Bool,
+        isMain: Bool,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int = 0,
+        refreshRateHz: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.isBuiltin = isBuiltin
+        self.isActive = isActive
+        self.isOnline = isOnline
+        self.isMain = isMain
+        self.width = width
+        self.height = height
+        self.rotationDegrees = Self.normalizeRotation(rotationDegrees)
+        if let hz = refreshRateHz, hz > 0 {
+            self.refreshRateHz = hz
+        } else {
+            self.refreshRateHz = nil
+        }
+    }
+
+    /// 规范化旋转角度为 0 / 90 / 180 / 270
+    static func normalizeRotation(_ rawDegrees: Int) -> Int {
+        let mod = ((rawDegrees % 360) + 360) % 360
+        return (((mod + 45) / 90) * 90) % 360
+    }
+
+    static func normalizeRotation(_ rawDegrees: Double) -> Int {
+        guard rawDegrees.isFinite else { return 0 }
+        return normalizeRotation(Int(rawDegrees.rounded()))
+    }
+
+    /// 外接显示器是否处于竖屏方向（90° / 270°，或非内置屏且活跃高度大于宽度）
+    var isPortrait: Bool {
+        !isBuiltin && (rotationDegrees == 90 || rotationDegrees == 270 || (width > 0 && height > width))
+    }
 
     var subtitle: String {
         var parts: [String] = []
@@ -22,12 +68,29 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         } else {
             parts.append("外接")
         }
+        if isPortrait {
+            parts.append("竖屏")
+        }
         if isActive && width > 0 && height > 0 {
-            parts.append("\(width)×\(height)")
+            if let hz = refreshRateHz, hz > 0 {
+                parts.append("\(width)×\(height) @ \(hz)Hz")
+            } else {
+                parts.append("\(width)×\(height)")
+            }
         } else if !isActive {
-            parts.append(isOnline ? "已关闭" : "已断开")
+            let status = isOnline ? "已关闭" : "已断开"
+            if let hz = refreshRateHz, hz > 0 {
+                parts.append("\(status) · \(hz)Hz")
+            } else {
+                parts.append(status)
+            }
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// 设置页下拉菜单可读标签（如 `Mi Monitor (2)（主屏 · 2560×1440 @ 160Hz）`）
+    var pickerLabel: String {
+        "\(name)（\(subtitle)）"
     }
 }
 
@@ -56,12 +119,170 @@ enum DisplayPowerPolicy {
     }
 }
 
+/// 物理屏幕与用户自定义显示器配置的双向映射（纯函数，可单元测试）：
+/// 1. 显式设置了 `linkedDisplayId` 的显示器优先精确匹配；
+/// 2. 未显式绑定时，若自定义名称中含唯一明确刷新率（如 `144hz` / `160hz`）且未绑定外接屏中存在唯一匹配的 `refreshRateHz`，优先精准配对；
+/// 3. 其余未绑定项按活跃优先 → 主屏优先 → DisplayID 稳定顺序一一兜底对应。
+enum DisplayIdentityMapper {
+    struct MonitorEntry: Equatable {
+        let monitorId: UUID
+        let displayName: String
+        let linkedDisplayId: UInt32?
+        let isOnline: Bool
+
+        init(
+            monitorId: UUID,
+            displayName: String,
+            linkedDisplayId: UInt32? = nil,
+            isOnline: Bool = true
+        ) {
+            self.monitorId = monitorId
+            self.displayName = displayName
+            self.linkedDisplayId = linkedDisplayId
+            self.isOnline = isOnline
+        }
+    }
+
+    struct Mapping: Equatable {
+        let monitorIdByDisplayId: [CGDirectDisplayID: UUID]
+        let displayIdByMonitorId: [UUID: CGDirectDisplayID]
+    }
+
+    private static let hzPattern = try? NSRegularExpression(
+        pattern: #"(?:^|[^0-9])([0-9]{2,3})\s*[hH][zZ](?:$|[^A-Za-z0-9])"#,
+        options: []
+    )
+
+    /// 从自定义显示器名称中提取唯一明确的刷新率数字（例如 `"Redmi G Pro 27U 160hz"` -> `160`）。
+    /// 若名称不含刷新率或出现多个不同刷新率，返回 nil。
+    static func extractRefreshRateHz(from name: String) -> Int? {
+        guard let regex = hzPattern else { return nil }
+        let range = NSRange(name.startIndex..<name.endIndex, in: name)
+        let matches = regex.matches(in: name, options: [], range: range)
+        var detected = Set<Int>()
+        for match in matches {
+            guard match.numberOfRanges > 1,
+                  let captureRange = Range(match.range(at: 1), in: name),
+                  let hz = Int(name[captureRange]),
+                  (24...1000).contains(hz) else {
+                continue
+            }
+            detected.insert(hz)
+        }
+        return detected.count == 1 ? detected.first : nil
+    }
+
+    static func resolvedMonitorMap(
+        displays: [SystemDisplayInfo],
+        monitors: [MonitorEntry],
+        includeInactiveForFallback: Bool = true
+    ) -> Mapping {
+        let externalDisplays = displays.filter { !$0.isBuiltin }
+        var monitorIdByDisplayId: [CGDirectDisplayID: UUID] = [:]
+        var displayIdByMonitorId: [UUID: CGDirectDisplayID] = [:]
+        var claimedDisplayIds = Set<CGDirectDisplayID>()
+        var claimedMonitorIds = Set<UUID>()
+
+        func bind(displayId: CGDirectDisplayID, monitorId: UUID) {
+            monitorIdByDisplayId[displayId] = monitorId
+            displayIdByMonitorId[monitorId] = displayId
+            claimedDisplayIds.insert(displayId)
+            claimedMonitorIds.insert(monitorId)
+        }
+
+        // 1. 显式 linkedDisplayId 优先精确绑定（仅限外接屏）
+        for monitor in monitors {
+            guard let linkedId = monitor.linkedDisplayId,
+                  !claimedDisplayIds.contains(linkedId),
+                  !claimedMonitorIds.contains(monitor.monitorId),
+                  externalDisplays.contains(where: { $0.id == linkedId }) else {
+                continue
+            }
+            bind(displayId: linkedId, monitorId: monitor.monitorId)
+        }
+
+        // 2. 自动匹配候选集：仅尚未显式指定 linkedDisplayId 的显示器与尚未被占用的外接屏
+        let autoCandidates = monitors.filter { $0.linkedDisplayId == nil && !claimedMonitorIds.contains($0.monitorId) }
+        let fallbackDisplaysPool = externalDisplays.filter { display in
+            !claimedDisplayIds.contains(display.id) && (includeInactiveForFallback || display.isActive)
+        }
+
+        // 2a. 智能刷新率感知配对：自定义名称里的唯一 Hz 与未绑定外接屏的唯一 refreshRateHz 精准匹配
+        var monitorsByHintHz: [Int: [MonitorEntry]] = [:]
+        for monitor in autoCandidates {
+            if let hz = extractRefreshRateHz(from: monitor.displayName) {
+                monitorsByHintHz[hz, default: []].append(monitor)
+            }
+        }
+        for monitor in autoCandidates {
+            guard !claimedMonitorIds.contains(monitor.monitorId),
+                  let hz = extractRefreshRateHz(from: monitor.displayName),
+                  monitorsByHintHz[hz]?.count == 1 else {
+                continue
+            }
+            let matchingDisplays = fallbackDisplaysPool.filter {
+                !claimedDisplayIds.contains($0.id) && $0.refreshRateHz == hz
+            }
+            if matchingDisplays.count == 1, let matchedDisplay = matchingDisplays.first {
+                bind(displayId: matchedDisplay.id, monitorId: monitor.monitorId)
+            }
+        }
+
+        // 2b. 稳定顺序兜底：活跃优先 → 主屏优先 → DisplayID 升序
+        let remainingDisplays = fallbackDisplaysPool
+            .filter { !claimedDisplayIds.contains($0.id) }
+            .sorted { lhs, rhs in
+                if lhs.isActive != rhs.isActive { return lhs.isActive }
+                if lhs.isMain != rhs.isMain { return lhs.isMain }
+                return lhs.id < rhs.id
+            }
+        let remainingMonitors = autoCandidates.filter { !claimedMonitorIds.contains($0.monitorId) }
+
+        for (display, monitor) in zip(remainingDisplays, remainingMonitors) {
+            bind(displayId: display.id, monitorId: monitor.monitorId)
+        }
+
+        return Mapping(
+            monitorIdByDisplayId: monitorIdByDisplayId,
+            displayIdByMonitorId: displayIdByMonitorId
+        )
+    }
+
+    /// 解析物理屏幕面向用户的显示标题：若对应到用户配置的显示器且具非空名称则优先展示自定义名称，否则回退系统名称
+    static func resolvedDisplayTitle(
+        for display: SystemDisplayInfo,
+        monitors: [MonitorEntry],
+        mapping: Mapping
+    ) -> String {
+        guard !display.isBuiltin,
+              let monitorId = mapping.monitorIdByDisplayId[display.id],
+              let monitor = monitors.first(where: { $0.monitorId == monitorId }) else {
+            return display.name
+        }
+        let trimmed = monitor.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? display.name : trimmed
+    }
+}
+
 /// 根据鼠标所在 macOS 显示器决定亮度键目标（纯函数，可单元测试）
 enum DisplayCursorResolver {
     struct MonitorBinding: Equatable {
         let monitorId: UUID
         let linkedDisplayId: UInt32?
         let isOnline: Bool
+        let displayName: String
+
+        init(
+            monitorId: UUID,
+            linkedDisplayId: UInt32?,
+            isOnline: Bool,
+            displayName: String = ""
+        ) {
+            self.monitorId = monitorId
+            self.linkedDisplayId = linkedDisplayId
+            self.isOnline = isOnline
+            self.displayName = displayName
+        }
     }
 
     /// 返回应接管亮度键的显示器 ID；返回 nil 表示放行给 macOS 原生亮度调节（如内置屏或目标离线）。
@@ -80,21 +301,24 @@ enum DisplayCursorResolver {
             return exact.isOnline ? exact.monitorId : nil
         }
 
-        // 2. 自动兜底：对尚未手动关联的外接活跃屏幕与尚未关联的已配置显示器按稳定顺序一一对应
-        let explicitlyBoundDisplayIds = Set(monitors.compactMap(\.linkedDisplayId))
-        let unlinkedExternalDisplays = displays
-            .filter { !$0.isBuiltin && $0.isActive && !explicitlyBoundDisplayIds.contains($0.id) }
-            .sorted {
-                if $0.isMain != $1.isMain { return $0.isMain }
-                return $0.id < $1.id
-            }
-        let unlinkedMonitors = monitors.filter { $0.linkedDisplayId == nil }
-
-        guard let displayIndex = unlinkedExternalDisplays.firstIndex(where: { $0.id == displayId }),
-              displayIndex < unlinkedMonitors.count else {
+        // 2. 自动兜底（含自定义名称刷新率智能配对 + 主屏/ID 稳定顺序兜底）
+        let entries = monitors.map {
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: $0.monitorId,
+                displayName: $0.displayName,
+                linkedDisplayId: $0.linkedDisplayId,
+                isOnline: $0.isOnline
+            )
+        }
+        let mapping = DisplayIdentityMapper.resolvedMonitorMap(
+            displays: displays,
+            monitors: entries,
+            includeInactiveForFallback: false
+        )
+        guard let matchedId = mapping.monitorIdByDisplayId[displayId],
+              let candidate = monitors.first(where: { $0.monitorId == matchedId }) else {
             return nil
         }
-        let candidate = unlinkedMonitors[displayIndex]
         return candidate.isOnline ? candidate.monitorId : nil
     }
 }
@@ -121,6 +345,9 @@ final class SystemDisplayManager {
 
     /// 缓存屏幕激活时的显示名称（如 "Mi Monitor (1)" / "Mi Monitor (2)"），断连后仍保持可区分的名称
     private var cachedNames: [CGDirectDisplayID: String] = [:]
+    /// 缓存屏幕最后一次激活时的旋转角度与刷新率，软件临时关闭后仍保持横竖屏图标方向与副标题
+    private var cachedRotations: [CGDirectDisplayID: Int] = [:]
+    private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     /// 记录被本应用软件关闭过的显示器 ID，避免某些系统版本关闭后不再返回该 ID 时无法再开启
     /// 同步落盘：应用崩溃或被强杀后，下次启动可据此把仍处于关闭状态的屏幕重新打开
     private var trackedDisabledIds: Set<CGDirectDisplayID> = [] {
@@ -221,8 +448,24 @@ final class SystemDisplayManager {
             let width = isActive ? Int(CGDisplayPixelsWide(id)) : 0
             let height = isActive ? Int(CGDisplayPixelsHigh(id)) : 0
 
+            let rotationDegrees: Int
+            let refreshRateHz: Int?
             if isActive {
                 trackedDisabledIds.remove(id)
+                let liveRotation = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
+                cachedRotations[id] = liveRotation
+                rotationDegrees = liveRotation
+
+                if let liveHz = lookupRefreshRateHz(for: id) {
+                    cachedRefreshRates[id] = liveHz
+                    refreshRateHz = liveHz
+                } else {
+                    cachedRefreshRates.removeValue(forKey: id)
+                    refreshRateHz = nil
+                }
+            } else {
+                rotationDegrees = cachedRotations[id] ?? SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
+                refreshRateHz = cachedRefreshRates[id]
             }
 
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames)
@@ -235,7 +478,9 @@ final class SystemDisplayManager {
                     isOnline: isOnline,
                     isMain: isMain,
                     width: width,
-                    height: height
+                    height: height,
+                    rotationDegrees: rotationDegrees,
+                    refreshRateHz: refreshRateHz
                 )
             )
         }
@@ -351,6 +596,40 @@ final class SystemDisplayManager {
             return product
         }
         return "显示器 #\(id)"
+    }
+
+    private func lookupRefreshRateHz(for id: CGDirectDisplayID) -> Int? {
+        guard let mode = CGDisplayCopyDisplayMode(id) else { return nil }
+        if mode.refreshRate.isFinite && mode.refreshRate > 0.5 {
+            let rounded = Int(mode.refreshRate.rounded())
+            return rounded > 0 ? rounded : nil
+        }
+
+        // 可变刷新率（VRR/ProMotion）导致当前模式返回 0Hz 时，尝试在全部显示模式中匹配当前模式或唯一刷新率
+        guard let allModes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] else {
+            return nil
+        }
+        if let exact = allModes.first(where: {
+            $0.ioDisplayModeID == mode.ioDisplayModeID && $0.refreshRate.isFinite && $0.refreshRate > 0.5
+        }) {
+            let rounded = Int(exact.refreshRate.rounded())
+            return rounded > 0 ? rounded : nil
+        }
+        let matchingGeometryRates = Set(
+            allModes.compactMap { candidate -> Int? in
+                guard candidate.pixelWidth == mode.pixelWidth,
+                      candidate.pixelHeight == mode.pixelHeight,
+                      candidate.width == mode.width,
+                      candidate.height == mode.height,
+                      candidate.refreshRate.isFinite,
+                      candidate.refreshRate > 0.5 else {
+                    return nil
+                }
+                let rounded = Int(candidate.refreshRate.rounded())
+                return rounded > 0 ? rounded : nil
+            }
+        )
+        return matchingGeometryRates.count == 1 ? matchingGeometryRates.first : nil
     }
 
     private func lookupProductName(for id: CGDirectDisplayID) -> String? {

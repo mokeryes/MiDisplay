@@ -774,6 +774,7 @@ runInputHotkeyTests()
 runSystemUXTests()
 runPermissionManagerTests()
 runBacklightSyncTests()
+runDisplayIdentityRotationTests()
 
 print("")
 if failedTests == 0 {

@@ -21,6 +21,13 @@ final class AppState: ObservableObject {
     @Published var systemDisplays: [SystemDisplayInfo] = []
     @Published var displayPowerError: String?
 
+    enum BleRepairState: Equatable {
+        case repairing(step: String)
+        case succeeded(deviceId: String)
+        case failed(String)
+    }
+    @Published var bleRepairStates: [UUID: BleRepairState] = [:]
+
     @Published var showDockIcon: Bool {
         didSet {
             guard showDockIcon != oldValue else { return }
@@ -256,6 +263,7 @@ final class AppState: ObservableObject {
         guard let idx = controllers.firstIndex(where: { $0.id == id }) else { return }
         let removed = controllers.remove(at: idx)
         removed.stop()
+        bleRepairStates.removeValue(forKey: id)
         if selectedMonitorId == id {
             selectedMonitorId = controllers.first?.id
         }
@@ -390,6 +398,84 @@ final class AppState: ObservableObject {
         return addMonitor(profile)
     }
 
+    /// 判断某台显示器在蓝牙 Token 验证失败时是否可通过无线 ADB 一键同步修复配对
+    func canRepairBluetoothAuthViaAdb(for controller: MonitorController, draftAdbAddress: String? = nil) -> Bool {
+        guard canProvisionBluetooth,
+              controller.profile.hasBluetooth,
+              controller.bluetoothStatus == .authFailed else {
+            return false
+        }
+        if let draft = draftAdbAddress, Config.normalize(draft) != nil {
+            return true
+        }
+        return controller.profile.adb.normalizedAddress != nil || controller.adbHealth.online
+    }
+
+    func isRepairingBluetoothAuth(for monitorId: UUID) -> Bool {
+        if case .repairing = bleRepairStates[monitorId] {
+            return true
+        }
+        return false
+    }
+
+    /// 当蓝牙 authFailed 时，通过无线 ADB 重新将配对 Token 写入显示器并自动落盘重连
+    func repairBluetoothAuthViaAdb(
+        for controller: MonitorController,
+        overrideAddress: String? = nil,
+        overrideToken: String? = nil,
+        completion: ((Result<BleProvisioner.Result, BleProvisioner.Failure>) -> Void)? = nil
+    ) {
+        let monitorId = controller.id
+        guard !isRepairingBluetoothAuth(for: monitorId) else { return }
+        guard let address = overrideAddress.flatMap(Config.normalize) ?? controller.profile.adb.normalizedAddress else {
+            let failure = BleProvisioner.Failure.invalidAddress
+            bleRepairStates[monitorId] = .failed(failure.message)
+            completion?(.failure(failure))
+            return
+        }
+
+        let existingToken = overrideToken ?? (controller.profile.bluetooth.enabled ? controller.profile.bluetooth.token : nil)
+        bleRepairStates[monitorId] = .repairing(step: "正在通过 ADB 同步配对 Token…")
+
+        provisionBluetooth(
+            address: address,
+            existingToken: existingToken,
+            progress: { [weak self] step in
+                self?.bleRepairStates[monitorId] = .repairing(step: step)
+            },
+            completion: { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .success(let result):
+                    if let current = self.controllers.first(where: { $0.id == monitorId }) {
+                        var updated = current.profile
+                        updated.bluetooth = BluetoothConfig(
+                            enabled: true,
+                            token: result.token,
+                            deviceId: result.deviceId,
+                            peripheralUUID: nil
+                        )
+                        if updated.adb.normalizedAddress == nil {
+                            updated.adb.address = address
+                        }
+                        self.updateMonitor(updated)
+                    }
+                    self.bleRepairStates[monitorId] = .succeeded(deviceId: result.deviceId)
+                    completion?(.success(result))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                        guard let self else { return }
+                        if case .succeeded = self.bleRepairStates[monitorId] {
+                            self.bleRepairStates.removeValue(forKey: monitorId)
+                        }
+                    }
+                case .failure(let failure):
+                    self.bleRepairStates[monitorId] = .failed(failure.message)
+                    completion?(.failure(failure))
+                }
+            }
+        )
+    }
+
     /// 处理 monitorswitch://provision?adb=…（脚本或 AI 助手触发）。任何程序都能打开 URL，所以必须先经用户确认。
     func handleOpenURL(_ url: URL) {
         guard let request = BleProvisioner.parseProvisionURL(url) else { return }
@@ -472,7 +558,11 @@ final class AppState: ObservableObject {
     private func wireBleManager() {
         bleManager.onStatus = { [weak self] monitorId, status, latencyMs in
             MainActor.assumeIsolated {
-                self?.controllers.first(where: { $0.id == monitorId })?.handleBleStatus(status, latencyMs: latencyMs)
+                guard let self else { return }
+                self.controllers.first(where: { $0.id == monitorId })?.handleBleStatus(status, latencyMs: latencyMs)
+                if status == .ready {
+                    self.bleRepairStates.removeValue(forKey: monitorId)
+                }
             }
         }
         bleManager.onState = { [weak self] monitorId, response in
@@ -655,9 +745,48 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 物理屏幕与自定义显示器名称双向映射
+
+    var displayIdentityEntries: [DisplayIdentityMapper.MonitorEntry] {
+        controllers.map {
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: $0.id,
+                displayName: $0.profile.displayName,
+                linkedDisplayId: $0.profile.linkedDisplayId,
+                isOnline: $0.online
+            )
+        }
+    }
+
+    var displayIdentityMapping: DisplayIdentityMapper.Mapping {
+        DisplayIdentityMapper.resolvedMonitorMap(
+            displays: systemDisplays,
+            monitors: displayIdentityEntries
+        )
+    }
+
+    /// 物理屏幕面向用户的显示名称：优先展示对应红米显示器的自定义名称，无匹配或内置屏回退系统名称
+    func resolvedDisplayName(for display: SystemDisplayInfo) -> String {
+        let entries = displayIdentityEntries
+        let mapping = DisplayIdentityMapper.resolvedMonitorMap(displays: systemDisplays, monitors: entries)
+        return DisplayIdentityMapper.resolvedDisplayTitle(for: display, monitors: entries, mapping: mapping)
+    }
+
+    /// 物理屏幕 ID -> 对应的显示器控制器（显式绑定优先，其次刷新率智能匹配与稳定顺序兜底）
+    func resolvedMonitor(for displayId: CGDirectDisplayID) -> MonitorController? {
+        guard let monitorId = displayIdentityMapping.monitorIdByDisplayId[displayId] else { return nil }
+        return controllers.first(where: { $0.id == monitorId })
+    }
+
+    /// 显示器控制器 -> 对应的 macOS 物理屏幕信息（用于跟随旋转方向的横/竖屏图标）
+    func resolvedSystemDisplay(for controller: MonitorController) -> SystemDisplayInfo? {
+        guard let displayId = displayIdentityMapping.displayIdByMonitorId[controller.id] else { return nil }
+        return systemDisplays.first(where: { $0.id == displayId })
+    }
+
     func identifySystemDisplay(_ displayId: CGDirectDisplayID) {
         let info = systemDisplays.first(where: { $0.id == displayId })
-        let title = info?.name ?? "显示器 #\(displayId)"
+        let title = info.map { resolvedDisplayName(for: $0) } ?? "显示器 #\(displayId)"
         let subtitle = info?.subtitle ?? "Display ID \(displayId)"
         DisplayIdentifyOverlayController.shared.flash(displayId: displayId, title: title, subtitle: subtitle)
     }
@@ -680,7 +809,8 @@ final class AppState: ObservableObject {
             DisplayCursorResolver.MonitorBinding(
                 monitorId: $0.id,
                 linkedDisplayId: $0.profile.linkedDisplayId,
-                isOnline: $0.online
+                isOnline: $0.online,
+                displayName: $0.profile.displayName
             )
         }
         guard let targetId = DisplayCursorResolver.resolveMonitor(
