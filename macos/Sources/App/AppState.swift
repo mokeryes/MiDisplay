@@ -68,6 +68,7 @@ final class AppState: ObservableObject {
 
     @Published var accessibilityGranted = false
     @Published var volumeTapActive = false
+    @Published var permissionSnapshot: SystemPermissionSnapshot
 
     @Published var launchAtLoginStatus: LaunchAtLoginStatus
     @Published var launchAtLoginError: String?
@@ -83,14 +84,20 @@ final class AppState: ObservableObject {
 
     let bleManager = BleManager()
     let displayManager = SystemDisplayManager()
+    let permissionManager = PermissionManager()
     private let inputHotkeyStore = InputHotkeyStore()
     private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
+    private var localNetworkRecoveryGate = LocalNetworkAdbRecoveryGate()
+    private var isOnboardingVisible = false
     private var permissionPollTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
 
     init() {
+        // 首次启动预设键盘音量/亮度键接管偏好为开启（已有用户显式偏好绝不覆盖）
+        PermissionManager.applyDefaultMediaKeyPreferencesIfUnset()
+
         self.showDockIcon = Config.showDockIcon
         self.captureVolumeKeys = Config.captureVolumeKeys
         self.captureBrightnessKeys = Config.captureBrightnessKeys
@@ -99,7 +106,13 @@ final class AppState: ObservableObject {
         self.inputHotkeys = hotkeyStore.allBindings()
         self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
         self.syncInputSwitchInPanel = hotkeyStore.syncInputSwitchInPanel
-        self.accessibilityGranted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
+        let initialAX = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
+        self.accessibilityGranted = initialAX
+        self.permissionSnapshot = SystemPermissionSnapshot(
+            localNetwork: .checking,
+            bluetooth: bleManager.authorizationState,
+            accessibility: initialAX
+        )
         self.launchAtLoginStatus = LaunchAtLogin.currentStatus()
         Self.current = self
 
@@ -107,6 +120,7 @@ final class AppState: ObservableObject {
         displayManager.restoreTrackedDisabled()
 
         wireBleManager()
+        wirePermissionManager()
         wireVolumeKeyInterceptor()
         wireGlobalHotkeys()
 
@@ -116,6 +130,7 @@ final class AppState: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.refreshSystemPermissions(reprobeLocalNetwork: true)
                 self?.refreshVolumeKeyCapture()
                 self?.refreshSystemDisplays()
                 self?.refreshLaunchAtLoginStatus()
@@ -150,7 +165,13 @@ final class AppState: ObservableObject {
             controller.start()
         }
 
+        // 启动时一次性统一预热三项所需权限（本地网络、蓝牙、首次辅助功能引导）
+        permissionManager.prewarmAll(bleManager: bleManager)
+        permissionSnapshot = permissionManager.snapshot
+        accessibilityGranted = permissionManager.snapshot.accessibility
+
         applyVolumeKeyCaptureSetting(promptIfNeeded: false)
+        updatePermissionPollingState()
         applyDockPolicy()
 
         // 首次安装未配置显示器时，自动弹出设置引导窗口
@@ -441,6 +462,9 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.lanDiscoveredAddresses = found
                 self.isScanningLan = false
+                if !found.isEmpty {
+                    self.permissionManager.reportLocalNetworkGranted()
+                }
             }
         }
     }
@@ -477,6 +501,15 @@ final class AppState: ObservableObject {
         bleManager.onCentralStateChange = { [weak self] status in
             MainActor.assumeIsolated {
                 self?.bleCentralStatus = status
+                self?.refreshSystemPermissions()
+            }
+        }
+    }
+
+    private func wirePermissionManager() {
+        permissionManager.onSnapshotChange = { [weak self] snapshot in
+            MainActor.assumeIsolated {
+                self?.handlePermissionSnapshotUpdate(snapshot)
             }
         }
     }
@@ -503,8 +536,17 @@ final class AppState: ObservableObject {
     }
 
     func openOnboarding() {
+        setOnboardingVisible(true)
         refreshAdbDevices()
         OnboardingPanelController.shared.show(state: self)
+    }
+
+    func setOnboardingVisible(_ visible: Bool) {
+        isOnboardingVisible = visible
+        if visible {
+            refreshSystemPermissions(reprobeLocalNetwork: true)
+        }
+        updatePermissionPollingState()
     }
 
     func openSettings() {
@@ -702,9 +744,63 @@ final class AppState: ObservableObject {
         startPermissionPollingIfNeeded()
     }
 
+    func openBluetoothSettings() {
+        bleManager.prewarmAuthorization()
+        bleManager.openBluetoothPrivacySettings()
+        startPermissionPollingIfNeeded()
+    }
+
     func openLocalNetworkSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
-            NSWorkspace.shared.open(url)
+        PermissionManager.openLocalNetworkPrivacySettings()
+        startPermissionPollingIfNeeded()
+    }
+
+    func refreshSystemPermissions(reprobeLocalNetwork: Bool = false) {
+        permissionManager.refresh(
+            bleManager: bleManager,
+            reprobeLocalNetworkIfNeeded: reprobeLocalNetwork
+        )
+        let latest = permissionManager.snapshot
+        if permissionSnapshot != latest {
+            handlePermissionSnapshotUpdate(latest)
+        } else {
+            syncAccessibilityCaptureIfReady(granted: latest.accessibility)
+            updatePermissionPollingState()
+        }
+    }
+
+    private func handlePermissionSnapshotUpdate(_ snapshot: SystemPermissionSnapshot) {
+        permissionSnapshot = snapshot
+        accessibilityGranted = snapshot.accessibility
+
+        // 本地网络从待定/拦截变为就绪：后台重启一次内置 adb server 并重扫局域网，
+        // 彻底解决先拉起 adb server 再点允许本地网络导致 No route to host 的问题。
+        if localNetworkRecoveryGate.shouldTriggerAdbRestart(for: snapshot.localNetwork) {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                Adb.restartServer()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshAdbDevices()
+                    self.scanLanForAdbMonitors()
+                    if !self.controllers.isEmpty {
+                        self.refreshAll()
+                    }
+                }
+            }
+        }
+
+        syncAccessibilityCaptureIfReady(granted: snapshot.accessibility)
+        updatePermissionPollingState()
+    }
+
+    private func syncAccessibilityCaptureIfReady(granted: Bool) {
+        accessibilityGranted = granted
+        guard wantsMediaKeyTap else { return }
+        if granted && !volumeTapActive {
+            volumeTapActive = volumeKeyInterceptor.start()
+        } else if !granted && volumeTapActive {
+            volumeKeyInterceptor.stop()
+            volumeTapActive = false
         }
     }
 
@@ -724,7 +820,7 @@ final class AppState: ObservableObject {
         guard wantsMediaKeyTap else {
             volumeKeyInterceptor.stop()
             volumeTapActive = false
-            stopPermissionPolling()
+            updatePermissionPollingState()
             controllers.forEach { $0.resetVolumeAccelerator() }
             return
         }
@@ -740,28 +836,40 @@ final class AppState: ObservableObject {
             volumeTapActive = false
         }
 
-        if volumeTapActive {
-            stopPermissionPolling()
-        } else {
+        updatePermissionPollingState()
+    }
+
+    private var shouldPollPermissions: Bool {
+        if isOnboardingVisible && permissionSnapshot.hasPendingItems {
+            return true
+        }
+        if permissionSnapshot.hasPendingItems {
+            return true
+        }
+        if wantsMediaKeyTap && !volumeTapActive {
+            return true
+        }
+        return false
+    }
+
+    private func updatePermissionPollingState() {
+        if shouldPollPermissions {
             startPermissionPollingIfNeeded()
+        } else {
+            stopPermissionPolling()
         }
     }
 
     private func startPermissionPollingIfNeeded() {
-        guard wantsMediaKeyTap && !volumeTapActive, permissionPollTimer == nil else { return }
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        guard shouldPollPermissions, permissionPollTimer == nil else { return }
+        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                guard self.wantsMediaKeyTap && !self.volumeTapActive else {
+                guard self.shouldPollPermissions else {
                     self.stopPermissionPolling()
                     return
                 }
-                let granted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
-                self.accessibilityGranted = granted
-                if granted && self.volumeKeyInterceptor.start() {
-                    self.volumeTapActive = true
-                    self.stopPermissionPolling()
-                }
+                self.refreshSystemPermissions(reprobeLocalNetwork: self.permissionSnapshot.localNetwork != .granted)
             }
         }
     }

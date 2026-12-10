@@ -1,5 +1,32 @@
+import AppKit
 import CoreBluetooth
 import Foundation
+
+enum BleAuthorizationStatus: Equatable {
+    case notDetermined
+    case allowed
+    case denied
+    case restricted
+
+    init(_ authorization: CBManagerAuthorization) {
+        switch authorization {
+        case .notDetermined:
+            self = .notDetermined
+        case .allowedAlways:
+            self = .allowed
+        case .denied:
+            self = .denied
+        case .restricted:
+            self = .restricted
+        @unknown default:
+            self = .notDetermined
+        }
+    }
+
+    var isGranted: Bool {
+        self == .allowed
+    }
+}
 
 enum BleStatus: Equatable {
     case stopped, waiting, unavailable, poweredOff, permissionDenied
@@ -130,6 +157,25 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     var centralStatus: BleStatus {
         guard let central else { return .waiting }
         return mapCentralState(central.state)
+    }
+
+    var authorizationState: BleAuthorizationStatus {
+        BleAuthorizationStatus(CBCentralManager.authorization)
+    }
+
+    /// 启动阶段立即初始化 CBCentralManager，使系统在首次打开应用时即刻弹出蓝牙授权框，
+    /// 而不必等到配置显示器或手动扫描才触发。
+    func prewarmAuthorization() {
+        ensureCentral()
+        if let central {
+            onCentralStateChange?(mapCentralState(central.state))
+        }
+    }
+
+    func openBluetoothPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: - 多显示器会话管理
