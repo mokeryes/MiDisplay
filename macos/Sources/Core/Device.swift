@@ -24,22 +24,202 @@ enum Mtk {
         ], address: address)
     }
 
-    /// 经 logcat 读寄存器当前值（输出约定：RESULT: GET key = value）
-    static func readBacklight(address: String) -> Int? {
+    /// 寄存器直写精密控光档位（0..3，第三个参数 update 固定传 3）
+    @discardableResult
+    static func setLocalDimming(_ value: Int, address: String) -> String? {
+        Adb.tvServiceRun([
+            "CLASSPATH=\(jarPath)", "/system/bin/app_process", cacheDir,
+            "MtkDirectTool", "set", "g_video__vid_local_dimming", "\(value)", "3",
+        ], address: address)
+    }
+
+    /// 解析 logcat 中 MtkDirectTool 输出（格式：RESULT: GET key = value）
+    static func parseRegisterValue(_ log: String) -> Int? {
+        guard let range = log.range(of: "= ") else { return nil }
+        return Int(log[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// 经 logcat 读取指定 MTK 寄存器当前整数值
+    static func readRegister(_ key: String, address: String) -> Int? {
         _ = Adb.shell("logcat -c", address: address)
         Adb.tvServiceRun([
             "CLASSPATH=\(jarPath)", "/system/bin/app_process", cacheDir,
-            "MtkDirectTool", "get", "g_disp__disp_back_light",
+            "MtkDirectTool", "get", key,
         ], address: address)
-        Thread.sleep(forTimeInterval: 1.0)
-        let log = Adb.shell("logcat -d | grep 'GET g_disp__disp_back_light' | tail -1", address: address) ?? ""
-        guard let range = log.range(of: "= ") else { return nil }
-        return Int(log[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
+        for wait in [0.35, 0.65] {
+            Thread.sleep(forTimeInterval: wait)
+            let log = Adb.shell("logcat -d | grep 'GET \(key)' | tail -1", address: address) ?? ""
+            if let value = parseRegisterValue(log) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// 经 logcat 读背光寄存器当前值
+    static func readBacklight(address: String) -> Int? {
+        readRegister("g_disp__disp_back_light", address: address)
     }
 
     /// 刷新画质管线，让寄存器改动立即生效
     static func refreshPQ(address: String) {
         _ = Adb.shell("am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7", address: address)
+    }
+}
+
+// MARK: - 画面模式与 MiniLED 精密控光（Redmi G Pro 27U 2025/2026 实测映射）
+
+enum LocalDimmingLevel: Int, CaseIterable, Codable, Equatable, Identifiable {
+    case off = 0
+    case low = 1
+    case medium = 2
+    case high = 3
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "关"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
+
+    var summaryLabel: String {
+        "控光\(label)"
+    }
+
+    static func parse(_ raw: String?) -> LocalDimmingLevel? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let value = Int(trimmed) else { return nil }
+        return LocalDimmingLevel(rawValue: value)
+    }
+}
+
+enum PictureMode: String, CaseIterable, Codable, Equatable, Identifiable {
+    case standard
+    case game
+    case movie
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .standard: return "标准"
+        case .game: return "游戏"
+        case .movie: return "电影"
+        }
+    }
+
+    static let standardRawValues: Set<Int> = [14, 69, 70, 71, 72, 73, 18, 30, 31, 32, 33, 34]
+    static let gameRawValues: Set<Int> = [10, 64, 65, 66, 67, 68, 16, 25, 26, 27, 28, 29, 13]
+    static let movieRawValues: Set<Int> = [9, 17]
+    static let hdrRawValues: Set<Int> = [
+        4, 5, 6, 13, 15, 16, 17, 18, 19, 22,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+        55, 59, 61, 76,
+    ]
+    static let validTargetRawValues: Set<Int> = [14, 18, 10, 16, 9, 17]
+
+    static func from(rawValue: Int) -> PictureMode? {
+        if standardRawValues.contains(rawValue) { return .standard }
+        if gameRawValues.contains(rawValue) { return .game }
+        if movieRawValues.contains(rawValue) { return .movie }
+        return nil
+    }
+
+    static func isHdr(rawValue: Int) -> Bool {
+        hdrRawValues.contains(rawValue)
+    }
+
+    static func isValidTargetRawValue(_ rawValue: Int) -> Bool {
+        validTargetRawValues.contains(rawValue)
+    }
+
+    func targetRawValue(isHdr: Bool) -> Int {
+        switch self {
+        case .standard: return isHdr ? 18 : 14
+        case .game: return isHdr ? 16 : 10
+        case .movie: return isHdr ? 17 : 9
+        }
+    }
+
+    static func parseRaw(_ text: String?) -> Int? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let value = Int(trimmed),
+              (0...999).contains(value) else { return nil }
+        return value
+    }
+}
+
+struct PictureModeState: Equatable {
+    let rawValue: Int
+    let mode: PictureMode?
+    let isHdr: Bool
+
+    init(rawValue: Int) {
+        self.rawValue = rawValue
+        self.mode = PictureMode.from(rawValue: rawValue)
+        self.isHdr = PictureMode.isHdr(rawValue: rawValue)
+    }
+}
+
+enum DevicePicture {
+    /// 读取精密控光档位：优先 MtkDirectTool 寄存器，失败则回退 settings get global picture_local_dimming
+    static func readLocalDimming(address: String, preferMtk: Bool = true) -> LocalDimmingLevel? {
+        if preferMtk,
+           let regValue = Mtk.readRegister("g_video__vid_local_dimming", address: address),
+           let level = LocalDimmingLevel(rawValue: regValue) {
+            return level
+        }
+        return LocalDimmingLevel.parse(
+            Adb.shell("settings get global picture_local_dimming", address: address)
+        )
+    }
+
+    /// 写入精密控光四步序列：MTK 寄存器 → picture_local_dimming → tv_picture_video_local_dimming → PQ 广播
+    static func setLocalDimming(_ level: LocalDimmingLevel, address: String) {
+        let raw = level.rawValue
+        Mtk.setLocalDimming(raw, address: address)
+        _ = Adb.shell("settings put global picture_local_dimming \(raw)", address: address)
+        _ = Adb.shell("settings put global tv_picture_video_local_dimming \(raw)", address: address)
+        Mtk.refreshPQ(address: address)
+    }
+
+    /// 读取画面模式与当前 HDR 信号池归属：优先 settings get global picture_mode，失败回退 MtkDirectTool
+    static func readPictureMode(address: String, allowMtkFallback: Bool = true) -> PictureModeState? {
+        if let raw = PictureMode.parseRaw(Adb.shell("settings get global picture_mode", address: address)) {
+            return PictureModeState(rawValue: raw)
+        }
+        if allowMtkFallback,
+           let regValue = Mtk.readRegister("g_video__picture_mode", address: address),
+           (0...999).contains(regValue) {
+            return PictureModeState(rawValue: regValue)
+        }
+        return nil
+    }
+
+    /// 按当前 SDR/HDR 状态写入目标画面模式，返回实际写入的 raw 值
+    @discardableResult
+    static func setPictureMode(_ mode: PictureMode, isHdr: Bool, address: String) -> Int {
+        let target = mode.targetRawValue(isHdr: isHdr)
+        _ = Adb.shell("settings put global picture_mode \(target)", address: address)
+        return target
+    }
+
+    /// 生成折叠卡片右侧摘要文案（如 "标准 · 控光中" 或 "HDR 游戏 · 控光高"）
+    static func summaryText(mode: PictureMode?, isHdr: Bool, localDimming: LocalDimmingLevel?) -> String {
+        var parts: [String] = []
+        if let mode {
+            parts.append(isHdr ? "HDR \(mode.label)" : mode.label)
+        } else if isHdr {
+            parts.append("HDR")
+        }
+        if let localDimming {
+            parts.append(localDimming.summaryLabel)
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

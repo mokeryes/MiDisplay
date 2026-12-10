@@ -768,6 +768,8 @@ runTest("软关闭屏幕记录落盘：重启后可读回，恢复后清空，�
     try expect(!SystemDisplayManager(defaults: defaults).hasTrackedDisabledDisplays, "损坏数据应被忽略")
 }
 
+runPictureDimmingTests()
+
 print("")
 if failedTests == 0 {
     print("✅ 全部 \(totalTests) 项 macOS 核心测试通过")

@@ -35,6 +35,10 @@ final class MonitorController {
     private static final String VOL_ASSET = "VolDirectTool.jar";
     private static final String PIC_MODE_ACTION = "com.xiaomi.mitv.action.PIC_MODE_CHANGED";
     private static final String BACKLIGHT_KEY = "g_disp__disp_back_light";
+    private static final String LOCAL_DIMMING_KEY = "g_video__vid_local_dimming";
+    private static final String PICTURE_MODE_SETTING = "picture_mode";
+    private static final String LOCAL_DIMMING_SETTING = "picture_local_dimming";
+    private static final String TV_LOCAL_DIMMING_SETTING = "tv_picture_video_local_dimming";
     private static final String STANDBY_MASK = "persist.appcontrol_w_mask";
     private static final String STANDBY_MASK_VALUE = "-134250497";
     private static final long STANDBY_INTERVAL_MS = 10 * 60_000L;
@@ -190,6 +194,98 @@ final class MonitorController {
         if (!first || !second) Log.w(TAG, "背光记账兜底同样失败");
     }
 
+    // MARK: 画面模式与 MiniLED 精密控光（与 Device.swift 实测映射保持一致）
+
+    String setPictureMode(int targetRaw) {
+        if (!isValidTargetPictureMode(targetRaw)) return "invalid_argument";
+        boolean written = putGlobal(PICTURE_MODE_SETTING, targetRaw);
+        if (!written) {
+            if (!TvServiceBridge.isAvailable()) return "unsupported";
+            written = TvServiceBridge.runArgs("settings", "put", "global", PICTURE_MODE_SETTING, Integer.toString(targetRaw));
+        }
+        if (!written) return "unavailable";
+        // 切换画面模式后显示器会加载该模式对应的背光与控光参数，清空背光缓存并稍候以便回读最新值
+        backlight = -1;
+        SystemClock.sleep(150);
+        return null;
+    }
+
+    String setLocalDimming(int level) {
+        if (level < 0 || level > 3) return "invalid_argument";
+        if (!TvServiceBridge.isAvailable()) return "unsupported";
+        if (!ensureMtkJar()) return "unavailable";
+        boolean written = TvServiceBridge.runArgs(
+                "CLASSPATH=" + MTK_JAR, "/system/bin/app_process", CACHE_DIR,
+                "MtkDirectTool", "set", LOCAL_DIMMING_KEY, Integer.toString(level), "3");
+        if (!written) return "unavailable";
+        writeLocalDimmingSettings(level);
+        refreshPictureMode();
+        return null;
+    }
+
+    private void writeLocalDimmingSettings(int value) {
+        boolean saved = putGlobal(LOCAL_DIMMING_SETTING, value) & putGlobal(TV_LOCAL_DIMMING_SETTING, value);
+        if (saved) return;
+        Log.w(TAG, "Settings.Global 控光记账失败，改经 TvService 兜底");
+        String text = Integer.toString(value);
+        boolean first = TvServiceBridge.runArgs("settings", "put", "global", LOCAL_DIMMING_SETTING, text);
+        boolean second = TvServiceBridge.runArgs("settings", "put", "global", TV_LOCAL_DIMMING_SETTING, text);
+        if (!first || !second) Log.w(TAG, "控光记账兜底同样失败");
+    }
+
+    int resolveTargetPictureMode(String group) {
+        boolean hdr = isHdrPictureMode(setting(PICTURE_MODE_SETTING));
+        switch (group) {
+            case "standard":
+                return hdr ? 18 : 14;
+            case "game":
+                return hdr ? 16 : 10;
+            case "movie":
+                return hdr ? 17 : 9;
+            default:
+                return -1;
+        }
+    }
+
+    static boolean isHdrPictureMode(int rawMode) {
+        switch (rawMode) {
+            case 4:
+            case 5:
+            case 6:
+            case 13:
+            case 15:
+            case 16:
+            case 17:
+            case 18:
+            case 19:
+            case 22:
+            case 25:
+            case 26:
+            case 27:
+            case 28:
+            case 29:
+            case 30:
+            case 31:
+            case 32:
+            case 33:
+            case 34:
+            case 35:
+            case 55:
+            case 59:
+            case 61:
+            case 76:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static boolean isValidTargetPictureMode(int rawMode) {
+        return rawMode == 14 || rawMode == 18
+                || rawMode == 10 || rawMode == 16
+                || rawMode == 9 || rawMode == 17;
+    }
+
     private boolean putGlobal(String key, int value) {
         try {
             return Settings.Global.putInt(context.getContentResolver(), key, value);
@@ -246,6 +342,21 @@ final class MonitorController {
             body.put("backlight", value);
         }
         addAudio(body);
+        addPicture(body);
+    }
+
+    void addPicture(JSONObject body) throws JSONException {
+        int picMode = setting(PICTURE_MODE_SETTING);
+        if (picMode >= 0 && picMode <= 999) {
+            body.put("pictureMode", picMode);
+        }
+        int dimming = setting(LOCAL_DIMMING_SETTING);
+        if (dimming < 0 || dimming > 3) {
+            dimming = setting(TV_LOCAL_DIMMING_SETTING);
+        }
+        if (dimming >= 0 && dimming <= 3) {
+            body.put("localDimming", dimming);
+        }
     }
 
     void addSource(JSONObject body) throws JSONException {

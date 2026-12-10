@@ -21,7 +21,31 @@ struct TransportSelection: Equatable {
 /// - 蓝牙与 ADB 可同时配置、互为主备（非互斥）
 /// - 两者同时在线时优先选择实测延迟更低的通道；延迟相同时优先蓝牙（免子进程开销）
 /// - 当主通道执行失败时可显式传入 failedPrimary 触发即时故障转移到另一在线通道
+/// - 当主通道为旧版 BLE APK（返回 unknown_command / unknown_cmd）且无线 ADB 在线时，保持 BLE 连接并单次优雅回退 ADB 执行
 enum TransportRouter {
+    enum BleFallbackAction: Equatable {
+        /// 无需回退（BLE 已正常处理，或无可用备用通道）
+        case none
+        /// 旧版 BLE APK 不识别新增指令：保持 BLE 为主通道在线，仅将本次指令回退至 ADB 执行并刷新
+        case fallbackViaAdbKeepingBle
+        /// BLE 通信超时或中断：标记 BLE 故障并切换至在线 ADB
+        case failoverToAdb
+    }
+
+    static func decideBleFallback(
+        response: BleProtocol.Response?,
+        adb: TransportHealth
+    ) -> BleFallbackAction {
+        let adbReady = adb.configured && adb.online
+        guard let response else {
+            return adbReady ? .failoverToAdb : .none
+        }
+        if !response.ok && BleProtocol.isUnknownCommandError(response.err) {
+            return adbReady ? .fallbackViaAdbKeepingBle : .none
+        }
+        return .none
+    }
+
     static func select(
         bluetooth: TransportHealth,
         adb: TransportHealth,
