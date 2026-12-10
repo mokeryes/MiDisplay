@@ -12,50 +12,179 @@ struct SourceItem: Identifiable, Equatable {
     ]
 }
 
-// MARK: - 配置（全部存 UserDefaults）
+// MARK: - 传输通道与多显示器配置
 
-enum ConnectionMode: String {
+enum TransportKind: String, Codable, Equatable, CaseIterable, Identifiable {
     case bluetooth
     case adb
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .bluetooth: return "蓝牙"
+        case .adb: return "ADB"
+        }
+    }
 }
+
+struct BluetoothConfig: Codable, Equatable {
+    var enabled: Bool
+    var token: String
+    var deviceId: String?
+    var peripheralUUID: UUID?
+
+    init(
+        enabled: Bool = false,
+        token: String = Config.defaultBleToken,
+        deviceId: String? = nil,
+        peripheralUUID: UUID? = nil
+    ) {
+        self.enabled = enabled
+        self.token = token
+        self.deviceId = Config.normalizeDeviceId(deviceId)
+        self.peripheralUUID = peripheralUUID
+    }
+
+    var isValid: Bool {
+        enabled && (try? BleProtocol.Command.auth(token).encode()) != nil
+    }
+}
+
+struct AdbConfig: Codable, Equatable {
+    var enabled: Bool
+    var address: String
+
+    init(enabled: Bool = false, address: String = "") {
+        self.enabled = enabled
+        self.address = address
+    }
+
+    var normalizedAddress: String? {
+        Config.normalize(address)
+    }
+
+    var isValid: Bool {
+        enabled && normalizedAddress != nil
+    }
+}
+
+struct MonitorProfile: Identifiable, Codable, Equatable {
+    let id: UUID
+    var name: String
+    var bluetooth: BluetoothConfig
+    var adb: AdbConfig
+    /// 关联的 macOS 物理显示器 ID（CGDirectDisplayID），用于按鼠标所在屏幕路由亮度键
+    var linkedDisplayId: UInt32?
+
+    init(
+        id: UUID = UUID(),
+        name: String = "Redmi G Pro 27U",
+        bluetooth: BluetoothConfig = BluetoothConfig(),
+        adb: AdbConfig = AdbConfig(),
+        linkedDisplayId: UInt32? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.bluetooth = bluetooth
+        self.adb = adb
+        self.linkedDisplayId = linkedDisplayId
+    }
+
+    var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Redmi G Pro 27U" : trimmed
+    }
+
+    var hasBluetooth: Bool { bluetooth.isValid }
+    var hasAdb: Bool { adb.isValid }
+    var hasAnyTransport: Bool { hasBluetooth || hasAdb }
+    var hasDualTransport: Bool { hasBluetooth && hasAdb }
+}
+
+enum VolumeKeyTarget: Codable, Equatable {
+    case cursor
+    case selected
+    case monitor(UUID)
+}
+
+// MARK: - 配置持久化（UserDefaults + 旧版单显示器自动迁移）
 
 enum Config {
     static let defaultBleToken = "MonitorSwitchBLE"
 
-    private static let key = "MonitorSwitch.deviceAddress"
+    // 新版多显示器配置键
+    private static let monitorsKey = "MonitorSwitch.monitors.v2"
+    private static let selectedMonitorKey = "MonitorSwitch.selectedMonitorId"
     private static let captureVolumeKeysKey = "MonitorSwitch.captureVolumeKeys"
-    private static let connectionModeKey = "MonitorSwitch.connectionMode"
-    private static let bleTokenKey = "MonitorSwitch.bleToken"
-    private static let blePeripheralKey = "MonitorSwitch.blePeripheralUUID"
+    private static let captureBrightnessKeysKey = "MonitorSwitch.captureBrightnessKeys"
+    private static let volumeKeyTargetKey = "MonitorSwitch.volumeKeyTarget"
+    private static let showDockIconKey = "MonitorSwitch.showDockIcon"
+    private static let onboardingCompletedKey = "MonitorSwitch.onboardingCompleted"
 
-    static var connectionMode: ConnectionMode {
-        get {
-            if let value = UserDefaults.standard.string(forKey: connectionModeKey),
-               let mode = ConnectionMode(rawValue: value) {
-                return mode
-            }
-            return deviceAddress == nil ? .bluetooth : .adb
+    // 旧版单显示器配置键（仅用于首次升级无损迁移）
+    static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
+    static let legacyConnectionModeKey = "MonitorSwitch.connectionMode"
+    static let legacyBleTokenKey = "MonitorSwitch.bleToken"
+    static let legacyBlePeripheralKey = "MonitorSwitch.blePeripheralUUID"
+
+    static func loadMonitors(from defaults: UserDefaults = .standard) -> [MonitorProfile] {
+        if let data = defaults.data(forKey: monitorsKey),
+           let decoded = try? JSONDecoder().decode([MonitorProfile].self, from: data) {
+            return decoded
         }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: connectionModeKey) }
+
+        // 检查是否存在旧版单设备配置；仅当用户确实配置过旧版时自动迁移
+        let legacyAddress = defaults.string(forKey: legacyDeviceAddressKey).flatMap(normalize)
+        let legacyMode = defaults.string(forKey: legacyConnectionModeKey)
+        let legacyToken = defaults.string(forKey: legacyBleTokenKey)
+        let legacyPeripheral = defaults.string(forKey: legacyBlePeripheralKey).flatMap(UUID.init(uuidString:))
+
+        let hasLegacyConfig = legacyAddress != nil || legacyMode != nil || legacyToken != nil || legacyPeripheral != nil
+        guard hasLegacyConfig else { return [] }
+
+        let bleEnabled = legacyMode == "bluetooth" || (legacyMode == nil && legacyAddress == nil)
+        let adbEnabled = legacyAddress != nil && (legacyMode == "adb" || legacyMode == nil || legacyMode == "bluetooth")
+        // 如果旧版明确切到了 bluetooth 但之前也存过 ADB IP，保留两者并启用双通道主备
+        let profile = MonitorProfile(
+            name: "Redmi G Pro 27U",
+            bluetooth: BluetoothConfig(
+                enabled: bleEnabled,
+                token: legacyToken ?? defaultBleToken,
+                deviceId: nil,
+                peripheralUUID: legacyPeripheral
+            ),
+            adb: AdbConfig(
+                enabled: adbEnabled,
+                address: legacyAddress ?? ""
+            )
+        )
+        let migrated = profile.hasAnyTransport ? [profile] : []
+        if !migrated.isEmpty {
+            saveMonitors(migrated, to: defaults)
+            defaults.set(true, forKey: onboardingCompletedKey)
+        }
+        return migrated
     }
 
-    static var bleToken: String {
-        get { UserDefaults.standard.string(forKey: bleTokenKey) ?? defaultBleToken }
-        set { UserDefaults.standard.set(newValue, forKey: bleTokenKey) }
+    static func saveMonitors(_ monitors: [MonitorProfile], to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(monitors) {
+            defaults.set(data, forKey: monitorsKey)
+        }
     }
 
-    static var blePeripheralUUID: UUID? {
-        get { UserDefaults.standard.string(forKey: blePeripheralKey).flatMap(UUID.init(uuidString:)) }
-        set { UserDefaults.standard.set(newValue?.uuidString, forKey: blePeripheralKey) }
+    static var monitors: [MonitorProfile] {
+        get { loadMonitors() }
+        set { saveMonitors(newValue) }
     }
 
-    static var deviceAddress: String? {
-        get { UserDefaults.standard.string(forKey: key) }
+    static var selectedMonitorId: UUID? {
+        get { UserDefaults.standard.string(forKey: selectedMonitorKey).flatMap(UUID.init(uuidString:)) }
         set {
             if let newValue {
-                UserDefaults.standard.set(newValue, forKey: key)
+                UserDefaults.standard.set(newValue.uuidString, forKey: selectedMonitorKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: key)
+                UserDefaults.standard.removeObject(forKey: selectedMonitorKey)
             }
         }
     }
@@ -65,10 +194,84 @@ enum Config {
         set { UserDefaults.standard.set(newValue, forKey: captureVolumeKeysKey) }
     }
 
+    /// 键盘亮度键默认开启（未授辅助功能权限时静默待命，不弹窗打扰）
+    static var captureBrightnessKeys: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: captureBrightnessKeysKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: captureBrightnessKeysKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: captureBrightnessKeysKey) }
+    }
+
+    static var volumeKeyTarget: VolumeKeyTarget {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: volumeKeyTargetKey),
+                  let decoded = try? JSONDecoder().decode(VolumeKeyTarget.self, from: data) else {
+                return .cursor
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: volumeKeyTargetKey)
+            }
+        }
+    }
+
+    /// 默认常驻 Dock（可在设置中关闭）
+    static var showDockIcon: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: showDockIconKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: showDockIconKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: showDockIconKey) }
+    }
+
+    static func isOnboardingCompleted(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: onboardingCompletedKey)
+    }
+
+    static func setOnboardingCompleted(_ completed: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(completed, forKey: onboardingCompletedKey)
+    }
+
+    static var onboardingCompleted: Bool {
+        get { isOnboardingCompleted() }
+        set { setOnboardingCompleted(newValue) }
+    }
+
     /// 允许输入裸 IP，自动补 :5555
     static func normalize(_ raw: String) -> String? {
         let addr = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !addr.isEmpty, addr.contains(".") else { return nil }
         return addr.contains(":") ? addr : addr + ":5555"
+    }
+
+    /// 规范化 8 位十六进制蓝牙设备短 ID（兼容带连字符如 A3F9-1C02）
+    static func normalizeDeviceId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: ":", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .uppercased()
+        guard cleaned.count == 8,
+              cleaned.unicodeScalars.allSatisfy({
+                  ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 70)
+              }) else {
+            return nil
+        }
+        return cleaned
+    }
+
+    static func formatDeviceId(_ id: String) -> String {
+        guard let normalized = normalizeDeviceId(id) else { return id }
+        let idx = normalized.index(normalized.startIndex, offsetBy: 4)
+        return "\(normalized[..<idx])-\(normalized[idx...])"
     }
 }

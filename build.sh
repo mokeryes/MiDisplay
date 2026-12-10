@@ -46,11 +46,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
-    <key>LSUIElement</key><true/>
+    <key>LSUIElement</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSBluetoothAlwaysUsageDescription</key><string>通过蓝牙连接 Redmi G Pro 27U 并控制显示器。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>通过局域网无线 ADB 连接并控制 Redmi G Pro 27U 显示器。</string>
 </dict>
 </plist>
 PLIST
@@ -58,14 +60,13 @@ PLIST
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
 
-# 图标（首次请先跑 ./make_icon.sh 生成 Assets/AppIcon.icns 与 Assets/MenuBarMI.png）
+# 图标（如缺失则自动用零依赖脚本重新生成 Assets/AppIcon.icns）
+if [ ! -f Assets/AppIcon.icns ] && [ -f macos/tools/make_icon.swift ]; then
+  swift macos/tools/make_icon.swift
+fi
 if [ -f Assets/AppIcon.icns ]; then
   mkdir -p "$APP/Contents/Resources"
   cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-fi
-if [ -f Assets/MenuBarMI.png ]; then
-  mkdir -p "$APP/Contents/Resources"
-  cp Assets/MenuBarMI.png "$APP/Contents/Resources/MenuBarMI.png"
 fi
 
 # 设备端工具（寄存器直写来自 Mimonitor_Toolbox/MIT；音量直写为本项目自研）

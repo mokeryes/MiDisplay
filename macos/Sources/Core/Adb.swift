@@ -18,34 +18,64 @@ private final class PipeCollector {
     }
 }
 
+struct AdbProbeResult: Equatable {
+    let online: Bool
+    let latencyMs: Int?
+    let errorDetail: String?
+    let needsLocalNetworkPermission: Bool
+}
+
 final class Adb {
+    private static let binaryLock = NSLock()
     private static var cachedBinary: String?
 
+    /// 按显示器地址隔离的串行队列：单台显示器 I/O 严格串行，多台显示器彼此并发互不阻塞
+    private static let queueLock = NSLock()
+    private static var queues: [String: DispatchQueue] = [:]
+
+    private static func queue(for address: String) -> DispatchQueue {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        if let existing = queues[address] {
+            return existing
+        }
+        let created = DispatchQueue(label: "monitorswitch.adb.io.\(address)", qos: .userInitiated)
+        queues[address] = created
+        return created
+    }
+
     static func binary() -> String? {
-        if let cached = cachedBinary { return cached }
+        binaryLock.lock()
+        if let cached = cachedBinary {
+            binaryLock.unlock()
+            return cached
+        }
+        binaryLock.unlock()
+
         let candidates = [
             "/opt/homebrew/bin/adb",
             "/usr/local/bin/adb",
             NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
         ]
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            binaryLock.lock()
             cachedBinary = path
+            binaryLock.unlock()
             return path
         }
         let which = run("/bin/zsh", ["-lc", "command -v adb"])
         if which.code == 0,
            !which.out.isEmpty,
            FileManager.default.isExecutableFile(atPath: which.out) {
+            binaryLock.lock()
             cachedBinary = which.out
+            binaryLock.unlock()
             return which.out
         }
         return nil
     }
 
-    /// 所有设备 I/O 串行执行：长指令（音量连发可达数秒）不会与轮询/其他写入交错
-    private static let ioQueue = DispatchQueue(label: "monitorswitch.adb.io", qos: .userInitiated)
-
-    private static func run(_ path: String, _ args: [String], timeout: TimeInterval = 3) -> (code: Int32, out: String) {
+    private static func run(_ path: String, _ args: [String], timeout: TimeInterval = 3) -> (code: Int32, out: String, err: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = args
@@ -71,7 +101,7 @@ final class Adb {
         do {
             try process.run()
         } catch {
-            return (-1, "")
+            return (-1, "", error.localizedDescription)
         }
         // 超时强杀：adb 碰上网络抖动可能无限挂起，绝不能拖死调用线程
         let deadline = Date().addingTimeInterval(timeout)
@@ -82,39 +112,157 @@ final class Adb {
             process.terminate()
             Thread.sleep(forTimeInterval: 0.3)
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            return (-1, "")
+            return (-1, "", "timeout")
         }
         Thread.sleep(forTimeInterval: 0.05) // 留时间给 handler 刷完残余数据
         let text = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (process.terminationStatus, text)
+        let errText = err.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, text, errText)
     }
 
-    /// adb -s <addr> ...；未配置地址或找不到 adb 返回 nil
-    static func exec(_ args: [String], timeout: TimeInterval = 3) -> (code: Int32, out: String)? {
-        guard let bin = binary(), let address = Config.deviceAddress else { return nil }
+    /// 重启本机 adb 守护进程（授予 macOS「本地网络」权限后必须重启旧守护进程才会生效）
+    static func restartServer() {
+        guard let bin = binary() else { return }
+        _ = run(bin, ["kill-server"], timeout: 3)
+        _ = run(bin, ["start-server"], timeout: 5)
+    }
+
+    /// 根据 adb connect / get-state 原始输出诊断真实失败原因
+    static func diagnoseFailure(connectOutput: String, stateOutput: String) -> (detail: String, needsLocalNetwork: Bool) {
+        let combined = (connectOutput + "\n" + stateOutput).lowercased()
+        if combined.contains("no route to host")
+            || combined.contains("host is down")
+            || combined.contains("operation not permitted")
+            || combined.contains("permission denied") {
+            return (
+                "被 macOS「本地网络」权限拦截（No route to host），请在系统设置开启 MonitorSwitch 的本地网络权限后点「重启 ADB」",
+                true
+            )
+        }
+        if combined.contains("unauthorized") {
+            return ("显示器尚未允许 ADB 授权，请用遥控器在显示器弹窗选择「始终允许」", false)
+        }
+        if combined.contains("connection refused") {
+            return ("连接被拒绝，请确认显示器已开启「网络 ADB 调试」且 IP 正确", false)
+        }
+        if combined.contains("offline") {
+            return ("设备处于 offline 状态，请尝试点击「重启 ADB」重新连接", false)
+        }
+        if combined.contains("timeout") || combined.contains("timed out") {
+            return ("连接超时，请确认显示器与 Mac 处于同一局域网", false)
+        }
+        let raw = connectOutput.isEmpty ? stateOutput : connectOutput
+        let firstLine = raw.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        if let firstLine {
+            return ("连接失败：\(firstLine)", false)
+        }
+        return ("连接失败，请确认显示器网络与 ADB 状态", false)
+    }
+
+    /// 列出本机 adb 已连接的网络设备地址（供设置引导/配置页一键填入）
+    static func connectedDevices() -> [String] {
+        guard let bin = binary() else { return [] }
+        let res = run(bin, ["devices"], timeout: 3)
+        guard res.code == 0 else { return [] }
+        return parseConnectedDevices(res.out)
+    }
+
+    static func parseConnectedDevices(_ output: String) -> [String] {
+        var devices: [String] = []
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("List of devices") else { continue }
+            let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+            guard parts.count >= 2, parts[1] == "device" else { continue }
+            let serial = String(parts[0])
+            if let normalized = Config.normalize(serial), !devices.contains(normalized) {
+                devices.append(normalized)
+            }
+        }
+        return devices
+    }
+
+    /// adb -s <address> ...；找不到 adb 或地址无效返回 nil
+    static func exec(_ args: [String], address: String, timeout: TimeInterval = 3) -> (code: Int32, out: String)? {
+        guard let bin = binary(), let normalized = Config.normalize(address) else { return nil }
         var result: (code: Int32, out: String)?
-        ioQueue.sync { result = run(bin, ["-s", address] + args, timeout: timeout) }
+        queue(for: normalized).sync {
+            let r = run(bin, ["-s", normalized] + args, timeout: timeout)
+            result = (r.code, r.out)
+        }
         return result
     }
 
-    static func connect() -> Bool {
-        guard let bin = binary(), let address = Config.deviceAddress else { return false }
-        var ok = false
-        ioQueue.sync {
-            _ = run(bin, ["connect", address])
-            ok = run(bin, ["-s", address, "get-state"]).out == "device"
+    /// 探测并按需连接目标 ADB 显示器，返回真实延迟与失败诊断
+    static func probeDetailed(address: String) -> AdbProbeResult {
+        guard let bin = binary() else {
+            return AdbProbeResult(
+                online: false,
+                latencyMs: nil,
+                errorDetail: "未找到 adb，请先安装 android-platform-tools",
+                needsLocalNetworkPermission: false
+            )
         }
-        return ok
+        guard let normalized = Config.normalize(address) else {
+            return AdbProbeResult(
+                online: false,
+                latencyMs: nil,
+                errorDetail: "ADB 地址无效",
+                needsLocalNetworkPermission: false
+            )
+        }
+
+        var result = AdbProbeResult(online: false, latencyMs: nil, errorDetail: nil, needsLocalNetworkPermission: false)
+        queue(for: normalized).sync {
+            let startFast = DispatchTime.now()
+            let stateFast = run(bin, ["-s", normalized, "get-state"], timeout: 2.5)
+            if stateFast.code == 0 && stateFast.out == "device" {
+                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startFast.uptimeNanoseconds) / 1_000_000)
+                result = AdbProbeResult(online: true, latencyMs: max(1, elapsed), errorDetail: nil, needsLocalNetworkPermission: false)
+                return
+            }
+
+            let connectRes = run(bin, ["connect", normalized], timeout: 3.5)
+            let start = DispatchTime.now()
+            let state = run(bin, ["-s", normalized, "get-state"], timeout: 2.5)
+            if state.code == 0 && state.out == "device" {
+                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+                result = AdbProbeResult(online: true, latencyMs: max(1, elapsed), errorDetail: nil, needsLocalNetworkPermission: false)
+                return
+            }
+
+            let connectCombined = [connectRes.out, connectRes.err].filter { !$0.isEmpty }.joined(separator: "\n")
+            let stateCombined = [state.out, state.err].filter { !$0.isEmpty }.joined(separator: "\n")
+            let diagnosed = diagnoseFailure(connectOutput: connectCombined, stateOutput: stateCombined)
+            result = AdbProbeResult(
+                online: false,
+                latencyMs: nil,
+                errorDetail: diagnosed.detail,
+                needsLocalNetworkPermission: diagnosed.needsLocalNetwork
+            )
+        }
+        return result
     }
 
-    static func shell(_ command: String, timeout: TimeInterval = 3) -> String? {
-        exec(["shell", command], timeout: timeout)?.out
+    static func probe(address: String) -> (online: Bool, latencyMs: Int?) {
+        let r = probeDetailed(address: address)
+        return (r.online, r.latencyMs)
     }
 
-    static func push(_ localPath: String, _ remotePath: String) -> Bool {
-        guard let bin = binary(), let address = Config.deviceAddress else { return false }
+    static func connect(address: String) -> Bool {
+        probe(address: address).online
+    }
+
+    static func shell(_ command: String, address: String, timeout: TimeInterval = 3) -> String? {
+        exec(["shell", command], address: address, timeout: timeout)?.out
+    }
+
+    static func push(_ localPath: String, _ remotePath: String, address: String) -> Bool {
+        guard let bin = binary(), let normalized = Config.normalize(address) else { return false }
         var code: Int32 = -1
-        ioQueue.sync { code = run(bin, ["-s", address, "push", localPath, remotePath], timeout: 10).code }
+        queue(for: normalized).sync { code = run(bin, ["-s", normalized, "push", localPath, remotePath], timeout: 10).code }
         return code == 0
     }
 
@@ -122,8 +270,8 @@ final class Adb {
     /// 由设备端 sh -c eval 展开——这是 TvService runSystemCommand 的调用约定
     /// （提取自 Mimonitor_Toolbox adb.py，勿改成真实空格，会静默失败）。
     @discardableResult
-    static func tvServiceRun(_ parts: [String]) -> String? {
+    static func tvServiceRun(_ parts: [String], address: String) -> String? {
         let encoded = parts.map { "\\${IFS}\($0)" }.joined()
-        return shell("service call TvService 3 s16 \"sh -c eval\(encoded)\"")
+        return shell("service call TvService 3 s16 \"sh -c eval\(encoded)\"", address: address)
     }
 }

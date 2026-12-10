@@ -29,12 +29,14 @@
 
 macOS 与 Windows 两端功能对齐：
 
-- 🔵 **蓝牙（BLE）断网控制（macOS）**：配合显示器端 `MonitorSwitchBLE.apk`，基于 Core Bluetooth 无系统配对弹窗直连 + 应用层 Token 鉴权，自动重连；安装并授权后显示器可彻底关闭 Wi-Fi 断网使用，响应更快更稳，且仍可在设置中随时切回无线 ADB 模式
-- 🖥 一键切换信号源：DP / HDMI 1 / HDMI 2 / USB-C，当前源实时打勾
+- 🔵 **蓝牙（BLE）断网控制 + 无线 ADB 双通道主备（macOS）**：配合显示器端 `MonitorSwitchBLE.apk`（支持持久化 8 位设备短 ID 广播，避免多屏串台），每台显示器均可**单独或同时配置**蓝牙与无线 ADB；双通道同时在线时按实测延迟自动择优，主通道异常时自动故障转移到备用通道
+- 🖥 **多显示器管理（macOS）**：支持配置多台 Redmi G Pro 27U，顶部快速切换当前控制显示器，首次安装自动弹出设置引导，支持常驻 Dock 与顶部菜单栏双入口
+- ⏻ **独立屏幕开关（macOS，含内置显示器）**：类似 BetterDisplay 的软件断连/重连控制，可单独开关任意外接显示器与 MacBook 内置屏，并内置防全黑保护与「全部开启」一键恢复
+- 🔀 一键切换信号源：DP / HDMI 1 / HDMI 2 / USB-C，当前源实时打勾
 - 🔆 背光拖动条（1–100）——寄存器直写 `g_disp__disp_back_light` + `PIC_MODE_CHANGED` 广播刷新 + settings 记账，松手即时生效（与 Mimonitor_Toolbox 同款三步）
 - 🔊 音量拖动条（0–100）+ 静音按钮——**一步到位**：蓝牙模式优先本机 `AudioManager` 直调、异常回退 `VolDirectTool`；ADB 模式经自研 `VolDirectTool` 以 system 身份直调 `AudioManager.setStreamVolume`（与小爱同学同一条生效路径），瞬时生效，异常时自动回退 keyevent 步进
-- ⌨️ 可选接管键盘音量键：在线时控制显示器、离线时回退系统，支持连按 / 长按加速与音量浮层；macOS 用 Option、Windows 用 Alt 临时调节系统音量
-- ● 连接状态同步与自动重连，掉线时图标变为划线显示器
+- ⌨️ 可选接管键盘音量键与亮度键：均默认按**鼠标指针所在屏幕**自动调节对应红米显示器背光/音量（鼠标在 MacBook 内置屏或按住 Option 时自动放行调节 MacBook 原生亮度/音量；音量键亦可在设置中固定指定某台显示器），支持加速连按与就地弹出原生风格 HUD
+- ● 连接状态同步、实时 RTT 延迟显示与自动重连，macOS 采用矢量模板菜单栏图标与原生 Dock 应用图标（`Assets/AppIcon.icns`）
 - 内置 `MtkDirectTool.jar`（MIT）与 `VolDirectTool.jar`，蓝牙 APK 自带部署、ADB 模式首次连接自动部署
 
 Windows 版额外的桌面平台适配：
@@ -126,19 +128,20 @@ GitHub Actions 在推送 `main`、提交 Windows 相关 PR 或手动运行时自
 
 ## 使用
 
-### 方式一：蓝牙断网模式（推荐，macOS）
+### macOS 首次引导与多显示器配置
 
-1. 从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitchBLE-*.apk`，用 U 盘或任意侧载工具安装到显示器；
-2. 在显示器上打开一次 **MonitorSwitch BLE**，用遥控器允许蓝牙权限（界面会显示服务状态与默认 Token：`MonitorSwitchBLE`；界面也内置了无障碍保活与电池优化快捷入口，可按需开启增强待机保活，或改用 `./android/install-apk.sh <显示器IP>` 一次性自动配置）；
-3. 切回 Mac，打开 `MonitorSwitch.app`，允许蓝牙权限并在「设置…」中将连接方式切为 **蓝牙**（确认 Token 一致）即可自动连接；
-4. 连接成功后可以直接**关闭显示器 Wi-Fi 彻底断网**，日常全部走低功耗蓝牙控制。
+1. 打开 `MonitorSwitch.app` 后会自动弹出**设置引导**（旧版单显示器用户升级后自动无损迁移）；
+2. 每台显示器可独立命名，并按需开启 **蓝牙（BLE）**、**无线 ADB**，或**同时开启两者**（两者均在线时默认走延迟更低的通道，另一通道作为热备）；
+3. **蓝牙模式**：显示器安装 `MonitorSwitchBLE-*.apk` 并授权蓝牙权限，界面会展示持久化 **8 位设备 ID** 与默认 Token（`MonitorSwitchBLE`）；在 Mac 端点击「扫描附近显示器」选择对应设备 ID 即可稳定绑定（多台同款显示器不串台），连接成功后可关闭显示器 Wi-Fi 断网使用；
+4. **无线 ADB 模式**：显示器开启「网络 ADB 调试」（设置 → 账号与安全 → ADB 调试），在引导或设置中填写 IP（支持自动发现已连 ADB 设备一键填入与测速）；
+5. 可随时点击 **Dock 图标**或**顶部菜单栏图标**打开控制面板，配置 ≥2 台显示器时顶部会自动出现显示器切换栏。
 
-### 方式二：无线 ADB 模式（macOS / Windows，免装显示器端应用）
+### Windows 无线 ADB 模式（免装显示器端应用）
 
 1. 显示器上开启「网络 ADB 调试」（设置 → 账号与安全 → ADB 调试），电脑与显示器同一局域网
-2. 首次启动打开设置面板（macOS 选择 ADB 模式），填入显示器的 ADB 地址（如 `192.168.1.100:5555`，端口可省略）
+2. 首次启动打开设置面板，填入显示器的 ADB 地址（如 `192.168.1.100:5555`，端口可省略）
 3. 首次连接时显示器会弹出授权对话框，用遥控器选「始终允许」
-4. macOS 点击菜单栏图标、Windows 左键点击托盘图标即可打开面板；Windows 右键托盘图标还有快捷菜单
+4. 左键点击托盘图标即可打开面板；右键托盘图标还有快捷菜单
 
 ## 目录结构
 

@@ -17,6 +17,7 @@ final class VolumeKeyInterceptor {
     private var policy = VolumeKeyPolicy()
 
     var shouldCapture: () -> Bool = { false }
+    var shouldCaptureBrightness: () -> Bool = { false }
     var onAction: (VolumeKeyAction) -> Void = { _ in }
 
     var isRunning: Bool { eventTap != nil }
@@ -93,7 +94,11 @@ final class VolumeKeyInterceptor {
         }
 
         let keyEvent = Self.decodeEvent(nsEvent: nsEvent, flags: event.flags)
-        switch policy.decide(event: keyEvent, shouldCapture: shouldCapture()) {
+        switch policy.decide(
+            event: keyEvent,
+            shouldCaptureVolume: shouldCapture(),
+            shouldCaptureBrightness: shouldCaptureBrightness()
+        ) {
         case .passThrough:
             return Unmanaged.passUnretained(event)
 

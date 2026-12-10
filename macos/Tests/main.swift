@@ -444,6 +444,231 @@ runTest("蓝牙音量队列使用指令应答校准，取消时丢弃尚未发�
     }
 }
 
+// MARK: - 6. 多显示器配置、迁移、设备短 ID 与双通道路由
+
+print("MultiMonitor & TransportRouter:")
+runTest("规范化与格式化 8 位十六进制设备短 ID") {
+    try expectEqual(Config.normalizeDeviceId("a3f9-1c02"), "A3F91C02")
+    try expectEqual(Config.normalizeDeviceId(" 00ab:cdEF "), "00ABCDEF")
+    try expectEqual(Config.normalizeDeviceId("short"), nil)
+    try expectEqual(Config.normalizeDeviceId("ZZZZ1234"), nil)
+    try expectEqual(Config.formatDeviceId("A3F91C02"), "A3F9-1C02")
+    try expectEqual(BleProtocol.decodeDeviceId(Data([0xA3, 0xF9, 0x1C, 0x02])), "A3F91C02")
+    try expectEqual(BleProtocol.decodeDeviceId(Data([0x01, 0x02])), nil)
+}
+
+runTest("解析携带 deviceId 的 AUTH/STATE 应答并拒绝非法 deviceId") {
+    let auth = try BleProtocol.Response.decode(Data(
+        #"{"ok":true,"cmd":"AUTH","deviceId":"A3F91C02"}"#.utf8
+    ))
+    try expectEqual(auth.deviceId, "A3F91C02")
+    try expect(
+        (try? BleProtocol.Response.decode(Data(#"{"ok":true,"cmd":"AUTH","deviceId":"not-hex"}"#.utf8))) == nil,
+        "invalid deviceId should be rejected"
+    )
+}
+
+runTest("解析 adb devices 输出的网络设备列表") {
+    let sample = """
+    List of devices attached
+    192.168.3.160:5555\tdevice
+    192.168.3.161:5555\toffline
+    emulator-5554\tdevice
+    10.0.0.12:5555\tdevice
+    """
+    try expectEqual(Adb.parseConnectedDevices(sample), ["192.168.3.160:5555", "10.0.0.12:5555"])
+}
+
+runTest("诊断 ADB 失败原因：准确识别 macOS 本地网络拦截、未授权与拒绝连接") {
+    let ln = Adb.diagnoseFailure(
+        connectOutput: "failed to connect to '192.168.3.160:5555': No route to host",
+        stateOutput: "error: device '192.168.3.160:5555' not found"
+    )
+    try expectEqual(ln.needsLocalNetwork, true)
+    try expect(ln.detail.contains("本地网络"), "should mention local network permission")
+
+    let unauth = Adb.diagnoseFailure(connectOutput: "connected to 192.168.3.160:5555", stateOutput: "error: device unauthorized.")
+    try expectEqual(unauth.needsLocalNetwork, false)
+    try expect(unauth.detail.contains("授权"), "should mention authorization")
+
+    let refused = Adb.diagnoseFailure(connectOutput: "failed to connect to '192.168.3.160:5555': Connection refused", stateOutput: "")
+    try expectEqual(refused.needsLocalNetwork, false)
+    try expect(refused.detail.contains("拒绝"), "should mention refused")
+}
+
+runTest("全新安装无配置返回空列表（触发引导），旧版单设备配置自动无损迁移") {
+    let freshSuite = "com.wuhan.monitorswitch.test.fresh.\(UUID().uuidString)"
+    let freshDefaults = UserDefaults(suiteName: freshSuite)!
+    defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+    try expectEqual(Config.loadMonitors(from: freshDefaults), [])
+    try expectEqual(Config.isOnboardingCompleted(in: freshDefaults), false)
+
+    let legacySuite = "com.wuhan.monitorswitch.test.legacy.\(UUID().uuidString)"
+    let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+    defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+    legacyDefaults.set("192.168.1.88", forKey: Config.legacyDeviceAddressKey)
+    legacyDefaults.set("bluetooth", forKey: Config.legacyConnectionModeKey)
+    legacyDefaults.set("CustomTok", forKey: Config.legacyBleTokenKey)
+
+    let migrated = Config.loadMonitors(from: legacyDefaults)
+    try expectEqual(migrated.count, 1)
+    try expectEqual(migrated[0].hasBluetooth, true)
+    try expectEqual(migrated[0].bluetooth.token, "CustomTok")
+    try expectEqual(migrated[0].hasAdb, true)
+    try expectEqual(migrated[0].adb.normalizedAddress, "192.168.1.88:5555")
+    try expectEqual(Config.isOnboardingCompleted(in: legacyDefaults), true)
+}
+
+runTest("多显示器配置保存与读取往返一致") {
+    let suite = "com.wuhan.monitorswitch.test.multi.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let left = MonitorProfile(
+        name: "左屏",
+        bluetooth: BluetoothConfig(enabled: true, token: "TokL", deviceId: "AA11-BB22"),
+        adb: AdbConfig(enabled: true, address: "192.168.3.160:5555")
+    )
+    let right = MonitorProfile(
+        name: "右屏",
+        bluetooth: BluetoothConfig(enabled: false),
+        adb: AdbConfig(enabled: true, address: "192.168.3.161:5555")
+    )
+    Config.saveMonitors([left, right], to: defaults)
+    let loaded = Config.loadMonitors(from: defaults)
+    try expectEqual(loaded, [left, right])
+    try expectEqual(loaded[0].hasDualTransport, true)
+    try expectEqual(loaded[1].hasDualTransport, false)
+}
+
+runTest("双通道路由：按实测最低延迟择优，主通道失败即时故障转移至备用通道") {
+    let fastBle = TransportHealth(configured: true, online: true, latencyMs: 24)
+    let slowAdb = TransportHealth(configured: true, online: true, latencyMs: 180)
+    let sel1 = TransportRouter.select(bluetooth: fastBle, adb: slowAdb)
+    try expectEqual(sel1.primary, .bluetooth)
+    try expectEqual(sel1.standbyOnline, .adb)
+    try expectEqual(sel1.configuredBackup, .adb)
+
+    // 如果 ADB 延迟更低，优先走 ADB
+    let slowBle = TransportHealth(configured: true, online: true, latencyMs: 90)
+    let fastAdb = TransportHealth(configured: true, online: true, latencyMs: 35)
+    let sel2 = TransportRouter.select(bluetooth: slowBle, adb: fastAdb)
+    try expectEqual(sel2.primary, .adb)
+    try expectEqual(sel2.standbyOnline, .bluetooth)
+
+    // 延迟相同时默认优先蓝牙（免子进程开销）
+    let tiedBle = TransportHealth(configured: true, online: true, latencyMs: 40)
+    let tiedAdb = TransportHealth(configured: true, online: true, latencyMs: 40)
+    try expectEqual(TransportRouter.select(bluetooth: tiedBle, adb: tiedAdb).primary, .bluetooth)
+
+    // 主通道下发失败时立即切到在线热备通道
+    let failover = TransportRouter.select(bluetooth: fastBle, adb: slowAdb, failedPrimary: .bluetooth)
+    try expectEqual(failover.primary, .adb)
+    try expectEqual(failover.standbyOnline, nil)
+    try expectEqual(failover.configuredBackup, .bluetooth)
+
+    // 蓝牙掉线时自动回退 ADB
+    let offlineBle = TransportHealth(configured: true, online: false, latencyMs: nil)
+    let fallback = TransportRouter.select(bluetooth: offlineBle, adb: slowAdb)
+    try expectEqual(fallback.primary, .adb)
+    try expectEqual(fallback.configuredBackup, .bluetooth)
+
+    // 两者均离线
+    let offlineAdb = TransportHealth(configured: true, online: false, latencyMs: nil)
+    let none = TransportRouter.select(bluetooth: offlineBle, adb: offlineAdb)
+    try expectEqual(none.primary, nil)
+    try expectEqual(none.isOnline, false)
+}
+
+print("DisplayPowerPolicy:")
+runTest("防全黑保护：至少保留 1 台开启的显示器，多屏时允许单独关闭外接或内置屏") {
+    let builtin = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964)
+    let ext1 = SystemDisplayInfo(id: 2, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440)
+    let ext2Off = SystemDisplayInfo(id: 3, name: "Mi Monitor (2)", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
+
+    // 两台激活时，内置和外接都可以关闭
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtin, ext1, ext2Off]), true)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 2, among: [builtin, ext1, ext2Off]), true)
+    // 已关闭的屏幕不可再次关闭
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 3, among: [builtin, ext1, ext2Off]), false)
+
+    // 只剩 1 台激活屏幕时，禁止关闭最后一台
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 2, among: [builtinOff, ext1, ext2Off]), false)
+}
+
+runTest("显示器排序稳定：内置屏优先，其后主屏与外接屏按 ID 排序") {
+    let d1 = SystemDisplayInfo(id: 3, name: "外接 B", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1440, height: 2560)
+    let d2 = SystemDisplayInfo(id: 2, name: "主屏 A", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440)
+    let d3 = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    try expectEqual(DisplayPowerPolicy.sorted([d1, d2, d3]).map(\.id), [1, 2, 3])
+}
+
+print("BrightnessKeys & DisplayCursorResolver:")
+runTest("亮度键独立拦截：开启时成对消费亮度增减，按住 Option 透传，关闭时放行系统") {
+    var policy = VolumeKeyPolicy()
+    let upDown = VolumeKeyEvent(keyCode: VolumeKeyEvent.keyBrightnessUp, state: .down, isRepeat: false, modifiers: [])
+    let upUp = VolumeKeyEvent(keyCode: VolumeKeyEvent.keyBrightnessUp, state: .up, isRepeat: false, modifiers: [])
+    let downRepeat = VolumeKeyEvent(keyCode: VolumeKeyEvent.keyBrightnessDown, state: .down, isRepeat: true, modifiers: [])
+    let downUp = VolumeKeyEvent(keyCode: VolumeKeyEvent.keyBrightnessDown, state: .up, isRepeat: false, modifiers: [])
+
+    // 仅开启音量键、未开启亮度键时放行给系统
+    try expectEqual(policy.decide(event: upDown, shouldCaptureVolume: true, shouldCaptureBrightness: false), .passThrough)
+
+    // 鼠标在红米屏上时消费亮度键
+    try expectEqual(policy.decide(event: upDown, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(.brightnessUp(isRepeat: false)))
+    try expectEqual(policy.decide(event: upUp, shouldCaptureVolume: false, shouldCaptureBrightness: false), .consume(nil))
+    try expectEqual(policy.decide(event: downRepeat, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(.brightnessDown(isRepeat: true)))
+    try expectEqual(policy.decide(event: downUp, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(nil))
+
+    // 按住 Option 剥离标志透传系统亮度
+    let optDown = VolumeKeyEvent(keyCode: VolumeKeyEvent.keyBrightnessUp, state: .down, isRepeat: false, modifiers: [.option])
+    try expectEqual(policy.decide(event: optDown, shouldCaptureVolume: false, shouldCaptureBrightness: true), .passThroughStrippingOption)
+    try expectEqual(policy.decide(event: upUp, shouldCaptureVolume: false, shouldCaptureBrightness: true), .passThroughStrippingOption)
+}
+
+runTest("鼠标所在屏幕路由：内置屏放行、显式绑定优先、未绑定按外接屏顺序兜底") {
+    let builtin = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964)
+    let extMain = SystemDisplayInfo(id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440)
+    let extSide = SystemDisplayInfo(id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1440, height: 2560)
+    let displays = [builtin, extMain, extSide]
+
+    let mA = UUID()
+    let mB = UUID()
+
+    // 1. 显式绑定精确路由
+    let bound = [
+        DisplayCursorResolver.MonitorBinding(monitorId: mA, linkedDisplayId: 3, isOnline: true),
+        DisplayCursorResolver.MonitorBinding(monitorId: mB, linkedDisplayId: 2, isOnline: true),
+    ]
+    try expectEqual(DisplayCursorResolver.resolveMonitor(atDisplayId: 1, displays: displays, monitors: bound), nil)
+    try expectEqual(DisplayCursorResolver.resolveMonitor(atDisplayId: 2, displays: displays, monitors: bound), mB)
+    try expectEqual(DisplayCursorResolver.resolveMonitor(atDisplayId: 3, displays: displays, monitors: bound), mA)
+
+    // 2. 目标离线时返回 nil（放行系统）
+    let offlineBound = [
+        DisplayCursorResolver.MonitorBinding(monitorId: mA, linkedDisplayId: 3, isOnline: false),
+    ]
+    try expectEqual(DisplayCursorResolver.resolveMonitor(atDisplayId: 3, displays: displays, monitors: offlineBound), nil)
+
+    // 3. 未绑定时自动按外接屏（主屏优先）一一兜底对应
+    let unbound = [
+        DisplayCursorResolver.MonitorBinding(monitorId: mA, linkedDisplayId: nil, isOnline: true),
+        DisplayCursorResolver.MonitorBinding(monitorId: mB, linkedDisplayId: nil, isOnline: true),
+    ]
+    try expectEqual(DisplayCursorResolver.resolveMonitor(atDisplayId: 2, displays: displays, monitors: unbound), mA)
+    try expectEqual(DisplayCursorResolver.resolveMonitor(atDisplayId: 3, displays: displays, monitors: unbound), mB)
+}
+
+runTest("VolumeKeyTarget 编解码往返：支持跟随鼠标（默认）、跟随面板选中与固定显示器") {
+    let fixedId = UUID()
+    for target in [VolumeKeyTarget.cursor, .selected, .monitor(fixedId)] {
+        let data = try JSONEncoder().encode(target)
+        let decoded = try JSONDecoder().decode(VolumeKeyTarget.self, from: data)
+        try expectEqual(decoded, target)
+    }
+}
+
 print("")
 if failedTests == 0 {
     print("✅ 全部 \(totalTests) 项 macOS 核心测试通过")

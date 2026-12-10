@@ -1,183 +1,945 @@
 import SwiftUI
 import AppKit
 
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case monitors
+    case general
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .monitors: return "显示器"
+        case .general: return "通用与快捷键"
+        }
+    }
+
+    var windowTitle: String {
+        switch self {
+        case .monitors: return "MonitorSwitch — 显示器"
+        case .general: return "MonitorSwitch — 通用与快捷键"
+        }
+    }
+}
+
 @MainActor
 final class SettingsPanelController: NSObject, NSWindowDelegate {
     static let shared = SettingsPanelController()
-    private var panel: NSPanel?
+    private var window: NSWindow?
+    private weak var boundState: AppState?
 
     func show(state: AppState) {
-        let view = SettingsView(state: state)
-        let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = .preferredContentSize
-        if let panel {
-            panel.contentViewController = hosting
-            panel.makeKeyAndOrderFront(nil)
+        boundState = state
+        let view = SettingsView(state: state) { [weak self] pane in
+            self?.window?.title = pane.windowTitle
+        }
+        if let window {
+            window.contentView = NSHostingView(rootView: view)
+            window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let newPanel = NSPanel(contentViewController: hosting)
-        newPanel.title = "显示器设置"
-        newPanel.styleMask = [.titled, .closable]
-        newPanel.isFloatingPanel = true
-        newPanel.level = .floating
-        newPanel.isReleasedWhenClosed = false
-        newPanel.delegate = self
-        newPanel.center()
-        newPanel.makeKeyAndOrderFront(nil)
+        let newWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 590),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        newWindow.title = SettingsPane.monitors.windowTitle
+        newWindow.titlebarAppearsTransparent = true
+        newWindow.titleVisibility = .hidden
+        newWindow.isMovableByWindowBackground = true
+        newWindow.contentView = NSHostingView(rootView: view)
+        newWindow.isReleasedWhenClosed = false
+        newWindow.delegate = self
+        newWindow.center()
+        newWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        panel = newPanel
+        window = newWindow
     }
 
     func windowWillClose(_ notification: Notification) {
-        // 关窗后压回无 Dock 模式（弹窗期间系统可能把应用提升为常规应用）
-        NSApplication.shared.setActivationPolicy(.accessory)
+        boundState?.stopBleDiscovery()
+        boundState?.applyDockPolicy()
     }
 }
 
 struct SettingsView: View {
     @ObservedObject var state: AppState
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var mode = Config.connectionMode
-    @State private var address = Config.deviceAddress ?? ""
-    @State private var token = Config.bleToken
-    @State private var invalid = false
+    let onPaneChange: (SettingsPane) -> Void
 
-    private var isDark: Bool { colorScheme == .dark }
+    @AppStorage("MonitorSwitch.lastSettingsPane") private var savedPaneRaw = SettingsPane.monitors.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var editingId: UUID?
+    @State private var draftName = ""
+    @State private var draftEnableBle = false
+    @State private var draftBleToken = Config.defaultBleToken
+    @State private var draftBleDeviceId = ""
+    @State private var draftBlePeripheralUUID: UUID?
+    @State private var draftEnableAdb = false
+    @State private var draftAdbAddress = ""
+    @State private var draftLinkedDisplayId: UInt32?
+
+    @State private var errorMessage: String?
+    @State private var savedBanner: String?
+    @State private var adbTestStatus: String?
+    @State private var adbNeedsLocalNetwork = false
+    @State private var adbTesting = false
+    @State private var confirmDeleteMonitor = false
+
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    private var activePane: SettingsPane {
+        SettingsPane(rawValue: savedPaneRaw) ?? .monitors
+    }
+
+    private var editingController: MonitorController? {
+        guard let editingId else { return nil }
+        return state.controllers.first(where: { $0.id == editingId })
+    }
+
+    private var externalSystemDisplays: [SystemDisplayInfo] {
+        state.systemDisplays.filter { !$0.isBuiltin }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("连接方式", selection: $mode) {
-                    Text("蓝牙").tag(ConnectionMode.bluetooth)
-                    Text("ADB").tag(ConnectionMode.adb)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: mode) { _ in invalid = false }
+        ZStack {
+            AirBackdrop()
 
-                if mode == .adb {
-                    Text("显示器 ADB 地址").font(.headline)
-                    Text("在显示器上开启「网络 ADB 调试」后获得的 IP 地址，端口可省略（默认 5555）。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    TextField("例如 192.168.1.100:5555", text: $address)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel("显示器 ADB 地址")
-                        .onChange(of: address) { _ in invalid = false }
-                } else {
-                    Text("蓝牙 Token").font(.headline)
-                    SecureField("显示器端应用显示的 Token", text: $token)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel("蓝牙 Token")
-                        .onChange(of: token) { _ in invalid = false }
-                    HStack {
-                        Text(state.connectionMode == .bluetooth ? state.bluetoothDetail : "蓝牙未启用")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        Button("重连") { save(close: false) }
-                            .controlSize(.small)
+            VStack(spacing: 14) {
+                topHeaderBar
+                    .padding(.top, 28)
+                    .padding(.horizontal, 20)
+
+                Group {
+                    switch activePane {
+                    case .monitors:
+                        monitorsPaneView
+                    case .general:
+                        generalPaneView
                     }
                 }
-                if invalid {
-                    Text(mode == .adb ? "地址无效，请检查后重试" : "Token 需为 1–113 字节且不含控制字符")
-                        .font(.caption)
-                        .foregroundColor(.red)
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("音量快捷键").font(.headline)
-                Toggle("接管键盘音量键（静音 / 音量±）", isOn: $state.captureVolumeKeys)
-                    .toggleStyle(.switch)
-                Text("显示器在线时直接控制显示器音量，离线自动回退系统音量；按住 ⌥ Option 可临时调节系统音量。慢按 ±1、快按或长按自动加速至 ±2 / ±5。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if state.captureVolumeKeys {
-                    permissionStatusView
-                        .padding(.top, 2)
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("取消") {
-                    NSApp.keyWindow?.close()
-                }
-                .keyboardShortcut(.cancelAction)
-                Button(mode == .adb ? "保存地址" : "保存") { save(close: true) }
-                .keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 4)
         }
-        .padding(24)
-        .frame(width: 390)
+        .frame(width: 720, height: 590)
         .onAppear {
+            onPaneChange(activePane)
             state.refreshVolumeKeyCapture()
+            state.refreshAdbDevices()
+            state.refreshSystemDisplays()
+            if editingId == nil {
+                loadSelection(state.selectedMonitorId ?? state.controllers.first?.id)
+            }
+        }
+        .onDisappear {
+            state.stopBleDiscovery()
         }
     }
 
-    private func save(close: Bool) {
-        let valid = mode == .adb
-            ? Config.normalize(address) != nil
-            : (try? BleProtocol.Command.auth(token).encode()) != nil
-        invalid = !valid
-        guard valid else { return }
-        state.saveConnection(mode: mode, address: address, token: token)
-        if close { NSApp.keyWindow?.close() }
+    // MARK: - 顶部标题与悬浮胶囊页签（无生硬分割线）
+
+    private var topHeaderBar: some View {
+        let p = palette
+        return HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("偏好与设备管理")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(p.titanium)
+                Text(activePane == .monitors ? "显示器设置" : "通用与快捷键")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(p.ink)
+            }
+
+            Spacer()
+
+            // 悬浮胶囊分段器（选中态为墨黑胶囊）
+            HStack(spacing: 4) {
+                ForEach(SettingsPane.allCases) { pane in
+                    let selected = activePane == pane
+                    Button {
+                        savedPaneRaw = pane.rawValue
+                        onPaneChange(pane)
+                    } label: {
+                        Text(pane.title)
+                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background {
+                                if selected {
+                                    Capsule().fill(p.inkCapsuleFill)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
+                }
+            }
+            .padding(4)
+            .background {
+                Capsule().fill(p.glassFill)
+            }
+            .overlay {
+                Capsule().strokeBorder(p.glassBorder, lineWidth: 0.85)
+            }
+            .overlay {
+                Capsule().strokeBorder(p.glassOuterStroke, lineWidth: 0.5)
+            }
+            .shadow(color: p.cardShadow, radius: 10, x: 0, y: 3)
+        }
+    }
+
+    // MARK: - 页签 1：显示器列表 + 详情配置
+
+    private var monitorsPaneView: some View {
+        HStack(alignment: .top, spacing: 14) {
+            monitorSidebarCard
+                .frame(width: 220)
+
+            if editingId != nil {
+                VStack(spacing: 12) {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 12) {
+                            identityAndDisplayCard
+                            bluetoothChannelCard
+                            adbChannelCard
+                        }
+                        .padding(.bottom, 4)
+                    }
+                    monitorActionFooter
+                }
+            } else {
+                emptyMonitorsCard
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 18)
+    }
+
+    private var monitorSidebarCard: some View {
+        let p = palette
+        return AirCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    HStack(spacing: 5) {
+                        Text("显示器")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        Text("\(state.controllers.count) 台")
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                    }
+                    Spacer()
+                    Button {
+                        addNewMonitorDraft()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .frame(width: 28, height: 28)
+                            .background(p.tile, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("添加显示器")
+                    .help("添加一台新显示器")
+                }
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 6) {
+                        ForEach(state.controllers) { controller in
+                            SidebarMonitorRow(
+                                controller: controller,
+                                isSelected: editingId == controller.id
+                            ) {
+                                loadSelection(controller.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var identityAndDisplayCard: some View {
+        let p = palette
+        return AirCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("基本信息")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                    if let controller = editingController {
+                        StatusPill(
+                            text: controller.online ? controller.statusSummary : "未连接",
+                            isOnline: controller.online
+                        )
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("显示名称")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                    TextField("例如：左屏 / 右屏", text: $draftName)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("关联 macOS 屏幕（亮度 / 音量键跟随鼠标）")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                    HStack(spacing: 8) {
+                        Picker("", selection: $draftLinkedDisplayId) {
+                            Text("自动匹配外接屏").tag(UInt32?.none)
+                            ForEach(externalSystemDisplays) { display in
+                                Text("\(display.name)（\(display.subtitle)）").tag(UInt32?.some(display.id))
+                            }
+                        }
+                        .labelsHidden()
+
+                        Button("识别屏幕") {
+                            if let id = draftLinkedDisplayId {
+                                state.identifySystemDisplay(id)
+                            } else if let first = externalSystemDisplays.first {
+                                state.identifySystemDisplay(first.id)
+                            }
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        .disabled(externalSystemDisplays.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    private var bluetoothChannelCard: some View {
+        let p = palette
+        return AirCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("蓝牙（BLE）通道")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        if let controller = editingController, controller.profile.hasBluetooth {
+                            let ms = controller.latencyText(for: .bluetooth)
+                            Text(controller.bluetoothHealth.online ? "在线 · \(ms)" : controller.bluetoothStatus.label)
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(controller.bluetoothHealth.online ? p.jade : p.titanium)
+                        } else {
+                            Text("低延迟长连接，显示器可关闭 Wi-Fi 断网控制")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.titanium)
+                        }
+                    }
+                    Spacer()
+                    InkToggle(isOn: $draftEnableBle)
+                }
+
+                if draftEnableBle {
+                    Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                    HStack(spacing: 8) {
+                        TextField("设备 ID（如 A3F9-1C02，留空自动匹配）", text: $draftBleDeviceId)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, design: .monospaced))
+                        Button(state.isScanningBle ? "停止扫描" : "扫描设备") {
+                            if state.isScanningBle {
+                                state.stopBleDiscovery()
+                            } else {
+                                state.startBleDiscovery()
+                            }
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                    }
+
+                    if state.isScanningBle || !state.discoveredBleMonitors.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if state.discoveredBleMonitors.isEmpty {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(state.bleCentralStatus == .scanning ? "正在搜索附近蓝牙显示器…" : state.bleCentralStatus.label)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                }
+                            } else {
+                                ForEach(state.discoveredBleMonitors) { item in
+                                    let isPicked = (item.deviceId != nil && Config.normalizeDeviceId(draftBleDeviceId) == item.deviceId)
+                                        || (item.deviceId == nil && draftBlePeripheralUUID == item.peripheralUUID)
+                                    Button {
+                                        if let id = item.deviceId {
+                                            draftBleDeviceId = Config.formatDeviceId(id)
+                                        }
+                                        draftBlePeripheralUUID = item.peripheralUUID
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(isPicked ? p.ink : p.titanium2)
+                                            Text(item.name)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(p.ink)
+                                            Spacer()
+                                            Text(item.displaySubtitle)
+                                                .font(.system(size: 11.5).monospacedDigit())
+                                                .foregroundStyle(p.titanium)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(p.tile, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        SecureField("配对 Token（默认 MonitorSwitchBLE）", text: $draftBleToken)
+                            .textFieldStyle(.roundedBorder)
+                        if let controller = editingController, controller.profile.hasBluetooth {
+                            Button("重连") {
+                                saveEditingMonitor()
+                                controller.refresh()
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var adbChannelCard: some View {
+        let p = palette
+        return AirCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("无线 ADB 通道")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        if let controller = editingController, controller.profile.hasAdb {
+                            let ms = controller.latencyText(for: .adb)
+                            Text(controller.adbHealth.online ? "在线 · \(ms)" : (controller.adbMissing ? "未找到 adb" : "离线"))
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(controller.adbHealth.online ? p.jade : p.titanium)
+                        } else {
+                            Text("免装显示器 APK，双通道均在线时自动按最低延迟择优")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.titanium)
+                        }
+                    }
+                    Spacer()
+                    InkToggle(isOn: $draftEnableAdb)
+                }
+
+                if draftEnableAdb {
+                    Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                    HStack(spacing: 8) {
+                        TextField("例如 192.168.3.160:5555", text: $draftAdbAddress)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: draftAdbAddress) { _ in
+                                adbTestStatus = nil
+                                adbNeedsLocalNetwork = false
+                                errorMessage = nil
+                            }
+                        Button(adbTesting ? "测速中…" : "测试连接") {
+                            testDraftAdb()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        .disabled(adbTesting || Config.normalize(draftAdbAddress) == nil)
+                    }
+
+                    if !state.discoveredAdbDevices.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("已连设备")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                            ForEach(state.discoveredAdbDevices, id: \.self) { dev in
+                                Button(dev) {
+                                    draftAdbAddress = dev
+                                    adbTestStatus = nil
+                                    adbNeedsLocalNetwork = false
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                            }
+                        }
+                    }
+
+                    if let statusText = adbTestStatus {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(statusText)
+                                .font(.system(size: 12))
+                                .foregroundStyle(statusText.hasPrefix("已连通") ? p.jade : p.ember)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if adbNeedsLocalNetwork {
+                                HStack(spacing: 8) {
+                                    Button("打开本地网络设置") {
+                                        state.openLocalNetworkSettings()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                                    Button("重启 ADB 并重试") {
+                                        restartAdbAndTest()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                                    .disabled(adbTesting)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var monitorActionFooter: some View {
+        let p = palette
+        return HStack(spacing: 10) {
+            Button {
+                confirmDeleteMonitor = true
+            } label: {
+                Text("删除显示器")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(p.ember)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(p.emberWash, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .confirmationDialog(
+                "确定要删除「\(editingController?.profile.displayName ?? "此显示器")」吗？",
+                isPresented: $confirmDeleteMonitor,
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    deleteSelectedMonitor()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("该显示器的蓝牙与 ADB 连接配置将被移除。")
+            }
+
+            Spacer()
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.ember)
+                    .lineLimit(1)
+            } else if let savedBanner {
+                StatusPill(text: savedBanner, isOnline: true)
+            }
+
+            Button("保存配置") {
+                saveEditingMonitor()
+            }
+            .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 34))
+            .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var emptyMonitorsCard: some View {
+        let p = palette
+        return AirCard(padding: 24) {
+            VStack(spacing: 12) {
+                Image(systemName: "display.2")
+                    .font(.system(size: 34))
+                    .foregroundStyle(p.titanium)
+                Text("尚未添加显示器")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Text("点击左侧「+」或打开设置引导，为每台红米显示器配置蓝牙与无线 ADB 通道。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(p.titanium)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                HStack(spacing: 10) {
+                    Button("添加显示器") {
+                        addNewMonitorDraft()
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 34))
+                    Button("打开设置引导…") {
+                        state.openOnboarding()
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 34))
+                }
+                .padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - 页签 2：通用与快捷键
+
+    private var generalPaneView: some View {
+        let p = palette
+        return ScrollView(showsIndicators: false) {
+            VStack(spacing: 12) {
+                AirCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("外观与入口")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("在 Dock 中显示应用图标")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("点击 Dock 图标可随时打开独立主控制窗口")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                            }
+                            Spacer()
+                            InkToggle(isOn: $state.showDockIcon)
+                        }
+
+                        Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("首次设置引导")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("以分步向导方式重新扫描并添加多台显示器")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                            }
+                            Spacer()
+                            Button("打开引导…") {
+                                state.openOnboarding()
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+                        }
+                    }
+                }
+
+                AirCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("键盘快捷键")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("接管键盘亮度键（F1 / F2）")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("按鼠标指针所在屏幕自动调对应红米显示器背光；在 MacBook 内置屏或按住 ⌥ Option 时放行原生亮度")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 12)
+                            InkToggle(isOn: $state.captureBrightnessKeys)
+                        }
+
+                        Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("接管键盘音量键（静音 / 音量±）")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("在 MacBook 内置屏上自动调节原生音量；按住 ⌥ Option 可临时调节系统音量")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 12)
+                            InkToggle(isOn: $state.captureVolumeKeys)
+                        }
+
+                        if !state.controllers.isEmpty {
+                            HStack {
+                                Text("音量键控制目标")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(p.titanium)
+                                Spacer()
+                                Picker("", selection: volumeTargetTagBinding) {
+                                    Text("跟随鼠标所在屏幕").tag("cursor")
+                                    Text("跟随面板当前选中").tag("selected")
+                                    ForEach(state.controllers) { controller in
+                                        Text("固定：\(controller.profile.displayName)").tag("monitor:\(controller.id.uuidString)")
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 220)
+                            }
+                        }
+
+                        if state.wantsMediaKeyTap {
+                            Rectangle().fill(p.hairline).frame(height: 0.5)
+                            permissionStatusView(p)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
+        }
+    }
+
+    private var volumeTargetTagBinding: Binding<String> {
+        Binding<String>(
+            get: {
+                switch state.volumeKeyTarget {
+                case .cursor: return "cursor"
+                case .selected: return "selected"
+                case .monitor(let id): return "monitor:\(id.uuidString)"
+                }
+            },
+            set: { tag in
+                if tag == "cursor" {
+                    state.volumeKeyTarget = .cursor
+                } else if tag == "selected" {
+                    state.volumeKeyTarget = .selected
+                } else if tag.hasPrefix("monitor:"),
+                          let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
+                    state.volumeKeyTarget = .monitor(uuid)
+                }
+            }
+        )
     }
 
     @ViewBuilder
-    private var permissionStatusView: some View {
+    private func permissionStatusView(_ p: DS.Palette) -> some View {
         if state.volumeTapActive {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 7, height: 7)
-                Text("已启用（辅助功能权限正常）")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            HStack {
+                Text("辅助功能权限")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.titanium)
+                Spacer()
+                StatusPill(text: "已授权并生效", isOnline: true)
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.orange)
-                        .font(.caption)
-                    Text(state.accessibilityGranted ? "事件拦截未生效，请重试或重新勾选辅助功能权限。" : "需要授予「辅助功能」权限才能拦截系统音量键。")
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Label(
+                    state.accessibilityGranted ? "事件拦截未生效，请重新检测或重新勾选辅助功能权限。" : "需要授予「辅助功能」权限才能接管键盘亮度键与音量键。",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.system(size: 12))
+                .foregroundStyle(p.ember)
+                .fixedSize(horizontal: false, vertical: true)
+
                 HStack(spacing: 8) {
-                    Button("打开系统设置") {
-                        state.openAccessibilitySettings()
-                    }
-                    .controlSize(.small)
-                    Button("重新检测") {
-                        state.refreshVolumeKeyCapture()
-                    }
-                    .controlSize(.small)
+                    Button("打开系统设置") { state.openAccessibilitySettings() }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                    Button("重新检测") { state.refreshVolumeKeyCapture() }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                 }
-                Text("若本地重新编译覆盖安装了应用，请在「系统设置 → 隐私与安全性 → 辅助功能（设备控制和数据访问）」中点「−」移除旧项后重新添加。")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                Color.orange.opacity(isDark ? 0.14 : 0.08),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(isDark ? 0.34 : 0.25))
+            .background(p.emberWash, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+        }
+    }
+
+    // MARK: - 表单数据读写
+
+    private func loadSelection(_ id: UUID?) {
+        editingId = id
+        errorMessage = nil
+        savedBanner = nil
+        adbTestStatus = nil
+        adbNeedsLocalNetwork = false
+        guard let id, let controller = state.controllers.first(where: { $0.id == id }) else {
+            draftName = ""
+            draftEnableBle = false
+            draftBleToken = Config.defaultBleToken
+            draftBleDeviceId = ""
+            draftBlePeripheralUUID = nil
+            draftEnableAdb = false
+            draftAdbAddress = ""
+            draftLinkedDisplayId = nil
+            return
+        }
+        let p = controller.profile
+        draftName = p.name
+        draftEnableBle = p.bluetooth.enabled
+        draftBleToken = p.bluetooth.token
+        draftBleDeviceId = p.bluetooth.deviceId.map(Config.formatDeviceId) ?? ""
+        draftBlePeripheralUUID = p.bluetooth.peripheralUUID
+        draftEnableAdb = p.adb.enabled
+        draftAdbAddress = p.adb.address
+        draftLinkedDisplayId = p.linkedDisplayId
+    }
+
+    private func addNewMonitorDraft() {
+        let index = state.controllers.count + 1
+        let defaultName = index == 1 ? "Redmi G Pro 27U" : "显示器 \(index)"
+        let profile = MonitorProfile(
+            name: defaultName,
+            bluetooth: BluetoothConfig(enabled: false),
+            adb: AdbConfig(enabled: false)
+        )
+        let added = state.addMonitor(profile)
+        loadSelection(added.id)
+    }
+
+    private func deleteSelectedMonitor() {
+        guard let id = editingId else { return }
+        state.removeMonitor(id: id)
+        loadSelection(state.selectedMonitorId ?? state.controllers.first?.id)
+    }
+
+    private func saveEditingMonitor() {
+        guard let id = editingId else { return }
+        errorMessage = nil
+        savedBanner = nil
+
+        guard draftEnableBle || draftEnableAdb else {
+            errorMessage = "请至少启用蓝牙或无线 ADB 中的一种通道"
+            return
+        }
+
+        var normalizedDeviceId: String? = nil
+        if draftEnableBle {
+            guard (try? BleProtocol.Command.auth(draftBleToken).encode()) != nil else {
+                errorMessage = "蓝牙 Token 需为 1–113 字节且不含控制字符"
+                return
+            }
+            let trimmedId = draftBleDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedId.isEmpty {
+                guard let parsed = Config.normalizeDeviceId(trimmedId) else {
+                    errorMessage = "蓝牙设备 ID 需为 8 位十六进制字符（如 A3F9-1C02）"
+                    return
+                }
+                normalizedDeviceId = parsed
             }
         }
+
+        var normalizedAdb = ""
+        if draftEnableAdb {
+            guard let addr = Config.normalize(draftAdbAddress) else {
+                errorMessage = "ADB 地址无效，请输入局域网 IP"
+                return
+            }
+            normalizedAdb = addr
+        }
+
+        let trimmedName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = MonitorProfile(
+            id: id,
+            name: trimmedName.isEmpty ? "Redmi G Pro 27U" : trimmedName,
+            bluetooth: BluetoothConfig(
+                enabled: draftEnableBle,
+                token: draftBleToken,
+                deviceId: normalizedDeviceId,
+                peripheralUUID: draftBlePeripheralUUID
+            ),
+            adb: AdbConfig(
+                enabled: draftEnableAdb,
+                address: normalizedAdb
+            ),
+            linkedDisplayId: draftLinkedDisplayId
+        )
+        if let boundId = draftLinkedDisplayId {
+            for other in state.controllers where other.id != id && other.profile.linkedDisplayId == boundId {
+                var cleared = other.profile
+                cleared.linkedDisplayId = nil
+                state.updateMonitor(cleared)
+            }
+        }
+        state.updateMonitor(updated)
+        draftAdbAddress = normalizedAdb
+        if let normalizedDeviceId {
+            draftBleDeviceId = Config.formatDeviceId(normalizedDeviceId)
+        }
+        savedBanner = "已保存"
+    }
+
+    private func testDraftAdb() {
+        guard let normalized = Config.normalize(draftAdbAddress) else { return }
+        adbTesting = true
+        adbTestStatus = nil
+        adbNeedsLocalNetwork = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let probe = Adb.probeDetailed(address: normalized)
+            Task { @MainActor in
+                adbTesting = false
+                adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                if probe.online {
+                    let ms = probe.latencyMs.map { " · 延迟 \($0)ms" } ?? ""
+                    adbTestStatus = "已连通 \(normalized)\(ms)"
+                } else {
+                    adbTestStatus = probe.errorDetail ?? "连接失败，请确认显示器网络与 ADB 状态"
+                }
+            }
+        }
+    }
+
+    private func restartAdbAndTest() {
+        adbTesting = true
+        adbTestStatus = "正在重启 ADB 守护进程…"
+        state.restartAdbServerAndRefresh {
+            testDraftAdb()
+        }
+    }
+}
+
+private struct SidebarMonitorRow: View {
+    @ObservedObject var controller: MonitorController
+    let isSelected: Bool
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: controller.online ? "circle.fill" : "circle.dashed")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(
+                        isSelected
+                            ? (controller.online ? p.jade : p.inkCapsuleText.opacity(0.6))
+                            : (controller.online ? p.jade : p.titanium2)
+                    )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(controller.profile.displayName)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(isSelected ? p.inkCapsuleText.opacity(0.75) : p.titanium)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                    .fill(isSelected ? p.inkCapsuleFill : p.tile.opacity(0.65))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(controller.profile.displayName)
+        .accessibilityValue(controller.online ? "在线，\(subtitle)" : "离线")
+    }
+
+    private var subtitle: String {
+        if let active = controller.activeTransport {
+            let ms = controller.latencyText(for: active)
+            return ms.isEmpty ? active.displayName : "\(active.displayName) \(ms)"
+        }
+        if !controller.profile.hasAnyTransport {
+            return "未配置通道"
+        }
+        return "离线"
     }
 }

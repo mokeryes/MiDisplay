@@ -1,20 +1,31 @@
 import SwiftUI
 import AppKit
-import os
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var online = false
-    @Published var adbMissing = false
-    @Published var configured = false
-    @Published var currentSource: Int?
-    @Published var volume: Double = 0
-    @Published var volumeMax: Double = 100
-    @Published var isMuted = false
-    @Published var backlight: Double = 0
-    @Published private(set) var connectionMode = Config.connectionMode
-    @Published private var bluetoothStatus = BleClient.Status.stopped
-    @Published private var bluetoothError: String?
+    static weak var current: AppState?
+
+    @Published var controllers: [MonitorController] = []
+    @Published var selectedMonitorId: UUID? {
+        didSet {
+            Config.selectedMonitorId = selectedMonitorId
+        }
+    }
+
+    @Published var discoveredBleMonitors: [DiscoveredBleMonitor] = []
+    @Published var bleCentralStatus: BleStatus = .waiting
+    @Published var isScanningBle = false
+    @Published var discoveredAdbDevices: [String] = []
+    @Published var systemDisplays: [SystemDisplayInfo] = []
+    @Published var displayPowerError: String?
+
+    @Published var showDockIcon: Bool {
+        didSet {
+            guard showDockIcon != oldValue else { return }
+            Config.showDockIcon = showDockIcon
+            applyDockPolicy()
+        }
+    }
 
     @Published var captureVolumeKeys: Bool {
         didSet {
@@ -23,66 +34,42 @@ final class AppState: ObservableObject {
             applyVolumeKeyCaptureSetting(promptIfNeeded: captureVolumeKeys)
         }
     }
+
+    @Published var captureBrightnessKeys: Bool {
+        didSet {
+            guard captureBrightnessKeys != oldValue else { return }
+            Config.captureBrightnessKeys = captureBrightnessKeys
+            applyVolumeKeyCaptureSetting(promptIfNeeded: captureBrightnessKeys)
+        }
+    }
+
+    @Published var volumeKeyTarget: VolumeKeyTarget {
+        didSet {
+            guard volumeKeyTarget != oldValue else { return }
+            Config.volumeKeyTarget = volumeKeyTarget
+        }
+    }
+
     @Published var accessibilityGranted = false
     @Published var volumeTapActive = false
 
-    private var lastKnownBacklight = -1
-    private var backlightHoldUntil = Date.distantPast
-    private(set) var isDraggingBacklight = false
-    private var jarReady = false
-
-    private var lastKnownVolume = -1 // -1 = 尚未从设备读到
-    private var volumeHoldUntil = Date.distantPast
-    private(set) var isDraggingVolume = false
-
-    private let volumeQueue = VolumeSyncQueue()
-    private let ble = BleClient()
-    private var bleVolumeQueue: VolumeSyncQueue?
-    private var confirmedBleVolume: Int?
-    private var confirmedBleMuted = false
-    private var connectionVersion = 0
-    private var volumeAccelerator = VolumeStepAccelerator()
+    let bleManager = BleManager()
+    let displayManager = SystemDisplayManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
     private var permissionPollTimer: Timer?
-    private var refreshTimer: Timer?
     private var activeObserver: NSObjectProtocol?
-
-    private let volumeLog = Logger(subsystem: "com.wuhan.monitorswitch", category: "volume")
+    private var screenParamsObserver: NSObjectProtocol?
 
     init() {
+        self.showDockIcon = Config.showDockIcon
         self.captureVolumeKeys = Config.captureVolumeKeys
+        self.captureBrightnessKeys = Config.captureBrightnessKeys
+        self.volumeKeyTarget = Config.volumeKeyTarget
         self.accessibilityGranted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
+        Self.current = self
 
-        volumeQueue.onDispatch = { [volumeLog] target in
-            volumeLog.info("下发目标音量 → \(target, privacy: .public)")
-        }
-        volumeQueue.onFallback = { [volumeLog] target, actual in
-            volumeLog.info("直写未生效（当前 \(actual, privacy: .public)），回退 keyevent → \(target, privacy: .public)")
-        }
-        volumeQueue.onSettled = { [weak self] correctedValue in
-            MainActor.assumeIsolated {
-                guard let self, self.connectionMode == .adb, !self.isDraggingVolume else { return }
-                if let correctedValue {
-                    self.lastKnownVolume = correctedValue
-                    self.volume = Double(correctedValue)
-                }
-                self.volumeHoldUntil = max(self.volumeHoldUntil, Date().addingTimeInterval(1.5))
-            }
-        }
-
-        volumeKeyInterceptor.shouldCapture = { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return false }
-                return self.captureVolumeKeys && self.online
-                    && (self.connectionMode == .adb || self.lastKnownVolume >= 0)
-            }
-        }
-        volumeKeyInterceptor.onAction = { [weak self] action in
-            MainActor.assumeIsolated {
-                self?.handleVolumeKeyAction(action)
-            }
-        }
-        applyVolumeKeyCaptureSetting(promptIfNeeded: false)
+        wireBleManager()
+        wireVolumeKeyInterceptor()
 
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -91,273 +78,379 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.refreshVolumeKeyCapture()
+                self?.refreshSystemDisplays()
             }
         }
 
-        ble.onStatus = { [weak self] status in
-            MainActor.assumeIsolated { self?.updateBluetoothStatus(status) }
-        }
-        ble.onRememberPeripheral = { Config.blePeripheralUUID = $0 }
-        ble.onState = { [weak self] response in
-            MainActor.assumeIsolated { self?.applyBleState(response) }
-        }
-        startConnection()
-        if connectionMode == .adb && Config.deviceAddress == nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                self?.openSettings()
-            }
-        }
-    }
-
-    var currentSourceName: String {
-        SourceItem.all.first(where: { $0.id == currentSource })?.name ?? "未知"
-    }
-
-    private var isVolumeBusy: Bool {
-        isDraggingVolume || (connectionMode == .adb ? volumeQueue.isBusy : bleVolumeQueue?.isBusy == true)
-    }
-
-    var bluetoothDetail: String {
-        bluetoothError ?? bluetoothStatus.label
-    }
-
-    private func startConnection() {
-        connectionVersion += 1
-        online = false
-        currentSource = nil
-        adbMissing = false
-        jarReady = false
-        volumeQueue.cancel()
-        resetBleVolume()
-        volumeAccelerator.reset()
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        lastKnownVolume = -1
-        lastKnownBacklight = -1
-        isDraggingVolume = false
-        isDraggingBacklight = false
-        volumeHoldUntil = .distantPast
-        backlightHoldUntil = .distantPast
-        volume = 0
-        volumeMax = 100
-        backlight = 0
-        isMuted = false
-
-        if connectionMode == .bluetooth {
-            configured = true
-            ble.start(token: Config.bleToken, preferredID: Config.blePeripheralUUID)
-        } else {
-            ble.stop()
-            configured = Config.deviceAddress != nil
-            refresh()
-            refreshTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refresh(fromTimer: true) }
-            }
-        }
-    }
-
-    private func updateBluetoothStatus(_ status: BleClient.Status) {
-        bluetoothStatus = status
-        bluetoothError = nil
-        guard connectionMode == .bluetooth else { return }
-        online = status == .ready
-        if online {
-            let queue = VolumeSyncQueue(writeVerified: { [weak self] target, done in
-                MainActor.assumeIsolated {
-                    guard let self, self.online, self.connectionMode == .bluetooth else {
-                        done(nil)
-                        return
-                    }
-                    self.sendBle(.volume(target)) { [weak self] reply in
-                        guard let self else { done(nil); return }
-                        self.recordBleAudio(reply)
-                        done(self.confirmedBleVolume)
-                    }
-                }
-            })
-            queue.onSettled = { [weak self, weak queue] correctedValue in
-                MainActor.assumeIsolated {
-                    guard let self, let queue, self.bleVolumeQueue === queue,
-                          !self.isDraggingVolume, let correctedValue else { return }
-                    self.lastKnownVolume = correctedValue
-                    self.volume = Double(correctedValue)
-                    self.isMuted = self.confirmedBleMuted
-                }
-            }
-            bleVolumeQueue = queue
-            refreshBleState()
-        } else {
-            resetBleVolume()
-            lastKnownVolume = -1
-            lastKnownBacklight = -1
-            currentSource = nil
-            volumeAccelerator.reset()
-        }
-    }
-
-    private func resetBleVolume() {
-        bleVolumeQueue?.cancel()
-        bleVolumeQueue = nil
-        confirmedBleVolume = nil
-        confirmedBleMuted = false
-    }
-
-    private func sendBle(_ command: BleProtocol.Command, completion: @escaping (BleProtocol.Response?) -> Void) {
-        ble.send(command) { [weak self] response in
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
-                if let self, self.connectionMode == .bluetooth, self.online {
-                    switch response?.err {
-                    case "unsupported": self.bluetoothError = "显示器不支持此蓝牙操作"
-                    case "not_applied": self.bluetoothError = "显示器未应用 \(command.name.rawValue)"
-                    case nil: self.bluetoothError = response == nil ? "蓝牙指令未完成" : nil
-                    default: self.bluetoothError = "蓝牙指令失败（\(command.name.rawValue)）"
-                    }
-                }
-                completion(response)
+                self?.refreshSystemDisplays()
+            }
+        }
+        registerDisplayReconfigurationCallback()
+        refreshSystemDisplays()
+
+        let loaded = Config.loadMonitors()
+        for profile in loaded {
+            let controller = makeController(for: profile)
+            controllers.append(controller)
+        }
+
+        if let saved = Config.selectedMonitorId, controllers.contains(where: { $0.id == saved }) {
+            selectedMonitorId = saved
+        } else {
+            selectedMonitorId = controllers.first?.id
+        }
+
+        for controller in controllers {
+            controller.start()
+        }
+
+        applyVolumeKeyCaptureSetting(promptIfNeeded: false)
+        applyDockPolicy()
+
+        // 首次安装未配置显示器时，自动弹出设置引导窗口
+        if controllers.isEmpty && !Config.onboardingCompleted {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.openOnboarding()
             }
         }
     }
 
-    private func refreshBleState(after commandError: String? = nil) {
-        sendBle(.state) { [weak self] response in
-            if let response, response.ok {
-                self?.applyBleState(response)
-                self?.bluetoothError = commandError
-            }
+    var selectedController: MonitorController? {
+        if let selectedMonitorId,
+           let match = controllers.first(where: { $0.id == selectedMonitorId }) {
+            return match
+        }
+        return controllers.first
+    }
+
+    func resolvedVolumeKeyTarget() -> (controller: MonitorController, displayId: CGDirectDisplayID?)? {
+        switch volumeKeyTarget {
+        case .cursor:
+            guard let match = monitorTargetUnderMouse() else { return nil }
+            return (match.controller, match.displayId)
+        case .selected:
+            guard let controller = selectedController else { return nil }
+            return (controller, controller.profile.linkedDisplayId)
+        case .monitor(let id):
+            guard let controller = controllers.first(where: { $0.id == id }) ?? selectedController else { return nil }
+            return (controller, controller.profile.linkedDisplayId)
         }
     }
 
-    private func recordBleAudio(_ response: BleProtocol.Response?) {
-        if let actual = response?.volume { confirmedBleVolume = actual }
-        if let muted = response?.muted { confirmedBleMuted = muted }
+    var menuBarVisualState: MenuBarVisualState {
+        if controllers.isEmpty || !controllers.contains(where: { $0.profile.hasAnyTransport }) {
+            return .unconfigured
+        }
+        let onlineCount = controllers.filter(\.online).count
+        if onlineCount == controllers.count {
+            return .online
+        }
+        if onlineCount > 0 {
+            return .partial
+        }
+        if controllers.allSatisfy({ $0.profile.hasAdb && !$0.profile.hasBluetooth && $0.adbMissing }) {
+            return .adbMissing
+        }
+        return .offline
     }
 
-    private func applyBleState(_ response: BleProtocol.Response) {
-        currentSource = response.source
-        if let value = response.backlight, !isDraggingBacklight {
-            lastKnownBacklight = value
-            backlight = Double(value)
-        } else if lastKnownBacklight < 0 && !isDraggingBacklight {
-            backlight = 0
-        }
-        recordBleAudio(response)
-        if let value = response.volumeMax { volumeMax = Double(value) }
-        if !isVolumeBusy, let value = confirmedBleVolume {
-            lastKnownVolume = value
-            volume = Double(value)
-            isMuted = confirmedBleMuted
-        }
+    // MARK: - 多显示器增删改选
+
+    func selectMonitor(_ id: UUID) {
+        guard controllers.contains(where: { $0.id == id }) else { return }
+        selectedMonitorId = id
+        objectWillChange.send()
     }
 
-    // MARK: 轮询与切源
+    @discardableResult
+    func addMonitor(_ profile: MonitorProfile) -> MonitorController {
+        let controller = makeController(for: profile)
+        controllers.append(controller)
+        selectedMonitorId = profile.id
+        Config.onboardingCompleted = true
+        persistMonitors()
+        controller.start()
+        objectWillChange.send()
+        return controller
+    }
 
-    func refresh(fromTimer: Bool = false) {
-        if connectionMode == .bluetooth {
-            guard !fromTimer else { return }
-            if online { refreshBleState() } else { startConnection() }
+    func updateMonitor(_ profile: MonitorProfile) {
+        guard let controller = controllers.first(where: { $0.id == profile.id }) else {
+            addMonitor(profile)
             return
         }
-        // 正在进行高频按键调音时跳过定时轮询，避免 10s 轮询占用串行 ADB 队列
-        if fromTimer && isVolumeBusy { return }
-        let needDeployJar = !jarReady
-        let version = connectionVersion
+        controller.updateProfile(profile)
+        Config.onboardingCompleted = true
+        persistMonitors()
+        objectWillChange.send()
+    }
 
+    func removeMonitor(id: UUID) {
+        guard let idx = controllers.firstIndex(where: { $0.id == id }) else { return }
+        let removed = controllers.remove(at: idx)
+        removed.stop()
+        if selectedMonitorId == id {
+            selectedMonitorId = controllers.first?.id
+        }
+        if case .monitor(let boundId) = volumeKeyTarget, boundId == id {
+            volumeKeyTarget = .cursor
+        }
+        persistMonitors()
+        objectWillChange.send()
+    }
+
+    func refreshAll() {
+        refreshSystemDisplays()
+        for controller in controllers {
+            controller.refresh()
+        }
+    }
+
+    // MARK: - 本机屏幕独立开关（外接屏 + 内置屏）
+
+    var displayPowerSupported: Bool {
+        displayManager.isSupported
+    }
+
+    var hasDisabledSystemDisplay: Bool {
+        systemDisplays.contains { !$0.isActive }
+    }
+
+    func refreshSystemDisplays() {
+        var names: [CGDirectDisplayID: String] = [:]
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                names[num.uint32Value] = screen.localizedName
+            }
+        }
+        systemDisplays = displayManager.listDisplays(screenNames: names)
+    }
+
+    func canDisableSystemDisplay(_ displayId: CGDirectDisplayID) -> Bool {
+        DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays)
+    }
+
+    func setSystemDisplayEnabled(_ displayId: CGDirectDisplayID, enabled: Bool) {
+        displayPowerError = nil
+        if !enabled && !canDisableSystemDisplay(displayId) {
+            displayPowerError = "至少需保留一台开启的显示器"
+            return
+        }
+        let ok = displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: systemDisplays)
+        if !ok {
+            displayPowerError = enabled ? "无法开启该显示器（请确认物理连接或是否处于合盖状态）" : "无法关闭该显示器"
+        }
+        // 给 WindowServer 短暂重组时间后再刷新拓扑状态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.refreshSystemDisplays()
+        }
+    }
+
+    func enableAllSystemDisplays() {
+        displayPowerError = nil
+        _ = displayManager.enableAllDisabled(currentDisplays: systemDisplays)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.refreshSystemDisplays()
+        }
+    }
+
+    private func registerDisplayReconfigurationCallback() {
+        let callback: CGDisplayReconfigurationCallBack = { _, flags, _ in
+            guard !flags.contains(.beginConfigurationFlag) else { return }
+            DispatchQueue.main.async {
+                AppState.current?.refreshSystemDisplays()
+            }
+        }
+        CGDisplayRegisterReconfigurationCallback(callback, nil)
+    }
+
+    private func makeController(for profile: MonitorProfile) -> MonitorController {
+        let controller = MonitorController(profile: profile, bleManager: bleManager)
+        controller.onStateChange = { [weak self] in
+            self?.objectWillChange.send()
+        }
+        return controller
+    }
+
+    private func persistMonitors() {
+        Config.saveMonitors(controllers.map(\.profile))
+    }
+
+    // MARK: - BLE 与 ADB 设备发现
+
+    func startBleDiscovery() {
+        isScanningBle = true
+        bleManager.startDiscovery()
+    }
+
+    func stopBleDiscovery() {
+        isScanningBle = false
+        bleManager.stopDiscovery()
+    }
+
+    func refreshAdbDevices() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let hasAddress = Config.deviceAddress != nil
-            let adbFound = Adb.binary() != nil // 首次会探测 adb 路径，不能放主线程
-            guard hasAddress, adbFound else {
-                Task { @MainActor [weak self] in
-                    guard let self, self.connectionVersion == version else { return }
-                    self.configured = hasAddress
-                    self.adbMissing = !adbFound
-                    self.online = false
-                    self.currentSource = nil
-                }
-                return
-            }
-
-            let online = Adb.connect() // 内部含 get-state 校验，未连上会自动重连
-            var source: Int?
-            var polledVolume: (value: Int, max: Int)?
-            var polledBacklight: Int?
-            var deployed = false
-            if online {
-                source = Int(Adb.shell("settings get global mitv.tvplayer.hdmi.last.source") ?? "")
-                polledVolume = DeviceVolume.query()
-                polledBacklight = Int(Adb.shell("settings get global picture_backlight") ?? "")
-                // 首次连上：部署寄存器/音量直写工具并读一次真实背光校准
-                if needDeployJar {
-                    deployed = true
-                    _ = Mtk.deployJar()
-                    _ = VolDirect.deployJar()
-                    if let real = Mtk.readBacklight() {
-                        polledBacklight = real
-                    }
-                }
-            }
-
+            let devices = Adb.connectedDevices()
             Task { @MainActor [weak self] in
-                guard let self, self.connectionVersion == version else { return }
-                self.configured = hasAddress
-                self.adbMissing = !adbFound
-                self.online = online
-                self.currentSource = source
-                if deployed {
-                    self.jarReady = true
-                }
-                if let polledBacklight, Date() >= self.backlightHoldUntil {
-                    self.backlight = Double(polledBacklight)
-                    self.lastKnownBacklight = polledBacklight
-                }
-                guard let polledVolume else { return }
-                self.volumeMax = Double(polledVolume.max)
-                // 拖动、按键下发期间及发送后短时间内不回写轮询值，避免滑块被设备端的旧值拉回
-                if !self.isVolumeBusy && Date() >= self.volumeHoldUntil {
-                    if self.isMuted && polledVolume.value > 0 && polledVolume.value != self.lastKnownVolume {
-                        self.isMuted = false
-                    }
-                    self.volume = Double(polledVolume.value)
-                    self.lastKnownVolume = polledVolume.value
-                }
+                self?.discoveredAdbDevices = devices
             }
         }
     }
 
-    func switchSource(_ id: Int) {
-        if connectionMode == .bluetooth {
-            guard online else { return }
-            sendBle(.source(id)) { [weak self] response in
-                guard let self, self.online, response != nil else { return }
-                let sourceError = self.bluetoothError
-                self.refreshBleState(after: sourceError)
+    private func wireBleManager() {
+        bleManager.onStatus = { [weak self] monitorId, status, latencyMs in
+            MainActor.assumeIsolated {
+                self?.controllers.first(where: { $0.id == monitorId })?.handleBleStatus(status, latencyMs: latencyMs)
             }
-            return
         }
-        let version = connectionVersion
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard Adb.connect() else {
-                Task { @MainActor [weak self] in
-                    guard let self, self.connectionVersion == version else { return }
-                    self.online = false
-                }
-                return
+        bleManager.onState = { [weak self] monitorId, response in
+            MainActor.assumeIsolated {
+                self?.controllers.first(where: { $0.id == monitorId })?.handleBleStatePush(response)
             }
-            // 与 Toolbox 相同的顺序：先停播放器再拉起目标源，避免停在原 Activity 上
-            _ = Adb.shell("am force-stop com.xiaomi.mitv.tvplayer")
-            _ = Adb.shell("am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
-                + "-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
-                + "--ei input \(id) -f 0x10000000")
-            Thread.sleep(forTimeInterval: 1.0) // 等系统把 last.source 写完
-            let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source") ?? ""
-            let updatedSource = Int(raw) ?? id
-            Task { @MainActor [weak self] in
-                guard let self, self.connectionVersion == version else { return }
-                self.currentSource = updatedSource
+        }
+        bleManager.onIdentify = { [weak self] monitorId, deviceId, peripheralUUID in
+            MainActor.assumeIsolated {
+                guard let self, let controller = self.controllers.first(where: { $0.id == monitorId }) else { return }
+                var updated = controller.profile
+                let normalizedId = Config.normalizeDeviceId(deviceId) ?? updated.bluetooth.deviceId
+                if updated.bluetooth.deviceId != normalizedId || updated.bluetooth.peripheralUUID != peripheralUUID {
+                    updated.bluetooth.deviceId = normalizedId
+                    updated.bluetooth.peripheralUUID = peripheralUUID
+                    controller.profile = updated
+                    self.persistMonitors()
+                }
+            }
+        }
+        bleManager.onDiscoveryUpdate = { [weak self] list in
+            MainActor.assumeIsolated {
+                self?.discoveredBleMonitors = list
+            }
+        }
+        bleManager.onCentralStateChange = { [weak self] status in
+            MainActor.assumeIsolated {
+                self?.bleCentralStatus = status
             }
         }
     }
 
-    // MARK: 音量键接管与权限状态
+    // MARK: - Dock 与窗口管理
+
+    func applyDockPolicy() {
+        let policy: NSApplication.ActivationPolicy = showDockIcon ? .regular : .accessory
+        if NSApplication.shared.activationPolicy() != policy {
+            NSApplication.shared.setActivationPolicy(policy)
+        }
+        if let iconPath = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+           let icon = NSImage(contentsOfFile: iconPath) {
+            NSApplication.shared.applicationIconImage = icon
+        }
+    }
+
+    func openMainWindowOrOnboarding() {
+        if controllers.isEmpty {
+            openOnboarding()
+        } else {
+            MainWindowController.shared.show(state: self)
+        }
+    }
+
+    func openOnboarding() {
+        refreshAdbDevices()
+        OnboardingPanelController.shared.show(state: self)
+    }
+
+    func openSettings() {
+        refreshVolumeKeyCapture()
+        refreshAdbDevices()
+        SettingsPanelController.shared.show(state: self)
+    }
+
+    var wantsMediaKeyTap: Bool {
+        captureVolumeKeys || captureBrightnessKeys
+    }
+
+    func identifySystemDisplay(_ displayId: CGDirectDisplayID) {
+        let info = systemDisplays.first(where: { $0.id == displayId })
+        let title = info?.name ?? "显示器 #\(displayId)"
+        let subtitle = info?.subtitle ?? "Display ID \(displayId)"
+        DisplayIdentifyOverlayController.shared.flash(displayId: displayId, title: title, subtitle: subtitle)
+    }
+
+    func displayIdUnderMouse() -> CGDirectDisplayID? {
+        let loc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(loc) })
+            ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(loc) })
+            ?? NSScreen.main
+        guard let screen,
+              let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        return num.uint32Value
+    }
+
+    func monitorTargetUnderMouse() -> (controller: MonitorController, displayId: CGDirectDisplayID)? {
+        guard let displayId = displayIdUnderMouse() else { return nil }
+        let bindings = controllers.map {
+            DisplayCursorResolver.MonitorBinding(
+                monitorId: $0.id,
+                linkedDisplayId: $0.profile.linkedDisplayId,
+                isOnline: $0.online
+            )
+        }
+        guard let targetId = DisplayCursorResolver.resolveMonitor(
+            atDisplayId: displayId,
+            displays: systemDisplays,
+            monitors: bindings
+        ),
+        let controller = controllers.first(where: { $0.id == targetId }) else {
+            return nil
+        }
+        return (controller, displayId)
+    }
+
+    // MARK: - 全局音量键与亮度键接管
+
+    private func wireVolumeKeyInterceptor() {
+        volumeKeyInterceptor.shouldCapture = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.captureVolumeKeys, let target = self.resolvedVolumeKeyTarget() else {
+                    return false
+                }
+                return target.controller.canHandleVolumeKey
+            }
+        }
+        volumeKeyInterceptor.shouldCaptureBrightness = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.captureBrightnessKeys else { return false }
+                return self.monitorTargetUnderMouse() != nil
+            }
+        }
+        volumeKeyInterceptor.onAction = { [weak self] action in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                switch action {
+                case .volumeUp, .volumeDown, .mute:
+                    if let target = self.resolvedVolumeKeyTarget() {
+                        target.controller.handleVolumeKeyAction(action, displayId: target.displayId)
+                    }
+                case .brightnessUp(let isRepeat):
+                    if let target = self.monitorTargetUnderMouse() {
+                        target.controller.adjustBacklightByKey(direction: 1, isRepeat: isRepeat, displayId: target.displayId)
+                    }
+                case .brightnessDown(let isRepeat):
+                    if let target = self.monitorTargetUnderMouse() {
+                        target.controller.adjustBacklightByKey(direction: -1, isRepeat: isRepeat, displayId: target.displayId)
+                    }
+                }
+            }
+        }
+    }
 
     func refreshVolumeKeyCapture() {
         applyVolumeKeyCaptureSetting(promptIfNeeded: false)
@@ -371,13 +464,30 @@ final class AppState: ObservableObject {
         startPermissionPollingIfNeeded()
     }
 
+    func openLocalNetworkSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func restartAdbServerAndRefresh(completion: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Adb.restartServer()
+            Task { @MainActor [weak self] in
+                self?.refreshAdbDevices()
+                self?.refreshAll()
+                completion?()
+            }
+        }
+    }
+
     private func applyVolumeKeyCaptureSetting(promptIfNeeded: Bool) {
         accessibilityGranted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
-        guard captureVolumeKeys else {
+        guard wantsMediaKeyTap else {
             volumeKeyInterceptor.stop()
             volumeTapActive = false
             stopPermissionPolling()
-            volumeAccelerator.reset()
+            controllers.forEach { $0.resetVolumeAccelerator() }
             return
         }
 
@@ -400,11 +510,11 @@ final class AppState: ObservableObject {
     }
 
     private func startPermissionPollingIfNeeded() {
-        guard captureVolumeKeys && !volumeTapActive, permissionPollTimer == nil else { return }
+        guard wantsMediaKeyTap && !volumeTapActive, permissionPollTimer == nil else { return }
         permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                guard self.captureVolumeKeys && !self.volumeTapActive else {
+                guard self.wantsMediaKeyTap && !self.volumeTapActive else {
                     self.stopPermissionPolling()
                     return
                 }
@@ -421,173 +531,5 @@ final class AppState: ObservableObject {
     private func stopPermissionPolling() {
         permissionPollTimer?.invalidate()
         permissionPollTimer = nil
-    }
-
-    private func handleVolumeKeyAction(_ action: VolumeKeyAction) {
-        switch action {
-        case .volumeUp(let isRepeat):
-            adjustVolumeByKey(direction: 1, isRepeat: isRepeat)
-        case .volumeDown(let isRepeat):
-            adjustVolumeByKey(direction: -1, isRepeat: isRepeat)
-        case .mute:
-            volumeAccelerator.reset()
-            toggleMute(showHUD: true)
-        }
-    }
-
-    private func adjustVolumeByKey(direction: Int, isRepeat: Bool) {
-        guard let step = volumeAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
-            return
-        }
-
-        let maxVol = max(Int(volumeMax), 1)
-        // 刚连上尚未读回音量时退化为发原始 keyevent 并刷新同步
-        guard lastKnownVolume >= 0 else {
-            guard connectionMode == .adb else { return }
-            let keycode = direction > 0 ? "24" : "25"
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                _ = Adb.shell("input keyevent \(keycode)")
-                Task { @MainActor [weak self] in self?.refresh() }
-            }
-            return
-        }
-
-        let current = lastKnownVolume
-        let target = min(max(current + direction * step, 0), maxVol)
-        let wasMuted = isMuted
-        if target > 0 || (wasMuted && direction > 0) {
-            isMuted = false
-        }
-        lastKnownVolume = target
-        volume = Double(target)
-        volumeHoldUntil = Date().addingTimeInterval(2.0)
-
-        VolumeHUDController.shared.show(volume: target, maxVolume: maxVol, isMuted: isMuted)
-
-        guard target != current || (wasMuted && !isMuted) else { return }
-        let sign = direction > 0 ? "+" : "-"
-        volumeLog.info("按键音量 \(current, privacy: .public) → \(target, privacy: .public) (\(sign, privacy: .public)\(step, privacy: .public))")
-        // 纯停手缓冲：连按/长按期间只更新悬浮窗目标值，停手 350ms 后一步到位直写最终音量
-        enqueueVolume(target, debounce: 0.35)
-    }
-
-    // MARK: 音量滑块与静音
-
-    /// 拖动开始：挂起轮询回写，滑块自由拖动
-    func beginVolumeDrag() {
-        isDraggingVolume = true
-        volumeHoldUntil = .distantFuture
-    }
-
-    /// 松手时一次性设置到目标值（走同一条单通道直写管线，立即下发）
-    func setVolume(_ target: Int) {
-        isDraggingVolume = false
-        volumeHoldUntil = Date().addingTimeInterval(2.0)
-        guard lastKnownVolume >= 0 else { return }
-        let current = lastKnownVolume
-        let predicted = min(max(target, 0), max(Int(volumeMax), 1))
-        let wasMuted = isMuted
-        guard predicted != current || wasMuted else { return }
-        if predicted > 0 { isMuted = false }
-        let sign = predicted >= current ? "+" : "-"
-        lastKnownVolume = predicted
-        volume = Double(predicted)
-        volumeLog.info("音量 \(current, privacy: .public) → \(predicted, privacy: .public) (\(sign, privacy: .public)\(abs(predicted - current), privacy: .public))")
-        enqueueVolume(predicted, debounce: 0)
-    }
-
-    private func enqueueVolume(_ target: Int, debounce: TimeInterval) {
-        let queue = connectionMode == .adb ? volumeQueue : bleVolumeQueue
-        queue?.enqueue(target: target, debounce: debounce)
-    }
-
-    func toggleMute(showHUD: Bool = false) {
-        guard connectionMode == .adb || online else { return }
-        isMuted.toggle()
-        volumeHoldUntil = Date().addingTimeInterval(1.5)
-        if showHUD {
-            let displayVolume = lastKnownVolume >= 0 ? lastKnownVolume : Int(volume.rounded())
-            VolumeHUDController.shared.show(
-                volume: displayVolume,
-                maxVolume: max(Int(volumeMax), 1),
-                isMuted: isMuted
-            )
-        }
-        if connectionMode == .bluetooth {
-            sendBle(.mute) { [weak self] reply in
-                guard let self, self.online else { return }
-                self.recordBleAudio(reply)
-                self.isMuted = self.confirmedBleMuted
-                if !self.isVolumeBusy, let actual = self.confirmedBleVolume {
-                    self.lastKnownVolume = actual
-                    self.volume = Double(actual)
-                }
-                if showHUD {
-                    VolumeHUDController.shared.show(
-                        volume: Int(self.volume.rounded()),
-                        maxVolume: max(Int(self.volumeMax), 1),
-                        isMuted: self.isMuted
-                    )
-                }
-            }
-            return
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let command = "input keyevent KEYCODE_VOLUME_MUTE"
-            if Adb.exec(["shell", command])?.code != 0, Adb.connect() {
-                _ = Adb.shell(command)
-            }
-        }
-    }
-
-    // MARK: 背光（寄存器直写，一步到位；与 Mimonitor_Toolbox 同款三步：寄存器→广播→记账）
-
-    func beginBacklightDrag() {
-        isDraggingBacklight = true
-        backlightHoldUntil = .distantFuture
-    }
-
-    func setBacklight(_ target: Int) {
-        isDraggingBacklight = false
-        backlightHoldUntil = Date().addingTimeInterval(1.5)
-        let predicted = min(max(target, 1), 100) // 工具箱下限是 1：0 可能黑屏
-        if connectionMode == .bluetooth {
-            guard online else { return }
-            backlight = Double(predicted)
-            sendBle(.backlight(predicted)) { [weak self] reply in
-                guard let self, self.online, !self.isDraggingBacklight else { return }
-                if let value = reply?.backlight { self.lastKnownBacklight = value }
-                self.backlight = Double(max(1, self.lastKnownBacklight))
-            }
-            return
-        }
-        guard lastKnownBacklight >= 0, target != lastKnownBacklight else { return }
-        lastKnownBacklight = predicted
-        backlight = Double(predicted)
-        DispatchQueue.global(qos: .userInitiated).async {
-            Mtk.setBacklight(predicted) // ① 寄存器直写，真正生效
-            Mtk.refreshPQ() // ② 画质管线刷新
-            _ = Adb.shell("settings put global picture_backlight \(predicted)") // ③ 记账
-            _ = Adb.shell("settings put global xiaomi_picture_backlight \(predicted)")
-        }
-    }
-
-    func openSettings() {
-        refreshVolumeKeyCapture()
-        SettingsPanelController.shared.show(state: self)
-    }
-
-    func saveConnection(mode: ConnectionMode, address: String, token: String) {
-        switch mode {
-        case .adb:
-            guard let normalized = Config.normalize(address) else { return }
-            Config.deviceAddress = normalized
-        case .bluetooth:
-            guard (try? BleProtocol.Command.auth(token).encode()) != nil else { return }
-            Config.bleToken = token
-        }
-        Config.connectionMode = mode
-        connectionMode = mode
-        startConnection()
     }
 }

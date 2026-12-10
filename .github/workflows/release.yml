@@ -105,6 +105,7 @@ jobs:
           plutil -lint "build/MonitorSwitch.app/Contents/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
+          test -s "build/MonitorSwitch.app/Contents/Resources/AppIcon.icns"
           test -s "build/MonitorSwitch.app/Contents/Resources/MtkDirectTool.jar"
           test -s "build/MonitorSwitch.app/Contents/Resources/VolDirectTool.jar"
 

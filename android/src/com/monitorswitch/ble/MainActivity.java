@@ -22,14 +22,17 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 public final class MainActivity extends Activity {
     static final String SET_TOKEN = "com.monitorswitch.ble.ACTION_SET_TOKEN";
     private static final String DEFAULT_TOKEN = "MonitorSwitchBLE";
     private static final String TOKEN_KEY = "token";
+    private static final String DEVICE_ID_KEY = "device_id";
     private static final int REQUEST_PERMISSIONS = 1001;
     private static final String[] RUNTIME_PERMISSIONS = {
             Manifest.permission.BLUETOOTH_ADVERTISE,
@@ -189,12 +192,13 @@ public final class MainActivity extends Activity {
 
         StringBuilder sb = new StringBuilder();
         sb.append("蓝牙服务：").append(BleControlService.status).append('\n');
+        sb.append("设备 ID：").append(formatDeviceId(deviceId(this))).append('\n');
         sb.append("配对 Token：").append(token(this)).append('\n');
         sb.append("蓝牙权限：").append(btReady ? "已授权" : "未授权（请点击下方按钮允许）").append('\n');
         sb.append("无障碍保活：").append(accEnabled ? "已开启" : "未开启（可选）").append('\n');
         sb.append("电池优化：").append(batteryExempt ? "已忽略省电限制" : "默认（可选关闭）").append("\n\n");
         if (btReady) {
-            sb.append("蓝牙就绪后可直接切回电脑画面（可关闭显示器 Wi-Fi），在 Mac 端设置中选择「蓝牙」并核对上方 Token 即可自动连接。");
+            sb.append("蓝牙就绪后可直接切回电脑画面（可关闭显示器 Wi-Fi），在 Mac 端扫描添加此设备 ID 并核对上方 Token 即可自动连接。");
         } else {
             sb.append("请使用遥控器允许蓝牙权限，授权后会自动启动蓝牙服务。");
         }
@@ -220,6 +224,39 @@ public final class MainActivity extends Activity {
 
     static String token(Context context) {
         return preferences(context).getString(TOKEN_KEY, DEFAULT_TOKEN);
+    }
+
+    static synchronized String deviceId(Context context) {
+        SharedPreferences prefs = preferences(context);
+        String existing = prefs.getString(DEVICE_ID_KEY, null);
+        if (existing != null && existing.matches("[0-9A-F]{8}")) {
+            return existing;
+        }
+        byte[] raw = new byte[4];
+        new SecureRandom().nextBytes(raw);
+        StringBuilder hex = new StringBuilder(8);
+        for (byte b : raw) {
+            hex.append(String.format(Locale.US, "%02X", b & 0xff));
+        }
+        String generated = hex.toString();
+        prefs.edit().putString(DEVICE_ID_KEY, generated).apply();
+        return generated;
+    }
+
+    static byte[] deviceIdBytes(Context context) {
+        String id = deviceId(context);
+        byte[] bytes = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            int high = Character.digit(id.charAt(i * 2), 16);
+            int low = Character.digit(id.charAt(i * 2 + 1), 16);
+            bytes[i] = (byte) ((high << 4) | low);
+        }
+        return bytes;
+    }
+
+    static String formatDeviceId(String id) {
+        if (id == null || id.length() != 8) return id == null ? "" : id;
+        return id.substring(0, 4) + "-" + id.substring(4);
     }
 
     private static SharedPreferences preferences(Context context) {

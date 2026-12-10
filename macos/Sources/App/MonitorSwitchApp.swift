@@ -1,4 +1,4 @@
-// MonitorSwitch — Redmi G Pro 27U 信号源切换菜单栏工具
+// MonitorSwitch — Redmi G Pro 27U 多显示器控制工具（菜单栏 + Dock）
 // 原理与命令提取自 YiHoooong/Mimonitor_Toolbox（MIT）：
 //   切源: am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY
 //         -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input <ID> -f 0x10000000
@@ -7,27 +7,113 @@
 import SwiftUI
 import AppKit
 
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppState.current?.applyDockPolicy()
+        installStandardMenus()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // MenuBarExtra 的状态栏窗口会让 hasVisibleWindows 始终为 true，
+        // 这里直接检测是否有可见的普通窗口；若无则打开主控制窗或首次引导。
+        let hasVisibleAppWindow = sender.windows.contains {
+            $0.isVisible && $0.canBecomeKey && $0.styleMask.contains(.titled)
+        }
+        if !hasVisibleAppWindow {
+            AppState.current?.openMainWindowOrOnboarding()
+        }
+        return true
+    }
+
+    /// 遵循 macOS HIG（the-menu-bar.md & settings.md）：确保常驻 Dock 时具备标准 App 菜单与 ⌘, / ⌘R / ⌘W 快捷键
+    private func installStandardMenus() {
+        let mainMenu = NSApp.mainMenu ?? NSMenu()
+        if NSApp.mainMenu == nil {
+            NSApp.mainMenu = mainMenu
+        }
+
+        // 确保应用主菜单包含「设置… (⌘,)」「刷新全部 (⌘R)」「退出 (⌘Q)」
+        let appMenuItem: NSMenuItem
+        if let existing = mainMenu.items.first {
+            appMenuItem = existing
+        } else {
+            appMenuItem = NSMenuItem()
+            mainMenu.addItem(appMenuItem)
+        }
+        let appMenu = NSMenu(title: "MonitorSwitch")
+        appMenu.addItem(withTitle: "关于 MonitorSwitch", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettingsCommand), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+
+        let refreshItem = NSMenuItem(title: "刷新显示器状态", action: #selector(refreshAllCommand), keyEquivalent: "r")
+        refreshItem.target = self
+        appMenu.addItem(refreshItem)
+
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 MonitorSwitch", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthers)
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 MonitorSwitch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        // 编辑菜单：保证文本框内 ⌘C / ⌘V / ⌘X / ⌘A 正常工作
+        if !mainMenu.items.contains(where: { $0.submenu?.title == "编辑" }) {
+            let editMenuItem = NSMenuItem()
+            let editMenu = NSMenu(title: "编辑")
+            editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+            editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+            editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+            editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+            editMenuItem.submenu = editMenu
+            mainMenu.addItem(editMenuItem)
+        }
+
+        // 窗口菜单：保证 ⌘W 关闭当前窗口 / ⌘M 最小化正常工作
+        if !mainMenu.items.contains(where: { $0.submenu?.title == "窗口" }) {
+            let windowMenuItem = NSMenuItem()
+            let windowMenu = NSMenu(title: "窗口")
+            windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+            windowMenu.addItem(.separator())
+            let showMainItem = NSMenuItem(title: "显示主控制窗口", action: #selector(openMainWindowCommand), keyEquivalent: "1")
+            showMainItem.target = self
+            windowMenu.addItem(showMainItem)
+            windowMenuItem.submenu = windowMenu
+            mainMenu.addItem(windowMenuItem)
+            NSApp.windowsMenu = windowMenu
+        }
+    }
+
+    @objc private func openSettingsCommand() {
+        AppState.current?.openSettings()
+    }
+
+    @objc private func refreshAllCommand() {
+        AppState.current?.refreshAll()
+    }
+
+    @objc private func openMainWindowCommand() {
+        AppState.current?.openMainWindowOrOnboarding()
+    }
+}
+
 @main
 struct MonitorSwitchApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var state = AppState()
-
-    init() {
-        // 锁定为附加应用（无 Dock 图标）：Info.plist 的 LSUIElement 已声明，
-        // 但弹出设置面板时 AppKit 可能临时提升为常规应用，这里显式固定
-        NSApplication.shared.setActivationPolicy(.accessory)
-    }
 
     var body: some Scene {
         MenuBarExtra {
             PanelContent(state: state)
         } label: {
-            if state.adbMissing {
-                Image(systemName: "exclamationmark.circle")
-            } else if !state.configured {
-                Image(systemName: "questionmark.circle")
-            } else {
-                Image(systemName: state.online ? "display" : "display.slash")
-            }
+            Image(nsImage: MenuBarIcon.image(for: state.menuBarVisualState))
         }
         .menuBarExtraStyle(.window)
     }

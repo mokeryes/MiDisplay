@@ -1,372 +1,646 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 面板（.window 样式：点按钮不收起，可连点音量）
+/// 点击 Dock 图标时唤出的主控制窗口（复用与菜单栏一致的 PanelContent，底层铺设 Air 光感画布）
+@MainActor
+final class MainWindowController: NSObject, NSWindowDelegate {
+    static let shared = MainWindowController()
+    private var window: NSWindow?
+    private weak var boundState: AppState?
+
+    func show(state: AppState) {
+        boundState = state
+        let root = PanelWindowShell(state: state)
+
+        if let window {
+            window.contentView = NSHostingView(rootView: root)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let newWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 610),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        newWindow.minSize = NSSize(width: 376, height: 480)
+        newWindow.maxSize = NSSize(width: 430, height: 860)
+        newWindow.title = "MonitorSwitch"
+        newWindow.titlebarAppearsTransparent = true
+        newWindow.titleVisibility = .hidden
+        newWindow.isMovableByWindowBackground = true
+        newWindow.contentView = NSHostingView(rootView: root)
+        newWindow.isReleasedWhenClosed = false
+        newWindow.delegate = self
+        newWindow.center()
+        newWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window = newWindow
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        boundState?.applyDockPolicy()
+    }
+}
+
+private struct PanelWindowShell: View {
+    @ObservedObject var state: AppState
+
+    var body: some View {
+        ZStack {
+            AirBackdrop()
+            ScrollView(showsIndicators: false) {
+                PanelContent(state: state, isStandaloneWindow: true)
+            }
+        }
+    }
+}
+
+// MARK: - 主控制面板（菜单栏 .window 弹窗与 Dock 主窗口共用：Air 画布 + 22 pt 悬浮白卡 + 单色墨黑胶囊）
 
 struct PanelContent: View {
     @ObservedObject var state: AppState
+    var isStandaloneWindow: Bool = false
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    var body: some View {
+        ZStack {
+            if !isStandaloneWindow {
+                AirBackdrop()
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                topHeaderBar
+
+                if state.controllers.count >= 2 {
+                    segmentedMonitorCapsule
+                }
+
+                if let controller = state.selectedController {
+                    MonitorPanelBody(
+                        controller: controller,
+                        onOpenLocalNetwork: { state.openLocalNetworkSettings() },
+                        onRestartAdb: { state.restartAdbServerAndRefresh() }
+                    )
+                    .id(controller.id)
+                } else {
+                    emptyStateCard
+                }
+
+                if !state.systemDisplays.isEmpty {
+                    displayPowerCard
+                }
+
+                quietFooter
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, isStandaloneWindow ? 32 : 16)
+            .padding(.bottom, 14)
+        }
+        .frame(width: isStandaloneWindow ? nil : 376)
+    }
+
+    // MARK: - 顶部光学导航栏（左：眉标 + 粗体标题；右：双悬浮圆钮）
+
+    private var topHeaderBar: some View {
+        let p = palette
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headerEyebrow)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(p.titanium)
+                    .lineLimit(1)
+                Text(state.selectedController?.profile.displayName ?? "MonitorSwitch")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                GlassCircleButton(systemImage: "arrow.clockwise", label: "刷新状态并测速（⌘R）") {
+                    state.refreshSystemDisplays()
+                    if let current = state.selectedController {
+                        current.refresh()
+                    } else {
+                        state.refreshAll()
+                    }
+                }
+                GlassCircleButton(systemImage: "gearshape", label: "打开设置（⌘,）") {
+                    state.openSettings()
+                }
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var headerEyebrow: String {
+        if let controller = state.selectedController {
+            let prefix = state.controllers.count >= 2 ? "\(state.controllers.count) 台显示器 · " : ""
+            return prefix + controller.statusSummary
+        }
+        return "多显示器硬件控制"
+    }
+
+    // MARK: - 悬浮胶囊多显示器切换器（选中为墨黑胶囊，绝非蓝色）
+
+    private var segmentedMonitorCapsule: some View {
+        let p = palette
+        return HStack(spacing: 4) {
+            ForEach(state.controllers) { controller in
+                let selected = controller.id == state.selectedController?.id
+                SegmentedMonitorTab(
+                    controller: controller,
+                    selected: selected
+                ) {
+                    state.selectMonitor(controller.id)
+                }
+            }
+        }
+        .padding(4)
+        .background {
+            Capsule()
+                .fill(p.glassFill)
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(p.glassBorder, lineWidth: 0.85)
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(p.glassOuterStroke, lineWidth: 0.5)
+        }
+        .shadow(color: p.cardShadow, radius: 10, x: 0, y: 3)
+    }
+
+    // MARK: - 屏幕开关卡片（本机外接屏 + MacBook 内置屏）
+
+    private var displayPowerCard: some View {
+        let p = palette
+        let activeCount = state.systemDisplays.filter(\.isActive).count
+
+        return AirCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    HStack(spacing: 6) {
+                        Text("屏幕开关")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        Text("\(activeCount) / \(state.systemDisplays.count) 台开启")
+                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                    }
+                    Spacer()
+                    if state.hasDisabledSystemDisplay && state.displayPowerSupported {
+                        Button("全部开启") {
+                            state.enableAllSystemDisplays()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                    }
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(state.systemDisplays) { display in
+                        let isLastActive = display.isActive && !state.canDisableSystemDisplay(display.id)
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                                    .fill(p.tile)
+                                Image(systemName: display.isBuiltin ? "laptopcomputer" : "display")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(display.isActive ? p.ink : p.titanium2)
+                            }
+                            .frame(width: 32, height: 32)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(display.name)
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(display.isActive ? p.ink : p.titanium)
+                                    .lineLimit(1)
+                                Text(display.subtitle)
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(p.titanium)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            InkToggle(
+                                isOn: Binding(
+                                    get: { display.isActive },
+                                    set: { enabled in
+                                        state.setSystemDisplayEnabled(display.id, enabled: enabled)
+                                    }
+                                ),
+                                useJadeWhenOn: false,
+                                isDisabled: !state.displayPowerSupported || isLastActive
+                            )
+                            .accessibilityLabel("\(display.name)屏幕开关")
+                            .accessibilityValue(display.isActive ? "已开启" : "已关闭")
+                            .help(
+                                isLastActive
+                                    ? "至少需保留一台开启的显示器"
+                                    : (display.isActive ? "关闭（断开）\(display.name)" : "开启（重连）\(display.name)")
+                            )
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .fill(p.tile.opacity(0.65))
+                        }
+                    }
+                }
+
+                if let error = state.displayPowerError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.ember)
+                }
+            }
+        }
+    }
+
+    // MARK: - 极简克制的底部退出行
+
+    private var quietFooter: some View {
+        let p = palette
+        return HStack {
+            Text("MonitorSwitch")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(p.titanium2)
+            Spacer()
+            Button("退出") {
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(p.titanium)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Capsule())
+            .help("退出 MonitorSwitch（⌘Q）")
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    private var emptyStateCard: some View {
+        let p = palette
+        return AirCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    if let iconPath = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+                       let nsImage = NSImage(contentsOfFile: iconPath) {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .frame(width: 44, height: 44)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("尚未配置显示器")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        Text("每台显示器可独立或同时启用蓝牙与无线 ADB，自动走延迟更低的通道。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(p.titanium)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        state.openOnboarding()
+                    } label: {
+                        Label("开始设置引导", systemImage: "arrow.right")
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 36))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 多显示器切换胶囊项
+
+private struct SegmentedMonitorTab: View {
+    @ObservedObject var controller: MonitorController
+    let selected: Bool
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: controller.online ? "circle.fill" : "circle.dashed")
+                    .font(.system(size: 6, weight: .bold))
+                    .foregroundStyle(
+                        selected
+                            ? (controller.online ? p.jade : p.inkCapsuleText.opacity(0.55))
+                            : (controller.online ? p.jade : p.titanium2)
+                    )
+                Text(controller.profile.displayName)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .padding(.horizontal, 8)
+            .background {
+                if selected {
+                    Capsule()
+                        .fill(p.inkCapsuleFill)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
+        .accessibilityLabel(controller.profile.displayName)
+        .accessibilityValue(controller.online ? "在线" : "离线")
+    }
+}
+
+// MARK: - 单台红米显示器控制卡片组
+
+private struct MonitorPanelBody: View {
+    @ObservedObject var controller: MonitorController
+    let onOpenLocalNetwork: () -> Void
+    let onRestartAdb: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
     @State private var sliderValue: Double = 0
     @State private var dragging = false
     @State private var backlightSlider: Double = 1
     @State private var backlightDragging = false
 
-    private var isDark: Bool { colorScheme == .dark }
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerView
-            Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                Text("信号源")
-                    .font(.subheadline.weight(.semibold))
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(SourceItem.all) { item in
-                        let selected = state.online && state.currentSource == item.id
-                        Button {
-                            state.switchSource(item.id)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: item.id == 30 ? "cable.connector" : "display")
-                                    .frame(width: 20)
-                                Text(item.name)
-                                Spacer(minLength: 0)
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .opacity(selected ? 1 : 0)
+        let p = palette
+        VStack(alignment: .leading, spacing: 12) {
+            if !controller.online && controller.adbNeedsLocalNetwork {
+                localNetworkBanner(p)
+            }
+
+            // 卡片 1：信号源（22 pt 白卡 + 10 pt 同心内嵌瓷片，选中态为墨黑）
+            AirCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center) {
+                        HStack(spacing: 6) {
+                            Text("信号源")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.ink)
+                            if controller.online, controller.currentSource != nil {
+                                Text(controller.currentSourceName)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(p.titanium)
                             }
-                            .font(.callout.weight(selected ? .semibold : .medium))
-                            .padding(.horizontal, 12)
-                            .frame(height: 42)
                         }
-                        .buttonStyle(SourceButtonStyle(selected: selected))
-                        .accessibilityValue(selected ? "当前信号源" : "")
-                        .help("切换至 \(item.name)")
+                        Spacer()
+                        StatusPill(text: shortStatusBadge, isOnline: controller.online)
+                    }
+
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        ForEach(SourceItem.all) { item in
+                            let selected = controller.online && controller.currentSource == item.id
+                            SourceTileButton(
+                                item: item,
+                                selected: selected,
+                                isEnabled: controller.online
+                            ) {
+                                controller.switchSource(item.id)
+                            }
+                        }
                     }
                 }
             }
-            Divider()
-            VStack(spacing: 4) {
-                controlHeading(
-                    "背光",
-                    value: state.online ? "\(Int(backlightSlider.rounded()))%" : "—",
-                    online: state.online
-                )
+
+            // 卡片 2：背光与音量（大号等宽数值作为主视觉 + 精密单色滑块）
+            AirCard {
+                VStack(spacing: 12) {
+                    // 背光块
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("背光")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                            Spacer()
+                            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                Text(controller.online ? "\(Int(backlightSlider.rounded()))" : "—")
+                                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(controller.online ? p.ink : p.titanium2)
+                                if controller.online {
+                                    Text("%")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.titanium)
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "sun.min.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.titanium2)
+                                .frame(width: 22)
+                            PrecisionSlider(
+                                value: $backlightSlider,
+                                range: 1...100,
+                                isEnabled: controller.online
+                            ) { editing in
+                                backlightDragging = editing
+                                if editing {
+                                    controller.beginBacklightDrag()
+                                } else {
+                                    controller.setBacklight(Int(backlightSlider.rounded()))
+                                }
+                            }
+                            .accessibilityLabel("背光")
+                            .accessibilityValue("\(Int(backlightSlider.rounded()))%")
+                            .onAppear {
+                                if !backlightDragging { backlightSlider = max(1, controller.backlight) }
+                            }
+                            .onChange(of: controller.backlight) { polled in
+                                if !backlightDragging { backlightSlider = max(1, polled) }
+                            }
+                            Image(systemName: "sun.max.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(controller.online ? p.ink : p.titanium2)
+                                .frame(width: 22)
+                        }
+                    }
+
+                    Rectangle()
+                        .fill(p.hairline)
+                        .frame(height: 0.5)
+
+                    // 音量块
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("音量")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                            Spacer()
+                            if controller.online && controller.isMuted {
+                                Text("静音")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(p.titanium)
+                            } else {
+                                Text(controller.online ? "\(Int(sliderValue.rounded()))" : "—")
+                                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(controller.online ? p.ink : p.titanium2)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                controller.toggleMute()
+                            } label: {
+                                Image(systemName: volumeIcon)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(controller.isMuted ? p.titanium2 : p.ink)
+                                    .frame(width: 28, height: 28)
+                                    .background(p.tile, in: Circle())
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!controller.online)
+                            .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
+                            .help(controller.isMuted ? "取消静音" : "静音")
+
+                            PrecisionSlider(
+                                value: $sliderValue,
+                                range: 0...max(controller.volumeMax, 1),
+                                isEnabled: controller.online
+                            ) { editing in
+                                dragging = editing
+                                if editing {
+                                    controller.beginVolumeDrag()
+                                } else {
+                                    controller.setVolume(Int(sliderValue.rounded()))
+                                }
+                            }
+                            .accessibilityLabel("音量")
+                            .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(controller.volumeMax))")
+                            .onAppear {
+                                if !dragging { sliderValue = controller.volume }
+                            }
+                            .onChange(of: controller.volume) { polled in
+                                if !dragging { sliderValue = polled }
+                            }
+
+                            Image(systemName: "speaker.wave.3.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(controller.online && !controller.isMuted ? p.ink : p.titanium2)
+                                .frame(width: 22)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var shortStatusBadge: String {
+        guard let active = controller.activeTransport else { return "离线" }
+        let ms = controller.latencyText(for: active)
+        return ms.isEmpty ? "\(active.displayName)在线" : "\(active.displayName) \(ms)"
+    }
+
+    private func localNetworkBanner(_ p: DS.Palette) -> some View {
+        AirCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("本地网络权限被拦截（No route to host），允许后点击重启 ADB 即可恢复。", systemImage: "network.slash")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.ember)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Image(systemName: backlightIcon)
-                        .foregroundStyle(Color.primary.opacity(state.online ? (isDark ? 0.88 : 0.72) : (isDark ? 0.42 : 0.35)))
-                        .frame(width: 24, height: 24)
-                    Slider(value: $backlightSlider, in: 1...100) { editing in
-                        backlightDragging = editing
-                        if editing {
-                            state.beginBacklightDrag()
-                        } else {
-                            state.setBacklight(Int(backlightSlider.rounded()))
-                        }
-                    }
-                    .disabled(!state.online)
-                    .accessibilityLabel("背光")
-                    .accessibilityValue("\(Int(backlightSlider.rounded()))%")
-                    .help("背光（1–100）")
-                    .onAppear {
-                        if !backlightDragging { backlightSlider = max(1, state.backlight) }
-                    }
-                    .onChange(of: state.backlight) { polled in
-                        if !backlightDragging { backlightSlider = max(1, polled) }
-                    }
+                    Button("打开本地网络设置", action: onOpenLocalNetwork)
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                    Button("重启 ADB", action: onRestartAdb)
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
                 }
             }
-            VStack(spacing: 4) {
-                controlHeading(
-                    "音量",
-                    value: state.online ? (state.isMuted ? "静音" : "\(Int(sliderValue.rounded()))") : "—",
-                    online: state.online
-                )
-                HStack(spacing: 8) {
-                    Button {
-                        state.toggleMute()
-                    } label: {
-                        Image(systemName: volumeIcon)
-                            .opacity(state.isMuted ? 0.72 : 1)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(GhostButtonStyle(cornerRadius: 6))
-                    .disabled(!state.online)
-                    .accessibilityLabel("切换静音")
-                    .help("切换静音")
-                    Slider(value: $sliderValue, in: 0...max(state.volumeMax, 1)) { editing in
-                        dragging = editing
-                        if editing {
-                            state.beginVolumeDrag()
-                        } else {
-                            // 松手才发送，拖动过程不触发任何调整
-                            state.setVolume(Int(sliderValue.rounded()))
-                        }
-                    }
-                    .disabled(!state.online)
-                    .accessibilityLabel("音量")
-                    .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(state.volumeMax))")
-                    .onAppear {
-                        // 面板每次打开都会新建视图：主动取一次当前值，
-                        // 否则 onChange 在"值没变"时永远不触发，滑块停在初始 0
-                        if !dragging { sliderValue = state.volume }
-                    }
-                    .onChange(of: state.volume) { polled in
-                        if !dragging { sliderValue = polled } // 非拖动期间同步设备值
-                    }
-                }
-            }
-            Divider()
-            HStack {
-                Button { state.openSettings() } label: {
-                    Label("设置…", systemImage: "gearshape")
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                }
-                Spacer()
-                Button { state.refresh() } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 26, height: 26)
-                }
-                .accessibilityLabel("刷新连接状态")
-                .help("刷新连接状态")
-                Button { NSApplication.shared.terminate(nil) } label: {
-                    Text("退出")
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                }
-                .padding(.leading, 2)
-            }
-            .buttonStyle(GhostButtonStyle(cornerRadius: 6))
-            .font(.system(size: 12))
         }
-        .padding(16)
-        .frame(width: 340)
-    }
-
-    private var headerView: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                if state.online {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.accentColor.gradient)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(Color.white.opacity(isDark ? 0.24 : 0.18), lineWidth: 1)
-                        }
-                        .shadow(color: Color.black.opacity(isDark ? 0.22 : 0.10), radius: 2.5, y: 1)
-                } else {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.primary.opacity(isDark ? 0.14 : 0.08))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(isDark ? 0.16 : 0.10), lineWidth: 1)
-                        }
-                }
-                Image(systemName: "display")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(state.online ? Color.white : Color.primary.opacity(isDark ? 0.68 : 0.55))
-            }
-            .frame(width: 36, height: 36)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Redmi G Pro 27U")
-                    .font(.headline)
-                Text(statusDetail)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(Color.primary.opacity(isDark ? 0.72 : 0.60))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(statusDetail)
-            }
-            Spacer(minLength: 4)
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(state.online ? Color.green : Color.primary.opacity(isDark ? 0.42 : 0.35))
-                    .frame(width: 6, height: 6)
-                Text(state.online ? "已连接" : "未连接")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(
-                        Color.primary.opacity(
-                            state.online
-                                ? (isDark ? 0.90 : 0.78)
-                                : (isDark ? 0.65 : 0.55)
-                        )
-                    )
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background {
-                Capsule()
-                    .fill(Color.primary.opacity(isDark ? 0.11 : 0.06))
-            }
-            .overlay {
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(isDark ? 0.15 : 0.09), lineWidth: 0.5)
-            }
-            .fixedSize()
-        }
-    }
-
-    private var statusDetail: String {
-        if state.connectionMode == .bluetooth {
-            return state.bluetoothDetail
-        } else if state.adbMissing {
-            return "未找到 adb，请安装 platform-tools"
-        } else if !state.configured {
-            return "请在设置中填写显示器地址"
-        }
-        return Config.deviceAddress ?? ""
-    }
-
-    private func controlHeading(_ title: String, value: String, online: Bool) -> some View {
-        HStack {
-            Text(title).font(.subheadline.weight(.semibold))
-            Spacer()
-            Text(value)
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(
-                    Color.primary.opacity(
-                        online
-                            ? (isDark ? 0.86 : 0.72)
-                            : (isDark ? 0.45 : 0.40)
-                    )
-                )
-        }
-    }
-
-    private var backlightIcon: String {
-        if backlightSlider <= 0 { return "moon.fill" }
-        if backlightSlider < 40 { return "sun.min.fill" }
-        return "sun.max.fill"
     }
 
     private var volumeIcon: String {
-        if state.isMuted || sliderValue <= 0 { return "speaker.slash.fill" }
-        if sliderValue < state.volumeMax * 0.4 { return "speaker.wave.1.fill" }
-        return "speaker.wave.3.fill"
+        if controller.isMuted || sliderValue <= 0 { return "speaker.slash.fill" }
+        if sliderValue < controller.volumeMax * 0.4 { return "speaker.wave.1.fill" }
+        return "speaker.wave.2.fill"
     }
 }
 
-/// 轻量交互按钮：在深色半透明玻璃上保持清晰可读，悬停与按压仅调整明暗，不缩放控件。
-private struct GhostButtonStyle: ButtonStyle {
-    let cornerRadius: CGFloat
+private struct SourceTileButton: View {
+    let item: SourceItem
+    let selected: Bool
+    let isEnabled: Bool
+    let action: () -> Void
 
-    func makeBody(configuration: Configuration) -> some View {
-        GhostButtonBody(configuration: configuration, cornerRadius: cornerRadius)
-    }
-}
-
-private struct GhostButtonBody: View {
-    let configuration: ButtonStyle.Configuration
-    let cornerRadius: CGFloat
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovering = false
-
-    private var isDark: Bool { colorScheme == .dark }
-
-    private var foregroundOpacity: Double {
-        if !isEnabled { return isDark ? 0.38 : 0.32 }
-        if isHovering || configuration.isPressed { return 1.0 }
-        return isDark ? 0.86 : 0.74
-    }
-
-    private var backgroundOpacity: Double {
-        guard isEnabled else { return 0 }
-        if configuration.isPressed { return isDark ? 0.20 : 0.13 }
-        if isHovering { return isDark ? 0.14 : 0.08 }
-        return 0
-    }
+    @State private var hovering = false
 
     var body: some View {
-        configuration.label
-            .foregroundStyle(Color.primary.opacity(foregroundOpacity))
-            .background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.primary.opacity(backgroundOpacity))
-            }
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .onHover { isHovering = $0 && isEnabled }
-            .onChange(of: isEnabled) { enabled in
-                if !enabled { isHovering = false }
-            }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isEnabled && isHovering)
-    }
-}
-
-private struct SourceButtonStyle: ButtonStyle {
-    let selected: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        SourceButtonBody(configuration: configuration, selected: selected)
-    }
-}
-
-private struct SourceButtonBody: View {
-    let configuration: ButtonStyle.Configuration
-    let selected: Bool
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovering = false
-
-    private var isDark: Bool { colorScheme == .dark }
-    private var activeHover: Bool { isEnabled && isHovering }
-
-    var body: some View {
-        configuration.label
-            .foregroundStyle(selected ? Color.white : Color.primary)
-            .background {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: item.id == 30 ? "cable.connector" : "display")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 18)
+                Text(item.name)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                Spacer(minLength: 0)
                 if selected {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.accentColor.gradient)
-                        .overlay {
-                            if activeHover {
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(Color.white.opacity(0.10))
-                            }
-                        }
-                } else {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(
-                            Color.primary.opacity(
-                                activeHover
-                                    ? (isDark ? 0.18 : 0.10)
-                                    : (isDark ? 0.10 : 0.055)
-                            )
-                        )
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
                 }
+            }
+            .foregroundStyle(
+                selected
+                    ? p.inkCapsuleText
+                    : (isEnabled ? p.ink : p.titanium2)
+            )
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background {
+                RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                    .fill(
+                        selected
+                            ? p.inkCapsuleFill
+                            : (hovering && isEnabled ? p.tileHover : p.tile)
+                    )
             }
             .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(Color.white.opacity(isDark ? 0.26 : 0.18), lineWidth: 1)
-                } else {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(
-                            Color.primary.opacity(
-                                activeHover
-                                    ? (isDark ? 0.22 : 0.14)
-                                    : (isDark ? 0.15 : 0.09)
-                            ),
-                            lineWidth: 1
-                        )
+                if !selected {
+                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                        .strokeBorder(p.hairline, lineWidth: 0.5)
                 }
             }
-            .shadow(
-                color: selected ? Color.black.opacity(isDark ? 0.24 : 0.12) : .clear,
-                radius: 3,
-                y: 1
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .brightness(configuration.isPressed ? -0.06 : 0)
-            .onHover { isHovering = $0 && isEnabled }
-            .onChange(of: isEnabled) { enabled in
-                if !enabled { isHovering = false }
-            }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: activeHover)
+            .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .onHover { hovering = $0 && isEnabled }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel("信号源 \(item.name)")
+        .accessibilityValue(selected ? "当前信号源" : "")
+        .help("切换至 \(item.name)")
     }
 }

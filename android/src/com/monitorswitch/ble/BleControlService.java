@@ -71,6 +71,8 @@ public final class BleControlService extends Service {
     private boolean jarsReady;
     private long jarsAttemptAt;
     private byte[] token;
+    private String deviceId;
+    private byte[] deviceIdBytes;
     private BluetoothGattServer gatt;
     private GattEvents gattEvents;
     private BluetoothGattCharacteristic response;
@@ -78,6 +80,7 @@ public final class BleControlService extends Service {
     private BluetoothLeAdvertiser advertiser;
     private AdvertisingEvents advertisingEvents;
     private AdvertisingSet advertisingSet;
+    private boolean omitScanResponse;
 
     private final Map<BluetoothDevice, Session> sessions = new HashMap<>();
     private final ArrayDeque<Reply> replies = new ArrayDeque<>();
@@ -222,6 +225,8 @@ public final class BleControlService extends Service {
         if (destroyed) return;
         prepareMonitor();
         try {
+            deviceId = MainActivity.deviceId(this);
+            deviceIdBytes = MainActivity.deviceIdBytes(this);
             byte[] updated = MainActivity.token(this).getBytes(StandardCharsets.UTF_8);
             if (!Arrays.equals(token, updated)) {
                 token = updated;
@@ -296,7 +301,11 @@ public final class BleControlService extends Service {
                 .setScannable(true)
                 .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
                 .build();
-        advertiser.startAdvertisingSet(parameters, SERVICE_DATA, null, null, null, 0, 0, events, worker);
+        AdvertiseData scanResponse = (omitScanResponse || deviceIdBytes == null) ? null
+                : new AdvertiseData.Builder()
+                        .addServiceData(new ParcelUuid(SERVICE), deviceIdBytes)
+                        .build();
+        advertiser.startAdvertisingSet(parameters, SERVICE_DATA, scanResponse, null, null, 0, 0, events, worker);
         worker.postDelayed(() -> {
             if (advertisingEvents == events && advertisingSet == null) advertisingLost("BLE 广播启动超时");
         }, START_TIMEOUT_MS);
@@ -364,6 +373,10 @@ public final class BleControlService extends Service {
             if (result == ADVERTISE_SUCCESS && set != null) {
                 advertisingSet = set;
                 status = "蓝牙广播运行中";
+            } else if (result == ADVERTISE_FAILED_DATA_TOO_LARGE && !omitScanResponse) {
+                omitScanResponse = true;
+                advertisingLost("BLE 广播回退兼容模式");
+                checkHealth(false);
             } else {
                 advertisingLost("BLE 广播启动失败 (" + result + ")");
             }
@@ -574,7 +587,14 @@ public final class BleControlService extends Service {
         byte[] argument = hasArgument ? Arrays.copyOfRange(line, split + 1, line.length) : new byte[0];
         if ("AUTH".equals(command)) {
             session.authorized = MessageDigest.isEqual(token, argument);
-            return reply(command, session.authorized ? null : "unauthorized", null);
+            JSONObject authState = null;
+            if (session.authorized && deviceId != null) {
+                authState = new JSONObject();
+                try {
+                    authState.put("deviceId", deviceId);
+                } catch (JSONException ignored) {}
+            }
+            return reply(command, session.authorized ? null : "unauthorized", authState);
         }
         if (!session.authorized) return reply(command, "unauthorized", null);
 
@@ -587,7 +607,10 @@ public final class BleControlService extends Service {
                     break;
                 case "STATE":
                     error = hasArgument ? "invalid_argument" : null;
-                    if (error == null) monitor.addState(state);
+                    if (error == null) {
+                        monitor.addState(state);
+                        if (deviceId != null) state.put("deviceId", deviceId);
+                    }
                     break;
                 case "SOURCE":
                     int source = integer(argument);

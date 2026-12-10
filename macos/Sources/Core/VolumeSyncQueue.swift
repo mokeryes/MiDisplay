@@ -6,10 +6,19 @@ struct VolumeSyncBackend {
     var stepByKeyEvent: (Int) -> Void
     var sleep: (TimeInterval) -> Void
 
-    static let live = VolumeSyncBackend(
-        setDirect: { _ = VolDirect.set($0) },
-        queryVolume: { DeviceVolume.query() },
-        stepByKeyEvent: { DeviceVolume.stepByKeyEvent($0) },
+    static func adb(address: String) -> VolumeSyncBackend {
+        VolumeSyncBackend(
+            setDirect: { _ = VolDirect.set($0, address: address) },
+            queryVolume: { DeviceVolume.query(address: address) },
+            stepByKeyEvent: { DeviceVolume.stepByKeyEvent($0, address: address) },
+            sleep: { Thread.sleep(forTimeInterval: $0) }
+        )
+    }
+
+    static let noop = VolumeSyncBackend(
+        setDirect: { _ in },
+        queryVolume: { nil },
+        stepByKeyEvent: { _ in },
         sleep: { Thread.sleep(forTimeInterval: $0) }
     )
 }
@@ -51,7 +60,7 @@ final class VolumeSyncQueue {
     var onFallback: ((_ target: Int, _ actual: Int) -> Void)?
 
     init(
-        backend: VolumeSyncBackend = .live,
+        backend: VolumeSyncBackend = .noop,
         writeVerified: ((Int, @escaping (Int?) -> Void) -> Void)? = nil,
         timing: VolumeSyncTiming = .default,
         workerQueue: DispatchQueue = DispatchQueue(label: "monitorswitch.volume.worker", qos: .userInitiated),

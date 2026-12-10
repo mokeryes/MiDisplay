@@ -5,6 +5,12 @@ enum BleProtocol {
     static let commandUUID = "7E3A0002-9B4C-4F12-A8D5-6C1E2B3A4D00"
     static let responseUUID = "7E3A0003-9B4C-4F12-A8D5-6C1E2B3A4D00"
 
+    /// 解析 BLE Scan Response 中 4 字节设备短 ID（返回 8 位大写十六进制）
+    static func decodeDeviceId(_ data: Data) -> String? {
+        guard data.count == 4 else { return nil }
+        return data.map { String(format: "%02X", $0) }.joined()
+    }
+
     enum CommandName: String, Decodable {
         case auth = "AUTH"
         case state = "STATE"
@@ -67,6 +73,7 @@ enum BleProtocol {
         let ok: Bool
         let cmd: CommandName
         let err: String?
+        let deviceId: String?
         let source: Int?
         let volume: Int?
         let volumeMax: Int?
@@ -76,6 +83,7 @@ enum BleProtocol {
         static func decode(_ line: Data) throws -> Self {
             let response = try JSONDecoder().decode(Self.self, from: line)
             guard (response.ok ? response.err == nil : response.err?.isEmpty == false),
+                  response.deviceId.map({ Config.normalizeDeviceId($0) != nil }) ?? true,
                   response.source.map({ value in SourceItem.all.contains { $0.id == value } }) ?? true,
                   response.volume.map({ (0...100).contains($0) }) ?? true,
                   response.volumeMax.map({ $0 == 100 }) ?? true,

@@ -4,6 +4,8 @@ enum VolumeKeyAction: Equatable {
     case volumeUp(isRepeat: Bool)
     case volumeDown(isRepeat: Bool)
     case mute
+    case brightnessUp(isRepeat: Bool)
+    case brightnessDown(isRepeat: Bool)
 }
 
 struct VolumeKeyModifiers: OptionSet, Equatable {
@@ -24,6 +26,8 @@ enum VolumeKeyState: Equatable {
 struct VolumeKeyEvent: Equatable {
     static let keySoundUp: Int32 = 0
     static let keySoundDown: Int32 = 1
+    static let keyBrightnessUp: Int32 = 2
+    static let keyBrightnessDown: Int32 = 3
     static let keyMute: Int32 = 7
 
     let keyCode: Int32
@@ -34,6 +38,10 @@ struct VolumeKeyEvent: Equatable {
     var isSupportedVolumeKey: Bool {
         keyCode == Self.keySoundUp || keyCode == Self.keySoundDown || keyCode == Self.keyMute
     }
+
+    var isSupportedBrightnessKey: Bool {
+        keyCode == Self.keyBrightnessUp || keyCode == Self.keyBrightnessDown
+    }
 }
 
 enum VolumeKeyDecision: Equatable {
@@ -42,14 +50,30 @@ enum VolumeKeyDecision: Equatable {
     case consume(VolumeKeyAction?)
 }
 
-/// 音量键拦截纯状态机：决定每个媒体键事件应放行、剥离 Option 后放行给系统，还是消费并派发动作。
-/// 内部配对追踪 keyDown / keyUp，避免按键中途切换在线状态或松开 Option 时泄漏悬空的 keyUp。
+/// 媒体键拦截纯状态机：统一处理音量键与亮度键，决定放行、剥离 Option 后放行给系统，还是消费并派发动作。
+/// 内部配对追踪 keyDown / keyUp，避免按键中途切换屏幕、离线或松开 Option 时泄漏悬空的 keyUp。
 struct VolumeKeyPolicy {
     private var consumedKeys = Set<Int32>()
     private var optionPassedKeys = Set<Int32>()
 
+    /// 兼容旧调用签名（仅拦截音量键）
     mutating func decide(event: VolumeKeyEvent, shouldCapture: Bool) -> VolumeKeyDecision {
-        guard event.isSupportedVolumeKey else { return .passThrough }
+        decide(event: event, shouldCaptureVolume: shouldCapture, shouldCaptureBrightness: false)
+    }
+
+    mutating func decide(
+        event: VolumeKeyEvent,
+        shouldCaptureVolume: Bool,
+        shouldCaptureBrightness: Bool
+    ) -> VolumeKeyDecision {
+        let shouldCapture: Bool
+        if event.isSupportedVolumeKey {
+            shouldCapture = shouldCaptureVolume
+        } else if event.isSupportedBrightnessKey {
+            shouldCapture = shouldCaptureBrightness
+        } else {
+            return .passThrough
+        }
 
         switch event.state {
         case .up:
@@ -65,14 +89,14 @@ struct VolumeKeyPolicy {
             return .passThrough
 
         case .down:
-            // 显示器离线或开关关闭时直接放行给系统
+            // 目标显示器离线、鼠标在内置屏或开关关闭时直接放行给系统
             guard shouldCapture else {
                 consumedKeys.remove(event.keyCode)
                 optionPassedKeys.remove(event.keyCode)
                 return .passThrough
             }
 
-            // 按住 ⌥ Option 临时调节系统音量：剥离 Option 标志再放行，避免系统打开「声音设置」
+            // 按住 ⌥ Option 临时调节系统原生音量/亮度：剥离 Option 标志再放行，避免系统打开设置页
             if event.modifiers == .option {
                 consumedKeys.remove(event.keyCode)
                 optionPassedKeys.insert(event.keyCode)
@@ -99,6 +123,10 @@ struct VolumeKeyPolicy {
                 return .consume(.volumeDown(isRepeat: event.isRepeat))
             case VolumeKeyEvent.keyMute:
                 return .consume(event.isRepeat ? nil : .mute)
+            case VolumeKeyEvent.keyBrightnessUp:
+                return .consume(.brightnessUp(isRepeat: event.isRepeat))
+            case VolumeKeyEvent.keyBrightnessDown:
+                return .consume(.brightnessDown(isRepeat: event.isRepeat))
             default:
                 return .passThrough
             }

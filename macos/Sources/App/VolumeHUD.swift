@@ -1,12 +1,19 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 原生风格音量 HUD（不抢焦点、零延迟反馈）
+// MARK: - 光学精密音量 / 亮度 HUD（墨黑等宽大字 + 单色进度胶囊 + 就地弹出）
+
+enum HUDMode: Equatable {
+    case volume
+    case brightness
+}
 
 @MainActor
 private final class VolumeHUDModel: ObservableObject {
-    @Published var volume: Int = 0
-    @Published var maxVolume: Int = 100
+    @Published var mode: HUDMode = .volume
+    @Published var monitorName: String = "Redmi G Pro 27U"
+    @Published var value: Int = 0
+    @Published var maxValue: Int = 100
     @Published var isMuted: Bool = false
 }
 
@@ -18,62 +25,94 @@ private final class HUDPanel: NSPanel {
 private struct VolumeHUDView: View {
     @ObservedObject var model: VolumeHUDModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var isDark: Bool { colorScheme == .dark }
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var progress: CGFloat {
-        guard model.maxVolume > 0 else { return 0 }
-        return min(max(CGFloat(model.volume) / CGFloat(model.maxVolume), 0), 1)
+        guard model.maxValue > 0 else { return 0 }
+        return min(max(CGFloat(model.value) / CGFloat(model.maxValue), 0), 1)
     }
 
     private var symbolName: String {
-        if model.isMuted || model.volume <= 0 { return "speaker.slash.fill" }
-        if progress < 0.34 { return "speaker.wave.1.fill" }
-        if progress < 0.67 { return "speaker.wave.2.fill" }
-        return "speaker.wave.3.fill"
+        switch model.mode {
+        case .volume:
+            if model.isMuted || model.value <= 0 { return "speaker.slash.fill" }
+            if progress < 0.34 { return "speaker.wave.1.fill" }
+            if progress < 0.67 { return "speaker.wave.2.fill" }
+            return "speaker.wave.3.fill"
+        case .brightness:
+            if progress < 0.40 { return "sun.min.fill" }
+            return "sun.max.fill"
+        }
+    }
+
+    private var isDimmed: Bool {
+        model.mode == .volume && model.isMuted
     }
 
     var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: "display")
                     .font(.system(size: 10, weight: .semibold))
-                Text("G Pro 27U")
-                    .font(.system(size: 11, weight: .medium))
+                Text(model.monitorName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .foregroundStyle(Color.primary.opacity(isDark ? 0.72 : 0.60))
+            .foregroundStyle(p.titanium)
+            .padding(.horizontal, 14)
             .padding(.top, 16)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             Image(systemName: symbolName)
-                .font(.system(size: 52, weight: .regular))
-                .foregroundColor(model.isMuted ? .secondary : .primary)
-                .frame(height: 62)
+                .font(.system(size: 46, weight: .regular))
+                .foregroundStyle(isDimmed ? p.titanium2 : p.ink)
+                .frame(height: 54)
 
-            Text(model.isMuted ? "静音" : "\(model.volume)")
-                .font(.system(size: 15, weight: .semibold).monospacedDigit())
-                .foregroundColor(model.isMuted ? .secondary : .primary)
-                .padding(.top, 4)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(model.mode == .volume && model.isMuted ? "静音" : "\(model.value)")
+                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isDimmed ? p.titanium : p.ink)
+                if model.mode == .brightness {
+                    Text("%")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                }
+            }
+            .padding(.top, 4)
 
             Spacer(minLength: 10)
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.primary.opacity(isDark ? 0.22 : 0.16))
-                    .frame(width: 142, height: 6)
+                    .fill(p.tile)
+                    .frame(width: 144, height: 6)
                 Capsule()
-                    .fill(model.isMuted ? Color.secondary.opacity(0.35) : Color.primary.opacity(0.88))
-                    .frame(width: max(0, 142 * progress), height: 6)
+                    .fill(isDimmed ? p.titanium2.opacity(0.45) : p.ink)
+                    .frame(width: max(6, 144 * progress), height: 6)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: progress)
             }
             .padding(.bottom, 20)
         }
-        .frame(width: 184, height: 184)
+        .frame(width: 186, height: 186)
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(reduceTransparency ? p.airBase : p.surface)
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.primary.opacity(isDark ? 0.18 : 0.12), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1
+                )
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(p.hairline, lineWidth: 0.5)
         }
     }
 }
@@ -87,18 +126,41 @@ final class VolumeHUDController {
     private var hideWorkItem: DispatchWorkItem?
     private var fadeGeneration: Int = 0
 
-    func show(volume: Int, maxVolume: Int, isMuted: Bool) {
-        model.volume = volume
-        model.maxVolume = max(maxVolume, 1)
+    func show(
+        monitorName: String = "Redmi G Pro 27U",
+        volume: Int,
+        maxVolume: Int,
+        isMuted: Bool,
+        targetDisplayId: CGDirectDisplayID? = nil
+    ) {
+        model.mode = .volume
+        model.monitorName = monitorName
+        model.value = volume
+        model.maxValue = max(maxVolume, 1)
         model.isMuted = isMuted
+        present(targetDisplayId: targetDisplayId)
+    }
 
+    func showBrightness(
+        monitorName: String = "Redmi G Pro 27U",
+        brightness: Int,
+        targetDisplayId: CGDirectDisplayID? = nil
+    ) {
+        model.mode = .brightness
+        model.monitorName = monitorName
+        model.value = min(max(brightness, 1), 100)
+        model.maxValue = 100
+        model.isMuted = false
+        present(targetDisplayId: targetDisplayId)
+    }
+
+    private func present(targetDisplayId: CGDirectDisplayID?) {
         let panel = ensurePanel()
-        position(panel)
+        position(panel, targetDisplayId: targetDisplayId)
 
         fadeGeneration &+= 1
         hideWorkItem?.cancel()
 
-        // 若正在淡出，立刻拉回满不透明度
         NSAnimationContext.beginGrouping()
         NSAnimationContext.current.duration = 0
         panel.animator().alphaValue = 1
@@ -117,7 +179,7 @@ final class VolumeHUDController {
     private func ensurePanel() -> HUDPanel {
         if let panel { return panel }
 
-        let size = NSSize(width: 184, height: 184)
+        let size = NSSize(width: 186, height: 186)
         let newPanel = HUDPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -138,7 +200,7 @@ final class VolumeHUDController {
         blur.blendingMode = .behindWindow
         blur.state = .active
         blur.wantsLayer = true
-        blur.layer?.cornerRadius = 22
+        blur.layer?.cornerRadius = 26
         blur.layer?.cornerCurve = .continuous
         blur.layer?.masksToBounds = true
 
@@ -158,9 +220,14 @@ final class VolumeHUDController {
         return newPanel
     }
 
-    private func position(_ panel: HUDPanel) {
+    private func position(_ panel: HUDPanel, targetDisplayId: CGDirectDisplayID?) {
+        let targetScreen: NSScreen? = targetDisplayId.flatMap { id in
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+            }
+        }
         let mouseScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-        guard let screen = NSScreen.main ?? mouseScreen ?? NSScreen.screens.first else { return }
+        guard let screen = targetScreen ?? mouseScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let frame = screen.frame
         let size = panel.frame.size
         let x = round(frame.midX - size.width / 2)
@@ -183,5 +250,114 @@ final class VolumeHUDController {
                 panel?.orderOut(nil)
             }
         })
+    }
+}
+
+// MARK: - 屏幕识别浮标（点击设置中的「识别」时在对应物理屏幕居中闪烁 1.3s）
+
+@MainActor
+final class DisplayIdentifyOverlayController {
+    static let shared = DisplayIdentifyOverlayController()
+    private var panel: HUDPanel?
+    private var hideWorkItem: DispatchWorkItem?
+
+    func flash(displayId: CGDirectDisplayID, title: String, subtitle: String) {
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayId
+        }) else { return }
+
+        hideWorkItem?.cancel()
+        panel?.orderOut(nil)
+
+        let size = NSSize(width: 332, height: 118)
+        let overlay = HUDPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        overlay.isFloatingPanel = true
+        overlay.level = .statusBar
+        overlay.backgroundColor = .clear
+        overlay.isOpaque = false
+        overlay.hasShadow = true
+        overlay.ignoresMouseEvents = true
+        overlay.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+
+        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.wantsLayer = true
+        blur.layer?.cornerRadius = 26
+        blur.layer?.cornerCurve = .continuous
+        blur.layer?.masksToBounds = true
+
+        let content = DisplayIdentifyView(title: title, subtitle: subtitle, size: size)
+        let hosting = NSHostingView(rootView: content)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        blur.addSubview(hosting)
+        overlay.contentView = blur
+
+        let frame = screen.frame
+        overlay.setFrameOrigin(NSPoint(
+            x: round(frame.midX - size.width / 2),
+            y: round(frame.midY - size.height / 2)
+        ))
+        overlay.alphaValue = 1
+        overlay.orderFrontRegardless()
+        panel = overlay
+
+        let work = DispatchWorkItem { [weak self, weak overlay] in
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.25
+                overlay?.animator().alphaValue = 0
+            }, completionHandler: {
+                Task { @MainActor in
+                    overlay?.orderOut(nil)
+                    if self?.panel === overlay {
+                        self?.panel = nil
+                    }
+                }
+            })
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: work)
+    }
+}
+
+private struct DisplayIdentifyView: View {
+    let title: String
+    let subtitle: String
+    let size: NSSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "display")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+            }
+            Text(subtitle)
+                .font(.system(size: 13, weight: .medium).monospacedDigit())
+                .foregroundStyle(p.titanium)
+        }
+        .padding(.horizontal, 20)
+        .frame(width: size.width, height: size.height)
+        .background(p.surface)
+        .overlay {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1
+                )
+        }
     }
 }

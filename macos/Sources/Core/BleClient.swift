@@ -1,41 +1,99 @@
 import CoreBluetooth
 import Foundation
 
-// Core Bluetooth delegates, requests and callbacks all run on the main queue.
-final class BleClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    enum Status: Equatable {
-        case stopped, waiting, unavailable, poweredOff, permissionDenied
-        case scanning, connecting, authenticating, ready, retrying, authFailed, invalidToken
+enum BleStatus: Equatable {
+    case stopped, waiting, unavailable, poweredOff, permissionDenied
+    case scanning, connecting, authenticating, ready, retrying, authFailed, invalidToken
 
-        var label: String {
-            switch self {
-            case .stopped, .waiting: return "等待蓝牙"
-            case .unavailable: return "蓝牙不可用"
-            case .poweredOff: return "蓝牙已关闭"
-            case .permissionDenied: return "未授权蓝牙访问"
-            case .scanning: return "正在搜索显示器"
-            case .connecting: return "正在连接显示器"
-            case .authenticating: return "正在验证 Token"
-            case .ready: return "蓝牙已连接"
-            case .retrying: return "等待蓝牙重连"
-            case .authFailed: return "蓝牙 Token 验证失败"
-            case .invalidToken: return "蓝牙 Token 格式无效"
-            }
+    var label: String {
+        switch self {
+        case .stopped, .waiting: return "等待蓝牙"
+        case .unavailable: return "蓝牙不可用"
+        case .poweredOff: return "蓝牙已关闭"
+        case .permissionDenied: return "未授权蓝牙访问"
+        case .scanning: return "正在搜索显示器"
+        case .connecting: return "正在连接显示器"
+        case .authenticating: return "正在验证 Token"
+        case .ready: return "蓝牙已连接"
+        case .retrying: return "等待蓝牙重连"
+        case .authFailed: return "蓝牙 Token 验证失败"
+        case .invalidToken: return "蓝牙 Token 格式无效"
         }
     }
+}
 
+struct DiscoveredBleMonitor: Identifiable, Equatable {
+    let peripheralUUID: UUID
+    let deviceId: String?
+    let name: String
+    let rssi: Int
+    let lastSeen: Date
+
+    var id: String { deviceId ?? peripheralUUID.uuidString }
+
+    var displaySubtitle: String {
+        if let deviceId {
+            return "ID \(Config.formatDeviceId(deviceId)) · \(rssi) dBm"
+        }
+        return "旧版 APK · \(rssi) dBm"
+    }
+}
+
+struct BleTarget: Equatable {
+    let monitorId: UUID
+    let token: String
+    let deviceId: String?
+    let preferredPeripheralUUID: UUID?
+}
+
+/// 共享 Core Bluetooth 管理器（全部在主队列运行）：
+/// - 单一 CBCentralManager 并发管理多台显示器的 BLE 连接与自动重连
+/// - 优先按 APK 广播的 8 位持久化设备短 ID 精准绑定，彻底避免双屏串台，同时兼容旧版无 ID APK
+/// - 每次 AUTH 成功后自动 PING 采样真实 RTT（毫秒），供双通道路由择优
+final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private final class Request {
         let command: BleProtocol.CommandName
         let data: Data
-        let completion: (BleProtocol.Response?) -> Void
+        let startedAt: DispatchTime
+        let completion: (BleProtocol.Response?, Int?) -> Void
         var sent = 0
         var awaitingWrite = false
         var response: BleProtocol.Response?
 
-        init(command: BleProtocol.CommandName, data: Data, completion: @escaping (BleProtocol.Response?) -> Void) {
+        init(
+            command: BleProtocol.CommandName,
+            data: Data,
+            completion: @escaping (BleProtocol.Response?, Int?) -> Void
+        ) {
             self.command = command
             self.data = data
+            self.startedAt = DispatchTime.now()
             self.completion = completion
+        }
+    }
+
+    private final class Session {
+        let monitorId: UUID
+        var target: BleTarget
+        var authData: Data?
+        var status: BleStatus = .stopped
+        var latencyMs: Int?
+        var peripheral: CBPeripheral?
+        var command: CBCharacteristic?
+        var response: CBCharacteristic?
+        var pending: [Request] = []
+        var inFlight: Request?
+        var lines = BleProtocol.LineBuffer()
+        var retryDelay: TimeInterval = 1
+        var triedPreferred = false
+        var rejectedPeripherals: Set<UUID> = []
+        var timer: DispatchWorkItem?
+        var pingTimer: DispatchWorkItem?
+
+        init(target: BleTarget, authData: Data?) {
+            self.monitorId = target.monitorId
+            self.target = target
+            self.authData = authData
         }
     }
 
@@ -43,114 +101,306 @@ final class BleClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
     private let commandUUID = CBUUID(string: BleProtocol.commandUUID)
     private let responseUUID = CBUUID(string: BleProtocol.responseUUID)
     private var central: CBCentralManager?
-    private var peripheral: CBPeripheral?
-    private var command: CBCharacteristic?
-    private var response: CBCharacteristic?
-    private var auth: Data?
-    private var preferredID: UUID?
-    private var triedPreferred = false
-    private var connectingToPreferred = false
-    private var retryDelay: TimeInterval = 1
-    private var timer: DispatchWorkItem?
-    private var pending: [Request] = []
-    private var inFlight: Request?
-    private var lines = BleProtocol.LineBuffer()
-    private var status: Status = .stopped {
-        didSet {
-            if status != oldValue { onStatus?(status) }
-        }
+    private var sessions: [UUID: Session] = [:]
+    private var isDiscovering = false
+    private var scanningWithDuplicates = false
+    private var discovered: [String: DiscoveredBleMonitor] = [:]
+
+    var onStatus: ((_ monitorId: UUID, _ status: BleStatus, _ latencyMs: Int?) -> Void)?
+    var onIdentify: ((_ monitorId: UUID, _ deviceId: String?, _ peripheralUUID: UUID) -> Void)?
+    var onState: ((_ monitorId: UUID, _ response: BleProtocol.Response) -> Void)?
+    var onDiscoveryUpdate: (([DiscoveredBleMonitor]) -> Void)?
+    var onCentralStateChange: ((BleStatus) -> Void)?
+
+    var centralStatus: BleStatus {
+        guard let central else { return .waiting }
+        return mapCentralState(central.state)
     }
 
-    var onStatus: ((Status) -> Void)?
-    var onRememberPeripheral: ((UUID) -> Void)?
-    var onState: ((BleProtocol.Response) -> Void)?
+    // MARK: - 多显示器会话管理
 
-    func start(token: String, preferredID: UUID?) {
-        stop()
-        guard let data = try? BleProtocol.Command.auth(token).encode() else {
-            status = .invalidToken
+    func setTarget(_ target: BleTarget) {
+        removeTarget(monitorId: target.monitorId)
+
+        guard let authData = try? BleProtocol.Command.auth(target.token).encode() else {
+            let session = Session(target: target, authData: nil)
+            sessions[target.monitorId] = session
+            setStatus(session, .invalidToken, latencyMs: nil)
             return
         }
-        auth = data
-        self.preferredID = preferredID
-        retryDelay = 1
-        status = .waiting
+
+        let session = Session(target: target, authData: authData)
+        sessions[target.monitorId] = session
+        setStatus(session, .waiting, latencyMs: nil)
+
+        ensureCentral()
         if let central {
-            centralManagerDidUpdateState(central)
-        } else {
-            central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+            applyCentralState(central, to: session)
         }
     }
 
-    func stop() {
-        auth = nil
-        status = .stopped
-        closeConnection()
+    func removeTarget(monitorId: UUID) {
+        guard let session = sessions.removeValue(forKey: monitorId) else { return }
+        session.authData = nil
+        closeConnection(for: session)
+        setStatus(session, .stopped, latencyMs: nil)
+        updateScanningState()
     }
 
-    func send(_ command: BleProtocol.Command, completion: @escaping (BleProtocol.Response?) -> Void) {
-        guard status == .ready, command.name != .auth,
+    func reconnect(monitorId: UUID) {
+        guard let session = sessions[monitorId] else { return }
+        let target = session.target
+        setTarget(target)
+    }
+
+    func send(
+        monitorId: UUID,
+        command: BleProtocol.Command,
+        completion: @escaping (BleProtocol.Response?) -> Void
+    ) {
+        guard let session = sessions[monitorId],
+              session.status == .ready,
+              command.name != .auth,
               let data = try? command.encode() else {
             completion(nil)
             return
         }
-        pending.append(Request(command: command.name, data: data, completion: completion))
-        sendNext()
+        session.pending.append(Request(command: command.name, data: data) { response, _ in
+            completion(response)
+        })
+        sendNext(for: session)
+    }
+
+    func ping(monitorId: UUID, completion: ((Int?) -> Void)? = nil) {
+        guard let session = sessions[monitorId],
+              session.status == .ready,
+              let data = try? BleProtocol.Command.ping.encode() else {
+            completion?(nil)
+            return
+        }
+        session.pending.append(Request(command: .ping, data: data) { [weak self, weak session] response, rtt in
+            guard let self, let session else { completion?(nil); return }
+            if let response, response.ok, let rtt {
+                session.latencyMs = rtt
+                self.onStatus?(session.monitorId, session.status, rtt)
+                completion?(rtt)
+            } else {
+                completion?(nil)
+            }
+        })
+        sendNext(for: session)
+    }
+
+    // MARK: - 引导/设置扫描附近设备
+
+    func startDiscovery() {
+        isDiscovering = true
+        discovered.removeAll()
+        onDiscoveryUpdate?([])
+        ensureCentral()
+        if let central {
+            onCentralStateChange?(mapCentralState(central.state))
+        }
+        updateScanningState()
+    }
+
+    func stopDiscovery() {
+        isDiscovering = false
+        updateScanningState()
+    }
+
+    // MARK: - CBCentralManagerDelegate
+
+    private func ensureCentral() {
+        guard central == nil else { return }
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionShowPowerAlertKey: false]
+        )
+    }
+
+    private func mapCentralState(_ state: CBManagerState) -> BleStatus {
+        switch state {
+        case .poweredOn: return .scanning
+        case .poweredOff: return .poweredOff
+        case .unauthorized: return .permissionDenied
+        case .unsupported: return .unavailable
+        default: return .waiting
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard auth != nil else { return }
+        onCentralStateChange?(mapCentralState(central.state))
+        for session in sessions.values {
+            applyCentralState(central, to: session)
+        }
+        updateScanningState()
+    }
+
+    private func applyCentralState(_ central: CBCentralManager, to session: Session) {
+        guard session.authData != nil else { return }
         switch central.state {
         case .poweredOn:
-            switch status {
+            switch session.status {
             case .scanning, .connecting, .authenticating, .ready, .retrying, .authFailed:
                 return
             default:
-                triedPreferred = false
-                discover()
+                session.triedPreferred = false
+                session.rejectedPeripherals.removeAll()
+                discover(for: session)
             }
-        case .poweredOff: suspend(.poweredOff)
-        case .unauthorized: suspend(.permissionDenied)
-        case .unsupported: suspend(.unavailable)
-        default: suspend(.waiting)
+        case .poweredOff:
+            suspend(session, status: .poweredOff)
+        case .unauthorized:
+            suspend(session, status: .permissionDenied)
+        case .unsupported:
+            suspend(session, status: .unavailable)
+        default:
+            suspend(session, status: .waiting)
         }
     }
 
-    private func suspend(_ status: Status) {
-        self.status = status
-        closeConnection()
+    private func suspend(_ session: Session, status: BleStatus) {
+        closeConnection(for: session)
+        setStatus(session, status, latencyMs: nil)
+        updateScanningState()
     }
 
-    private func discover() {
-        guard auth != nil, let central, central.state == .poweredOn else { return }
-        if !triedPreferred, let preferredID {
-            triedPreferred = true
-            if let remembered = central.retrievePeripherals(withIdentifiers: [preferredID]).first,
-               remembered.state != .disconnecting {
-                connect(remembered, preferred: true)
-                return
-            }
+    private func discover(for session: Session) {
+        guard session.authData != nil, let central, central.state == .poweredOn else { return }
+        if !session.triedPreferred,
+           let preferredUUID = session.target.preferredPeripheralUUID,
+           !session.rejectedPeripherals.contains(preferredUUID),
+           !isPeripheralClaimed(preferredUUID, excluding: session.monitorId),
+           let remembered = central.retrievePeripherals(withIdentifiers: [preferredUUID]).first,
+           remembered.state != .disconnecting {
+            session.triedPreferred = true
+            connect(remembered, for: session)
+            return
         }
-        status = .scanning
-        central.scanForPeripherals(withServices: [serviceUUID])
-        after(10) { [weak self] in self?.recover() }
+        setStatus(session, .scanning, latencyMs: nil)
+        after(10, for: session) { [weak self, weak session] in
+            guard let self, let session, session.status == .scanning else { return }
+            self.recover(session)
+        }
+        updateScanningState()
+    }
+
+    private func updateScanningState() {
+        guard let central else { return }
+        let needsScan = isDiscovering || sessions.values.contains(where: { $0.status == .scanning })
+        guard central.state == .poweredOn, needsScan else {
+            if central.isScanning {
+                central.stopScan()
+                scanningWithDuplicates = false
+            }
+            return
+        }
+        if central.isScanning && scanningWithDuplicates == isDiscovering {
+            return
+        }
+        if central.isScanning {
+            central.stopScan()
+        }
+        scanningWithDuplicates = isDiscovering
+        central.scanForPeripherals(
+            withServices: [serviceUUID],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: isDiscovering]
+        )
+    }
+
+    private func isPeripheralClaimed(_ peripheralUUID: UUID, excluding monitorId: UUID) -> Bool {
+        sessions.values.contains {
+            $0.monitorId != monitorId && $0.peripheral?.identifier == peripheralUUID
+        }
+    }
+
+    private func isDeviceIdReserved(_ deviceId: String, excluding monitorId: UUID) -> Bool {
+        sessions.values.contains {
+            $0.monitorId != monitorId && $0.target.deviceId == deviceId
+        }
     }
 
     func centralManager(
-        _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-        advertisementData: [String: Any], rssi RSSI: NSNumber
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
     ) {
-        guard status == .scanning, peripheral.state != .disconnecting else { return }
-        connect(peripheral, preferred: false)
+        let serviceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data]
+        let advDeviceId = serviceData?[serviceUUID].flatMap(BleProtocol.decodeDeviceId)
+        let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            ?? peripheral.name
+            ?? "Redmi G Pro 27U"
+        let rssiValue = RSSI.intValue == 127 ? -99 : RSSI.intValue
+
+        if isDiscovering {
+            let item = DiscoveredBleMonitor(
+                peripheralUUID: peripheral.identifier,
+                deviceId: advDeviceId,
+                name: localName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Redmi G Pro 27U" : localName,
+                rssi: rssiValue,
+                lastSeen: Date()
+            )
+            discovered[item.id] = item
+            let sorted = discovered.values.sorted {
+                if $0.rssi != $1.rssi { return $0.rssi > $1.rssi }
+                return $0.id < $1.id
+            }
+            onDiscoveryUpdate?(sorted)
+        }
+
+        guard peripheral.state != .disconnecting else { return }
+
+        // 匹配需要连接的扫描中会话
+        let scanningSessions = sessions.values.filter {
+            $0.status == .scanning && !$0.rejectedPeripherals.contains(peripheral.identifier)
+        }
+        guard !scanningSessions.isEmpty else { return }
+
+        // 1. 优先精确匹配持久化设备短 ID
+        if let advDeviceId,
+           let exact = scanningSessions.first(where: {
+               $0.target.deviceId == advDeviceId && !isPeripheralClaimed(peripheral.identifier, excluding: $0.monitorId)
+           }) {
+            connect(peripheral, for: exact)
+            return
+        }
+
+        // 2. 兼容无设备 ID 的旧版 APK：先匹配记住的 UUID，再匹配未指定设备 ID 的会话
+        if let preferredMatch = scanningSessions.first(where: {
+            $0.target.deviceId == nil
+                && $0.target.preferredPeripheralUUID == peripheral.identifier
+                && !isPeripheralClaimed(peripheral.identifier, excluding: $0.monitorId)
+        }) {
+            connect(peripheral, for: preferredMatch)
+            return
+        }
+
+        if let fallbackMatch = scanningSessions.first(where: { session in
+            guard session.target.deviceId == nil,
+                  !isPeripheralClaimed(peripheral.identifier, excluding: session.monitorId) else {
+                return false
+            }
+            if let advDeviceId, isDeviceIdReserved(advDeviceId, excluding: session.monitorId) {
+                return false
+            }
+            return true
+        }) {
+            connect(peripheral, for: fallbackMatch)
+        }
     }
 
-    private func connect(_ peripheral: CBPeripheral, preferred: Bool) {
-        central?.stopScan()
-        self.peripheral = peripheral
+    private func connect(_ peripheral: CBPeripheral, for session: Session) {
+        session.peripheral = peripheral
         peripheral.delegate = self
-        connectingToPreferred = preferred
-        status = .connecting
-        after(8) { [weak self] in self?.recover() }
+        setStatus(session, .connecting, latencyMs: nil)
+        updateScanningState()
+        after(8, for: session) { [weak self, weak session] in
+            guard let self, let session, session.status == .connecting else { return }
+            self.recover(session)
+        }
         if peripheral.state == .connected {
             peripheral.discoverServices([serviceUUID])
         } else {
@@ -158,92 +408,119 @@ final class BleClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
         }
     }
 
+    private func session(for peripheral: CBPeripheral) -> Session? {
+        sessions.values.first(where: { $0.peripheral === peripheral })
+    }
+
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        guard self.peripheral === peripheral, status == .connecting else { return }
+        guard let session = session(for: peripheral), session.status == .connecting else { return }
         peripheral.discoverServices([serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        if self.peripheral === peripheral { recover() }
+        guard let session = session(for: peripheral) else { return }
+        recover(session)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        if self.peripheral === peripheral { recover() }
+        guard let session = session(for: peripheral) else { return }
+        recover(session)
     }
 
+    // MARK: - CBPeripheralDelegate
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard self.peripheral === peripheral, status == .connecting else { return }
+        guard let session = session(for: peripheral), session.status == .connecting else { return }
         guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == serviceUUID }) else {
-            recover()
+            recover(session)
             return
         }
         peripheral.discoverCharacteristics([commandUUID, responseUUID], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard self.peripheral === peripheral, status == .connecting, service.uuid == serviceUUID else { return }
+        guard let session = session(for: peripheral), session.status == .connecting, service.uuid == serviceUUID else { return }
         guard error == nil,
               let command = service.characteristics?.first(where: { $0.uuid == commandUUID }),
               command.properties.contains(.write),
               let response = service.characteristics?.first(where: { $0.uuid == responseUUID }),
               response.properties.contains(.notify) else {
-            recover()
+            recover(session)
             return
         }
-        self.command = command
-        self.response = response
+        session.command = command
+        session.response = response
         peripheral.setNotifyValue(true, for: response)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard self.peripheral === peripheral, characteristic === response else { return }
+        guard let session = session(for: peripheral), characteristic === session.response else { return }
         guard error == nil, characteristic.isNotifying else {
-            recover()
+            recover(session)
             return
         }
-        guard let auth, status == .connecting else { return }
-        status = .authenticating
-        pending.append(Request(command: .auth, data: auth) { [weak self] result in
-            guard let self, let result, self.status == .authenticating else { return }
+        guard let authData = session.authData, session.status == .connecting else { return }
+        setStatus(session, .authenticating, latencyMs: nil)
+        session.pending.append(Request(command: .auth, data: authData) { [weak self, weak session] result, authRtt in
+            guard let self, let session, let result, session.status == .authenticating else { return }
             guard result.ok else {
-                self.suspend(.authFailed)
+                self.suspend(session, status: .authFailed)
                 return
             }
-            self.retryDelay = 1
-            self.connectingToPreferred = false
-            self.preferredID = peripheral.identifier
-            self.onRememberPeripheral?(peripheral.identifier)
-            self.status = .ready
+
+            // 如果配置指定了设备短 ID，而 AUTH 返回的设备 ID 不匹配（例如记住的旧 UUID 发生了漂移），拒绝该外设并重新扫描
+            let remoteId = Config.normalizeDeviceId(result.deviceId)
+            if let expectedId = session.target.deviceId, let remoteId, expectedId != remoteId {
+                session.rejectedPeripherals.insert(peripheral.identifier)
+                self.recover(session, immediate: true)
+                return
+            }
+
+            session.retryDelay = 1
+            let resolvedId = remoteId ?? session.target.deviceId
+            session.target = BleTarget(
+                monitorId: session.monitorId,
+                token: session.target.token,
+                deviceId: resolvedId,
+                preferredPeripheralUUID: peripheral.identifier
+            )
+            self.onIdentify?(session.monitorId, resolvedId, peripheral.identifier)
+            self.setStatus(session, .ready, latencyMs: authRtt)
+            self.schedulePing(for: session, initialDelay: 0.25)
         })
-        sendNext()
+        sendNext(for: session)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
-        if self.peripheral === peripheral, invalidatedServices.contains(where: { $0.uuid == serviceUUID }) {
-            recover()
+        guard let session = session(for: peripheral),
+              invalidatedServices.contains(where: { $0.uuid == serviceUUID }) else { return }
+        recover(session)
+    }
+
+    private func sendNext(for session: Session) {
+        guard session.inFlight == nil, !session.pending.isEmpty else { return }
+        session.inFlight = session.pending.removeFirst()
+        after(5, for: session) { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.recover(session)
         }
+        writeNextChunk(for: session)
     }
 
-    private func sendNext() {
-        guard inFlight == nil, !pending.isEmpty else { return }
-        inFlight = pending.removeFirst()
-        after(5) { [weak self] in self?.recover() }
-        writeNextChunk()
-    }
-
-    private func writeNextChunk() {
-        guard let peripheral, let command, let request = inFlight else { return }
+    private func writeNextChunk(for session: Session) {
+        guard let peripheral = session.peripheral,
+              let command = session.command,
+              let request = session.inFlight else { return }
         if request.sent == request.data.count {
-            completeRequestIfReady()
+            completeRequestIfReady(for: session)
             return
         }
-        // The no-response length is bounded by ATT MTU, so the with-response write avoids prepared writes.
         let chunkSize = min(
             peripheral.maximumWriteValueLength(for: .withoutResponse),
             peripheral.maximumWriteValueLength(for: .withResponse)
         )
         guard chunkSize > 0 else {
-            recover()
+            recover(session)
             return
         }
         let end = min(request.sent + chunkSize, request.data.count)
@@ -254,81 +531,130 @@ final class BleClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard self.peripheral === peripheral, characteristic === command, let request = inFlight else { return }
+        guard let session = session(for: peripheral),
+              characteristic === session.command,
+              let request = session.inFlight else { return }
         guard error == nil else {
-            recover()
+            recover(session)
             return
         }
         request.awaitingWrite = false
-        writeNextChunk()
+        writeNextChunk(for: session)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard self.peripheral === peripheral, characteristic === response else { return }
+        guard let session = session(for: peripheral),
+              characteristic === session.response else { return }
         guard error == nil, let value = characteristic.value else {
-            recover()
+            recover(session)
             return
         }
         do {
-            for line in try lines.append(value) {
+            for line in try session.lines.append(value) {
                 let update = try BleProtocol.Response.decode(line)
-                if let request = inFlight, request.command == update.cmd, request.response == nil {
+                if let request = session.inFlight, request.command == update.cmd, request.response == nil {
                     request.response = update
-                    completeRequestIfReady()
-                } else if status == .ready, update.cmd == .state, update.ok {
-                    onState?(update)
+                    completeRequestIfReady(for: session)
+                } else if session.status == .ready, update.cmd == .state, update.ok {
+                    onState?(session.monitorId, update)
                 }
             }
         } catch {
-            recover()
+            recover(session)
         }
     }
 
-    private func completeRequestIfReady() {
-        guard let request = inFlight, let response = request.response,
-              request.sent == request.data.count, !request.awaitingWrite else { return }
-        timer?.cancel()
-        inFlight = nil
-        request.completion(response)
-        sendNext()
+    private func completeRequestIfReady(for session: Session) {
+        guard let request = session.inFlight,
+              let response = request.response,
+              request.sent == request.data.count,
+              !request.awaitingWrite else { return }
+        session.timer?.cancel()
+        session.timer = nil
+        session.inFlight = nil
+        let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - request.startedAt.uptimeNanoseconds) / 1_000_000))
+        request.completion(response, elapsedMs)
+        sendNext(for: session)
     }
 
-    private func after(_ seconds: TimeInterval, _ action: @escaping () -> Void) {
-        timer?.cancel()
+    private func schedulePing(for session: Session, initialDelay: TimeInterval) {
+        session.pingTimer?.cancel()
+        let work = DispatchWorkItem { [weak self, weak session] in
+            guard let self, let session, session.status == .ready else { return }
+            self.ping(monitorId: session.monitorId) { [weak self, weak session] _ in
+                guard let self, let session, session.status == .ready else { return }
+                self.schedulePing(for: session, initialDelay: 30)
+            }
+        }
+        session.pingTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay, execute: work)
+    }
+
+    private func after(_ seconds: TimeInterval, for session: Session, _ action: @escaping () -> Void) {
+        session.timer?.cancel()
         let work = DispatchWorkItem(block: action)
-        timer = work
+        session.timer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func recover() {
-        let tryScanNow = connectingToPreferred
-        if status == .ready { triedPreferred = false }
-        suspend(.retrying)
-        if tryScanNow {
-            discover()
-        } else {
-            after(retryDelay) { [weak self] in self?.discover() }
-            retryDelay = min(retryDelay * 2, 30)
+    private func setStatus(_ session: Session, _ newStatus: BleStatus, latencyMs: Int?) {
+        let changed = session.status != newStatus || session.latencyMs != latencyMs
+        session.status = newStatus
+        session.latencyMs = latencyMs
+        if changed {
+            onStatus?(session.monitorId, newStatus, latencyMs)
         }
     }
 
-    private func closeConnection() {
-        timer?.cancel()
-        timer = nil
-        central?.stopScan()
-        if let peripheral {
-            peripheral.delegate = nil
-            self.peripheral = nil
-            central?.cancelPeripheralConnection(peripheral)
+    private func recover(_ session: Session, immediate: Bool = false) {
+        guard session.authData != nil else { return }
+        closeConnection(for: session)
+        guard let central, central.state == .poweredOn else {
+            applyCentralStateIfPossible(session)
+            return
         }
-        command = nil
-        response = nil
-        connectingToPreferred = false
-        lines = BleProtocol.LineBuffer()
+        if immediate {
+            discover(for: session)
+            return
+        }
+        setStatus(session, .retrying, latencyMs: nil)
+        let delay = session.retryDelay
+        session.retryDelay = min(session.retryDelay * 2, 15)
+        after(delay, for: session) { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.discover(for: session)
+        }
+        updateScanningState()
+    }
 
-        let abandoned = [inFlight].compactMap { $0 } + pending
-        inFlight = nil
-        pending.removeAll()
-        for request in abandoned { request.completion(nil) }
+    private func applyCentralStateIfPossible(_ session: Session) {
+        if let central {
+            applyCentralState(central, to: session)
+        }
+    }
+
+    private func closeConnection(for session: Session) {
+        session.timer?.cancel()
+        session.timer = nil
+        session.pingTimer?.cancel()
+        session.pingTimer = nil
+
+        let failing = (session.inFlight.map { [$0] } ?? []) + session.pending
+        session.inFlight = nil
+        session.pending.removeAll()
+        session.lines = BleProtocol.LineBuffer()
+        session.command = nil
+        session.response = nil
+
+        if let peripheral = session.peripheral {
+            peripheral.delegate = nil
+            session.peripheral = nil
+            if peripheral.state == .connecting || peripheral.state == .connected {
+                central?.cancelPeripheralConnection(peripheral)
+            }
+        }
+        for request in failing {
+            request.completion(nil, nil)
+        }
     }
 }

@@ -1,0 +1,834 @@
+import SwiftUI
+import AppKit
+import os
+
+/// 单台显示器控制器：
+/// - 独立管理蓝牙（BLE）与无线 ADB 两条通道，互不互斥
+/// - 通过 TransportRouter 依据实测 RTT 自动择优（延迟最低者为主通道），主通道异常时即时切换备用通道
+/// - 独立维护该显示器的信号源、背光、音量与防抖写入队列
+@MainActor
+final class MonitorController: ObservableObject, Identifiable {
+    let id: UUID
+
+    @Published var profile: MonitorProfile
+    @Published var bluetoothHealth = TransportHealth()
+    @Published var adbHealth = TransportHealth()
+    @Published var selection = TransportSelection()
+
+    @Published var bluetoothStatus: BleStatus = .stopped
+    @Published var bluetoothError: String?
+    @Published var adbMissing = false
+    @Published var adbError: String?
+    @Published var adbNeedsLocalNetwork = false
+
+    @Published var currentSource: Int?
+    @Published var volume: Double = 0
+    @Published var volumeMax: Double = 100
+    @Published var isMuted = false
+    @Published var backlight: Double = 0
+
+    var online: Bool { selection.isOnline }
+    var activeTransport: TransportKind? { selection.primary }
+    var standbyTransport: TransportKind? { selection.standbyOnline }
+
+    var onStateChange: (() -> Void)?
+
+    private unowned let bleManager: BleManager
+    private var adbVolumeQueue: VolumeSyncQueue?
+    private var bleVolumeQueue: VolumeSyncQueue?
+    private var volumeAccelerator = VolumeStepAccelerator()
+    private var backlightAccelerator = VolumeStepAccelerator()
+    private var backlightDebounceItem: DispatchWorkItem?
+
+    private var connectionVersion = 0
+    private var jarReady = false
+    private var lastKnownBacklight = -1
+    private var backlightHoldUntil = Date.distantPast
+    private(set) var isDraggingBacklight = false
+
+    private var lastKnownVolume = -1
+    private var volumeHoldUntil = Date.distantPast
+    private(set) var isDraggingVolume = false
+
+    private var confirmedBleVolume: Int?
+    private var confirmedBleMuted = false
+
+    private var refreshTimer: Timer?
+    private var lastAdbProbeAt = Date.distantPast
+
+    private let volumeLog = Logger(subsystem: "com.wuhan.monitorswitch", category: "volume")
+
+    init(profile: MonitorProfile, bleManager: BleManager) {
+        self.id = profile.id
+        self.profile = profile
+        self.bleManager = bleManager
+    }
+
+    var currentSourceName: String {
+        SourceItem.all.first(where: { $0.id == currentSource })?.name ?? "未知"
+    }
+
+    var isVolumeBusy: Bool {
+        isDraggingVolume || (adbVolumeQueue?.isBusy == true) || (bleVolumeQueue?.isBusy == true)
+    }
+
+    var canHandleVolumeKey: Bool {
+        guard let active = activeTransport else { return false }
+        return active == .adb || lastKnownVolume >= 0
+    }
+
+    /// 面板标题下方的精简状态与延迟摘要
+    var statusSummary: String {
+        if let primary = selection.primary {
+            let primaryLatency = latencyText(for: primary)
+            let primaryPart = primaryLatency.isEmpty ? primary.displayName : "\(primary.displayName) \(primaryLatency)"
+            if let standby = selection.standbyOnline {
+                let standbyLatency = latencyText(for: standby)
+                let standbyPart = standbyLatency.isEmpty ? "\(standby.displayName) 热备" : "\(standby.displayName) \(standbyLatency) 热备"
+                return "\(primaryPart) · \(standbyPart)"
+            }
+            if let backup = selection.configuredBackup {
+                return "\(primaryPart) · \(backup.displayName) 备用离线"
+            }
+            return primaryPart
+        }
+
+        if !profile.hasAnyTransport {
+            return "未启用连接通道，请在设置中配置"
+        }
+        var parts: [String] = []
+        if profile.hasBluetooth {
+            parts.append(bluetoothError ?? bluetoothStatus.label)
+        }
+        if profile.hasAdb {
+            if adbMissing {
+                parts.append("未找到 adb")
+            } else if adbNeedsLocalNetwork {
+                parts.append("ADB 被本地网络权限拦截")
+            } else if let adbError, !adbError.isEmpty {
+                parts.append(adbError)
+            } else {
+                parts.append("ADB 离线（\(profile.adb.normalizedAddress ?? profile.adb.address)）")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    func latencyText(for kind: TransportKind) -> String {
+        let ms: Int?
+        switch kind {
+        case .bluetooth: ms = bluetoothHealth.latencyMs
+        case .adb: ms = adbHealth.latencyMs
+        }
+        return ms.map { "\($0)ms" } ?? ""
+    }
+
+    // MARK: - 生命周期与配置更新
+
+    func start() {
+        connectionVersion += 1
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        adbVolumeQueue?.cancel()
+        adbVolumeQueue = nil
+        bleVolumeQueue?.cancel()
+        bleVolumeQueue = nil
+        volumeAccelerator.reset()
+        backlightAccelerator.reset()
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
+
+        jarReady = false
+        adbMissing = false
+        adbError = nil
+        adbNeedsLocalNetwork = false
+        bluetoothError = nil
+        currentSource = nil
+        lastKnownBacklight = -1
+        lastKnownVolume = -1
+        isDraggingBacklight = false
+        isDraggingVolume = false
+        backlightHoldUntil = .distantPast
+        volumeHoldUntil = .distantPast
+        volume = 0
+        volumeMax = 100
+        backlight = 0
+        isMuted = false
+        confirmedBleVolume = nil
+        confirmedBleMuted = false
+        lastAdbProbeAt = .distantPast
+
+        bluetoothHealth = TransportHealth(configured: profile.hasBluetooth, online: false, latencyMs: nil, detail: "")
+        adbHealth = TransportHealth(configured: profile.hasAdb, online: false, latencyMs: nil, detail: "")
+
+        if profile.hasBluetooth {
+            let target = BleTarget(
+                monitorId: id,
+                token: profile.bluetooth.token,
+                deviceId: profile.bluetooth.deviceId,
+                preferredPeripheralUUID: profile.bluetooth.peripheralUUID
+            )
+            bleManager.setTarget(target)
+        } else {
+            bleManager.removeTarget(monitorId: id)
+            bluetoothStatus = .stopped
+        }
+
+        if let address = profile.adb.normalizedAddress, profile.hasAdb {
+            setupAdbVolumeQueue(address: address)
+            probeAndSyncAdb(forceFullSync: true)
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handlePeriodicTick()
+                }
+            }
+        }
+
+        recomputeRouting()
+    }
+
+    func updateProfile(_ newProfile: MonitorProfile) {
+        let transportChanged =
+            newProfile.bluetooth != profile.bluetooth ||
+            newProfile.adb != profile.adb
+        profile = newProfile
+        if transportChanged {
+            start()
+        } else {
+            onStateChange?()
+        }
+    }
+
+    func stop() {
+        connectionVersion += 1
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        adbVolumeQueue?.cancel()
+        adbVolumeQueue = nil
+        bleVolumeQueue?.cancel()
+        bleVolumeQueue = nil
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
+        bleManager.removeTarget(monitorId: id)
+    }
+
+    private func setupAdbVolumeQueue(address: String) {
+        let queue = VolumeSyncQueue(
+            backend: .adb(address: address),
+            workerQueue: DispatchQueue(label: "monitorswitch.volume.adb.\(id.uuidString)", qos: .userInitiated)
+        )
+        queue.onDispatch = { [volumeLog, name = profile.displayName] target in
+            volumeLog.info("[\(name, privacy: .public)] ADB 下发目标音量 → \(target, privacy: .public)")
+        }
+        queue.onFallback = { [volumeLog, name = profile.displayName] target, actual in
+            volumeLog.info("[\(name, privacy: .public)] ADB 直写未生效（当前 \(actual, privacy: .public)），回退 keyevent → \(target, privacy: .public)")
+        }
+        queue.onSettled = { [weak self] correctedValue in
+            MainActor.assumeIsolated {
+                guard let self, !self.isDraggingVolume else { return }
+                if let correctedValue {
+                    self.lastKnownVolume = correctedValue
+                    self.volume = Double(correctedValue)
+                }
+                self.volumeHoldUntil = max(self.volumeHoldUntil, Date().addingTimeInterval(1.5))
+            }
+        }
+        adbVolumeQueue = queue
+    }
+
+    private func setupBleVolumeQueue() {
+        let queue = VolumeSyncQueue(writeVerified: { [weak self] target, done in
+            MainActor.assumeIsolated {
+                guard let self, self.bluetoothHealth.online else {
+                    done(nil)
+                    return
+                }
+                self.sendBle(.volume(target)) { [weak self] reply in
+                    guard let self else { done(nil); return }
+                    if let reply {
+                        self.recordBleAudio(reply)
+                        done(self.confirmedBleVolume)
+                    } else {
+                        // 蓝牙写入失败时若 ADB 热备在线，自动故障转移到 ADB
+                        if self.adbHealth.online, let address = self.profile.adb.normalizedAddress {
+                            self.markPrimaryFailed(.bluetooth)
+                            self.adbVolumeQueue?.enqueue(target: target, debounce: 0)
+                            _ = address
+                        }
+                        done(nil)
+                    }
+                }
+            }
+        })
+        queue.onSettled = { [weak self, weak queue] correctedValue in
+            MainActor.assumeIsolated {
+                guard let self, let queue, self.bleVolumeQueue === queue,
+                      !self.isDraggingVolume, let correctedValue else { return }
+                self.lastKnownVolume = correctedValue
+                self.volume = Double(correctedValue)
+                self.isMuted = self.confirmedBleMuted
+            }
+        }
+        bleVolumeQueue = queue
+    }
+
+    // MARK: - 路由决策与通道回调
+
+    private func recomputeRouting(failedPrimary: TransportKind? = nil) {
+        let previous = selection
+        selection = TransportRouter.select(
+            bluetooth: bluetoothHealth,
+            adb: adbHealth,
+            failedPrimary: failedPrimary
+        )
+        if selection != previous {
+            onStateChange?()
+        }
+    }
+
+    private func markPrimaryFailed(_ kind: TransportKind) {
+        switch kind {
+        case .bluetooth:
+            bluetoothHealth.online = false
+            bluetoothHealth.latencyMs = nil
+        case .adb:
+            adbHealth.online = false
+            adbHealth.latencyMs = nil
+        }
+        recomputeRouting(failedPrimary: kind)
+    }
+
+    func handleBleStatus(_ status: BleStatus, latencyMs: Int?) {
+        bluetoothStatus = status
+        if status != .ready {
+            bluetoothError = nil
+        }
+        let wasOnline = bluetoothHealth.online
+        bluetoothHealth.configured = profile.hasBluetooth
+        bluetoothHealth.online = (status == .ready)
+        bluetoothHealth.latencyMs = (status == .ready) ? (latencyMs ?? bluetoothHealth.latencyMs) : nil
+        bluetoothHealth.detail = status.label
+
+        if status == .ready {
+            if bleVolumeQueue == nil {
+                setupBleVolumeQueue()
+            }
+            if !wasOnline {
+                refreshBleState()
+            }
+        } else {
+            bleVolumeQueue?.cancel()
+            bleVolumeQueue = nil
+            confirmedBleVolume = nil
+            confirmedBleMuted = false
+            if wasOnline && profile.hasAdb {
+                // 蓝牙掉线时立刻触发 ADB 探测接管
+                probeAndSyncAdb(forceFullSync: true)
+            }
+        }
+
+        recomputeRouting()
+        onStateChange?()
+    }
+
+    func handleBleStatePush(_ response: BleProtocol.Response) {
+        applyBleState(response)
+    }
+
+    private func handlePeriodicTick() {
+        guard profile.hasAdb else { return }
+        if isVolumeBusy { return }
+        // 若蓝牙当前是主通道且健康在线，降低 ADB 后台探测频次（60s 一次轻量测速即可），避免频繁拉起 adb 子进程
+        if selection.primary == .bluetooth {
+            if Date().timeIntervalSince(lastAdbProbeAt) >= 60 {
+                probeAdbLatencyOnly()
+            }
+            return
+        }
+        probeAndSyncAdb(forceFullSync: true)
+    }
+
+    // MARK: - 手动刷新
+
+    func refresh() {
+        if profile.hasBluetooth {
+            if bluetoothHealth.online {
+                bleManager.ping(monitorId: id)
+                refreshBleState()
+            } else {
+                bleManager.reconnect(monitorId: id)
+            }
+        }
+        if profile.hasAdb {
+            probeAndSyncAdb(forceFullSync: selection.primary != .bluetooth)
+        }
+    }
+
+    private func sendBle(_ command: BleProtocol.Command, completion: @escaping (BleProtocol.Response?) -> Void) {
+        bleManager.send(monitorId: id, command: command) { [weak self] response in
+            MainActor.assumeIsolated {
+                if let self, self.bluetoothHealth.online {
+                    switch response?.err {
+                    case "unsupported": self.bluetoothError = "显示器不支持此蓝牙操作"
+                    case "not_applied": self.bluetoothError = "显示器未应用 \(command.name.rawValue)"
+                    case nil: self.bluetoothError = response == nil ? "蓝牙指令未完成" : nil
+                    default: self.bluetoothError = "蓝牙指令失败（\(command.name.rawValue)）"
+                    }
+                }
+                completion(response)
+            }
+        }
+    }
+
+    private func refreshBleState(after commandError: String? = nil) {
+        sendBle(.state) { [weak self] response in
+            if let response, response.ok {
+                self?.applyBleState(response)
+                self?.bluetoothError = commandError
+            }
+        }
+    }
+
+    private func recordBleAudio(_ response: BleProtocol.Response?) {
+        if let actual = response?.volume { confirmedBleVolume = actual }
+        if let muted = response?.muted { confirmedBleMuted = muted }
+    }
+
+    private func applyBleState(_ response: BleProtocol.Response) {
+        currentSource = response.source
+        if let value = response.backlight, !isDraggingBacklight, Date() >= backlightHoldUntil {
+            lastKnownBacklight = value
+            backlight = Double(value)
+        } else if lastKnownBacklight < 0 && !isDraggingBacklight {
+            backlight = 0
+        }
+        recordBleAudio(response)
+        if let value = response.volumeMax { volumeMax = Double(value) }
+        if !isVolumeBusy, Date() >= volumeHoldUntil, let value = confirmedBleVolume {
+            lastKnownVolume = value
+            volume = Double(value)
+            isMuted = confirmedBleMuted
+        }
+    }
+
+    private func probeAdbLatencyOnly() {
+        guard let address = profile.adb.normalizedAddress else { return }
+        let version = connectionVersion
+        lastAdbProbeAt = Date()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let adbFound = Adb.binary() != nil
+            guard adbFound else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionVersion == version else { return }
+                    self.adbMissing = true
+                    self.adbHealth.online = false
+                    self.adbHealth.latencyMs = nil
+                    self.recomputeRouting()
+                }
+                return
+            }
+            let probe = Adb.probeDetailed(address: address)
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionVersion == version else { return }
+                self.adbMissing = false
+                self.adbHealth.online = probe.online
+                self.adbHealth.latencyMs = probe.latencyMs
+                self.adbError = probe.errorDetail
+                self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                self.recomputeRouting()
+            }
+        }
+    }
+
+    private func probeAndSyncAdb(forceFullSync: Bool) {
+        guard let address = profile.adb.normalizedAddress else { return }
+        let needDeployJar = !jarReady
+        let version = connectionVersion
+        lastAdbProbeAt = Date()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let adbFound = Adb.binary() != nil
+            guard adbFound else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionVersion == version else { return }
+                    self.adbMissing = true
+                    self.adbHealth.online = false
+                    self.adbHealth.latencyMs = nil
+                    self.recomputeRouting()
+                }
+                return
+            }
+
+            let probe = Adb.probeDetailed(address: address)
+            var source: Int?
+            var polledVolume: (value: Int, max: Int)?
+            var polledBacklight: Int?
+            var deployed = false
+
+            if probe.online && forceFullSync {
+                source = Int(Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? "")
+                polledVolume = DeviceVolume.query(address: address)
+                polledBacklight = Int(Adb.shell("settings get global picture_backlight", address: address) ?? "")
+                if needDeployJar {
+                    deployed = true
+                    _ = Mtk.deployJar(address: address)
+                    _ = VolDirect.deployJar(address: address)
+                    if let real = Mtk.readBacklight(address: address) {
+                        polledBacklight = real
+                    }
+                }
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionVersion == version else { return }
+                self.adbMissing = false
+                self.adbHealth.online = probe.online
+                self.adbHealth.latencyMs = probe.latencyMs
+                self.adbError = probe.errorDetail
+                self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                self.recomputeRouting()
+
+                guard probe.online else { return }
+                if deployed {
+                    self.jarReady = true
+                }
+                // 仅当 ADB 是当前主通道或当前尚无有效状态时回写 UI，避免覆盖刚通过低延迟蓝牙写入的值
+                let shouldApplyState = self.selection.primary == .adb || self.currentSource == nil
+                guard forceFullSync && shouldApplyState else { return }
+
+                if let source {
+                    self.currentSource = source
+                }
+                if let polledBacklight, Date() >= self.backlightHoldUntil {
+                    self.backlight = Double(polledBacklight)
+                    self.lastKnownBacklight = polledBacklight
+                }
+                if let polledVolume {
+                    self.volumeMax = Double(polledVolume.max)
+                    if !self.isVolumeBusy && Date() >= self.volumeHoldUntil {
+                        if self.isMuted && polledVolume.value > 0 && polledVolume.value != self.lastKnownVolume {
+                            self.isMuted = false
+                        }
+                        self.volume = Double(polledVolume.value)
+                        self.lastKnownVolume = polledVolume.value
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 切源（主通道优先，失败自动切备用通道）
+
+    func switchSource(_ sourceId: Int) {
+        guard let primary = selection.primary else { return }
+        switch primary {
+        case .bluetooth:
+            sendBle(.source(sourceId)) { [weak self] response in
+                guard let self else { return }
+                if response != nil {
+                    let sourceError = self.bluetoothError
+                    self.refreshBleState(after: sourceError)
+                } else if self.adbHealth.online {
+                    self.markPrimaryFailed(.bluetooth)
+                    self.switchSourceViaAdb(sourceId, allowBleFallback: false)
+                }
+            }
+        case .adb:
+            switchSourceViaAdb(sourceId, allowBleFallback: bluetoothHealth.online)
+        }
+    }
+
+    private func switchSourceViaAdb(_ sourceId: Int, allowBleFallback: Bool) {
+        guard let address = profile.adb.normalizedAddress else { return }
+        let version = connectionVersion
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let probe = Adb.probe(address: address)
+            guard probe.online else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionVersion == version else { return }
+                    self.markPrimaryFailed(.adb)
+                    if allowBleFallback && self.bluetoothHealth.online {
+                        self.switchSource(sourceId)
+                    }
+                }
+                return
+            }
+            _ = Adb.shell("am force-stop com.xiaomi.mitv.tvplayer", address: address)
+            _ = Adb.shell(
+                "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
+                    + "-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
+                    + "--ei input \(sourceId) -f 0x10000000",
+                address: address
+            )
+            Thread.sleep(forTimeInterval: 1.0)
+            let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? ""
+            let updatedSource = Int(raw) ?? sourceId
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionVersion == version else { return }
+                self.adbHealth.latencyMs = probe.latencyMs
+                self.currentSource = updatedSource
+                self.recomputeRouting()
+            }
+        }
+    }
+
+    // MARK: - 音量键与音量滑块
+
+    func handleVolumeKeyAction(_ action: VolumeKeyAction, displayId: CGDirectDisplayID? = nil) {
+        switch action {
+        case .volumeUp(let isRepeat):
+            adjustVolumeByKey(direction: 1, isRepeat: isRepeat, displayId: displayId)
+        case .volumeDown(let isRepeat):
+            adjustVolumeByKey(direction: -1, isRepeat: isRepeat, displayId: displayId)
+        case .mute:
+            volumeAccelerator.reset()
+            toggleMute(showHUD: true, displayId: displayId)
+        case .brightnessUp, .brightnessDown:
+            break
+        }
+    }
+
+    func resetVolumeAccelerator() {
+        volumeAccelerator.reset()
+        backlightAccelerator.reset()
+    }
+
+    private func adjustVolumeByKey(direction: Int, isRepeat: Bool, displayId: CGDirectDisplayID?) {
+        guard let step = volumeAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
+            return
+        }
+        guard let active = selection.primary else { return }
+        let maxVol = max(Int(volumeMax), 1)
+
+        guard lastKnownVolume >= 0 else {
+            guard active == .adb, let address = profile.adb.normalizedAddress else { return }
+            let keycode = direction > 0 ? "24" : "25"
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = Adb.shell("input keyevent \(keycode)", address: address)
+                Task { @MainActor [weak self] in self?.refresh() }
+            }
+            return
+        }
+
+        let current = lastKnownVolume
+        let target = min(max(current + direction * step, 0), maxVol)
+        let wasMuted = isMuted
+        if target > 0 || (wasMuted && direction > 0) {
+            isMuted = false
+        }
+        lastKnownVolume = target
+        volume = Double(target)
+        volumeHoldUntil = Date().addingTimeInterval(2.0)
+
+        VolumeHUDController.shared.show(
+            monitorName: profile.displayName,
+            volume: target,
+            maxVolume: maxVol,
+            isMuted: isMuted,
+            targetDisplayId: displayId
+        )
+
+        guard target != current || (wasMuted && !isMuted) else { return }
+        enqueueVolume(target, debounce: 0.35)
+    }
+
+    func beginVolumeDrag() {
+        isDraggingVolume = true
+        volumeHoldUntil = .distantFuture
+    }
+
+    func setVolume(_ target: Int) {
+        isDraggingVolume = false
+        volumeHoldUntil = Date().addingTimeInterval(2.0)
+        guard lastKnownVolume >= 0 else { return }
+        let current = lastKnownVolume
+        let predicted = min(max(target, 0), max(Int(volumeMax), 1))
+        let wasMuted = isMuted
+        guard predicted != current || wasMuted else { return }
+        if predicted > 0 { isMuted = false }
+        lastKnownVolume = predicted
+        volume = Double(predicted)
+        enqueueVolume(predicted, debounce: 0)
+    }
+
+    private func enqueueVolume(_ target: Int, debounce: TimeInterval) {
+        guard let active = selection.primary else { return }
+        switch active {
+        case .bluetooth:
+            bleVolumeQueue?.enqueue(target: target, debounce: debounce)
+        case .adb:
+            adbVolumeQueue?.enqueue(target: target, debounce: debounce)
+        }
+    }
+
+    func toggleMute(showHUD: Bool = false, displayId: CGDirectDisplayID? = nil) {
+        guard let primary = selection.primary else { return }
+        isMuted.toggle()
+        volumeHoldUntil = Date().addingTimeInterval(1.5)
+        if showHUD {
+            let displayVolume = lastKnownVolume >= 0 ? lastKnownVolume : Int(volume.rounded())
+            VolumeHUDController.shared.show(
+                monitorName: profile.displayName,
+                volume: displayVolume,
+                maxVolume: max(Int(volumeMax), 1),
+                isMuted: isMuted,
+                targetDisplayId: displayId
+            )
+        }
+        switch primary {
+        case .bluetooth:
+            sendBle(.mute) { [weak self] reply in
+                guard let self else { return }
+                if let reply {
+                    self.recordBleAudio(reply)
+                    self.isMuted = self.confirmedBleMuted
+                    if !self.isVolumeBusy, let actual = self.confirmedBleVolume {
+                        self.lastKnownVolume = actual
+                        self.volume = Double(actual)
+                    }
+                    if showHUD {
+                        VolumeHUDController.shared.show(
+                            monitorName: self.profile.displayName,
+                            volume: Int(self.volume.rounded()),
+                            maxVolume: max(Int(self.volumeMax), 1),
+                            isMuted: self.isMuted,
+                            targetDisplayId: displayId
+                        )
+                    }
+                } else if self.adbHealth.online {
+                    self.markPrimaryFailed(.bluetooth)
+                    self.toggleMuteViaAdb()
+                }
+            }
+        case .adb:
+            toggleMuteViaAdb()
+        }
+    }
+
+    private func toggleMuteViaAdb() {
+        guard let address = profile.adb.normalizedAddress else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let command = "input keyevent KEYCODE_VOLUME_MUTE"
+            if Adb.exec(["shell", command], address: address)?.code != 0 {
+                if Adb.connect(address: address) {
+                    _ = Adb.shell(command, address: address)
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.markPrimaryFailed(.adb)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 背光（主通道优先 + 失败切备用通道）
+
+    func beginBacklightDrag() {
+        isDraggingBacklight = true
+        backlightHoldUntil = .distantFuture
+    }
+
+    func setBacklight(_ target: Int) {
+        isDraggingBacklight = false
+        backlightHoldUntil = Date().addingTimeInterval(1.5)
+        let predicted = min(max(target, 1), 100)
+        guard let primary = selection.primary else { return }
+
+        switch primary {
+        case .bluetooth:
+            backlight = Double(predicted)
+            sendBle(.backlight(predicted)) { [weak self] reply in
+                guard let self else { return }
+                if let reply {
+                    guard !self.isDraggingBacklight else { return }
+                    if let value = reply.backlight { self.lastKnownBacklight = value }
+                    self.backlight = Double(max(1, self.lastKnownBacklight))
+                } else if self.adbHealth.online {
+                    self.markPrimaryFailed(.bluetooth)
+                    self.setBacklightViaAdb(predicted)
+                }
+            }
+        case .adb:
+            guard lastKnownBacklight < 0 || predicted != lastKnownBacklight else { return }
+            lastKnownBacklight = predicted
+            backlight = Double(predicted)
+            setBacklightViaAdb(predicted)
+        }
+    }
+
+    /// 键盘亮度键调节（按鼠标所在屏幕路由至此）：零延迟更新 HUD，停手 250ms 后合并为单次硬件背光写入
+    func adjustBacklightByKey(direction: Int, isRepeat: Bool, displayId: CGDirectDisplayID?) {
+        guard selection.isOnline else { return }
+        guard let rawStep = backlightAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
+            return
+        }
+        // 亮度范围 1–100：慢按 ±5%（接近 macOS 原生 16 格手感），连按/长按平滑升档至 ±8% / ±12%
+        let step: Int
+        switch rawStep {
+        case 1: step = 5
+        case 2: step = 8
+        default: step = 12
+        }
+
+        let current = lastKnownBacklight >= 1 ? lastKnownBacklight : max(1, Int(backlight.rounded()))
+        let target = min(max(current + direction * step, 1), 100)
+        lastKnownBacklight = target
+        backlight = Double(target)
+        backlightHoldUntil = Date().addingTimeInterval(2.5)
+
+        VolumeHUDController.shared.showBrightness(
+            monitorName: profile.displayName,
+            brightness: target,
+            targetDisplayId: displayId
+        )
+
+        guard target != current else { return }
+        backlightDebounceItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.backlightDebounceItem = nil
+                self.commitBacklight(target)
+            }
+        }
+        backlightDebounceItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func commitBacklight(_ predicted: Int) {
+        backlightHoldUntil = Date().addingTimeInterval(2.0)
+        guard let primary = selection.primary else { return }
+        switch primary {
+        case .bluetooth:
+            sendBle(.backlight(predicted)) { [weak self] reply in
+                guard let self else { return }
+                if let reply {
+                    guard !self.isDraggingBacklight, self.backlightDebounceItem == nil else { return }
+                    if let value = reply.backlight { self.lastKnownBacklight = value }
+                    self.backlight = Double(max(1, self.lastKnownBacklight))
+                } else if self.adbHealth.online {
+                    self.markPrimaryFailed(.bluetooth)
+                    self.setBacklightViaAdb(predicted)
+                }
+            }
+        case .adb:
+            setBacklightViaAdb(predicted)
+        }
+    }
+
+    private func setBacklightViaAdb(_ predicted: Int) {
+        guard let address = profile.adb.normalizedAddress else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard Adb.connect(address: address) else {
+                Task { @MainActor [weak self] in
+                    self?.markPrimaryFailed(.adb)
+                }
+                return
+            }
+            Mtk.setBacklight(predicted, address: address)
+            Mtk.refreshPQ(address: address)
+            _ = Adb.shell("settings put global picture_backlight \(predicted)", address: address)
+            _ = Adb.shell("settings put global xiaomi_picture_backlight \(predicted)", address: address)
+        }
+    }
+}
