@@ -69,6 +69,18 @@ final class AppState: ObservableObject {
     @Published var accessibilityGranted = false
     @Published var volumeTapActive = false
 
+    @Published var launchAtLoginStatus: LaunchAtLoginStatus
+    @Published var launchAtLoginError: String?
+
+    enum UpdateUIState: Equatable {
+        case idle
+        case checking
+        case upToDate(current: String)
+        case available(version: String, downloadURL: URL, releasePageURL: URL)
+        case failed(String)
+    }
+    @Published var updateState: UpdateUIState = .idle
+
     let bleManager = BleManager()
     let displayManager = SystemDisplayManager()
     private let inputHotkeyStore = InputHotkeyStore()
@@ -88,6 +100,7 @@ final class AppState: ObservableObject {
         self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
         self.syncInputSwitchInPanel = hotkeyStore.syncInputSwitchInPanel
         self.accessibilityGranted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
+        self.launchAtLoginStatus = LaunchAtLogin.currentStatus()
         Self.current = self
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -105,6 +118,7 @@ final class AppState: ObservableObject {
             MainActor.assumeIsolated {
                 self?.refreshVolumeKeyCapture()
                 self?.refreshSystemDisplays()
+                self?.refreshLaunchAtLoginStatus()
             }
         }
 
@@ -496,11 +510,107 @@ final class AppState: ObservableObject {
     func openSettings() {
         refreshVolumeKeyCapture()
         refreshAdbDevices()
+        refreshLaunchAtLoginStatus()
         SettingsPanelController.shared.show(state: self)
     }
 
     var wantsMediaKeyTap: Bool {
         captureVolumeKeys || captureBrightnessKeys
+    }
+
+    // MARK: - 开机自启（SMAppService.mainApp）
+
+    var launchAtLoginEnabled: Bool {
+        launchAtLoginStatus.isEnabled
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        let latest = LaunchAtLogin.currentStatus()
+        launchAtLoginStatus = latest
+        if latest == .enabled {
+            launchAtLoginError = nil
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            try LaunchAtLogin.setEnabled(enabled)
+            launchAtLoginStatus = LaunchAtLogin.currentStatus()
+        } catch {
+            launchAtLoginStatus = LaunchAtLogin.currentStatus()
+            if launchAtLoginStatus != .requiresApproval {
+                launchAtLoginError = "无法\(enabled ? "开启" : "关闭")登录时自动启动：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func openLoginItemsSettings() {
+        LaunchAtLogin.openSystemSettingsLoginItems()
+    }
+
+    // MARK: - 软件内版本与更新检查
+
+    var currentAppVersion: String {
+        UpdateChecker.currentAppVersion
+    }
+
+    var isCheckingForUpdates: Bool {
+        updateState == .checking
+    }
+
+    func checkForUpdates() {
+        guard updateState != .checking else { return }
+        updateState = .checking
+        let currentVersion = currentAppVersion
+        Task { [weak self] in
+            let outcome = await UpdateChecker.checkForUpdates(currentVersion: currentVersion)
+            guard let self else { return }
+            switch outcome {
+            case .success(let result):
+                switch result {
+                case .upToDate(let current):
+                    self.updateState = .upToDate(current: current)
+                case .available(let version, let downloadURL, let releasePageURL):
+                    self.updateState = .available(
+                        version: version,
+                        downloadURL: downloadURL,
+                        releasePageURL: releasePageURL
+                    )
+                }
+            case .failure(let error):
+                self.updateState = .failed(error.errorDescription ?? error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - 多屏幕物理位置一键识别与背光闪烁定位
+
+    func identifyAllScreens(pulsing controller: MonitorController? = nil) {
+        refreshSystemDisplays()
+        DisplayIdentifierOverlay.shared.showAllScreens(
+            systemDisplays: systemDisplays,
+            controllers: controllers
+        )
+        if let controller {
+            pulseMonitorBacklight(controller)
+        }
+    }
+
+    func canPulseMonitorBacklight(_ controller: MonitorController?) -> Bool {
+        MonitorBacklightPulser.shared.canPulse(controller)
+    }
+
+    func isPulsingMonitorBacklight(_ controller: MonitorController?) -> Bool {
+        guard let controller else { return false }
+        return MonitorBacklightPulser.shared.isPulsing(controller.id)
+    }
+
+    @discardableResult
+    func pulseMonitorBacklight(_ controller: MonitorController) -> Bool {
+        MonitorBacklightPulser.shared.pulse(controller: controller, bleManager: bleManager) { [weak self] in
+            self?.objectWillChange.send()
+        }
     }
 
     func identifySystemDisplay(_ displayId: CGDirectDisplayID) {

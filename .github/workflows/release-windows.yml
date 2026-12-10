@@ -7,6 +7,7 @@ on:
     paths:
       - 'windows/**'
       - '.github/workflows/release-windows.yml'
+      - 'VERSION.txt'
       - 'LICENSE'
   pull_request:
     paths:
@@ -111,6 +112,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ startsWith(github.ref_name, 'v') && format('MonitorSwitch {0}', steps.version.outputs.value) || format('MonitorSwitch {0} for Windows', steps.version.outputs.value) }}
+          append_body: ${{ startsWith(github.ref_name, 'v') }}
           files: packages/*
           fail_on_unmatched_files: true
           generate_release_notes: true
