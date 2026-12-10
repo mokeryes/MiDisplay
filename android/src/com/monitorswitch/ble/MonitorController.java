@@ -62,7 +62,7 @@ final class MonitorController {
 
     private final Context context;
     private final AudioManager audio;
-    private int backlight = -1; // 最近一次成功写入/校准的背光值，1..100 有效
+    private int backlight = -1; // 最近一次成功写入/校准的背光值，0..100 有效（0 表示键盘长按熄屏态）
     private int localDimming = -1; // 最近一次成功写入的精密控光档位，0..3 有效
     private long localDimmingHoldUntil;
     private boolean mtkDeployed;
@@ -344,7 +344,7 @@ final class MonitorController {
     // MARK: 背光（优先常驻热 JNI 守护通道直写 + 画质刷新，失败无缝回退 app_process；记账异步合并）
 
     String setBacklight(int level) {
-        int value = Math.max(1, Math.min(100, level)); // 下限 1：0 可能黑屏
+        int value = Math.max(0, Math.min(100, level));
         if (!TvServiceBridge.isAvailable()) return "unsupported";
         if (!ensureMtkJar()) return "unavailable";
         boolean written = runDaemonBatch(
@@ -358,7 +358,15 @@ final class MonitorController {
             refreshPictureMode();
         }
         backlight = value;
-        scheduleBacklightBookkeeping(value);
+        if (value == 0) {
+            // 防锁死保护：熄屏态 0 绝不写入 Settings.Global，同时取消尚未落盘的旧记账
+            if (settingsHandler != null && pendingBacklightBookkeeping != null) {
+                settingsHandler.removeCallbacks(pendingBacklightBookkeeping);
+                pendingBacklightBookkeeping = null;
+            }
+        } else {
+            scheduleBacklightBookkeeping(value);
+        }
         return null;
     }
 
@@ -582,10 +590,10 @@ final class MonitorController {
     void addState(JSONObject body) throws JSONException {
         addSource(body);
         int value = backlight;
-        if (value < 1 || value > 100) value = setting("picture_backlight");
-        if (value < 1 || value > 100) value = setting("xiaomi_picture_backlight");
-        if (value >= 1 && value <= 100) {
-            backlight = value; // 用设备端持久值校准缓存，避免滑块回跳
+        if (value < 0 || value > 100) value = setting("picture_backlight");
+        if (value < 0 || value > 100) value = setting("xiaomi_picture_backlight");
+        if (value >= 0 && value <= 100) {
+            backlight = value; // 用设备端持久值校准缓存，同时保留 0 熄屏态不被非零持久值覆盖
             body.put("backlight", value);
         }
         addAudio(body);

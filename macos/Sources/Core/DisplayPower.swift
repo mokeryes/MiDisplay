@@ -799,3 +799,163 @@ final class SystemDisplayManager {
         return names.values.first
     }
 }
+
+/// 单屏幕独立纯黑色彩传输曲线控制（绝不断开 DP 视频链路与 macOS 显示拓扑）：
+/// - 熄屏时仅保存目标外接屏原 RGB Gamma 表，再将其传输曲线置为全 0 纯黑输出；
+/// - 唤醒时仅恢复该屏幕保存的原 Gamma 表，确保多台显示器各自独立熄屏/唤醒互不干扰；
+/// - 应用退出或切源时调用 `restoreAll()` 还原系统 ColorSync 曲线，杜绝残留黑屏。
+final class DisplayBlankingTransfer {
+    static let shared = DisplayBlankingTransfer()
+
+    private struct SavedGammaTable {
+        let sampleCount: UInt32
+        let red: [CGGammaValue]
+        let green: [CGGammaValue]
+        let blue: [CGGammaValue]
+    }
+
+    private let lock = NSLock()
+    private var savedTables: [CGDirectDisplayID: SavedGammaTable] = [:]
+    private var blankedDisplayIds: Set<CGDirectDisplayID> = []
+
+    @discardableResult
+    static func blank(displayId: CGDirectDisplayID) -> Bool {
+        shared.blank(displayId: displayId)
+    }
+
+    static func restore(displayId: CGDirectDisplayID) {
+        shared.restore(displayId: displayId)
+    }
+
+    static func restoreAll() {
+        shared.restoreAll()
+    }
+
+    func isBlanked(_ displayId: CGDirectDisplayID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return blankedDisplayIds.contains(displayId)
+    }
+
+    var hasBlankedDisplays: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !blankedDisplayIds.isEmpty
+    }
+
+    /// 对指定外接屏写入纯黑传输曲线（绝不触碰内置屏、不断开 DP 拓扑）
+    @discardableResult
+    func blank(displayId: CGDirectDisplayID) -> Bool {
+        guard displayId != 0, CGDisplayIsBuiltin(displayId) == 0 else {
+            return false
+        }
+
+        lock.lock()
+        let needsSave = savedTables[displayId] == nil
+        lock.unlock()
+
+        if needsSave, let table = captureGammaTable(for: displayId) {
+            lock.lock()
+            if savedTables[displayId] == nil {
+                savedTables[displayId] = table
+            }
+            lock.unlock()
+        }
+
+        let status = CGSetDisplayTransferByFormula(
+            displayId,
+            0, 0, 1,
+            0, 0, 1,
+            0, 0, 1
+        )
+        if status == .success {
+            lock.lock()
+            blankedDisplayIds.insert(displayId)
+            lock.unlock()
+            return true
+        }
+        return false
+    }
+
+    /// 仅恢复指定屏幕的原 RGB Gamma 表，不影响其他仍处于熄屏态的屏幕
+    func restore(displayId: CGDirectDisplayID) {
+        guard displayId != 0 else { return }
+
+        lock.lock()
+        let wasBlanked = blankedDisplayIds.remove(displayId) != nil
+        let saved = savedTables.removeValue(forKey: displayId)
+        let remainingBlanked = blankedDisplayIds
+        lock.unlock()
+
+        guard wasBlanked || saved != nil else { return }
+
+        if let saved, saved.sampleCount > 0 {
+            let status = saved.red.withUnsafeBufferPointer { rPtr in
+                saved.green.withUnsafeBufferPointer { gPtr in
+                    saved.blue.withUnsafeBufferPointer { bPtr in
+                        CGSetDisplayTransferByTable(
+                            displayId,
+                            saved.sampleCount,
+                            rPtr.baseAddress,
+                            gPtr.baseAddress,
+                            bPtr.baseAddress
+                        )
+                    }
+                }
+            }
+            if status == .success {
+                return
+            }
+        }
+
+        CGDisplayRestoreColorSyncSettings()
+        for otherId in remainingBlanked {
+            _ = CGSetDisplayTransferByFormula(otherId, 0, 0, 1, 0, 0, 1, 0, 0, 1)
+        }
+    }
+
+    /// 恢复全部屏幕色彩曲线（应用退出 / 切换信号源时调用）
+    func restoreAll() {
+        lock.lock()
+        let hadAny = !blankedDisplayIds.isEmpty || !savedTables.isEmpty
+        blankedDisplayIds.removeAll()
+        savedTables.removeAll()
+        lock.unlock()
+
+        if hadAny {
+            CGDisplayRestoreColorSyncSettings()
+        }
+    }
+
+    private func captureGammaTable(for displayId: CGDirectDisplayID) -> SavedGammaTable? {
+        let rawCapacity = CGDisplayGammaTableCapacity(displayId)
+        let capacity = rawCapacity > 0 ? rawCapacity : 256
+        var red = [CGGammaValue](repeating: 0, count: Int(capacity))
+        var green = [CGGammaValue](repeating: 0, count: Int(capacity))
+        var blue = [CGGammaValue](repeating: 0, count: Int(capacity))
+        var sampleCount: UInt32 = 0
+
+        let status = red.withUnsafeMutableBufferPointer { rPtr in
+            green.withUnsafeMutableBufferPointer { gPtr in
+                blue.withUnsafeMutableBufferPointer { bPtr in
+                    CGGetDisplayTransferByTable(
+                        displayId,
+                        capacity,
+                        rPtr.baseAddress,
+                        gPtr.baseAddress,
+                        bPtr.baseAddress,
+                        &sampleCount
+                    )
+                }
+            }
+        }
+        guard status == .success, sampleCount > 0 else { return nil }
+        let count = Int(sampleCount)
+        return SavedGammaTable(
+            sampleCount: sampleCount,
+            red: Array(red.prefix(count)),
+            green: Array(green.prefix(count)),
+            blue: Array(blue.prefix(count))
+        )
+    }
+}
