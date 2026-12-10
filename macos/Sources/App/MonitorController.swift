@@ -26,6 +26,10 @@ final class MonitorController: ObservableObject, Identifiable {
     @Published var volumeMax: Double = 100
     @Published var isMuted = false
     @Published var backlight: Double = 0
+    @Published var pictureMode: PictureMode?
+    @Published var rawPictureMode: Int?
+    @Published var isHdr = false
+    @Published var localDimming: LocalDimmingLevel?
 
     var online: Bool { selection.isOnline }
     var activeTransport: TransportKind? { selection.primary }
@@ -53,6 +57,9 @@ final class MonitorController: ObservableObject, Identifiable {
     private var confirmedBleVolume: Int?
     private var confirmedBleMuted = false
 
+    private var pictureHoldUntil = Date.distantPast
+    private var dimmingHoldUntil = Date.distantPast
+
     private var refreshTimer: Timer?
     private var lastAdbProbeAt = Date.distantPast
 
@@ -66,6 +73,10 @@ final class MonitorController: ObservableObject, Identifiable {
 
     var currentSourceName: String {
         SourceItem.all.first(where: { $0.id == currentSource })?.name ?? "未知"
+    }
+
+    var pictureControlsSummary: String {
+        DevicePicture.summaryText(mode: pictureMode, isHdr: isHdr, localDimming: localDimming)
     }
 
     var isVolumeBusy: Bool {
@@ -154,6 +165,12 @@ final class MonitorController: ObservableObject, Identifiable {
         volumeMax = 100
         backlight = 0
         isMuted = false
+        pictureMode = nil
+        rawPictureMode = nil
+        isHdr = false
+        localDimming = nil
+        pictureHoldUntil = .distantPast
+        dimmingHoldUntil = .distantPast
         confirmedBleVolume = nil
         confirmedBleMuted = false
         lastAdbProbeAt = .distantPast
@@ -368,23 +385,40 @@ final class MonitorController: ObservableObject, Identifiable {
         bleManager.send(monitorId: id, command: command) { [weak self] response in
             MainActor.assumeIsolated {
                 if let self, self.bluetoothHealth.online {
-                    switch response?.err {
-                    case "unsupported": self.bluetoothError = "显示器不支持此蓝牙操作"
-                    case "not_applied": self.bluetoothError = "显示器未应用 \(command.name.rawValue)"
-                    case nil: self.bluetoothError = response == nil ? "蓝牙指令未完成" : nil
-                    default: self.bluetoothError = "蓝牙指令失败（\(command.name.rawValue)）"
-                    }
+                    self.recordBleCommandError(response: response, commandName: command.name)
                 }
                 completion(response)
             }
         }
     }
 
+    private func recordBleCommandError(response: BleProtocol.Response?, commandName: BleProtocol.CommandName) {
+        switch response?.err {
+        case "unsupported":
+            bluetoothError = "显示器不支持此蓝牙操作"
+        case "not_applied":
+            bluetoothError = "显示器未应用 \(commandName.rawValue)"
+        case let err? where BleProtocol.isUnknownCommandError(err):
+            bluetoothError = "显示器蓝牙服务版本较旧，请升级蓝牙服务或启用无线 ADB"
+        case nil:
+            bluetoothError = response == nil ? "蓝牙指令未完成" : nil
+        default:
+            bluetoothError = "蓝牙指令失败（\(commandName.rawValue)）"
+        }
+    }
+
     private func refreshBleState(after commandError: String? = nil) {
         sendBle(.state) { [weak self] response in
+            guard let self else { return }
             if let response, response.ok {
-                self?.applyBleState(response)
-                self?.bluetoothError = commandError
+                self.applyBleState(response)
+                self.bluetoothError = commandError
+                // 连接未升级的旧版 BLE APK（STATE 无画面与控光字段）且配置了无线 ADB 时，自动用 ADB 补齐状态
+                if (response.pictureMode == nil || response.localDimming == nil),
+                   self.profile.hasAdb,
+                   (self.rawPictureMode == nil || self.localDimming == nil) {
+                    self.probeAndSyncAdb(forceFullSync: true, fillMissingPictureOnly: true)
+                }
             }
         }
     }
@@ -394,13 +428,29 @@ final class MonitorController: ObservableObject, Identifiable {
         if let muted = response?.muted { confirmedBleMuted = muted }
     }
 
+    private func applyPictureModeState(_ state: PictureModeState) {
+        rawPictureMode = state.rawValue
+        pictureMode = state.mode
+        isHdr = state.isHdr
+    }
+
     private func applyBleState(_ response: BleProtocol.Response) {
-        currentSource = response.source
+        if let src = response.source {
+            currentSource = src
+        }
         if let value = response.backlight, !isDraggingBacklight, Date() >= backlightHoldUntil {
             lastKnownBacklight = value
             backlight = Double(value)
         } else if lastKnownBacklight < 0 && !isDraggingBacklight {
             backlight = 0
+        }
+        if let rawPic = response.pictureMode, Date() >= pictureHoldUntil {
+            applyPictureModeState(PictureModeState(rawValue: rawPic))
+        }
+        if let rawDim = response.localDimming,
+           let level = LocalDimmingLevel(rawValue: rawDim),
+           Date() >= dimmingHoldUntil {
+            localDimming = level
         }
         recordBleAudio(response)
         if let value = response.volumeMax { volumeMax = Double(value) }
@@ -440,7 +490,7 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    private func probeAndSyncAdb(forceFullSync: Bool) {
+    private func probeAndSyncAdb(forceFullSync: Bool, fillMissingPictureOnly: Bool = false) {
         guard let address = profile.adb.normalizedAddress else { return }
         let needDeployJar = !jarReady
         let version = connectionVersion
@@ -463,20 +513,26 @@ final class MonitorController: ObservableObject, Identifiable {
             var source: Int?
             var polledVolume: (value: Int, max: Int)?
             var polledBacklight: Int?
+            var polledPicture: PictureModeState?
+            var polledDimming: LocalDimmingLevel?
             var deployed = false
 
             if probe.online && forceFullSync {
-                source = Int(Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? "")
-                polledVolume = DeviceVolume.query(address: address)
-                polledBacklight = Int(Adb.shell("settings get global picture_backlight", address: address) ?? "")
+                if !fillMissingPictureOnly {
+                    source = Int(Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? "")
+                    polledVolume = DeviceVolume.query(address: address)
+                    polledBacklight = Int(Adb.shell("settings get global picture_backlight", address: address) ?? "")
+                }
                 if needDeployJar {
                     deployed = true
                     _ = Mtk.deployJar(address: address)
                     _ = VolDirect.deployJar(address: address)
-                    if let real = Mtk.readBacklight(address: address) {
+                    if !fillMissingPictureOnly, let real = Mtk.readBacklight(address: address) {
                         polledBacklight = real
                     }
                 }
+                polledPicture = DevicePicture.readPictureMode(address: address)
+                polledDimming = DevicePicture.readLocalDimming(address: address)
             }
 
             Task { @MainActor [weak self] in
@@ -492,9 +548,23 @@ final class MonitorController: ObservableObject, Identifiable {
                 if deployed {
                     self.jarReady = true
                 }
-                // 仅当 ADB 是当前主通道或当前尚无有效状态时回写 UI，避免覆盖刚通过低延迟蓝牙写入的值
-                let shouldApplyState = self.selection.primary == .adb || self.currentSource == nil
-                guard forceFullSync && shouldApplyState else { return }
+                guard forceFullSync else { return }
+
+                // 连接旧版 BLE APK 时允许由 ADB 单独补齐缺失的画面模式与精密控光状态
+                if fillMissingPictureOnly || self.rawPictureMode == nil {
+                    if let polledPicture, Date() >= self.pictureHoldUntil {
+                        self.applyPictureModeState(polledPicture)
+                    }
+                }
+                if fillMissingPictureOnly || self.localDimming == nil {
+                    if let polledDimming, Date() >= self.dimmingHoldUntil {
+                        self.localDimming = polledDimming
+                    }
+                }
+
+                // 仅当 ADB 是当前主通道或当前尚无有效状态时回写全部 UI，避免覆盖刚通过低延迟蓝牙写入的值
+                let shouldApplyState = !fillMissingPictureOnly && (self.selection.primary == .adb || self.currentSource == nil)
+                guard shouldApplyState else { return }
 
                 if let source {
                     self.currentSource = source
@@ -502,6 +572,12 @@ final class MonitorController: ObservableObject, Identifiable {
                 if let polledBacklight, Date() >= self.backlightHoldUntil {
                     self.backlight = Double(polledBacklight)
                     self.lastKnownBacklight = polledBacklight
+                }
+                if let polledPicture, Date() >= self.pictureHoldUntil {
+                    self.applyPictureModeState(polledPicture)
+                }
+                if let polledDimming, Date() >= self.dimmingHoldUntil {
+                    self.localDimming = polledDimming
                 }
                 if let polledVolume {
                     self.volumeMax = Double(polledVolume.max)
@@ -563,10 +639,18 @@ final class MonitorController: ObservableObject, Identifiable {
             Thread.sleep(forTimeInterval: 1.0)
             let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? ""
             let updatedSource = Int(raw) ?? sourceId
+            let updatedPicture = DevicePicture.readPictureMode(address: address, allowMtkFallback: false)
+            let updatedDimming = DevicePicture.readLocalDimming(address: address, preferMtk: false)
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
                 self.adbHealth.latencyMs = probe.latencyMs
                 self.currentSource = updatedSource
+                if let updatedPicture, Date() >= self.pictureHoldUntil {
+                    self.applyPictureModeState(updatedPicture)
+                }
+                if let updatedDimming, Date() >= self.dimmingHoldUntil {
+                    self.localDimming = updatedDimming
+                }
                 self.recomputeRouting()
             }
         }
@@ -829,6 +913,176 @@ final class MonitorController: ObservableObject, Identifiable {
             Mtk.refreshPQ(address: address)
             _ = Adb.shell("settings put global picture_backlight \(predicted)", address: address)
             _ = Adb.shell("settings put global xiaomi_picture_backlight \(predicted)", address: address)
+        }
+    }
+
+    // MARK: - 画面模式与 MiniLED 精密控光（双通道 + 旧版 BLE APK 自动回退无线 ADB）
+
+    func setPictureMode(_ mode: PictureMode) {
+        guard let primary = selection.primary else { return }
+        let targetRaw = mode.targetRawValue(isHdr: isHdr)
+        pictureMode = mode
+        rawPictureMode = targetRaw
+        pictureHoldUntil = Date().addingTimeInterval(2.0)
+        // 切换画面模式会联动加载该模式对应的背光与控光参数，释放旧保持窗口以同步最新值
+        backlightHoldUntil = .distantPast
+        dimmingHoldUntil = .distantPast
+
+        switch primary {
+        case .bluetooth:
+            let command = BleProtocol.Command.picmode(targetRaw)
+            bleManager.send(monitorId: id, command: command) { [weak self] response in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let response, response.ok {
+                        self.bluetoothError = nil
+                        self.pictureHoldUntil = .distantPast
+                        self.applyBleState(response)
+                        // 主动触发一次完整状态刷新，同步新模式下的最新背光与控光档位
+                        self.refreshBleState()
+                        return
+                    }
+                    switch TransportRouter.decideBleFallback(response: response, adb: self.adbHealth) {
+                    case .fallbackViaAdbKeepingBle:
+                        self.bluetoothError = nil
+                        self.setPictureModeViaAdb(mode, allowBleFallback: false)
+                    case .failoverToAdb:
+                        self.markPrimaryFailed(.bluetooth)
+                        self.setPictureModeViaAdb(mode, allowBleFallback: false)
+                    case .none:
+                        if BleProtocol.isUnknownCommandError(response?.err), self.profile.hasAdb {
+                            self.bluetoothError = nil
+                            self.setPictureModeViaAdb(mode, allowBleFallback: false)
+                        } else {
+                            self.recordBleCommandError(response: response, commandName: command.name)
+                            self.refreshBleState(after: self.bluetoothError)
+                        }
+                    }
+                }
+            }
+        case .adb:
+            setPictureModeViaAdb(mode, allowBleFallback: bluetoothHealth.online)
+        }
+    }
+
+    private func setPictureModeViaAdb(_ mode: PictureMode, allowBleFallback: Bool) {
+        guard let address = profile.adb.normalizedAddress else { return }
+        let version = connectionVersion
+        let cachedHdr = isHdr
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let probe = Adb.probe(address: address)
+            guard probe.online else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionVersion == version else { return }
+                    self.markPrimaryFailed(.adb)
+                    if allowBleFallback && self.bluetoothHealth.online {
+                        self.setPictureMode(mode)
+                    }
+                }
+                return
+            }
+            let liveHdr = DevicePicture.readPictureMode(address: address, allowMtkFallback: false)?.isHdr ?? cachedHdr
+            let writtenRaw = DevicePicture.setPictureMode(mode, isHdr: liveHdr, address: address)
+            // 等待画质服务加载新模式的背光与精密控光档位后回读同步
+            Thread.sleep(forTimeInterval: 0.3)
+            let updatedPic = DevicePicture.readPictureMode(address: address)
+                ?? PictureModeState(rawValue: writtenRaw)
+            let updatedBacklight = Int(Adb.shell("settings get global picture_backlight", address: address) ?? "")
+            let updatedDimming = DevicePicture.readLocalDimming(address: address)
+
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionVersion == version else { return }
+                self.adbHealth.online = true
+                self.adbHealth.latencyMs = probe.latencyMs
+                self.pictureHoldUntil = .distantPast
+                self.applyPictureModeState(updatedPic)
+                if let updatedBacklight, (1...100).contains(updatedBacklight), !self.isDraggingBacklight {
+                    self.lastKnownBacklight = updatedBacklight
+                    self.backlight = Double(updatedBacklight)
+                }
+                if let updatedDimming {
+                    self.localDimming = updatedDimming
+                }
+                self.recomputeRouting()
+            }
+        }
+    }
+
+    func setLocalDimming(_ level: LocalDimmingLevel) {
+        guard let primary = selection.primary else { return }
+        localDimming = level
+        dimmingHoldUntil = Date().addingTimeInterval(2.0)
+
+        switch primary {
+        case .bluetooth:
+            let command = BleProtocol.Command.dimming(level.rawValue)
+            bleManager.send(monitorId: id, command: command) { [weak self] response in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let response, response.ok {
+                        self.bluetoothError = nil
+                        if let rawDim = response.localDimming,
+                           let confirmed = LocalDimmingLevel(rawValue: rawDim) {
+                            self.localDimming = confirmed
+                        }
+                        return
+                    }
+                    switch TransportRouter.decideBleFallback(response: response, adb: self.adbHealth) {
+                    case .fallbackViaAdbKeepingBle:
+                        self.bluetoothError = nil
+                        self.setLocalDimmingViaAdb(level, allowBleFallback: false)
+                    case .failoverToAdb:
+                        self.markPrimaryFailed(.bluetooth)
+                        self.setLocalDimmingViaAdb(level, allowBleFallback: false)
+                    case .none:
+                        if BleProtocol.isUnknownCommandError(response?.err), self.profile.hasAdb {
+                            self.bluetoothError = nil
+                            self.setLocalDimmingViaAdb(level, allowBleFallback: false)
+                        } else {
+                            self.recordBleCommandError(response: response, commandName: command.name)
+                            self.refreshBleState(after: self.bluetoothError)
+                        }
+                    }
+                }
+            }
+        case .adb:
+            setLocalDimmingViaAdb(level, allowBleFallback: bluetoothHealth.online)
+        }
+    }
+
+    private func setLocalDimmingViaAdb(_ level: LocalDimmingLevel, allowBleFallback: Bool) {
+        guard let address = profile.adb.normalizedAddress else { return }
+        let version = connectionVersion
+        let needDeployJar = !jarReady
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let probe = Adb.probe(address: address)
+            guard probe.online else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionVersion == version else { return }
+                    self.markPrimaryFailed(.adb)
+                    if allowBleFallback && self.bluetoothHealth.online {
+                        self.setLocalDimming(level)
+                    }
+                }
+                return
+            }
+            if needDeployJar {
+                _ = Mtk.deployJar(address: address)
+            }
+            DevicePicture.setLocalDimming(level, address: address)
+            let verified = DevicePicture.readLocalDimming(address: address) ?? level
+
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionVersion == version else { return }
+                if needDeployJar {
+                    self.jarReady = true
+                }
+                self.adbHealth.online = true
+                self.adbHealth.latencyMs = probe.latencyMs
+                self.localDimming = verified
+                self.dimmingHoldUntil = Date().addingTimeInterval(1.0)
+                self.recomputeRouting()
+            }
         }
     }
 }

@@ -663,6 +663,28 @@ public final class BleControlService extends Service {
                         error = "invalid_argument";
                     }
                     break;
+                case "PICMODE":
+                    int targetMode = parsePictureMode(argument);
+                    if (targetMode >= 0) {
+                        error = monitor.setPictureMode(targetMode);
+                        if (error == null) {
+                            monitor.addState(state);
+                        }
+                    } else {
+                        error = "invalid_argument";
+                    }
+                    break;
+                case "DIMMING":
+                    int dimming = integer(argument);
+                    if (dimming >= 0 && dimming <= 3) {
+                        error = monitor.setLocalDimming(dimming);
+                        if (error == null) {
+                            state.put("localDimming", dimming);
+                        }
+                    } else {
+                        error = "invalid_argument";
+                    }
+                    break;
                 default:
                     error = "unknown_command";
             }
@@ -671,6 +693,14 @@ public final class BleControlService extends Service {
             error = "unavailable";
         }
         return reply(command, error, state);
+    }
+
+    private int parsePictureMode(byte[] bytes) {
+        if (bytes.length == 0) return -1;
+        int raw = integer(bytes);
+        if (MonitorController.isValidTargetPictureMode(raw)) return raw;
+        String group = new String(bytes, StandardCharsets.UTF_8);
+        return monitor.resolveTargetPictureMode(group);
     }
 
     private static int integer(byte[] bytes) {

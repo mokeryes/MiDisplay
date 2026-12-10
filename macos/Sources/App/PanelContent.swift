@@ -383,6 +383,8 @@ private struct MonitorPanelBody: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("MonitorSwitch.expandPictureControls") private var expandPictureControls = false
     @State private var sliderValue: Double = 0
     @State private var dragging = false
     @State private var backlightSlider: Double = 1
@@ -553,6 +555,151 @@ private struct MonitorPanelBody: View {
                     }
                 }
             }
+
+            // 卡片 3：画面与控光（默认收起，展开后为单色墨黑胶囊分段选择器）
+            pictureAndDimmingCard(p)
+        }
+    }
+
+    private func pictureAndDimmingCard(_ p: DS.Palette) -> some View {
+        let summary = controller.online ? controller.pictureControlsSummary : ""
+
+        return AirCard {
+            VStack(alignment: .leading, spacing: 11) {
+                Button {
+                    if reduceMotion {
+                        expandPictureControls.toggle()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            expandPictureControls.toggle()
+                        }
+                    }
+                } label: {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("画面与控光")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+
+                        Spacer(minLength: 6)
+
+                        if !summary.isEmpty {
+                            Text(summary)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                        }
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(p.titanium2)
+                            .rotationEffect(.degrees(expandPictureControls ? 90 : 0))
+                            .frame(width: 14, height: 14)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("画面与控光")
+                .accessibilityValue(
+                    [expandPictureControls ? "已展开" : "已收起", summary]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "，")
+                )
+
+                if expandPictureControls {
+                    Rectangle()
+                        .fill(p.hairline)
+                        .frame(height: 0.5)
+
+                    VStack(alignment: .leading, spacing: 11) {
+                        // 第 1 行：画面模式（标准 / 游戏 / 电影）+ HDR 徽标
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .center, spacing: 6) {
+                                Text("画面模式")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(p.titanium)
+
+                                if controller.online && controller.isHdr {
+                                    Text("HDR")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .tracking(0.4)
+                                        .foregroundStyle(p.ink)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background {
+                                            Capsule()
+                                                .fill(p.tile)
+                                        }
+                                        .overlay {
+                                            Capsule()
+                                                .strokeBorder(p.hairline, lineWidth: 0.75)
+                                        }
+                                        .accessibilityLabel("当前处于 HDR 信号模式")
+                                }
+                            }
+
+                            HStack(spacing: 4) {
+                                ForEach(PictureMode.allCases) { mode in
+                                    PictureCapsuleOptionButton(
+                                        title: mode.label,
+                                        selected: controller.online && controller.pictureMode == mode,
+                                        isEnabled: controller.online,
+                                        accessibilityGroup: "画面模式"
+                                    ) {
+                                        controller.setPictureMode(mode)
+                                    }
+                                }
+                            }
+                            .padding(3)
+                            .background {
+                                Capsule()
+                                    .fill(p.tile)
+                            }
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(p.hairline, lineWidth: 0.5)
+                            }
+                        }
+
+                        // 第 2 行：精密控光（关 / 低 / 中 / 高）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("精密控光")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(p.titanium)
+
+                            HStack(spacing: 4) {
+                                ForEach(LocalDimmingLevel.allCases) { level in
+                                    PictureCapsuleOptionButton(
+                                        title: level.label,
+                                        selected: controller.online && controller.localDimming == level,
+                                        isEnabled: controller.online,
+                                        accessibilityGroup: "精密控光"
+                                    ) {
+                                        controller.setLocalDimming(level)
+                                    }
+                                }
+                            }
+                            .padding(3)
+                            .background {
+                                Capsule()
+                                    .fill(p.tile)
+                            }
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(p.hairline, lineWidth: 0.5)
+                            }
+                        }
+
+                        if controller.online,
+                           controller.activeTransport == .bluetooth,
+                           let bleError = controller.bluetoothError {
+                            Label(bleError, systemImage: "info.circle")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.titanium)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -642,5 +789,50 @@ private struct SourceTileButton: View {
         .accessibilityLabel("信号源 \(item.name)")
         .accessibilityValue(selected ? "当前信号源" : "")
         .help("切换至 \(item.name)")
+    }
+}
+
+private struct PictureCapsuleOptionButton: View {
+    let title: String
+    let selected: Bool
+    let isEnabled: Bool
+    let accessibilityGroup: String
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(
+                    selected
+                        ? p.inkCapsuleText
+                        : (isEnabled ? (hovering ? p.ink : p.titanium) : p.titanium2)
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(p.inkCapsuleFill)
+                    } else if hovering && isEnabled {
+                        Capsule()
+                            .fill(p.tileHover)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .onHover { hovering = $0 && isEnabled }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel("\(accessibilityGroup) \(title)")
+        .accessibilityValue(selected ? "已选中" : "")
     }
 }

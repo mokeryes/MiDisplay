@@ -7,6 +7,13 @@ enum BleProtocol {
 
     /// 显示器端 AUTH 防爆破锁定期间返回的错误码（与 BleControlService.java 保持一致）
     static let rateLimitedError = "rate_limited"
+    /// 旧版显示器端 APK 收到未实现的新增指令时返回的错误码集合
+    static let unknownCommandErrors: Set<String> = ["unknown_command", "unknown_cmd"]
+
+    static func isUnknownCommandError(_ errorCode: String?) -> Bool {
+        guard let errorCode else { return false }
+        return unknownCommandErrors.contains(errorCode)
+    }
 
     /// 解析 BLE Scan Response 中 4 字节设备短 ID（返回 8 位大写十六进制）
     static func decodeDeviceId(_ data: Data) -> String? {
@@ -21,12 +28,24 @@ enum BleProtocol {
         case volume = "VOLUME"
         case mute = "MUTE"
         case backlight = "BACKLIGHT"
+        case picmode = "PICMODE"
+        case dimming = "DIMMING"
         case ping = "PING"
     }
 
     enum Command {
         case auth(String)
-        case state, source(Int), volume(Int), mute, backlight(Int), ping
+        case state, source(Int), volume(Int), mute, backlight(Int)
+        case picmode(Int), dimming(Int)
+        case ping
+
+        static func pictureMode(_ mode: PictureMode, isHdr: Bool) -> Self {
+            .picmode(mode.targetRawValue(isHdr: isHdr))
+        }
+
+        static func localDimming(_ level: LocalDimmingLevel) -> Self {
+            .dimming(level.rawValue)
+        }
 
         var name: CommandName {
             switch self {
@@ -36,6 +55,8 @@ enum BleProtocol {
             case .volume: return .volume
             case .mute: return .mute
             case .backlight: return .backlight
+            case .picmode: return .picmode
+            case .dimming: return .dimming
             case .ping: return .ping
             }
         }
@@ -57,6 +78,12 @@ enum BleProtocol {
             case .backlight(let value):
                 guard (1...100).contains(value) else { throw ProtocolError.invalidCommand }
                 argument = String(value)
+            case .picmode(let rawValue):
+                guard PictureMode.isValidTargetRawValue(rawValue) else { throw ProtocolError.invalidCommand }
+                argument = String(rawValue)
+            case .dimming(let level):
+                guard LocalDimmingLevel(rawValue: level) != nil else { throw ProtocolError.invalidCommand }
+                argument = String(level)
             case .state, .mute, .ping:
                 argument = nil
             }
@@ -82,6 +109,43 @@ enum BleProtocol {
         let volumeMax: Int?
         let muted: Bool?
         let backlight: Int?
+        let pictureMode: Int?
+        let localDimming: Int?
+
+        var resolvedPictureMode: PictureMode? {
+            pictureMode.flatMap(PictureMode.from(rawValue:))
+        }
+
+        var isHdr: Bool? {
+            pictureMode.map(PictureMode.isHdr(rawValue:))
+        }
+
+        var resolvedLocalDimming: LocalDimmingLevel? {
+            localDimming.flatMap(LocalDimmingLevel.init(rawValue:))
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case ok, cmd, err, deviceId, source, volume, volumeMax, muted, backlight
+            case pictureMode, pic
+            case localDimming, ld
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.ok = try c.decode(Bool.self, forKey: .ok)
+            self.cmd = try c.decode(CommandName.self, forKey: .cmd)
+            self.err = try c.decodeIfPresent(String.self, forKey: .err)
+            self.deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
+            self.source = try c.decodeIfPresent(Int.self, forKey: .source)
+            self.volume = try c.decodeIfPresent(Int.self, forKey: .volume)
+            self.volumeMax = try c.decodeIfPresent(Int.self, forKey: .volumeMax)
+            self.muted = try c.decodeIfPresent(Bool.self, forKey: .muted)
+            self.backlight = try c.decodeIfPresent(Int.self, forKey: .backlight)
+            self.pictureMode = try c.decodeIfPresent(Int.self, forKey: .pictureMode)
+                ?? (try c.decodeIfPresent(Int.self, forKey: .pic))
+            self.localDimming = try c.decodeIfPresent(Int.self, forKey: .localDimming)
+                ?? (try c.decodeIfPresent(Int.self, forKey: .ld))
+        }
 
         static func decode(_ line: Data) throws -> Self {
             let response = try JSONDecoder().decode(Self.self, from: line)
@@ -90,7 +154,9 @@ enum BleProtocol {
                   response.source.map({ value in SourceItem.all.contains { $0.id == value } }) ?? true,
                   response.volume.map({ (0...100).contains($0) }) ?? true,
                   response.volumeMax.map({ $0 == 100 }) ?? true,
-                  response.backlight.map({ (1...100).contains($0) }) ?? true
+                  response.backlight.map({ (1...100).contains($0) }) ?? true,
+                  response.pictureMode.map({ (0...999).contains($0) }) ?? true,
+                  response.localDimming.map({ LocalDimmingLevel(rawValue: $0) != nil }) ?? true
             else { throw ProtocolError.invalidResponse }
             return response
         }
