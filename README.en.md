@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-Control your **Redmi G Pro 27U monitor** right from your computer: switch inputs, adjust backlight and volume without reaching behind the monitor or looking for the remote.
+Control your **Redmi G Pro 27U monitor** (2025 & 2026) right from your computer: switch inputs, adjust backlight and volume without reaching behind the monitor or looking for the remote.
 
 <p align="center">
   <img src="screenshot-macos.png" alt="MonitorSwitch control panel" width="400">

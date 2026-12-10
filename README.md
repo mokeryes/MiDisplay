@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.en.md)
 
-在电脑上直接控制 **Redmi 显示器 G Pro 27U**：切换信号源、调节背光与音量，不用再摸显示器背后的按键或找遥控器。
+在电脑上直接控制 **Redmi 显示器 G Pro 27U**（2025 / 2026 款）：切换信号源、调节背光与音量，不用再摸显示器背后的按键或找遥控器。
 
 <p align="center">
   <img src="screenshot-macos.png" alt="MonitorSwitch 控制面板" width="400">

@@ -90,7 +90,7 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 | 显示器型号 | 兼容状态 |
 |---|---|
 | Redmi G Pro 27U **2025 款**（XMI27B3 / MiTV-MFFU1，出厂 HyperOS 2） | ✅ 已实测 |
-| Redmi G Pro 27U **2026 款**（XMI3009，出厂 HyperOS 3） | 🔶 理论可用（底层命令集源自已在该机型验证通过的 [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)，如有差异欢迎提 Issue） |
+| Redmi G Pro 27U **2026 款**（XMI3009，出厂 HyperOS 3） | ✅ 已实测 |
 
 ---
 
