@@ -16,6 +16,8 @@ final class AppState: ObservableObject {
     @Published var bleCentralStatus: BleStatus = .waiting
     @Published var isScanningBle = false
     @Published var discoveredAdbDevices: [String] = []
+    @Published var isScanningLan = false
+    @Published var lanDiscoveredAddresses: [String] = []
     @Published var systemDisplays: [SystemDisplayInfo] = []
     @Published var displayPowerError: String?
 
@@ -388,6 +390,19 @@ final class AppState: ObservableObject {
             let devices = Adb.connectedDevices()
             Task { @MainActor [weak self] in
                 self?.discoveredAdbDevices = devices
+            }
+        }
+    }
+
+    func scanLanForAdbMonitors() {
+        guard !isScanningLan else { return }
+        isScanningLan = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let found = LanScanner.scanAdbMonitors()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lanDiscoveredAddresses = found
+                self.isScanningLan = false
             }
         }
     }

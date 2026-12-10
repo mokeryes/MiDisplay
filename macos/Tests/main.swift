@@ -769,6 +769,7 @@ runTest("软关闭屏幕记录落盘：重启后可读回，恢复后清空，�
 }
 
 runPictureDimmingTests()
+runLanScannerTests()
 
 print("")
 if failedTests == 0 {
