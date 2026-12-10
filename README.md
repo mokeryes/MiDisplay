@@ -45,7 +45,7 @@ macOS 上两种方式可以同时开启，应用会自动选用更快的一种�
 
 ## 快速开始
 
-所有安装包都在 [Releases 页面](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载。
+所有安装包都在 [Releases 页面](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载。
 
 ### macOS · 蓝牙模式（推荐）
 
@@ -89,7 +89,7 @@ macOS 上两种方式可以同时开启，应用会自动选用更快的一种�
 如果你在用 Claude Code、Codex 之类的 AI 编程助手，可以让它完成安装和配置。先在显示器上打开 ADB 调试，然后把下面这段话发给它：
 
 ```text
-请按照 https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
+请按照 https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
 帮我安装并配置 MonitorSwitch。我的显示器 IP 是 <显示器 IP>。
 ```
 

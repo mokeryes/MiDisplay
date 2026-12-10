@@ -31,7 +31,7 @@ Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP 
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe`，按向导安装即可。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\MonitorSwitch`，无需管理员权限；可通过开始菜单打开，在 Windows「已安装的应用」中卸载。
+从 [GitHub Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe`，按向导安装即可。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\MonitorSwitch`，无需管理员权限；可通过开始菜单打开，在 Windows「已安装的应用」中卸载。
 
 便携版为 `MonitorSwitch-*-Windows-x64.zip`，解压后运行 `MonitorSwitch.exe`。安装包和便携包均附带 Windows App SDK 与 Visual C++ 运行库，不需要另装这两个运行库。ADB 仍需单独安装。
 

@@ -20,7 +20,7 @@
 
 ### macOS
 
-从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-macOS.zip`，解压后将 `MonitorSwitch.app` 拖入「应用程序」文件夹。发布页同时提供 SHA-256 校验文件。
+从 [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-macOS.zip`，解压后将 `MonitorSwitch.app` 拖入「应用程序」文件夹。发布页同时提供 SHA-256 校验文件。
 
 从源码构建与测试：
 
@@ -36,7 +36,7 @@ macOS 版本号由根目录的 `VERSION.txt` 管理。推送 `macos-v1.3.1` 这�
 
 ### 显示器端蓝牙 APK（Android）
 
-推荐直接从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitchBLE-*.apk`，使用 U 盘、文件管理器或任意电视安装工具安装到显示器。
+推荐直接从 [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitchBLE-*.apk`，使用 U 盘、文件管理器或任意电视安装工具安装到显示器。
 
 从源码构建与（可选）ADB 一键安装：
 
@@ -47,7 +47,7 @@ macOS 版本号由根目录的 `VERSION.txt` 管理。推送 `macos-v1.3.1` 这�
 
 ### Windows
 
-从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 安装。安装程序按当前用户安装，创建开始菜单入口，并支持卸载；无需管理员权限。也可下载 `Windows-x64.zip`，解压后运行 `MonitorSwitch.exe`。
+从 [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 安装。安装程序按当前用户安装，创建开始菜单入口，并支持卸载；无需管理员权限。也可下载 `Windows-x64.zip`，解压后运行 `MonitorSwitch.exe`。
 
 安装包和便携包均包含 Windows App SDK 与 Visual C++ 运行库。ADB 仍需单独安装（见「要求」）。
 

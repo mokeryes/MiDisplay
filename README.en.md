@@ -47,7 +47,7 @@ On macOS you can enable both. The app uses whichever is faster and keeps the oth
 
 ## Quick start
 
-All downloads are on the [Releases page](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases).
+All downloads are on the [Releases page](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases).
 
 ### macOS · Bluetooth mode (recommended)
 
@@ -91,7 +91,7 @@ The app installs the Bluetooth service on the monitor and pairs with it automati
 If you use an AI coding assistant such as Claude Code or Codex, it can do the installation and setup. Turn on ADB debugging on the monitor first, then send it this:
 
 ```text
-Follow https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
+Follow https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
 to install and set up MonitorSwitch for me. My monitor's IP is <MONITOR IP>.
 ```
 
