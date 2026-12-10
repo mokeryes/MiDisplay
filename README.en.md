@@ -1,50 +1,100 @@
-# MiDisplay
+<div align="center">
+  <img src="Assets/Logo.png" alt="MiDisplay Logo" width="120" height="120">
+  <h1>MiDisplay</h1>
+  <p>
+    A desktop control center crafted for the <strong>Redmi Display G Pro 27U</strong> —<br>
+    Switch input sources, adjust backlight &amp; volume, and toggle picture modes &amp; MiniLED local dimming right from your computer, without reaching for the rear joystick or remote.
+  </p>
 
-[简体中文](README.md) | **English**
+  <p>
+    <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/github/v/release/mokeryes/MiDisplay?style=flat-square&color=FF6900" alt="Latest Release"></a>
+    <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/badge/macOS-13%2B%20Universal-0066FF?style=flat-square&logo=apple" alt="macOS 13+ Universal"></a>
+    <a href="https://github.com/mokeryes/MiDisplay/releases"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square&logo=windows" alt="Windows 10/11 x64"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/mokeryes/MiDisplay?style=flat-square" alt="License"></a>
+  </p>
 
-Control your **Redmi G Pro 27U monitor** (2025 & 2026) right from your computer: switch inputs, adjust backlight with real-time step dimming and volume, and toggle picture modes and MiniLED local dimming without reaching behind the monitor or looking for the remote.
+  <p>
+    <a href="README.md">简体中文</a> | <strong>English</strong>
+  </p>
 
-<p align="center">
-  <img src="screenshot-macos.png" alt="MiDisplay control panel" width="400">
-</p>
+  <br>
 
-> The app UI is in Simplified Chinese. Matching Chinese labels are shown in parentheses below.
+  <img src="screenshot-macos.png" alt="MiDisplay Control Panel" width="380">
+</div>
 
-## Getting Started
+---
 
-### 1. Enable Developer Mode on the monitor
+> The app UI is currently in Simplified Chinese. Matching Chinese labels are included in parentheses below for easy reference.
 
-1. Using the monitor remote, open **Settings → About** (设置 → 关于), highlight **Product Model** (产品型号), and press the OK button **5–7 times** until "You are now a developer" (您已处于开发者模式) appears.
-2. Go back to **Settings → Account & Security** (设置 → 账号与安全) and set **ADB debugging** (ADB 调试) to **Allow** (允许).
-3. Make sure the monitor and your computer are connected to the same local network.
+## ✨ Highlights
 
-### 2. Download and install
+- **One-Click Input Switching**: Instantly switch between `DP` / `HDMI 1` / `HDMI 2` / `USB-C`, with multi-monitor synchronized switching and customizable global hotkeys.
+- **Native Keyboard Brightness & Volume Keys**: Press your keyboard's brightness and volume keys for real-time step adjustments of monitor backlight and speakers. **Silently hides the monitor's built-in full-screen volume OSD by default** (can be re-enabled in Settings).
+- **Picture Modes & MiniLED Local Dimming**: Switch between Standard / Game / Movie picture modes and MiniLED local dimming levels (Off / Low / Medium / High) directly from the panel.
+- **Native Multi-Monitor & Orientation Support**: Shortcuts automatically target whichever monitor your mouse cursor is on. Includes visual physical display selection, one-click **`⇄ 互换对应` (Swap Mapping)** in the main panel, and monitor icons that adapt to portrait/landscape rotation.
+- **Dual-Channel Bluetooth + Wi-Fi Failover**: The macOS app pre-bundles `adb` and the companion monitor service APK—no CLI tools required. One-click pairing with automatic preference for the lower-latency channel.
 
-1. Download the latest `MiDisplay-*-macOS.zip` from [Releases](https://github.com/mokeryes/MiDisplay/releases), unzip it, drag `MiDisplay.app` into **Applications**, and open it (`adb` and the companion APK are pre-bundled—no terminal commands required; existing MonitorSwitch settings migrate automatically).
-2. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom.
+## 🖥️ Supported Devices & Platforms
+
+| Monitor Model | Status |
+|---|---|
+| **Redmi Display G Pro 27U** (2025 · 160Hz) | ✅ Verified |
+| **Redmi Display G Pro 27U** (2026 · 144Hz) | ✅ Verified |
+
+- **macOS**: `macOS 13.0+` (Apple Silicon & Intel Universal)
+- **Windows**: `Windows 10 1809+ / Windows 11` (x64)
+
+## ⚠️ Before You Begin
+
+> [!IMPORTANT]
+> **Local Network Requirement**: Keep **your monitor and Mac (or PC) on the same local network** (connected to the same router or Wi-Fi network, with Guest Network and AP Isolation disabled) so LAN discovery, Wireless ADB, and one-click Bluetooth service deployment work properly.
+
+### Required macOS Permissions
+
+On first launch, the onboarding wizard guides you through granting all three permissions below. If you miss a prompt, you can enable them anytime under **System Settings → Privacy & Security**:
+
+| Permission | Purpose |
+|---|---|
+| **Local Network** | Discover and connect to monitors on the same LAN (for Wireless ADB control and one-click Bluetooth service setup). |
+| **Bluetooth** | Communicate with and control the monitor over Bluetooth Low Energy (BLE). |
+| **Accessibility** | Capture native keyboard brightness/volume keys and detect which screen your cursor is on to control the right monitor. |
+
+> [!NOTE]
+> **Wireless Control Latency Notice**: Because MiDisplay controls your monitor wirelessly over **Wi-Fi (LAN ADB) or Bluetooth (BLE)** rather than a direct video cable connection, **some wireless communication and hardware response latency is inherent** when adjusting brightness/volume or switching inputs and modes. This is normal behavior—please be aware of and comfortable with this before use.
+
+## 🚀 Quick Start
+
+### 1. Enable Developer Mode & ADB Debugging on the Monitor
+
+1. Using the monitor remote, go to **Settings → About** (设置 → 关于), highlight **Product Model** (产品型号), and press OK **5–7 times** until "You are now a developer" (您已处于开发者模式) appears.
+2. Return to **Settings → Account & Security** (设置 → 账号与安全) and set **ADB debugging** (ADB 调试) to **Allow** (允许).
+3. Make sure your monitor and computer are on the **same local network** (same router/Wi-Fi, without AP Isolation).
+
+### 2. Download & Install
+
+1. Download the latest `MiDisplay-*-macOS.zip` from [Releases](https://github.com/mokeryes/MiDisplay/releases), unzip it, drag `MiDisplay.app` into **Applications**, and open it (`adb` and the companion APK are pre-bundled—no terminal tools needed; settings from older versions migrate automatically).
+2. If macOS blocks the first launch with an unverified developer warning, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom.
 
 <details>
 <summary>Windows installation steps</summary>
 
-1. If using Wireless ADB or one-click Bluetooth setup, install `adb` (`winget install Google.PlatformTools` or [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)).
-2. Download and run `MiDisplay-*-Windows-x64-Setup.exe` from [Releases](https://github.com/mokeryes/MiDisplay/releases).
-3. Open Settings to connect via Bluetooth (BLE) or Wireless ADB; choose **Always allow** (始终允许) on the monitor when prompted.
+1. To use Wireless ADB or one-click Bluetooth setup, install `adb` first (`winget install Google.PlatformTools` or download [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)).
+2. Download and run `MiDisplay-*-Windows-x64-Setup.exe` from [Releases](https://github.com/mokeryes/MiDisplay/releases) (a portable `MiDisplay-*-Windows-x64.zip` is also available).
+3. Open Settings to connect via Wireless ADB or Bluetooth (BLE); choose **Always allow** (始终允许) on the monitor when prompted. See [Windows Documentation](windows/README.md) for details.
 
 </details>
 
-### 3. Configure the monitor via ADB
+### 3. Grant Permissions & Pair in One Click
 
-1. On first launch, MiDisplay guides you through Local Network, Bluetooth, and Accessibility permissions in one place and automatically scans your LAN—click the discovered **monitor IP** (or type it manually).
-2. Click **Enable Bluetooth via ADB** (通过 ADB 一键启用蓝牙).
-3. When the authorization prompt appears on the monitor, select **Always allow** (始终允许) with the remote; click **Allow** on macOS permission prompts.
-4. Once automatic pairing and saving complete, click **Finish Setup** (完成设置).
-
-From now on, MiDisplay controls the monitor over low-latency Bluetooth—you can even turn off Wi-Fi on the monitor.
+1. On first launch, follow the onboarding guide to grant **Local Network**, **Bluetooth**, and **Accessibility** permissions.
+2. Select your auto-discovered **monitor IP** from the list (or enter it manually), then click **Enable Bluetooth via ADB** (通过 ADB 一键启用蓝牙).
+3. When the debugging authorization dialog appears on the monitor, select **Always allow** (始终允许) with the remote. Once pairing completes and saves, click **Finish Setup** (完成设置).
+4. If you have multiple G Pro 27U monitors connected, simply click the corresponding **landscape/portrait physical screen card** during setup to bind each monitor.
 
 <details>
-<summary>Want an AI coding agent to handle steps 2 & 3 for you?</summary>
+<summary>Want an AI coding agent to handle steps 2 &amp; 3 for you?</summary>
 
-After finishing step 1, send this to Claude Code, Codex, or another coding agent:
+After finishing step 1, send this prompt to Claude Code, Codex, or another coding agent:
 
 ```text
 Follow https://github.com/mokeryes/MiDisplay/blob/main/docs/AGENT-SETUP.md
@@ -53,20 +103,33 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
 
 </details>
 
-## Everyday Use
+## 📖 Everyday Use
 
-| Goal | How |
+| Action | How |
 |---|---|
-| Open control panel | Click the MiDisplay icon in the macOS menu bar (or Windows system tray) |
-| Switch input source (with multi-monitor sync) | Click `DP` / `HDMI 1` / `HDMI 2` / `USB-C` (enable **多屏同步** to switch all monitors together) |
-| Real-time step dimming & volume | Drag sliders or press keyboard brightness/volume keys for instant real-time step dimming; click the speaker button to mute |
-| Switch picture mode & local dimming | Expand **画面与控光** in the panel to toggle Standard / Game / Movie and local dimming levels |
-| Keyboard keys, global hotkeys & launch at login | Media key capture is enabled by default on first launch; customize or record global input hotkeys in Settings → **通用与快捷键** |
-| Turn individual screens off or on | Use **屏幕开关** at the bottom of the panel (macOS) |
-| Add & identify multiple monitors | Open Settings → **显示器**, click `+` to add, and click **识别屏幕** to identify physical screens |
+| **Open control panel** | Click the MiDisplay icon in the macOS menu bar (or Windows system tray) |
+| **Switch input & multi-monitor sync** | Click `DP` / `HDMI 1` / `HDMI 2` / `USB-C`; toggle **多屏同步** (Multi-Screen Sync) in the top-right to switch all monitors together |
+| **Adjust backlight & speaker volume** | Drag sliders or press keyboard brightness/volume keys for real-time step control; click the speaker icon to mute. Hides the monitor's full-screen volume OSD by default (configurable in Settings) |
+| **Picture mode & MiniLED local dimming** | Expand **画面与控光** (Picture & Dimming) to switch Standard / Game / Movie and Off / Low / Medium / High dimming |
+| **Keyboard capture & global hotkeys** | Native key capture is enabled by default; customize it, record global input-switch hotkeys, or enable launch at login in Settings → **通用与快捷键** |
+| **Dual-monitor mapping is swapped** | Click **`⇄ 互换对应`** (Swap Mapping) in the top-right of **屏幕开关** in the main panel, or use **识别屏幕** (Identify Screens) under Settings → **显示器** |
+| **Turn individual screens off or on** | Use **屏幕开关** (Screen Power) at the bottom of the panel (macOS) |
 
-## Technical Support & Documentation
+## ❓ FAQ & Technical Documentation
 
-For troubleshooting, USB installation without ADB, supported models, architecture details, and building from source, see **[Technical Documentation & Support (docs/TECHNICAL.md)](docs/TECHNICAL.md)** (in Chinese).
+- **macOS says the developer cannot be verified on first launch?**
+  As an open-source personal project, the app is not Apple-notarized. Go to **System Settings → Privacy & Security** and click **Open Anyway** once.
+- **Monitor IP is not discovered or connection times out?**
+  Verify that **ADB debugging** is enabled on the monitor and both devices are on the same LAN (not a Guest Network or AP-isolated Wi-Fi). You can also enter the monitor's IP manually from its network settings.
+- **Keyboard brightness or volume keys don't work?**
+  Check that `MiDisplay` is enabled under **System Settings → Privacy & Security → Accessibility**. After upgrading the app binary, toggling the checkbox off and back on refreshes permission.
+- **In a dual-monitor setup, hovering on the left screen controls the right monitor?**
+  Click **`⇄ 互换对应`** (Swap Mapping) at the top-right of the **屏幕开关** section in the main panel to swap them immediately.
 
-Released under the [MIT](LICENSE) license. Special thanks to [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox).
+For deeper topics (USB installation without ADB, full troubleshooting, protocol architecture, and building from source):
+- 📘 **[Technical Documentation & Troubleshooting (docs/TECHNICAL.md)](docs/TECHNICAL.md)** (Chinese)
+- 🪟 **[Windows Guide (windows/README.md)](windows/README.md)** (Chinese)
+
+## 📄 License & Acknowledgments
+
+Released under the [MIT](LICENSE) license. Special thanks to [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox) for early exploration and inspiration.
