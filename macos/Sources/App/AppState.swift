@@ -50,11 +50,27 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var inputHotkeys: [InputSource: HotkeyBinding]
+    @Published var inputHotkeyTarget: InputHotkeyTarget {
+        didSet {
+            guard inputHotkeyTarget != oldValue else { return }
+            inputHotkeyStore.inputHotkeyTarget = inputHotkeyTarget
+        }
+    }
+    @Published var syncInputSwitchInPanel: Bool {
+        didSet {
+            guard syncInputSwitchInPanel != oldValue else { return }
+            inputHotkeyStore.syncInputSwitchInPanel = syncInputSwitchInPanel
+        }
+    }
+
     @Published var accessibilityGranted = false
     @Published var volumeTapActive = false
 
     let bleManager = BleManager()
     let displayManager = SystemDisplayManager()
+    private let inputHotkeyStore = InputHotkeyStore()
+    private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
     private var permissionPollTimer: Timer?
     private var activeObserver: NSObjectProtocol?
@@ -65,6 +81,10 @@ final class AppState: ObservableObject {
         self.captureVolumeKeys = Config.captureVolumeKeys
         self.captureBrightnessKeys = Config.captureBrightnessKeys
         self.volumeKeyTarget = Config.volumeKeyTarget
+        let hotkeyStore = self.inputHotkeyStore
+        self.inputHotkeys = hotkeyStore.allBindings()
+        self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
+        self.syncInputSwitchInPanel = hotkeyStore.syncInputSwitchInPanel
         self.accessibilityGranted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
         Self.current = self
 
@@ -73,6 +93,7 @@ final class AppState: ObservableObject {
 
         wireBleManager()
         wireVolumeKeyInterceptor()
+        wireGlobalHotkeys()
 
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -203,6 +224,9 @@ final class AppState: ObservableObject {
         }
         if case .monitor(let boundId) = volumeKeyTarget, boundId == id {
             volumeKeyTarget = .cursor
+        }
+        if case .monitor(let boundId) = inputHotkeyTarget, boundId == id {
+            inputHotkeyTarget = .allOnline
         }
         persistMonitors()
         objectWillChange.send()
@@ -620,5 +644,112 @@ final class AppState: ObservableObject {
     private func stopPermissionPolling() {
         permissionPollTimer?.invalidate()
         permissionPollTimer = nil
+    }
+
+    // MARK: - 全局切源快捷键与多屏同步联动（软 KVM）
+
+    private var hotkeyMonitorCandidates: [InputHotkeyResolver.MonitorCandidate] {
+        controllers.map {
+            InputHotkeyResolver.MonitorCandidate(
+                id: $0.id,
+                linkedDisplayId: $0.profile.linkedDisplayId,
+                isOnline: $0.online
+            )
+        }
+    }
+
+    func inputHotkey(for source: InputSource) -> HotkeyBinding? {
+        inputHotkeys[source]
+    }
+
+    func setInputHotkey(_ binding: HotkeyBinding?, for source: InputSource) {
+        guard inputHotkeyStore.setBinding(binding, for: source) else { return }
+        inputHotkeys = inputHotkeyStore.allBindings()
+        globalHotkeyManager.apply(bindings: inputHotkeys)
+    }
+
+    func suspendGlobalHotkeys() {
+        globalHotkeyManager.suspend()
+    }
+
+    func resumeGlobalHotkeys() {
+        globalHotkeyManager.resume()
+    }
+
+    func resolvedInputHotkeyTargets() -> [MonitorController] {
+        let targetIds = InputHotkeyResolver.resolveTargets(
+            for: inputHotkeyTarget,
+            monitors: hotkeyMonitorCandidates,
+            selectedMonitorId: selectedMonitorId,
+            cursorDisplayId: displayIdUnderMouse(),
+            systemDisplays: systemDisplays
+        )
+        return targetIds.compactMap { id in
+            controllers.first(where: { $0.id == id })
+        }
+    }
+
+    func setInputFromPanel(_ source: InputSource, for controller: MonitorController) {
+        let targetIds = InputHotkeyResolver.resolvePanelTargets(
+            syncEnabled: syncInputSwitchInPanel,
+            monitors: hotkeyMonitorCandidates,
+            initiatedMonitorId: controller.id
+        )
+        let targets = targetIds.compactMap { id in
+            controllers.first(where: { $0.id == id })
+        }
+        guard !targets.isEmpty else {
+            controller.switchSource(source.sourceId)
+            return
+        }
+        for target in targets {
+            target.switchSource(source.sourceId)
+        }
+    }
+
+    private func wireGlobalHotkeys() {
+        globalHotkeyManager.onTrigger = { [weak self] source in
+            self?.handleGlobalInputHotkey(source)
+        }
+        globalHotkeyManager.apply(bindings: inputHotkeys)
+    }
+
+    private func handleGlobalInputHotkey(_ source: InputSource) {
+        let targets = resolvedInputHotkeyTargets()
+        let cursorDisplay = displayIdUnderMouse()
+
+        guard !targets.isEmpty else {
+            InputSwitchHUD.shared.show(
+                symbolName: source.symbolName,
+                title: "无在线显示器可切换至 \(source.displayName)",
+                subtitle: controllers.isEmpty ? "请先添加并连接显示器" : "目标显示器当前离线",
+                isOnline: false,
+                targetDisplayId: cursorDisplay
+            )
+            return
+        }
+
+        for controller in targets {
+            controller.switchSource(source.sourceId)
+        }
+
+        if targets.count >= 2 {
+            let names = targets.map { $0.profile.displayName }.joined(separator: " + ")
+            InputSwitchHUD.shared.show(
+                symbolName: source == .usbc ? "cable.connector" : "display.2",
+                title: "已切换至 \(source.displayName) · \(targets.count) 台显示器",
+                subtitle: names,
+                isOnline: true,
+                targetDisplayId: cursorDisplay
+            )
+        } else if let single = targets.first {
+            InputSwitchHUD.shared.show(
+                symbolName: source.symbolName,
+                title: "\(single.profile.displayName) → \(source.displayName)",
+                subtitle: nil,
+                isOnline: true,
+                targetDisplayId: single.profile.linkedDisplayId ?? cursorDisplay
+            )
+        }
     }
 }
