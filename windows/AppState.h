@@ -128,6 +128,8 @@ private:
     void EnqueueAdbVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
     void EnqueueBleVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
     void DispatchNextBleVolume(std::shared_ptr<MonitorEntry> const& entry);
+    void SendBleVolume(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, int target, bool showOsd);
+    void SendBleMute(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, bool showOsd);
 
     Dispatch m_dispatch;
     std::vector<std::function<void()>> m_handlers;

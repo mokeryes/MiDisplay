@@ -1012,6 +1012,22 @@ struct SettingsView: View {
                             }
                         }
 
+                        Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("显示显示器自带音量条")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("默认关闭，仅显示 Mac 桌面原生音量浮层；开启后调音量时同步弹出显示器 OSD")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 12)
+                            InkToggle(isOn: $state.showMonitorVolumeOsd)
+                        }
+
                         if state.wantsMediaKeyTap {
                             Rectangle().fill(p.hairline).frame(height: 0.5)
                             permissionStatusView(p)

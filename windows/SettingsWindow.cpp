@@ -361,6 +361,22 @@ void SettingsWindow::BuildUi()
     volumeKeysSection.Children().Append(m_volumeKeyError);
     sysStack.Children().Append(volumeKeysSection);
 
+    auto monitorOsdSection = StackPanel();
+    monitorOsdSection.Spacing(6);
+    m_showMonitorVolumeOsdSwitch = ToggleSwitch();
+    m_showMonitorVolumeOsdSwitch.Header(box_value(L"显示显示器自带音量条"));
+    Automation::AutomationProperties::SetName(m_showMonitorVolumeOsdSwitch, L"显示显示器自带音量条");
+    m_showMonitorVolumeOsdSwitch.Toggled([this](auto const&, auto const&) { ChangeShowMonitorVolumeOsd(); });
+    monitorOsdSection.Children().Append(m_showMonitorVolumeOsdSwitch);
+    monitorOsdSection.Children().Append(CreateHintText(
+        L"默认关闭，仅显示电脑桌面原生音量浮层；开启后调音量或静音时同步弹出显示器 OSD。切换立即生效。"));
+    m_showMonitorVolumeOsdError = InfoBar();
+    m_showMonitorVolumeOsdError.Severity(InfoBarSeverity::Error);
+    m_showMonitorVolumeOsdError.IsClosable(false);
+    m_showMonitorVolumeOsdError.IsOpen(false);
+    monitorOsdSection.Children().Append(m_showMonitorVolumeOsdError);
+    sysStack.Children().Append(monitorOsdSection);
+
     content.Children().Append(WrapSectionCard(sysStack));
 
     // 底部操作按钮
@@ -888,6 +904,7 @@ void SettingsWindow::Show()
 {
     SyncStartupSwitch();
     SyncVolumeKeySwitch();
+    SyncShowMonitorVolumeOsdSwitch();
     // 重复唤出时保留正在编辑的内容。
     if (!m_appWindow.IsVisible())
     {
@@ -972,6 +989,36 @@ void SettingsWindow::ChangeVolumeKeys()
         m_syncingVolumeKeys = false;
         m_volumeKeyError.Message(L"无法保存设置或启用音量键监听，请稍后重试。");
         m_volumeKeyError.IsOpen(true);
+    }
+    ResizeToContent();
+}
+
+void SettingsWindow::SyncShowMonitorVolumeOsdSwitch()
+{
+    auto enabled = Config::ShowMonitorVolumeOsd();
+    m_syncingShowMonitorVolumeOsd = true;
+    m_showMonitorVolumeOsdSwitch.IsOn(enabled.value_or(false));
+    m_showMonitorVolumeOsdSwitch.IsEnabled(enabled.has_value());
+    m_syncingShowMonitorVolumeOsd = false;
+    m_showMonitorVolumeOsdError.Message(L"无法读取显示器音量条设置，请检查权限后重新打开设置。");
+    m_showMonitorVolumeOsdError.IsOpen(!enabled.has_value());
+}
+
+void SettingsWindow::ChangeShowMonitorVolumeOsd()
+{
+    if (m_syncingShowMonitorVolumeOsd) return;
+    bool enabled = m_showMonitorVolumeOsdSwitch.IsOn();
+    if (Config::SetShowMonitorVolumeOsd(enabled))
+    {
+        m_showMonitorVolumeOsdError.IsOpen(false);
+    }
+    else
+    {
+        m_syncingShowMonitorVolumeOsd = true;
+        m_showMonitorVolumeOsdSwitch.IsOn(!enabled);
+        m_syncingShowMonitorVolumeOsd = false;
+        m_showMonitorVolumeOsdError.Message(L"无法保存显示器音量条设置，请稍后重试。");
+        m_showMonitorVolumeOsdError.IsOpen(true);
     }
     ResizeToContent();
 }

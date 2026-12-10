@@ -236,13 +236,25 @@ enum VolDirect {
         return true
     }
 
-    /// 直写音量（STREAM_MUSIC）；返回 nil 表示 adb 层失败
+    /// 直写音量（STREAM_MUSIC）；默认静默不弹出显示器 OSD，showOsd 为 true 时同步弹出；返回 nil 表示 adb 层失败
     @discardableResult
-    static func set(_ value: Int, address: String) -> String? {
+    static func set(_ value: Int, showOsd: Bool = false, address: String) -> String? {
         Adb.tvServiceRun([
             "CLASSPATH=\(jarPath)", "/system/bin/app_process", Mtk.cacheDir,
-            "VolDirectTool", "set", "3", "\(value)",
+            "VolDirectTool", "set", "3", "\(value)", showOsd ? "1" : "0",
         ], address: address)
+    }
+
+    /// 切换静音（STREAM_MUSIC）；优先走 VolDirectTool mute（支持静默无 OSD），失败再回退 KEYCODE_VOLUME_MUTE
+    @discardableResult
+    static func toggleMute(showOsd: Bool = false, address: String) -> Bool {
+        if let output = Adb.tvServiceRun([
+            "CLASSPATH=\(jarPath)", "/system/bin/app_process", Mtk.cacheDir,
+            "VolDirectTool", "mute", showOsd ? "1" : "0",
+        ], address: address), output.contains("Parcel") {
+            return true
+        }
+        return Adb.exec(["shell", "input keyevent KEYCODE_VOLUME_MUTE"], address: address)?.code == 0
     }
 }
 

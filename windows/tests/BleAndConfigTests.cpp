@@ -135,8 +135,20 @@ namespace
             t.Check(BleProtocol::Command::Backlight(1).Encode() == "BACKLIGHT 1\n", "Encode BACKLIGHT min");
             t.Check(BleProtocol::Command::Backlight(100).Encode() == "BACKLIGHT 100\n", "Encode BACKLIGHT max");
             t.Check(BleProtocol::Command::Volume(0).Encode() == "VOLUME 0\n", "Encode VOLUME min");
+            t.Check(BleProtocol::Command::Volume(40).Encode() == "VOLUME 40\n", "Encode VOLUME default silent");
+            t.Check(BleProtocol::Command::Volume(40, false).Encode() == "VOLUME 40\n", "Encode VOLUME showOsd=false");
+            t.Check(BleProtocol::Command::Volume(40, true).Encode() == "VOLUME 40 1\n", "Encode VOLUME showOsd=true");
             t.Check(BleProtocol::Command::Volume(100).Encode() == "VOLUME 100\n", "Encode VOLUME max");
-            t.Check(BleProtocol::Command::Mute().Encode() == "MUTE\n", "Encode MUTE");
+            t.Check(BleProtocol::Command::Volume(100, true).Encode() == "VOLUME 100 1\n", "Encode VOLUME max showOsd=true");
+            t.Check(BleProtocol::Command::Mute().Encode() == "MUTE\n", "Encode MUTE default silent");
+            t.Check(BleProtocol::Command::Mute(false).Encode() == "MUTE\n", "Encode MUTE showOsd=false");
+            t.Check(BleProtocol::Command::Mute(true).Encode() == "MUTE 1\n", "Encode MUTE showOsd=true");
+            t.Check(BleProtocol::encodeVolume(40) == "VOLUME 40\n", "encodeVolume default silent");
+            t.Check(BleProtocol::encodeVolume(40, false) == "VOLUME 40\n", "encodeVolume showOsd=false");
+            t.Check(BleProtocol::encodeVolume(40, true) == "VOLUME 40 1\n", "encodeVolume showOsd=true");
+            t.Check(BleProtocol::encodeMute() == "MUTE\n", "encodeMute default silent");
+            t.Check(BleProtocol::encodeMute(false) == "MUTE\n", "encodeMute showOsd=false");
+            t.Check(BleProtocol::encodeMute(true) == "MUTE 1\n", "encodeMute showOsd=true");
             t.Check(BleProtocol::Command::Ping().Encode() == "PING\n", "Encode PING");
 
             // 最大 113 字节 Token（"令" 3 字节 + 110 个 'x' = 113 字节，整帧 119 字节 < 120）
@@ -155,7 +167,11 @@ namespace
             t.Check(!BleProtocol::Command::Backlight(0).Encode().has_value(), "Reject backlight 0");
             t.Check(!BleProtocol::Command::Backlight(101).Encode().has_value(), "Reject backlight 101");
             t.Check(!BleProtocol::Command::Volume(-1).Encode().has_value(), "Reject volume -1");
+            t.Check(!BleProtocol::Command::Volume(-1, true).Encode().has_value(), "Reject volume -1 with showOsd=true");
             t.Check(!BleProtocol::Command::Volume(101).Encode().has_value(), "Reject volume 101");
+            t.Check(!BleProtocol::Command::Volume(101, true).Encode().has_value(), "Reject volume 101 with showOsd=true");
+            t.Check(!BleProtocol::encodeVolume(-1, true).has_value(), "encodeVolume reject -1");
+            t.Check(!BleProtocol::encodeVolume(101, true).has_value(), "encodeVolume reject 101");
         });
 
         t.Case("LineBuffer 支持跨包 UTF-8 切分、多行粘包与超长行恢复", [&] {

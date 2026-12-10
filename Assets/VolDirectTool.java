@@ -8,11 +8,16 @@
  * AudioManager.setStreamVolume —— 与小爱同学(voicecontrol)同一条生效路径。
  *
  * 用法：
- *   app_process <cacheDir> VolDirectTool set <stream> <index>
+ *   app_process <cacheDir> VolDirectTool set <stream> <index> [showUi:0|1]
+ *   app_process <cacheDir> VolDirectTool mute [showUi:0|1]
  *   app_process <cacheDir> VolDirectTool get
  * 输出走 logcat，tag = VolDirectTool。
  */
 public class VolDirectTool {
+    private static final int STREAM_MUSIC = 3;
+    private static final int FLAG_SHOW_UI = 1;
+    private static final int ADJUST_MUTE = -100;
+    private static final int ADJUST_UNMUTE = 100;
 
     public static void main(String[] args) {
         try {
@@ -29,15 +34,33 @@ public class VolDirectTool {
 
             String cmd = args.length > 0 ? args[0] : "get";
             if ("set".equals(cmd)) {
-                int stream = args.length > 1 ? Integer.parseInt(args[1]) : 3;
+                int stream = args.length > 1 ? Integer.parseInt(args[1]) : STREAM_MUSIC;
                 int index = args.length > 2 ? Integer.parseInt(args[2]) : -1;
+                int flags = (args.length > 3 && "1".equals(args[3])) ? FLAG_SHOW_UI : 0;
                 am.getClass()
                         .getMethod("setStreamVolume", int.class, int.class, int.class)
-                        .invoke(am, stream, index, 1 /* FLAG_SHOW_UI，与小爱一致 */);
-                log("SET stream=" + stream + " index=" + index + " invoked");
+                        .invoke(am, stream, index, flags);
+                if (index > 0) {
+                    Object mutedObj = am.getClass().getMethod("isStreamMute", int.class).invoke(am, stream);
+                    if (Boolean.TRUE.equals(mutedObj)) {
+                        am.getClass()
+                                .getMethod("adjustStreamVolume", int.class, int.class, int.class)
+                                .invoke(am, stream, ADJUST_UNMUTE, flags);
+                    }
+                }
+                log("SET stream=" + stream + " index=" + index + " flags=" + flags + " invoked");
+            } else if ("mute".equals(cmd) || "toggleMute".equals(cmd)) {
+                int flags = (args.length > 1 && "1".equals(args[1])) ? FLAG_SHOW_UI : 0;
+                Object mutedObj = am.getClass().getMethod("isStreamMute", int.class).invoke(am, STREAM_MUSIC);
+                boolean currentlyMuted = Boolean.TRUE.equals(mutedObj);
+                int direction = currentlyMuted ? ADJUST_UNMUTE : ADJUST_MUTE;
+                am.getClass()
+                        .getMethod("adjustStreamVolume", int.class, int.class, int.class)
+                        .invoke(am, STREAM_MUSIC, direction, flags);
+                log("MUTE before=" + currentlyMuted + " direction=" + direction + " flags=" + flags + " invoked");
             } else {
-                Object vol = am.getClass().getMethod("getStreamVolume", int.class).invoke(am, 3);
-                Object max = am.getClass().getMethod("getStreamMaxVolume", int.class).invoke(am, 3);
+                Object vol = am.getClass().getMethod("getStreamVolume", int.class).invoke(am, STREAM_MUSIC);
+                Object max = am.getClass().getMethod("getStreamMaxVolume", int.class).invoke(am, STREAM_MUSIC);
                 log("GET vol=" + vol + " max=" + max);
             }
         } catch (Throwable t) {

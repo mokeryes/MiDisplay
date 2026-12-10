@@ -646,12 +646,11 @@ public final class BleControlService extends Service {
                     monitor.addSource(state);
                     break;
                 case "VOLUME":
-                    int volume = integer(argument);
-                    error = volume >= 0 && volume <= 100 ? monitor.setVolume(volume) : "invalid_argument";
+                    error = handleVolumeCommand(argument);
                     monitor.addAudio(state);
                     break;
                 case "MUTE":
-                    error = hasArgument ? "invalid_argument" : monitor.toggleMute();
+                    error = handleMuteCommand(hasArgument, argument);
                     monitor.addAudio(state);
                     break;
                 case "BACKLIGHT":
@@ -693,6 +692,41 @@ public final class BleControlService extends Service {
             error = "unavailable";
         }
         return reply(command, error, state);
+    }
+
+    private String handleVolumeCommand(byte[] argument) {
+        if (argument.length == 0) return "invalid_argument";
+        int space = -1;
+        for (int i = 0; i < argument.length; i++) {
+            if (argument[i] == ' ') {
+                space = i;
+                break;
+            }
+        }
+        int volume;
+        boolean showUi = false;
+        if (space < 0) {
+            volume = integer(argument);
+        } else {
+            volume = integer(Arrays.copyOfRange(argument, 0, space));
+            int flagLen = argument.length - space - 1;
+            if (flagLen != 1) return "invalid_argument";
+            byte flag = argument[space + 1];
+            if (flag == '1') {
+                showUi = true;
+            } else if (flag != '0') {
+                return "invalid_argument";
+            }
+        }
+        return volume >= 0 && volume <= 100 ? monitor.setVolume(volume, showUi) : "invalid_argument";
+    }
+
+    private String handleMuteCommand(boolean hasArgument, byte[] argument) {
+        if (!hasArgument) return monitor.toggleMute(false);
+        if (argument.length == 1 && (argument[0] == '0' || argument[0] == '1')) {
+            return monitor.toggleMute(argument[0] == '1');
+        }
+        return "invalid_argument";
     }
 
     private int parsePictureMode(byte[] bytes) {

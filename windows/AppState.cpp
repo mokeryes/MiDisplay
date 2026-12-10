@@ -1174,19 +1174,32 @@ void AppState::DispatchNextBleVolume(std::shared_ptr<MonitorEntry> const& entry)
     entry->pendingBleVolume.reset();
     entry->bleVolumeInFlight = true;
 
-    uint64_t generation = entry->connectionGeneration;
+    bool showOsd = Config::ShowMonitorVolumeOsd().value_or(false);
+    SendBleVolume(entry, entry->connectionGeneration, target, showOsd);
+}
+
+void AppState::SendBleVolume(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, int target, bool showOsd)
+{
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
 
-    m_bleManager->Send(entry->profile.id, BleProtocol::Command::Volume(target),
-        [weakSelf, entry, generation, target, dispatch](
+    m_bleManager->Send(entry->profile.id, BleProtocol::Command::Volume(target, showOsd),
+        [weakSelf, entry, generation, target, showOsd, dispatch](
             std::optional<BleProtocol::Response> const& resp,
             std::optional<int>) {
             bool hasResp = resp.has_value();
             BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
-            dispatch([weakSelf, entry, generation, target, hasResp, value] {
+            dispatch([weakSelf, entry, generation, target, showOsd, hasResp, value] {
                 auto self = weakSelf.lock();
                 if (!self || entry->connectionGeneration != generation) return;
+
+                if (showOsd && hasResp && !value.ok && value.err == BleProtocol::kInvalidArgumentError && self->m_bleManager)
+                {
+                    // 旧版 APK 不支持带 `1` 的扩展参数（但默认就会弹出显示器 OSD），无感回退旧协议格式
+                    self->SendBleVolume(entry, generation, target, false);
+                    return;
+                }
+
                 entry->bleVolumeInFlight = false;
 
                 if (hasResp)
@@ -1237,7 +1250,7 @@ void AppState::EnqueueAdbVolume(std::shared_ptr<MonitorEntry> const& entry, int 
         auto dispatch = m_dispatch;
 
         entry->adbVolumeQueue = std::make_unique<VolumeSyncQueue>(VolumeSyncBackend{
-            [address](int value) { VolDirect::Set(address, value); },
+            [address](int value) { VolDirect::Set(address, value, Config::ShowMonitorVolumeOsd().value_or(false)); },
             [address]() -> std::optional<int> {
                 auto result = QueryVolume(address);
                 return result ? std::optional<int>(result->first) : std::nullopt;
@@ -1414,40 +1427,8 @@ void AppState::ToggleMute()
         entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
         Notify();
 
-        uint64_t generation = entry->connectionGeneration;
-        auto weakSelf = weak_from_this();
-        auto dispatch = m_dispatch;
-        m_bleManager->Send(entry->profile.id, BleProtocol::Command::Mute(),
-            [weakSelf, entry, generation, dispatch](
-                std::optional<BleProtocol::Response> const& resp,
-                std::optional<int>) {
-                bool hasResp = resp.has_value();
-                BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
-                dispatch([weakSelf, entry, generation, hasResp, value] {
-                    auto self = weakSelf.lock();
-                    if (!self || entry->connectionGeneration != generation) return;
-                    if (hasResp)
-                    {
-                        if (value.muted) entry->muted = *value.muted;
-                        if (value.volume && !entry->bleVolumeInFlight && !entry->pendingBleVolume)
-                        {
-                            entry->lastKnownVolume = *value.volume;
-                            entry->volume = *value.volume;
-                        }
-                        self->Notify();
-                    }
-                    else if (entry->adbHealth.online && entry->lastKnownVolume >= 0)
-                    {
-                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
-                        if (entry->muted) entry->restoreVolume = std::max(1, entry->lastKnownVolume);
-                        int target = entry->muted ? 0 : std::min(entry->restoreVolume, std::max(1, static_cast<int>(entry->volumeMax)));
-                        entry->lastKnownVolume = target;
-                        entry->volume = target;
-                        self->EnqueueAdbVolume(entry, target, {});
-                        self->Notify();
-                    }
-                });
-            });
+        bool showOsd = Config::ShowMonitorVolumeOsd().value_or(false);
+        SendBleMute(entry, entry->connectionGeneration, showOsd);
         return;
     }
 
@@ -1460,4 +1441,49 @@ void AppState::ToggleMute()
     entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
     EnqueueAdbVolume(entry, target, {});
     Notify();
+}
+
+void AppState::SendBleMute(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, bool showOsd)
+{
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    m_bleManager->Send(entry->profile.id, BleProtocol::Command::Mute(showOsd),
+        [weakSelf, entry, generation, showOsd, dispatch](
+            std::optional<BleProtocol::Response> const& resp,
+            std::optional<int>) {
+            bool hasResp = resp.has_value();
+            BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
+            dispatch([weakSelf, entry, generation, showOsd, hasResp, value] {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation) return;
+
+                if (showOsd && hasResp && !value.ok && value.err == BleProtocol::kInvalidArgumentError && self->m_bleManager)
+                {
+                    // 旧版 APK 不支持 `MUTE 1`（但默认就会弹出显示器 OSD），无感回退 `MUTE`
+                    self->SendBleMute(entry, generation, false);
+                    return;
+                }
+
+                if (hasResp)
+                {
+                    if (value.muted) entry->muted = *value.muted;
+                    if (value.volume && !entry->bleVolumeInFlight && !entry->pendingBleVolume)
+                    {
+                        entry->lastKnownVolume = *value.volume;
+                        entry->volume = *value.volume;
+                    }
+                    self->Notify();
+                }
+                else if (entry->adbHealth.online && entry->lastKnownVolume >= 0)
+                {
+                    self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                    if (entry->muted) entry->restoreVolume = std::max(1, entry->lastKnownVolume);
+                    int target = entry->muted ? 0 : std::min(entry->restoreVolume, std::max(1, static_cast<int>(entry->volumeMax)));
+                    entry->lastKnownVolume = target;
+                    entry->volume = target;
+                    self->EnqueueAdbVolume(entry, target, {});
+                    self->Notify();
+                }
+            });
+        });
 }

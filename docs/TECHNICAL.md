@@ -190,10 +190,11 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
 3. **画面模式与 MiniLED 精密控光**：
    - **画面模式**：自动识别 SDR 与 HDR 信号池（如标准 SDR `14` / HDR `18`、游戏 SDR `10` / HDR `16`、电影 SDR `9` / HDR `17`），通过 `settings put global picture_mode <target>` 切换并自动回读该模式下的背光与控光参数。
    - **精密控光（Local Dimming）**：经 `MtkDirectTool set g_video__vid_local_dimming <0..3> 3` 直写寄存器，同步记账 `picture_local_dimming` / `tv_picture_video_local_dimming` 并发送 `PIC_MODE_CHANGED` 广播刷新（`0=关, 1=低, 2=中, 3=高`）。BLE 协议通过可选 `pictureMode` / `localDimming` 字段与 `PICMODE` / `DIMMING` 命令保持 100% 向后兼容。
-4. **音量一步直写（自研 [`VolDirectTool`](../Assets/VolDirectTool.java)）**：
+4. **音量一步直写与默认静默隐藏显示器自带 OSD（自研 [`VolDirectTool`](../Assets/VolDirectTool.java)）**：
    固件上 `media_session --set` 会假成功（返回成功但不改实际音量），shell 走 `cmd` 也会因 AppOps 包归属校验抛异常。
-   - **蓝牙模式**：APK 直接在进程内调用本机 `AudioManager`（异常时回退 `VolDirectTool`）。
-   - **无线 ADB 模式**：通过 `TvService` 的 `app_process` 以 `system` 身份运行 `VolDirectTool.jar`，`Looper.prepareMainLooper()` + `ActivityThread.systemMain()` 取得系统上下文后直调 `AudioManager.setStreamVolume`（与内置小爱同学同路径），一次调用瞬时生效；极端异常时回退 `keyevent` 步进。
+   - **默认静默调音量 / 静音（无显示器 OSD）**：为避免与桌面原生音量浮层（HUD）重复遮挡画面，macOS（`MiDisplay.showMonitorVolumeOsd`）与 Windows（`ShowMonitorVolumeOsd`）默认关闭显示器自带音量条，并在设置中提供「显示显示器自带音量条」开关。
+   - **蓝牙模式**：BLE 协议扩展为 `VOLUME <0..100> [0|1]` 与 `MUTE [0|1]`（默认不传参数即 `showUi=0`，与旧版协议字节级 100% 兼容；开启开关时传 `1`，若旧版 APK 返回 `invalid_argument` 则自动无感回退旧格式）。APK 端优先调用本机 `AudioManager`（按需传 `0` 或 `FLAG_SHOW_UI`），未生效时优先走常驻 `MtkDirectTool v2.2` 热守护进程（`VOL_SET` / `VOL_MUTE`），再回退 `VolDirectTool`。
+   - **无线 ADB 模式**：通过 `TvService` 的 `app_process` 以 `system` 身份运行 `VolDirectTool.jar`（`set 3 <index> <0|1>` 与 `mute <0|1>`），`Looper.prepareMainLooper()` + `ActivityThread.systemMain()` 取得系统上下文后直调 `AudioManager.setStreamVolume` / `adjustStreamVolume`（与内置小爱同学同路径），一次调用瞬时生效且可静默不弹电视系统音量条；极端异常时回退 `keyevent`。
 5. **蓝牙断网链路与待机保活（macOS / Windows + Android）**：
    - 桌面端通过 Core Bluetooth（macOS）或 C++/WinRT `Windows.Devices.Bluetooth`（Windows）扫描自定义 GATT Service UUID（`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`），免系统配对弹窗直连，经 `AUTH <token>` 鉴权后收发单行指令并由 GATT Notify 推送实时状态。
    - 显示器端通过前台服务、空壳 `AccessibilityService` 提权、监听小米 STR 待机唤醒广播 `mitv.action.STR_BOOT_COMPLETED`、`persist.appcontrol_w_mask` 待机保护位与 `AlarmManager` 定时兜底，保障息屏/待机唤醒后服务持续可用。

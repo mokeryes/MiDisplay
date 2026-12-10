@@ -59,6 +59,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var showMonitorVolumeOsd: Bool {
+        didSet {
+            guard showMonitorVolumeOsd != oldValue else { return }
+            Config.showMonitorVolumeOsd = showMonitorVolumeOsd
+        }
+    }
+
     @Published var inputHotkeys: [InputSource: HotkeyBinding]
     @Published var inputHotkeyTarget: InputHotkeyTarget {
         didSet {
@@ -111,6 +118,7 @@ final class AppState: ObservableObject {
         self.captureVolumeKeys = Config.captureVolumeKeys
         self.captureBrightnessKeys = Config.captureBrightnessKeys
         self.volumeKeyTarget = Config.volumeKeyTarget
+        self.showMonitorVolumeOsd = Config.showMonitorVolumeOsd
         let hotkeyStore = self.inputHotkeyStore
         self.inputHotkeys = hotkeyStore.allBindings()
         self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget

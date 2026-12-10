@@ -819,6 +819,7 @@ runSystemUXTests()
 runPermissionManagerTests()
 runBacklightSyncTests()
 runDisplayIdentityRotationTests()
+runSilentVolumeOsdTests()
 
 print("")
 if failedTests == 0 {

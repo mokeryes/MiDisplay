@@ -6,9 +6,12 @@ struct VolumeSyncBackend {
     var stepByKeyEvent: (Int) -> Void
     var sleep: (TimeInterval) -> Void
 
-    static func adb(address: String) -> VolumeSyncBackend {
+    static func adb(
+        address: String,
+        showOsd: @escaping () -> Bool = { Config.showMonitorVolumeOsd }
+    ) -> VolumeSyncBackend {
         VolumeSyncBackend(
-            setDirect: { _ = VolDirect.set($0, address: address) },
+            setDirect: { _ = VolDirect.set($0, showOsd: showOsd(), address: address) },
             queryVolume: { DeviceVolume.query(address: address) },
             stepByKeyEvent: { DeviceVolume.stepByKeyEvent($0, address: address) },
             sleep: { Thread.sleep(forTimeInterval: $0) }

@@ -123,6 +123,7 @@ enum Config {
     private static let volumeKeyTargetKey = "MonitorSwitch.volumeKeyTarget"
     private static let showDockIconKey = "MonitorSwitch.showDockIcon"
     private static let onboardingCompletedKey = "MonitorSwitch.onboardingCompleted"
+    static let showMonitorVolumeOsdKey = "MiDisplay.showMonitorVolumeOsd"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -282,6 +283,20 @@ enum Config {
     static var onboardingCompleted: Bool {
         get { isOnboardingCompleted() }
         set { setOnboardingCompleted(newValue) }
+    }
+
+    static func showMonitorVolumeOsd(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: showMonitorVolumeOsdKey)
+    }
+
+    static func setShowMonitorVolumeOsd(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showMonitorVolumeOsdKey)
+    }
+
+    /// 默认关闭（仅显示 Mac 桌面原生音量浮层），开启后调音量/静音时同步弹出显示器自带 OSD
+    static var showMonitorVolumeOsd: Bool {
+        get { showMonitorVolumeOsd() }
+        set { setShowMonitorVolumeOsd(newValue) }
     }
 
     /// 允许输入裸 IP，自动补 :5555
