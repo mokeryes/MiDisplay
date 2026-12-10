@@ -50,7 +50,7 @@ jobs:
           test -f "$SDK/platforms/android-34/android.jar"
           test -x "$SDK/build-tools/34.0.0/apksigner"
 
-      - name: Build MonitorSwitchBLE APK
+      - name: Build MiDisplayBLE APK
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -67,17 +67,17 @@ jobs:
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/monitorswitch.jks"
           export ANDROID_REQUIRE_KEYSTORE=1
           ./android/build-apk.sh
-          cp "android/build/MonitorSwitchBLE.apk" "MonitorSwitchBLE-${VERSION}.apk"
-          shasum -a 256 "MonitorSwitchBLE-${VERSION}.apk" > "MonitorSwitchBLE-${VERSION}-SHA256SUMS.txt"
-          shasum -a 256 -c "MonitorSwitchBLE-${VERSION}-SHA256SUMS.txt"
+          cp "android/build/MiDisplayBLE.apk" "MiDisplayBLE-${VERSION}.apk"
+          shasum -a 256 "MiDisplayBLE-${VERSION}.apk" > "MiDisplayBLE-${VERSION}-SHA256SUMS.txt"
+          shasum -a 256 -c "MiDisplayBLE-${VERSION}-SHA256SUMS.txt"
 
       - name: Upload APK release assets
         uses: actions/upload-artifact@v4
         with:
           name: android-ble-apk
           path: |
-            MonitorSwitchBLE-*.apk
-            MonitorSwitchBLE-*-SHA256SUMS.txt
+            MiDisplayBLE-*.apk
+            MiDisplayBLE-*-SHA256SUMS.txt
           if-no-files-found: error
 
   release:
@@ -109,7 +109,7 @@ jobs:
       - name: Stage APK for bundling
         run: |
           mkdir -p android/build
-          cp "MonitorSwitchBLE-${VERSION}.apk" android/build/MonitorSwitchBLE.apk
+          cp "MiDisplayBLE-${VERSION}.apk" android/build/MiDisplayBLE.apk
 
       # 从 Google 官方下载 universal (arm64 + x86_64) adb（Apache 2.0 许可），打入应用包实现开箱即用
       - name: Download Android platform-tools (adb) for bundling
@@ -123,50 +123,52 @@ jobs:
           test -x "$RUNNER_TEMP/platform-tools/adb"
           echo "BUNDLED_ADB_PATH=$RUNNER_TEMP/platform-tools/adb" >> "$GITHUB_ENV"
 
-      - name: Build MonitorSwitch.app
+      - name: Build MiDisplay.app
         run: ./build.sh
 
       - name: Verify app bundle
         shell: bash
         run: |
-          codesign --verify --deep --strict "build/MonitorSwitch.app"
-          cmp "build/MonitorSwitch.app/Contents/Resources/MonitorSwitchBLE.apk" "MonitorSwitchBLE-${VERSION}.apk"
-          test -x "build/MonitorSwitch.app/Contents/Resources/adb"
-          test ! -L "build/MonitorSwitch.app/Contents/Resources/adb"
-          ADB_ARCHS="$(lipo -archs "build/MonitorSwitch.app/Contents/Resources/adb")"
+          codesign --verify --deep --strict "build/MiDisplay.app"
+          cmp "build/MiDisplay.app/Contents/Resources/MiDisplayBLE.apk" "MiDisplayBLE-${VERSION}.apk"
+          test -x "build/MiDisplay.app/Contents/Resources/adb"
+          test ! -L "build/MiDisplay.app/Contents/Resources/adb"
+          ADB_ARCHS="$(lipo -archs "build/MiDisplay.app/Contents/Resources/adb")"
           [[ " $ADB_ARCHS " == *" arm64 "* ]]
           [[ " $ADB_ARCHS " == *" x86_64 "* ]]
-          plutil -lint "build/MonitorSwitch.app/Contents/Info.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
-          test -s "build/MonitorSwitch.app/Contents/Resources/AppIcon.icns"
-          test -s "build/MonitorSwitch.app/Contents/Resources/MtkDirectTool.jar"
-          test -s "build/MonitorSwitch.app/Contents/Resources/VolDirectTool.jar"
+          plutil -lint "build/MiDisplay.app/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' build/MiDisplay.app/Contents/Info.plist)" = "MiDisplay"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/MiDisplay.app/Contents/Info.plist)" = "com.midisplay.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MiDisplay.app/Contents/Info.plist)" = "$VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/MiDisplay.app/Contents/Info.plist)" = "$VERSION"
+          test -s "build/MiDisplay.app/Contents/Resources/AppIcon.icns"
+          test -s "build/MiDisplay.app/Contents/Resources/MtkDirectTool.jar"
+          test -s "build/MiDisplay.app/Contents/Resources/VolDirectTool.jar"
 
       - name: Package ZIP and checksum
         run: |
-          ditto -c -k --keepParent "build/MonitorSwitch.app" "MonitorSwitch-${VERSION}-macOS.zip"
-          shasum -a 256 "MonitorSwitch-${VERSION}-macOS.zip" > "MonitorSwitch-${VERSION}-macOS-SHA256SUMS.txt"
-          shasum -a 256 -c "MonitorSwitch-${VERSION}-macOS-SHA256SUMS.txt"
+          ditto -c -k --keepParent "build/MiDisplay.app" "MiDisplay-${VERSION}-macOS.zip"
+          shasum -a 256 "MiDisplay-${VERSION}-macOS.zip" > "MiDisplay-${VERSION}-macOS-SHA256SUMS.txt"
+          shasum -a 256 -c "MiDisplay-${VERSION}-macOS-SHA256SUMS.txt"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: ${{ startsWith(env.RELEASE_TAG, 'v') && format('MonitorSwitch {0}', env.VERSION) || format('MonitorSwitch {0} for macOS', env.VERSION) }}
+          name: ${{ startsWith(env.RELEASE_TAG, 'v') && format('MiDisplay {0}', env.VERSION) || format('MiDisplay {0} for macOS', env.VERSION) }}
           append_body: ${{ startsWith(env.RELEASE_TAG, 'v') }}
           files: |
-            MonitorSwitch-*-macOS.zip
-            MonitorSwitch-*-macOS-SHA256SUMS.txt
-            MonitorSwitchBLE-*.apk
-            MonitorSwitchBLE-*-SHA256SUMS.txt
+            MiDisplay-*-macOS.zip
+            MiDisplay-*-macOS-SHA256SUMS.txt
+            MiDisplayBLE-*.apk
+            MiDisplayBLE-*-SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
             ## 快速开始（macOS · 蓝牙模式）
 
             1. 用显示器遥控器进入 **设置 → 关于**，连按 **产品型号** 5～7 次开启开发者模式，再进入 **设置 → 账号与安全** 打开 **ADB 调试**（确保显示器与 Mac 在同一局域网）。
-            2. 下载 `MonitorSwitch-${{ env.VERSION }}-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端 APK，无需使用终端安装命令行工具，开箱即用）。
+            2. 下载 `MiDisplay-${{ env.VERSION }}-macOS.zip`，解压后把 `MiDisplay.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端 APK，无需使用终端安装命令行工具，开箱即用）。
             3. 引导页会自动扫描局域网内的显示器 IP，点选后点击 **「通过 ADB 一键启用蓝牙」**；显示器弹出授权提示时选择「始终允许」，即自动完成配对与保存。
 
             应用会自动在显示器上安装蓝牙服务并完成配对，之后显示器可以关闭 Wi-Fi 使用。
@@ -175,8 +177,8 @@ jobs:
 
             ## 文件说明
 
-            - `MonitorSwitch-${{ env.VERSION }}-macOS.zip`：macOS 应用（macOS 13 及以上，Apple Silicon 与 Intel 通用），已内置 `adb` 与显示器端 APK，开箱即用。
-            - `MonitorSwitchBLE-${{ env.VERSION }}.apk`：显示器端蓝牙服务，仅在不使用 ADB、改用 U 盘手动安装时需要。
+            - `MiDisplay-${{ env.VERSION }}-macOS.zip`：macOS 应用（macOS 13 及以上，Apple Silicon 与 Intel 通用），已内置 `adb` 与显示器端 APK，开箱即用。
+            - `MiDisplayBLE-${{ env.VERSION }}.apk`：显示器端蓝牙服务（包名保持 `com.monitorswitch.ble`，支持旧版直接无损覆盖升级），仅在不使用 ADB、改用 U 盘手动安装时需要。
             - `*-SHA256SUMS.txt`：校验文件。
 
             完整说明见 [README](https://github.com/${{ github.repository }}#readme)。

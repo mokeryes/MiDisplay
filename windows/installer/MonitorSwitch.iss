@@ -10,25 +10,25 @@
 
 [Setup]
 AppId={{8B2F1A24-6C5B-4B4E-9A3D-6E9D1C0B7A51}
-AppName=MonitorSwitch
+AppName=MiDisplay
 AppVersion={#AppVersion}
-AppPublisher=MonitorSwitch contributors
-AppPublisherURL=https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch
-AppSupportURL=https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/issues
-AppUpdatesURL=https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases
-DefaultDirName={localappdata}\Programs\MonitorSwitch
-DefaultGroupName=MonitorSwitch
+AppPublisher=MiDisplay contributors
+AppPublisherURL=https://github.com/mokeryes/MiDisplay
+AppSupportURL=https://github.com/mokeryes/MiDisplay/issues
+AppUpdatesURL=https://github.com/mokeryes/MiDisplay/releases
+DefaultDirName={localappdata}\Programs\MiDisplay
+DefaultGroupName=MiDisplay
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-AppMutex=Local\MonitorSwitch.Tray.SingleInstance
-UninstallDisplayIcon={app}\MonitorSwitch.exe
+AppMutex=Local\MiDisplay.Tray.SingleInstance
+UninstallDisplayIcon={app}\MiDisplay.exe
 SetupIconFile=..\Assets\AppIcon.ico
 LicenseFile=..\..\LICENSE
 OutputDir={#OutputDir}
-OutputBaseFilename=MonitorSwitch-{#AppVersion}-Windows-x64-Setup
+OutputBaseFilename=MiDisplay-{#AppVersion}-Windows-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -45,11 +45,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\MonitorSwitch"; Filename: "{app}\MonitorSwitch.exe"
-Name: "{autodesktop}\MonitorSwitch"; Filename: "{app}\MonitorSwitch.exe"; Tasks: desktopicon
+Name: "{autoprograms}\MiDisplay"; Filename: "{app}\MiDisplay.exe"
+Name: "{autodesktop}\MiDisplay"; Filename: "{app}\MiDisplay.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\MonitorSwitch.exe"; Description: "Launch MonitorSwitch"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\MiDisplay.exe"; Description: "Launch MiDisplay"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -59,7 +59,7 @@ begin
   { Only remove the entry belonging to this installation, preserving portable copies. }
   if (CurUninstallStep = usUninstall) and
      RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-       'MonitorSwitch', StartupCommand) and
-     (CompareText(StartupCommand, '"' + ExpandConstant('{app}\MonitorSwitch.exe') + '"') = 0) then
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MonitorSwitch');
+       'MiDisplay', StartupCommand) and
+     (CompareText(StartupCommand, '"' + ExpandConstant('{app}\MiDisplay.exe') + '"') = 0) then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MiDisplay');
 end;

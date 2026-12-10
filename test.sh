@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 mkdir -p build
 ARCH="${TEST_ARCH:-$(uname -m)}"
-TEST_BIN="build/MonitorSwitchTests"
+TEST_BIN="build/MiDisplayTests"
 
 swiftc -Onone -swift-version 5 \
   -target "${ARCH}-apple-macos13.0" \

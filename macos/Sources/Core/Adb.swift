@@ -201,7 +201,7 @@ final class Adb {
             || combined.contains("operation not permitted")
             || combined.contains("permission denied") {
             return (
-                "被 macOS「本地网络」权限拦截（No route to host），请在系统设置开启 MonitorSwitch 的本地网络权限后点「重启 ADB」",
+                "被 macOS「本地网络」权限拦截（No route to host），请在系统设置开启 MiDisplay 的本地网络权限后点「重启 ADB」",
                 true
             )
         }

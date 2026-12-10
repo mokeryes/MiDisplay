@@ -48,7 +48,7 @@ jobs:
           }
           "value=$version" >> $env:GITHUB_OUTPUT
 
-      - name: Build MonitorSwitch (WinUI 3, x64)
+      - name: Build MiDisplay (WinUI 3, x64)
         shell: pwsh
         run: ./windows/build.ps1
 
@@ -78,12 +78,12 @@ jobs:
         shell: pwsh
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
-        run: ./windows/tests/InstallerSmoke.ps1 -SetupPath "$pwd/windows/dist/MonitorSwitch-$env:PACKAGE_VERSION-Windows-x64-Setup.exe"
+        run: ./windows/tests/InstallerSmoke.ps1 -SetupPath "$pwd/windows/dist/MiDisplay-$env:PACKAGE_VERSION-Windows-x64-Setup.exe"
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: MonitorSwitch-Windows-x64
+          name: MiDisplay-Windows-x64
           path: windows/dist/*
           if-no-files-found: error
           retention-days: 14
@@ -94,7 +94,7 @@ jobs:
         with:
           name: Windows-build-logs
           path: |
-            ${{ runner.temp }}/MonitorSwitch-installer-logs/*
+            ${{ runner.temp }}/MiDisplay-installer-logs/*
           if-no-files-found: ignore
 
   publish:
@@ -106,13 +106,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: MonitorSwitch-Windows-x64
+          name: MiDisplay-Windows-x64
           path: packages
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ startsWith(github.ref_name, 'v') && format('MonitorSwitch {0}', steps.version.outputs.value) || format('MonitorSwitch {0} for Windows', steps.version.outputs.value) }}
+          name: ${{ startsWith(github.ref_name, 'v') && format('MiDisplay {0}', steps.version.outputs.value) || format('MiDisplay {0} for Windows', steps.version.outputs.value) }}
           append_body: ${{ startsWith(github.ref_name, 'v') }}
           files: packages/*
           fail_on_unmatched_files: true
@@ -120,5 +120,5 @@ jobs:
           body: |
             ## Windows（x64）
 
-            - 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 安装（当前用户安装，无需管理员权限），或下载便携版 `MonitorSwitch-*-Windows-x64.zip` 解压运行（均内置 Windows App SDK 与 Visual C++ 运行库）。
+            - 下载 `MiDisplay-*-Windows-x64-Setup.exe` 安装（当前用户安装，无需管理员权限），或下载便携版 `MiDisplay-*-Windows-x64.zip` 解压运行（均内置 Windows App SDK 与 Visual C++ 运行库）。
             - 支持 **蓝牙（BLE）断网通道**、**无线 ADB 通道** 与 **多显示器切换**（使用无线 ADB 或通过 ADB 一键配对蓝牙时需安装 Android platform-tools `adb`）。

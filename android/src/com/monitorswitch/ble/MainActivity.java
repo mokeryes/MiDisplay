@@ -72,7 +72,7 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(Color.parseColor("#14161A"));
 
         TextView title = new TextView(this);
-        title.setText("MonitorSwitch BLE");
+        title.setText("MiDisplay BLE");
         title.setTextSize(26);
         title.setTextColor(Color.WHITE);
         root.addView(title);

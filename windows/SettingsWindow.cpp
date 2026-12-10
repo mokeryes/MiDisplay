@@ -75,7 +75,7 @@ SettingsWindow::SettingsWindow()
     m_window.SystemBackdrop(DesktopAcrylicBackdrop());
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
     m_appWindow = m_window.AppWindow();
-    m_appWindow.Title(L"设置 · MonitorSwitch");
+    m_appWindow.Title(L"设置 · MiDisplay");
     if (auto presenter = m_appWindow.Presenter().try_as<OverlappedPresenter>())
     {
         presenter.IsResizable(false);
@@ -252,7 +252,7 @@ void SettingsWindow::BuildUi()
 
     m_bleTokenField = TextBox();
     m_bleTokenField.Header(box_value(L"配对 Token"));
-    m_bleTokenField.PlaceholderText(L"填写显示器 MonitorSwitch BLE 页面显示的 Token");
+    m_bleTokenField.PlaceholderText(L"填写显示器 MiDisplay BLE 页面显示的 Token");
     m_bleTokenField.MaxLength(113);
     m_bleTokenField.IsSpellCheckEnabled(false);
     m_bleTokenField.IsTextPredictionEnabled(false);
@@ -272,8 +272,8 @@ void SettingsWindow::BuildUi()
 
     bool hasBundledApk = BleProvisioner::BundledApkPath().has_value();
     m_bleDetailsPanel.Children().Append(CreateHintText(hasBundledApk
-        ? L"已检测到 MonitorSwitchBLE.apk：填写下方显示器 IP 后点击一键配对，将自动安装服务、写入配对 Token 并读回设备短 ID。"
-        : L"填写下方显示器 IP 后点击一键配对，可通过 ADB 自动向已安装服务的显示器写入 Token 并读回设备 ID（将 MonitorSwitchBLE.apk 放入程序目录或 Assets\\ 还可自动安装）。"));
+        ? L"已检测到 MiDisplayBLE.apk：填写下方显示器 IP 后点击一键配对，将自动安装服务、写入配对 Token 并读回设备短 ID。"
+        : L"填写下方显示器 IP 后点击一键配对，可通过 ADB 自动向已安装服务的显示器写入 Token 并读回设备 ID（将 MiDisplayBLE.apk 放入程序目录或 Assets\\ 还可自动安装）。"));
 
     m_provisionInfo = InfoBar();
     m_provisionInfo.IsClosable(true);
@@ -573,7 +573,7 @@ void SettingsWindow::ToggleScan()
                 if (!alive->load() || !m_scanStatusText) return;
                 if (status == BleStatus::Scanning)
                 {
-                    m_scanStatusText.Text(L"正在搜索附近开启 MonitorSwitch BLE 的显示器…");
+                    m_scanStatusText.Text(L"正在搜索附近开启 MiDisplay BLE 的显示器…");
                 }
                 else
                 {
@@ -586,7 +586,7 @@ void SettingsWindow::ToggleScan()
 
     m_scanning = true;
     m_scanButton.Content(box_value(L"停止扫描"));
-    m_scanStatusText.Text(L"正在搜索附近开启 MonitorSwitch BLE 的显示器…");
+    m_scanStatusText.Text(L"正在搜索附近开启 MiDisplay BLE 的显示器…");
     m_scanner->StartDiscovery();
     ResizeToContent();
 }

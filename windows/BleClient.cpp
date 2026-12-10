@@ -1596,7 +1596,11 @@ void BleManager::StopDiscovery()
 
 std::optional<std::wstring> BleProvisioner::BundledApkPath()
 {
-    auto found = Util::FindAsset(L"MonitorSwitchBLE.apk");
+    auto found = Util::FindAsset(L"MiDisplayBLE.apk");
+    if (found.empty())
+    {
+        found = Util::FindAsset(L"MonitorSwitchBLE.apk");
+    }
     if (found.empty())
     {
         return std::nullopt;
@@ -1644,7 +1648,7 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
         return outcome;
     }
 
-    // 1. 若本地（exe 同目录或 Assets\）存在 MonitorSwitchBLE.apk 则自动安装/覆盖升级；
+    // 1. 若本地（exe 同目录或 Assets\）存在 MiDisplayBLE.apk / MonitorSwitchBLE.apk 则自动安装/覆盖升级；
     //    否则检查显示器上是否已安装 com.monitorswitch.ble（支持直接写入 Token 广播完成一键配对）。
     if (auto apkPath = BundledApkPath())
     {
@@ -1661,7 +1665,7 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
             auto classified = BleProtocol::Provisioner::ClassifyInstallFailure(combined);
             if (classified.signatureMismatch)
             {
-                outcome.errorMessage = L"显示器上已装有不同签名的 MonitorSwitch BLE，请先在显示器上卸载它再重试。";
+                outcome.errorMessage = L"显示器上已装有不同签名的 MiDisplay BLE，请先在显示器上卸载它再重试。";
             }
             else
             {
@@ -1675,7 +1679,7 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
         auto pkgPath = Adb::Shell(serial, L"pm path com.monitorswitch.ble", 5000);
         if (!pkgPath || pkgPath->find(L"package:") == std::wstring::npos)
         {
-            outcome.errorMessage = L"未找到 MonitorSwitchBLE.apk（可放入程序目录或 Assets\\），且显示器尚未安装 MonitorSwitch BLE 服务。";
+            outcome.errorMessage = L"未找到 MiDisplayBLE.apk（可放入程序目录或 Assets\\），且显示器尚未安装 MiDisplay BLE 服务。";
             return outcome;
         }
     }
@@ -1721,7 +1725,7 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
         broadcastOut ? Util::WideToUtf8(*broadcastOut) : "");
     if (!parsed.accepted)
     {
-        outcome.errorMessage = L"显示器端未接受配对 Token，请在显示器上打开一次 MonitorSwitch BLE 后重试。";
+        outcome.errorMessage = L"显示器端未接受配对 Token，请在显示器上打开一次 MiDisplay BLE 后重试。";
         return outcome;
     }
 
@@ -1760,7 +1764,7 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
 
     if (!running)
     {
-        outcome.errorMessage = L"显示器端蓝牙服务未能自动拉起，请在显示器上打开一次 MonitorSwitch BLE 并授予蓝牙权限。";
+        outcome.errorMessage = L"显示器端蓝牙服务未能自动拉起，请在显示器上打开一次 MiDisplay BLE 并授予蓝牙权限。";
         return outcome;
     }
 

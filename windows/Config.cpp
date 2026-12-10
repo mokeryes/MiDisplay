@@ -3,27 +3,30 @@
 #include "Config.h"
 #include "Util.h"
 
+#include <mutex>
 #include <random>
 
 namespace
 {
-    constexpr wchar_t kRegistryPath[] = L"Software\\Wuhan\\MonitorSwitch";
+    constexpr wchar_t kRegistryPath[] = L"Software\\Wuhan\\MiDisplay";
+    constexpr wchar_t kLegacyRegistryPath[] = L"Software\\Wuhan\\MonitorSwitch";
     constexpr wchar_t kLegacyDeviceAddressValue[] = L"DeviceAddress";
     constexpr wchar_t kLegacyAdbAddressValue[] = L"AdbAddress";
     constexpr wchar_t kMonitorsValue[] = L"Monitors";
     constexpr wchar_t kSelectedMonitorIdValue[] = L"SelectedMonitorId";
+    constexpr wchar_t kCaptureVolumeKeysValue[] = L"CaptureVolumeKeys";
 
-    std::optional<std::wstring> ReadRegistryString(wchar_t const* valueName)
+    std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
         DWORD size = 0;
         DWORD type = 0;
-        LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, valueName, RRF_RT_REG_SZ, &type, nullptr, &size);
+        LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, subKey, valueName, RRF_RT_REG_SZ, &type, nullptr, &size);
         if (status != ERROR_SUCCESS || size < sizeof(wchar_t))
         {
             return std::nullopt;
         }
         std::wstring buffer(size / sizeof(wchar_t), L'\0');
-        status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, valueName, RRF_RT_REG_SZ, &type, buffer.data(), &size);
+        status = RegGetValueW(HKEY_CURRENT_USER, subKey, valueName, RRF_RT_REG_SZ, &type, buffer.data(), &size);
         if (status != ERROR_SUCCESS)
         {
             return std::nullopt;
@@ -38,6 +41,18 @@ namespace
             return std::nullopt;
         }
         return buffer;
+    }
+
+    std::optional<DWORD> ReadRegistryDwordFrom(wchar_t const* subKey, wchar_t const* valueName)
+    {
+        DWORD value = 0;
+        DWORD size = sizeof(value);
+        LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, subKey, valueName, RRF_RT_REG_DWORD, nullptr, &value, &size);
+        if (status != ERROR_SUCCESS)
+        {
+            return std::nullopt;
+        }
+        return value;
     }
 
     bool WriteRegistryString(wchar_t const* valueName, std::optional<std::wstring> const& value)
@@ -68,6 +83,52 @@ namespace
         }
         RegCloseKey(key);
         return status == ERROR_SUCCESS;
+    }
+
+    // 首次升级至 MiDisplay 时，若 HKCU\Software\Wuhan\MiDisplay 尚未配置，
+    // 自动从旧版 HKCU\Software\Wuhan\MonitorSwitch 无损迁入所有显示器与偏好设置。
+    void EnsureLegacyRegistryMigrated()
+    {
+        static std::once_flag migratedOnce;
+        std::call_once(migratedOnce, [] {
+            bool hasNewData =
+                ReadRegistryStringFrom(kRegistryPath, kMonitorsValue).has_value() ||
+                ReadRegistryStringFrom(kRegistryPath, kLegacyDeviceAddressValue).has_value() ||
+                ReadRegistryStringFrom(kRegistryPath, kLegacyAdbAddressValue).has_value() ||
+                ReadRegistryStringFrom(kRegistryPath, kSelectedMonitorIdValue).has_value() ||
+                ReadRegistryDwordFrom(kRegistryPath, kCaptureVolumeKeysValue).has_value();
+            if (hasNewData)
+            {
+                return;
+            }
+
+            for (wchar_t const* keyName : {
+                kMonitorsValue, kSelectedMonitorIdValue, kLegacyDeviceAddressValue, kLegacyAdbAddressValue
+            })
+            {
+                if (auto legacyValue = ReadRegistryStringFrom(kLegacyRegistryPath, keyName))
+                {
+                    WriteRegistryString(keyName, legacyValue);
+                }
+            }
+            if (auto legacyCapture = ReadRegistryDwordFrom(kLegacyRegistryPath, kCaptureVolumeKeysValue))
+            {
+                HKEY key = nullptr;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
+                {
+                    DWORD val = *legacyCapture;
+                    RegSetValueExW(key, kCaptureVolumeKeysValue, 0, REG_DWORD,
+                        reinterpret_cast<BYTE const*>(&val), sizeof(val));
+                    RegCloseKey(key);
+                }
+            }
+        });
+    }
+
+    std::optional<std::wstring> ReadRegistryString(wchar_t const* valueName)
+    {
+        EnsureLegacyRegistryMigrated();
+        return ReadRegistryStringFrom(kRegistryPath, valueName);
     }
 }
 
@@ -433,8 +494,9 @@ std::optional<std::wstring> Config::Normalize(std::wstring const& raw)
 
 std::optional<bool> Config::CaptureVolumeKeys()
 {
+    EnsureLegacyRegistryMigrated();
     DWORD value = 0, size = sizeof(value);
-    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, L"CaptureVolumeKeys",
+    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kCaptureVolumeKeysValue,
         RRF_RT_REG_DWORD, nullptr, &value, &size);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
     if (status != ERROR_SUCCESS) return std::nullopt;
@@ -447,7 +509,7 @@ bool Config::SetCaptureVolumeKeys(bool enabled)
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
     DWORD value = enabled ? 1 : 0;
-    auto status = RegSetValueExW(key, L"CaptureVolumeKeys", 0, REG_DWORD,
+    auto status = RegSetValueExW(key, kCaptureVolumeKeysValue, 0, REG_DWORD,
         reinterpret_cast<BYTE const*>(&value), sizeof(value));
     RegCloseKey(key);
     return status == ERROR_SUCCESS;

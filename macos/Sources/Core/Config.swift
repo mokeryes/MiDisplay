@@ -112,8 +112,10 @@ enum VolumeKeyTarget: Codable, Equatable {
 
 enum Config {
     static let defaultBleToken = "MonitorSwitchBLE"
+    static let legacyBundleDomain = "com.wuhan.monitorswitch"
+    private static let migratedLegacyDomainKey = "MiDisplay.migratedFromLegacyDomain.v1"
 
-    // 新版多显示器配置键
+    // 新版多显示器配置键（保持键名不变以确保跨版本 100% 无损兼容）
     private static let monitorsKey = "MonitorSwitch.monitors.v2"
     private static let selectedMonitorKey = "MonitorSwitch.selectedMonitorId"
     private static let captureVolumeKeysKey = "MonitorSwitch.captureVolumeKeys"
@@ -127,6 +129,44 @@ enum Config {
     static let legacyConnectionModeKey = "MonitorSwitch.connectionMode"
     static let legacyBleTokenKey = "MonitorSwitch.bleToken"
     static let legacyBlePeripheralKey = "MonitorSwitch.blePeripheralUUID"
+
+    /// 从旧版 `com.wuhan.monitorswitch` UserDefaults 域无损迁移全部配置（显示器、Token、快捷键、偏好开关等）。
+    /// - 仅在首次切换到 `com.midisplay.app` 域时执行一次；
+    /// - 已存在于目标域的键绝不被覆盖，确保老用户升级零丢失。
+    @discardableResult
+    static func migrateLegacyDomainIfNeeded(
+        to target: UserDefaults = .standard,
+        from legacySuiteName: String = legacyBundleDomain
+    ) -> Bool {
+        guard !target.bool(forKey: migratedLegacyDomainKey) else { return false }
+        guard let legacy = UserDefaults(suiteName: legacySuiteName) else {
+            target.set(true, forKey: migratedLegacyDomainKey)
+            return false
+        }
+        return migrateLegacyDomainIfNeeded(to: target, from: legacy, domainName: legacySuiteName)
+    }
+
+    @discardableResult
+    static func migrateLegacyDomainIfNeeded(
+        to target: UserDefaults,
+        from source: UserDefaults,
+        domainName: String
+    ) -> Bool {
+        guard !target.bool(forKey: migratedLegacyDomainKey) else { return false }
+        defer { target.set(true, forKey: migratedLegacyDomainKey) }
+
+        guard let legacyDict = source.persistentDomain(forName: domainName), !legacyDict.isEmpty else {
+            return false
+        }
+        var copiedAny = false
+        for (key, value) in legacyDict where key.hasPrefix("MonitorSwitch.") {
+            if target.object(forKey: key) == nil {
+                target.set(value, forKey: key)
+                copiedAny = true
+            }
+        }
+        return copiedAny
+    }
 
     static func loadMonitors(from defaults: UserDefaults = .standard) -> [MonitorProfile] {
         if let data = defaults.data(forKey: monitorsKey),

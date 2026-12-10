@@ -153,13 +153,13 @@ std::wstring AppState::TrayTooltip() const
     auto const* entry = ActiveEntry();
     if (!entry || !entry->profile.HasAnyTransport())
     {
-        return L"MonitorSwitch · 未配置连接通道";
+        return L"MiDisplay · 未配置连接通道";
     }
     if (AdbMissing())
     {
-        return L"MonitorSwitch · 未找到 adb，请安装 platform-tools";
+        return L"MiDisplay · 未找到 adb，请安装 platform-tools";
     }
-    std::wstring prefix = L"MonitorSwitch";
+    std::wstring prefix = L"MiDisplay";
     if (m_monitors.size() >= 2)
     {
         prefix += L" · " + entry->profile.DisplayName();

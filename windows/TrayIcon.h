@@ -6,7 +6,7 @@
 #include <optional>
 #include <string>
 
-inline constexpr wchar_t kTrayWindowClass[] = L"MonitorSwitchTrayWindow";
+inline constexpr wchar_t kTrayWindowClass[] = L"MiDisplayTrayWindow";
 inline constexpr UINT kTrayShowPanelMessage = WM_APP + 100;
 inline constexpr UINT kTrayCallbackMessage = WM_APP + 101;
 inline constexpr UINT kTrayIconId = 1;
@@ -48,7 +48,7 @@ private:
     HWND m_window{ nullptr };
     HICON m_icon{ nullptr };
     TrayVisualState m_state{ TrayVisualState::NotConfigured };
-    std::wstring m_tooltip{ L"MonitorSwitch" };
+    std::wstring m_tooltip{ L"MiDisplay" };
     bool m_installed{ false };
     bool m_darkTaskbar{ false };
     std::function<void()> m_onActivate;

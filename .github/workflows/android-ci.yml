@@ -44,15 +44,16 @@ jobs:
           test -x "$SDK/build-tools/34.0.0/apksigner"
 
       # 仅验证能编译、打包与签名；使用一次性临时密钥，产物不用于发布。
-      - name: Build MonitorSwitchBLE APK
+      - name: Build MiDisplayBLE APK
         shell: bash
         run: ./android/build-apk.sh
 
-      - name: Verify APK version matches VERSION.txt
+      - name: Verify APK package and version match VERSION.txt
         shell: bash
         run: |
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
           VERSION="$(tr -d '\r\n' < VERSION.txt)"
-          BADGING="$("$SDK/build-tools/34.0.0/aapt2" dump badging android/build/MonitorSwitchBLE.apk | head -n 1)"
+          BADGING="$("$SDK/build-tools/34.0.0/aapt2" dump badging android/build/MiDisplayBLE.apk | head -n 1)"
           echo "$BADGING"
+          [[ "$BADGING" == *"name='com.monitorswitch.ble'"* ]]
           [[ "$BADGING" == *"versionName='$VERSION'"* ]]

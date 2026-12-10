@@ -12,11 +12,12 @@ using namespace winrt::Microsoft::UI::Windowing;
 VolumeHud::VolumeHud()
 {
     m_window = Window();
-    m_window.Title(L"显示器音量 · MonitorSwitch");
+    m_window.Title(L"显示器音量 · MiDisplay");
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
     m_appWindow = m_window.AppWindow();
     wchar_t preview[8]{};
-    m_preview = GetEnvironmentVariableW(L"MONITORSWITCH_PREVIEW_HUD", preview, 8) > 0 && preview[0] == L'1';
+    m_preview = (GetEnvironmentVariableW(L"MIDISPLAY_PREVIEW_HUD", preview, 8) > 0 && preview[0] == L'1')
+        || (GetEnvironmentVariableW(L"MONITORSWITCH_PREVIEW_HUD", preview, 8) > 0 && preview[0] == L'1');
     if (auto presenter = m_appWindow.Presenter().try_as<OverlappedPresenter>())
     {
         presenter.SetBorderAndTitleBar(false, false);

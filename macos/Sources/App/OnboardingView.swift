@@ -24,7 +24,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        newWindow.title = "MonitorSwitch 设置引导"
+        newWindow.title = "MiDisplay 设置引导"
         newWindow.titlebarAppearsTransparent = true
         newWindow.titleVisibility = .hidden
         newWindow.isMovableByWindowBackground = true
@@ -110,7 +110,7 @@ struct OnboardingView: View {
                                     .frame(width: 54, height: 54)
                                     .shadow(color: p.cardShadow, radius: 10, x: 0, y: 4)
                             }
-                            Text(addedCount == 0 ? "欢迎使用 MonitorSwitch" : "添加第 \(addedCount + 1) 台显示器")
+                            Text(addedCount == 0 ? "欢迎使用 MiDisplay" : "添加第 \(addedCount + 1) 台显示器")
                                 .font(.system(size: 22, weight: .bold))
                                 .foregroundStyle(p.ink)
                             Text("每台显示器可独立或同时启用蓝牙与 ADB，均在线时自动走延迟更低的通道，另一通道作热备。")
@@ -143,7 +143,7 @@ struct OnboardingView: View {
                                         Text("蓝牙（BLE）通道")
                                             .font(.system(size: 14, weight: .semibold))
                                             .foregroundStyle(p.ink)
-                                        Text("低延迟可断网，需在显示器安装 MonitorSwitchBLE.apk")
+                                        Text("低延迟可断网，需在显示器安装 MiDisplayBLE.apk")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(p.titanium)
                                     }
@@ -175,7 +175,7 @@ struct OnboardingView: View {
                                             if state.discoveredBleMonitors.isEmpty {
                                                 HStack(spacing: 6) {
                                                     ProgressView().controlSize(.small)
-                                                    Text(state.bleCentralStatus == .scanning ? "正在搜索附近的 MonitorSwitchBLE 显示器…" : state.bleCentralStatus.label)
+                                                    Text(state.bleCentralStatus == .scanning ? "正在搜索附近的 MiDisplay BLE 显示器…" : state.bleCentralStatus.label)
                                                         .font(.system(size: 12))
                                                         .foregroundStyle(p.titanium)
                                                 }
@@ -210,7 +210,7 @@ struct OnboardingView: View {
                                         }
                                     }
 
-                                    TextField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $bleToken)
+                                    TextField("配对 Token（见显示器端 MiDisplay BLE 状态页）", text: $bleToken)
                                         .autocorrectionDisabled()
                                         .textFieldStyle(.roundedBorder)
                                 }

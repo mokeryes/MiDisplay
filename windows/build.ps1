@@ -1,7 +1,7 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    构建 MonitorSwitch（Windows / C++ + WinUI 3）。
+    构建 MiDisplay（Windows / C++ + WinUI 3）。
 #>
 param(
     [ValidateSet("Debug", "Release")]
@@ -41,7 +41,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }
 
-$exe = Join-Path $root "build\$Configuration\MonitorSwitch.exe"
+$exe = Join-Path $root "build\$Configuration\MiDisplay.exe"
 if (-not (Test-Path $exe)) {
     throw "未生成 $exe"
 }

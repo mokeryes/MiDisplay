@@ -1,4 +1,4 @@
-# MonitorSwitch for Windows
+# MiDisplay for Windows
 
 Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP / HDMI 1 / HDMI 2 / USB-C）、调节背光与音量——支持**蓝牙（BLE 断网直连）**与**无线 ADB** 双通道主备自动择优，并支持管理多台显示器。
 
@@ -13,14 +13,14 @@ Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP 
 | 蓝牙（BLE）断网控制通道 | ✅ | ✅ 原生 C++/WinRT 免系统配对 GATT 直连、8 位设备短 ID 精准绑定 |
 | BLE + 无线 ADB 双通道主备路由 | ✅ | ✅ 按实测 RTT 自动选最低延迟通道，主通道异常自动故障转移 |
 | 多显示器配置与快速切换 | ✅ | ✅ 支持添加/删除多台显示器，>= 2 台时面板顶部显示切换栏 |
-| 通过 ADB 一键配对蓝牙 | ✅ | ✅ 支持自动安装 `MonitorSwitchBLE.apk`（放入同目录或 `Assets\`）及广播写入 Token 读回短 ID |
+| 通过 ADB 一键配对蓝牙 | ✅ | ✅ 支持自动安装 `MiDisplayBLE.apk`（放入同目录或 `Assets\`，兼容旧名 `MonitorSwitchBLE.apk`）及广播写入 Token 读回短 ID |
 | 信号源切换 + 当前源打勾 | ✅ | ✅ |
 | 背光 1–100（BLE / MTK 寄存器直写） | ✅ | ✅ |
 | 音量 0–100（BLE / VolDirectTool 直写 + keyevent 回退） | ✅ | ✅ |
 | 静音 | ✅ | ✅ |
 | 接管键盘音量键 | 设置中开启 | ✅ 离线回退系统、Alt 临时调系统、连按加速和音量浮层 |
 | 自动重连 + 退避保护 | ✅ | ✅ BLE 指数退避（含 `rate_limited` 30s 退避）+ ADB 后台探测 |
-| 配置存储与旧版迁移 | UserDefaults | `HKCU\Software\Wuhan\MonitorSwitch`（旧版单设备 `DeviceAddress` 自动无损迁移） |
+| 配置存储与旧版迁移 | UserDefaults | `HKCU\Software\Wuhan\MiDisplay`（自动从旧版 `HKCU\Software\Wuhan\MonitorSwitch` 与单设备 `DeviceAddress` 无损迁移） |
 | 单实例 | 系统保证 | 命名互斥量 + 托盘窗口消息 |
 | 开机自启 | — | 设置中开启，登录后自动驻留托盘 |
 | 托盘右键菜单 | — | 打开面板 / 刷新 / 设置… / 退出 |
@@ -28,16 +28,16 @@ Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP 
 ## 要求
 
 - Windows 10 1809（17763）或更高 / Windows 11，x64
-- **蓝牙模式（推荐，可关闭显示器 Wi-Fi 断网使用）**：本机具备 BLE 蓝牙适配器，显示器端已运行 `MonitorSwitchBLE.apk`
+- **蓝牙模式（推荐，可关闭显示器 Wi-Fi 断网使用）**：本机具备 BLE 蓝牙适配器，显示器端已运行 `MiDisplayBLE.apk`（包名保持 `com.monitorswitch.ble`）
 - **无线 ADB 模式（或用于首次一键配对蓝牙）**：显示器已开启「网络 ADB 调试」且与电脑同一局域网，电脑装有 `adb`（Android platform-tools）。程序依次查找：exe 同目录、PATH、`%LOCALAPPDATA%\Android\Sdk\platform-tools`、WinGet Links、Scoop（shims / android-clt / android-platform-tools）、Chocolatey、`C:\platform-tools`、`C:\Android\platform-tools`
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe`，按向导安装即可。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\MonitorSwitch`，无需管理员权限；可通过开始菜单打开，在 Windows「已安装的应用」中卸载。
+从 [GitHub Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe`，按向导安装即可。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\MiDisplay`，无需管理员权限；可通过开始菜单打开，在 Windows「已安装的应用」中卸载。
 
-便携版为 `MonitorSwitch-*-Windows-x64.zip`，解压后运行 `MonitorSwitch.exe`。安装包和便携包均附带 Windows App SDK 与 Visual C++ 运行库，不需要另装这两个运行库。ADB 仍需单独安装。
+便携版为 `MiDisplay-*-Windows-x64.zip`，解压后运行 `MiDisplay.exe`。安装包和便携包均附带 Windows App SDK 与 Visual C++ 运行库，不需要另装这两个运行库。ADB 仍需单独安装。
 
-升级或卸载前，请从托盘右键菜单退出 MonitorSwitch。卸载保留显示器地址配置，重新安装后可继续使用。
+升级或卸载前，请从托盘右键菜单退出 MiDisplay。卸载保留显示器地址配置，重新安装后可继续使用。
 
 ## 从源码构建
 
@@ -102,7 +102,7 @@ python tools\make_icon.py      # 生成 Assets\AppIcon.ico（仓库已包含，�
 - **VolumeKeys / VolumeKeyPolicy**：专用消息线程通过 `WH_KEYBOARD_LL` 拦截音量±和静音键，钩子中只分类并投递动作；其他按键全部放行。纯状态机配对按下/松开，防止在线状态或修饰键变化时路由混乱，长按静音只触发一次。
 - **VolumeSyncQueue**：滑块、音量键和静音共用单个写入线程；350ms 尾次合并、三轮延迟校验后才回退 keyevent，旧目标的校验可中断，旧结果不会覆盖新目标。
 - **VolumeHud**：首次调节音量时才创建的 WinUI 3 浮层，标明正在控制的显示器，采用原生 Slider、系统强调色、Fluent 音量图标和 DWM 圆角阴影。独立 Base Acrylic 控制器保持不抢焦点时的亚克力材质；关闭透明效果或高对比度模式由系统回退。浮层位于当前屏幕底部，不激活、不拦截鼠标，1.4 秒后隐藏。
-- **Startup**：原生 `ToggleSwitch` 管理当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `MonitorSwitch` 启动项，路径带引号；读取失败时禁用开关，写入失败时恢复原状态。安装升级保留启动偏好，卸载仅移除指向当前安装目录的启动项。
+- **Startup**：原生 `ToggleSwitch` 管理当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `MiDisplay` 启动项，路径带引号；读取失败时禁用开关，写入失败时恢复原状态。安装升级保留启动偏好，卸载仅移除指向当前安装目录的启动项。
 - **布局**：托盘面板采用快捷设置式信号源磁贴；背光与音量滑块对齐，左侧扬声器按钮用于静音。窗口按客户区测量和缩放，避免底栏被非客户区边框裁切。
 - **窗口边缘与位置**：整个面板使用客户区绘制，Windows 11 的圆角和阴影由 DWM 统一处理。打开时按托盘所在屏幕的任务栏边缘定位，并固定本次显示的锚点；展开或收起隐藏图标抽屉、轮询刷新、操作滑块都不会让面板跟随图标跳动。
 - **背景材质**：面板与设置窗口使用系统 `DesktopAcrylicBackdrop`；内容背景透明，保留系统亚克力的模糊、透色和噪点，面板底栏仅增加轻微分层。材质深浅与关闭透明效果时的纯色回退由系统管理。

@@ -55,7 +55,7 @@ struct SemVer: Comparable, Equatable, CustomStringConvertible {
         return nil
     }
 
-    /// 从 macOS 资产文件名（如 `MonitorSwitch-1.4.1-macOS.zip`）中提取版本号
+    /// 从 macOS 资产文件名（如 `MiDisplay-2.0.0-macOS.zip` 或历史 `MonitorSwitch-1.4.1-macOS.zip`）中提取版本号
     static func parseMacAssetVersion(_ assetName: String) -> SemVer? {
         let trimmed = assetName.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
@@ -101,10 +101,10 @@ enum UpdateCheckError: LocalizedError, Equatable {
 
 enum UpdateChecker {
     static let releasesEndpoint = URL(
-        string: "https://api.github.com/repos/mokeryes/redmi-g-pro-27u-monitorswitch/releases?per_page=15"
+        string: "https://api.github.com/repos/mokeryes/MiDisplay/releases?per_page=15"
     )!
     static let fallbackReleasePageURL = URL(
-        string: "https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases"
+        string: "https://github.com/mokeryes/MiDisplay/releases"
     )!
     static let requestTimeout: TimeInterval = 8.0
 
@@ -262,7 +262,7 @@ enum UpdateChecker {
         request.httpMethod = "GET"
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("MonitorSwitch-macOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("MiDisplay-macOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         return request
     }
 

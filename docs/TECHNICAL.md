@@ -1,4 +1,4 @@
-# MonitorSwitch 技术文档与技术支持
+# MiDisplay 技术文档与技术支持
 
 主目录的 [README](../README.md)（[English](../README.en.md)）仅保留最简上手步骤；本文档集中说明**故障排查与技术支持**、兼容性范围、替代安装方式、安全机制、底层控制原理与源码构建流程。
 
@@ -8,7 +8,7 @@
 - [支持机型与平台范围](#支持机型与平台范围)
 - [连接通道与替代安装方式](#连接通道与替代安装方式)
 - [Windows 版详细说明](#windows-版详细说明)
-- [一键蓝牙配置与 `monitorswitch://` 协议](#一键蓝牙配置与-monitorswitch-协议)
+- [一键蓝牙配置与 `midisplay://` 协议](#一键蓝牙配置与-midisplay-协议)
 - [蓝牙配对 Token 与安全机制](#蓝牙配对-token-与安全机制)
 - [底层控制与保活原理](#底层控制与保活原理)
 - [从源码构建、测试与发布](#从源码构建测试与发布)
@@ -32,7 +32,7 @@
 请按顺序排查：
 
 1. **确认 `adb` 可用**：macOS 发布包已内置 `Contents/Resources/adb`（无需手动安装）；Windows 或自行源码跳过内置编译时可运行 `winget install Google.PlatformTools` / `brew install android-platform-tools`。
-2. **macOS 本地网络权限未开启**：进入 **系统设置 → 隐私与安全性 → 本地网络**，开启 `MonitorSwitch`（若你在终端里手动跑 `adb`，也需开启对应终端应用的本地网络权限），随后在软件内点击「重启 ADB 并重试」。
+2. **macOS 本地网络权限未开启**：进入 **系统设置 → 隐私与安全性 → 本地网络**，开启 `MiDisplay`（若你在终端里手动跑 `adb`，也需开启对应终端应用的本地网络权限），随后在软件内点击「重启 ADB 并重试」。
 3. **未在显示器上确认授权**：首次通过 ADB 连接时，显示器屏幕会弹出 RSA 授权框，需用遥控器勾选并点击 **「始终允许」**。
 4. **网络隔离或 IP 变动**：确认电脑与显示器在同一局域网（未开启访客网络 / AP 隔离），并在显示器网络设置中核对当前 IP。
 
@@ -47,31 +47,31 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 
 ### 5. 蓝牙搜不到显示器，或待机唤醒后断连
 
-- **系统蓝牙权限**：到 **系统设置 → 隐私与安全性 → 蓝牙** 确认已允许 `MonitorSwitch`。
-- **服务未启动**：如果是手动安装的 APK，需在显示器上打开一次「MonitorSwitch BLE」并允许蓝牙权限，确认状态页显示服务运行中。
-- **待机后断连**：显示器从深度待机（STR）唤醒后通常在数秒内自动重连；若未自动恢复，可点击面板右上角的刷新按钮（`⌘R`）。若频繁断连，可在显示器上打开「MonitorSwitch BLE」，按页面提示开启**无障碍保活**并**关闭电池优化**（通过 ADB 一键配置时已自动设置）。
+- **系统蓝牙权限**：到 **系统设置 → 隐私与安全性 → 蓝牙** 确认已允许 `MiDisplay`。
+- **服务未启动**：如果是手动安装的 APK，需在显示器上打开一次「MiDisplay BLE」并允许蓝牙权限，确认状态页显示服务运行中。
+- **待机后断连**：显示器从深度待机（STR）唤醒后通常在数秒内自动重连；若未自动恢复，可点击面板右上角的刷新按钮（`⌘R`）。若频繁断连，可在显示器上打开「MiDisplay BLE」，按页面提示开启**无障碍保活**并**关闭电池优化**（通过 ADB 一键配置时已自动设置）。
 
 ### 6. 提示蓝牙 Token 验证失败
 
-- 打开显示器上的「MonitorSwitch BLE」应用，核对状态页显示的 **配对 Token** 与 Mac 端该显示器设置中填写的 Token 是否一致，保存后会自动重连。
+- 打开显示器上的「MiDisplay BLE」应用，核对状态页显示的 **配对 Token** 与 Mac 端该显示器设置中填写的 Token 是否一致，保存后会自动重连。
 - 若连续 5 次鉴权失败，显示器端会临时锁定 30 秒（返回 `rate_limited`），Mac 端会自动退避并重试，等待半分钟即可。
 
 ### 7. 键盘亮度键或音量键不生效（macOS）
 
-- 进入 **系统设置 → 隐私与安全性 → 辅助功能**，允许 `MonitorSwitch`，然后在软件的「设置 → 通用与快捷键」中点击「重新检测」。
+- 进入 **系统设置 → 隐私与安全性 → 辅助功能**，允许 `MiDisplay`，然后在软件的「设置 → 通用与快捷键」中点击「重新检测」。
 - 如果你从源码重新编译覆盖安装了应用且未配置固定开发证书，macOS 会视其为新二进制，需在辅助功能列表中先移除旧条目（或关闭再重新打开开关）后重新授权。
 - 注意默认策略：鼠标指针位于 MacBook 内置屏上，或按住 `⌥ Option`（Windows 为 `Alt`）按键时，应用会自动放行给系统调节电脑自身的亮度/音量。
 
 ### 8. 屏幕被软件关闭后如何恢复（macOS）
 
 - 在面板的「屏幕开关」卡片中点击 **「全部开启」**。
-- 正常退出 `MonitorSwitch`（`⌘Q`）或下次启动应用时，软件也会自动恢复所有曾被软件断开的显示器；并且系统内置防全黑保护，始终至少保留一块开启的屏幕。
+- 正常退出 `MiDisplay`（`⌘Q`）或下次启动应用时，软件也会自动恢复所有曾被软件断开的显示器；并且系统内置防全黑保护，始终至少保留一块开启的屏幕。
 
 ### 9. 重置配置与提交 Issue
 
 - **配置存储位置**：
-  - macOS：`UserDefaults`（域 `com.wuhan.monitorswitch`）。如需彻底重置引导与配置，退出应用后执行：`defaults delete com.wuhan.monitorswitch`。
-  - Windows：注册表 `HKCU\Software\Wuhan\MonitorSwitch`（开机自启项位于 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MonitorSwitch`）。
+  - macOS：`UserDefaults`（域 `com.midisplay.app`，首次启动会自动从旧版 `com.wuhan.monitorswitch` 无损迁移）。如需彻底重置引导与配置，退出应用后执行：`defaults delete com.midisplay.app`。
+  - Windows：注册表 `HKCU\Software\Wuhan\MiDisplay`（首次启动自动从旧版 `HKCU\Software\Wuhan\MonitorSwitch` 无损迁移；开机自启项位于 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MiDisplay`）。
 - **提交 Issue 建议附带信息**：操作系统版本、显示器款式与澎湃 OS 固件版本、使用的连接通道（蓝牙 / 无线 ADB），以及执行 `adb connect <显示器IP>:5555 && adb -s <显示器IP>:5555 get-state` 的输出（请注意不要在公开 Issue 中贴出你的蓝牙配对 Token）。
 
 ---
@@ -104,7 +104,7 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 | 维度 | 蓝牙（BLE）通道 | 无线 ADB 通道 |
 |---|---|---|
 | 支持平台 | macOS、Windows | macOS、Windows |
-| 显示器端依赖 | 安装轻量服务 `MonitorSwitchBLE.apk`（一键配置自动完成） | 无需安装应用，开启 ADB 调试即可 |
+| 显示器端依赖 | 安装轻量服务 `MiDisplayBLE.apk`（包名保持 `com.monitorswitch.ble`，支持旧版直接覆盖升级） | 无需安装应用，开启 ADB 调试即可 |
 | 日常联网要求 | **无需联网**（配置完成后显示器可关闭 Wi-Fi） | 需与电脑保持在同一局域网 |
 | 电脑端日常依赖 | 无（macOS 一键配置亦已内置 `adb`） | macOS 已内置 `adb`；Windows 需安装 `adb` |
 | 通信机制与延迟 | Core Bluetooth / WinRT BLE 长连接，延迟更低、跟手性更好 | 每次操作调用 `adb` 走局域网 |
@@ -118,14 +118,14 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 
 如果你不想在电脑上安装 `adb`，也可以手动装包配对：
 
-1. 从 [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitchBLE-*.apk`，拷入 U 盘并插到显示器 USB 接口，在显示器文件管理器中打开安装。
-2. 在显示器上打开「MonitorSwitch BLE」，用遥控器允许蓝牙权限，记下屏幕状态页显示的 **设备 ID** 与 **配对 Token**（建议同时按页面提示开启无障碍保活并关闭电池优化）。
-3. 打开 Mac 端 `MonitorSwitch` 的引导或设置，开启「蓝牙（BLE）通道」，点击「扫描附近」选中对应设备 ID，填入配对 Token 并保存。
+1. 从 [Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplayBLE-*.apk`，拷入 U 盘并插到显示器 USB 接口，在显示器文件管理器中打开安装。
+2. 在显示器上打开「MiDisplay BLE」，用遥控器允许蓝牙权限，记下屏幕状态页显示的 **设备 ID** 与 **配对 Token**（建议同时按页面提示开启无障碍保活并关闭电池优化）。
+3. 打开 Mac 端 `MiDisplay` 的引导或设置，开启「蓝牙（BLE）通道」，点击「扫描附近」选中对应设备 ID，填入配对 Token 并保存。
 
 ### 替代方案 B：仅使用无线 ADB（显示器端不装任何 APK）
 
 1. 完成显示器开启 ADB 调试，并在电脑安装 `adb`。
-2. 在 `MonitorSwitch` 引导或设置中仅开启「无线 ADB 通道」，填入显示器 IP 地址并点击测试/保存。
+2. 在 `MiDisplay` 引导或设置中仅开启「无线 ADB 通道」，填入显示器 IP 地址并点击测试/保存。
 3. 显示器屏幕弹出授权框时选择 **「始终允许」**。
 
 ---
@@ -135,11 +135,11 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝牙（BLE）断网通道**、**无线 ADB 通道**、双通道延迟择优与**多显示器配置**。
 
 <p align="center">
-  <img src="../screenshot-windows.png" alt="MonitorSwitch Windows 托盘面板" width="340">
+  <img src="../screenshot-windows.png" alt="MiDisplay Windows 托盘面板" width="340">
 </p>
 
 1. 安装 `adb`（`winget install Google.PlatformTools`，或将 [Android platform-tools](https://developer.android.com/tools/releases/platform-tools) 解压至 `PATH` / `C:\platform-tools` / 程序同目录）。
-2. 从 [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe`（按当前用户安装，无需管理员权限）或便携包 `MonitorSwitch-*-Windows-x64.zip`（均已内置 Windows App SDK 与 VC++ 运行库）。
+2. 从 [Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe`（按当前用户安装，无需管理员权限）或便携包 `MiDisplay-*-Windows-x64.zip`（均已内置 Windows App SDK 与 VC++ 运行库）。
 3. 启动后填入显示器 IP 地址，在显示器上选择「始终允许」。
 4. 左键点击右下角托盘图标打开控制面板，右键可刷新、打开设置（含开机自启、接管键盘音量键）或退出；按住 `Alt` 再按音量键可临时调节电脑自身音量。
 
@@ -147,14 +147,14 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
 
 ---
 
-## 一键蓝牙配置与 `monitorswitch://` 协议
+## 一键蓝牙配置与 `midisplay://` 协议
 
-- 发布版 macOS 应用同时内置了 `Contents/Resources/adb`（Google 官方 universal 单文件二进制，Apache 2.0）与显示器端安装包 `Contents/Resources/MonitorSwitchBLE.apk`。
+- 发布版 macOS 应用同时内置了 `Contents/Resources/adb`（Google 官方 universal 单文件二进制，Apache 2.0）与显示器端安装包 `Contents/Resources/MiDisplayBLE.apk`。
 - 引导页与设置页内置非阻塞 POSIX `/24` 局域网并发端口探测（`LanScanner.swift`），可在约 1 秒内自动发现局域网中开启了 `5555` 端口的显示器。
 - 点击「通过 ADB 一键启用蓝牙」（由 `macos/Sources/Core/BleProvisioner.swift` 实现）时，Mac 端通过 ADB 自动执行：安装 APK → 授予蓝牙权限、省电白名单与无障碍保活 → 由 Mac 生成随机配对 Token 并通过广播写入 → 从广播返回值读回 8 位设备短 ID → **自动落盘保存显示器配置**（若存在旧的非默认 Token 则自动沿用）。
-- 外部脚本或 AI 助手可通过 URL Scheme 触发同一流程：
+- 外部脚本或 AI 助手可通过 URL Scheme 触发同一流程（同时向后兼容 `monitorswitch://provision`）：
   ```bash
-  open "monitorswitch://provision?adb=<IP[:端口]>&name=<可选名称>"
+  open "midisplay://provision?adb=<IP[:端口]>&name=<可选名称>"
   ```
   `adb` 参数仅接受 IPv4 字面量，URL 不携带任何密钥，且必须在弹窗中由用户本人点击确认后才会执行。面向 AI 编程助手的自动化部署手册见 [AGENT-SETUP.md](AGENT-SETUP.md)。
 
@@ -220,16 +220,16 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
 
 ```bash
 ./test.sh           # 运行 macOS Core 单元测试
-./build.sh          # 编译通用二进制 build/MonitorSwitch.app（若存在 android/build/MonitorSwitchBLE.apk 会自动打入包内）
-./install.sh        # 编译并复制至 /Applications 后启动
+./build.sh          # 编译通用二进制 build/MiDisplay.app（若存在 android/build/MiDisplayBLE.apk 会自动打入包内）
+./install.sh        # 编译并复制至 /Applications 后启动（自动清理旧版 MonitorSwitch.app）
 ```
 
-> 本地开发提示：在「钥匙串访问」中创建名为 `MonitorSwitch Dev` 的本地自签名代码签名证书后，`build.sh` 会自动用其签名，避免每次重新编译后都要重新勾选 macOS 辅助功能权限。
+> 本地开发提示：在「钥匙串访问」中创建名为 `MiDisplay Dev`（亦兼容旧名 `MonitorSwitch Dev`）的本地自签名代码签名证书后，`build.sh` 会自动用其签名，避免每次重新编译后都要重新勾选 macOS 辅助功能权限。
 
 ### 显示器端蓝牙 APK 构建与命令行部署
 
 ```bash
-./android/build-apk.sh                       # 产出签名包 android/build/MonitorSwitchBLE.apk
+./android/build-apk.sh                       # 产出签名包 android/build/MiDisplayBLE.apk（包名保持 com.monitorswitch.ble）
 ./android/install-apk.sh <显示器IP> [Token]   # 可选：脱离 Mac 应用，直接通过命令行完成安装、授权、保活与随机 Token 配置
 ```
 
@@ -243,7 +243,7 @@ cd windows
 
 ### 版本与自动发布
 
-- macOS 与 Android 版本号统一由根目录 `VERSION.txt` 管理；推送 `macos-v<版本>` 标签（须与 `VERSION.txt` 一致）触发 `.github/workflows/release.yml` 自动构建发布 `MonitorSwitch-*-macOS.zip`、`MonitorSwitchBLE-*.apk` 与 `SHA256SUMS`。
+- macOS 与 Android 版本号统一由根目录 `VERSION.txt` 管理；推送 `macos-v<版本>` 标签（须与 `VERSION.txt` 一致）触发 `.github/workflows/release.yml` 自动构建发布 `MiDisplay-*-macOS.zip`、`MiDisplayBLE-*.apk` 与 `SHA256SUMS`。
 - Windows 版本号由 `windows/VERSION.txt` 管理；推送 `windows-v<版本>` 标签触发 `.github/workflows/release-windows.yml` 构建、执行安装/卸载与内存冒烟测试并发布安装包。
 
 ---
