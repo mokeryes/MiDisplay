@@ -126,7 +126,7 @@ bool VolDirect::DeployJar(std::wstring const& address)
     return DeployJarFile(address, kVolJarName, kVolJarPath);
 }
 
-bool VolDirect::Set(std::wstring const& address, int value)
+bool VolDirect::Set(std::wstring const& address, int value, bool showOsd)
 {
     auto result = Adb::TvServiceRun(address, {
         std::wstring(L"CLASSPATH=") + kVolJarPath,
@@ -136,8 +136,27 @@ bool VolDirect::Set(std::wstring const& address, int value)
         L"set",
         L"3",
         std::to_wstring(value),
+        showOsd ? L"1" : L"0",
     });
     return result.has_value();
+}
+
+bool VolDirect::ToggleMute(std::wstring const& address, bool showOsd)
+{
+    auto result = Adb::TvServiceRun(address, {
+        std::wstring(L"CLASSPATH=") + kVolJarPath,
+        kProcessPath,
+        kCacheDir,
+        L"VolDirectTool",
+        L"mute",
+        showOsd ? L"1" : L"0",
+    });
+    if (result && result->find(L"Parcel") != std::wstring::npos)
+    {
+        return true;
+    }
+    auto fallback = Adb::Exec(address, { L"shell", L"input keyevent KEYCODE_VOLUME_MUTE" });
+    return fallback && fallback->exitCode == 0;
 }
 
 bool VolDirect::DeployJar()
@@ -146,10 +165,16 @@ bool VolDirect::DeployJar()
     return address ? DeployJar(*address) : false;
 }
 
-bool VolDirect::Set(int value)
+bool VolDirect::Set(int value, bool showOsd)
 {
     auto address = Config::DeviceAddress();
-    return address ? Set(*address, value) : false;
+    return address ? Set(*address, value, showOsd) : false;
+}
+
+bool VolDirect::ToggleMute(bool showOsd)
+{
+    auto address = Config::DeviceAddress();
+    return address ? ToggleMute(*address, showOsd) : false;
 }
 
 std::optional<std::pair<int, int>> QueryVolume(std::wstring const& address)

@@ -59,6 +59,9 @@ namespace Config
     std::optional<bool> CaptureVolumeKeys();
     bool SetCaptureVolumeKeys(bool enabled);
 
+    std::optional<bool> ShowMonitorVolumeOsd();
+    bool SetShowMonitorVolumeOsd(bool show);
+
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
 }

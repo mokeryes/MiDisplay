@@ -55,6 +55,8 @@ private:
     void ChangeStartup();
     void SyncVolumeKeySwitch();
     void ChangeVolumeKeys();
+    void SyncShowMonitorVolumeOsdSwitch();
+    void ChangeShowMonitorVolumeOsd();
 
     std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     winrt::Microsoft::UI::Dispatching::DispatcherQueue m_dispatcher{ nullptr };
@@ -102,4 +104,8 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_volumeKeySwitch{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::InfoBar m_volumeKeyError{ nullptr };
     bool m_syncingVolumeKeys{ false };
+
+    winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_showMonitorVolumeOsdSwitch{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::InfoBar m_showMonitorVolumeOsdError{ nullptr };
+    bool m_syncingShowMonitorVolumeOsd{ false };
 };

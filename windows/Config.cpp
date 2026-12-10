@@ -15,6 +15,7 @@ namespace
     constexpr wchar_t kMonitorsValue[] = L"Monitors";
     constexpr wchar_t kSelectedMonitorIdValue[] = L"SelectedMonitorId";
     constexpr wchar_t kCaptureVolumeKeysValue[] = L"CaptureVolumeKeys";
+    constexpr wchar_t kShowMonitorVolumeOsdValue[] = L"ShowMonitorVolumeOsd";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -510,6 +511,29 @@ bool Config::SetCaptureVolumeKeys(bool enabled)
         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
     DWORD value = enabled ? 1 : 0;
     auto status = RegSetValueExW(key, kCaptureVolumeKeysValue, 0, REG_DWORD,
+        reinterpret_cast<BYTE const*>(&value), sizeof(value));
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS;
+}
+
+std::optional<bool> Config::ShowMonitorVolumeOsd()
+{
+    EnsureLegacyRegistryMigrated();
+    DWORD value = 0, size = sizeof(value);
+    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kShowMonitorVolumeOsdValue,
+        RRF_RT_REG_DWORD, nullptr, &value, &size);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
+    if (status != ERROR_SUCCESS) return std::nullopt;
+    return value != 0;
+}
+
+bool Config::SetShowMonitorVolumeOsd(bool show)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    DWORD value = show ? 1 : 0;
+    auto status = RegSetValueExW(key, kShowMonitorVolumeOsdValue, 0, REG_DWORD,
         reinterpret_cast<BYTE const*>(&value), sizeof(value));
     RegCloseKey(key);
     return status == ERROR_SUCCESS;

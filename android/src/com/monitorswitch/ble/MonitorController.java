@@ -504,33 +504,74 @@ final class MonitorController {
     // MARK: 音量与静音
 
     String setVolume(int percent) {
+        return setVolume(percent, false);
+    }
+
+    String setVolume(int percent, boolean showUi) {
         int max = audio.getStreamMaxVolume(MUSIC);
         if (max <= 0) return "unsupported";
         int target = Math.round(percent * max / 100f);
-        audio.setStreamVolume(MUSIC, target, AudioManager.FLAG_SHOW_UI);
+        int flags = showUi ? AudioManager.FLAG_SHOW_UI : 0;
+        audio.setStreamVolume(MUSIC, target, flags);
         if (target > 0 && audio.isStreamMute(MUSIC)) {
-            audio.adjustStreamVolume(MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+            audio.adjustStreamVolume(MUSIC, AudioManager.ADJUST_UNMUTE, flags);
         }
-        if (audio.getStreamVolume(MUSIC) == target) return null;
+        if (isVolumeApplied(target)) return null;
         SystemClock.sleep(100);
-        if (audio.getStreamVolume(MUSIC) == target) return null;
-        // 本机写入未生效：回退 VolDirectTool（与小爱同学同一条生效路径）。
+        if (isVolumeApplied(target)) return null;
+        // 优先走常驻 MtkDirectTool v2.2 热守护进程（毫秒级且支持静默无 OSD）。
+        String showUiFlag = showUi ? "1" : "0";
+        if (TvServiceBridge.isAvailable() && ensureMtkJar()
+                && runDaemonBatch("VOL_SET " + target + " " + (target > 0 ? "1" : "0") + " " + showUiFlag)) {
+            if (isVolumeApplied(target)) return null;
+            SystemClock.sleep(60);
+            if (isVolumeApplied(target)) return null;
+        }
+        // 守护进程未生效：回退 VolDirectTool（与小爱同学同一条生效路径）。
         if (!ensureVolJar()) return "not_applied";
         boolean invoked = TvServiceBridge.runArgs(
                 "CLASSPATH=" + VOL_JAR, "/system/bin/app_process", CACHE_DIR,
-                "VolDirectTool", "set", "3", Integer.toString(target));
+                "VolDirectTool", "set", "3", Integer.toString(target), showUiFlag);
         if (!invoked) return "not_applied";
         SystemClock.sleep(100);
         return audio.getStreamVolume(MUSIC) == target ? null : "not_applied";
     }
 
+    private boolean isVolumeApplied(int target) {
+        return audio.getStreamVolume(MUSIC) == target && (target == 0 || !audio.isStreamMute(MUSIC));
+    }
+
     String toggleMute() {
+        return toggleMute(false);
+    }
+
+    String toggleMute(boolean showUi) {
         boolean before = audio.isStreamMute(MUSIC);
-        audio.adjustStreamVolume(MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI);
+        int flags = showUi ? AudioManager.FLAG_SHOW_UI : 0;
+        audio.adjustStreamVolume(MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, flags);
         if (audio.isStreamMute(MUSIC) != before) return null;
         SystemClock.sleep(100);
         if (audio.isStreamMute(MUSIC) != before) return null;
-        // 仍无变化：回退系统 keyevent（与 AppState.swift 一致）。
+        // 优先走常驻 MtkDirectTool v2.2 热守护进程静默切换静音。
+        boolean targetMute = !before;
+        String showUiFlag = showUi ? "1" : "0";
+        if (TvServiceBridge.isAvailable() && ensureMtkJar()
+                && runDaemonBatch("VOL_MUTE " + (targetMute ? "1" : "0") + " " + showUiFlag)) {
+            if (audio.isStreamMute(MUSIC) != before) return null;
+            SystemClock.sleep(60);
+            if (audio.isStreamMute(MUSIC) != before) return null;
+        }
+        // 守护进程未生效：优先回退 VolDirectTool mute（支持静默无 OSD）。
+        if (ensureVolJar()) {
+            boolean invoked = TvServiceBridge.runArgs(
+                    "CLASSPATH=" + VOL_JAR, "/system/bin/app_process", CACHE_DIR,
+                    "VolDirectTool", "mute", showUiFlag);
+            if (invoked) {
+                SystemClock.sleep(100);
+                if (audio.isStreamMute(MUSIC) != before) return null;
+            }
+        }
+        // 最终兜底：系统 keyevent（与 AppState.swift 一致）。
         if (!TvServiceBridge.runArgs("input", "keyevent", "KEYCODE_VOLUME_MUTE")) return "not_applied";
         SystemClock.sleep(100);
         return audio.isStreamMute(MUSIC) != before ? null : "not_applied";

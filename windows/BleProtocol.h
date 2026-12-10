@@ -24,6 +24,7 @@ namespace BleProtocol
     inline constexpr std::string_view kDefaultMonitorName = "Redmi G Pro 27U";
     inline constexpr std::string_view kRateLimitedError = "rate_limited";
     inline constexpr std::string_view kUnauthorizedError = "unauthorized";
+    inline constexpr std::string_view kInvalidArgumentError = "invalid_argument";
 
     inline constexpr size_t kMaxTokenBytes = 113;
     inline constexpr size_t kMaxCommandFrameBytes = 119; // < 120 bytes (matching BleControlService.java)
@@ -743,40 +744,41 @@ namespace BleProtocol
         CommandName name{ CommandName::Ping };
         std::string tokenArg;
         int intArg{ 0 };
+        bool showOsd{ false };
 
         static Command Auth(std::string token)
         {
-            return Command{ CommandName::Auth, std::move(token), 0 };
+            return Command{ CommandName::Auth, std::move(token), 0, false };
         }
 
         static Command State()
         {
-            return Command{ CommandName::State, {}, 0 };
+            return Command{ CommandName::State, {}, 0, false };
         }
 
         static Command Source(int sourceId)
         {
-            return Command{ CommandName::Source, {}, sourceId };
+            return Command{ CommandName::Source, {}, sourceId, false };
         }
 
-        static Command Volume(int level)
+        static Command Volume(int level, bool showOsd = false)
         {
-            return Command{ CommandName::Volume, {}, level };
+            return Command{ CommandName::Volume, {}, level, showOsd };
         }
 
-        static Command Mute()
+        static Command Mute(bool showOsd = false)
         {
-            return Command{ CommandName::Mute, {}, 0 };
+            return Command{ CommandName::Mute, {}, 0, showOsd };
         }
 
         static Command Backlight(int level)
         {
-            return Command{ CommandName::Backlight, {}, level };
+            return Command{ CommandName::Backlight, {}, level, false };
         }
 
         static Command Ping()
         {
-            return Command{ CommandName::Ping, {}, 0 };
+            return Command{ CommandName::Ping, {}, 0, false };
         }
 
         std::optional<std::string> Encode() const
@@ -798,6 +800,16 @@ namespace BleProtocol
                 if (intArg < 0 || intArg > 100) return std::nullopt;
                 line.push_back(' ');
                 line += std::to_string(intArg);
+                if (showOsd)
+                {
+                    line += " 1";
+                }
+                break;
+            case CommandName::Mute:
+                if (showOsd)
+                {
+                    line += " 1";
+                }
                 break;
             case CommandName::Backlight:
                 if (intArg < 1 || intArg > 100) return std::nullopt;
@@ -805,7 +817,6 @@ namespace BleProtocol
                 line += std::to_string(intArg);
                 break;
             case CommandName::State:
-            case CommandName::Mute:
             case CommandName::Ping:
                 break;
             }
@@ -814,6 +825,16 @@ namespace BleProtocol
             return line;
         }
     };
+
+    inline std::optional<std::string> encodeVolume(int value, bool showOsd = false)
+    {
+        return Command::Volume(value, showOsd).Encode();
+    }
+
+    inline std::optional<std::string> encodeMute(bool showOsd = false)
+    {
+        return Command::Mute(showOsd).Encode();
+    }
 
     class LineBuffer
     {

@@ -268,7 +268,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     done(nil)
                     return
                 }
-                self.sendBle(.volume(target)) { [weak self] reply in
+                self.sendBleVolume(target, showOsd: Config.showMonitorVolumeOsd) { [weak self] reply in
                     guard let self else { done(nil); return }
                     if let reply {
                         self.recordBleAudio(reply)
@@ -396,6 +396,55 @@ final class MonitorController: ObservableObject, Identifiable {
         bleManager.send(monitorId: id, command: command) { [weak self] response in
             MainActor.assumeIsolated {
                 if let self, self.bluetoothHealth.online {
+                    self.recordBleCommandError(response: response, commandName: command.name)
+                }
+                completion(response)
+            }
+        }
+    }
+
+    private func sendBleVolume(
+        _ target: Int,
+        showOsd: Bool,
+        completion: @escaping (BleProtocol.Response?) -> Void
+    ) {
+        let command = BleProtocol.Command.volume(target, showOsd: showOsd)
+        bleManager.send(monitorId: id, command: command) { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    completion(response)
+                    return
+                }
+                if showOsd, let response, !response.ok, response.err == BleProtocol.invalidArgumentError {
+                    // 旧版 APK 不支持带 `1` 的扩展参数（但默认就会弹出显示器 OSD），自动无感回退旧协议格式
+                    self.sendBle(.volume(target, showOsd: false), completion: completion)
+                    return
+                }
+                if self.bluetoothHealth.online {
+                    self.recordBleCommandError(response: response, commandName: command.name)
+                }
+                completion(response)
+            }
+        }
+    }
+
+    private func sendBleMute(
+        showOsd: Bool,
+        completion: @escaping (BleProtocol.Response?) -> Void
+    ) {
+        let command = BleProtocol.Command.mute(showOsd: showOsd)
+        bleManager.send(monitorId: id, command: command) { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    completion(response)
+                    return
+                }
+                if showOsd, let response, !response.ok, response.err == BleProtocol.invalidArgumentError {
+                    // 旧版 APK 不支持 `MUTE 1`（但默认就会弹出显示器 OSD），自动无感回退 `MUTE`
+                    self.sendBle(.mute(showOsd: false), completion: completion)
+                    return
+                }
+                if self.bluetoothHealth.online {
                     self.recordBleCommandError(response: response, commandName: command.name)
                 }
                 completion(response)
@@ -772,7 +821,7 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         switch primary {
         case .bluetooth:
-            sendBle(.mute) { [weak self] reply in
+            sendBleMute(showOsd: Config.showMonitorVolumeOsd) { [weak self] reply in
                 guard let self else { return }
                 if let reply {
                     self.recordBleAudio(reply)
@@ -802,11 +851,11 @@ final class MonitorController: ObservableObject, Identifiable {
 
     private func toggleMuteViaAdb() {
         guard let address = profile.adb.normalizedAddress else { return }
+        let showOsd = Config.showMonitorVolumeOsd
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let command = "input keyevent KEYCODE_VOLUME_MUTE"
-            if Adb.exec(["shell", command], address: address)?.code != 0 {
+            if !VolDirect.toggleMute(showOsd: showOsd, address: address) {
                 if Adb.connect(address: address) {
-                    _ = Adb.shell(command, address: address)
+                    _ = VolDirect.toggleMute(showOsd: showOsd, address: address)
                 } else {
                     Task { @MainActor [weak self] in
                         self?.markPrimaryFailed(.adb)

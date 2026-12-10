@@ -34,13 +34,16 @@ d8="$sdk/cmdline-tools/latest/bin/d8"
 [[ -x "$d8" ]] || d8="$tools/d8"
 
 # 硬件直写工具随 APK 内置：运行时由 APK 释放并经 TvService 拷进 mitv.service 私有目录。
+# 其中 VolDirectTool.jar 每次从 ../Assets/VolDirectTool.java 现场编译，确保 APK 与发布包同步最新实现。
 assets_src="$PWD/../Assets"
-for jar in MtkDirectTool.jar VolDirectTool.jar; do
-    if [[ ! -f "$assets_src/$jar" ]]; then
-        echo "找不到内置资产 $assets_src/$jar。" >&2
-        exit 1
-    fi
-done
+if [[ ! -f "$assets_src/MtkDirectTool.jar" ]]; then
+    echo "找不到内置资产 $assets_src/MtkDirectTool.jar。" >&2
+    exit 1
+fi
+if [[ ! -f "$assets_src/VolDirectTool.java" ]]; then
+    echo "找不到内置源码 $assets_src/VolDirectTool.java。" >&2
+    exit 1
+fi
 
 # 版本号以仓库根目录 VERSION.txt 为唯一来源；versionCode 单调递增，保证可覆盖升级。
 version="$(tr -d '\r\n' < ../VERSION.txt)"
@@ -58,8 +61,19 @@ umask 077
 mkdir -p build .keystore
 work="$(mktemp -d "$PWD/build/work.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/classes" "$work/dex" "$work/assets"
-cp "$assets_src/MtkDirectTool.jar" "$assets_src/VolDirectTool.jar" "$work/assets/"
+mkdir "$work/classes" "$work/dex" "$work/assets" "$work/vol-classes" "$work/vol-dex"
+cp "$assets_src/MtkDirectTool.jar" "$work/assets/"
+
+javac --release 17 -encoding UTF-8 -d "$work/vol-classes" "$assets_src/VolDirectTool.java"
+jar cf "$work/vol-classes.jar" -C "$work/vol-classes" .
+"$d8" --release --min-api 34 --lib "$platform" --output "$work/vol-dex" "$work/vol-classes.jar"
+(
+    cd "$work/vol-dex"
+    zip -q "$work/assets/VolDirectTool.jar" classes.dex
+)
+chmod 644 "$work/assets/VolDirectTool.jar"
+cp "$work/assets/VolDirectTool.jar" build/VolDirectTool.jar
+chmod 644 build/VolDirectTool.jar
 
 "$tools/aapt2" compile --dir res -o "$work/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest AndroidManifest.xml -A "$work/assets" \

@@ -7,6 +7,8 @@ enum BleProtocol {
 
     /// 显示器端 AUTH 防爆破锁定期间返回的错误码（与 BleControlService.java 保持一致）
     static let rateLimitedError = "rate_limited"
+    /// 显示器端收到不合法参数时返回的错误码（旧版 APK 对扩展参数同样返回此错误）
+    static let invalidArgumentError = "invalid_argument"
     /// 旧版显示器端 APK 收到未实现的新增指令时返回的错误码集合
     static let unknownCommandErrors: Set<String> = ["unknown_command", "unknown_cmd"]
 
@@ -35,9 +37,12 @@ enum BleProtocol {
 
     enum Command {
         case auth(String)
-        case state, source(Int), volume(Int), mute, backlight(Int)
+        case state, source(Int), volume(Int, showOsd: Bool = false), mute(showOsd: Bool = false), backlight(Int)
         case picmode(Int), dimming(Int)
         case ping
+
+        /// 向后兼容无参 `.mute` 写法（等价于 `.mute(showOsd: false)`）
+        static var mute: Self { .mute(showOsd: false) }
 
         static func pictureMode(_ mode: PictureMode, isHdr: Bool) -> Self {
             .picmode(mode.targetRawValue(isHdr: isHdr))
@@ -72,9 +77,11 @@ enum BleProtocol {
                 guard SourceItem.all.contains(where: { $0.id == id })
                 else { throw ProtocolError.invalidCommand }
                 argument = String(id)
-            case .volume(let value):
+            case .volume(let value, let showOsd):
                 guard (0...100).contains(value) else { throw ProtocolError.invalidCommand }
-                argument = String(value)
+                argument = showOsd ? "\(value) 1" : String(value)
+            case .mute(let showOsd):
+                argument = showOsd ? "1" : nil
             case .backlight(let value):
                 guard (1...100).contains(value) else { throw ProtocolError.invalidCommand }
                 argument = String(value)
@@ -84,7 +91,7 @@ enum BleProtocol {
             case .dimming(let level):
                 guard LocalDimmingLevel(rawValue: level) != nil else { throw ProtocolError.invalidCommand }
                 argument = String(level)
-            case .state, .mute, .ping:
+            case .state, .ping:
                 argument = nil
             }
             let data = Data((name.rawValue + (argument.map { " " + $0 } ?? "") + "\n").utf8)

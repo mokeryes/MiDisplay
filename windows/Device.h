@@ -44,10 +44,12 @@ namespace Mtk
 namespace VolDirect
 {
     bool DeployJar(std::wstring const& address);
-    bool Set(std::wstring const& address, int value);
+    bool Set(std::wstring const& address, int value, bool showOsd = false);
+    bool ToggleMute(std::wstring const& address, bool showOsd = false);
 
     bool DeployJar();
-    bool Set(int value);
+    bool Set(int value, bool showOsd = false);
+    bool ToggleMute(bool showOsd = false);
 }
 
 // 解析 "cmd media_session volume --stream 3 --get" 的输出
