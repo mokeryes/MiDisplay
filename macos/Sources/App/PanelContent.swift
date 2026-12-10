@@ -399,6 +399,7 @@ private struct MonitorPanelBody: View {
     @State private var dragging = false
     @State private var backlightSlider: Double = 1
     @State private var backlightDragging = false
+    @State private var lastPreviewBacklight: Int?
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -486,8 +487,10 @@ private struct MonitorPanelBody: View {
                             ) { editing in
                                 backlightDragging = editing
                                 if editing {
+                                    lastPreviewBacklight = Int(backlightSlider.rounded())
                                     controller.beginBacklightDrag()
                                 } else {
+                                    lastPreviewBacklight = nil
                                     controller.setBacklight(Int(backlightSlider.rounded()))
                                 }
                             }
@@ -498,6 +501,13 @@ private struct MonitorPanelBody: View {
                             }
                             .onChange(of: controller.backlight) { polled in
                                 if !backlightDragging { backlightSlider = max(1, polled) }
+                            }
+                            .onChange(of: backlightSlider) { newVal in
+                                guard backlightDragging else { return }
+                                let rounded = min(max(Int(newVal.rounded()), 1), 100)
+                                guard rounded != lastPreviewBacklight else { return }
+                                lastPreviewBacklight = rounded
+                                controller.previewBacklight(rounded)
                             }
                             Image(systemName: "sun.max.fill")
                                 .font(.system(size: 13))

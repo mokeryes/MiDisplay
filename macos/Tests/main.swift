@@ -772,6 +772,7 @@ runPictureDimmingTests()
 runLanScannerTests()
 runInputHotkeyTests()
 runSystemUXTests()
+runBacklightSyncTests()
 
 print("")
 if failedTests == 0 {

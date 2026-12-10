@@ -4,6 +4,8 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.media.AudioManager;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -11,11 +13,16 @@ import android.util.Log;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 
 /**
  * 显示器本机控制执行器：与 macOS 端 AppState.swift / Device.swift 的设备命令完全一致。
@@ -43,13 +50,28 @@ final class MonitorController {
     private static final String STANDBY_MASK_VALUE = "-134250497";
     private static final long STANDBY_INTERVAL_MS = 10 * 60_000L;
     private static final int SOURCE_POLLS = 12;
+    private static final String DAEMON_HOST = "127.0.0.1";
+    private static final int DAEMON_PORT = 27891;
+    private static final int DAEMON_CONNECT_TIMEOUT_MS = 120;
+    private static final int DAEMON_READ_TIMEOUT_MS = 600;
+    private static final int DAEMON_QUIT_READ_TIMEOUT_MS = 200;
+    private static final int DAEMON_READY_POLL_MS = 40;
+    private static final int DAEMON_READY_WAIT_MS = 350;
+    private static final long SETTINGS_BOOKKEEPING_DELAY_MS = 300L;
+    private static final long LOCAL_DIMMING_HOLD_MS = 1_000L;
 
     private final Context context;
     private final AudioManager audio;
     private int backlight = -1; // 最近一次成功写入/校准的背光值，1..100 有效
+    private int localDimming = -1; // 最近一次成功写入的精密控光档位，0..3 有效
+    private long localDimmingHoldUntil;
     private boolean mtkDeployed;
     private boolean volDeployed;
     private long standbyAt;
+    private HandlerThread settingsThread;
+    private Handler settingsHandler;
+    private Runnable pendingBacklightBookkeeping;
+    private Runnable pendingLocalDimmingBookkeeping;
 
     MonitorController(Context context) {
         this.context = context;
@@ -62,14 +84,174 @@ final class MonitorController {
     boolean predeployJars() {
         boolean mtk = ensureMtkJar();
         boolean vol = ensureVolJar();
+        if (mtk && !isDaemonListening()) {
+            TvServiceBridge.startMtkDaemon(MTK_JAR, CACHE_DIR, DAEMON_PORT);
+        }
         if (!mtk || !vol) Log.w(TAG, "内置工具部署未全部成功：Mtk=" + mtk + " Vol=" + vol);
         return mtk && vol;
     }
 
     private boolean ensureMtkJar() {
         if (mtkDeployed) return true;
+        long expectedLength = assetLength(MTK_ASSET);
+        File deployed = new File(MTK_JAR);
+        if (expectedLength > 0 && deployed.isFile() && deployed.length() == expectedLength) {
+            mtkDeployed = true;
+            return true;
+        }
+        // 目标 jar 不存在、不可读取长度或长度与新包不一致时，先尝试优雅停止旧守护进程再重新部署。
+        stopMtkDaemon();
         mtkDeployed = deployJar(MTK_ASSET, MTK_JAR);
         return mtkDeployed;
+    }
+
+    private long assetLength(String asset) {
+        try (InputStream input = context.getAssets().open(asset)) {
+            byte[] buffer = new byte[8 * 1024];
+            long total = 0;
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                total += read;
+            }
+            return total;
+        } catch (IOException | RuntimeException error) {
+            Log.w(TAG, "无法读取内置资产长度 " + asset, error);
+            return -1;
+        }
+    }
+
+    private void stopMtkDaemon() {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(DAEMON_HOST, DAEMON_PORT), DAEMON_CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(DAEMON_QUIT_READ_TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
+            OutputStream out = socket.getOutputStream();
+            out.write("QUIT\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            reader.readLine();
+        } catch (IOException | RuntimeException ignored) {
+            // 守护进程未运行或已退出，忽略连接异常
+        }
+    }
+
+    private boolean isDaemonListening() {
+        try (Socket socket = openDaemonSocket()) {
+            if (socket == null) return false;
+            OutputStream out = socket.getOutputStream();
+            out.write("PING\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            String line = reader.readLine();
+            return line != null && line.startsWith("OK ");
+        } catch (IOException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private Socket openDaemonSocket() {
+        Socket socket = new Socket();
+        try {
+            socket.connect(new InetSocketAddress(DAEMON_HOST, DAEMON_PORT), DAEMON_CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(DAEMON_READ_TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
+            return socket;
+        } catch (IOException | RuntimeException ignored) {
+            try {
+                socket.close();
+            } catch (IOException ignoredClose) {
+            }
+            return null;
+        }
+    }
+
+    private boolean runDaemonBatch(String... batchLines) {
+        if (batchLines == null || batchLines.length == 0) return false;
+        Socket socket = openDaemonSocket();
+        if (socket == null) {
+            if (!ensureMtkJar()) return false;
+            if (!TvServiceBridge.startMtkDaemon(MTK_JAR, CACHE_DIR, DAEMON_PORT)) {
+                return false;
+            }
+            long deadline = SystemClock.elapsedRealtime() + DAEMON_READY_WAIT_MS;
+            while (socket == null && SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(DAEMON_READY_POLL_MS);
+                socket = openDaemonSocket();
+            }
+            if (socket == null) {
+                Log.w(TAG, "MTK 热守护进程启动超时，回退单次直写");
+                return false;
+            }
+        }
+        try (Socket active = socket) {
+            return executeDaemonBatch(active, batchLines);
+        } catch (IOException | RuntimeException error) {
+            Log.w(TAG, "MTK 热守护进程批量执行失败，回退单次直写", error);
+            return false;
+        }
+    }
+
+    private boolean executeDaemonBatch(Socket socket, String[] batchLines) throws IOException {
+        OutputStream out = socket.getOutputStream();
+        StringBuilder payload = new StringBuilder("BATCH\n");
+        for (String line : batchLines) {
+            payload.append(line).append('\n');
+        }
+        payload.append("END\n");
+        out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+        out.flush();
+
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+        boolean hasOk = false;
+        boolean hasErr = false;
+        boolean sawEnd = false;
+        String responseLine;
+        while ((responseLine = reader.readLine()) != null) {
+            if ("END".equals(responseLine)) {
+                sawEnd = true;
+                break;
+            }
+            if (responseLine.contains("OK ")) {
+                hasOk = true;
+            }
+            if (responseLine.contains("ERR")) {
+                hasErr = true;
+            }
+        }
+        return sawEnd && hasOk && !hasErr;
+    }
+
+    private Handler ensureSettingsHandler() {
+        if (settingsHandler == null) {
+            settingsThread = new HandlerThread("MonitorSwitch Settings");
+            settingsThread.setDaemon(true);
+            settingsThread.start();
+            settingsHandler = new Handler(settingsThread.getLooper());
+        }
+        return settingsHandler;
+    }
+
+    private void scheduleBacklightBookkeeping(int value) {
+        Handler handler = ensureSettingsHandler();
+        if (pendingBacklightBookkeeping != null) {
+            handler.removeCallbacks(pendingBacklightBookkeeping);
+        }
+        Runnable task = () -> writeBacklightSettings(value);
+        pendingBacklightBookkeeping = task;
+        handler.postDelayed(task, SETTINGS_BOOKKEEPING_DELAY_MS);
+    }
+
+    private void scheduleLocalDimmingBookkeeping(int value) {
+        Handler handler = ensureSettingsHandler();
+        if (pendingLocalDimmingBookkeeping != null) {
+            handler.removeCallbacks(pendingLocalDimmingBookkeeping);
+        }
+        Runnable task = () -> writeLocalDimmingSettings(value);
+        pendingLocalDimmingBookkeeping = task;
+        handler.postDelayed(task, SETTINGS_BOOKKEEPING_DELAY_MS);
     }
 
     private boolean ensureVolJar() {
@@ -159,19 +341,24 @@ final class MonitorController {
         }
     }
 
-    // MARK: 背光（寄存器直写，与 AppState.swift 同款三步：寄存器 → 广播 → 记账）
+    // MARK: 背光（优先常驻热 JNI 守护通道直写 + 画质刷新，失败无缝回退 app_process；记账异步合并）
 
     String setBacklight(int level) {
         int value = Math.max(1, Math.min(100, level)); // 下限 1：0 可能黑屏
         if (!TvServiceBridge.isAvailable()) return "unsupported";
         if (!ensureMtkJar()) return "unavailable";
-        boolean written = TvServiceBridge.runArgs(
-                "CLASSPATH=" + MTK_JAR, "/system/bin/app_process", CACHE_DIR,
-                "MtkDirectTool", "set", BACKLIGHT_KEY, Integer.toString(value), "3");
-        if (!written) return "unavailable";
-        refreshPictureMode();
-        writeBacklightSettings(value);
+        boolean written = runDaemonBatch(
+                "JNI_SET " + BACKLIGHT_KEY + " " + value + " 3",
+                "REFRESH_PQ");
+        if (!written) {
+            written = TvServiceBridge.runArgs(
+                    "CLASSPATH=" + MTK_JAR, "/system/bin/app_process", CACHE_DIR,
+                    "MtkDirectTool", "set", BACKLIGHT_KEY, Integer.toString(value), "3");
+            if (!written) return "unavailable";
+            refreshPictureMode();
+        }
         backlight = value;
+        scheduleBacklightBookkeeping(value);
         return null;
     }
 
@@ -204,8 +391,20 @@ final class MonitorController {
             written = TvServiceBridge.runArgs("settings", "put", "global", PICTURE_MODE_SETTING, Integer.toString(targetRaw));
         }
         if (!written) return "unavailable";
-        // 切换画面模式后显示器会加载该模式对应的背光与控光参数，清空背光缓存并稍候以便回读最新值
+        // 切换画面模式后显示器会加载该模式对应的背光与控光参数，清空缓存并取消待写入的旧记账
+        if (settingsHandler != null) {
+            if (pendingBacklightBookkeeping != null) {
+                settingsHandler.removeCallbacks(pendingBacklightBookkeeping);
+                pendingBacklightBookkeeping = null;
+            }
+            if (pendingLocalDimmingBookkeeping != null) {
+                settingsHandler.removeCallbacks(pendingLocalDimmingBookkeeping);
+                pendingLocalDimmingBookkeeping = null;
+            }
+        }
         backlight = -1;
+        localDimming = -1;
+        localDimmingHoldUntil = 0L;
         SystemClock.sleep(150);
         return null;
     }
@@ -214,12 +413,19 @@ final class MonitorController {
         if (level < 0 || level > 3) return "invalid_argument";
         if (!TvServiceBridge.isAvailable()) return "unsupported";
         if (!ensureMtkJar()) return "unavailable";
-        boolean written = TvServiceBridge.runArgs(
-                "CLASSPATH=" + MTK_JAR, "/system/bin/app_process", CACHE_DIR,
-                "MtkDirectTool", "set", LOCAL_DIMMING_KEY, Integer.toString(level), "3");
-        if (!written) return "unavailable";
-        writeLocalDimmingSettings(level);
-        refreshPictureMode();
+        boolean written = runDaemonBatch(
+                "JNI_SET " + LOCAL_DIMMING_KEY + " " + level + " 3",
+                "REFRESH_PQ");
+        if (!written) {
+            written = TvServiceBridge.runArgs(
+                    "CLASSPATH=" + MTK_JAR, "/system/bin/app_process", CACHE_DIR,
+                    "MtkDirectTool", "set", LOCAL_DIMMING_KEY, Integer.toString(level), "3");
+            if (!written) return "unavailable";
+            refreshPictureMode();
+        }
+        localDimming = level;
+        localDimmingHoldUntil = SystemClock.elapsedRealtime() + LOCAL_DIMMING_HOLD_MS;
+        scheduleLocalDimmingBookkeeping(level);
         return null;
     }
 
@@ -350,7 +556,10 @@ final class MonitorController {
         if (picMode >= 0 && picMode <= 999) {
             body.put("pictureMode", picMode);
         }
-        int dimming = setting(LOCAL_DIMMING_SETTING);
+        int dimming = (localDimming >= 0 && localDimming <= 3
+                && SystemClock.elapsedRealtime() < localDimmingHoldUntil)
+                ? localDimming
+                : setting(LOCAL_DIMMING_SETTING);
         if (dimming < 0 || dimming > 3) {
             dimming = setting(TV_LOCAL_DIMMING_SETTING);
         }
