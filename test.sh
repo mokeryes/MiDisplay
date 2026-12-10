@@ -4,12 +4,28 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 mkdir -p build
+ARCH="${TEST_ARCH:-$(uname -m)}"
 TEST_BIN="build/MonitorSwitchTests"
 
 swiftc -Onone -swift-version 5 \
-  -target arm64-apple-macos13.0 \
+  -target "${ARCH}-apple-macos13.0" \
   macos/Sources/Core/*.swift \
   macos/Tests/*.swift \
   -o "$TEST_BIN"
 
 "$TEST_BIN"
+
+# 独立运行拆分出的测试套件（无需改动 macos/Tests/main.swift，避免多分支合并冲突）
+RUNNER_DIR="build/bundled_adb_runner"
+mkdir -p "$RUNNER_DIR"
+printf 'runBundledAdbTests()\n' > "$RUNNER_DIR/main.swift"
+BUNDLED_ADB_TEST_BIN="build/BundledAdbTests"
+
+swiftc -Onone -swift-version 5 \
+  -target "${ARCH}-apple-macos13.0" \
+  macos/Sources/Core/*.swift \
+  macos/Tests/BundledAdbTests.swift \
+  "$RUNNER_DIR/main.swift" \
+  -o "$BUNDLED_ADB_TEST_BIN"
+
+"$BUNDLED_ADB_TEST_BIN"

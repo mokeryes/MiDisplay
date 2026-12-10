@@ -44,6 +44,60 @@ final class Adb {
         return created
     }
 
+    static var defaultBinaryCandidates: [String] {
+        [
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
+            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
+        ]
+    }
+
+    /// 随应用包内置的 adb 路径（build.sh 打入 Contents/Resources/adb）
+    static var bundledBinaryPath: String? {
+        Bundle.main.url(forResource: "adb", withExtension: nil)?.path
+    }
+
+    /// 解析 `/bin/zsh -lc "command -v adb"` 的输出：
+    /// 按换行切分，从后往前取最后一个非空白且以 `/` 开头的行，防止用户 `.zshrc` 打印欢迎语导致匹配失败。
+    static func parseCommandVOutput(_ raw: String) -> String? {
+        for rawLine in raw.components(separatedBy: .newlines).reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty && line.hasPrefix("/") {
+                return line
+            }
+        }
+        return nil
+    }
+
+    /// 按优先级探测可用的 adb 路径（纯函数，便于单元测试注入）：
+    /// 1. 应用包内置 `Contents/Resources/adb`
+    /// 2. 常见安装路径（`/opt/homebrew/bin/adb`、`/usr/local/bin/adb`、`~/Library/Android/sdk/platform-tools/adb`）
+    /// 3. 登录 shell `command -v adb` 输出经 `parseCommandVOutput` 提取出的绝对路径
+    static func resolveBinaryPath(
+        bundledPath: String?,
+        candidates: [String] = defaultBinaryCandidates,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
+        shellFallback: () -> String?
+    ) -> String? {
+        if let bundled = bundledPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundled.isEmpty,
+           isExecutable(bundled) {
+            return bundled
+        }
+        for rawCandidate in candidates {
+            let candidate = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty && isExecutable(candidate) {
+                return candidate
+            }
+        }
+        if let rawShellOutput = shellFallback(),
+           let parsed = parseCommandVOutput(rawShellOutput),
+           isExecutable(parsed) {
+            return parsed
+        }
+        return nil
+    }
+
     static func binary() -> String? {
         binaryLock.lock()
         if let cached = cachedBinary {
@@ -52,27 +106,21 @@ final class Adb {
         }
         binaryLock.unlock()
 
-        let candidates = [
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
-            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
-        ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        let resolved = resolveBinaryPath(
+            bundledPath: bundledBinaryPath,
+            candidates: defaultBinaryCandidates,
+            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
+            shellFallback: {
+                let which = run("/bin/zsh", ["-lc", "command -v adb"])
+                return which.code == 0 ? which.out : nil
+            }
+        )
+        if let resolved {
             binaryLock.lock()
-            cachedBinary = path
+            cachedBinary = resolved
             binaryLock.unlock()
-            return path
         }
-        let which = run("/bin/zsh", ["-lc", "command -v adb"])
-        if which.code == 0,
-           !which.out.isEmpty,
-           FileManager.default.isExecutableFile(atPath: which.out) {
-            binaryLock.lock()
-            cachedBinary = which.out
-            binaryLock.unlock()
-            return which.out
-        }
-        return nil
+        return resolved
     }
 
     private static func run(_ path: String, _ args: [String], timeout: TimeInterval = 3) -> (code: Int32, out: String, err: String) {
@@ -233,7 +281,7 @@ final class Adb {
             return AdbProbeResult(
                 online: false,
                 latencyMs: nil,
-                errorDetail: "未找到 adb，请先安装 android-platform-tools",
+                errorDetail: "未找到内置或系统 adb，请重新下载完整发布包或安装 android-platform-tools",
                 needsLocalNetworkPermission: false
             )
         }

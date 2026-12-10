@@ -101,6 +101,37 @@ else
   echo "⚠️ 未找到 android/build/MonitorSwitchBLE.apk，本次构建不含一键蓝牙配置所需的 APK（先运行 ./android/build-apk.sh 即可内置）"
 fi
 
+# 内置 adb 二进制（消灭用户终端安装门槛；SKIP_BUNDLED_ADB=1 可显式跳过）
+if [[ "${SKIP_BUNDLED_ADB:-0}" == "1" ]]; then
+  echo "⚠️ 已通过 SKIP_BUNDLED_ADB=1 跳过内置 adb，本次构建将回退使用本机系统 adb"
+else
+  ADB_SRC=""
+  if [[ -n "${BUNDLED_ADB_PATH:-}" ]]; then
+    if [[ ! -f "$BUNDLED_ADB_PATH" ]]; then
+      echo "❌ BUNDLED_ADB_PATH 指定的 adb 不存在: $BUNDLED_ADB_PATH" >&2
+      exit 1
+    fi
+    ADB_SRC="$BUNDLED_ADB_PATH"
+  elif [[ -f "Assets/adb" ]]; then
+    ADB_SRC="Assets/adb"
+  elif [[ -f "/opt/homebrew/bin/adb" ]]; then
+    ADB_SRC="/opt/homebrew/bin/adb"
+  elif [[ -f "/usr/local/bin/adb" ]]; then
+    ADB_SRC="/usr/local/bin/adb"
+  elif command -v adb >/dev/null 2>&1 && [[ -f "$(command -v adb)" ]]; then
+    ADB_SRC="$(command -v adb)"
+  fi
+
+  if [[ -n "$ADB_SRC" ]]; then
+    mkdir -p "$APP/Contents/Resources"
+    # cp -L 解引用软链接，确保打入包内的是真实 Mach-O 二进制而非失效软链
+    cp -L "$ADB_SRC" "$APP/Contents/Resources/adb"
+    chmod 755 "$APP/Contents/Resources/adb"
+  else
+    echo "⚠️ 未找到可内置的 adb（BUNDLED_ADB_PATH / Assets/adb / 本机 PATH），本次构建不含内置 adb"
+  fi
+fi
+
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
   if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MonitorSwitch Dev"'; then
@@ -110,5 +141,9 @@ if [ -z "$SIGN_IDENTITY" ]; then
   fi
 fi
 
+# 先单独签名 Resources 内置的 Mach-O 可执行文件 adb，再整体签名应用包，确保 --deep --strict 严格通过
+if [ -f "$APP/Contents/Resources/adb" ]; then
+  codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/adb"
+fi
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"
 echo "✅ 构建完成: $PWD/$APP（签名: $SIGN_IDENTITY）"

@@ -111,13 +111,31 @@ jobs:
           mkdir -p android/build
           cp "MonitorSwitchBLE-${VERSION}.apk" android/build/MonitorSwitchBLE.apk
 
+      # 从 Google 官方下载 universal (arm64 + x86_64) adb（Apache 2.0 许可），打入应用包实现开箱即用
+      - name: Download Android platform-tools (adb) for bundling
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip" \
+            -o "$RUNNER_TEMP/platform-tools-darwin.zip"
+          unzip -q -o "$RUNNER_TEMP/platform-tools-darwin.zip" "platform-tools/adb" -d "$RUNNER_TEMP"
+          chmod 755 "$RUNNER_TEMP/platform-tools/adb"
+          test -x "$RUNNER_TEMP/platform-tools/adb"
+          echo "BUNDLED_ADB_PATH=$RUNNER_TEMP/platform-tools/adb" >> "$GITHUB_ENV"
+
       - name: Build MonitorSwitch.app
         run: ./build.sh
 
       - name: Verify app bundle
+        shell: bash
         run: |
           codesign --verify --deep --strict "build/MonitorSwitch.app"
           cmp "build/MonitorSwitch.app/Contents/Resources/MonitorSwitchBLE.apk" "MonitorSwitchBLE-${VERSION}.apk"
+          test -x "build/MonitorSwitch.app/Contents/Resources/adb"
+          test ! -L "build/MonitorSwitch.app/Contents/Resources/adb"
+          ADB_ARCHS="$(lipo -archs "build/MonitorSwitch.app/Contents/Resources/adb")"
+          [[ " $ADB_ARCHS " == *" arm64 "* ]]
+          [[ " $ADB_ARCHS " == *" x86_64 "* ]]
           plutil -lint "build/MonitorSwitch.app/Contents/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
@@ -147,9 +165,8 @@ jobs:
             ## 快速开始（macOS · 蓝牙模式）
 
             1. 在显示器上打开 **设置 → 账号与安全 → ADB 调试**，并确保显示器与 Mac 在同一局域网。
-            2. 在 Mac 上安装 adb：`brew install android-platform-tools`
-            3. 下载 `MonitorSwitch-${{ env.VERSION }}-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」并打开。
-            4. 在引导中填入显示器的 IP 地址，点击「通过 ADB 一键启用蓝牙」；显示器弹出授权提示时选择「始终允许」。
+            2. 下载 `MonitorSwitch-${{ env.VERSION }}-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端 APK，无需使用终端安装命令行工具，开箱即用）。
+            3. 在引导中填入显示器的 IP 地址，点击「通过 ADB 一键启用蓝牙」；显示器弹出授权提示时选择「始终允许」。
 
             应用会自动在显示器上安装蓝牙服务并完成配对，之后显示器可以关闭 Wi-Fi 使用。
 
@@ -157,7 +174,7 @@ jobs:
 
             ## 文件说明
 
-            - `MonitorSwitch-${{ env.VERSION }}-macOS.zip`：macOS 应用（macOS 13 及以上，Apple Silicon 与 Intel 通用），已内置显示器端 APK。
+            - `MonitorSwitch-${{ env.VERSION }}-macOS.zip`：macOS 应用（macOS 13 及以上，Apple Silicon 与 Intel 通用），已内置 `adb` 与显示器端 APK，开箱即用。
             - `MonitorSwitchBLE-${{ env.VERSION }}.apk`：显示器端蓝牙服务，仅在不使用 ADB、改用 U 盘手动安装时需要。
             - `*-SHA256SUMS.txt`：校验文件。
 
