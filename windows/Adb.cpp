@@ -4,8 +4,6 @@
 #include "Config.h"
 #include "Util.h"
 
-#include <regex>
-
 namespace
 {
     std::mutex g_ioMutex;
@@ -75,22 +73,6 @@ namespace
         }
     }
 
-    std::wstring Utf8ToWide(std::string const& text)
-    {
-        if (text.empty())
-        {
-            return {};
-        }
-        int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-        if (length <= 0)
-        {
-            return {};
-        }
-        std::wstring wide(static_cast<size_t>(length), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
-        return wide;
-    }
-
     std::optional<std::wstring> FindAdb()
     {
         std::vector<std::wstring> candidates;
@@ -140,6 +122,20 @@ namespace
             }
         }
         return std::nullopt;
+    }
+
+    std::wstring DiagnoseFailure(std::wstring const& connectOut, std::wstring const& stateOut, std::wstring const& address)
+    {
+        auto combined = connectOut + L"\n" + stateOut;
+        if (combined.find(L"unauthorized") != std::wstring::npos)
+        {
+            return L"请在显示器弹窗中允许 ADB 调试授权";
+        }
+        if (combined.find(L"refused") != std::wstring::npos || combined.find(L"10061") != std::wstring::npos)
+        {
+            return L"显示器拒绝连接（请确认已开启网络 ADB 调试）";
+        }
+        return L"ADB 离线（" + address + L"）";
     }
 }
 
@@ -234,22 +230,22 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
 
     if (timedOut)
     {
-        // 与 macOS 版一致：超时视为失败且不返回任何输出
         result.exitCode = -1;
         result.output.clear();
+        result.errorOutput.clear();
         return result;
     }
 
     result.exitCode = static_cast<int>(exitCode);
-    result.output = Util::Trim(Utf8ToWide(outBytes));
+    result.output = Util::Trim(Util::Utf8ToWide(outBytes));
+    result.errorOutput = Util::Trim(Util::Utf8ToWide(errBytes));
     return result;
 }
 
-std::optional<ProcResult> Adb::Exec(std::vector<std::wstring> const& arguments, int timeoutMs)
+std::optional<ProcResult> Adb::Exec(std::wstring const& address, std::vector<std::wstring> const& arguments, int timeoutMs)
 {
     auto binary = Binary();
-    auto address = Config::DeviceAddress();
-    if (!binary || !address)
+    if (!binary || address.empty())
     {
         return std::nullopt;
     }
@@ -257,31 +253,73 @@ std::optional<ProcResult> Adb::Exec(std::vector<std::wstring> const& arguments, 
     std::vector<std::wstring> full;
     full.reserve(arguments.size() + 2);
     full.push_back(L"-s");
-    full.push_back(*address);
+    full.push_back(address);
     full.insert(full.end(), arguments.begin(), arguments.end());
 
     std::lock_guard<std::mutex> lock(g_ioMutex);
     return Run(*binary, full, timeoutMs);
 }
 
-bool Adb::Connect()
+bool Adb::Connect(std::wstring const& address)
 {
+    return Probe(address).online;
+}
+
+Adb::ProbeResult Adb::Probe(std::wstring const& address)
+{
+    ProbeResult probe;
     auto binary = Binary();
-    auto address = Config::DeviceAddress();
-    if (!binary || !address)
+    if (!binary || address.empty())
     {
-        return false;
+        probe.errorDetail = L"未找到 adb";
+        return probe;
     }
 
     std::lock_guard<std::mutex> lock(g_ioMutex);
-    Run(*binary, { L"connect", *address }, 3000);
-    auto state = Run(*binary, { L"-s", *address, L"get-state" }, 3000);
-    return state.output == L"device";
+
+    // 若已处于 device 状态，直接采样真实单次命令往返延迟
+    auto started = std::chrono::steady_clock::now();
+    auto state = Run(*binary, { L"-s", address, L"get-state" }, 2000);
+    if (state.output == L"device")
+    {
+        auto pingStarted = std::chrono::steady_clock::now();
+        auto echo = Run(*binary, { L"-s", address, L"shell", L"true" }, 2500);
+        auto elapsedMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - pingStarted).count());
+        if (echo.exitCode == 0)
+        {
+            probe.online = true;
+            probe.latencyMs = std::max(1, elapsedMs);
+            return probe;
+        }
+    }
+
+    auto conn = Run(*binary, { L"connect", address }, 3000);
+    started = std::chrono::steady_clock::now();
+    state = Run(*binary, { L"-s", address, L"get-state" }, 2500);
+    if (state.output == L"device")
+    {
+        auto pingStarted = std::chrono::steady_clock::now();
+        auto echo = Run(*binary, { L"-s", address, L"shell", L"true" }, 2500);
+        auto elapsedMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - (echo.exitCode == 0 ? pingStarted : started)).count());
+        probe.online = true;
+        probe.latencyMs = std::max(1, elapsedMs);
+        return probe;
+    }
+
+    probe.online = false;
+    probe.errorDetail = DiagnoseFailure(
+        conn.output + L" " + conn.errorOutput,
+        state.output + L" " + state.errorOutput,
+        address);
+    return probe;
 }
 
-std::optional<std::wstring> Adb::Shell(std::wstring const& command, int timeoutMs)
+std::optional<std::wstring> Adb::Shell(std::wstring const& address, std::wstring const& command, int timeoutMs)
 {
-    auto result = Exec({ L"shell", command }, timeoutMs);
+    auto result = Exec(address, { L"shell", command }, timeoutMs);
     if (!result)
     {
         return std::nullopt;
@@ -289,13 +327,13 @@ std::optional<std::wstring> Adb::Shell(std::wstring const& command, int timeoutM
     return result->output;
 }
 
-bool Adb::Push(std::wstring const& localPath, std::wstring const& remotePath)
+bool Adb::Push(std::wstring const& address, std::wstring const& localPath, std::wstring const& remotePath)
 {
-    auto result = Exec({ L"push", localPath, remotePath }, 10000);
+    auto result = Exec(address, { L"push", localPath, remotePath }, 10000);
     return result && result->exitCode == 0;
 }
 
-std::optional<std::wstring> Adb::TvServiceRun(std::vector<std::wstring> const& parts)
+std::optional<std::wstring> Adb::TvServiceRun(std::wstring const& address, std::vector<std::wstring> const& parts)
 {
     std::wstring encoded;
     for (auto const& part : parts)
@@ -307,5 +345,35 @@ std::optional<std::wstring> Adb::TvServiceRun(std::vector<std::wstring> const& p
     std::wstring command = L"service call TvService 3 s16 \"sh -c eval";
     command += encoded;
     command += L"\"";
-    return Shell(command);
+    return Shell(address, command);
+}
+
+std::optional<ProcResult> Adb::Exec(std::vector<std::wstring> const& arguments, int timeoutMs)
+{
+    auto address = Config::DeviceAddress();
+    return address ? Exec(*address, arguments, timeoutMs) : std::nullopt;
+}
+
+bool Adb::Connect()
+{
+    auto address = Config::DeviceAddress();
+    return address ? Connect(*address) : false;
+}
+
+std::optional<std::wstring> Adb::Shell(std::wstring const& command, int timeoutMs)
+{
+    auto address = Config::DeviceAddress();
+    return address ? Shell(*address, command, timeoutMs) : std::nullopt;
+}
+
+bool Adb::Push(std::wstring const& localPath, std::wstring const& remotePath)
+{
+    auto address = Config::DeviceAddress();
+    return address ? Push(*address, localPath, remotePath) : false;
+}
+
+std::optional<std::wstring> Adb::TvServiceRun(std::vector<std::wstring> const& parts)
+{
+    auto address = Config::DeviceAddress();
+    return address ? TvServiceRun(*address, parts) : std::nullopt;
 }

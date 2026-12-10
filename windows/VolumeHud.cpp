@@ -43,11 +43,11 @@ VolumeHud::VolumeHud()
     root.VerticalAlignment(VerticalAlignment::Center);
     root.Spacing(4);
 
-    TextBlock label;
-    label.Text(L"G Pro 27U · 显示器音量");
-    label.FontSize(12);
-    label.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-    root.Children().Append(label);
+    m_title = TextBlock();
+    m_title.Text(L"G Pro 27U · 显示器音量");
+    m_title.FontSize(12);
+    m_title.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+    root.Children().Append(m_title);
 
     Grid volumeRow;
     volumeRow.ColumnSpacing(16);
@@ -126,8 +126,13 @@ LRESULT CALLBACK VolumeHud::FrameProc(HWND window, UINT message, WPARAM wParam, 
     return DefSubclassProc(window, message, wParam, lParam);
 }
 
-void VolumeHud::Show(int volume, int maximum, bool muted)
+void VolumeHud::Show(int volume, int maximum, bool muted, wchar_t const* monitorName)
 {
+    if (m_title)
+    {
+        std::wstring prefix = (monitorName && monitorName[0] != L'\0') ? std::wstring(monitorName) : L"G Pro 27U";
+        m_title.Text(hstring(prefix + L" · 显示器音量"));
+    }
     double ratio = static_cast<double>(volume) / std::max(1, maximum);
     m_icon.Glyph(muted || volume == 0 ? L"\uE74F" : ratio < 0.34 ? L"\uE993" : ratio < 0.67 ? L"\uE994" : L"\uE995");
     m_value.Text(hstring(std::to_wstring(muted ? 0 : volume)));

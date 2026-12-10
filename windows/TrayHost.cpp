@@ -78,7 +78,7 @@ namespace
                 Log::Line(L"Volume key listener could not start");
             Changed();
             SetTimer(tray.Window(), PollTimer, 10000, nullptr);
-            if (!Config::DeviceAddress()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
+            if (!Config::HasConfiguredMonitor()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
             state->Refresh();
             Log::Line(L"tray installed");
 
@@ -154,7 +154,7 @@ namespace
             if (msg == WM_TIMER && w == FirstRunTimer)
             {
                 KillTimer(hwnd, FirstRunTimer);
-                if (!Config::DeviceAddress()) host.Show(View::Settings);
+                if (!Config::HasConfiguredMonitor()) host.Show(View::Settings);
                 return 0;
             }
             if (msg == WM_TIMER && w == PublishRetryTimer)
@@ -199,6 +199,7 @@ namespace
             case Command::BeginBacklightDrag: state->BeginBacklightDrag(); break;
             case Command::SetBacklight: state->SetBacklight(value); break;
             case Command::ToggleMute: state->ToggleMute(); break;
+            case Command::SelectMonitor: state->SelectMonitor(value); break;
             case Command::DeviceChanged: state->DeviceChanged(); break;
             case Command::SetCapture: return SetCapture(value != 0);
             case Command::Exit: PostQuitMessage(0); break;
@@ -225,20 +226,15 @@ namespace
         {
             keys.SetCapture(capture && state->CanCaptureVolumeKeys());
             TrayVisualState visual = TrayVisualState::NotConfigured;
-            std::wstring tooltip = L"MonitorSwitch · 未配置设备地址";
             if (state->AdbMissing())
             {
                 visual = TrayVisualState::AdbMissing;
-                tooltip = L"MonitorSwitch · 未找到 adb，请安装 platform-tools";
             }
             else if (state->Configured())
             {
                 visual = state->Online() ? TrayVisualState::Online : TrayVisualState::Offline;
-                tooltip = state->Online() ? L"MonitorSwitch · 已连接 " : L"MonitorSwitch · 未连接 ";
-                tooltip += Config::DeviceAddress().value_or(L"");
-                if (state->Online()) tooltip += L" · 当前: " + state->CurrentSourceName();
             }
-            tray.SetVisualState(visual, tooltip);
+            tray.SetVisualState(visual, state->TrayTooltip());
             QueuePublish();
         }
 

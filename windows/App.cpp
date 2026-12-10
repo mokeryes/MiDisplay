@@ -163,7 +163,7 @@ void App::Show(View view)
             m_hud->Show(37, 100, false);
             Log::Line(L"volume HUD preview created");
         }
-        else m_hud->Show(m_state.volume, m_state.maximum, m_state.muted);
+        else m_hud->Show(m_state.volume, m_state.maximum, m_state.muted, m_state.selectedName);
         break;
     }
 }

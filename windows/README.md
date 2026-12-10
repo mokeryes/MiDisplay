@@ -1,8 +1,8 @@
 # MonitorSwitch for Windows
 
-Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP / HDMI 1 / HDMI 2 / USB-C）、调节背光与音量——全部走无线 ADB，显示器端无需安装任何应用。
+Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP / HDMI 1 / HDMI 2 / USB-C）、调节背光与音量——支持**蓝牙（BLE 断网直连）**与**无线 ADB** 双通道主备自动择优，并支持管理多台显示器。
 
-这是 macOS 版的原生复刻，使用 **C++ / C++/WinRT + WinUI 3**，以桌面右下角托盘图标 + 弹出面板的形式运行。
+这是 macOS 版的原生复刻，使用 **C++20 / C++/WinRT + WinUI 3**，以桌面右下角托盘图标 + 弹出面板的形式运行。
 
 ## 功能对照
 
@@ -10,15 +10,17 @@ Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP 
 |---|---|---|
 | 托盘 / 菜单栏图标状态 | ✅ | ✅ 动态绘制，随任务栏明暗反色 |
 | 弹出面板 | MenuBarExtra(.window) | WinUI 3 无边框窗口，贴托盘图标弹出 |
+| 蓝牙（BLE）断网控制通道 | ✅ | ✅ 原生 C++/WinRT 免系统配对 GATT 直连、8 位设备短 ID 精准绑定 |
+| BLE + 无线 ADB 双通道主备路由 | ✅ | ✅ 按实测 RTT 自动选最低延迟通道，主通道异常自动故障转移 |
+| 多显示器配置与快速切换 | ✅ | ✅ 支持添加/删除多台显示器，>= 2 台时面板顶部显示切换栏 |
+| 通过 ADB 一键配对蓝牙 | ✅ | ✅ 支持自动安装 `MonitorSwitchBLE.apk`（放入同目录或 `Assets\`）及广播写入 Token 读回短 ID |
 | 信号源切换 + 当前源打勾 | ✅ | ✅ |
-| 背光 1–100（寄存器 → 广播 → 记账） | ✅ | ✅ |
-| 音量 0–100（VolDirectTool 直写 + keyevent 回退） | ✅ | ✅ |
+| 背光 1–100（BLE / MTK 寄存器直写） | ✅ | ✅ |
+| 音量 0–100（BLE / VolDirectTool 直写 + keyevent 回退） | ✅ | ✅ |
 | 静音 | ✅ | ✅ |
 | 接管键盘音量键 | 设置中开启 | ✅ 离线回退系统、Alt 临时调系统、连按加速和音量浮层 |
-| 10s 轮询 + 自动重连 | ✅ | ✅ |
-| 首次连接部署 jar + 读寄存器校准背光 | ✅ | ✅ |
-| ADB 地址设置（自动补 `:5555`） | ✅ | ✅ |
-| 配置存储 | UserDefaults | `HKCU\Software\Wuhan\MonitorSwitch` |
+| 自动重连 + 退避保护 | ✅ | ✅ BLE 指数退避（含 `rate_limited` 30s 退避）+ ADB 后台探测 |
+| 配置存储与旧版迁移 | UserDefaults | `HKCU\Software\Wuhan\MonitorSwitch`（旧版单设备 `DeviceAddress` 自动无损迁移） |
 | 单实例 | 系统保证 | 命名互斥量 + 托盘窗口消息 |
 | 开机自启 | — | 设置中开启，登录后自动驻留托盘 |
 | 托盘右键菜单 | — | 打开面板 / 刷新 / 设置… / 退出 |
@@ -26,8 +28,8 @@ Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP 
 ## 要求
 
 - Windows 10 1809（17763）或更高 / Windows 11，x64
-- 显示器已开启「网络 ADB 调试」，与电脑同一局域网
-- 装有 adb（Android platform-tools）。程序依次查找：exe 同目录、PATH、`%LOCALAPPDATA%\Android\Sdk\platform-tools`、WinGet Links、Scoop（shims / android-clt / android-platform-tools）、Chocolatey、`C:\platform-tools`、`C:\Android\platform-tools`
+- **蓝牙模式（推荐，可关闭显示器 Wi-Fi 断网使用）**：本机具备 BLE 蓝牙适配器，显示器端已运行 `MonitorSwitchBLE.apk`
+- **无线 ADB 模式（或用于首次一键配对蓝牙）**：显示器已开启「网络 ADB 调试」且与电脑同一局域网，电脑装有 `adb`（Android platform-tools）。程序依次查找：exe 同目录、PATH、`%LOCALAPPDATA%\Android\Sdk\platform-tools`、WinGet Links、Scoop（shims / android-clt / android-platform-tools）、Chocolatey、`C:\platform-tools`、`C:\Android\platform-tools`
 
 ## 下载安装
 

@@ -10,12 +10,13 @@ class VolumeHud
 public:
     VolumeHud();
     ~VolumeHud();
-    void Show(int volume, int maximum, bool muted);
+    void Show(int volume, int maximum, bool muted, wchar_t const* monitorName = nullptr);
     bool IsVisible() const { return IsWindowVisible(m_hwnd) != FALSE; }
 private:
     static LRESULT CALLBACK FrameProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     winrt::Microsoft::UI::Xaml::Window m_window{ nullptr };
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_title{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_icon{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_value{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Slider m_slider{ nullptr };
