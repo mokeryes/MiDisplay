@@ -646,6 +646,7 @@ final class AppState: ObservableObject {
 
     func openOnboarding() {
         setOnboardingVisible(true)
+        refreshSystemDisplays()
         refreshAdbDevices()
         OnboardingPanelController.shared.show(state: self)
     }
@@ -808,6 +809,89 @@ final class AppState: ObservableObject {
         let title = info.map { resolvedDisplayName(for: $0) } ?? "显示器 #\(displayId)"
         let subtitle = info?.subtitle ?? "Display ID \(displayId)"
         DisplayIdentifyOverlayController.shared.flash(displayId: displayId, title: title, subtitle: subtitle)
+    }
+
+    var canSwapMonitorDisplayBindings: Bool {
+        DisplayIdentityMapper.swappedBindings(
+            displays: systemDisplays,
+            monitors: displayIdentityEntries
+        ) != nil
+    }
+
+    /// 立即更新某台已保存显示器的 `linkedDisplayId`（自动清除其他显示器上的冲突绑定）并立刻持久化落盘
+    @discardableResult
+    func setLinkedDisplayId(_ displayId: CGDirectDisplayID?, for monitorId: UUID) -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        var changed = false
+        if let displayId {
+            for other in controllers where other.id != monitorId && other.profile.linkedDisplayId == displayId {
+                var cleared = other.profile
+                cleared.linkedDisplayId = nil
+                other.updateProfile(cleared)
+                changed = true
+            }
+        }
+        if controller.profile.linkedDisplayId != displayId {
+            var updated = controller.profile
+            updated.linkedDisplayId = displayId
+            controller.updateProfile(updated)
+            changed = true
+        }
+        if changed {
+            persistMonitors()
+            objectWillChange.send()
+        }
+        return changed
+    }
+
+    /// 清除其他显示器对同一物理屏幕的冲突绑定（在引导页新建或更新显示器前调用）
+    func clearConflictingLinkedDisplay(_ displayId: CGDirectDisplayID, excluding monitorId: UUID? = nil) {
+        var changed = false
+        for other in controllers where other.id != monitorId && other.profile.linkedDisplayId == displayId {
+            var cleared = other.profile
+            cleared.linkedDisplayId = nil
+            other.updateProfile(cleared)
+            changed = true
+        }
+        if changed {
+            persistMonitors()
+            objectWillChange.send()
+        }
+    }
+
+    /// 一键交叉互换两台已映射显示器的物理屏幕绑定，立即落盘并在涉及的每块屏幕上弹出 1.8 秒确认浮层
+    func swapMonitorDisplayBindings() {
+        guard let swapped = DisplayIdentityMapper.swappedBindings(
+            displays: systemDisplays,
+            monitors: displayIdentityEntries
+        ) else {
+            return
+        }
+
+        for (monitorId, newDisplayId) in swapped {
+            guard let controller = controllers.first(where: { $0.id == monitorId }) else { continue }
+            var updated = controller.profile
+            updated.linkedDisplayId = newDisplayId
+            controller.updateProfile(updated)
+        }
+        persistMonitors()
+        objectWillChange.send()
+
+        let overlayItems: [SwapBindingOverlayItem] = swapped.compactMap { monitorId, displayId in
+            guard let controller = controllers.first(where: { $0.id == monitorId }) else { return nil }
+            let info = systemDisplays.first(where: { $0.id == displayId })
+            return SwapBindingOverlayItem(
+                displayId: displayId,
+                title: "已绑定：\(controller.profile.displayName)",
+                subtitle: info?.subtitle ?? "Display ID \(displayId)",
+                isBuiltin: info?.isBuiltin ?? false,
+                isPortrait: info?.isPortrait ?? false,
+                rotationDegrees: info?.rotationDegrees ?? 0
+            )
+        }
+        if !overlayItems.isEmpty {
+            SwapBindingOverlayController.shared.flash(items: overlayItems, duration: 1.8)
+        }
     }
 
     func displayIdUnderMouse() -> CGDirectDisplayID? {
@@ -1132,6 +1216,187 @@ final class AppState: ObservableObject {
                 isOnline: true,
                 targetDisplayId: single.profile.linkedDisplayId ?? cursorDisplay
             )
+        }
+    }
+}
+
+// MARK: - 多屏一键互换绑定确认浮层（在互换涉及的每块物理屏幕上同步弹出 1.8 秒）
+
+private struct SwapBindingOverlayItem {
+    let displayId: CGDirectDisplayID
+    let title: String
+    let subtitle: String
+    let isBuiltin: Bool
+    let isPortrait: Bool
+    let rotationDegrees: Int
+}
+
+private final class SwapBindingOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class SwapBindingOverlayController {
+    static let shared = SwapBindingOverlayController()
+    private var activePanels: [SwapBindingOverlayPanel] = []
+    private var dismissWorkItem: DispatchWorkItem?
+    private var generation: Int = 0
+
+    func flash(items: [SwapBindingOverlayItem], duration: TimeInterval = 1.8) {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty, !items.isEmpty else { return }
+
+        generation &+= 1
+        let currentGeneration = generation
+        dismissWorkItem?.cancel()
+        dismissAllImmediately()
+
+        let size = NSSize(width: 372, height: 126)
+
+        for item in items {
+            guard let screen = screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == item.displayId
+            }) else {
+                continue
+            }
+
+            let panel = SwapBindingOverlayPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isFloatingPanel = true
+            panel.level = .statusBar
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+
+            let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+            blur.material = .hudWindow
+            blur.blendingMode = .behindWindow
+            blur.state = .active
+            blur.wantsLayer = true
+            blur.layer?.cornerRadius = 26
+            blur.layer?.cornerCurve = .continuous
+            blur.layer?.masksToBounds = true
+
+            let hosting = NSHostingView(rootView: SwapBindingOverlayView(item: item, size: size))
+            hosting.frame = NSRect(origin: .zero, size: size)
+            blur.addSubview(hosting)
+            panel.contentView = blur
+
+            let frame = screen.frame
+            panel.setFrameOrigin(NSPoint(
+                x: round(frame.midX - size.width / 2),
+                y: round(frame.midY - size.height / 2)
+            ))
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+            activePanels.append(panel)
+        }
+
+        guard !activePanels.isEmpty else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.fadeOutAll(expectedGeneration: currentGeneration)
+        }
+        dismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func fadeOutAll(expectedGeneration: Int) {
+        guard generation == expectedGeneration else { return }
+        let panelsToClose = activePanels
+        guard !panelsToClose.isEmpty else { return }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            dismissAllImmediately()
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.25
+            for panel in panelsToClose {
+                panel.animator().alphaValue = 0
+            }
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == expectedGeneration else {
+                    for panel in panelsToClose {
+                        panel.orderOut(nil)
+                    }
+                    return
+                }
+                self.dismissAllImmediately()
+            }
+        })
+    }
+
+    private func dismissAllImmediately() {
+        for panel in activePanels {
+            panel.orderOut(nil)
+        }
+        activePanels.removeAll()
+    }
+}
+
+private struct SwapBindingOverlayView: View {
+    let item: SwapBindingOverlayItem
+    let size: NSSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        VStack(spacing: 8) {
+            HStack(spacing: 9) {
+                MonitorOrientationIcon(
+                    isBuiltin: item.isBuiltin,
+                    isPortrait: item.isPortrait,
+                    rotationDegrees: item.rotationDegrees,
+                    isActive: true,
+                    size: 22
+                )
+                .foregroundStyle(p.ink)
+
+                Text(item.title)
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(p.jade)
+                Text(item.subtitle)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(p.titanium)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 22)
+        .frame(width: size.width, height: size.height)
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(reduceTransparency ? p.airBase : p.surface.opacity(0.90))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1
+                )
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(p.hairline, lineWidth: 0.5)
         }
     }
 }

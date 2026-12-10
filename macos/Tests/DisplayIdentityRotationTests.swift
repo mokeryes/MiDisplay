@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 private struct DisplayIdentityAssertionFailure: Error, CustomStringConvertible {
@@ -278,6 +279,212 @@ func runDisplayIdentityRotationTests() {
         try dirExpectEqual(
             DisplayCursorResolver.resolveMonitor(atDisplayId: 3, displays: [main160, activeSide144], monitors: bindings),
             id144
+        )
+    }
+
+    check("swappedBindings：同刷新率 120Hz 双屏未绑定时交叉互换产出显式映射，且支持往返互换与边界保护") {
+        let builtin = SystemDisplayInfo(
+            id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false,
+            width: 3024, height: 1964, rotationDegrees: 0, refreshRateHz: 120,
+            bounds: CGRect(x: -1512, y: 458, width: 1512, height: 982)
+        )
+        let mainLandscape = SystemDisplayInfo(
+            id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        )
+        let sidePortrait = SystemDisplayInfo(
+            id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 120,
+            bounds: CGRect(x: 2560, y: -560, width: 1440, height: 2560)
+        )
+        let displays = [builtin, mainLandscape, sidePortrait]
+
+        let id160 = UUID()
+        let id144 = UUID()
+
+        // 1. 实机场景：两台同 120Hz、linkedDisplayId 均为 nil
+        let initialMonitors = [
+            DisplayIdentityMapper.MonitorEntry(monitorId: id160, displayName: "Redmi G Pro 27U 160hz", linkedDisplayId: nil),
+            DisplayIdentityMapper.MonitorEntry(monitorId: id144, displayName: "Redmi G Pro 27U 144hz", linkedDisplayId: nil),
+        ]
+        let initialMap = DisplayIdentityMapper.resolvedMonitorMap(displays: displays, monitors: initialMonitors)
+        try dirExpectEqual(initialMap.displayIdByMonitorId[id160], 2)
+        try dirExpectEqual(initialMap.displayIdByMonitorId[id144], 3)
+
+        let firstSwap = DisplayIdentityMapper.swappedBindings(displays: displays, monitors: initialMonitors)
+        try dirExpectEqual(firstSwap, [id160: 3, id144: 2], "首次互换应产出交叉后的显式 DisplayID")
+
+        // 2. 落盘显式绑定后，再次调用可完整往返互换
+        let explicitAfterFirstSwap = [
+            DisplayIdentityMapper.MonitorEntry(monitorId: id160, displayName: "Redmi G Pro 27U 160hz", linkedDisplayId: firstSwap?[id160]),
+            DisplayIdentityMapper.MonitorEntry(monitorId: id144, displayName: "Redmi G Pro 27U 144hz", linkedDisplayId: firstSwap?[id144]),
+        ]
+        let swappedMap = DisplayIdentityMapper.resolvedMonitorMap(displays: displays, monitors: explicitAfterFirstSwap)
+        try dirExpectEqual(swappedMap.displayIdByMonitorId[id160], 3)
+        try dirExpectEqual(swappedMap.displayIdByMonitorId[id144], 2)
+
+        let secondSwap = DisplayIdentityMapper.swappedBindings(displays: displays, monitors: explicitAfterFirstSwap)
+        try dirExpectEqual(secondSwap, [id160: 2, id144: 3], "再次互换应恢复原始对应关系")
+
+        // 3. 混合状态（仅 1 台显式绑定 + 1 台 nil）也可互换为双显式绑定
+        let mixedMonitors = [
+            DisplayIdentityMapper.MonitorEntry(monitorId: id160, displayName: "Redmi G Pro 27U 160hz", linkedDisplayId: 2),
+            DisplayIdentityMapper.MonitorEntry(monitorId: id144, displayName: "Redmi G Pro 27U 144hz", linkedDisplayId: nil),
+        ]
+        try dirExpectEqual(
+            DisplayIdentityMapper.swappedBindings(displays: displays, monitors: mixedMonitors),
+            [id160: 3, id144: 2]
+        )
+
+        // 4. 边界：单外接屏 / 单配置 / 3 台已映射配置不支持二元互换
+        try dirExpectEqual(
+            DisplayIdentityMapper.swappedBindings(displays: [builtin, mainLandscape], monitors: initialMonitors),
+            nil
+        )
+        try dirExpectEqual(
+            DisplayIdentityMapper.swappedBindings(displays: displays, monitors: [initialMonitors[0]]),
+            nil
+        )
+        let thirdExternal = SystemDisplayInfo(
+            id: 4, name: "Dell", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 60,
+            bounds: CGRect(x: 4000, y: 0, width: 2560, height: 1440)
+        )
+        // 3 外接屏但仅 2 台配置：允许互换这 2 台已映射配置
+        try dirExpectEqual(
+            DisplayIdentityMapper.swappedBindings(displays: displays + [thirdExternal], monitors: initialMonitors),
+            [id160: 3, id144: 2]
+        )
+        // 3 外接屏且 3 台配置：返回 nil
+        let threeMonitors = initialMonitors + [
+            DisplayIdentityMapper.MonitorEntry(monitorId: UUID(), displayName: "Third", linkedDisplayId: nil),
+        ]
+        try dirExpectEqual(
+            DisplayIdentityMapper.swappedBindings(displays: displays + [thirdExternal], monitors: threeMonitors),
+            nil
+        )
+    }
+
+    check("多外接屏相对方位标签 spatialTag（左屏/右屏、上屏/下屏）与引导页自动预选未绑定外接屏") {
+        let builtin = SystemDisplayInfo(
+            id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false,
+            width: 3024, height: 1964, rotationDegrees: 0, refreshRateHz: 120,
+            bounds: CGRect(x: 0, y: 1440, width: 1512, height: 982)
+        )
+        let leftLandscape = SystemDisplayInfo(
+            id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        )
+        let rightPortrait = SystemDisplayInfo(
+            id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 120,
+            bounds: CGRect(x: 2560, y: -560, width: 1440, height: 2560)
+        )
+        let horizontalDisplays = [builtin, leftLandscape, rightPortrait]
+
+        try dirExpectEqual(leftLandscape.spatialTag(among: horizontalDisplays), "左屏")
+        try dirExpectEqual(rightPortrait.spatialTag(among: horizontalDisplays), "右屏")
+        try dirExpectEqual(builtin.spatialTag(among: horizontalDisplays), nil, "内置屏不参与外接屏方位标注")
+        try dirExpectEqual(leftLandscape.spatialTag(among: [builtin, leftLandscape]), nil, "单外接屏不显示方位标签")
+
+        // 负 X 坐标（左竖右横）同样准确判定
+        let leftPortraitNegX = SystemDisplayInfo(
+            id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 120,
+            bounds: CGRect(x: -1440, y: -560, width: 1440, height: 2560)
+        )
+        try dirExpectEqual(leftPortraitNegX.spatialTag(among: [leftPortraitNegX, leftLandscape]), "左屏")
+        try dirExpectEqual(leftLandscape.spatialTag(among: [leftPortraitNegX, leftLandscape]), "右屏")
+
+        // 上下堆叠布局
+        let topScreen = SystemDisplayInfo(
+            id: 10, name: "Top", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
+            bounds: CGRect(x: 0, y: -1440, width: 2560, height: 1440)
+        )
+        let bottomScreen = SystemDisplayInfo(
+            id: 11, name: "Bottom", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        )
+        try dirExpectEqual(topScreen.spatialTag(among: [topScreen, bottomScreen]), "上屏")
+        try dirExpectEqual(bottomScreen.spatialTag(among: [topScreen, bottomScreen]), "下屏")
+
+        // 镜像重合或无几何信息返回 nil
+        let mirroredA = SystemDisplayInfo(
+            id: 20, name: "Mirror A", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        )
+        let mirroredB = SystemDisplayInfo(
+            id: 21, name: "Mirror B", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        )
+        try dirExpectEqual(mirroredA.spatialTag(among: [mirroredA, mirroredB]), nil)
+
+        // 引导页自动挑选剩余未绑定外接屏
+        let firstId = UUID()
+        let secondId = UUID()
+        // 第 1 台：尚未保存任何显示器 -> 优先选中主外接屏 (id=2)
+        try dirExpectEqual(
+            DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+                displays: horizontalDisplays,
+                existingMonitors: []
+            ),
+            2
+        )
+        // 第 1 台已绑定 id=2 -> 添加第 2 台时自动预选剩余的 id=3
+        try dirExpectEqual(
+            DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+                displays: horizontalDisplays,
+                existingMonitors: [
+                    DisplayIdentityMapper.MonitorEntry(monitorId: firstId, displayName: "160hz", linkedDisplayId: 2),
+                ]
+            ),
+            3
+        )
+        // 第 1 台已绑定 id=3 -> 添加第 2 台时自动预选剩余的 id=2
+        try dirExpectEqual(
+            DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+                displays: horizontalDisplays,
+                existingMonitors: [
+                    DisplayIdentityMapper.MonitorEntry(monitorId: firstId, displayName: "144hz", linkedDisplayId: 3),
+                ]
+            ),
+            2
+        )
+        // 第 1 台旧配置 linkedDisplayId == nil（自动占用主屏 2）-> 添加第 2 台时避开已被自动占用的 2，预选 3
+        try dirExpectEqual(
+            DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+                displays: horizontalDisplays,
+                existingMonitors: [
+                    DisplayIdentityMapper.MonitorEntry(monitorId: firstId, displayName: "旧配置", linkedDisplayId: nil),
+                ]
+            ),
+            3
+        )
+        // excludingMonitorId 排除自身占用
+        try dirExpectEqual(
+            DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+                displays: horizontalDisplays,
+                existingMonitors: [
+                    DisplayIdentityMapper.MonitorEntry(monitorId: firstId, displayName: "160hz", linkedDisplayId: 2),
+                ],
+                excludingMonitorId: firstId
+            ),
+            2
+        )
+        // 两块外接屏均已被占用 -> 返回 nil
+        try dirExpectEqual(
+            DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+                displays: horizontalDisplays,
+                existingMonitors: [
+                    DisplayIdentityMapper.MonitorEntry(monitorId: firstId, displayName: "160hz", linkedDisplayId: 2),
+                    DisplayIdentityMapper.MonitorEntry(monitorId: secondId, displayName: "144hz", linkedDisplayId: 3),
+                ]
+            ),
+            nil
         )
     }
 
