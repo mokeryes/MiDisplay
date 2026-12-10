@@ -6,7 +6,7 @@ Instructions for an AI coding agent (or a script) setting up MonitorSwitch on a 
 
 Ask for these up front. You cannot do them.
 
-1. On the monitor: **Settings → Account & Security → ADB debugging** (设置 → 账号与安全 → ADB 调试) must be on, and the monitor must be on the same LAN as the Mac.
+1. On the monitor: **Settings → Account & Security → ADB debugging** (设置 → 账号与安全 → ADB 调试) must be set to Allow, and the monitor must be on the same LAN as the Mac. *(If ADB debugging is not listed yet, first go to **Settings → About** / 设置 → 关于 and press OK 5–7 times on **Product Model** / 产品型号 to unlock Developer Mode.)*
 2. On the monitor: choose **Always allow** (始终允许) when the ADB authorization dialog appears on first connect.
 3. On the Mac: allow the Bluetooth and Local Network prompts for MonitorSwitch, and confirm the "enable Bluetooth" dialog you trigger in step 4.
 
