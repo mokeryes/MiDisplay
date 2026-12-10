@@ -24,7 +24,7 @@ open -a MiDisplay
 
 The release build bundles `adb` at `/Applications/MiDisplay.app/Contents/Resources/adb` (you can use `ADB="${ADB:-$(command -v adb || echo /Applications/MiDisplay.app/Contents/Resources/adb)}"` in steps 2 and 4 without installing Homebrew packages).
 
-The release build is not notarized. If macOS blocks the first launch, tell the user to allow it in System Settings → Privacy & Security.
+The release build is not notarized. If macOS blocks the first launch (or reports the app as damaged), tell the user to allow it in System Settings → Privacy & Security, or clear the quarantine attribute with `xattr -cr /Applications/MiDisplay.app`.
 
 ### 2. Check that ADB reaches the monitor
 
