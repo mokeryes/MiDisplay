@@ -1,374 +1,242 @@
 #!/usr/bin/env python3
-"""生成 MiDisplay Windows 应用图标 windows/Assets/AppIcon.ico（零第三方依赖，纯 Python 标准库 PNG-in-ICO）。
+"""从 Assets/Logo.png 生成 MiDisplay Windows 应用图标 windows/Assets/AppIcon.ico。
 
-设计主题：小米活力橙（#FF6900 / #FF9500）× 澎湃 HyperOS 电光蓝青（#1664FF / #00D4FF）流体光感悬浮显示器。
-用法：python3 windows/tools/make_icon.py
+特性：
+  - 零第三方依赖，纯 Python 标准库解码 PNG、执行预乘 Alpha 可分离面积加权超采样缩放，并封装 PNG-in-ICO。
+  - 自动将 macOS 80.5% 画布占比的图标主体等比放大至 Windows 任务栏/桌面更饱满的 ~91% 占比。
+
+用法：
+  python3 windows/tools/make_icon.py [--source Assets/Logo.png] [--output windows/Assets/AppIcon.ico]
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import struct
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUTPUT = os.path.join(HERE, "..", "Assets", "AppIcon.ico")
+REPO_ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+DEFAULT_SOURCE = os.path.join(REPO_ROOT, "Assets", "Logo.png")
+DEFAULT_OUTPUT = os.path.join(REPO_ROOT, "windows", "Assets", "AppIcon.ico")
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
-
-def clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    return lo if v < lo else (hi if v > hi else v)
-
-
-def smoothstep(edge0: float, edge1: float, x: float) -> float:
-    t = clamp((x - edge0) / (edge1 - edge0))
-    return t * t * (3.0 - 2.0 * t)
+# macOS HIG 图标主体占画布 824/1024 (~80.47%)；Windows 图标裁剪至主体占 ~91% 更清晰饱满
+MACOS_BODY_RATIO = 824.0 / 1024.0
+WINDOWS_BODY_RATIO = 0.91
+CROP_FRACTION = MACOS_BODY_RATIO / WINDOWS_BODY_RATIO  # ~0.8843
 
 
-def lerp(a: float, b: float, t: float) -> float:
-    return a + (b - a) * t
+def paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
 
 
-def blend_over(
-    dst_r: float, dst_g: float, dst_b: float, dst_a: float,
-    src_r: float, src_g: float, src_b: float, src_a: float,
-) -> tuple[float, float, float, float]:
-    """Porter-Duff source-over compositing in non-premultiplied 0..1 RGBA."""
-    if src_a <= 0.0:
-        return dst_r, dst_g, dst_b, dst_a
-    out_a = src_a + dst_a * (1.0 - src_a)
-    if out_a <= 1e-6:
-        return 0.0, 0.0, 0.0, 0.0
-    inv = 1.0 / out_a
-    k = dst_a * (1.0 - src_a)
-    return (
-        (src_r * src_a + dst_r * k) * inv,
-        (src_g * src_a + dst_g * k) * inv,
-        (src_b * src_a + dst_b * k) * inv,
-        out_a,
-    )
+def decode_png_rgba(path: str) -> tuple[int, int, bytearray]:
+    """纯标准库解码非隔行 8-bit RGB/RGBA PNG，返回 (width, height, rgba_bytes)。"""
+    with open(path, "rb") as f:
+        data = f.read()
 
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"不是有效的 PNG 文件: {path}")
 
-def sdf_rounded_box(px: float, py: float, cx: float, cy: float, hx: float, hy: float, r: float) -> float:
-    """Signed distance to an axis-aligned rounded box (negative inside)."""
-    qx = abs(px - cx) - (hx - r)
-    qy = abs(py - cy) - (hy - r)
-    outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
-    inside = min(max(qx, qy), 0.0)
-    return outside + inside - r
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
 
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        chunk_data = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
 
-def sdf_squircle(px: float, py: float, cx: float, cy: float, h: float, n: float = 4.9) -> float:
-    """Smooth continuous-curvature squircle approximation in normalized coordinates."""
-    dx = abs(px - cx) / h
-    dy = abs(py - cy) / h
-    # Approximate Euclidean distance via gradient scaling of L_n norm
-    ln = (dx ** n + dy ** n) ** (1.0 / n)
-    return (ln - 1.0) * h
-
-
-def sdf_trapezoid(
-    px: float, py: float, cx: float, y_top: float, y_bot: float, half_top: float, half_bot: float
-) -> float:
-    """Signed distance to a vertical symmetric trapezoid (y grows downward)."""
-    if py < y_top:
-        dx = max(abs(px - cx) - half_top, 0.0)
-        return math.hypot(dx, y_top - py)
-    if py > y_bot:
-        dx = max(abs(px - cx) - half_bot, 0.0)
-        return math.hypot(dx, py - y_bot)
-    t = (py - y_top) / max(y_bot - y_top, 1e-6)
-    half_w = lerp(half_top, half_bot, t)
-    d_side = abs(px - cx) - half_w
-    d_vert = max(y_top - py, py - y_bot)
-    if d_side < 0.0:
-        return max(d_side, d_vert)
-    return d_side
-
-
-def gradient_stops(t: float, stops: list[tuple[float, tuple[float, float, float]]]) -> tuple[float, float, float]:
-    t = clamp(t)
-    for i in range(len(stops) - 1):
-        t0, c0 = stops[i]
-        t1, c1 = stops[i + 1]
-        if t <= t1:
-            u = (t - t0) / max(t1 - t0, 1e-6)
-            return (lerp(c0[0], c1[0], u), lerp(c0[1], c1[1], u), lerp(c0[2], c1[2], u))
-    return stops[-1][1]
-
-
-def radial_glow(
-    px: float, py: float, cx: float, cy: float, radius: float,
-    stops: list[tuple[float, tuple[float, float, float, float]]],
-) -> tuple[float, float, float, float]:
-    d = math.hypot(px - cx, py - cy) / radius
-    if d >= 1.0:
-        return 0.0, 0.0, 0.0, 0.0
-    for i in range(len(stops) - 1):
-        t0, c0 = stops[i]
-        t1, c1 = stops[i + 1]
-        if d <= t1:
-            u = (d - t0) / max(t1 - t0, 1e-6)
-            return (
-                lerp(c0[0], c1[0], u),
-                lerp(c0[1], c1[1], u),
-                lerp(c0[2], c1[2], u),
-                lerp(c0[3], c1[3], u),
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
             )
-    return 0.0, 0.0, 0.0, 0.0
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+
+    if bit_depth != 8 or color_type not in (2, 6) or interlace != 0:
+        raise ValueError(
+            f"仅支持 8-bit 非隔行 RGB/RGBA PNG，当前: depth={bit_depth}, color_type={color_type}, interlace={interlace}"
+        )
+
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+
+    recon = bytearray(height * stride)
+    src_pos = 0
+    for y in range(height):
+        filt = raw[src_pos]
+        src_pos += 1
+        row_start = y * stride
+        prev_start = (y - 1) * stride
+
+        if filt == 0:  # None
+            recon[row_start : row_start + stride] = raw[src_pos : src_pos + stride]
+        elif filt == 1:  # Sub
+            for i in range(stride):
+                left = recon[row_start + i - bpp] if i >= bpp else 0
+                recon[row_start + i] = (raw[src_pos + i] + left) & 0xFF
+        elif filt == 2:  # Up
+            for i in range(stride):
+                up = recon[prev_start + i] if y > 0 else 0
+                recon[row_start + i] = (raw[src_pos + i] + up) & 0xFF
+        elif filt == 3:  # Average
+            for i in range(stride):
+                left = recon[row_start + i - bpp] if i >= bpp else 0
+                up = recon[prev_start + i] if y > 0 else 0
+                recon[row_start + i] = (raw[src_pos + i] + ((left + up) >> 1)) & 0xFF
+        elif filt == 4:  # Paeth
+            for i in range(stride):
+                left = recon[row_start + i - bpp] if i >= bpp else 0
+                up = recon[prev_start + i] if y > 0 else 0
+                up_left = recon[prev_start + i - bpp] if (y > 0 and i >= bpp) else 0
+                recon[row_start + i] = (raw[src_pos + i] + paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            raise ValueError(f"不支持的 PNG 滤镜类型: {filt}")
+        src_pos += stride
+
+    if color_type == 6:
+        return width, height, recon
+
+    rgba = bytearray(width * height * 4)
+    j = 0
+    for i in range(0, len(recon), 3):
+        rgba[j] = recon[i]
+        rgba[j + 1] = recon[i + 1]
+        rgba[j + 2] = recon[i + 2]
+        rgba[j + 3] = 255
+        j += 4
+    return width, height, rgba
 
 
-def render_icon_rgba(size: int) -> bytes:
-    """Render a crisp anti-aliased RGBA icon of `size x size` in normalized [0, 1] space."""
-    aa = 1.25 / size
-    buf = bytearray(size * size * 4)
+def to_premultiplied_float(width: int, height: int, rgba: bytearray) -> list[float]:
+    """将 RGBA8 转为预乘浮点 [r*a, g*a, b*a, a]，避免缩放边缘产生黑/白边。"""
+    n = width * height
+    out = [0.0] * (n * 4)
+    inv255 = 1.0 / 255.0
+    for i in range(0, n * 4, 4):
+        a = rgba[i + 3] * inv255
+        out[i] = rgba[i] * inv255 * a
+        out[i + 1] = rgba[i + 1] * inv255 * a
+        out[i + 2] = rgba[i + 2] * inv255 * a
+        out[i + 3] = a
+    return out
 
-    # Color palettes (0..1 RGB)
-    base_stops = [
-        (0.00, (24 / 255, 54 / 255, 118 / 255)),
-        (0.36, (17 / 255, 36 / 255, 78 / 255)),
-        (0.72, (12 / 255, 23 / 255, 50 / 255)),
-        (1.00, (9 / 255, 19 / 255, 38 / 255)),
-    ]
-    hyper_blue_glow = [
-        (0.00, (0 / 255, 212 / 255, 255 / 255, 0.64)),
-        (0.38, (22 / 255, 100 / 255, 255 / 255, 0.58)),
-        (0.72, (27 / 255, 77 / 255, 255 / 255, 0.20)),
-        (1.00, (22 / 255, 100 / 255, 255 / 255, 0.0)),
-    ]
-    mi_orange_glow = [
-        (0.00, (255 / 255, 149 / 255, 0 / 255, 0.90)),
-        (0.36, (255 / 255, 105 / 255, 0 / 255, 0.78)),
-        (0.68, (235 / 255, 76 / 255, 12 / 255, 0.28)),
-        (1.00, (255 / 255, 105 / 255, 0 / 255, 0.0)),
-    ]
-    scr_blue_glow = [
-        (0.00, (0 / 255, 212 / 255, 255 / 255, 0.82)),
-        (0.46, (22 / 255, 100 / 255, 255 / 255, 0.56)),
-        (1.00, (22 / 255, 100 / 255, 255 / 255, 0.0)),
-    ]
-    scr_orange_glow = [
-        (0.00, (255 / 255, 158 / 255, 44 / 255, 0.88)),
-        (0.44, (255 / 255, 105 / 255, 0 / 255, 0.66)),
-        (1.00, (255 / 255, 105 / 255, 0 / 255, 0.0)),
-    ]
-    bar_stops = [
-        (0.00, (0 / 255, 224 / 255, 255 / 255)),
-        (0.30, (28 / 255, 128 / 255, 255 / 255)),
-        (0.54, (130 / 255, 108 / 255, 255 / 255)),
-        (0.80, (255 / 255, 105 / 255, 0 / 255)),
-        (1.00, (255 / 255, 168 / 255, 38 / 255)),
-    ]
 
-    # Geometry in normalized [0, 1] space (Windows icons fill slightly more canvas than macOS: ~90%)
-    tile_h = 0.455
-    tile_r = 0.205
-    # Monitor centered slightly upper to balance stand
-    mon_cx, mon_cy = 0.50, 0.435
-    mon_hx, mon_hy = 0.315, 0.205
-    mon_r = 0.064
-    bezel_w = max(0.028, 1.5 / size)
-    scr_hx = mon_hx - bezel_w
-    scr_hy = mon_hy - bezel_w
-    scr_r = max(0.02, mon_r - bezel_w * 0.72)
+def build_area_weights(
+    src_len: int, dst_len: int, crop_start: float, crop_span: float
+) -> list[list[tuple[int, float]]]:
+    """构建 1D 精确面积加权盒式采样权重表（支持任意浮点裁剪窗口）。"""
+    step = crop_span / dst_len
+    table: list[list[tuple[int, float]]] = []
+    for d in range(dst_len):
+        s0 = crop_start + d * step
+        s1 = s0 + step
+        i0 = max(0, int(math.floor(s0)))
+        i1 = min(src_len - 1, int(math.ceil(s1)) - 1)
+        weights: list[tuple[int, float]] = []
+        total = 0.0
+        for i in range(i0, i1 + 1):
+            lo = max(s0, float(i))
+            hi = min(s1, float(i + 1))
+            w = hi - lo
+            if w > 0.0:
+                weights.append((i, w))
+                total += w
+        if total > 0.0:
+            inv = 1.0 / total
+            weights = [(i, w * inv) for i, w in weights]
+        table.append(weights)
+    return table
 
-    # Stand
-    neck_top = mon_cy + mon_hy - bezel_w * 0.25
-    base_cy = 0.745
-    base_hy = max(0.023, 0.9 / size)
-    base_hx = 0.155
 
-    # Slider control track inside screen
-    track_hx = scr_hx * 0.66
-    track_hy = max(0.036, scr_hy * 0.195)
-    fill_frac = 0.72
-    fill_x0 = mon_cx - track_hx
-    fill_x1 = fill_x0 + (2.0 * track_hx) * fill_frac
-    fill_cx = 0.5 * (fill_x0 + fill_x1)
-    fill_hx = 0.5 * (fill_x1 - fill_x0)
-    knob_cx = fill_x1 - track_hy * 0.85
-    knob_r = track_hy * 1.44
-    dot_r = knob_r * 0.35
+def resample_premultiplied(
+    src_f: list[float],
+    src_w: int,
+    src_h: int,
+    dst_size: int,
+    crop_fraction: float = CROP_FRACTION,
+) -> bytes:
+    """可分离两阶段面积加权超采样缩放，输出非预乘 RGBA8 字节流。"""
+    crop_w = src_w * crop_fraction
+    crop_h = src_h * crop_fraction
+    crop_x0 = (src_w - crop_w) * 0.5
+    crop_y0 = (src_h - crop_h) * 0.5
 
-    inv_size = 1.0 / size
-    idx = 0
-    for y in range(size):
-        py = (y + 0.5) * inv_size
-        for x in range(size):
-            px = (x + 0.5) * inv_size
+    wx = build_area_weights(src_w, dst_size, crop_x0, crop_w)
+    wy = build_area_weights(src_h, dst_size, crop_y0, crop_h)
 
-            r, g, b, a = 0.0, 0.0, 0.0, 0.0
+    # 仅处理垂直窗口覆盖到的源行
+    y_min = max(0, int(math.floor(crop_y0)))
+    y_max = min(src_h - 1, int(math.ceil(crop_y0 + crop_h)) - 1)
+    tmp_h = y_max - y_min + 1
+    tmp = [0.0] * (tmp_h * dst_size * 4)
 
-            # 1. Soft outer drop shadow under rounded tile
-            d_shadow = sdf_rounded_box(px, py, 0.5, 0.516, tile_h, tile_h, tile_r)
-            if d_shadow < 0.055:
-                sa = (1.0 - smoothstep(-0.01, 0.052, d_shadow)) * 0.36
-                r, g, b, a = blend_over(r, g, b, a, 5 / 255, 12 / 255, 32 / 255, sa)
+    # Pass 1: 水平缩放
+    for sy in range(y_min, y_max + 1):
+        src_row = sy * src_w * 4
+        tmp_row = (sy - y_min) * dst_size * 4
+        for dx, weights in enumerate(wx):
+            r = g = b = a = 0.0
+            for sx, w in weights:
+                idx = src_row + sx * 4
+                r += src_f[idx] * w
+                g += src_f[idx + 1] * w
+                b += src_f[idx + 2] * w
+                a += src_f[idx + 3] * w
+            t_idx = tmp_row + dx * 4
+            tmp[t_idx] = r
+            tmp[t_idx + 1] = g
+            tmp[t_idx + 2] = b
+            tmp[t_idx + 3] = a
 
-            # 2. Squircle-like rounded tile
-            d_tile = sdf_rounded_box(px, py, 0.5, 0.5, tile_h, tile_h, tile_r)
-            tile_cov = clamp(0.5 - d_tile / aa)
-            if tile_cov > 0.0:
-                # Base cosmic HyperOS blue gradient
-                grad_t = clamp((py - 0.045) * 0.92 + (px - 0.35) * 0.18)
-                tr, tg, tb = gradient_stops(grad_t, base_stops)
-                ta = 1.0
+    # Pass 2: 垂直缩放并反预乘输出 RGBA8
+    out = bytearray(dst_size * dst_size * 4)
+    for dy, weights in enumerate(wy):
+        out_row = dy * dst_size * 4
+        for dx in range(dst_size):
+            r = g = b = a = 0.0
+            dx4 = dx * 4
+            for sy, w in weights:
+                t_idx = (sy - y_min) * dst_size * 4 + dx4
+                r += tmp[t_idx] * w
+                g += tmp[t_idx + 1] * w
+                b += tmp[t_idx + 2] * w
+                a += tmp[t_idx + 3] * w
 
-                # Upper-left HyperOS electric blue-cyan glow
-                gr, gg, gb, ga = radial_glow(px, py, 0.25, 0.24, 0.74, hyper_blue_glow)
-                tr, tg, tb, ta = blend_over(tr, tg, tb, ta, gr, gg, gb, ga)
+            o_idx = out_row + dx4
+            if a > 1e-6:
+                inv_a = 255.0 / a
+                rr = int(r * inv_a + 0.5)
+                gg = int(g * inv_a + 0.5)
+                bb = int(b * inv_a + 0.5)
+                aa = int(a * 255.0 + 0.5)
+                out[o_idx] = 255 if rr > 255 else (0 if rr < 0 else rr)
+                out[o_idx + 1] = 255 if gg > 255 else (0 if gg < 0 else gg)
+                out[o_idx + 2] = 255 if bb > 255 else (0 if bb < 0 else bb)
+                out[o_idx + 3] = 255 if aa > 255 else (0 if aa < 0 else aa)
+            else:
+                out[o_idx] = 0
+                out[o_idx + 1] = 0
+                out[o_idx + 2] = 0
+                out[o_idx + 3] = 0
 
-                # Lower-right Xiaomi energetic orange glow
-                gr, gg, gb, ga = radial_glow(px, py, 0.78, 0.75, 0.72, mi_orange_glow)
-                tr, tg, tb, ta = blend_over(tr, tg, tb, ta, gr, gg, gb, ga)
-
-                # Top soft glass sheen
-                if py < 0.52:
-                    sheen_a = (1.0 - smoothstep(0.05, 0.50, py)) * 0.18
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, 1.0, 1.0, 1.0, sheen_a)
-
-                # Inner glass rim highlight
-                rim_band = 1.0 - smoothstep(0.0, max(0.014, 1.2 / size), abs(d_tile + 0.008))
-                if rim_band > 0.0:
-                    rim_t = clamp((px + py) * 0.5)
-                    rim_r = lerp(1.0, 1.0, rim_t)
-                    rim_g = lerp(1.0, 0.75, rim_t)
-                    rim_b = lerp(1.0, 0.52, rim_t)
-                    rim_a = rim_band * lerp(0.42, 0.24, rim_t)
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, rim_r, rim_g, rim_b, rim_a)
-
-                # 3. Monitor & stand shadow
-                d_mon_sh = sdf_rounded_box(px, py, mon_cx, mon_cy + 0.018, mon_hx, mon_hy, mon_r)
-                if d_mon_sh < 0.045:
-                    msa = (1.0 - smoothstep(-0.008, 0.044, d_mon_sh)) * 0.45
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, 3 / 255, 8 / 255, 24 / 255, msa)
-
-                d_base_sh = sdf_rounded_box(px, py, mon_cx, base_cy + 0.014, base_hx, base_hy, base_hy)
-                if d_base_sh < 0.032:
-                    bsa = (1.0 - smoothstep(-0.006, 0.032, d_base_sh)) * 0.42
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, 3 / 255, 8 / 255, 24 / 255, bsa)
-
-                # 4. Stand neck & base pill
-                d_neck = sdf_trapezoid(px, py, mon_cx, neck_top, base_cy, 0.028, 0.038)
-                neck_cov = clamp(0.5 - d_neck / aa)
-                if neck_cov > 0.0:
-                    nt = clamp((px - (mon_cx - 0.038)) / 0.076)
-                    nr = lerp(0.80, 0.96, 1.0 - abs(nt - 0.48) * 1.6)
-                    ng = lerp(0.85, 0.98, 1.0 - abs(nt - 0.48) * 1.6)
-                    nb = lerp(0.93, 1.00, 1.0 - abs(nt - 0.48) * 1.6)
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, nr, ng, nb, neck_cov * 0.96)
-
-                d_base = sdf_rounded_box(px, py, mon_cx, base_cy, base_hx, base_hy, base_hy)
-                base_cov = clamp(0.5 - d_base / aa)
-                if base_cov > 0.0:
-                    bt = clamp((py - (base_cy - base_hy)) / max(2.0 * base_hy, 1e-6))
-                    br = lerp(1.0, 0.74, bt)
-                    bg = lerp(1.0, 0.80, bt)
-                    bb = lerp(1.0, 0.90, bt)
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, br, bg, bb, base_cov * 0.98)
-
-                # 5. Monitor bezel & interior screen
-                d_mon = sdf_rounded_box(px, py, mon_cx, mon_cy, mon_hx, mon_hy, mon_r)
-                mon_cov = clamp(0.5 - d_mon / aa)
-                if mon_cov > 0.0:
-                    # Metallic bright silver-white bezel
-                    bz_t = clamp((px - (mon_cx - mon_hx)) / (2.0 * mon_hx) * 0.5 + (py - (mon_cy - mon_hy)) / (2.0 * mon_hy) * 0.5)
-                    bz_r = lerp(1.00, 0.96, bz_t)
-                    bz_g = lerp(1.00, 0.90, bz_t)
-                    bz_b = lerp(1.00, 0.84, bz_t)
-                    tr, tg, tb, ta = blend_over(tr, tg, tb, ta, bz_r, bz_g, bz_b, mon_cov)
-
-                    # Screen interior
-                    d_scr = sdf_rounded_box(px, py, mon_cx, mon_cy, scr_hx, scr_hy, scr_r)
-                    scr_cov = clamp(0.5 - d_scr / aa)
-                    if scr_cov > 0.0:
-                        st = clamp((py - (mon_cy - scr_hy)) / (2.0 * scr_hy))
-                        sr = lerp(15 / 255, 8 / 255, st)
-                        sg = lerp(27 / 255, 13 / 255, st)
-                        sb = lerp(54 / 255, 26 / 255, st)
-                        sa_ = 1.0
-
-                        # Screen HyperOS cyan-blue glow (top-left)
-                        gr, gg, gb, ga = radial_glow(
-                            px, py,
-                            mon_cx - scr_hx * 0.56, mon_cy - scr_hy * 0.48,
-                            scr_hx * 1.32, scr_blue_glow,
-                        )
-                        sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, gr, gg, gb, ga)
-
-                        # Screen Xiaomi orange glow (bottom-right)
-                        gr, gg, gb, ga = radial_glow(
-                            px, py,
-                            mon_cx + scr_hx * 0.58, mon_cy + scr_hy * 0.44,
-                            scr_hx * 1.28, scr_orange_glow,
-                        )
-                        sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, gr, gg, gb, ga)
-
-                        # Soft flowing S-wave aurora ribbon inside screen
-                        nx = (px - (mon_cx - scr_hx)) / (2.0 * scr_hx)
-                        wave_y = mon_cy + scr_hy * (0.12 - 0.36 * math.sin((nx - 0.15) * math.pi))
-                        band_dist = abs(py - wave_y) / (scr_hy * 0.42)
-                        if band_dist < 1.0:
-                            wave_a = (1.0 - band_dist * band_dist) * 0.28
-                            wr, wg, wb = gradient_stops(nx, bar_stops)
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, wr, wg, wb, wave_a)
-
-                        # Subtle diagonal screen glass sheen
-                        if (px - (mon_cx - scr_hx)) * 0.7 + (py - (mon_cy - scr_hy)) * 0.55 < scr_hx * 0.72:
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 1.0, 1.0, 1.0, 0.08)
-
-                        # Slider track groove
-                        d_track = sdf_rounded_box(px, py, mon_cx, mon_cy, track_hx, track_hy, track_hy)
-                        track_cov = clamp(0.5 - d_track / aa)
-                        if track_cov > 0.0:
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 1.0, 1.0, 1.0, track_cov * 0.22)
-
-                        # Slider energy fill glow + gradient bar
-                        d_fill = sdf_rounded_box(px, py, fill_cx, mon_cy, fill_hx, track_hy, track_hy)
-                        if d_fill < 0.025:
-                            fg_a = (1.0 - smoothstep(0.0, 0.025, max(d_fill, 0.0))) * 0.42
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 1.0, 0.48, 0.08, fg_a)
-                        fill_cov = clamp(0.5 - d_fill / aa)
-                        if fill_cov > 0.0:
-                            ft = clamp((px - fill_x0) / max(fill_x1 - fill_x0, 1e-6))
-                            fr, fg_, fb = gradient_stops(ft, bar_stops)
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, fr, fg_, fb, fill_cov)
-
-                        # Subtle track border
-                        if size >= 32:
-                            t_rim = 1.0 - smoothstep(0.0, max(0.005, 0.85 / size), abs(d_track))
-                            if t_rim > 0.0:
-                                sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 1.0, 1.0, 1.0, t_rim * 0.30)
-
-                        # Specular white control knob + shadow
-                        d_knob_sh = math.hypot(px - knob_cx, py - (mon_cy + 0.008)) - knob_r
-                        if d_knob_sh < 0.02:
-                            ks_a = (1.0 - smoothstep(-0.004, 0.02, d_knob_sh)) * 0.40
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 10 / 255, 20 / 255, 48 / 255, ks_a)
-
-                        d_knob = math.hypot(px - knob_cx, py - mon_cy) - knob_r
-                        knob_cov = clamp(0.5 - d_knob / aa)
-                        if knob_cov > 0.0:
-                            sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 1.0, 1.0, 1.0, knob_cov)
-
-                        if size >= 48:
-                            d_dot = math.hypot(px - knob_cx, py - mon_cy) - dot_r
-                            dot_cov = clamp(0.5 - d_dot / aa)
-                            if dot_cov > 0.0:
-                                sr, sg, sb, sa_ = blend_over(sr, sg, sb, sa_, 1.0, 105 / 255, 0.0, dot_cov * 0.94)
-
-                        tr, tg, tb, ta = blend_over(tr, tg, tb, ta, sr, sg, sb, scr_cov)
-
-                r, g, b, a = blend_over(r, g, b, a, tr, tg, tb, tile_cov)
-
-            buf[idx] = int(clamp(r) * 255.0 + 0.5)
-            buf[idx + 1] = int(clamp(g) * 255.0 + 0.5)
-            buf[idx + 2] = int(clamp(b) * 255.0 + 0.5)
-            buf[idx + 3] = int(clamp(a) * 255.0 + 0.5)
-            idx += 4
-
-    return bytes(buf)
+    return bytes(out)
 
 
 def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -407,7 +275,7 @@ def write_ico(path: str, frames: list[tuple[int, bytes]]) -> None:
         payload.extend(png_bytes)
         offset += len(png_bytes)
 
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as f:
         f.write(header)
         f.write(directory)
@@ -415,12 +283,27 @@ def write_ico(path: str, frames: list[tuple[int, bytes]]) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="从 Assets/Logo.png 生成 Windows 多尺寸透明 PNG-in-ICO 应用图标"
+    )
+    parser.add_argument("--source", default=DEFAULT_SOURCE, help="源透明底 PNG 路径（默认 Assets/Logo.png）")
+    parser.add_argument("--output", default=DEFAULT_OUTPUT, help="输出 ICO 路径（默认 windows/Assets/AppIcon.ico）")
+    args = parser.parse_args()
+
+    src_w, src_h, rgba = decode_png_rgba(args.source)
+    src_f = to_premultiplied_float(src_w, src_h, rgba)
+
     frames: list[tuple[int, bytes]] = []
     for sz in SIZES:
-        rgba = render_icon_rgba(sz)
-        frames.append((sz, encode_png_rgba(sz, sz, rgba)))
-    write_ico(OUTPUT, frames)
-    print(f"✅ 已生成 {os.path.normpath(OUTPUT)}（含 {len(frames)} 组尺寸：{', '.join(str(s) for s in SIZES)}）")
+        scaled_rgba = resample_premultiplied(src_f, src_w, src_h, sz)
+        frames.append((sz, encode_png_rgba(sz, sz, scaled_rgba)))
+
+    write_ico(args.output, frames)
+    print(
+        f"✅ 已生成 {os.path.normpath(args.output)}"
+        f"（源：{os.path.basename(args.source)} {src_w}×{src_h}，含 {len(frames)} 组尺寸："
+        f"{', '.join(str(s) for s in SIZES)}）"
+    )
 
 
 if __name__ == "__main__":
