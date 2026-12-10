@@ -34,7 +34,7 @@ enum BleProvisioner {
             case .apkMissing:
                 return "此应用包未内置显示器端 APK（本地构建请先运行 android/build-apk.sh 再 build.sh）"
             case .adbMissing:
-                return "未找到 adb，请先安装：brew install android-platform-tools"
+                return "未找到内置或系统 adb（请重新下载完整发布包，或安装 android-platform-tools）"
             case .invalidAddress:
                 return "ADB 地址无效，请输入显示器的局域网 IP"
             case .offline(let detail):
