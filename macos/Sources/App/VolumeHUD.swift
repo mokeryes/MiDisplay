@@ -6,6 +6,7 @@ import AppKit
 enum HUDMode: Equatable {
     case volume
     case brightness
+    case brightnessHoldToOff
 }
 
 @MainActor
@@ -15,6 +16,8 @@ private final class VolumeHUDModel: ObservableObject {
     @Published var value: Int = 0
     @Published var maxValue: Int = 100
     @Published var isMuted: Bool = false
+    @Published var holdRemainingSeconds: Int = 3
+    @Published var holdProgress: CGFloat = 1.0
 }
 
 private final class HUDPanel: NSPanel {
@@ -30,6 +33,9 @@ private struct VolumeHUDView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var progress: CGFloat {
+        if model.mode == .brightnessHoldToOff {
+            return min(max(model.holdProgress, 0), 1)
+        }
         guard model.maxValue > 0 else { return 0 }
         return min(max(CGFloat(model.value) / CGFloat(model.maxValue), 0), 1)
     }
@@ -44,6 +50,8 @@ private struct VolumeHUDView: View {
         case .brightness:
             if progress < 0.40 { return "sun.min.fill" }
             return "sun.max.fill"
+        case .brightnessHoldToOff:
+            return "moon.fill"
         }
     }
 
@@ -68,22 +76,42 @@ private struct VolumeHUDView: View {
 
             Spacer(minLength: 6)
 
-            Image(systemName: symbolName)
-                .font(.system(size: 46, weight: .regular))
-                .foregroundStyle(isDimmed ? p.titanium2 : p.ink)
-                .frame(height: 54)
+            if model.mode == .brightnessHoldToOff {
+                Image(systemName: symbolName)
+                    .font(.system(size: 36, weight: .regular))
+                    .foregroundStyle(p.ink)
+                    .frame(height: 42)
 
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(model.mode == .volume && model.isMuted ? "静音" : "\(model.value)")
-                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(isDimmed ? p.titanium : p.ink)
-                if model.mode == .brightness {
-                    Text("%")
-                        .font(.system(size: 12, weight: .medium))
+                VStack(spacing: 3) {
+                    Text("继续按住以熄屏")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Text("\(model.holdRemainingSeconds)s")
+                        .font(.system(size: 20, weight: .semibold).monospacedDigit())
                         .foregroundStyle(p.titanium)
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+            } else {
+                Image(systemName: symbolName)
+                    .font(.system(size: 46, weight: .regular))
+                    .foregroundStyle(isDimmed ? p.titanium2 : p.ink)
+                    .frame(height: 54)
+
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(model.mode == .volume && model.isMuted ? "静音" : "\(model.value)")
+                        .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(isDimmed ? p.titanium : p.ink)
+                    if model.mode == .brightness {
+                        Text("%")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                    }
+                }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
 
             Spacer(minLength: 10)
 
@@ -93,7 +121,7 @@ private struct VolumeHUDView: View {
                     .frame(width: 144, height: 6)
                 Capsule()
                     .fill(isDimmed ? p.titanium2.opacity(0.45) : p.ink)
-                    .frame(width: max(6, 144 * progress), height: 6)
+                    .frame(width: progress > 0 ? max(6, 144 * progress) : 0, height: 6)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: progress)
             }
             .padding(.bottom, 20)
@@ -154,12 +182,34 @@ final class VolumeHUDController {
         present(targetDisplayId: targetDisplayId)
     }
 
-    private func present(targetDisplayId: CGDirectDisplayID?) {
+    func showHoldToScreenOff(
+        monitorName: String = "Redmi G Pro 27U",
+        remainingSeconds: Int,
+        progress: CGFloat,
+        targetDisplayId: CGDirectDisplayID? = nil
+    ) {
+        model.mode = .brightnessHoldToOff
+        model.monitorName = monitorName
+        model.holdRemainingSeconds = max(1, remainingSeconds)
+        model.holdProgress = min(max(progress, 0), 1)
+        model.isMuted = false
+        present(targetDisplayId: targetDisplayId, autoHide: false)
+    }
+
+    func hideImmediately() {
+        fadeGeneration &+= 1
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        panel?.orderOut(nil)
+    }
+
+    private func present(targetDisplayId: CGDirectDisplayID?, autoHide: Bool = true) {
         let panel = ensurePanel()
         position(panel, targetDisplayId: targetDisplayId)
 
         fadeGeneration &+= 1
         hideWorkItem?.cancel()
+        hideWorkItem = nil
 
         NSAnimationContext.beginGrouping()
         NSAnimationContext.current.duration = 0
@@ -167,6 +217,8 @@ final class VolumeHUDController {
         NSAnimationContext.endGrouping()
         panel.alphaValue = 1
         panel.orderFrontRegardless()
+
+        guard autoHide else { return }
 
         let currentGen = fadeGeneration
         let item = DispatchWorkItem { [weak self] in

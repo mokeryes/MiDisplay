@@ -375,7 +375,7 @@ runTest("拒绝多行 Token、无效输入和长度达到 120 字节的命令") 
     let maximumToken = "令" + String(repeating: "x", count: 110)
     try expectEqual(try BleProtocol.Command.auth(maximumToken).encode().count, 119)
     for command in [BleProtocol.Command.auth(maximumToken + "x"), .auth(""), .auth("bad\nSTATE"),
-                    .auth("bad\r"), .source(25), .volume(101), .backlight(0)] {
+                    .auth("bad\r"), .source(25), .volume(101), .backlight(-1), .backlight(101)] {
         try expect((try? command.encode()) == nil, "invalid command should be rejected")
     }
 }
@@ -655,11 +655,11 @@ runTest("亮度键独立拦截：开启时成对消费亮度增减，按住 Opti
     // 仅开启音量键、未开启亮度键时放行给系统
     try expectEqual(policy.decide(event: upDown, shouldCaptureVolume: true, shouldCaptureBrightness: false), .passThrough)
 
-    // 鼠标在红米屏上时消费亮度键
+    // 鼠标在红米屏上时消费亮度键（抬起时精确回报 Released 以供状态机取消倒计时/解除屏蔽）
     try expectEqual(policy.decide(event: upDown, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(.brightnessUp(isRepeat: false)))
-    try expectEqual(policy.decide(event: upUp, shouldCaptureVolume: false, shouldCaptureBrightness: false), .consume(nil))
+    try expectEqual(policy.decide(event: upUp, shouldCaptureVolume: false, shouldCaptureBrightness: false), .consume(.brightnessUpReleased))
     try expectEqual(policy.decide(event: downRepeat, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(.brightnessDown(isRepeat: true)))
-    try expectEqual(policy.decide(event: downUp, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(nil))
+    try expectEqual(policy.decide(event: downUp, shouldCaptureVolume: false, shouldCaptureBrightness: true), .consume(.brightnessDownReleased))
 
     // 按住 Option 剥离标志透传系统亮度
     let optDown = VolumeKeyEvent(keyCode: VolumeKeyEvent.keyBrightnessUp, state: .down, isRepeat: false, modifiers: [.option])
@@ -820,6 +820,7 @@ runPermissionManagerTests()
 runBacklightSyncTests()
 runDisplayIdentityRotationTests()
 runSilentVolumeOsdTests()
+runBrightnessScreenOffTests()
 
 print("")
 if failedTests == 0 {

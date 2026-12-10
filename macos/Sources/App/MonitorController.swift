@@ -26,6 +26,7 @@ final class MonitorController: ObservableObject, Identifiable {
     @Published var volumeMax: Double = 100
     @Published var isMuted = false
     @Published var backlight: Double = 0
+    @Published private(set) var isScreenOff = false
     @Published var pictureMode: PictureMode?
     @Published var rawPictureMode: Int?
     @Published var isHdr = false
@@ -36,12 +37,19 @@ final class MonitorController: ObservableObject, Identifiable {
     var standbyTransport: TransportKind? { selection.standbyOnline }
 
     var onStateChange: (() -> Void)?
+    var resolveLinkedDisplayId: (() -> CGDirectDisplayID?)?
 
     private unowned let bleManager: BleManager
     private var adbVolumeQueue: VolumeSyncQueue?
     private var bleVolumeQueue: VolumeSyncQueue?
     private var volumeAccelerator = VolumeStepAccelerator()
     private var backlightAccelerator = VolumeStepAccelerator()
+    private var brightnessStateMachine = BrightnessScreenOffStateMachine()
+    private var holdCountdownTimer: Timer?
+    private var holdCountdownStartedAt: TimeInterval?
+    private var holdCountdownDuration: TimeInterval = BrightnessScreenOffStateMachine.defaultHoldDuration
+    private var holdCountdownDisplayId: CGDirectDisplayID?
+    private var blankedDisplayId: CGDirectDisplayID?
     private var backlightQueue: BacklightSyncQueue?
     private var lastDragConfirmedBacklight: Int?
 
@@ -151,6 +159,9 @@ final class MonitorController: ObservableObject, Identifiable {
         bleVolumeQueue = nil
         volumeAccelerator.reset()
         backlightAccelerator.reset()
+        stopHoldCountdownTimer()
+        brightnessStateMachine.reset()
+        restoreBlankingForSelf()
         backlightQueue?.cancel()
         backlightQueue = nil
         lastDragConfirmedBacklight = nil
@@ -162,6 +173,7 @@ final class MonitorController: ObservableObject, Identifiable {
         bluetoothError = nil
         currentSource = nil
         lastKnownBacklight = -1
+        isScreenOff = false
         lastKnownVolume = -1
         isDraggingBacklight = false
         isDraggingVolume = false
@@ -233,6 +245,10 @@ final class MonitorController: ObservableObject, Identifiable {
         bleVolumeQueue = nil
         backlightQueue?.cancel()
         backlightQueue = nil
+        stopHoldCountdownTimer()
+        brightnessStateMachine.reset()
+        restoreBlankingForSelf()
+        isScreenOff = false
         lastDragConfirmedBacklight = nil
         bleManager.removeTarget(monitorId: id)
     }
@@ -499,10 +515,15 @@ final class MonitorController: ObservableObject, Identifiable {
             currentSource = src
         }
         if let value = response.backlight, !isBacklightBusy, Date() >= backlightHoldUntil {
-            lastKnownBacklight = value
-            backlight = Double(value)
+            // 若已通过旧版 APK 的 ADB 回退进入主动熄屏态，忽略旧版 APK STATE 回传的非零持久值
+            if !(lastKnownBacklight == 0 && blankedDisplayId != nil && value > 0) {
+                lastKnownBacklight = value
+                isScreenOff = (value == 0)
+                backlight = Double(value)
+            }
         } else if lastKnownBacklight < 0 && !isBacklightBusy {
             backlight = 0
+            isScreenOff = false
         }
         if let rawPic = response.pictureMode, Date() >= pictureHoldUntil {
             applyPictureModeState(PictureModeState(rawValue: rawPic))
@@ -629,9 +650,13 @@ final class MonitorController: ObservableObject, Identifiable {
                 if let source {
                     self.currentSource = source
                 }
-                if let polledBacklight, !self.isBacklightBusy, Date() >= self.backlightHoldUntil {
+                if let polledBacklight,
+                   !self.isBacklightBusy,
+                   Date() >= self.backlightHoldUntil,
+                   !(self.lastKnownBacklight == 0 && polledBacklight > 0) {
                     self.backlight = Double(polledBacklight)
                     self.lastKnownBacklight = polledBacklight
+                    self.isScreenOff = (polledBacklight == 0)
                 }
                 if let polledPicture, Date() >= self.pictureHoldUntil {
                     self.applyPictureModeState(polledPicture)
@@ -656,6 +681,10 @@ final class MonitorController: ObservableObject, Identifiable {
     // MARK: - 切源（主通道优先，失败自动切备用通道）
 
     func switchSource(_ sourceId: Int) {
+        stopHoldCountdownTimer()
+        brightnessStateMachine.reset()
+        blankedDisplayId = nil
+        DisplayBlankingTransfer.restoreAll()
         guard let primary = selection.primary else { return }
         switch primary {
         case .bluetooth:
@@ -727,7 +756,7 @@ final class MonitorController: ObservableObject, Identifiable {
         case .mute:
             volumeAccelerator.reset()
             toggleMute(showHUD: true, displayId: displayId)
-        case .brightnessUp, .brightnessDown:
+        case .brightnessUp, .brightnessDown, .brightnessUpReleased, .brightnessDownReleased:
             break
         }
     }
@@ -880,11 +909,12 @@ final class MonitorController: ObservableObject, Identifiable {
         queue.onSettled = { [weak self, weak queue] confirmedValue in
             MainActor.assumeIsolated {
                 guard let self, let queue, self.backlightQueue === queue else { return }
-                if let confirmedValue, (1...100).contains(confirmedValue) {
+                if let confirmedValue, (0...100).contains(confirmedValue) {
                     if self.isDraggingBacklight {
                         self.lastDragConfirmedBacklight = confirmedValue
                     } else {
                         self.lastKnownBacklight = confirmedValue
+                        self.isScreenOff = (confirmedValue == 0)
                         self.backlight = Double(confirmedValue)
                     }
                 }
@@ -913,7 +943,9 @@ final class MonitorController: ObservableObject, Identifiable {
     func previewBacklight(_ target: Int) {
         guard selection.isOnline else { return }
         let predicted = min(max(target, 1), 100)
+        handleExternalBacklightExitFromScreenOff(predicted)
         lastKnownBacklight = predicted
+        isScreenOff = false
         backlight = Double(predicted)
         enqueueBacklight(predicted)
     }
@@ -927,9 +959,13 @@ final class MonitorController: ObservableObject, Identifiable {
             lastDragConfirmedBacklight = nil
             return
         }
+        let wasScreenOff = isScreenOff || lastKnownBacklight == 0 || blankedDisplayId != nil
+        handleExternalBacklightExitFromScreenOff(predicted)
         lastKnownBacklight = predicted
+        isScreenOff = false
         backlight = Double(predicted)
         if wasDragging,
+           !wasScreenOff,
            !(backlightQueue?.isInFlight ?? false),
            lastDragConfirmedBacklight == predicted {
             lastDragConfirmedBacklight = nil
@@ -939,34 +975,226 @@ final class MonitorController: ObservableObject, Identifiable {
         enqueueBacklight(predicted)
     }
 
-    /// 键盘亮度键调节（按鼠标所在屏幕路由至此）：首帧 0ms 立即下发，连按时在途合并最新目标实时步进同步
-    func adjustBacklightByKey(direction: Int, isRepeat: Bool, displayId: CGDirectDisplayID?) {
-        guard selection.isOnline else { return }
+    private var currentKnownBacklight: Int {
+        if lastKnownBacklight >= 0 {
+            return min(max(lastKnownBacklight, 0), 100)
+        }
+        return min(max(Int(backlight.rounded()), 1), 100)
+    }
+
+    private func nextKeyboardBacklightStep(direction: Int, isRepeat: Bool) -> Int? {
         guard let rawStep = backlightAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
-            return
+            return nil
         }
         // 亮度范围 1–100：慢按 ±5%（接近 macOS 原生 16 格手感），连按/长按平滑升档至 ±8% / ±12%
-        let step: Int
         switch rawStep {
-        case 1: step = 5
-        case 2: step = 8
-        default: step = 12
+        case 1: return 5
+        case 2: return 8
+        default: return 12
         }
+    }
 
-        let current = lastKnownBacklight >= 1 ? lastKnownBacklight : max(1, Int(backlight.rounded()))
-        let target = min(max(current + direction * step, 1), 100)
-        lastKnownBacklight = target
-        backlight = Double(target)
-        backlightHoldUntil = Date().addingTimeInterval(2.5)
+    /// 键盘亮度键按下/重复事件（按鼠标所在屏幕路由至此）：交由纯逻辑状态机驱动 1 封顶、3s 倒计时息屏与唤醒至 10
+    func handleBrightnessKeyPressed(direction: Int, isRepeat: Bool, displayId: CGDirectDisplayID?) {
+        guard selection.isOnline else { return }
+        let previousBacklight = currentKnownBacklight
+        let event: BrightnessScreenOffStateMachine.Event = direction > 0
+            ? .upPressed(isRepeat: isRepeat)
+            : .downPressed(isRepeat: isRepeat)
+        let action = brightnessStateMachine.handle(
+            event,
+            currentBacklight: previousBacklight,
+            nextStep: { [self] dir, rep in
+                self.nextKeyboardBacklightStep(direction: dir, isRepeat: rep)
+            }
+        )
+        applyBrightnessStateMachineAction(
+            action,
+            previousBacklight: previousBacklight,
+            displayId: displayId
+        )
+    }
 
+    /// 键盘亮度键松手事件：取消未满 3s 的倒计时并解除熄屏/唤醒后的残余 repeat 屏蔽
+    func handleBrightnessKeyReleased(direction: Int) {
+        let previousBacklight = currentKnownBacklight
+        let event: BrightnessScreenOffStateMachine.Event = direction > 0
+            ? .upReleased
+            : .downReleased
+        let action = brightnessStateMachine.handle(event, currentBacklight: previousBacklight)
+        applyBrightnessStateMachineAction(
+            action,
+            previousBacklight: previousBacklight,
+            displayId: holdCountdownDisplayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+        )
+    }
+
+    /// 若当前处于 3s 息屏倒计时中（如切换目标屏或关闭亮度键接管），安全中止倒计时并恢复常规 HUD
+    func cancelBrightnessHoldCountdownIfNeeded() {
+        guard brightnessStateMachine.isHoldingForScreenOff else { return }
+        let hudDisplayId = holdCountdownDisplayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+        stopHoldCountdownTimer()
+        brightnessStateMachine.reset()
         VolumeHUDController.shared.showBrightness(
             monitorName: profile.displayName,
-            brightness: target,
+            brightness: max(1, currentKnownBacklight),
+            targetDisplayId: hudDisplayId
+        )
+    }
+
+    /// 键盘满 3 秒息屏内部入口：先收起 HUD、对该屏幕施加纯黑传输曲线（不断开 DP 拓扑），再下发硬件背光 0
+    func setBacklightToZeroForScreenOff(displayId: CGDirectDisplayID?) {
+        guard selection.isOnline else { return }
+        VolumeHUDController.shared.hideImmediately()
+
+        if let targetDisplayId = displayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId {
+            if DisplayBlankingTransfer.blank(displayId: targetDisplayId) {
+                blankedDisplayId = targetDisplayId
+            }
+        }
+
+        lastKnownBacklight = 0
+        isScreenOff = true
+        backlight = 0
+        backlightHoldUntil = Date().addingTimeInterval(3.0)
+        enqueueBacklight(0)
+    }
+
+    private func applyBrightnessStateMachineAction(
+        _ action: BrightnessScreenOffStateMachine.Action,
+        previousBacklight: Int,
+        displayId: CGDirectDisplayID?
+    ) {
+        switch action {
+        case .none:
+            break
+
+        case .setBacklight(let target, let showHUD):
+            stopHoldCountdownTimer()
+            if previousBacklight == 0 && target >= 1 {
+                backlightAccelerator.reset()
+                restoreBlankingForSelf(preferredDisplayId: displayId)
+            }
+            lastKnownBacklight = target
+            isScreenOff = (target == 0)
+            backlight = Double(target)
+            backlightHoldUntil = Date().addingTimeInterval(2.5)
+            if showHUD {
+                VolumeHUDController.shared.showBrightness(
+                    monitorName: profile.displayName,
+                    brightness: target,
+                    targetDisplayId: displayId
+                )
+            }
+            if target != previousBacklight {
+                enqueueBacklight(target)
+            }
+
+        case .startHoldCountdown(let duration):
+            backlightAccelerator.reset()
+            startHoldCountdownTimer(duration: duration, displayId: displayId)
+
+        case .cancelHoldCountdown(let restoreHUDAtOne):
+            let hudDisplayId = holdCountdownDisplayId ?? displayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+            stopHoldCountdownTimer()
+            if restoreHUDAtOne {
+                VolumeHUDController.shared.showBrightness(
+                    monitorName: profile.displayName,
+                    brightness: 1,
+                    targetDisplayId: hudDisplayId
+                )
+            }
+
+        case .enterScreenOff:
+            let targetDisplayId = holdCountdownDisplayId ?? displayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+            stopHoldCountdownTimer()
+            backlightAccelerator.reset()
+            setBacklightToZeroForScreenOff(displayId: targetDisplayId)
+        }
+    }
+
+    private func startHoldCountdownTimer(duration: TimeInterval, displayId: CGDirectDisplayID?) {
+        stopHoldCountdownTimer()
+        let effectiveDuration = max(duration, 0.1)
+        holdCountdownDuration = effectiveDuration
+        holdCountdownStartedAt = ProcessInfo.processInfo.systemUptime
+        holdCountdownDisplayId = displayId
+
+        VolumeHUDController.shared.showHoldToScreenOff(
+            monitorName: profile.displayName,
+            remainingSeconds: max(1, Int(ceil(effectiveDuration))),
+            progress: 1.0,
             targetDisplayId: displayId
         )
 
-        guard target != current else { return }
-        enqueueBacklight(target)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tickHoldCountdown()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        holdCountdownTimer = timer
+    }
+
+    private func tickHoldCountdown() {
+        guard brightnessStateMachine.isHoldingForScreenOff,
+              let startedAt = holdCountdownStartedAt else {
+            stopHoldCountdownTimer()
+            return
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        let remaining = max(0, holdCountdownDuration - elapsed)
+        if remaining <= 0.001 {
+            let previousBacklight = currentKnownBacklight
+            let targetDisplayId = holdCountdownDisplayId
+            let action = brightnessStateMachine.handle(.holdTimerCompleted, currentBacklight: previousBacklight)
+            applyBrightnessStateMachineAction(
+                action,
+                previousBacklight: previousBacklight,
+                displayId: targetDisplayId
+            )
+            return
+        }
+        let remainingSeconds = max(1, Int(ceil(remaining)))
+        let progress = CGFloat(remaining / max(holdCountdownDuration, 0.01))
+        VolumeHUDController.shared.showHoldToScreenOff(
+            monitorName: profile.displayName,
+            remainingSeconds: remainingSeconds,
+            progress: progress,
+            targetDisplayId: holdCountdownDisplayId
+        )
+    }
+
+    private func stopHoldCountdownTimer() {
+        holdCountdownTimer?.invalidate()
+        holdCountdownTimer = nil
+        holdCountdownStartedAt = nil
+        holdCountdownDisplayId = nil
+    }
+
+    private func handleExternalBacklightExitFromScreenOff(_ target: Int) {
+        let action = brightnessStateMachine.handle(
+            .externalBacklightChanged(target),
+            currentBacklight: currentKnownBacklight
+        )
+        if case .cancelHoldCountdown = action {
+            stopHoldCountdownTimer()
+            VolumeHUDController.shared.hideImmediately()
+        }
+        restoreBlankingForSelf()
+    }
+
+    private func restoreBlankingForSelf(preferredDisplayId: CGDirectDisplayID? = nil) {
+        if let blanked = blankedDisplayId {
+            DisplayBlankingTransfer.restore(displayId: blanked)
+            blankedDisplayId = nil
+        }
+        if let preferred = preferredDisplayId, DisplayBlankingTransfer.shared.isBlanked(preferred) {
+            DisplayBlankingTransfer.restore(displayId: preferred)
+        } else if let linked = resolveLinkedDisplayId?() ?? profile.linkedDisplayId,
+                  DisplayBlankingTransfer.shared.isBlanked(linked) {
+            DisplayBlankingTransfer.restore(displayId: linked)
+        }
     }
 
     private func dispatchBacklightFrame(_ predicted: Int, completion: @escaping (Int?) -> Void) {
@@ -979,18 +1207,43 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         switch primary {
         case .bluetooth:
-            sendBle(.backlight(predicted)) { [weak self] reply in
-                guard let self else {
-                    completion(nil)
-                    return
-                }
-                if let reply {
-                    completion(reply.ok ? (reply.backlight ?? predicted) : nil)
-                } else if self.adbHealth.online {
-                    self.markPrimaryFailed(.bluetooth)
-                    self.writeBacklightViaAdb(predicted, completion: completion)
-                } else {
-                    completion(nil)
+            bleManager.send(monitorId: id, command: .backlight(predicted)) { [weak self] reply in
+                MainActor.assumeIsolated {
+                    guard let self else {
+                        completion(nil)
+                        return
+                    }
+                    if let reply {
+                        if reply.ok {
+                            if self.bluetoothHealth.online {
+                                self.bluetoothError = nil
+                            }
+                            completion(reply.backlight ?? predicted)
+                            return
+                        }
+                        if predicted == 0,
+                           reply.err == BleProtocol.invalidArgumentError,
+                           self.adbHealth.online {
+                            // 旧版显示器端 APK 不接受 BACKLIGHT 0 时，静默回退在线 ADB 写 0，不把蓝牙主通道标为故障
+                            if self.bluetoothHealth.online {
+                                self.bluetoothError = nil
+                            }
+                            self.writeBacklightViaAdb(0, completion: completion)
+                            return
+                        }
+                        if self.bluetoothHealth.online {
+                            self.recordBleCommandError(response: reply, commandName: .backlight)
+                        }
+                        completion(nil)
+                    } else if self.adbHealth.online {
+                        self.markPrimaryFailed(.bluetooth)
+                        self.writeBacklightViaAdb(predicted, completion: completion)
+                    } else {
+                        if self.bluetoothHealth.online {
+                            self.recordBleCommandError(response: nil, commandName: .backlight)
+                        }
+                        completion(nil)
+                    }
                 }
             }
         case .adb:
@@ -1013,8 +1266,10 @@ final class MonitorController: ObservableObject, Identifiable {
             }
             Mtk.setBacklight(predicted, address: address)
             Mtk.refreshPQ(address: address)
-            _ = Adb.shell("settings put global picture_backlight \(predicted)", address: address)
-            _ = Adb.shell("settings put global xiaomi_picture_backlight \(predicted)", address: address)
+            if predicted >= 1 {
+                _ = Adb.shell("settings put global picture_backlight \(predicted)", address: address)
+                _ = Adb.shell("settings put global xiaomi_picture_backlight \(predicted)", address: address)
+            }
             Task { @MainActor in
                 completion(predicted)
             }
@@ -1030,6 +1285,10 @@ final class MonitorController: ObservableObject, Identifiable {
         rawPictureMode = targetRaw
         pictureHoldUntil = Date().addingTimeInterval(2.0)
         // 切换画面模式会联动加载该模式对应的背光与控光参数，释放旧保持窗口以同步最新值
+        if isScreenOff || blankedDisplayId != nil {
+            handleExternalBacklightExitFromScreenOff(1)
+            isScreenOff = false
+        }
         backlightHoldUntil = .distantPast
         dimmingHoldUntil = .distantPast
 
@@ -1103,6 +1362,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 self.applyPictureModeState(updatedPic)
                 if let updatedBacklight, (1...100).contains(updatedBacklight), !self.isBacklightBusy {
                     self.lastKnownBacklight = updatedBacklight
+                    self.isScreenOff = false
                     self.backlight = Double(updatedBacklight)
                 }
                 if let updatedDimming {

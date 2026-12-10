@@ -452,6 +452,13 @@ private struct MonitorPanelBody: View {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
     }
 
+    private var displayedBacklightValue: Int {
+        if controller.isScreenOff && !backlightDragging {
+            return 0
+        }
+        return Int(backlightSlider.rounded())
+    }
+
     var body: some View {
         let p = palette
         VStack(alignment: .leading, spacing: 12) {
@@ -515,7 +522,7 @@ private struct MonitorPanelBody: View {
                                 .foregroundStyle(p.titanium)
                             Spacer()
                             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                Text(controller.online ? "\(Int(backlightSlider.rounded()))" : "—")
+                                Text(controller.online ? "\(displayedBacklightValue)" : "—")
                                     .font(.system(size: 22, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(controller.online ? p.ink : p.titanium2)
                                 if controller.online {
@@ -546,7 +553,7 @@ private struct MonitorPanelBody: View {
                                 }
                             }
                             .accessibilityLabel("背光")
-                            .accessibilityValue("\(Int(backlightSlider.rounded()))%")
+                            .accessibilityValue("\(displayedBacklightValue)%")
                             .onAppear {
                                 if !backlightDragging { backlightSlider = max(1, controller.backlight) }
                             }

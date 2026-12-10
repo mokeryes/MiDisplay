@@ -83,7 +83,7 @@ enum BleProtocol {
             case .mute(let showOsd):
                 argument = showOsd ? "1" : nil
             case .backlight(let value):
-                guard (1...100).contains(value) else { throw ProtocolError.invalidCommand }
+                guard (0...100).contains(value) else { throw ProtocolError.invalidCommand }
                 argument = String(value)
             case .picmode(let rawValue):
                 guard PictureMode.isValidTargetRawValue(rawValue) else { throw ProtocolError.invalidCommand }
@@ -161,7 +161,7 @@ enum BleProtocol {
                   response.source.map({ value in SourceItem.all.contains { $0.id == value } }) ?? true,
                   response.volume.map({ (0...100).contains($0) }) ?? true,
                   response.volumeMax.map({ $0 == 100 }) ?? true,
-                  response.backlight.map({ (1...100).contains($0) }) ?? true,
+                  response.backlight.map({ (0...100).contains($0) }) ?? true,
                   response.pictureMode.map({ (0...999).contains($0) }) ?? true,
                   response.localDimming.map({ LocalDimmingLevel(rawValue: $0) != nil }) ?? true
             else { throw ProtocolError.invalidResponse }

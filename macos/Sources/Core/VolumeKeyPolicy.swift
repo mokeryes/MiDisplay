@@ -6,6 +6,8 @@ enum VolumeKeyAction: Equatable {
     case mute
     case brightnessUp(isRepeat: Bool)
     case brightnessDown(isRepeat: Bool)
+    case brightnessUpReleased
+    case brightnessDownReleased
 }
 
 struct VolumeKeyModifiers: OptionSet, Equatable {
@@ -78,7 +80,14 @@ struct VolumeKeyPolicy {
         switch event.state {
         case .up:
             if consumedKeys.remove(event.keyCode) != nil {
-                return .consume(nil)
+                switch event.keyCode {
+                case VolumeKeyEvent.keyBrightnessUp:
+                    return .consume(.brightnessUpReleased)
+                case VolumeKeyEvent.keyBrightnessDown:
+                    return .consume(.brightnessDownReleased)
+                default:
+                    return .consume(nil)
+                }
             }
             if optionPassedKeys.remove(event.keyCode) != nil {
                 return .passThroughStrippingOption

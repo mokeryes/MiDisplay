@@ -343,8 +343,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 退出前恢复所有由本应用关闭的屏幕（同步执行）
+    /// 退出前恢复所有由本应用关闭的屏幕与纯黑传输曲线（同步执行）
     func restoreSystemDisplaysBeforeExit() {
+        DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled()
     }
 
@@ -370,6 +371,11 @@ final class AppState: ObservableObject {
         let controller = MonitorController(profile: profile, bleManager: bleManager)
         controller.onStateChange = { [weak self] in
             self?.objectWillChange.send()
+        }
+        controller.resolveLinkedDisplayId = { [weak self, weak controller] in
+            guard let self, let controller else { return nil }
+            return controller.profile.linkedDisplayId
+                ?? self.displayIdentityMapping.displayIdByMonitorId[controller.id]
         }
         return controller
     }
@@ -954,11 +960,25 @@ final class AppState: ObservableObject {
                     }
                 case .brightnessUp(let isRepeat):
                     if let target = self.monitorTargetUnderMouse() {
-                        target.controller.adjustBacklightByKey(direction: 1, isRepeat: isRepeat, displayId: target.displayId)
+                        for other in self.controllers where other.id != target.controller.id {
+                            other.cancelBrightnessHoldCountdownIfNeeded()
+                        }
+                        target.controller.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: target.displayId)
                     }
                 case .brightnessDown(let isRepeat):
                     if let target = self.monitorTargetUnderMouse() {
-                        target.controller.adjustBacklightByKey(direction: -1, isRepeat: isRepeat, displayId: target.displayId)
+                        for other in self.controllers where other.id != target.controller.id {
+                            other.cancelBrightnessHoldCountdownIfNeeded()
+                        }
+                        target.controller.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: target.displayId)
+                    }
+                case .brightnessUpReleased:
+                    for controller in self.controllers {
+                        controller.handleBrightnessKeyReleased(direction: 1)
+                    }
+                case .brightnessDownReleased:
+                    for controller in self.controllers {
+                        controller.handleBrightnessKeyReleased(direction: -1)
                     }
                 }
             }
@@ -1054,7 +1074,10 @@ final class AppState: ObservableObject {
             volumeKeyInterceptor.stop()
             volumeTapActive = false
             updatePermissionPollingState()
-            controllers.forEach { $0.resetVolumeAccelerator() }
+            controllers.forEach {
+                $0.cancelBrightnessHoldCountdownIfNeeded()
+                $0.resetVolumeAccelerator()
+            }
             return
         }
 

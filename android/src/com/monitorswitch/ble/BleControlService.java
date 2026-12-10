@@ -655,7 +655,7 @@ public final class BleControlService extends Service {
                     break;
                 case "BACKLIGHT":
                     int level = integer(argument);
-                    if (level >= 1 && level <= 100) {
+                    if (level >= 0 && level <= 100) {
                         error = monitor.setBacklight(level);
                         if (error == null) state.put("backlight", level);
                     } else {
