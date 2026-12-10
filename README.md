@@ -4,9 +4,9 @@
 
 在电脑上直接控制 **Redmi 显示器 G Pro 27U**：切换信号源、调节背光和音量，不用再摸显示器背后的按键或找遥控器。
 
-| macOS 菜单栏 | Windows 托盘 |
+| macOS | Windows 托盘 |
 | :---: | :---: |
-| <img src="screenshot-macos-v1.2.0.png" alt="MonitorSwitch macOS 菜单栏面板" width="360"> | <img src="screenshot-windows.png" alt="MonitorSwitch Windows 托盘面板" width="360"> |
+| <img src="screenshot-macos.png" alt="MonitorSwitch macOS 控制面板" width="360"> | <img src="screenshot-windows.png" alt="MonitorSwitch Windows 托盘面板" width="360"> |
 
 ## 功能
 

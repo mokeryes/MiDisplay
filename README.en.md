@@ -4,9 +4,9 @@
 
 Control the **Redmi G Pro 27U monitor** straight from your computer: switch inputs, adjust backlight and volume, without reaching for the buttons on the back or the remote.
 
-| macOS menu bar | Windows tray |
+| macOS | Windows tray |
 | :---: | :---: |
-| <img src="screenshot-macos-v1.2.0.png" alt="MonitorSwitch macOS menu bar panel" width="360"> | <img src="screenshot-windows.png" alt="MonitorSwitch Windows tray panel" width="360"> |
+| <img src="screenshot-macos.png" alt="MonitorSwitch macOS control panel" width="360"> | <img src="screenshot-windows.png" alt="MonitorSwitch Windows tray panel" width="360"> |
 
 > The app interface is currently in Simplified Chinese. Chinese labels are shown in parentheses below where they help.
 
