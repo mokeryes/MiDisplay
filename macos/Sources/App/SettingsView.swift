@@ -274,10 +274,14 @@ struct SettingsView: View {
                 }
 
                 ScrollView(showsIndicators: false) {
+                    let mapping = state.displayIdentityMapping
                     VStack(spacing: 6) {
                         ForEach(state.controllers) { controller in
+                            let linkedDisplay = mapping.displayIdByMonitorId[controller.id]
+                                .flatMap { id in state.systemDisplays.first(where: { $0.id == id }) }
                             SidebarMonitorRow(
                                 controller: controller,
+                                linkedDisplay: linkedDisplay,
                                 isSelected: editingId == controller.id
                             ) {
                                 loadSelection(controller.id)
@@ -382,9 +386,14 @@ struct SettingsView: View {
                             .foregroundStyle(p.ink)
                         if let controller = editingController, controller.profile.hasBluetooth {
                             let ms = controller.latencyText(for: .bluetooth)
+                            let isAuthError = controller.bluetoothStatus == .authFailed || controller.bluetoothStatus == .invalidToken
                             Text(controller.bluetoothHealth.online ? "在线 · \(ms)" : controller.bluetoothStatus.label)
                                 .font(.system(size: 11.5).monospacedDigit())
-                                .foregroundStyle(controller.bluetoothHealth.online ? p.jade : p.titanium)
+                                .foregroundStyle(
+                                    controller.bluetoothHealth.online
+                                        ? p.jade
+                                        : (isAuthError ? p.ember : p.titanium)
+                                )
                         } else {
                             Text("低延迟长连接，显示器可关闭 Wi-Fi 断网控制")
                                 .font(.system(size: 11.5))
@@ -393,6 +402,12 @@ struct SettingsView: View {
                     }
                     Spacer()
                     InkToggle(isOn: $draftEnableBle)
+                }
+
+                if let controller = editingController,
+                   controller.profile.hasBluetooth,
+                   controller.bluetoothStatus == .authFailed || state.bleRepairStates[controller.id] != nil {
+                    bluetoothAuthRepairStrip(for: controller, p: p)
                 }
 
                 provisionRow
@@ -467,6 +482,96 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bluetoothAuthRepairStrip(for controller: MonitorController, p: DS.Palette) -> some View {
+        let repairState = state.bleRepairStates[controller.id]
+        let canRepair = state.canRepairBluetoothAuthViaAdb(for: controller, draftAdbAddress: draftAdbAddress)
+        let isSucceeded: Bool = {
+            if case .succeeded = repairState { return true }
+            return false
+        }()
+
+        VStack(alignment: .leading, spacing: 8) {
+            switch repairState {
+            case .repairing(let step):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(step)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            case .succeeded(let deviceId):
+                Label(
+                    "已同步配对 Token（设备 ID \(Config.formatDeviceId(deviceId))）并自动落盘，正在重连蓝牙…",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(p.jade)
+                .fixedSize(horizontal: false, vertical: true)
+            case .failed(let message):
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.ember)
+                    .fixedSize(horizontal: false, vertical: true)
+                if canRepair {
+                    Button("通过 ADB 同步修复配对") {
+                        triggerBluetoothAuthRepair(for: controller)
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                }
+            case .none:
+                HStack(alignment: .center, spacing: 8) {
+                    Label(
+                        canRepair
+                            ? "蓝牙 Token 与显示器端不一致，可直接通过无线 ADB 同步修复。"
+                            : "蓝牙 Token 验证失败，请核对显示器状态页 Token 或配置无线 ADB 后一键同步修复。",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.ember)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    if canRepair {
+                        Spacer(minLength: 4)
+                        Button("通过 ADB 同步修复配对") {
+                            triggerBluetoothAuthRepair(for: controller)
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                        .fixedSize()
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isSucceeded ? p.jadeWash : p.emberWash,
+            in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+        )
+    }
+
+    private func triggerBluetoothAuthRepair(for controller: MonitorController) {
+        let targetId = controller.id
+        let overrideAddr = Config.normalize(draftAdbAddress)
+        let trimmedDraftToken = draftBleToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let overrideToken = trimmedDraftToken.isEmpty ? nil : trimmedDraftToken
+        state.repairBluetoothAuthViaAdb(
+            for: controller,
+            overrideAddress: overrideAddr,
+            overrideToken: overrideToken
+        ) { outcome in
+            guard editingId == targetId else { return }
+            if case .success(let result) = outcome {
+                draftEnableBle = true
+                draftBleToken = result.token
+                draftBleDeviceId = Config.formatDeviceId(result.deviceId)
+                draftBlePeripheralUUID = nil
+                savedBanner = "已同步修复"
             }
         }
     }
@@ -1556,6 +1661,7 @@ struct SettingsView: View {
 
 private struct SidebarMonitorRow: View {
     @ObservedObject var controller: MonitorController
+    let linkedDisplay: SystemDisplayInfo?
     let isSelected: Bool
     let action: () -> Void
 
@@ -1566,22 +1672,39 @@ private struct SidebarMonitorRow: View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         Button(action: action) {
             HStack(spacing: 9) {
-                Image(systemName: controller.online ? "circle.fill" : "circle.dashed")
-                    .font(.system(size: 7, weight: .bold))
-                    .foregroundStyle(
-                        isSelected
-                            ? (controller.online ? p.jade : p.inkCapsuleText.opacity(0.6))
-                            : (controller.online ? p.jade : p.titanium2)
-                    )
+                MonitorOrientationIcon(
+                    isBuiltin: false,
+                    isPortrait: linkedDisplay?.isPortrait ?? false,
+                    rotationDegrees: linkedDisplay?.rotationDegrees ?? 0,
+                    isActive: linkedDisplay?.isActive ?? controller.online,
+                    size: 15
+                )
+                .foregroundStyle(
+                    isSelected
+                        ? p.inkCapsuleText
+                        : (controller.online ? p.ink : p.titanium2)
+                )
+                .frame(width: 20, height: 20)
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(controller.profile.displayName)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
                         .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(isSelected ? p.inkCapsuleText.opacity(0.75) : p.titanium)
-                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 4) {
+                        Image(systemName: controller.online ? "circle.fill" : "circle.dashed")
+                            .font(.system(size: 5.5, weight: .bold))
+                            .foregroundStyle(
+                                isSelected
+                                    ? (controller.online ? p.jade : p.inkCapsuleText.opacity(0.6))
+                                    : (controller.online ? p.jade : p.titanium2)
+                            )
+                        Text(subtitle)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(isSelected ? p.inkCapsuleText.opacity(0.75) : p.titanium)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
             }

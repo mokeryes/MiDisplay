@@ -54,9 +54,9 @@ enum SystemDisplayLabelFormatter {
         return baseName
     }
 
-    /// 设置页下拉列表单行文案（如 `#1 Redmi G Pro 27U（外接 · 3840×2160）`）
+    /// 设置页下拉列表单行文案（如 `#1 Mi Monitor (2)（主屏 · 2560×1440 @ 160Hz）`）
     static func pickerItemTitle(index: Int, display: SystemDisplayInfo) -> String {
-        "#\(index + 1) \(display.name)（\(display.subtitle)）"
+        "#\(index + 1) \(display.pickerLabel)"
     }
 
     /// 浮层副标题：角色 + 分辨率（与下拉列表括号内信息一致）
@@ -92,7 +92,30 @@ struct ScreenOverlayDescriptor: Equatable {
     let title: String
     let subtitle: String
     let boundMonitorName: String?
+    let autoMatchedMonitorName: String?
     let isBuiltin: Bool
+    let isPortrait: Bool
+    let rotationDegrees: Int
+
+    init(
+        displayId: CGDirectDisplayID?,
+        title: String,
+        subtitle: String,
+        boundMonitorName: String?,
+        autoMatchedMonitorName: String? = nil,
+        isBuiltin: Bool,
+        isPortrait: Bool = false,
+        rotationDegrees: Int = 0
+    ) {
+        self.displayId = displayId
+        self.title = title
+        self.subtitle = subtitle
+        self.boundMonitorName = boundMonitorName
+        self.autoMatchedMonitorName = autoMatchedMonitorName
+        self.isBuiltin = isBuiltin
+        self.isPortrait = isPortrait
+        self.rotationDegrees = rotationDegrees
+    }
 }
 
 private final class ScreenIdentifierPanel: NSPanel {
@@ -131,6 +154,18 @@ final class DisplayIdentifierOverlay {
                 boundByDisplayId[linkedId] = controller.profile.displayName
             }
         }
+        let identityEntries = controllers.map {
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: $0.id,
+                displayName: $0.profile.displayName,
+                linkedDisplayId: $0.profile.linkedDisplayId,
+                isOnline: $0.online
+            )
+        }
+        let identityMapping = DisplayIdentityMapper.resolvedMonitorMap(
+            displays: systemDisplays,
+            monitors: identityEntries
+        )
 
         for screen in screens {
             let displayId = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
@@ -142,6 +177,19 @@ final class DisplayIdentifierOverlay {
                 isBuiltin = CGDisplayIsBuiltin(id) != 0
             } else {
                 isBuiltin = false
+            }
+            let rotationDegrees: Int
+            let isPortrait: Bool
+            if let info = matchedInfo {
+                rotationDegrees = info.rotationDegrees
+                isPortrait = info.isPortrait
+            } else if let id = displayId {
+                let normalized = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
+                rotationDegrees = normalized
+                isPortrait = !isBuiltin && (normalized == 90 || normalized == 270 || screen.frame.height > screen.frame.width)
+            } else {
+                rotationDegrees = 0
+                isPortrait = !isBuiltin && screen.frame.height > screen.frame.width
             }
             let title = SystemDisplayLabelFormatter.screenTitle(
                 displayId: displayId,
@@ -155,13 +203,25 @@ final class DisplayIdentifierOverlay {
                 systemDisplays: systemDisplays
             )
             let boundName = displayId.flatMap { boundByDisplayId[$0] }
+            let autoMatchedName: String? = {
+                guard boundName == nil,
+                      let id = displayId,
+                      let monitorId = identityMapping.monitorIdByDisplayId[id],
+                      let controller = controllers.first(where: { $0.id == monitorId }) else {
+                    return nil
+                }
+                return controller.profile.displayName
+            }()
 
             let descriptor = ScreenOverlayDescriptor(
                 displayId: displayId,
                 title: title,
                 subtitle: subtitle,
                 boundMonitorName: boundName,
-                isBuiltin: isBuiltin
+                autoMatchedMonitorName: autoMatchedName,
+                isBuiltin: isBuiltin,
+                isPortrait: isPortrait,
+                rotationDegrees: rotationDegrees
             )
             let panel = makePanel(for: screen, descriptor: descriptor)
             panel.alphaValue = 1
@@ -274,9 +334,14 @@ private struct DisplayIdentifierCardView: View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         VStack(spacing: 9) {
             HStack(spacing: 10) {
-                Image(systemName: descriptor.isBuiltin ? "laptopcomputer" : "display")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(p.ink)
+                MonitorOrientationIcon(
+                    isBuiltin: descriptor.isBuiltin,
+                    isPortrait: descriptor.isPortrait,
+                    rotationDegrees: descriptor.rotationDegrees,
+                    isActive: true,
+                    size: 24
+                )
+                .foregroundStyle(p.ink)
 
                 Text(descriptor.title)
                     .font(.system(size: 25, weight: .bold))
@@ -297,12 +362,29 @@ private struct DisplayIdentifierCardView: View {
                     Text("已绑定：\(boundName)")
                         .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .foregroundStyle(p.jade)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
                 .background {
                     Capsule().fill(p.jadeWash)
+                }
+                .padding(.top, 2)
+            } else if let autoName = descriptor.autoMatchedMonitorName {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("自动匹配：\(autoName)")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(p.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4.5)
+                .background {
+                    Capsule().fill(p.tile.opacity(0.9))
                 }
                 .padding(.top, 2)
             } else if !descriptor.isBuiltin {
