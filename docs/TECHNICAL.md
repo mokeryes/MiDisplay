@@ -31,7 +31,7 @@
 
 请按顺序排查：
 
-1. **未安装 `adb`**：在终端运行 `brew install android-platform-tools`（Windows 可运行 `winget install Google.PlatformTools`）。
+1. **确认 `adb` 可用**：macOS 发布包已内置 `Contents/Resources/adb`（无需手动安装）；Windows 或自行源码跳过内置编译时可运行 `winget install Google.PlatformTools` / `brew install android-platform-tools`。
 2. **macOS 本地网络权限未开启**：进入 **系统设置 → 隐私与安全性 → 本地网络**，开启 `MonitorSwitch`（若你在终端里手动跑 `adb`，也需开启对应终端应用的本地网络权限），随后在软件内点击「重启 ADB 并重试」。
 3. **未在显示器上确认授权**：首次通过 ADB 连接时，显示器屏幕会弹出 RSA 授权框，需用遥控器勾选并点击 **「始终允许」**。
 4. **网络隔离或 IP 变动**：确认电脑与显示器在同一局域网（未开启访客网络 / AP 隔离），并在显示器网络设置中核对当前 IP。
@@ -80,12 +80,15 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 
 | 特性 | macOS | Windows |
 |---|:---:|:---:|
-| 系统要求 | macOS 13 及以上（Apple Silicon 与 Intel 通用包） | Windows 10 1809 及以上（x64） |
-| 蓝牙（BLE）断网通道 | ✅ | — |
+| 系统要求 | macOS 13 及以上（Apple Silicon 与 Intel 通用包，内置 `adb`） | Windows 10 1809 及以上（x64） |
+| 蓝牙（BLE）断网通道与双通道主备切换 | ✅ | ✅ |
 | 无线 ADB 通道 | ✅ | ✅ |
+| 多显示器管理 | ✅ | ✅ |
 | 切换信号源、背光、音量与静音 | ✅ | ✅ |
-| 键盘音量键接管 | ✅ | ✅ |
-| 键盘亮度键接管、多显示器管理、独立屏幕开关 | ✅ | — |
+| 画面模式（标准/游戏/电影）与精密控光（关/低/中/高） | ✅ | — |
+| 键盘音量键接管、开机自启 | ✅ | ✅ |
+| 键盘亮度键接管、全局切源快捷键与多屏同步切源（软 KVM） | ✅ | — |
+| 独立屏幕开关、物理屏幕一键识别浮层、软件内检查更新 | ✅ | — |
 
 | 显示器型号 | 兼容状态 |
 |---|---|
@@ -100,13 +103,13 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 
 | 维度 | 蓝牙（BLE）通道 | 无线 ADB 通道 |
 |---|---|---|
-| 支持平台 | macOS | macOS、Windows |
+| 支持平台 | macOS、Windows | macOS、Windows |
 | 显示器端依赖 | 安装轻量服务 `MonitorSwitchBLE.apk`（一键配置自动完成） | 无需安装应用，开启 ADB 调试即可 |
 | 日常联网要求 | **无需联网**（配置完成后显示器可关闭 Wi-Fi） | 需与电脑保持在同一局域网 |
-| 电脑端日常依赖 | 无（仅首次一键配置阶段需要 `adb`） | 需安装 `adb` |
-| 通信机制与延迟 | Core Bluetooth BLE 长连接，延迟更低、跟手性更好 | 每次操作调用 `adb` 走局域网 |
+| 电脑端日常依赖 | 无（macOS 一键配置亦已内置 `adb`） | macOS 已内置 `adb`；Windows 需安装 `adb` |
+| 通信机制与延迟 | Core Bluetooth / WinRT BLE 长连接，延迟更低、跟手性更好 | 每次操作调用 `adb` 走局域网 |
 
-在 macOS 上，同一台显示器可以**同时启用蓝牙与无线 ADB**：
+在 macOS 与 Windows 上，同一台显示器均可以**同时启用蓝牙与无线 ADB**：
 - 双通道均在线时，自动按实测 RTT 选择延迟更低的通道作为主通道（延迟相同或蓝牙尚未测出延迟时优先蓝牙），另一通道作为热备；
 - 主通道执行失败时自动无缝切换到备用通道；
 - 推荐用 ADB 完成一次性蓝牙部署，之后日常走蓝牙控制。
@@ -129,7 +132,7 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 
 ## Windows 版详细说明
 
-Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，走无线 ADB 通道（显示器端免装 APK）。
+Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝牙（BLE）断网通道**、**无线 ADB 通道**、双通道延迟择优与**多显示器配置**。
 
 <p align="center">
   <img src="../screenshot-windows.png" alt="MonitorSwitch Windows 托盘面板" width="340">
@@ -146,8 +149,9 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，走无线 ADB 通�
 
 ## 一键蓝牙配置与 `monitorswitch://` 协议
 
-- 发布版 macOS 应用已内置签名好的显示器端安装包（`Contents/Resources/MonitorSwitchBLE.apk`）。
-- 点击「通过 ADB 一键启用蓝牙」（由 `macos/Sources/Core/BleProvisioner.swift` 实现）时，Mac 端通过 ADB 自动执行：安装 APK → 授予蓝牙权限、省电白名单与无障碍保活 → 由 Mac 生成随机配对 Token 并通过广播写入 → 从广播返回值读回 8 位设备短 ID → 自动填入配置（若存在旧的非默认 Token 则自动沿用）。
+- 发布版 macOS 应用同时内置了 `Contents/Resources/adb`（Google 官方 universal 单文件二进制，Apache 2.0）与显示器端安装包 `Contents/Resources/MonitorSwitchBLE.apk`。
+- 引导页与设置页内置非阻塞 POSIX `/24` 局域网并发端口探测（`LanScanner.swift`），可在约 1 秒内自动发现局域网中开启了 `5555` 端口的显示器。
+- 点击「通过 ADB 一键启用蓝牙」（由 `macos/Sources/Core/BleProvisioner.swift` 实现）时，Mac 端通过 ADB 自动执行：安装 APK → 授予蓝牙权限、省电白名单与无障碍保活 → 由 Mac 生成随机配对 Token 并通过广播写入 → 从广播返回值读回 8 位设备短 ID → **自动落盘保存显示器配置**（若存在旧的非默认 Token 则自动沿用）。
 - 外部脚本或 AI 助手可通过 URL Scheme 触发同一流程：
   ```bash
   open "monitorswitch://provision?adb=<IP[:端口]>&name=<可选名称>"
@@ -183,14 +187,20 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，走无线 ADB 通�
    - 寄存器直写：`MtkDirectTool set g_disp__disp_back_light <1..100>`
    - 广播刷新：`am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7`
    - 系统记账：`settings put global picture_backlight <N>` 与 `xiaomi_picture_backlight <N>`
-3. **音量一步直写（自研 [`VolDirectTool`](../Assets/VolDirectTool.java)）**：
+3. **画面模式与 MiniLED 精密控光**：
+   - **画面模式**：自动识别 SDR 与 HDR 信号池（如标准 SDR `14` / HDR `18`、游戏 SDR `10` / HDR `16`、电影 SDR `9` / HDR `17`），通过 `settings put global picture_mode <target>` 切换并自动回读该模式下的背光与控光参数。
+   - **精密控光（Local Dimming）**：经 `MtkDirectTool set g_video__vid_local_dimming <0..3> 3` 直写寄存器，同步记账 `picture_local_dimming` / `tv_picture_video_local_dimming` 并发送 `PIC_MODE_CHANGED` 广播刷新（`0=关, 1=低, 2=中, 3=高`）。BLE 协议通过可选 `pictureMode` / `localDimming` 字段与 `PICMODE` / `DIMMING` 命令保持 100% 向后兼容。
+4. **音量一步直写（自研 [`VolDirectTool`](../Assets/VolDirectTool.java)）**：
    固件上 `media_session --set` 会假成功（返回成功但不改实际音量），shell 走 `cmd` 也会因 AppOps 包归属校验抛异常。
    - **蓝牙模式**：APK 直接在进程内调用本机 `AudioManager`（异常时回退 `VolDirectTool`）。
    - **无线 ADB 模式**：通过 `TvService` 的 `app_process` 以 `system` 身份运行 `VolDirectTool.jar`，`Looper.prepareMainLooper()` + `ActivityThread.systemMain()` 取得系统上下文后直调 `AudioManager.setStreamVolume`（与内置小爱同学同路径），一次调用瞬时生效；极端异常时回退 `keyevent` 步进。
-4. **蓝牙断网链路与待机保活（macOS + Android）**：
-   - Mac 端通过 Core Bluetooth 扫描自定义 GATT Service UUID（`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`），免系统配对弹窗直连，经 `AUTH <token>` 鉴权后收发单行指令并由 GATT Notify 推送实时状态。
+5. **蓝牙断网链路与待机保活（macOS / Windows + Android）**：
+   - 桌面端通过 Core Bluetooth（macOS）或 C++/WinRT `Windows.Devices.Bluetooth`（Windows）扫描自定义 GATT Service UUID（`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`），免系统配对弹窗直连，经 `AUTH <token>` 鉴权后收发单行指令并由 GATT Notify 推送实时状态。
    - 显示器端通过前台服务、空壳 `AccessibilityService` 提权、监听小米 STR 待机唤醒广播 `mitv.action.STR_BOOT_COMPLETED`、`persist.appcontrol_w_mask` 待机保护位与 `AlarmManager` 定时兜底，保障息屏/待机唤醒后服务持续可用。
-5. **Windows 低开销宿主架构**：
+6. **macOS 桌面体验增强**：
+   - **全局切源热键与软 KVM**：基于 Carbon `RegisterEventHotKey` 实现免辅助功能权限的系统级切源热键，支持针对当前选中、鼠标所在屏或**全部在线显示器同步切源**。
+   - **开机自启、屏幕识别与检查更新**：基于原生 `SMAppService.mainApp` 管理登录项；通过 `DisplayIdentifierOverlay` 在全部屏幕弹出标识卡片配合目标显示器轻微背光脉冲实现多台同型号显示器快速左右绑定；通过 `UpdateChecker` 跨双端 Release 标签精准匹配最新 macOS 安装包。
+7. **Windows 低开销宿主架构**：
    - 常驻的 Win32 托盘进程仅负责轮询、键盘钩子（`WH_KEYBOARD_LL`）与互斥串行化的 `CreateProcessW` 双管道 ADB 调用；
    - 仅在打开面板、设置或音量 HUD 时按需拉起 WinUI 3 界面进程，窗口关闭约 1～2 秒后自动回收界面进程以释放 XAML 与图形内存。
 
@@ -242,15 +252,16 @@ cd windows
 
 ```text
 macos/                     macOS 应用（SwiftUI，Core / App 分层）
-  Sources/Core/            核心逻辑：Config / BleProtocol / BleClient / BleProvisioner / Adb / Device / TransportRouter / DisplayPower / 步进与合并队列
-  Sources/App/             界面与宿主：MonitorSwitchApp / AppState / OnboardingView / PanelContent / SettingsView / EventTap / HUD
-  Tests/                   macOS Core 单元测试
+  Sources/Core/            核心逻辑：Config / BleProtocol / BleClient / BleProvisioner / LanScanner / Adb / Device / TransportRouter / DisplayPower / InputHotkeyConfig / LaunchAtLogin / UpdateChecker / 步进与合并队列
+  Sources/App/             界面与宿主：MonitorSwitchApp / AppState / OnboardingView / PanelContent / SettingsView / GlobalHotkeyManager / DisplayIdentifierOverlay / EventTap / HUD
+  Tests/                   macOS Core 单元测试套件
 android/                   显示器端蓝牙服务 APK（纯 Java，零第三方依赖，com.monitorswitch.ble）
   src/.../                 BleControlService / MonitorController / TvServiceBridge / KeepAliveAccessibilityService / BootReceiver / MainActivity
   build-apk.sh             纯 Android SDK CLI 构建脚本
   install-apk.sh           命令行 ADB 一键部署脚本
-windows/                   Windows 托盘应用（C++/WinRT + WinUI 3）
-  App / TrayHost / MainWindow / SettingsWindow / VolumeHud / VolumeKeys / Adb / Device / Config
+windows/                   Windows 托盘应用（C++/WinRT + WinUI 3，支持 BLE 与无线 ADB 双通道及多显示器）
+  BleProtocol.h / BleClient.* / Adb.* / Device.* / Config.* / AppState.* / MainWindow.* / SettingsWindow.* / TrayHost.cpp
+  tests/                   Windows 单测（含跨平台纯 C++20 BleAndConfigTests）
   build.ps1 / package.ps1  构建与 Inno Setup 打包脚本
 Assets/                    公共内嵌组件（AppIcon.icns、MtkDirectTool.jar、VolDirectTool.jar 及源码）
 docs/

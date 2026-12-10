@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-Control your **Redmi G Pro 27U monitor** (2025 & 2026) right from your computer: switch inputs, adjust backlight and volume without reaching behind the monitor or looking for the remote.
+Control your **Redmi G Pro 27U monitor** (2025 & 2026) right from your computer: switch inputs, adjust backlight and volume, and toggle picture modes and MiniLED local dimming without reaching behind the monitor or looking for the remote.
 
 <p align="center">
   <img src="screenshot-macos.png" alt="MonitorSwitch control panel" width="400">
@@ -16,36 +16,30 @@ Control your **Redmi G Pro 27U monitor** (2025 & 2026) right from your computer:
 
 1. Using the monitor remote, open **Settings → About** (设置 → 关于), highlight **Product Model** (产品型号), and press the OK button **5–7 times** until "You are now a developer" (您已处于开发者模式) appears.
 2. Go back to **Settings → Account & Security** (设置 → 账号与安全) and set **ADB debugging** (ADB 调试) to **Allow** (允许).
-3. Make sure the monitor and your computer are on the same network, then note the monitor's **IP address** from its network settings (e.g. `192.168.1.100`).
+3. Make sure the monitor and your computer are connected to the same local network.
 
 ### 2. Download and install
 
-1. Open Terminal on your Mac and install `adb`:
-
-   ```bash
-   brew install android-platform-tools
-   ```
-
-2. Download the latest `MonitorSwitch-*-macOS.zip` from [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases), unzip it, drag `MonitorSwitch.app` into **Applications**, and open it.
-3. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom.
+1. Download the latest `MonitorSwitch-*-macOS.zip` from [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases), unzip it, drag `MonitorSwitch.app` into **Applications**, and open it (`adb` and the companion APK are pre-bundled—no terminal commands required).
+2. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom.
 
 <details>
 <summary>Windows installation steps</summary>
 
-1. Install `adb`: run `winget install Google.PlatformTools` in Terminal, or download [Android platform-tools](https://developer.android.com/tools/releases/platform-tools).
+1. If using Wireless ADB or one-click Bluetooth setup, install `adb` (`winget install Google.PlatformTools` or [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)).
 2. Download and run `MonitorSwitch-*-Windows-x64-Setup.exe` from [Releases](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases).
-3. Launch the app, enter your monitor's **IP address**, and choose **Always allow** (始终允许) on the monitor when prompted.
+3. Open Settings to connect via Bluetooth (BLE) or Wireless ADB; choose **Always allow** (始终允许) on the monitor when prompted.
 
 </details>
 
 ### 3. Configure the monitor via ADB
 
-1. In the first-launch setup window, enter the monitor's **IP address** under **Wireless ADB** (无线 ADB 通道).
-2. Click **Enable Bluetooth via ADB** (通过 ADB 一键启用蓝牙) in the Bluetooth card above.
+1. The first-launch setup guide automatically scans your LAN—click the discovered **monitor IP** (or type it manually).
+2. Click **Enable Bluetooth via ADB** (通过 ADB 一键启用蓝牙).
 3. When the authorization prompt appears on the monitor, select **Always allow** (始终允许) with the remote; when macOS asks for Local Network and Bluetooth permissions, click **Allow**.
-4. Once automatic setup finishes, click **Finish Setup** (完成设置) at the bottom right.
+4. Once automatic pairing and saving complete, click **Finish Setup** (完成设置).
 
-From now on, MonitorSwitch controls the monitor over Bluetooth—you can even turn off Wi-Fi on the monitor.
+From now on, MonitorSwitch controls the monitor over low-latency Bluetooth—you can even turn off Wi-Fi on the monitor.
 
 <details>
 <summary>Want an AI coding agent to handle steps 2 & 3 for you?</summary>
@@ -64,11 +58,12 @@ to install and set up MonitorSwitch for me. My monitor's IP is <MONITOR IP>.
 | Goal | How |
 |---|---|
 | Open control panel | Click the MonitorSwitch icon in the macOS menu bar (or Windows system tray) |
-| Switch input source | Click `DP` / `HDMI 1` / `HDMI 2` / `USB-C` |
+| Switch input source (with multi-monitor sync) | Click `DP` / `HDMI 1` / `HDMI 2` / `USB-C` (enable **多屏同步** to switch all monitors together) |
 | Adjust backlight or volume | Drag the sliders, or click the speaker button to mute |
-| Use keyboard brightness / volume keys | Click the gear icon → **通用与快捷键** and enable key capture (hold `Option` / `Alt` to adjust the computer itself) |
+| Switch picture mode & local dimming | Expand **画面与控光** in the panel to toggle Standard / Game / Movie and local dimming levels |
+| Keyboard keys, global hotkeys & launch at login | Click the gear icon → **通用与快捷键** to enable key capture, record global input hotkeys, or enable launch at login |
 | Turn individual screens off or on | Use **屏幕开关** at the bottom of the panel (macOS) |
-| Add a second monitor | Open Settings (齿轮图标) → **显示器**, click `+`, and repeat step 3 (macOS) |
+| Add & identify multiple monitors | Open Settings → **显示器**, click `+` to add, and click **识别屏幕** to identify physical screens |
 
 ## Technical Support & Documentation
 
