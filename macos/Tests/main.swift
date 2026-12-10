@@ -773,6 +773,7 @@ runLanScannerTests()
 runInputHotkeyTests()
 runSystemUXTests()
 runPermissionManagerTests()
+runBacklightSyncTests()
 
 print("")
 if failedTests == 0 {

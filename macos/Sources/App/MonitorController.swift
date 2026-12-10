@@ -42,7 +42,8 @@ final class MonitorController: ObservableObject, Identifiable {
     private var bleVolumeQueue: VolumeSyncQueue?
     private var volumeAccelerator = VolumeStepAccelerator()
     private var backlightAccelerator = VolumeStepAccelerator()
-    private var backlightDebounceItem: DispatchWorkItem?
+    private var backlightQueue: BacklightSyncQueue?
+    private var lastDragConfirmedBacklight: Int?
 
     private var connectionVersion = 0
     private var jarReady = false
@@ -81,6 +82,10 @@ final class MonitorController: ObservableObject, Identifiable {
 
     var isVolumeBusy: Bool {
         isDraggingVolume || (adbVolumeQueue?.isBusy == true) || (bleVolumeQueue?.isBusy == true)
+    }
+
+    var isBacklightBusy: Bool {
+        isDraggingBacklight || (backlightQueue?.isInFlight == true)
     }
 
     var canHandleVolumeKey: Bool {
@@ -146,8 +151,9 @@ final class MonitorController: ObservableObject, Identifiable {
         bleVolumeQueue = nil
         volumeAccelerator.reset()
         backlightAccelerator.reset()
-        backlightDebounceItem?.cancel()
-        backlightDebounceItem = nil
+        backlightQueue?.cancel()
+        backlightQueue = nil
+        lastDragConfirmedBacklight = nil
 
         jarReady = false
         adbMissing = false
@@ -201,6 +207,7 @@ final class MonitorController: ObservableObject, Identifiable {
             }
         }
 
+        setupBacklightQueue()
         recomputeRouting()
     }
 
@@ -224,8 +231,9 @@ final class MonitorController: ObservableObject, Identifiable {
         adbVolumeQueue = nil
         bleVolumeQueue?.cancel()
         bleVolumeQueue = nil
-        backlightDebounceItem?.cancel()
-        backlightDebounceItem = nil
+        backlightQueue?.cancel()
+        backlightQueue = nil
+        lastDragConfirmedBacklight = nil
         bleManager.removeTarget(monitorId: id)
     }
 
@@ -299,6 +307,9 @@ final class MonitorController: ObservableObject, Identifiable {
             failedPrimary: failedPrimary
         )
         if selection != previous {
+            if selection.primary == nil && previous.primary != nil {
+                backlightQueue?.cancel()
+            }
             onStateChange?()
         }
     }
@@ -354,7 +365,7 @@ final class MonitorController: ObservableObject, Identifiable {
 
     private func handlePeriodicTick() {
         guard profile.hasAdb else { return }
-        if isVolumeBusy { return }
+        if isVolumeBusy || isBacklightBusy { return }
         // 若蓝牙当前是主通道且健康在线，降低 ADB 后台探测频次（60s 一次轻量测速即可），避免频繁拉起 adb 子进程
         if selection.primary == .bluetooth {
             if Date().timeIntervalSince(lastAdbProbeAt) >= 60 {
@@ -438,10 +449,10 @@ final class MonitorController: ObservableObject, Identifiable {
         if let src = response.source {
             currentSource = src
         }
-        if let value = response.backlight, !isDraggingBacklight, Date() >= backlightHoldUntil {
+        if let value = response.backlight, !isBacklightBusy, Date() >= backlightHoldUntil {
             lastKnownBacklight = value
             backlight = Double(value)
-        } else if lastKnownBacklight < 0 && !isDraggingBacklight {
+        } else if lastKnownBacklight < 0 && !isBacklightBusy {
             backlight = 0
         }
         if let rawPic = response.pictureMode, Date() >= pictureHoldUntil {
@@ -569,7 +580,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 if let source {
                     self.currentSource = source
                 }
-                if let polledBacklight, Date() >= self.backlightHoldUntil {
+                if let polledBacklight, !self.isBacklightBusy, Date() >= self.backlightHoldUntil {
                     self.backlight = Double(polledBacklight)
                     self.lastKnownBacklight = polledBacklight
                 }
@@ -805,42 +816,81 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - 背光（主通道优先 + 失败切备用通道）
+    // MARK: - 背光（首帧 0ms 立即下发 + 在途合并实时步进 + 主备通道故障转移）
+
+    private func setupBacklightQueue() {
+        let queue = BacklightSyncQueue { [weak self] target, done in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    done(nil)
+                    return
+                }
+                self.dispatchBacklightFrame(target, completion: done)
+            }
+        }
+        queue.onSettled = { [weak self, weak queue] confirmedValue in
+            MainActor.assumeIsolated {
+                guard let self, let queue, self.backlightQueue === queue else { return }
+                if let confirmedValue, (1...100).contains(confirmedValue) {
+                    if self.isDraggingBacklight {
+                        self.lastDragConfirmedBacklight = confirmedValue
+                    } else {
+                        self.lastKnownBacklight = confirmedValue
+                        self.backlight = Double(confirmedValue)
+                    }
+                }
+                if !self.isDraggingBacklight {
+                    self.backlightHoldUntil = max(self.backlightHoldUntil, Date().addingTimeInterval(1.5))
+                }
+            }
+        }
+        backlightQueue = queue
+    }
+
+    private func enqueueBacklight(_ target: Int) {
+        if backlightQueue == nil {
+            setupBacklightQueue()
+        }
+        backlightQueue?.enqueue(target)
+    }
 
     func beginBacklightDrag() {
         isDraggingBacklight = true
         backlightHoldUntil = .distantFuture
+        lastDragConfirmedBacklight = nil
+    }
+
+    /// 面板滑块实时拖动预览：每次整数位变化时入队最新目标值，保持拖动状态不退出
+    func previewBacklight(_ target: Int) {
+        guard selection.isOnline else { return }
+        let predicted = min(max(target, 1), 100)
+        lastKnownBacklight = predicted
+        backlight = Double(predicted)
+        enqueueBacklight(predicted)
     }
 
     func setBacklight(_ target: Int) {
+        let wasDragging = isDraggingBacklight
         isDraggingBacklight = false
         backlightHoldUntil = Date().addingTimeInterval(1.5)
         let predicted = min(max(target, 1), 100)
-        guard let primary = selection.primary else { return }
-
-        switch primary {
-        case .bluetooth:
-            backlight = Double(predicted)
-            sendBle(.backlight(predicted)) { [weak self] reply in
-                guard let self else { return }
-                if let reply {
-                    guard !self.isDraggingBacklight else { return }
-                    if let value = reply.backlight { self.lastKnownBacklight = value }
-                    self.backlight = Double(max(1, self.lastKnownBacklight))
-                } else if self.adbHealth.online {
-                    self.markPrimaryFailed(.bluetooth)
-                    self.setBacklightViaAdb(predicted)
-                }
-            }
-        case .adb:
-            guard lastKnownBacklight < 0 || predicted != lastKnownBacklight else { return }
-            lastKnownBacklight = predicted
-            backlight = Double(predicted)
-            setBacklightViaAdb(predicted)
+        guard selection.isOnline else {
+            lastDragConfirmedBacklight = nil
+            return
         }
+        lastKnownBacklight = predicted
+        backlight = Double(predicted)
+        if wasDragging,
+           !(backlightQueue?.isInFlight ?? false),
+           lastDragConfirmedBacklight == predicted {
+            lastDragConfirmedBacklight = nil
+            return
+        }
+        lastDragConfirmedBacklight = nil
+        enqueueBacklight(predicted)
     }
 
-    /// 键盘亮度键调节（按鼠标所在屏幕路由至此）：零延迟更新 HUD，停手 250ms 后合并为单次硬件背光写入
+    /// 键盘亮度键调节（按鼠标所在屏幕路由至此）：首帧 0ms 立即下发，连按时在途合并最新目标实时步进同步
     func adjustBacklightByKey(direction: Int, isRepeat: Bool, displayId: CGDirectDisplayID?) {
         guard selection.isOnline else { return }
         guard let rawStep = backlightAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
@@ -867,45 +917,48 @@ final class MonitorController: ObservableObject, Identifiable {
         )
 
         guard target != current else { return }
-        backlightDebounceItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.backlightDebounceItem = nil
-                self.commitBacklight(target)
-            }
-        }
-        backlightDebounceItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        enqueueBacklight(target)
     }
 
-    private func commitBacklight(_ predicted: Int) {
-        backlightHoldUntil = Date().addingTimeInterval(2.0)
-        guard let primary = selection.primary else { return }
+    private func dispatchBacklightFrame(_ predicted: Int, completion: @escaping (Int?) -> Void) {
+        if !isDraggingBacklight {
+            backlightHoldUntil = max(backlightHoldUntil, Date().addingTimeInterval(2.0))
+        }
+        guard let primary = selection.primary else {
+            completion(nil)
+            return
+        }
         switch primary {
         case .bluetooth:
             sendBle(.backlight(predicted)) { [weak self] reply in
-                guard let self else { return }
+                guard let self else {
+                    completion(nil)
+                    return
+                }
                 if let reply {
-                    guard !self.isDraggingBacklight, self.backlightDebounceItem == nil else { return }
-                    if let value = reply.backlight { self.lastKnownBacklight = value }
-                    self.backlight = Double(max(1, self.lastKnownBacklight))
+                    completion(reply.ok ? (reply.backlight ?? predicted) : nil)
                 } else if self.adbHealth.online {
                     self.markPrimaryFailed(.bluetooth)
-                    self.setBacklightViaAdb(predicted)
+                    self.writeBacklightViaAdb(predicted, completion: completion)
+                } else {
+                    completion(nil)
                 }
             }
         case .adb:
-            setBacklightViaAdb(predicted)
+            writeBacklightViaAdb(predicted, completion: completion)
         }
     }
 
-    private func setBacklightViaAdb(_ predicted: Int) {
-        guard let address = profile.adb.normalizedAddress else { return }
+    private func writeBacklightViaAdb(_ predicted: Int, completion: @escaping (Int?) -> Void) {
+        guard let address = profile.adb.normalizedAddress else {
+            completion(nil)
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard Adb.connect(address: address) else {
                 Task { @MainActor [weak self] in
                     self?.markPrimaryFailed(.adb)
+                    completion(nil)
                 }
                 return
             }
@@ -913,6 +966,9 @@ final class MonitorController: ObservableObject, Identifiable {
             Mtk.refreshPQ(address: address)
             _ = Adb.shell("settings put global picture_backlight \(predicted)", address: address)
             _ = Adb.shell("settings put global xiaomi_picture_backlight \(predicted)", address: address)
+            Task { @MainActor in
+                completion(predicted)
+            }
         }
     }
 
@@ -996,7 +1052,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 self.adbHealth.latencyMs = probe.latencyMs
                 self.pictureHoldUntil = .distantPast
                 self.applyPictureModeState(updatedPic)
-                if let updatedBacklight, (1...100).contains(updatedBacklight), !self.isDraggingBacklight {
+                if let updatedBacklight, (1...100).contains(updatedBacklight), !self.isBacklightBusy {
                     self.lastKnownBacklight = updatedBacklight
                     self.backlight = Double(updatedBacklight)
                 }
