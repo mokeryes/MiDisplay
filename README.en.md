@@ -20,6 +20,10 @@
   <br>
 
   <img src="screenshot-macos.png" alt="MiDisplay Control Panel" width="380">
+
+  <p>
+    <sub>Built upon the foundational open-source work of <a href="https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch">MonitorSwitch</a> &amp; <a href="https://github.com/YiHoooong/Mimonitor_Toolbox">Mimonitor_Toolbox</a> · <a href="#acknowledgments">Acknowledgments &amp; References</a></sub>
+  </p>
 </div>
 
 ---
@@ -130,6 +134,30 @@ For deeper topics (USB installation without ADB, full troubleshooting, protocol 
 - 📘 **[Technical Documentation & Troubleshooting (docs/TECHNICAL.md)](docs/TECHNICAL.md)** (Chinese)
 - 🪟 **[Windows Guide (windows/README.md)](windows/README.md)** (Chinese)
 
-## 📄 License & Acknowledgments
+<a id="acknowledgments"></a>
 
-Released under the [MIT](LICENSE) license. Special thanks to [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox) for early exploration and inspiration.
+## 🙏 Acknowledgments & Technical References
+
+> The underlying hardware protocols, register-write pipelines, and cross-platform dual-transport architecture were pioneered by upstream open-source authors; **MiDisplay** builds upon their foundational work with UI/UX refinement, multi-monitor & rotation ergonomics, turnkey packaging, and visual polish. In the spirit of academic citation, we formally acknowledge the following foundational projects and their core technical contributions:
+
+- **`[1]` HanHan666666. *MonitorSwitch: Redmi G Pro 27U Control Utility (`redmi-g-pro-27u-monitorswitch`)*. GitHub Repository, MIT License.**
+  <https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch>
+  - **Citation & Lineage**: MiDisplay is forked directly from this repository, inheriting its cross-platform architecture (macOS SwiftUI menu bar app + Windows C++/WinRT & WinUI 3 tray app + pure-Java Android sideloaded companion service) and original engineering breakthroughs:
+    - **Offline BLE Control Protocol & Companion Service (`com.monitorswitch.ble`)**: Designed the custom GATT service (`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`) that operates without system Bluetooth pairing dialogs, application-layer `AUTH <token>` authentication, GATT Notify state synchronization, and one-click ADB provisioning pipeline;
+    - **`VolDirectTool` System-Level Direct Volume Control**: Overcame firmware `media_session` false-success writes and shell `AppOps` package-ownership checks by launching `app_process` through `TvService` and invoking `AudioManager.setStreamVolume` directly from a `system` context obtained via `ActivityThread.systemMain()`;
+    - **Dual-Channel BLE + Wireless ADB Latency-Based Routing & Failover**, together with native keyboard media-key interception and key-repeat acceleration state machines.
+
+- **`[2]` YiHoooong. *Mimonitor_Toolbox: Redmi G Pro 27U Monitor Toolbox*. GitHub Repository, MIT License.**
+  <https://github.com/YiHoooong/Mimonitor_Toolbox>
+  - **Citation & Underlying Hardware Provenance** (also cited as the hardware reverse-engineering foundation of `[1]`):
+    - **MTK Hardware Register Direct-Write Tool (`MtkDirectTool.jar`) & Backlight/Dimming Pipeline**: Solved the firmware limitation where writing Android `settings` alone does not change physical backlight, establishing the three-step pipeline ("MTK register direct write (`g_disp__disp_back_light` / `g_video__vid_local_dimming`) → `PIC_MODE_CHANGED` display-pipeline refresh broadcast → `settings` persistence") along with SDR / HDR independent picture-mode slot mappings;
+    - **Xiaomi TV `TvService` (`mitv.internal.ITvService`) Privileged Command Convention & Input-Switching Protocol**: Uncovered privileged command execution on non-rooted firmware via `service call TvService 3` with `${IFS}` whitespace encoding, as well as the `EXTSRC_PLAY` external input Intent and physical port ID mapping (`HDMI1=23, HDMI2=24, DP=29, USB-C=30`);
+    - **`AdbGuardian` Monitor-Side Keep-Alive & STR Wakeup Practices**: Contributed stub `AccessibilityService` process elevation, `mitv.action.STR_BOOT_COMPLETED` suspend-to-RAM wakeup broadcast handling, the `persist.appcontrol_w_mask` standby whitelist mask, and `AlarmManager` fallback wakeup.
+
+- **`[3]` Google LLC. *Android SDK Platform-Tools (`adb`)*. Apache License 2.0.**
+  <https://developer.android.com/tools/releases/platform-tools>
+  - **Citation**: The macOS release bundles Google's official universal `adb` binary for LAN device discovery, one-click initial BLE service deployment, and the Wi-Fi failover transport.
+
+## 📄 License
+
+Released under the [MIT License](LICENSE), retaining all original copyright and license notices for upstream project `[1]` and bundled components `[2]` (MIT License) and `[3]` (Apache License 2.0).
