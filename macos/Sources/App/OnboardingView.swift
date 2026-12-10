@@ -70,9 +70,23 @@ struct OnboardingView: View {
 
     @State private var errorMessage: String?
     @State private var addedCount = 0
+    @State private var currentSavedMonitorId: UUID?
+    @State private var showInlineProvisionIp = true
     @State private var provisioning = false
     @State private var provisionStatus: String?
     @State private var provisionFailed = false
+
+    private var mergedDiscoveredAdbAddresses: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in state.discoveredAdbDevices + state.lanDiscoveredAddresses {
+            let normalized = Config.normalize(raw) ?? raw
+            if seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -221,11 +235,21 @@ struct OnboardingView: View {
                                     HStack(spacing: 8) {
                                         TextField("例如 192.168.3.160:5555", text: $adbAddress)
                                             .textFieldStyle(.roundedBorder)
-                                            .onChange(of: adbAddress) { _ in
+                                            .onChange(of: adbAddress) { newValue in
                                                 adbTestStatus = nil
                                                 adbNeedsLocalNetwork = false
                                                 errorMessage = nil
+                                                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                    showInlineProvisionIp = true
+                                                }
                                             }
+                                        Button(state.isScanningLan ? "扫描中…" : "扫描局域网") {
+                                            state.refreshAdbDevices()
+                                            state.scanLanForAdbMonitors()
+                                        }
+                                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                                        .disabled(state.isScanningLan)
+
                                         Button(adbTesting ? "测速中…" : "测试连接") {
                                             testAdbConnection()
                                         }
@@ -233,21 +257,7 @@ struct OnboardingView: View {
                                         .disabled(adbTesting || Config.normalize(adbAddress) == nil)
                                     }
 
-                                    if !state.discoveredAdbDevices.isEmpty {
-                                        HStack(spacing: 6) {
-                                            Text("已发现")
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(p.titanium)
-                                            ForEach(state.discoveredAdbDevices, id: \.self) { dev in
-                                                Button(dev) {
-                                                    adbAddress = dev
-                                                    adbTestStatus = nil
-                                                    adbNeedsLocalNetwork = false
-                                                }
-                                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
-                                            }
-                                        }
-                                    }
+                                    discoveredAdbCapsulesView
 
                                     if let statusText = adbTestStatus {
                                         VStack(alignment: .leading, spacing: 6) {
@@ -326,17 +336,62 @@ struct OnboardingView: View {
         .frame(width: 520, height: 630)
         .onAppear {
             state.refreshAdbDevices()
-            if adbAddress.isEmpty, let first = state.discoveredAdbDevices.first {
-                adbAddress = first
-            }
+            state.scanLanForAdbMonitors()
+            autoFillUnconfiguredDiscoveredAdbIfNeeded()
         }
-        .onChange(of: state.discoveredAdbDevices) { devices in
-            if adbAddress.isEmpty, let first = devices.first {
-                adbAddress = first
-            }
+        .onChange(of: state.discoveredAdbDevices) { _ in
+            autoFillUnconfiguredDiscoveredAdbIfNeeded()
+        }
+        .onChange(of: state.lanDiscoveredAddresses) { _ in
+            autoFillUnconfiguredDiscoveredAdbIfNeeded()
         }
         .onDisappear {
             state.stopBleDiscovery()
+        }
+    }
+
+    private func autoFillUnconfiguredDiscoveredAdbIfNeeded() {
+        guard adbAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let configured = Set(state.controllers.compactMap { $0.profile.adb.normalizedAddress })
+        if let candidate = mergedDiscoveredAdbAddresses.first(where: { !configured.contains($0) }) {
+            adbAddress = candidate
+        } else if state.controllers.isEmpty, let first = mergedDiscoveredAdbAddresses.first {
+            adbAddress = first
+        }
+    }
+
+    @ViewBuilder
+    private var discoveredAdbCapsulesView: some View {
+        let p = palette
+        if state.isScanningLan || !mergedDiscoveredAdbAddresses.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if state.isScanningLan {
+                        ProgressView().controlSize(.small)
+                        if mergedDiscoveredAdbAddresses.isEmpty {
+                            Text("正在扫描局域网显示器…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.titanium)
+                        }
+                    }
+                    if !mergedDiscoveredAdbAddresses.isEmpty {
+                        Text("已发现")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                        ForEach(mergedDiscoveredAdbAddresses, id: \.self) { dev in
+                            let isSelected = Config.normalize(adbAddress) == dev
+                            Button(dev) {
+                                adbAddress = dev
+                                adbTestStatus = nil
+                                adbNeedsLocalNetwork = false
+                                errorMessage = nil
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: isSelected, height: 24))
+                        }
+                    }
+                }
+                .padding(.vertical, 1)
+            }
         }
     }
 
@@ -366,7 +421,28 @@ struct OnboardingView: View {
         let p = palette
         if state.canProvisionBluetooth {
             let hasAddress = Config.normalize(adbAddress) != nil
-            VStack(alignment: .leading, spacing: 6) {
+            let needsInlineIp = showInlineProvisionIp || adbAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            VStack(alignment: .leading, spacing: 8) {
+                if needsInlineIp {
+                    HStack(spacing: 8) {
+                        TextField("显示器 IP（如 192.168.3.160）", text: $adbAddress)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: adbAddress) { _ in
+                                adbTestStatus = nil
+                                adbNeedsLocalNetwork = false
+                                errorMessage = nil
+                            }
+                        Button(state.isScanningLan ? "扫描中…" : "扫描局域网") {
+                            state.refreshAdbDevices()
+                            state.scanLanForAdbMonitors()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        .disabled(state.isScanningLan)
+                    }
+
+                    discoveredAdbCapsulesView
+                }
+
                 HStack(spacing: 8) {
                     Button(provisioning ? "正在配置…" : "通过 ADB 一键启用蓝牙") {
                         provisionViaAdb()
@@ -378,11 +454,12 @@ struct OnboardingView: View {
                     }
                     Spacer()
                 }
+                let succeededAndSaved = !provisionFailed && currentSavedMonitorId != nil && provisionStatus != nil
                 Text(provisionStatus ?? (hasAddress
                     ? "自动在显示器上安装蓝牙服务并完成配对，无需手动填写设备 ID 与 Token"
-                    : "先在下方「无线 ADB」填写显示器 IP，即可自动安装并完成蓝牙配对"))
+                    : "请输入或点选上方局域网显示器 IP（需先在显示器开启网络 ADB 调试），即可一键完成蓝牙配对"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(provisionFailed ? p.ember : p.titanium)
+                    .foregroundStyle(provisionFailed ? p.ember : (succeededAndSaved ? p.jade : p.titanium))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -390,10 +467,18 @@ struct OnboardingView: View {
 
     private func provisionViaAdb() {
         guard let address = Config.normalize(adbAddress), !provisioning else { return }
+        let existingToken: String? = {
+            if let savedId = currentSavedMonitorId,
+               let saved = state.controllers.first(where: { $0.id == savedId }),
+               saved.profile.bluetooth.enabled {
+                return saved.profile.bluetooth.token
+            }
+            return bleToken.isEmpty ? nil : bleToken
+        }()
         provisioning = true
         provisionFailed = false
         provisionStatus = "正在连接显示器…"
-        state.provisionBluetooth(address: address, existingToken: nil, progress: { step in
+        state.provisionBluetooth(address: address, existingToken: existingToken, progress: { step in
             provisionStatus = step
         }) { outcome in
             provisioning = false
@@ -405,10 +490,13 @@ struct OnboardingView: View {
                 }
                 enableBle = true
                 enableAdb = true
+                adbAddress = address
                 bleToken = result.token
                 bleDeviceId = Config.formatDeviceId(result.deviceId)
                 selectedBlePeripheralUUID = nil
-                provisionStatus = "已完成：设备 ID 与 Token 已自动填好，继续下一步即可"
+                _ = saveCurrentMonitor()
+                showInlineProvisionIp = false
+                provisionStatus = "已完成并自动保存！可直接点击「完成设置」或关闭窗口，也可再添加一台"
             case .failure(let failure):
                 provisionFailed = true
                 provisionStatus = failure.message
@@ -416,6 +504,7 @@ struct OnboardingView: View {
         }
     }
 
+    @discardableResult
     private func saveCurrentMonitor() -> Bool {
         errorMessage = nil
         guard enableBle || enableAdb else {
@@ -450,34 +539,69 @@ struct OnboardingView: View {
 
         let defaultName = addedCount == 0 ? "Redmi G Pro 27U" : "显示器 \(addedCount + 1)"
         let trimmedName = monitorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let profile = MonitorProfile(
-            name: trimmedName.isEmpty ? defaultName : trimmedName,
-            bluetooth: BluetoothConfig(
-                enabled: enableBle,
-                token: bleToken,
-                deviceId: normalizedDeviceId,
-                peripheralUUID: selectedBlePeripheralUUID
-            ),
-            adb: AdbConfig(
-                enabled: enableAdb,
-                address: normalizedAdb
+        let resolvedName = trimmedName.isEmpty ? defaultName : trimmedName
+
+        if let savedId = currentSavedMonitorId {
+            let existingProfile = state.controllers.first(where: { $0.id == savedId })?.profile
+            let preservedPeripheralUUID: UUID? = {
+                if let selectedBlePeripheralUUID { return selectedBlePeripheralUUID }
+                if let existingProfile, existingProfile.bluetooth.deviceId == normalizedDeviceId {
+                    return existingProfile.bluetooth.peripheralUUID
+                }
+                return nil
+            }()
+            let updated = MonitorProfile(
+                id: savedId,
+                name: resolvedName,
+                bluetooth: BluetoothConfig(
+                    enabled: enableBle,
+                    token: bleToken,
+                    deviceId: normalizedDeviceId,
+                    peripheralUUID: preservedPeripheralUUID
+                ),
+                adb: AdbConfig(
+                    enabled: enableAdb,
+                    address: normalizedAdb
+                ),
+                linkedDisplayId: existingProfile?.linkedDisplayId
             )
-        )
-        state.addMonitor(profile)
-        addedCount += 1
+            state.updateMonitor(updated)
+        } else {
+            let profile = MonitorProfile(
+                name: resolvedName,
+                bluetooth: BluetoothConfig(
+                    enabled: enableBle,
+                    token: bleToken,
+                    deviceId: normalizedDeviceId,
+                    peripheralUUID: selectedBlePeripheralUUID
+                ),
+                adb: AdbConfig(
+                    enabled: enableAdb,
+                    address: normalizedAdb
+                )
+            )
+            state.addMonitor(profile)
+            currentSavedMonitorId = profile.id
+        }
         return true
     }
 
     private func resetForNextMonitor() {
+        addedCount += 1
+        currentSavedMonitorId = nil
+        showInlineProvisionIp = true
         monitorName = "显示器 \(state.controllers.count + 1)"
+        enableBle = false
         bleDeviceId = ""
         selectedBlePeripheralUUID = nil
+        bleToken = ""
+        enableAdb = true
         adbAddress = ""
         adbTestStatus = nil
         adbNeedsLocalNetwork = false
         errorMessage = nil
-        bleToken = ""
         provisionStatus = nil
         provisionFailed = false
+        autoFillUnconfiguredDiscoveredAdbIfNeeded()
     }
 }

@@ -89,9 +89,22 @@ struct SettingsView: View {
     @State private var adbNeedsLocalNetwork = false
     @State private var adbTesting = false
     @State private var confirmDeleteMonitor = false
+    @State private var showInlineProvisionIp = false
     @State private var provisioning = false
     @State private var provisionStatus: String?
     @State private var provisionFailed = false
+
+    private var mergedDiscoveredAdbAddresses: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in state.discoveredAdbDevices + state.lanDiscoveredAddresses {
+            let normalized = Config.normalize(raw) ?? raw
+            if seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -224,6 +237,11 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 18)
+        .onAppear {
+            if state.lanDiscoveredAddresses.isEmpty {
+                state.scanLanForAdbMonitors()
+            }
+        }
     }
 
     private var monitorSidebarCard: some View {
@@ -429,7 +447,28 @@ struct SettingsView: View {
         let p = palette
         if state.canProvisionBluetooth {
             let hasAddress = Config.normalize(draftAdbAddress) != nil
-            VStack(alignment: .leading, spacing: 6) {
+            let needsInlineIp = showInlineProvisionIp || draftAdbAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            VStack(alignment: .leading, spacing: 8) {
+                if needsInlineIp {
+                    HStack(spacing: 8) {
+                        TextField("显示器 IP（如 192.168.3.160）", text: $draftAdbAddress)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: draftAdbAddress) { _ in
+                                adbTestStatus = nil
+                                adbNeedsLocalNetwork = false
+                                errorMessage = nil
+                            }
+                        Button(state.isScanningLan ? "扫描中…" : "扫描局域网") {
+                            state.refreshAdbDevices()
+                            state.scanLanForAdbMonitors()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        .disabled(state.isScanningLan)
+                    }
+
+                    discoveredAdbCapsulesView(activateAdbOnPick: true)
+                }
+
                 HStack(spacing: 8) {
                     Button(provisioning ? "正在配置…" : "通过 ADB 一键启用蓝牙") {
                         provisionViaAdb()
@@ -441,11 +480,12 @@ struct SettingsView: View {
                     }
                     Spacer()
                 }
+                let succeeded = !provisionFailed && (provisionStatus?.hasPrefix("已完成") == true)
                 Text(provisionStatus ?? (hasAddress
                     ? "自动在显示器上安装蓝牙服务并完成配对，无需手动填写设备 ID 与 Token"
-                    : "先在下方「无线 ADB 通道」填写显示器 IP，即可自动安装并完成蓝牙配对"))
+                    : "请输入或点选上方局域网显示器 IP（需先在显示器开启网络 ADB 调试），即可一键完成蓝牙配对并自动保存"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(provisionFailed ? p.ember : p.titanium)
+                    .foregroundStyle(provisionFailed ? p.ember : (succeeded ? p.jade : p.titanium))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -472,12 +512,55 @@ struct SettingsView: View {
                 draftBleToken = result.token
                 draftBleDeviceId = Config.formatDeviceId(result.deviceId)
                 draftBlePeripheralUUID = nil
+                if Config.normalize(draftAdbAddress) == nil {
+                    draftAdbAddress = address
+                }
                 if !draftEnableAdb { draftEnableAdb = true }
+                showInlineProvisionIp = false
                 saveEditingMonitor()
-                provisionStatus = "已完成：设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内自动连接"
+                savedBanner = "已自动保存"
+                provisionStatus = "已完成并自动保存：设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内自动连接"
             case .failure(let failure):
                 provisionFailed = true
                 provisionStatus = failure.message
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func discoveredAdbCapsulesView(activateAdbOnPick: Bool) -> some View {
+        let p = palette
+        if state.isScanningLan || !mergedDiscoveredAdbAddresses.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if state.isScanningLan {
+                        ProgressView().controlSize(.small)
+                        if mergedDiscoveredAdbAddresses.isEmpty {
+                            Text("正在扫描局域网显示器…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.titanium)
+                        }
+                    }
+                    if !mergedDiscoveredAdbAddresses.isEmpty {
+                        Text("已发现")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                        ForEach(mergedDiscoveredAdbAddresses, id: \.self) { dev in
+                            let isSelected = Config.normalize(draftAdbAddress) == dev
+                            Button(dev) {
+                                draftAdbAddress = dev
+                                if activateAdbOnPick && !draftEnableAdb {
+                                    draftEnableAdb = true
+                                }
+                                adbTestStatus = nil
+                                adbNeedsLocalNetwork = false
+                                errorMessage = nil
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: isSelected, height: 24))
+                        }
+                    }
+                }
+                .padding(.vertical, 1)
             }
         }
     }
@@ -512,11 +595,21 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         TextField("例如 192.168.3.160:5555", text: $draftAdbAddress)
                             .textFieldStyle(.roundedBorder)
-                            .onChange(of: draftAdbAddress) { _ in
+                            .onChange(of: draftAdbAddress) { newValue in
                                 adbTestStatus = nil
                                 adbNeedsLocalNetwork = false
                                 errorMessage = nil
+                                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    showInlineProvisionIp = true
+                                }
                             }
+                        Button(state.isScanningLan ? "扫描中…" : "扫描局域网") {
+                            state.refreshAdbDevices()
+                            state.scanLanForAdbMonitors()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        .disabled(state.isScanningLan)
+
                         Button(adbTesting ? "测速中…" : "测试连接") {
                             testDraftAdb()
                         }
@@ -524,21 +617,7 @@ struct SettingsView: View {
                         .disabled(adbTesting || Config.normalize(draftAdbAddress) == nil)
                     }
 
-                    if !state.discoveredAdbDevices.isEmpty {
-                        HStack(spacing: 6) {
-                            Text("已连设备")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(p.titanium)
-                            ForEach(state.discoveredAdbDevices, id: \.self) { dev in
-                                Button(dev) {
-                                    draftAdbAddress = dev
-                                    adbTestStatus = nil
-                                    adbNeedsLocalNetwork = false
-                                }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
-                            }
-                        }
-                    }
+                    discoveredAdbCapsulesView(activateAdbOnPick: false)
 
                     if let statusText = adbTestStatus {
                         VStack(alignment: .leading, spacing: 6) {
@@ -845,6 +924,7 @@ struct SettingsView: View {
         draftEnableAdb = p.adb.enabled
         draftAdbAddress = p.adb.address
         draftLinkedDisplayId = p.linkedDisplayId
+        showInlineProvisionIp = p.adb.normalizedAddress == nil
     }
 
     private func addNewMonitorDraft() {
