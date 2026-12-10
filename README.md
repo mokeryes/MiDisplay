@@ -1,211 +1,135 @@
-# MonitorSwitch — Redmi 显示器 G Pro 27U 控制工具（macOS 菜单栏 / Windows 托盘）
+# MonitorSwitch
+
+**简体中文** | [English](README.en.md)
+
+在电脑上直接控制 **Redmi 显示器 G Pro 27U**：切换信号源、调节背光和音量，不用再摸显示器背后的按键或找遥控器。
 
 | macOS 菜单栏 | Windows 托盘 |
 | :---: | :---: |
-| <img src="screenshot-macos-v1.2.0.png" alt="MonitorSwitch 1.2.0 macOS 菜单栏面板" width="360"> | <img src="screenshot-windows.png" alt="MonitorSwitch Windows 11 托盘面板" width="360"> |
-
-> A lightweight macOS menu bar app and Windows system-tray app for the **Redmi G Pro 27U smart monitor** (2025 & 2026): switch input sources, adjust backlight and volume over **Bluetooth (BLE) offline mode** (macOS + companion sideloaded APK, monitor Wi-Fi can stay off) or **wireless ADB** (zero monitor-side installation).
-
-在 macOS 菜单栏 / Windows 桌面托盘中一键切换 Redmi G Pro 27U 智能显示器的**信号源**（DP / HDMI 1 / HDMI 2 / USB-C）、调节**背光**和**音量**。macOS 支持**低功耗蓝牙（BLE）断网控制**（配合显示器端轻量 APK，显示器可彻底关闭 Wi-Fi 使用），同时 macOS / Windows 均完整支持免装显示器端应用的**无线 ADB** 模式。
-
-> **推荐优先使用蓝牙模式（macOS）**：相比每次操作都需要拉起 `adb` 进程并走局域网的无线 ADB，蓝牙模式基于 BLE 长连接，延迟更低、性能更好、调音量和切源更跟手，且显示器可以彻底断网运行，连接也更稳定。
-
-| 平台 | 实现 | 入口 / 角色 |
-|---|---|---|
-| macOS | SwiftUI 菜单栏应用（`macos/Sources/`，按 Core / App 分层） | 菜单栏图标（支持蓝牙 BLE / 无线 ADB 双通道） |
-| Windows | **C++ / C++/WinRT + WinUI 3** 原生桌面应用 | 桌面右下角托盘图标（无线 ADB） |
-| Android（显示器端） | 纯 Java 轻量侧载 APK（`android/`，包名 `com.monitorswitch.ble`，零第三方依赖） | BLE GATT 后台服务（供 macOS 蓝牙断网模式直连） |
-
-## 兼容性
-
-| 机型 | 状态 |
-|---|---|
-| Redmi G Pro 27U **2025 款**（XMI27B3 / MiTV-MFFU1，出厂 HyperOS 2） | ✅ 已实测（开发与日常使用机） |
-| Redmi G Pro 27U **2026 款**（XMI3009，出厂 HyperOS 3） | 🔶 理论可用（命令集提取自 [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)，其在 2026 款 + HyperOS 3.0.112.0 上验证通过） |
-
-**两款理论上都可以使用**：核心通道是小米电视系通用的（`EXTSRC_PLAY` 信号源意图、`settings` 键值、MTK 寄存器）。如果你在 2026 款上使用遇到差异，欢迎提 issue 反馈。
+| <img src="screenshot-macos-v1.2.0.png" alt="MonitorSwitch macOS 菜单栏面板" width="360"> | <img src="screenshot-windows.png" alt="MonitorSwitch Windows 托盘面板" width="360"> |
 
 ## 功能
 
-macOS 与 Windows 两端功能对齐：
+- 🔀 **切换信号源**：DP / HDMI 1 / HDMI 2 / USB-C，一键切换
+- 🔆 **调节背光**与 🔊 **音量、静音**：拖动滑块即时生效
+- ⌨️ **键盘按键直控**：用键盘的音量键调节显示器，macOS 还支持亮度键
+- 🔵 **蓝牙模式**（macOS）：显示器无需联网，响应更快
+- 🖥 **多台显示器**（macOS）：分别配置、快速切换
+- ⏻ **屏幕开关**（macOS）：单独关闭或打开任意一块屏幕，包括 MacBook 内置屏
 
-- 🔵 **蓝牙（BLE）断网控制 + 无线 ADB 双通道主备（macOS）**：配合显示器端 `MonitorSwitchBLE.apk`（支持持久化 8 位设备短 ID 广播，避免多屏串台），每台显示器均可**单独或同时配置**蓝牙与无线 ADB；双通道同时在线时按实测延迟自动择优，主通道异常时自动故障转移到备用通道
-- 🖥 **多显示器管理（macOS）**：支持配置多台 Redmi G Pro 27U，顶部快速切换当前控制显示器，首次安装自动弹出设置引导，支持常驻 Dock 与顶部菜单栏双入口
-- ⏻ **独立屏幕开关（macOS，含内置显示器）**：类似 BetterDisplay 的软件断连/重连控制，可单独开关任意外接显示器与 MacBook 内置屏，并内置防全黑保护与「全部开启」一键恢复
-- 🔀 一键切换信号源：DP / HDMI 1 / HDMI 2 / USB-C，当前源实时打勾
-- 🔆 背光拖动条（1–100）——寄存器直写 `g_disp__disp_back_light` + `PIC_MODE_CHANGED` 广播刷新 + settings 记账，松手即时生效（与 Mimonitor_Toolbox 同款三步）
-- 🔊 音量拖动条（0–100）+ 静音按钮——**一步到位**：蓝牙模式优先本机 `AudioManager` 直调、异常回退 `VolDirectTool`；ADB 模式经自研 `VolDirectTool` 以 system 身份直调 `AudioManager.setStreamVolume`（与小爱同学同一条生效路径），瞬时生效，异常时自动回退 keyevent 步进
-- ⌨️ 可选接管键盘音量键与亮度键：均默认按**鼠标指针所在屏幕**自动调节对应红米显示器背光/音量（鼠标在 MacBook 内置屏或按住 Option 时自动放行调节 MacBook 原生亮度/音量；音量键亦可在设置中固定指定某台显示器），支持加速连按与就地弹出原生风格 HUD
-- ● 连接状态同步、实时 RTT 延迟显示与自动重连，macOS 采用矢量模板菜单栏图标与原生 Dock 应用图标（`Assets/AppIcon.icns`）
-- 内置 `MtkDirectTool.jar`（MIT）与 `VolDirectTool.jar`，蓝牙 APK 自带部署、ADB 模式首次连接自动部署
+## 支持情况
 
-Windows 版额外的桌面平台适配：
+| | macOS | Windows |
+|---|:---:|:---:|
+| 系统要求 | macOS 13 及以上 | Windows 10 1809 及以上，x64 |
+| 无线 ADB 连接 | ✅ | ✅ |
+| 蓝牙连接 | ✅ | — |
+| 多显示器、屏幕开关 | ✅ | — |
 
-- 托盘图标四态（在线 / 离线 / 未配置 / 未找到 adb），按任务栏明暗自动反色
-- 左键托盘图标开合面板；右键菜单：打开面板 / 刷新 / 设置… / 退出
-- 设置中的「开机自启」开关：默认关闭，切换立即生效；登录 Windows 后自动驻留托盘，无需管理员权限
-- 无边框 WinUI 3 弹出面板，固定在托盘所在屏幕的任务栏边缘，点击别处自动收起
-- 单实例运行，重复启动会唤出已有实例的面板
-- 配置存注册表 `HKCU\Software\Wuhan\MonitorSwitch`（对应 macOS 的 UserDefaults）
+| 显示器型号 | 状态 |
+|---|---|
+| Redmi G Pro 27U 2025 款 | ✅ 已实测 |
+| Redmi G Pro 27U 2026 款 | 🔶 理论可用，欢迎反馈 |
 
-## 要求
+## 选择连接方式
 
-### macOS
+| | 蓝牙（推荐） | 无线 ADB |
+|---|---|---|
+| 适用平台 | macOS | macOS、Windows |
+| 显示器端 | 需安装一个小应用 | 无需安装 |
+| 显示器联网 | 不需要 | 需与电脑在同一局域网 |
+| 电脑端 | 无额外依赖 | 需安装 `adb` |
+| 响应速度 | 更快 | 较快 |
 
-- macOS 13+（发布包适用于 Apple Silicon / arm64）
-- **蓝牙模式**：显示器端安装 Releases 中附带的 `MonitorSwitchBLE-*.apk` 即可，Mac 端**不需要**安装 `adb`，显示器也不需要联网
-- **无线 ADB 模式**：本机装有 `adb`（`brew install android-platform-tools`，或 Android SDK platform-tools）
+macOS 上两种方式可以同时开启，应用会自动选用更快的一种，另一种作为备用。
 
-### 显示器端蓝牙 APK（Android，可选）
+## 快速开始
 
-- 仅在使用 macOS 蓝牙断网模式时需要；可直接在 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载预编译签名包 `MonitorSwitchBLE-*.apk`
-- 从源码自行构建需要 JDK 21 + Android SDK 命令行工具（`platforms;android-34`、`build-tools;34.0.0`），无需 Android Studio 或 Gradle
+所有安装包都在 [Releases 页面](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载。
 
-### Windows
+### macOS · 蓝牙模式（推荐）
 
-- Windows 10 1809（17763）或更高 / Windows 11，x64
-- 本机装有 adb（Android platform-tools）。程序会自动在 PATH、`%LOCALAPPDATA%\Android\Sdk\platform-tools`、Scoop、Chocolatey、WinGet、`C:\platform-tools` 等位置查找
-- 运行**不需要**安装 Windows App SDK 运行时（构建产物为自包含部署）
-- 从源码构建需要 Visual Studio 2022（「使用 C++ 的桌面开发」工作负载）+ Windows 11 SDK 10.0.22621
+**第 1 步：在显示器上安装配套应用**
 
-## 构建与安装
+1. 下载 `MonitorSwitchBLE-*.apk`，拷到 U 盘并插到显示器上。
+2. 在显示器的文件管理器中打开该文件并安装。
+3. 打开「MonitorSwitch BLE」，用遥控器允许蓝牙权限。
+4. 记下屏幕上显示的 **设备 ID** 和 **配对 Token**。
 
-### macOS
+**第 2 步：在 Mac 上安装并连接**
 
-从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-macOS.zip`，解压后将 `MonitorSwitch.app` 拖入「应用程序」文件夹。发布页同时提供 SHA-256 校验文件。
+1. 下载 `MonitorSwitch-*-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」。
+2. 打开应用，按引导开启「蓝牙」。
+3. 点击「扫描附近」，选择与显示器上一致的设备 ID。
+4. 填入配对 Token，完成。
 
-从源码构建与测试：
+连接成功后，显示器可以关闭 Wi-Fi 使用。
 
-```bash
-./test.sh           # 运行 macOS Core 单元测试（无需 Xcode）
-./build.sh          # 产出 build/MonitorSwitch.app（默认自动用本机 "MonitorSwitch Dev" 证书，无则回退 ad-hoc 签名）
-./install.sh        # 构建并安装到 /Applications，然后启动
-```
+### macOS · 无线 ADB 模式
 
-> 提示：如果开启了「接管键盘音量键」并频繁本地重新编译安装，可在「钥匙串访问」中创建一个名为 `MonitorSwitch Dev` 的本地自签名代码签名证书；`build.sh` 会自动使用它签名，覆盖安装后不再需要反复重新勾选辅助功能权限。
-
-macOS 版本号由根目录的 `VERSION.txt` 管理。推送 `macos-v1.3.1` 这样的标签会自动构建并发布 macOS ZIP、显示器端 `MonitorSwitchBLE-*.apk` 及对应 SHA-256 校验文件，标签版本须与 `VERSION.txt` 一致。
-
-### 显示器端蓝牙 APK（Android）
-
-推荐直接从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitchBLE-*.apk`，使用 U 盘、文件管理器或任意电视安装工具安装到显示器。
-
-从源码构建与（可选）ADB 一键安装：
-
-```bash
-./android/build-apk.sh                    # 产出签名包 android/build/MonitorSwitchBLE.apk（自动打入 MtkDirectTool / VolDirectTool）
-./android/install-apk.sh <显示器IP> [Token]  # 可选：经 ADB 一次性完成安装、权限授予、省电白名单与无障碍保活开启
-```
+1. 在 Mac 上安装 adb：`brew install android-platform-tools`
+2. 在显示器上打开 **设置 → 账号与安全 → ADB 调试**，并确保显示器与 Mac 在同一局域网。
+3. 下载 `MonitorSwitch-*-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」。
+4. 打开应用，按引导开启「无线 ADB」，填入显示器的 IP 地址。
+5. 显示器弹出授权提示时，用遥控器选择「始终允许」。
 
 ### Windows
 
-从 [Releases](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/releases) 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 安装。安装程序按当前用户安装，创建开始菜单入口，并支持卸载；无需管理员权限。也可下载 `Windows-x64.zip`，解压后运行 `MonitorSwitch.exe`。
+1. 在电脑上安装 adb（[Android platform-tools](https://developer.android.com/tools/releases/platform-tools)）。
+2. 在显示器上打开 **设置 → 账号与安全 → ADB 调试**，并确保显示器与电脑在同一局域网。
+3. 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 并安装。
+4. 首次启动时填入显示器的 IP 地址。
+5. 显示器弹出授权提示时，用遥控器选择「始终允许」。
 
-安装包和便携包均包含 Windows App SDK 与 Visual C++ 运行库。ADB 仍需单独安装（见「要求」）。
+## 日常使用
 
-从源码构建：
+| 想做的事 | 操作 |
+|---|---|
+| 打开控制面板 | 点击菜单栏图标（macOS）或托盘图标（Windows） |
+| 切换信号源 | 在面板中点击目标信号源 |
+| 调节背光、音量 | 拖动面板中的滑块 |
+| 用键盘调节 | 在设置中开启「接管键盘音量键」；macOS 还可开启「接管键盘亮度键」 |
+| 临时调节电脑自身的音量、亮度 | 按住 Option（macOS）或 Alt（Windows）再按键 |
+| 切换控制的显示器（macOS） | 点击面板顶部的显示器名称 |
+| 关闭或打开某块屏幕（macOS） | 使用面板中的屏幕开关 |
+| 添加显示器、修改连接方式 | 打开「设置…」 |
 
-```powershell
-cd windows
-.\build.ps1                 # Release x64
-# 或 .\build.ps1 -Configuration Debug
+在 macOS 上使用键盘按键时，应用会调节**鼠标所在的那块显示器**；鼠标在 MacBook 内置屏上时，按键仍然控制 Mac 本身。
+
+## 常见问题
+
+**键盘按键不起作用（macOS）**
+在 系统设置 → 隐私与安全性 → 辅助功能 中允许 MonitorSwitch。
+
+**蓝牙搜不到显示器**
+确认显示器上的「MonitorSwitch BLE」已打开过一次并已授权蓝牙，状态页显示蓝牙服务正常。
+
+**提示 Token 验证失败**
+核对 Mac 端填写的 Token 与显示器状态页显示的是否一致。
+
+**无线 ADB 连不上（macOS）**
+在 系统设置 → 隐私与安全性 → 本地网络 中允许 MonitorSwitch，然后在应用中点击「重启 ADB」。
+
+**显示器待机后蓝牙断开**
+在显示器的「MonitorSwitch BLE」中开启无障碍保活，并关闭电池优化。
+
+**屏幕被关闭后想全部恢复（macOS）**
+点击面板中的「全部开启」；退出应用时也会自动恢复。
+
+## 开发与技术细节
+
+```bash
+./test.sh                  # 运行 macOS 单元测试
+./build.sh                 # 构建 macOS 应用
+./android/build-apk.sh     # 构建显示器端 APK
 ```
 
-产物：`windows\build\Release\MonitorSwitch.exe`，同目录下的 DLL / jar 需一起拷贝（整个 `Release` 目录即可使用）。
+Windows 构建、目录结构、蓝牙协议与实现原理见 [技术文档](docs/TECHNICAL.md) 和 [Windows 说明](windows/README.md)。
 
-使用 PowerShell 7 和 [Inno Setup 6.3+](https://jrsoftware.org/isdl.php) 生成安装包：
+## 致谢
 
-```powershell
-.\windows\package.ps1
-# 或指定版本：.\windows\package.ps1 -Version 1.1.0
-```
-
-打包产物位于 `windows\dist\`：安装程序、便携 ZIP、SHA-256 校验文件。发布流程会验证安装、覆盖安装、WinUI 面板启动与卸载。
-
-GitHub Actions 在推送 `main`、提交 Windows 相关 PR 或手动运行时自动构建，包可从 Actions 的 Artifacts 下载。推送 `windows-v1.1.0` 这样的标签会自动创建 Windows Release；`v*` 标签同时触发原有 macOS 发布流程。
-
-应用图标由 `python windows\tools\make_icon.py` 生成（仓库已包含生成好的 `AppIcon.ico`，只有想改图标时才需要重跑）。
-
-## 使用
-
-### macOS 首次引导与多显示器配置
-
-1. 打开 `MonitorSwitch.app` 后会自动弹出**设置引导**（旧版单显示器用户升级后自动无损迁移）；
-2. 每台显示器可独立命名，并按需开启 **蓝牙（BLE）**、**无线 ADB**，或**同时开启两者**（两者均在线时默认走延迟更低的通道，另一通道作为热备）；
-3. **蓝牙模式**：显示器安装 `MonitorSwitchBLE-*.apk` 并授权蓝牙权限，界面会展示持久化 **8 位设备 ID** 与默认 Token（`MonitorSwitchBLE`）；在 Mac 端点击「扫描附近显示器」选择对应设备 ID 即可稳定绑定（多台同款显示器不串台），连接成功后可关闭显示器 Wi-Fi 断网使用；
-4. **无线 ADB 模式**：显示器开启「网络 ADB 调试」（设置 → 账号与安全 → ADB 调试），在引导或设置中填写 IP（支持自动发现已连 ADB 设备一键填入与测速）；
-5. 可随时点击 **Dock 图标**或**顶部菜单栏图标**打开控制面板，配置 ≥2 台显示器时顶部会自动出现显示器切换栏。
-
-### Windows 无线 ADB 模式（免装显示器端应用）
-
-1. 显示器上开启「网络 ADB 调试」（设置 → 账号与安全 → ADB 调试），电脑与显示器同一局域网
-2. 首次启动打开设置面板，填入显示器的 ADB 地址（如 `192.168.1.100:5555`，端口可省略）
-3. 首次连接时显示器会弹出授权对话框，用遥控器选「始终允许」
-4. 左键点击托盘图标即可打开面板；右键托盘图标还有快捷菜单
-
-## 目录结构
-
-```
-macos/                     macOS 版（SwiftUI，Core / App 分层）
-  Sources/Core/            无 UI 核心模块：Config / BleProtocol / BleClient / Adb / Device / 步进加速 / 音量键策略 / 尾次合并写入队列
-  Sources/App/             应用层：MonitorSwitchApp / @MainActor AppState / EventTap / HUD / 面板与设置
-  Tests/                   macOS Core 单元测试（零依赖，仅需 CommandLineTools）
-android/                   显示器端蓝牙服务 APK（纯 Java，零第三方依赖，com.monitorswitch.ble）
-  src/.../BleControlService.java        BLE GATT Server、Token 鉴权、前台服务与唤醒恢复
-  src/.../MonitorController.java        本机切源、背光直写、音量/静音与 JAR 部署
-  src/.../TvServiceBridge.java          本机 TvService Binder 调用封装
-  src/.../KeepAliveAccessibilityService.java / BootReceiver.java  无障碍与 STR/开机保活
-  src/.../MainActivity.java             首次启动权限引导、状态与 Token 展示页
-  build-apk.sh / install-apk.sh         纯 Android SDK CLI 构建脚本与可选 ADB 一键部署脚本
-build.sh / test.sh / install.sh  macOS 构建 / 测试 / 安装脚本
-windows/                   Windows 版（C++/WinUI 3）
-  MonitorSwitch.vcxproj    项目文件（NuGet：Microsoft.WindowsAppSDK 1.8）
-  App.h / App.cpp         应用入口：轮询定时器、托盘图标、单实例
-  MainWindow.h / .cpp      托盘弹出面板（信号源 / 背光 / 音量）
-  SettingsWindow.h / .cpp  ADB 地址设置窗口
-  Adb.cpp                  adb 进程封装：参数转义、管道并发读取、超时强杀、串行化
-  Device.cpp               Mtk / VolDirect 通道与音量解析
-  AppState.cpp             状态机、轮询、设备动作（音量直写 + keyevent 回退）
-  TrayIcon.cpp             Shell_NotifyIcon + GDI+ 动态绘制图标
-  Config.cpp               注册表读写、地址规范化
-  Assets/                  内嵌设备端 jar 与应用图标
-  build.ps1                构建脚本
-  package.ps1              安装包 / 便携包 / 校验文件打包脚本
-  installer/               Inno Setup 安装程序定义
-```
-
-## 原理与致谢
-
-本项目在底层设备控制与显示器端保活上多处借鉴并感谢开源项目 **[YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)**（MIT License）：
-
-- 切源命令（`EXTSRC_PLAY`）、信号源 ID 映射与寄存器直写背光三步流程；
-- 内嵌其开源的寄存器读写工具 `MtkDirectTool.jar`（MIT）；
-- 借系统 `TvService`（`mitv.internal.ITvService`）执行本机系统命令的 `${IFS}` 空格编码约定；
-- 蓝牙伴侣 APK 的电视端保活与休眠恢复机制借鉴了其 `AdbGuardian` 的实践经验（空壳 `AccessibilityService` 提升进程优先级、`mitv.action.STR_BOOT_COMPLETED` 监听小米电视 STR 待机唤醒、`persist.appcontrol_w_mask` 待机保护位与 `AlarmManager` 兜底检查）。
-
-核心设备控制路径如下：
-
-```
-# 切信号源（ID: 23=HDMI1  24=HDMI2  29=DP  30=USB-C）
-am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY \
-  -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input <ID> -f 0x10000000
-
-# 当前源读取
-settings get global mitv.tvplayer.hdmi.last.source
-# 背光三步：寄存器直写 → 广播刷新 → settings 记账
-#   MtkDirectTool set g_disp__disp_back_light <N>
-#   am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7
-#   settings put global picture_backlight / xiaomi_picture_backlight <N>
-```
-
-**蓝牙断网链路（macOS）**：Mac 端通过 Core Bluetooth 扫描自定义 GATT Service UUID（`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`），无系统蓝牙配对弹窗直连并通过应用层 `AUTH <token>` 鉴权后下发单行指令；显示器端侧载 APK（`com.monitorswitch.ble`）在本地直接执行 `AudioManager` 或通过本机 `TvService` Binder 触发切源、背光寄存器直写与音量直写，再经 GATT Notify 回传真实状态，全程无需局域网和 Wi-Fi。
-
-注意：这台固件上存在「写账不动物件」的坑——`media_session --set` 返回成功但**不会真正改音量**（假成功；shell 直写通道被阉，连借 system uid 走 `cmd` 也会因 AppOps 包归属校验抛异常）；背光只写 `settings put` 也**不会改变实际亮度**，必须走寄存器直写。本项目已替你踩过这些坑。
-
-音量的解法是自研 [`VolDirectTool`](Assets/VolDirectTool.java)（约 60 行，源码随仓库）：经 TvService 的 `app_process` 以 system 身份运行，`Looper.prepareMainLooper()` + `ActivityThread.systemMain()` 拿到 system context 后直调 `AudioManager.setStreamVolume`——这正是小爱同学设音量的同一条路，一次调用瞬时生效。构建它只需 `javac` + Google Maven 的 r8.jar（d8），无需 Android SDK。
-
-Windows 版完全复用同一套设备命令；与 macOS 版的实现差异主要在宿主层：用 `CreateProcessW` + 双管道并发读取 + 超时强杀代替 `Process`，用互斥量串行化设备 I/O（等价于 macOS 的串行 `DispatchQueue`），用注册表代替 `UserDefaults`，用 Win32 托盘 + WinUI 3 无边框窗口代替 `MenuBarExtra`。
+底层的显示器控制方式源自开源项目 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)（MIT），本项目内嵌了其 `MtkDirectTool.jar`。
 
 ## 许可
 
-[MIT](LICENSE)。内嵌的 `MtkDirectTool.jar` 来自 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)（MIT），显示器端保活思路亦致谢其 `AdbGuardian`。
+[MIT](LICENSE)
