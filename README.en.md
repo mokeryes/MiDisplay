@@ -77,7 +77,7 @@ On first launch, the onboarding wizard guides you through granting all three per
 ### 2. Download & Install
 
 1. Download the latest `MiDisplay-*-macOS.zip` from [Releases](https://github.com/mokeryes/MiDisplay/releases), unzip it, drag `MiDisplay.app` into **Applications**, and open it (`adb` and the companion APK are pre-bundled—no terminal tools needed; settings from older versions migrate automatically).
-2. If macOS blocks the first launch with an unverified developer warning, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom.
+2. If macOS blocks the first launch with an "unverified developer" or "damaged" warning, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom, or run `xattr -cr /Applications/MiDisplay.app` in Terminal to clear the quarantine attribute.
 
 <details>
 <summary>Windows installation steps</summary>
@@ -121,8 +121,8 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
 
 ## ❓ FAQ & Technical Documentation
 
-- **macOS says the developer cannot be verified on first launch?**
-  As an open-source personal project, the app is not Apple-notarized. Go to **System Settings → Privacy & Security** and click **Open Anyway** once.
+- **macOS says the developer cannot be verified (or the app is "damaged") on first launch?**
+  As an open-source personal project, the app is not Apple-notarized. Go to **System Settings → Privacy & Security** and click **Open Anyway** once, or run `xattr -cr /Applications/MiDisplay.app` in Terminal to remove the download quarantine attribute.
 - **Monitor IP is not discovered or connection times out?**
   Verify that **ADB debugging** is enabled on the monitor and both devices are on the same LAN (not a Guest Network or AP-isolated Wi-Fi). You can also enter the monitor's IP manually from its network settings.
 - **Keyboard brightness or volume keys don't work?**
