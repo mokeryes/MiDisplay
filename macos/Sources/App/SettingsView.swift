@@ -828,6 +828,8 @@ struct SettingsView: View {
                         }
                     }
                 }
+
+                GlobalInputHotkeySettingsCard(state: state)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 20)
@@ -886,6 +888,315 @@ struct SettingsView: View {
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(p.emberWash, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+        }
+    }
+
+    private struct GlobalInputHotkeySettingsCard: View {
+        @ObservedObject var state: AppState
+
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.colorSchemeContrast) private var colorContrast
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        @State private var recordingSource: InputSource?
+        @State private var recordingHint: String?
+        @State private var keyMonitor: Any?
+
+        private var palette: DS.Palette {
+            DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        }
+
+        var body: some View {
+            let p = palette
+            AirCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("全局切源快捷键（软 KVM）")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        Spacer()
+                        Text("免辅助功能权限")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(p.tile, in: Capsule())
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("快捷键控制目标")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(p.ink)
+                            Text(targetDescription)
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.titanium)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 10)
+                        Picker("", selection: targetTagBinding) {
+                            Text("全部显示器同步切源").tag("allOnline")
+                            Text("跟随鼠标所在屏幕").tag("cursor")
+                            Text("跟随面板当前选中").tag("selected")
+                            ForEach(state.controllers) { controller in
+                                Text("指定：\(controller.profile.displayName)").tag("monitor:\(controller.id.uuidString)")
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 220)
+                    }
+
+                    Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                    VStack(spacing: 8) {
+                        ForEach(InputSource.allCases) { source in
+                            HotkeyRecorderRow(
+                                source: source,
+                                binding: state.inputHotkeys[source],
+                                isRecording: recordingSource == source,
+                                palette: p,
+                                reduceMotion: reduceMotion,
+                                onToggleRecord: {
+                                    if recordingSource == source {
+                                        stopRecording()
+                                    } else {
+                                        startRecording(for: source)
+                                    }
+                                },
+                                onClear: {
+                                    if recordingSource == source {
+                                        stopRecording()
+                                    }
+                                    state.setInputHotkey(nil, for: source)
+                                }
+                            )
+                        }
+                    }
+
+                    if let recordingHint {
+                        Label(recordingHint, systemImage: "info.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.ember)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("点击右侧胶囊后按下带 ⌃、⌥ 或 ⌘ 的组合键（如 ⌃⌥1）即可保存，按 Esc 取消录制。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.titanium)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .onDisappear {
+                stopRecording()
+            }
+        }
+
+        private var targetDescription: String {
+            switch state.inputHotkeyTarget {
+            case .allOnline:
+                return "一键将所有已连接红米显示器联动切换至同一信号源"
+            case .cursor:
+                return "切换鼠标所在屏幕对应的显示器，内置屏自动回退当前选中"
+            case .selected:
+                return "仅切换菜单栏或主面板当前选中的显示器"
+            case .monitor(let id):
+                let name = state.controllers.first(where: { $0.id == id })?.profile.displayName ?? "所选显示器"
+                return "始终固定切换「\(name)」的信号源"
+            }
+        }
+
+        private var targetTagBinding: Binding<String> {
+            Binding<String>(
+                get: {
+                    switch state.inputHotkeyTarget {
+                    case .allOnline: return "allOnline"
+                    case .cursor: return "cursor"
+                    case .selected: return "selected"
+                    case .monitor(let id):
+                        if state.controllers.contains(where: { $0.id == id }) {
+                            return "monitor:\(id.uuidString)"
+                        }
+                        return "allOnline"
+                    }
+                },
+                set: { tag in
+                    if tag == "allOnline" {
+                        state.inputHotkeyTarget = .allOnline
+                    } else if tag == "cursor" {
+                        state.inputHotkeyTarget = .cursor
+                    } else if tag == "selected" {
+                        state.inputHotkeyTarget = .selected
+                    } else if tag.hasPrefix("monitor:"),
+                              let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
+                        state.inputHotkeyTarget = .monitor(uuid)
+                    }
+                }
+            )
+        }
+
+        private func startRecording(for source: InputSource) {
+            removeMonitorOnly()
+            recordingSource = source
+            recordingHint = nil
+            state.suspendGlobalHotkeys()
+            NSApp.keyWindow?.makeFirstResponder(nil)
+
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+                guard recordingSource != nil else { return event }
+                if event.keyCode == HotkeyBinding.escapeKeyCode {
+                    stopRecording()
+                    return nil
+                }
+
+                let mods = HotkeyBinding.carbonModifiers(from: event.modifierFlags)
+                let keyCode = UInt32(event.keyCode)
+
+                guard let valid = HotkeyBinding.makeValid(keyCode: keyCode, carbonModifiers: mods) else {
+                    if !HotkeyBinding.isBindableKeyCode(keyCode) {
+                        return nil
+                    }
+                    recordingHint = "组合键需至少包含 ⌃ Control、⌥ Option 或 ⌘ Command 之一（按 Esc 取消）"
+                    return nil
+                }
+
+                if let targetSource = recordingSource {
+                    state.setInputHotkey(valid, for: targetSource)
+                }
+                stopRecording()
+                return nil
+            }
+        }
+
+        private func removeMonitorOnly() {
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+                self.keyMonitor = nil
+            }
+        }
+
+        private func stopRecording() {
+            let wasRecording = recordingSource != nil || keyMonitor != nil
+            removeMonitorOnly()
+            recordingSource = nil
+            recordingHint = nil
+            if wasRecording {
+                state.resumeGlobalHotkeys()
+            }
+        }
+    }
+
+    private struct HotkeyRecorderRow: View {
+        let source: InputSource
+        let binding: HotkeyBinding?
+        let isRecording: Bool
+        let palette: DS.Palette
+        let reduceMotion: Bool
+        let onToggleRecord: () -> Void
+        let onClear: () -> Void
+
+        @State private var hoveringButton = false
+        @State private var hoveringClear = false
+
+        var body: some View {
+            let p = palette
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                        .fill(p.tile)
+                    Image(systemName: source.symbolName)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(p.ink)
+                }
+                .frame(width: 28, height: 28)
+
+                Text(source.displayName)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(p.ink)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button(action: onToggleRecord) {
+                        Text(buttonLabel)
+                            .font(buttonFont)
+                            .foregroundStyle(buttonTextColor(p))
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 112, minHeight: 28)
+                            .background {
+                                Capsule()
+                                    .fill(buttonFill(p))
+                            }
+                            .overlay {
+                                if !isRecording {
+                                    Capsule()
+                                        .strokeBorder(p.hairline, lineWidth: 0.75)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringButton = $0 }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringButton)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isRecording)
+                    .accessibilityLabel("\(source.displayName) 切源快捷键")
+                    .accessibilityValue(isRecording ? "正在录制" : (binding?.displayString ?? "未绑定"))
+
+                    if binding != nil {
+                        Button(action: onClear) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(hoveringClear ? p.ink : p.titanium)
+                                .frame(width: 24, height: 24)
+                                .background(hoveringClear ? p.tileHover : p.tile, in: Circle())
+                                .overlay {
+                                    Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                                }
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hoveringClear = $0 }
+                        .accessibilityLabel("清除 \(source.displayName) 快捷键")
+                        .help("清除 \(source.displayName) 快捷键")
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background {
+                RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                    .fill(p.tile.opacity(0.60))
+            }
+        }
+
+        private var buttonLabel: String {
+            if isRecording {
+                return "按下组合键（Esc 取消）"
+            }
+            return binding?.displayString ?? "点击录制…"
+        }
+
+        private var buttonFont: Font {
+            if isRecording {
+                return .system(size: 11.5, weight: .semibold)
+            }
+            if binding != nil {
+                return .system(size: 12.5, weight: .semibold).monospacedDigit()
+            }
+            return .system(size: 12, weight: .medium)
+        }
+
+        private func buttonFill(_ p: DS.Palette) -> Color {
+            if isRecording {
+                return p.inkCapsuleFill
+            }
+            return hoveringButton ? p.tileHover : p.surface
+        }
+
+        private func buttonTextColor(_ p: DS.Palette) -> Color {
+            if isRecording {
+                return p.inkCapsuleText
+            }
+            return binding != nil ? p.ink : p.titanium
         }
     }
 

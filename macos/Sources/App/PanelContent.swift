@@ -86,6 +86,12 @@ struct PanelContent: View {
                 if let controller = state.selectedController {
                     MonitorPanelBody(
                         controller: controller,
+                        showMultiMonitorSync: state.controllers.count >= 2,
+                        hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
+                        syncInputSwitch: $state.syncInputSwitchInPanel,
+                        onSwitchInput: { source in
+                            state.setInputFromPanel(source, for: controller)
+                        },
                         onOpenLocalNetwork: { state.openLocalNetworkSettings() },
                         onRestartAdb: { state.restartAdbServerAndRefresh() }
                     )
@@ -378,6 +384,10 @@ private struct SegmentedMonitorTab: View {
 
 private struct MonitorPanelBody: View {
     @ObservedObject var controller: MonitorController
+    let showMultiMonitorSync: Bool
+    let hasAnyOnlineMonitor: Bool
+    @Binding var syncInputSwitch: Bool
+    let onSwitchInput: (InputSource) -> Void
     let onOpenLocalNetwork: () -> Void
     let onRestartAdb: () -> Void
 
@@ -404,7 +414,7 @@ private struct MonitorPanelBody: View {
             // 卡片 1：信号源（22 pt 白卡 + 10 pt 同心内嵌瓷片，选中态为墨黑）
             AirCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .center) {
+                    HStack(alignment: .center, spacing: 6) {
                         HStack(spacing: 6) {
                             Text("信号源")
                                 .font(.system(size: 14, weight: .semibold))
@@ -415,19 +425,27 @@ private struct MonitorPanelBody: View {
                                     .foregroundStyle(p.titanium)
                             }
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
+                        if showMultiMonitorSync {
+                            SyncInputCapsuleToggle(isOn: $syncInputSwitch)
+                        }
                         StatusPill(text: shortStatusBadge, isOnline: controller.online)
                     }
 
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                         ForEach(SourceItem.all) { item in
                             let selected = controller.online && controller.currentSource == item.id
+                            let canSwitch = controller.online || (showMultiMonitorSync && syncInputSwitch && hasAnyOnlineMonitor)
                             SourceTileButton(
                                 item: item,
                                 selected: selected,
-                                isEnabled: controller.online
+                                isEnabled: canSwitch
                             ) {
-                                controller.switchSource(item.id)
+                                if let source = InputSource.from(sourceId: item.id) {
+                                    onSwitchInput(source)
+                                } else {
+                                    controller.switchSource(item.id)
+                                }
                             }
                         }
                     }
@@ -730,6 +748,52 @@ private struct MonitorPanelBody: View {
         if controller.isMuted || sliderValue <= 0 { return "speaker.slash.fill" }
         if sliderValue < controller.volumeMax * 0.4 { return "speaker.wave.1.fill" }
         return "speaker.wave.2.fill"
+    }
+}
+
+private struct SyncInputCapsuleToggle: View {
+    @Binding var isOn: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button {
+            isOn.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "link")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text("多屏同步")
+                    .font(.system(size: 11, weight: isOn ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isOn ? p.inkCapsuleText : p.titanium)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4)
+            .background {
+                Capsule()
+                    .fill(isOn ? p.inkCapsuleFill : (hovering ? p.tileHover : p.tile))
+            }
+            .overlay {
+                if !isOn {
+                    Capsule()
+                        .strokeBorder(p.hairline, lineWidth: 0.75)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isOn)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel("多屏同步切源")
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .help(isOn ? "已开启多屏同步：点击信号源将同时切换所有在线显示器" : "开启后，点击信号源将同时切换所有在线显示器")
     }
 }
 
