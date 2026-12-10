@@ -114,6 +114,9 @@ On macOS, the keys adjust **the monitor your pointer is on**. When the pointer i
 
 ## Troubleshooting
 
+**macOS says the developer cannot be verified on first launch**
+The app is not notarized by Apple. Go to System Settings → Privacy & Security and click "Open Anyway" at the bottom of the page.
+
 **Keyboard keys do nothing (macOS)**
 Allow MonitorSwitch in System Settings → Privacy & Security → Accessibility.
 
