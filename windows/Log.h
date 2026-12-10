@@ -5,7 +5,7 @@
 #include <mutex>
 #include <string>
 
-// 简单的诊断日志（%LOCALAPPDATA%\MonitorSwitch\app.log）。发布版也会写入，
+// 简单的诊断日志（%LOCALAPPDATA%\MiDisplay\app.log）。发布版也会写入，
 // 方便用户反馈问题时提供现场。
 namespace Log
 {
@@ -14,7 +14,7 @@ namespace Log
         wchar_t buffer[MAX_PATH * 2]{};
         DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
         std::wstring directory = length > 0 ? std::wstring(buffer, length) : std::wstring(L".");
-        directory += L"\\MonitorSwitch";
+        directory += L"\\MiDisplay";
         CreateDirectoryW(directory.c_str(), nullptr);
         return directory;
     }

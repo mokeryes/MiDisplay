@@ -6,7 +6,8 @@
 namespace
 {
     constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    constexpr wchar_t kValueName[] = L"MonitorSwitch";
+    constexpr wchar_t kValueName[] = L"MiDisplay";
+    constexpr wchar_t kLegacyValueName[] = L"MonitorSwitch";
 }
 
 std::optional<bool> Startup::IsEnabled()
@@ -45,11 +46,16 @@ bool Startup::SetEnabled(bool enabled)
         status = RegSetValueExW(key, kValueName, 0, REG_SZ,
             reinterpret_cast<BYTE const*>(command.c_str()),
             static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+        if (status == ERROR_SUCCESS)
+        {
+            RegDeleteValueW(key, kLegacyValueName);
+        }
     }
     else
     {
         status = RegDeleteValueW(key, kValueName);
         if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
+        RegDeleteValueW(key, kLegacyValueName);
     }
     RegCloseKey(key);
     return status == ERROR_SUCCESS;

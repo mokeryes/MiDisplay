@@ -20,7 +20,7 @@ namespace
     public:
         RegistrySandbox()
         {
-            m_path = L"Software\\Wuhan\\MonitorSwitch.Tests\\Startup-" + std::to_wstring(GetCurrentProcessId())
+            m_path = L"Software\\Wuhan\\MiDisplay.Tests\\Startup-" + std::to_wstring(GetCurrentProcessId())
                 + L"-" + std::to_wstring(GetTickCount64());
             Require(RegCreateKeyExW(HKEY_CURRENT_USER, m_path.c_str(), 0, nullptr, 0,
                 KEY_ALL_ACCESS, nullptr, &m_key, nullptr) == ERROR_SUCCESS, "Create registry sandbox");
@@ -59,7 +59,7 @@ int main()
         wchar_t command[MAX_PATH]{};
         DWORD size = sizeof(command);
         DWORD type{};
-        Require(RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"MonitorSwitch", RRF_RT_REG_SZ,
+        Require(RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"MiDisplay", RRF_RT_REG_SZ,
             &type, command, &size) == ERROR_SUCCESS, "Read registered command");
         Require(type == REG_SZ && command == expected, "Register the full quoted executable path");
         Require(Startup::SetEnabled(true), "Enabling twice succeeds");
@@ -79,7 +79,7 @@ int main()
             nullptr, &marker, &size) == ERROR_SUCCESS && marker == 123, "Preserve unrelated startup entries");
 
         Require(RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS, "Open Run key again");
-        auto malformedStatus = RegSetValueExW(key, L"MonitorSwitch", 0, REG_DWORD,
+        auto malformedStatus = RegSetValueExW(key, L"MiDisplay", 0, REG_DWORD,
             reinterpret_cast<BYTE const*>(&marker), sizeof(marker));
         RegCloseKey(key);
         Require(malformedStatus == ERROR_SUCCESS, "Create malformed registration");

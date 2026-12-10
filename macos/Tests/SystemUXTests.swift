@@ -89,12 +89,20 @@ func runSystemUXTests() {
         try suxExpectEqual(SemVer.parseMacReleaseTag("v1.6.0"), SemVer(major: 1, minor: 6, patch: 0))
         try suxExpect(SemVer.parseMacReleaseTag("windows-v1.5.0") == nil, "windows-v* 不得被识别为 macOS 标签")
         try suxExpectEqual(
+            SemVer.parseMacAssetVersion("MiDisplay-2.0.0-macOS.zip"),
+            SemVer(major: 2, minor: 0, patch: 0)
+        )
+        try suxExpectEqual(
             SemVer.parseMacAssetVersion("MonitorSwitch-1.4.2-macOS.zip"),
             SemVer(major: 1, minor: 4, patch: 2)
         )
         try suxExpect(
-            SemVer.parseMacAssetVersion("MonitorSwitch-1.5.0-Windows-x64.zip") == nil,
+            SemVer.parseMacAssetVersion("MiDisplay-2.0.0-Windows-x64.zip") == nil,
             "Windows 压缩包不得被识别为 macOS 资产"
+        )
+        try suxExpect(
+            SemVer.parseMacAssetVersion("MonitorSwitch-1.5.0-Windows-x64.zip") == nil,
+            "旧版 Windows 压缩包不得被识别为 macOS 资产"
         )
     }
 
@@ -266,16 +274,52 @@ func runSystemUXTests() {
                 releasePageURL: URL(string: "https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases/tag/v1.6.0")!
             )
         )
+
+        // 新品牌 MiDisplay-2.0.0-macOS.zip 资产精准识别
+        let midisplayJson = """
+        [
+          {
+            "tag_name": "v2.0.0",
+            "html_url": "https://github.com/mokeryes/MiDisplay/releases/tag/v2.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "MiDisplay-2.0.0-Windows-x64-Setup.exe",
+                "browser_download_url": "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-Windows-x64-Setup.exe"
+              },
+              {
+                "name": "MiDisplay-2.0.0-macOS.zip",
+                "browser_download_url": "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-macOS.zip"
+              },
+              {
+                "name": "MiDisplayBLE-2.0.0.apk",
+                "browser_download_url": "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplayBLE-2.0.0.apk"
+              }
+            ]
+          }
+        ]
+        """.data(using: .utf8)!
+        let miResult = try UpdateChecker.resolveLatestMacRelease(from: midisplayJson, currentVersion: "1.6.0")
+        try suxExpectEqual(
+            miResult,
+            .available(
+                version: "2.0.0",
+                downloadURL: URL(string: "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-macOS.zip")!,
+                releasePageURL: URL(string: "https://github.com/mokeryes/MiDisplay/releases/tag/v2.0.0")!
+            )
+        )
     }
 
     check("UpdateChecker：请求头、8 秒超时与异常输入校验") {
-        let req = UpdateChecker.makeRequest(currentVersion: "1.4.0")
+        let req = UpdateChecker.makeRequest(currentVersion: "2.0.0")
         try suxExpectEqual(
             req.url?.absoluteString,
-            "https://api.github.com/repos/mokeryes/redmi-g-pro-27u-monitorswitch/releases?per_page=15"
+            "https://api.github.com/repos/mokeryes/MiDisplay/releases?per_page=15"
         )
         try suxExpectEqual(req.timeoutInterval, 8.0)
         try suxExpectEqual(req.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
+        try suxExpectEqual(req.value(forHTTPHeaderField: "User-Agent"), "MiDisplay-macOS/2.0.0")
 
         let emptyList = "[]".data(using: .utf8)!
         try suxExpectEqual(

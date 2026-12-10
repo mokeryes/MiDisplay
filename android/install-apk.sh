@@ -22,7 +22,10 @@ if [[ ${#token} -lt 1 || ${#token} -gt 113 || "$token" =~ [[:cntrl:]] ]]; then
 fi
 token_hex="$(printf '%s' "$token" | od -An -v -tx1 | tr -d '[:space:]')"
 
-apk="$PWD/build/MonitorSwitchBLE.apk"
+apk="$PWD/build/MiDisplayBLE.apk"
+if [[ ! -f "$apk" && -f "$PWD/build/MonitorSwitchBLE.apk" ]]; then
+    apk="$PWD/build/MonitorSwitchBLE.apk"
+fi
 if [[ ! -f "$apk" ]]; then
     echo "请先运行 android/build-apk.sh。" >&2
     exit 1
@@ -73,12 +76,12 @@ fi
 "${device[@]}" shell am start -W -n "$package/.MainActivity"
 for attempt in 1 2 3 4 5; do
     if "${device[@]}" shell pidof "$package" >/dev/null; then
-        printf 'MonitorSwitch BLE 进程已启动。\n连接方式：蓝牙\n设备 ID：%s\nToken：%s\n' "${device_id:-未知}" "$token"
+        printf 'MiDisplay BLE 进程已启动。\n连接方式：蓝牙\n设备 ID：%s\nToken：%s\n' "${device_id:-未知}" "$token"
         # 供脚本或 AI 助手解析的机器可读结果（始终是最后一行）
         printf '{"deviceId":"%s","token":"%s","adb":"%s"}\n' "$device_id" "$token" "$serial"
         exit 0
     fi
     sleep 1
 done
-echo "MonitorSwitch BLE 进程未启动。" >&2
+echo "MiDisplay BLE 进程未启动。" >&2
 exit 1

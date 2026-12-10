@@ -102,6 +102,8 @@ final class AppState: ObservableObject {
     private var screenParamsObserver: NSObjectProtocol?
 
     init() {
+        // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
+        Config.migrateLegacyDomainIfNeeded()
         // 首次启动预设键盘音量/亮度键接管偏好为开启（已有用户显式偏好绝不覆盖）
         PermissionManager.applyDefaultMediaKeyPreferencesIfUnset()
 
@@ -209,6 +211,15 @@ final class AppState: ObservableObject {
             guard let controller = controllers.first(where: { $0.id == id }) ?? selectedController else { return nil }
             return (controller, controller.profile.linkedDisplayId)
         }
+    }
+
+    var selectedMonitorIsPortrait: Bool {
+        guard let selected = selectedController,
+              let displayId = displayIdentityMapping.displayIdByMonitorId[selected.id],
+              let display = systemDisplays.first(where: { $0.id == displayId }) else {
+            return false
+        }
+        return !display.isBuiltin && display.isPortrait
     }
 
     var menuBarVisualState: MenuBarVisualState {
@@ -476,7 +487,7 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// 处理 monitorswitch://provision?adb=…（脚本或 AI 助手触发）。任何程序都能打开 URL，所以必须先经用户确认。
+    /// 处理 midisplay://provision?adb=…（兼容旧版 monitorswitch://provision）。任何程序都能打开 URL，所以必须先经用户确认。
     func handleOpenURL(_ url: URL) {
         guard let request = BleProvisioner.parseProvisionURL(url) else { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -487,7 +498,7 @@ final class AppState: ObservableObject {
         }
         let confirm = NSAlert()
         confirm.messageText = "为 \(request.address) 的显示器一键启用蓝牙？"
-        confirm.informativeText = "将通过 ADB 在该显示器上安装 MonitorSwitch BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MonitorSwitch。\n\n如果这不是你或你的助手发起的操作，请点「取消」。"
+        confirm.informativeText = "将通过 ADB 在该显示器上安装 MiDisplay BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MiDisplay。\n\n如果这不是你或你的助手发起的操作，请点「取消」。"
         confirm.addButton(withTitle: "启用蓝牙")
         confirm.addButton(withTitle: "取消")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }

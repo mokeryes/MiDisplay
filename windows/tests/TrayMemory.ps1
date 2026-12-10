@@ -1,13 +1,13 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param([Parameter(Mandatory)] [string]$Executable)
 
 $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Executable).FullName
 
-if (Get-Process -Name MonitorSwitch -ErrorAction SilentlyContinue) {
+if (Get-Process -Name MiDisplay -ErrorAction SilentlyContinue) {
     throw 'Close the running copy before starting this lifecycle test.'
 }
-if (-not (Get-ItemPropertyValue 'HKCU:\Software\Wuhan\MonitorSwitch' DeviceAddress -ErrorAction SilentlyContinue)) {
+if (-not (Get-ItemPropertyValue 'HKCU:\Software\Wuhan\MiDisplay' DeviceAddress -ErrorAction SilentlyContinue)) {
     throw 'This test requires a configured device address so first-run settings do not open.'
 }
 
@@ -49,7 +49,7 @@ namespace MonitorSwitch.Tests
 
         public static bool CloseTray(uint pid)
         {
-            var hwnd = FindWindow("MonitorSwitchTrayWindow", null);
+            var hwnd = FindWindow("MiDisplayTrayWindow", null);
             return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out uint owner) != 0 &&
                 owner == pid && CloseWindow(hwnd);
         }
@@ -58,7 +58,7 @@ namespace MonitorSwitch.Tests
 '@
 
 function Get-AppProcesses {
-    Get-Process -Name MonitorSwitch -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+    Get-Process -Name MiDisplay -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
 }
 
 function Wait-Until([scriptblock]$Check, [string]$Failure) {
@@ -74,11 +74,14 @@ function Wait-Until([scriptblock]$Check, [string]$Failure) {
 function Start-App([string]$HudPreview = '', [switch]$SettingsPreview) {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
+    $null = $start.Environment.Remove('MIDISPLAY_NO_AUTO_HIDE')
+    $null = $start.Environment.Remove('MIDISPLAY_PREVIEW_HUD')
+    $null = $start.Environment.Remove('MIDISPLAY_PREVIEW_SETTINGS')
     $null = $start.Environment.Remove('MONITORSWITCH_NO_AUTO_HIDE')
     $null = $start.Environment.Remove('MONITORSWITCH_PREVIEW_HUD')
     $null = $start.Environment.Remove('MONITORSWITCH_PREVIEW_SETTINGS')
-    if ($HudPreview) { $start.Environment['MONITORSWITCH_PREVIEW_HUD'] = $HudPreview }
-    if ($SettingsPreview) { $start.Environment['MONITORSWITCH_PREVIEW_SETTINGS'] = '1' }
+    if ($HudPreview) { $start.Environment['MIDISPLAY_PREVIEW_HUD'] = $HudPreview }
+    if ($SettingsPreview) { $start.Environment['MIDISPLAY_PREVIEW_SETTINGS'] = '1' }
     [Diagnostics.Process]::Start($start)
 }
 
@@ -152,7 +155,7 @@ try {
         Invoke-PanelToggle
         $ui = Wait-ForUi $tray
         try {
-            $window = Wait-ForWindow $ui 'MonitorSwitch'
+            $window = Wait-ForWindow $ui 'MiDisplay'
             if ($cycle -eq 1) { Invoke-PanelToggle }
             elseif (-not [MonitorSwitch.Tests.Windows]::CloseWindow($window)) { throw 'Could not close the panel.' }
             Assert-Retired $tray $ui "Panel cycle $cycle"
@@ -167,10 +170,10 @@ foreach ($withSettings in @($false, $true)) {
     try {
         $ui = Wait-ForUi $tray
         try {
-            $hud = Wait-ForWindow $ui '显示器音量 · MonitorSwitch'
+            $hud = Wait-ForWindow $ui '显示器音量 · MiDisplay'
             $phase = 'Timed volume HUD'
             if ($withSettings) {
-                $settings = Wait-ForWindow $ui '设置 · MonitorSwitch'
+                $settings = Wait-ForWindow $ui '设置 · MiDisplay'
                 $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($hud) } 'The volume HUD did not hide.'
                 Start-Sleep -Milliseconds 2500
                 if ($ui.HasExited -or -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($settings)) {
@@ -190,7 +193,7 @@ $tray = Start-App -SettingsPreview
 try {
     $ui = Wait-ForUi $tray
     try {
-        $null = Wait-ForWindow $ui '设置 · MonitorSwitch'
+        $null = Wait-ForWindow $ui '设置 · MiDisplay'
         $tray.Kill()
         if (-not $ui.WaitForExit(5000) -or $ui.ExitCode -ne 0) {
             throw 'An unexpected tray exit left its renderer running or failed to stop it cleanly.'

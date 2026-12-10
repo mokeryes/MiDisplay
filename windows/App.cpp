@@ -67,7 +67,7 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
 {
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"MonitorSwitchUiMessages";
+    wc.lpszClassName = L"MiDisplayUiMessages";
     wc.lpfnWndProc = &App::MessageProc;
     if (!RegisterClassW(&wc)) throw_last_error();
     m_endpoint = CreateWindowExW(0, wc.lpszClassName, nullptr, 0, 0, 0, 0, 0,

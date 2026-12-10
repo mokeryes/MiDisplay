@@ -7,7 +7,8 @@
 #include "BleProtocol.h"
 
 // 多显示器配置与旧版注册表无损迁移。
-// 存储在 HKCU\Software\Wuhan\MonitorSwitch（Monitors JSON + SelectedMonitorId），
+// 存储在 HKCU\Software\Wuhan\MiDisplay（Monitors JSON + SelectedMonitorId），
+// 若新路径为空会自动从旧版 HKCU\Software\Wuhan\MonitorSwitch 无损迁入，
 // 同时 100% 向后兼容旧版单一 DeviceAddress / AdbAddress 注册表键值。
 namespace Config
 {

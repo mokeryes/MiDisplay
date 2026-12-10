@@ -1,7 +1,7 @@
 import Foundation
 
 /// 通过无线 ADB 一键完成显示器端蓝牙配置：
-/// 安装随应用内置的 MonitorSwitchBLE.apk → 授权与保活 → 写入配对 Token → 读回设备短 ID。
+/// 安装随应用内置的 MiDisplayBLE.apk → 授权与保活 → 写入配对 Token → 读回设备短 ID。
 /// 与 android/install-apk.sh 做同一件事，但由 Mac 端生成 Token 并直接拿到设备 ID，用户无需手动抄写。
 enum BleProvisioner {
     static let package = "com.monitorswitch.ble"
@@ -42,20 +42,21 @@ enum BleProvisioner {
             case .installFailed(let detail):
                 return "安装显示器端 APK 失败：\(detail)"
             case .signatureMismatch:
-                return "显示器上已装有不同签名的 MonitorSwitch BLE，无法覆盖。请先在显示器上卸载它（会重置其 Token 与设备 ID），再重试"
+                return "显示器上已装有不同签名的 MiDisplay BLE，无法覆盖。请先在显示器上卸载它（会重置其 Token 与设备 ID），再重试"
             case .tokenRejected:
                 return "显示器端 APK 未接受配对 Token，请重试"
             case .deviceIdMissing:
-                return "未能从显示器读回设备 ID，请打开显示器上的 MonitorSwitch BLE 查看后手动填写"
+                return "未能从显示器读回设备 ID，请打开显示器上的 MiDisplay BLE 查看后手动填写"
             case .serviceNotRunning:
-                return "显示器端蓝牙服务未能启动，请在显示器上打开一次 MonitorSwitch BLE"
+                return "显示器端蓝牙服务未能启动，请在显示器上打开一次 MiDisplay BLE"
             }
         }
     }
 
-    /// 随应用内置的显示器端 APK 路径（build.sh 在 android/build/ 下有产物时打入）
+    /// 随应用内置的显示器端 APK 路径（兼容新版 MiDisplayBLE.apk 与旧版 MonitorSwitchBLE.apk）
     static var bundledApkPath: String? {
-        Bundle.main.url(forResource: "MonitorSwitchBLE", withExtension: "apk")?.path
+        Bundle.main.url(forResource: "MiDisplayBLE", withExtension: "apk")?.path
+            ?? Bundle.main.url(forResource: "MonitorSwitchBLE", withExtension: "apk")?.path
     }
 
     // MARK: - 纯函数（可单元测试）
@@ -107,10 +108,12 @@ enum BleProvisioner {
         return existing.isEmpty ? accessibilityService : existing + ":" + accessibilityService
     }
 
-    /// 解析 `monitorswitch://provision?adb=<IP[:端口]>&name=<显示名称>`（供脚本或 AI 助手触发一键配置）。
+    /// 解析 `midisplay://provision?adb=<IP[:端口]>&name=<显示名称>`（同时向后兼容 `monitorswitch://provision`）。
     /// URL 中不携带任何密钥：Token 由应用生成，且执行前必须经用户确认。
     static func parseProvisionURL(_ url: URL) -> (address: String, name: String?)? {
-        guard url.scheme?.lowercased() == "monitorswitch", url.host?.lowercased() == "provision",
+        let scheme = url.scheme?.lowercased()
+        guard (scheme == "midisplay" || scheme == "monitorswitch"),
+              url.host?.lowercased() == "provision",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               let raw = items.first(where: { $0.name == "adb" })?.value,
               isIPv4Endpoint(raw),

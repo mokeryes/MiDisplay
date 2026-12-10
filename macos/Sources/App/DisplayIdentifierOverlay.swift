@@ -459,7 +459,7 @@ final class MonitorBacklightPulser {
             return existing
         }
         let queue = DispatchQueue(
-            label: "com.wuhan.monitorswitch.backlight-pulse.\(monitorId.uuidString)",
+            label: "com.midisplay.app.backlight-pulse.\(monitorId.uuidString)",
             qos: .userInitiated
         )
         serialQueues[monitorId] = queue

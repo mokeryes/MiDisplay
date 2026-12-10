@@ -96,7 +96,7 @@ bool TrayIcon::Install(std::function<void()> onActivate, std::function<void(int)
         g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     }
 
-    m_window = CreateWindowExW(WS_EX_TOOLWINDOW, kTrayWindowClass, L"MonitorSwitch", 0, 0, 0, 0, 0, nullptr, nullptr,
+    m_window = CreateWindowExW(WS_EX_TOOLWINDOW, kTrayWindowClass, L"MiDisplay", 0, 0, 0, 0, 0, nullptr, nullptr,
         GetModuleHandleW(nullptr), this);
     if (m_window == nullptr)
     {
@@ -227,7 +227,10 @@ HICON TrayIcon::RenderIcon() const
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
         graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        BYTE tone = m_darkTaskbar ? 0xFF : 0x1B;
+        bool isOnline = (m_state == TrayVisualState::Online);
+        BYTE tone = m_darkTaskbar
+            ? (isOnline ? 0xFF : 0xB8)
+            : (isOnline ? 0x1B : 0x5E);
         Gdiplus::Color color(255, tone, tone, tone);
         Gdiplus::Pen pen(color, std::max(1.6f, s / 16.0f));
         pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
@@ -241,7 +244,30 @@ HICON TrayIcon::RenderIcon() const
             graphics.DrawPath(&pen, &path);
             graphics.DrawLine(&pen, s * 0.5f, s * 0.66f, s * 0.5f, s * 0.79f);
             graphics.DrawLine(&pen, s * 0.31f, s * 0.83f, s * 0.69f, s * 0.83f);
-            if (m_state == TrayVisualState::Offline)
+
+            if (m_state == TrayVisualState::Online)
+            {
+                // 在线态：屏幕内部点亮左澎湃蓝（#1E6FFF / #26B8FF）+ 右小米活力橙（#FF6900）双色活力内芯
+                Gdiplus::RectF pill(s * 0.25f, s * 0.32f, s * 0.50f, s * 0.20f);
+                Gdiplus::GraphicsPath pillPath;
+                AddRoundedRect(pillPath, pill, pill.Height * 0.5f);
+
+                Gdiplus::LinearGradientBrush accentBrush(
+                    Gdiplus::PointF(pill.X, pill.Y + pill.Height * 0.5f),
+                    Gdiplus::PointF(pill.GetRight(), pill.Y + pill.Height * 0.5f),
+                    Gdiplus::Color(255, 0x26, 0xB8, 0xFF),
+                    Gdiplus::Color(255, 0xFF, 0x69, 0x00));
+                Gdiplus::Color stops[] = {
+                    Gdiplus::Color(255, 0x26, 0xB8, 0xFF),
+                    Gdiplus::Color(255, 0x1E, 0x6F, 0xFF),
+                    Gdiplus::Color(255, 0xFF, 0x69, 0x00),
+                    Gdiplus::Color(255, 0xFF, 0x95, 0x00),
+                };
+                Gdiplus::REAL positions[] = { 0.0f, 0.44f, 0.56f, 1.0f };
+                accentBrush.SetInterpolationColors(stops, positions, 4);
+                graphics.FillPath(&accentBrush, &pillPath);
+            }
+            else
             {
                 graphics.DrawLine(&pen, s * 0.19f, s * 0.84f, s * 0.84f, s * 0.19f);
             }

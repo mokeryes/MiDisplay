@@ -28,11 +28,13 @@ using XamlRectangle = winrt::Microsoft::UI::Xaml::Shapes::Rectangle;
 
 namespace
 {
-    // 截图/调试用：设置 MONITORSWITCH_NO_AUTO_HIDE=1 时，面板失活不自动收起
+    // 截图/调试用：设置 MIDISPLAY_NO_AUTO_HIDE=1（兼容 MONITORSWITCH_NO_AUTO_HIDE）时，面板失活不自动收起
     bool DebugNoAutoHide()
     {
         wchar_t value[8]{};
-        DWORD length = GetEnvironmentVariableW(L"MONITORSWITCH_NO_AUTO_HIDE", value, static_cast<DWORD>(std::size(value)));
+        DWORD length = GetEnvironmentVariableW(L"MIDISPLAY_NO_AUTO_HIDE", value, static_cast<DWORD>(std::size(value)));
+        if (length > 0 && value[0] == L'1') return true;
+        length = GetEnvironmentVariableW(L"MONITORSWITCH_NO_AUTO_HIDE", value, static_cast<DWORD>(std::size(value)));
         return length > 0 && value[0] == L'1';
     }
 
@@ -99,7 +101,7 @@ MainWindow::MainWindow(TrayProtocol::Snapshot const& state, SendCommand send)
     m_palette = Ui::Palette(m_dark);
 
     m_window = Window();
-    m_window.Title(L"MonitorSwitch");
+    m_window.Title(L"MiDisplay");
     m_appWindow = m_window.AppWindow();
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
     Log::Line(L"MainWindow: window created");

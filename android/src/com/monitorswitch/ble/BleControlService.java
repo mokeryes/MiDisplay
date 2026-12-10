@@ -143,7 +143,7 @@ public final class BleControlService extends Service {
         super.onCreate();
         bluetooth = getSystemService(BluetoothManager.class);
         monitor = new MonitorController(this);
-        thread = new HandlerThread("MonitorSwitch BLE");
+        thread = new HandlerThread("MiDisplay BLE");
         thread.start();
         worker = new Handler(thread.getLooper());
 
@@ -165,10 +165,10 @@ public final class BleControlService extends Service {
         if (!foreground) {
             NotificationManager notifications = getSystemService(NotificationManager.class);
             notifications.createNotificationChannel(new NotificationChannel(
-                    CHANNEL, "MonitorSwitch BLE", NotificationManager.IMPORTANCE_LOW));
+                    CHANNEL, "MiDisplay BLE", NotificationManager.IMPORTANCE_LOW));
             Notification notification = new Notification.Builder(this, CHANNEL)
                     .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                    .setContentTitle("MonitorSwitch BLE")
+                    .setContentTitle("MiDisplay BLE")
                     .setContentText("显示器蓝牙控制服务")
                     .setOngoing(true)
                     .build();

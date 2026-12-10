@@ -522,6 +522,43 @@ runTest("全新安装无配置返回空列表（触发引导），旧版单设�
     try expectEqual(Config.isOnboardingCompleted(in: legacyDefaults), true)
 }
 
+runTest("旧配置域 com.wuhan.monitorswitch 无损自动迁移至新域（显示器/Token/快捷键/偏好零丢失且不覆盖已有新值）") {
+    let oldSuite = "com.wuhan.monitorswitch.test.oldDomain.\(UUID().uuidString)"
+    let newSuite = "com.midisplay.app.test.newDomain.\(UUID().uuidString)"
+    let oldDefaults = UserDefaults(suiteName: oldSuite)!
+    let newDefaults = UserDefaults(suiteName: newSuite)!
+    defer {
+        oldDefaults.removePersistentDomain(forName: oldSuite)
+        newDefaults.removePersistentDomain(forName: newSuite)
+    }
+
+    let mon = MonitorProfile(
+        name: "书房主屏 160Hz",
+        bluetooth: BluetoothConfig(enabled: true, token: "98765432", deviceId: "AA11-BB22"),
+        adb: AdbConfig(enabled: true, address: "192.168.3.160:5555")
+    )
+    Config.saveMonitors([mon], to: oldDefaults)
+    Config.setOnboardingCompleted(true, in: oldDefaults)
+    oldDefaults.set(false, forKey: PermissionManager.captureVolumeKeysDefaultsKey)
+    oldDefaults.set(true, forKey: InputHotkeyStore.syncPanelKey)
+    oldDefaults.set("unrelated.value", forKey: "SomeOtherApp.key")
+
+    // 新域预先写入某键，验证迁移绝不覆盖新域已有值
+    newDefaults.set(false, forKey: InputHotkeyStore.syncPanelKey)
+
+    let didMigrate = Config.migrateLegacyDomainIfNeeded(to: newDefaults, from: oldDefaults, domainName: oldSuite)
+    try expectEqual(didMigrate, true)
+    try expectEqual(Config.loadMonitors(from: newDefaults), [mon])
+    try expectEqual(Config.isOnboardingCompleted(in: newDefaults), true)
+    try expectEqual(newDefaults.object(forKey: PermissionManager.captureVolumeKeysDefaultsKey) as? Bool, false)
+    try expectEqual(newDefaults.bool(forKey: InputHotkeyStore.syncPanelKey), false) // 保留新域已有值
+    try expect(newDefaults.object(forKey: "SomeOtherApp.key") == nil, "不迁入非 MonitorSwitch 前缀的无关键值")
+
+    // 幂等校验：再次调用不会重复迁移
+    let secondCall = Config.migrateLegacyDomainIfNeeded(to: newDefaults, from: oldDefaults, domainName: oldSuite)
+    try expectEqual(secondCall, false)
+}
+
 runTest("多显示器配置保存与读取往返一致") {
     let suite = "com.wuhan.monitorswitch.test.multi.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
@@ -722,13 +759,20 @@ runTest("无障碍服务列表合并：不重复添加，保留已有项，遇�
     try expect(BleProvisioner.mergedAccessibilityServices("com.monitorswitch.ble/com.monitorswitch.ble.KeepAliveAccessibilityService") == nil, "全名形式也算已启用")
     try expect(BleProvisioner.mergedAccessibilityServices("a.b/.C'; reboot") == nil, "可疑字符不拼进 shell")
 }
-runTest("一键配置链接：只接受 monitorswitch://provision 与 IPv4 地址") {
-    let ok = BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=192.168.3.160&name=%E4%B9%A6%E6%88%BF")!)
-    try expectEqual(ok?.address, "192.168.3.160:5555")
-    try expectEqual(ok?.name, "书房")
+runTest("一键配置链接：双兼容 midisplay://provision 与旧版 monitorswitch://provision 及 IPv4 校验") {
+    let newScheme = BleProvisioner.parseProvisionURL(URL(string: "midisplay://provision?adb=192.168.3.160&name=%E4%B9%A6%E6%88%BF")!)
+    try expectEqual(newScheme?.address, "192.168.3.160:5555")
+    try expectEqual(newScheme?.name, "书房")
+    try expectEqual(BleProvisioner.parseProvisionURL(URL(string: "MIDISPLAY://provision?adb=10.0.0.9:5556")!)?.address, "10.0.0.9:5556")
+
+    let legacyScheme = BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=192.168.3.160&name=%E4%B9%A6%E6%88%BF")!)
+    try expectEqual(legacyScheme?.address, "192.168.3.160:5555")
+    try expectEqual(legacyScheme?.name, "书房")
     try expectEqual(BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=10.0.0.8:5556")!)?.address, "10.0.0.8:5556")
-    try expect(BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=10.0.0.8")!)?.name == nil, "未提供名称")
+    try expect(BleProvisioner.parseProvisionURL(URL(string: "midisplay://provision?adb=10.0.0.8")!)?.name == nil, "未提供名称")
     for bad in [
+        "midisplay://provision", "midisplay://provision?adb=evil.example.com",
+        "midisplay://other?adb=1.2.3.4",
         "monitorswitch://provision", "monitorswitch://provision?adb=evil.example.com",
         "monitorswitch://provision?adb=192.168.3.160%3B%20reboot", "monitorswitch://provision?adb=999.1.1.1",
         "monitorswitch://provision?adb=1.2.3.4:99999", "monitorswitch://other?adb=1.2.3.4", "https://provision?adb=1.2.3.4",

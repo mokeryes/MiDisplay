@@ -26,7 +26,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         )
         newWindow.minSize = NSSize(width: 376, height: 480)
         newWindow.maxSize = NSSize(width: 430, height: 860)
-        newWindow.title = "MonitorSwitch"
+        newWindow.title = "MiDisplay"
         newWindow.titlebarAppearsTransparent = true
         newWindow.titleVisibility = .hidden
         newWindow.isMovableByWindowBackground = true
@@ -128,7 +128,7 @@ struct PanelContent: View {
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(p.titanium)
                     .lineLimit(1)
-                Text(state.selectedController?.profile.displayName ?? "MonitorSwitch")
+                Text(state.selectedController?.profile.displayName ?? "MiDisplay")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
@@ -302,7 +302,7 @@ struct PanelContent: View {
     private var quietFooter: some View {
         let p = palette
         return HStack {
-            Text("MonitorSwitch")
+            Text("MiDisplay")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(p.titanium2)
             Spacer()
@@ -315,7 +315,7 @@ struct PanelContent: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .contentShape(Capsule())
-            .help("退出 MonitorSwitch（⌘Q）")
+            .help("退出 MiDisplay（⌘Q）")
         }
         .padding(.horizontal, 4)
         .padding(.top, 2)

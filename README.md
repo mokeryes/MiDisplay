@@ -1,11 +1,11 @@
-# MonitorSwitch
+# MiDisplay
 
 **简体中文** | [English](README.en.md)
 
-在电脑上直接控制 **Redmi 显示器 G Pro 27U**（2025 / 2026 款）：切换信号源、调节背光与音量、快捷切换画面模式与控光，告别显示器背后的按键和遥控器。
+在电脑上直接控制 **Redmi 显示器 G Pro 27U**（2025 / 2026 款）：切换信号源、实时步进调节背光与音量、快捷切换画面模式与控光，告别显示器背后的按键和遥控器。
 
 <p align="center">
-  <img src="screenshot-macos.png" alt="MonitorSwitch 控制面板" width="400">
+  <img src="screenshot-macos.png" alt="MiDisplay 控制面板" width="400">
 </p>
 
 ## 开始使用
@@ -18,23 +18,23 @@
 
 ### 2. 下载并安装软件
 
-1. 前往 [Releases 页面](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载最新版 `MonitorSwitch-*-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端服务包，无需安装任何命令行工具）。
+1. 前往 [Releases 页面](https://github.com/mokeryes/MiDisplay/releases) 下载最新版 `MiDisplay-*-macOS.zip`，解压后把 `MiDisplay.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端服务包，无需安装任何命令行工具；老用户从旧版升级时配置自动无损迁移）。
 2. 如果首次打开提示「无法验证开发者」，到 **系统设置 → 隐私与安全性** 页面底部点击 **「仍要打开」**。
 
 <details>
 <summary>Windows 用户点此查看安装方式</summary>
 
 1. 如需使用无线 ADB 或一键配置蓝牙，先安装 `adb`（在终端运行 `winget install Google.PlatformTools`，或下载解压 [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)）。
-2. 前往 [Releases 页面](https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases) 下载并运行 `MonitorSwitch-*-Windows-x64-Setup.exe`。
+2. 前往 [Releases 页面](https://github.com/mokeryes/MiDisplay/releases) 下载并运行 `MiDisplay-*-Windows-x64-Setup.exe`。
 3. 打开软件设置，可通过无线 ADB 或蓝牙（BLE）连接显示器；首次通过 ADB 连接时在显示器弹窗选择 **「始终允许」**。
 
 </details>
 
 ### 3. 通过 ADB 设置显示器
 
-1. 首次启动的引导页会自动扫描局域网内的显示器，点击识别出的 **显示器 IP**（或手动填入 IP）。
+1. 首次启动会自动统一引导授权「本地网络」「蓝牙」「辅助功能」权限，并在引导页自动扫描局域网内的显示器，点击识别出的 **显示器 IP**（或手动填入 IP）。
 2. 点击 **「通过 ADB 一键启用蓝牙」**。
-3. 显示器屏幕弹出授权提示时，用遥控器选择 **「始终允许」**；Mac 弹出「本地网络」和「蓝牙」权限请求时，均点击 **「允许」**。
+3. 显示器屏幕弹出授权提示时，用遥控器选择 **「始终允许」**；Mac 弹出权限请求时点击 **「允许」**。
 4. 自动配对并保存成功后，点击 **「完成设置」** 即可开始使用。
 
 设置完成后，日常会自动通过蓝牙低延迟控制显示器，显示器此后关闭 Wi-Fi 也能正常使用。
@@ -45,8 +45,8 @@
 完成第 1 步后，把下面这段话发给 Claude Code、Codex 等 AI 助手即可：
 
 ```text
-请按照 https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
-帮我安装并配置 MonitorSwitch。我的显示器 IP 是 <显示器 IP>。
+请按照 https://github.com/mokeryes/MiDisplay/blob/main/docs/AGENT-SETUP.md
+帮我安装并配置 MiDisplay。我的显示器 IP 是 <显示器 IP>。
 ```
 
 </details>
@@ -55,11 +55,11 @@
 
 | 想做的事 | 操作方式 |
 |---|---|
-| 打开控制面板 | 点击顶部菜单栏（Windows 为右下角托盘）的 MonitorSwitch 图标 |
+| 打开控制面板 | 点击顶部菜单栏（Windows 为右下角托盘）的 MiDisplay 图标 |
 | 切换信号源（支持双屏同步） | 点击 `DP` / `HDMI 1` / `HDMI 2` / `USB-C`（多台显示器时可开启右上角「多屏同步」） |
-| 调节背光与音量 | 拖动对应滑块，点击喇叭图标可静音 |
+| 实时步进调光与音量控制 | 拖动滑块或直接按键盘亮度/音量键实现零卡顿实时步进调光，点击喇叭图标可静音 |
 | 切换画面模式与控光 | 展开面板中的「画面与控光」，一键切换标准 / 游戏 / 电影模式与控光档位 |
-| 键盘按键接管与全局切源热键 | 进入「设置 → 通用与快捷键」开启亮度/音量键接管、录制全局切源快捷键或开启开机自启 |
+| 键盘按键接管与全局切源热键 | 首次启动默认开启按键接管；可在「设置 → 通用与快捷键」调整、录制全局切源快捷键或开启开机自启 |
 | 单独关闭或开启某块屏幕 | 使用面板下方的「屏幕开关」（macOS） |
 | 添加与识别多台显示器 | 在「设置 → 显示器」点击 `+` 添加，点击「识别屏幕」可快速区分左右物理屏幕 |
 

@@ -1,6 +1,6 @@
 # Agent setup runbook
 
-Instructions for an AI coding agent (or a script) setting up MonitorSwitch on a user's Mac. The goal: the user ends up controlling their Redmi G Pro 27U over Bluetooth, having only clicked a few permission prompts.
+Instructions for an AI coding agent (or a script) setting up MiDisplay on a user's Mac. The goal: the user ends up controlling their Redmi G Pro 27U over Bluetooth, having only clicked a few permission prompts.
 
 ## What only the user can do
 
@@ -8,7 +8,7 @@ Ask for these up front. You cannot do them.
 
 1. On the monitor: **Settings → Account & Security → ADB debugging** (设置 → 账号与安全 → ADB 调试) must be set to Allow, and the monitor must be on the same LAN as the Mac. *(If ADB debugging is not listed yet, first go to **Settings → About** / 设置 → 关于 and press OK 5–7 times on **Product Model** / 产品型号 to unlock Developer Mode.)*
 2. On the monitor: choose **Always allow** (始终允许) when the ADB authorization dialog appears on first connect.
-3. On the Mac: allow the Bluetooth and Local Network prompts for MonitorSwitch, and confirm the "enable Bluetooth" dialog you trigger in step 3.
+3. On the Mac: allow the Bluetooth and Local Network prompts for MiDisplay, and confirm the "enable Bluetooth" dialog you trigger in step 3.
 
 You also need the monitor's IP address. Ask the user (it is shown in the monitor's network settings) unless `adb devices` already lists it.
 
@@ -16,13 +16,13 @@ You also need the monitor's IP address. Ask the user (it is shown in the monitor
 
 ### 1. Install the app (adb is pre-bundled)
 
-Download `MonitorSwitch-*-macOS.zip` from the project's Releases page, verify it against the published `SHA256SUMS` file, unzip, and move `MonitorSwitch.app` to `/Applications`. Then launch it once:
+Download `MiDisplay-*-macOS.zip` from the project's Releases page, verify it against the published `SHA256SUMS` file, unzip, and move `MiDisplay.app` to `/Applications`. Then launch it once:
 
 ```bash
-open -a MonitorSwitch
+open -a MiDisplay
 ```
 
-The release build bundles `adb` at `/Applications/MonitorSwitch.app/Contents/Resources/adb` (you can use `ADB="${ADB:-$(command -v adb || echo /Applications/MonitorSwitch.app/Contents/Resources/adb)}"` in steps 2 and 4 without installing Homebrew packages).
+The release build bundles `adb` at `/Applications/MiDisplay.app/Contents/Resources/adb` (you can use `ADB="${ADB:-$(command -v adb || echo /Applications/MiDisplay.app/Contents/Resources/adb)}"` in steps 2 and 4 without installing Homebrew packages).
 
 The release build is not notarized. If macOS blocks the first launch, tell the user to allow it in System Settings → Privacy & Security.
 
@@ -43,8 +43,10 @@ adb -s <MONITOR_IP>:5555 get-state     # expect: device
 ### 3. Trigger one-click Bluetooth setup
 
 ```bash
-open "monitorswitch://provision?adb=<MONITOR_IP>&name=<URL-ENCODED NAME>"
+open "midisplay://provision?adb=<MONITOR_IP>&name=<URL-ENCODED NAME>"
 ```
+
+(`monitorswitch://provision?...` is also accepted for backward compatibility.)
 
 `name` is optional. The app shows a confirmation dialog; the user must click **启用蓝牙** (Enable Bluetooth). The app then, over ADB:
 
@@ -59,7 +61,7 @@ Repeat this step for each additional monitor.
 
 ### 4. Verify
 
-Ask the user whether the MonitorSwitch panel shows the monitor as connected over Bluetooth (蓝牙). On the monitor side you can check that the service is running:
+Ask the user whether the MiDisplay panel shows the monitor as connected over Bluetooth (蓝牙). On the monitor side you can check that the service is running:
 
 ```bash
 adb -s <MONITOR_IP>:5555 shell dumpsys activity services com.monitorswitch.ble | grep BleControlService
@@ -74,11 +76,11 @@ Once Bluetooth works, ADB is only a standby channel. The user may leave it on, o
 | APK not bundled (未内置显示器端 APK) | The app was built from source without the APK. Use a release build, or run `./android/build-apk.sh` then `./build.sh`. |
 | adb not found (未找到 adb) | Redo step 1, then retry step 3. |
 | Different signature (不同签名) | An APK signed with another key is installed. With the user's consent run `adb -s <MONITOR_IP>:5555 uninstall com.monitorswitch.ble`, then retry step 3. This resets that monitor's token and device ID. |
-| Service did not start (蓝牙服务未能启动) | Ask the user to open "MonitorSwitch BLE" once on the monitor, then retry step 3. |
+| Service did not start (蓝牙服务未能启动) | Ask the user to open "MiDisplay BLE" once on the monitor, then retry step 3. |
 
 ## Do not
 
-- Do not edit MonitorSwitch's preferences (`defaults write com.wuhan.monitorswitch …`) to add monitors. Use the URL in step 3.
+- Do not edit MiDisplay's preferences (`defaults write com.midisplay.app …`) to add monitors. Use the URL in step 3.
 - Do not uninstall the monitor-side APK, change its token, or switch the monitor's input without the user asking.
 - Do not send the monitor's token, device ID or IP address to any external service.
 

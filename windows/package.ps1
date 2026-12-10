@@ -18,7 +18,7 @@ $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $localPrograms = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'
 
-if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'MonitorSwitch.exe'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplay.exe'))) {
     throw 'Build Release x64 with windows/build.ps1 before packaging.'
 }
 
@@ -67,7 +67,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination $stageDir
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $stageDir 'README-Windows.md')
 
 foreach ($required in @(
-    'MonitorSwitch.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
+    'MiDisplay.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
     'MtkDirectTool.jar', 'VolDirectTool.jar', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) {
@@ -75,7 +75,7 @@ foreach ($required in @(
     }
 }
 
-$zipPath = Join-Path $outputDir "MonitorSwitch-$Version-Windows-x64.zip"
+$zipPath = Join-Path $outputDir "MiDisplay-$Version-Windows-x64.zip"
 # Compress-Archive skips hidden files, so use ZipFile to preserve every runtime resource.
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath }
 [IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
@@ -87,11 +87,11 @@ $compilerArgs = @(
 & $IsccPath @compilerArgs
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
 
-$setupPath = Join-Path $outputDir "MonitorSwitch-$Version-Windows-x64-Setup.exe"
+$setupPath = Join-Path $outputDir "MiDisplay-$Version-Windows-x64-Setup.exe"
 if (-not (Test-Path -LiteralPath $setupPath)) { throw 'The installer was not created.' }
 $hashLines = foreach ($path in @($setupPath, $zipPath)) {
     $hash = Get-FileHash -LiteralPath $path -Algorithm SHA256
     '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), [IO.Path]::GetFileName($path)
 }
-$hashLines | Set-Content -LiteralPath (Join-Path $outputDir "MonitorSwitch-$Version-Windows-x64-SHA256SUMS.txt") -Encoding utf8
+$hashLines | Set-Content -LiteralPath (Join-Path $outputDir "MiDisplay-$Version-Windows-x64-SHA256SUMS.txt") -Encoding utf8
 Get-Item -LiteralPath $setupPath, $zipPath | Select-Object Name, Length

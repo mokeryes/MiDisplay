@@ -89,13 +89,13 @@ if [[ ! -f "$keystore" ]]; then
     fi
     keytool -genkeypair -storetype JKS -keystore "$work/monitorswitch.jks" \
         -storepass "$ks_pass" -keypass "$key_pass" -alias "$ks_alias" \
-        -dname 'CN=MonitorSwitch BLE' -keyalg RSA -keysize 2048 -validity 10000
+        -dname 'CN=MiDisplay BLE' -keyalg RSA -keysize 2048 -validity 10000
     # Keep the same signing key across rebuilds, including concurrent invocations.
     ln "$work/monitorswitch.jks" "$keystore" 2>/dev/null || [[ -f "$keystore" ]]
 fi
 "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$ks_alias" \
-    --ks-pass "pass:$ks_pass" --key-pass "pass:$key_pass" --out "$work/MonitorSwitchBLE.apk" "$work/aligned.apk"
-"$tools/apksigner" verify --verbose "$work/MonitorSwitchBLE.apk"
-chmod 644 "$work/MonitorSwitchBLE.apk"
-mv "$work/MonitorSwitchBLE.apk" build/MonitorSwitchBLE.apk
-echo "构建完成：$PWD/build/MonitorSwitchBLE.apk"
+    --ks-pass "pass:$ks_pass" --key-pass "pass:$key_pass" --out "$work/MiDisplayBLE.apk" "$work/aligned.apk"
+"$tools/apksigner" verify --verbose "$work/MiDisplayBLE.apk"
+chmod 644 "$work/MiDisplayBLE.apk"
+mv "$work/MiDisplayBLE.apk" build/MiDisplayBLE.apk
+echo "构建完成：$PWD/build/MiDisplayBLE.apk"

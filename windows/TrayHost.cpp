@@ -82,9 +82,10 @@ namespace
             state->Refresh();
             Log::Line(L"tray installed");
 
-            if (PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE")) Show(View::Panel);
-            if (PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS")) Show(View::Settings);
-            if (PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD", L'2'))
+            if (PreviewEnabled(L"MIDISPLAY_NO_AUTO_HIDE") || PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE")) Show(View::Panel);
+            if (PreviewEnabled(L"MIDISPLAY_PREVIEW_SETTINGS") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS")) Show(View::Settings);
+            if (PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD") || PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD", L'2')
+                || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD", L'2'))
                 Show(View::PreviewHud);
 
             MSG msg{};
@@ -336,7 +337,7 @@ namespace
 
 int RunTray()
 {
-    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\MonitorSwitch.Tray.SingleInstance");
+    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\MiDisplay.Tray.SingleInstance");
     if (!instance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {

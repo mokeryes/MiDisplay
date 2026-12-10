@@ -1,8 +1,8 @@
 #!/bin/zsh
-# 构建 MonitorSwitch.app（默认通用二进制；ARCHS=arm64 ./build.sh 可只构建单一架构）
+# 构建 MiDisplay.app（默认通用二进制；ARCHS=arm64 ./build.sh 可只构建单一架构）
 # 签名策略（优先级从高到低）：
-#   1. 环境变量 CODESIGN_IDENTITY 指定证书（如 CODESIGN_IDENTITY="MonitorSwitch Dev" ./build.sh）
-#   2. 自动探测本机钥匙串中名为 "MonitorSwitch Dev" 的自签名代码签名证书（重编译安装不掉辅助功能权限）
+#   1. 环境变量 CODESIGN_IDENTITY 指定证书（如 CODESIGN_IDENTITY="MiDisplay Dev" ./build.sh）
+#   2. 自动探测本机钥匙串中名为 "MiDisplay Dev"（兼容旧 "MonitorSwitch Dev"）的自签名代码签名证书
 #   3. 回退为 ad-hoc 签名（-）
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,7 +13,7 @@ if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
   exit 1
 fi
 
-APP=build/MonitorSwitch.app
+APP=build/MiDisplay.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
@@ -38,20 +38,20 @@ for arch in "${ARCHS[@]}"; do
     -target "${arch}-apple-macos13.0" \
     macos/Sources/Core/*.swift \
     macos/Sources/App/*.swift \
-    -o "$SLICE_DIR/MonitorSwitch-$arch"
-  SLICES+=("$SLICE_DIR/MonitorSwitch-$arch")
+    -o "$SLICE_DIR/MiDisplay-$arch"
+  SLICES+=("$SLICE_DIR/MiDisplay-$arch")
 done
-lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/MonitorSwitch"
+lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/MiDisplay"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>MonitorSwitch</string>
-    <key>CFBundleDisplayName</key><string>MonitorSwitch</string>
-    <key>CFBundleIdentifier</key><string>com.wuhan.monitorswitch</string>
-    <key>CFBundleExecutable</key><string>MonitorSwitch</string>
+    <key>CFBundleName</key><string>MiDisplay</string>
+    <key>CFBundleDisplayName</key><string>MiDisplay</string>
+    <key>CFBundleIdentifier</key><string>com.midisplay.app</string>
+    <key>CFBundleExecutable</key><string>MiDisplay</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -63,8 +63,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
-            <key>CFBundleURLName</key><string>com.wuhan.monitorswitch</string>
-            <key>CFBundleURLSchemes</key><array><string>monitorswitch</string></array>
+            <key>CFBundleURLName</key><string>com.midisplay.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>midisplay</string>
+                <string>monitorswitch</string>
+            </array>
         </dict>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key><string>通过蓝牙连接 Redmi G Pro 27U 并控制显示器。</string>
@@ -94,11 +98,14 @@ for jar in MtkDirectTool VolDirectTool; do
 done
 
 # 显示器端蓝牙 APK：有构建产物时一并内置，供「通过 ADB 一键启用蓝牙」直接安装
-if [ -f android/build/MonitorSwitchBLE.apk ]; then
+if [ -f android/build/MiDisplayBLE.apk ]; then
   mkdir -p "$APP/Contents/Resources"
-  cp android/build/MonitorSwitchBLE.apk "$APP/Contents/Resources/MonitorSwitchBLE.apk"
+  cp android/build/MiDisplayBLE.apk "$APP/Contents/Resources/MiDisplayBLE.apk"
+elif [ -f android/build/MonitorSwitchBLE.apk ]; then
+  mkdir -p "$APP/Contents/Resources"
+  cp android/build/MonitorSwitchBLE.apk "$APP/Contents/Resources/MiDisplayBLE.apk"
 else
-  echo "⚠️ 未找到 android/build/MonitorSwitchBLE.apk，本次构建不含一键蓝牙配置所需的 APK（先运行 ./android/build-apk.sh 即可内置）"
+  echo "⚠️ 未找到 android/build/MiDisplayBLE.apk，本次构建不含一键蓝牙配置所需的 APK（先运行 ./android/build-apk.sh 即可内置）"
 fi
 
 # 内置 adb 二进制（消灭用户终端安装门槛；SKIP_BUNDLED_ADB=1 可显式跳过）
@@ -134,7 +141,9 @@ fi
 
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MonitorSwitch Dev"'; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MiDisplay Dev"'; then
+    SIGN_IDENTITY="MiDisplay Dev"
+  elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MonitorSwitch Dev"'; then
     SIGN_IDENTITY="MonitorSwitch Dev"
   else
     SIGN_IDENTITY="-"

@@ -16,8 +16,8 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 
     var windowTitle: String {
         switch self {
-        case .monitors: return "MonitorSwitch — 显示器"
-        case .general: return "MonitorSwitch — 通用与快捷键"
+        case .monitors: return "MiDisplay — 显示器"
+        case .general: return "MiDisplay — 通用与快捷键"
         }
     }
 }
@@ -470,7 +470,7 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 8) {
-                        TextField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $draftBleToken)
+                        TextField("配对 Token（见显示器端 MiDisplay BLE 状态页）", text: $draftBleToken)
                             .autocorrectionDisabled()
                             .textFieldStyle(.roundedBorder)
                         if let controller = editingController, controller.profile.hasBluetooth {
@@ -891,7 +891,7 @@ struct SettingsView: View {
                         if state.launchAtLoginStatus.requiresApproval {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label(
-                                    "系统需要确认登录项权限：你曾在系统设置中手动关闭过自启，请在「系统设置 → 通用 → 登录项」中重新允许 MonitorSwitch。",
+                                    "系统需要确认登录项权限：你曾在系统设置中手动关闭过自启，请在「系统设置 → 通用 → 登录项」中重新允许 MiDisplay。",
                                     systemImage: "exclamationmark.triangle.fill"
                                 )
                                 .font(.system(size: 12))
@@ -1409,7 +1409,7 @@ struct SettingsView: View {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
-                                Text("关于与更新")
+                                Text("关于 MiDisplay")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(p.ink)
 

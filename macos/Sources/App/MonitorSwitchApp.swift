@@ -1,4 +1,4 @@
-// MonitorSwitch — Redmi G Pro 27U 多显示器控制工具（菜单栏 + Dock）
+// MiDisplay — Redmi G Pro 27U 多显示器控制工具（菜单栏 + Dock）
 // 原理与命令提取自 YiHoooong/Mimonitor_Toolbox（MIT）：
 //   切源: am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY
 //         -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input <ID> -f 0x10000000
@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminationSignalSources: [DispatchSourceSignal] = []
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        // monitorswitch:// 链接（脚本或 AI 助手触发一键配置）。菜单栏应用没有 WindowGroup，直接接管 URL 事件。
+        // midisplay:// / monitorswitch:// 链接（脚本或 AI 助手触发一键配置）。菜单栏应用没有 WindowGroup，直接接管 URL 事件。
         NSAppleEventManager.shared().setEventHandler(
             self,
             andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
@@ -82,8 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appMenuItem = NSMenuItem()
             mainMenu.addItem(appMenuItem)
         }
-        let appMenu = NSMenu(title: "MonitorSwitch")
-        appMenu.addItem(withTitle: "关于 MonitorSwitch", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let appMenu = NSMenu(title: "MiDisplay")
+        appMenu.addItem(withTitle: "关于 MiDisplay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
 
         let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettingsCommand), keyEquivalent: ",")
@@ -95,13 +95,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(refreshItem)
 
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏 MonitorSwitch", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏 MiDisplay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(hideOthers)
         appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 MonitorSwitch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 MiDisplay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         // 编辑菜单：保证文本框内 ⌘C / ⌘V / ⌘X / ⌘A 正常工作
@@ -146,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct MonitorSwitchApp: App {
+struct MiDisplayApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var state = AppState()
 
@@ -154,7 +154,12 @@ struct MonitorSwitchApp: App {
         MenuBarExtra {
             PanelContent(state: state)
         } label: {
-            Image(nsImage: MenuBarIcon.image(for: state.menuBarVisualState))
+            Image(
+                nsImage: MenuBarIcon.image(
+                    for: state.menuBarVisualState,
+                    isPortrait: state.selectedMonitorIsPortrait
+                )
+            )
         }
         .menuBarExtraStyle(.window)
     }

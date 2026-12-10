@@ -64,7 +64,7 @@ final class MonitorController: ObservableObject, Identifiable {
     private var refreshTimer: Timer?
     private var lastAdbProbeAt = Date.distantPast
 
-    private let volumeLog = Logger(subsystem: "com.wuhan.monitorswitch", category: "volume")
+    private let volumeLog = Logger(subsystem: "com.midisplay.app", category: "volume")
 
     init(profile: MonitorProfile, bleManager: BleManager) {
         self.id = profile.id
@@ -240,7 +240,7 @@ final class MonitorController: ObservableObject, Identifiable {
     private func setupAdbVolumeQueue(address: String) {
         let queue = VolumeSyncQueue(
             backend: .adb(address: address),
-            workerQueue: DispatchQueue(label: "monitorswitch.volume.adb.\(id.uuidString)", qos: .userInitiated)
+            workerQueue: DispatchQueue(label: "midisplay.volume.adb.\(id.uuidString)", qos: .userInitiated)
         )
         queue.onDispatch = { [volumeLog, name = profile.displayName] target in
             volumeLog.info("[\(name, privacy: .public)] ADB 下发目标音量 → \(target, privacy: .public)")
