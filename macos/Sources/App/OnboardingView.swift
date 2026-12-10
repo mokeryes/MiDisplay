@@ -44,6 +44,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         boundState?.stopBleDiscovery()
+        boundState?.setOnboardingVisible(false)
         Config.onboardingCompleted = true
         boundState?.applyDockPolicy()
     }
@@ -122,6 +123,8 @@ struct OnboardingView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 28)
                         .padding(.bottom, 6)
+
+                        permissionsReadinessCard
 
                         AirCard(padding: 14) {
                             VStack(alignment: .leading, spacing: 6) {
@@ -335,6 +338,7 @@ struct OnboardingView: View {
         }
         .frame(width: 520, height: 630)
         .onAppear {
+            state.setOnboardingVisible(true)
             state.refreshAdbDevices()
             state.scanLanForAdbMonitors()
             autoFillUnconfiguredDiscoveredAdbIfNeeded()
@@ -346,8 +350,133 @@ struct OnboardingView: View {
             autoFillUnconfiguredDiscoveredAdbIfNeeded()
         }
         .onDisappear {
+            state.setOnboardingVisible(false)
             state.stopBleDiscovery()
         }
+    }
+
+    // MARK: - 顶部系统权限就绪状态栏（Air 白卡 + 翡翠绿/琥珀红圆点 + 墨黑胶囊）
+
+    @ViewBuilder
+    private var permissionsReadinessCard: some View {
+        let p = palette
+        let snapshot = state.permissionSnapshot
+        if snapshot.allGranted {
+            AirCard(padding: 11) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(p.jade)
+                        .frame(width: 7, height: 7)
+                    Text("✓ 本地网络、蓝牙与辅助功能权限已全部就绪")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                }
+            }
+        } else {
+            AirCard(padding: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("系统权限就绪")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        Spacer()
+                        Text("\(snapshot.grantedCount)/3 已就绪")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                    }
+
+                    Rectangle().fill(p.hairline).frame(height: 0.5)
+
+                    VStack(spacing: 8) {
+                        permissionStatusRow(
+                            title: "本地网络",
+                            subtitle: "用于自动发现显示器与 ADB 配对",
+                            statusText: localNetworkStatusLabel(snapshot.localNetwork),
+                            isGranted: snapshot.localNetwork == .granted,
+                            isBlocked: snapshot.localNetwork == .blocked,
+                            action: { state.openLocalNetworkSettings() }
+                        )
+
+                        permissionStatusRow(
+                            title: "蓝牙",
+                            subtitle: "用于日常低延迟断网控制",
+                            statusText: bluetoothStatusLabel(snapshot.bluetooth),
+                            isGranted: snapshot.bluetooth == .allowed,
+                            isBlocked: snapshot.bluetooth == .denied || snapshot.bluetooth == .restricted,
+                            action: { state.openBluetoothSettings() }
+                        )
+
+                        permissionStatusRow(
+                            title: "辅助功能",
+                            subtitle: "用于键盘亮度/音量键跟随鼠标屏幕",
+                            statusText: snapshot.accessibility ? "已授权" : "未授权",
+                            isGranted: snapshot.accessibility,
+                            isBlocked: !snapshot.accessibility,
+                            action: { state.openAccessibilitySettings() }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func localNetworkStatusLabel(_ status: LocalNetworkPermissionStatus) -> String {
+        switch status {
+        case .granted: return "已就绪"
+        case .checking: return "待授权"
+        case .blocked: return "未授权"
+        }
+    }
+
+    private func bluetoothStatusLabel(_ status: BleAuthorizationStatus) -> String {
+        switch status {
+        case .allowed: return "已授权"
+        case .notDetermined: return "待授权"
+        case .denied, .restricted: return "未授权"
+        }
+    }
+
+    @ViewBuilder
+    private func permissionStatusRow(
+        title: String,
+        subtitle: String,
+        statusText: String,
+        isGranted: Bool,
+        isBlocked: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let p = palette
+        HStack(spacing: 10) {
+            Circle()
+                .fill(isGranted ? p.jade : (isBlocked ? p.ember : p.titanium2))
+                .frame(width: 7, height: 7)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    Text(statusText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isGranted ? p.jade : (isBlocked ? p.ember : p.titanium))
+                }
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.titanium)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if !isGranted {
+                Button("打开设置", action: action)
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(p.tile, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
     }
 
     private func autoFillUnconfiguredDiscoveredAdbIfNeeded() {
