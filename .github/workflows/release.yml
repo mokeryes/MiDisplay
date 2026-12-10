@@ -83,7 +83,7 @@ jobs:
   release:
     needs: [build-apk]
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,9 +165,9 @@ jobs:
           body: |
             ## 快速开始（macOS · 蓝牙模式）
 
-            1. 在显示器上打开 **设置 → 账号与安全 → ADB 调试**，并确保显示器与 Mac 在同一局域网。
+            1. 用显示器遥控器进入 **设置 → 关于**，连按 **产品型号** 5～7 次开启开发者模式，再进入 **设置 → 账号与安全** 打开 **ADB 调试**（确保显示器与 Mac 在同一局域网）。
             2. 下载 `MonitorSwitch-${{ env.VERSION }}-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端 APK，无需使用终端安装命令行工具，开箱即用）。
-            3. 在引导中填入显示器的 IP 地址，点击「通过 ADB 一键启用蓝牙」；显示器弹出授权提示时选择「始终允许」。
+            3. 引导页会自动扫描局域网内的显示器 IP，点选后点击 **「通过 ADB 一键启用蓝牙」**；显示器弹出授权提示时选择「始终允许」，即自动完成配对与保存。
 
             应用会自动在显示器上安装蓝牙服务并完成配对，之后显示器可以关闭 Wi-Fi 使用。
 

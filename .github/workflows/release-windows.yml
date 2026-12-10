@@ -118,7 +118,7 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            Windows x64：下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 安装；或下载 ZIP 解压运行。
+            ## Windows（x64）
 
-            安装包包含 Windows App SDK 和 Visual C++ 运行库，按当前用户安装，无需管理员权限。
-            仍需单独安装 Android platform-tools（ADB），并在显示器开启网络 ADB 调试。
+            - 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 安装（当前用户安装，无需管理员权限），或下载便携版 `MonitorSwitch-*-Windows-x64.zip` 解压运行（均内置 Windows App SDK 与 Visual C++ 运行库）。
+            - 支持 **蓝牙（BLE）断网通道**、**无线 ADB 通道** 与 **多显示器切换**（使用无线 ADB 或通过 ADB 一键配对蓝牙时需安装 Android platform-tools `adb`）。
