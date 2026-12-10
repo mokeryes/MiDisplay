@@ -172,6 +172,8 @@ namespace
         }
     }
 }
+int RunBleAndConfigTests(bool verbose);
+
 int main()
 {
     try
@@ -180,7 +182,8 @@ int main()
         TestAcceleration();
         TestHookLifecycle();
         TestQueue();
-        std::cout << "Volume key policy, acceleration and sync queue tests passed.\n";
+        RunBleAndConfigTests(false);
+        std::cout << "Volume key policy, acceleration, sync queue, BLE protocol and config tests passed.\n";
     }
     catch (std::exception const& error)
     {

@@ -1,0 +1,422 @@
+#include "../BleProtocol.h"
+
+#include <cstdint>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+    struct TestRunner
+    {
+        int passed{ 0 };
+        bool verbose{ true };
+
+        void Check(bool condition, std::string const& message)
+        {
+            if (!condition)
+            {
+                throw std::runtime_error(message);
+            }
+        }
+
+        template <typename Fn>
+        void Case(char const* name, Fn&& fn)
+        {
+            fn();
+            ++passed;
+            if (verbose)
+            {
+                std::cout << "  [PASS] " << name << '\n';
+            }
+        }
+    };
+
+    void TestUuidsAndDeviceShortId(TestRunner& t)
+    {
+        t.Case("Service / Command / State Notify UUID 常量与小端广播字节", [&] {
+            t.Check(BleProtocol::kServiceUuid == "7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00", "Service UUID");
+            t.Check(BleProtocol::kCommandWriteUuid == "7E3A0002-9B4C-4F12-A8D5-6C1E2B3A4D00", "Command UUID");
+            t.Check(BleProtocol::kStateNotifyUuid == "7E3A0003-9B4C-4F12-A8D5-6C1E2B3A4D00", "State Notify UUID");
+            t.Check(BleProtocol::kServiceUuidWireLe.front() == 0x00 && BleProtocol::kServiceUuidWireLe.back() == 0x7E,
+                "128-bit UUID little-endian wire order");
+        });
+
+        t.Case("8 位十六进制设备短 ID 规范化、格式化与 4 字节解码", [&] {
+            t.Check(BleProtocol::NormalizeDeviceId("a3f9-1c02") == "A3F91C02", "Normalize hyphenated ID");
+            t.Check(BleProtocol::NormalizeDeviceId(" 00ab:cdEF \n") == "00ABCDEF", "Normalize colon/whitespace ID");
+            t.Check(!BleProtocol::NormalizeDeviceId("short").has_value(), "Reject short ID");
+            t.Check(!BleProtocol::NormalizeDeviceId("A3F91C02FF").has_value(), "Reject oversized ID");
+            t.Check(!BleProtocol::NormalizeDeviceId("ZZZZ1234").has_value(), "Reject non-hex ID");
+            t.Check(BleProtocol::FormatDeviceId("a3f91c02") == "A3F9-1C02", "Format 8-hex ID");
+
+            std::vector<uint8_t> raw4 = { 0xA3, 0xF9, 0x1C, 0x02 };
+            t.Check(BleProtocol::DecodeDeviceId(raw4) == "A3F91C02", "Decode 4-byte device ID");
+            std::vector<uint8_t> raw2 = { 0x01, 0x02 };
+            t.Check(!BleProtocol::DecodeDeviceId(raw2).has_value(), "Reject non-4-byte device ID");
+        });
+
+        t.Case("BLE 广播 AD Section ServiceUUID 识别与 ScanResponse 0x21 短 ID 提取", [&] {
+            std::vector<uint8_t> uuidList(BleProtocol::kServiceUuidWireLe.begin(), BleProtocol::kServiceUuidWireLe.end());
+            t.Check(BleProtocol::AdSectionContainsMonitorService(
+                BleProtocol::kAdTypeCompleteUuids128, uuidList.data(), uuidList.size()),
+                "Detect complete 128-bit service UUID list");
+
+            std::vector<uint8_t> serviceData20 = uuidList;
+            serviceData20.push_back(0xCB);
+            serviceData20.push_back(0x4E);
+            serviceData20.push_back(0x64);
+            serviceData20.push_back(0xFF);
+
+            t.Check(BleProtocol::AdSectionContainsMonitorService(
+                BleProtocol::kAdTypeServiceData128, serviceData20.data(), serviceData20.size()),
+                "Detect monitor service in 0x21 Service Data");
+            t.Check(BleProtocol::ExtractDeviceIdFromAdSection(
+                BleProtocol::kAdTypeServiceData128, serviceData20.data(), serviceData20.size()) == "CB4E64FF",
+                "Extract 8-char deviceId from 0x21 Service Data");
+
+            // 不同 Service UUID 的 0x21 数据应被忽略
+            auto wrongUuid = serviceData20;
+            wrongUuid[15] = 0x00;
+            t.Check(!BleProtocol::ExtractDeviceIdFromAdSection(
+                BleProtocol::kAdTypeServiceData128, wrongUuid.data(), wrongUuid.size()).has_value(),
+                "Ignore unrelated 128-bit Service Data");
+
+            // 厂商数据扩展兼容同样可解析
+            t.Check(BleProtocol::ExtractDeviceIdFromAdSection(
+                BleProtocol::kAdTypeManufacturerData, serviceData20.data(), serviceData20.size()) == "CB4E64FF",
+                "Extract deviceId from 20-byte manufacturer payload");
+        });
+
+        t.Case("蓝牙地址编解码与主广播包/扫描响应包无损合并", [&] {
+            auto parsed = BleProtocol::ParseBluetoothAddress("aa:11:bb:22:cc:33");
+            t.Check(parsed.has_value() && *parsed == 0xAA11BB22CC33ULL, "Parse colon MAC");
+            t.Check(BleProtocol::FormatBluetoothAddress(*parsed) == "AA:11:BB:22:CC:33", "Format MAC");
+            t.Check(BleProtocol::ParseBluetoothAddress("AA-11-BB-22-CC-33") == 0xAA11BB22CC33ULL, "Parse hyphen MAC");
+            t.Check(!BleProtocol::ParseBluetoothAddress("00:00:00:00:00:00").has_value(), "Reject zero MAC");
+            t.Check(!BleProtocol::ParseBluetoothAddress("not-a-mac").has_value(), "Reject invalid MAC");
+
+            // 模拟先收到携带短 ID 的扫描响应，后收到不含短 ID 的普通广播包，短 ID 不得丢失
+            BleProtocol::DiscoveredBleDevice scanResp{
+                0xAA11BB22CC33ULL, "6834a8e9", "", -59, 100
+            };
+            auto first = scanResp.MergedOver(nullptr);
+            t.Check(first.deviceId == "6834A8E9", "Normalized ID from scan response");
+            t.Check(first.DisplayName() == "Redmi G Pro 27U", "Fallback display name");
+
+            BleProtocol::DiscoveredBleDevice primaryAdv{
+                0xAA11BB22CC33ULL, std::nullopt, "MonitorSwitchBLE", 127, 200
+            };
+            auto merged = primaryAdv.MergedOver(&first);
+            t.Check(merged.deviceId == "6834A8E9", "Preserve deviceId across primary advertisement without ID");
+            t.Check(merged.rssi == -99, "Normalize RSSI 127 sentinel to -99 dBm");
+            t.Check(merged.DisplayName() == "MonitorSwitchBLE", "Update non-empty local name");
+
+            // 不同蓝牙地址不得串用短 ID
+            BleProtocol::DiscoveredBleDevice otherDev{
+                0x112233445566ULL, std::nullopt, "", -70, 300
+            };
+            t.Check(!otherDev.MergedOver(&merged).deviceId.has_value(), "Do not leak ID across different addresses");
+        });
+    }
+
+    void TestCommandsAndLineBuffer(TestRunner& t)
+    {
+        t.Case("编码全部 7 条控制指令并校验 Token 1..113 字节及控制字符边界", [&] {
+            t.Check(BleProtocol::Command::Auth("令牌 ' \"").Encode() == "AUTH 令牌 ' \"\n", "Encode UTF-8 AUTH");
+            t.Check(BleProtocol::Command::State().Encode() == "STATE\n", "Encode STATE");
+            t.Check(BleProtocol::Command::Source(29).Encode() == "SOURCE 29\n", "Encode SOURCE 29 (DP)");
+            t.Check(BleProtocol::Command::Source(23).Encode() == "SOURCE 23\n", "Encode SOURCE 23 (HDMI 1)");
+            t.Check(BleProtocol::Command::Source(24).Encode() == "SOURCE 24\n", "Encode SOURCE 24 (HDMI 2)");
+            t.Check(BleProtocol::Command::Source(30).Encode() == "SOURCE 30\n", "Encode SOURCE 30 (USB-C)");
+            t.Check(BleProtocol::Command::Backlight(1).Encode() == "BACKLIGHT 1\n", "Encode BACKLIGHT min");
+            t.Check(BleProtocol::Command::Backlight(100).Encode() == "BACKLIGHT 100\n", "Encode BACKLIGHT max");
+            t.Check(BleProtocol::Command::Volume(0).Encode() == "VOLUME 0\n", "Encode VOLUME min");
+            t.Check(BleProtocol::Command::Volume(100).Encode() == "VOLUME 100\n", "Encode VOLUME max");
+            t.Check(BleProtocol::Command::Mute().Encode() == "MUTE\n", "Encode MUTE");
+            t.Check(BleProtocol::Command::Ping().Encode() == "PING\n", "Encode PING");
+
+            // 最大 113 字节 Token（"令" 3 字节 + 110 个 'x' = 113 字节，整帧 119 字节 < 120）
+            std::string maxToken = std::string("令") + std::string(110, 'x');
+            auto maxEncoded = BleProtocol::Command::Auth(maxToken).Encode();
+            t.Check(maxEncoded.has_value() && maxEncoded->size() == 119, "113-byte token produces 119-byte frame");
+
+            t.Check(!BleProtocol::Command::Auth(maxToken + "x").Encode().has_value(), "Reject 114-byte token");
+            t.Check(!BleProtocol::Command::Auth("").Encode().has_value(), "Reject empty token");
+            t.Check(!BleProtocol::Command::Auth("bad\nSTATE").Encode().has_value(), "Reject newline in token");
+            t.Check(!BleProtocol::Command::Auth("bad\r").Encode().has_value(), "Reject CR in token");
+            t.Check(!BleProtocol::Command::Auth(std::string("bad\0tok", 7)).Encode().has_value(), "Reject NUL in token");
+            t.Check(!BleProtocol::Command::Auth("bad\x7F").Encode().has_value(), "Reject DEL (127) in token");
+
+            t.Check(!BleProtocol::Command::Source(25).Encode().has_value(), "Reject unknown source ID");
+            t.Check(!BleProtocol::Command::Backlight(0).Encode().has_value(), "Reject backlight 0");
+            t.Check(!BleProtocol::Command::Backlight(101).Encode().has_value(), "Reject backlight 101");
+            t.Check(!BleProtocol::Command::Volume(-1).Encode().has_value(), "Reject volume -1");
+            t.Check(!BleProtocol::Command::Volume(101).Encode().has_value(), "Reject volume 101");
+        });
+
+        t.Case("LineBuffer 支持跨包 UTF-8 切分、多行粘包与超长行恢复", [&] {
+            BleProtocol::LineBuffer buffer;
+            std::string first = R"({"ok":false,"cmd":"AUTH","err":"令牌"})";
+            std::string second = R"({"ok":true,"cmd":"PING"})";
+
+            // 在多字节 UTF-8 字符中间切开
+            size_t utf8Pos = 0;
+            while (utf8Pos < first.size() && static_cast<unsigned char>(first[utf8Pos]) < 0x80) ++utf8Pos;
+            size_t splitAt = utf8Pos + 1;
+
+            auto r1 = buffer.Append(std::string_view(first).substr(0, splitAt));
+            t.Check(r1.ok && r1.lines.empty(), "Hold incomplete first fragment");
+
+            std::string mergedChunk = first.substr(splitAt) + "\n" + second + "\n{";
+            auto r2 = buffer.Append(mergedChunk);
+            t.Check(r2.ok && r2.lines.size() == 2 && r2.lines[0] == first && r2.lines[1] == second,
+                "Emit two coalesced lines while retaining trailing '{'");
+
+            auto r3 = buffer.Append("}\n");
+            t.Check(r3.ok && r3.lines.size() == 1 && r3.lines[0] == "{}", "Emit completed trailing line");
+
+            // > 512 字节超长行应报错并清空缓冲，后续合法行正常恢复
+            std::string oversized(513, 'A');
+            auto r4 = buffer.Append(oversized);
+            t.Check(!r4.ok && buffer.PendingSize() == 0, "Reject >512-byte line and reset buffer");
+
+            auto r5 = buffer.Append(second + "\n");
+            t.Check(r5.ok && r5.lines.size() == 1 && r5.lines[0] == second, "Recover cleanly after oversized line");
+        });
+    }
+
+    void TestResponseDecodeAndBackoff(TestRunner& t)
+    {
+        t.Case("解析 AUTH / STATE / PING / 错误应答，忽略未知扩展字段并拒绝非法报文", [&] {
+            auto authOk = BleProtocol::Response::Decode(R"({"ok":true,"cmd":"AUTH","deviceId":"a3f91c02"})");
+            t.Check(authOk.has_value() && authOk->ok && authOk->cmd == BleProtocol::CommandName::Auth &&
+                    authOk->deviceId == "A3F91C02",
+                "Decode AUTH success with normalized deviceId");
+
+            auto state = BleProtocol::Response::Decode(
+                R"({"ok":true,"cmd":"STATE","source":29,"volume":24,"volumeMax":100,"muted":false,"backlight":65,"fwVer":"2.1.0","extra":{"hdr":true,"gain":1.5},"tags":[1,2,3]})");
+            t.Check(state.has_value(), "Decode STATE ignoring unknown future extension fields");
+            t.Check(state->source == 29 && state->volume == 24 && state->volumeMax == 100 &&
+                    state->muted == false && state->backlight == 65,
+                "Verify all STATE fields");
+
+            auto ping = BleProtocol::Response::Decode(R"({"ok":true,"cmd":"PING"})");
+            t.Check(ping.has_value() && ping->ok && ping->cmd == BleProtocol::CommandName::Ping, "Decode PING");
+
+            auto denied = BleProtocol::Response::Decode(R"({"ok":false,"cmd":"AUTH","err":"unauthorized"})");
+            t.Check(denied.has_value() && !denied->ok && denied->err == "unauthorized", "Decode unauthorized");
+
+            auto limited = BleProtocol::Response::Decode(R"({"ok":false,"cmd":"AUTH","err":"rate_limited"})");
+            t.Check(limited.has_value() && !limited->ok && limited->err == BleProtocol::kRateLimitedError,
+                "Decode rate_limited");
+
+            // Unicode \uXXXX 转义解析
+            auto unicodeErr = BleProtocol::Response::Decode(R"({"ok":false,"cmd":"SOURCE","err":"\u672a\u5c31\u7eea"})");
+            t.Check(unicodeErr.has_value() && unicodeErr->err == "未就绪", "Decode JSON \\uXXXX escapes");
+
+            // 非法报文必须拒绝
+            for (std::string_view bad : {
+                std::string_view(R"({"ok":true,"cmd":"SHELL"})"),
+                std::string_view(R"({"ok":false,"cmd":"AUTH"})"),
+                std::string_view(R"({"ok":false,"cmd":"AUTH","err":""})"),
+                std::string_view(R"({"ok":true,"cmd":"AUTH","err":"unexpected"})"),
+                std::string_view(R"({"ok":true,"cmd":"AUTH","deviceId":"not-hex"})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","volume":101})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","backlight":0})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","source":99})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","volumeMax":50})"),
+                std::string_view(R"([1,2,3])"),
+                std::string_view(R"({"ok":true,"cmd":"PING"} trailing)")
+            })
+            {
+                t.Check(!BleProtocol::Response::Decode(bad).has_value(), "Reject malformed response");
+            }
+        });
+
+        t.Case("指数重连退避与 rate_limited 30s 防爆破锁定退避计算", [&] {
+            int cur = BleProtocol::kInitialRetryBackoffMs;
+            std::vector<int> waits;
+            for (int i = 0; i < 6; ++i)
+            {
+                auto step = BleProtocol::ComputeRetryBackoffMs(cur);
+                waits.push_back(step.waitMs);
+                cur = step.nextBackoffMs;
+            }
+            t.Check(waits == std::vector<int>({ 1000, 2000, 4000, 8000, 15000, 15000 }),
+                "Exponential backoff caps at 15000ms");
+
+            auto locked = BleProtocol::ComputeRetryBackoffMs(1000, BleProtocol::kRateLimitedError);
+            t.Check(locked.waitMs == 30000 && locked.nextBackoffMs == 2000,
+                "rate_limited enforces 30000ms lockout wait");
+        });
+    }
+
+    void TestTransportRouterAndConfig(TestRunner& t)
+    {
+        t.Case("双通道路由：按实测延迟择优、平局/首轮优先蓝牙与主通道即时故障转移", [&] {
+            using BleProtocol::TransportHealth;
+            using BleProtocol::TransportKind;
+            using namespace BleProtocol::TransportRouter;
+
+            TransportHealth fastBle{ true, true, 22, {} };
+            TransportHealth slowAdb{ true, true, 145, {} };
+            auto sel1 = Select(fastBle, slowAdb);
+            t.Check(sel1.primary == TransportKind::Bluetooth &&
+                    sel1.standbyOnline == TransportKind::Adb &&
+                    sel1.configuredBackup == TransportKind::Adb,
+                "Prefer lower-latency BLE with ADB hot standby");
+
+            TransportHealth slowBle{ true, true, 95, {} };
+            TransportHealth fastAdb{ true, true, 30, {} };
+            auto sel2 = Select(slowBle, fastAdb);
+            t.Check(sel2.primary == TransportKind::Adb &&
+                    sel2.standbyOnline == TransportKind::Bluetooth,
+                "Prefer ADB when measured RTT is strictly lower than BLE");
+
+            TransportHealth tiedBle{ true, true, 40, {} };
+            TransportHealth tiedAdb{ true, true, 40, {} };
+            t.Check(Select(tiedBle, tiedAdb).primary == TransportKind::Bluetooth,
+                "Tie-breaker prefers Bluetooth");
+
+            TransportHealth unmeasuredBle{ true, true, std::nullopt, {} };
+            t.Check(Select(unmeasuredBle, slowAdb).primary == TransportKind::Bluetooth,
+                "Initial unmeasured BLE still preferred over ADB");
+
+            auto failover = Select(fastBle, slowAdb, TransportKind::Bluetooth);
+            t.Check(failover.primary == TransportKind::Adb &&
+                    !failover.standbyOnline.has_value() &&
+                    failover.configuredBackup == TransportKind::Bluetooth,
+                "Immediate failover to ADB when primary BLE fails");
+
+            TransportHealth offlineBle{ true, false, std::nullopt, {} };
+            TransportHealth offlineAdb{ true, false, std::nullopt, {} };
+            auto bothOffline = Select(offlineBle, offlineAdb);
+            t.Check(!bothOffline.IsOnline() && !bothOffline.primary.has_value(),
+                "Both offline yields no primary transport");
+        });
+
+        t.Case("多显示器 JSON 编解码往返与旧版单一 DeviceAddress / AdbAddress 无损迁移", [&] {
+            t.Check(BleProtocol::NormalizeAdbAddress(" 192.168.3.160 \n") == "192.168.3.160:5555",
+                "Append default :5555 port");
+            t.Check(BleProtocol::NormalizeAdbAddress("10.0.0.8:5556") == "10.0.0.8:5556",
+                "Keep explicit port");
+            t.Check(!BleProtocol::NormalizeAdbAddress("999.1.1.1").has_value(), "Reject invalid octet");
+            t.Check(!BleProtocol::NormalizeAdbAddress("1.2.3.4:70000").has_value(), "Reject invalid port");
+            t.Check(!BleProtocol::NormalizeAdbAddress("localhost").has_value(), "Reject non-IPv4");
+
+            // 全新安装无旧键值 -> 空列表
+            t.Check(BleProtocol::MigrateLegacySingleMonitor(std::nullopt, std::nullopt, "id-0").empty(),
+                "Fresh install has no migrated profiles");
+
+            // 旧版 DeviceAddress 自动迁移
+            auto fromDeviceAddr = BleProtocol::MigrateLegacySingleMonitor("192.168.1.88", std::nullopt, "uuid-1");
+            t.Check(fromDeviceAddr.size() == 1 &&
+                    fromDeviceAddr[0].id == "uuid-1" &&
+                    fromDeviceAddr[0].adbEnabled &&
+                    !fromDeviceAddr[0].bleEnabled &&
+                    fromDeviceAddr[0].adbAddress == "192.168.1.88:5555" &&
+                    fromDeviceAddr[0].HasValidAdb(),
+                "Migrate legacy DeviceAddress seamlessly");
+
+            // 旧版 AdbAddress 自动迁移
+            auto fromAdbAddr = BleProtocol::MigrateLegacySingleMonitor(std::nullopt, "10.0.0.15:5555", "uuid-2");
+            t.Check(fromAdbAddr.size() == 1 &&
+                    fromAdbAddr[0].id == "uuid-2" &&
+                    fromAdbAddr[0].adbAddress == "10.0.0.15:5555",
+                "Migrate legacy AdbAddress seamlessly");
+
+            // 多显示器 JSON 序列化与反序列化往返（含中文名、引号转义与向后兼容扩展键）
+            BleProtocol::MonitorProfileData left;
+            left.id = "mon-left";
+            left.name = "左屏 \"主工作区\"";
+            left.bleEnabled = true;
+            left.bleDeviceId = "a3f9-1c02";
+            left.bleToken = "Tok\\Left\"88";
+            left.bleAddress = "aa:bb:cc:dd:ee:01";
+            left.adbEnabled = true;
+            left.adbAddress = "192.168.3.160:5555";
+
+            BleProtocol::MonitorProfileData right;
+            right.id = "mon-right";
+            right.name = "右屏";
+            right.bleEnabled = true;
+            right.bleToken = "81927364";
+            right.adbEnabled = false;
+
+            std::string json = BleProtocol::SerializeMonitorProfilesJson({ left, right });
+            auto decoded = BleProtocol::DeserializeMonitorProfilesJson(json);
+            t.Check(decoded.has_value() && decoded->size() == 2, "Round-trip 2 monitor profiles");
+            t.Check((*decoded)[0].id == "mon-left" &&
+                    (*decoded)[0].name == "左屏 \"主工作区\"" &&
+                    (*decoded)[0].bleDeviceId == "A3F91C02" &&
+                    (*decoded)[0].bleToken == "Tok\\Left\"88" &&
+                    (*decoded)[0].bleAddress == "AA:BB:CC:DD:EE:01" &&
+                    (*decoded)[0].HasDualTransport(),
+                "Left dual-transport profile intact");
+            t.Check((*decoded)[1].id == "mon-right" &&
+                    (*decoded)[1].HasValidBle() &&
+                    !(*decoded)[1].HasValidAdb() &&
+                    !(*decoded)[1].HasDualTransport(),
+                "Right BLE-only profile intact");
+        });
+
+        t.Case("ADB 一键配对蓝牙辅助纯函数（Token 沿用、Hex 编码、广播解析与无障碍防注入合并）", [&] {
+            using namespace BleProtocol::Provisioner;
+            t.Check(TokenToProvision("71833459", "00000000") == "71833459", "Keep existing custom token");
+            t.Check(TokenToProvision(BleProtocol::kDefaultBleToken, "12345678") == "12345678",
+                "Replace legacy default token with random token");
+            t.Check(TokenToProvision("bad\ntok", "87654321") == "87654321",
+                "Replace invalid token containing control chars");
+            t.Check(HexEncode("59035748") == "3539303335373438", "Hex encode token");
+
+            auto b1 = ParseBroadcastOutput("Broadcasting: Intent {}\nBroadcast completed: result=-1, data=\"CB4E64FF\"");
+            t.Check(b1.accepted && b1.deviceId == "CB4E64FF", "Parse accepted broadcast with deviceId");
+            auto b2 = ParseBroadcastOutput("Broadcast completed: result=0");
+            t.Check(!b2.accepted && !b2.deviceId.has_value(), "Detect rejected broadcast");
+
+            t.Check(MergedAccessibilityServices("null") == kAccessibilityService, "Enable accessibility from null");
+            t.Check(MergedAccessibilityServices("a.b/.C") == std::string("a.b/.C:") + std::string(kAccessibilityService),
+                "Append accessibility service");
+            t.Check(!MergedAccessibilityServices(std::string("a.b/.C:") + std::string(kAccessibilityService)).has_value(),
+                "Do not duplicate already enabled service");
+            t.Check(!MergedAccessibilityServices("a.b/.C'; reboot").has_value(),
+                "Reject suspicious shell characters");
+
+            t.Check(ClassifyInstallFailure("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]")
+                .signatureMismatch, "Detect APK signature mismatch");
+        });
+    }
+}
+
+int RunBleAndConfigTests(bool verbose = true)
+{
+    TestRunner runner;
+    runner.verbose = verbose;
+    TestUuidsAndDeviceShortId(runner);
+    TestCommandsAndLineBuffer(runner);
+    TestResponseDecodeAndBackoff(runner);
+    TestTransportRouterAndConfig(runner);
+    return runner.passed;
+}
+
+#ifndef BLE_AND_CONFIG_TESTS_EMBEDDED
+int main()
+{
+    try
+    {
+        std::cout << "Running Windows BLE Protocol, TransportRouter & Multi-Monitor Config C++20 Tests:\n";
+        int count = RunBleAndConfigTests(true);
+        std::cout << "All " << count << " test groups passed.\n";
+        return 0;
+    }
+    catch (std::exception const& error)
+    {
+        std::cerr << "FAILED: " << error.what() << '\n';
+        return 1;
+    }
+}
+#endif

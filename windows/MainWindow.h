@@ -55,6 +55,7 @@ private:
     void WireSliders();
     void CreateCommitTimers();
     void ApplyPalette();
+    void UpdateMonitorSwitcher();
     void UpdateStatusRow();
     void UpdateSourceCards();
     void UpdateVolumeGlyph();
@@ -86,6 +87,7 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Grid m_root{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_panelRoot{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_footerSurface{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorBar{ nullptr };
     winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_statusDot{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_statusText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Button m_configureButton{ nullptr };

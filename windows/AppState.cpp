@@ -8,31 +8,305 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 
 namespace
 {
     constexpr auto kVolumeHoldAfterRelease = std::chrono::milliseconds(1500);
-    constexpr auto kVolumeHoldAfterApply = std::chrono::milliseconds(1200);
+    constexpr auto kVolumeHoldAfterApply = std::chrono::milliseconds(1500);
     constexpr auto kBacklightHoldAfterSet = std::chrono::milliseconds(1500);
+    constexpr auto kStandbyAdbProbeInterval = std::chrono::seconds(60);
 
+    wchar_t const* TransportDisplayName(BleProtocol::TransportKind kind) noexcept
+    {
+        return kind == BleProtocol::TransportKind::Bluetooth ? L"蓝牙" : L"ADB";
+    }
+
+    TrayProtocol::TransportChannel ToProtocolChannel(std::optional<BleProtocol::TransportKind> kind) noexcept
+    {
+        if (!kind) return TrayProtocol::TransportChannel::None;
+        return *kind == BleProtocol::TransportKind::Bluetooth
+            ? TrayProtocol::TransportChannel::Bluetooth
+            : TrayProtocol::TransportChannel::Adb;
+    }
+
+    void CopyWideTruncated(wchar_t* dest, size_t destCount, std::wstring const& src) noexcept
+    {
+        if (!dest || destCount == 0) return;
+        size_t copyLen = std::min(destCount - 1, src.size());
+        if (copyLen > 0)
+        {
+            std::wmemcpy(dest, src.data(), copyLen);
+        }
+        dest[copyLen] = L'\0';
+    }
 }
 
-AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch)) {}
+AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
+{
+    ReloadProfiles();
+}
+
+AppState::~AppState()
+{
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->adbVolumeQueue)
+        {
+            entry->adbVolumeQueue->Cancel();
+        }
+    }
+    if (m_bleManager)
+    {
+        m_bleManager->StopAll();
+    }
+}
+
+AppState::MonitorEntry* AppState::ActiveEntry()
+{
+    if (m_monitors.empty()) return nullptr;
+    int idx = std::clamp(m_selectedIndex, 0, static_cast<int>(m_monitors.size()) - 1);
+    return m_monitors[static_cast<size_t>(idx)].get();
+}
+
+AppState::MonitorEntry const* AppState::ActiveEntry() const
+{
+    if (m_monitors.empty()) return nullptr;
+    int idx = std::clamp(m_selectedIndex, 0, static_cast<int>(m_monitors.size()) - 1);
+    return m_monitors[static_cast<size_t>(idx)].get();
+}
+
+AppState::MonitorEntry* AppState::FindEntry(std::string const& monitorId)
+{
+    for (auto const& item : m_monitors)
+    {
+        if (item->profile.id == monitorId)
+        {
+            return item.get();
+        }
+    }
+    return nullptr;
+}
+
+bool AppState::Online() const
+{
+    auto const* entry = ActiveEntry();
+    return entry && entry->selection.IsOnline();
+}
+
+bool AppState::AdbMissing() const
+{
+    auto const* entry = ActiveEntry();
+    if (!entry) return false;
+    return !entry->profile.HasValidBle() && entry->profile.HasValidAdb() && entry->adbMissing;
+}
+
+bool AppState::Configured() const
+{
+    auto const* entry = ActiveEntry();
+    return entry && entry->profile.HasAnyTransport();
+}
+
+std::optional<int> AppState::CurrentSource() const
+{
+    auto const* entry = ActiveEntry();
+    return entry ? entry->currentSource : std::nullopt;
+}
+
+double AppState::Volume() const
+{
+    auto const* entry = ActiveEntry();
+    return entry ? entry->volume : 0.0;
+}
+
+double AppState::VolumeMax() const
+{
+    auto const* entry = ActiveEntry();
+    return entry ? entry->volumeMax : 100.0;
+}
+
+double AppState::Backlight() const
+{
+    auto const* entry = ActiveEntry();
+    return entry ? entry->backlight : 0.0;
+}
+
+bool AppState::Muted() const
+{
+    auto const* entry = ActiveEntry();
+    return entry && entry->muted;
+}
+
+bool AppState::CanCaptureVolumeKeys() const
+{
+    auto const* entry = ActiveEntry();
+    return entry && entry->selection.IsOnline() && entry->lastKnownVolume >= 0;
+}
+
+std::wstring AppState::CurrentSourceName() const
+{
+    return SourceName(CurrentSource().value_or(-1));
+}
+
+std::wstring AppState::TrayTooltip() const
+{
+    auto const* entry = ActiveEntry();
+    if (!entry || !entry->profile.HasAnyTransport())
+    {
+        return L"MonitorSwitch · 未配置连接通道";
+    }
+    if (AdbMissing())
+    {
+        return L"MonitorSwitch · 未找到 adb，请安装 platform-tools";
+    }
+    std::wstring prefix = L"MonitorSwitch";
+    if (m_monitors.size() >= 2)
+    {
+        prefix += L" · " + entry->profile.DisplayName();
+    }
+    return prefix + L" · " + FormatStatusSummary(*entry);
+}
+
+std::wstring AppState::FormatStatusSummary(MonitorEntry const& entry)
+{
+    if (auto primary = entry.selection.primary)
+    {
+        auto latencyFor = [&entry](BleProtocol::TransportKind kind) -> std::optional<int> {
+            return kind == BleProtocol::TransportKind::Bluetooth
+                ? entry.bleHealth.latencyMs
+                : entry.adbHealth.latencyMs;
+        };
+
+        std::wstring summary = TransportDisplayName(*primary);
+        if (auto ms = latencyFor(*primary))
+        {
+            summary += L" " + std::to_wstring(*ms) + L"ms";
+        }
+
+        if (auto standby = entry.selection.standbyOnline)
+        {
+            summary += L" · ";
+            summary += TransportDisplayName(*standby);
+            if (auto ms = latencyFor(*standby))
+            {
+                summary += L" " + std::to_wstring(*ms) + L"ms";
+            }
+            summary += L" 热备";
+        }
+        else if (auto backup = entry.selection.configuredBackup)
+        {
+            summary += L" · ";
+            summary += TransportDisplayName(*backup);
+            summary += L" 备用离线";
+        }
+
+        summary += L" · 当前: ";
+        summary += SourceName(entry.currentSource.value_or(-1));
+        return summary;
+    }
+
+    if (!entry.profile.HasAnyTransport())
+    {
+        if (entry.profile.bleEnabled && !BleProtocol::IsValidToken(entry.profile.bleToken))
+        {
+            return L"蓝牙 Token 格式无效，请在设置中检查";
+        }
+        return L"未启用连接通道";
+    }
+
+    std::vector<std::wstring> parts;
+    if (entry.profile.HasValidBle())
+    {
+        parts.push_back(!entry.bleError.empty() ? entry.bleError : std::wstring(BleStatusLabel(entry.bleStatus)));
+    }
+    if (entry.profile.HasValidAdb())
+    {
+        if (entry.adbMissing)
+        {
+            parts.push_back(L"未找到 adb，请安装 platform-tools");
+        }
+        else if (!entry.adbError.empty())
+        {
+            parts.push_back(entry.adbError);
+        }
+        else
+        {
+            auto addr = entry.profile.NormalizedAdbAddress().value_or(entry.profile.adbAddress);
+            parts.push_back(L"未连接 " + addr);
+        }
+    }
+
+    std::wstring joined;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        if (i > 0) joined += L" · ";
+        joined += parts[i];
+    }
+    return joined.empty() ? std::wstring(L"未连接") : joined;
+}
 
 TrayProtocol::Snapshot AppState::Snapshot() const
 {
-    return { m_currentSource.value_or(-1), static_cast<int>(m_volume), static_cast<int>(m_volumeMax),
-        static_cast<int>(m_backlight), m_online, m_adbMissing, m_configured, m_muted };
+    TrayProtocol::Snapshot snap{};
+    int count = std::min(static_cast<int>(m_monitors.size()), TrayProtocol::MaxMonitors);
+    snap.monitorCount = count;
+    snap.selectedMonitor = count > 0 ? std::clamp(m_selectedIndex, 0, count - 1) : 0;
+
+    for (int i = 0; i < count; ++i)
+    {
+        CopyWideTruncated(
+            snap.monitors[i].name,
+            std::size(snap.monitors[i].name),
+            m_monitors[static_cast<size_t>(i)]->profile.DisplayName());
+        snap.monitors[i].online = m_monitors[static_cast<size_t>(i)]->selection.IsOnline();
+    }
+
+    if (auto const* entry = ActiveEntry())
+    {
+        snap.source = entry->currentSource.value_or(-1);
+        snap.volume = static_cast<int>(std::lround(entry->volume));
+        snap.maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
+        snap.backlight = static_cast<int>(std::lround(entry->backlight));
+        snap.online = entry->selection.IsOnline();
+        snap.adbMissing = AdbMissing();
+        snap.configured = entry->profile.HasAnyTransport();
+        snap.muted = entry->muted;
+        snap.activeChannel = ToProtocolChannel(entry->selection.primary);
+        snap.standbyChannel = ToProtocolChannel(entry->selection.standbyOnline);
+
+        if (entry->selection.primary == BleProtocol::TransportKind::Bluetooth)
+        {
+            snap.activeLatencyMs = entry->bleHealth.latencyMs.value_or(-1);
+            snap.standbyLatencyMs = entry->adbHealth.latencyMs.value_or(-1);
+        }
+        else if (entry->selection.primary == BleProtocol::TransportKind::Adb)
+        {
+            snap.activeLatencyMs = entry->adbHealth.latencyMs.value_or(-1);
+            snap.standbyLatencyMs = entry->bleHealth.latencyMs.value_or(-1);
+        }
+
+        CopyWideTruncated(snap.selectedName, std::size(snap.selectedName), entry->profile.DisplayName());
+        CopyWideTruncated(snap.statusSummary, std::size(snap.statusSummary), FormatStatusSummary(*entry));
+    }
+    else
+    {
+        CopyWideTruncated(snap.selectedName, std::size(snap.selectedName), L"Redmi G Pro 27U");
+        CopyWideTruncated(snap.statusSummary, std::size(snap.statusSummary), L"未配置设备地址");
+    }
+
+    return snap;
 }
 
 void AppState::CancelDrags()
 {
-    if (m_draggingVolume) m_volumeHoldUntil = {};
-    if (m_draggingBacklight) m_backlightHoldUntil = {};
-    m_draggingVolume = m_draggingBacklight = false;
+    if (auto* entry = ActiveEntry())
+    {
+        if (m_draggingVolume) entry->volumeHoldUntil = {};
+        if (m_draggingBacklight) entry->backlightHoldUntil = {};
+    }
+    m_draggingVolume = false;
+    m_draggingBacklight = false;
 }
-
-AppState::~AppState() = default;
 
 void AppState::AddChangeHandler(std::function<void()> handler)
 {
@@ -42,14 +316,12 @@ void AppState::AddChangeHandler(std::function<void()> handler)
     }
 }
 
-std::wstring AppState::CurrentSourceName() const
-{
-    return SourceName(m_currentSource.value_or(-1));
-}
-
 void AppState::Post(std::function<void()> callback)
 {
-    m_dispatch(std::move(callback));
+    if (m_dispatch)
+    {
+        m_dispatch(std::move(callback));
+    }
 }
 
 void AppState::Notify()
@@ -60,145 +332,706 @@ void AppState::Notify()
     }
 }
 
-void AppState::Refresh(bool fromTimer)
+void AppState::EnsureBleManager()
 {
-    if (fromTimer && (m_draggingVolume || (m_volumeQueue && m_volumeQueue->Busy()))) return;
-    // 轮询不重叠：设备忙时跳过这一次，避免排队堆积
-    if (m_polling.exchange(true))
+    if (m_bleManager)
     {
         return;
     }
-    bool needDeploy = !m_jarReady;
-    auto volumeRevision = m_volumeRevision;
-    auto self = shared_from_this();
-    try
+    m_bleManager = std::make_unique<BleManager>();
+    std::weak_ptr<AppState> weak = weak_from_this();
+
+    m_bleManager->OnStatus = [weak, dispatch = m_dispatch](
+        std::string const& monitorId,
+        BleStatus status,
+        std::optional<int> latencyMs) {
+        dispatch([weak, monitorId, status, latencyMs] {
+            if (auto self = weak.lock())
+            {
+                self->HandleBleStatus(monitorId, status, latencyMs);
+            }
+        });
+    };
+
+    m_bleManager->OnIdentify = [weak, dispatch = m_dispatch](
+        std::string const& monitorId,
+        std::optional<std::string> const& deviceId,
+        std::string const& bleAddress) {
+        dispatch([weak, monitorId, deviceId, bleAddress] {
+            if (auto self = weak.lock())
+            {
+                self->HandleBleIdentify(monitorId, deviceId, bleAddress);
+            }
+        });
+    };
+
+    m_bleManager->OnState = [weak, dispatch = m_dispatch](
+        std::string const& monitorId,
+        BleProtocol::Response const& response) {
+        dispatch([weak, monitorId, response] {
+            if (auto self = weak.lock())
+            {
+                self->HandleBleState(monitorId, response);
+            }
+        });
+    };
+}
+
+void AppState::ReloadProfiles()
+{
+    auto profiles = Config::LoadMonitors();
+    auto selectedId = Config::SelectedMonitorId();
+
+    std::vector<std::shared_ptr<MonitorEntry>> updated;
+    updated.reserve(profiles.size());
+
+    for (auto const& profile : profiles)
     {
-        std::thread([self, needDeploy, volumeRevision] { self->PollOnce(needDeploy, volumeRevision); }).detach();
+        std::shared_ptr<MonitorEntry> matched;
+        for (auto it = m_monitors.begin(); it != m_monitors.end(); ++it)
+        {
+            if ((*it)->profile.id == profile.id)
+            {
+                matched = *it;
+                m_monitors.erase(it);
+                break;
+            }
+        }
+
+        if (matched)
+        {
+            bool transportChanged =
+                matched->profile.bleEnabled != profile.bleEnabled ||
+                matched->profile.bleToken != profile.bleToken ||
+                matched->profile.bleDeviceId != profile.bleDeviceId ||
+                matched->profile.bleAddress != profile.bleAddress ||
+                matched->profile.adbEnabled != profile.adbEnabled ||
+                matched->profile.NormalizedAdbAddress() != profile.NormalizedAdbAddress();
+            matched->profile = profile;
+            if (transportChanged && m_initialized)
+            {
+                StartEntry(matched);
+            }
+            updated.push_back(std::move(matched));
+        }
+        else
+        {
+            auto entry = std::make_shared<MonitorEntry>();
+            entry->profile = profile;
+            entry->bleHealth.configured = profile.HasValidBle();
+            entry->adbHealth.configured = profile.HasValidAdb();
+            RecomputeRouting(*entry);
+            if (m_initialized)
+            {
+                StartEntry(entry);
+            }
+            updated.push_back(std::move(entry));
+        }
     }
-    catch (...)
+
+    // 清理被删除的显示器会话
+    for (auto const& removed : m_monitors)
     {
-        m_polling = false;
+        StopEntry(removed);
+    }
+
+    m_monitors = std::move(updated);
+    m_selectedIndex = 0;
+    if (selectedId)
+    {
+        for (size_t i = 0; i < m_monitors.size(); ++i)
+        {
+            if (m_monitors[i]->profile.id == *selectedId)
+            {
+                m_selectedIndex = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (!m_monitors.empty() &&
+        (!selectedId || m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id != *selectedId))
+    {
+        Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id);
     }
 }
 
-void AppState::PollOnce(bool needDeploy, uint64_t volumeRevision)
+void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
-    std::optional<std::wstring> address;
-    bool adbFound = false;
-    bool online = false;
-    std::optional<int> source;
-    std::optional<std::pair<int, int>> volume;
-    std::optional<int> backlight;
+    ++entry->connectionGeneration;
+    if (entry->adbVolumeQueue)
+    {
+        entry->adbVolumeQueue->Cancel();
+        entry->adbVolumeQueue.reset();
+    }
+    entry->bleVolumeInFlight = false;
+    entry->pendingBleVolume.reset();
+    ++entry->bleDebounceToken;
+
+    entry->jarReady = false;
+    entry->adbMissing = false;
+    entry->adbError.clear();
+    entry->bleError.clear();
+    entry->currentSource.reset();
+    entry->lastKnownBacklight = -1;
+    entry->lastKnownVolume = -1;
+    entry->volume = 0;
+    entry->volumeMax = 100;
+    entry->backlight = 0;
+    entry->muted = false;
+    entry->volumeHoldUntil = {};
+    entry->backlightHoldUntil = {};
+    entry->lastAdbProbeAt = {};
+
+    entry->bleHealth = BleProtocol::TransportHealth{ entry->profile.HasValidBle(), false, std::nullopt, {} };
+    entry->adbHealth = BleProtocol::TransportHealth{ entry->profile.HasValidAdb(), false, std::nullopt, {} };
+
+    if (entry->profile.HasValidBle())
+    {
+        EnsureBleManager();
+        m_bleManager->SetTarget(BleTarget{
+            entry->profile.id,
+            entry->profile.bleToken,
+            entry->profile.bleDeviceId,
+            entry->profile.bleAddress
+        });
+    }
+    else
+    {
+        if (m_bleManager)
+        {
+            m_bleManager->RemoveTarget(entry->profile.id);
+        }
+        entry->bleStatus = entry->profile.bleEnabled ? BleStatus::InvalidToken : BleStatus::Stopped;
+    }
+
+    RecomputeRouting(*entry);
+
+    if (entry->profile.HasValidAdb())
+    {
+        ProbeAdbForEntry(entry, true);
+    }
+}
+
+void AppState::StopEntry(std::shared_ptr<MonitorEntry> const& entry)
+{
+    ++entry->connectionGeneration;
+    if (entry->adbVolumeQueue)
+    {
+        entry->adbVolumeQueue->Cancel();
+        entry->adbVolumeQueue.reset();
+    }
+    entry->pendingBleVolume.reset();
+    ++entry->bleDebounceToken;
+    if (m_bleManager)
+    {
+        m_bleManager->RemoveTarget(entry->profile.id);
+    }
+}
+
+void AppState::RecomputeRouting(MonitorEntry& entry, std::optional<BleProtocol::TransportKind> failedPrimary)
+{
+    entry.bleHealth.configured = entry.profile.HasValidBle();
+    entry.adbHealth.configured = entry.profile.HasValidAdb();
+    entry.selection = BleProtocol::TransportRouter::Select(entry.bleHealth, entry.adbHealth, failedPrimary);
+}
+
+void AppState::MarkPrimaryFailed(MonitorEntry& entry, BleProtocol::TransportKind kind)
+{
+    if (kind == BleProtocol::TransportKind::Bluetooth)
+    {
+        entry.bleHealth.online = false;
+        entry.bleHealth.latencyMs.reset();
+    }
+    else
+    {
+        entry.adbHealth.online = false;
+        entry.adbHealth.latencyMs.reset();
+    }
+    RecomputeRouting(entry, kind);
+    Notify();
+}
+
+void AppState::HandleBleStatus(std::string const& monitorId, BleStatus status, std::optional<int> latencyMs)
+{
+    auto* entry = FindEntry(monitorId);
+    if (!entry)
+    {
+        return;
+    }
+
+    bool wasOnline = entry->bleHealth.online;
+    entry->bleStatus = status;
+    if (status != BleStatus::Ready)
+    {
+        entry->bleError.clear();
+        entry->pendingBleVolume.reset();
+        entry->bleVolumeInFlight = false;
+        ++entry->bleDebounceToken;
+    }
+
+    entry->bleHealth.configured = entry->profile.HasValidBle();
+    entry->bleHealth.online = (status == BleStatus::Ready);
+    if (status == BleStatus::Ready)
+    {
+        if (latencyMs)
+        {
+            entry->bleHealth.latencyMs = latencyMs;
+        }
+    }
+    else
+    {
+        entry->bleHealth.latencyMs.reset();
+        if (wasOnline && entry->profile.HasValidAdb())
+        {
+            // 蓝牙断线时立即唤醒 ADB 全量探测无缝接管
+            for (auto const& sharedEntry : m_monitors)
+            {
+                if (sharedEntry.get() == entry)
+                {
+                    ProbeAdbForEntry(sharedEntry, true);
+                    break;
+                }
+            }
+        }
+    }
+
+    RecomputeRouting(*entry);
+    Notify();
+}
+
+void AppState::HandleBleIdentify(
+    std::string const& monitorId,
+    std::optional<std::string> const& deviceId,
+    std::string const& bleAddress)
+{
+    if (auto* entry = FindEntry(monitorId))
+    {
+        if (deviceId && !deviceId->empty())
+        {
+            entry->profile.bleDeviceId = *deviceId;
+        }
+        if (!bleAddress.empty())
+        {
+            entry->profile.bleAddress = bleAddress;
+        }
+    }
+    Config::UpdateMonitorBleIdentity(monitorId, deviceId, bleAddress);
+}
+
+void AppState::HandleBleState(std::string const& monitorId, BleProtocol::Response const& response)
+{
+    auto* entry = FindEntry(monitorId);
+    if (!entry)
+    {
+        return;
+    }
+    ApplyBleResponseToEntry(*entry, response);
+    Notify();
+}
+
+void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Response const& response)
+{
+    auto now = std::chrono::steady_clock::now();
+    bool isActive = (ActiveEntry() == &entry);
+
+    if (response.source)
+    {
+        entry.currentSource = *response.source;
+    }
+    if (response.backlight && !(isActive && m_draggingBacklight) && now >= entry.backlightHoldUntil)
+    {
+        entry.lastKnownBacklight = *response.backlight;
+        entry.backlight = *response.backlight;
+    }
+    if (response.volumeMax)
+    {
+        entry.volumeMax = *response.volumeMax;
+    }
+    bool volumeBusy = (isActive && m_draggingVolume) || entry.bleVolumeInFlight || entry.pendingBleVolume.has_value();
+    if (!volumeBusy && now >= entry.volumeHoldUntil)
+    {
+        if (response.volume)
+        {
+            entry.lastKnownVolume = *response.volume;
+            entry.volume = *response.volume;
+        }
+        if (response.muted)
+        {
+            entry.muted = *response.muted;
+        }
+    }
+}
+
+void AppState::SelectMonitor(int index)
+{
+    if (index < 0 || index >= static_cast<int>(m_monitors.size()))
+    {
+        return;
+    }
+    if (m_selectedIndex == index)
+    {
+        return;
+    }
+    CancelDrags();
+    m_volumeAccelerator.Reset();
+    m_selectedIndex = index;
+    Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(index)]->profile.id);
+    Notify();
+}
+
+void AppState::Refresh(bool fromTimer)
+{
+    if (!m_initialized)
+    {
+        m_initialized = true;
+        for (auto const& entry : m_monitors)
+        {
+            StartEntry(entry);
+        }
+        Notify();
+        return;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    for (auto const& entry : m_monitors)
+    {
+        bool isActive = (entry.get() == ActiveEntry());
+        bool volumeBusy = (isActive && m_draggingVolume) ||
+                          (entry->adbVolumeQueue && entry->adbVolumeQueue->Busy()) ||
+                          entry->bleVolumeInFlight ||
+                          entry->pendingBleVolume.has_value();
+        if (fromTimer && volumeBusy)
+        {
+            continue;
+        }
+
+        if (entry->profile.HasValidBle() && m_bleManager)
+        {
+            if (!fromTimer)
+            {
+                if (entry->bleHealth.online)
+                {
+                    m_bleManager->Ping(entry->profile.id);
+                    auto weakSelf = weak_from_this();
+                    auto monId = entry->profile.id;
+                    auto dispatch = m_dispatch;
+                    m_bleManager->Send(monId, BleProtocol::Command::State(), [weakSelf, monId, dispatch](
+                        std::optional<BleProtocol::Response> const& resp,
+                        std::optional<int>) {
+                        if (!resp || !resp->ok) return;
+                        auto value = *resp;
+                        dispatch([weakSelf, monId, value] {
+                            if (auto self = weakSelf.lock())
+                            {
+                                self->HandleBleState(monId, value);
+                            }
+                        });
+                    });
+                }
+                else
+                {
+                    m_bleManager->Reconnect(entry->profile.id);
+                }
+            }
+        }
+
+        if (entry->profile.HasValidAdb())
+        {
+            if (fromTimer && entry->selection.primary == BleProtocol::TransportKind::Bluetooth)
+            {
+                // 蓝牙当前为主通道且健康在线时，降低后台 ADB 探测至 60s 一次轻量测速，避免每 10s 拉起多个子进程
+                if (entry->lastAdbProbeAt != std::chrono::steady_clock::time_point{} &&
+                    (now - entry->lastAdbProbeAt) < kStandbyAdbProbeInterval)
+                {
+                    continue;
+                }
+                ProbeAdbForEntry(entry, false);
+            }
+            else
+            {
+                ProbeAdbForEntry(entry, entry->selection.primary != BleProtocol::TransportKind::Bluetooth || !fromTimer);
+            }
+        }
+    }
+}
+
+void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt || !entry->profile.HasValidAdb())
+    {
+        return;
+    }
+    if (entry->adbPolling.exchange(true))
+    {
+        return;
+    }
+
+    entry->lastAdbProbeAt = std::chrono::steady_clock::now();
+    std::wstring address = *addressOpt;
+    uint64_t generation = entry->connectionGeneration;
+    uint64_t volumeRev = entry->volumeRevision;
+    bool needDeploy = !entry->jarReady && fullSync;
+    auto self = shared_from_this();
 
     try
     {
-        address = Config::DeviceAddress();
-        adbFound = Adb::Binary().has_value();
-        if (address && adbFound)
-        {
-            online = Adb::Connect();
-            if (online)
+        std::thread([self, entry, address, generation, volumeRev, needDeploy, fullSync] {
+            bool adbFound = false;
+            Adb::ProbeResult probe{};
+            std::optional<int> source;
+            std::optional<std::pair<int, int>> volume;
+            std::optional<int> backlight;
+            bool deployed = false;
+
+            try
             {
-                if (auto raw = Adb::Shell(L"settings get global mitv.tvplayer.hdmi.last.source"))
+                adbFound = Adb::Binary().has_value();
+                if (adbFound)
                 {
-                    source = Util::ParseInt(*raw);
-                }
-                volume = QueryVolume();
-                if (auto raw = Adb::Shell(L"settings get global picture_backlight"))
-                {
-                    backlight = Util::ParseInt(*raw);
-                }
-                // 首次连上：部署寄存器/音量直写工具并读一次真实背光校准
-                if (needDeploy)
-                {
-                    Mtk::DeployJar();
-                    VolDirect::DeployJar();
-                    if (auto real = Mtk::ReadBacklight())
+                    probe = Adb::Probe(address);
+                    if (probe.online && fullSync)
                     {
-                        backlight = real;
+                        if (auto raw = Adb::Shell(address, L"settings get global mitv.tvplayer.hdmi.last.source"))
+                        {
+                            source = Util::ParseInt(*raw);
+                        }
+                        volume = QueryVolume(address);
+                        if (auto raw = Adb::Shell(address, L"settings get global picture_backlight"))
+                        {
+                            backlight = Util::ParseInt(*raw);
+                        }
+                        if (needDeploy)
+                        {
+                            deployed = true;
+                            Mtk::DeployJar(address);
+                            VolDirect::DeployJar(address);
+                            if (auto real = Mtk::ReadBacklight(address))
+                            {
+                                backlight = real;
+                            }
+                        }
                     }
                 }
             }
-        }
+            catch (...)
+            {
+            }
+
+            self->Post([self, entry, generation, volumeRev, adbFound, probe, source, volume, backlight, deployed, fullSync] {
+                entry->adbPolling = false;
+                if (entry->connectionGeneration != generation)
+                {
+                    return;
+                }
+
+                entry->adbMissing = !adbFound;
+                entry->adbHealth.configured = entry->profile.HasValidAdb();
+                entry->adbHealth.online = adbFound && probe.online;
+                entry->adbHealth.latencyMs = (adbFound && probe.online) ? probe.latencyMs : std::nullopt;
+                entry->adbError = (adbFound && !probe.online) ? probe.errorDetail : std::wstring{};
+
+                if (!entry->adbHealth.online && entry->adbVolumeQueue)
+                {
+                    entry->adbVolumeQueue->Cancel();
+                }
+
+                self->RecomputeRouting(*entry);
+
+                if (probe.online)
+                {
+                    if (deployed)
+                    {
+                        entry->jarReady = true;
+                    }
+                    // 仅当 ADB 是当前主通道或当前尚无状态时回写 UI，避免覆盖低延迟蓝牙刚写入的新值
+                    bool shouldApplyState =
+                        entry->selection.primary == BleProtocol::TransportKind::Adb ||
+                        !entry->currentSource.has_value();
+                    if (fullSync && shouldApplyState)
+                    {
+                        auto now = std::chrono::steady_clock::now();
+                        bool isActive = (self->ActiveEntry() == entry.get());
+                        if (source)
+                        {
+                            entry->currentSource = source;
+                        }
+                        if (backlight && !(isActive && self->m_draggingBacklight) && now >= entry->backlightHoldUntil)
+                        {
+                            entry->backlight = *backlight;
+                            entry->lastKnownBacklight = *backlight;
+                        }
+                        if (volume)
+                        {
+                            entry->volumeMax = volume->second > 0 ? volume->second : 100;
+                            if (volumeRev == entry->volumeRevision &&
+                                !(isActive && self->m_draggingVolume) &&
+                                (!entry->adbVolumeQueue || !entry->adbVolumeQueue->Busy()) &&
+                                now >= entry->volumeHoldUntil)
+                            {
+                                if (volume->first > 0) entry->muted = false;
+                                entry->volume = volume->first;
+                                entry->lastKnownVolume = volume->first;
+                            }
+                        }
+                    }
+                }
+
+                self->Notify();
+            });
+        }).detach();
     }
     catch (...)
     {
-        // adb 层已保证不抛异常，这里只兜底
+        entry->adbPolling = false;
+    }
+}
+
+void AppState::DeviceChanged()
+{
+    CancelDrags();
+    m_volumeAccelerator.Reset();
+    m_initialized = true;
+
+    // 强制重新加载全部显示器配置，并对所有条目按最新配置启动
+    auto profiles = Config::LoadMonitors();
+    for (auto const& old : m_monitors)
+    {
+        StopEntry(old);
+    }
+    m_monitors.clear();
+
+    for (auto const& profile : profiles)
+    {
+        auto entry = std::make_shared<MonitorEntry>();
+        entry->profile = profile;
+        m_monitors.push_back(entry);
     }
 
-    auto self = shared_from_this();
-    Post([self, address, adbFound, online, source, volume, backlight, needDeploy, volumeRevision] {
-        if (Config::DeviceAddress() != address)
+    auto selectedId = Config::SelectedMonitorId();
+    m_selectedIndex = 0;
+    if (selectedId)
+    {
+        for (size_t i = 0; i < m_monitors.size(); ++i)
         {
-            self->m_polling = false;
-            self->Refresh();
-            return;
-        }
-        auto now = std::chrono::steady_clock::now();
-        self->m_configured = address.has_value();
-        self->m_adbMissing = !adbFound;
-        self->m_online = online;
-        if (!online)
-        {
-            self->m_volumeAccelerator.Reset();
-            if (self->m_volumeQueue) self->m_volumeQueue->Cancel();
-        }
-        self->m_currentSource = source;
-
-        if (backlight && now >= self->m_backlightHoldUntil)
-        {
-            self->m_backlight = *backlight;
-            self->m_lastKnownBacklight = *backlight;
-        }
-        if (volume)
-        {
-            self->m_volumeMax = volume->second > 0 ? volume->second : 100;
-            // 拖动期间及发送后短时间内不回写轮询值，避免滑块被设备端的旧值拉回
-            if (volumeRevision == self->m_volumeRevision && !self->m_draggingVolume &&
-                (!self->m_volumeQueue || !self->m_volumeQueue->Busy()) && now >= self->m_volumeHoldUntil)
+            if (m_monitors[i]->profile.id == *selectedId)
             {
-                if (volume->first > 0) self->m_muted = false;
-                self->m_volume = volume->first;
-                self->m_lastKnownVolume = volume->first;
+                m_selectedIndex = static_cast<int>(i);
+                break;
             }
         }
-        if (online && needDeploy)
-        {
-            self->m_jarReady = true;
-        }
-        self->m_polling = false;
-        self->Notify();
-    });
+    }
+
+    for (auto const& entry : m_monitors)
+    {
+        StartEntry(entry);
+    }
+    Notify();
 }
 
 void AppState::SwitchSource(int sourceId)
 {
+    auto* raw = ActiveEntry();
+    if (!raw || !raw->selection.primary) return;
+
+    for (auto const& entry : m_monitors)
+    {
+        if (entry.get() == raw)
+        {
+            SwitchSourceForEntry(entry, sourceId);
+            break;
+        }
+    }
+}
+
+void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId)
+{
+    if (!entry->selection.primary) return;
+
+    if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
+    {
+        uint64_t generation = entry->connectionGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        m_bleManager->Send(entry->profile.id, BleProtocol::Command::Source(sourceId),
+            [weakSelf, entry, generation, sourceId, dispatch](
+                std::optional<BleProtocol::Response> const& resp,
+                std::optional<int>) {
+                bool hasResp = resp.has_value();
+                BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
+                dispatch([weakSelf, entry, generation, sourceId, hasResp, value] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+                    if (hasResp)
+                    {
+                        if (value.ok)
+                        {
+                            entry->bleError.clear();
+                            entry->currentSource = value.source.value_or(sourceId);
+                        }
+                        else
+                        {
+                            entry->bleError = L"显示器未应用蓝牙切源指令";
+                        }
+                        self->Notify();
+                    }
+                    else if (entry->adbHealth.online)
+                    {
+                        // 蓝牙主通道失败，即时故障转移到在线 ADB 热备通道
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                        self->SwitchSourceViaAdb(entry, sourceId, false);
+                    }
+                });
+            });
+    }
+    else
+    {
+        SwitchSourceViaAdb(entry, sourceId, entry->bleHealth.online);
+    }
+}
+
+void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt) return;
+    std::wstring address = *addressOpt;
+    uint64_t generation = entry->connectionGeneration;
     auto self = shared_from_this();
+
     try
     {
-        std::thread([self, sourceId] {
+        std::thread([self, entry, address, generation, sourceId, allowBleFallback] {
             try
             {
-                if (!Adb::Connect())
+                auto probe = Adb::Probe(address);
+                if (!probe.online)
                 {
-                    self->Post([self] {
-                        self->m_online = false;
-                        self->Notify();
+                    self->Post([self, entry, generation, sourceId, allowBleFallback] {
+                        if (entry->connectionGeneration != generation) return;
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Adb);
+                        if (allowBleFallback && entry->bleHealth.online)
+                        {
+                            self->SwitchSourceForEntry(entry, sourceId);
+                        }
                     });
                     return;
                 }
-                // 与 Toolbox 相同的顺序：先停播放器再拉起目标源，避免停在原 Activity 上
-                Adb::Shell(L"am force-stop com.xiaomi.mitv.tvplayer");
-                Adb::Shell(std::wstring(L"am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
-                                        L"-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
-                                        L"--ei input ") +
-                           std::to_wstring(sourceId) + L" -f 0x10000000");
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000)); // 等系统把 last.source 写完
 
-                auto raw = Adb::Shell(L"settings get global mitv.tvplayer.hdmi.last.source");
+                Adb::Shell(address, L"am force-stop com.xiaomi.mitv.tvplayer");
+                Adb::Shell(address,
+                    std::wstring(L"am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
+                                 L"-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
+                                 L"--ei input ") +
+                    std::to_wstring(sourceId) + L" -f 0x10000000");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+
+                auto raw = Adb::Shell(address, L"settings get global mitv.tvplayer.hdmi.last.source");
                 auto parsed = raw ? Util::ParseInt(*raw) : std::nullopt;
-                self->Post([self, parsed, sourceId] {
-                    self->m_currentSource = parsed.value_or(sourceId);
+                self->Post([self, entry, generation, probe, parsed, sourceId] {
+                    if (entry->connectionGeneration != generation) return;
+                    entry->adbHealth.latencyMs = probe.latencyMs;
+                    entry->currentSource = parsed.value_or(sourceId);
+                    self->RecomputeRouting(*entry);
                     self->Notify();
                 });
             }
@@ -212,38 +1045,36 @@ void AppState::SwitchSource(int sourceId)
     }
 }
 
-void AppState::DeviceChanged()
-{
-    if (m_volumeQueue) m_volumeQueue->Cancel();
-    ++m_volumeRevision;
-    m_volumeAccelerator.Reset();
-    m_online = false;
-    m_jarReady = false;
-    m_lastKnownVolume = -1;
-    m_muted = false;
-    Notify();
-    Refresh();
-}
-
 void AppState::BeginVolumeDrag()
 {
     m_draggingVolume = true;
-    ++m_volumeRevision;
-    if (m_volumeQueue) m_volumeQueue->Cancel();
-    m_volumeHoldUntil = std::chrono::steady_clock::time_point::max();
+    if (auto* entry = ActiveEntry())
+    {
+        ++entry->volumeRevision;
+        if (entry->adbVolumeQueue) entry->adbVolumeQueue->Cancel();
+        entry->pendingBleVolume.reset();
+        ++entry->bleDebounceToken;
+        entry->volumeHoldUntil = std::chrono::steady_clock::time_point::max();
+    }
 }
 
 void AppState::SetVolume(int target)
 {
     m_draggingVolume = false;
     m_volumeAccelerator.Reset();
-    m_volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+    if (auto* entry = ActiveEntry())
+    {
+        entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+    }
     ApplyVolume(target);
 }
 
 void AppState::HandleVolumeKey(VolumeKeyAction action)
 {
     if (!CanCaptureVolumeKeys()) return;
+    auto* entry = ActiveEntry();
+    if (!entry) return;
+
     if (action.key == VolumeKey::Mute)
     {
         m_volumeAccelerator.Reset();
@@ -255,7 +1086,9 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
         double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         auto step = m_volumeAccelerator.Next(direction, action.repeat, now);
         if (!step) return;
-        int current = m_muted ? m_restoreVolume : m_lastKnownVolume;
+        int current = (entry->muted && entry->selection.primary == BleProtocol::TransportKind::Adb)
+            ? entry->restoreVolume
+            : entry->lastKnownVolume;
         ApplyVolume(current + direction * *step, std::chrono::milliseconds(350));
     }
     if (OnVolumeKeyFeedback) OnVolumeKeyFeedback();
@@ -263,85 +1096,289 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
 
 void AppState::ApplyVolume(int target, std::chrono::milliseconds debounce)
 {
-    if (m_lastKnownVolume < 0) return;
-    int maximum = std::max(1, static_cast<int>(std::lround(m_volumeMax)));
+    auto* raw = ActiveEntry();
+    if (!raw || raw->lastKnownVolume < 0 || !raw->selection.primary) return;
+
+    std::shared_ptr<MonitorEntry> entry;
+    for (auto const& candidate : m_monitors)
+    {
+        if (candidate.get() == raw)
+        {
+            entry = candidate;
+            break;
+        }
+    }
+    if (!entry) return;
+
+    int maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
     int predicted = std::clamp(target, 0, maximum);
-    m_muted = false;
-    m_lastKnownVolume = predicted;
-    m_volume = predicted;
-    m_volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterApply;
-    EnqueueVolume(predicted, debounce);
+    if (predicted > 0) entry->muted = false;
+    entry->lastKnownVolume = predicted;
+    entry->volume = predicted;
+    entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterApply;
+
+    if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth)
+    {
+        EnqueueBleVolume(entry, predicted, debounce);
+    }
+    else
+    {
+        EnqueueAdbVolume(entry, predicted, debounce);
+    }
     Notify();
 }
 
-void AppState::EnqueueVolume(int target, std::chrono::milliseconds debounce)
+void AppState::EnqueueBleVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce)
 {
-    if (!m_volumeQueue)
+    ++entry->volumeRevision;
+    entry->pendingBleVolume = target;
+    uint64_t token = ++entry->bleDebounceToken;
+
+    if (debounce.count() <= 0)
     {
-        auto weak = weak_from_this();
+        DispatchNextBleVolume(entry);
+        return;
+    }
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    uint64_t generation = entry->connectionGeneration;
+    try
+    {
+        std::thread([weakSelf, entry, token, generation, debounce, dispatch] {
+            std::this_thread::sleep_for(debounce);
+            dispatch([weakSelf, entry, token, generation] {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation || entry->bleDebounceToken != token)
+                {
+                    return;
+                }
+                self->DispatchNextBleVolume(entry);
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        DispatchNextBleVolume(entry);
+    }
+}
+
+void AppState::DispatchNextBleVolume(std::shared_ptr<MonitorEntry> const& entry)
+{
+    if (entry->bleVolumeInFlight || !entry->pendingBleVolume || !m_bleManager || !entry->bleHealth.online)
+    {
+        return;
+    }
+
+    int target = *entry->pendingBleVolume;
+    entry->pendingBleVolume.reset();
+    entry->bleVolumeInFlight = true;
+
+    uint64_t generation = entry->connectionGeneration;
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+
+    m_bleManager->Send(entry->profile.id, BleProtocol::Command::Volume(target),
+        [weakSelf, entry, generation, target, dispatch](
+            std::optional<BleProtocol::Response> const& resp,
+            std::optional<int>) {
+            bool hasResp = resp.has_value();
+            BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
+            dispatch([weakSelf, entry, generation, target, hasResp, value] {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation) return;
+                entry->bleVolumeInFlight = false;
+
+                if (hasResp)
+                {
+                    bool hasNewer = entry->pendingBleVolume.has_value();
+                    bool isActive = (self->ActiveEntry() == entry.get());
+                    if (!hasNewer && !(isActive && self->m_draggingVolume))
+                    {
+                        if (value.volume)
+                        {
+                            entry->lastKnownVolume = *value.volume;
+                            entry->volume = *value.volume;
+                        }
+                        if (value.muted)
+                        {
+                            entry->muted = *value.muted;
+                        }
+                        entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+                        self->Notify();
+                    }
+                    if (hasNewer)
+                    {
+                        self->DispatchNextBleVolume(entry);
+                    }
+                }
+                else if (entry->adbHealth.online)
+                {
+                    // 蓝牙音量下发失败且 ADB 热备在线：自动故障转移到 ADB 队列
+                    int finalTarget = entry->pendingBleVolume.value_or(target);
+                    entry->pendingBleVolume.reset();
+                    self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                    self->EnqueueAdbVolume(entry, finalTarget, {});
+                }
+            });
+        });
+}
+
+void AppState::EnqueueAdbVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt) return;
+    std::wstring address = *addressOpt;
+
+    if (!entry->adbVolumeQueue)
+    {
+        auto weakSelf = weak_from_this();
+        std::weak_ptr<MonitorEntry> weakEntry = entry;
         auto dispatch = m_dispatch;
-        m_volumeQueue = std::make_unique<VolumeSyncQueue>(VolumeSyncBackend{
-            [](int value) { VolDirect::Set(value); },
-            []() -> std::optional<int> {
-                auto result = QueryVolume();
+
+        entry->adbVolumeQueue = std::make_unique<VolumeSyncQueue>(VolumeSyncBackend{
+            [address](int value) { VolDirect::Set(address, value); },
+            [address]() -> std::optional<int> {
+                auto result = QueryVolume(address);
                 return result ? std::optional<int>(result->first) : std::nullopt;
             },
-            [](int delta) {
+            [address](int delta) {
                 if (delta == 0) return;
                 std::wstring command = L"input keyevent";
                 for (int i = 0; i < std::min(std::abs(delta), 200); ++i)
                     command += delta > 0 ? L" 24" : L" 25";
-                Adb::Exec({ L"shell", command }, 15000);
+                Adb::Exec(address, { L"shell", command }, 15000);
             }
-        }, [weak, dispatch](uint64_t generation, std::optional<int> corrected) {
-            dispatch([weak, generation, corrected] {
-                auto self = weak.lock();
-                if (!self || !self->m_volumeQueue->IsCurrent(generation) || self->m_draggingVolume) return;
+        }, [weakSelf, weakEntry, dispatch](uint64_t generation, std::optional<int> corrected) {
+            dispatch([weakSelf, weakEntry, generation, corrected] {
+                auto self = weakSelf.lock();
+                auto ent = weakEntry.lock();
+                if (!self || !ent || !ent->adbVolumeQueue || !ent->adbVolumeQueue->IsCurrent(generation)) return;
+                if (self->ActiveEntry() == ent.get() && self->m_draggingVolume) return;
                 if (corrected)
                 {
-                    self->m_lastKnownVolume = *corrected;
-                    self->m_volume = *corrected;
-                    if (*corrected > 0) self->m_muted = false;
+                    ent->lastKnownVolume = *corrected;
+                    ent->volume = *corrected;
+                    if (*corrected > 0) ent->muted = false;
                 }
-                self->m_volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+                ent->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
                 self->Notify();
             });
         });
     }
-    ++m_volumeRevision;
-    m_volumeQueue->Enqueue(target, debounce);
+    ++entry->volumeRevision;
+    entry->adbVolumeQueue->Enqueue(target, debounce);
 }
 
 void AppState::BeginBacklightDrag()
 {
     m_draggingBacklight = true;
-    m_backlightHoldUntil = std::chrono::steady_clock::time_point::max();
+    if (auto* entry = ActiveEntry())
+    {
+        entry->backlightHoldUntil = std::chrono::steady_clock::time_point::max();
+    }
 }
 
 void AppState::SetBacklight(int target)
 {
     m_draggingBacklight = false;
-    m_backlightHoldUntil = std::chrono::steady_clock::now() + kBacklightHoldAfterSet;
-    if (m_lastKnownBacklight < 0 || target == m_lastKnownBacklight)
+    auto* raw = ActiveEntry();
+    if (!raw || !raw->selection.primary) return;
+
+    raw->backlightHoldUntil = std::chrono::steady_clock::now() + kBacklightHoldAfterSet;
+    if (raw->lastKnownBacklight < 0 || target == raw->lastKnownBacklight)
     {
         return;
     }
 
-    int predicted = std::clamp(target, 1, 100); // 工具箱下限是 1：0 可能黑屏
-    m_lastKnownBacklight = predicted;
-    m_backlight = predicted;
+    std::shared_ptr<MonitorEntry> entry;
+    for (auto const& candidate : m_monitors)
+    {
+        if (candidate.get() == raw)
+        {
+            entry = candidate;
+            break;
+        }
+    }
+    if (!entry) return;
+
+    int predicted = std::clamp(target, 1, 100);
+    entry->lastKnownBacklight = predicted;
+    entry->backlight = predicted;
     Notify();
 
+    if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
+    {
+        uint64_t generation = entry->connectionGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        m_bleManager->Send(entry->profile.id, BleProtocol::Command::Backlight(predicted),
+            [weakSelf, entry, generation, predicted, dispatch](
+                std::optional<BleProtocol::Response> const& resp,
+                std::optional<int>) {
+                bool hasResp = resp.has_value();
+                BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
+                dispatch([weakSelf, entry, generation, predicted, hasResp, value] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+                    if (hasResp)
+                    {
+                        bool isActive = (self->ActiveEntry() == entry.get());
+                        if (!(isActive && self->m_draggingBacklight) && value.backlight)
+                        {
+                            entry->lastKnownBacklight = *value.backlight;
+                            entry->backlight = *value.backlight;
+                            self->Notify();
+                        }
+                    }
+                    else if (entry->adbHealth.online)
+                    {
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                        self->SetBacklightViaAdb(entry, predicted, false);
+                    }
+                });
+            });
+    }
+    else
+    {
+        SetBacklightViaAdb(entry, predicted, entry->bleHealth.online);
+    }
+}
+
+void AppState::SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt) return;
+    std::wstring address = *addressOpt;
+    uint64_t generation = entry->connectionGeneration;
     auto self = shared_from_this();
+
     try
     {
-        std::thread([self, predicted] {
+        std::thread([self, entry, address, generation, predicted, allowBleFallback] {
             try
             {
-                Mtk::SetBacklight(predicted); // ① 寄存器直写，真正生效
-                Mtk::RefreshPQ();             // ② 画质管线刷新
-                Adb::Shell(L"settings put global picture_backlight " + std::to_wstring(predicted)); // ③ 记账
-                Adb::Shell(L"settings put global xiaomi_picture_backlight " + std::to_wstring(predicted));
+                bool ok = Mtk::SetBacklight(address, predicted);
+                if (!ok)
+                {
+                    auto probe = Adb::Probe(address);
+                    if (!probe.online)
+                    {
+                        self->Post([self, entry, generation, predicted, allowBleFallback] {
+                            if (entry->connectionGeneration != generation) return;
+                            self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Adb);
+                            if (allowBleFallback && entry->bleHealth.online && self->m_bleManager)
+                            {
+                                self->m_bleManager->Send(entry->profile.id, BleProtocol::Command::Backlight(predicted), {});
+                            }
+                        });
+                        return;
+                    }
+                    Mtk::SetBacklight(address, predicted);
+                }
+                Mtk::RefreshPQ(address);
+                Adb::Shell(address, L"settings put global picture_backlight " + std::to_wstring(predicted));
+                Adb::Shell(address, L"settings put global xiaomi_picture_backlight " + std::to_wstring(predicted));
             }
             catch (...)
             {
@@ -355,16 +1392,72 @@ void AppState::SetBacklight(int target)
 
 void AppState::ToggleMute()
 {
-    if (m_lastKnownVolume < 0) return;
+    auto* raw = ActiveEntry();
+    if (!raw || !raw->selection.primary) return;
+
+    std::shared_ptr<MonitorEntry> entry;
+    for (auto const& candidate : m_monitors)
+    {
+        if (candidate.get() == raw)
+        {
+            entry = candidate;
+            break;
+        }
+    }
+    if (!entry) return;
+
     m_volumeAccelerator.Reset();
-    // 同一条绝对音量队列执行静音/恢复，避免缓冲中的旧写入把静音重新打开。
-    // 保存静音前的音量，再次按静音键恢复；不依赖固件不可查询的 mute 标志。
-    m_muted = !m_muted;
-    if (m_muted) m_restoreVolume = std::max(1, m_lastKnownVolume);
-    int target = m_muted ? 0 : std::min(m_restoreVolume, std::max(1, static_cast<int>(m_volumeMax)));
-    m_lastKnownVolume = target;
-    m_volume = target;
-    m_volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
-    EnqueueVolume(target, {});
+
+    if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
+    {
+        entry->muted = !entry->muted;
+        entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+        Notify();
+
+        uint64_t generation = entry->connectionGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        m_bleManager->Send(entry->profile.id, BleProtocol::Command::Mute(),
+            [weakSelf, entry, generation, dispatch](
+                std::optional<BleProtocol::Response> const& resp,
+                std::optional<int>) {
+                bool hasResp = resp.has_value();
+                BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
+                dispatch([weakSelf, entry, generation, hasResp, value] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+                    if (hasResp)
+                    {
+                        if (value.muted) entry->muted = *value.muted;
+                        if (value.volume && !entry->bleVolumeInFlight && !entry->pendingBleVolume)
+                        {
+                            entry->lastKnownVolume = *value.volume;
+                            entry->volume = *value.volume;
+                        }
+                        self->Notify();
+                    }
+                    else if (entry->adbHealth.online && entry->lastKnownVolume >= 0)
+                    {
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                        if (entry->muted) entry->restoreVolume = std::max(1, entry->lastKnownVolume);
+                        int target = entry->muted ? 0 : std::min(entry->restoreVolume, std::max(1, static_cast<int>(entry->volumeMax)));
+                        entry->lastKnownVolume = target;
+                        entry->volume = target;
+                        self->EnqueueAdbVolume(entry, target, {});
+                        self->Notify();
+                    }
+                });
+            });
+        return;
+    }
+
+    if (entry->lastKnownVolume < 0) return;
+    entry->muted = !entry->muted;
+    if (entry->muted) entry->restoreVolume = std::max(1, entry->lastKnownVolume);
+    int target = entry->muted ? 0 : std::min(entry->restoreVolume, std::max(1, static_cast<int>(entry->volumeMax)));
+    entry->lastKnownVolume = target;
+    entry->volume = target;
+    entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+    EnqueueAdbVolume(entry, target, {});
     Notify();
 }

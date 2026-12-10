@@ -71,7 +71,7 @@
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <AdditionalIncludeDirectories>$(ProjectDir);$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /permissive- %(AdditionalOptions)</AdditionalOptions>
-      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard>stdcpp20</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
@@ -124,6 +124,8 @@
     <ClInclude Include="VolumeHud.h" />
     <ClInclude Include="Adb.h" />
     <ClInclude Include="AppState.h" />
+    <ClInclude Include="BleClient.h" />
+    <ClInclude Include="BleProtocol.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="Device.h" />
@@ -151,6 +153,7 @@
     </ClCompile>
     <ClCompile Include="Adb.cpp" />
     <ClCompile Include="AppState.cpp" />
+    <ClCompile Include="BleClient.cpp" />
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Crash.cpp" />
     <ClCompile Include="Device.cpp" />
@@ -176,7 +179,7 @@
 
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
-      <DeviceJarFiles Include="$(ProjectDir)Assets\*.jar" />
+      <DeviceJarFiles Include="$(ProjectDir)Assets\*.jar;$(ProjectDir)Assets\*.apk" />
     </ItemGroup>
     <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

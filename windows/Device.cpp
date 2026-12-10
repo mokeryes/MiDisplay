@@ -2,6 +2,7 @@
 
 #include "Device.h"
 #include "Adb.h"
+#include "Config.h"
 #include "Util.h"
 
 #include <regex>
@@ -16,36 +17,20 @@ namespace
     constexpr wchar_t kBacklightKey[] = L"g_disp__disp_back_light";
     constexpr wchar_t kProcessPath[] = L"/system/bin/app_process";
 
-    std::wstring FindAsset(std::wstring const& name)
-    {
-        auto exeDirectory = Util::ExeDirectory();
-        auto direct = Util::JoinPath(exeDirectory, name);
-        if (Util::FileExists(direct))
-        {
-            return direct;
-        }
-        auto nested = Util::JoinPath(Util::JoinPath(exeDirectory, L"Assets"), name);
-        if (Util::FileExists(nested))
-        {
-            return nested;
-        }
-        return {};
-    }
-
     // 先 push 到 /sdcard，再借 TvService 系统权限复制进 mitv.service 私有目录
-    bool DeployJarFile(std::wstring const& jarName, std::wstring const& remotePath)
+    bool DeployJarFile(std::wstring const& address, std::wstring const& jarName, std::wstring const& remotePath)
     {
-        auto local = FindAsset(jarName);
+        auto local = Util::FindAsset(jarName);
         if (local.empty())
         {
             return false;
         }
         std::wstring staged = std::wstring(L"/sdcard/") + jarName;
-        if (!Adb::Push(local, staged))
+        if (!Adb::Push(address, local, staged))
         {
             return false;
         }
-        Adb::TvServiceRun({ L"cp", staged, remotePath });
+        Adb::TvServiceRun(address, { L"cp", staged, remotePath });
         return true;
     }
 
@@ -62,14 +47,14 @@ namespace
     }
 }
 
-bool Mtk::DeployJar()
+bool Mtk::DeployJar(std::wstring const& address)
 {
-    return DeployJarFile(kMtkJarName, kMtkJarPath);
+    return DeployJarFile(address, kMtkJarName, kMtkJarPath);
 }
 
-bool Mtk::SetBacklight(int value)
+bool Mtk::SetBacklight(std::wstring const& address, int value)
 {
-    auto result = Adb::TvServiceRun({
+    auto result = Adb::TvServiceRun(address, {
         std::wstring(L"CLASSPATH=") + kMtkJarPath,
         kProcessPath,
         kCacheDir,
@@ -82,10 +67,10 @@ bool Mtk::SetBacklight(int value)
     return result.has_value();
 }
 
-std::optional<int> Mtk::ReadBacklight()
+std::optional<int> Mtk::ReadBacklight(std::wstring const& address)
 {
-    Adb::Shell(L"logcat -c");
-    Adb::TvServiceRun({
+    Adb::Shell(address, L"logcat -c");
+    Adb::TvServiceRun(address, {
         std::wstring(L"CLASSPATH=") + kMtkJarPath,
         kProcessPath,
         kCacheDir,
@@ -95,7 +80,7 @@ std::optional<int> Mtk::ReadBacklight()
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
-    auto log = Adb::Shell(L"logcat -d | grep 'GET g_disp__disp_back_light' | tail -1");
+    auto log = Adb::Shell(address, L"logcat -d | grep 'GET g_disp__disp_back_light' | tail -1");
     if (!log)
     {
         return std::nullopt;
@@ -108,19 +93,42 @@ std::optional<int> Mtk::ReadBacklight()
     return Util::ParseInt(log->substr(marker + 2));
 }
 
+void Mtk::RefreshPQ(std::wstring const& address)
+{
+    Adb::Shell(address, L"am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7");
+}
+
+bool Mtk::DeployJar()
+{
+    auto address = Config::DeviceAddress();
+    return address ? DeployJar(*address) : false;
+}
+
+bool Mtk::SetBacklight(int value)
+{
+    auto address = Config::DeviceAddress();
+    return address ? SetBacklight(*address, value) : false;
+}
+
+std::optional<int> Mtk::ReadBacklight()
+{
+    auto address = Config::DeviceAddress();
+    return address ? ReadBacklight(*address) : std::nullopt;
+}
+
 void Mtk::RefreshPQ()
 {
-    Adb::Shell(L"am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7");
+    if (auto address = Config::DeviceAddress()) RefreshPQ(*address);
 }
 
-bool VolDirect::DeployJar()
+bool VolDirect::DeployJar(std::wstring const& address)
 {
-    return DeployJarFile(kVolJarName, kVolJarPath);
+    return DeployJarFile(address, kVolJarName, kVolJarPath);
 }
 
-bool VolDirect::Set(int value)
+bool VolDirect::Set(std::wstring const& address, int value)
 {
-    auto result = Adb::TvServiceRun({
+    auto result = Adb::TvServiceRun(address, {
         std::wstring(L"CLASSPATH=") + kVolJarPath,
         kProcessPath,
         kCacheDir,
@@ -132,12 +140,30 @@ bool VolDirect::Set(int value)
     return result.has_value();
 }
 
-std::optional<std::pair<int, int>> QueryVolume()
+bool VolDirect::DeployJar()
 {
-    auto output = Adb::Shell(L"cmd media_session volume --stream 3 --get");
+    auto address = Config::DeviceAddress();
+    return address ? DeployJar(*address) : false;
+}
+
+bool VolDirect::Set(int value)
+{
+    auto address = Config::DeviceAddress();
+    return address ? Set(*address, value) : false;
+}
+
+std::optional<std::pair<int, int>> QueryVolume(std::wstring const& address)
+{
+    auto output = Adb::Shell(address, L"cmd media_session volume --stream 3 --get");
     if (!output)
     {
         return std::nullopt;
     }
     return ParseVolume(*output);
+}
+
+std::optional<std::pair<int, int>> QueryVolume()
+{
+    auto address = Config::DeviceAddress();
+    return address ? QueryVolume(*address) : std::nullopt;
 }

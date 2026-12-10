@@ -202,6 +202,12 @@ void MainWindow::BuildUi()
     root.Children().Append(m_panelRoot);
     m_window.Content(root);
 
+    // 多显示器快速切换按钮组（配置 >= 2 台显示器时自动显示）
+    m_monitorBar = Grid();
+    m_monitorBar.ColumnSpacing(8);
+    m_monitorBar.Visibility(Visibility::Collapsed);
+    stack.Children().Append(m_monitorBar);
+
     // 顶部状态行
     auto header = Grid();
     header.ColumnSpacing(8);
@@ -566,6 +572,7 @@ void MainWindow::ApplyPalette()
         icon.Foreground(Ui::Brush(m_palette.SecondaryText));
     }
 
+    UpdateMonitorSwitcher();
     UpdateStatusRow();
 }
 
@@ -580,7 +587,7 @@ void MainWindow::OpenSettings()
 
 void MainWindow::ApplyState()
 {
-
+    UpdateMonitorSwitcher();
     UpdateStatusRow();
     UpdateSourceCards();
 
@@ -608,6 +615,79 @@ void MainWindow::ApplyState()
     }
 }
 
+void MainWindow::UpdateMonitorSwitcher()
+{
+    if (!m_monitorBar)
+    {
+        return;
+    }
+
+    int count = std::clamp(m_state.monitorCount, 0, TrayProtocol::MaxMonitors);
+    if (count < 2)
+    {
+        m_monitorBar.Visibility(Visibility::Collapsed);
+        m_monitorBar.Children().Clear();
+        m_monitorBar.ColumnDefinitions().Clear();
+        return;
+    }
+
+    m_monitorBar.Visibility(Visibility::Visible);
+    m_monitorBar.Children().Clear();
+    m_monitorBar.ColumnDefinitions().Clear();
+
+    int selectedIdx = std::clamp(m_state.selectedMonitor, 0, count - 1);
+    for (int i = 0; i < count; ++i)
+    {
+        AddColumn(m_monitorBar, GridUnitType::Star, 1);
+
+        ToggleButton tab;
+        tab.HorizontalAlignment(HorizontalAlignment::Stretch);
+        tab.MinHeight(32);
+        tab.Padding(Thickness{ 8, 4, 8, 4 });
+        tab.IsChecked(i == selectedIdx);
+
+        std::wstring labelText(m_state.monitors[i].name);
+        if (labelText.empty())
+        {
+            labelText = L"显示器 " + std::to_wstring(i + 1);
+        }
+
+        auto inner = StackPanel();
+        inner.Orientation(Orientation::Horizontal);
+        inner.HorizontalAlignment(HorizontalAlignment::Center);
+        inner.Spacing(6);
+
+        XamlEllipse dot;
+        dot.Width(6);
+        dot.Height(6);
+        dot.VerticalAlignment(VerticalAlignment::Center);
+        dot.Fill(Ui::Brush(m_state.monitors[i].online ? m_palette.Online : m_palette.Unknown));
+        inner.Children().Append(dot);
+
+        TextBlock text;
+        text.Text(hstring(labelText));
+        text.FontSize(12);
+        text.TextTrimming(TextTrimming::CharacterEllipsis);
+        text.VerticalAlignment(VerticalAlignment::Center);
+        inner.Children().Append(text);
+
+        tab.Content(inner);
+        Automation::AutomationProperties::SetName(tab, hstring(labelText));
+        ToolTipService::SetToolTip(tab, box_value(labelText));
+
+        int targetIndex = i;
+        tab.Click([this, targetIndex](auto const&, auto const&) {
+            StopCommit(true);
+            StopCommit(false);
+            m_send(TrayProtocol::Command::SelectMonitor, targetIndex);
+            UpdateMonitorSwitcher();
+        });
+
+        Grid::SetColumn(tab, i);
+        m_monitorBar.Children().Append(tab);
+    }
+}
+
 void MainWindow::UpdateStatusRow()
 {
     if (!m_statusText)
@@ -615,10 +695,10 @@ void MainWindow::UpdateStatusRow()
         return;
     }
 
-    auto address = Config::DeviceAddress();
+    std::wstring summary(m_state.statusSummary);
     if (m_state.adbMissing)
     {
-        m_statusText.Text(L"未找到 adb，请安装 platform-tools");
+        m_statusText.Text(summary.empty() ? hstring(L"未找到 adb，请安装 platform-tools") : hstring(summary));
         m_statusText.Foreground(Ui::Brush(m_palette.PrimaryText));
         if (m_statusDot)
         {
@@ -631,7 +711,7 @@ void MainWindow::UpdateStatusRow()
     }
     else if (!m_state.configured)
     {
-        m_statusText.Text(L"未配置设备地址");
+        m_statusText.Text(summary.empty() ? hstring(L"未配置连接通道") : hstring(summary));
         m_statusText.Foreground(Ui::Brush(m_palette.PrimaryText));
         if (m_statusDot)
         {
@@ -644,10 +724,13 @@ void MainWindow::UpdateStatusRow()
     }
     else
     {
-        std::wstring text = m_state.online
-            ? std::wstring(L"已连接 ") + address.value_or(L"") + L" · 当前: " + SourceName(m_state.source)
-            : std::wstring(L"未连接 ") + address.value_or(L"");
-        m_statusText.Text(hstring(text));
+        if (summary.empty())
+        {
+            summary = m_state.online
+                ? std::wstring(L"已连接 · 当前: ") + SourceName(m_state.source)
+                : std::wstring(L"未连接");
+        }
+        m_statusText.Text(hstring(summary));
         m_statusText.Foreground(Ui::Brush(m_state.online ? m_palette.PrimaryText : m_palette.Offline));
         if (m_statusDot)
         {

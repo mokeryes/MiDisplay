@@ -26,9 +26,14 @@ inline wchar_t const* SourceName(int id)
     return L"未知";
 }
 
-// MTK 寄存器通道（背光等真正生效的硬件写入）
+// MTK 寄存器通道（背光等真正生效的硬件写入，支持按指定 ADB 地址控制多台显示器）
 namespace Mtk
 {
+    bool DeployJar(std::wstring const& address);
+    bool SetBacklight(std::wstring const& address, int value);
+    std::optional<int> ReadBacklight(std::wstring const& address);
+    void RefreshPQ(std::wstring const& address);
+
     bool DeployJar();
     bool SetBacklight(int value);
     std::optional<int> ReadBacklight();
@@ -38,9 +43,13 @@ namespace Mtk
 // 音量直写通道（与小爱同学同一条 AudioManager 路径，瞬时一步到位）
 namespace VolDirect
 {
+    bool DeployJar(std::wstring const& address);
+    bool Set(std::wstring const& address, int value);
+
     bool DeployJar();
     bool Set(int value);
 }
 
 // 解析 "cmd media_session volume --stream 3 --get" 的输出
+std::optional<std::pair<int, int>> QueryVolume(std::wstring const& address);
 std::optional<std::pair<int, int>> QueryVolume();

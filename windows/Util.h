@@ -5,6 +5,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace Util
 {
@@ -100,5 +101,53 @@ namespace Util
             return directory + name;
         }
         return directory + L"\\" + name;
+    }
+
+    inline std::wstring Utf8ToWide(std::string_view text)
+    {
+        if (text.empty())
+        {
+            return {};
+        }
+        int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+        if (length <= 0)
+        {
+            return {};
+        }
+        std::wstring wide(static_cast<size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
+        return wide;
+    }
+
+    inline std::string WideToUtf8(std::wstring_view wide)
+    {
+        if (wide.empty())
+        {
+            return {};
+        }
+        int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        if (length <= 0)
+        {
+            return {};
+        }
+        std::string utf8(static_cast<size_t>(length), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), length, nullptr, nullptr);
+        return utf8;
+    }
+
+    inline std::wstring FindAsset(std::wstring const& name)
+    {
+        auto exeDirectory = ExeDirectory();
+        auto direct = JoinPath(exeDirectory, name);
+        if (FileExists(direct))
+        {
+            return direct;
+        }
+        auto nested = JoinPath(JoinPath(exeDirectory, L"Assets"), name);
+        if (FileExists(nested))
+        {
+            return nested;
+        }
+        return {};
     }
 }
