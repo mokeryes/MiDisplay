@@ -66,10 +66,16 @@ if [[ "$result" != *"result=-1"* ]]; then
     echo "无法设置 APK 的蓝牙 Token。" >&2
     exit 1
 fi
+device_id=""
+if [[ "$result" =~ data=\"([0-9A-F]{8})\" ]]; then
+    device_id="${BASH_REMATCH[1]}"
+fi
 "${device[@]}" shell am start -W -n "$package/.MainActivity"
 for attempt in 1 2 3 4 5; do
     if "${device[@]}" shell pidof "$package" >/dev/null; then
-        printf 'MonitorSwitch BLE 进程已启动。\n连接方式：蓝牙\nToken：%s\n' "$token"
+        printf 'MonitorSwitch BLE 进程已启动。\n连接方式：蓝牙\n设备 ID：%s\nToken：%s\n' "${device_id:-未知}" "$token"
+        # 供脚本或 AI 助手解析的机器可读结果（始终是最后一行）
+        printf '{"deviceId":"%s","token":"%s","adb":"%s"}\n' "$device_id" "$token" "$serial"
         exit 0
     fi
     sleep 1

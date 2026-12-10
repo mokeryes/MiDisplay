@@ -51,21 +51,24 @@ All downloads are on the [Releases page](https://github.com/HanHan666666/redmi-g
 
 ### macOS · Bluetooth mode (recommended)
 
-**Step 1: Install the companion app on the monitor**
+Only step 1 needs your hands. The rest can be [handed to an AI assistant](#hand-it-to-an-ai-assistant).
 
-1. Download `MonitorSwitchBLE-*.apk`, copy it to a USB drive and plug it into the monitor.
-2. Open the file in the monitor's file manager and install it.
-3. Open "MonitorSwitch BLE" and allow the Bluetooth permission with the remote.
-4. Note the **Device ID** (设备 ID) and **pairing Token** (配对 Token) shown on screen.
+1. On the monitor, open **Settings → Account & Security → ADB debugging** (设置 → 账号与安全 → ADB 调试), and make sure the monitor and the Mac are on the same local network.
+2. Install adb on the Mac: `brew install android-platform-tools`
+3. Download `MonitorSwitch-*-macOS.zip`, unzip it, drag `MonitorSwitch.app` into Applications and open it.
+4. In the setup guide, enter the monitor's IP address and click "Enable Bluetooth via ADB" (通过 ADB 一键启用蓝牙).
+5. When the monitor asks for authorization, choose "Always allow" (始终允许) with the remote.
 
-**Step 2: Install and connect on the Mac**
+The app installs the Bluetooth service on the monitor and pairs with it automatically. Once connected, you can turn off Wi-Fi on the monitor.
 
-1. Download `MonitorSwitch-*-macOS.zip`, unzip it and drag `MonitorSwitch.app` into Applications.
-2. Open the app and enable Bluetooth (蓝牙) in the setup guide.
-3. Click "Scan nearby" (扫描附近) and pick the Device ID that matches the monitor.
-4. Enter the pairing Token. Done.
+<details>
+<summary>Prefer not to use ADB? Install from a USB drive</summary>
 
-Once connected, you can turn off Wi-Fi on the monitor.
+1. Download `MonitorSwitchBLE-*.apk`, copy it to a USB drive, plug it into the monitor, then open and install it from the file manager.
+2. Open "MonitorSwitch BLE", allow the Bluetooth permission with the remote, and note the **Device ID** (设备 ID) and **pairing Token** (配对 Token) on screen.
+3. In MonitorSwitch on the Mac, enable Bluetooth (蓝牙), click "Scan nearby" (扫描附近), pick that Device ID and enter the Token.
+
+</details>
 
 ### macOS · Wireless ADB mode
 
@@ -82,6 +85,17 @@ Once connected, you can turn off Wi-Fi on the monitor.
 3. Download and run `MonitorSwitch-*-Windows-x64-Setup.exe`.
 4. On first launch, enter the monitor's IP address.
 5. When the monitor asks for authorization, choose "Always allow" (始终允许) with the remote.
+
+## Hand it to an AI assistant
+
+If you use an AI coding assistant such as Claude Code or Codex, it can do the installation and setup. Turn on ADB debugging on the monitor first, then send it this:
+
+```text
+Follow https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
+to install and set up MonitorSwitch for me. My monitor's IP is <MONITOR IP>.
+```
+
+You only need to click a few permission prompts on the monitor and the Mac.
 
 ## Everyday use
 

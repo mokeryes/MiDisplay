@@ -16,7 +16,7 @@ enum BleStatus: Equatable {
         case .authenticating: return "正在验证 Token"
         case .ready: return "蓝牙已连接"
         case .retrying: return "等待蓝牙重连"
-        case .authFailed: return "蓝牙 Token 验证失败"
+        case .authFailed: return "蓝牙 Token 验证失败，请核对显示器状态页显示的 Token"
         case .invalidToken: return "蓝牙 Token 格式无效"
         }
     }
@@ -30,6 +30,20 @@ struct DiscoveredBleMonitor: Identifiable, Equatable {
     let lastSeen: Date
 
     var id: String { deviceId ?? peripheralUUID.uuidString }
+
+    /// 合并同一外设的新旧扫描结果。设备短 ID 只出现在扫描响应里，
+    /// 仅含广播包的回调拿不到它——此时沿用之前已识别的 ID，避免同一台显示器被误标为「旧版 APK」。
+    func merged(over previous: DiscoveredBleMonitor?) -> DiscoveredBleMonitor {
+        guard let previous, previous.peripheralUUID == peripheralUUID, deviceId == nil,
+              previous.deviceId != nil else { return self }
+        return DiscoveredBleMonitor(
+            peripheralUUID: peripheralUUID,
+            deviceId: previous.deviceId,
+            name: name,
+            rssi: rssi,
+            lastSeen: lastSeen
+        )
+    }
 
     var displaySubtitle: String {
         if let deviceId {
@@ -104,7 +118,8 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var sessions: [UUID: Session] = [:]
     private var isDiscovering = false
     private var scanningWithDuplicates = false
-    private var discovered: [String: DiscoveredBleMonitor] = [:]
+    /// 以外设 UUID 为键：同一台显示器的广播包与扫描响应会分别回调，不能拆成两条
+    private var discovered: [UUID: DiscoveredBleMonitor] = [:]
 
     var onStatus: ((_ monitorId: UUID, _ status: BleStatus, _ latencyMs: Int?) -> Void)?
     var onIdentify: ((_ monitorId: UUID, _ deviceId: String?, _ peripheralUUID: UUID) -> Void)?
@@ -343,7 +358,7 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 rssi: rssiValue,
                 lastSeen: Date()
             )
-            discovered[item.id] = item
+            discovered[peripheral.identifier] = item.merged(over: discovered[peripheral.identifier])
             let sorted = discovered.values.sorted {
                 if $0.rssi != $1.rssi { return $0.rssi > $1.rssi }
                 return $0.id < $1.id

@@ -49,21 +49,24 @@ macOS 上两种方式可以同时开启，应用会自动选用更快的一种�
 
 ### macOS · 蓝牙模式（推荐）
 
-**第 1 步：在显示器上安装配套应用**
+你只需要动手做第 1 步，其余可以[交给 AI 助手](#交给-ai-助手)。
 
-1. 下载 `MonitorSwitchBLE-*.apk`，拷到 U 盘并插到显示器上。
-2. 在显示器的文件管理器中打开该文件并安装。
-3. 打开「MonitorSwitch BLE」，用遥控器允许蓝牙权限。
-4. 记下屏幕上显示的 **设备 ID** 和 **配对 Token**。
+1. 在显示器上打开 **设置 → 账号与安全 → ADB 调试**，并确保显示器与 Mac 在同一局域网。
+2. 在 Mac 上安装 adb：`brew install android-platform-tools`
+3. 下载 `MonitorSwitch-*-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」并打开。
+4. 在引导中填入显示器的 IP 地址，点击「通过 ADB 一键启用蓝牙」。
+5. 显示器弹出授权提示时，用遥控器选择「始终允许」。
 
-**第 2 步：在 Mac 上安装并连接**
+应用会自动在显示器上安装蓝牙服务并完成配对。连接成功后，显示器可以关闭 Wi-Fi 使用。
 
-1. 下载 `MonitorSwitch-*-macOS.zip`，解压后把 `MonitorSwitch.app` 拖入「应用程序」。
-2. 打开应用，按引导开启「蓝牙」。
-3. 点击「扫描附近」，选择与显示器上一致的设备 ID。
-4. 填入配对 Token，完成。
+<details>
+<summary>不想用 ADB？用 U 盘手动安装</summary>
 
-连接成功后，显示器可以关闭 Wi-Fi 使用。
+1. 下载 `MonitorSwitchBLE-*.apk`，拷到 U 盘并插到显示器上，在文件管理器中打开并安装。
+2. 打开「MonitorSwitch BLE」，用遥控器允许蓝牙权限，记下屏幕上的 **设备 ID** 和 **配对 Token**。
+3. 在 Mac 的 MonitorSwitch 中开启「蓝牙」，点击「扫描附近」选择该设备 ID，填入 Token。
+
+</details>
 
 ### macOS · 无线 ADB 模式
 
@@ -80,6 +83,17 @@ macOS 上两种方式可以同时开启，应用会自动选用更快的一种�
 3. 下载 `MonitorSwitch-*-Windows-x64-Setup.exe` 并安装。
 4. 首次启动时填入显示器的 IP 地址。
 5. 显示器弹出授权提示时，用遥控器选择「始终允许」。
+
+## 交给 AI 助手
+
+如果你在用 Claude Code、Codex 之类的 AI 编程助手，可以让它完成安装和配置。先在显示器上打开 ADB 调试，然后把下面这段话发给它：
+
+```text
+请按照 https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch/blob/main/docs/AGENT-SETUP.md
+帮我安装并配置 MonitorSwitch。我的显示器 IP 是 <显示器 IP>。
+```
+
+过程中你只需要在显示器和 Mac 上点几次授权。
 
 ## 日常使用
 

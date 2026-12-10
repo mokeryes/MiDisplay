@@ -100,12 +100,24 @@ jobs:
       - name: Run macOS Core unit tests
         run: ./test.sh
 
+      - name: Download APK release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: android-ble-apk
+
+      # 把发布签名的 APK 内置进应用，供「通过 ADB 一键启用蓝牙」直接安装
+      - name: Stage APK for bundling
+        run: |
+          mkdir -p android/build
+          cp "MonitorSwitchBLE-${VERSION}.apk" android/build/MonitorSwitchBLE.apk
+
       - name: Build MonitorSwitch.app
         run: ./build.sh
 
       - name: Verify app bundle
         run: |
           codesign --verify --deep --strict "build/MonitorSwitch.app"
+          cmp "build/MonitorSwitch.app/Contents/Resources/MonitorSwitchBLE.apk" "MonitorSwitchBLE-${VERSION}.apk"
           plutil -lint "build/MonitorSwitch.app/Contents/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/MonitorSwitch.app/Contents/Info.plist)" = "$VERSION"
@@ -118,11 +130,6 @@ jobs:
           ditto -c -k --keepParent "build/MonitorSwitch.app" "MonitorSwitch-${VERSION}-macOS.zip"
           shasum -a 256 "MonitorSwitch-${VERSION}-macOS.zip" > "MonitorSwitch-${VERSION}-macOS-SHA256SUMS.txt"
           shasum -a 256 -c "MonitorSwitch-${VERSION}-macOS-SHA256SUMS.txt"
-
-      - name: Download APK release assets
-        uses: actions/download-artifact@v4
-        with:
-          name: android-ble-apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

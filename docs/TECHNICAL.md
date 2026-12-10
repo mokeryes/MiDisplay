@@ -5,6 +5,7 @@
 - [从源码构建与发布](#从源码构建与发布)
 - [目录结构](#目录结构)
 - [蓝牙配对 Token 与安全](#蓝牙配对-token-与安全)
+- [一键蓝牙配置与 `monitorswitch://` 链接](#一键蓝牙配置与-monitorswitch-链接)
 - [原理](#原理)
 
 ## 从源码构建与发布
@@ -112,6 +113,14 @@ windows/                   Windows 版（C++/WinUI 3）
 - Token 在应用层明文传输，定位是防止邻近设备误连与随手控制，不等同于加密配对。
 - 发布包必须使用固定签名密钥：发布流程在缺少仓库 Secret `ANDROID_KEYSTORE_BASE64`（及 `ANDROID_KEY_ALIAS` / `ANDROID_KEYSTORE_PASS` / `ANDROID_KEY_PASS`）时会直接失败，避免用临时密钥发布导致用户无法覆盖升级。
 - APK 的 `versionName` / `versionCode` 由 `android/build-apk.sh` 依据根目录 `VERSION.txt` 注入。
+
+## 一键蓝牙配置与 `monitorswitch://` 链接
+
+- 发布版 macOS 应用内置了显示器端 APK（`Contents/Resources/MonitorSwitchBLE.apk`）。本地构建时，`build.sh` 会在 `android/build/MonitorSwitchBLE.apk` 存在时把它一并打入。
+- 设置页与引导页的「通过 ADB 一键启用蓝牙」由 `macos/Sources/Core/BleProvisioner.swift` 实现：安装 APK → 授予权限与保活 → 由 Mac 端生成随机 Token 并通过广播写入 → 从广播结果读回设备短 ID → 写入应用配置。已有的非默认 Token 会沿用。
+- 写 Token 的广播会直接拉起蓝牙服务，通常不需要打开 APK 界面；仅当服务未启动时才打开一次并随后切回原信号源。
+- 外部程序可用 `open "monitorswitch://provision?adb=<IP[:端口]>&name=<名称>"` 触发同一流程。地址只接受 IPv4 字面量，链接不携带任何密钥，执行前必须经用户在对话框中确认。
+- 面向 AI 助手的完整步骤见 [AGENT-SETUP.md](AGENT-SETUP.md)。
 
 ## 原理
 

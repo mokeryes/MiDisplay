@@ -89,6 +89,9 @@ struct SettingsView: View {
     @State private var adbNeedsLocalNetwork = false
     @State private var adbTesting = false
     @State private var confirmDeleteMonitor = false
+    @State private var provisioning = false
+    @State private var provisionStatus: String?
+    @State private var provisionFailed = false
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -344,6 +347,8 @@ struct SettingsView: View {
                     InkToggle(isOn: $draftEnableBle)
                 }
 
+                provisionRow
+
                 if draftEnableBle {
                     Rectangle().fill(p.hairline).frame(height: 0.5)
 
@@ -402,7 +407,8 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 8) {
-                        SecureField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $draftBleToken)
+                        TextField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $draftBleToken)
+                            .autocorrectionDisabled()
                             .textFieldStyle(.roundedBorder)
                         if let controller = editingController, controller.profile.hasBluetooth {
                             Button("重连") {
@@ -413,6 +419,65 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// 一键配置：经 ADB 安装显示器端 APK 并自动填好设备 ID 与 Token
+    @ViewBuilder
+    private var provisionRow: some View {
+        let p = palette
+        if state.canProvisionBluetooth {
+            let hasAddress = Config.normalize(draftAdbAddress) != nil
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button(provisioning ? "正在配置…" : "通过 ADB 一键启用蓝牙") {
+                        provisionViaAdb()
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                    .disabled(provisioning || !hasAddress)
+                    if provisioning {
+                        ProgressView().controlSize(.small)
+                    }
+                    Spacer()
+                }
+                Text(provisionStatus ?? (hasAddress
+                    ? "自动在显示器上安装蓝牙服务并完成配对，无需手动填写设备 ID 与 Token"
+                    : "先在下方「无线 ADB 通道」填写显示器 IP，即可自动安装并完成蓝牙配对"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(provisionFailed ? p.ember : p.titanium)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func provisionViaAdb() {
+        guard let address = Config.normalize(draftAdbAddress), !provisioning else { return }
+        let targetId = editingId
+        let existing = editingController.flatMap { $0.profile.bluetooth.enabled ? $0.profile.bluetooth.token : nil }
+        provisioning = true
+        provisionFailed = false
+        provisionStatus = "正在连接显示器…"
+        state.provisionBluetooth(address: address, existingToken: existing, progress: { step in
+            provisionStatus = step
+        }) { outcome in
+            provisioning = false
+            switch outcome {
+            case .success(let result):
+                guard editingId == targetId else {
+                    provisionStatus = nil
+                    return
+                }
+                draftEnableBle = true
+                draftBleToken = result.token
+                draftBleDeviceId = Config.formatDeviceId(result.deviceId)
+                draftBlePeripheralUUID = nil
+                if !draftEnableAdb { draftEnableAdb = true }
+                saveEditingMonitor()
+                provisionStatus = "已完成：设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内自动连接"
+            case .failure(let failure):
+                provisionFailed = true
+                provisionStatus = failure.message
             }
         }
     }
@@ -750,6 +815,10 @@ struct SettingsView: View {
     private func loadSelection(_ id: UUID?) {
         editingId = id
         errorMessage = nil
+        if !provisioning {
+            provisionStatus = nil
+            provisionFailed = false
+        }
         savedBanner = nil
         adbTestStatus = nil
         adbNeedsLocalNetwork = false
@@ -767,7 +836,10 @@ struct SettingsView: View {
         let p = controller.profile
         draftName = p.name
         draftEnableBle = p.bluetooth.enabled
-        draftBleToken = p.bluetooth.token
+        // 从未启用过蓝牙的显示器只带着旧版公开默认 Token 占位，不要预填：新版 APK 的 Token 是随机的
+        let staleDefaultToken = p.bluetooth.token == Config.defaultBleToken
+            && (!p.bluetooth.enabled || controller.bluetoothStatus == .authFailed)
+        draftBleToken = staleDefaultToken ? "" : p.bluetooth.token
         draftBleDeviceId = p.bluetooth.deviceId.map(Config.formatDeviceId) ?? ""
         draftBlePeripheralUUID = p.bluetooth.peripheralUUID
         draftEnableAdb = p.adb.enabled

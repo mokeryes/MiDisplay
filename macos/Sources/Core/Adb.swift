@@ -213,6 +213,20 @@ final class Adb {
         return result
     }
 
+    /// 同 exec，但同时返回 stderr（adb install 等命令的失败原因写在 stderr）
+    static func execDetailed(
+        _ args: [String],
+        address: String,
+        timeout: TimeInterval = 3
+    ) -> (code: Int32, out: String, err: String)? {
+        guard let bin = binary(), let normalized = Config.normalize(address) else { return nil }
+        var result: (code: Int32, out: String, err: String)?
+        queue(for: normalized).sync {
+            result = run(bin, ["-s", normalized] + args, timeout: timeout)
+        }
+        return result
+    }
+
     /// 探测并按需连接目标 ADB 显示器，返回真实延迟与失败诊断
     static func probeDetailed(address: String) -> AdbProbeResult {
         guard let bin = binary() else {

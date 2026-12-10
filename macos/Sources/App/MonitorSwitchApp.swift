@@ -11,6 +11,25 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminationSignalSources: [DispatchSourceSignal] = []
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // monitorswitch:// 链接（脚本或 AI 助手触发一键配置）。菜单栏应用没有 WindowGroup，直接接管 URL 事件。
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
+    }
+
+    @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard let text = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              let url = URL(string: text) else { return }
+        // 冷启动时 URL 事件可能早于 AppState 创建，稍等一拍再处理
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            AppState.current?.handleOpenURL(url)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppState.current?.applyDockPolicy()
         installStandardMenus()

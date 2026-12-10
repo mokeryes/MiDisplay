@@ -60,6 +60,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>LSUIElement</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>com.wuhan.monitorswitch</string>
+            <key>CFBundleURLSchemes</key><array><string>monitorswitch</string></array>
+        </dict>
+    </array>
     <key>NSBluetoothAlwaysUsageDescription</key><string>通过蓝牙连接 Redmi G Pro 27U 并控制显示器。</string>
     <key>NSLocalNetworkUsageDescription</key><string>通过局域网无线 ADB 连接并控制 Redmi G Pro 27U 显示器。</string>
 </dict>
@@ -85,6 +92,14 @@ for jar in MtkDirectTool VolDirectTool; do
     cp "Assets/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
   fi
 done
+
+# 显示器端蓝牙 APK：有构建产物时一并内置，供「通过 ADB 一键启用蓝牙」直接安装
+if [ -f android/build/MonitorSwitchBLE.apk ]; then
+  mkdir -p "$APP/Contents/Resources"
+  cp android/build/MonitorSwitchBLE.apk "$APP/Contents/Resources/MonitorSwitchBLE.apk"
+else
+  echo "⚠️ 未找到 android/build/MonitorSwitchBLE.apk，本次构建不含一键蓝牙配置所需的 APK（先运行 ./android/build-apk.sh 即可内置）"
+fi
 
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then

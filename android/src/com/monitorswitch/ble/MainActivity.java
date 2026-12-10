@@ -331,6 +331,8 @@ public final class MainActivity extends Activity {
             }
             BleControlService.requestCheck(context);
             setResultCode(Activity.RESULT_OK);
+            // 把设备短 ID 回传给调用方（am broadcast 会打印 data="XXXXXXXX"），供电脑端一键配置直接绑定
+            setResultData(deviceId(context));
         }
 
         private static String decodeToken(String hex) {

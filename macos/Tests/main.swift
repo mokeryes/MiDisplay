@@ -672,6 +672,79 @@ runTest("VolumeKeyTarget 编解码往返：支持跟随鼠标（默认）、跟�
     }
 }
 
+print("BLE discovery:")
+runTest("同一外设的广播包与扫描响应合并为一条，已识别的设备 ID 不被无 ID 回调覆盖") {
+    let uuid = UUID()
+    let withId = DiscoveredBleMonitor(peripheralUUID: uuid, deviceId: "6834A8E9", name: "A", rssi: -59, lastSeen: Date())
+    let withoutId = DiscoveredBleMonitor(peripheralUUID: uuid, deviceId: nil, name: "B", rssi: -67, lastSeen: Date())
+
+    let kept = withoutId.merged(over: withId)
+    try expectEqual(kept.deviceId, "6834A8E9", "应沿用已识别的 ID")
+    try expectEqual(kept.rssi, -67, "信号强度取最新值")
+    try expectEqual(kept.name, "B")
+
+    try expectEqual(withId.merged(over: withoutId).deviceId, "6834A8E9", "扫描响应到达后补上 ID")
+    try expect(withoutId.merged(over: nil).deviceId == nil, "真正的旧版 APK 仍无 ID")
+    let other = DiscoveredBleMonitor(peripheralUUID: UUID(), deviceId: "CB4E64FF", name: "C", rssi: -54, lastSeen: Date())
+    try expect(withoutId.merged(over: other).deviceId == nil, "不同外设不得串用 ID")
+}
+
+print("BleProvisioner:")
+runTest("随机 Token 为 8 位数字；已有的非默认 Token 沿用，默认或非法 Token 换新") {
+    for _ in 0..<50 {
+        let token = BleProvisioner.randomToken()
+        try expectEqual(token.count, 8)
+        try expect(token.allSatisfy { ("0"..."9").contains($0) }, "应全为数字: \(token)")
+    }
+    try expectEqual(BleProvisioner.tokenToProvision(existing: "71833459"), "71833459")
+    try expect(BleProvisioner.tokenToProvision(existing: Config.defaultBleToken) != Config.defaultBleToken, "旧默认值必须换新")
+    try expectEqual(BleProvisioner.tokenToProvision(existing: nil).count, 8)
+    try expectEqual(BleProvisioner.tokenToProvision(existing: "").count, 8)
+    try expect(BleProvisioner.tokenToProvision(existing: "bad\ntoken") != "bad\ntoken", "含控制字符的 Token 不得沿用")
+    try expectEqual(BleProvisioner.hexEncode("59035748"), "3539303335373438")
+}
+runTest("解析 am broadcast 结果：读出受理状态与设备 ID") {
+    let ok = BleProvisioner.parseBroadcast("Broadcasting: Intent { ... }\nBroadcast completed: result=-1, data=\"CB4E64FF\"")
+    try expect(ok.accepted, "result=-1 表示受理")
+    try expectEqual(ok.deviceId, "CB4E64FF")
+    let legacy = BleProvisioner.parseBroadcast("Broadcast completed: result=-1")
+    try expect(legacy.accepted && legacy.deviceId == nil, "旧版 APK 不回传设备 ID")
+    let rejected = BleProvisioner.parseBroadcast("Broadcast completed: result=0")
+    try expect(!rejected.accepted, "result=0 表示被拒绝")
+    try expect(BleProvisioner.parseBroadcast("Broadcast completed: result=-1, data=\"zz\"").deviceId == nil, "非法 ID 被丢弃")
+}
+runTest("无障碍服务列表合并：不重复添加，保留已有项，遇到可疑字符放弃改动") {
+    let svc = "com.monitorswitch.ble/.KeepAliveAccessibilityService"
+    try expectEqual(BleProvisioner.mergedAccessibilityServices("null"), svc)
+    try expectEqual(BleProvisioner.mergedAccessibilityServices(""), svc)
+    try expectEqual(BleProvisioner.mergedAccessibilityServices("a.b/.C\n"), "a.b/.C:" + svc)
+    try expect(BleProvisioner.mergedAccessibilityServices("a.b/.C:" + svc) == nil, "已启用则不改")
+    try expect(BleProvisioner.mergedAccessibilityServices("com.monitorswitch.ble/com.monitorswitch.ble.KeepAliveAccessibilityService") == nil, "全名形式也算已启用")
+    try expect(BleProvisioner.mergedAccessibilityServices("a.b/.C'; reboot") == nil, "可疑字符不拼进 shell")
+}
+runTest("一键配置链接：只接受 monitorswitch://provision 与 IPv4 地址") {
+    let ok = BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=192.168.3.160&name=%E4%B9%A6%E6%88%BF")!)
+    try expectEqual(ok?.address, "192.168.3.160:5555")
+    try expectEqual(ok?.name, "书房")
+    try expectEqual(BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=10.0.0.8:5556")!)?.address, "10.0.0.8:5556")
+    try expect(BleProvisioner.parseProvisionURL(URL(string: "monitorswitch://provision?adb=10.0.0.8")!)?.name == nil, "未提供名称")
+    for bad in [
+        "monitorswitch://provision", "monitorswitch://provision?adb=evil.example.com",
+        "monitorswitch://provision?adb=192.168.3.160%3B%20reboot", "monitorswitch://provision?adb=999.1.1.1",
+        "monitorswitch://provision?adb=1.2.3.4:99999", "monitorswitch://other?adb=1.2.3.4", "https://provision?adb=1.2.3.4",
+    ] {
+        try expect(BleProvisioner.parseProvisionURL(URL(string: bad)!) == nil, "应拒绝: \(bad)")
+    }
+}
+runTest("安装失败归因：签名不一致单独提示，其余取最后一行") {
+    try expectEqual(
+        BleProvisioner.classifyInstallFailure("adb: failed to install x.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]"),
+        .signatureMismatch
+    )
+    try expectEqual(BleProvisioner.classifyInstallFailure("Performing Streamed Install\nFailure [INSTALL_FAILED_INSUFFICIENT_STORAGE]\n"),
+                    .installFailed("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"))
+}
+
 print("DisplayPower persistence:")
 runTest("软关闭屏幕记录落盘：重启后可读回，恢复后清空，损坏数据被忽略") {
     let suite = "MonitorSwitchTests.displayPower.\(UUID().uuidString)"

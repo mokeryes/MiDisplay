@@ -70,6 +70,9 @@ struct OnboardingView: View {
 
     @State private var errorMessage: String?
     @State private var addedCount = 0
+    @State private var provisioning = false
+    @State private var provisionStatus: String?
+    @State private var provisionFailed = false
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -131,6 +134,8 @@ struct OnboardingView: View {
                                     InkToggle(isOn: $enableBle)
                                 }
 
+                                provisionRow
+
                                 if enableBle {
                                     Rectangle().fill(p.hairline).frame(height: 0.5)
 
@@ -188,7 +193,8 @@ struct OnboardingView: View {
                                         }
                                     }
 
-                                    SecureField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $bleToken)
+                                    TextField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $bleToken)
+                                        .autocorrectionDisabled()
                                         .textFieldStyle(.roundedBorder)
                                 }
                             }
@@ -354,6 +360,62 @@ struct OnboardingView: View {
         }
     }
 
+    /// 一键配置：经 ADB 安装显示器端 APK 并自动填好设备 ID 与 Token
+    @ViewBuilder
+    private var provisionRow: some View {
+        let p = palette
+        if state.canProvisionBluetooth {
+            let hasAddress = Config.normalize(adbAddress) != nil
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button(provisioning ? "正在配置…" : "通过 ADB 一键启用蓝牙") {
+                        provisionViaAdb()
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                    .disabled(provisioning || !hasAddress)
+                    if provisioning {
+                        ProgressView().controlSize(.small)
+                    }
+                    Spacer()
+                }
+                Text(provisionStatus ?? (hasAddress
+                    ? "自动在显示器上安装蓝牙服务并完成配对，无需手动填写设备 ID 与 Token"
+                    : "先在下方「无线 ADB」填写显示器 IP，即可自动安装并完成蓝牙配对"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(provisionFailed ? p.ember : p.titanium)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func provisionViaAdb() {
+        guard let address = Config.normalize(adbAddress), !provisioning else { return }
+        provisioning = true
+        provisionFailed = false
+        provisionStatus = "正在连接显示器…"
+        state.provisionBluetooth(address: address, existingToken: nil, progress: { step in
+            provisionStatus = step
+        }) { outcome in
+            provisioning = false
+            switch outcome {
+            case .success(let result):
+                guard Config.normalize(adbAddress) == address else {
+                    provisionStatus = nil
+                    return
+                }
+                enableBle = true
+                enableAdb = true
+                bleToken = result.token
+                bleDeviceId = Config.formatDeviceId(result.deviceId)
+                selectedBlePeripheralUUID = nil
+                provisionStatus = "已完成：设备 ID 与 Token 已自动填好，继续下一步即可"
+            case .failure(let failure):
+                provisionFailed = true
+                provisionStatus = failure.message
+            }
+        }
+    }
+
     private func saveCurrentMonitor() -> Bool {
         errorMessage = nil
         guard enableBle || enableAdb else {
@@ -414,5 +476,8 @@ struct OnboardingView: View {
         adbTestStatus = nil
         adbNeedsLocalNetwork = false
         errorMessage = nil
+        bleToken = ""
+        provisionStatus = nil
+        provisionFailed = false
     }
 }

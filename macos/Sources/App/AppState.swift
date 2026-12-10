@@ -290,6 +290,87 @@ final class AppState: ObservableObject {
         Config.saveMonitors(controllers.map(\.profile))
     }
 
+    // MARK: - 通过 ADB 一键启用蓝牙
+
+    var canProvisionBluetooth: Bool { BleProvisioner.bundledApkPath != nil }
+
+    /// 后台执行一键配置；progress 与 completion 均回到主线程
+    func provisionBluetooth(
+        address: String,
+        existingToken: String?,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<BleProvisioner.Result, BleProvisioner.Failure>) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = BleProvisioner.provision(address: address, existingToken: existingToken) { step in
+                DispatchQueue.main.async { progress(step) }
+            }
+            DispatchQueue.main.async { completion(outcome) }
+        }
+    }
+
+    /// 把一键配置结果写入对应显示器（按 ADB 地址匹配，找不到则新建）
+    @discardableResult
+    func applyProvisionedBluetooth(_ result: BleProvisioner.Result, address: String, name: String?) -> MonitorController? {
+        guard let serial = Config.normalize(address) else { return nil }
+        let bluetooth = BluetoothConfig(enabled: true, token: result.token, deviceId: result.deviceId)
+        if let existing = controllers.first(where: { $0.profile.adb.normalizedAddress == serial }) {
+            var updated = existing.profile
+            updated.bluetooth = bluetooth
+            if let name { updated.name = name }
+            updateMonitor(updated)
+            return existing
+        }
+        let profile = MonitorProfile(
+            name: name ?? (controllers.isEmpty ? "Redmi G Pro 27U" : "显示器 \(controllers.count + 1)"),
+            bluetooth: bluetooth,
+            adb: AdbConfig(enabled: true, address: serial)
+        )
+        return addMonitor(profile)
+    }
+
+    /// 处理 monitorswitch://provision?adb=…（脚本或 AI 助手触发）。任何程序都能打开 URL，所以必须先经用户确认。
+    func handleOpenURL(_ url: URL) {
+        guard let request = BleProvisioner.parseProvisionURL(url) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+
+        guard canProvisionBluetooth else {
+            showAlert(title: "无法一键启用蓝牙", message: BleProvisioner.Failure.apkMissing.message)
+            return
+        }
+        let confirm = NSAlert()
+        confirm.messageText = "为 \(request.address) 的显示器一键启用蓝牙？"
+        confirm.informativeText = "将通过 ADB 在该显示器上安装 MonitorSwitch BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MonitorSwitch。\n\n如果这不是你或你的助手发起的操作，请点「取消」。"
+        confirm.addButton(withTitle: "启用蓝牙")
+        confirm.addButton(withTitle: "取消")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        let existingToken = controllers
+            .first(where: { $0.profile.adb.normalizedAddress == request.address })
+            .flatMap { $0.profile.bluetooth.enabled ? $0.profile.bluetooth.token : nil }
+        provisionBluetooth(address: request.address, existingToken: existingToken, progress: { _ in }) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .success(let result):
+                self.applyProvisionedBluetooth(result, address: request.address, name: request.name)
+                self.showAlert(
+                    title: "蓝牙已配置",
+                    message: "设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内会自动连接。连接成功后显示器可以关闭 Wi-Fi 使用。"
+                )
+            case .failure(let failure):
+                self.showAlert(title: "一键启用蓝牙失败", message: failure.message)
+            }
+        }
+    }
+
+    private func showAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
     // MARK: - BLE 与 ADB 设备发现
 
     func startBleDiscovery() {
