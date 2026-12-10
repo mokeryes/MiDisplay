@@ -20,6 +20,10 @@
   <br>
 
   <img src="screenshot-macos.png" alt="MiDisplay 控制面板" width="380">
+
+  <p>
+    <sub>基于 <a href="https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch">MonitorSwitch</a> 与 <a href="https://github.com/YiHoooong/Mimonitor_Toolbox">Mimonitor_Toolbox</a> 的底层开源成果构建 · <a href="#acknowledgments">鸣谢与技术引用</a></sub>
+  </p>
 </div>
 
 ---
@@ -128,6 +132,30 @@
 - 📘 **[技术文档与故障排查（docs/TECHNICAL.md）](docs/TECHNICAL.md)**
 - 🪟 **[Windows 专项使用说明（windows/README.md）](windows/README.md)**
 
-## 📄 许可证与致谢
+<a id="acknowledgments"></a>
 
-本项目基于 [MIT](LICENSE) 许可开源发布。特别致谢 [Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox) 提供的早期探索与启发。
+## 🙏 鸣谢与技术引用（Acknowledgments & References）
+
+> 本项目的底层硬件通信协议、寄存器直写链路及蓝牙/ADB 双通道基础工程框架，均由前辈开发者先行攻克并开源；**MiDisplay** 主要在此基础上进行了一些视觉美化、多屏与横竖屏交互打磨及开箱即用封装。谨以学术文献引用的方式，向以下原创项目及其核心技术贡献致以诚挚谢意：
+
+- **`[1]` HanHan666666. *MonitorSwitch: Redmi G Pro 27U 控制工具 (`redmi-g-pro-27u-monitorswitch`)*. GitHub Repository, MIT License.**
+  <https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch>
+  - **引用与继承说明**：本项目直接派生（Fork）自该仓库，继承了其跨平台（macOS SwiftUI 菜单栏 + Windows C++/WinRT & WinUI 3 托盘 + Android 纯 Java 侧载服务）的核心架构与关键原创突破：
+    - **BLE 低功耗蓝牙断网控制协议与伴侣服务（`com.monitorswitch.ble`）**：设计了免系统蓝牙配对弹窗的自定义 GATT 服务（`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`）、应用层 `AUTH <token>` 鉴权、GATT Notify 状态同步与 ADB 一键配对部署链路；
+    - **自研 `VolDirectTool` 系统级音量直写方案**：针对固件 `media_session` 写入假成功及 shell `AppOps` 权限校验限制，首创经 `TvService` 拉起 `app_process`、通过 `ActivityThread.systemMain()` 获取 `system` 上下文直调 `AudioManager.setStreamVolume` 的一步到位音量控制路径；
+    - **BLE + 无线 ADB 双通道低延迟择优与故障转移框架**，以及键盘媒体键拦截与连按加速状态机。
+
+- **`[2]` YiHoooong. *Mimonitor_Toolbox: Redmi G Pro 27U 显示器工具箱*. GitHub Repository, MIT License.**
+  <https://github.com/YiHoooong/Mimonitor_Toolbox>
+  - **引用与底层技术溯源**（亦为文献 `[1]` 所引用的底层硬件逆向与控制基石）：
+    - **MTK 硬件寄存器直写工具 `MtkDirectTool.jar` 与调光/控光生效机制**：攻克了仅写 Android `settings` 无法改变物理亮度的固件限制，确立了「MTK 底层寄存器直写（`g_disp__disp_back_light` / `g_video__vid_local_dimming`）→ `PIC_MODE_CHANGED` 画质管线刷新广播 → `settings` 记账」的核心生效链路，以及 SDR / HDR 独立画面模式槽位映射；
+    - **小米电视 `TvService`（`mitv.internal.ITvService`）系统命令调用约定与切源协议**：揭示了非 Root 固件下通过 `service call TvService 3` 配合 `${IFS}` 空格编码执行特权命令的方法，以及 `EXTSRC_PLAY` 外部输入源切换 Intent 与物理接口 ID（`HDMI1=23, HDMI2=24, DP=29, USB-C=30`）映射；
+    - **`AdbGuardian` 显示器端后台保活与 STR 待机唤醒实践**：提供空壳 `AccessibilityService` 进程提权、监听 `mitv.action.STR_BOOT_COMPLETED` 休眠唤醒广播、`persist.appcontrol_w_mask` 待机白名单掩码及 `AlarmManager` 兜底唤醒方案。
+
+- **`[3]` Google LLC. *Android SDK Platform-Tools (`adb`)*. Apache License 2.0.**
+  <https://developer.android.com/tools/releases/platform-tools>
+  - **引用说明**：macOS 发布包随附官方通用架构 `adb` 组件，用于局域网设备扫描、首次蓝牙服务一键部署及 Wi-Fi 热备通信通道。
+
+## 📄 开源许可
+
+本项目遵循 [MIT License](LICENSE) 开源发布，并完整保留对上游项目 `[1]` 及内置组件 `[2]`（MIT License）、`[3]`（Apache License 2.0）的原始版权与许可声明。
