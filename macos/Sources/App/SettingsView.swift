@@ -154,6 +154,11 @@ struct SettingsView: View {
                 loadSelection(state.selectedMonitorId ?? state.controllers.first?.id)
             }
         }
+        .onChange(of: editingController?.profile.linkedDisplayId) { latest in
+            if draftLinkedDisplayId != latest {
+                draftLinkedDisplayId = latest
+            }
+        }
         .onDisappear {
             state.stopBleDiscovery()
         }
@@ -319,11 +324,26 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("关联 macOS 屏幕（亮度 / 音量键跟随鼠标）")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(p.titanium)
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("关联 macOS 屏幕（亮度 / 音量键跟随鼠标）")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                        Spacer(minLength: 4)
+                        if state.canSwapMonitorDisplayBindings {
+                            Button("⇄ 互换两台绑定") {
+                                state.swapMonitorDisplayBindings()
+                                if let updated = editingController {
+                                    draftLinkedDisplayId = updated.profile.linkedDisplayId
+                                }
+                                errorMessage = nil
+                                savedBanner = "已互换屏幕绑定"
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                            .help("两台显示器亮度跟随反了？点击一键互换屏幕对应关系并立即生效")
+                        }
+                    }
                     HStack(spacing: 8) {
-                        Picker("", selection: $draftLinkedDisplayId) {
+                        Picker("", selection: linkedDisplayPickerBinding) {
                             Text("自动匹配外接屏").tag(UInt32?.none)
                             ForEach(Array(externalSystemDisplays.enumerated()), id: \.element.id) { index, display in
                                 Text(SystemDisplayLabelFormatter.pickerItemTitle(index: index, display: display))
@@ -1525,6 +1545,31 @@ struct SettingsView: View {
     }
 
     // MARK: - 表单数据读写
+
+    private var linkedDisplayPickerBinding: Binding<UInt32?> {
+        Binding<UInt32?>(
+            get: { draftLinkedDisplayId },
+            set: { newDisplayId in
+                let previous = draftLinkedDisplayId
+                draftLinkedDisplayId = newDisplayId
+                guard newDisplayId != previous else { return }
+                handleLinkedDisplaySelectionChanged(newDisplayId)
+            }
+        )
+    }
+
+    private func handleLinkedDisplaySelectionChanged(_ newDisplayId: UInt32?) {
+        guard let id = editingId,
+              state.controllers.contains(where: { $0.id == id }) else {
+            return
+        }
+        _ = state.setLinkedDisplayId(newDisplayId, for: id)
+        if let newDisplayId {
+            state.identifySystemDisplay(newDisplayId)
+        }
+        errorMessage = nil
+        savedBanner = "屏幕关联已自动保存"
+    }
 
     private func loadSelection(_ id: UUID?) {
         editingId = id

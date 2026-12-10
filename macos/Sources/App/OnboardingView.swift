@@ -58,6 +58,7 @@ struct OnboardingView: View {
     @Environment(\.colorSchemeContrast) private var colorContrast
 
     @State private var monitorName = "Redmi G Pro 27U"
+    @State private var selectedLinkedDisplayId: UInt32?
     @State private var enableBle = false
     @State private var bleToken = ""
     @State private var bleDeviceId = ""
@@ -91,6 +92,10 @@ struct OnboardingView: View {
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    private var externalSystemDisplays: [SystemDisplayInfo] {
+        state.systemDisplays.filter { !$0.isBuiltin }
     }
 
     var body: some View {
@@ -127,12 +132,19 @@ struct OnboardingView: View {
                         permissionsReadinessCard
 
                         AirCard(padding: 14) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("显示器名称")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(p.ink)
-                                TextField("例如：左屏 / 主屏 / Redmi G Pro 27U", text: $monitorName)
-                                    .textFieldStyle(.roundedBorder)
+                            VStack(alignment: .leading, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("显示器名称")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                    TextField("例如：左屏 / 主屏 / Redmi G Pro 27U", text: $monitorName)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+
+                                if externalSystemDisplays.count >= 2 {
+                                    Rectangle().fill(p.hairline).frame(height: 0.5)
+                                    physicalScreenPickerSection(p)
+                                }
                             }
                         }
 
@@ -339,9 +351,14 @@ struct OnboardingView: View {
         .frame(width: 520, height: 630)
         .onAppear {
             state.setOnboardingVisible(true)
+            state.refreshSystemDisplays()
             state.refreshAdbDevices()
             state.scanLanForAdbMonitors()
+            preselectUnboundExternalDisplayIfNeeded(force: true)
             autoFillUnconfiguredDiscoveredAdbIfNeeded()
+        }
+        .onChange(of: state.systemDisplays) { _ in
+            preselectUnboundExternalDisplayIfNeeded(force: false)
         }
         .onChange(of: state.discoveredAdbDevices) { _ in
             autoFillUnconfiguredDiscoveredAdbIfNeeded()
@@ -477,6 +494,156 @@ struct OnboardingView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(p.tile, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+    }
+
+    // MARK: - 多外接屏可视化横/竖屏直选绑定
+
+    @ViewBuilder
+    private func physicalScreenPickerSection(_ p: DS.Palette) -> some View {
+        let externals = externalSystemDisplays
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("对应哪块物理屏幕（用于鼠标跟随调光）")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer(minLength: 6)
+                Text("点击卡片立即闪屏确认")
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.titanium)
+            }
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8),
+                ],
+                spacing: 8
+            ) {
+                ForEach(Array(externals.enumerated()), id: \.element.id) { index, display in
+                    let isSelected = selectedLinkedDisplayId == display.id
+                    let spatialTag = display.spatialTag(among: externals)
+                    let occupiedByName = occupiedMonitorName(for: display.id)
+                    let roleText = display.isMain ? "主屏" : "副屏"
+                    let orientationText = display.isPortrait ? "竖屏" : "横屏"
+                    let resolutionText: String = {
+                        if display.isActive && display.width > 0 && display.height > 0 {
+                            if let hz = display.refreshRateHz, hz > 0 {
+                                return "\(display.width)×\(display.height) @ \(hz)Hz"
+                            }
+                            return "\(display.width)×\(display.height)"
+                        }
+                        return display.isOnline ? "已关闭" : "已断开"
+                    }()
+
+                    Button {
+                        selectedLinkedDisplayId = display.id
+                        if let savedId = currentSavedMonitorId {
+                            _ = state.setLinkedDisplayId(display.id, for: savedId)
+                        }
+                        state.identifySystemDisplay(display.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                                    .fill(isSelected ? p.inkCapsuleText.opacity(0.14) : p.surface)
+                                MonitorOrientationIcon(
+                                    isBuiltin: false,
+                                    isPortrait: display.isPortrait,
+                                    rotationDegrees: display.rotationDegrees,
+                                    isActive: display.isActive,
+                                    size: 17
+                                )
+                                .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
+                            }
+                            .frame(width: 32, height: 32)
+
+                            VStack(alignment: .leading, spacing: 2.5) {
+                                HStack(spacing: 5) {
+                                    Text("\(roleText) · \(orientationText)")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
+                                        .lineLimit(1)
+                                    if let spatialTag {
+                                        Text(spatialTag)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(isSelected ? p.inkCapsuleFill : p.ink)
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 1.5)
+                                            .background(
+                                                Capsule().fill(
+                                                    isSelected ? p.inkCapsuleText.opacity(0.92) : p.surface
+                                                )
+                                            )
+                                    }
+                                }
+
+                                Text(resolutionText)
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(isSelected ? p.inkCapsuleText.opacity(0.78) : p.titanium)
+                                    .lineLimit(1)
+
+                                if let occupiedByName, !isSelected {
+                                    Text("已被「\(occupiedByName)」绑定")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(p.titanium2)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+
+                            Spacer(minLength: 2)
+
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(isSelected ? p.inkCapsuleText : p.titanium2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .fill(isSelected ? p.inkCapsuleFill : p.tile)
+                        }
+                        .overlay {
+                            if !isSelected {
+                                RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                    .strokeBorder(p.hairline, lineWidth: 0.75)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("#\(index + 1) \(roleText) \(orientationText) \(spatialTag ?? "") \(resolutionText)")
+                    .accessibilityValue(isSelected ? "已选中" : "未选中")
+                }
+            }
+        }
+    }
+
+    private func occupiedMonitorName(for displayId: CGDirectDisplayID) -> String? {
+        state.controllers.first(where: {
+            $0.id != currentSavedMonitorId && $0.profile.linkedDisplayId == displayId
+        })?.profile.displayName
+    }
+
+    private func preselectUnboundExternalDisplayIfNeeded(force: Bool) {
+        let externals = externalSystemDisplays
+        guard externals.count >= 2 else {
+            if force {
+                selectedLinkedDisplayId = nil
+            }
+            return
+        }
+        let currentStillValid = selectedLinkedDisplayId.map { id in
+            externals.contains(where: { $0.id == id })
+        } ?? false
+        guard force || !currentStillValid else { return }
+
+        selectedLinkedDisplayId = DisplayIdentityMapper.preferredUnboundExternalDisplayId(
+            displays: state.systemDisplays,
+            existingMonitors: state.displayIdentityEntries,
+            excludingMonitorId: currentSavedMonitorId
+        ) ?? externals.first?.id
     }
 
     private func autoFillUnconfiguredDiscoveredAdbIfNeeded() {
@@ -669,6 +836,11 @@ struct OnboardingView: View {
         let defaultName = addedCount == 0 ? "Redmi G Pro 27U" : "显示器 \(addedCount + 1)"
         let trimmedName = monitorName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? defaultName : trimmedName
+        let resolvedLinkedDisplayId: UInt32? = externalSystemDisplays.count >= 2 ? selectedLinkedDisplayId : nil
+
+        if let boundId = resolvedLinkedDisplayId {
+            state.clearConflictingLinkedDisplay(boundId, excluding: currentSavedMonitorId)
+        }
 
         if let savedId = currentSavedMonitorId {
             let existingProfile = state.controllers.first(where: { $0.id == savedId })?.profile
@@ -692,7 +864,7 @@ struct OnboardingView: View {
                     enabled: enableAdb,
                     address: normalizedAdb
                 ),
-                linkedDisplayId: existingProfile?.linkedDisplayId
+                linkedDisplayId: resolvedLinkedDisplayId ?? existingProfile?.linkedDisplayId
             )
             state.updateMonitor(updated)
         } else {
@@ -707,7 +879,8 @@ struct OnboardingView: View {
                 adb: AdbConfig(
                     enabled: enableAdb,
                     address: normalizedAdb
-                )
+                ),
+                linkedDisplayId: resolvedLinkedDisplayId
             )
             state.addMonitor(profile)
             currentSavedMonitorId = profile.id
@@ -731,6 +904,7 @@ struct OnboardingView: View {
         errorMessage = nil
         provisionStatus = nil
         provisionFailed = false
+        preselectUnboundExternalDisplayIfNeeded(force: true)
         autoFillUnconfiguredDiscoveredAdbIfNeeded()
     }
 }

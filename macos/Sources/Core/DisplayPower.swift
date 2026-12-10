@@ -14,6 +14,7 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let height: Int
     let rotationDegrees: Int
     let refreshRateHz: Int?
+    let bounds: CGRect
 
     init(
         id: CGDirectDisplayID,
@@ -25,7 +26,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         width: Int,
         height: Int,
         rotationDegrees: Int = 0,
-        refreshRateHz: Int? = nil
+        refreshRateHz: Int? = nil,
+        bounds: CGRect = .zero
     ) {
         self.id = id
         self.name = name
@@ -41,6 +43,7 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         } else {
             self.refreshRateHz = nil
         }
+        self.bounds = bounds
     }
 
     /// 规范化旋转角度为 0 / 90 / 180 / 270
@@ -91,6 +94,64 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     /// 设置页下拉菜单可读标签（如 `Mi Monitor (2)（主屏 · 2560×1440 @ 160Hz）`）
     var pickerLabel: String {
         "\(name)（\(subtitle)）"
+    }
+
+    /// 多台外接屏时根据 `CGDisplayBounds` 相对位置计算直观方位标签（`"左屏"` / `"右屏"` 或 `"上屏"` / `"下屏"`）。
+    /// - 仅在存在 `>= 2` 台有效几何区域的外接屏且屏幕位置存在区分度时返回；单外接屏、内置屏或镜像重合返回 `nil`。
+    func spatialTag(among displays: [SystemDisplayInfo]) -> String? {
+        guard !isBuiltin, bounds.width > 0, bounds.height > 0 else { return nil }
+        let peers = displays.filter { !$0.isBuiltin && $0.bounds.width > 0 && $0.bounds.height > 0 }
+        guard peers.count >= 2, peers.contains(where: { $0.id == id }) else { return nil }
+
+        let midXs = peers.map(\.bounds.midX)
+        let midYs = peers.map(\.bounds.midY)
+        let xSpread = (midXs.max() ?? 0) - (midXs.min() ?? 0)
+        let ySpread = (midYs.max() ?? 0) - (midYs.min() ?? 0)
+
+        let minXs = peers.map(\.bounds.minX)
+        let minYs = peers.map(\.bounds.minY)
+        let minXSpread = (minXs.max() ?? 0) - (minXs.min() ?? 0)
+        let minYSpread = (minYs.max() ?? 0) - (minYs.min() ?? 0)
+
+        let effectiveXSpread = max(xSpread, minXSpread)
+        let effectiveYSpread = max(ySpread, minYSpread)
+        guard effectiveXSpread > 1 || effectiveYSpread > 1 else { return nil }
+
+        if xSpread >= ySpread && effectiveXSpread > 1 {
+            let ordered = peers.sorted { lhs, rhs in
+                if abs(lhs.bounds.midX - rhs.bounds.midX) > 1 {
+                    return lhs.bounds.midX < rhs.bounds.midX
+                }
+                if abs(lhs.bounds.minX - rhs.bounds.minX) > 1 {
+                    return lhs.bounds.minX < rhs.bounds.minX
+                }
+                return lhs.id < rhs.id
+            }
+            guard let index = ordered.firstIndex(where: { $0.id == id }) else { return nil }
+            if index == 0 { return "左屏" }
+            if index == ordered.count - 1 { return "右屏" }
+            if ordered.count == 3 && index == 1 { return "中屏" }
+            return nil
+        }
+
+        if effectiveYSpread > 1 {
+            let ordered = peers.sorted { lhs, rhs in
+                if abs(lhs.bounds.midY - rhs.bounds.midY) > 1 {
+                    return lhs.bounds.midY < rhs.bounds.midY
+                }
+                if abs(lhs.bounds.minY - rhs.bounds.minY) > 1 {
+                    return lhs.bounds.minY < rhs.bounds.minY
+                }
+                return lhs.id < rhs.id
+            }
+            guard let index = ordered.firstIndex(where: { $0.id == id }) else { return nil }
+            if index == 0 { return "上屏" }
+            if index == ordered.count - 1 { return "下屏" }
+            if ordered.count == 3 && index == 1 { return "中屏" }
+            return nil
+        }
+
+        return nil
     }
 }
 
@@ -262,6 +323,79 @@ enum DisplayIdentityMapper {
         let trimmed = monitor.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? display.name : trimmed
     }
+
+    /// 当存在 2 台已映射物理屏幕的显示器配置（或恰好 2 台外接屏与 2 台配置）时，
+    /// 基于当前实际生效的映射关系，返回交叉互换后的显式绑定字典 `[monitorId: newDisplayId]`。
+    static func swappedBindings(
+        displays: [SystemDisplayInfo],
+        monitors: [MonitorEntry]
+    ) -> [UUID: CGDirectDisplayID]? {
+        let externalDisplays = displays.filter { !$0.isBuiltin }
+        guard externalDisplays.count >= 2, monitors.count >= 2 else {
+            return nil
+        }
+        let mapping = resolvedMonitorMap(displays: displays, monitors: monitors)
+        let mappedPairs: [(monitorId: UUID, displayId: CGDirectDisplayID)] = monitors.compactMap { monitor in
+            guard let displayId = mapping.displayIdByMonitorId[monitor.monitorId] else { return nil }
+            return (monitor.monitorId, displayId)
+        }
+        if mappedPairs.count == 2 {
+            let first = mappedPairs[0]
+            let second = mappedPairs[1]
+            guard first.monitorId != second.monitorId, first.displayId != second.displayId else {
+                return nil
+            }
+            return [
+                first.monitorId: second.displayId,
+                second.monitorId: first.displayId,
+            ]
+        }
+        // 兜底：若恰好 2 台外接屏且 2 台配置，其中一台因陈旧 DisplayID 失配、另一台已映射，互换同时自愈绑定
+        if externalDisplays.count == 2,
+           monitors.count == 2,
+           mappedPairs.count == 1,
+           let mapped = mappedPairs.first,
+           let otherMonitor = monitors.first(where: { $0.monitorId != mapped.monitorId }),
+           let otherDisplay = externalDisplays.first(where: { $0.id != mapped.displayId }) {
+            return [
+                mapped.monitorId: otherDisplay.id,
+                otherMonitor.monitorId: mapped.displayId,
+            ]
+        }
+        return nil
+    }
+
+    /// 引导页自动预选：挑选第一块尚未被已保存显示器占用的外接物理屏幕（活跃优先 → 主屏优先 → DisplayID 升序）。
+    static func preferredUnboundExternalDisplayId(
+        displays: [SystemDisplayInfo],
+        existingMonitors: [MonitorEntry],
+        excludingMonitorId: UUID? = nil
+    ) -> CGDirectDisplayID? {
+        let externalDisplays = displays.filter { !$0.isBuiltin }
+        guard !externalDisplays.isEmpty else { return nil }
+
+        let otherMonitors = existingMonitors.filter { $0.monitorId != excludingMonitorId }
+        let explicitClaimed = Set(otherMonitors.compactMap(\.linkedDisplayId))
+        let resolvedClaimed = Set(
+            resolvedMonitorMap(displays: displays, monitors: otherMonitors).monitorIdByDisplayId.keys
+        )
+
+        let orderedExternal = externalDisplays.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive }
+            if lhs.isMain != rhs.isMain { return lhs.isMain }
+            return lhs.id < rhs.id
+        }
+
+        if let untouched = orderedExternal.first(where: {
+            !explicitClaimed.contains($0.id) && !resolvedClaimed.contains($0.id)
+        }) {
+            return untouched.id
+        }
+        if let notExplicitlyBound = orderedExternal.first(where: { !explicitClaimed.contains($0.id) }) {
+            return notExplicitlyBound.id
+        }
+        return nil
+    }
 }
 
 /// 根据鼠标所在 macOS 显示器决定亮度键目标（纯函数，可单元测试）
@@ -345,9 +479,10 @@ final class SystemDisplayManager {
 
     /// 缓存屏幕激活时的显示名称（如 "Mi Monitor (1)" / "Mi Monitor (2)"），断连后仍保持可区分的名称
     private var cachedNames: [CGDirectDisplayID: String] = [:]
-    /// 缓存屏幕最后一次激活时的旋转角度与刷新率，软件临时关闭后仍保持横竖屏图标方向与副标题
+    /// 缓存屏幕最后一次激活时的旋转角度、刷新率与桌面坐标，软件临时关闭后仍保持横竖屏图标方向、副标题与方位
     private var cachedRotations: [CGDirectDisplayID: Int] = [:]
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
+    private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
     /// 记录被本应用软件关闭过的显示器 ID，避免某些系统版本关闭后不再返回该 ID 时无法再开启
     /// 同步落盘：应用崩溃或被强杀后，下次启动可据此把仍处于关闭状态的屏幕重新打开
     private var trackedDisabledIds: Set<CGDirectDisplayID> = [] {
@@ -450,11 +585,20 @@ final class SystemDisplayManager {
 
             let rotationDegrees: Int
             let refreshRateHz: Int?
+            let bounds: CGRect
             if isActive {
                 trackedDisabledIds.remove(id)
                 let liveRotation = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
                 cachedRotations[id] = liveRotation
                 rotationDegrees = liveRotation
+
+                let liveBounds = CGDisplayBounds(id)
+                if liveBounds.width > 0 && liveBounds.height > 0 {
+                    cachedBounds[id] = liveBounds
+                    bounds = liveBounds
+                } else {
+                    bounds = cachedBounds[id] ?? .zero
+                }
 
                 if let liveHz = lookupRefreshRateHz(for: id) {
                     cachedRefreshRates[id] = liveHz
@@ -466,6 +610,7 @@ final class SystemDisplayManager {
             } else {
                 rotationDegrees = cachedRotations[id] ?? SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
                 refreshRateHz = cachedRefreshRates[id]
+                bounds = cachedBounds[id] ?? .zero
             }
 
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames)
@@ -480,7 +625,8 @@ final class SystemDisplayManager {
                     width: width,
                     height: height,
                     rotationDegrees: rotationDegrees,
-                    refreshRateHz: refreshRateHz
+                    refreshRateHz: refreshRateHz,
+                    bounds: bounds
                 )
             )
         }

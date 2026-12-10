@@ -206,7 +206,7 @@ struct PanelContent: View {
 
         return AirCard {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .center, spacing: 6) {
                     HStack(spacing: 6) {
                         Text("屏幕开关")
                             .font(.system(size: 14, weight: .semibold))
@@ -215,12 +215,33 @@ struct PanelContent: View {
                             .font(.system(size: 12.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(p.titanium)
                     }
-                    Spacer()
-                    if state.hasDisabledSystemDisplay && state.displayPowerSupported {
-                        Button("全部开启") {
-                            state.enableAllSystemDisplays()
+                    Spacer(minLength: 4)
+                    HStack(spacing: 6) {
+                        if state.canSwapMonitorDisplayBindings {
+                            Button {
+                                state.swapMonitorDisplayBindings()
+                            } label: {
+                                Text("⇄ 互换对应")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(p.ink.opacity(0.90))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 24)
+                                    .background(p.tile, in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                                    }
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("互换两台显示器屏幕对应关系")
+                            .help("两台显示器亮度跟随反了？点击一键互换屏幕对应关系")
                         }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        if state.hasDisabledSystemDisplay && state.displayPowerSupported {
+                            Button("全部开启") {
+                                state.enableAllSystemDisplays()
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        }
                     }
                 }
 
