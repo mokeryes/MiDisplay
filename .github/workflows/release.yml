@@ -153,7 +153,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: MonitorSwitch ${{ env.VERSION }} for macOS
+          name: ${{ startsWith(env.RELEASE_TAG, 'v') && format('MonitorSwitch {0}', env.VERSION) || format('MonitorSwitch {0} for macOS', env.VERSION) }}
+          append_body: ${{ startsWith(env.RELEASE_TAG, 'v') }}
           files: |
             MonitorSwitch-*-macOS.zip
             MonitorSwitch-*-macOS-SHA256SUMS.txt

@@ -149,6 +149,7 @@ struct SettingsView: View {
             state.refreshVolumeKeyCapture()
             state.refreshAdbDevices()
             state.refreshSystemDisplays()
+            state.refreshLaunchAtLoginStatus()
             if editingId == nil {
                 loadSelection(state.selectedMonitorId ?? state.controllers.first?.id)
             }
@@ -313,28 +314,57 @@ struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                 }
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text("关联 macOS 屏幕（亮度 / 音量键跟随鼠标）")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(p.titanium)
                     HStack(spacing: 8) {
                         Picker("", selection: $draftLinkedDisplayId) {
                             Text("自动匹配外接屏").tag(UInt32?.none)
-                            ForEach(externalSystemDisplays) { display in
-                                Text("\(display.name)（\(display.subtitle)）").tag(UInt32?.some(display.id))
+                            ForEach(Array(externalSystemDisplays.enumerated()), id: \.element.id) { index, display in
+                                Text(SystemDisplayLabelFormatter.pickerItemTitle(index: index, display: display))
+                                    .tag(UInt32?.some(display.id))
+                            }
+                            if let savedId = draftLinkedDisplayId,
+                               !externalSystemDisplays.contains(where: { $0.id == savedId }) {
+                                Text("已保存屏幕（ID \(savedId)）").tag(UInt32?.some(savedId))
                             }
                         }
                         .labelsHidden()
 
                         Button("识别屏幕") {
-                            if let id = draftLinkedDisplayId {
-                                state.identifySystemDisplay(id)
-                            } else if let first = externalSystemDisplays.first {
-                                state.identifySystemDisplay(first.id)
-                            }
+                            state.identifyAllScreens(pulsing: editingController)
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-                        .disabled(externalSystemDisplays.isEmpty)
+                        .disabled(NSScreen.screens.isEmpty)
+                    }
+
+                    let canPulse = state.canPulseMonitorBacklight(editingController)
+                    let isPulsing = state.isPulsingMonitorBacklight(editingController)
+                    HStack(spacing: 8) {
+                        Text(
+                            isPulsing
+                                ? "正在轻微闪烁当前显示器背光并自动恢复原亮度…"
+                                : (canPulse
+                                    ? "识别时在全部屏幕弹出 #序号，并轻微闪烁当前显示器背光"
+                                    : "点击「识别屏幕」在所有活跃屏幕中央弹出对应 #序号与绑定状态")
+                        )
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(isPulsing ? p.jade : p.titanium)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer(minLength: 4)
+
+                        if canPulse || isPulsing {
+                            Button(isPulsing ? "闪烁中…" : "闪烁背光") {
+                                if let controller = editingController {
+                                    state.pulseMonitorBacklight(controller)
+                                }
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                            .disabled(!canPulse || isPulsing)
+                        }
                     }
                 }
             }
@@ -731,9 +761,64 @@ struct SettingsView: View {
             VStack(spacing: 12) {
                 AirCard(padding: 16) {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("外观与入口")
+                        Text("启动与外观")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(p.ink)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("登录时自动启动")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("进入 macOS 桌面后自动在菜单栏静默运行并连接显示器")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                            }
+                            Spacer()
+                            InkToggle(
+                                isOn: Binding(
+                                    get: { state.launchAtLoginEnabled },
+                                    set: { state.setLaunchAtLogin($0) }
+                                )
+                            )
+                        }
+
+                        if state.launchAtLoginStatus.requiresApproval {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(
+                                    "系统需要确认登录项权限：你曾在系统设置中手动关闭过自启，请在「系统设置 → 通用 → 登录项」中重新允许 MonitorSwitch。",
+                                    systemImage: "exclamationmark.triangle.fill"
+                                )
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.ember)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                                HStack(spacing: 8) {
+                                    Button("打开登录项设置") {
+                                        state.openLoginItemsSettings()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+
+                                    Button("重新检测") {
+                                        state.refreshLaunchAtLoginStatus()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                p.emberWash,
+                                in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                            )
+                        } else if let loginError = state.launchAtLoginError {
+                            Label(loginError, systemImage: "exclamationmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.ember)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Rectangle().fill(p.hairline).frame(height: 0.5)
 
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -830,6 +915,8 @@ struct SettingsView: View {
                 }
 
                 GlobalInputHotkeySettingsCard(state: state)
+
+                AboutAndUpdateSettingsCard(state: state)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 20)
@@ -1197,6 +1284,122 @@ struct SettingsView: View {
                 return p.inkCapsuleText
             }
             return binding != nil ? p.ink : p.titanium
+        }
+    }
+
+    private struct AboutAndUpdateSettingsCard: View {
+        @ObservedObject var state: AppState
+
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.colorSchemeContrast) private var colorContrast
+
+        private var palette: DS.Palette {
+            DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        }
+
+        var body: some View {
+            let p = palette
+            AirCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("关于与更新")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+
+                                Text("v\(state.currentAppVersion)")
+                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(p.titanium)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(p.tile, in: Capsule())
+                            }
+                            Text("从 GitHub Releases 检查最新 macOS 通用版（Apple Silicon + Intel）")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.titanium)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 8) {
+                            if state.isCheckingForUpdates {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Button(state.isCheckingForUpdates ? "检查中…" : "检查更新") {
+                                state.checkForUpdates()
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+                            .disabled(state.isCheckingForUpdates)
+                        }
+                    }
+
+                    switch state.updateState {
+                    case .idle, .checking:
+                        EmptyView()
+
+                    case .upToDate(let current):
+                        Rectangle().fill(p.hairline).frame(height: 0.5)
+                        HStack {
+                            Text("版本状态")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                            Spacer()
+                            StatusPill(text: "已是最新版本（v\(current)）", isOnline: true)
+                        }
+
+                    case .available(let version, let downloadURL, let releasePageURL):
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(p.jade)
+                                    Text("发现新版本 v\(version)")
+                                        .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(p.ink)
+                                }
+                                Text("下载解压后拖入「应用程序」替换即可保留现有配置升级")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            HStack(spacing: 8) {
+                                Button("查看更新日志") {
+                                    NSWorkspace.shared.open(releasePageURL)
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                                Button("下载 v\(version)") {
+                                    NSWorkspace.shared.open(downloadURL)
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            p.tile.opacity(0.78),
+                            in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .strokeBorder(p.hairline, lineWidth: 0.6)
+                        }
+
+                    case .failed(let message):
+                        Rectangle().fill(p.hairline).frame(height: 0.5)
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.ember)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
     }
 
