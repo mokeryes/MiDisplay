@@ -57,6 +57,10 @@ public final class BleControlService extends Service {
     private static final int MAX_PENDING_REPLIES = 64;
     private static final long START_TIMEOUT_MS = 8_000;
     private static final long JAR_RETRY_MS = 60_000;
+    /** AUTH 防爆破：全局累计失败达到上限后整体锁定一段时间（BLE 地址可随意伪造，按设备计数无意义）。 */
+    private static final int AUTH_FAILURE_LIMIT = 5;
+    private static final long AUTH_LOCKOUT_MS = 30_000;
+    private static final long AUTH_KICK_DELAY_MS = 500;
     private static final AdvertiseData SERVICE_DATA = new AdvertiseData.Builder()
             .addServiceUuid(new ParcelUuid(SERVICE)).build();
     private static final byte[] UNAUTHORIZED = reply("AUTH", "unauthorized", null);
@@ -71,6 +75,8 @@ public final class BleControlService extends Service {
     private boolean jarsReady;
     private long jarsAttemptAt;
     private byte[] token;
+    private int authFailures;
+    private long authLockedUntil;
     private String deviceId;
     private byte[] deviceIdBytes;
     private BluetoothGattServer gatt;
@@ -91,6 +97,8 @@ public final class BleControlService extends Service {
         final ByteArrayOutputStream input = new ByteArrayOutputStream(MAX_COMMAND_BYTES);
         int mtu = 23;
         boolean authorized;
+        /** 本连接已有一次 AUTH 失败，等待被断开；期间不再受理任何 AUTH。 */
+        boolean authRejected;
         boolean subscribed;
         byte[] lastReply = UNAUTHORIZED;
 
@@ -586,7 +594,27 @@ public final class BleControlService extends Service {
         boolean hasArgument = split < line.length;
         byte[] argument = hasArgument ? Arrays.copyOfRange(line, split + 1, line.length) : new byte[0];
         if ("AUTH".equals(command)) {
+            long now = SystemClock.elapsedRealtime();
+            if (session.authRejected) return UNAUTHORIZED;
+            if (now < authLockedUntil) {
+                session.authorized = false;
+                session.authRejected = true;
+                kickLater(session);
+                return reply(command, "rate_limited", null);
+            }
             session.authorized = MessageDigest.isEqual(token, argument);
+            if (session.authorized) {
+                authFailures = 0;
+            } else {
+                session.authRejected = true;
+                if (++authFailures >= AUTH_FAILURE_LIMIT) {
+                    authFailures = 0;
+                    authLockedUntil = now + AUTH_LOCKOUT_MS;
+                    Log.w(TAG, "蓝牙 Token 连续验证失败，暂停受理 AUTH " + AUTH_LOCKOUT_MS / 1000 + " 秒");
+                }
+                // 每条连接只允许尝试一次：回包送达后断开，迫使重连才能再试。
+                kickLater(session);
+            }
             JSONObject authState = null;
             if (session.authorized && deviceId != null) {
                 authState = new JSONObject();
@@ -713,6 +741,17 @@ public final class BleControlService extends Service {
         }
         replies.removeIf(reply -> reply.session == removed);
         sendNextNotification();
+    }
+
+    private void kickLater(Session session) {
+        worker.postDelayed(() -> {
+            if (destroyed || gatt == null) return;
+            try {
+                disconnect(session);
+            } catch (IllegalStateException | SecurityException error) {
+                Log.w(TAG, "断开未授权连接失败", error);
+            }
+        }, AUTH_KICK_DELAY_MS);
     }
 
     private void disconnect(Session session) {

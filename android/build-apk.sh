@@ -42,6 +42,18 @@ for jar in MtkDirectTool.jar VolDirectTool.jar; do
     fi
 done
 
+# 版本号以仓库根目录 VERSION.txt 为唯一来源；versionCode 单调递增，保证可覆盖升级。
+version="$(tr -d '\r\n' < ../VERSION.txt)"
+if [[ ! "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "无效的版本号：$version" >&2
+    exit 1
+fi
+if (( 10#${BASH_REMATCH[2]} > 99 || 10#${BASH_REMATCH[3]} > 99 )); then
+    echo "次版本号与修订号需在 0–99 之间：$version" >&2
+    exit 1
+fi
+version_code=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+
 umask 077
 mkdir -p build .keystore
 work="$(mktemp -d "$PWD/build/work.XXXXXXXX")"
@@ -51,6 +63,7 @@ cp "$assets_src/MtkDirectTool.jar" "$assets_src/VolDirectTool.jar" "$work/assets
 
 "$tools/aapt2" compile --dir res -o "$work/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest AndroidManifest.xml -A "$work/assets" \
+    --version-code "$version_code" --version-name "$version" \
     -o "$work/unsigned.apk" "$work/res.zip"
 javac --release 17 -encoding UTF-8 -classpath "$platform" -d "$work/classes" src/com/monitorswitch/ble/*.java
 jar cf "$work/classes.jar" -C "$work/classes" .
@@ -68,6 +81,10 @@ key_pass="${ANDROID_KEY_PASS:-$ks_pass}"
 if [[ ! -f "$keystore" ]]; then
     if [[ -n "${ANDROID_KEYSTORE_PATH:-}" ]]; then
         echo "找不到指定的签名密钥：$keystore" >&2
+        exit 1
+    fi
+    if [[ "${ANDROID_REQUIRE_KEYSTORE:-0}" == 1 ]]; then
+        echo "发布构建必须提供固定签名密钥（ANDROID_KEYSTORE_PATH），否则每次签名不同、用户无法覆盖升级。" >&2
         exit 1
     fi
     keytool -genkeypair -storetype JKS -keystore "$work/monitorswitch.jks" \

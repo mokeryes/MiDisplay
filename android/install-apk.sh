@@ -10,7 +10,12 @@ fi
 export LC_ALL=C
 serial="$1"
 [[ "$serial" == *:* ]] || serial="$serial:5555"
-token="${2-MonitorSwitchBLE}"
+if [[ $# -eq 2 ]]; then
+    token="$2"
+else
+    # 未指定 Token 时生成 8 位随机数字，避免所有显示器共用同一个公开默认值。
+    token="$(od -An -N8 -tu1 /dev/urandom | awk '{ for (i = 1; i <= NF; i++) printf "%d", $i % 10 }')"
+fi
 if [[ ${#token} -lt 1 || ${#token} -gt 113 || "$token" =~ [[:cntrl:]] ]]; then
     echo "Token 需为 1–113 字节且不含控制字符。" >&2
     exit 2

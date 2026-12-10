@@ -2,10 +2,12 @@ package com.monitorswitch.ble;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
@@ -30,7 +32,9 @@ import java.util.Locale;
 
 public final class MainActivity extends Activity {
     static final String SET_TOKEN = "com.monitorswitch.ble.ACTION_SET_TOKEN";
-    private static final String DEFAULT_TOKEN = "MonitorSwitchBLE";
+    /** 旧版固定默认 Token：仅为已安装用户升级后保持配对而保留，全新安装一律生成随机 Token。 */
+    private static final String LEGACY_DEFAULT_TOKEN = "MonitorSwitchBLE";
+    private static final int RANDOM_TOKEN_DIGITS = 8;
     private static final String TOKEN_KEY = "token";
     private static final String DEVICE_ID_KEY = "device_id";
     private static final int REQUEST_PERMISSIONS = 1001;
@@ -88,6 +92,7 @@ public final class MainActivity extends Activity {
             BleControlService.requestCheck(this);
             refreshUi();
         }));
+        root.addView(makeButton("生成新的随机配对 Token（已配对的电脑需重新填写）", gap, v -> confirmRegenerateToken()));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -175,6 +180,22 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void confirmRegenerateToken() {
+        new AlertDialog.Builder(this)
+                .setTitle("生成新的配对 Token？")
+                .setMessage("生成后旧 Token 立即失效，已配对的电脑会断开，需在电脑端填写新 Token 后重连。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("生成", (dialog, which) -> {
+                    if (regenerateToken(this)) {
+                        BleControlService.requestCheck(this);
+                    } else {
+                        Toast.makeText(this, "无法保存新的 Token", Toast.LENGTH_LONG).show();
+                    }
+                    refreshUi();
+                })
+                .show();
+    }
+
     private boolean tryStartActivity(Intent intent) {
         try {
             startActivity(intent);
@@ -193,7 +214,11 @@ public final class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append("蓝牙服务：").append(BleControlService.status).append('\n');
         sb.append("设备 ID：").append(formatDeviceId(deviceId(this))).append('\n');
-        sb.append("配对 Token：").append(token(this)).append('\n');
+        String token = token(this);
+        sb.append("配对 Token：").append(token).append('\n');
+        if (LEGACY_DEFAULT_TOKEN.equals(token)) {
+            sb.append("⚠ 当前为旧版公开的默认 Token，蓝牙范围内任何人都能控制本显示器，建议点击下方按钮生成随机 Token。\n");
+        }
         sb.append("蓝牙权限：").append(btReady ? "已授权" : "未授权（请点击下方按钮允许）").append('\n');
         sb.append("无障碍保活：").append(accEnabled ? "已开启" : "未开启（可选）").append('\n');
         sb.append("电池优化：").append(batteryExempt ? "已忽略省电限制" : "默认（可选关闭）").append("\n\n");
@@ -222,8 +247,39 @@ public final class MainActivity extends Activity {
         return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
     }
 
-    static String token(Context context) {
-        return preferences(context).getString(TOKEN_KEY, DEFAULT_TOKEN);
+    /**
+     * 配对 Token。首次读取时落盘：全新安装生成随机 Token；
+     * 从旧版升级（旧版从未落盘、一直使用公开默认值）则沿用旧默认值，避免升级后已配对的电脑失联。
+     */
+    static synchronized String token(Context context) {
+        SharedPreferences prefs = preferences(context);
+        String existing = prefs.getString(TOKEN_KEY, null);
+        if (existing != null && !existing.isEmpty()) return existing;
+        String initial = isFreshInstall(context) ? randomToken() : LEGACY_DEFAULT_TOKEN;
+        prefs.edit().putString(TOKEN_KEY, initial).commit();
+        return initial;
+    }
+
+    static synchronized boolean regenerateToken(Context context) {
+        return preferences(context).edit().putString(TOKEN_KEY, randomToken()).commit();
+    }
+
+    private static String randomToken() {
+        SecureRandom random = new SecureRandom();
+        StringBuilder digits = new StringBuilder(RANDOM_TOKEN_DIGITS);
+        for (int i = 0; i < RANDOM_TOKEN_DIGITS; i++) {
+            digits.append((char) ('0' + random.nextInt(10)));
+        }
+        return digits.toString();
+    }
+
+    private static boolean isFreshInstall(Context context) {
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return info.firstInstallTime == info.lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException | RuntimeException error) {
+            return true;
+        }
     }
 
     static synchronized String deviceId(Context context) {

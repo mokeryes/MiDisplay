@@ -87,34 +87,52 @@ final class Adb {
         // 后台持续排空两个管道：子进程写满 64KB 缓冲会阻塞在 write 上导致永久死锁
         let out = PipeCollector()
         let err = PipeCollector()
+        let outDone = DispatchSemaphore(value: 0)
+        let errDone = DispatchSemaphore(value: 0)
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             out.append(chunk)
-            if chunk.isEmpty { handle.readabilityHandler = nil }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                outDone.signal()
+            }
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             err.append(chunk)
-            if chunk.isEmpty { handle.readabilityHandler = nil }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                errDone.signal()
+            }
         }
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
 
         do {
             try process.run()
         } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             return (-1, "", error.localizedDescription)
         }
-        // 超时强杀：adb 碰上网络抖动可能无限挂起，绝不能拖死调用线程
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
+        // 超时强杀：adb 碰上网络抖动可能无限挂起，绝不能拖死调用线程。
+        // 用退出回调唤醒而非轮询，避免给每条命令（及 RTT 采样）平白加上几十毫秒。
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
-            Thread.sleep(forTimeInterval: 0.3)
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if exited.wait(timeout: .now() + 0.3) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             return (-1, "", "timeout")
         }
-        Thread.sleep(forTimeInterval: 0.05) // 留时间给 handler 刷完残余数据
+        // 等两个管道读到 EOF 再取结果；adb 拉起的守护进程可能继承并长期占住管道写端，所以只等很短时间
+        let drainDeadline = DispatchTime.now() + 0.2
+        _ = outDone.wait(timeout: drainDeadline)
+        _ = errDone.wait(timeout: drainDeadline)
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
         let text = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let errText = err.text.trimmingCharacters(in: .whitespacesAndNewlines)
         return (process.terminationStatus, text, errText)

@@ -464,7 +464,12 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         session.pending.append(Request(command: .auth, data: authData) { [weak self, weak session] result, authRtt in
             guard let self, let session, let result, session.status == .authenticating else { return }
             guard result.ok else {
-                self.suspend(session, status: .authFailed)
+                if result.err == BleProtocol.rateLimitedError {
+                    // 显示器端因连续 AUTH 失败（可能来自其他设备）暂时锁定：Token 未必有误，按退避重连即可
+                    self.recover(session)
+                } else {
+                    self.suspend(session, status: .authFailed)
+                }
                 return
             }
 

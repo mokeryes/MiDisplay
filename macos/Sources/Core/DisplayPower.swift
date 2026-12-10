@@ -122,9 +122,24 @@ final class SystemDisplayManager {
     /// 缓存屏幕激活时的显示名称（如 "Mi Monitor (1)" / "Mi Monitor (2)"），断连后仍保持可区分的名称
     private var cachedNames: [CGDirectDisplayID: String] = [:]
     /// 记录被本应用软件关闭过的显示器 ID，避免某些系统版本关闭后不再返回该 ID 时无法再开启
-    private var trackedDisabledIds: Set<CGDirectDisplayID> = []
+    /// 同步落盘：应用崩溃或被强杀后，下次启动可据此把仍处于关闭状态的屏幕重新打开
+    private var trackedDisabledIds: Set<CGDirectDisplayID> = [] {
+        didSet {
+            guard trackedDisabledIds != oldValue else { return }
+            if trackedDisabledIds.isEmpty {
+                defaults.removeObject(forKey: Self.trackedDisabledKey)
+            } else {
+                defaults.set(trackedDisabledIds.map { Int($0) }.sorted(), forKey: Self.trackedDisabledKey)
+            }
+        }
+    }
+    private let defaults: UserDefaults
+    static let trackedDisabledKey = "MonitorSwitch.softDisabledDisplayIds"
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let persisted = (defaults.array(forKey: Self.trackedDisabledKey) as? [Int]) ?? []
+        trackedDisabledIds = Set(persisted.compactMap { CGDirectDisplayID(exactly: $0) }.filter { $0 != 0 })
         let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
         let coreGraphics = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
         let coreDisplay = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
@@ -255,6 +270,37 @@ final class SystemDisplayManager {
             return true
         }
         return false
+    }
+
+    /// 是否仍有由本应用关闭、尚未恢复的显示器
+    var hasTrackedDisabledDisplays: Bool { !trackedDisabledIds.isEmpty }
+
+    /// 重新打开所有由本应用关闭的显示器。
+    /// 应用退出前调用（软关闭只能由本应用恢复，带着黑屏退出会让用户只能注销重登）；
+    /// 启动时调用则用于收拾上次崩溃 / 被强杀遗留的黑屏。
+    @discardableResult
+    func restoreTrackedDisabled() -> Bool {
+        let ids = trackedDisabledIds
+        guard !ids.isEmpty else { return true }
+        // 无论成败都清空记录：重启或重新登录后 ID 可能失效，不能让陈旧记录永久残留
+        defer { trackedDisabledIds.removeAll() }
+        guard let configureEnabledFn else { return false }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+            return false
+        }
+        var anyApplied = false
+        for id in ids where CGDisplayIsActive(id) == 0 {
+            if configureEnabledFn(config, id, true) == .success {
+                anyApplied = true
+            }
+        }
+        guard anyApplied else {
+            CGCancelDisplayConfiguration(config)
+            return true
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
     }
 
     /// 一键恢复所有已关闭的显示器

@@ -58,10 +58,14 @@ jobs:
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/monitorswitch.jks"
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/monitorswitch.jks"
+          # 发布包必须用固定密钥签名：临时密钥每次不同，用户将无法覆盖升级（只能卸载重装并丢失 Token / 设备 ID）。
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "::error::未配置仓库 Secret ANDROID_KEYSTORE_BASE64（以及 ANDROID_KEY_ALIAS / ANDROID_KEYSTORE_PASS / ANDROID_KEY_PASS），拒绝用临时密钥发布 APK。"
+            exit 1
           fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/monitorswitch.jks"
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/monitorswitch.jks"
+          export ANDROID_REQUIRE_KEYSTORE=1
           ./android/build-apk.sh
           cp "android/build/MonitorSwitchBLE.apk" "MonitorSwitchBLE-${VERSION}.apk"
           shasum -a 256 "MonitorSwitchBLE-${VERSION}.apk" > "MonitorSwitchBLE-${VERSION}-SHA256SUMS.txt"
@@ -139,8 +143,8 @@ jobs:
             - 完整支持低功耗蓝牙（BLE）断网控制信号源、背光、音量与静音，同时保留原无线 ADB 模式可在设置中切换。
 
             **快速使用（蓝牙断网模式）：**
-            1. 下载 `MonitorSwitchBLE-${{ env.VERSION }}.apk`，用 U 盘或任意侧载工具安装到显示器并打开一次，使用遥控器允许蓝牙权限（默认 Token：`MonitorSwitchBLE`）。
+            1. 下载 `MonitorSwitchBLE-${{ env.VERSION }}.apk`，用 U 盘或任意侧载工具安装到显示器并打开一次，使用遥控器允许蓝牙权限；状态页会显示本机随机生成的 8 位配对 Token 与设备 ID（从旧版升级的显示器沿用原 Token，可在状态页一键重新生成）。
             2. 下载 `MonitorSwitch-${{ env.VERSION }}-macOS.zip`，解压后将 `MonitorSwitch.app` 拖入「应用程序」文件夹并打开。
-            3. 在 MonitorSwitch「设置…」中将连接方式切为「蓝牙」即可自动连接，之后显示器可关闭 Wi-Fi 断网使用。
+            3. 在 MonitorSwitch「设置…」中开启「蓝牙」、扫描选择对应设备 ID 并填入显示器上显示的 Token 即可连接，之后显示器可关闭 Wi-Fi 断网使用。
 
-            适用于 macOS 13 及以上的 Apple Silicon Mac。如需更强的待机无障碍保活，也可在显示器无障碍设置中开启「MonitorSwitch BLE」或使用仓库内的 `android/install-apk.sh`。
+            适用于 macOS 13 及以上的 Apple Silicon 与 Intel Mac（通用二进制）。如需更强的待机无障碍保活，也可在显示器无障碍设置中开启「MonitorSwitch BLE」或使用仓库内的 `android/install-apk.sh`。

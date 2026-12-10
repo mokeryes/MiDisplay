@@ -1,0 +1,58 @@
+name: Android CI
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "android/**"
+      - "Assets/**"
+      - "VERSION.txt"
+      - ".github/workflows/android-ci.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "Assets/**"
+      - "VERSION.txt"
+      - ".github/workflows/android-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK 34 platform and build-tools
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -f "$SDK/platforms/android-34/android.jar" || ! -x "$SDK/build-tools/34.0.0/apksigner" ]]; then
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" >/dev/null)
+          fi
+          test -f "$SDK/platforms/android-34/android.jar"
+          test -x "$SDK/build-tools/34.0.0/apksigner"
+
+      # 仅验证能编译、打包与签名；使用一次性临时密钥，产物不用于发布。
+      - name: Build MonitorSwitchBLE APK
+        shell: bash
+        run: ./android/build-apk.sh
+
+      - name: Verify APK version matches VERSION.txt
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          VERSION="$(tr -d '\r\n' < VERSION.txt)"
+          BADGING="$("$SDK/build-tools/34.0.0/aapt2" dump badging android/build/MonitorSwitchBLE.apk | head -n 1)"
+          echo "$BADGING"
+          [[ "$BADGING" == *"versionName='$VERSION'"* ]]

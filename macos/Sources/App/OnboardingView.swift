@@ -58,7 +58,7 @@ struct OnboardingView: View {
 
     @State private var monitorName = "Redmi G Pro 27U"
     @State private var enableBle = false
-    @State private var bleToken = Config.defaultBleToken
+    @State private var bleToken = ""
     @State private var bleDeviceId = ""
     @State private var selectedBlePeripheralUUID: UUID?
 
@@ -188,7 +188,7 @@ struct OnboardingView: View {
                                         }
                                     }
 
-                                    SecureField("配对 Token（默认 MonitorSwitchBLE）", text: $bleToken)
+                                    SecureField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $bleToken)
                                         .textFieldStyle(.roundedBorder)
                                 }
                             }
@@ -364,7 +364,7 @@ struct OnboardingView: View {
         var normalizedDeviceId: String? = nil
         if enableBle {
             guard (try? BleProtocol.Command.auth(bleToken).encode()) != nil else {
-                errorMessage = "蓝牙 Token 需为 1–113 字节且不含控制字符"
+                errorMessage = "请填写显示器端状态页显示的配对 Token（1–113 字节且不含控制字符）"
                 return false
             }
             let trimmedId = bleDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)

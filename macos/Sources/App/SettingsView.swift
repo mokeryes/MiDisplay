@@ -76,7 +76,7 @@ struct SettingsView: View {
     @State private var editingId: UUID?
     @State private var draftName = ""
     @State private var draftEnableBle = false
-    @State private var draftBleToken = Config.defaultBleToken
+    @State private var draftBleToken = ""
     @State private var draftBleDeviceId = ""
     @State private var draftBlePeripheralUUID: UUID?
     @State private var draftEnableAdb = false
@@ -402,7 +402,7 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 8) {
-                        SecureField("配对 Token（默认 MonitorSwitchBLE）", text: $draftBleToken)
+                        SecureField("配对 Token（见显示器端 MonitorSwitch BLE 状态页）", text: $draftBleToken)
                             .textFieldStyle(.roundedBorder)
                         if let controller = editingController, controller.profile.hasBluetooth {
                             Button("重连") {
@@ -756,7 +756,7 @@ struct SettingsView: View {
         guard let id, let controller = state.controllers.first(where: { $0.id == id }) else {
             draftName = ""
             draftEnableBle = false
-            draftBleToken = Config.defaultBleToken
+            draftBleToken = ""
             draftBleDeviceId = ""
             draftBlePeripheralUUID = nil
             draftEnableAdb = false
@@ -806,7 +806,7 @@ struct SettingsView: View {
         var normalizedDeviceId: String? = nil
         if draftEnableBle {
             guard (try? BleProtocol.Command.auth(draftBleToken).encode()) != nil else {
-                errorMessage = "蓝牙 Token 需为 1–113 字节且不含控制字符"
+                errorMessage = "请填写显示器端状态页显示的配对 Token（1–113 字节且不含控制字符）"
                 return
             }
             let trimmedId = draftBleDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 构建 MonitorSwitch.app
+# 构建 MonitorSwitch.app（默认通用二进制；ARCHS=arm64 ./build.sh 可只构建单一架构）
 # 签名策略（优先级从高到低）：
 #   1. 环境变量 CODESIGN_IDENTITY 指定证书（如 CODESIGN_IDENTITY="MonitorSwitch Dev" ./build.sh）
 #   2. 自动探测本机钥匙串中名为 "MonitorSwitch Dev" 的自签名代码签名证书（重编译安装不掉辅助功能权限）
@@ -27,12 +27,21 @@ if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLin
   fi
 fi
 
-swiftc -O -swift-version 5 -parse-as-library \
-  "${SDK_ARGS[@]}" \
-  -target arm64-apple-macos13.0 \
-  macos/Sources/Core/*.swift \
-  macos/Sources/App/*.swift \
-  -o "$APP/Contents/MacOS/MonitorSwitch"
+# 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
+ARCHS=(${=ARCHS:-arm64 x86_64})
+SLICE_DIR="$(mktemp -d build/slices.XXXXXX)"
+trap 'rm -rf "$SLICE_DIR"' EXIT
+SLICES=()
+for arch in "${ARCHS[@]}"; do
+  swiftc -O -swift-version 5 -parse-as-library \
+    "${SDK_ARGS[@]}" \
+    -target "${arch}-apple-macos13.0" \
+    macos/Sources/Core/*.swift \
+    macos/Sources/App/*.swift \
+    -o "$SLICE_DIR/MonitorSwitch-$arch"
+  SLICES+=("$SLICE_DIR/MonitorSwitch-$arch")
+done
+lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/MonitorSwitch"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

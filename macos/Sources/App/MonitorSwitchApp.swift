@@ -9,9 +9,31 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var terminationSignalSources: [DispatchSourceSignal] = []
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppState.current?.applyDockPolicy()
         installStandardMenus()
+        installTerminationSignalHandlers()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // 软关闭的屏幕只有本应用能重新打开：退出前必须全部恢复，否则用户只能注销重登
+        AppState.current?.restoreSystemDisplaysBeforeExit()
+    }
+
+    /// SIGTERM / SIGINT（如 install.sh 的 pkill、注销）默认直接杀进程、不走 applicationWillTerminate，
+    /// 这里改为走正常退出流程，保证屏幕得到恢复。
+    private func installTerminationSignalHandlers() {
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                NSApp.terminate(nil)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

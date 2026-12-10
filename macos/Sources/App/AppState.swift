@@ -68,6 +68,9 @@ final class AppState: ObservableObject {
         self.accessibilityGranted = VolumeKeyInterceptor.isAccessibilityTrusted(prompt: false)
         Self.current = self
 
+        // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
+        displayManager.restoreTrackedDisabled()
+
         wireBleManager()
         wireVolumeKeyInterceptor()
 
@@ -250,6 +253,11 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshSystemDisplays()
         }
+    }
+
+    /// 退出前恢复所有由本应用关闭的屏幕（同步执行）
+    func restoreSystemDisplaysBeforeExit() {
+        displayManager.restoreTrackedDisabled()
     }
 
     func enableAllSystemDisplays() {

@@ -406,6 +406,9 @@ runTest("解析完整状态与鉴权失败，拒绝不合协议的应答") {
     let denied = try BleProtocol.Response.decode(Data(#"{"ok":false,"cmd":"AUTH","err":"unauthorized"}"#.utf8))
     try expectEqual(denied.ok, false)
     try expectEqual(denied.err, "unauthorized")
+    let limited = try BleProtocol.Response.decode(Data(#"{"ok":false,"cmd":"AUTH","err":"rate_limited"}"#.utf8))
+    try expectEqual(limited.ok, false)
+    try expectEqual(limited.err, BleProtocol.rateLimitedError)
     for malformed in [#"{"ok":true,"cmd":"SHELL"}"#, #"{"ok":false,"cmd":"AUTH"}"#,
                       #"{"ok":true,"cmd":"STATE","volume":101}"#, #"[1,2,3]"#] {
         try expect((try? BleProtocol.Response.decode(Data(malformed.utf8))) == nil, "invalid response")
@@ -667,6 +670,29 @@ runTest("VolumeKeyTarget 编解码往返：支持跟随鼠标（默认）、跟�
         let decoded = try JSONDecoder().decode(VolumeKeyTarget.self, from: data)
         try expectEqual(decoded, target)
     }
+}
+
+print("DisplayPower persistence:")
+runTest("软关闭屏幕记录落盘：重启后可读回，恢复后清空，损坏数据被忽略") {
+    let suite = "MonitorSwitchTests.displayPower.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else {
+        throw AssertionFailure(description: "无法创建测试用 UserDefaults")
+    }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let key = SystemDisplayManager.trackedDisabledKey
+
+    try expect(!SystemDisplayManager(defaults: defaults).hasTrackedDisabledDisplays, "初始应无记录")
+
+    // 模拟上次崩溃遗留的记录（ID 在本机不存在，恢复时不会真正改动任何屏幕）；0 与越界值应被丢弃
+    defaults.set([0, -1, 4_000_000_001, Int(UInt32.max) + 1], forKey: key)
+    let recovered = SystemDisplayManager(defaults: defaults)
+    try expect(recovered.hasTrackedDisabledDisplays, "应读回上次遗留的记录")
+    recovered.restoreTrackedDisabled()
+    try expect(!recovered.hasTrackedDisabledDisplays, "恢复后应清空记录")
+    try expect(defaults.object(forKey: key) == nil, "恢复后应移除落盘记录")
+
+    defaults.set("garbage", forKey: key)
+    try expect(!SystemDisplayManager(defaults: defaults).hasTrackedDisabledDisplays, "损坏数据应被忽略")
 }
 
 print("")

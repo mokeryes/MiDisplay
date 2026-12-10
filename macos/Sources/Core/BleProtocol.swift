@@ -5,6 +5,9 @@ enum BleProtocol {
     static let commandUUID = "7E3A0002-9B4C-4F12-A8D5-6C1E2B3A4D00"
     static let responseUUID = "7E3A0003-9B4C-4F12-A8D5-6C1E2B3A4D00"
 
+    /// 显示器端 AUTH 防爆破锁定期间返回的错误码（与 BleControlService.java 保持一致）
+    static let rateLimitedError = "rate_limited"
+
     /// 解析 BLE Scan Response 中 4 字节设备短 ID（返回 8 位大写十六进制）
     static func decodeDeviceId(_ data: Data) -> String? {
         guard data.count == 4 else { return nil }
