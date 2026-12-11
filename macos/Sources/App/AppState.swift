@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import IOKit
 
 @MainActor
 final class AppState: ObservableObject {
@@ -109,6 +110,11 @@ final class AppState: ObservableObject {
     private var permissionPollTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
+    private var workspaceWakeObservers: [NSObjectProtocol] = []
+    private var clamshellNotificationPort: IONotificationPortRef?
+    private var clamshellNotifier: io_object_t = 0
+    private var headlessRecoveryTask: Task<Void, Never>?
+    private var headlessRecoveryGeneration: Int = 0
     private var topologyRebuildTask: Task<Void, Never>?
     private var topologyResetTask: Task<Void, Never>?
     private var topologyRebuildGeneration: Int = 0
@@ -169,6 +175,8 @@ final class AppState: ObservableObject {
             }
         }
         registerDisplayReconfigurationCallback()
+        registerWorkspaceWakeObservers()
+        registerClamshellStateObserver()
         refreshSystemDisplays()
 
         let loaded = Config.loadMonitors()
@@ -326,6 +334,11 @@ final class AppState: ObservableObject {
     }
 
     func refreshSystemDisplays() {
+        reloadSystemDisplaysSnapshot()
+        evaluateHeadlessDisplayRecovery()
+    }
+
+    private func reloadSystemDisplaysSnapshot() {
         var names: [CGDirectDisplayID: String] = [:]
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
@@ -333,6 +346,72 @@ final class AppState: ObservableObject {
             }
         }
         systemDisplays = displayManager.listDisplays(screenNames: names)
+    }
+
+    /// 防全黑自动恢复调度：当外接屏全部断开导致全机 0 台激活屏幕且未处于手动拓扑重建窗口时，自动恢复内置屏/软关闭屏
+    private func evaluateHeadlessDisplayRecovery() {
+        guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+            displays: systemDisplays,
+            isTopologyRebuildBusy: isTopologyRebuildBusy
+        ) else {
+            headlessRecoveryGeneration &+= 1
+            headlessRecoveryTask?.cancel()
+            headlessRecoveryTask = nil
+            return
+        }
+        guard headlessRecoveryTask == nil else { return }
+
+        headlessRecoveryGeneration &+= 1
+        let generation = headlessRecoveryGeneration
+        headlessRecoveryTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.headlessRecoveryGeneration == generation {
+                    self.headlessRecoveryTask = nil
+                }
+            }
+
+            // 等待 250ms 给 WindowServer 完成外接屏拔出帧缓冲清理，避免瞬态抖动
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+
+            self.reloadSystemDisplaysSnapshot()
+            guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                displays: self.systemDisplays,
+                isTopologyRebuildBusy: self.isTopologyRebuildBusy
+            ) else {
+                return
+            }
+
+            _ = self.displayManager.recoverFromHeadlessIfNeeded(currentDisplays: self.systemDisplays)
+            self.reloadSystemDisplaysSnapshot()
+
+            // 开盖状态下若首次提交因 WindowServer 事务锁竞争未生效，按 [450ms, 900ms] 最多补试 2 次
+            let retryDelaysNs: [UInt64] = [450_000_000, 900_000_000]
+            for delayNs in retryDelaysNs {
+                guard !Task.isCancelled,
+                      DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                          displays: self.systemDisplays,
+                          isTopologyRebuildBusy: self.isTopologyRebuildBusy
+                      ),
+                      !SystemDisplayManager.isClamshellClosed() else {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled else { return }
+
+                self.reloadSystemDisplaysSnapshot()
+                guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                    displays: self.systemDisplays,
+                    isTopologyRebuildBusy: self.isTopologyRebuildBusy
+                ),
+                !SystemDisplayManager.isClamshellClosed() else {
+                    return
+                }
+
+                _ = self.displayManager.recoverFromHeadlessIfNeeded(currentDisplays: self.systemDisplays)
+                self.reloadSystemDisplaysSnapshot()
+            }
+        }
     }
 
     func canDisableSystemDisplay(_ displayId: CGDirectDisplayID) -> Bool {
@@ -376,7 +455,7 @@ final class AppState: ObservableObject {
     }
 
     var isTopologyRebuildBusy: Bool {
-        isPreparingTopologyRebuild || topologyRebuildPhase.isRunning
+        isPreparingTopologyRebuild || topologyRebuildPhase.isRunning || topologyRebuildTask != nil
     }
 
     var onlineExternalDisplayCount: Int {
@@ -405,6 +484,7 @@ final class AppState: ObservableObject {
             defer {
                 self.isPreparingTopologyRebuild = false
                 self.topologyRebuildTask = nil
+                self.refreshSystemDisplays()
             }
 
             // 1. 快速并发探测未在线但已配无线 ADB 的显示器，并为蓝牙在线但尚无输入源的显示器刷一次状态
@@ -526,6 +606,53 @@ final class AppState: ObservableObject {
             }
         }
         CGDisplayRegisterReconfigurationCallback(callback, nil)
+    }
+
+    private func registerWorkspaceWakeObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+        ]
+        workspaceWakeObservers = names.map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshSystemDisplays()
+                }
+            }
+        }
+    }
+
+    private func registerClamshellStateObserver() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else {
+            IONotificationPortDestroy(port)
+            return
+        }
+        defer { IOObjectRelease(service) }
+
+        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+        let callback: IOServiceInterestCallback = { _, _, _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                AppState.current?.refreshSystemDisplays()
+            }
+        }
+        var notifier: io_object_t = 0
+        let kr = IOServiceAddInterestNotification(
+            port,
+            service,
+            kIOGeneralInterest,
+            callback,
+            nil,
+            &notifier
+        )
+        if kr == KERN_SUCCESS {
+            clamshellNotificationPort = port
+            clamshellNotifier = notifier
+        } else {
+            IONotificationPortDestroy(port)
+        }
     }
 
     private func makeController(for profile: MonitorProfile) -> MonitorController {

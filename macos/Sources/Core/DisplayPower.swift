@@ -1,6 +1,7 @@
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit
 
 /// 本机 macOS 物理显示器信息（包括外接屏与 MacBook 内置屏）
 struct SystemDisplayInfo: Identifiable, Equatable {
@@ -164,6 +165,48 @@ enum DisplayPowerPolicy {
             return false
         }
         return activeDisplays.count > 1
+    }
+
+    /// 外接屏全部断开导致全机 0 台激活屏幕时，是否应触发防全黑自动恢复
+    static func shouldAutoRecoverHeadless(displays: [SystemDisplayInfo], isTopologyRebuildBusy: Bool) -> Bool {
+        guard !isTopologyRebuildBusy else { return false }
+        guard !displays.isEmpty, !displays.contains(where: \.isActive) else { return false }
+        return true
+    }
+
+    /// 全机 0 台激活屏幕时按优先级收集待恢复的显示器 ID（内置屏优先 → 已记录软关闭屏 → 其他在线软关闭屏，去重）
+    static func headlessRecoveryTargets(
+        displays: [SystemDisplayInfo],
+        trackedDisabledIds: Set<CGDirectDisplayID>
+    ) -> [CGDirectDisplayID] {
+        guard !displays.contains(where: \.isActive) else { return [] }
+
+        var seen = Set<CGDirectDisplayID>()
+        var targets: [CGDirectDisplayID] = []
+
+        func appendUnique(_ id: CGDirectDisplayID) {
+            guard id != 0, !seen.contains(id) else { return }
+            seen.insert(id)
+            targets.append(id)
+        }
+
+        // 1. 优先恢复所有未激活的内置屏（即使 trackedDisabledIds 曾被清空也能自愈点亮）
+        for display in displays where display.isBuiltin && !display.isActive {
+            appendUnique(display.id)
+        }
+
+        // 2. 其次恢复 trackedDisabledIds 中已知仍存在于 displays 且未激活的屏幕（按升序稳定排列）
+        let inactiveIds = Set(displays.filter { !$0.isActive }.map(\.id))
+        for id in trackedDisabledIds.sorted() where inactiveIds.contains(id) {
+            appendUnique(id)
+        }
+
+        // 3. 兜底恢复其余在线但未激活的软关闭屏幕
+        for display in displays where display.isOnline && !display.isActive {
+            appendUnique(display.id)
+        }
+
+        return targets
     }
 
     /// 内置屏排在最前或主屏优先：内置屏 → 主屏 → 其他外接屏（按 ID 稳定排序）
@@ -663,6 +706,84 @@ final class SystemDisplayManager {
         return false
     }
 
+    /// 探测 MacBook 当前是否处于合盖状态（通过 IOKit 读取 IOPMrootDomain 的 AppleClamshellState）
+    static func isClamshellClosed() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "AppleClamshellState" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return false
+        }
+        if CFGetTypeID(prop) == CFBooleanGetTypeID() {
+            return CFBooleanGetValue((prop as! CFBoolean))
+        }
+        return (prop as? Bool) ?? false
+    }
+
+    /// 防全黑自动恢复：当全机 0 台活跃屏幕时，按优先级重新开启内置屏或已软关闭的屏幕
+    @discardableResult
+    func recoverFromHeadlessIfNeeded(currentDisplays: [SystemDisplayInfo]? = nil) -> Bool {
+        guard let configureEnabledFn else { return false }
+        let displays = currentDisplays ?? listDisplays()
+        let targets = DisplayPowerPolicy.headlessRecoveryTargets(
+            displays: displays,
+            trackedDisabledIds: trackedDisabledIds
+        )
+        guard !targets.isEmpty else { return false }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+            return false
+        }
+        var appliedTargets: [CGDirectDisplayID] = []
+        for id in targets {
+            if configureEnabledFn(config, id, true) == .success {
+                appliedTargets.append(id)
+            }
+        }
+        guard !appliedTargets.isEmpty else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        let committed = CGCompleteDisplayConfiguration(config, .forSession)
+        if committed == .success {
+            for id in appliedTargets {
+                trackedDisabledIds.remove(id)
+            }
+            return true
+        }
+        return false
+    }
+
+    /// 采集当前系统已知显示器 ID（CGS/SLS 全部已知列表 + CGGetOnlineDisplayList）
+    private func collectSystemKnownDisplayIds() -> Set<CGDirectDisplayID> {
+        var ids = Set<CGDirectDisplayID>()
+        if let getDisplayListFn {
+            var buffer = [CGDirectDisplayID](repeating: 0, count: 32)
+            var count: UInt32 = 0
+            if getDisplayListFn(32, &buffer, &count) == .success {
+                for i in 0..<Int(count) where buffer[i] != 0 {
+                    ids.insert(buffer[i])
+                }
+            }
+        }
+        var onlineCount: UInt32 = 0
+        if CGGetOnlineDisplayList(0, nil, &onlineCount) == .success, onlineCount > 0 {
+            var onlineIds = [CGDirectDisplayID](repeating: 0, count: Int(onlineCount))
+            if CGGetOnlineDisplayList(onlineCount, &onlineIds, &onlineCount) == .success {
+                for id in onlineIds.prefix(Int(onlineCount)) where id != 0 {
+                    ids.insert(id)
+                }
+            }
+        }
+        return ids
+    }
+
     /// 是否仍有由本应用关闭、尚未恢复的显示器
     var hasTrackedDisabledDisplays: Bool { !trackedDisabledIds.isEmpty }
 
@@ -673,25 +794,62 @@ final class SystemDisplayManager {
     func restoreTrackedDisabled() -> Bool {
         let ids = trackedDisabledIds
         guard !ids.isEmpty else { return true }
-        // 无论成败都清空记录：重启或重新登录后 ID 可能失效，不能让陈旧记录永久残留
-        defer { trackedDisabledIds.removeAll() }
-        guard let configureEnabledFn else { return false }
+
+        let knownIds = collectSystemKnownDisplayIds()
+        var pendingRestore: [CGDirectDisplayID] = []
+        for id in ids {
+            if !knownIds.contains(id) || CGDisplayIsActive(id) != 0 {
+                trackedDisabledIds.remove(id)
+            } else {
+                pendingRestore.append(id)
+            }
+        }
+        guard !pendingRestore.isEmpty else { return true }
+
+        func finalizeFailure() {
+            // 提交失败时，非内置屏直接清理；内置屏（如合盖瞬间被拒绝）保留以便后续开盖/唤醒重试
+            for id in pendingRestore where CGDisplayIsBuiltin(id) == 0 {
+                trackedDisabledIds.remove(id)
+            }
+        }
+
+        guard let configureEnabledFn else {
+            finalizeFailure()
+            return false
+        }
 
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+            finalizeFailure()
             return false
         }
-        var anyApplied = false
-        for id in ids where CGDisplayIsActive(id) == 0 {
+        var appliedIds: [CGDirectDisplayID] = []
+        var failedIds: [CGDirectDisplayID] = []
+        for id in pendingRestore {
             if configureEnabledFn(config, id, true) == .success {
-                anyApplied = true
+                appliedIds.append(id)
+            } else {
+                failedIds.append(id)
             }
         }
-        guard anyApplied else {
+        guard !appliedIds.isEmpty else {
             CGCancelDisplayConfiguration(config)
-            return true
+            finalizeFailure()
+            return false
         }
-        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+        let committed = CGCompleteDisplayConfiguration(config, .forSession) == .success
+        if committed {
+            for id in appliedIds {
+                trackedDisabledIds.remove(id)
+            }
+            for id in failedIds where CGDisplayIsBuiltin(id) == 0 {
+                trackedDisabledIds.remove(id)
+            }
+            return failedIds.isEmpty
+        } else {
+            finalizeFailure()
+            return false
+        }
     }
 
     /// 一键恢复所有已关闭的显示器
