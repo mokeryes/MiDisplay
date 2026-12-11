@@ -3,6 +3,7 @@ package com.monitorswitch.ble;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.media.AudioManager;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -46,6 +47,7 @@ final class MonitorController {
     private static final long STANDBY_INTERVAL_MS = 10 * 60_000L;
     private static final int SOURCE_POLLS = 12;
     private static final long LOCAL_DIMMING_HOLD_MS = 1_000L;
+    private static final long JAR_DEPLOY_SETTLE_MS = 150L;
 
     private final Context context;
     private final AudioManager audio;
@@ -64,35 +66,62 @@ final class MonitorController {
 
     // MARK: 内置工具部署
 
-    /** 从 APK assets 释放内置 JAR，并经 TvService 拷进 mitv.service 私有目录；成功一次后不再重复。 */
+    /** 优先直接从已安装 APK 解压内置 JAR 到 mitv.service 私有缓存目录，失败再回退本地释放 + cp；成功一次后不再重复。 */
     boolean predeployJars() {
-        boolean mtk = ensureMtkJar();
-        boolean vol = ensureVolJar();
-        boolean hpd = ensureHpdJar();
-        if (!mtk || !vol || !hpd) Log.w(TAG, "内置工具部署未全部成功：Mtk=" + mtk + " Vol=" + vol + " Hpd=" + hpd);
-        return mtk && vol && hpd;
+        boolean newlyDeployed = false;
+        if (!mtkDeployed) {
+            mtkDeployed = deployJar(MTK_ASSET, MTK_JAR);
+            newlyDeployed |= mtkDeployed;
+        }
+        if (!volDeployed) {
+            volDeployed = deployJar(VOL_ASSET, VOL_JAR);
+            newlyDeployed |= volDeployed;
+        }
+        if (!hpdDeployed) {
+            hpdDeployed = deployJar(HPD_ASSET, HPD_JAR);
+            newlyDeployed |= hpdDeployed;
+        }
+        if (newlyDeployed) {
+            // TvService.runSystemCommand 异步派生子进程，稍候确保 unzip/cp 落盘完成后再启动 app_process。
+            SystemClock.sleep(JAR_DEPLOY_SETTLE_MS);
+        }
+        if (!mtkDeployed || !volDeployed || !hpdDeployed) {
+            Log.w(TAG, "内置工具部署未全部成功：Mtk=" + mtkDeployed + " Vol=" + volDeployed + " Hpd=" + hpdDeployed);
+        }
+        return mtkDeployed && volDeployed && hpdDeployed;
     }
 
     private boolean ensureMtkJar() {
         if (mtkDeployed) return true;
         mtkDeployed = deployJar(MTK_ASSET, MTK_JAR);
+        if (mtkDeployed) SystemClock.sleep(JAR_DEPLOY_SETTLE_MS);
         return mtkDeployed;
     }
 
     private boolean ensureVolJar() {
         if (volDeployed) return true;
         volDeployed = deployJar(VOL_ASSET, VOL_JAR);
+        if (volDeployed) SystemClock.sleep(JAR_DEPLOY_SETTLE_MS);
         return volDeployed;
     }
 
     private boolean ensureHpdJar() {
         if (hpdDeployed) return true;
         hpdDeployed = deployJar(HPD_ASSET, HPD_JAR);
+        if (hpdDeployed) SystemClock.sleep(JAR_DEPLOY_SETTLE_MS);
         return hpdDeployed;
     }
 
     private boolean deployJar(String asset, String remotePath) {
         if (!TvServiceBridge.isAvailable()) return false;
+        ApplicationInfo appInfo = context.getApplicationInfo();
+        String sourceDir = appInfo != null ? appInfo.sourceDir : null;
+        if (sourceDir != null && !sourceDir.isEmpty()) {
+            if (TvServiceBridge.runArgs("/system/bin/unzip", "-oqj", sourceDir, "assets/" + asset, "-d", CACHE_DIR)) {
+                return true;
+            }
+            Log.w(TAG, "从 APK 直接解压 " + asset + " 失败，回退本地缓存复制");
+        }
         File staged = stageAsset(asset);
         if (staged == null) return false;
         boolean copied = TvServiceBridge.runArgs("cp", staged.getAbsolutePath(), remotePath);

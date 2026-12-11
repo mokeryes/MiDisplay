@@ -181,23 +181,7 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     // MARK: - 多显示器会话管理
 
     func setTarget(_ target: BleTarget) {
-        removeTarget(monitorId: target.monitorId)
-
-        guard let authData = try? BleProtocol.Command.auth(target.token).encode() else {
-            let session = Session(target: target, authData: nil)
-            sessions[target.monitorId] = session
-            setStatus(session, .invalidToken, latencyMs: nil)
-            return
-        }
-
-        let session = Session(target: target, authData: authData)
-        sessions[target.monitorId] = session
-        setStatus(session, .waiting, latencyMs: nil)
-
-        ensureCentral()
-        if let central {
-            applyCentralState(central, to: session)
-        }
+        configureTarget(target, skipPreferredIfIdentified: false)
     }
 
     func removeTarget(monitorId: UUID) {
@@ -211,7 +195,36 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     func reconnect(monitorId: UUID) {
         guard let session = sessions[monitorId] else { return }
         let target = session.target
-        setTarget(target)
+        // 已有 8 位设备短 ID 的新版 APK 持续在 Service Data 广播 ID，主动扫描 ~0.2s 即可命中真实活跃外设；
+        // 跳过旧缓存 preferredPeripheralUUID，避免休眠唤醒后 RPA 轮换盲等 8 秒死连接。
+        configureTarget(target, skipPreferredIfIdentified: true)
+    }
+
+    private func configureTarget(_ target: BleTarget, skipPreferredIfIdentified: Bool) {
+        removeTarget(monitorId: target.monitorId)
+
+        guard let authData = try? BleProtocol.Command.auth(target.token).encode() else {
+            let session = Session(target: target, authData: nil)
+            sessions[target.monitorId] = session
+            setStatus(session, .invalidToken, latencyMs: nil)
+            return
+        }
+
+        let session = Session(target: target, authData: authData)
+        session.triedPreferred = skipPreferredIfIdentified && (target.deviceId != nil)
+        session.retryDelay = 1
+        sessions[target.monitorId] = session
+        setStatus(session, .waiting, latencyMs: nil)
+
+        ensureCentral()
+        if let central {
+            if central.state == .poweredOn {
+                session.rejectedPeripherals.removeAll()
+                discover(for: session)
+            } else {
+                applyCentralState(central, to: session)
+            }
+        }
     }
 
     func send(
@@ -306,6 +319,9 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             switch session.status {
             case .scanning, .connecting, .authenticating, .ready, .retrying, .authFailed:
                 return
+            case .waiting:
+                session.rejectedPeripherals.removeAll()
+                discover(for: session)
             default:
                 session.triedPreferred = false
                 session.rejectedPeripherals.removeAll()

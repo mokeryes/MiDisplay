@@ -304,13 +304,30 @@ final class Adb {
                 return
             }
 
-            let connectRes = run(bin, ["connect", normalized], timeout: 3.5)
-            let start = DispatchTime.now()
-            let state = run(bin, ["-s", normalized, "get-state"], timeout: 2.5)
+            if (stateFast.out + "\n" + stateFast.err).lowercased().contains("offline") {
+                _ = run(bin, ["disconnect", normalized], timeout: 2.0)
+            }
+
+            var connectRes = run(bin, ["connect", normalized], timeout: 3.5)
+            var start = DispatchTime.now()
+            var state = run(bin, ["-s", normalized, "get-state"], timeout: 2.5)
             if state.code == 0 && state.out == "device" {
                 let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
                 result = AdbProbeResult(online: true, latencyMs: max(1, elapsed), errorDetail: nil, needsLocalNetworkPermission: false)
                 return
+            }
+
+            let retrySignal = (connectRes.out + "\n" + connectRes.err + "\n" + state.out + "\n" + state.err).lowercased()
+            if retrySignal.contains("offline") || retrySignal.contains("already connected") {
+                _ = run(bin, ["disconnect", normalized], timeout: 2.0)
+                connectRes = run(bin, ["connect", normalized], timeout: 3.5)
+                start = DispatchTime.now()
+                state = run(bin, ["-s", normalized, "get-state"], timeout: 2.5)
+                if state.code == 0 && state.out == "device" {
+                    let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+                    result = AdbProbeResult(online: true, latencyMs: max(1, elapsed), errorDetail: nil, needsLocalNetworkPermission: false)
+                    return
+                }
             }
 
             let connectCombined = [connectRes.out, connectRes.err].filter { !$0.isEmpty }.joined(separator: "\n")

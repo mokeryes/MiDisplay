@@ -196,6 +196,11 @@ enum BleProvisioner {
         }
         _ = Adb.shell("settings put secure accessibility_enabled 1", address: serial)
 
+        // 顺带预置三个硬件直写 JAR，确保蓝牙配置完成即 100% 就位
+        _ = Mtk.deployJar(address: serial)
+        _ = VolDirect.deployJar(address: serial)
+        _ = HpdAdbRunner.deployJarIfNeeded(address: serial)
+
         progress("正在写入配对 Token…")
         let token = tokenToProvision(existing: existingToken)
         let broadcast = Adb.shell(
