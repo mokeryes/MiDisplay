@@ -206,6 +206,12 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
    - 常驻的 Win32 托盘进程仅负责轮询、键盘钩子（`WH_KEYBOARD_LL`）与互斥串行化的 `CreateProcessW` 双管道 ADB 调用；
    - 仅在打开面板、设置或音量 HUD 时按需拉起 WinUI 3 界面进程，窗口关闭约 1～2 秒后自动回收界面进程以释放 XAML 与图形内存。
 
+### macOS 双 4K 高刷显示拓扑软重建与防全黑保护
+
+- **Apple Silicon 双管道抢占机理**：如 M2 Pro 的 `AppleT602XDisplayCrossbar` 仅有两路外接显示管道（`dispext0` / `dispext1`），首台接入的 4K 144Hz/160Hz 显示器（无论原生 HDMI 2.1 还是 USB-C DP 1.4 DSC）默认分配 `dual pipe`（`is_dual=1`）独占双管道，导致后接入的第二台外接屏因 `no available UFP` 挂起无信号。
+- **双向事件驱动闭环重握手（`HpdDirectTool.jar` + `TopologyRebuildEngine`）**：仅在用户手动点击「重建显示拓扑」时触发（零后台自动猜测）；通过 APK 自解压至 `/data/data/mitv.service/cache/HpdDirectTool.jar` 的带租约看门狗工具翻转当前占锁屏的 MTK EDID 版本寄存器（`hdmi_edid_version` 或 `dp_edid_version`）触发物理 HPD 脉冲释放双管道锁，待 `IOKit` + `CoreGraphics` 闭环观测到挂起屏幕上线稳态后立即归还租约，促使两台显示器收敛为各自 `single pipe`（双 4K 120Hz HiDPI），异常断连由设备端租约看门狗兜底回滚。
+- **会话级软关闭防全黑自愈**：监听 `CGDisplayReconfigurationCallBack`、`NSWorkspace` 唤醒与 `IOPMrootDomain`（`AppleClamshellState`）开合盖事件，当全机活跃屏幕归零且不处于手动拓扑重建窗口时自动恢复软关闭的内置屏。
+
 ---
 
 ## 从源码构建、测试与发布

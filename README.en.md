@@ -37,6 +37,7 @@
 - **Picture Modes & MiniLED Local Dimming**: Switch between Standard / Game / Movie picture modes and MiniLED local dimming levels (Off / Low / Medium / High) directly from the panel.
 - **Native Multi-Monitor & Orientation Support**: Shortcuts automatically target whichever monitor your mouse cursor is on. Includes visual physical display selection, one-click **`⇄ 互换对应` (Swap Mapping)** in the main panel, and monitor icons that adapt to portrait/landscape rotation.
 - **Dual-Channel Bluetooth + Wi-Fi Failover**: The macOS app pre-bundles `adb` and the companion monitor service APK—no CLI tools required. One-click pairing with automatic preference for the lower-latency channel.
+- **One-Click Rebuild Display Topology & Headless Protection (macOS)**: Fixes the common Apple Silicon dual-4K high-refresh issue (`HDMI + DP` or `DP + DP`) where one external monitor fails to get a signal after boot, wake, or hotplug—click **重建显示拓扑** (Rebuild Display Topology) in the panel to re-handshake in software without physically replugging cables. Built-in **Headless Protection** also automatically re-enables the MacBook built-in screen if you unplug all external displays while it is soft-disabled.
 
 ## 🖥️ Supported Devices & Platforms
 
@@ -117,7 +118,8 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
 | **Picture mode & MiniLED local dimming** | Expand **画面与控光** (Picture & Dimming) to switch Standard / Game / Movie and Off / Low / Medium / High dimming |
 | **Keyboard capture & global hotkeys** | Native key capture is enabled by default; customize it, record global input-switch hotkeys, or enable launch at login in Settings → **通用与快捷键** |
 | **Dual-monitor mapping is swapped** | Click **`⇄ 互换对应`** (Swap Mapping) in the top-right of **屏幕开关** in the main panel, or use **识别屏幕** (Identify Screens) under Settings → **显示器** |
-| **Turn individual screens off or on** | Use **屏幕开关** (Screen Power) at the bottom of the panel (macOS) |
+| **Turn individual screens off or on** | Use **屏幕开关** (Screen Power) at the bottom of the panel (macOS); when the MacBook built-in screen is soft-disabled, unplugging all external displays automatically re-enables it |
+| **One of two external 4K monitors has no signal (macOS)** | If the dark monitor entered standby, wake it with the remote first (home or settings screen is fine), then click **重建显示拓扑** (Rebuild Display Topology) at the bottom of the **屏幕开关** card to restore both displays without replugging cables |
 
 ## ❓ FAQ & Technical Documentation
 
@@ -129,6 +131,8 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
   Check that `MiDisplay` is enabled under **System Settings → Privacy & Security → Accessibility**. After upgrading the app binary, toggling the checkbox off and back on refreshes permission.
 - **In a dual-monitor setup, hovering on the left screen controls the right monitor?**
   Click **`⇄ 互换对应`** (Swap Mapping) at the top-right of the **屏幕开关** section in the main panel to swap them immediately.
+- **On an Apple Silicon Mac with dual 4K monitors (`HDMI + DP` or `DP + DP`), one screen gets no signal?**
+  If the dark monitor entered standby, wake it with the remote first, then click **重建显示拓扑** (Rebuild Display Topology) at the bottom of the **屏幕开关** card in the main panel to re-handshake in software—no cable replugging needed.
 
 For deeper topics (USB installation without ADB, full troubleshooting, protocol architecture, and building from source):
 - 📘 **[Technical Documentation & Troubleshooting (docs/TECHNICAL.md)](docs/TECHNICAL.md)** (Chinese)
