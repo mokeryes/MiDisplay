@@ -268,6 +268,36 @@ func runTopologyRebuildTests() {
         )
     }
 
+    check("RolePlanner 反向场景 A：DP (29) 在线 + HDMI (23) 离线，仅 DP 活跃 -> 精准规划 dpAndHdmi") {
+        let idDp = UUID()
+        let idHdmi = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(id: idDp, name: "竖屏 DP 屏", currentSource: 29, linkedDisplayId: 3, isReachable: true),
+            TopologyMonitorCandidate(id: idHdmi, name: "横屏 HDMI 屏", currentSource: 23, linkedDisplayId: 2, isReachable: true),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [3], activeHdmiCount: 0, activeDpCount: 1)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(
+            plan,
+            .dpAndHdmi(dpMonitorId: idDp, dpSource: 29, hdmiMonitorId: idHdmi, hdmiTargetSource: 23)
+        )
+    }
+
+    check("RolePlanner 反向场景 B（macOS 复用 DisplayID 陷阱）：HDMI 残留旧 linkedDisplayId=3、重插后唯一在线 DP 被分配 displayId=3 -> 不被欺骗，仍精准输出 dpAndHdmi") {
+        let idHdmi = UUID()
+        let idDp = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(id: idHdmi, name: "横屏 HDMI 屏（残留旧 displayId=3）", currentSource: 23, linkedDisplayId: 3, isReachable: true),
+            TopologyMonitorCandidate(id: idDp, name: "竖屏 DP 屏（旧 displayId=2）", currentSource: 29, linkedDisplayId: 2, isReachable: true),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [3], activeHdmiCount: 0, activeDpCount: 1)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(
+            plan,
+            .dpAndHdmi(dpMonitorId: idDp, dpSource: 29, hdmiMonitorId: idHdmi, hdmiTargetSource: 23)
+        )
+    }
+
     // MARK: - 4. TopologyRebuildCoordinator 闭环自适应时序验证（虚拟时钟 0ms 真睡）
 
     check("Coordinator 快线场景：DP 1200ms 即上线 -> 稳态满 4 拍后立即 releaseHpd，绝不死等 7500ms") {
@@ -350,12 +380,12 @@ func runTopologyRebuildTests() {
         try trExpectEqual(finalState.switchCalls.count, 1)
         try trExpectEqual(finalState.switchCalls[0].0, dpId)
         try trExpectEqual(finalState.switchCalls[0].1, 29)
-        try trExpectEqual(finalState.pulseCalls.count, 1, "快线场景无需触发 2600ms 补发脉冲")
+        try trExpectEqual(finalState.pulseCalls.count, 0, "快线自动握手场景应为零多余脉冲（不打断 Crossbar 自动分配）")
         try trExpectEqual(finalState.releaseCalls.count, 1)
         let releaseAtMs = finalState.releaseCalls[0].2
         try trExpect(
             releaseAtMs >= 1_800 && releaseAtMs <= 2_200,
-            "应在 DP 1200ms 上线并稳住 4 拍后立即提前 releaseHpd（绝不死等 7500ms），实际 releaseAtMs=\(releaseAtMs)"
+            "应在 DP 1200ms 上线并稳住 4 拍后立即提前 releaseHpd（绝不死等 8000ms），实际 releaseAtMs=\(releaseAtMs)"
         )
         try trExpectEqual(finalState.phases, [
             .releasingHdmiLock,
@@ -367,7 +397,7 @@ func runTopologyRebuildTests() {
         ])
     }
 
-    check("Coordinator 长线/慢握手场景：DP 4200ms 才上线 -> 2600ms 补发 1 次脉冲，稳住后才 releaseHpd 并成功") {
+    check("Coordinator 长线/慢握手场景：DP 4200ms 才上线 -> 等待满 2200ms 时精准补发 1 次脉冲，稳住后才 releaseHpd 并成功") {
         struct SimState {
             var elapsedMs = 0
             var hdmiHeld = false
@@ -429,16 +459,112 @@ func runTopologyRebuildTests() {
 
         let finalState = state.get()
         try trExpectEqual(result, .succeeded, "慢握手场景最终应成功")
-        try trExpectEqual(finalState.pulseAtMs.count, 2, "应包含初次脉冲 + 2600ms 补发脉冲共 2 次")
-        // 初次脉冲在 afterHdmiDropLeadMs (600ms)，补发脉冲在 600 + 2600 = 3200ms
-        try trExpectEqual(finalState.pulseAtMs[0], 600)
-        try trExpectEqual(finalState.pulseAtMs[1], 3_200, "应在等待满 2600ms 时补发 1 次脉冲")
+        try trExpectEqual(finalState.pulseAtMs.count, 1, "仅在等待满 dpRepulseAfterMs (2200ms) 时精准补发 1 次脉冲")
+        // 前置缓冲 afterHdmiDropLeadMs (600ms) + dpRepulseAfterMs (2200ms) = 2800ms
+        try trExpectEqual(finalState.pulseAtMs[0], 2_800, "应在等待满 2200ms 时精准补发 1 次脉冲")
         try trExpectEqual(finalState.releaseCount, 1)
         let releaseAt = finalState.releaseAtMs ?? -1
         try trExpect(
             releaseAt >= 4_800 && releaseAt <= 5_200,
             "应等到 DP 4200ms 上线并稳住 4 拍后才 releaseHpd，实际 releaseAt=\(releaseAt)"
         )
+    }
+
+    check("Coordinator 反向闭环场景（dpAndHdmi）：先释放 DP 带宽锁 -> 自动唤醒 HDMI 稳定后释放 DP 租约并收敛成功") {
+        struct SimState {
+            var elapsedMs = 0
+            var dpHeld = false
+            var holdCalls: [(UUID, Int, Int)] = []
+            var releaseCalls: [(UUID, Int, Int)] = []
+            var switchCalls: [(UUID, Int)] = []
+            var pulseCalls: [(UUID, Int, Int, Int)] = []
+            var phases: [TopologyRebuildPhase] = []
+        }
+
+        let dpId = UUID()
+        let hdmiId = UUID()
+        let state = LockedBox(SimState())
+        let hdmiOnlineAtMs = 1_200
+
+        let driver = TopologyRebuildDriver(
+            captureTopology: {
+                state.withLock { s in
+                    let hdmiUp = s.elapsedMs >= hdmiOnlineAtMs
+                    let dpUp = !s.dpHeld
+                    var ids: [CGDirectDisplayID] = []
+                    if dpUp { ids.append(3) }
+                    if hdmiUp { ids.append(2) }
+                    return MacTopologySnapshot(
+                        externalDisplayIds: ids,
+                        activeHdmiCount: hdmiUp ? 1 : 0,
+                        activeDpCount: dpUp ? 1 : 0
+                    )
+                }
+            },
+            holdHpd: { id, src, leaseMs in
+                state.withLock { s in
+                    s.holdCalls.append((id, src, leaseMs))
+                    s.dpHeld = true
+                }
+                return true
+            },
+            releaseHpd: { id, src in
+                state.withLock { s in
+                    s.dpHeld = false
+                    s.releaseCalls.append((id, src, s.elapsedMs))
+                }
+            },
+            switchSource: { id, src in
+                state.withLock { $0.switchCalls.append((id, src)) }
+                return true
+            },
+            pulseHpd: { id, src, holdMs in
+                state.withLock { $0.pulseCalls.append((id, src, holdMs, $0.elapsedMs)) }
+                return true
+            },
+            sleepMs: { ms in
+                state.withLock { $0.elapsedMs += ms }
+            }
+        )
+
+        let plan = TopologyRebuildPlan.dpAndHdmi(
+            dpMonitorId: dpId,
+            dpSource: 29,
+            hdmiMonitorId: hdmiId,
+            hdmiTargetSource: 23
+        )
+        let result = try runAsyncSync {
+            await TopologyRebuildCoordinator.run(plan: plan, driver: driver, timing: .default) { phase in
+                state.withLock { $0.phases.append(phase) }
+            }
+        }
+
+        let finalState = state.get()
+        try trExpectEqual(result, .succeeded, "DP 优先反向闭环场景最终应成功")
+        try trExpectEqual(finalState.holdCalls.count, 1)
+        try trExpectEqual(finalState.holdCalls[0].0, dpId)
+        try trExpectEqual(finalState.holdCalls[0].1, 29)
+        try trExpectEqual(finalState.holdCalls[0].2, TopologyRebuildTiming.default.hdmiLeaseMs)
+        try trExpectEqual(finalState.switchCalls.count, 1)
+        try trExpectEqual(finalState.switchCalls[0].0, hdmiId)
+        try trExpectEqual(finalState.switchCalls[0].1, 23)
+        try trExpectEqual(finalState.pulseCalls.count, 0, "HDMI 1200ms 自动上线不应触发多余脉冲")
+        try trExpectEqual(finalState.releaseCalls.count, 1)
+        try trExpectEqual(finalState.releaseCalls[0].0, dpId)
+        try trExpectEqual(finalState.releaseCalls[0].1, 29)
+        let releaseAtMs = finalState.releaseCalls[0].2
+        try trExpect(
+            releaseAtMs >= 1_800 && releaseAtMs <= 2_200,
+            "应在 HDMI 1200ms 上线并稳住 4 拍后立即 releaseHpd(dp)，实际 releaseAtMs=\(releaseAtMs)"
+        )
+        try trExpectEqual(finalState.phases, [
+            .releasingDpLock,
+            .wakingHdmiDisplay,
+            .waitingHdmiEnumeration,
+            .restoringDp,
+            .verifyingTopology,
+            .succeeded,
+        ])
     }
 
     check("Coordinator 物理线未插超时场景：DP 永不上线 -> 超时后 100% 调用 releaseHpd 归还租约并返回 failed") {
@@ -504,7 +630,7 @@ func runTopologyRebuildTests() {
         try trExpectEqual(finalState.releaseCalls[0].0, hdmiId)
         try trExpectEqual(finalState.releaseCalls[0].1, 24)
         try trExpectEqual(finalState.hdmiHeld, false, "退出后 HDMI 租约必须已归还")
-        try trExpectEqual(finalState.pulseCount, 2, "超时前应触发 1 次初始脉冲 + 1 次补发脉冲")
+        try trExpectEqual(finalState.pulseCount, 1, "超时前应在达到 dpRepulseAfterMs 时补发 1 次脉冲")
     }
 
     check("Coordinator 取消保护：执行中途 Task 取消仍 100% 释放 HDMI 租约") {
@@ -629,6 +755,14 @@ func runTopologyRebuildTests() {
         try trExpectEqual(TopologyRebuildPhase.idle.isRunning, false)
         try trExpectEqual(TopologyRebuildPhase.releasingHdmiLock.isRunning, true)
         try trExpectEqual(TopologyRebuildPhase.waitingDpEnumeration.isRunning, true)
+        try trExpectEqual(TopologyRebuildPhase.releasingDpLock.isRunning, true)
+        try trExpectEqual(TopologyRebuildPhase.wakingHdmiDisplay.isRunning, true)
+        try trExpectEqual(TopologyRebuildPhase.waitingHdmiEnumeration.isRunning, true)
+        try trExpectEqual(TopologyRebuildPhase.restoringDp.isRunning, true)
+        try trExpectEqual(TopologyRebuildPhase.releasingDpLock.statusText, "正在释放 DP 带宽锁…")
+        try trExpectEqual(TopologyRebuildPhase.wakingHdmiDisplay.statusText, "正在唤醒 HDMI 屏幕握手…")
+        try trExpectEqual(TopologyRebuildPhase.waitingHdmiEnumeration.statusText, "等待 Mac 锁定 HDMI 管线…")
+        try trExpectEqual(TopologyRebuildPhase.restoringDp.statusText, "正在恢复 DP 满血输出…")
         try trExpectEqual(TopologyRebuildPhase.succeeded.isRunning, false)
         try trExpectEqual(TopologyRebuildPhase.failed("err").isRunning, false)
         try trExpectEqual(TopologyRebuildPhase.succeeded.statusText, "✓ 双屏显示拓扑已重建")

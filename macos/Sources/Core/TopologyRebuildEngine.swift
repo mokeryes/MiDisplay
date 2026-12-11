@@ -170,7 +170,11 @@ struct TopologyMonitorCandidate: Equatable, Sendable {
 /// 拓扑重建角色规划结果
 enum TopologyRebuildPlan: Equatable, Sendable {
     case insufficientMonitors(reason: String)
+    /// HDMI 当前在线占住双管线，释放 HDMI 锁以唤醒挂起的 DP/USB-C 屏
     case hdmiAndDp(hdmiMonitorId: UUID, hdmiSource: Int, dpMonitorId: UUID, dpTargetSource: Int)
+    /// DP/USB-C 当前在线占住双管线，释放 DP 锁以唤醒挂起的 HDMI 屏
+    case dpAndHdmi(dpMonitorId: UUID, dpSource: Int, hdmiMonitorId: UUID, hdmiTargetSource: Int)
+    /// 双 DP/USB-C 错峰重握手（先释放已在 Mac 在线的 secondMonitor，唤醒未在线的 firstMonitor）
     case dualDpStagger(firstMonitorId: UUID, firstSource: Int, secondMonitorId: UUID, secondSource: Int)
 }
 
@@ -205,34 +209,126 @@ enum TopologyRolePlanner {
             return snapshot.externalDisplayIds.contains(displayId)
         }
 
-        // 优先处理典型锁死态：Mac IOKit 明确仅有 1 台外接屏且唯一在线链路为 HDMI（activeDpCount == 0）
-        // 若某台可达候选已在 Mac 外接列表亮起，它必然是独占 HDMI 管线的显示器；
-        // 另一台可达候选（优先未在线者）必然是待唤醒的 DP/USB-C 屏（即便其 currentSource 残留历史 23/24 或 nil）。
-        if snapshot.externalCount == 1,
-           snapshot.activeHdmiCount == 1,
-           snapshot.activeDpCount == 0,
-           let hdmi = reachable.first(where: { isOnlineOnMac($0) }) {
-            let peers = reachable.filter { $0.id != hdmi.id }
-            if let dp = peers.first(where: { !isOnlineOnMac($0) && isDpSource($0.currentSource) })
-                ?? peers.first(where: { !isOnlineOnMac($0) })
-                ?? peers.first(where: { isDpSource($0.currentSource) })
-                ?? peers.first {
-                let hdmiSource = (hdmi.currentSource == 24) ? 24 : 23
-                let dpTargetSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+        let hdmiCandidates = reachable.filter { isHdmiSource($0.currentSource) }
+        let dpCandidates = reachable.filter { isDpSource($0.currentSource) }
+
+        // 优先级 1：硬件输入源已明确区分出至少 1 台 HDMI (23/24) + 1 台 DP/USB-C (29/30)
+        // 直接以显示器自身硬件输入源确定各自角色，避免 macOS 复用旧 CGDirectDisplayID 导致误判，
+        // 再由 IOKit 真实物理链路数量决定当前占锁方（hold）与挂起待唤醒方（wake）。
+        if !hdmiCandidates.isEmpty && !dpCandidates.isEmpty {
+            if snapshot.activeDpCount >= 1 && snapshot.activeHdmiCount == 0 {
+                let dp = dpCandidates.first(where: { isOnlineOnMac($0) }) ?? dpCandidates[0]
+                let hdmi = hdmiCandidates.first(where: { !isOnlineOnMac($0) }) ?? hdmiCandidates[0]
+                return .dpAndHdmi(
+                    dpMonitorId: dp.id,
+                    dpSource: dp.currentSource!,
+                    hdmiMonitorId: hdmi.id,
+                    hdmiTargetSource: hdmi.currentSource!
+                )
+            }
+            if snapshot.activeHdmiCount >= 1 && snapshot.activeDpCount == 0 {
+                let hdmi = hdmiCandidates.first(where: { isOnlineOnMac($0) }) ?? hdmiCandidates[0]
+                let dp = dpCandidates.first(where: { !isOnlineOnMac($0) }) ?? dpCandidates[0]
                 return .hdmiAndDp(
                     hdmiMonitorId: hdmi.id,
-                    hdmiSource: hdmiSource,
+                    hdmiSource: hdmi.currentSource!,
                     dpMonitorId: dp.id,
-                    dpTargetSource: dpTargetSource
+                    dpTargetSource: dp.currentSource!
                 )
+            }
+            // IOKit 未明确偏向单侧（例如 0 台外接或双屏已在线重刷）
+            let onlineDp = dpCandidates.first(where: { isOnlineOnMac($0) })
+            let onlineHdmi = hdmiCandidates.first(where: { isOnlineOnMac($0) })
+            if let dp = onlineDp, onlineHdmi == nil {
+                let hdmi = hdmiCandidates.first(where: { !isOnlineOnMac($0) }) ?? hdmiCandidates[0]
+                return .dpAndHdmi(
+                    dpMonitorId: dp.id,
+                    dpSource: dp.currentSource!,
+                    hdmiMonitorId: hdmi.id,
+                    hdmiTargetSource: hdmi.currentSource!
+                )
+            }
+            let hdmi = onlineHdmi ?? hdmiCandidates[0]
+            let dp = dpCandidates.first(where: { !isOnlineOnMac($0) }) ?? dpCandidates[0]
+            return .hdmiAndDp(
+                hdmiMonitorId: hdmi.id,
+                hdmiSource: hdmi.currentSource!,
+                dpMonitorId: dp.id,
+                dpTargetSource: dp.currentSource!
+            )
+        }
+
+        // 优先级 2：Mac IOKit 明确仅有 HDMI 在线、无 DP 在线
+        if snapshot.activeHdmiCount >= 1 && snapshot.activeDpCount == 0 {
+            let hdmi = reachable.first(where: { isHdmiSource($0.currentSource) && isOnlineOnMac($0) })
+                ?? (snapshot.externalCount == 1 ? reachable.first(where: { isOnlineOnMac($0) }) : nil)
+                ?? reachable.first(where: { isHdmiSource($0.currentSource) })
+            if let hdmi {
+                let peers = reachable.filter { $0.id != hdmi.id }
+                if let dp = peers.first(where: { !isOnlineOnMac($0) && isDpSource($0.currentSource) })
+                    ?? peers.first(where: { !isOnlineOnMac($0) })
+                    ?? peers.first(where: { isDpSource($0.currentSource) })
+                    ?? peers.first {
+                    let hdmiSource = (hdmi.currentSource == 24) ? 24 : 23
+                    let dpTargetSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+                    return .hdmiAndDp(
+                        hdmiMonitorId: hdmi.id,
+                        hdmiSource: hdmiSource,
+                        dpMonitorId: dp.id,
+                        dpTargetSource: dpTargetSource
+                    )
+                }
             }
         }
 
-        // 规则 1：某台在线候选明确处于 HDMI (23/24)，优先挑选已在 Mac 在线亮起的那台；
-        // 另一台处于 DP/USB-C (29/30) 或 nil（刚唤醒停在电视主页）；
-        // 若所有候选均残留 HDMI 源（nonHdmiPeers 为空）但 Mac 仅识别到 HDMI 且无 DP，仍把另一台按 DP(29) 唤醒。
-        if let hdmi = reachable.first(where: { isHdmiSource($0.currentSource) && isOnlineOnMac($0) })
-            ?? reachable.first(where: { isHdmiSource($0.currentSource) }),
+        // 优先级 3：Mac IOKit 明确仅有 DP 在线、无 HDMI 在线
+        if snapshot.activeDpCount >= 1 && snapshot.activeHdmiCount == 0 {
+            // 双 DP 场景：先释放当前在线的 DP 屏，唤醒未在线的 DP 屏
+            if dpCandidates.count >= 2 {
+                let onlineDp = dpCandidates.first(where: { isOnlineOnMac($0) }) ?? dpCandidates[1]
+                let offlineDp = dpCandidates.first(where: { $0.id != onlineDp.id && !isOnlineOnMac($0) })
+                    ?? dpCandidates.first(where: { $0.id != onlineDp.id })!
+                return .dualDpStagger(
+                    firstMonitorId: offlineDp.id,
+                    firstSource: normalizedPlanSource(offlineDp.currentSource, fallback: 29),
+                    secondMonitorId: onlineDp.id,
+                    secondSource: normalizedPlanSource(onlineDp.currentSource, fallback: 29)
+                )
+            }
+
+            // 存在已知 HDMI 源候选（另一台为 nil，如 DP 屏尚未读到源但已作为唯一 DP 屏在 Mac 亮起）
+            if let hdmi = hdmiCandidates.first(where: { !isOnlineOnMac($0) }) ?? hdmiCandidates.first,
+               let hdmiSource = hdmi.currentSource {
+                let peers = reachable.filter { $0.id != hdmi.id }
+                if let dp = peers.first(where: { isOnlineOnMac($0) }) ?? peers.first {
+                    let dpSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+                    return .dpAndHdmi(
+                        dpMonitorId: dp.id,
+                        dpSource: dpSource,
+                        hdmiMonitorId: hdmi.id,
+                        hdmiTargetSource: hdmiSource
+                    )
+                }
+            }
+
+            // 其余（1 台 DP + 1 台 nil 或双 nil）：错峰重握手，始终对当前 isOnlineOnMac 的那台执行 hold
+            let heldOnline = reachable.first(where: { isOnlineOnMac($0) && isDpSource($0.currentSource) })
+                ?? reachable.first(where: { isOnlineOnMac($0) })
+                ?? reachable.first(where: { isDpSource($0.currentSource) })
+                ?? reachable[1]
+            let waking = reachable.first(where: { $0.id != heldOnline.id && !isOnlineOnMac($0) })
+                ?? reachable.first(where: { $0.id != heldOnline.id })
+                ?? reachable[0]
+            return .dualDpStagger(
+                firstMonitorId: waking.id,
+                firstSource: normalizedPlanSource(waking.currentSource, fallback: 29),
+                secondMonitorId: heldOnline.id,
+                secondSource: normalizedPlanSource(heldOnline.currentSource, fallback: 29)
+            )
+        }
+
+        // 优先级 4：snapshot 无活跃外接或双在线兜底
+        if let hdmi = hdmiCandidates.first(where: { isOnlineOnMac($0) }) ?? hdmiCandidates.first,
            let hdmiSource = hdmi.currentSource {
             let nonHdmiPeers = reachable.filter { $0.id != hdmi.id && !isHdmiSource($0.currentSource) }
             if let dp = nonHdmiPeers.first(where: { !isOnlineOnMac($0) }) ?? nonHdmiPeers.first {
@@ -244,56 +340,12 @@ enum TopologyRolePlanner {
                     dpTargetSource: dpTargetSource
                 )
             }
-            if snapshot.activeHdmiCount >= 1,
-               snapshot.activeDpCount == 0,
-               let dp = reachable.first(where: { $0.id != hdmi.id && !isOnlineOnMac($0) })
-                   ?? reachable.first(where: { $0.id != hdmi.id }) {
-                return .hdmiAndDp(
-                    hdmiMonitorId: hdmi.id,
-                    hdmiSource: hdmiSource,
-                    dpMonitorId: dp.id,
-                    dpTargetSource: 29
-                )
-            }
         }
 
-        // 规则 2：一台已知为 DP/USB-C (29/30)，另一台为 nil 但其 linkedDisplayId 已在 Mac 外接列表亮起，
-        // 且 Mac 当前仅识别到 HDMI（无 DP） -> 已亮起的那台为 HDMI 屏（默认 23），另一台为 DP 屏
-        if snapshot.activeHdmiCount >= 1 && snapshot.activeDpCount == 0,
-           let dp = reachable.first(where: { isDpSource($0.currentSource) }),
-           let dpSource = dp.currentSource,
-           let hdmi = reachable.first(where: {
-               $0.id != dp.id && $0.currentSource == nil && isOnlineOnMac($0)
-           }) {
-            return .hdmiAndDp(
-                hdmiMonitorId: hdmi.id,
-                hdmiSource: 23,
-                dpMonitorId: dp.id,
-                dpTargetSource: dpSource
-            )
-        }
-
-        // 规则 3：Mac 当前仅有 1 台外接屏且为 HDMI，且某台在线候选关联了该外接屏 ID
-        if snapshot.externalCount == 1,
-           snapshot.activeHdmiCount == 1,
-           let singleExternalId = snapshot.externalDisplayIds.first,
-           let hdmi = reachable.first(where: { $0.linkedDisplayId == singleExternalId }) {
-            let peers = reachable.filter { $0.id != hdmi.id }
-            if let dp = peers.first(where: { isDpSource($0.currentSource) }) ?? peers.first {
-                let hdmiSource = (hdmi.currentSource == 24) ? 24 : 23
-                let dpTargetSource = (dp.currentSource == 30) ? 30 : 29
-                return .hdmiAndDp(
-                    hdmiMonitorId: hdmi.id,
-                    hdmiSource: hdmiSource,
-                    dpMonitorId: dp.id,
-                    dpTargetSource: dpTargetSource
-                )
-            }
-        }
-
-        // 规则 4：双 DP / 无 HDMI 占线场景 -> 错峰脉冲重握手，优先唤醒当前未出现在 Mac 外接列表的那台
         let first = reachable.first(where: { !isOnlineOnMac($0) }) ?? reachable[0]
-        let second = reachable.first(where: { $0.id != first.id }) ?? reachable[1]
+        let second = reachable.first(where: { $0.id != first.id && isOnlineOnMac($0) })
+            ?? reachable.first(where: { $0.id != first.id })
+            ?? reachable[1]
         let firstSource = normalizedPlanSource(first.currentSource, fallback: 29)
         let secondSource = normalizedPlanSource(second.currentSource, fallback: 29)
         return .dualDpStagger(
@@ -522,13 +574,19 @@ enum TopologyRebuildPhase: Equatable, Sendable {
     case wakingDpDisplay         // "正在唤醒 DP 屏幕握手…"
     case waitingDpEnumeration    // "等待 Mac 锁定 DP 管线…"
     case restoringHdmi           // "正在恢复 HDMI 满血输出…"
+    case releasingDpLock         // "正在释放 DP 带宽锁…"
+    case wakingHdmiDisplay       // "正在唤醒 HDMI 屏幕握手…"
+    case waitingHdmiEnumeration  // "等待 Mac 锁定 HDMI 管线…"
+    case restoringDp             // "正在恢复 DP 满血输出…"
     case verifyingTopology       // "正在校验双屏拓扑…"
     case succeeded               // "✓ 双屏显示拓扑已重建"
     case failed(String)
 
     var isRunning: Bool {
         switch self {
-        case .releasingHdmiLock, .wakingDpDisplay, .waitingDpEnumeration, .restoringHdmi, .verifyingTopology:
+        case .releasingHdmiLock, .wakingDpDisplay, .waitingDpEnumeration, .restoringHdmi,
+             .releasingDpLock, .wakingHdmiDisplay, .waitingHdmiEnumeration, .restoringDp,
+             .verifyingTopology:
             return true
         case .idle, .succeeded, .failed:
             return false
@@ -547,6 +605,14 @@ enum TopologyRebuildPhase: Equatable, Sendable {
             return "等待 Mac 锁定 DP 管线…"
         case .restoringHdmi:
             return "正在恢复 HDMI 满血输出…"
+        case .releasingDpLock:
+            return "正在释放 DP 带宽锁…"
+        case .wakingHdmiDisplay:
+            return "正在唤醒 HDMI 屏幕握手…"
+        case .waitingHdmiEnumeration:
+            return "等待 Mac 锁定 HDMI 管线…"
+        case .restoringDp:
+            return "正在恢复 DP 满血输出…"
         case .verifyingTopology:
             return "正在校验双屏拓扑…"
         case .succeeded:
@@ -590,19 +656,19 @@ struct TopologyRebuildDriver: Sendable {
 
 /// 拓扑重建闭环时序参数（经实机验证的生产默认值，单测亦可按需覆盖）
 struct TopologyRebuildTiming: Equatable, Sendable {
-    /// 显示器本地看门狗最大租约（默认 12s，确保覆盖前置缓冲 + 最慢 7.5s 枚举窗口而不提前抢先还原）
+    /// 显示器本地看门狗最大租约（默认 12s，确保覆盖前置缓冲 + 最慢 8.0s 枚举窗口而不提前抢先还原）
     var hdmiLeaseMs: Int
-    /// 下发 HDMI 降档后到拉起 DP 前的前置缓冲（默认 600ms）
+    /// 下发带宽释放后到拉起待唤醒屏前的前置缓冲（默认 600ms）
     var afterHdmiDropLeadMs: Int
     /// Mac 拓扑采样周期（默认 200ms）
     var pollIntervalMs: Int
-    /// DP 被枚举上线后连续稳定采样次数（默认 4 × 200ms = 800ms）
+    /// 待唤醒屏被枚举上线后连续稳定采样次数（默认 4 × 200ms = 800ms）
     var dpStableRequiredTicks: Int
-    /// 最长等待 DP 上线窗口（默认 7.5s；一旦提前稳定即刻退出，绝不死等）
+    /// 最长等待待唤醒屏上线窗口（默认 8.0s；一旦提前稳定即刻退出，绝不死等）
     var dpWaitTimeoutMs: Int
-    /// 若等待达到该阈值 DP 仍未上线，自动补发 1 次 HPD 脉冲催醒 Link Training（默认 2.6s）
+    /// 若等待达到该阈值待唤醒屏仍未上线，自动补发 1 次 HPD 脉冲催醒休眠 Sink（默认 2.2s）
     var dpRepulseAfterMs: Int
-    /// 释放 HDMI 租约后等待双外接屏 `externalCount >= 2` 的收敛窗口（默认 6.0s）
+    /// 释放租约后等待双外接屏 `externalCount >= 2` 的收敛窗口（默认 8.0s）
     var finalConvergenceTimeoutMs: Int
 
     init(
@@ -610,9 +676,9 @@ struct TopologyRebuildTiming: Equatable, Sendable {
         afterHdmiDropLeadMs: Int = 600,
         pollIntervalMs: Int = 200,
         dpStableRequiredTicks: Int = 4,
-        dpWaitTimeoutMs: Int = 7_500,
-        dpRepulseAfterMs: Int = 2_600,
-        finalConvergenceTimeoutMs: Int = 6_000
+        dpWaitTimeoutMs: Int = 8_000,
+        dpRepulseAfterMs: Int = 2_200,
+        finalConvergenceTimeoutMs: Int = 8_000
     ) {
         self.hdmiLeaseMs = hdmiLeaseMs
         self.afterHdmiDropLeadMs = afterHdmiDropLeadMs
@@ -629,9 +695,51 @@ struct TopologyRebuildTiming: Equatable, Sendable {
 /// 事件驱动闭环拓扑重建执行器（仅由用户主动点击触发，无任何后台自动猜测或定时器）
 struct TopologyRebuildCoordinator: Sendable {
     private static let defaultPulseHoldMs = 800
-    private static let finalStableRequiredTicks = 2
+    private static let finalStableRequiredTicks = 3
     private static let convergenceFailedMessage =
         "已完成重握手，但 Mac 仍未同时识别到 2 台外接显示器（请检查视频线连接与显示器开机状态）"
+
+    private enum SequenceMode {
+        case hdmiAndDp
+        case dpAndHdmi
+        case dualDpStagger
+
+        var releasingPhase: TopologyRebuildPhase {
+            switch self {
+            case .dpAndHdmi:
+                return .releasingDpLock
+            case .hdmiAndDp, .dualDpStagger:
+                return .releasingHdmiLock
+            }
+        }
+
+        var wakingPhase: TopologyRebuildPhase {
+            switch self {
+            case .dpAndHdmi:
+                return .wakingHdmiDisplay
+            case .hdmiAndDp, .dualDpStagger:
+                return .wakingDpDisplay
+            }
+        }
+
+        var waitingPhase: TopologyRebuildPhase {
+            switch self {
+            case .dpAndHdmi:
+                return .waitingHdmiEnumeration
+            case .hdmiAndDp, .dualDpStagger:
+                return .waitingDpEnumeration
+            }
+        }
+
+        var restoringPhase: TopologyRebuildPhase {
+            switch self {
+            case .dpAndHdmi:
+                return .restoringDp
+            case .hdmiAndDp, .dualDpStagger:
+                return .restoringHdmi
+            }
+        }
+    }
 
     init() {}
 
@@ -668,7 +776,20 @@ struct TopologyRebuildCoordinator: Sendable {
                 wakingMonitorId: dpMonitorId,
                 wakingTargetSource: dpTargetSource,
                 holdFailureMessage: "无法向 HDMI 显示器下发带宽释放指令",
-                isDualDp: false,
+                mode: .hdmiAndDp,
+                driver: driver,
+                timing: timing,
+                onPhase: onPhase
+            )
+
+        case .dpAndHdmi(let dpMonitorId, let dpSource, let hdmiMonitorId, let hdmiTargetSource):
+            return await runStaggeredSequence(
+                heldMonitorId: dpMonitorId,
+                heldSource: dpSource,
+                wakingMonitorId: hdmiMonitorId,
+                wakingTargetSource: hdmiTargetSource,
+                holdFailureMessage: "无法向 DP 显示器下发带宽释放指令",
+                mode: .dpAndHdmi,
                 driver: driver,
                 timing: timing,
                 onPhase: onPhase
@@ -681,7 +802,7 @@ struct TopologyRebuildCoordinator: Sendable {
                 wakingMonitorId: firstMonitorId,
                 wakingTargetSource: firstSource,
                 holdFailureMessage: "无法向第 2 台显示器下发错峰释放指令",
-                isDualDp: true,
+                mode: .dualDpStagger,
                 driver: driver,
                 timing: timing,
                 onPhase: onPhase
@@ -695,7 +816,7 @@ struct TopologyRebuildCoordinator: Sendable {
         wakingMonitorId: UUID,
         wakingTargetSource: Int,
         holdFailureMessage: String,
-        isDualDp: Bool,
+        mode: SequenceMode,
         driver: TopologyRebuildDriver,
         timing: TopologyRebuildTiming,
         onPhase: @escaping @Sendable (TopologyRebuildPhase) -> Void
@@ -706,7 +827,7 @@ struct TopologyRebuildCoordinator: Sendable {
         }
 
         // Step 1: 持有租约释放带宽锁 / 并发竞争
-        onPhase(.releasingHdmiLock)
+        onPhase(mode.releasingPhase)
         let leaseAcquired = await driver.holdHpd(heldMonitorId, heldSource, timing.hdmiLeaseMs)
         guard leaseAcquired else {
             return finish(.failed(holdFailureMessage))
@@ -720,7 +841,7 @@ struct TopologyRebuildCoordinator: Sendable {
             await driver.releaseHpd(heldMonitorId, heldSource)
         }
 
-        // Step 2: 等待前置缓冲，让 Mac 释放 HDMI 带宽管线
+        // Step 2: 等待前置缓冲，让 Mac Crossbar 释放占锁屏的 dual pipe 管线
         if timing.afterHdmiDropLeadMs > 0 {
             await driver.sleepMs(timing.afterHdmiDropLeadMs)
         }
@@ -731,30 +852,29 @@ struct TopologyRebuildCoordinator: Sendable {
 
         let baselineAfterHold = driver.captureTopology()
         let isWakingDisplayDetected: (MacTopologySnapshot) -> Bool = { snap in
-            if isDualDp {
+            switch mode {
+            case .hdmiAndDp:
+                return snap.hasDpExternal || snap.externalCount >= 2
+            case .dpAndHdmi:
+                return snap.hasHdmiExternal || snap.externalCount >= 2
+            case .dualDpStagger:
                 if baselineAfterHold.externalCount == 0 {
                     return snap.hasDpExternal || snap.externalCount >= 1
                 }
                 return snap.externalCount >= 2 || snap.activeDpCount > baselineAfterHold.activeDpCount
-            } else {
-                return snap.hasDpExternal || snap.externalCount >= 2
             }
         }
 
-        // Step 3: 唤醒目标 DP 屏（切入目标输入源；若尚未在线则触发 HPD 脉冲）
-        onPhase(.wakingDpDisplay)
+        // Step 3: 唤醒目标屏（仅切入目标输入源把停留在主页/设置页的显示器拉回前台，不立即发 HPD 脉冲以免打断 Crossbar 自动分配）
+        onPhase(mode.wakingPhase)
         _ = await driver.switchSource(wakingMonitorId, wakingTargetSource)
-        let afterSwitch = driver.captureTopology()
-        if !isWakingDisplayDetected(afterSwitch) {
-            _ = await driver.pulseHpd(wakingMonitorId, wakingTargetSource, defaultPulseHoldMs)
-        }
         if Task.isCancelled {
             await ensureLeaseReleased()
             return finish(.failed("已取消双屏拓扑重建"))
         }
 
-        // Step 4: 事件驱动闭环轮询等待 DP 枚举并连续稳住 dpStableRequiredTicks 拍（零多余死等）
-        onPhase(.waitingDpEnumeration)
+        // Step 4: 事件驱动闭环轮询等待待唤醒屏枚举并连续稳住 dpStableRequiredTicks 拍（零多余死等）
+        onPhase(mode.waitingPhase)
         let pollInterval = max(1, timing.pollIntervalMs)
         let requiredStableTicks = max(1, timing.dpStableRequiredTicks)
         var waitedMs = 0
@@ -790,15 +910,15 @@ struct TopologyRebuildCoordinator: Sendable {
             }
         }
 
-        // Step 5: 立即归还 HDMI / 第 2 台租约，恢复满血输出
-        onPhase(.restoringHdmi)
+        // Step 5: 立即归还占锁屏租约，恢复满血输出
+        onPhase(mode.restoringPhase)
         await ensureLeaseReleased()
 
         if Task.isCancelled {
             return finish(.failed("已取消双屏拓扑重建"))
         }
 
-        // Step 6: 校验双外接屏最终收敛（连续 2 ticks externalCount >= 2 即立刻成功返回）
+        // Step 6: 校验双外接屏最终收敛（连续 3 ticks externalCount >= 2 即立刻成功返回）
         onPhase(.verifyingTopology)
         var verifyWaitedMs = 0
         var convergedTicks = 0
