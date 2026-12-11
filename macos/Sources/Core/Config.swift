@@ -46,8 +46,23 @@ struct BluetoothConfig: Codable, Equatable {
         self.peripheralUUID = peripheralUUID
     }
 
+    var hasValidToken: Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && (try? BleProtocol.Command.auth(token).encode()) != nil
+    }
+
+    /// 是否已保存过有效的蓝牙配对凭证（非默认占位 Token，或已绑定设备 ID/外设/开启态）
+    var hasPairedCredentials: Bool {
+        guard hasValidToken else { return false }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed != Config.defaultBleToken {
+            return true
+        }
+        return enabled || deviceId != nil || peripheralUUID != nil
+    }
+
     var isValid: Bool {
-        enabled && (try? BleProtocol.Command.auth(token).encode()) != nil
+        enabled && hasValidToken
     }
 }
 
@@ -76,30 +91,306 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
     var adb: AdbConfig
     /// 关联的 macOS 物理显示器 ID（CGDirectDisplayID），用于按鼠标所在屏幕路由亮度键
     var linkedDisplayId: UInt32?
+    /// 关联物理屏幕的系统识别名称缓存（当 `name` 留空时回退展示，如 `Mi Monitor (2)`）
+    var fallbackName: String?
 
     init(
         id: UUID = UUID(),
-        name: String = "Redmi G Pro 27U",
+        name: String = "",
         bluetooth: BluetoothConfig = BluetoothConfig(),
         adb: AdbConfig = AdbConfig(),
-        linkedDisplayId: UInt32? = nil
+        linkedDisplayId: UInt32? = nil,
+        fallbackName: String? = nil
     ) {
         self.id = id
         self.name = name
         self.bluetooth = bluetooth
         self.adb = adb
         self.linkedDisplayId = linkedDisplayId
+        self.fallbackName = fallbackName
+    }
+
+    /// 用户显式填写的自定义名称；留空时返回 nil（界面与全局回退到系统识别名）
+    var customName: String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 优先显示自定义名称，留空时依次回退实时系统屏幕名、缓存系统名与默认型号名
+    func resolvedName(systemDisplayName: String?) -> String {
+        if let customName {
+            return customName
+        }
+        if let sys = systemDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
+            return sys
+        }
+        if let fallback = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            return fallback
+        }
+        return "Redmi G Pro 27U"
     }
 
     var displayName: String {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Redmi G Pro 27U" : trimmed
+        resolvedName(systemDisplayName: nil)
     }
 
     var hasBluetooth: Bool { bluetooth.isValid }
     var hasAdb: Bool { adb.isValid }
     var hasAnyTransport: Bool { hasBluetooth || hasAdb }
     var hasDualTransport: Bool { hasBluetooth && hasAdb }
+}
+
+// MARK: - 屏幕列表与 IP 拖拽绑定纯逻辑引擎（与 SwiftUI 解耦，便于单测）
+
+struct ScreenIpSlot: Equatable {
+    let displayId: UInt32
+    var isBuiltin: Bool
+    var adbIp: String
+    var adbEnabled: Bool
+    var blePaired: Bool
+    var bleEnabled: Bool
+
+    init(
+        displayId: UInt32,
+        isBuiltin: Bool,
+        adbIp: String = "",
+        adbEnabled: Bool = false,
+        blePaired: Bool = false,
+        bleEnabled: Bool = false
+    ) {
+        self.displayId = displayId
+        self.isBuiltin = isBuiltin
+        self.adbIp = adbIp
+        self.adbEnabled = adbEnabled
+        self.blePaired = blePaired
+        self.bleEnabled = bleEnabled
+    }
+}
+
+enum ScreenIpDropSource: Equatable {
+    case screen(displayId: UInt32)
+    case pool(ip: String)
+
+    var payloadString: String {
+        switch self {
+        case .screen(let displayId):
+            return "midisplay-screen:\(displayId)"
+        case .pool(let ip):
+            return "midisplay-pool:\(ip)"
+        }
+    }
+
+    static func parse(_ raw: String) -> ScreenIpDropSource? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("midisplay-screen:"),
+           let id = UInt32(trimmed.dropFirst("midisplay-screen:".count)) {
+            return .screen(displayId: id)
+        }
+        if trimmed.hasPrefix("midisplay-pool:") {
+            let ipPart = String(trimmed.dropFirst("midisplay-pool:".count))
+            if let normalized = Config.normalize(ipPart) {
+                return .pool(ip: normalized)
+            }
+            return nil
+        }
+        if let normalized = Config.normalize(trimmed) {
+            return .pool(ip: normalized)
+        }
+        return nil
+    }
+}
+
+struct ScreenIpAssignmentResult: Equatable {
+    var slots: [ScreenIpSlot]
+    var unassignedIps: [String]
+    var changed: Bool
+}
+
+enum ScreenIpBindingEngine {
+    /// 将新扫描发现的 IP 预分配到尚无 IP 的外接屏幕草稿槽位；超出外接屏数量或曾被用户主动解绑的 IP 归入 `unassignedIps`。
+    static func reconcileDiscoveredIps(
+        discoveredIps: [String],
+        slots: [ScreenIpSlot],
+        unassignedIps: [String],
+        explicitlyUnboundIps: Set<String> = []
+    ) -> ScreenIpAssignmentResult {
+        var nextSlots = slots
+        var assignedIps = Set<String>()
+        for slot in nextSlots where !slot.isBuiltin {
+            if let normalized = Config.normalize(slot.adbIp) {
+                assignedIps.insert(normalized)
+            }
+        }
+
+        var nextUnassigned: [String] = []
+        var seenUnassigned = Set<String>()
+        for raw in unassignedIps {
+            let normalized = Config.normalize(raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty, !assignedIps.contains(normalized) else { continue }
+            if seenUnassigned.insert(normalized).inserted {
+                nextUnassigned.append(normalized)
+            }
+        }
+
+        var changed = (nextUnassigned != unassignedIps)
+
+        var normalizedDiscovered: [String] = []
+        var seenDiscovered = Set<String>()
+        for raw in discoveredIps {
+            guard let normalized = Config.normalize(raw) else { continue }
+            if seenDiscovered.insert(normalized).inserted {
+                normalizedDiscovered.append(normalized)
+            }
+        }
+
+        for ip in normalizedDiscovered {
+            if assignedIps.contains(ip) || seenUnassigned.contains(ip) {
+                continue
+            }
+            if explicitlyUnboundIps.contains(ip) {
+                nextUnassigned.append(ip)
+                seenUnassigned.insert(ip)
+                changed = true
+                continue
+            }
+            if let freeIdx = nextSlots.firstIndex(where: {
+                !$0.isBuiltin && $0.adbIp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                nextSlots[freeIdx].adbIp = ip
+                nextSlots[freeIdx].adbEnabled = true
+                assignedIps.insert(ip)
+                changed = true
+            } else {
+                nextUnassigned.append(ip)
+                seenUnassigned.insert(ip)
+                changed = true
+            }
+        }
+
+        return ScreenIpAssignmentResult(
+            slots: nextSlots,
+            unassignedIps: nextUnassigned,
+            changed: changed
+        )
+    }
+
+    /// 拖拽投放规则：
+    /// - 屏幕 A -> 屏幕 B（均须为外接屏且 A != B）：若 B 原有 IP 则互换；若 B 原无 IP 则转移，并清空 A（未配对蓝牙时同步关闭 BLE）。
+    /// - 待分配池 -> 屏幕 B：填入 B 并开启无线 ADB；若 B 原有不同 IP，则原 IP 退回待分配池。
+    /// - 拖入内置屏或同屏拖放将被忽略。
+    static func applyDrop(
+        source: ScreenIpDropSource,
+        targetDisplayId: UInt32,
+        slots: [ScreenIpSlot],
+        unassignedIps: [String]
+    ) -> ScreenIpAssignmentResult {
+        var nextSlots = slots
+        var nextUnassigned = unassignedIps
+
+        guard let targetIdx = nextSlots.firstIndex(where: { $0.displayId == targetDisplayId }),
+              !nextSlots[targetIdx].isBuiltin else {
+            return ScreenIpAssignmentResult(slots: slots, unassignedIps: unassignedIps, changed: false)
+        }
+
+        switch source {
+        case .screen(let fromDisplayId):
+            guard fromDisplayId != targetDisplayId,
+                  let sourceIdx = nextSlots.firstIndex(where: { $0.displayId == fromDisplayId }),
+                  !nextSlots[sourceIdx].isBuiltin else {
+                return ScreenIpAssignmentResult(slots: slots, unassignedIps: unassignedIps, changed: false)
+            }
+
+            let sourceIp = nextSlots[sourceIdx].adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sourceIp.isEmpty else {
+                return ScreenIpAssignmentResult(slots: slots, unassignedIps: unassignedIps, changed: false)
+            }
+            let targetIp = nextSlots[targetIdx].adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if !targetIp.isEmpty {
+                // 互换两块屏幕绑定的 IP
+                nextSlots[targetIdx].adbIp = sourceIp
+                nextSlots[targetIdx].adbEnabled = true
+                nextSlots[sourceIdx].adbIp = targetIp
+                nextSlots[sourceIdx].adbEnabled = true
+            } else {
+                // 转移 IP 到目标屏幕，源屏幕清空解绑还原为普通屏（若未配对蓝牙）
+                nextSlots[targetIdx].adbIp = sourceIp
+                nextSlots[targetIdx].adbEnabled = true
+                nextSlots[sourceIdx].adbIp = ""
+                nextSlots[sourceIdx].adbEnabled = false
+                if !nextSlots[sourceIdx].blePaired {
+                    nextSlots[sourceIdx].bleEnabled = false
+                }
+            }
+
+            return ScreenIpAssignmentResult(slots: nextSlots, unassignedIps: nextUnassigned, changed: true)
+
+        case .pool(let rawIp):
+            guard let draggedIp = Config.normalize(rawIp) else {
+                return ScreenIpAssignmentResult(slots: slots, unassignedIps: unassignedIps, changed: false)
+            }
+            nextUnassigned.removeAll { (Config.normalize($0) ?? $0) == draggedIp }
+            let existingTargetIp = nextSlots[targetIdx].adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedExisting = Config.normalize(existingTargetIp) ?? existingTargetIp
+            if !normalizedExisting.isEmpty && normalizedExisting != draggedIp && !nextUnassigned.contains(normalizedExisting) {
+                nextUnassigned.append(normalizedExisting)
+            }
+            nextSlots[targetIdx].adbIp = draggedIp
+            nextSlots[targetIdx].adbEnabled = true
+            return ScreenIpAssignmentResult(slots: nextSlots, unassignedIps: nextUnassigned, changed: true)
+        }
+    }
+
+    /// 解除某块外接屏幕的 IP 绑定：IP 退回 `unassignedIps`；若该屏也未配对启用蓝牙，`shouldRemoveProfile` 为 true。
+    static func unbindIp(
+        displayId: UInt32,
+        slots: [ScreenIpSlot],
+        unassignedIps: [String]
+    ) -> (result: ScreenIpAssignmentResult, unboundIp: String?, shouldRemoveProfile: Bool) {
+        var nextSlots = slots
+        var nextUnassigned = unassignedIps
+
+        guard let idx = nextSlots.firstIndex(where: { $0.displayId == displayId }),
+              !nextSlots[idx].isBuiltin else {
+            return (
+                ScreenIpAssignmentResult(slots: slots, unassignedIps: unassignedIps, changed: false),
+                nil,
+                false
+            )
+        }
+
+        let rawIp = nextSlots[idx].adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawIp.isEmpty else {
+            return (
+                ScreenIpAssignmentResult(slots: slots, unassignedIps: unassignedIps, changed: false),
+                nil,
+                false
+            )
+        }
+
+        let normalized = Config.normalize(rawIp) ?? rawIp
+        if !nextUnassigned.contains(normalized) {
+            nextUnassigned.append(normalized)
+        }
+        nextSlots[idx].adbIp = ""
+        nextSlots[idx].adbEnabled = false
+
+        let shouldRemoveProfile = !nextSlots[idx].blePaired && !nextSlots[idx].bleEnabled
+        return (
+            ScreenIpAssignmentResult(slots: nextSlots, unassignedIps: nextUnassigned, changed: true),
+            normalized,
+            shouldRemoveProfile
+        )
+    }
+
+    /// 两阶段蓝牙前置门禁：已配对蓝牙凭证，或无线 ADB 已开启且连通验证通过时解锁。
+    static func isBluetoothCardUnlocked(
+        adbEnabled: Bool,
+        adbVerified: Bool,
+        blePaired: Bool
+    ) -> Bool {
+        blePaired || (adbEnabled && adbVerified)
+    }
 }
 
 enum VolumeKeyTarget: Codable, Equatable {

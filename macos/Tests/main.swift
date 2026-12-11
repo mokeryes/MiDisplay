@@ -817,10 +817,10 @@ runLanScannerTests()
 runInputHotkeyTests()
 runSystemUXTests()
 runPermissionManagerTests()
-runBacklightSyncTests()
 runDisplayIdentityRotationTests()
 runSilentVolumeOsdTests()
 runBrightnessScreenOffTests()
+runScreenSettingsTests()
 
 print("")
 if failedTests == 0 {

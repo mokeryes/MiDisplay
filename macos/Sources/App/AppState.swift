@@ -191,10 +191,17 @@ final class AppState: ObservableObject {
         updatePermissionPollingState()
         applyDockPolicy()
 
-        // 首次安装未配置显示器时，自动弹出设置引导窗口
+        // 首次安装未配置显示器时：权限未全满弹出权限引导；三项权限已全就绪则直接打开显示器设置
         if controllers.isEmpty && !Config.onboardingCompleted {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.openOnboarding()
+                guard let self else { return }
+                self.refreshSystemPermissions(reprobeLocalNetwork: false)
+                if self.permissionSnapshot.allGranted {
+                    Config.onboardingCompleted = true
+                    self.openSettings(pane: .monitors)
+                } else {
+                    self.openOnboarding()
+                }
             }
         }
     }
@@ -644,7 +651,12 @@ final class AppState: ObservableObject {
 
     func openMainWindowOrOnboarding() {
         if controllers.isEmpty {
-            openOnboarding()
+            if permissionSnapshot.allGranted {
+                Config.onboardingCompleted = true
+                openSettings(pane: .monitors)
+            } else {
+                openOnboarding()
+            }
         } else {
             MainWindowController.shared.show(state: self)
         }
@@ -665,9 +677,13 @@ final class AppState: ObservableObject {
         updatePermissionPollingState()
     }
 
-    func openSettings() {
+    func openSettings(pane: SettingsPane? = nil) {
+        if let pane {
+            UserDefaults.standard.set(pane.rawValue, forKey: "MonitorSwitch.lastSettingsPane")
+        }
         refreshVolumeKeyCapture()
         refreshAdbDevices()
+        refreshSystemDisplays()
         refreshLaunchAtLoginStatus()
         SettingsPanelController.shared.show(state: self)
     }
@@ -777,7 +793,7 @@ final class AppState: ObservableObject {
         controllers.map {
             DisplayIdentityMapper.MonitorEntry(
                 monitorId: $0.id,
-                displayName: $0.profile.displayName,
+                displayName: $0.profile.customName ?? "",
                 linkedDisplayId: $0.profile.linkedDisplayId,
                 isOnline: $0.online
             )
@@ -789,6 +805,174 @@ final class AppState: ObservableObject {
             displays: systemDisplays,
             monitors: displayIdentityEntries
         )
+    }
+
+    /// 统一解析某台控制器的面向用户名称：自定义名优先，留空则自动回退系统识别名
+    func resolvedMonitorName(for controller: MonitorController) -> String {
+        if let custom = controller.profile.customName {
+            return custom
+        }
+        if let display = resolvedSystemDisplay(for: controller) {
+            return display.name
+        }
+        return controller.profile.displayName
+    }
+
+    /// 按物理屏幕查找已关联的控制器（显式 linkedDisplayId 优先，其次回退映射结果）
+    func controller(forDisplayId displayId: CGDirectDisplayID) -> MonitorController? {
+        if let explicit = controllers.first(where: { $0.profile.linkedDisplayId == displayId }) {
+            return explicit
+        }
+        if let mappedId = displayIdentityMapping.monitorIdByDisplayId[displayId],
+           let mapped = controllers.first(where: { $0.id == mappedId }),
+           mapped.profile.linkedDisplayId == nil {
+            return mapped
+        }
+        return nil
+    }
+
+    /// 历史配置中当前未插视频线（未映射到任何在连外接屏）的已保存显示器
+    var offlineControllers: [MonitorController] {
+        let mappedMonitorIds = Set(displayIdentityMapping.displayIdByMonitorId.keys)
+        return controllers.filter { !mappedMonitorIds.contains($0.id) }
+    }
+
+    /// 以物理屏幕为中心创建或更新对应 `MonitorProfile` 并立即持久化
+    @discardableResult
+    func upsertProfile(
+        for display: SystemDisplayInfo,
+        mutate: (inout MonitorProfile) -> Void
+    ) -> MonitorController {
+        if let existing = controller(forDisplayId: display.id) {
+            clearConflictingLinkedDisplay(display.id, excluding: existing.id)
+            var updated = existing.profile
+            updated.linkedDisplayId = display.id
+            updated.fallbackName = display.name
+            mutate(&updated)
+            updateMonitor(updated)
+            return existing
+        }
+
+        clearConflictingLinkedDisplay(display.id, excluding: nil)
+        var profile = MonitorProfile(
+            name: "",
+            bluetooth: BluetoothConfig(enabled: false),
+            adb: AdbConfig(enabled: false),
+            linkedDisplayId: display.id,
+            fallbackName: display.name
+        )
+        mutate(&profile)
+        return addMonitor(profile)
+    }
+
+    /// 持久化屏幕间拖拽 IP（互换或转移）：保证已保存的 `MonitorProfile` 同步更新且绝不残留误绑定
+    func persistScreenIpDrop(
+        sourceDisplay: SystemDisplayInfo,
+        targetDisplay: SystemDisplayInfo,
+        sourceIp: String,
+        targetIp: String?
+    ) {
+        let normalizedSourceIp = Config.normalize(sourceIp) ?? sourceIp
+        let normalizedTargetIp = targetIp.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : (Config.normalize(trimmed) ?? trimmed)
+        }
+
+        let sourceController = controller(forDisplayId: sourceDisplay.id)
+        let targetController = controller(forDisplayId: targetDisplay.id)
+
+        if let normalizedTargetIp {
+            // 互换两块屏幕的 IP
+            if let sourceController, let targetController {
+                var srcProfile = sourceController.profile
+                var dstProfile = targetController.profile
+                srcProfile.linkedDisplayId = sourceDisplay.id
+                srcProfile.fallbackName = sourceDisplay.name
+                srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                dstProfile.linkedDisplayId = targetDisplay.id
+                dstProfile.fallbackName = targetDisplay.name
+                dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                sourceController.updateProfile(srcProfile)
+                targetController.updateProfile(dstProfile)
+                persistMonitors()
+                objectWillChange.send()
+            } else if let sourceController {
+                var srcProfile = sourceController.profile
+                srcProfile.linkedDisplayId = sourceDisplay.id
+                srcProfile.fallbackName = sourceDisplay.name
+                srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                updateMonitor(srcProfile)
+                upsertProfile(for: targetDisplay) { profile in
+                    profile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                }
+            } else if let targetController {
+                var dstProfile = targetController.profile
+                dstProfile.linkedDisplayId = targetDisplay.id
+                dstProfile.fallbackName = targetDisplay.name
+                dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                updateMonitor(dstProfile)
+                upsertProfile(for: sourceDisplay) { profile in
+                    profile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                }
+            }
+            return
+        }
+
+        // 目标屏幕原本没有 IP：转移 IP 到目标屏幕，并将源屏幕清空解绑还原为普通屏（若未配对蓝牙）
+        if let sourceController {
+            let sourceHasBle = sourceController.profile.bluetooth.hasPairedCredentials || sourceController.profile.bluetooth.enabled
+            if let targetController {
+                var dstProfile = targetController.profile
+                dstProfile.linkedDisplayId = targetDisplay.id
+                dstProfile.fallbackName = targetDisplay.name
+                dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                updateMonitor(dstProfile)
+
+                if sourceHasBle {
+                    var srcProfile = sourceController.profile
+                    srcProfile.adb = AdbConfig(enabled: false, address: "")
+                    updateMonitor(srcProfile)
+                } else {
+                    removeMonitor(id: sourceController.id)
+                }
+            } else if !sourceHasBle {
+                // 源屏幕没有配对蓝牙，直接将整个 MonitorProfile 迁移到目标屏幕，源屏幕彻底还原为普通屏
+                var moved = sourceController.profile
+                moved.linkedDisplayId = targetDisplay.id
+                moved.fallbackName = targetDisplay.name
+                moved.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                updateMonitor(moved)
+            } else {
+                // 源屏幕已配对蓝牙：源屏幕保留蓝牙并清空 ADB，目标屏幕获得该 ADB IP
+                var srcProfile = sourceController.profile
+                srcProfile.adb = AdbConfig(enabled: false, address: "")
+                updateMonitor(srcProfile)
+
+                upsertProfile(for: targetDisplay) { profile in
+                    profile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                }
+            }
+        } else if let targetController {
+            var dstProfile = targetController.profile
+            dstProfile.linkedDisplayId = targetDisplay.id
+            dstProfile.fallbackName = targetDisplay.name
+            dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+            updateMonitor(dstProfile)
+        }
+    }
+
+    /// 解除某块外接屏幕的 IP 绑定：若未配对启用蓝牙，则彻底移除其 MonitorProfile，使其还原为纯普通外接屏
+    func unbindScreenIp(for display: SystemDisplayInfo) {
+        guard let existing = controller(forDisplayId: display.id) else { return }
+        if existing.profile.bluetooth.hasPairedCredentials || existing.profile.bluetooth.enabled {
+            var updated = existing.profile
+            updated.linkedDisplayId = display.id
+            updated.fallbackName = display.name
+            updated.adb = AdbConfig(enabled: false, address: "")
+            updateMonitor(updated)
+        } else {
+            removeMonitor(id: existing.id)
+        }
     }
 
     /// 物理屏幕面向用户的显示名称：优先展示对应红米显示器的自定义名称，无匹配或内置屏回退系统名称
@@ -888,7 +1072,7 @@ final class AppState: ObservableObject {
             let info = systemDisplays.first(where: { $0.id == displayId })
             return SwapBindingOverlayItem(
                 displayId: displayId,
-                title: "已绑定：\(controller.profile.displayName)",
+                title: "已绑定：\(resolvedMonitorName(for: controller))",
                 subtitle: info?.subtitle ?? "Display ID \(displayId)",
                 isBuiltin: info?.isBuiltin ?? false,
                 isPortrait: info?.isPortrait ?? false,
@@ -1223,7 +1407,7 @@ final class AppState: ObservableObject {
         }
 
         if targets.count >= 2 {
-            let names = targets.map { $0.profile.displayName }.joined(separator: " + ")
+            let names = targets.map { resolvedMonitorName(for: $0) }.joined(separator: " + ")
             InputSwitchHUD.shared.show(
                 symbolName: source == .usbc ? "cable.connector" : "display.2",
                 title: "已切换至 \(source.displayName) · \(targets.count) 台显示器",
@@ -1234,7 +1418,7 @@ final class AppState: ObservableObject {
         } else if let single = targets.first {
             InputSwitchHUD.shared.show(
                 symbolName: source.symbolName,
-                title: "\(single.profile.displayName) → \(source.displayName)",
+                title: "\(resolvedMonitorName(for: single)) → \(source.displayName)",
                 subtitle: nil,
                 isOnline: true,
                 targetDisplayId: single.profile.linkedDisplayId ?? cursorDisplay
