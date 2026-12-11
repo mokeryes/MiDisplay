@@ -315,6 +315,84 @@ struct PanelContent: View {
                         .font(.system(size: 12))
                         .foregroundStyle(p.ember)
                 }
+
+                if state.showTopologyRebuildControl {
+                    topologyRebuildFooter(p)
+                }
+            }
+        }
+    }
+
+    private func topologyRebuildFooter(_ p: DS.Palette) -> some View {
+        let phase = state.topologyRebuildPhase
+        let isBusy = state.isTopologyRebuildBusy
+        let hasMissingExternalDisplay = state.hasMissingExternalDisplay
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Rectangle()
+                .fill(p.hairline)
+                .frame(height: 0.5)
+
+            HStack(alignment: .center, spacing: 8) {
+                if state.isPreparingTopologyRebuild {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在探测显示器连接…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                } else if phase.isRunning {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(phase.statusText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                } else if phase == .succeeded {
+                    Text(phase.statusText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.jade)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if hasMissingExternalDisplay {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("显示拓扑")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(p.ink)
+                        Text("检测到外接屏未就绪")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.ember)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text("显示拓扑")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                }
+
+                Spacer(minLength: 6)
+
+                Button(isBusy ? "重建中…" : "重建显示拓扑") {
+                    state.rebuildDisplayTopology()
+                }
+                .buttonStyle(InkCapsuleButtonStyle(prominent: hasMissingExternalDisplay, height: 26))
+                .disabled(isBusy)
+                .fixedSize()
+                .accessibilityLabel("重建显示拓扑")
+                .help("手动释放带宽锁并重新握手唤醒未识别的外接显示器")
+            }
+
+            if case .failed(let reason) = phase, !isBusy {
+                Text(reason)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.ember)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

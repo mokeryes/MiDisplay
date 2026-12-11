@@ -72,6 +72,12 @@ final class MonitorController: ObservableObject, Identifiable {
     private var refreshTimer: Timer?
     private var lastAdbProbeAt = Date.distantPast
 
+    private enum HpdLeaseTransport {
+        case bluetooth
+        case adb(mode: String)
+    }
+    private var activeHpdLeaseTransport: HpdLeaseTransport?
+
     private let volumeLog = Logger(subsystem: "com.midisplay.app", category: "volume")
 
     init(profile: MonitorProfile, bleManager: BleManager) {
@@ -192,6 +198,7 @@ final class MonitorController: ObservableObject, Identifiable {
         confirmedBleVolume = nil
         confirmedBleMuted = false
         lastAdbProbeAt = .distantPast
+        activeHpdLeaseTransport = nil
 
         bluetoothHealth = TransportHealth(configured: profile.hasBluetooth, online: false, latencyMs: nil, detail: "")
         adbHealth = TransportHealth(configured: profile.hasAdb, online: false, latencyMs: nil, detail: "")
@@ -249,6 +256,7 @@ final class MonitorController: ObservableObject, Identifiable {
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
         isScreenOff = false
+        activeHpdLeaseTransport = nil
         bleManager.removeTarget(monitorId: id)
     }
 
@@ -1424,5 +1432,305 @@ final class MonitorController: ObservableObject, Identifiable {
                 self.recomputeRouting()
             }
         }
+    }
+
+    // MARK: - 手动显示拓扑重建双通道原语（蓝牙优先，无线 ADB 无损自动回退）
+
+    /// 手动触发显示拓扑重建前的轻量准备（仅用户主动点击时调用，绝不后台自动触发）：
+    /// - 对尚未在线但配了无线 ADB 的显示器做一次快速连通探测，顺便补读输入源；
+    /// - 对蓝牙已在线但 `currentSource == nil` 的显示器快速刷一次状态。
+    func prepareForTopologyRebuild() async {
+        if !online, profile.hasAdb, let address = profile.adb.normalizedAddress {
+            let version = connectionVersion
+            let needsSource = (currentSource == nil)
+            let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(adbFound: Bool, probe: AdbProbeResult?, source: Int?), Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard Adb.binary() != nil else {
+                        continuation.resume(returning: (false, nil, nil))
+                        return
+                    }
+                    let probe = Adb.probeDetailed(address: address)
+                    var polledSource: Int?
+                    if probe.online && needsSource,
+                       let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) {
+                        polledSource = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    continuation.resume(returning: (true, probe, polledSource))
+                }
+            }
+            guard connectionVersion == version else { return }
+            if !outcome.adbFound {
+                adbMissing = true
+                adbHealth.online = false
+                adbHealth.latencyMs = nil
+                recomputeRouting()
+            } else if let probe = outcome.probe {
+                adbMissing = false
+                adbHealth.online = probe.online
+                adbHealth.latencyMs = probe.latencyMs
+                adbError = probe.errorDetail
+                adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                if probe.online, currentSource == nil, let polledSource = outcome.source {
+                    currentSource = polledSource
+                }
+                recomputeRouting()
+            }
+        }
+
+        if (bluetoothHealth.online || bluetoothStatus == .ready), currentSource == nil {
+            if let response = await sendBleRawAsync(.state), response.ok {
+                applyBleState(response)
+            }
+        }
+    }
+
+    /// 申请 HPD 临时租约（蓝牙优先；失败/超时/旧版 APK `unknown_command` 时无损回退无线 ADB，不踢断已有 BLE 会话）
+    func performHpdHold(source: Int, leaseMs: Int) async -> Bool {
+        let effectiveSource = BleProtocol.isValidHpdSource(source) ? source : 0
+        let clampedLease = min(max(leaseMs, 500), 15_000)
+
+        if bluetoothHealth.online || bluetoothStatus == .ready {
+            let response = await sendBleRawAsync(.hpdHold(source: effectiveSource, leaseMs: clampedLease))
+            if response?.ok == true {
+                if bluetoothHealth.online {
+                    bluetoothError = nil
+                }
+                activeHpdLeaseTransport = .bluetooth
+                return true
+            }
+        }
+
+        guard profile.hasAdb, let address = profile.adb.normalizedAddress else {
+            return false
+        }
+        let version = connectionVersion
+        let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(ok: Bool, latencyMs: Int?, mode: String?), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard Adb.binary() != nil else {
+                    continuation.resume(returning: (false, nil, nil))
+                    return
+                }
+                let probe = Adb.probeDetailed(address: address)
+                guard probe.online else {
+                    continuation.resume(returning: (false, nil, nil))
+                    return
+                }
+                let resolvedMode = Self.resolveAdbHpdMode(source: effectiveSource, address: address)
+                _ = HpdAdbRunner.deployJarIfNeeded(address: address)
+                HpdAdbRunner.hold(mode: resolvedMode, leaseMs: clampedLease, address: address)
+                continuation.resume(returning: (true, probe.latencyMs, resolvedMode))
+            }
+        }
+        guard outcome.ok else { return false }
+        if connectionVersion == version {
+            adbMissing = false
+            adbHealth.online = true
+            adbHealth.latencyMs = outcome.latencyMs ?? adbHealth.latencyMs
+            adbError = nil
+            adbNeedsLocalNetwork = false
+            recomputeRouting()
+            activeHpdLeaseTransport = .adb(mode: outcome.mode ?? HpdAdbRunner.mode(for: effectiveSource))
+        }
+        return true
+    }
+
+    /// 提前释放 HPD 租约并恢复原始寄存器值（按最近一次 hold 通道优先释放，BLE 失败自动回退无线 ADB，确保 100% 归还）
+    func performHpdRelease(source: Int) async {
+        let effectiveSource = BleProtocol.isValidHpdSource(source) ? source : 0
+        let recorded = activeHpdLeaseTransport
+        activeHpdLeaseTransport = nil
+
+        if case .adb(let recordedMode) = recorded,
+           profile.hasAdb,
+           let address = profile.adb.normalizedAddress {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    HpdAdbRunner.release(mode: recordedMode, address: address)
+                    continuation.resume()
+                }
+            }
+            return
+        }
+
+        if bluetoothHealth.online || bluetoothStatus == .ready {
+            let response = await sendBleRawAsync(.hpdRelease(source: effectiveSource))
+            if response?.ok == true {
+                if bluetoothHealth.online {
+                    bluetoothError = nil
+                }
+                return
+            }
+        }
+
+        guard profile.hasAdb, let address = profile.adb.normalizedAddress else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard Adb.binary() != nil else {
+                    continuation.resume()
+                    return
+                }
+                let resolvedMode = Self.resolveAdbHpdMode(source: effectiveSource, address: address)
+                HpdAdbRunner.release(mode: resolvedMode, address: address)
+                continuation.resume()
+            }
+        }
+    }
+
+    /// 触发单次 HPD 脉冲催醒链路重握手（蓝牙优先，失败或旧版 APK 未知命令时自动回退无线 ADB）
+    func performHpdPulse(source: Int, holdMs: Int) async -> Bool {
+        let effectiveSource = BleProtocol.isValidHpdSource(source) ? source : 0
+        let clampedHold = min(max(holdMs, 300), 5_000)
+
+        if bluetoothHealth.online || bluetoothStatus == .ready {
+            let response = await sendBleRawAsync(.hpdPulse(source: effectiveSource, holdMs: clampedHold))
+            if response?.ok == true {
+                if bluetoothHealth.online {
+                    bluetoothError = nil
+                }
+                return true
+            }
+        }
+
+        guard profile.hasAdb, let address = profile.adb.normalizedAddress else {
+            return false
+        }
+        let version = connectionVersion
+        let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(ok: Bool, latencyMs: Int?), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard Adb.binary() != nil else {
+                    continuation.resume(returning: (false, nil))
+                    return
+                }
+                let probe = Adb.probeDetailed(address: address)
+                guard probe.online else {
+                    continuation.resume(returning: (false, nil))
+                    return
+                }
+                let resolvedMode = Self.resolveAdbHpdMode(source: effectiveSource, address: address)
+                _ = HpdAdbRunner.deployJarIfNeeded(address: address)
+                HpdAdbRunner.pulse(mode: resolvedMode, holdMs: clampedHold, address: address)
+                continuation.resume(returning: (true, probe.latencyMs))
+            }
+        }
+        guard outcome.ok else { return false }
+        if connectionVersion == version {
+            adbMissing = false
+            adbHealth.online = true
+            adbHealth.latencyMs = outcome.latencyMs ?? adbHealth.latencyMs
+            adbError = nil
+            adbNeedsLocalNetwork = false
+            recomputeRouting()
+        }
+        return true
+    }
+
+    /// 拓扑重建专用切源：兼容刚用遥控器唤醒停留在电视主页（`com.mitv.tvhome`）且 `last.source` 仍等于目标端口的场景
+    func switchSourceForTopology(_ sourceId: Int) async -> Bool {
+        guard SourceItem.all.contains(where: { $0.id == sourceId }) else { return false }
+        stopHoldCountdownTimer()
+        brightnessStateMachine.reset()
+        restoreBlankingForSelf()
+
+        // 若无线 ADB 已在线，直接通过 force-stop + ExternalSourceActivity 强拉出电视主页
+        if profile.hasAdb, adbHealth.online, let address = profile.adb.normalizedAddress {
+            if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
+                currentSource = sourceId
+                return true
+            }
+        }
+
+        if bluetoothHealth.online || bluetoothStatus == .ready {
+            let response = await sendBleRawAsync(.source(sourceId))
+            if response?.ok == true {
+                if bluetoothHealth.online {
+                    bluetoothError = nil
+                }
+                currentSource = response?.source ?? sourceId
+                // 若同时配置了无线 ADB 且本地 adb 守护进程已保持连接（毫秒级判断，绝不阻塞），补发一次强拉确保离开电视主页
+                if profile.hasAdb, let address = profile.adb.normalizedAddress {
+                    _ = await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: false)
+                }
+                return true
+            }
+        }
+
+        // 仅无线 ADB 在线或蓝牙切源失败时的完整无线 ADB 兜底
+        if profile.hasAdb, let address = profile.adb.normalizedAddress {
+            if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
+                currentSource = sourceId
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func sendBleRawAsync(_ command: BleProtocol.Command) async -> BleProtocol.Response? {
+        await withCheckedContinuation { continuation in
+            bleManager.send(monitorId: id, command: command) { response in
+                continuation.resume(returning: response)
+            }
+        }
+    }
+
+    private func forceSwitchSourceViaAdb(_ sourceId: Int, address: String, allowConnect: Bool) async -> Bool {
+        let version = connectionVersion
+        let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(ok: Bool, latencyMs: Int?), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard Adb.binary() != nil else {
+                    continuation.resume(returning: (false, nil))
+                    return
+                }
+                let latencyMs: Int?
+                if allowConnect {
+                    let probe = Adb.probeDetailed(address: address)
+                    guard probe.online else {
+                        continuation.resume(returning: (false, nil))
+                        return
+                    }
+                    latencyMs = probe.latencyMs
+                } else {
+                    let start = DispatchTime.now()
+                    guard let state = Adb.exec(["get-state"], address: address, timeout: 0.8),
+                          state.code == 0,
+                          state.out == "device" else {
+                        continuation.resume(returning: (false, nil))
+                        return
+                    }
+                    let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+                    latencyMs = max(1, elapsed)
+                }
+
+                _ = Adb.shell("am force-stop com.xiaomi.mitv.tvplayer", address: address)
+                _ = Adb.shell(
+                    "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
+                        + "-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
+                        + "--ei input \(sourceId) -f 0x10000000",
+                    address: address
+                )
+                continuation.resume(returning: (true, latencyMs))
+            }
+        }
+        guard outcome.ok else { return false }
+        if connectionVersion == version {
+            adbMissing = false
+            adbHealth.online = true
+            adbHealth.latencyMs = outcome.latencyMs ?? adbHealth.latencyMs
+            adbError = nil
+            adbNeedsLocalNetwork = false
+            recomputeRouting()
+        }
+        return true
+    }
+
+    private nonisolated static func resolveAdbHpdMode(source: Int, address: String) -> String {
+        if source == 0 {
+            if let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address),
+               let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return HpdAdbRunner.mode(for: parsed)
+            }
+            return "auto"
+        }
+        return HpdAdbRunner.mode(for: source)
     }
 }

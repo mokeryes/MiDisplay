@@ -20,6 +20,8 @@ final class AppState: ObservableObject {
     @Published var lanDiscoveredAddresses: [String] = []
     @Published var systemDisplays: [SystemDisplayInfo] = []
     @Published var displayPowerError: String?
+    @Published private(set) var topologyRebuildPhase: TopologyRebuildPhase = .idle
+    @Published private(set) var isPreparingTopologyRebuild = false
 
     enum BleRepairState: Equatable {
         case repairing(step: String)
@@ -107,6 +109,9 @@ final class AppState: ObservableObject {
     private var permissionPollTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
+    private var topologyRebuildTask: Task<Void, Never>?
+    private var topologyResetTask: Task<Void, Never>?
+    private var topologyRebuildGeneration: Int = 0
 
     init() {
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
@@ -362,6 +367,155 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshSystemDisplays()
         }
+    }
+
+    // MARK: - 手动显示拓扑重建（仅由用户主动点击触发，零后台自动猜测）
+
+    var showTopologyRebuildControl: Bool {
+        controllers.count >= 2
+    }
+
+    var isTopologyRebuildBusy: Bool {
+        isPreparingTopologyRebuild || topologyRebuildPhase.isRunning
+    }
+
+    var onlineExternalDisplayCount: Int {
+        systemDisplays.filter { !$0.isBuiltin && $0.isOnline }.count
+    }
+
+    var hasMissingExternalDisplay: Bool {
+        showTopologyRebuildControl && controllers.count > onlineExternalDisplayCount
+    }
+
+    func rebuildDisplayTopology() {
+        guard !topologyRebuildPhase.isRunning,
+              !isPreparingTopologyRebuild,
+              topologyRebuildTask == nil else {
+            return
+        }
+
+        topologyResetTask?.cancel()
+        topologyResetTask = nil
+        topologyRebuildGeneration &+= 1
+        let generation = topologyRebuildGeneration
+        isPreparingTopologyRebuild = true
+
+        topologyRebuildTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isPreparingTopologyRebuild = false
+                self.topologyRebuildTask = nil
+            }
+
+            // 1. 快速并发探测未在线但已配无线 ADB 的显示器，并为蓝牙在线但尚无输入源的显示器刷一次状态
+            let snapshotControllers = self.controllers
+            await withTaskGroup(of: Void.self) { group in
+                for controller in snapshotControllers {
+                    group.addTask { @MainActor in
+                        await controller.prepareForTopologyRebuild()
+                    }
+                }
+            }
+
+            // 2. 采集当前 macOS 外接拓扑快照并构造候选列表
+            self.refreshSystemDisplays()
+            let topologySnapshot = DisplayTransportInspector.captureSnapshot()
+            let identityMap = self.displayIdentityMapping.displayIdByMonitorId
+            let candidates: [TopologyMonitorCandidate] = self.controllers.map { controller in
+                TopologyMonitorCandidate(
+                    id: controller.id,
+                    name: self.resolvedMonitorName(for: controller),
+                    currentSource: controller.currentSource,
+                    linkedDisplayId: controller.profile.linkedDisplayId ?? identityMap[controller.id],
+                    isReachable: controller.online || controller.bluetoothStatus == .ready || controller.adbHealth.online
+                )
+            }
+
+            // 3. 规划执行角色与策略
+            let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: topologySnapshot)
+            if case .insufficientMonitors(let reason) = plan {
+                self.isPreparingTopologyRebuild = false
+                self.topologyRebuildPhase = .failed(reason)
+                return
+            }
+
+            // 4. 构造双通道驱动并执行事件驱动闭环重建
+            self.isPreparingTopologyRebuild = false
+            let driver = TopologyRebuildDriver(
+                captureTopology: {
+                    DisplayTransportInspector.captureSnapshot()
+                },
+                holdHpd: { [weak self] monitorId, source, leaseMs in
+                    guard let self else { return false }
+                    return await self.performTopologyHpdHold(monitorId: monitorId, source: source, leaseMs: leaseMs)
+                },
+                releaseHpd: { [weak self] monitorId, source in
+                    guard let self else { return }
+                    await self.performTopologyHpdRelease(monitorId: monitorId, source: source)
+                },
+                switchSource: { [weak self] monitorId, source in
+                    guard let self else { return false }
+                    return await self.performTopologySwitchSource(monitorId: monitorId, source: source)
+                },
+                pulseHpd: { [weak self] monitorId, source, holdMs in
+                    guard let self else { return false }
+                    return await self.performTopologyHpdPulse(monitorId: monitorId, source: source, holdMs: holdMs)
+                }
+            )
+
+            let finalPhase = await TopologyRebuildCoordinator.run(
+                plan: plan,
+                driver: driver,
+                onPhase: { [weak self] phase in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.topologyRebuildGeneration == generation,
+                              self.topologyRebuildTask != nil else {
+                            return
+                        }
+                        self.topologyRebuildPhase = phase
+                    }
+                }
+            )
+
+            guard self.topologyRebuildGeneration == generation else { return }
+            self.topologyRebuildPhase = finalPhase
+
+            // 5. 立即刷新系统屏幕与显示器状态；成功态 5 秒后平滑归位为空闲态
+            self.refreshSystemDisplays()
+            self.refreshAll()
+
+            if finalPhase == .succeeded {
+                self.topologyResetTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    if self.topologyRebuildGeneration == generation,
+                       self.topologyRebuildPhase == .succeeded {
+                        self.topologyRebuildPhase = .idle
+                    }
+                }
+            }
+        }
+    }
+
+    private func performTopologyHpdHold(monitorId: UUID, source: Int, leaseMs: Int) async -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        return await controller.performHpdHold(source: source, leaseMs: leaseMs)
+    }
+
+    private func performTopologyHpdRelease(monitorId: UUID, source: Int) async {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return }
+        await controller.performHpdRelease(source: source)
+    }
+
+    private func performTopologySwitchSource(monitorId: UUID, source: Int) async -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        return await controller.switchSourceForTopology(source)
+    }
+
+    private func performTopologyHpdPulse(monitorId: UUID, source: Int, holdMs: Int) async -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        return await controller.performHpdPulse(source: source, holdMs: holdMs)
     }
 
     private func registerDisplayReconfigurationCallback() {
