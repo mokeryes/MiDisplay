@@ -40,6 +40,10 @@ enum MenuBarPanelPlacement {
     /// 测量不可信且无历史缓存时的安全兜底高度，随后由真实布局上报的高度立即校正。
     static let fallbackContentHeight: CGFloat = 520
 
+    /// 右键模块弹窗（268 pt 宽）的最小可信自然高度 / 安全兜底高度（真实内容约 270–290 pt）。
+    static let contextMinimumTrustedContentHeight: CGFloat = 180
+    static let contextFallbackContentHeight: CGFloat = 290
+
     /// 面板可用最大高度：顶边贴状态栏按钮底边下 `topGap`，底边保留 `bottomMargin` 屏幕安全边距。
     static func maxPanelHeight(
         anchorRect: CGRect,
@@ -58,17 +62,19 @@ enum MenuBarPanelPlacement {
     static func resolvedContentHeight(
         measured: CGFloat,
         cached: CGFloat?,
-        maxHeight: CGFloat
+        maxHeight: CGFloat,
+        minimumTrusted: CGFloat = minimumTrustedContentHeight,
+        fallback: CGFloat = fallbackContentHeight
     ) -> CGFloat {
         let candidates: [CGFloat?] = [measured, cached]
         for candidate in candidates {
             if let value = candidate,
                value.isFinite,
-               value >= minimumTrustedContentHeight {
+               value >= minimumTrusted {
                 return min(ceil(value), maxHeight)
             }
         }
-        return min(fallbackContentHeight, maxHeight)
+        return min(fallback, maxHeight)
     }
 
     /// 计算面板在全局屏幕坐标系（左下原点）下的精确 frame：
