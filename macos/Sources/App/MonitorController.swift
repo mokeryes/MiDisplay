@@ -616,6 +616,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     deployed = true
                     _ = Mtk.deployJar(address: address)
                     _ = VolDirect.deployJar(address: address)
+                    _ = HpdAdbRunner.deployJarIfNeeded(address: address)
                     if !fillMissingPictureOnly, let real = Mtk.readBacklight(address: address) {
                         polledBacklight = real
                     }
@@ -1436,50 +1437,118 @@ final class MonitorController: ObservableObject, Identifiable {
 
     // MARK: - 手动显示拓扑重建双通道原语（蓝牙优先，无线 ADB 无损自动回退）
 
-    /// 手动触发显示拓扑重建前的轻量准备（仅用户主动点击时调用，绝不后台自动触发）：
-    /// - 对尚未在线但配了无线 ADB 的显示器做一次快速连通探测，顺便补读输入源；
-    /// - 对蓝牙已在线但 `currentSource == nil` 的显示器快速刷一次状态。
+    private final class TopologyAdbProbeBox {
+        var polledSource: Int?
+        var finished = false
+    }
+
+    /// 手动触发显示拓扑重建前的通道催醒与状态刷新（仅用户主动点击时调用，绝不后台自动触发）：
+    /// - 立即打破退避定时器催醒蓝牙重连，并发启动无线 ADB 快速探测（顺带刷新 `last.source` 并预部署 `HpdDirectTool.jar`）；
+    /// - 若双通道均未在线，最多轮询等待 4.2s（150ms 步进），任一通道就绪即立刻退出等待；
+    /// - 通道就绪后强制刷新最新输入源（不沿用旧缓存）。
     func prepareForTopologyRebuild() async {
-        if !online, profile.hasAdb, let address = profile.adb.normalizedAddress {
-            let version = connectionVersion
-            let needsSource = (currentSource == nil)
-            let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(adbFound: Bool, probe: AdbProbeResult?, source: Int?), Never>) in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    guard Adb.binary() != nil else {
-                        continuation.resume(returning: (false, nil, nil))
-                        return
+        let version = connectionVersion
+
+        // 1. 催醒蓝牙重连：打破长达 15s 的 retrying 退避等待，立即发起扫描握手
+        if profile.hasBluetooth
+            && !bluetoothHealth.online
+            && bluetoothStatus != .ready
+            && bluetoothStatus != .connecting
+            && bluetoothStatus != .authenticating {
+            bleManager.reconnect(monitorId: id)
+        }
+
+        // 2. 并发在后台启动一次 ADB 快速探测（在线时刷新最新 last.source 并预部署 HpdDirectTool.jar）
+        let adbBox = TopologyAdbProbeBox()
+        if profile.hasAdb, let address = profile.adb.normalizedAddress {
+            Task { @MainActor [weak self] in
+                let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(adbFound: Bool, probe: AdbProbeResult?, source: Int?), Never>) in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        guard Adb.binary() != nil else {
+                            continuation.resume(returning: (false, nil, nil))
+                            return
+                        }
+                        let probe = Adb.probeDetailed(address: address)
+                        var polledSource: Int?
+                        if probe.online {
+                            if let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) {
+                                polledSource = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                            }
+                            _ = HpdAdbRunner.deployJarIfNeeded(address: address)
+                        }
+                        continuation.resume(returning: (true, probe, polledSource))
                     }
-                    let probe = Adb.probeDetailed(address: address)
-                    var polledSource: Int?
-                    if probe.online && needsSource,
-                       let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) {
-                        polledSource = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-                    }
-                    continuation.resume(returning: (true, probe, polledSource))
+                }
+                adbBox.polledSource = outcome.source
+                adbBox.finished = true
+                guard let self, self.connectionVersion == version else { return }
+                if !outcome.adbFound {
+                    self.adbMissing = true
+                    self.adbHealth.online = false
+                    self.adbHealth.latencyMs = nil
+                    self.recomputeRouting()
+                } else if let probe = outcome.probe {
+                    self.adbMissing = false
+                    self.adbHealth.online = probe.online
+                    self.adbHealth.latencyMs = probe.latencyMs
+                    self.adbError = probe.errorDetail
+                    self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                    self.recomputeRouting()
                 }
             }
-            guard connectionVersion == version else { return }
-            if !outcome.adbFound {
-                adbMissing = true
-                adbHealth.online = false
-                adbHealth.latencyMs = nil
-                recomputeRouting()
-            } else if let probe = outcome.probe {
-                adbMissing = false
-                adbHealth.online = probe.online
-                adbHealth.latencyMs = probe.latencyMs
-                adbError = probe.errorDetail
-                adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
-                if probe.online, currentSource == nil, let polledSource = outcome.source {
-                    currentSource = polledSource
+        } else {
+            adbBox.finished = true
+        }
+
+        // 双通道均未就绪时最多等待 4.2s（150ms 轮询），一旦任一通道在线立即提前退出
+        if !online && bluetoothStatus != .ready && !adbHealth.online {
+            let maxWaitNs: UInt64 = 4_200_000_000
+            let pollStepNs: UInt64 = 150_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + maxWaitNs
+            while true {
+                if Task.isCancelled || connectionVersion != version {
+                    return
                 }
-                recomputeRouting()
+                if bluetoothHealth.online || bluetoothStatus == .ready || adbHealth.online {
+                    break
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadline {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: min(pollStepNs, deadline - now))
             }
         }
 
-        if (bluetoothHealth.online || bluetoothStatus == .ready), currentSource == nil {
+        guard !Task.isCancelled, connectionVersion == version else { return }
+
+        // 3. 强制刷新实时输入源
+        if bluetoothHealth.online || bluetoothStatus == .ready {
             if let response = await sendBleRawAsync(.state), response.ok {
                 applyBleState(response)
+            }
+        } else if adbHealth.online {
+            if !adbBox.finished {
+                let refreshDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                while !adbBox.finished {
+                    if Task.isCancelled || connectionVersion != version {
+                        return
+                    }
+                    if bluetoothHealth.online || bluetoothStatus == .ready {
+                        if let response = await sendBleRawAsync(.state), response.ok {
+                            applyBleState(response)
+                        }
+                        return
+                    }
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if now >= refreshDeadline {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: min(100_000_000, refreshDeadline - now))
+                }
+            }
+            if adbHealth.online, let polledSource = adbBox.polledSource {
+                currentSource = polledSource
             }
         }
     }

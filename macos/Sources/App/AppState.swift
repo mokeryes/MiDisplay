@@ -1019,12 +1019,14 @@ final class AppState: ObservableObject {
         return addMonitor(profile)
     }
 
-    /// 持久化屏幕间拖拽 IP（互换或转移）：保证已保存的 `MonitorProfile` 同步更新且绝不残留误绑定
+    /// 持久化屏幕间拖拽 IP（互换或转移）：保证 `(adb + bluetooth)` 作为远端显示器整体原子迁移或互换，绝不拆散串台
     func persistScreenIpDrop(
         sourceDisplay: SystemDisplayInfo,
         targetDisplay: SystemDisplayInfo,
         sourceIp: String,
-        targetIp: String?
+        targetIp: String?,
+        sourceCustomName: String? = nil,
+        targetCustomName: String? = nil
     ) {
         let normalizedSourceIp = Config.normalize(sourceIp) ?? sourceIp
         let normalizedTargetIp = targetIp.flatMap {
@@ -1036,75 +1038,92 @@ final class AppState: ObservableObject {
         let targetController = controller(forDisplayId: targetDisplay.id)
 
         if let normalizedTargetIp {
-            // 互换两块屏幕的 IP
-            if let sourceController, let targetController {
+            // 互换两块屏幕的远端显示器连接（ADB 与蓝牙凭证作为整体原子互换，物理屏幕槽位的 id/name/linkedDisplayId 保持原位）
+            if let sourceController, let targetController, sourceController.id != targetController.id {
                 var srcProfile = sourceController.profile
                 var dstProfile = targetController.profile
+                let sourceBluetooth = srcProfile.bluetooth
+                let targetBluetooth = dstProfile.bluetooth
+
+                if sourceBluetooth != targetBluetooth {
+                    bleManager.removeTarget(monitorId: sourceController.id)
+                    bleManager.removeTarget(monitorId: targetController.id)
+                }
+
                 srcProfile.linkedDisplayId = sourceDisplay.id
                 srcProfile.fallbackName = sourceDisplay.name
                 srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                srcProfile.bluetooth = targetBluetooth
+
                 dstProfile.linkedDisplayId = targetDisplay.id
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                dstProfile.bluetooth = sourceBluetooth
+
                 sourceController.updateProfile(srcProfile)
                 targetController.updateProfile(dstProfile)
                 persistMonitors()
                 objectWillChange.send()
             } else if let sourceController {
+                let sourceBluetooth = sourceController.profile.bluetooth
                 var srcProfile = sourceController.profile
                 srcProfile.linkedDisplayId = sourceDisplay.id
                 srcProfile.fallbackName = sourceDisplay.name
                 srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                srcProfile.bluetooth = BluetoothConfig()
                 updateMonitor(srcProfile)
+
+                let targetName = targetCustomName?.trimmingCharacters(in: .whitespacesAndNewlines)
                 upsertProfile(for: targetDisplay) { profile in
+                    if let targetName, !targetName.isEmpty {
+                        profile.name = targetName
+                    }
                     profile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                    profile.bluetooth = sourceBluetooth
                 }
             } else if let targetController {
+                let targetBluetooth = targetController.profile.bluetooth
                 var dstProfile = targetController.profile
                 dstProfile.linkedDisplayId = targetDisplay.id
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                dstProfile.bluetooth = BluetoothConfig()
                 updateMonitor(dstProfile)
+
+                let sourceName = sourceCustomName?.trimmingCharacters(in: .whitespacesAndNewlines)
                 upsertProfile(for: sourceDisplay) { profile in
+                    if let sourceName, !sourceName.isEmpty {
+                        profile.name = sourceName
+                    }
                     profile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                    profile.bluetooth = targetBluetooth
                 }
             }
             return
         }
 
-        // 目标屏幕原本没有 IP：转移 IP 到目标屏幕，并将源屏幕清空解绑还原为普通屏（若未配对蓝牙）
+        // 目标屏幕原本没有 IP：将源屏幕的显示器连接（ADB + 蓝牙）整体转移到目标屏幕，源屏幕彻底还原为普通外接屏
         if let sourceController {
-            let sourceHasBle = sourceController.profile.bluetooth.hasPairedCredentials || sourceController.profile.bluetooth.enabled
-            if let targetController {
+            let movedBluetooth = sourceController.profile.bluetooth
+            if let targetController, targetController.id != sourceController.id {
                 var dstProfile = targetController.profile
                 dstProfile.linkedDisplayId = targetDisplay.id
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
-                updateMonitor(dstProfile)
-
-                if sourceHasBle {
-                    var srcProfile = sourceController.profile
-                    srcProfile.adb = AdbConfig(enabled: false, address: "")
-                    updateMonitor(srcProfile)
-                } else {
-                    removeMonitor(id: sourceController.id)
+                if movedBluetooth.hasPairedCredentials || movedBluetooth.enabled {
+                    dstProfile.bluetooth = movedBluetooth
                 }
-            } else if !sourceHasBle {
-                // 源屏幕没有配对蓝牙，直接将整个 MonitorProfile 迁移到目标屏幕，源屏幕彻底还原为普通屏
+                removeMonitor(id: sourceController.id)
+                updateMonitor(dstProfile)
+            } else {
                 var moved = sourceController.profile
                 moved.linkedDisplayId = targetDisplay.id
                 moved.fallbackName = targetDisplay.name
                 moved.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
-                updateMonitor(moved)
-            } else {
-                // 源屏幕已配对蓝牙：源屏幕保留蓝牙并清空 ADB，目标屏幕获得该 ADB IP
-                var srcProfile = sourceController.profile
-                srcProfile.adb = AdbConfig(enabled: false, address: "")
-                updateMonitor(srcProfile)
-
-                upsertProfile(for: targetDisplay) { profile in
-                    profile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                if let targetCustomName {
+                    moved.name = targetCustomName.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
+                updateMonitor(moved)
             }
         } else if let targetController {
             var dstProfile = targetController.profile
