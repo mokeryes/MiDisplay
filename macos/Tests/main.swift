@@ -821,6 +821,7 @@ runDisplayIdentityRotationTests()
 runSilentVolumeOsdTests()
 runBrightnessScreenOffTests()
 runScreenSettingsTests()
+runTopologyRebuildTests()
 
 print("")
 if failedTests == 0 {
