@@ -820,6 +820,7 @@ runPermissionManagerTests()
 runDisplayIdentityRotationTests()
 runSilentVolumeOsdTests()
 runBrightnessScreenOffTests()
+runScreenSettingsTests()
 
 print("")
 if failedTests == 0 {
