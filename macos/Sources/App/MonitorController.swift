@@ -50,8 +50,8 @@ final class MonitorController: ObservableObject, Identifiable {
     private var holdCountdownDuration: TimeInterval = BrightnessScreenOffStateMachine.defaultHoldDuration
     private var holdCountdownDisplayId: CGDirectDisplayID?
     private var blankedDisplayId: CGDirectDisplayID?
-    private var backlightQueue: BacklightSyncQueue?
-    private var lastDragConfirmedBacklight: Int?
+    private var backlightDebounceItem: DispatchWorkItem?
+    private var backlightWriteInFlightCount: Int = 0
 
     private var connectionVersion = 0
     private var jarReady = false
@@ -93,7 +93,7 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 
     var isBacklightBusy: Bool {
-        isDraggingBacklight || (backlightQueue?.isInFlight == true)
+        isDraggingBacklight || backlightDebounceItem != nil || backlightWriteInFlightCount > 0
     }
 
     var canHandleVolumeKey: Bool {
@@ -162,9 +162,9 @@ final class MonitorController: ObservableObject, Identifiable {
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
-        backlightQueue?.cancel()
-        backlightQueue = nil
-        lastDragConfirmedBacklight = nil
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
+        backlightWriteInFlightCount = 0
 
         jarReady = false
         adbMissing = false
@@ -219,7 +219,6 @@ final class MonitorController: ObservableObject, Identifiable {
             }
         }
 
-        setupBacklightQueue()
         recomputeRouting()
     }
 
@@ -243,13 +242,13 @@ final class MonitorController: ObservableObject, Identifiable {
         adbVolumeQueue = nil
         bleVolumeQueue?.cancel()
         bleVolumeQueue = nil
-        backlightQueue?.cancel()
-        backlightQueue = nil
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
+        backlightWriteInFlightCount = 0
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
         isScreenOff = false
-        lastDragConfirmedBacklight = nil
         bleManager.removeTarget(monitorId: id)
     }
 
@@ -324,7 +323,8 @@ final class MonitorController: ObservableObject, Identifiable {
         )
         if selection != previous {
             if selection.primary == nil && previous.primary != nil {
-                backlightQueue?.cancel()
+                backlightDebounceItem?.cancel()
+                backlightDebounceItem = nil
             }
             onStateChange?()
         }
@@ -894,85 +894,40 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - 背光（首帧 0ms 立即下发 + 在途合并实时步进 + 主备通道故障转移）
-
-    private func setupBacklightQueue() {
-        let queue = BacklightSyncQueue { [weak self] target, done in
-            MainActor.assumeIsolated {
-                guard let self else {
-                    done(nil)
-                    return
-                }
-                self.dispatchBacklightFrame(target, completion: done)
-            }
-        }
-        queue.onSettled = { [weak self, weak queue] confirmedValue in
-            MainActor.assumeIsolated {
-                guard let self, let queue, self.backlightQueue === queue else { return }
-                if let confirmedValue, (0...100).contains(confirmedValue) {
-                    if self.isDraggingBacklight {
-                        self.lastDragConfirmedBacklight = confirmedValue
-                    } else {
-                        self.lastKnownBacklight = confirmedValue
-                        self.isScreenOff = (confirmedValue == 0)
-                        self.backlight = Double(confirmedValue)
-                    }
-                }
-                if !self.isDraggingBacklight {
-                    self.backlightHoldUntil = max(self.backlightHoldUntil, Date().addingTimeInterval(1.5))
-                }
-            }
-        }
-        backlightQueue = queue
-    }
-
-    private func enqueueBacklight(_ target: Int) {
-        if backlightQueue == nil {
-            setupBacklightQueue()
-        }
-        backlightQueue?.enqueue(target)
-    }
+    // MARK: - 背光（松手/停手防抖单次下发 + 主备通道故障转移）
 
     func beginBacklightDrag() {
         isDraggingBacklight = true
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
         backlightHoldUntil = .distantFuture
-        lastDragConfirmedBacklight = nil
-    }
-
-    /// 面板滑块实时拖动预览：每次整数位变化时入队最新目标值，保持拖动状态不退出
-    func previewBacklight(_ target: Int) {
-        guard selection.isOnline else { return }
-        let predicted = min(max(target, 1), 100)
-        handleExternalBacklightExitFromScreenOff(predicted)
-        lastKnownBacklight = predicted
-        isScreenOff = false
-        backlight = Double(predicted)
-        enqueueBacklight(predicted)
     }
 
     func setBacklight(_ target: Int) {
-        let wasDragging = isDraggingBacklight
         isDraggingBacklight = false
-        backlightHoldUntil = Date().addingTimeInterval(1.5)
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
+        backlightHoldUntil = Date().addingTimeInterval(2.0)
         let predicted = min(max(target, 1), 100)
-        guard selection.isOnline else {
-            lastDragConfirmedBacklight = nil
-            return
-        }
-        let wasScreenOff = isScreenOff || lastKnownBacklight == 0 || blankedDisplayId != nil
+        guard selection.isOnline else { return }
         handleExternalBacklightExitFromScreenOff(predicted)
         lastKnownBacklight = predicted
         isScreenOff = false
         backlight = Double(predicted)
-        if wasDragging,
-           !wasScreenOff,
-           !(backlightQueue?.isInFlight ?? false),
-           lastDragConfirmedBacklight == predicted {
-            lastDragConfirmedBacklight = nil
-            return
+        commitBacklight(predicted)
+    }
+
+    private func scheduleBacklightCommit(_ target: Int) {
+        backlightDebounceItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.backlightDebounceItem = nil
+                self.commitBacklight(target)
+            }
         }
-        lastDragConfirmedBacklight = nil
-        enqueueBacklight(predicted)
+        backlightDebounceItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     private var currentKnownBacklight: Int {
@@ -1053,11 +1008,13 @@ final class MonitorController: ObservableObject, Identifiable {
             }
         }
 
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
         lastKnownBacklight = 0
         isScreenOff = true
         backlight = 0
         backlightHoldUntil = Date().addingTimeInterval(3.0)
-        enqueueBacklight(0)
+        commitBacklight(0)
     }
 
     private func applyBrightnessStateMachineAction(
@@ -1071,7 +1028,8 @@ final class MonitorController: ObservableObject, Identifiable {
 
         case .setBacklight(let target, let showHUD):
             stopHoldCountdownTimer()
-            if previousBacklight == 0 && target >= 1 {
+            let isWakeFromScreenOff = (previousBacklight == 0 && target >= 1)
+            if isWakeFromScreenOff {
                 backlightAccelerator.reset()
                 restoreBlankingForSelf(preferredDisplayId: displayId)
             }
@@ -1086,8 +1044,12 @@ final class MonitorController: ObservableObject, Identifiable {
                     targetDisplayId: displayId
                 )
             }
-            if target != previousBacklight {
-                enqueueBacklight(target)
+            if isWakeFromScreenOff || target == 0 {
+                backlightDebounceItem?.cancel()
+                backlightDebounceItem = nil
+                commitBacklight(target)
+            } else if target != previousBacklight {
+                scheduleBacklightCommit(target)
             }
 
         case .startHoldCountdown(let duration):
@@ -1197,28 +1159,39 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    private func dispatchBacklightFrame(_ predicted: Int, completion: @escaping (Int?) -> Void) {
+    private func commitBacklight(_ predicted: Int) {
         if !isDraggingBacklight {
             backlightHoldUntil = max(backlightHoldUntil, Date().addingTimeInterval(2.0))
         }
-        guard let primary = selection.primary else {
-            completion(nil)
-            return
+        guard let primary = selection.primary else { return }
+        let version = connectionVersion
+        backlightWriteInFlightCount += 1
+
+        let finish: (Int?) -> Void = { [weak self] confirmedValue in
+            guard let self, self.connectionVersion == version else { return }
+            self.backlightWriteInFlightCount = max(0, self.backlightWriteInFlightCount - 1)
+            guard !self.isDraggingBacklight,
+                  self.backlightDebounceItem == nil,
+                  self.backlightWriteInFlightCount == 0 else { return }
+            if let confirmedValue, (0...100).contains(confirmedValue) {
+                self.lastKnownBacklight = confirmedValue
+                self.isScreenOff = (confirmedValue == 0)
+                self.backlight = Double(confirmedValue)
+            }
+            self.backlightHoldUntil = max(self.backlightHoldUntil, Date().addingTimeInterval(1.5))
         }
+
         switch primary {
         case .bluetooth:
             bleManager.send(monitorId: id, command: .backlight(predicted)) { [weak self] reply in
                 MainActor.assumeIsolated {
-                    guard let self else {
-                        completion(nil)
-                        return
-                    }
+                    guard let self else { return }
                     if let reply {
                         if reply.ok {
                             if self.bluetoothHealth.online {
                                 self.bluetoothError = nil
                             }
-                            completion(reply.backlight ?? predicted)
+                            finish(reply.backlight ?? predicted)
                             return
                         }
                         if predicted == 0,
@@ -1228,26 +1201,26 @@ final class MonitorController: ObservableObject, Identifiable {
                             if self.bluetoothHealth.online {
                                 self.bluetoothError = nil
                             }
-                            self.writeBacklightViaAdb(0, completion: completion)
+                            self.writeBacklightViaAdb(0, completion: finish)
                             return
                         }
                         if self.bluetoothHealth.online {
                             self.recordBleCommandError(response: reply, commandName: .backlight)
                         }
-                        completion(nil)
+                        finish(nil)
                     } else if self.adbHealth.online {
                         self.markPrimaryFailed(.bluetooth)
-                        self.writeBacklightViaAdb(predicted, completion: completion)
+                        self.writeBacklightViaAdb(predicted, completion: finish)
                     } else {
                         if self.bluetoothHealth.online {
                             self.recordBleCommandError(response: nil, commandName: .backlight)
                         }
-                        completion(nil)
+                        finish(nil)
                     }
                 }
             }
         case .adb:
-            writeBacklightViaAdb(predicted, completion: completion)
+            writeBacklightViaAdb(predicted, completion: finish)
         }
     }
 
@@ -1285,6 +1258,8 @@ final class MonitorController: ObservableObject, Identifiable {
         rawPictureMode = targetRaw
         pictureHoldUntil = Date().addingTimeInterval(2.0)
         // 切换画面模式会联动加载该模式对应的背光与控光参数，释放旧保持窗口以同步最新值
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
         if isScreenOff || blankedDisplayId != nil {
             handleExternalBacklightExitFromScreenOff(1)
             isScreenOff = false

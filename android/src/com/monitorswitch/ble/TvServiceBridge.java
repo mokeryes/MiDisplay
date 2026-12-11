@@ -71,26 +71,6 @@ final class TvServiceBridge {
         return transact("sh -c eval" + encodedCommand);
     }
 
-    /**
-     * 后台拉起常驻热 JNI 守护进程（MtkDirectTool daemon <port>），立即返回而不阻塞 Binder 线程。
-     * 仅校验 jarPath / cacheDir 满足安全 token 白名单且端口位于 1024..65535，命令模板硬编码。
-     */
-    static boolean startMtkDaemon(String jarPath, String cacheDir, int port) {
-        if (!isSafeToken(jarPath) || !isSafeToken(cacheDir) || port < 1024 || port > 65535) {
-            Log.w(TAG, "拒绝不安全的 MTK 守护进程启动参数");
-            return false;
-        }
-        return transact("sh -c eval" + IFS + "CLASSPATH=" + jarPath
-                + IFS + "/system/bin/app_process"
-                + IFS + cacheDir
-                + IFS + "MtkDirectTool"
-                + IFS + "daemon"
-                + IFS + port
-                + IFS + ">/dev/null"
-                + IFS + "2>&1"
-                + IFS + "&");
-    }
-
     private static boolean transact(String command) {
         IBinder service = binder();
         if (service == null) return false;
