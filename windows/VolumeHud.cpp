@@ -75,6 +75,7 @@ VolumeHud::VolumeHud()
     volumeRow.Children().Append(m_slider);
     m_value = TextBlock();
     m_value.FontSize(14);
+    m_value.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
     m_value.TextAlignment(TextAlignment::Right);
     m_value.VerticalAlignment(VerticalAlignment::Center);
     Grid::SetColumn(m_value, 2);
@@ -98,11 +99,29 @@ VolumeHud::VolumeHud()
     }
     auto theme = [this](Grid const& content) {
         BOOL dark = content.ActualTheme() == ElementTheme::Dark;
+        auto palette = Ui::Palette(dark != FALSE);
         DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         if (m_backdropConfig)
             m_backdropConfig.Theme(dark ? SystemBackdropTheme::Dark : SystemBackdropTheme::Light);
+        if (m_title)
+            m_title.Foreground(Ui::Brush(palette.SecondaryText));
+        if (m_icon)
+            m_icon.Foreground(Ui::Brush(palette.PrimaryText));
+        if (m_value)
+            m_value.Foreground(Ui::Brush(palette.PrimaryText));
+        if (m_slider)
+        {
+            auto inkBrush = Ui::Brush(palette.Accent);
+            auto res = m_slider.Resources();
+            res.Insert(box_value(L"SliderTrackValueFill"), inkBrush);
+            res.Insert(box_value(L"SliderTrackValueFillPointerOver"), inkBrush);
+            res.Insert(box_value(L"SliderTrackValueFillPressed"), inkBrush);
+            res.Insert(box_value(L"SliderThumbBackground"), inkBrush);
+            res.Insert(box_value(L"SliderThumbBackgroundPointerOver"), inkBrush);
+            res.Insert(box_value(L"SliderThumbBackgroundPressed"), inkBrush);
+        }
         if (!m_backdrop)
-            content.Background(Application::Current().Resources().Lookup(box_value(L"SolidBackgroundFillColorBaseBrush")).as<Media::Brush>());
+            content.Background(Ui::Brush(palette.PanelBackground));
     };
     surface.ActualThemeChanged([theme](auto const& sender, auto const&) { theme(sender.template as<Grid>()); });
     theme(surface);
