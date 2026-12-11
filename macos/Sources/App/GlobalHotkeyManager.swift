@@ -141,7 +141,7 @@ final class GlobalHotkeyManager {
     }
 }
 
-// MARK: - 全局切源轻量浮动提示（与 VolumeHUD 同源 Air 毛玻璃 + 单色墨黑视觉体系）
+// MARK: - 全局切源轻量浮动提示（Level 2 悬浮 Liquid Glass 胶囊 + 单色墨黑视觉体系）
 
 private final class InputSwitchHUDPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -160,52 +160,41 @@ private struct InputSwitchHUDView: View {
     @ObservedObject var model: InputSwitchHUDModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    static let shadowInset: CGFloat = 16
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(model.isOnline ? p.inkCapsuleFill : p.tile)
-                    .frame(width: 34, height: 34)
-                Image(systemName: model.symbolName)
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(model.isOnline ? p.inkCapsuleText : p.titanium)
-            }
+        FloatingHudSurface(cornerRadius: nil) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(model.isOnline ? p.inkCapsuleFill : p.tile)
+                        .frame(width: 36, height: 36)
+                    Image(systemName: model.symbolName)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(model.isOnline ? p.inkCapsuleText : p.titanium)
+                }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-                if let subtitle = model.subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(p.titanium)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.title)
+                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(p.ink)
                         .lineLimit(1)
+                    if let subtitle = model.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                            .lineLimit(1)
+                    }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .frame(minWidth: 224, alignment: .leading)
+            .fixedSize()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(minWidth: 224)
-        .fixedSize()
-        .background {
-            Capsule()
-                .fill(reduceTransparency ? p.airBase : p.surface)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(
-                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
-                    lineWidth: 1
-                )
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(p.hairline, lineWidth: 0.5)
-        }
+        .padding(Self.shadowInset)
     }
 }
 
@@ -216,7 +205,6 @@ final class InputSwitchHUD {
     private let model = InputSwitchHUDModel()
     private var panel: InputSwitchHUDPanel?
     private var hostingView: NSHostingView<InputSwitchHUDView>?
-    private var blurView: NSVisualEffectView?
     private var hideWorkItem: DispatchWorkItem?
     private var fadeGeneration: Int = 0
 
@@ -233,12 +221,14 @@ final class InputSwitchHUD {
         model.isOnline = isOnline
 
         let panel = ensurePanel()
+        let inset = InputSwitchHUDView.shadowInset
         hostingView?.layoutSubtreeIfNeeded()
-        let fitting = hostingView?.fittingSize ?? NSSize(width: 256, height: 58)
-        let size = NSSize(width: max(224, ceil(fitting.width)), height: max(56, ceil(fitting.height)))
+        let fitting = hostingView?.fittingSize ?? NSSize(width: 256 + inset * 2, height: 58 + inset * 2)
+        let size = NSSize(
+            width: max(224 + inset * 2, ceil(fitting.width)),
+            height: max(56 + inset * 2, ceil(fitting.height))
+        )
         panel.setContentSize(size)
-        blurView?.frame = NSRect(origin: .zero, size: size)
-        blurView?.layer?.cornerRadius = size.height / 2
         hostingView?.frame = NSRect(origin: .zero, size: size)
         position(panel, size: size, targetDisplayId: targetDisplayId)
 
@@ -263,7 +253,8 @@ final class InputSwitchHUD {
     private func ensurePanel() -> InputSwitchHUDPanel {
         if let panel { return panel }
 
-        let initialSize = NSSize(width: 256, height: 58)
+        let inset = InputSwitchHUDView.shadowInset
+        let initialSize = NSSize(width: 256 + inset * 2, height: 58 + inset * 2)
         let newPanel = InputSwitchHUDPanel(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -274,27 +265,16 @@ final class InputSwitchHUD {
         newPanel.level = .statusBar
         newPanel.backgroundColor = .clear
         newPanel.isOpaque = false
-        newPanel.hasShadow = true
+        newPanel.hasShadow = false
         newPanel.ignoresMouseEvents = true
         newPanel.hidesOnDeactivate = false
         newPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: initialSize))
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = initialSize.height / 2
-        blur.layer?.cornerCurve = .continuous
-        blur.layer?.masksToBounds = true
-
         let hosting = NSHostingView(rootView: InputSwitchHUDView(model: model))
         hosting.frame = NSRect(origin: .zero, size: initialSize)
-        blur.addSubview(hosting)
+        newPanel.contentView = hosting
 
-        newPanel.contentView = blur
         panel = newPanel
-        blurView = blur
         hostingView = hosting
         return newPanel
     }
@@ -309,7 +289,7 @@ final class InputSwitchHUD {
         guard let screen = targetScreen ?? mouseScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let frame = screen.frame
         let x = round(frame.midX - size.width / 2)
-        let y = round(frame.minY + max(110, frame.height * 0.14))
+        let y = round(frame.minY + max(110, frame.height * 0.14) - InputSwitchHUDView.shadowInset)
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 

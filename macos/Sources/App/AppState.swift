@@ -1798,9 +1798,11 @@ private final class SwapBindingOverlayController {
         dismissWorkItem?.cancel()
         dismissAllImmediately()
 
-        let size = NSSize(width: 372, height: 126)
+        let cardSize = NSSize(width: 392, height: 124)
+        let inset = SwapBindingOverlayView.shadowInset
+        let panelSize = NSSize(width: cardSize.width + inset * 2, height: cardSize.height + inset * 2)
 
-        for item in items {
+        for (index, item) in items.enumerated() {
             guard let screen = screens.first(where: {
                 ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == item.displayId
             }) else {
@@ -1808,7 +1810,7 @@ private final class SwapBindingOverlayController {
             }
 
             let panel = SwapBindingOverlayPanel(
-                contentRect: NSRect(origin: .zero, size: size),
+                contentRect: NSRect(origin: .zero, size: panelSize),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -1817,29 +1819,22 @@ private final class SwapBindingOverlayController {
             panel.level = .statusBar
             panel.backgroundColor = .clear
             panel.isOpaque = false
-            panel.hasShadow = true
+            panel.hasShadow = false
             panel.ignoresMouseEvents = true
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-            let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-            blur.material = .hudWindow
-            blur.blendingMode = .behindWindow
-            blur.state = .active
-            blur.wantsLayer = true
-            blur.layer?.cornerRadius = 26
-            blur.layer?.cornerCurve = .continuous
-            blur.layer?.masksToBounds = true
-
-            let hosting = NSHostingView(rootView: SwapBindingOverlayView(item: item, size: size))
-            hosting.frame = NSRect(origin: .zero, size: size)
-            blur.addSubview(hosting)
-            panel.contentView = blur
+            let swapIndex: Int? = items.count > 1 ? index + 1 : nil
+            let hosting = NSHostingView(
+                rootView: SwapBindingOverlayView(item: item, swapIndex: swapIndex, size: cardSize)
+            )
+            hosting.frame = NSRect(origin: .zero, size: panelSize)
+            panel.contentView = hosting
 
             let frame = screen.frame
             panel.setFrameOrigin(NSPoint(
-                x: round(frame.midX - size.width / 2),
-                y: round(frame.midY - size.height / 2)
+                x: round(frame.midX - panelSize.width / 2),
+                y: round(frame.midY - panelSize.height / 2)
             ))
             panel.alphaValue = 1
             panel.orderFrontRegardless()
@@ -1892,57 +1887,88 @@ private final class SwapBindingOverlayController {
 
 private struct SwapBindingOverlayView: View {
     let item: SwapBindingOverlayItem
+    let swapIndex: Int?
     let size: NSSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    static let shadowInset: CGFloat = 18
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        VStack(spacing: 8) {
-            HStack(spacing: 9) {
-                MonitorOrientationIcon(
-                    isBuiltin: item.isBuiltin,
-                    isPortrait: item.isPortrait,
-                    rotationDegrees: item.rotationDegrees,
-                    isActive: true,
-                    size: 22
-                )
-                .foregroundStyle(p.ink)
+        let outerInset: CGFloat = 16
+        let innerRadius = DS.concentricRadius(outer: DS.cardRadius, inset: outerInset)
 
-                Text(item.title)
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
+        FloatingHudSurface(cornerRadius: DS.cardRadius) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                        .fill(p.tile.opacity(0.65))
+                        .frame(width: 52, height: 52)
 
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(p.jade)
-                Text(item.subtitle)
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(p.titanium)
-                    .lineLimit(1)
+                    if let swapIndex {
+                        Text("\(swapIndex)")
+                            .font(.system(size: 28, weight: .semibold).monospacedDigit())
+                            .tracking(-0.8)
+                            .foregroundStyle(p.ink)
+                    } else {
+                        MonitorOrientationIcon(
+                            isBuiltin: item.isBuiltin,
+                            isPortrait: item.isPortrait,
+                            rotationDegrees: item.rotationDegrees,
+                            isActive: true,
+                            size: 22
+                        )
+                        .foregroundStyle(p.ink)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 7) {
+                        if swapIndex != nil {
+                            MonitorOrientationIcon(
+                                isBuiltin: item.isBuiltin,
+                                isPortrait: item.isPortrait,
+                                rotationDegrees: item.rotationDegrees,
+                                isActive: true,
+                                size: 16
+                            )
+                            .foregroundStyle(p.titanium)
+                        }
+
+                        Text(item.title)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("已互换")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(p.jade)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background {
+                            Capsule().fill(p.jadeWash)
+                        }
+                        .fixedSize()
+
+                        Text(item.subtitle)
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(outerInset)
+            .frame(width: size.width, height: size.height)
         }
-        .padding(.horizontal, 22)
-        .frame(width: size.width, height: size.height)
-        .background {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(reduceTransparency ? p.airBase : p.surface.opacity(0.90))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
-                    lineWidth: 1
-                )
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(p.hairline, lineWidth: 0.5)
-        }
+        .padding(Self.shadowInset)
     }
 }

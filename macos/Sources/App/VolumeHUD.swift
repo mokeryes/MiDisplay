@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 光学精密音量 / 亮度 HUD（墨黑等宽大字 + 单色进度胶囊 + 就地弹出）
+// MARK: - 光学精密音量 / 亮度 HUD（Level 2 悬浮 Liquid Glass 胶囊 + 墨黑等宽大字 + 单色进度条）
 
 enum HUDMode: Equatable {
     case volume
@@ -30,7 +30,9 @@ private struct VolumeHUDView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    static let capsuleSize = NSSize(width: 288, height: 68)
+    static let shadowInset: CGFloat = 18
 
     private var progress: CGFloat {
         if model.mode == .brightnessHoldToOff {
@@ -61,86 +63,91 @@ private struct VolumeHUDView: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                Image(systemName: "display")
-                    .font(.system(size: 10, weight: .semibold))
-                Text(model.monitorName)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+        FloatingHudSurface(cornerRadius: nil) {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(p.tile.opacity(0.65))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: symbolName)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(isDimmed ? p.titanium2 : p.ink)
+                }
+
+                VStack(alignment: .leading, spacing: 7) {
+                    if model.mode == .brightnessHoldToOff {
+                        Text("继续按住以熄屏")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                    } else {
+                        HStack(spacing: 5) {
+                            Image(systemName: "display")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(model.monitorName)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundStyle(p.titanium)
+                    }
+
+                    GeometryReader { geo in
+                        let barWidth = max(1, geo.size.width)
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(p.ink.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                                .frame(height: 5)
+                            Capsule()
+                                .fill(isDimmed ? p.titanium2.opacity(0.45) : p.ink)
+                                .frame(width: progress > 0 ? max(5, barWidth * progress) : 0, height: 5)
+                                .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: progress)
+                        }
+                        .frame(maxHeight: .infinity, alignment: .center)
+                    }
+                    .frame(height: 8)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                trailingMetric(p)
             }
-            .foregroundStyle(p.titanium)
             .padding(.horizontal, 14)
-            .padding(.top, 16)
+            .frame(width: Self.capsuleSize.width, height: Self.capsuleSize.height)
+        }
+        .padding(Self.shadowInset)
+    }
 
-            Spacer(minLength: 6)
-
-            if model.mode == .brightnessHoldToOff {
-                Image(systemName: symbolName)
-                    .font(.system(size: 36, weight: .regular))
+    @ViewBuilder
+    private func trailingMetric(_ p: DS.Palette) -> some View {
+        if model.mode == .brightnessHoldToOff {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("\(model.holdRemainingSeconds)")
+                    .font(.system(size: 24, weight: .semibold).monospacedDigit())
+                    .tracking(-0.5)
                     .foregroundStyle(p.ink)
-                    .frame(height: 42)
-
-                VStack(spacing: 3) {
-                    Text("继续按住以熄屏")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(p.ink)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Text("\(model.holdRemainingSeconds)s")
-                        .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                Text("s")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(p.titanium)
+            }
+            .frame(minWidth: 42, alignment: .trailing)
+        } else if model.mode == .volume && model.isMuted {
+            Text("静音")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(p.titanium)
+                .frame(minWidth: 42, alignment: .trailing)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 1.5) {
+                Text("\(model.value)")
+                    .font(.system(size: 24, weight: .semibold).monospacedDigit())
+                    .tracking(-0.5)
+                    .foregroundStyle(p.ink)
+                if model.mode == .brightness {
+                    Text("%")
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(p.titanium)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-            } else {
-                Image(systemName: symbolName)
-                    .font(.system(size: 46, weight: .regular))
-                    .foregroundStyle(isDimmed ? p.titanium2 : p.ink)
-                    .frame(height: 54)
-
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(model.mode == .volume && model.isMuted ? "静音" : "\(model.value)")
-                        .font(.system(size: 22, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(isDimmed ? p.titanium : p.ink)
-                    if model.mode == .brightness {
-                        Text("%")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(p.titanium)
-                    }
-                }
-                .padding(.top, 4)
             }
-
-            Spacer(minLength: 10)
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(p.tile)
-                    .frame(width: 144, height: 6)
-                Capsule()
-                    .fill(isDimmed ? p.titanium2.opacity(0.45) : p.ink)
-                    .frame(width: progress > 0 ? max(6, 144 * progress) : 0, height: 6)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: progress)
-            }
-            .padding(.bottom, 20)
-        }
-        .frame(width: 186, height: 186)
-        .background {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(reduceTransparency ? p.airBase : p.surface)
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
-                    lineWidth: 1
-                )
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(p.hairline, lineWidth: 0.5)
+            .frame(minWidth: 46, alignment: .trailing)
         }
     }
 }
@@ -231,7 +238,11 @@ final class VolumeHUDController {
     private func ensurePanel() -> HUDPanel {
         if let panel { return panel }
 
-        let size = NSSize(width: 186, height: 186)
+        let inset = VolumeHUDView.shadowInset
+        let size = NSSize(
+            width: VolumeHUDView.capsuleSize.width + inset * 2,
+            height: VolumeHUDView.capsuleSize.height + inset * 2
+        )
         let newPanel = HUDPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -242,32 +253,14 @@ final class VolumeHUDController {
         newPanel.level = .statusBar
         newPanel.backgroundColor = .clear
         newPanel.isOpaque = false
-        newPanel.hasShadow = true
+        newPanel.hasShadow = false
         newPanel.ignoresMouseEvents = true
         newPanel.hidesOnDeactivate = false
         newPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = 26
-        blur.layer?.cornerCurve = .continuous
-        blur.layer?.masksToBounds = true
-
         let hosting = NSHostingView(rootView: VolumeHUDView(model: model))
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        blur.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.leadingAnchor.constraint(equalTo: blur.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: blur.trailingAnchor),
-            hosting.topAnchor.constraint(equalTo: blur.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: blur.bottomAnchor),
-        ])
-
-        newPanel.contentView = blur
-        newPanel.invalidateShadow()
+        hosting.frame = NSRect(origin: .zero, size: size)
+        newPanel.contentView = hosting
         panel = newPanel
         return newPanel
     }
@@ -283,7 +276,7 @@ final class VolumeHUDController {
         let frame = screen.frame
         let size = panel.frame.size
         let x = round(frame.midX - size.width / 2)
-        let y = round(frame.minY + max(110, frame.height * 0.14))
+        let y = round(frame.minY + max(110, frame.height * 0.14) - VolumeHUDView.shadowInset)
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
@@ -321,9 +314,11 @@ final class DisplayIdentifyOverlayController {
         hideWorkItem?.cancel()
         panel?.orderOut(nil)
 
-        let size = NSSize(width: 332, height: 118)
+        let cardSize = NSSize(width: 336, height: 112)
+        let inset = DisplayIdentifyView.shadowInset
+        let panelSize = NSSize(width: cardSize.width + inset * 2, height: cardSize.height + inset * 2)
         let overlay = HUDPanel(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -332,35 +327,32 @@ final class DisplayIdentifyOverlayController {
         overlay.level = .statusBar
         overlay.backgroundColor = .clear
         overlay.isOpaque = false
-        overlay.hasShadow = true
+        overlay.hasShadow = false
         overlay.ignoresMouseEvents = true
         overlay.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = 26
-        blur.layer?.cornerCurve = .continuous
-        blur.layer?.masksToBounds = true
-
-        let content = DisplayIdentifyView(title: title, subtitle: subtitle, size: size)
+        let content = DisplayIdentifyView(title: title, subtitle: subtitle, size: cardSize)
         let hosting = NSHostingView(rootView: content)
-        hosting.frame = NSRect(origin: .zero, size: size)
-        blur.addSubview(hosting)
-        overlay.contentView = blur
+        hosting.frame = NSRect(origin: .zero, size: panelSize)
+        overlay.contentView = hosting
 
         let frame = screen.frame
         overlay.setFrameOrigin(NSPoint(
-            x: round(frame.midX - size.width / 2),
-            y: round(frame.midY - size.height / 2)
+            x: round(frame.midX - panelSize.width / 2),
+            y: round(frame.midY - panelSize.height / 2)
         ))
         overlay.alphaValue = 1
         overlay.orderFrontRegardless()
         panel = overlay
 
         let work = DispatchWorkItem { [weak self, weak overlay] in
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                overlay?.orderOut(nil)
+                if self?.panel === overlay {
+                    self?.panel = nil
+                }
+                return
+            }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.25
                 overlay?.animator().alphaValue = 0
@@ -385,31 +377,37 @@ private struct DisplayIdentifyView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
+    static let shadowInset: CGFloat = 18
+
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "display")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(p.ink)
-                Text(title)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-            }
-            Text(subtitle)
-                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                .foregroundStyle(p.titanium)
-        }
-        .padding(.horizontal, 20)
-        .frame(width: size.width, height: size.height)
-        .background(p.surface)
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
-                    lineWidth: 1
+        let outerInset: CGFloat = 16
+        FloatingHudSurface(cornerRadius: DS.cardRadius) {
+            HStack(spacing: 14) {
+                AirIconWell(
+                    systemImage: "display",
+                    size: 46,
+                    iconSize: 20,
+                    weight: .semibold,
+                    radius: DS.concentricRadius(outer: DS.cardRadius, inset: outerInset)
                 )
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                    Text(subtitle)
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(outerInset)
+            .frame(width: size.width, height: size.height)
         }
+        .padding(Self.shadowInset)
     }
 }
