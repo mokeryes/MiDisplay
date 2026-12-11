@@ -1449,11 +1449,10 @@ final class MonitorController: ObservableObject, Identifiable {
     func prepareForTopologyRebuild() async {
         let version = connectionVersion
 
-        // 1. 催醒蓝牙重连：打破长达 15s 的 retrying 退避等待，立即发起扫描握手
+        // 1. 催醒蓝牙重连：打破长达 15s 的 retrying 退避或 8s 旧缓存 UUID 盲连等待，立即发起广播扫描握手
         if profile.hasBluetooth
             && !bluetoothHealth.online
             && bluetoothStatus != .ready
-            && bluetoothStatus != .connecting
             && bluetoothStatus != .authenticating {
             bleManager.reconnect(monitorId: id)
         }

@@ -590,7 +590,7 @@ struct TopologyRebuildDriver: Sendable {
 
 /// 拓扑重建闭环时序参数（经实机验证的生产默认值，单测亦可按需覆盖）
 struct TopologyRebuildTiming: Equatable, Sendable {
-    /// 显示器本地看门狗最大租约（默认 10s）
+    /// 显示器本地看门狗最大租约（默认 12s，确保覆盖前置缓冲 + 最慢 7.5s 枚举窗口而不提前抢先还原）
     var hdmiLeaseMs: Int
     /// 下发 HDMI 降档后到拉起 DP 前的前置缓冲（默认 600ms）
     var afterHdmiDropLeadMs: Int
@@ -606,7 +606,7 @@ struct TopologyRebuildTiming: Equatable, Sendable {
     var finalConvergenceTimeoutMs: Int
 
     init(
-        hdmiLeaseMs: Int = 10_000,
+        hdmiLeaseMs: Int = 12_000,
         afterHdmiDropLeadMs: Int = 600,
         pollIntervalMs: Int = 200,
         dpStableRequiredTicks: Int = 4,
