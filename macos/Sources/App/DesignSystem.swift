@@ -18,7 +18,7 @@ enum DS {
         var surface: Color {
             isDark
                 ? Color(hex: 0x1C1D22).opacity(highContrast ? 0.98 : 0.92)
-                : Color.white.opacity(highContrast ? 0.98 : 0.90)
+                : Color.white.opacity(highContrast ? 0.96 : 0.90)
         }
 
         // 卡片内嵌同心区块
@@ -51,15 +51,15 @@ enum DS {
         }
 
         var rimTop: Color {
-            isDark ? Color.white.opacity(highContrast ? 0.28 : 0.16) : Color.white.opacity(0.92)
+            isDark ? Color.white.opacity(highContrast ? 0.28 : 0.16) : Color.white.opacity(0.90)
         }
 
         var rimBottom: Color {
-            isDark ? Color.white.opacity(0.03) : Color.white.opacity(0.22)
+            isDark ? Color.white.opacity(0.03) : Color.white.opacity(0.20)
         }
 
         var cardShadow: Color {
-            isDark ? Color.black.opacity(0.36) : Color(hex: 0x111114).opacity(0.055)
+            isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.05)
         }
 
         // 语义信号色：Jade 仅用于在线/健康低延迟（≤ 2% 面积），Ember 仅用于报错/删除
@@ -68,7 +68,12 @@ enum DS {
         var ember: Color { isDark ? Color(hex: 0xF26538) : Color(hex: 0xD9480F) }
         var emberWash: Color { ember.opacity(isDark ? 0.16 : 0.10) }
 
-        // 悬浮圆钮 / 胶囊轨道玻璃底色
+        // 烟熏墨黑 Liquid Glass 主操作着色（macOS 26 `.glassEffect(.regular.tint(...))`；深色模式反相为浅钛）
+        var inkGlassTint: Color {
+            isDark ? Color(hex: 0xF4F4F7).opacity(0.88) : Color(hex: 0x111114).opacity(0.86)
+        }
+
+        // 悬浮圆钮 / 胶囊轨道玻璃底色（macOS 13–25 回退与既有调用点兼容；macOS 26 由系统玻璃接管）
         var glassFill: Color {
             isDark ? Color(hex: 0x23252C).opacity(0.84) : Color.white.opacity(0.76)
         }
@@ -81,10 +86,18 @@ enum DS {
     }
 
     // 同心圆角几何系统（外圆角 − 内边距 = 内圆角）
-    static let cardRadius: CGFloat = 22
-    static let cardPadding: CGFloat = 12
-    static let innerTileRadius: CGFloat = 10 // 22 - 12 = 10
+    static let cardRadius: CGFloat = 26
+    static let heroCardRadius: CGFloat = 28
+    static let cardPadding: CGFloat = 14
+    static let heroCardPadding: CGFloat = 20
+    static let innerTileRadius: CGFloat = 12 // 26 - 14 = 12
+    static let largeInnerTileRadius: CGFloat = 16 // 26 - 10 = 16 / 28 - 12 = 16
     static let iconWellRadius: CGFloat = 9
+
+    /// 同心圆角：内圆角 = 外圆角 − 内边距（下限 6 pt，避免内块退化为直角）
+    static func concentricRadius(outer: CGFloat, inset: CGFloat) -> CGFloat {
+        max(6, outer - inset)
+    }
 }
 
 extension Color {
@@ -102,35 +115,75 @@ struct AirBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
     var showAmbientGlow: Bool = false
+    /// 默认 `true` 以保持独立窗口（隐藏标题栏）中无缝铺满；
+    /// 在有界弹窗 / 自行裁剪的容器里可传 `false`，让背景只填充其被提议的边界。
+    var ignoresSafeArea: Bool = true
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        ZStack {
-            p.airBase
-            RadialGradient(
-                colors: [p.airIce.opacity(0.85), .clear],
-                center: .topLeading,
-                startRadius: 10,
-                endRadius: 340
-            )
-            RadialGradient(
-                colors: [p.airSilver.opacity(0.75), .clear],
-                center: .topTrailing,
-                startRadius: 10,
-                endRadius: 300
-            )
-            RadialGradient(
-                colors: [p.airMint.opacity(showAmbientGlow ? 0.85 : 0.55), .clear],
-                center: .bottomTrailing,
-                startRadius: 10,
-                endRadius: 320
-            )
+        if ignoresSafeArea {
+            field(p).ignoresSafeArea()
+        } else {
+            field(p)
         }
-        .ignoresSafeArea()
+    }
+
+    @ViewBuilder
+    private func field(_ p: DS.Palette) -> some View {
+        ZStack {
+            if #available(macOS 15.0, *) {
+                MeshGradient(
+                    width: 3,
+                    height: 3,
+                    points: [
+                        SIMD2<Float>(0.0, 0.0), SIMD2<Float>(0.5, 0.0), SIMD2<Float>(1.0, 0.0),
+                        SIMD2<Float>(0.0, 0.5), SIMD2<Float>(0.55, 0.45), SIMD2<Float>(1.0, 0.5),
+                        SIMD2<Float>(0.0, 1.0), SIMD2<Float>(0.5, 1.0), SIMD2<Float>(1.0, 1.0)
+                    ],
+                    colors: [
+                        p.airIce, p.airIce, p.airBase,
+                        p.airBase, p.airBase, p.airSilver,
+                        p.airBase, p.airMint, p.airMint
+                    ]
+                )
+            } else {
+                p.airBase
+                RadialGradient(
+                    colors: [p.airIce.opacity(0.85), .clear],
+                    center: .topLeading,
+                    startRadius: 10,
+                    endRadius: 340
+                )
+                RadialGradient(
+                    colors: [p.airSilver.opacity(0.75), .clear],
+                    center: .topTrailing,
+                    startRadius: 10,
+                    endRadius: 300
+                )
+                RadialGradient(
+                    colors: [p.airMint.opacity(showAmbientGlow ? 0.85 : 0.55), .clear],
+                    center: .bottomTrailing,
+                    startRadius: 10,
+                    endRadius: 320
+                )
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if showAmbientGlow {
+                // 空气微光：300 pt 柔化薄荷圆（仅空态 / 引导页）
+                Circle()
+                    .fill(p.airMint.opacity(0.5))
+                    .frame(width: 300, height: 300)
+                    .blur(radius: 60)
+                    .offset(x: 90, y: 90)
+                    .allowsHitTesting(false)
+            }
+        }
+        .clipped()
     }
 }
 
-// MARK: - Level 1 · Content 卡片（22 pt continuous 圆角 + 顶部受光 Rim Light + 轻柔阴影）
+// MARK: - Level 1 · Content 卡片（26 pt continuous 圆角 + 0.5 pt 顶部受光 Rim Light + 轻柔阴影；内容层绝不使用玻璃）
 
 struct AirCard<Content: View>: View {
     var radius: CGFloat = DS.cardRadius
@@ -157,14 +210,190 @@ struct AirCard<Content: View>: View {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 0.9
+                        lineWidth: 0.5
                     )
             }
-            .overlay {
+            .shadow(color: p.cardShadow, radius: 18, x: 0, y: 8)
+    }
+}
+
+// MARK: - Level 1 · 同心内嵌区块（26 − 14 = 12 pt）
+
+struct AirInnerTile<Content: View>: View {
+    var radius: CGFloat = DS.innerTileRadius
+    var padding: CGFloat = 10
+    var isHovering: Bool = false
+    var isSelected: Bool = false
+    @ViewBuilder let content: Content
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        content
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(p.hairline, lineWidth: 0.5)
+                    .fill(isHovering && !isSelected ? p.tileHover : p.tile)
+                    .overlay {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                .fill(p.ink.opacity(0.05))
+                        }
+                    }
             }
-            .shadow(color: p.cardShadow, radius: 14, x: 0, y: 5)
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(p.ink.opacity(colorContrast == .increased ? 0.55 : 0.28), lineWidth: 1)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+    }
+}
+
+// MARK: - Level 1 · 图标小井（32 pt，9 pt continuous，tile 底 + 墨色符号）
+
+struct AirIconWell: View {
+    let systemImage: String
+    var size: CGFloat = 32
+    var iconSize: CGFloat = 15
+    var weight: Font.Weight = .medium
+    var radius: CGFloat = DS.iconWellRadius
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(p.tile)
+            .frame(width: size, height: size)
+            .overlay {
+                Image(systemName: systemImage)
+                    .font(.system(size: iconSize, weight: weight))
+                    .foregroundStyle(p.ink)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Level 1 · 双色分节标题（ink + titanium，同字号同基线）
+
+struct AirSectionHeader: View {
+    let title: String
+    var subtitle: String? = nil
+    var size: CGFloat = 20
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .foregroundStyle(p.ink)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .foregroundStyle(p.titanium)
+            }
+        }
+        .font(.system(size: size, weight: .semibold))
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+// MARK: - Level 2 · 悬浮 Liquid Glass 基础设施
+// macOS 26+：原生 `.glassEffect`，系统自行绘制折射 / 边缘高光 / 阴影，因此 **绝不** 叠加自绘阴影或描边。
+// macOS 13–25：半透明填充 + 细描边 + 柔影回退。
+
+private extension AnyShape {
+    /// AnyShape 非 InsettableShape：用双倍线宽描边并裁回形状内部，等价 strokeBorder。
+    func innerStroke(_ color: Color, lineWidth: CGFloat) -> some View {
+        stroke(color, lineWidth: lineWidth * 2).clipShape(self)
+    }
+}
+
+private struct GlassSurfaceModifier: ViewModifier {
+    let shape: AnyShape
+    var tint: Color? = nil
+    var interactive: Bool = true
+    var isTintActive: Bool = true
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if let tint, isTintActive {
+                content.glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+            } else {
+                content.glassEffect(.regular.interactive(interactive), in: shape)
+            }
+        } else {
+            let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+            content
+                .background {
+                    shape
+                        .fill(p.glassFill)
+                        .overlay {
+                            if tint != nil && isTintActive {
+                                shape.fill(p.inkGlassTint)
+                            }
+                        }
+                }
+                .overlay {
+                    shape.innerStroke(p.glassBorder, lineWidth: 0.85)
+                }
+                .overlay {
+                    shape.innerStroke(p.glassOuterStroke, lineWidth: 0.5)
+                }
+                .shadow(color: p.cardShadow, radius: 8, x: 0, y: 3)
+        }
+    }
+}
+
+extension View {
+    /// 通用悬浮玻璃胶囊（自定义控件使用）。macOS 26+ 为原生 regular glass，不额外加阴影 / 边框。
+    func floatingGlassCapsuleSurface(interactive: Bool = true) -> some View {
+        modifier(GlassSurfaceModifier(shape: AnyShape(Capsule()), interactive: interactive))
+    }
+
+    /// 通用悬浮玻璃圆形。
+    func floatingGlassCircleSurface(interactive: Bool = true) -> some View {
+        modifier(GlassSurfaceModifier(shape: AnyShape(Circle()), interactive: interactive))
+    }
+
+    /// 滚动内容在顶部玻璃栏下方柔和淡出（macOS 26+，旧系统无操作）。
+    @ViewBuilder
+    func softTopScrollEdge() -> some View {
+        if #available(macOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+    }
+}
+
+// MARK: - Level 2 · 玻璃控件组（同一 GlassEffectContainer，共享光照并可融合）
+
+struct GlassControlGroup<Content: View>: View {
+    var spacing: CGFloat = 8
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                HStack(spacing: spacing) { content }
+            }
+        } else {
+            HStack(spacing: spacing) { content }
+        }
     }
 }
 
@@ -174,6 +403,7 @@ struct GlassCircleButton: View {
     let systemImage: String
     let label: String
     var size: CGFloat = 34
+    var isActive: Bool = false
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -184,34 +414,158 @@ struct GlassCircleButton: View {
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(p.ink)
-                .frame(width: size, height: size)
-                .background {
-                    Circle()
-                        .fill(p.glassFill)
-                        .overlay {
-                            Circle()
-                                .fill(p.ink.opacity(hovering ? 0.06 : 0))
-                        }
-                }
-                .overlay {
-                    Circle()
-                        .strokeBorder(p.glassBorder, lineWidth: 0.85)
-                }
-                .overlay {
-                    Circle()
-                        .strokeBorder(p.glassOuterStroke, lineWidth: 0.5)
-                }
-                .shadow(color: p.cardShadow, radius: 8, x: 0, y: 3)
-                .contentShape(Circle())
+            if #available(macOS 26.0, *) {
+                glyph(p)
+                    .glassEffect(
+                        isActive
+                            ? .regular.tint(p.inkGlassTint).interactive()
+                            : .regular.interactive(),
+                        in: .circle
+                    )
+                    .contentShape(Circle())
+            } else {
+                glyph(p)
+                    .background {
+                        Circle()
+                            .fill(isActive ? p.inkGlassTint : p.glassFill)
+                            .overlay {
+                                Circle()
+                                    .fill(p.ink.opacity(hovering ? 0.06 : 0))
+                            }
+                    }
+                    .overlay {
+                        Circle()
+                            .strokeBorder(p.glassBorder, lineWidth: 0.85)
+                    }
+                    .overlay {
+                        Circle()
+                            .strokeBorder(p.glassOuterStroke, lineWidth: 0.5)
+                    }
+                    .shadow(color: p.cardShadow, radius: 8, x: 0, y: 3)
+                    .contentShape(Circle())
+            }
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
         .accessibilityLabel(label)
         .help(label)
+    }
+
+    private func glyph(_ p: DS.Palette) -> some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(isActive ? p.inkCapsuleText : p.ink)
+            .frame(width: size, height: size)
+    }
+}
+
+// MARK: - Level 2 · 玻璃分段胶囊（一条 regular glass 轨道；选中项为实心墨胶囊，绝无 glass-in-glass）
+
+struct GlassSegmentedCapsule<SelectionValue: Hashable, OptionLabel: View>: View {
+    @Binding var selection: SelectionValue
+    let options: [SelectionValue]
+    var height: CGFloat = 38
+    let optionLabel: (SelectionValue) -> OptionLabel
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selectionNamespace
+
+    init(
+        selection: Binding<SelectionValue>,
+        options: [SelectionValue],
+        height: CGFloat = 38,
+        @ViewBuilder label: @escaping (SelectionValue) -> OptionLabel
+    ) {
+        self._selection = selection
+        self.options = options
+        self.height = height
+        self.optionLabel = label
+    }
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let inset: CGFloat = 3
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let isSelected = option == selection
+                Button {
+                    if reduceMotion {
+                        selection = option
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            selection = option
+                        }
+                    }
+                } label: {
+                    optionLabel(option)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? p.inkCapsuleText : p.titanium)
+                        .lineLimit(1)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: height - inset * 2)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(p.inkCapsuleFill)
+                                    .matchedGeometryEffect(id: "segment-selection", in: selectionNamespace)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(inset)
+        .frame(height: height)
+        .floatingGlassCapsuleSurface(interactive: false)
+    }
+}
+
+extension GlassSegmentedCapsule where OptionLabel == Text {
+    /// 标题便捷初始化：`GlassSegmentedCapsule(selection: $tab, options: Tab.allCases) { $0.title }`
+    init(
+        selection: Binding<SelectionValue>,
+        options: [SelectionValue],
+        height: CGFloat = 38,
+        title: @escaping (SelectionValue) -> String
+    ) {
+        self.init(selection: selection, options: options, height: height) { Text(title($0)) }
+    }
+}
+
+// MARK: - Level 2 · 悬浮 HUD / 浮层共享玻璃容器（nil = 胶囊；数值 = continuous 圆角矩形）
+
+struct FloatingHudSurface<Content: View>: View {
+    var cornerRadius: CGFloat? = nil
+    @ViewBuilder let content: Content
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    private var shape: AnyShape {
+        if let cornerRadius {
+            return AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        return AnyShape(Capsule())
+    }
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: shape)
+        } else {
+            content
+                .background { shape.fill(.ultraThinMaterial) }
+                .overlay { shape.innerStroke(p.glassBorder, lineWidth: 0.85) }
+                .overlay { shape.innerStroke(p.glassOuterStroke, lineWidth: 0.5) }
+                .shadow(color: p.cardShadow, radius: 12, x: 0, y: 4)
+        }
     }
 }
 
@@ -269,7 +623,7 @@ private struct InkCapsuleButtonBody: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        configuration.label
+        let styledLabel = configuration.label
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(
                 prominent
@@ -278,22 +632,39 @@ private struct InkCapsuleButtonBody: View {
             )
             .padding(.horizontal, 16)
             .frame(height: height)
-            .background {
+
+        if #available(macOS 26.0, *) {
+            // 原生 Liquid Glass：主操作为烟熏墨黑玻璃，次操作为 regular 玻璃；不叠加自绘阴影 / 描边。
+            Group {
                 if prominent {
-                    Capsule()
-                        .fill(p.inkCapsuleFill.opacity(isEnabled ? (configuration.isPressed ? 0.80 : (hovering ? 0.96 : 1.0)) : 0.35))
+                    styledLabel
+                        .glassEffect(.regular.tint(p.inkGlassTint).interactive(isEnabled), in: .capsule)
                 } else {
-                    Capsule()
-                        .fill(hovering ? p.tileHover : p.tile)
-                        .overlay {
-                            Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
-                        }
+                    styledLabel
+                        .glassEffect(.regular.interactive(isEnabled), in: .capsule)
                 }
             }
-            .shadow(color: prominent && isEnabled ? p.cardShadow : .clear, radius: 8, x: 0, y: 3)
+            .opacity(isEnabled ? 1 : 0.55)
             .contentShape(Capsule())
-            .onHover { hovering = $0 && isEnabled }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        } else {
+            styledLabel
+                .background {
+                    if prominent {
+                        Capsule()
+                            .fill(p.inkCapsuleFill.opacity(isEnabled ? (configuration.isPressed ? 0.80 : (hovering ? 0.96 : 1.0)) : 0.35))
+                    } else {
+                        Capsule()
+                            .fill(hovering ? p.tileHover : p.tile)
+                            .overlay {
+                                Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                            }
+                    }
+                }
+                .shadow(color: prominent && isEnabled ? p.cardShadow : .clear, radius: 8, x: 0, y: 3)
+                .contentShape(Capsule())
+                .onHover { hovering = $0 && isEnabled }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        }
     }
 }
 
