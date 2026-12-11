@@ -128,7 +128,7 @@ struct PanelContent: View {
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(p.titanium)
                     .lineLimit(1)
-                Text(state.selectedController?.profile.displayName ?? "MiDisplay")
+                Text(state.selectedController.map { state.resolvedMonitorName(for: $0) } ?? "MiDisplay")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
@@ -171,6 +171,7 @@ struct PanelContent: View {
                 let selected = controller.id == state.selectedController?.id
                 SegmentedMonitorTab(
                     controller: controller,
+                    title: state.resolvedMonitorName(for: controller),
                     selected: selected
                 ) {
                     state.selectMonitor(controller.id)
@@ -367,9 +368,17 @@ struct PanelContent: View {
                 HStack {
                     Spacer()
                     Button {
-                        state.openOnboarding()
+                        if state.permissionSnapshot.allGranted {
+                            Config.onboardingCompleted = true
+                            state.openSettings(pane: .monitors)
+                        } else {
+                            state.openOnboarding()
+                        }
                     } label: {
-                        Label("开始设置引导", systemImage: "arrow.right")
+                        Label(
+                            state.permissionSnapshot.allGranted ? "去设置显示器" : "开始设置引导",
+                            systemImage: "arrow.right"
+                        )
                     }
                     .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 36))
                 }
@@ -382,6 +391,7 @@ struct PanelContent: View {
 
 private struct SegmentedMonitorTab: View {
     @ObservedObject var controller: MonitorController
+    let title: String
     let selected: Bool
     let action: () -> Void
 
@@ -400,7 +410,7 @@ private struct SegmentedMonitorTab: View {
                             ? (controller.online ? p.jade : p.inkCapsuleText.opacity(0.55))
                             : (controller.online ? p.jade : p.titanium2)
                     )
-                Text(controller.profile.displayName)
+                Text(title)
                     .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
                     .lineLimit(1)
@@ -419,7 +429,7 @@ private struct SegmentedMonitorTab: View {
         }
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
-        .accessibilityLabel(controller.profile.displayName)
+        .accessibilityLabel(title)
         .accessibilityValue(controller.online ? "在线" : "离线")
     }
 }
