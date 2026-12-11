@@ -19,7 +19,11 @@
 
   <br>
 
-  <img src="docs/images/screenshot-macos.png" alt="MiDisplay Control Panel" width="380">
+  <p align="center">
+    <img src="docs/images/macos-panel.png" alt="MiDisplay Control Panel" width="340" valign="top">
+    &nbsp;&nbsp;
+    <img src="docs/images/macos-context-menu.png" alt="MiDisplay Right-Click Module Toggles" width="236" valign="top">
+  </p>
 
   <p>
     <sub>Built upon the foundational open-source work of <a href="https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch">MonitorSwitch</a> &amp; <a href="https://github.com/YiHoooong/Mimonitor_Toolbox">Mimonitor_Toolbox</a> · <a href="#acknowledgments">Acknowledgments &amp; References</a></sub>
@@ -37,6 +41,7 @@
 - **Picture Modes & MiniLED Local Dimming**: Switch between Standard / Game / Movie picture modes and MiniLED local dimming levels (Off / Low / Medium / High) directly from the panel.
 - **Native Multi-Monitor & Orientation Support**: Shortcuts automatically target whichever monitor your mouse cursor is on. Includes visual physical display selection, one-click **`⇄ 互换对应` (Swap Mapping)** in the main panel, and monitor icons that adapt to portrait/landscape rotation.
 - **Dual-Channel Bluetooth + Wi-Fi Failover**: The macOS app pre-bundles `adb` and the companion monitor service APK—no CLI tools required. One-click pairing with automatic preference for the lower-latency channel.
+- **Minimal Menu Bar & On-Demand Modules (macOS)**: Monochrome template menu bar icon blends natively into macOS; **left-click** opens the control panel, while **right-click** toggles optional sections (**画面与控光** / **屏幕开关** / **显示拓扑**) on the fly to keep single-monitor setups ultra-clean.
 - **One-Click Rebuild Display Topology & Headless Protection (macOS)**: Fixes the common Apple Silicon dual-4K high-refresh issue (`HDMI + DP` or `DP + DP`) where one external monitor fails to get a signal after boot, wake, or hotplug—click **重建显示拓扑** (Rebuild Display Topology) in the panel to re-handshake in software without physically replugging cables. Built-in **Headless Protection** also automatically re-enables the MacBook built-in screen if you unplug all external displays while it is soft-disabled.
 
 ## 🖥️ Supported Devices & Platforms
@@ -96,6 +101,10 @@ On first launch, the onboarding wizard guides you through granting all three per
 3. Enable and verify **Wireless ADB** (无线 ADB) first—when the debugging authorization dialog appears on the monitor, select **Always allow** (始终允许) with the remote.
 4. Next, toggle the **Bluetooth (BLE)** (蓝牙（BLE）) switch below and select **One-Click Setup via ADB (Recommended)** (通过 ADB 一键配置（推荐）) from the popup menu to automatically deploy the Bluetooth service and pair. Once paired, Bluetooth stays active independently even if you turn off Wireless ADB or disconnect the monitor from Wi-Fi.
 
+<p align="center">
+  <img src="docs/images/macos-settings.png" alt="MiDisplay Display Settings" width="720">
+</p>
+
 <details>
 <summary>Want an AI coding agent to handle steps 2 &amp; 3 for you?</summary>
 
@@ -112,7 +121,7 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
 
 | Action | How |
 |---|---|
-| **Open control panel** | Click the MiDisplay icon in the macOS menu bar (or Windows system tray) |
+| **Open panel / toggle modules** | Left-click the MiDisplay icon in the macOS menu bar (or Windows system tray) to open the panel; right-click on macOS to show or hide optional modules (**画面与控光** / **屏幕开关** / **显示拓扑**) |
 | **Switch input & multi-monitor sync** | Click `DP` / `HDMI 1` / `HDMI 2` / `USB-C`; toggle **多屏同步** (Multi-Screen Sync) in the top-right to switch all monitors together |
 | **Adjust backlight & speaker volume** | Drag sliders or press keyboard brightness/volume keys (debounced single-shot direct write on release/pause for flicker-free dimming); click the speaker icon to mute. Normally brightness down stops at `1%`—release and hold again for 3 seconds to turn the backlight completely off (`0%`, without disconnecting display topology), then tap any brightness key to restore to `10%`. Hides the monitor's full-screen volume OSD by default (configurable in Settings) |
 | **Picture mode & MiniLED local dimming** | Expand **画面与控光** (Picture & Dimming) to switch Standard / Game / Movie and Off / Low / Medium / High dimming |

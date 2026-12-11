@@ -19,7 +19,11 @@
 
   <br>
 
-  <img src="docs/images/screenshot-macos.png" alt="MiDisplay 控制面板" width="380">
+  <p align="center">
+    <img src="docs/images/macos-panel.png" alt="MiDisplay 控制面板" width="340" valign="top">
+    &nbsp;&nbsp;
+    <img src="docs/images/macos-context-menu.png" alt="MiDisplay 右键模块开关" width="236" valign="top">
+  </p>
 
   <p>
     <sub>基于 <a href="https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch">MonitorSwitch</a> 与 <a href="https://github.com/YiHoooong/Mimonitor_Toolbox">Mimonitor_Toolbox</a> 的底层开源成果构建 · <a href="#acknowledgments">鸣谢与技术引用</a></sub>
@@ -35,6 +39,7 @@
 - **画面模式与 MiniLED 精密控光**：面板内直接切换「标准 / 游戏 / 电影」模式及 MiniLED 控光档位（关 / 低 / 中 / 高）。
 - **原生多屏与横竖屏适配**：鼠标指针停在哪块屏幕，快捷键就自动调节哪台显示器；内置可视化物理选屏、主面板一键 **`⇄ 互换对应`** 以及自动跟随屏幕旋转方向的显示器图标。
 - **蓝牙 + Wi-Fi 双通道热备**：macOS 版开箱内置 `adb` 与显示器端服务包，无需安装任何命令行工具，一键完成配对，日常自动择优低延迟通道。
+- **菜单栏极简按需定制（macOS）**：纯单色菜单栏图标融入顶栏，**左键**打开控制面板，**右键**随时按需开关「画面与控光 / 屏幕开关 / 显示拓扑」模块，单屏用户也能保持极致精简。
 - **一键重建显示拓扑（macOS 多屏救星）**：针对 Apple Silicon Mac 同时外接双 4K 高刷显示器（如 `HDMI + DP` 混接、重启/唤醒或先后插线）时常见的「其中一台无信号不亮屏」问题，无需反复插拔视频线，面板内一键 **「重建显示拓扑」** 即可从软件层面重握手点亮双屏；内置屏幕开关还具备**拔掉全部外接屏自动恢复 MacBook 内屏**的防全黑保护。
 
 ## 🖥️ 支持设备与环境
@@ -94,6 +99,10 @@
 3. 先启用并连接验证 **「无线 ADB」**（显示器弹出调试授权提示时，用遥控器选择 **「始终允许」**）。
 4. 随后点击下方 **「蓝牙（BLE）」开关**，在弹出菜单中选择 **「通过 ADB 一键配置（推荐）」**，即可自动完成蓝牙服务部署与配对（配对完成后，即使关闭无线 ADB 或断开显示器 Wi-Fi，蓝牙通道仍可独立保持开启使用）。
 
+<p align="center">
+  <img src="docs/images/macos-settings.png" alt="MiDisplay 显示器设置" width="720">
+</p>
+
 <details>
 <summary>想让 AI 助手替你完成第 2、3 步？</summary>
 
@@ -110,7 +119,7 @@
 
 | 常见操作 | 使用方式 |
 |---|---|
-| **打开控制面板** | 点击顶部菜单栏（Windows 为右下角系统托盘）的 MiDisplay 图标 |
+| **打开控制面板 / 模块开关** | 左键点击顶部菜单栏（Windows 为右下角系统托盘）的 MiDisplay 图标打开控制面板；macOS 右键点击图标可按需开关「画面与控光 / 屏幕开关 / 显示拓扑」模块 |
 | **切换信号源与多屏同步** | 点击 `DP` / `HDMI 1` / `HDMI 2` / `USB-C`；多台显示器时可开启右上角 **「多屏同步」** 一键同切 |
 | **调节背光与扬声器音量** | 拖动滑块或直接按键盘亮度 / 音量键调节（松手/停手防抖单次直写，稳定无闪烁），点击喇叭图标静音；正常状态下按键盘亮度减最低停在 `1%`，松手后再次按住 3 秒可彻底熄屏（`0%`，不断开显示拓扑），单击任一亮度键即可恢复至 `10%`；默认静默隐藏显示器自带全屏音量条 UI（可在设置中恢复） |
 | **切换画面模式与 MiniLED 控光** | 展开面板中的 **「画面与控光」**，切换标准 / 游戏 / 电影模式与控光档位（关 / 低 / 中 / 高） |
