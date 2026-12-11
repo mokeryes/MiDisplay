@@ -33,7 +33,7 @@
 ## ✨ Highlights
 
 - **One-Click Input Switching**: Instantly switch between `DP` / `HDMI 1` / `HDMI 2` / `USB-C`, with multi-monitor synchronized switching and customizable global hotkeys.
-- **Native Keyboard Brightness & Volume Keys**: Press your keyboard's brightness and volume keys for real-time step adjustments of monitor backlight and speakers. **Silently hides the monitor's built-in full-screen volume OSD by default** (can be re-enabled in Settings).
+- **Native Keyboard Brightness & Volume Keys**: Press your keyboard's brightness and volume keys to adjust monitor backlight and speakers. **Silently hides the monitor's built-in full-screen volume OSD by default** (can be re-enabled in Settings).
 - **Picture Modes & MiniLED Local Dimming**: Switch between Standard / Game / Movie picture modes and MiniLED local dimming levels (Off / Low / Medium / High) directly from the panel.
 - **Native Multi-Monitor & Orientation Support**: Shortcuts automatically target whichever monitor your mouse cursor is on. Includes visual physical display selection, one-click **`⇄ 互换对应` (Swap Mapping)** in the main panel, and monitor icons that adapt to portrait/landscape rotation.
 - **Dual-Channel Bluetooth + Wi-Fi Failover**: The macOS app pre-bundles `adb` and the companion monitor service APK—no CLI tools required. One-click pairing with automatic preference for the lower-latency channel.
@@ -88,12 +88,12 @@ On first launch, the onboarding wizard guides you through granting all three per
 
 </details>
 
-### 3. Grant Permissions & Pair in One Click
+### 3. Grant Permissions & Configure Your Display
 
-1. On first launch, follow the onboarding guide to grant **Local Network**, **Bluetooth**, and **Accessibility** permissions.
-2. Select your auto-discovered **monitor IP** from the list (or enter it manually), then click **Enable Bluetooth via ADB** (通过 ADB 一键启用蓝牙).
-3. When the debugging authorization dialog appears on the monitor, select **Always allow** (始终允许) with the remote. Once pairing completes and saves, click **Finish Setup** (完成设置).
-4. If you have multiple G Pro 27U monitors connected, simply click the corresponding **landscape/portrait physical screen card** during setup to bind each monitor.
+1. On first launch, `MiDisplay` opens the **System Permissions** (系统权限) guide. Grant all three permissions—**Local Network**, **Bluetooth**, and **Accessibility**—then click **Enter Display Settings** (进入显示器设置).
+2. In **Display Settings** (显示器设置), select your external monitor from the left screen list (the app automatically lists all connected screens and associates discovered monitor IPs; if multi-monitor IPs are swapped, simply **drag the IP pills between screens with your mouse** to adjust the mapping; display names default to the system-detected name and can be customized anytime).
+3. Enable and verify **Wireless ADB** (无线 ADB) first—when the debugging authorization dialog appears on the monitor, select **Always allow** (始终允许) with the remote.
+4. Next, toggle the **Bluetooth (BLE)** (蓝牙（BLE）) switch below and select **One-Click Setup via ADB (Recommended)** (通过 ADB 一键配置（推荐）) from the popup menu to automatically deploy the Bluetooth service and pair. Once paired, Bluetooth stays active independently even if you turn off Wireless ADB or disconnect the monitor from Wi-Fi.
 
 <details>
 <summary>Want an AI coding agent to handle steps 2 &amp; 3 for you?</summary>
@@ -113,7 +113,7 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
 |---|---|
 | **Open control panel** | Click the MiDisplay icon in the macOS menu bar (or Windows system tray) |
 | **Switch input & multi-monitor sync** | Click `DP` / `HDMI 1` / `HDMI 2` / `USB-C`; toggle **多屏同步** (Multi-Screen Sync) in the top-right to switch all monitors together |
-| **Adjust backlight & speaker volume** | Drag sliders or press keyboard brightness/volume keys for real-time step control; click the speaker icon to mute. Hides the monitor's full-screen volume OSD by default (configurable in Settings) |
+| **Adjust backlight & speaker volume** | Drag sliders or press keyboard brightness/volume keys (debounced single-shot direct write on release/pause for flicker-free dimming); click the speaker icon to mute. Normally brightness down stops at `1%`—release and hold again for 3 seconds to turn the backlight completely off (`0%`, without disconnecting display topology), then tap any brightness key to restore to `10%`. Hides the monitor's full-screen volume OSD by default (configurable in Settings) |
 | **Picture mode & MiniLED local dimming** | Expand **画面与控光** (Picture & Dimming) to switch Standard / Game / Movie and Off / Low / Medium / High dimming |
 | **Keyboard capture & global hotkeys** | Native key capture is enabled by default; customize it, record global input-switch hotkeys, or enable launch at login in Settings → **通用与快捷键** |
 | **Dual-monitor mapping is swapped** | Click **`⇄ 互换对应`** (Swap Mapping) in the top-right of **屏幕开关** in the main panel, or use **识别屏幕** (Identify Screens) under Settings → **显示器** |
