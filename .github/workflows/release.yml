@@ -79,6 +79,7 @@ jobs:
             MiDisplayBLE-*.apk
             MiDisplayBLE-*-SHA256SUMS.txt
             android/build/VolDirectTool.jar
+            android/build/HpdDirectTool.jar
           if-no-files-found: error
 
   release:
@@ -106,7 +107,7 @@ jobs:
         with:
           name: android-ble-apk
 
-      # 把发布签名的 APK 与最新编译的 VolDirectTool.jar 内置进应用，供「通过 ADB 一键启用蓝牙」与静默调音量使用
+      # 把发布签名的 APK 与最新编译的 VolDirectTool.jar、HpdDirectTool.jar 内置进应用，供「通过 ADB 一键启用蓝牙」、静默调音量与 HDMI 热插拔检测使用
       - name: Stage APK for bundling
         run: |
           mkdir -p android/build
@@ -117,6 +118,14 @@ jobs:
             cp VolDirectTool.jar Assets/VolDirectTool.jar
           else
             echo "::error::未找到 android-ble-apk 产物中的 VolDirectTool.jar" >&2
+            exit 1
+          fi
+          if [[ -f android/build/HpdDirectTool.jar ]]; then
+            cp android/build/HpdDirectTool.jar Assets/HpdDirectTool.jar
+          elif [[ -f HpdDirectTool.jar ]]; then
+            cp HpdDirectTool.jar Assets/HpdDirectTool.jar
+          else
+            echo "::error::未找到 android-ble-apk 产物中的 HpdDirectTool.jar" >&2
             exit 1
           fi
 
@@ -153,6 +162,7 @@ jobs:
           test -s "build/MiDisplay.app/Contents/Resources/AppIcon.icns"
           test -s "build/MiDisplay.app/Contents/Resources/MtkDirectTool.jar"
           test -s "build/MiDisplay.app/Contents/Resources/VolDirectTool.jar"
+          test -s "build/MiDisplay.app/Contents/Resources/HpdDirectTool.jar"
 
       - name: Package ZIP and checksum
         run: |
