@@ -46,3 +46,4 @@ jobs:
           test -s "build/MiDisplay.app/Contents/Resources/AppIcon.icns"
           test -s "build/MiDisplay.app/Contents/Resources/MtkDirectTool.jar"
           test -s "build/MiDisplay.app/Contents/Resources/VolDirectTool.jar"
+          test -s "build/MiDisplay.app/Contents/Resources/HpdDirectTool.jar"
