@@ -1,4 +1,4 @@
-// 离屏渲染 MiDisplay macOS 主面板 @2x Retina 暗色模式截图（纯内存预览状态，零系统副作用）
+// 离屏渲染 MiDisplay macOS 菜单栏弹窗 @2x Retina 截图（DESIGN.md「iOS 26 Liquid Glass」，纯内存预览状态，零系统副作用）
 //
 // 特性：
 // - 直接链接仓库内真实 SwiftUI 界面源码（PanelContent / DesignSystem / MonitorOrientationIcon / MonitorController / Core），
@@ -18,7 +18,9 @@
 //     macos/Sources/App/MonitorController.swift \
 //     macos/Sources/App/PanelContent.swift \
 //     macos/tools/make_screenshot.swift \
-//     -o "$TMP_BIN" && "$TMP_BIN" screenshot-macos.png && rm -f "$TMP_BIN"
+//     -o "$TMP_BIN" && "$TMP_BIN" screenshot-macos.png [--light] && rm -f "$TMP_BIN"
+//
+// 默认渲染暗色模式；追加 `--light` 渲染浅色模式（DESIGN.md 的主视觉）。
 
 import AppKit
 import CoreGraphics
@@ -28,6 +30,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // MARK: - 纯内存预览 AppState（与 PanelContent 所需接口完全一致，零副作用）
+
+/// 与真实 SettingsView.swift 中的同名枚举保持一致（截图工具不编译 SettingsView，仅提供接口桩）
+enum SettingsPane: String {
+    case monitors
+    case general
+}
 
 @MainActor
 final class AppState: ObservableObject {
@@ -43,6 +51,22 @@ final class AppState: ObservableObject {
     @Published var displayPowerError: String?
     @Published var syncInputSwitchInPanel: Bool = true
     @Published var bleRepairStates: [UUID: BleRepairState] = [:]
+
+    // 面板模块开关（与真实 AppState 同名；预览态全开，但不写入 Config / UserDefaults）
+    @Published var showPictureControlsInPanel: Bool = true
+    @Published var showDisplayPowerInPanel: Bool = true
+    @Published var showTopologyRebuildInPanel: Bool = true
+
+    // 显示拓扑重建状态（预览态恒为空闲）
+    @Published private(set) var topologyRebuildPhase: TopologyRebuildPhase = .idle
+    @Published private(set) var isPreparingTopologyRebuild: Bool = false
+
+    // 权限快照（预览态全部授予，空状态卡片走「去设置显示器」分支）
+    @Published var permissionSnapshot = SystemPermissionSnapshot(
+        localNetwork: .granted,
+        bluetooth: .allowed,
+        accessibility: true
+    )
 
     /// 预览态启用屏幕开关交互视觉，避免开关呈现灰色禁用态
     var displayPowerSupported: Bool = true
@@ -82,6 +106,46 @@ final class AppState: ObservableObject {
         systemDisplays.contains { !$0.isActive }
     }
 
+    var showTopologyRebuildControl: Bool {
+        controllers.count >= 2
+    }
+
+    var isTopologyRebuildBusy: Bool {
+        isPreparingTopologyRebuild || topologyRebuildPhase.isRunning
+    }
+
+    var onlineExternalDisplayCount: Int {
+        systemDisplays.filter { !$0.isBuiltin && $0.isOnline }.count
+    }
+
+    var hasMissingExternalDisplay: Bool {
+        showTopologyRebuildControl && controllers.count > onlineExternalDisplayCount
+    }
+
+    var panelVisibility: MenuBarPanelVisibility {
+        MenuBarPanelVisibility.resolve(
+            showPictureControlsPref: showPictureControlsInPanel,
+            showDisplayPowerPref: showDisplayPowerInPanel,
+            showTopologyRebuildPref: showTopologyRebuildInPanel,
+            hasSystemDisplays: !systemDisplays.isEmpty,
+            hasDisabledSystemDisplay: hasDisabledSystemDisplay,
+            supportsTopologyRebuild: showTopologyRebuildControl,
+            isTopologyRebuildBusy: isTopologyRebuildBusy
+        )
+    }
+
+    /// 自定义名优先，其次按 linkedDisplayId 回退系统识别名，最后回退配置名（与真实 AppState 一致）
+    func resolvedMonitorName(for controller: MonitorController) -> String {
+        if let custom = controller.profile.customName {
+            return custom
+        }
+        if let linked = controller.profile.linkedDisplayId,
+           let display = systemDisplays.first(where: { $0.id == linked }) {
+            return display.name
+        }
+        return controller.profile.displayName
+    }
+
     func canDisableSystemDisplay(_ displayId: CGDirectDisplayID) -> Bool {
         DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays)
     }
@@ -99,14 +163,15 @@ final class AppState: ObservableObject {
     func repairBluetoothAuthViaAdb(for controller: MonitorController) {}
     func refreshSystemDisplays() {}
     func refreshAll() {}
-    func openSettings() {}
+    func openSettings(pane: SettingsPane? = nil) {}
+    func rebuildDisplayTopology() {}
     func swapMonitorDisplayBindings() {}
     func enableAllSystemDisplays() {}
     func setSystemDisplayEnabled(_ displayId: CGDirectDisplayID, enabled: Bool) {}
     func openOnboarding() {}
 }
 
-// MARK: - 面板展示外框（无标题栏红黄绿按钮，388pt 面板 + 20pt 连续圆角 + 透明外边距立体投影）
+// MARK: - 面板展示外框（与真实 MenuBarPanelShell 一致：单一有界 AirBackdrop + 26 pt continuous 圆角裁剪 + 受光描边，外加透明外边距立体投影）
 
 private struct ScreenshotPanelFrame: View {
     @ObservedObject var state: AppState
@@ -116,41 +181,40 @@ private struct ScreenshotPanelFrame: View {
     let paddingTop: CGFloat
     let paddingBottom: CGFloat
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: false)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
         ZStack {
             // 投影底层：仅负责绘制精致双层 macOS 窗口投影
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color(hex: 0x111215))
-                .shadow(color: Color.black.opacity(0.32), radius: 6, x: 0, y: 2)
-                .shadow(color: Color.black.opacity(0.46), radius: 22, x: 0, y: 12)
+            shape
+                .fill(p.airBase)
+                .shadow(color: Color.black.opacity(0.18), radius: 6, x: 0, y: 2)
+                .shadow(color: Color.black.opacity(0.30), radius: 22, x: 0, y: 12)
 
-            // 真实主面板内容：使用 isStandaloneWindow = true 让卡片自适应 388pt，
-            // 并由外层统一铺设无接缝 AirBackdrop，同时抵消 standalone 顶部 16pt 交通灯留白
-            ZStack {
-                AirBackdrop(showAmbientGlow: false)
-                PanelContent(state: state, isStandaloneWindow: true)
-                    .padding(.top, -16)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
+            // 真实弹窗内容（isStandaloneWindow = false，固定 376 pt 宽，自然高度），
+            // 画布由外框唯一持有，与 MenuBarPanelShell 完全一致
+            PanelContent(state: state, isStandaloneWindow: false)
+                .frame(maxWidth: .infinity, alignment: .top)
+                .background {
+                    AirBackdrop(ignoresSafeArea: false)
+                }
+                .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(
                         LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.22),
-                                Color.white.opacity(0.09),
-                                Color.white.opacity(0.05),
-                            ],
+                            colors: [p.rimTop, p.rimBottom],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
                         lineWidth: 0.75
                     )
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.black.opacity(0.45), lineWidth: 0.5)
-            }
+                }
+                .overlay {
+                    shape.strokeBorder(p.hairline, lineWidth: 0.5)
+                }
         }
         .frame(width: panelWidth)
         .fixedSize(horizontal: false, vertical: true)
@@ -166,12 +230,10 @@ private struct ScreenshotPanelFrame: View {
 @MainActor
 struct MiDisplayScreenshotGenerator {
     static func main() {
-        let outputPath: String
-        if CommandLine.arguments.count >= 2 && !CommandLine.arguments[1].isEmpty {
-            outputPath = CommandLine.arguments[1]
-        } else {
-            outputPath = "screenshot-macos.png"
-        }
+        let args = Array(CommandLine.arguments.dropFirst())
+        let useLight = args.contains("--light")
+        let outputPath = args.first(where: { !$0.hasPrefix("--") && !$0.isEmpty }) ?? "screenshot-macos.png"
+        let colorScheme: ColorScheme = useLight ? .light : .dark
 
         // 以纯后台无界面模式初始化 AppKit，不抢焦点、不在 Dock 闪现
         let app = NSApplication.shared
@@ -189,12 +251,12 @@ struct MiDisplayScreenshotGenerator {
 
         let state = buildPreviewState()
 
-        let panelWidth: CGFloat = 388
-        let cornerRadius: CGFloat = 20
+        let panelWidth: CGFloat = PanelContent.popupWidth // 376 pt，与真实菜单栏弹窗一致
+        let cornerRadius: CGFloat = DS.cardRadius // 26 pt continuous，与 MenuBarPanelShell 外轮廓一致
         let paddingH: CGFloat = 44
         let paddingTop: CGFloat = 44
         let paddingBottom: CGFloat = 48
-        let totalWidth = panelWidth + paddingH * 2 // 476pt -> @2x = 952px
+        let totalWidth = panelWidth + paddingH * 2 // 464pt -> @2x = 928px
 
         let rootView = ScreenshotPanelFrame(
             state: state,
@@ -205,9 +267,9 @@ struct MiDisplayScreenshotGenerator {
             paddingBottom: paddingBottom
         )
         .defaultAppStorage(isolatedDefaults)
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, colorScheme)
 
-        let darkAppearance = NSAppearance(named: .darkAqua)
+        let darkAppearance = NSAppearance(named: useLight ? .aqua : .darkAqua)
         NSApp.appearance = darkAppearance
 
         let hostingView = NSHostingView(rootView: rootView)
@@ -266,7 +328,7 @@ struct MiDisplayScreenshotGenerator {
         }
 
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? Int) ?? 0
-        print("✅ 已生成 @2x 暗色模式主面板截图: \(outputURL.path)")
+        print("✅ 已生成 @2x \(useLight ? "浅色" : "暗色")模式菜单栏弹窗截图: \(outputURL.path)")
         print("   尺寸: \(cgImage.width)×\(cgImage.height) px（逻辑 \(Int(targetSize.width))×\(Int(targetSize.height)) pt，面板宽 \(Int(panelWidth)) pt）")
         print("   体积: \(fileSize) bytes (\(String(format: "%.1f", Double(fileSize) / 1024.0)) KB)")
     }

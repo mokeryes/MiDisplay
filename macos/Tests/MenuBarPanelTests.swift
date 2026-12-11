@@ -189,6 +189,102 @@ func runMenuBarPanelTests() {
         try mbpExpectEqual(tall.maxY, 941)
     }
 
+    check("MenuBarPanelPlacement：首次弹出高度解析——测量异常偏小时绝不以 ~160pt 切片打开") {
+        let maxHeight: CGFloat = 800
+
+        // 1. 可信测量（真实内容约 560pt）→ 直接采用，向上取整
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(measured: 559.4, cached: nil, maxHeight: maxHeight),
+            560
+        )
+
+        // 2. 回归：离屏未布局视图只测得 ~160pt → 回退缓存的真实高度
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(measured: 160, cached: 548, maxHeight: maxHeight),
+            548,
+            "测量偏小应回退到历史真实高度"
+        )
+
+        // 3. 回归：偏小且无缓存 → 安全兜底高度（≥ 最小可信高度），不得为 160
+        let fallback = MenuBarPanelPlacement.resolvedContentHeight(measured: 160, cached: nil, maxHeight: maxHeight)
+        try mbpExpectEqual(fallback, MenuBarPanelPlacement.fallbackContentHeight)
+        try mbpExpect(fallback >= MenuBarPanelPlacement.minimumTrustedContentHeight, "兜底高度不得低于最小可信高度")
+
+        // 4. 非法测量值（NaN / 0 / 负数）同样回退
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(measured: .nan, cached: nil, maxHeight: maxHeight),
+            MenuBarPanelPlacement.fallbackContentHeight
+        )
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(measured: 0, cached: 0, maxHeight: maxHeight),
+            MenuBarPanelPlacement.fallbackContentHeight
+        )
+
+        // 5. 超过屏幕可用高度时封顶（面板内部滚动），兜底也不得越界
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(measured: 1200, cached: nil, maxHeight: maxHeight),
+            maxHeight
+        )
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(measured: 100, cached: nil, maxHeight: 300),
+            300
+        )
+    }
+
+    check("MenuBarPanelPlacement：最大面板高度由状态栏下沿与屏幕底部安全边距决定") {
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 945)
+        let anchor = CGRect(x: 1100, y: 945, width: 28, height: 37)
+
+        // 顶边 = 945 - 4 = 941，底边保留 8pt → 933
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.maxPanelHeight(anchorRect: anchor, visibleFrame: visible, topGap: 4),
+            933
+        )
+
+        // 极矮屏幕仍保证不低于最小值，避免面板退化为切片
+        let tiny = CGRect(x: 0, y: 700, width: 1512, height: 245)
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.maxPanelHeight(anchorRect: anchor, visibleFrame: tiny, topGap: 4),
+            240
+        )
+    }
+
+    check("MenuBarPanelPlacement：首次弹出 → 真实高度回调（窗口已可见）后顶边保持锁定") {
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 945)
+        let anchor = CGRect(x: 1100, y: 945, width: 28, height: 37)
+        let maxHeight = MenuBarPanelPlacement.maxPanelHeight(anchorRect: anchor, visibleFrame: visible)
+
+        // 以兜底高度弹出
+        let opened = MenuBarPanelPlacement.frame(
+            anchorRect: anchor,
+            contentSize: CGSize(
+                width: 376,
+                height: MenuBarPanelPlacement.resolvedContentHeight(measured: 160, cached: nil, maxHeight: maxHeight)
+            ),
+            visibleFrame: visible
+        )
+        try mbpExpectEqual(opened.height, MenuBarPanelPlacement.fallbackContentHeight)
+
+        // 真实布局上报 612pt → 向下伸展，顶边 maxY 与水平位置均不漂移
+        let corrected = MenuBarPanelPlacement.resizedFramePreservingTop(
+            currentFrame: opened,
+            contentSize: CGSize(width: 376, height: 612),
+            visibleFrame: visible
+        )
+        try mbpExpectEqual(corrected.height, 612)
+        try mbpExpectEqual(corrected.maxY, opened.maxY, "顶边必须锁定")
+        try mbpExpectEqual(corrected.minX, opened.minX)
+
+        // 收起「画质与控光」后再次缩短，同样顶边不动
+        let collapsed = MenuBarPanelPlacement.resizedFramePreservingTop(
+            currentFrame: corrected,
+            contentSize: CGSize(width: 376, height: 484),
+            visibleFrame: visible
+        )
+        try mbpExpectEqual(collapsed.maxY, opened.maxY)
+        try mbpExpectEqual(collapsed.height, 484)
+    }
+
     if failed > 0 {
         fputs("❌ MenuBarPanelTests: \(failed) 项失败（\(passed) 项通过）\n", stderr)
         exit(1)
