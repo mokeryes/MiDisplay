@@ -73,7 +73,13 @@ struct SemVer: Comparable, Equatable, CustomStringConvertible {
 
 enum UpdateCheckResult: Equatable {
     case upToDate(current: String)
-    case available(version: String, downloadURL: URL, releasePageURL: URL)
+    case available(
+        version: String,
+        downloadURL: URL,
+        checksumURL: URL?,
+        assetName: String?,
+        releasePageURL: URL
+    )
 }
 
 enum UpdateCheckError: LocalizedError, Equatable {
@@ -147,6 +153,8 @@ enum UpdateChecker {
         let version: SemVer
         let hasExplicitMacZip: Bool
         let downloadURL: URL
+        let checksumURL: URL?
+        let assetName: String?
         let releasePageURL: URL
     }
 
@@ -207,14 +215,26 @@ enum UpdateChecker {
                 let lower = asset.name.lowercased()
                 return (lower.hasSuffix(".zip") || lower.hasSuffix(".dmg")) && !isNonMacPlatformAsset(asset.name)
             }
-            let downloadURL = (macZipAsset ?? fallbackMacAsset)
+            let chosenAsset = macZipAsset ?? fallbackMacAsset
+            let downloadURL = chosenAsset
                 .flatMap { URL(string: $0.browserDownloadURL) }
                 ?? pageURL
+
+            let macChecksumAsset = assets.first { asset in
+                let lower = asset.name.lowercased()
+                return lower.hasSuffix("-macos-sha256sums.txt")
+            } ?? assets.first { asset in
+                let lower = asset.name.lowercased()
+                return lower == "sha256sums.txt"
+            }
+            let checksumURL = macChecksumAsset.flatMap { URL(string: $0.browserDownloadURL) }
 
             let candidate = CandidateMacRelease(
                 version: resolvedVersion,
                 hasExplicitMacZip: macZipAsset != nil,
                 downloadURL: downloadURL,
+                checksumURL: checksumURL,
+                assetName: chosenAsset?.name,
                 releasePageURL: pageURL
             )
 
@@ -237,6 +257,8 @@ enum UpdateChecker {
         return .available(
             version: latest.version.description,
             downloadURL: latest.downloadURL,
+            checksumURL: latest.checksumURL,
+            assetName: latest.assetName,
             releasePageURL: latest.releasePageURL
         )
     }

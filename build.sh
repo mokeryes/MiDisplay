@@ -1,9 +1,11 @@
 #!/bin/zsh
 # 构建 MiDisplay.app（默认通用二进制；ARCHS=arm64 ./build.sh 可只构建单一架构）
-# 签名策略（优先级从高到低）：
-#   1. 环境变量 CODESIGN_IDENTITY 指定证书（如 CODESIGN_IDENTITY="MiDisplay Dev" ./build.sh）
-#   2. 自动探测本机钥匙串中名为 "MiDisplay Dev"（兼容旧 "MonitorSwitch Dev"）的自签名代码签名证书
-#   3. 回退为 ad-hoc 签名（-）
+# 签名策略（优先级从高到低，避免 ad-hoc 导致 macOS「设备控制和数据访问/辅助功能」权限每次更新失效）：
+#   1. 环境变量 CODESIGN_IDENTITY 指定证书（名称或 40 位 SHA-1 指纹，显式传 "-" 则强制 ad-hoc）
+#   2. 本机有效的 "Developer ID Application" 证书
+#   3. 本机有效的自签名证书 "MiDisplay Dev"（兼容旧名 "MonitorSwitch Dev"）
+#   4. 本机最新有效的 "Apple Development:" 证书（按 SHA-1 精确匹配，规避同名过期证书冲突）
+#   5. 回退为 ad-hoc 签名（-）并打印警告
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -144,20 +146,161 @@ else
   fi
 fi
 
-SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
-if [ -z "$SIGN_IDENTITY" ]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MiDisplay Dev"'; then
-    SIGN_IDENTITY="MiDisplay Dev"
-  elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MonitorSwitch Dev"'; then
-    SIGN_IDENTITY="MonitorSwitch Dev"
+KEYCHAIN_ARGS=()
+if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+  KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
+fi
+
+# 从 security find-identity -v -p codesigning 中按正则挑选第一个有效签名身份，输出 "SHA1|NAME"
+pick_valid_identity() {
+  local pattern="$1"
+  local identities_output=""
+  if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+    identities_output="$(security find-identity -v -p codesigning "$CODESIGN_KEYCHAIN" 2>/dev/null || true)"
   else
+    identities_output="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$identities_output" | python3 -c '
+import re, sys
+pat = re.compile(sys.argv[1])
+for line in sys.stdin:
+    if "CSSMERR_" in line:
+        continue
+    m = re.match(r"^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+\"([^\"]+)\"", line)
+    if m and pat.search(m.group(2)):
+        print(f"{m.group(1).upper()}|{m.group(2)}")
+        sys.exit(0)
+' "$pattern"
+}
+
+# 读取指定 SHA-1 或名称证书的 OU 字段（仅 Apple Development 跨续期稳定 DR 使用）
+extract_cert_ou() {
+  local identity="$1"
+  local cert_query_args=()
+  if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+    cert_query_args=("$CODESIGN_KEYCHAIN")
+  fi
+  python3 - "$identity" "${cert_query_args[@]}" <<'PY'
+import re, subprocess, sys
+identity = sys.argv[1].strip()
+keychains = sys.argv[2:]
+is_sha1 = bool(re.fullmatch(r"[0-9A-Fa-f]{40}", identity))
+
+cmd = ["security", "find-certificate", "-a", "-Z", "-p"]
+if not is_sha1:
+    cmd += ["-c", identity]
+cmd += keychains
+out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode("utf-8", "ignore")
+
+blocks = re.split(r"(?=SHA-256 hash:)", out)
+target_pem = None
+for blk in blocks:
+    pem_m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", blk, re.S)
+    if not pem_m:
+        continue
+    if is_sha1:
+        sha1_m = re.search(r"SHA-1 hash:\s*([0-9A-Fa-f]{40})", blk)
+        if sha1_m and sha1_m.group(1).upper() == identity.upper():
+            target_pem = pem_m.group(0)
+            break
+    else:
+        target_pem = pem_m.group(0)
+        break
+
+if not target_pem:
+    sys.exit(0)
+
+subj = subprocess.check_output(
+    ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
+    input=target_pem.encode(),
+    stderr=subprocess.DEVNULL,
+).decode("utf-8", "ignore")
+m = re.search(r"(?:^|,)OU=([^,\n]+)", subj)
+if m:
+    print(m.group(1).strip())
+PY
+}
+
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+SIGN_LABEL=""
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    SIGN_LABEL="ad-hoc (-)"
+  else
+    # 若显式传入证书名，尽量解析为唯一有效 SHA-1，避免同名过期证书触发 ambiguous 错误
+    if [[ ! "$SIGN_IDENTITY" =~ '^[0-9A-Fa-f]{40}$' ]]; then
+      RESOLVED="$(pick_valid_identity "^$(printf '%s' "$SIGN_IDENTITY" | sed 's/[][\.^$*+?(){}|/\\]/\\&/g')$")"
+      if [[ -n "$RESOLVED" ]]; then
+        SIGN_IDENTITY="${RESOLVED%%|*}"
+        SIGN_LABEL="${RESOLVED#*|}"
+      else
+        SIGN_LABEL="$SIGN_IDENTITY"
+      fi
+    else
+      RESOLVED="$(pick_valid_identity ".")"
+      SIGN_LABEL="$SIGN_IDENTITY"
+      # 尝试反查人类可读标签用于日志展示
+      LABEL_LOOKUP="$(
+        if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+          security find-identity -v -p codesigning "$CODESIGN_KEYCHAIN" 2>/dev/null || true
+        else
+          security find-identity -v -p codesigning 2>/dev/null || true
+        fi | awk -v sha="${SIGN_IDENTITY:u}" 'toupper($2)==sha { sub(/^[^"]*"/,""); sub(/"[^"]*$/,""); print; exit }'
+      )"
+      if [[ -n "$LABEL_LOOKUP" ]]; then
+        SIGN_LABEL="$LABEL_LOOKUP"
+      fi
+    fi
+  fi
+else
+  for pattern in \
+    '^Developer ID Application:' \
+    '^MiDisplay Dev$' \
+    '^MonitorSwitch Dev$' \
+    '^Apple Development:'; do
+    PICKED="$(pick_valid_identity "$pattern")"
+    if [[ -n "$PICKED" ]]; then
+      SIGN_IDENTITY="${PICKED%%|*}"
+      SIGN_LABEL="${PICKED#*|}"
+      break
+    fi
+  done
+  if [[ -z "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY="-"
+    SIGN_LABEL="ad-hoc (-)"
   fi
 fi
 
-# 先单独签名 Resources 内置的 Mach-O 可执行文件 adb，再整体签名应用包，确保 --deep --strict 严格通过
-if [ -f "$APP/Contents/Resources/adb" ]; then
-  codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/adb"
+# 1. 先单独签名 Resources 内置的 Mach-O 可执行文件 adb（禁止与主包 --deep + -r 混用）
+if [[ -f "$APP/Contents/Resources/adb" ]]; then
+  codesign --force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/adb"
 fi
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"
-echo "✅ 构建完成: $PWD/$APP（签名: $SIGN_IDENTITY）"
+
+# 2. 再签名主应用包：对 Apple Development 证书显式锚定 subject.OU，彻底不含 cdhash 且跨年度续期不掉权限
+APP_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" && "$SIGN_LABEL" == Apple\ Development:* ]]; then
+  CERT_OU="$(extract_cert_ou "$SIGN_IDENTITY")"
+  if [[ -n "$CERT_OU" ]]; then
+    APP_SIGN_ARGS+=(
+      -r="designated => identifier \"com.midisplay.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[subject.OU] = \"${CERT_OU}\""
+    )
+  fi
+elif [[ "$SIGN_IDENTITY" != "-" && "$SIGN_LABEL" == Developer\ ID\ Application:* ]]; then
+  APP_SIGN_ARGS+=(--options runtime --timestamp)
+fi
+
+codesign "${APP_SIGN_ARGS[@]}" "$APP"
+codesign --verify --deep --strict "$APP"
+
+DR_LINE="$(codesign -dr - "$APP" 2>&1 | grep -E '^(# )?designated =>' | head -n 1 || true)"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "⚠️ 本次回退使用 ad-hoc (-) 签名，macOS「设备控制和数据访问（辅助功能）」权限在更新后会失效。"
+  echo "   免费永久解决：运行 ./scripts/setup-signing.sh local-cert 创建 10 年本机签名证书。"
+else
+  echo "🔐 代码签名: $SIGN_LABEL (${SIGN_IDENTITY})"
+  if [[ -n "$DR_LINE" ]]; then
+    echo "   ${DR_LINE#\# }"
+  fi
+fi
+echo "✅ 构建完成: $PWD/$APP（版本: $VERSION，签名: $SIGN_LABEL）"

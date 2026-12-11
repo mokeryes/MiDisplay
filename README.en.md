@@ -82,7 +82,7 @@ On first launch, the onboarding wizard guides you through granting all three per
 
 ### 2. Download & Install
 
-1. Download the latest `MiDisplay-*-macOS.zip` from [Releases](https://github.com/mokeryes/MiDisplay/releases), unzip it, drag `MiDisplay.app` into **Applications**, and open it (`adb` and the companion APK are pre-bundled—no terminal tools needed; settings from older versions migrate automatically).
+1. Download the latest `MiDisplay-*-macOS.pkg` from [Releases](https://github.com/mokeryes/MiDisplay/releases) and double-click to install or upgrade in place (**no need to uninstall the previous version**—the installer gracefully quits any running instance, replaces the app, and relaunches automatically; a portable `MiDisplay-*-macOS.zip` is also provided with pre-bundled `adb` and companion APK). Future updates can also be applied with one click under **Settings → General & Shortcuts → Software Update**.
 2. If macOS blocks the first launch with an "unverified developer" or "damaged" warning, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom, or run `xattr -cr /Applications/MiDisplay.app` in Terminal to clear the quarantine attribute.
 
 <details>
@@ -137,7 +137,7 @@ to install and set up MiDisplay for me. My monitor's IP is <MONITOR IP>.
 - **Monitor IP is not discovered or connection times out?**
   Verify that **ADB debugging** is enabled on the monitor and both devices are on the same LAN (not a Guest Network or AP-isolated Wi-Fi). You can also enter the monitor's IP manually from its network settings.
 - **Keyboard brightness or volume keys don't work?**
-  Check that `MiDisplay` is enabled under **System Settings → Privacy & Security → Accessibility**. After upgrading the app binary, toggling the checkbox off and back on refreshes permission.
+  Check that `MiDisplay` is enabled under **System Settings → Privacy & Security → Accessibility** (renamed **设备控制和数据访问** in macOS 27 Simplified Chinese). If you upgraded from an older ad-hoc build to a stably signed release, remove and re-add `MiDisplay` once; subsequent updates signed with the same identity preserve permissions automatically.
 - **In a dual-monitor setup, hovering on the left screen controls the right monitor?**
   Click **`⇄ 互换对应`** (Swap Mapping) at the top-right of the **屏幕开关** section in the main panel to swap them immediately.
 - **On an Apple Silicon Mac with dual 4K monitors (`HDMI + DP` or `DP + DP`), one screen gets no signal?**

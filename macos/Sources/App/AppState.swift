@@ -115,10 +115,27 @@ final class AppState: ObservableObject {
         case idle
         case checking
         case upToDate(current: String)
-        case available(version: String, downloadURL: URL, releasePageURL: URL)
-        case failed(String)
+        case available(
+            version: String,
+            downloadURL: URL,
+            checksumURL: URL?,
+            assetName: String?,
+            releasePageURL: URL
+        )
+        case downloading(version: String, progress: Double)
+        case verifying(version: String)
+        case installing(version: String)
+        case failed(message: String, fallbackURL: URL?)
     }
     @Published var updateState: UpdateUIState = .idle
+    private var activeUpdateDownloader: AppUpdateDownloader?
+    private var lastAvailableUpdate: (
+        version: String,
+        downloadURL: URL,
+        checksumURL: URL?,
+        assetName: String?,
+        releasePageURL: URL
+    )?
 
     let bleManager = BleManager()
     let displayManager = SystemDisplayManager()
@@ -1053,8 +1070,17 @@ final class AppState: ObservableObject {
         updateState == .checking
     }
 
+    var isUpdateBusy: Bool {
+        switch updateState {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        default:
+            return false
+        }
+    }
+
     func checkForUpdates() {
-        guard updateState != .checking else { return }
+        guard !isUpdateBusy else { return }
         updateState = .checking
         let currentVersion = currentAppVersion
         Task { [weak self] in
@@ -1064,17 +1090,135 @@ final class AppState: ObservableObject {
             case .success(let result):
                 switch result {
                 case .upToDate(let current):
+                    self.lastAvailableUpdate = nil
                     self.updateState = .upToDate(current: current)
-                case .available(let version, let downloadURL, let releasePageURL):
+                case .available(let version, let downloadURL, let checksumURL, let assetName, let releasePageURL):
+                    self.lastAvailableUpdate = (version, downloadURL, checksumURL, assetName, releasePageURL)
                     self.updateState = .available(
                         version: version,
                         downloadURL: downloadURL,
+                        checksumURL: checksumURL,
+                        assetName: assetName,
                         releasePageURL: releasePageURL
                     )
                 }
             case .failure(let error):
-                self.updateState = .failed(error.errorDescription ?? error.localizedDescription)
+                self.updateState = .failed(
+                    message: error.errorDescription ?? error.localizedDescription,
+                    fallbackURL: UpdateChecker.fallbackReleasePageURL
+                )
             }
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard let target = lastAvailableUpdate else { return }
+        guard !isUpdateBusy else { return }
+
+        // 先校验是否允许原地覆盖，避免白下几十 MB 后才报错
+        if case .ineligible(let reason) = AppUpdater.evaluateInstallEligibility() {
+            updateState = .failed(message: reason, fallbackURL: target.downloadURL)
+            return
+        }
+
+        let downloader = AppUpdateDownloader()
+        activeUpdateDownloader = downloader
+        updateState = .downloading(version: target.version, progress: 0)
+
+        Task { [weak self] in
+            do {
+                let prepared = try await downloader.downloadAndPrepare(
+                    version: target.version,
+                    downloadURL: target.downloadURL,
+                    checksumURL: target.checksumURL,
+                    assetName: target.assetName,
+                    onProgress: { progress in
+                        Task { @MainActor [weak self] in
+                            guard let self, case .downloading(let v, _) = self.updateState else { return }
+                            self.updateState = .downloading(version: v, progress: progress)
+                        }
+                    },
+                    onPhaseVerify: {
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.updateState = .verifying(version: target.version)
+                        }
+                    }
+                )
+
+                guard let self else { return }
+                self.activeUpdateDownloader = nil
+
+                // 若检测到从稳定签名退化为临时签名或切换证书，先弹窗确认防止意外丢权限
+                if case .warning(let reason) = prepared.signatureAssessment {
+                    let confirm = NSAlert()
+                    confirm.alertStyle = .warning
+                    confirm.messageText = "新版代码签名与当前版本不一致"
+                    confirm.informativeText = reason
+                    confirm.addButton(withTitle: "继续更新")
+                    confirm.addButton(withTitle: "取消")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if confirm.runModal() != .alertFirstButtonReturn {
+                        try? FileManager.default.removeItem(at: prepared.workDirURL)
+                        self.updateState = .available(
+                            version: target.version,
+                            downloadURL: target.downloadURL,
+                            checksumURL: target.checksumURL,
+                            assetName: target.assetName,
+                            releasePageURL: target.releasePageURL
+                        )
+                        return
+                    }
+                }
+
+                self.updateState = .installing(version: target.version)
+                try AppUpdater.launchInstallerHelper(for: prepared)
+
+                // 给 UI 一帧刷新时间后优雅退出，确保 applicationWillTerminate 正常恢复软关闭屏幕
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    NSApp.terminate(nil)
+                }
+            } catch let updateError as AppUpdateError {
+                guard let self else { return }
+                self.activeUpdateDownloader = nil
+                if updateError == .cancelled {
+                    self.updateState = .available(
+                        version: target.version,
+                        downloadURL: target.downloadURL,
+                        checksumURL: target.checksumURL,
+                        assetName: target.assetName,
+                        releasePageURL: target.releasePageURL
+                    )
+                } else {
+                    self.updateState = .failed(
+                        message: updateError.errorDescription ?? "更新安装失败",
+                        fallbackURL: target.downloadURL
+                    )
+                }
+            } catch {
+                guard let self else { return }
+                self.activeUpdateDownloader = nil
+                self.updateState = .failed(
+                    message: error.localizedDescription,
+                    fallbackURL: target.downloadURL
+                )
+            }
+        }
+    }
+
+    func cancelUpdateDownload() {
+        activeUpdateDownloader?.cancel()
+        activeUpdateDownloader = nil
+        if let target = lastAvailableUpdate {
+            updateState = .available(
+                version: target.version,
+                downloadURL: target.downloadURL,
+                checksumURL: target.checksumURL,
+                assetName: target.assetName,
+                releasePageURL: target.releasePageURL
+            )
+        } else {
+            updateState = .idle
         }
     }
 

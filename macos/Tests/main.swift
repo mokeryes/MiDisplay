@@ -867,6 +867,7 @@ runBrightnessScreenOffTests()
 runScreenSettingsTests()
 runTopologyRebuildTests()
 runMenuBarPanelTests()
+runAppUpdaterTests()
 
 print("")
 if failedTests == 0 {

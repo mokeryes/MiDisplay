@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 构建并安装 MiDisplay.app 到 /Applications（自动清理旧版 MonitorSwitch.app），然后启动
+# 构建并免卸载原子覆盖安装 MiDisplay.app 到 /Applications（保留配置与稳定签名权限），然后启动
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -11,13 +11,54 @@ LEGACY_DEST="/Applications/MonitorSwitch.app"
 # 始终重新构建，避免 build/ 里残留旧产物时跳过更新
 ./build.sh
 
-pkill -x MiDisplay 2>/dev/null || true
-pkill -x MonitorSwitch 2>/dev/null || true
-sleep 1
+# 优雅通知正在运行的实例退出（触发 applicationWillTerminate 恢复软关闭显示器）
+pkill -TERM -x MiDisplay 2>/dev/null || true
+pkill -TERM -x MonitorSwitch 2>/dev/null || true
 
-# 清理旧品牌应用并覆盖安装新版本（已运行实例先退场，避免两份同时挂菜单栏）
-rm -rf "$LEGACY_DEST" "$DEST"
-ditto "$SRC" "$DEST"
+# 轮询等待旧进程真正退出（最长 5 秒）
+for _ in {1..25}; do
+  if ! pgrep -x MiDisplay >/dev/null 2>&1 && ! pgrep -x MonitorSwitch >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# 若超时仍未退出则补发一次 SIGKILL 避免文件占用
+if pgrep -x MiDisplay >/dev/null 2>&1; then
+  pkill -KILL -x MiDisplay 2>/dev/null || true
+  sleep 0.2
+fi
+
+# 同卷暂存 + 原子替换（失败自动回滚，无需用户先卸载旧软件）
+STAGING="/Applications/.MiDisplay.app.staging.$$"
+BACKUP="/Applications/.MiDisplay.app.backup.$$"
+cleanup() {
+  rm -rf "$STAGING"
+}
+trap cleanup EXIT
+
+rm -rf "$STAGING" "$BACKUP"
+ditto "$SRC" "$STAGING"
+xattr -dr com.apple.quarantine "$STAGING" 2>/dev/null || true
+
+if [[ -e "$DEST" ]]; then
+  mv "$DEST" "$BACKUP"
+fi
+
+if mv "$STAGING" "$DEST"; then
+  rm -rf "$BACKUP" "$LEGACY_DEST"
+else
+  echo "❌ 覆盖安装失败，正在自动回滚旧版本…" >&2
+  if [[ -e "$BACKUP" ]]; then
+    mv "$BACKUP" "$DEST"
+  fi
+  exit 1
+fi
 
 open "$DEST"
-echo "✅ 已安装并启动: $DEST"
+
+if codesign -dr - "$DEST" 2>&1 | grep -Fq 'cdhash'; then
+  echo "⚠️ 已覆盖安装并启动: $DEST（当前为 ad-hoc 签名；运行 ./scripts/setup-signing.sh local-cert 后可永久免重授权）"
+else
+  echo "✅ 已免卸载覆盖安装并启动: $DEST（稳定签名，macOS 系统权限将自动保留）"
+fi

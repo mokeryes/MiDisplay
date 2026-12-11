@@ -144,7 +144,7 @@ struct OnboardingView: View {
                                 permissionRow(
                                     systemImage: "command",
                                     title: "辅助功能",
-                                    caption: "接管键盘亮度与音量全局快捷键",
+                                    caption: "接管亮度与音量键（macOS 27 为设备控制和数据访问）",
                                     isGranted: snapshot.accessibility,
                                     palette: p
                                 ) {

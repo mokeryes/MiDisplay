@@ -141,6 +141,52 @@ jobs:
           test -x "$RUNNER_TEMP/platform-tools/adb"
           echo "BUNDLED_ADB_PATH=$RUNNER_TEMP/platform-tools/adb" >> "$GITHUB_ENV"
 
+      # 可选：导入免费 Apple Development（或 Developer ID）证书，使发布包获得不含 cdhash 的稳定签名，升级不丢权限
+      - name: Import macOS signing certificate (if configured)
+        shell: bash
+        env:
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "$MACOS_SIGN_P12_BASE64" || -z "$MACOS_SIGN_P12_PASSWORD" ]]; then
+            echo "::warning::未配置 MACOS_SIGN_P12_BASE64 / MACOS_SIGN_P12_PASSWORD，本次将回退为 ad-hoc 签名（用户更新后可能需重新授权辅助功能）。运行 ./scripts/setup-signing.sh export-ci 可免费配置。"
+            echo "CODESIGN_HAS_CERT=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          KEYCHAIN="$RUNNER_TEMP/midisplay-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="$RUNNER_TEMP/macos-sign.p12"
+          WWDR_PATH="$RUNNER_TEMP/AppleWWDRCAG3.cer"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc//\"/}"
+            kc="${kc## }"
+            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN" "${EXISTING_KEYCHAINS[@]}"
+
+          # 导入 Apple WWDR G3 中间证书，确保 Apple Development 证书链完整可信
+          curl -fsSL --retry 3 "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o "$WWDR_PATH"
+          security import "$WWDR_PATH" -k "$KEYCHAIN" -A >/dev/null 2>&1 || true
+
+          printf '%s' "$MACOS_SIGN_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN" -P "$MACOS_SIGN_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security -A
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+          rm -f "$P12_PATH"
+
+          echo "CODESIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "CODESIGN_HAS_CERT=1" >> "$GITHUB_ENV"
+          if [[ -n "$MACOS_SIGN_IDENTITY" ]]; then
+            echo "CODESIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
+          fi
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
       - name: Build MiDisplay.app
         run: ./build.sh
 
@@ -148,6 +194,14 @@ jobs:
         shell: bash
         run: |
           codesign --verify --deep --strict "build/MiDisplay.app"
+          if [[ "${CODESIGN_HAS_CERT:-0}" == "1" ]]; then
+            DR_OUT="$(codesign -dr - "build/MiDisplay.app" 2>&1)"
+            echo "$DR_OUT"
+            if grep -Fq "cdhash" <<< "$DR_OUT"; then
+              echo "::error::已配置签名证书但 Designated Requirement 仍退化为 cdhash，请检查证书是否有效。" >&2
+              exit 1
+            fi
+          fi
           cmp "build/MiDisplay.app/Contents/Resources/MiDisplayBLE.apk" "MiDisplayBLE-${VERSION}.apk"
           test -x "build/MiDisplay.app/Contents/Resources/adb"
           test ! -L "build/MiDisplay.app/Contents/Resources/adb"
@@ -164,11 +218,21 @@ jobs:
           test -s "build/MiDisplay.app/Contents/Resources/VolDirectTool.jar"
           test -s "build/MiDisplay.app/Contents/Resources/HpdDirectTool.jar"
 
-      - name: Package ZIP and checksum
+      - name: Package ZIP, PKG installer, and checksum
         run: |
           ditto -c -k --keepParent "build/MiDisplay.app" "MiDisplay-${VERSION}-macOS.zip"
-          shasum -a 256 "MiDisplay-${VERSION}-macOS.zip" > "MiDisplay-${VERSION}-macOS-SHA256SUMS.txt"
+          ./scripts/package-pkg.sh "build/MiDisplay.app" "MiDisplay-${VERSION}-macOS.pkg"
+          shasum -a 256 "MiDisplay-${VERSION}-macOS.zip" "MiDisplay-${VERSION}-macOS.pkg" > "MiDisplay-${VERSION}-macOS-SHA256SUMS.txt"
           shasum -a 256 -c "MiDisplay-${VERSION}-macOS-SHA256SUMS.txt"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${CODESIGN_KEYCHAIN:-}" && -f "$CODESIGN_KEYCHAIN" ]]; then
+            security delete-keychain "$CODESIGN_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/macos-sign.p12" "$RUNNER_TEMP/AppleWWDRCAG3.cer"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -178,6 +242,7 @@ jobs:
           append_body: ${{ startsWith(env.RELEASE_TAG, 'v') }}
           files: |
             MiDisplay-*-macOS.zip
+            MiDisplay-*-macOS.pkg
             MiDisplay-*-macOS-SHA256SUMS.txt
             MiDisplayBLE-*.apk
             MiDisplayBLE-*-SHA256SUMS.txt
@@ -187,8 +252,8 @@ jobs:
             ## 快速开始（macOS · 蓝牙模式）
 
             1. 用显示器遥控器进入 **设置 → 关于**，连按 **产品型号** 5～7 次开启开发者模式，再进入 **设置 → 账号与安全** 打开 **ADB 调试**（确保显示器与 Mac 在同一局域网）。
-            2. 下载 `MiDisplay-${{ env.VERSION }}-macOS.zip`，解压后把 `MiDisplay.app` 拖入「应用程序」并打开（应用已内置 `adb` 与显示器端 APK，无需使用终端安装命令行工具，开箱即用）。
-            3. 首次打开会先弹出 **「系统权限」引导**，完成 **本地网络、蓝牙、辅助功能** 全部 3 项授权后点击 **「进入显示器设置」**。在左侧屏幕列表选择外接显示器（软件会自动关联扫描到的显示器 IP；多屏若对应反了可直接拖动屏幕上的 IP 胶囊调整），先启用并验证 **「无线 ADB」**（显示器弹窗选「始终允许」），再点击下方 **「蓝牙（BLE）」开关 →「通过 ADB 一键配置（推荐）」**，即可自动完成蓝牙服务部署与配对。
+            2. **免卸载安装 / 升级**：直接双击 `MiDisplay-${{ env.VERSION }}-macOS.pkg` 覆盖安装（自动退出运行中的旧版并重启新版，无需先卸载）；或下载 `MiDisplay-${{ env.VERSION }}-macOS.zip` 解压拖入「应用程序」。已安装旧版也可直接在软件 **「设置 → 通用与快捷键 → 软件更新」** 中一键原地升级。
+            3. 首次打开会先弹出 **「系统权限」引导**，完成 **本地网络、蓝牙、辅助功能（macOS 27 为「设备控制和数据访问」）** 全部 3 项授权后点击 **「进入显示器设置」**。在左侧屏幕列表选择外接显示器（软件会自动关联扫描到的显示器 IP；多屏若对应反了可直接拖动屏幕上的 IP 胶囊调整），先启用并验证 **「无线 ADB」**（显示器弹窗选「始终允许」），再点击下方 **「蓝牙（BLE）」开关 →「通过 ADB 一键配置（推荐）」**，即可自动完成蓝牙服务部署与配对。
 
             配对完成后，即使关闭无线 ADB 或断开显示器 Wi-Fi，蓝牙通道仍可独立保持开启使用。
 
@@ -196,7 +261,8 @@ jobs:
 
             ## 文件说明
 
-            - `MiDisplay-${{ env.VERSION }}-macOS.zip`：macOS 应用（macOS 13 及以上，Apple Silicon 与 Intel 通用），已内置 `adb` 与显示器端 APK，开箱即用。
+            - `MiDisplay-${{ env.VERSION }}-macOS.pkg`：macOS 免卸载覆盖安装程序（自动退出旧版、覆盖 `/Applications/MiDisplay.app` 并重启，推荐手动安装/升级使用）。
+            - `MiDisplay-${{ env.VERSION }}-macOS.zip`：macOS 便携应用包（macOS 13 及以上，Apple Silicon 与 Intel 通用，供应用内一键更新或手动拖放使用），已内置 `adb` 与显示器端 APK，开箱即用。
             - `MiDisplayBLE-${{ env.VERSION }}.apk`：显示器端蓝牙服务（包名保持 `com.monitorswitch.ble`，支持旧版直接无损覆盖升级），仅在不使用 ADB、改用 U 盘手动安装时需要。
             - `*-SHA256SUMS.txt`：校验文件。
 

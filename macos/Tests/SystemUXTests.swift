@@ -162,6 +162,8 @@ func runSystemUXTests() {
             .available(
                 version: "1.4.1",
                 downloadURL: URL(string: "https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases/download/macos-v1.4.1/MonitorSwitch-1.4.1-macOS.zip")!,
+                checksumURL: nil,
+                assetName: "MonitorSwitch-1.4.1-macOS.zip",
                 releasePageURL: URL(string: "https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases/tag/macos-v1.4.1")!
             )
         )
@@ -271,11 +273,13 @@ func runSystemUXTests() {
             .available(
                 version: "1.6.0",
                 downloadURL: URL(string: "https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases/download/v1.6.0/MonitorSwitch-1.6.0-macOS.zip")!,
+                checksumURL: nil,
+                assetName: "MonitorSwitch-1.6.0-macOS.zip",
                 releasePageURL: URL(string: "https://github.com/mokeryes/redmi-g-pro-27u-monitorswitch/releases/tag/v1.6.0")!
             )
         )
 
-        // 新品牌 MiDisplay-2.0.0-macOS.zip 资产精准识别
+        // 新品牌 MiDisplay-2.0.0-macOS.zip 及 SHA256SUMS.txt 资产精准识别
         let midisplayJson = """
         [
           {
@@ -293,6 +297,10 @@ func runSystemUXTests() {
                 "browser_download_url": "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-macOS.zip"
               },
               {
+                "name": "MiDisplay-2.0.0-macOS-SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-macOS-SHA256SUMS.txt"
+              },
+              {
                 "name": "MiDisplayBLE-2.0.0.apk",
                 "browser_download_url": "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplayBLE-2.0.0.apk"
               }
@@ -306,6 +314,8 @@ func runSystemUXTests() {
             .available(
                 version: "2.0.0",
                 downloadURL: URL(string: "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-macOS.zip")!,
+                checksumURL: URL(string: "https://github.com/mokeryes/MiDisplay/releases/download/v2.0.0/MiDisplay-2.0.0-macOS-SHA256SUMS.txt")!,
+                assetName: "MiDisplay-2.0.0-macOS.zip",
                 releasePageURL: URL(string: "https://github.com/mokeryes/MiDisplay/releases/tag/v2.0.0")!
             )
         )

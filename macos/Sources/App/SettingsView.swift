@@ -2181,7 +2181,9 @@ struct SettingsView: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 Label(
-                    state.accessibilityGranted ? "事件拦截未生效，请重新检测或重新勾选辅助功能权限。" : "需要授予「辅助功能」权限才能接管键盘亮度键与音量键。",
+                    state.accessibilityGranted
+                        ? "事件拦截未生效，请重新检测或在「辅助功能 / 设备控制和数据访问」中重新勾选。"
+                        : "需要授予「辅助功能」（macOS 27 为「设备控制和数据访问」）权限才能接管键盘亮度键与音量键。",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.system(size: 12))
@@ -2528,7 +2530,7 @@ struct SettingsView: View {
                                 state.checkForUpdates()
                             }
                             .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
-                            .disabled(state.isCheckingForUpdates)
+                            .disabled(state.isUpdateBusy)
                         }
                     }
 
@@ -2550,14 +2552,14 @@ struct SettingsView: View {
                             StatusPill(text: "已是最新版本（v\(current)）", isOnline: true)
                         }
 
-                    case .available(let version, let downloadURL, let releasePageURL):
+                    case .available(let version, _, _, _, let releasePageURL):
                         AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
                             HStack(alignment: .center, spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("发现新版本 v\(version)")
                                         .font(.system(size: 14, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(p.ink)
-                                    Text("下载解压后拖入「应用程序」替换即可保留现有配置升级")
+                                    Text("无需卸载旧版，点击即可自动下载、校验并覆盖重启")
                                         .font(.system(size: 12))
                                         .foregroundStyle(p.titanium)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -2566,13 +2568,13 @@ struct SettingsView: View {
                                 Spacer(minLength: 8)
 
                                 HStack(spacing: 8) {
-                                    Button("查看更新日志") {
+                                    Button("更新日志") {
                                         NSWorkspace.shared.open(releasePageURL)
                                     }
                                     .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
 
-                                    Button("下载 v\(version)") {
-                                        NSWorkspace.shared.open(downloadURL)
+                                    Button("一键更新 v\(version)") {
+                                        state.installAvailableUpdate()
                                     }
                                     .buttonStyle(InkCapsuleButtonStyle(prominent: downloadIsProminent, height: 28))
                                 }
@@ -2583,16 +2585,91 @@ struct SettingsView: View {
                                 .strokeBorder(p.hairline, lineWidth: 0.5)
                         }
 
-                    case .failed(let message):
+                    case .downloading(let version, let progress):
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .center, spacing: 10) {
+                                    Text("正在下载 v\(version)")
+                                        .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(p.ink)
+                                    Spacer(minLength: 8)
+                                    Text("\(Int((progress * 100).rounded()))%")
+                                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(p.titanium)
+                                    Button("取消") {
+                                        state.cancelUpdateDownload()
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                                }
+
+                                GeometryReader { proxy in
+                                    ZStack(alignment: .leading) {
+                                        Capsule(style: .continuous)
+                                            .fill(p.hairline)
+                                        Capsule(style: .continuous)
+                                            .fill(p.ink)
+                                            .frame(width: max(6, proxy.size.width * CGFloat(progress)))
+                                    }
+                                }
+                                .frame(height: 5)
+                            }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
+
+                    case .verifying(let version):
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在校验 v\(version) 签名与完整性…")
+                                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(p.ink)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
+
+                    case .installing(let version):
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在覆盖安装 v\(version) 并重启应用…")
+                                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(p.ink)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
+
+                    case .failed(let message, let fallbackURL):
                         Rectangle()
                             .fill(p.hairline)
                             .frame(height: 0.5)
                             .padding(.leading, 44)
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(p.ember)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.leading, 44)
+                        HStack(alignment: .center, spacing: 10) {
+                            Label(message, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.ember)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            if let fallbackURL {
+                                Button("手动下载") {
+                                    NSWorkspace.shared.open(fallbackURL)
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                            }
+                        }
+                        .padding(.leading, 44)
                     }
                 }
             }

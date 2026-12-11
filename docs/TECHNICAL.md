@@ -59,8 +59,8 @@ adb -s <显示器IP>:5555 uninstall com.monitorswitch.ble
 
 ### 7. 键盘亮度键或音量键不生效（macOS）
 
-- 进入 **系统设置 → 隐私与安全性 → 辅助功能**，允许 `MiDisplay`，然后在软件的「设置 → 通用与快捷键」中点击「重新检测」。
-- 如果你从源码重新编译覆盖安装了应用且未配置固定开发证书，macOS 会视其为新二进制，需在辅助功能列表中先移除旧条目（或关闭再重新打开开关）后重新授权。
+- 进入 **系统设置 → 隐私与安全性 → 辅助功能**（macOS 27 中文系统对应 **「设备控制和数据访问」**），允许 `MiDisplay`，然后在软件的「设置 → 通用与快捷键」中点击「重新检测」。
+- 如果你从早期未签名的 ad-hoc 版本首次切换到稳定证书签名版本，需在列表中删旧重加授权最后一次；之后使用同一签名证书（本机 `Apple Development` / `MiDisplay Dev` 或 CI 稳定签名）更新时，macOS TCC 权限会自动保留，无需再次授权。
 - 注意默认策略：鼠标指针位于 MacBook 内置屏上，或按住 `⌥ Option`（Windows 为 `Alt`）按键时，应用会自动放行给系统调节电脑自身的亮度/音量。
 
 ### 8. 屏幕被软件关闭后如何恢复（macOS）
@@ -227,12 +227,19 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
 ### macOS 构建与本地安装
 
 ```bash
-./test.sh           # 运行 macOS Core 单元测试
-./build.sh          # 编译通用二进制 build/MiDisplay.app（若存在 android/build/MiDisplayBLE.apk 会自动打入包内）
-./install.sh        # 编译并复制至 /Applications 后启动（自动清理旧版 MonitorSwitch.app）
+./test.sh                        # 运行 macOS Core 单元测试
+./build.sh                       # 编译通用二进制 build/MiDisplay.app 并自动选用稳定签名证书
+./install.sh                     # 编译、优雅退出旧实例、免卸载原子覆盖安装至 /Applications 并启动
+./scripts/package-pkg.sh         # 将 build/MiDisplay.app 打包为免卸载覆盖安装程序 .pkg
 ```
 
-> 本地开发提示：在「钥匙串访问」中创建名为 `MiDisplay Dev`（亦兼容旧名 `MonitorSwitch Dev`）的本地自签名代码签名证书后，`build.sh` 会自动用其签名，避免每次重新编译后都要重新勾选 macOS 辅助功能权限。
+> **零成本（$0）免重授权签名说明**：
+> - `build.sh` 会自动按优先级探测本机有效签名证书：`CODESIGN_IDENTITY` > `Developer ID Application` > `MiDisplay Dev` > 本机最新有效 `Apple Development` 证书（按 SHA-1 精确匹配，并对 `Apple Development` 写入锚定 `subject.OU` 的稳定 Designated Requirement，不含 `cdhash`）。
+> - 若本机尚无代码签名证书，或希望创建一个 **10 年免续期** 的本地自签名证书，直接运行：
+>   `./scripts/setup-signing.sh local-cert`
+> - 若希望 **GitHub Releases 发布包** 同样免费获得跨版本保留 TCC 授权的稳定签名，运行：
+>   `./scripts/setup-signing.sh export-ci`
+>   按提示将本机免费 `Apple Development` 证书写入仓库 Secrets（`MACOS_SIGN_P12_BASE64`、`MACOS_SIGN_P12_PASSWORD`、`MACOS_SIGN_IDENTITY`）即可。
 
 ### 显示器端蓝牙 APK 构建与命令行部署
 
