@@ -1692,20 +1692,12 @@ final class MonitorController: ObservableObject, Identifiable {
         return true
     }
 
-    /// 拓扑重建专用切源：兼容刚用遥控器唤醒停留在电视主页（`com.mitv.tvhome`）且 `last.source` 仍等于目标端口的场景
+    /// 拓扑重建专用切源：蓝牙优先（零断连拉回前台），蓝牙离线或失败时再回退无线 ADB
     func switchSourceForTopology(_ sourceId: Int) async -> Bool {
         guard SourceItem.all.contains(where: { $0.id == sourceId }) else { return false }
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
-
-        // 若无线 ADB 已在线，直接通过 force-stop + ExternalSourceActivity 强拉出电视主页
-        if profile.hasAdb, adbHealth.online, let address = profile.adb.normalizedAddress {
-            if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
-                currentSource = sourceId
-                return true
-            }
-        }
 
         if bluetoothHealth.online || bluetoothStatus == .ready {
             let response = await sendBleRawAsync(.source(sourceId))
@@ -1714,15 +1706,11 @@ final class MonitorController: ObservableObject, Identifiable {
                     bluetoothError = nil
                 }
                 currentSource = response?.source ?? sourceId
-                // 若同时配置了无线 ADB 且本地 adb 守护进程已保持连接（毫秒级判断，绝不阻塞），补发一次强拉确保离开电视主页
-                if profile.hasAdb, let address = profile.adb.normalizedAddress {
-                    _ = await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: false)
-                }
                 return true
             }
         }
 
-        // 仅无线 ADB 在线或蓝牙切源失败时的完整无线 ADB 兜底
+        // 仅当蓝牙未在线或蓝牙返回失败时，回退无线 ADB 切源
         if profile.hasAdb, let address = profile.adb.normalizedAddress {
             if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
                 currentSource = sourceId
@@ -1769,7 +1757,11 @@ final class MonitorController: ObservableObject, Identifiable {
                     latencyMs = max(1, elapsed)
                 }
 
-                _ = Adb.shell("am force-stop com.xiaomi.mitv.tvplayer", address: address)
+                let rawLast = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if Int(rawLast ?? "") != sourceId {
+                    _ = Adb.shell("am force-stop com.xiaomi.mitv.tvplayer", address: address)
+                }
                 _ = Adb.shell(
                     "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
                         + "-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
