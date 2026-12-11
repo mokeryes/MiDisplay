@@ -146,6 +146,16 @@ struct SettingsView: View {
         SettingsPane(rawValue: savedPaneRaw) ?? .monitors
     }
 
+    private var activePaneBinding: Binding<SettingsPane> {
+        Binding(
+            get: { activePane },
+            set: { pane in
+                savedPaneRaw = pane.rawValue
+                onPaneChange(pane)
+            }
+        )
+    }
+
     private var externalSystemDisplays: [SystemDisplayInfo] {
         state.systemDisplays.filter { !$0.isBuiltin }
     }
@@ -166,24 +176,22 @@ struct SettingsView: View {
 
     var body: some View {
         ZStack {
-            AirBackdrop()
+            AirBackdrop(showAmbientGlow: false, ignoresSafeArea: true)
 
-            VStack(spacing: 16) {
-                topHeaderBar
-                    .padding(.top, 30)
-                    .padding(.horizontal, 20)
-
-                Group {
-                    switch activePane {
-                    case .monitors:
-                        monitorsPaneView
-                    case .general:
-                        generalPaneView
-                    }
+            Group {
+                switch activePane {
+                case .monitors:
+                    monitorsPaneView
+                case .general:
+                    generalPaneView
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                topHeaderBar
             }
         }
+        .tint(palette.ink)
         .frame(width: 780, height: 590)
         .onAppear {
             onPaneChange(activePane)
@@ -210,52 +218,64 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 顶部极简标题栏（无多余眉标）
+    // MARK: - 顶部悬浮玻璃标题栏（透明底、无硬分割线，内容层在其下方贯通滚动）
 
     private var topHeaderBar: some View {
         let p = palette
-        return HStack(alignment: .center, spacing: 14) {
+        return HStack(alignment: .center, spacing: 12) {
             Text(activePane == .monitors ? "显示器设置" : "通用与快捷键")
                 .font(.system(size: 22, weight: .bold))
                 .foregroundStyle(p.ink)
 
-            Spacer()
+            Spacer(minLength: 12)
 
-            HStack(spacing: 4) {
-                ForEach(SettingsPane.allCases) { pane in
-                    let selected = activePane == pane
-                    Button {
-                        savedPaneRaw = pane.rawValue
-                        onPaneChange(pane)
-                    } label: {
-                        Text(pane.title)
-                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
-                            .padding(.horizontal, 15)
-                            .frame(height: 30)
-                            .background {
-                                if selected {
-                                    Capsule().fill(p.inkCapsuleFill)
-                                }
-                            }
-                            .contentShape(Capsule())
+            GlassSegmentedCapsule(
+                selection: activePaneBinding,
+                options: SettingsPane.allCases,
+                height: 36
+            ) { pane in
+                pane.title
+            }
+            .frame(width: 244)
+
+            GlassControlGroup(spacing: 8) {
+                if activePane == .monitors {
+                    GlassCircleButton(
+                        systemImage: "arrow.clockwise",
+                        label: state.isScanningLan ? "正在扫描局域网设备" : "刷新屏幕与扫描 IP",
+                        size: 36,
+                        isActive: state.isScanningLan
+                    ) {
+                        guard !state.isScanningLan else { return }
+                        reconcileDiscoveredIpsIntoDrafts()
+                        state.refreshSystemDisplays()
+                        state.refreshAdbDevices()
+                        state.scanLanForAdbMonitors()
                     }
-                    .buttonStyle(.plain)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
+                } else {
+                    GlassCircleButton(
+                        systemImage: "arrow.down.circle",
+                        label: state.isCheckingForUpdates ? "正在检查更新" : "检查更新",
+                        size: 36,
+                        isActive: state.isCheckingForUpdates
+                    ) {
+                        guard !state.isCheckingForUpdates else { return }
+                        state.checkForUpdates()
+                    }
+                }
+
+                GlassCircleButton(
+                    systemImage: "checkmark.shield",
+                    label: "系统权限引导",
+                    size: 36
+                ) {
+                    state.openOnboarding()
                 }
             }
-            .padding(4)
-            .background {
-                Capsule().fill(p.glassFill)
-            }
-            .overlay {
-                Capsule().strokeBorder(p.glassBorder, lineWidth: 0.85)
-            }
-            .overlay {
-                Capsule().strokeBorder(p.glassOuterStroke, lineWidth: 0.5)
-            }
-            .shadow(color: p.cardShadow, radius: 10, x: 0, y: 3)
         }
+        .padding(.top, 28)
+        .padding(.bottom, 12)
+        .padding(.horizontal, 20)
     }
 
     // MARK: - 页签 1：屏幕中心化显示器设置
@@ -264,22 +284,24 @@ struct SettingsView: View {
         HStack(alignment: .top, spacing: 14) {
             screenSidebarCard
                 .frame(width: 272)
+                .padding(.bottom, 20)
 
             ScrollView(showsIndicators: false) {
-                if let display = selectedExternalDisplay {
-                    detailStack(for: display)
-                        .padding(.bottom, 6)
-                } else if let offline = selectedOfflineController {
-                    offlineMonitorDetailStack(for: offline)
-                        .padding(.bottom, 6)
-                } else {
-                    noExternalDisplayCard
+                Group {
+                    if let display = selectedExternalDisplay {
+                        detailStack(for: display)
+                    } else if let offline = selectedOfflineController {
+                        offlineMonitorDetailStack(for: offline)
+                    } else {
+                        noExternalDisplayCard
+                    }
                 }
+                .padding(.bottom, 20)
             }
+            .softTopScrollEdge()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal, 20)
-        .padding(.bottom, 20)
     }
 
     // MARK: - 左栏：「屏幕」列表 + 可拖拽 IP + 条件显示「待分配 IP」
@@ -287,14 +309,18 @@ struct SettingsView: View {
     private var screenSidebarCard: some View {
         let p = palette
         let offlineMonitors = state.offlineControllers
-        return AirCard(padding: 16) {
+        let externalCount = externalSystemDisplays.count
+        return AirCard {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center) {
-                    Text("屏幕")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(p.ink)
+                HStack(alignment: .center, spacing: 8) {
+                    AirSectionHeader(
+                        title: "屏幕",
+                        subtitle: externalCount > 0 ? "\(externalCount) 台外接" : nil,
+                        size: 16
+                    )
+                    .monospacedDigit()
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     Button(state.isScanningLan ? "扫描中…" : "扫描 IP") {
                         reconcileDiscoveredIpsIntoDrafts()
@@ -327,6 +353,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .softTopScrollEdge()
 
                 if !unassignedIps.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -343,7 +370,7 @@ struct SettingsView: View {
                             ForEach(unassignedIps, id: \.self) { ip in
                                 ScreenIpPillView(
                                     ip: ip,
-                                    isFailed: false,
+                                    state: .neutral,
                                     onUnlink: nil
                                 )
                                 .onDrag {
@@ -380,7 +407,7 @@ struct SettingsView: View {
 
             HStack(spacing: 6) {
                 Text(display.name)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -393,14 +420,14 @@ struct SettingsView: View {
             Spacer(minLength: 4)
 
             Text("不可设置")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.titanium)
                 .fixedSize()
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
                 .strokeBorder(
                     p.titanium2.opacity(0.42),
                     style: StrokeStyle(lineWidth: 1, dash: [4, 3])
@@ -419,8 +446,9 @@ struct SettingsView: View {
         let title = resolvedRowTitle(for: display, draft: draft, controller: controller)
         let ipText = draft.adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
         let isBlePaired = draft.blePaired || (controller?.profile.bluetooth.hasPairedCredentials == true)
+        let isAdbConnected = draft.adbEnabled && (draft.adbState == .connected || controller?.adbHealth.online == true)
         let isFailed = draft.adbState == .failed || (!draft.adbEnabled && !isBlePaired)
-        let dropAccent = colorScheme == .dark ? Color(hex: 0x3F9EFF) : Color(hex: 0x0066FF)
+        let ipPillState: ScreenIpPillView.PillState = isFailed ? .failed : (isAdbConnected ? .connected : .neutral)
 
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 10) {
@@ -446,7 +474,7 @@ struct SettingsView: View {
 
                 HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(p.ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -462,7 +490,7 @@ struct SettingsView: View {
             if !ipText.isEmpty {
                 ScreenIpPillView(
                     ip: ipText,
-                    isFailed: isFailed,
+                    state: ipPillState,
                     onUnlink: {
                         handleUnbindIp(for: display)
                     }
@@ -473,27 +501,27 @@ struct SettingsView: View {
                 .help("拖动可与其他外接屏互换或转移 IP")
             }
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .background {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
                 .fill(
                     isDropTargeted
-                        ? dropAccent.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                        ? p.ink.opacity(colorScheme == .dark ? 0.14 : 0.08)
                         : (isSelected ? p.surface : p.tile)
                 )
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
                 .strokeBorder(
                     isDropTargeted
-                        ? dropAccent
+                        ? p.ink
                         : (isSelected ? p.inkCapsuleFill : Color.clear),
-                    lineWidth: 1.5
+                    lineWidth: isDropTargeted ? 1.5 : 1.25
                 )
         }
         .shadow(color: isSelected ? p.cardShadow : .clear, radius: 10, x: 0, y: 4)
-        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
         .onTapGesture {
             selection = .display(display.id)
             showBleMenu = false
@@ -545,7 +573,7 @@ struct SettingsView: View {
             .frame(width: 32, height: 32)
 
             Text(title)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(p.ink)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -553,23 +581,23 @@ struct SettingsView: View {
             Spacer(minLength: 4)
 
             Text("离线")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.titanium)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(p.surface, in: Capsule())
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .background {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
                 .fill(isSelected ? p.surface : p.tile.opacity(0.75))
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(isSelected ? p.inkCapsuleFill : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                .strokeBorder(isSelected ? p.inkCapsuleFill : Color.clear, lineWidth: 1.25)
         }
-        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
         .onTapGesture {
             selection = .offlineMonitor(controller.id)
             showBleMenu = false
@@ -578,9 +606,9 @@ struct SettingsView: View {
 
     private func mainDisplayBadge(_ p: DS.Palette) -> some View {
         Text("主屏")
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(p.inkCapsuleText)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 7)
             .padding(.vertical, 1.5)
             .background(p.inkCapsuleFill, in: Capsule())
             .fixedSize()
@@ -603,11 +631,13 @@ struct SettingsView: View {
         let controller = state.controller(forDisplayId: display.id)
         let status = connectionBadge(for: display, draft: draft, controller: controller)
 
-        return AirCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 8) {
+        return AirCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 10) {
+                    AirIconWell(systemImage: "display")
+
                     Text("显示器名称")
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.ink)
 
                     Spacer(minLength: 8)
@@ -620,9 +650,16 @@ struct SettingsView: View {
                     .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                 }
 
-                TextField(display.name, text: customNameBinding(for: display))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 13.5))
+                AirInnerTile(radius: DS.innerTileRadius, padding: 9) {
+                    TextField(display.name, text: customNameBinding(for: display))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(p.ink)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                        .strokeBorder(p.hairline, lineWidth: 0.5)
+                }
             }
         }
     }
@@ -631,14 +668,22 @@ struct SettingsView: View {
     private func adbChannelCard(for display: SystemDisplayInfo) -> some View {
         let p = palette
         let draft = resolvedDraft(for: display)
+        let controller = state.controller(forDisplayId: display.id)
         let isConnecting = draft.adbState == .connecting
         let canConnect = !isConnecting && Config.normalize(draft.adbIp) != nil
+        let showManualBle = draft.bleEnabled && draft.bleMode == .manual
+        let showAuthRepair = controller.map {
+            $0.profile.hasBluetooth && ($0.bluetoothStatus == .authFailed || state.bleRepairStates[$0.id] != nil)
+        } ?? false
+        let adbConnectIsProminent = draft.adbState != .connected && !showManualBle && !showAuthRepair
 
-        return AirCard(padding: 16) {
+        return AirCard {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center) {
+                HStack(alignment: .center, spacing: 10) {
+                    AirIconWell(systemImage: "wifi")
+
                     Text("无线 ADB")
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.ink)
 
                     Spacer()
@@ -654,45 +699,61 @@ struct SettingsView: View {
                         .padding(.vertical, 12)
 
                     HStack(spacing: 8) {
-                        TextField("192.168.3.160:5555", text: adbIpBinding(for: display))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 13, design: .monospaced))
-                            .onSubmit {
-                                if canConnect {
-                                    connectAdb(for: display)
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 9) {
+                            TextField("192.168.3.160:5555", text: adbIpBinding(for: display))
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundStyle(p.ink)
+                                .onSubmit {
+                                    if canConnect {
+                                        connectAdb(for: display)
+                                    }
                                 }
-                            }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
 
                         Button(isConnecting ? "连接中…" : "连接") {
                             connectAdb(for: display)
                         }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 30))
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: adbConnectIsProminent, height: 34))
                         .disabled(!canConnect)
                     }
 
                     if let message = draft.adbMessage, !message.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(message)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(draft.adbState == .connected ? p.jade : p.ember)
-                                .fixedSize(horizontal: false, vertical: true)
+                            Label(
+                                message,
+                                systemImage: draft.adbState == .connected
+                                    ? "checkmark.circle.fill"
+                                    : (draft.adbState == .connecting ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle.fill")
+                            )
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(
+                                draft.adbState == .connected
+                                    ? p.jade
+                                    : (draft.adbState == .connecting ? p.titanium : p.ember)
+                            )
+                            .fixedSize(horizontal: false, vertical: true)
 
                             if draft.adbNeedsLocalNetwork {
                                 HStack(spacing: 8) {
                                     Button("打开本地网络设置") {
                                         state.openLocalNetworkSettings()
                                     }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
 
                                     Button("重启 ADB 并重试") {
                                         restartAdbAndConnect(for: display)
                                     }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                                     .disabled(isConnecting)
                                 }
                             }
                         }
-                        .padding(.top, 9)
+                        .padding(.top, 10)
                     }
                 }
             }
@@ -712,13 +773,18 @@ struct SettingsView: View {
             blePaired: blePaired
         )
         let showManualFields = draft.bleEnabled && draft.bleMode == .manual
+        let showAuthRepair = controller.map {
+            $0.profile.hasBluetooth && ($0.bluetoothStatus == .authFailed || state.bleRepairStates[$0.id] != nil)
+        } ?? false
 
         return ZStack {
-            AirCard(padding: 16) {
+            AirCard {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center) {
+                    HStack(alignment: .center, spacing: 10) {
+                        AirIconWell(systemImage: "dot.radiowaves.left.and.right")
+
                         Text("蓝牙（BLE）")
-                            .font(.system(size: 14.5, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(p.ink)
 
                         Spacer()
@@ -750,9 +816,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    if let controller,
-                       controller.profile.hasBluetooth,
-                       controller.bluetoothStatus == .authFailed || state.bleRepairStates[controller.id] != nil {
+                    if let controller, showAuthRepair {
                         bluetoothAuthRepairStrip(for: controller, display: display, p: p)
                             .padding(.top, 10)
                     }
@@ -765,9 +829,16 @@ struct SettingsView: View {
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
-                                TextField("设备 ID（如 651A-EBBB）", text: bleDeviceIdBinding(for: display))
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 13, design: .monospaced))
+                                AirInnerTile(radius: DS.innerTileRadius, padding: 9) {
+                                    TextField("设备 ID（如 651A-EBBB）", text: bleDeviceIdBinding(for: display))
+                                        .textFieldStyle(.plain)
+                                        .font(draft.bleDeviceId.isEmpty ? .system(size: 13) : .system(size: 13, design: .monospaced))
+                                        .foregroundStyle(p.ink)
+                                }
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                        .strokeBorder(p.hairline, lineWidth: 0.5)
+                                }
 
                                 Button(state.isScanningBle ? "停止" : "扫描") {
                                     if state.isScanningBle {
@@ -776,7 +847,7 @@ struct SettingsView: View {
                                         state.startBleDiscovery()
                                     }
                                 }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 34))
                             }
 
                             if state.isScanningBle || !state.discoveredBleMonitors.isEmpty {
@@ -800,23 +871,19 @@ struct SettingsView: View {
                                                     d.blePeripheralUUID = item.peripheralUUID
                                                 }
                                             } label: {
-                                                HStack {
-                                                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
-                                                        .foregroundStyle(isPicked ? p.ink : p.titanium2)
-                                                    Text(item.name)
-                                                        .font(.system(size: 12.5, weight: .medium))
-                                                        .foregroundStyle(p.ink)
-                                                    Spacer()
-                                                    Text(item.displaySubtitle)
-                                                        .font(.system(size: 11.5).monospacedDigit())
-                                                        .foregroundStyle(p.titanium)
+                                                AirInnerTile(radius: DS.innerTileRadius, padding: 8, isSelected: isPicked) {
+                                                    HStack {
+                                                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                                            .foregroundStyle(isPicked ? p.ink : p.titanium2)
+                                                        Text(item.name)
+                                                            .font(.system(size: 13, weight: .medium))
+                                                            .foregroundStyle(p.ink)
+                                                        Spacer()
+                                                        Text(item.displaySubtitle)
+                                                            .font(.system(size: 12).monospacedDigit())
+                                                            .foregroundStyle(p.titanium)
+                                                    }
                                                 }
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(
-                                                    p.tile,
-                                                    in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
-                                                )
                                             }
                                             .buttonStyle(.plain)
                                         }
@@ -825,18 +892,25 @@ struct SettingsView: View {
                             }
 
                             HStack(spacing: 8) {
-                                TextField("配对 Token", text: bleTokenBinding(for: display))
-                                    .autocorrectionDisabled()
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .onSubmit {
-                                        saveManualBleConfig(for: display)
-                                    }
+                                AirInnerTile(radius: DS.innerTileRadius, padding: 9) {
+                                    TextField("配对 Token", text: bleTokenBinding(for: display))
+                                        .autocorrectionDisabled()
+                                        .textFieldStyle(.plain)
+                                        .font(draft.bleToken.isEmpty ? .system(size: 13) : .system(size: 13, design: .monospaced))
+                                        .foregroundStyle(p.ink)
+                                        .onSubmit {
+                                            saveManualBleConfig(for: display)
+                                        }
+                                }
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                        .strokeBorder(p.hairline, lineWidth: 0.5)
+                                }
 
                                 Button("保存") {
                                     saveManualBleConfig(for: display)
                                 }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: !showAuthRepair, height: 34))
                             }
                         }
                     }
@@ -848,17 +922,20 @@ struct SettingsView: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(p.titanium)
                         }
-                        .padding(.top, 9)
+                        .padding(.top, 10)
                     } else if let statusText = draft.bleStatus, !statusText.isEmpty,
                               (draft.bleEnabled || draft.bleStatusIsError) {
-                        Text(statusText)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(draft.bleStatusIsError ? p.ember : p.jade)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 9)
+                        Label(
+                            statusText,
+                            systemImage: draft.bleStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                        )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(draft.bleStatusIsError ? p.ember : p.jade)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 10)
                     }
                 }
-                .frame(minHeight: 30)
+                .frame(minHeight: 32)
                 .opacity(cardUnlocked ? 1.0 : 0.30)
                 .saturation(cardUnlocked ? 1.0 : 0.0)
                 .allowsHitTesting(cardUnlocked)
@@ -873,21 +950,13 @@ struct SettingsView: View {
     }
 
     private func bleLockMaskOverlay(_ p: DS.Palette) -> some View {
-        let veilColor = colorScheme == .dark
-            ? Color(hex: 0x262830).opacity(0.76)
-            : Color(hex: 0xE8EAF0).opacity(0.76)
-        let pillBg = colorScheme == .dark ? Color(hex: 0x2A2D36) : Color.white
-        let pillBorder = colorScheme == .dark
-            ? Color.white.opacity(0.18)
-            : Color(hex: 0x111114).opacity(0.14)
-
-        return ZStack {
+        ZStack {
             RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
-                .fill(veilColor)
+                .fill(p.airBase.opacity(0.76))
 
             HStack(spacing: 7) {
                 Image(systemName: "lock.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Text("需要首先启用无线 ADB")
                     .font(.system(size: 13, weight: .semibold))
@@ -897,11 +966,7 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(pillBg, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(pillBorder, lineWidth: 0.85)
-            }
-            .shadow(color: p.cardShadow, radius: 12, x: 0, y: 4)
+            .floatingGlassCapsuleSurface(interactive: false)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("需要首先启用无线 ADB")
@@ -930,7 +995,7 @@ struct SettingsView: View {
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
             case .succeeded:
-                Label("✓ 已同步修复配对", systemImage: "checkmark.circle.fill")
+                Label("已同步修复配对", systemImage: "checkmark.circle.fill")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(p.jade)
             case .failed(let message):
@@ -943,7 +1008,7 @@ struct SettingsView: View {
                     Button("ADB 同步修复") {
                         triggerBluetoothAuthRepair(for: controller, display: display)
                     }
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
                 }
             case .none:
                 Label("蓝牙配对 Token 失效", systemImage: "exclamationmark.triangle.fill")
@@ -954,7 +1019,7 @@ struct SettingsView: View {
                     Button("ADB 同步修复") {
                         triggerBluetoothAuthRepair(for: controller, display: display)
                     }
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
                 }
             }
         }
@@ -980,7 +1045,7 @@ struct SettingsView: View {
                     d.bleToken = result.token
                     d.bleDeviceId = Config.formatDeviceId(result.deviceId)
                     d.blePeripheralUUID = nil
-                    d.bleStatus = "✓ 已完成"
+                    d.bleStatus = "已完成"
                     d.bleStatusIsError = false
                 }
             }
@@ -991,9 +1056,12 @@ struct SettingsView: View {
     private func offlineMonitorDetailStack(for controller: MonitorController) -> some View {
         let p = palette
         let title = state.resolvedMonitorName(for: controller)
-        return AirCard(padding: 16) {
+        let hasAdb = controller.profile.adb.normalizedAddress != nil
+        let hasBle = controller.profile.bluetooth.hasPairedCredentials
+        return AirCard {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
+                HStack(spacing: 10) {
+                    AirIconWell(systemImage: "display")
                     Text(title)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.ink)
@@ -1002,26 +1070,39 @@ struct SettingsView: View {
                 }
 
                 if let addr = controller.profile.adb.normalizedAddress {
-                    HStack {
+                    Rectangle().fill(p.hairline).frame(height: 0.5)
+                    HStack(spacing: 12) {
+                        AirIconWell(systemImage: "wifi")
                         Text("无线 ADB")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(p.titanium)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(p.ink)
                         Spacer()
                         Text(addr)
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(p.ink)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(p.titanium)
                     }
                 }
 
-                if controller.profile.bluetooth.hasPairedCredentials {
-                    HStack {
+                if hasBle {
+                    Rectangle()
+                        .fill(p.hairline)
+                        .frame(height: 0.5)
+                        .padding(.leading, hasAdb ? 44 : 0)
+                    HStack(spacing: 12) {
+                        AirIconWell(systemImage: "dot.radiowaves.left.and.right")
                         Text("蓝牙（BLE）")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(p.titanium)
-                        Spacer()
-                        Text(controller.profile.bluetooth.deviceId.map(Config.formatDeviceId) ?? "已配对")
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(p.ink)
+                        Spacer()
+                        if let deviceId = controller.profile.bluetooth.deviceId {
+                            Text(Config.formatDeviceId(deviceId))
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundStyle(p.titanium)
+                        } else {
+                            Text("已配对")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                        }
                     }
                 }
 
@@ -1033,7 +1114,7 @@ struct SettingsView: View {
                         confirmDeleteOfflineId = controller.id
                     } label: {
                         Text("删除配置")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(p.ember)
                             .padding(.horizontal, 14)
                             .frame(height: 30)
@@ -1062,22 +1143,27 @@ struct SettingsView: View {
 
     private var noExternalDisplayCard: some View {
         let p = palette
-        return AirCard(padding: 24) {
-            VStack(spacing: 12) {
+        return AirCard(padding: DS.heroCardPadding) {
+            VStack(spacing: 14) {
                 Image(systemName: "display")
-                    .font(.system(size: 32))
-                    .foregroundStyle(p.titanium)
-                Text("未检测到外接显示器")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(p.ink)
+                    .frame(width: 60, height: 60)
+                    .floatingGlassCircleSurface(interactive: false)
+                    .accessibilityHidden(true)
+
+                Text("未检测到外接显示器")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(p.ink)
+
                 Button("刷新屏幕") {
                     state.refreshSystemDisplays()
                     state.refreshAdbDevices()
                     state.scanLanForAdbMonitors()
                 }
-                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 32))
+                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 34))
             }
-            .frame(maxWidth: .infinity, minHeight: 220)
+            .frame(maxWidth: .infinity, minHeight: 240)
         }
     }
 
@@ -1113,7 +1199,7 @@ struct SettingsView: View {
             adbEnabled: profile.adb.enabled,
             adbIp: adbAddr,
             adbState: adbState,
-            adbMessage: adbOnline ? "✓ 已连接" : nil,
+            adbMessage: adbOnline ? "已连接" : nil,
             adbNeedsLocalNetwork: controller.adbNeedsLocalNetwork,
             bleEnabled: profile.bluetooth.enabled,
             blePaired: blePaired,
@@ -1122,7 +1208,7 @@ struct SettingsView: View {
             bleDeviceId: profile.bluetooth.deviceId.map(Config.formatDeviceId) ?? "",
             bleToken: staleDefaultToken ? "" : profile.bluetooth.token,
             blePeripheralUUID: profile.bluetooth.peripheralUUID,
-            bleStatus: (blePaired && profile.bluetooth.enabled) ? "✓ 已完成" : nil,
+            bleStatus: (blePaired && profile.bluetooth.enabled) ? "已完成" : nil,
             bleStatusIsError: false
         )
     }
@@ -1300,7 +1386,7 @@ struct SettingsView: View {
                     if controller.adbHealth.online && d.adbEnabled {
                         d.adbState = .connected
                         if d.adbMessage == nil {
-                            d.adbMessage = "✓ 已连接"
+                            d.adbMessage = "已连接"
                         }
                     }
                     if !d.bleProvisioning && d.bleMode != .manual {
@@ -1596,7 +1682,7 @@ struct SettingsView: View {
                         d.adbEnabled = true
                         d.adbIp = normalized
                         d.adbState = .connected
-                        d.adbMessage = "✓ 已连接"
+                        d.adbMessage = "已连接"
                         d.adbNeedsLocalNetwork = false
                     }
 
@@ -1616,8 +1702,8 @@ struct SettingsView: View {
                         d.adbState = .failed
                         d.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
                         d.adbMessage = probe.needsLocalNetworkPermission
-                            ? "✕ 连接失败（需允许本地网络权限）"
-                            : "✕ 连接失败"
+                            ? "连接失败（需允许本地网络权限）"
+                            : "连接失败"
                         if !blePaired {
                             d.bleEnabled = false
                             d.bleMode = .none
@@ -1722,7 +1808,7 @@ struct SettingsView: View {
                     d.bleDeviceId = formattedId
                     d.bleToken = result.token
                     d.blePeripheralUUID = nil
-                    d.bleStatus = "✓ 已完成"
+                    d.bleStatus = "已完成"
                     d.bleStatusIsError = false
                 }
                 let latestDraft = resolvedDraft(for: targetDisplay)
@@ -1742,7 +1828,7 @@ struct SettingsView: View {
                 mutateDraft(for: targetDisplay.id) { d in
                     d.bleProvisioning = false
                     d.bleEnabled = stillPaired ? d.bleEnabled : false
-                    d.bleStatus = "✕ \(failure.message)"
+                    d.bleStatus = failure.message
                     d.bleStatusIsError = true
                 }
             }
@@ -1764,7 +1850,7 @@ struct SettingsView: View {
         guard !trimmedToken.isEmpty,
               (try? BleProtocol.Command.auth(trimmedToken).encode()) != nil else {
             mutateDraft(for: display.id) { d in
-                d.bleStatus = "✕ 请输入有效的配对 Token"
+                d.bleStatus = "请输入有效的配对 Token"
                 d.bleStatusIsError = true
             }
             return
@@ -1775,7 +1861,7 @@ struct SettingsView: View {
         if !trimmedId.isEmpty {
             guard let parsed = Config.normalizeDeviceId(trimmedId) else {
                 mutateDraft(for: display.id) { d in
-                    d.bleStatus = "✕ 设备 ID 需为 8 位十六进制（如 651A-EBBB）"
+                    d.bleStatus = "设备 ID 需为 8 位十六进制（如 651A-EBBB）"
                     d.bleStatusIsError = true
                 }
                 return
@@ -1807,7 +1893,7 @@ struct SettingsView: View {
             if let normalizedDeviceId {
                 d.bleDeviceId = Config.formatDeviceId(normalizedDeviceId)
             }
-            d.bleStatus = "✓ 已完成"
+            d.bleStatus = "已完成"
             d.bleStatusIsError = false
         }
     }
@@ -1816,186 +1902,246 @@ struct SettingsView: View {
 
     private var generalPaneView: some View {
         let p = palette
+        let needsAccessibility = state.wantsMediaKeyTap && !state.volumeTapActive
+        let needsLoginApproval = state.launchAtLoginStatus.requiresApproval
+        let hasUpdateAvailable: Bool = {
+            if case .available = state.updateState { return true }
+            return false
+        }()
+        // 全屏最多仅保留 1 枚主操作墨黑玻璃胶囊，按紧急程度排优
+        let accessibilityIsProminent = needsAccessibility
+        let loginApprovalIsProminent = !needsAccessibility && needsLoginApproval
+        let downloadUpdateIsProminent = !needsAccessibility && !needsLoginApproval && hasUpdateAvailable
+
         return ScrollView(showsIndicators: false) {
-            VStack(spacing: 12) {
-                AirCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("启动与外观")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(p.ink)
+            VStack(alignment: .leading, spacing: 20) {
+                // 分组 1：启动与外观
+                VStack(alignment: .leading, spacing: 10) {
+                    AirSectionHeader(title: "启动与外观", subtitle: "系统集成", size: 17)
+                        .padding(.horizontal, 4)
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("登录时自动启动")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Text("进入 macOS 桌面后自动在菜单栏静默运行并连接显示器")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                            }
-                            Spacer()
-                            InkToggle(
-                                isOn: Binding(
-                                    get: { state.launchAtLoginEnabled },
-                                    set: { state.setLaunchAtLogin($0) }
-                                )
-                            )
-                        }
-
-                        if state.launchAtLoginStatus.requiresApproval {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label(
-                                    "系统需要确认登录项权限：请在「系统设置 → 通用 → 登录项」中允许 MiDisplay。",
-                                    systemImage: "exclamationmark.triangle.fill"
-                                )
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.ember)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                                HStack(spacing: 8) {
-                                    Button("打开登录项设置") {
-                                        state.openLoginItemsSettings()
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
-
-                                    Button("重新检测") {
-                                        state.refreshLaunchAtLoginStatus()
-                                    }
-                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                    AirCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "power")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("登录时自动启动")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("进入 macOS 桌面后自动在菜单栏静默运行并连接显示器")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
                                 }
+                                Spacer(minLength: 12)
+                                InkToggle(
+                                    isOn: Binding(
+                                        get: { state.launchAtLoginEnabled },
+                                        set: { state.setLaunchAtLogin($0) }
+                                    )
+                                )
                             }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                p.emberWash,
-                                in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
-                            )
-                        } else if let loginError = state.launchAtLoginError {
-                            Label(loginError, systemImage: "exclamationmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.ember)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
 
-                        Rectangle().fill(p.hairline).frame(height: 0.5)
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("在 Dock 中显示应用图标")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Text("点击 Dock 图标可随时打开独立主控制窗口")
+                            if state.launchAtLoginStatus.requiresApproval {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Label(
+                                        "系统需要确认登录项权限：请在「系统设置 → 通用 → 登录项」中允许 MiDisplay。",
+                                        systemImage: "exclamationmark.triangle.fill"
+                                    )
                                     .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                            }
-                            Spacer()
-                            InkToggle(isOn: $state.showDockIcon)
-                        }
+                                    .foregroundStyle(p.ember)
+                                    .fixedSize(horizontal: false, vertical: true)
 
-                        Rectangle().fill(p.hairline).frame(height: 0.5)
+                                    HStack(spacing: 8) {
+                                        Button("打开登录项设置") {
+                                            state.openLoginItemsSettings()
+                                        }
+                                        .buttonStyle(InkCapsuleButtonStyle(prominent: loginApprovalIsProminent, height: 28))
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("系统权限引导")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Text("检查本地网络、蓝牙与辅助功能授权状态")
+                                        Button("重新检测") {
+                                            state.refreshLaunchAtLoginStatus()
+                                        }
+                                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    p.emberWash,
+                                    in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                                )
+                            } else if let loginError = state.launchAtLoginError {
+                                Label(loginError, systemImage: "exclamationmark.circle.fill")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
+                                    .foregroundStyle(p.ember)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Spacer()
-                            Button("打开权限引导") {
-                                state.openOnboarding()
+
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 44)
+
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "dock.rectangle")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("在 Dock 中显示应用图标")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("点击 Dock 图标可随时打开独立主控制窗口")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                }
+                                Spacer(minLength: 12)
+                                InkToggle(isOn: $state.showDockIcon)
                             }
-                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 44)
+
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "checkmark.shield")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("系统权限引导")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("检查本地网络、蓝牙与辅助功能授权状态")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                }
+                                Spacer(minLength: 12)
+                                Button("打开权限引导") {
+                                    state.openOnboarding()
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+                            }
                         }
                     }
                 }
 
-                AirCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("键盘快捷键")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(p.ink)
+                // 分组 2：键盘快捷键
+                VStack(alignment: .leading, spacing: 10) {
+                    AirSectionHeader(title: "键盘快捷键", subtitle: "亮度与音量", size: 17)
+                        .padding(.horizontal, 4)
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("接管键盘亮度键（F1 / F2）")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Text("按鼠标指针所在屏幕自动调对应红米显示器背光；在 MacBook 内置屏或按住 ⌥ Option 时放行原生亮度")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 12)
-                            InkToggle(isOn: $state.captureBrightnessKeys)
-                        }
-
-                        Rectangle().fill(p.hairline).frame(height: 0.5)
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("接管键盘音量键（静音 / 音量±）")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Text("在 MacBook 内置屏上自动调节原生音量；按住 ⌥ Option 可临时调节系统音量")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 12)
-                            InkToggle(isOn: $state.captureVolumeKeys)
-                        }
-
-                        if !state.controllers.isEmpty {
-                            HStack {
-                                Text("音量键控制目标")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(p.titanium)
-                                Spacer()
-                                Picker("", selection: volumeTargetTagBinding) {
-                                    Text("跟随鼠标所在屏幕").tag("cursor")
-                                    Text("跟随面板当前选中").tag("selected")
-                                    ForEach(state.controllers) { controller in
-                                        Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
-                                    }
+                    AirCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "sun.max")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("接管键盘亮度键（F1 / F2）")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("按鼠标指针所在屏幕自动调对应红米显示器背光；在 MacBook 内置屏或按住 ⌥ Option 时放行原生亮度")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                .labelsHidden()
-                                .frame(width: 220)
+                                Spacer(minLength: 12)
+                                InkToggle(isOn: $state.captureBrightnessKeys)
                             }
-                        }
 
-                        Rectangle().fill(p.hairline).frame(height: 0.5)
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 44)
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("显示显示器自带音量条")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(p.ink)
-                                Text("默认关闭，仅显示 Mac 桌面原生音量浮层；开启后调音量时同步弹出显示器 OSD")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "speaker.wave.2")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("接管键盘音量键（静音 / 音量 ±）")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("在 MacBook 内置屏上自动调节原生音量；按住 ⌥ Option 可临时调节系统音量")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 12)
+                                InkToggle(isOn: $state.captureVolumeKeys)
                             }
-                            Spacer(minLength: 12)
-                            InkToggle(isOn: $state.showMonitorVolumeOsd)
-                        }
 
-                        if state.wantsMediaKeyTap {
-                            Rectangle().fill(p.hairline).frame(height: 0.5)
-                            permissionStatusView(p)
+                            if !state.controllers.isEmpty {
+                                HStack(spacing: 12) {
+                                    Text("音量键控制目标")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(p.titanium)
+                                        .padding(.leading, 44)
+                                    Spacer()
+                                    Picker("", selection: volumeTargetTagBinding) {
+                                        Text("跟随鼠标所在屏幕").tag("cursor")
+                                        Text("跟随面板当前选中").tag("selected")
+                                        ForEach(state.controllers) { controller in
+                                            Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 220)
+                                }
+                            }
+
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 44)
+
+                            HStack(spacing: 12) {
+                                AirIconWell(systemImage: "rectangle.on.rectangle")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("显示显示器自带音量条")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                    Text("默认关闭，仅显示 Mac 桌面原生音量浮层；开启后调音量时同步弹出显示器 OSD")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 12)
+                                InkToggle(isOn: $state.showMonitorVolumeOsd)
+                            }
+
+                            if state.wantsMediaKeyTap {
+                                Rectangle()
+                                    .fill(p.hairline)
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 44)
+                                permissionStatusView(p, isProminent: accessibilityIsProminent)
+                            }
                         }
                     }
                 }
 
-                GlobalInputHotkeySettingsCard(state: state)
+                // 分组 3：全局切源快捷键
+                VStack(alignment: .leading, spacing: 10) {
+                    AirSectionHeader(title: "全局切源快捷键", subtitle: "软 KVM · 免辅助功能权限", size: 17)
+                        .padding(.horizontal, 4)
 
-                AboutAndUpdateSettingsCard(state: state)
+                    GlobalInputHotkeySettingsCard(state: state)
+                }
+
+                // 分组 4：关于与更新
+                VStack(alignment: .leading, spacing: 10) {
+                    AirSectionHeader(title: "关于 MiDisplay", subtitle: "v\(state.currentAppVersion)", size: 17)
+                        .monospacedDigit()
+                        .padding(.horizontal, 4)
+
+                    AboutAndUpdateSettingsCard(
+                        state: state,
+                        downloadIsProminent: downloadUpdateIsProminent
+                    )
+                }
+
+                Text("MiDisplay · v\(state.currentAppVersion)")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(p.titanium2)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 2)
             }
             .padding(.horizontal, 20)
-            .padding(.bottom, 20)
+            .padding(.bottom, 24)
         }
+        .softTopScrollEdge()
     }
 
     private var volumeTargetTagBinding: Binding<String> {
@@ -2021,12 +2167,13 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func permissionStatusView(_ p: DS.Palette) -> some View {
+    private func permissionStatusView(_ p: DS.Palette, isProminent: Bool) -> some View {
         if state.volumeTapActive {
-            HStack {
+            HStack(spacing: 12) {
+                AirIconWell(systemImage: "hand.raised")
                 Text("辅助功能权限")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(p.titanium)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(p.ink)
                 Spacer()
                 StatusPill(text: "已授权并生效", isOnline: true)
             }
@@ -2042,7 +2189,7 @@ struct SettingsView: View {
 
                 HStack(spacing: 8) {
                     Button("打开系统设置") { state.openAccessibilitySettings() }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: isProminent, height: 28))
                     Button("重新检测") { state.refreshVolumeKeyCapture() }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                 }
@@ -2070,25 +2217,13 @@ struct SettingsView: View {
 
         var body: some View {
             let p = palette
-            AirCard(padding: 16) {
+            AirCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("全局切源快捷键（软 KVM）")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(p.ink)
-                        Spacer()
-                        Text("免辅助功能权限")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(p.titanium)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(p.tile, in: Capsule())
-                    }
-
                     HStack(spacing: 12) {
+                        AirIconWell(systemImage: "arrow.triangle.swap")
                         VStack(alignment: .leading, spacing: 2) {
                             Text("快捷键控制目标")
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(p.ink)
                             Text(targetDescription)
                                 .font(.system(size: 12))
@@ -2108,7 +2243,10 @@ struct SettingsView: View {
                         .frame(width: 220)
                     }
 
-                    Rectangle().fill(p.hairline).frame(height: 0.5)
+                    Rectangle()
+                        .fill(p.hairline)
+                        .frame(height: 0.5)
+                        .padding(.leading, 44)
 
                     VStack(spacing: 8) {
                         ForEach(InputSource.allCases) { source in
@@ -2142,7 +2280,7 @@ struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("点击右侧胶囊后按下带 ⌃、⌥ 或 ⌘ 的组合键（如 ⌃⌥1）即可保存，按 Esc 取消录制。")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(p.titanium)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -2261,72 +2399,61 @@ struct SettingsView: View {
 
         var body: some View {
             let p = palette
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
-                        .fill(p.tile)
-                    Image(systemName: source.symbolName)
-                        .font(.system(size: 12.5, weight: .medium))
+            AirInnerTile(radius: DS.innerTileRadius, padding: 8) {
+                HStack(spacing: 10) {
+                    AirIconWell(systemImage: source.symbolName)
+
+                    Text(source.displayName)
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(p.ink)
-                }
-                .frame(width: 28, height: 28)
 
-                Text(source.displayName)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(p.ink)
+                    Spacer(minLength: 8)
 
-                Spacer(minLength: 8)
-
-                HStack(spacing: 6) {
-                    Button(action: onToggleRecord) {
-                        Text(buttonLabel)
-                            .font(buttonFont)
-                            .foregroundStyle(buttonTextColor(p))
-                            .padding(.horizontal, 12)
-                            .frame(minWidth: 112, minHeight: 28)
-                            .background {
-                                Capsule()
-                                    .fill(buttonFill(p))
-                            }
-                            .overlay {
-                                if !isRecording {
+                    HStack(spacing: 6) {
+                        Button(action: onToggleRecord) {
+                            Text(buttonLabel)
+                                .font(buttonFont)
+                                .foregroundStyle(buttonTextColor(p))
+                                .padding(.horizontal, 12)
+                                .frame(minWidth: 112, minHeight: 28)
+                                .background {
                                     Capsule()
-                                        .strokeBorder(p.hairline, lineWidth: 0.75)
+                                        .fill(buttonFill(p))
                                 }
-                            }
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hoveringButton = $0 }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringButton)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isRecording)
-                    .accessibilityLabel("\(source.displayName) 切源快捷键")
-                    .accessibilityValue(isRecording ? "正在录制" : (binding?.displayString ?? "未绑定"))
-
-                    if binding != nil {
-                        Button(action: onClear) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(hoveringClear ? p.ink : p.titanium)
-                                .frame(width: 24, height: 24)
-                                .background(hoveringClear ? p.tileHover : p.tile, in: Circle())
                                 .overlay {
-                                    Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                                    if !isRecording {
+                                        Capsule()
+                                            .strokeBorder(p.hairline, lineWidth: 0.75)
+                                    }
                                 }
-                                .contentShape(Circle())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .onHover { hoveringClear = $0 }
-                        .accessibilityLabel("清除 \(source.displayName) 快捷键")
-                        .help("清除 \(source.displayName) 快捷键")
+                        .onHover { hoveringButton = $0 }
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveringButton)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isRecording)
+                        .accessibilityLabel("\(source.displayName) 切源快捷键")
+                        .accessibilityValue(isRecording ? "正在录制" : (binding?.displayString ?? "未绑定"))
+
+                        if binding != nil {
+                            Button(action: onClear) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(hoveringClear ? p.ink : p.titanium)
+                                    .frame(width: 24, height: 24)
+                                    .background(hoveringClear ? p.tileHover : p.surface, in: Circle())
+                                    .overlay {
+                                        Circle().strokeBorder(p.hairline, lineWidth: 0.5)
+                                    }
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hoveringClear = $0 }
+                            .accessibilityLabel("清除 \(source.displayName) 快捷键")
+                            .help("清除 \(source.displayName) 快捷键")
+                        }
                     }
                 }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background {
-                RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
-                    .fill(p.tile.opacity(0.60))
             }
         }
 
@@ -2339,7 +2466,7 @@ struct SettingsView: View {
 
         private var buttonFont: Font {
             if isRecording {
-                return .system(size: 11.5, weight: .semibold)
+                return .system(size: 12, weight: .semibold)
             }
             if binding != nil {
                 return .system(size: 12.5, weight: .semibold).monospacedDigit()
@@ -2364,6 +2491,7 @@ struct SettingsView: View {
 
     private struct AboutAndUpdateSettingsCard: View {
         @ObservedObject var state: AppState
+        let downloadIsProminent: Bool
 
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.colorSchemeContrast) private var colorContrast
@@ -2374,22 +2502,15 @@ struct SettingsView: View {
 
         var body: some View {
             let p = palette
-            AirCard(padding: 16) {
+            AirCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                Text("关于 MiDisplay")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(p.ink)
+                        AirIconWell(systemImage: "arrow.down.circle")
 
-                                Text("v\(state.currentAppVersion)")
-                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2.5)
-                                    .background(p.tile, in: Capsule())
-                            }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("软件更新")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(p.ink)
                             Text("从 GitHub Releases 检查最新 macOS 通用版（Apple Silicon + Intel）")
                                 .font(.system(size: 12))
                                 .foregroundStyle(p.titanium)
@@ -2415,63 +2536,62 @@ struct SettingsView: View {
                         EmptyView()
 
                     case .upToDate(let current):
-                        Rectangle().fill(p.hairline).frame(height: 0.5)
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
+                            .padding(.leading, 44)
                         HStack {
                             Text("版本状态")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(p.titanium)
+                                .padding(.leading, 44)
                             Spacer()
                             StatusPill(text: "已是最新版本（v\(current)）", isOnline: true)
                         }
 
                     case .available(let version, let downloadURL, let releasePageURL):
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(p.jade)
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text("发现新版本 v\(version)")
-                                        .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(p.ink)
+                                    Text("下载解压后拖入「应用程序」替换即可保留现有配置升级")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.titanium)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Text("下载解压后拖入「应用程序」替换即可保留现有配置升级")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
 
-                            Spacer(minLength: 8)
+                                Spacer(minLength: 8)
 
-                            HStack(spacing: 8) {
-                                Button("查看更新日志") {
-                                    NSWorkspace.shared.open(releasePageURL)
+                                HStack(spacing: 8) {
+                                    Button("查看更新日志") {
+                                        NSWorkspace.shared.open(releasePageURL)
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                                    Button("下载 v\(version)") {
+                                        NSWorkspace.shared.open(downloadURL)
+                                    }
+                                    .buttonStyle(InkCapsuleButtonStyle(prominent: downloadIsProminent, height: 28))
                                 }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-
-                                Button("下载 v\(version)") {
-                                    NSWorkspace.shared.open(downloadURL)
-                                }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
                             }
                         }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            p.tile.opacity(0.78),
-                            in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
-                        )
                         .overlay {
                             RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
-                                .strokeBorder(p.hairline, lineWidth: 0.6)
+                                .strokeBorder(p.hairline, lineWidth: 0.5)
                         }
 
                     case .failed(let message):
-                        Rectangle().fill(p.hairline).frame(height: 0.5)
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
+                            .padding(.leading, 44)
                         Label(message, systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(p.ember)
                             .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 44)
                     }
                 }
             }
@@ -2501,8 +2621,14 @@ private struct DragGripDots: View {
 }
 
 private struct ScreenIpPillView: View {
+    enum PillState {
+        case connected
+        case neutral
+        case failed
+    }
+
     let ip: String
-    let isFailed: Bool
+    let state: PillState
     let onUnlink: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -2511,16 +2637,35 @@ private struct ScreenIpPillView: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        let fg = isFailed ? p.ember : p.jade
-        let bg = isFailed ? p.emberWash : p.jadeWash
-        let border = fg.opacity(0.28)
+        let fg: Color = {
+            switch state {
+            case .connected: return p.jade
+            case .neutral: return p.ink
+            case .failed: return p.ember
+            }
+        }()
+        let bg: Color = {
+            switch state {
+            case .connected: return p.jadeWash
+            case .neutral: return p.surface
+            case .failed: return p.emberWash
+            }
+        }()
+        let border: Color = {
+            switch state {
+            case .connected: return p.jade.opacity(0.28)
+            case .neutral: return p.hairline
+            case .failed: return p.ember.opacity(0.28)
+            }
+        }()
+        let pillRadius = DS.concentricRadius(outer: DS.innerTileRadius, inset: 4)
 
         HStack(spacing: 6) {
             DragGripDots()
-                .foregroundStyle(fg)
+                .foregroundStyle(state == .neutral ? p.titanium : fg)
 
             Text(ip)
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundStyle(fg)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -2530,11 +2675,11 @@ private struct ScreenIpPillView: View {
             if let onUnlink {
                 Button(action: onUnlink) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(fg)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(state == .neutral ? p.titanium : fg)
                         .frame(width: 20, height: 20)
                         .background(
-                            hoveringUnlink ? Color.black.opacity(colorScheme == .dark ? 0.22 : 0.08) : Color.clear,
+                            hoveringUnlink ? p.ink.opacity(colorScheme == .dark ? 0.16 : 0.08) : Color.clear,
                             in: Circle()
                         )
                         .contentShape(Circle())
@@ -2548,12 +2693,12 @@ private struct ScreenIpPillView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(bg, in: RoundedRectangle(cornerRadius: pillRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(border, lineWidth: 0.85)
+            RoundedRectangle(cornerRadius: pillRadius, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.75)
         }
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: pillRadius, style: .continuous))
     }
 }
 
@@ -2594,7 +2739,7 @@ private struct ScreenStatusPill: View {
                     .frame(width: 6, height: 6)
             }
             Text(text)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(fg)
                 .lineLimit(1)
         }
@@ -2670,15 +2815,15 @@ private struct BleSetupPopoverMenu: View {
                     Spacer(minLength: 8)
 
                     Text("推荐")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(hoveringOneClick ? p.inkCapsuleText : p.jade)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(hoveringOneClick ? p.inkCapsuleText : p.ink)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background {
                             Capsule().fill(
                                 hoveringOneClick
-                                    ? (colorScheme == .dark ? Color(hex: 0x111114).opacity(0.18) : Color.white.opacity(0.22))
-                                    : p.jadeWash
+                                    ? p.inkCapsuleText.opacity(0.18)
+                                    : p.tile
                             )
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -2687,9 +2832,9 @@ private struct BleSetupPopoverMenu: View {
                 .padding(.vertical, 8)
                 .background(
                     hoveringOneClick ? p.inkCapsuleFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous))
             }
             .buttonStyle(.plain)
             .onHover { hoveringOneClick = $0 }
@@ -2708,15 +2853,15 @@ private struct BleSetupPopoverMenu: View {
                 .padding(.vertical, 8)
                 .background(
                     hoveringManual ? p.inkCapsuleFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous))
             }
             .buttonStyle(.plain)
             .onHover { hoveringManual = $0 }
         }
         .padding(6)
-        .frame(minWidth: 214)
+        .frame(minWidth: 218)
         .fixedSize(horizontal: true, vertical: true)
     }
 }
