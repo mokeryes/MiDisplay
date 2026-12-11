@@ -69,6 +69,27 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var showPictureControlsInPanel: Bool {
+        didSet {
+            guard showPictureControlsInPanel != oldValue else { return }
+            Config.showPictureControlsInPanel = showPictureControlsInPanel
+        }
+    }
+
+    @Published var showDisplayPowerInPanel: Bool {
+        didSet {
+            guard showDisplayPowerInPanel != oldValue else { return }
+            Config.showDisplayPowerInPanel = showDisplayPowerInPanel
+        }
+    }
+
+    @Published var showTopologyRebuildInPanel: Bool {
+        didSet {
+            guard showTopologyRebuildInPanel != oldValue else { return }
+            Config.showTopologyRebuildInPanel = showTopologyRebuildInPanel
+        }
+    }
+
     @Published var inputHotkeys: [InputSource: HotkeyBinding]
     @Published var inputHotkeyTarget: InputHotkeyTarget {
         didSet {
@@ -130,6 +151,9 @@ final class AppState: ObservableObject {
         self.captureBrightnessKeys = Config.captureBrightnessKeys
         self.volumeKeyTarget = Config.volumeKeyTarget
         self.showMonitorVolumeOsd = Config.showMonitorVolumeOsd
+        self.showPictureControlsInPanel = Config.showPictureControlsInPanel
+        self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
+        self.showTopologyRebuildInPanel = Config.showTopologyRebuildInPanel
         let hotkeyStore = self.inputHotkeyStore
         self.inputHotkeys = hotkeyStore.allBindings()
         self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
@@ -452,6 +476,18 @@ final class AppState: ObservableObject {
 
     var showTopologyRebuildControl: Bool {
         controllers.count >= 2
+    }
+
+    var panelVisibility: MenuBarPanelVisibility {
+        MenuBarPanelVisibility.resolve(
+            showPictureControlsPref: showPictureControlsInPanel,
+            showDisplayPowerPref: showDisplayPowerInPanel,
+            showTopologyRebuildPref: showTopologyRebuildInPanel,
+            hasSystemDisplays: !systemDisplays.isEmpty,
+            hasDisabledSystemDisplay: hasDisabledSystemDisplay,
+            supportsTopologyRebuild: showTopologyRebuildControl,
+            isTopologyRebuildBusy: isTopologyRebuildBusy
+        )
     }
 
     var isTopologyRebuildBusy: Bool {
@@ -931,6 +967,7 @@ final class AppState: ObservableObject {
     }
 
     func openMainWindowOrOnboarding() {
+        MenuBarController.shared?.closePanel()
         if controllers.isEmpty {
             if permissionSnapshot.allGranted {
                 Config.onboardingCompleted = true
@@ -944,6 +981,7 @@ final class AppState: ObservableObject {
     }
 
     func openOnboarding() {
+        MenuBarController.shared?.closePanel()
         setOnboardingVisible(true)
         refreshSystemDisplays()
         refreshAdbDevices()
@@ -959,6 +997,7 @@ final class AppState: ObservableObject {
     }
 
     func openSettings(pane: SettingsPane? = nil) {
+        MenuBarController.shared?.closePanel()
         if let pane {
             UserDefaults.standard.set(pane.rawValue, forKey: "MonitorSwitch.lastSettingsPane")
         }

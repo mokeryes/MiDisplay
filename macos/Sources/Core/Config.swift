@@ -415,6 +415,9 @@ enum Config {
     private static let showDockIconKey = "MonitorSwitch.showDockIcon"
     private static let onboardingCompletedKey = "MonitorSwitch.onboardingCompleted"
     static let showMonitorVolumeOsdKey = "MiDisplay.showMonitorVolumeOsd"
+    static let showPictureControlsInPanelKey = "MiDisplay.panel.showPictureControls"
+    static let showDisplayPowerInPanelKey = "MiDisplay.panel.showDisplayPower"
+    static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -588,6 +591,57 @@ enum Config {
     static var showMonitorVolumeOsd: Bool {
         get { showMonitorVolumeOsd() }
         set { setShowMonitorVolumeOsd(newValue) }
+    }
+
+    static func showPictureControlsInPanel(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: showPictureControlsInPanelKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showPictureControlsInPanelKey)
+    }
+
+    static func setShowPictureControlsInPanel(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showPictureControlsInPanelKey)
+    }
+
+    /// 默认显示菜单栏面板中的「画面与控光」卡片（右键菜单栏图标可开关）
+    static var showPictureControlsInPanel: Bool {
+        get { showPictureControlsInPanel() }
+        set { setShowPictureControlsInPanel(newValue) }
+    }
+
+    static func showDisplayPowerInPanel(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: showDisplayPowerInPanelKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showDisplayPowerInPanelKey)
+    }
+
+    static func setShowDisplayPowerInPanel(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showDisplayPowerInPanelKey)
+    }
+
+    /// 默认显示菜单栏面板中的「屏幕开关」模块（右键菜单栏图标可开关）
+    static var showDisplayPowerInPanel: Bool {
+        get { showDisplayPowerInPanel() }
+        set { setShowDisplayPowerInPanel(newValue) }
+    }
+
+    static func showTopologyRebuildInPanel(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: showTopologyRebuildInPanelKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showTopologyRebuildInPanelKey)
+    }
+
+    static func setShowTopologyRebuildInPanel(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showTopologyRebuildInPanelKey)
+    }
+
+    /// 默认显示菜单栏面板中的「显示拓扑」模块（多显示器可用，右键菜单栏图标可开关）
+    static var showTopologyRebuildInPanel: Bool {
+        get { showTopologyRebuildInPanel() }
+        set { setShowTopologyRebuildInPanel(newValue) }
     }
 
     /// 允许输入裸 IP，自动补 :5555

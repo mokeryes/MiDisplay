@@ -71,51 +71,55 @@ struct PanelContent: View {
     }
 
     var body: some View {
-        ZStack {
+        let visibility = state.panelVisibility
+
+        VStack(alignment: .leading, spacing: 12) {
+            topHeaderBar
+
+            if state.controllers.count >= 2 {
+                segmentedMonitorCapsule
+            }
+
+            if let controller = state.selectedController {
+                MonitorPanelBody(
+                    controller: controller,
+                    showMultiMonitorSync: state.controllers.count >= 2,
+                    hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
+                    showPictureControls: visibility.showPictureControls,
+                    syncInputSwitch: $state.syncInputSwitchInPanel,
+                    canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
+                    bleRepairState: state.bleRepairStates[controller.id],
+                    onSwitchInput: { source in
+                        state.setInputFromPanel(source, for: controller)
+                    },
+                    onOpenLocalNetwork: { state.openLocalNetworkSettings() },
+                    onRestartAdb: { state.restartAdbServerAndRefresh() },
+                    onRepairBleViaAdb: {
+                        state.repairBluetoothAuthViaAdb(for: controller)
+                    }
+                )
+                .id(controller.id)
+            } else {
+                emptyStateCard
+            }
+
+            if visibility.showDisplayPowerSection {
+                displayPowerCard(includeTopologyFooter: visibility.showTopologyInDisplayPowerCard)
+            } else if visibility.showStandaloneTopologyCard {
+                topologyRebuildCard
+            }
+
+            quietFooter
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, isStandaloneWindow ? 32 : 14)
+        .padding(.bottom, 14)
+        .frame(width: isStandaloneWindow ? nil : 376, alignment: .topLeading)
+        .background {
             if !isStandaloneWindow {
                 AirBackdrop()
             }
-
-            VStack(alignment: .leading, spacing: 12) {
-                topHeaderBar
-
-                if state.controllers.count >= 2 {
-                    segmentedMonitorCapsule
-                }
-
-                if let controller = state.selectedController {
-                    MonitorPanelBody(
-                        controller: controller,
-                        showMultiMonitorSync: state.controllers.count >= 2,
-                        hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
-                        syncInputSwitch: $state.syncInputSwitchInPanel,
-                        canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
-                        bleRepairState: state.bleRepairStates[controller.id],
-                        onSwitchInput: { source in
-                            state.setInputFromPanel(source, for: controller)
-                        },
-                        onOpenLocalNetwork: { state.openLocalNetworkSettings() },
-                        onRestartAdb: { state.restartAdbServerAndRefresh() },
-                        onRepairBleViaAdb: {
-                            state.repairBluetoothAuthViaAdb(for: controller)
-                        }
-                    )
-                    .id(controller.id)
-                } else {
-                    emptyStateCard
-                }
-
-                if !state.systemDisplays.isEmpty {
-                    displayPowerCard
-                }
-
-                quietFooter
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, isStandaloneWindow ? 32 : 16)
-            .padding(.bottom, 14)
         }
-        .frame(width: isStandaloneWindow ? nil : 376)
     }
 
     // MARK: - 顶部光学导航栏（左：眉标 + 粗体标题；右：双悬浮圆钮）
@@ -196,7 +200,7 @@ struct PanelContent: View {
 
     // MARK: - 屏幕开关卡片（本机外接屏 + MacBook 内置屏）
 
-    private var displayPowerCard: some View {
+    private func displayPowerCard(includeTopologyFooter: Bool) -> some View {
         let p = palette
         let activeCount = state.systemDisplays.filter(\.isActive).count
         let identityEntries = state.displayIdentityEntries
@@ -316,23 +320,37 @@ struct PanelContent: View {
                         .foregroundStyle(p.ember)
                 }
 
-                if state.showTopologyRebuildControl {
+                if includeTopologyFooter {
                     topologyRebuildFooter(p)
                 }
             }
         }
     }
 
+    /// 当「屏幕开关」关闭但「显示拓扑」保持开启时，以独立卡片展示拓扑重建入口
+    private var topologyRebuildCard: some View {
+        let p = palette
+        return AirCard {
+            topologyRebuildContent(p)
+        }
+    }
+
     private func topologyRebuildFooter(_ p: DS.Palette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Rectangle()
+                .fill(p.hairline)
+                .frame(height: 0.5)
+
+            topologyRebuildContent(p)
+        }
+    }
+
+    private func topologyRebuildContent(_ p: DS.Palette) -> some View {
         let phase = state.topologyRebuildPhase
         let isBusy = state.isTopologyRebuildBusy
         let hasMissingExternalDisplay = state.hasMissingExternalDisplay
 
         return VStack(alignment: .leading, spacing: 6) {
-            Rectangle()
-                .fill(p.hairline)
-                .frame(height: 0.5)
-
             HStack(alignment: .center, spacing: 8) {
                 if state.isPreparingTopologyRebuild {
                     HStack(spacing: 6) {
@@ -518,6 +536,7 @@ private struct MonitorPanelBody: View {
     @ObservedObject var controller: MonitorController
     let showMultiMonitorSync: Bool
     let hasAnyOnlineMonitor: Bool
+    let showPictureControls: Bool
     @Binding var syncInputSwitch: Bool
     let canRepairBleViaAdb: Bool
     let bleRepairState: AppState.BleRepairState?
@@ -720,8 +739,10 @@ private struct MonitorPanelBody: View {
                 }
             }
 
-            // 卡片 3：画面与控光（默认收起，展开后为单色墨黑胶囊分段选择器）
-            pictureAndDimmingCard(p)
+            // 卡片 3：画面与控光（默认收起，展开后为单色墨黑胶囊分段选择器；右键菜单栏可隐藏）
+            if showPictureControls {
+                pictureAndDimmingCard(p)
+            }
         }
     }
 

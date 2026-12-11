@@ -866,6 +866,7 @@ runSilentVolumeOsdTests()
 runBrightnessScreenOffTests()
 runScreenSettingsTests()
 runTopologyRebuildTests()
+runMenuBarPanelTests()
 
 print("")
 if failedTests == 0 {

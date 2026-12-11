@@ -9,10 +9,12 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var appState: AppState?
+    private var menuBarController: MenuBarController?
     private var terminationSignalSources: [DispatchSourceSignal] = []
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        // midisplay:// / monitorswitch:// 链接（脚本或 AI 助手触发一键配置）。菜单栏应用没有 WindowGroup，直接接管 URL 事件。
+        // midisplay:// / monitorswitch:// 链接（脚本或 AI 助手触发一键配置）
         NSAppleEventManager.shared().setEventHandler(
             self,
             andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
@@ -31,14 +33,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AppState.current?.applyDockPolicy()
+        let state = AppState()
+        self.appState = state
+        self.menuBarController = MenuBarController(state: state)
+
+        state.applyDockPolicy()
         installStandardMenus()
         installTerminationSignalHandlers()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         // 软关闭的屏幕只有本应用能重新打开：退出前必须全部恢复，否则用户只能注销重登
-        AppState.current?.restoreSystemDisplaysBeforeExit()
+        appState?.restoreSystemDisplaysBeforeExit()
     }
 
     /// SIGTERM / SIGINT（如 install.sh 的 pkill、注销）默认直接杀进程、不走 applicationWillTerminate，
@@ -56,8 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // MenuBarExtra 的状态栏窗口会让 hasVisibleWindows 始终为 true，
-        // 这里直接检测是否有可见的普通窗口；若无则打开主控制窗或首次引导。
+        // 菜单栏浮动面板为无标题栏面板，这里仅检测是否有可见的普通主窗口；若无则打开主控制窗或首次引导。
         let hasVisibleAppWindow = sender.windows.contains {
             $0.isVisible && $0.canBecomeKey && $0.styleMask.contains(.titled)
         }
@@ -146,21 +151,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct MiDisplayApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var state = AppState()
-
-    var body: some Scene {
-        MenuBarExtra {
-            PanelContent(state: state)
-        } label: {
-            Image(
-                nsImage: MenuBarIcon.image(
-                    for: state.menuBarVisualState,
-                    isPortrait: state.selectedMonitorIsPortrait
-                )
-            )
+enum MiDisplayApp {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
         }
-        .menuBarExtraStyle(.window)
     }
 }
