@@ -262,7 +262,10 @@ struct PanelContent: View {
                         AirInnerTile(radius: DS.innerTileRadius, padding: 8) {
                             HStack(spacing: 10) {
                                 ZStack {
-                                    RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                                    RoundedRectangle(
+                                        cornerRadius: DS.concentricRadius(outer: DS.innerTileRadius, inset: 8),
+                                        style: .continuous
+                                    )
                                         .fill(p.surface)
                                     MonitorOrientationIcon(
                                         isBuiltin: display.isBuiltin,

@@ -1149,7 +1149,8 @@ struct SettingsView: View {
                     .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(p.ink)
                     .frame(width: 60, height: 60)
-                    .floatingGlassCircleSurface(interactive: false)
+                    .background(Circle().fill(p.tile))
+                    .overlay(Circle().strokeBorder(p.hairline, lineWidth: 0.5))
                     .accessibilityHidden(true)
 
                 Text("未检测到外接显示器")
