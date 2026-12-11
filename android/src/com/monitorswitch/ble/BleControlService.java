@@ -224,7 +224,7 @@ public final class BleControlService extends Service {
                 jarsReady = false;
                 Log.w(TAG, "预部署内置工具失败", error);
             }
-            if (!jarsReady) Log.w(TAG, "内置 MtkDirectTool/VolDirectTool 部署失败，硬件直写可能不可用");
+            if (!jarsReady) Log.w(TAG, "内置 MtkDirectTool/VolDirectTool/HpdDirectTool 部署失败，硬件直写可能不可用");
         }
         monitor.ensureStandbyProtection();
     }
@@ -684,6 +684,15 @@ public final class BleControlService extends Service {
                         error = "invalid_argument";
                     }
                     break;
+                case "HPD_HOLD":
+                    error = handleHpdHoldCommand(argument);
+                    break;
+                case "HPD_RELEASE":
+                    error = handleHpdReleaseCommand(hasArgument, argument);
+                    break;
+                case "HPD_PULSE":
+                    error = handleHpdPulseCommand(argument);
+                    break;
                 default:
                     error = "unknown_command";
             }
@@ -737,12 +746,59 @@ public final class BleControlService extends Service {
         return monitor.resolveTargetPictureMode(group);
     }
 
+    private String handleHpdHoldCommand(byte[] argument) {
+        int space = indexOfSpace(argument);
+        if (space <= 0 || space >= argument.length - 1) return "invalid_argument";
+        int sourceId = positiveInt(Arrays.copyOfRange(argument, 0, space), 3);
+        int leaseMs = positiveInt(Arrays.copyOfRange(argument, space + 1, argument.length), 5);
+        if ((sourceId != 0 && !MonitorController.isSource(sourceId)) || leaseMs < 500 || leaseMs > 15000) {
+            return "invalid_argument";
+        }
+        return monitor.hpdHold(sourceId, leaseMs);
+    }
+
+    private String handleHpdReleaseCommand(boolean hasArgument, byte[] argument) {
+        int sourceId = hasArgument ? positiveInt(argument, 3) : 0;
+        if (sourceId != 0 && !MonitorController.isSource(sourceId)) {
+            return "invalid_argument";
+        }
+        return monitor.hpdRelease(sourceId);
+    }
+
+    private String handleHpdPulseCommand(byte[] argument) {
+        int space = indexOfSpace(argument);
+        if (space <= 0 || space >= argument.length - 1) return "invalid_argument";
+        int sourceId = positiveInt(Arrays.copyOfRange(argument, 0, space), 3);
+        int holdMs = positiveInt(Arrays.copyOfRange(argument, space + 1, argument.length), 5);
+        if ((sourceId != 0 && !MonitorController.isSource(sourceId)) || holdMs < 300 || holdMs > 5000) {
+            return "invalid_argument";
+        }
+        return monitor.hpdPulse(sourceId, holdMs);
+    }
+
+    private static int indexOfSpace(byte[] bytes) {
+        for (int i = 0; i < bytes.length; i++) {
+            if (bytes[i] == ' ') return i;
+        }
+        return -1;
+    }
+
     private static int integer(byte[] bytes) {
         if (bytes.length == 0 || bytes.length > 3) return -1;
         int result = 0;
         for (byte digit : bytes) {
             if (digit < '0' || digit > '9') return -1;
             result = result * 10 + digit - '0';
+        }
+        return result;
+    }
+
+    private static int positiveInt(byte[] bytes, int maxDigits) {
+        if (bytes.length == 0 || maxDigits <= 0 || maxDigits > 9 || bytes.length > maxDigits) return -1;
+        int result = 0;
+        for (byte digit : bytes) {
+            if (digit < '0' || digit > '9') return -1;
+            result = result * 10 + (digit - '0');
         }
         return result;
     }

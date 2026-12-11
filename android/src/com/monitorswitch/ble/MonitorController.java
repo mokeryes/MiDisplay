@@ -31,8 +31,10 @@ final class MonitorController {
     private static final String CACHE_DIR = "/data/data/mitv.service/cache";
     private static final String MTK_JAR = CACHE_DIR + "/MtkDirectTool.jar";
     private static final String VOL_JAR = CACHE_DIR + "/VolDirectTool.jar";
+    private static final String HPD_JAR = CACHE_DIR + "/HpdDirectTool.jar";
     private static final String MTK_ASSET = "MtkDirectTool.jar";
     private static final String VOL_ASSET = "VolDirectTool.jar";
+    private static final String HPD_ASSET = "HpdDirectTool.jar";
     private static final String PIC_MODE_ACTION = "com.xiaomi.mitv.action.PIC_MODE_CHANGED";
     private static final String BACKLIGHT_KEY = "g_disp__disp_back_light";
     private static final String LOCAL_DIMMING_KEY = "g_video__vid_local_dimming";
@@ -52,6 +54,7 @@ final class MonitorController {
     private long localDimmingHoldUntil;
     private boolean mtkDeployed;
     private boolean volDeployed;
+    private boolean hpdDeployed;
     private long standbyAt;
 
     MonitorController(Context context) {
@@ -61,12 +64,13 @@ final class MonitorController {
 
     // MARK: 内置工具部署
 
-    /** 从 APK assets 释放两个 JAR，并经 TvService 拷进 mitv.service 私有目录；成功一次后不再重复。 */
+    /** 从 APK assets 释放内置 JAR，并经 TvService 拷进 mitv.service 私有目录；成功一次后不再重复。 */
     boolean predeployJars() {
         boolean mtk = ensureMtkJar();
         boolean vol = ensureVolJar();
-        if (!mtk || !vol) Log.w(TAG, "内置工具部署未全部成功：Mtk=" + mtk + " Vol=" + vol);
-        return mtk && vol;
+        boolean hpd = ensureHpdJar();
+        if (!mtk || !vol || !hpd) Log.w(TAG, "内置工具部署未全部成功：Mtk=" + mtk + " Vol=" + vol + " Hpd=" + hpd);
+        return mtk && vol && hpd;
     }
 
     private boolean ensureMtkJar() {
@@ -79,6 +83,12 @@ final class MonitorController {
         if (volDeployed) return true;
         volDeployed = deployJar(VOL_ASSET, VOL_JAR);
         return volDeployed;
+    }
+
+    private boolean ensureHpdJar() {
+        if (hpdDeployed) return true;
+        hpdDeployed = deployJar(HPD_ASSET, HPD_JAR);
+        return hpdDeployed;
     }
 
     private boolean deployJar(String asset, String remotePath) {
@@ -363,6 +373,76 @@ final class MonitorController {
         if (!TvServiceBridge.runArgs("input", "keyevent", "KEYCODE_VOLUME_MUTE")) return "not_applied";
         SystemClock.sleep(100);
         return audio.isStreamMute(MUSIC) != before ? null : "not_applied";
+    }
+
+    // MARK: HPD 原子租约与脉冲
+
+    private String resolveHpdMode(int sourceId) {
+        int resolved = sourceId == 0 ? setting(LAST_SOURCE) : sourceId;
+        if (resolved == 23 || resolved == 24) return "hdmi";
+        if (resolved == 29 || resolved == 30) return "dp";
+        return null;
+    }
+
+    String hpdHold(int sourceId, int leaseMs) {
+        if ((sourceId != 0 && !isSource(sourceId)) || leaseMs < 500 || leaseMs > 15000) {
+            return "invalid_argument";
+        }
+        String mode = resolveHpdMode(sourceId);
+        if (mode == null) return "invalid_argument";
+        if (!TvServiceBridge.isAvailable()) return "unsupported";
+        if (!ensureHpdJar()) return "unavailable";
+        Thread thread = new Thread(() -> {
+            if (!TvServiceBridge.runArgs(
+                    "CLASSPATH=" + HPD_JAR, "/system/bin/app_process", CACHE_DIR,
+                    "HpdDirectTool", "hold", mode, Integer.toString(leaseMs))) {
+                Log.w(TAG, "HpdDirectTool hold 执行失败：mode=" + mode + " leaseMs=" + leaseMs);
+            }
+        }, "MiDisplay-HPD-Hold");
+        thread.setDaemon(true);
+        thread.start();
+        return null;
+    }
+
+    String hpdRelease(int sourceId) {
+        if (sourceId != 0 && !isSource(sourceId)) return "invalid_argument";
+        if (!TvServiceBridge.isAvailable()) return "unsupported";
+        if (!ensureHpdJar()) return "unavailable";
+        String mode = resolveHpdMode(sourceId);
+        if (mode != null) {
+            boolean ok = TvServiceBridge.runArgs(
+                    "CLASSPATH=" + HPD_JAR, "/system/bin/app_process", CACHE_DIR,
+                    "HpdDirectTool", "release", mode);
+            return ok ? null : "unavailable";
+        }
+        // sourceId == 0 且 LAST_SOURCE 未读到已知源时，依次对 hdmi 与 dp 执行一次幂等 release。
+        boolean hdmiOk = TvServiceBridge.runArgs(
+                "CLASSPATH=" + HPD_JAR, "/system/bin/app_process", CACHE_DIR,
+                "HpdDirectTool", "release", "hdmi");
+        boolean dpOk = TvServiceBridge.runArgs(
+                "CLASSPATH=" + HPD_JAR, "/system/bin/app_process", CACHE_DIR,
+                "HpdDirectTool", "release", "dp");
+        return (hdmiOk && dpOk) ? null : "unavailable";
+    }
+
+    String hpdPulse(int sourceId, int holdMs) {
+        if ((sourceId != 0 && !isSource(sourceId)) || holdMs < 300 || holdMs > 5000) {
+            return "invalid_argument";
+        }
+        String mode = resolveHpdMode(sourceId);
+        if (mode == null) return "invalid_argument";
+        if (!TvServiceBridge.isAvailable()) return "unsupported";
+        if (!ensureHpdJar()) return "unavailable";
+        Thread thread = new Thread(() -> {
+            if (!TvServiceBridge.runArgs(
+                    "CLASSPATH=" + HPD_JAR, "/system/bin/app_process", CACHE_DIR,
+                    "HpdDirectTool", "pulse", mode, Integer.toString(holdMs))) {
+                Log.w(TAG, "HpdDirectTool pulse 执行失败：mode=" + mode + " holdMs=" + holdMs);
+            }
+        }, "MiDisplay-HPD-Pulse");
+        thread.setDaemon(true);
+        thread.start();
+        return null;
     }
 
     // MARK: 状态

@@ -34,7 +34,7 @@ d8="$sdk/cmdline-tools/latest/bin/d8"
 [[ -x "$d8" ]] || d8="$tools/d8"
 
 # 硬件直写工具随 APK 内置：运行时由 APK 释放并经 TvService 拷进 mitv.service 私有目录。
-# 其中 VolDirectTool.jar 每次从 ../Assets/VolDirectTool.java 现场编译，确保 APK 与发布包同步最新实现。
+# 其中 VolDirectTool.jar 与 HpdDirectTool.jar 每次从 ../Assets/ 源码现场编译，确保 APK 与发布包同步最新实现。
 assets_src="$PWD/../Assets"
 if [[ ! -f "$assets_src/MtkDirectTool.jar" ]]; then
     echo "找不到内置资产 $assets_src/MtkDirectTool.jar。" >&2
@@ -42,6 +42,10 @@ if [[ ! -f "$assets_src/MtkDirectTool.jar" ]]; then
 fi
 if [[ ! -f "$assets_src/VolDirectTool.java" ]]; then
     echo "找不到内置源码 $assets_src/VolDirectTool.java。" >&2
+    exit 1
+fi
+if [[ ! -f "$assets_src/HpdDirectTool.java" ]]; then
+    echo "找不到内置源码 $assets_src/HpdDirectTool.java。" >&2
     exit 1
 fi
 
@@ -61,7 +65,7 @@ umask 077
 mkdir -p build .keystore
 work="$(mktemp -d "$PWD/build/work.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/classes" "$work/dex" "$work/assets" "$work/vol-classes" "$work/vol-dex"
+mkdir "$work/classes" "$work/dex" "$work/assets" "$work/vol-classes" "$work/vol-dex" "$work/hpd-classes" "$work/hpd-dex"
 cp "$assets_src/MtkDirectTool.jar" "$work/assets/"
 
 javac --release 17 -encoding UTF-8 -d "$work/vol-classes" "$assets_src/VolDirectTool.java"
@@ -74,6 +78,17 @@ jar cf "$work/vol-classes.jar" -C "$work/vol-classes" .
 chmod 644 "$work/assets/VolDirectTool.jar"
 cp "$work/assets/VolDirectTool.jar" build/VolDirectTool.jar
 chmod 644 build/VolDirectTool.jar
+
+javac --release 8 -encoding UTF-8 -d "$work/hpd-classes" "$assets_src/HpdDirectTool.java"
+jar cf "$work/hpd-classes.jar" -C "$work/hpd-classes" .
+"$d8" --release --min-api 34 --lib "$platform" --output "$work/hpd-dex" "$work/hpd-classes.jar"
+(
+    cd "$work/hpd-dex"
+    zip -q "$work/assets/HpdDirectTool.jar" classes.dex
+)
+chmod 644 "$work/assets/HpdDirectTool.jar"
+cp "$work/assets/HpdDirectTool.jar" build/HpdDirectTool.jar
+chmod 644 build/HpdDirectTool.jar
 
 "$tools/aapt2" compile --dir res -o "$work/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest AndroidManifest.xml -A "$work/assets" \

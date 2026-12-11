@@ -89,11 +89,16 @@ if [ -f Assets/AppIcon.icns ]; then
   cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-# 设备端工具（寄存器直写来自 Mimonitor_Toolbox/MIT；音量直写为本项目自研）
-for jar in MtkDirectTool VolDirectTool; do
-  if [ -f "Assets/${jar}.jar" ]; then
+# 设备端工具（寄存器直写来自 Mimonitor_Toolbox/MIT；音量直写与 HPD 原子租约为本项目自研）
+for jar in MtkDirectTool VolDirectTool HpdDirectTool; do
+  if [ -f "android/build/${jar}.jar" ]; then
+    mkdir -p "$APP/Contents/Resources"
+    cp "android/build/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
+  elif [ -f "Assets/${jar}.jar" ]; then
     mkdir -p "$APP/Contents/Resources"
     cp "Assets/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
+  elif [ "$jar" = "HpdDirectTool" ]; then
+    echo "⚠️ 未找到 android/build/HpdDirectTool.jar 或 Assets/HpdDirectTool.jar（可先运行 ./android/build-apk.sh 生成）"
   fi
 done
 
