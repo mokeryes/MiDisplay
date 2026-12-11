@@ -19,7 +19,7 @@
 
   <br>
 
-  <img src="screenshot-macos.png" alt="MiDisplay 控制面板" width="380">
+  <img src="docs/images/screenshot-macos.png" alt="MiDisplay 控制面板" width="380">
 
   <p>
     <sub>基于 <a href="https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch">MonitorSwitch</a> 与 <a href="https://github.com/YiHoooong/Mimonitor_Toolbox">Mimonitor_Toolbox</a> 的底层开源成果构建 · <a href="#acknowledgments">鸣谢与技术引用</a></sub>

@@ -19,7 +19,7 @@
 
   <br>
 
-  <img src="screenshot-macos.png" alt="MiDisplay Control Panel" width="380">
+  <img src="docs/images/screenshot-macos.png" alt="MiDisplay Control Panel" width="380">
 
   <p>
     <sub>Built upon the foundational open-source work of <a href="https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch">MonitorSwitch</a> &amp; <a href="https://github.com/YiHoooong/Mimonitor_Toolbox">Mimonitor_Toolbox</a> · <a href="#acknowledgments">Acknowledgments &amp; References</a></sub>
