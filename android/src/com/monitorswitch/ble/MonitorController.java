@@ -137,7 +137,11 @@ final class MonitorController {
 
     String switchSource(int id) {
         if (!isSource(id)) return "invalid_argument";
-        if (setting(LAST_SOURCE) == id) return null;
+        if (setting(LAST_SOURCE) == id) {
+            // 若显示器刚被遥控器唤醒停在电视主页，LAST_SOURCE 仍为旧值；不带 force-stop 的 start 可零闪烁拉回外部信号源页。
+            ensureSourceActivityForeground(id);
+            return null;
+        }
         if (!launchSource(id)) return "unsupported";
         // 与 AppState.swift 一致：等系统把 hdmi.last.source 写完（最多约 1.2s）。
         for (int attempt = 0; attempt < SOURCE_POLLS; attempt++) {
@@ -145,6 +149,25 @@ final class MonitorController {
             SystemClock.sleep(100);
         }
         return "not_applied";
+    }
+
+    private void ensureSourceActivityForeground(int id) {
+        if (TvServiceBridge.isAvailable() && TvServiceBridge.runArgs("am", "start",
+                "-a", TV_PLAYER + ".EXTSRC_PLAY",
+                "-n", TV_PLAYER + "/.ExternalSourceActivity",
+                "--ei", "input", Integer.toString(id),
+                "-f", "0x10000000")) {
+            return;
+        }
+        Intent intent = new Intent(TV_PLAYER + ".EXTSRC_PLAY")
+                .setClassName(TV_PLAYER, TV_PLAYER + ".ExternalSourceActivity")
+                .putExtra("input", id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            context.startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException error) {
+            Log.w(TAG, "无法唤起外部信号源前台页", error);
+        }
     }
 
     private boolean launchSource(int id) {
