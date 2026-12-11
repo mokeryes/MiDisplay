@@ -205,8 +205,34 @@ enum TopologyRolePlanner {
             return snapshot.externalDisplayIds.contains(displayId)
         }
 
-        // 规则 1：某台在线候选明确处于 HDMI (23/24)，另一台处于 DP/USB-C (29/30) 或 nil（刚唤醒停在电视主页）
-        if let hdmi = reachable.first(where: { isHdmiSource($0.currentSource) }),
+        // 优先处理典型锁死态：Mac IOKit 明确仅有 1 台外接屏且唯一在线链路为 HDMI（activeDpCount == 0）
+        // 若某台可达候选已在 Mac 外接列表亮起，它必然是独占 HDMI 管线的显示器；
+        // 另一台可达候选（优先未在线者）必然是待唤醒的 DP/USB-C 屏（即便其 currentSource 残留历史 23/24 或 nil）。
+        if snapshot.externalCount == 1,
+           snapshot.activeHdmiCount == 1,
+           snapshot.activeDpCount == 0,
+           let hdmi = reachable.first(where: { isOnlineOnMac($0) }) {
+            let peers = reachable.filter { $0.id != hdmi.id }
+            if let dp = peers.first(where: { !isOnlineOnMac($0) && isDpSource($0.currentSource) })
+                ?? peers.first(where: { !isOnlineOnMac($0) })
+                ?? peers.first(where: { isDpSource($0.currentSource) })
+                ?? peers.first {
+                let hdmiSource = (hdmi.currentSource == 24) ? 24 : 23
+                let dpTargetSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+                return .hdmiAndDp(
+                    hdmiMonitorId: hdmi.id,
+                    hdmiSource: hdmiSource,
+                    dpMonitorId: dp.id,
+                    dpTargetSource: dpTargetSource
+                )
+            }
+        }
+
+        // 规则 1：某台在线候选明确处于 HDMI (23/24)，优先挑选已在 Mac 在线亮起的那台；
+        // 另一台处于 DP/USB-C (29/30) 或 nil（刚唤醒停在电视主页）；
+        // 若所有候选均残留 HDMI 源（nonHdmiPeers 为空）但 Mac 仅识别到 HDMI 且无 DP，仍把另一台按 DP(29) 唤醒。
+        if let hdmi = reachable.first(where: { isHdmiSource($0.currentSource) && isOnlineOnMac($0) })
+            ?? reachable.first(where: { isHdmiSource($0.currentSource) }),
            let hdmiSource = hdmi.currentSource {
             let nonHdmiPeers = reachable.filter { $0.id != hdmi.id && !isHdmiSource($0.currentSource) }
             if let dp = nonHdmiPeers.first(where: { !isOnlineOnMac($0) }) ?? nonHdmiPeers.first {
@@ -216,6 +242,17 @@ enum TopologyRolePlanner {
                     hdmiSource: hdmiSource,
                     dpMonitorId: dp.id,
                     dpTargetSource: dpTargetSource
+                )
+            }
+            if snapshot.activeHdmiCount >= 1,
+               snapshot.activeDpCount == 0,
+               let dp = reachable.first(where: { $0.id != hdmi.id && !isOnlineOnMac($0) })
+                   ?? reachable.first(where: { $0.id != hdmi.id }) {
+                return .hdmiAndDp(
+                    hdmiMonitorId: hdmi.id,
+                    hdmiSource: hdmiSource,
+                    dpMonitorId: dp.id,
+                    dpTargetSource: 29
                 )
             }
         }

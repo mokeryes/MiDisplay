@@ -238,6 +238,36 @@ func runTopologyRebuildTests() {
         )
     }
 
+    check("RolePlanner 场景 5：双屏均上报 HDMI(23) 且顺序倒置（[0] 离线副屏、[1] 在线主屏）-> 精准识别在线主屏为 HDMI、离线副屏为 DP(29)") {
+        let monitor0 = UUID()
+        let monitor1 = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(id: monitor0, name: "副屏（残留历史 HDMI）", currentSource: 23, linkedDisplayId: 2, isReachable: true),
+            TopologyMonitorCandidate(id: monitor1, name: "主屏（在线 HDMI）", currentSource: 23, linkedDisplayId: 3, isReachable: true),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [3], activeHdmiCount: 1, activeDpCount: 0)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(
+            plan,
+            .hdmiAndDp(hdmiMonitorId: monitor1, hdmiSource: 23, dpMonitorId: monitor0, dpTargetSource: 29)
+        )
+    }
+
+    check("RolePlanner 场景 6：双屏均未绑定 linkedDisplayId 且均上报 HDMI(23)，Mac 仅识别到 HDMI -> 仍规划为 hdmiAndDp(..., dpTargetSource: 29)") {
+        let monitor0 = UUID()
+        let monitor1 = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(id: monitor0, name: "显示器 1", currentSource: 23, linkedDisplayId: nil, isReachable: true),
+            TopologyMonitorCandidate(id: monitor1, name: "显示器 2", currentSource: 23, linkedDisplayId: nil, isReachable: true),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [3], activeHdmiCount: 1, activeDpCount: 0)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(
+            plan,
+            .hdmiAndDp(hdmiMonitorId: monitor0, hdmiSource: 23, dpMonitorId: monitor1, dpTargetSource: 29)
+        )
+    }
+
     // MARK: - 4. TopologyRebuildCoordinator 闭环自适应时序验证（虚拟时钟 0ms 真睡）
 
     check("Coordinator 快线场景：DP 1200ms 即上线 -> 稳态满 4 拍后立即 releaseHpd，绝不死等 7500ms") {
