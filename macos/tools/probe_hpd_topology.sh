@@ -737,11 +737,23 @@ vrr_key_for_source() {
 }
 
 pick_alt_edid_value() {
-  local orig="$1"
-  local lo="$2"
-  local hi="$3"
+  local key="$1"
+  local orig="$2"
+  local lo="$3"
+  local hi="$4"
+  # MTK 离散枚举键 getMinMax 会返回 [0, 0]，按 mitvmiddlewareimpl.jar MtkTvConfigTypeBase 真实枚举回退：
+  #   DP EDID:   0=DEFAULT, 1=NO_DSC (DP 1.4), 2=DSC (DP 1.4 DSC)
+  #   HDMI EDID: 0=1.4,     1=2.0,             2=AUTO, 3=2.1
   if [ "$lo" -ge "$hi" ]; then
-    return 1
+    if [ "$key" = "g_fusion_picture__dp_edid_version" ]; then
+      if [ "$orig" -ge 1 ]; then
+        lo=1; hi=2
+      else
+        lo=0; hi=1
+      fi
+    else
+      lo=0; hi=3
+    fi
   fi
   if [ "$orig" -gt "$lo" ]; then
     printf '%s' "$((orig - 1))"
@@ -755,11 +767,13 @@ pick_alt_vrr_value() {
   local orig="$2"
   local lo="$3"
   local hi="$4"
+  # MTK 离散开关 getMinMax 返回 [0, 0] 时按开关枚举 [0, 1] 回退
   if [ "$lo" -ge "$hi" ]; then
-    return 1
+    lo=0
+    hi=1
   fi
   if [ "$key" = "g_video__freesync_switch" ]; then
-    # HDMI FreeSync 在 Redmi G Pro 27U 典型为 0 ↔ 3（若 3 在合法范围内优先用 0↔3）
+    # HDMI FreeSync 在 Redmi G Pro 27U 典型为 0 ↔ 1（若 3 在显式合法范围内优先用 0↔3）
     if [ "$orig" -eq 0 ] && [ "$hi" -ge 3 ]; then
       printf '3'
       return 0
@@ -874,7 +888,7 @@ cmd_pulse_edid() {
     lo=0
     hi=2
   fi
-  alt_val="$(pick_alt_edid_value "$orig_val" "$lo" "$hi")" || {
+  alt_val="$(pick_alt_edid_value "$key" "$orig_val" "$lo" "$hi")" || {
     err "寄存器 $key 合法范围 [$lo, $hi] 无法构造不同于原值 $orig_val 的备选值，中止。"
     exit 1
   }
@@ -1094,8 +1108,8 @@ cmd_stagger() {
     hi2="$(printf '%s' "${rp2:-0 2}" | awk '{print $2}')"
 
     if [ "$STAGGER_MODE" = "edid" ]; then
-      alt1="$(pick_alt_edid_value "$orig1" "$lo1" "$hi1")"
-      alt2="$(pick_alt_edid_value "$orig2" "$lo2" "$hi2")"
+      alt1="$(pick_alt_edid_value "$key1" "$orig1" "$lo1" "$hi1")"
+      alt2="$(pick_alt_edid_value "$key2" "$orig2" "$lo2" "$hi2")"
     else
       alt1="$(pick_alt_vrr_value "$key1" "$orig1" "$lo1" "$hi1")"
       alt2="$(pick_alt_vrr_value "$key2" "$orig2" "$lo2" "$hi2")"
