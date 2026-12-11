@@ -129,7 +129,7 @@ final class DisplayIdentifierOverlay {
 
     static let holdDuration: TimeInterval = 2.6
     private static let fadeDuration: TimeInterval = 0.28
-    private static let cardSize = NSSize(width: 404, height: 158)
+    private static let cardSize = NSSize(width: 416, height: 152)
 
     private var activePanels: [ScreenIdentifierPanel] = []
     private var dismissWorkItem: DispatchWorkItem?
@@ -237,9 +237,11 @@ final class DisplayIdentifierOverlay {
     }
 
     private func makePanel(for screen: NSScreen, descriptor: ScreenOverlayDescriptor) -> ScreenIdentifierPanel {
-        let size = Self.cardSize
+        let cardSize = Self.cardSize
+        let inset = DisplayIdentifierCardView.shadowInset
+        let panelSize = NSSize(width: cardSize.width + inset * 2, height: cardSize.height + inset * 2)
         let panel = ScreenIdentifierPanel(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -248,41 +250,24 @@ final class DisplayIdentifierOverlay {
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = 26
-        blur.layer?.cornerCurve = .continuous
-        blur.layer?.masksToBounds = true
-
         let hosting = NSHostingView(
-            rootView: DisplayIdentifierCardView(descriptor: descriptor, size: size)
+            rootView: DisplayIdentifierCardView(descriptor: descriptor, size: cardSize)
         )
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        blur.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.leadingAnchor.constraint(equalTo: blur.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: blur.trailingAnchor),
-            hosting.topAnchor.constraint(equalTo: blur.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: blur.bottomAnchor),
-        ])
+        hosting.frame = NSRect(origin: .zero, size: panelSize)
+        panel.contentView = hosting
 
-        panel.contentView = blur
         let frame = screen.frame
         panel.setFrameOrigin(
             NSPoint(
-                x: round(frame.midX - size.width / 2),
-                y: round(frame.midY - size.height / 2)
+                x: round(frame.midX - panelSize.width / 2),
+                y: round(frame.midY - panelSize.height / 2)
             )
         )
-        panel.invalidateShadow()
         return panel
     }
 
@@ -326,96 +311,129 @@ private struct DisplayIdentifierCardView: View {
     let descriptor: ScreenOverlayDescriptor
     let size: NSSize
 
+    static let shadowInset: CGFloat = 18
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    /// 若标题形如 `#1 Redmi G Pro 27U`，拆出大号序号 `1` 与纯名称 `Redmi G Pro 27U`。
+    private var parsedHeading: (number: String?, name: String) {
+        let trimmed = descriptor.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("#") else { return (nil, trimmed) }
+        let afterHash = trimmed.dropFirst()
+        let digits = afterHash.prefix(while: { $0.isNumber })
+        guard !digits.isEmpty else { return (nil, trimmed) }
+        let remainder = afterHash.dropFirst(digits.count).trimmingCharacters(in: .whitespaces)
+        return (String(digits), remainder.isEmpty ? trimmed : remainder)
+    }
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        VStack(spacing: 9) {
-            HStack(spacing: 10) {
-                MonitorOrientationIcon(
-                    isBuiltin: descriptor.isBuiltin,
-                    isPortrait: descriptor.isPortrait,
-                    rotationDegrees: descriptor.rotationDegrees,
-                    isActive: true,
-                    size: 24
-                )
-                .foregroundStyle(p.ink)
+        let outerInset: CGFloat = 16
+        let innerRadius = DS.concentricRadius(outer: DS.heroCardRadius, inset: outerInset)
+        let heading = parsedHeading
 
-                Text(descriptor.title)
-                    .font(.system(size: 25, weight: .bold))
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+        FloatingHudSurface(cornerRadius: DS.heroCardRadius) {
+            HStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                        .fill(p.tile.opacity(0.65))
+                        .frame(width: 60, height: 60)
+
+                    if let number = heading.number {
+                        Text(number)
+                            .font(.system(size: 34, weight: .semibold).monospacedDigit())
+                            .tracking(-1.0)
+                            .foregroundStyle(p.ink)
+                    } else {
+                        MonitorOrientationIcon(
+                            isBuiltin: descriptor.isBuiltin,
+                            isPortrait: descriptor.isPortrait,
+                            rotationDegrees: descriptor.rotationDegrees,
+                            isActive: true,
+                            size: 24
+                        )
+                        .foregroundStyle(p.ink)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        if heading.number != nil {
+                            MonitorOrientationIcon(
+                                isBuiltin: descriptor.isBuiltin,
+                                isPortrait: descriptor.isPortrait,
+                                rotationDegrees: descriptor.rotationDegrees,
+                                isActive: true,
+                                size: 17
+                            )
+                            .foregroundStyle(p.titanium)
+                        }
+
+                        Text(heading.name)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+
+                    Text(descriptor.subtitle)
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+
+                    statusBadge(p)
+                        .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(outerInset)
+            .frame(width: size.width, height: size.height)
+        }
+        .padding(Self.shadowInset)
+    }
 
-            Text(descriptor.subtitle)
-                .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+    @ViewBuilder
+    private func statusBadge(_ p: DS.Palette) -> some View {
+        if let boundName = descriptor.boundMonitorName {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("已绑定：\(boundName)")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(p.jade)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4.5)
+            .background {
+                Capsule().fill(p.jadeWash)
+            }
+        } else if let autoName = descriptor.autoMatchedMonitorName {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("自动匹配：\(autoName)")
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(p.ink)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4.5)
+            .background {
+                Capsule().fill(p.tile.opacity(0.75))
+            }
+        } else if !descriptor.isBuiltin {
+            Text("尚未手动绑定显示器配置")
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.titanium)
-                .lineLimit(1)
-
-            if let boundName = descriptor.boundMonitorName {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text("已绑定：\(boundName)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .foregroundStyle(p.jade)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background {
-                    Capsule().fill(p.jadeWash)
-                }
-                .padding(.top, 2)
-            } else if let autoName = descriptor.autoMatchedMonitorName {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("自动匹配：\(autoName)")
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .foregroundStyle(p.ink)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 4.5)
                 .background {
-                    Capsule().fill(p.tile.opacity(0.9))
+                    Capsule().fill(p.tile.opacity(0.70))
                 }
-                .padding(.top, 2)
-            } else if !descriptor.isBuiltin {
-                Text("尚未手动绑定显示器配置")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(p.titanium2)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background {
-                        Capsule().fill(p.tile.opacity(0.85))
-                    }
-                    .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
-        .frame(width: size.width, height: size.height)
-        .background {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(reduceTransparency ? p.airBase : p.surface.opacity(0.88))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
-                    lineWidth: 1
-                )
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(p.hairline, lineWidth: 0.5)
         }
     }
 }
