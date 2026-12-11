@@ -29,32 +29,31 @@ namespace
 
     Brush CardSurfaceBrush()
     {
-        if (auto found = Application::Current().Resources().TryLookup(box_value(L"CardBackgroundFillColorDefaultBrush")))
-        {
-            if (auto brush = found.try_as<Brush>()) return brush;
-        }
-        return Ui::Brush(Ui::Rgba(0x14, 0x80, 0x80, 0x80));
+        auto palette = Ui::Palette(!Ui::SystemUsesLightTheme());
+        return Ui::Brush(palette.CardBackground);
     }
 
     Brush CardStrokeBrush()
     {
-        if (auto found = Application::Current().Resources().TryLookup(box_value(L"CardStrokeColorDefaultBrush")))
-        {
-            if (auto brush = found.try_as<Brush>()) return brush;
-        }
-        return Ui::Brush(Ui::Rgba(0x24, 0x80, 0x80, 0x80));
+        auto palette = Ui::Palette(!Ui::SystemUsesLightTheme());
+        return Ui::Brush(palette.CardBorder);
     }
 
     Border WrapSectionCard(UIElement const& child)
     {
         Border card;
-        card.Padding(Thickness{ 16, 14, 16, 14 });
-        card.CornerRadius(CornerRadius{ 8, 8, 8, 8 });
+        card.Padding(Thickness{ 18, 16, 18, 16 });
+        card.CornerRadius(CornerRadius{ Ui::kCardRadius, Ui::kCardRadius, Ui::kCardRadius, Ui::kCardRadius });
         card.BorderThickness(Thickness{ 1, 1, 1, 1 });
         card.Background(CardSurfaceBrush());
         card.BorderBrush(CardStrokeBrush());
         card.Child(child);
         return card;
+    }
+
+    void ApplyCapsuleCorners(Control const& control)
+    {
+        control.CornerRadius(CornerRadius{ Ui::kCapsuleRadius, Ui::kCapsuleRadius, Ui::kCapsuleRadius, Ui::kCapsuleRadius });
     }
 
     TextBlock CreateHintText(hstring const& text)
@@ -161,12 +160,14 @@ void SettingsWindow::BuildUi()
 
     m_addMonitorButton = Button();
     m_addMonitorButton.Content(box_value(L"＋ 添加显示器"));
+    ApplyCapsuleCorners(m_addMonitorButton);
     m_addMonitorButton.Click([this](auto const&, auto const&) { AddMonitor(); });
     Grid::SetColumn(m_addMonitorButton, 1);
     selectorRow.Children().Append(m_addMonitorButton);
 
     m_deleteMonitorButton = Button();
     m_deleteMonitorButton.Content(box_value(L"删除"));
+    ApplyCapsuleCorners(m_deleteMonitorButton);
     m_deleteMonitorButton.Click([this](auto const&, auto const&) { RemoveCurrentMonitor(); });
     Grid::SetColumn(m_deleteMonitorButton, 2);
     selectorRow.Children().Append(m_deleteMonitorButton);
@@ -217,6 +218,7 @@ void SettingsWindow::BuildUi()
 
     m_scanButton = Button();
     m_scanButton.Content(box_value(L"扫描附近"));
+    ApplyCapsuleCorners(m_scanButton);
     m_scanButton.Click([this](auto const&, auto const&) { ToggleScan(); });
     scanHeader.Children().Append(m_scanButton);
 
@@ -267,6 +269,7 @@ void SettingsWindow::BuildUi()
 
     m_provisionButton = Button();
     m_provisionButton.Content(box_value(L"通过 ADB 一键配对蓝牙"));
+    ApplyCapsuleCorners(m_provisionButton);
     m_provisionButton.Click([this](auto const&, auto const&) { StartAdbProvisioning(); });
     m_bleDetailsPanel.Children().Append(m_provisionButton);
 
@@ -388,13 +391,27 @@ void SettingsWindow::BuildUi()
     Button cancel;
     cancel.Content(box_value(L"关闭"));
     cancel.MinWidth(92);
+    cancel.Padding(Thickness{ 16, 7, 16, 7 });
+    ApplyCapsuleCorners(cancel);
     cancel.Click([this](auto const&, auto const&) { Hide(); });
     buttons.Children().Append(cancel);
 
+    auto palette = Ui::Palette(!Ui::SystemUsesLightTheme());
+    auto inkBrush = Ui::Brush(palette.Accent);
+    auto onInkBrush = Ui::Brush(palette.PanelBackground);
     Button save;
     save.Content(box_value(L"保存设置"));
-    save.MinWidth(96);
-    save.Style(Application::Current().Resources().Lookup(box_value(L"AccentButtonStyle")).as<Style>());
+    save.MinWidth(104);
+    save.Padding(Thickness{ 18, 7, 18, 7 });
+    save.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+    ApplyCapsuleCorners(save);
+    save.Background(inkBrush);
+    save.Foreground(onInkBrush);
+    save.BorderBrush(inkBrush);
+    save.Resources().Insert(box_value(L"ButtonBackgroundPointerOver"), inkBrush);
+    save.Resources().Insert(box_value(L"ButtonBackgroundPressed"), inkBrush);
+    save.Resources().Insert(box_value(L"ButtonForegroundPointerOver"), onInkBrush);
+    save.Resources().Insert(box_value(L"ButtonForegroundPressed"), onInkBrush);
     save.Click([this](auto const&, auto const&) { Save(); });
     buttons.Children().Append(save);
     content.Children().Append(buttons);
@@ -658,6 +675,7 @@ void SettingsWindow::RenderDiscoveredDevices(std::vector<BleProtocol::Discovered
         Button itemBtn;
         itemBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
         itemBtn.HorizontalContentAlignment(HorizontalAlignment::Left);
+        itemBtn.CornerRadius(CornerRadius{ Ui::kTileRadius, Ui::kTileRadius, Ui::kTileRadius, Ui::kTileRadius });
         itemBtn.Content(box_value(label));
 
         auto chosenId = dev.deviceId;

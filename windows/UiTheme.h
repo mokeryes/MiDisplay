@@ -53,38 +53,43 @@ namespace Ui
         return light != 0;
     }
 
+    // DESIGN.md concentric geometry tokens (dip)
+    inline constexpr double kCardRadius = 24.0;
+    inline constexpr double kTileRadius = 12.0;
+    inline constexpr double kCapsuleRadius = 16.0;
+
     inline UiPalette Palette(bool dark)
     {
         if (!dark)
         {
             return UiPalette{
-                Rgb(0xF8, 0xF8, 0xF9),       // PanelBackground
-                Rgba(0x1A, 0x00, 0x00, 0x00), // PanelBorder
-                Rgba(0x17, 0x00, 0x00, 0x00), // Divider
-                Rgb(0x1A, 0x1A, 0x1A),       // PrimaryText
-                Rgb(0x5F, 0x5F, 0x5F),       // SecondaryText
-                Rgb(0xFF, 0xFF, 0xFF),       // CardBackground
-                Rgb(0xE0, 0xE0, 0xE2),       // CardBorder
-                Rgb(0x0F, 0x6C, 0xBD),       // Accent
-                Rgb(0xE8, 0xF1, 0xFC),       // AccentFill
-                Rgb(0x0F, 0x7B, 0x0F),       // Online
-                Rgb(0xC4, 0x2B, 0x1C),       // Offline
-                Rgb(0x78, 0x78, 0x78),       // Unknown
+                Rgb(0xF3, 0xF4, 0xF6),        // PanelBackground (Air)
+                Rgba(0x12, 0x11, 0x11, 0x14), // PanelBorder (Hairline 7%)
+                Rgba(0x12, 0x11, 0x11, 0x14), // Divider (Hairline 7%)
+                Rgb(0x11, 0x11, 0x14),        // PrimaryText (Ink)
+                Rgb(0x63, 0x63, 0x6A),        // SecondaryText (Titanium)
+                Rgba(0xE6, 0xFF, 0xFF, 0xFF), // CardBackground (Surface 90%)
+                Rgba(0x12, 0x11, 0x11, 0x14), // CardBorder (Hairline 7%)
+                Rgb(0x11, 0x11, 0x14),        // Accent (Ink — no blue)
+                Rgb(0xF4, 0xF4, 0xF6),        // AccentFill (Tile)
+                Rgb(0x1A, 0x9E, 0x6F),        // Online (Jade)
+                Rgb(0xD9, 0x48, 0x0F),        // Offline (Ember)
+                Rgb(0x9C, 0x9C, 0xA3),        // Unknown (Titanium-2)
             };
         }
         return UiPalette{
-            Rgb(0x2B, 0x2B, 0x2E),
-            Rgba(0x26, 0xFF, 0xFF, 0xFF),
-            Rgba(0x22, 0xFF, 0xFF, 0xFF),
-            Rgb(0xF2, 0xF2, 0xF2),
-            Rgb(0xA8, 0xA8, 0xAE),
-            Rgb(0x32, 0x32, 0x36),
-            Rgb(0x45, 0x45, 0x4A),
-            Rgb(0x4C, 0xC2, 0xFF),
-            Rgb(0x1F, 0x3A, 0x5F),
-            Rgb(0x6C, 0xCB, 0x5F),
-            Rgb(0xFF, 0x99, 0xA4),
-            Rgb(0xA0, 0xA0, 0xA6),
+            Rgb(0x11, 0x12, 0x15),        // PanelBackground (Dark Air)
+            Rgba(0x1F, 0xFF, 0xFF, 0xFF), // PanelBorder (Dark Hairline)
+            Rgba(0x1A, 0xFF, 0xFF, 0xFF), // Divider (Dark Hairline)
+            Rgb(0xF4, 0xF4, 0xF7),        // PrimaryText (Dark Ink)
+            Rgb(0x9C, 0x9C, 0xA5),        // SecondaryText (Dark Titanium)
+            Rgba(0xE6, 0x1C, 0x1D, 0x22), // CardBackground (Dark Surface 90%)
+            Rgba(0x1F, 0xFF, 0xFF, 0xFF), // CardBorder (Dark Hairline)
+            Rgb(0xF4, 0xF4, 0xF7),        // Accent (Dark Ink — no blue)
+            Rgb(0x26, 0x28, 0x2F),        // AccentFill (Dark Tile)
+            Rgb(0x2C, 0xC2, 0x8B),        // Online (Dark Jade)
+            Rgb(0xF2, 0x65, 0x38),        // Offline (Dark Ember)
+            Rgb(0x6E, 0x6E, 0x76),        // Unknown (Dark Titanium-2)
         };
     }
 }

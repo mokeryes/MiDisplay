@@ -68,7 +68,36 @@ namespace
         button.FontSize(12);
         button.Padding(Thickness{ 12, 5, 12, 5 });
         button.MinHeight(32);
+        button.CornerRadius(CornerRadius{ Ui::kCapsuleRadius, Ui::kCapsuleRadius, Ui::kCapsuleRadius, Ui::kCapsuleRadius });
         return button;
+    }
+
+    void ApplyInkToggleResources(ToggleButton const& button, UiPalette const& palette)
+    {
+        auto res = button.Resources();
+        auto inkBrush = Ui::Brush(palette.Accent);
+        auto onInkBrush = Ui::Brush(palette.PanelBackground);
+        res.Insert(box_value(L"ToggleButtonBackgroundChecked"), inkBrush);
+        res.Insert(box_value(L"ToggleButtonBackgroundCheckedPointerOver"), inkBrush);
+        res.Insert(box_value(L"ToggleButtonBackgroundCheckedPressed"), inkBrush);
+        res.Insert(box_value(L"ToggleButtonForegroundChecked"), onInkBrush);
+        res.Insert(box_value(L"ToggleButtonForegroundCheckedPointerOver"), onInkBrush);
+        res.Insert(box_value(L"ToggleButtonForegroundCheckedPressed"), onInkBrush);
+        res.Insert(box_value(L"ToggleButtonBorderBrushChecked"), inkBrush);
+        res.Insert(box_value(L"ToggleButtonBorderBrushCheckedPointerOver"), inkBrush);
+        res.Insert(box_value(L"ToggleButtonBorderBrushCheckedPressed"), inkBrush);
+    }
+
+    void ApplyInkSliderResources(Slider const& slider, UiPalette const& palette)
+    {
+        auto res = slider.Resources();
+        auto inkBrush = Ui::Brush(palette.Accent);
+        res.Insert(box_value(L"SliderTrackValueFill"), inkBrush);
+        res.Insert(box_value(L"SliderTrackValueFillPointerOver"), inkBrush);
+        res.Insert(box_value(L"SliderTrackValueFillPressed"), inkBrush);
+        res.Insert(box_value(L"SliderThumbBackground"), inkBrush);
+        res.Insert(box_value(L"SliderThumbBackgroundPointerOver"), inkBrush);
+        res.Insert(box_value(L"SliderThumbBackgroundPressed"), inkBrush);
     }
 
     void AddColumn(Grid const& grid, GridUnitType type, double value)
@@ -334,6 +363,7 @@ void MainWindow::BuildSourceCards()
         ToggleButton button;
         button.Height(56);
         button.HorizontalAlignment(HorizontalAlignment::Stretch);
+        button.CornerRadius(CornerRadius{ Ui::kTileRadius, Ui::kTileRadius, Ui::kTileRadius, Ui::kTileRadius });
         Automation::AutomationProperties::SetName(button, item.name);
         ToolTipService::SetToolTip(button, box_value(std::wstring(L"切换到 ") + item.name));
         FontIcon icon;
@@ -440,7 +470,7 @@ Grid MainWindow::BuildVolumeRow()
     m_muteButton.Padding(Thickness{ 4, 4, 4, 4 });
     m_muteButton.MinWidth(28);
     m_muteButton.MinHeight(28);
-    m_muteButton.CornerRadius(CornerRadius{ 5, 5, 5, 5 });
+    m_muteButton.CornerRadius(CornerRadius{ 14, 14, 14, 14 });
     m_muteButton.VerticalAlignment(VerticalAlignment::Center);
     m_muteButton.Width(32);
     m_muteButton.Content(m_volumeIcon);
@@ -573,6 +603,18 @@ void MainWindow::ApplyPalette()
     {
         icon.Foreground(Ui::Brush(m_palette.SecondaryText));
     }
+    for (auto const& card : m_cards)
+    {
+        ApplyInkToggleResources(card.button, m_palette);
+    }
+    if (m_backlightSlider)
+    {
+        ApplyInkSliderResources(m_backlightSlider, m_palette);
+    }
+    if (m_volumeSlider)
+    {
+        ApplyInkSliderResources(m_volumeSlider, m_palette);
+    }
 
     UpdateMonitorSwitcher();
     UpdateStatusRow();
@@ -646,6 +688,8 @@ void MainWindow::UpdateMonitorSwitcher()
         tab.HorizontalAlignment(HorizontalAlignment::Stretch);
         tab.MinHeight(32);
         tab.Padding(Thickness{ 8, 4, 8, 4 });
+        tab.CornerRadius(CornerRadius{ Ui::kCapsuleRadius, Ui::kCapsuleRadius, Ui::kCapsuleRadius, Ui::kCapsuleRadius });
+        ApplyInkToggleResources(tab, m_palette);
         tab.IsChecked(i == selectedIdx);
 
         std::wstring labelText(m_state.monitors[i].name);
@@ -897,7 +941,7 @@ void MainWindow::ApplyRoundedRegion(int width, int height, double scale)
     {
         return;
     }
-    int diameter = static_cast<int>(std::lround(16.0 * scale));
+    int diameter = static_cast<int>(std::lround(32.0 * scale));
     HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
     if (region != nullptr)
     {
