@@ -23,6 +23,11 @@ enum BleProtocol {
         return data.map { String(format: "%02X", $0) }.joined()
     }
 
+    /// 校验 HPD 租约/脉冲指令允许的输入源 ID（0=当前活跃源，或 Redmi G Pro 27U 物理源 23/24/29/30）
+    static func isValidHpdSource(_ source: Int) -> Bool {
+        source == 0 || SourceItem.all.contains(where: { $0.id == source })
+    }
+
     enum CommandName: String, Decodable {
         case auth = "AUTH"
         case state = "STATE"
@@ -33,6 +38,9 @@ enum BleProtocol {
         case picmode = "PICMODE"
         case dimming = "DIMMING"
         case ping = "PING"
+        case hpdHold = "HPD_HOLD"
+        case hpdRelease = "HPD_RELEASE"
+        case hpdPulse = "HPD_PULSE"
     }
 
     enum Command {
@@ -40,9 +48,14 @@ enum BleProtocol {
         case state, source(Int), volume(Int, showOsd: Bool = false), mute(showOsd: Bool = false), backlight(Int)
         case picmode(Int), dimming(Int)
         case ping
+        case hpdHold(source: Int, leaseMs: Int)
+        case hpdRelease(source: Int = 0)
+        case hpdPulse(source: Int, holdMs: Int)
 
         /// 向后兼容无参 `.mute` 写法（等价于 `.mute(showOsd: false)`）
         static var mute: Self { .mute(showOsd: false) }
+        /// 无参 `.hpdRelease` 便捷写法（等价于 `.hpdRelease(source: 0)`）
+        static var hpdRelease: Self { .hpdRelease(source: 0) }
 
         static func pictureMode(_ mode: PictureMode, isHdr: Bool) -> Self {
             .picmode(mode.targetRawValue(isHdr: isHdr))
@@ -63,6 +76,9 @@ enum BleProtocol {
             case .picmode: return .picmode
             case .dimming: return .dimming
             case .ping: return .ping
+            case .hpdHold: return .hpdHold
+            case .hpdRelease: return .hpdRelease
+            case .hpdPulse: return .hpdPulse
             }
         }
 
@@ -93,6 +109,18 @@ enum BleProtocol {
                 argument = String(level)
             case .state, .ping:
                 argument = nil
+            case .hpdHold(let source, let leaseMs):
+                guard BleProtocol.isValidHpdSource(source), (500...15_000).contains(leaseMs)
+                else { throw ProtocolError.invalidCommand }
+                argument = "\(source) \(leaseMs)"
+            case .hpdRelease(let source):
+                guard BleProtocol.isValidHpdSource(source)
+                else { throw ProtocolError.invalidCommand }
+                argument = String(source)
+            case .hpdPulse(let source, let holdMs):
+                guard BleProtocol.isValidHpdSource(source), (300...5_000).contains(holdMs)
+                else { throw ProtocolError.invalidCommand }
+                argument = "\(source) \(holdMs)"
             }
             let data = Data((name.rawValue + (argument.map { " " + $0 } ?? "") + "\n").utf8)
             guard data.count < 120 else { throw ProtocolError.invalidCommand }
@@ -156,9 +184,17 @@ enum BleProtocol {
 
         static func decode(_ line: Data) throws -> Self {
             let response = try JSONDecoder().decode(Self.self, from: line)
+            let isSourceValid: Bool = response.source.map { value in
+                switch response.cmd {
+                case .hpdHold, .hpdRelease, .hpdPulse:
+                    return BleProtocol.isValidHpdSource(value)
+                default:
+                    return SourceItem.all.contains { $0.id == value }
+                }
+            } ?? true
             guard (response.ok ? response.err == nil : response.err?.isEmpty == false),
                   response.deviceId.map({ Config.normalizeDeviceId($0) != nil }) ?? true,
-                  response.source.map({ value in SourceItem.all.contains { $0.id == value } }) ?? true,
+                  isSourceValid,
                   response.volume.map({ (0...100).contains($0) }) ?? true,
                   response.volumeMax.map({ $0 == 100 }) ?? true,
                   response.backlight.map({ (0...100).contains($0) }) ?? true,
