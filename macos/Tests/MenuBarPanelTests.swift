@@ -231,6 +231,47 @@ func runMenuBarPanelTests() {
         )
     }
 
+    check("MenuBarPanelPlacement：右键模块弹窗使用自身可信阈值与兜底高度，且顶边锚定与主面板一致") {
+        let maxHeight: CGFloat = 933
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(
+                measured: 276.2, cached: nil, maxHeight: maxHeight,
+                minimumTrusted: MenuBarPanelPlacement.contextMinimumTrustedContentHeight,
+                fallback: MenuBarPanelPlacement.contextFallbackContentHeight
+            ),
+            277
+        )
+        try mbpExpectEqual(
+            MenuBarPanelPlacement.resolvedContentHeight(
+                measured: 60, cached: nil, maxHeight: maxHeight,
+                minimumTrusted: MenuBarPanelPlacement.contextMinimumTrustedContentHeight,
+                fallback: MenuBarPanelPlacement.contextFallbackContentHeight
+            ),
+            MenuBarPanelPlacement.contextFallbackContentHeight,
+            "测量异常偏小应使用右键弹窗自己的兜底高度，而非主面板的 520"
+        )
+
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 945)
+        let anchor = CGRect(x: 1100, y: 945, width: 28, height: 37)
+        let opened = MenuBarPanelPlacement.frame(
+            anchorRect: anchor,
+            contentSize: CGSize(width: 268, height: 277),
+            visibleFrame: visible,
+            topGap: 4
+        )
+        try mbpExpectEqual(opened.width, 268)
+        try mbpExpectEqual(opened.maxY, 941, "顶边应在状态栏按钮下沿 4pt")
+
+        // 提示行出现 / 消失 → 高度变化时顶边 maxY 保持不动
+        let grown = MenuBarPanelPlacement.resizedFramePreservingTop(
+            currentFrame: opened,
+            contentSize: CGSize(width: 268, height: 297),
+            visibleFrame: visible
+        )
+        try mbpExpectEqual(grown.maxY, opened.maxY)
+        try mbpExpectEqual(grown.height, 297)
+    }
+
     check("MenuBarPanelPlacement：最大面板高度由状态栏下沿与屏幕底部安全边距决定") {
         let visible = CGRect(x: 0, y: 0, width: 1512, height: 945)
         let anchor = CGRect(x: 1100, y: 945, width: 28, height: 37)

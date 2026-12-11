@@ -4,15 +4,23 @@ import SwiftUI
 
 /// 原生菜单栏控制器：
 /// - 左键点击：紧贴顶栏弹出无边框圆角控制面板（解决 SwiftUI MenuBarExtra 顶部留白漂移问题）；
-/// - 右键 / Control+左键点击：弹出原生 NSMenu，用于快捷开关面板模块（画面与控光 / 屏幕开关 / 显示拓扑）及常用操作。
+/// - 右键 / Control+左键点击：在同一位置弹出 268 pt Liquid Glass 模块浮层（画面与控光 / 屏幕开关 / 显示拓扑开关 + 刷新 / 设置 / 退出）；
+/// - 两种浮层共用同一个无边框 NSPanel，左右键可无缝互相切换。
 @MainActor
-final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
+final class MenuBarController: NSObject, NSWindowDelegate {
+    /// 当前浮层形态
+    private enum PopoverMode: Hashable {
+        case main
+        case contextMenu
+    }
+
     static weak var shared: MenuBarController?
 
     private let state: AppState
     private let statusItem: NSStatusItem
     private var panel: MenuBarPanel?
-    private var hostingController: NSHostingController<MenuBarPanelShell>?
+    private var hostingController: NSHostingController<AnyView>?
+    private var activeMode: PopoverMode?
     private var stateCancellable: AnyCancellable?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -20,12 +28,15 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     private var lastRenderedIconKey: IconRenderKey?
     private var currentMaxPanelHeight: CGFloat = 760
     private var lastAutoClosedUptime: TimeInterval = 0
-    /// 最近一次由真实（已挂载）SwiftUI 布局上报的内容自然高度；仅用于离屏测量不可信时的兜底
-    private var lastReportedContentHeight: CGFloat?
+    /// 最近一次被自动关闭（点外部 / 失焦）的浮层形态：去抖只针对「同形态」重开，切换形态永不被去抖拦截
+    private var lastAutoClosedMode: PopoverMode?
+    /// 各形态最近一次由真实（已挂载）SwiftUI 布局上报的内容自然高度；仅用于离屏测量不可信时的兜底
+    private var lastReportedContentHeights: [PopoverMode: CGFloat] = [:]
     /// 每次弹出自增，作为 `MenuBarPanelShell` 的 identity，保证每次打开都会重新上报真实高度
     private var panelGeneration = 0
 
     private static let panelWidth: CGFloat = PanelContent.popupWidth
+    private static let contextWidth: CGFloat = ContextPopoverMetrics.width
     private static let topGapBelowMenuBar: CGFloat = 4
 
     private struct IconRenderKey: Equatable {
@@ -73,8 +84,10 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         guard let panel, panel.isVisible else { return }
         if recordAutoClose {
             lastAutoClosedUptime = ProcessInfo.processInfo.systemUptime
+            lastAutoClosedMode = activeMode
         }
         panel.orderOut(nil)
+        activeMode = nil
         statusItem.button?.highlight(false)
         removeDismissMonitors()
     }
@@ -105,7 +118,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
         guard let event = NSApp.currentEvent else {
-            togglePanel()
+            togglePopover(.main)
             return
         }
 
@@ -113,29 +126,39 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             || event.type == .rightMouseUp
             || event.modifierFlags.contains(.control)
 
-        if isRightClick {
-            closePanel()
-            showContextMenu()
-        } else {
-            togglePanel()
+        togglePopover(isRightClick ? .contextMenu : .main)
+    }
+
+    // MARK: - 浮层状态机（.main 376 pt ⇄ .contextMenu 268 pt）
+
+    private func width(for mode: PopoverMode) -> CGFloat {
+        switch mode {
+        case .main: return Self.panelWidth
+        case .contextMenu: return Self.contextWidth
         }
     }
 
-    // MARK: - 左键：贴顶控制面板
-
-    private func togglePanel() {
+    /// - 已关闭：打开请求的形态；
+    /// - 已打开同形态：关闭；
+    /// - 已打开另一形态：原地无缝切换（不经过关闭去抖）。
+    private func togglePopover(_ mode: PopoverMode) {
         if isPanelVisible {
-            closePanel()
+            if activeMode == mode {
+                closePanel()
+            } else {
+                openPopover(mode)
+            }
             return
         }
-        // 防止点击状态栏图标关闭面板时，resignKey/全局监听先一步关窗导致再次瞬间弹开
-        if ProcessInfo.processInfo.systemUptime - lastAutoClosedUptime < 0.18 {
+        // 防止点击状态栏图标关闭浮层时，resignKey/全局监听先一步关窗导致再次瞬间弹开（仅限同形态重开）
+        if lastAutoClosedMode == mode,
+           ProcessInfo.processInfo.systemUptime - lastAutoClosedUptime < 0.18 {
             return
         }
-        openPanel()
+        openPopover(mode)
     }
 
-    private func openPanel() {
+    private func openPopover(_ mode: PopoverMode) {
         guard let button = statusItem.button, let anchorWindow = button.window else { return }
 
         let anchorRect = anchorWindow.frame
@@ -147,22 +170,19 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             topGap: Self.topGapBelowMenuBar
         )
         currentMaxPanelHeight = maxHeight
+        activeMode = mode
 
-        let panel = ensurePanel(maxHeight: maxHeight)
+        let panel = ensurePanel()
         guard let hostingController else { return }
 
         // 内容为静态（非 Lazy）布局，离屏测量即可得到确定性高度；
-        // 若测量异常偏小（未布局的离屏视图），回退到历史真实高度或安全兜底值，绝不以 ~160 pt 切片打开
-        let measured = measurePanelContentHeight()
-        let contentHeight = MenuBarPanelPlacement.resolvedContentHeight(
-            measured: measured,
-            cached: lastReportedContentHeight,
-            maxHeight: maxHeight
-        )
-        let contentSize = CGSize(width: Self.panelWidth, height: contentHeight)
+        // 若测量异常偏小（未布局的离屏视图），回退到历史真实高度或安全兜底值，绝不以被裁切的切片打开
+        let measured = measureContentHeight(for: mode)
+        let contentHeight = resolvedHeight(measured: measured, mode: mode, maxHeight: maxHeight)
+        let contentSize = CGSize(width: width(for: mode), height: contentHeight)
 
         panelGeneration += 1
-        hostingController.rootView = makePanelShell(maxHeight: maxHeight)
+        hostingController.rootView = makeRootView(for: mode, maxHeight: maxHeight)
 
         let targetFrame = MenuBarPanelPlacement.frame(
             anchorRect: anchorRect,
@@ -183,24 +203,54 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         installDismissMonitors()
     }
 
-    /// 以独立挂载的 NSHostingView 测量 `PanelContent` 在固定面板宽度下的完整自然高度。
-    /// PanelContent 自身不再包含 AirBackdrop / LazyVGrid，因此不会被 ignoresSafeArea 或惰性布局拉偏。
-    private func measurePanelContentHeight() -> CGFloat {
-        let measureController = NSHostingController(
-            rootView: PanelContent(state: state, isStandaloneWindow: false)
-                .fixedSize(horizontal: false, vertical: true)
-        )
+    private func resolvedHeight(measured: CGFloat, mode: PopoverMode, maxHeight: CGFloat) -> CGFloat {
+        switch mode {
+        case .main:
+            return MenuBarPanelPlacement.resolvedContentHeight(
+                measured: measured,
+                cached: lastReportedContentHeights[.main],
+                maxHeight: maxHeight
+            )
+        case .contextMenu:
+            return MenuBarPanelPlacement.resolvedContentHeight(
+                measured: measured,
+                cached: lastReportedContentHeights[.contextMenu],
+                maxHeight: maxHeight,
+                minimumTrusted: MenuBarPanelPlacement.contextMinimumTrustedContentHeight,
+                fallback: MenuBarPanelPlacement.contextFallbackContentHeight
+            )
+        }
+    }
+
+    /// 以独立挂载的 NSHostingView 测量内容在固定宽度下的完整自然高度。
+    /// 内容自身不包含 AirBackdrop / LazyVGrid，因此不会被 ignoresSafeArea 或惰性布局拉偏。
+    private func measureContentHeight(for mode: PopoverMode) -> CGFloat {
+        let measureWidth = width(for: mode)
+        let rootView: AnyView
+        switch mode {
+        case .main:
+            rootView = AnyView(
+                PanelContent(state: state, isStandaloneWindow: false)
+                    .fixedSize(horizontal: false, vertical: true)
+            )
+        case .contextMenu:
+            rootView = AnyView(
+                ContextPopoverContent(state: state, onDismiss: {})
+                    .fixedSize(horizontal: false, vertical: true)
+            )
+        }
+        let measureController = NSHostingController(rootView: rootView)
         let measureView = measureController.view
-        measureView.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: 10)
+        measureView.frame = NSRect(x: 0, y: 0, width: measureWidth, height: 10)
         measureView.layoutSubtreeIfNeeded()
         let fitting = measureView.fittingSize.height
         let ideal = measureController.sizeThatFits(
-            in: CGSize(width: Self.panelWidth, height: CGFloat.greatestFiniteMagnitude)
+            in: CGSize(width: measureWidth, height: CGFloat.greatestFiniteMagnitude)
         ).height
         return max(fitting, ideal)
     }
 
-    private func ensurePanel(maxHeight: CGFloat) -> MenuBarPanel {
+    private func ensurePanel() -> MenuBarPanel {
         if let panel {
             return panel
         }
@@ -224,7 +274,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             self?.closePanel()
         }
 
-        let controller = NSHostingController(rootView: makePanelShell(maxHeight: maxHeight))
+        let controller = NSHostingController(rootView: AnyView(EmptyView()))
         controller.sizingOptions = []
         controller.view.translatesAutoresizingMaskIntoConstraints = true
         controller.view.autoresizingMask = [.width, .height]
@@ -232,7 +282,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         controller.view.layer?.backgroundColor = NSColor.clear.cgColor
 
         // contentView 自身持有 26 pt continuous 圆角遮罩：窗口四角（含顶部）始终是圆角，
-        // 与 MenuBarPanelShell 的外轮廓裁剪 + 细描边完全一致，不会出现方角或溢出窗口边界的内容
+        // 与浮层外壳的外轮廓裁剪 + 细描边完全一致，不会出现方角或溢出窗口边界的内容
         let container = NSView(frame: NSRect(x: 0, y: 0, width: Self.panelWidth, height: MenuBarPanelPlacement.fallbackContentHeight))
         container.autoresizingMask = [.width, .height]
         container.wantsLayer = true
@@ -251,25 +301,45 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         return newPanel
     }
 
-    private func makePanelShell(maxHeight: CGFloat) -> MenuBarPanelShell {
-        MenuBarPanelShell(
-            state: state,
-            width: Self.panelWidth,
-            maxHeight: maxHeight,
-            generation: panelGeneration
-        ) { [weak self] newSize in
-            self?.handlePanelContentSizeChange(newSize)
+    private func makeRootView(for mode: PopoverMode, maxHeight: CGFloat) -> AnyView {
+        switch mode {
+        case .main:
+            return AnyView(
+                MenuBarPanelShell(
+                    state: state,
+                    width: Self.panelWidth,
+                    maxHeight: maxHeight,
+                    generation: panelGeneration
+                ) { [weak self] newSize in
+                    self?.handlePanelContentSizeChange(newSize, mode: .main)
+                }
+            )
+        case .contextMenu:
+            return AnyView(
+                ContextPopoverShell(
+                    state: state,
+                    width: Self.contextWidth,
+                    generation: panelGeneration,
+                    onDismiss: { [weak self] in
+                        self?.closePanel()
+                    },
+                    onContentSizeChange: { [weak self] newSize in
+                        self?.handlePanelContentSizeChange(newSize, mode: .contextMenu)
+                    }
+                )
+            )
         }
     }
 
     /// 真实布局上报的内容高度。
-    /// 注意：绝不以 `panel.isVisible` 作为门槛——`openPanel()` 在窗口可见之前就完成了首次布局，
+    /// 注意：绝不以 `panel.isVisible` 作为门槛——`openPopover()` 在窗口可见之前就完成了首次布局，
     /// 偏好值此后不再变化，若在此丢弃就会永久停留在错误的初始高度。
-    private func handlePanelContentSizeChange(_ measuredSize: CGSize) {
+    /// 仅忽略与当前形态不符的（切换前残留的）上报。
+    private func handlePanelContentSizeChange(_ measuredSize: CGSize, mode: PopoverMode) {
         guard measuredSize.height > 0 else { return }
-        lastReportedContentHeight = ceil(measuredSize.height)
+        lastReportedContentHeights[mode] = ceil(measuredSize.height)
 
-        guard let panel else { return }
+        guard mode == activeMode, let panel else { return }
         let clampedHeight = max(120, min(ceil(measuredSize.height), currentMaxPanelHeight))
         guard abs(panel.frame.height - clampedHeight) >= 1 else { return }
 
@@ -277,7 +347,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let resized = MenuBarPanelPlacement.resizedFramePreservingTop(
             currentFrame: panel.frame,
-            contentSize: CGSize(width: Self.panelWidth, height: clampedHeight),
+            contentSize: CGSize(width: width(for: mode), height: clampedHeight),
             visibleFrame: visibleFrame
         )
         panel.setFrame(resized, display: true, animate: false)
@@ -287,7 +357,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     }
 
     private func repositionPanelIfVisible() {
-        guard let panel, panel.isVisible,
+        guard let panel, panel.isVisible, let mode = activeMode,
               let anchorWindow = statusItem.button?.window else { return }
 
         let anchorRect = anchorWindow.frame
@@ -302,7 +372,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
 
         let targetFrame = MenuBarPanelPlacement.frame(
             anchorRect: anchorRect,
-            contentSize: CGSize(width: Self.panelWidth, height: min(panel.frame.height, maxHeight)),
+            contentSize: CGSize(width: width(for: mode), height: min(panel.frame.height, maxHeight)),
             visibleFrame: visibleFrame,
             topGap: Self.topGapBelowMenuBar
         )
@@ -353,121 +423,6 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             NSEvent.removeMonitor(localClickMonitor)
             self.localClickMonitor = nil
         }
-    }
-
-    // MARK: - 右键：面板功能模块开关菜单
-
-    private func showContextMenu() {
-        guard let button = statusItem.button else { return }
-
-        let menu = NSMenu(title: "MiDisplay")
-        menu.delegate = self
-        menu.autoenablesItems = false
-
-        if #available(macOS 14.0, *) {
-            menu.addItem(.sectionHeader(title: "面板功能开关"))
-        } else {
-            let header = NSMenuItem(title: "面板功能开关", action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            menu.addItem(header)
-        }
-
-        let pictureItem = NSMenuItem(
-            title: "画面与控光",
-            action: #selector(togglePictureControls(_:)),
-            keyEquivalent: ""
-        )
-        pictureItem.target = self
-        pictureItem.state = state.showPictureControlsInPanel ? .on : .off
-        menu.addItem(pictureItem)
-
-        let displayPowerItem = NSMenuItem(
-            title: "屏幕开关",
-            action: #selector(toggleDisplayPower(_:)),
-            keyEquivalent: ""
-        )
-        displayPowerItem.target = self
-        displayPowerItem.state = state.showDisplayPowerInPanel ? .on : .off
-        if !state.showDisplayPowerInPanel && state.hasDisabledSystemDisplay {
-            displayPowerItem.toolTip = "当前存在已关闭的屏幕，恢复全部屏幕后将自动隐藏"
-        }
-        menu.addItem(displayPowerItem)
-
-        let topologyItem = NSMenuItem(
-            title: "显示拓扑",
-            action: #selector(toggleTopologyRebuild(_:)),
-            keyEquivalent: ""
-        )
-        topologyItem.target = self
-        let supportsTopology = state.showTopologyRebuildControl
-        topologyItem.isEnabled = supportsTopology
-        topologyItem.state = (supportsTopology && state.showTopologyRebuildInPanel) ? .on : .off
-        if !supportsTopology {
-            topologyItem.toolTip = "配置至少 2 台显示器后可用"
-            if #available(macOS 14.4, *) {
-                topologyItem.subtitle = "需配置 ≥2 台显示器"
-            }
-        }
-        menu.addItem(topologyItem)
-
-        menu.addItem(.separator())
-
-        let refreshItem = NSMenuItem(
-            title: "刷新状态",
-            action: #selector(refreshAllAction(_:)),
-            keyEquivalent: ""
-        )
-        refreshItem.target = self
-        menu.addItem(refreshItem)
-
-        let settingsItem = NSMenuItem(
-            title: "设置…",
-            action: #selector(openSettingsAction(_:)),
-            keyEquivalent: ""
-        )
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: "退出 MiDisplay",
-            action: #selector(quitAction(_:)),
-            keyEquivalent: ""
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
-        button.performClick(nil)
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        statusItem.menu = nil
-    }
-
-    @objc private func togglePictureControls(_ sender: Any?) {
-        state.showPictureControlsInPanel.toggle()
-    }
-
-    @objc private func toggleDisplayPower(_ sender: Any?) {
-        state.showDisplayPowerInPanel.toggle()
-    }
-
-    @objc private func toggleTopologyRebuild(_ sender: Any?) {
-        state.showTopologyRebuildInPanel.toggle()
-    }
-
-    @objc private func refreshAllAction(_ sender: Any?) {
-        state.refreshAll()
-    }
-
-    @objc private func openSettingsAction(_ sender: Any?) {
-        state.openSettings()
-    }
-
-    @objc private func quitAction(_ sender: Any?) {
-        NSApp.terminate(nil)
     }
 }
 
@@ -583,5 +538,343 @@ private struct MenuBarPanelShellBody: View {
                     Color.clear.preference(key: PanelContentHeightKey.self, value: proxy.size.height)
                 }
             }
+    }
+}
+
+// MARK: - 右键 · Liquid Glass 模块浮层（268 pt，与左键主面板共用同一无边框 NSPanel）
+
+private enum ContextPopoverMetrics {
+    static let width: CGFloat = 268
+    static let outerPadding: CGFloat = 10
+}
+
+/// 浮层外壳：Air 画布（有界，hug 内容）+ 26 pt continuous 圆角裁剪 + 0.5 pt rim 描边 + 完整自然高度上报
+private struct ContextPopoverShell: View {
+    @ObservedObject var state: AppState
+    let width: CGFloat
+    /// 每次弹出自增：作为整棵视图的 identity，确保 `onPreferenceChange` 在每次打开 / 切换后都会重新上报真实高度
+    let generation: Int
+    let onDismiss: () -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    var body: some View {
+        ContextPopoverShellBody(
+            state: state,
+            width: width,
+            onDismiss: onDismiss,
+            onContentSizeChange: onContentSizeChange
+        )
+        .id(generation)
+    }
+}
+
+private struct ContextPopoverShellBody: View {
+    @ObservedObject var state: AppState
+    let width: CGFloat
+    let onDismiss: () -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
+
+        ContextPopoverContent(state: state, onDismiss: onDismiss)
+            // 始终以 fixedSize 测出完整自然高度（不被窗口裁切影响），且不以可见性为门槛
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: PanelContentHeightKey.self, value: proxy.size.height)
+                }
+            }
+            .frame(width: width)
+            // 顶部对齐：窗口暂时比内容矮 / 高时，圆角与顶边都不漂移
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background {
+                AirBackdrop(showAmbientGlow: false, ignoresSafeArea: false)
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [p.rimTop, p.rimBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+            }
+            .onPreferenceChange(PanelContentHeightKey.self) { height in
+                guard height > 0 else { return }
+                onContentSizeChange(CGSize(width: width, height: height))
+            }
+    }
+}
+
+private struct ContextPopoverContent: View {
+    @ObservedObject var state: AppState
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    private var innerCardRadius: CGFloat {
+        DS.concentricRadius(outer: DS.cardRadius, inset: ContextPopoverMetrics.outerPadding)
+    }
+
+    private var enabledCount: Int {
+        (state.showPictureControlsInPanel ? 1 : 0)
+            + (state.showDisplayPowerInPanel ? 1 : 0)
+            + ((state.showTopologyRebuildControl && state.showTopologyRebuildInPanel) ? 1 : 0)
+    }
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let supportsTopology = state.showTopologyRebuildControl
+        let showPowerHint = !state.showDisplayPowerInPanel && state.hasDisabledSystemDisplay
+
+        VStack(alignment: .leading, spacing: 10) {
+            // 单行安静页眉（Air 上，无 eyebrow）
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("面板功能")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(p.ink)
+                Text("\(enabledCount) / 3")
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(p.titanium)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+
+            // Level 1 · 模块卡片（16 pt 同心圆角）
+            AirCard(radius: innerCardRadius, padding: 0) {
+                VStack(spacing: 0) {
+                    ContextModuleRow(
+                        icon: "slider.horizontal.3",
+                        title: "画面与控光",
+                        hint: nil,
+                        hintIsEmber: false,
+                        hintHelp: nil,
+                        isOn: state.showPictureControlsInPanel,
+                        isDisabled: false
+                    ) {
+                        state.showPictureControlsInPanel.toggle()
+                    }
+                    rowDivider(p)
+                    ContextModuleRow(
+                        icon: "rectangle.on.rectangle",
+                        title: "屏幕开关",
+                        hint: showPowerHint ? "有屏幕已关闭" : nil,
+                        hintIsEmber: true,
+                        hintHelp: showPowerHint ? "当前存在已关闭的屏幕，恢复全部屏幕后将自动隐藏" : nil,
+                        isOn: state.showDisplayPowerInPanel,
+                        isDisabled: false
+                    ) {
+                        state.showDisplayPowerInPanel.toggle()
+                    }
+                    rowDivider(p)
+                    ContextModuleRow(
+                        icon: "square.3.layers.3d",
+                        title: "显示拓扑",
+                        hint: supportsTopology ? nil : "需 ≥ 2 台显示器",
+                        hintIsEmber: false,
+                        hintHelp: supportsTopology ? nil : "配置至少 2 台显示器后可用",
+                        isOn: supportsTopology && state.showTopologyRebuildInPanel,
+                        isDisabled: !supportsTopology
+                    ) {
+                        state.showTopologyRebuildInPanel.toggle()
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: innerCardRadius, style: .continuous))
+            }
+
+            // Level 2 · 悬浮胶囊快捷操作
+            GlassControlGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    ContextActionCapsule(icon: "arrow.clockwise", title: "刷新") {
+                        onDismiss()
+                        state.refreshAll()
+                    }
+                    ContextActionCapsule(icon: "gearshape", title: "设置") {
+                        onDismiss()
+                        state.openSettings()
+                    }
+                }
+            }
+
+            ContextQuitButton {
+                onDismiss()
+                NSApp.terminate(nil)
+            }
+        }
+        .padding(ContextPopoverMetrics.outerPadding)
+        .frame(width: ContextPopoverMetrics.width)
+    }
+
+    private func rowDivider(_ p: DS.Palette) -> some View {
+        Rectangle()
+            .fill(p.hairline)
+            .frame(height: 0.5)
+            .padding(.leading, 52)
+            .padding(.trailing, 12)
+    }
+}
+
+/// 模块行：整行可点切换（不关闭浮层），悬停淡底；开关仅作视觉，点击由整行统一处理
+private struct ContextModuleRow: View {
+    let icon: String
+    let title: String
+    let hint: String?
+    let hintIsEmber: Bool
+    let hintHelp: String?
+    let isOn: Bool
+    let isDisabled: Bool
+    let onToggle: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @State private var isHovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+
+        HStack(spacing: 10) {
+            AirIconWell(
+                systemImage: icon,
+                size: 30,
+                iconSize: 13.5,
+                weight: .semibold,
+                radius: 8
+            )
+            .opacity(isDisabled ? 0.5 : 1.0)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isDisabled ? p.titanium : p.ink)
+                if let hint {
+                    Text(hint)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(hintIsEmber ? p.ember : p.titanium2)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            InkToggle(isOn: .constant(isOn), useJadeWhenOn: false, isDisabled: isDisabled)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background {
+            Rectangle()
+                .fill(p.tileHover.opacity(isHovering && !isDisabled ? 0.6 : 0))
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .onTapGesture {
+            guard !isDisabled else { return }
+            onToggle()
+        }
+        .help(hintHelp ?? "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            guard !isDisabled else { return }
+            onToggle()
+        }
+    }
+}
+
+private struct ContextCapsuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
+/// 悬浮 Liquid Glass 胶囊按钮（macOS 26+ 原生玻璃，无额外描边 / 阴影；旧系统为半透明回退）
+private struct ContextActionCapsule: View {
+    let icon: String
+    let title: String
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @State private var isHovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundStyle(p.ink)
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+            .background {
+                // macOS 26 的交互玻璃自带悬停 / 按压光效；旧系统补一层极淡悬停提亮
+                if #unavailable(macOS 26.0) {
+                    Capsule().fill(p.tileHover.opacity(isHovering ? 0.5 : 0))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ContextCapsuleButtonStyle())
+        .floatingGlassCapsuleSurface(interactive: true)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .accessibilityLabel(title)
+    }
+}
+
+/// 安静居中的退出按钮：静止为 titanium，悬停转 ember
+private struct ContextQuitButton: View {
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @State private var isHovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "power")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("退出 MiDisplay")
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .foregroundStyle(isHovering ? p.ember : p.titanium)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
     }
 }
