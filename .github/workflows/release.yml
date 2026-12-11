@@ -99,6 +99,17 @@ jobs:
           test "${TAG_VERSION#v}" = "$VERSION"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      # macos-15 镜像默认指向 Xcode 16.4；切换到预装的 Xcode 26.x 以编译 macOS 26 原生 Liquid Glass API（仍保持 -target macos13.0 向下兼容）
+      - name: Select Xcode 26 SDK
+        shell: bash
+        run: |
+          XCODE_26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$XCODE_26" && -d "$XCODE_26/Contents/Developer" ]]; then
+            sudo xcode-select -s "$XCODE_26/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
       - name: Run macOS Core unit tests
         run: ./test.sh
 
