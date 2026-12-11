@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import IOKit
 
 @MainActor
 final class AppState: ObservableObject {
@@ -20,6 +21,8 @@ final class AppState: ObservableObject {
     @Published var lanDiscoveredAddresses: [String] = []
     @Published var systemDisplays: [SystemDisplayInfo] = []
     @Published var displayPowerError: String?
+    @Published private(set) var topologyRebuildPhase: TopologyRebuildPhase = .idle
+    @Published private(set) var isPreparingTopologyRebuild = false
 
     enum BleRepairState: Equatable {
         case repairing(step: String)
@@ -107,6 +110,14 @@ final class AppState: ObservableObject {
     private var permissionPollTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
+    private var workspaceWakeObservers: [NSObjectProtocol] = []
+    private var clamshellNotificationPort: IONotificationPortRef?
+    private var clamshellNotifier: io_object_t = 0
+    private var headlessRecoveryTask: Task<Void, Never>?
+    private var headlessRecoveryGeneration: Int = 0
+    private var topologyRebuildTask: Task<Void, Never>?
+    private var topologyResetTask: Task<Void, Never>?
+    private var topologyRebuildGeneration: Int = 0
 
     init() {
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
@@ -164,6 +175,8 @@ final class AppState: ObservableObject {
             }
         }
         registerDisplayReconfigurationCallback()
+        registerWorkspaceWakeObservers()
+        registerClamshellStateObserver()
         refreshSystemDisplays()
 
         let loaded = Config.loadMonitors()
@@ -321,6 +334,11 @@ final class AppState: ObservableObject {
     }
 
     func refreshSystemDisplays() {
+        reloadSystemDisplaysSnapshot()
+        evaluateHeadlessDisplayRecovery()
+    }
+
+    private func reloadSystemDisplaysSnapshot() {
         var names: [CGDirectDisplayID: String] = [:]
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
@@ -328,6 +346,72 @@ final class AppState: ObservableObject {
             }
         }
         systemDisplays = displayManager.listDisplays(screenNames: names)
+    }
+
+    /// 防全黑自动恢复调度：当外接屏全部断开导致全机 0 台激活屏幕且未处于手动拓扑重建窗口时，自动恢复内置屏/软关闭屏
+    private func evaluateHeadlessDisplayRecovery() {
+        guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+            displays: systemDisplays,
+            isTopologyRebuildBusy: isTopologyRebuildBusy
+        ) else {
+            headlessRecoveryGeneration &+= 1
+            headlessRecoveryTask?.cancel()
+            headlessRecoveryTask = nil
+            return
+        }
+        guard headlessRecoveryTask == nil else { return }
+
+        headlessRecoveryGeneration &+= 1
+        let generation = headlessRecoveryGeneration
+        headlessRecoveryTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.headlessRecoveryGeneration == generation {
+                    self.headlessRecoveryTask = nil
+                }
+            }
+
+            // 等待 250ms 给 WindowServer 完成外接屏拔出帧缓冲清理，避免瞬态抖动
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+
+            self.reloadSystemDisplaysSnapshot()
+            guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                displays: self.systemDisplays,
+                isTopologyRebuildBusy: self.isTopologyRebuildBusy
+            ) else {
+                return
+            }
+
+            _ = self.displayManager.recoverFromHeadlessIfNeeded(currentDisplays: self.systemDisplays)
+            self.reloadSystemDisplaysSnapshot()
+
+            // 开盖状态下若首次提交因 WindowServer 事务锁竞争未生效，按 [450ms, 900ms] 最多补试 2 次
+            let retryDelaysNs: [UInt64] = [450_000_000, 900_000_000]
+            for delayNs in retryDelaysNs {
+                guard !Task.isCancelled,
+                      DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                          displays: self.systemDisplays,
+                          isTopologyRebuildBusy: self.isTopologyRebuildBusy
+                      ),
+                      !SystemDisplayManager.isClamshellClosed() else {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled else { return }
+
+                self.reloadSystemDisplaysSnapshot()
+                guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                    displays: self.systemDisplays,
+                    isTopologyRebuildBusy: self.isTopologyRebuildBusy
+                ),
+                !SystemDisplayManager.isClamshellClosed() else {
+                    return
+                }
+
+                _ = self.displayManager.recoverFromHeadlessIfNeeded(currentDisplays: self.systemDisplays)
+                self.reloadSystemDisplaysSnapshot()
+            }
+        }
     }
 
     func canDisableSystemDisplay(_ displayId: CGDirectDisplayID) -> Bool {
@@ -364,6 +448,156 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 手动显示拓扑重建（仅由用户主动点击触发，零后台自动猜测）
+
+    var showTopologyRebuildControl: Bool {
+        controllers.count >= 2
+    }
+
+    var isTopologyRebuildBusy: Bool {
+        isPreparingTopologyRebuild || topologyRebuildPhase.isRunning || topologyRebuildTask != nil
+    }
+
+    var onlineExternalDisplayCount: Int {
+        systemDisplays.filter { !$0.isBuiltin && $0.isOnline }.count
+    }
+
+    var hasMissingExternalDisplay: Bool {
+        showTopologyRebuildControl && controllers.count > onlineExternalDisplayCount
+    }
+
+    func rebuildDisplayTopology() {
+        guard !topologyRebuildPhase.isRunning,
+              !isPreparingTopologyRebuild,
+              topologyRebuildTask == nil else {
+            return
+        }
+
+        topologyResetTask?.cancel()
+        topologyResetTask = nil
+        topologyRebuildGeneration &+= 1
+        let generation = topologyRebuildGeneration
+        isPreparingTopologyRebuild = true
+
+        topologyRebuildTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isPreparingTopologyRebuild = false
+                self.topologyRebuildTask = nil
+                self.refreshSystemDisplays()
+            }
+
+            // 1. 快速并发探测未在线但已配无线 ADB 的显示器，并为蓝牙在线但尚无输入源的显示器刷一次状态
+            let snapshotControllers = self.controllers
+            await withTaskGroup(of: Void.self) { group in
+                for controller in snapshotControllers {
+                    group.addTask { @MainActor in
+                        await controller.prepareForTopologyRebuild()
+                    }
+                }
+            }
+
+            // 2. 采集当前 macOS 外接拓扑快照并构造候选列表
+            self.refreshSystemDisplays()
+            let topologySnapshot = DisplayTransportInspector.captureSnapshot()
+            let identityMap = self.displayIdentityMapping.displayIdByMonitorId
+            let candidates: [TopologyMonitorCandidate] = self.controllers.map { controller in
+                TopologyMonitorCandidate(
+                    id: controller.id,
+                    name: self.resolvedMonitorName(for: controller),
+                    currentSource: controller.currentSource,
+                    linkedDisplayId: controller.profile.linkedDisplayId ?? identityMap[controller.id],
+                    isReachable: controller.online || controller.bluetoothStatus == .ready || controller.adbHealth.online
+                )
+            }
+
+            // 3. 规划执行角色与策略
+            let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: topologySnapshot)
+            if case .insufficientMonitors(let reason) = plan {
+                self.isPreparingTopologyRebuild = false
+                self.topologyRebuildPhase = .failed(reason)
+                return
+            }
+
+            // 4. 构造双通道驱动并执行事件驱动闭环重建
+            self.isPreparingTopologyRebuild = false
+            let driver = TopologyRebuildDriver(
+                captureTopology: {
+                    DisplayTransportInspector.captureSnapshot()
+                },
+                holdHpd: { [weak self] monitorId, source, leaseMs in
+                    guard let self else { return false }
+                    return await self.performTopologyHpdHold(monitorId: monitorId, source: source, leaseMs: leaseMs)
+                },
+                releaseHpd: { [weak self] monitorId, source in
+                    guard let self else { return }
+                    await self.performTopologyHpdRelease(monitorId: monitorId, source: source)
+                },
+                switchSource: { [weak self] monitorId, source in
+                    guard let self else { return false }
+                    return await self.performTopologySwitchSource(monitorId: monitorId, source: source)
+                },
+                pulseHpd: { [weak self] monitorId, source, holdMs in
+                    guard let self else { return false }
+                    return await self.performTopologyHpdPulse(monitorId: monitorId, source: source, holdMs: holdMs)
+                }
+            )
+
+            let finalPhase = await TopologyRebuildCoordinator.run(
+                plan: plan,
+                driver: driver,
+                onPhase: { [weak self] phase in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.topologyRebuildGeneration == generation,
+                              self.topologyRebuildTask != nil else {
+                            return
+                        }
+                        self.topologyRebuildPhase = phase
+                    }
+                }
+            )
+
+            guard self.topologyRebuildGeneration == generation else { return }
+            self.topologyRebuildPhase = finalPhase
+
+            // 5. 立即刷新系统屏幕与显示器状态；成功态 5 秒后平滑归位为空闲态
+            self.refreshSystemDisplays()
+            self.refreshAll()
+
+            if finalPhase == .succeeded {
+                self.topologyResetTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    if self.topologyRebuildGeneration == generation,
+                       self.topologyRebuildPhase == .succeeded {
+                        self.topologyRebuildPhase = .idle
+                    }
+                }
+            }
+        }
+    }
+
+    private func performTopologyHpdHold(monitorId: UUID, source: Int, leaseMs: Int) async -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        return await controller.performHpdHold(source: source, leaseMs: leaseMs)
+    }
+
+    private func performTopologyHpdRelease(monitorId: UUID, source: Int) async {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return }
+        await controller.performHpdRelease(source: source)
+    }
+
+    private func performTopologySwitchSource(monitorId: UUID, source: Int) async -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        return await controller.switchSourceForTopology(source)
+    }
+
+    private func performTopologyHpdPulse(monitorId: UUID, source: Int, holdMs: Int) async -> Bool {
+        guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
+        return await controller.performHpdPulse(source: source, holdMs: holdMs)
+    }
+
     private func registerDisplayReconfigurationCallback() {
         let callback: CGDisplayReconfigurationCallBack = { _, flags, _ in
             guard !flags.contains(.beginConfigurationFlag) else { return }
@@ -372,6 +606,53 @@ final class AppState: ObservableObject {
             }
         }
         CGDisplayRegisterReconfigurationCallback(callback, nil)
+    }
+
+    private func registerWorkspaceWakeObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+        ]
+        workspaceWakeObservers = names.map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshSystemDisplays()
+                }
+            }
+        }
+    }
+
+    private func registerClamshellStateObserver() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else {
+            IONotificationPortDestroy(port)
+            return
+        }
+        defer { IOObjectRelease(service) }
+
+        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+        let callback: IOServiceInterestCallback = { _, _, _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                AppState.current?.refreshSystemDisplays()
+            }
+        }
+        var notifier: io_object_t = 0
+        let kr = IOServiceAddInterestNotification(
+            port,
+            service,
+            kIOGeneralInterest,
+            callback,
+            nil,
+            &notifier
+        )
+        if kr == KERN_SUCCESS {
+            clamshellNotificationPort = port
+            clamshellNotifier = notifier
+        } else {
+            IONotificationPortDestroy(port)
+        }
     }
 
     private func makeController(for profile: MonitorProfile) -> MonitorController {
@@ -865,12 +1146,14 @@ final class AppState: ObservableObject {
         return addMonitor(profile)
     }
 
-    /// 持久化屏幕间拖拽 IP（互换或转移）：保证已保存的 `MonitorProfile` 同步更新且绝不残留误绑定
+    /// 持久化屏幕间拖拽 IP（互换或转移）：保证 `(adb + bluetooth)` 作为远端显示器整体原子迁移或互换，绝不拆散串台
     func persistScreenIpDrop(
         sourceDisplay: SystemDisplayInfo,
         targetDisplay: SystemDisplayInfo,
         sourceIp: String,
-        targetIp: String?
+        targetIp: String?,
+        sourceCustomName: String? = nil,
+        targetCustomName: String? = nil
     ) {
         let normalizedSourceIp = Config.normalize(sourceIp) ?? sourceIp
         let normalizedTargetIp = targetIp.flatMap {
@@ -882,75 +1165,92 @@ final class AppState: ObservableObject {
         let targetController = controller(forDisplayId: targetDisplay.id)
 
         if let normalizedTargetIp {
-            // 互换两块屏幕的 IP
-            if let sourceController, let targetController {
+            // 互换两块屏幕的远端显示器连接（ADB 与蓝牙凭证作为整体原子互换，物理屏幕槽位的 id/name/linkedDisplayId 保持原位）
+            if let sourceController, let targetController, sourceController.id != targetController.id {
                 var srcProfile = sourceController.profile
                 var dstProfile = targetController.profile
+                let sourceBluetooth = srcProfile.bluetooth
+                let targetBluetooth = dstProfile.bluetooth
+
+                if sourceBluetooth != targetBluetooth {
+                    bleManager.removeTarget(monitorId: sourceController.id)
+                    bleManager.removeTarget(monitorId: targetController.id)
+                }
+
                 srcProfile.linkedDisplayId = sourceDisplay.id
                 srcProfile.fallbackName = sourceDisplay.name
                 srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                srcProfile.bluetooth = targetBluetooth
+
                 dstProfile.linkedDisplayId = targetDisplay.id
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                dstProfile.bluetooth = sourceBluetooth
+
                 sourceController.updateProfile(srcProfile)
                 targetController.updateProfile(dstProfile)
                 persistMonitors()
                 objectWillChange.send()
             } else if let sourceController {
+                let sourceBluetooth = sourceController.profile.bluetooth
                 var srcProfile = sourceController.profile
                 srcProfile.linkedDisplayId = sourceDisplay.id
                 srcProfile.fallbackName = sourceDisplay.name
                 srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                srcProfile.bluetooth = BluetoothConfig()
                 updateMonitor(srcProfile)
+
+                let targetName = targetCustomName?.trimmingCharacters(in: .whitespacesAndNewlines)
                 upsertProfile(for: targetDisplay) { profile in
+                    if let targetName, !targetName.isEmpty {
+                        profile.name = targetName
+                    }
                     profile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                    profile.bluetooth = sourceBluetooth
                 }
             } else if let targetController {
+                let targetBluetooth = targetController.profile.bluetooth
                 var dstProfile = targetController.profile
                 dstProfile.linkedDisplayId = targetDisplay.id
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                dstProfile.bluetooth = BluetoothConfig()
                 updateMonitor(dstProfile)
+
+                let sourceName = sourceCustomName?.trimmingCharacters(in: .whitespacesAndNewlines)
                 upsertProfile(for: sourceDisplay) { profile in
+                    if let sourceName, !sourceName.isEmpty {
+                        profile.name = sourceName
+                    }
                     profile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
+                    profile.bluetooth = targetBluetooth
                 }
             }
             return
         }
 
-        // 目标屏幕原本没有 IP：转移 IP 到目标屏幕，并将源屏幕清空解绑还原为普通屏（若未配对蓝牙）
+        // 目标屏幕原本没有 IP：将源屏幕的显示器连接（ADB + 蓝牙）整体转移到目标屏幕，源屏幕彻底还原为普通外接屏
         if let sourceController {
-            let sourceHasBle = sourceController.profile.bluetooth.hasPairedCredentials || sourceController.profile.bluetooth.enabled
-            if let targetController {
+            let movedBluetooth = sourceController.profile.bluetooth
+            if let targetController, targetController.id != sourceController.id {
                 var dstProfile = targetController.profile
                 dstProfile.linkedDisplayId = targetDisplay.id
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
-                updateMonitor(dstProfile)
-
-                if sourceHasBle {
-                    var srcProfile = sourceController.profile
-                    srcProfile.adb = AdbConfig(enabled: false, address: "")
-                    updateMonitor(srcProfile)
-                } else {
-                    removeMonitor(id: sourceController.id)
+                if movedBluetooth.hasPairedCredentials || movedBluetooth.enabled {
+                    dstProfile.bluetooth = movedBluetooth
                 }
-            } else if !sourceHasBle {
-                // 源屏幕没有配对蓝牙，直接将整个 MonitorProfile 迁移到目标屏幕，源屏幕彻底还原为普通屏
+                removeMonitor(id: sourceController.id)
+                updateMonitor(dstProfile)
+            } else {
                 var moved = sourceController.profile
                 moved.linkedDisplayId = targetDisplay.id
                 moved.fallbackName = targetDisplay.name
                 moved.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
-                updateMonitor(moved)
-            } else {
-                // 源屏幕已配对蓝牙：源屏幕保留蓝牙并清空 ADB，目标屏幕获得该 ADB IP
-                var srcProfile = sourceController.profile
-                srcProfile.adb = AdbConfig(enabled: false, address: "")
-                updateMonitor(srcProfile)
-
-                upsertProfile(for: targetDisplay) { profile in
-                    profile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
+                if let targetCustomName {
+                    moved.name = targetCustomName.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
+                updateMonitor(moved)
             }
         } else if let targetController {
             var dstProfile = targetController.profile

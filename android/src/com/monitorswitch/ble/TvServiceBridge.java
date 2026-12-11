@@ -15,7 +15,7 @@ import java.lang.reflect.Method;
  * 由设备端 sh -c eval 展开——换成真实空格会静默失败（与 macos/Sources/Core/Adb.swift 一致）。
  *
  * 本类只接受本应用内部构造的命令：所有 token 走字符白名单，首个 token（跳过
- * CLASSPATH= 前缀）必须是已知程序（am/cp/input/setprop/settings/app_process）之一，
+ * CLASSPATH= 前缀）必须是已知程序（am/cp/input/setprop/settings/app_process/unzip）之一，
  * 杜绝任何外部输入注入。
  */
 final class TvServiceBridge {
@@ -29,7 +29,7 @@ final class TvServiceBridge {
 
     /** TvService 以特权身份执行命令，只允许这批已验证的程序。 */
     private static final String[] PROGRAMS = {
-            "am", "cp", "input", "setprop", "settings", "/system/bin/app_process",
+            "am", "cp", "input", "setprop", "settings", "/system/bin/app_process", "/system/bin/unzip",
     };
 
     private TvServiceBridge() {
@@ -149,12 +149,15 @@ final class TvServiceBridge {
 
     private static boolean isSafeToken(String token) {
         if (token == null || token.isEmpty() || token.length() > MAX_TOKEN_LENGTH) return false;
+        // 兼容 Android 14 /data/app/~~.../base.apk 中的 '~'，但杜绝 POSIX sh -c eval 发生 ~ 家目录展开
+        if (token.charAt(0) == '~' || token.contains(":~") || token.contains("=~")) return false;
         for (int i = 0; i < token.length(); i++) {
             char c = token.charAt(i);
             boolean safe = c >= 'a' && c <= 'z'
                     || c >= 'A' && c <= 'Z'
                     || c >= '0' && c <= '9'
-                    || c == '_' || c == '.' || c == '/' || c == '=' || c == ':' || c == '@' || c == '+' || c == '-';
+                    || c == '_' || c == '.' || c == '/' || c == '=' || c == ':' || c == '@' || c == '+' || c == '-'
+                    || c == '~';
             if (!safe) return false;
         }
         return true;

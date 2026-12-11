@@ -644,6 +644,50 @@ runTest("显示器排序稳定：内置屏优先，其后主屏与外接屏按 I
     try expectEqual(DisplayPowerPolicy.sorted([d1, d2, d3]).map(\.id), [1, 2, 3])
 }
 
+runTest("防全黑自动恢复：仅拔掉 1 台外接屏仍剩活跃外接屏时保持内屏禁用") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let extRemaining = SystemDisplayInfo(id: 2, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440)
+    let displays = [builtinOff, extRemaining]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false), false)
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: [1]), [])
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: []), [])
+}
+
+runTest("防全黑自动恢复：双外接全拔后 0 台活跃屏幕，无论是否有 trackedDisabledIds 均恢复内置屏") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let displays = [builtinOff]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false), true)
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: [1]), [1])
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: []), [1])
+    // 空屏幕列表不触发误恢复
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: [], isTopologyRebuildBusy: false), false)
+}
+
+runTest("防全黑自动恢复：手动拓扑重建期间绝不误开内屏，结束后若仍 0 活跃屏则自动恢复") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let displays = [builtinOff]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: true), false)
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false), true)
+}
+
+runTest("防全黑自动恢复目标排序：内置屏最优先、其次已记录软关闭屏、再次其他在线软关闭屏且无重复") {
+    let extTrackedOffline = SystemDisplayInfo(id: 4, name: "Mi Monitor (2)", isBuiltin: false, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let extOnlineUntracked = SystemDisplayInfo(id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
+    let extTrackedOnline = SystemDisplayInfo(id: 2, name: "Mi Monitor (0)", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
+    let displays = [extTrackedOffline, extOnlineUntracked, extTrackedOnline, builtinOff]
+
+    // trackedDisabledIds 包含内置屏 1、在线外接 2、离线外接 4 以及不存在的陈旧 ID 99
+    let targets = DisplayPowerPolicy.headlessRecoveryTargets(
+        displays: displays,
+        trackedDisabledIds: [99, 4, 1, 2]
+    )
+    try expectEqual(targets, [1, 2, 4, 3])
+}
+
 print("BrightnessKeys & DisplayCursorResolver:")
 runTest("亮度键独立拦截：开启时成对消费亮度增减，按住 Option 透传，关闭时放行系统") {
     var policy = VolumeKeyPolicy()
@@ -821,6 +865,7 @@ runDisplayIdentityRotationTests()
 runSilentVolumeOsdTests()
 runBrightnessScreenOffTests()
 runScreenSettingsTests()
+runTopologyRebuildTests()
 
 print("")
 if failedTests == 0 {
