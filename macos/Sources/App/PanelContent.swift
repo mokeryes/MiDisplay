@@ -48,16 +48,21 @@ private struct PanelWindowShell: View {
     @ObservedObject var state: AppState
 
     var body: some View {
+        // 独立窗口：全幅 Air 画布（铺满标题栏区域）+ 可滚动内容层；内容滚过顶部时柔和淡出
         ZStack {
             AirBackdrop()
             ScrollView(showsIndicators: false) {
                 PanelContent(state: state, isStandaloneWindow: true)
             }
+            .softTopScrollEdge()
         }
     }
 }
 
-// MARK: - 主控制面板（菜单栏 .window 弹窗与 Dock 主窗口共用：Air 画布 + 22 pt 悬浮白卡 + 单色墨黑胶囊）
+// MARK: - 主控制面板（菜单栏弹窗与 Dock 主窗口共用）
+// 两层永不混用：内容层 = 26 pt 连续圆角白卡 + 12 pt 同心内嵌瓷片（置于 Air 画布之上）；
+// 玻璃层 = 顶部悬浮圆钮 / 多显示器分段胶囊（Liquid Glass）。
+// 画布由宿主持有：菜单栏弹窗由 MenuBarPanelShell 铺设单一有界 AirBackdrop，独立窗口由 PanelWindowShell 铺设。
 
 struct PanelContent: View {
     @ObservedObject var state: AppState
@@ -77,7 +82,7 @@ struct PanelContent: View {
             topHeaderBar
 
             if state.controllers.count >= 2 {
-                segmentedMonitorCapsule
+                monitorSwitcher
             }
 
             if let controller = state.selectedController {
@@ -114,26 +119,24 @@ struct PanelContent: View {
         .padding(.horizontal, 16)
         .padding(.top, isStandaloneWindow ? 32 : 14)
         .padding(.bottom, 14)
-        .frame(width: isStandaloneWindow ? nil : 376, alignment: .topLeading)
-        .background {
-            if !isStandaloneWindow {
-                AirBackdrop()
-            }
-        }
+        .frame(width: isStandaloneWindow ? nil : Self.popupWidth, alignment: .topLeading)
     }
 
-    // MARK: - 顶部光学导航栏（左：眉标 + 粗体标题；右：双悬浮圆钮）
+    /// 菜单栏弹窗固定宽度（与 MenuBarController 的面板宽度保持一致）
+    static let popupWidth: CGFloat = 376
+
+    // MARK: - 顶部悬浮玻璃层（左：眉标 + 粗体标题；右：同一玻璃容器内的双圆钮）
 
     private var topHeaderBar: some View {
         let p = palette
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(headerEyebrow)
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(p.titanium)
                     .lineLimit(1)
                 Text(state.selectedController.map { state.resolvedMonitorName(for: $0) } ?? "MiDisplay")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -141,7 +144,7 @@ struct PanelContent: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 8) {
+            GlassControlGroup(spacing: 8) {
                 GlassCircleButton(systemImage: "arrow.clockwise", label: "刷新状态并测速（⌘R）") {
                     state.refreshSystemDisplays()
                     if let current = state.selectedController {
@@ -166,36 +169,34 @@ struct PanelContent: View {
         return "多显示器硬件控制"
     }
 
-    // MARK: - 悬浮胶囊多显示器切换器（选中为墨黑胶囊，绝非蓝色）
+    // MARK: - 多显示器玻璃分段胶囊（一条 regular glass 轨道 + 实心墨黑选中胶囊，绝非蓝色）
 
-    private var segmentedMonitorCapsule: some View {
+    private var monitorSelection: Binding<UUID> {
+        Binding(
+            get: { state.selectedController?.id ?? state.controllers.first?.id ?? UUID() },
+            set: { state.selectMonitor($0) }
+        )
+    }
+
+    private var monitorSwitcher: some View {
+        let controllers = state.controllers
+        let onlineById = Dictionary(uniqueKeysWithValues: controllers.map { ($0.id, $0.online) })
+        let titleById = Dictionary(uniqueKeysWithValues: controllers.map { ($0.id, state.resolvedMonitorName(for: $0)) })
         let p = palette
-        return HStack(spacing: 4) {
-            ForEach(state.controllers) { controller in
-                let selected = controller.id == state.selectedController?.id
-                SegmentedMonitorTab(
-                    controller: controller,
-                    title: state.resolvedMonitorName(for: controller),
-                    selected: selected
-                ) {
-                    state.selectMonitor(controller.id)
-                }
+
+        return GlassSegmentedCapsule(
+            selection: monitorSelection,
+            options: controllers.map(\.id),
+            height: 38
+        ) { id in
+            HStack(spacing: 5) {
+                Image(systemName: (onlineById[id] ?? false) ? "circle.fill" : "circle.dashed")
+                    .font(.system(size: 6, weight: .bold))
+                    .foregroundStyle((onlineById[id] ?? false) ? p.jade : p.titanium2)
+                Text(titleById[id] ?? "")
+                    .truncationMode(.middle)
             }
         }
-        .padding(4)
-        .background {
-            Capsule()
-                .fill(p.glassFill)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(p.glassBorder, lineWidth: 0.85)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(p.glassOuterStroke, lineWidth: 0.5)
-        }
-        .shadow(color: p.cardShadow, radius: 10, x: 0, y: 3)
     }
 
     // MARK: - 屏幕开关卡片（本机外接屏 + MacBook 内置屏）
@@ -226,8 +227,8 @@ struct PanelContent: View {
                             Button {
                                 state.swapMonitorDisplayBindings()
                             } label: {
-                                Text("⇄ 互换对应")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                Label("互换对应", systemImage: "arrow.left.arrow.right")
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(p.ink.opacity(0.90))
                                     .padding(.horizontal, 10)
                                     .frame(height: 24)
@@ -258,58 +259,54 @@ struct PanelContent: View {
                             monitors: identityEntries,
                             mapping: identityMapping
                         )
-                        HStack(spacing: 10) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
-                                    .fill(p.tile)
-                                MonitorOrientationIcon(
-                                    isBuiltin: display.isBuiltin,
-                                    isPortrait: display.isPortrait,
-                                    rotationDegrees: display.rotationDegrees,
-                                    isActive: display.isActive,
-                                    size: 16
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 8) {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                                        .fill(p.surface)
+                                    MonitorOrientationIcon(
+                                        isBuiltin: display.isBuiltin,
+                                        isPortrait: display.isPortrait,
+                                        rotationDegrees: display.rotationDegrees,
+                                        isActive: display.isActive,
+                                        size: 16
+                                    )
+                                    .foregroundStyle(display.isActive ? p.ink : p.titanium2)
+                                }
+                                .frame(width: 32, height: 32)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(displayTitle)
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(display.isActive ? p.ink : p.titanium)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(display.subtitle)
+                                        .font(.system(size: 12).monospacedDigit())
+                                        .foregroundStyle(p.titanium)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 6)
+
+                                InkToggle(
+                                    isOn: Binding(
+                                        get: { display.isActive },
+                                        set: { enabled in
+                                            state.setSystemDisplayEnabled(display.id, enabled: enabled)
+                                        }
+                                    ),
+                                    useJadeWhenOn: false,
+                                    isDisabled: !state.displayPowerSupported || isLastActive
                                 )
-                                .foregroundStyle(display.isActive ? p.ink : p.titanium2)
+                                .accessibilityLabel("\(displayTitle)屏幕开关")
+                                .accessibilityValue(display.isActive ? "已开启" : "已关闭")
+                                .help(
+                                    isLastActive
+                                        ? "至少需保留一台开启的显示器"
+                                        : (display.isActive ? "关闭（断开）\(displayTitle)" : "开启（重连）\(displayTitle)")
+                                )
                             }
-                            .frame(width: 32, height: 32)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(displayTitle)
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(display.isActive ? p.ink : p.titanium)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text(display.subtitle)
-                                    .font(.system(size: 11.5).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                                    .lineLimit(1)
-                            }
-
-                            Spacer(minLength: 6)
-
-                            InkToggle(
-                                isOn: Binding(
-                                    get: { display.isActive },
-                                    set: { enabled in
-                                        state.setSystemDisplayEnabled(display.id, enabled: enabled)
-                                    }
-                                ),
-                                useJadeWhenOn: false,
-                                isDisabled: !state.displayPowerSupported || isLastActive
-                            )
-                            .accessibilityLabel("\(displayTitle)屏幕开关")
-                            .accessibilityValue(display.isActive ? "已开启" : "已关闭")
-                            .help(
-                                isLastActive
-                                    ? "至少需保留一台开启的显示器"
-                                    : (display.isActive ? "关闭（断开）\(displayTitle)" : "开启（重连）\(displayTitle)")
-                            )
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background {
-                            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
-                                .fill(p.tile.opacity(0.65))
                         }
                     }
                 }
@@ -384,7 +381,7 @@ struct PanelContent: View {
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(p.ink)
                         Text("检测到外接屏未就绪")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(p.ember)
                             .lineLimit(1)
                     }
@@ -408,7 +405,7 @@ struct PanelContent: View {
 
             if case .failed(let reason) = phase, !isBusy {
                 Text(reason)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(p.ember)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -421,7 +418,7 @@ struct PanelContent: View {
         let p = palette
         return HStack {
             Text("MiDisplay")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.titanium2)
             Spacer()
             Button("退出") {
@@ -483,53 +480,6 @@ struct PanelContent: View {
     }
 }
 
-// MARK: - 多显示器切换胶囊项
-
-private struct SegmentedMonitorTab: View {
-    @ObservedObject var controller: MonitorController
-    let title: String
-    let selected: Bool
-    let action: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: controller.online ? "circle.fill" : "circle.dashed")
-                    .font(.system(size: 6, weight: .bold))
-                    .foregroundStyle(
-                        selected
-                            ? (controller.online ? p.jade : p.inkCapsuleText.opacity(0.55))
-                            : (controller.online ? p.jade : p.titanium2)
-                    )
-                Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 30)
-            .padding(.horizontal, 8)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(p.inkCapsuleFill)
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
-        .accessibilityLabel(title)
-        .accessibilityValue(controller.online ? "在线" : "离线")
-    }
-}
-
 // MARK: - 单台红米显示器控制卡片组
 
 private struct MonitorPanelBody: View {
@@ -556,6 +506,18 @@ private struct MonitorPanelBody: View {
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    private struct SourceRow: Identifiable {
+        let id: Int
+        let items: [SourceItem]
+    }
+
+    /// 信号源按每行 2 个静态分组（DP / HDMI 1 / HDMI 2 / USB-C → 2×2）
+    private var sourceRows: [SourceRow] {
+        stride(from: 0, to: SourceItem.all.count, by: 2).map { start in
+            SourceRow(id: start, items: Array(SourceItem.all[start..<min(start + 2, SourceItem.all.count)]))
+        }
     }
 
     private var displayedBacklightValue: Int {
@@ -594,22 +556,29 @@ private struct MonitorPanelBody: View {
                         if showMultiMonitorSync {
                             SyncInputCapsuleToggle(isOn: $syncInputSwitch)
                         }
-                        StatusPill(text: shortStatusBadge, isOnline: controller.online)
+                        PanelStatusPill(text: shortStatusBadge, isOnline: controller.online)
                     }
 
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        ForEach(SourceItem.all) { item in
-                            let selected = controller.online && controller.currentSource == item.id
-                            let canSwitch = controller.online || (showMultiMonitorSync && syncInputSwitch && hasAnyOnlineMonitor)
-                            SourceTileButton(
-                                item: item,
-                                selected: selected,
-                                isEnabled: canSwitch
-                            ) {
-                                if let source = InputSource.from(sourceId: item.id) {
-                                    onSwitchInput(source)
-                                } else {
-                                    controller.switchSource(item.id)
+                    // 静态 2×2 排布（非 Lazy）：SwiftUI 可确定性计算固有高度，菜单栏弹窗离屏测高不再失真
+                    let canSwitch = controller.online || (showMultiMonitorSync && syncInputSwitch && hasAnyOnlineMonitor)
+                    VStack(spacing: 8) {
+                        ForEach(sourceRows) { row in
+                            HStack(spacing: 8) {
+                                ForEach(row.items) { item in
+                                    SourceTileButton(
+                                        item: item,
+                                        selected: controller.online && controller.currentSource == item.id,
+                                        isEnabled: canSwitch
+                                    ) {
+                                        if let source = InputSource.from(sourceId: item.id) {
+                                            onSwitchInput(source)
+                                        } else {
+                                            controller.switchSource(item.id)
+                                        }
+                                    }
+                                }
+                                if row.items.count < 2 {
+                                    Color.clear.frame(maxWidth: .infinity, maxHeight: 0)
                                 }
                             }
                         }
@@ -629,7 +598,7 @@ private struct MonitorPanelBody: View {
                             Spacer()
                             HStack(alignment: .firstTextBaseline, spacing: 2) {
                                 Text(controller.online ? "\(displayedBacklightValue)" : "—")
-                                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(controller.online ? p.ink : p.titanium2)
                                 if controller.online {
                                     Text("%")
@@ -688,7 +657,7 @@ private struct MonitorPanelBody: View {
                                     .foregroundStyle(p.titanium)
                             } else {
                                 Text(controller.online ? "\(Int(sliderValue.rounded()))" : "—")
-                                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                                    .font(.system(size: 26, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(controller.online ? p.ink : p.titanium2)
                             }
                         }
@@ -878,7 +847,7 @@ private struct MonitorPanelBody: View {
                            controller.activeTransport == .bluetooth,
                            let bleError = controller.bluetoothError {
                             Label(bleError, systemImage: "info.circle")
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                                 .foregroundStyle(p.titanium)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -967,6 +936,35 @@ private struct MonitorPanelBody: View {
     }
 }
 
+/// 在线状态胶囊（Jade 仅用于在线信号；字号 ≥ 12 pt 以满足中文最小字号）
+private struct PanelStatusPill: View {
+    let text: String
+    let isOnline: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        HStack(spacing: 5) {
+            Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
+                .font(.system(size: 6.5, weight: .bold))
+                .foregroundStyle(isOnline ? p.jade : p.titanium2)
+            Text(text)
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(isOnline ? p.jade : p.titanium)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background {
+            Capsule()
+                .fill(isOnline ? p.jadeWash : p.tile)
+        }
+        .fixedSize()
+    }
+}
+
 private struct SyncInputCapsuleToggle: View {
     @Binding var isOn: Bool
 
@@ -984,7 +982,7 @@ private struct SyncInputCapsuleToggle: View {
                 Image(systemName: "link")
                     .font(.system(size: 9.5, weight: .bold))
                 Text("多屏同步")
-                    .font(.system(size: 11, weight: isOn ? .semibold : .medium))
+                    .font(.system(size: 12, weight: isOn ? .semibold : .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(isOn ? p.inkCapsuleText : p.titanium)

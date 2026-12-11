@@ -33,6 +33,44 @@ struct MenuBarPanelVisibility: Equatable {
 
 /// 菜单栏弹窗贴顶锚定几何计算（纯函数，消除 SwiftUI MenuBarExtra 顶部留白漂移）
 enum MenuBarPanelPlacement {
+    /// 面板内容的最小「可信」自然高度：真实 PanelContent（页眉 + 至少一张卡片 + 页脚）远高于此值；
+    /// 低于该值的测量结果几乎必然来自未挂载 / 未布局的离屏视图（曾导致首次弹出只剩 ~160 pt 切片）。
+    static let minimumTrustedContentHeight: CGFloat = 240
+
+    /// 测量不可信且无历史缓存时的安全兜底高度，随后由真实布局上报的高度立即校正。
+    static let fallbackContentHeight: CGFloat = 520
+
+    /// 面板可用最大高度：顶边贴状态栏按钮底边下 `topGap`，底边保留 `bottomMargin` 屏幕安全边距。
+    static func maxPanelHeight(
+        anchorRect: CGRect,
+        visibleFrame: CGRect,
+        topGap: CGFloat = 4,
+        bottomMargin: CGFloat = 8,
+        minimum: CGFloat = 240
+    ) -> CGFloat {
+        max(minimum, floor((anchorRect.minY - topGap) - (visibleFrame.minY + bottomMargin)))
+    }
+
+    /// 解析首次弹出时应使用的内容高度（纯函数，保证绝不以被裁切的短高度打开）：
+    /// 1. 离屏测量可信（≥ `minimumTrustedContentHeight` 且为有限值）→ 采用；
+    /// 2. 否则采用上一次真实布局上报的缓存高度（若可信）；
+    /// 3. 否则采用安全兜底高度；结果始终不超过 `maxHeight`。
+    static func resolvedContentHeight(
+        measured: CGFloat,
+        cached: CGFloat?,
+        maxHeight: CGFloat
+    ) -> CGFloat {
+        let candidates: [CGFloat?] = [measured, cached]
+        for candidate in candidates {
+            if let value = candidate,
+               value.isFinite,
+               value >= minimumTrustedContentHeight {
+                return min(ceil(value), maxHeight)
+            }
+        }
+        return min(fallbackContentHeight, maxHeight)
+    }
+
     /// 计算面板在全局屏幕坐标系（左下原点）下的精确 frame：
     /// - 顶部紧贴状态栏按钮底边（仅保留极小 `topGap`，默认 4pt）；
     /// - 水平以状态栏图标中线居中，并约束在屏幕 `visibleFrame` 左右安全边距内；

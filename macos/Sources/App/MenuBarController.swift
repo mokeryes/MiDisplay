@@ -20,8 +20,12 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     private var lastRenderedIconKey: IconRenderKey?
     private var currentMaxPanelHeight: CGFloat = 760
     private var lastAutoClosedUptime: TimeInterval = 0
+    /// 最近一次由真实（已挂载）SwiftUI 布局上报的内容自然高度；仅用于离屏测量不可信时的兜底
+    private var lastReportedContentHeight: CGFloat?
+    /// 每次弹出自增，作为 `MenuBarPanelShell` 的 identity，保证每次打开都会重新上报真实高度
+    private var panelGeneration = 0
 
-    private static let panelWidth: CGFloat = 376
+    private static let panelWidth: CGFloat = PanelContent.popupWidth
     private static let topGapBelowMenuBar: CGFloat = 4
 
     private struct IconRenderKey: Equatable {
@@ -137,23 +141,27 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         let anchorRect = anchorWindow.frame
         let screen = anchorWindow.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let maxHeight = max(240, floor((anchorRect.minY - Self.topGapBelowMenuBar) - (visibleFrame.minY + 8)))
+        let maxHeight = MenuBarPanelPlacement.maxPanelHeight(
+            anchorRect: anchorRect,
+            visibleFrame: visibleFrame,
+            topGap: Self.topGapBelowMenuBar
+        )
         currentMaxPanelHeight = maxHeight
 
         let panel = ensurePanel(maxHeight: maxHeight)
         guard let hostingController else { return }
 
-        // 用独立测量容器 + fixedSize 精确计算当前真实内容高度，不受旧窗口尺寸或滚动状态影响
-        let measureController = NSHostingController(
-            rootView: PanelContent(state: state, isStandaloneWindow: false)
-                .fixedSize(horizontal: false, vertical: true)
+        // 内容为静态（非 Lazy）布局，离屏测量即可得到确定性高度；
+        // 若测量异常偏小（未布局的离屏视图），回退到历史真实高度或安全兜底值，绝不以 ~160 pt 切片打开
+        let measured = measurePanelContentHeight()
+        let contentHeight = MenuBarPanelPlacement.resolvedContentHeight(
+            measured: measured,
+            cached: lastReportedContentHeight,
+            maxHeight: maxHeight
         )
-        let measured = measureController.sizeThatFits(
-            in: CGSize(width: Self.panelWidth, height: CGFloat.greatestFiniteMagnitude)
-        )
-        let contentHeight = max(120, min(ceil(measured.height), maxHeight))
         let contentSize = CGSize(width: Self.panelWidth, height: contentHeight)
 
+        panelGeneration += 1
         hostingController.rootView = makePanelShell(maxHeight: maxHeight)
 
         let targetFrame = MenuBarPanelPlacement.frame(
@@ -163,12 +171,33 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             topGap: Self.topGapBelowMenuBar
         )
 
-        panel.setFrame(targetFrame, display: true)
+        panel.setFrame(targetFrame, display: false)
+        panel.contentView?.frame = NSRect(origin: .zero, size: targetFrame.size)
         hostingController.view.frame = NSRect(origin: .zero, size: targetFrame.size)
-        panel.invalidateShadow()
+        panel.contentView?.layoutSubtreeIfNeeded()
         panel.makeKeyAndOrderFront(nil)
+        // 窗口显示后再布局一次，让 SwiftUI 以真实窗口尺寸上报自然高度（见 handlePanelContentSizeChange）
+        hostingController.view.layoutSubtreeIfNeeded()
+        panel.invalidateShadow()
         button.highlight(true)
         installDismissMonitors()
+    }
+
+    /// 以独立挂载的 NSHostingView 测量 `PanelContent` 在固定面板宽度下的完整自然高度。
+    /// PanelContent 自身不再包含 AirBackdrop / LazyVGrid，因此不会被 ignoresSafeArea 或惰性布局拉偏。
+    private func measurePanelContentHeight() -> CGFloat {
+        let measureController = NSHostingController(
+            rootView: PanelContent(state: state, isStandaloneWindow: false)
+                .fixedSize(horizontal: false, vertical: true)
+        )
+        let measureView = measureController.view
+        measureView.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: 10)
+        measureView.layoutSubtreeIfNeeded()
+        let fitting = measureView.fittingSize.height
+        let ideal = measureController.sizeThatFits(
+            in: CGSize(width: Self.panelWidth, height: CGFloat.greatestFiniteMagnitude)
+        ).height
+        return max(fitting, ideal)
     }
 
     private func ensurePanel(maxHeight: CGFloat) -> MenuBarPanel {
@@ -177,7 +206,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         }
 
         let newPanel = MenuBarPanel(
-            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: MenuBarPanelPlacement.fallbackContentHeight),
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -201,7 +230,21 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         controller.view.autoresizingMask = [.width, .height]
         controller.view.wantsLayer = true
         controller.view.layer?.backgroundColor = NSColor.clear.cgColor
-        newPanel.contentView = controller.view
+
+        // contentView 自身持有 26 pt continuous 圆角遮罩：窗口四角（含顶部）始终是圆角，
+        // 与 MenuBarPanelShell 的外轮廓裁剪 + 细描边完全一致，不会出现方角或溢出窗口边界的内容
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: Self.panelWidth, height: MenuBarPanelPlacement.fallbackContentHeight))
+        container.autoresizingMask = [.width, .height]
+        container.wantsLayer = true
+        if let layer = container.layer {
+            layer.backgroundColor = NSColor.clear.cgColor
+            layer.cornerRadius = DS.cardRadius
+            layer.cornerCurve = .continuous
+            layer.masksToBounds = true
+        }
+        controller.view.frame = container.bounds
+        container.addSubview(controller.view)
+        newPanel.contentView = container
 
         self.hostingController = controller
         self.panel = newPanel
@@ -212,14 +255,21 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         MenuBarPanelShell(
             state: state,
             width: Self.panelWidth,
-            maxHeight: maxHeight
+            maxHeight: maxHeight,
+            generation: panelGeneration
         ) { [weak self] newSize in
             self?.handlePanelContentSizeChange(newSize)
         }
     }
 
+    /// 真实布局上报的内容高度。
+    /// 注意：绝不以 `panel.isVisible` 作为门槛——`openPanel()` 在窗口可见之前就完成了首次布局，
+    /// 偏好值此后不再变化，若在此丢弃就会永久停留在错误的初始高度。
     private func handlePanelContentSizeChange(_ measuredSize: CGSize) {
-        guard let panel, panel.isVisible else { return }
+        guard measuredSize.height > 0 else { return }
+        lastReportedContentHeight = ceil(measuredSize.height)
+
+        guard let panel else { return }
         let clampedHeight = max(120, min(ceil(measuredSize.height), currentMaxPanelHeight))
         guard abs(panel.frame.height - clampedHeight) >= 1 else { return }
 
@@ -231,6 +281,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             visibleFrame: visibleFrame
         )
         panel.setFrame(resized, display: true, animate: false)
+        panel.contentView?.frame = NSRect(origin: .zero, size: resized.size)
         hostingController?.view.frame = NSRect(origin: .zero, size: resized.size)
         panel.invalidateShadow()
     }
@@ -242,7 +293,11 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         let anchorRect = anchorWindow.frame
         let screen = anchorWindow.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let maxHeight = max(240, floor((anchorRect.minY - Self.topGapBelowMenuBar) - (visibleFrame.minY + 8)))
+        let maxHeight = MenuBarPanelPlacement.maxPanelHeight(
+            anchorRect: anchorRect,
+            visibleFrame: visibleFrame,
+            topGap: Self.topGapBelowMenuBar
+        )
         currentMaxPanelHeight = maxHeight
 
         let targetFrame = MenuBarPanelPlacement.frame(
@@ -252,6 +307,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             topGap: Self.topGapBelowMenuBar
         )
         panel.setFrame(targetFrame, display: true, animate: false)
+        panel.contentView?.frame = NSRect(origin: .zero, size: targetFrame.size)
         hostingController?.view.frame = NSRect(origin: .zero, size: targetFrame.size)
         panel.invalidateShadow()
     }
@@ -428,7 +484,7 @@ private final class MenuBarPanel: NSPanel {
     }
 }
 
-// MARK: - 面板外观壳（圆角裁剪 + 细边框 + 完整自然高度上报）
+// MARK: - 面板外观壳（单一有界 Air 画布 + 26 pt continuous 圆角裁剪 + 细描边 + 完整自然高度上报）
 
 private struct PanelContentHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -444,9 +500,29 @@ private struct MenuBarPanelShell: View {
     @ObservedObject var state: AppState
     let width: CGFloat
     let maxHeight: CGFloat
+    /// 每次弹出自增：作为整棵面板视图的 identity，确保 `onPreferenceChange` 在每次打开后都会重新上报真实高度
+    let generation: Int
+    let onContentSizeChange: (CGSize) -> Void
+
+    var body: some View {
+        MenuBarPanelShellBody(
+            state: state,
+            width: width,
+            maxHeight: maxHeight,
+            onContentSizeChange: onContentSizeChange
+        )
+        .id(generation)
+    }
+}
+
+private struct MenuBarPanelShellBody: View {
+    @ObservedObject var state: AppState
+    let width: CGFloat
+    let maxHeight: CGFloat
     let onContentSizeChange: (CGSize) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
     @State private var measuredHeight: CGFloat = 0
 
     private var needsScroll: Bool {
@@ -454,29 +530,42 @@ private struct MenuBarPanelShell: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
 
         Group {
             if needsScroll {
+                // 内容超过屏幕可用高度：面板封顶，内部滚动；内容滚过顶部时柔和淡出
                 ScrollView(showsIndicators: false) {
                     measuredPanelContent
                 }
-                .frame(width: width, height: maxHeight, alignment: .top)
+                .softTopScrollEdge()
             } else {
                 measuredPanelContent
-                    .frame(width: width, alignment: .top)
             }
         }
+        .frame(width: width)
+        // 始终以顶部对齐铺满窗口：即使窗口暂时比内容矮 / 高，圆角与顶边都不会漂移，溢出只会发生在底部并被裁剪
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background {
-            AirBackdrop()
+            // 整个面板唯一一块 Air 画布（PanelContent 自身不再绘制背景）；有界，绝不 ignoresSafeArea
+            AirBackdrop(ignoresSafeArea: false)
         }
         .clipShape(shape)
         .overlay {
             shape
                 .strokeBorder(
-                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                    LinearGradient(
+                        colors: [p.rimTop, p.rimBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
                     lineWidth: 0.75
                 )
+        }
+        .overlay {
+            shape
+                .strokeBorder(p.hairline, lineWidth: 0.5)
         }
         .onPreferenceChange(PanelContentHeightKey.self) { height in
             guard height > 0 else { return }
