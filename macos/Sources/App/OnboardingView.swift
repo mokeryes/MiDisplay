@@ -7,7 +7,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private weak var boundState: AppState?
 
-    private static let windowSize = NSSize(width: 440, height: 390)
+    private static let windowSize = NSSize(width: 480, height: 520)
 
     func show(state: AppState) {
         boundState = state
@@ -69,85 +69,111 @@ struct OnboardingView: View {
         let p = palette
         let snapshot = state.permissionSnapshot
 
-        ZStack {
-            AirBackdrop(showAmbientGlow: true)
+        ZStack(alignment: .bottom) {
+            // Level 0 · 静谧空气微光画布
+            AirBackdrop(showAmbientGlow: true, ignoresSafeArea: true)
 
-            VStack(spacing: 14) {
-                // 顶部品牌头（图标 + 精简标题，无啰嗦副标题）
-                VStack(spacing: 8) {
-                    if let iconPath = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
-                       let nsImage = NSImage(contentsOfFile: iconPath) {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .frame(width: 54, height: 54)
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .shadow(color: p.cardShadow, radius: 10, x: 0, y: 4)
-                    } else {
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(p.inkCapsuleFill)
-                            .frame(width: 54, height: 54)
-                            .overlay {
-                                Image(systemName: "display")
-                                    .font(.system(size: 24, weight: .semibold))
-                                    .foregroundStyle(p.inkCapsuleText)
-                            }
-                            .shadow(color: p.cardShadow, radius: 10, x: 0, y: 4)
-                    }
+            // Level 1 · 可滚动内容层（在紧凑窗口中于底部悬浮玻璃操作栏下方柔和滑过）
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 20) {
+                    // 静谧光学头图：64 pt 悬浮液态玻璃球 + 双色无衬线标题
+                    VStack(alignment: .leading, spacing: 14) {
+                        Image(systemName: "display")
+                            .font(.system(size: 26, weight: .medium))
+                            .foregroundStyle(p.ink)
+                            .frame(width: 64, height: 64)
+                            .floatingGlassCircleSurface(interactive: false)
+                            .accessibilityHidden(true)
 
-                    Text("欢迎使用 MiDisplay")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(p.ink)
-                }
-                .frame(maxWidth: .infinity)
-
-                // 中部系统权限卡片
-                AirCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(alignment: .center) {
-                            Text("系统权限")
-                                .font(.system(size: 14.5, weight: .semibold))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("欢迎使用 MiDisplay")
+                                .font(.system(size: 28, weight: .bold))
                                 .foregroundStyle(p.ink)
 
-                            Spacer()
-
-                            progressBadge(snapshot: snapshot, palette: p)
+                            Text("授权系统权限，开启无感控屏")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(p.titanium)
                         }
+                        .lineSpacing(3)
 
-                        VStack(spacing: 8) {
-                            permissionRow(
-                                title: "本地网络",
-                                isGranted: snapshot.localNetwork == .granted,
-                                palette: p
-                            ) {
-                                state.refreshSystemPermissions(reprobeLocalNetwork: true)
-                                state.openLocalNetworkSettings()
+                        Text("用于发现局域网 ADB 设备、BLE 无线唤醒与全局快捷键联动。")
+                            .font(.system(size: 13.5, weight: .regular))
+                            .foregroundStyle(p.titanium)
+                            .lineSpacing(2)
+                    }
+                    .padding(.horizontal, 4)
+
+                    // 权限引导卡片（26 pt continuous 圆角 + 14 pt 内边距 + 12 pt 同心内块）
+                    AirCard(radius: DS.cardRadius, padding: DS.cardPadding) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(alignment: .center, spacing: 8) {
+                                AirSectionHeader(
+                                    title: "系统权限",
+                                    subtitle: snapshot.allGranted ? "已就绪" : "还差 \(snapshot.pendingCount) 项",
+                                    size: 16
+                                )
+
+                                Spacer(minLength: 8)
+
+                                progressBadge(snapshot: snapshot, palette: p)
                             }
+                            .padding(.horizontal, 2)
 
-                            permissionRow(
-                                title: "蓝牙",
-                                isGranted: snapshot.bluetooth == .allowed,
-                                palette: p
-                            ) {
-                                state.openBluetoothSettings()
-                            }
+                            VStack(spacing: 8) {
+                                permissionRow(
+                                    systemImage: "network",
+                                    title: "本地网络",
+                                    caption: "局域网自动发现并连接 ADB 显示器",
+                                    isGranted: snapshot.localNetwork == .granted,
+                                    palette: p
+                                ) {
+                                    state.refreshSystemPermissions(reprobeLocalNetwork: true)
+                                    state.openLocalNetworkSettings()
+                                }
 
-                            permissionRow(
-                                title: "辅助功能",
-                                isGranted: snapshot.accessibility,
-                                palette: p
-                            ) {
-                                state.openAccessibilitySettings()
+                                permissionRow(
+                                    systemImage: "dot.radiowaves.left.and.right",
+                                    title: "蓝牙",
+                                    caption: "通过 BLE 唤醒与息屏状态联动",
+                                    isGranted: snapshot.bluetooth == .allowed,
+                                    palette: p
+                                ) {
+                                    state.openBluetoothSettings()
+                                }
+
+                                permissionRow(
+                                    systemImage: "command",
+                                    title: "辅助功能",
+                                    caption: "接管键盘亮度与音量全局快捷键",
+                                    isGranted: snapshot.accessibility,
+                                    palette: p
+                                ) {
+                                    state.openAccessibilitySettings()
+                                }
                             }
                         }
                     }
                 }
+                .padding(.top, 30)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 86)
+            }
+            .softTopScrollEdge()
 
+            // Level 2 · 悬浮玻璃操作栏（单一烟熏墨黑主胶囊 + 左侧次级玻璃圆钮，无实底遮罩）
+            HStack {
                 Spacer(minLength: 0)
 
-                // 底部操作栏（硬性全授权门禁）
-                HStack {
-                    Spacer()
-                    Button("进入显示器设置") {
+                GlassControlGroup(spacing: 10) {
+                    GlassCircleButton(
+                        systemImage: "arrow.clockwise",
+                        label: "重新检测系统权限",
+                        size: 44
+                    ) {
+                        state.refreshSystemPermissions(reprobeLocalNetwork: true)
+                    }
+
+                    Button {
                         Config.onboardingCompleted = true
                         UserDefaults.standard.set(
                             SettingsPane.monitors.rawValue,
@@ -155,17 +181,22 @@ struct OnboardingView: View {
                         )
                         onFinish()
                         state.openSettings()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("进入显示器设置")
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
                     }
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 36))
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 44))
                     .disabled(!snapshot.allGranted)
                     .keyboardShortcut(.defaultAction)
                 }
             }
-            .padding(.top, 24)
-            .padding(.horizontal, 22)
-            .padding(.bottom, 16)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 18)
         }
-        .frame(width: 440, height: 390)
+        .frame(width: 480, height: 520)
         .onAppear {
             state.setOnboardingVisible(true)
         }
@@ -177,52 +208,73 @@ struct OnboardingView: View {
     @ViewBuilder
     private func progressBadge(snapshot: SystemPermissionSnapshot, palette p: DS.Palette) -> some View {
         let allGranted = snapshot.allGranted
-        Text(allGranted ? "✓ 全部就绪" : "\(snapshot.grantedCount) / 3")
-            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-            .foregroundStyle(allGranted ? p.jade : p.titanium)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3)
-            .background {
-                Capsule()
-                    .fill(allGranted ? p.jadeWash : p.tile)
+        HStack(spacing: 4) {
+            if allGranted {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                Text("全部就绪")
+                    .font(.system(size: 12, weight: .semibold))
+            } else {
+                Text("\(snapshot.grantedCount) / 3")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
             }
+        }
+        .foregroundStyle(allGranted ? p.jade : p.titanium)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background {
+            Capsule()
+                .fill(allGranted ? p.jadeWash : p.tile)
+        }
+        .fixedSize()
     }
 
     @ViewBuilder
     private func permissionRow(
+        systemImage: String,
         title: String,
+        caption: String,
         isGranted: Bool,
         palette p: DS.Palette,
         onAuthorize: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(isGranted ? p.jade : p.ember)
-                .frame(width: 8, height: 8)
+        AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+            HStack(spacing: 11) {
+                AirIconWell(systemImage: systemImage, size: 32, iconSize: 15, radius: DS.iconWellRadius)
 
-            Text(title)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(p.ink)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.ink)
 
-            Spacer(minLength: 8)
+                    Text(caption)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+                }
 
-            if isGranted {
-                Text("已授权")
-                    .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 8)
+
+                if isGranted {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("已授权")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
                     .foregroundStyle(p.jade)
                     .padding(.horizontal, 10)
-                    .frame(height: 26)
+                    .frame(height: 28)
                     .background {
                         Capsule()
                             .fill(p.jadeWash)
                     }
-            } else {
-                Button("授权", action: onAuthorize)
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                    .fixedSize()
+                } else {
+                    Button("授权", action: onAuthorize)
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                }
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 7)
-        .background(p.tile, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
