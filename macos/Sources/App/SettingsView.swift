@@ -1420,13 +1420,22 @@ struct SettingsView: View {
             let oldTargetIp = oldTargetDraft.adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if !oldTargetIp.isEmpty {
-                // 互换两块屏幕的 IP 与连接状态
+                // 互换两块屏幕的 IP 与蓝牙配对草稿状态，确保同一台显示器的双通道绝不拆散串台
                 mutateDraft(for: targetDisplay.id) { d in
                     d.adbIp = oldSourceIp
                     d.adbEnabled = true
                     d.adbState = oldSourceDraft.adbState
                     d.adbMessage = oldSourceDraft.adbMessage
                     d.adbNeedsLocalNetwork = oldSourceDraft.adbNeedsLocalNetwork
+                    d.bleEnabled = oldSourceDraft.bleEnabled
+                    d.blePaired = oldSourceDraft.blePaired
+                    d.bleMode = oldSourceDraft.bleMode
+                    d.bleProvisioning = oldSourceDraft.bleProvisioning
+                    d.bleDeviceId = oldSourceDraft.bleDeviceId
+                    d.bleToken = oldSourceDraft.bleToken
+                    d.blePeripheralUUID = oldSourceDraft.blePeripheralUUID
+                    d.bleStatus = oldSourceDraft.bleStatus
+                    d.bleStatusIsError = oldSourceDraft.bleStatusIsError
                 }
                 mutateDraft(for: sourceDisplay.id) { d in
                     d.adbIp = oldTargetIp
@@ -1434,21 +1443,44 @@ struct SettingsView: View {
                     d.adbState = oldTargetDraft.adbState
                     d.adbMessage = oldTargetDraft.adbMessage
                     d.adbNeedsLocalNetwork = oldTargetDraft.adbNeedsLocalNetwork
+                    d.bleEnabled = oldTargetDraft.bleEnabled
+                    d.blePaired = oldTargetDraft.blePaired
+                    d.bleMode = oldTargetDraft.bleMode
+                    d.bleProvisioning = oldTargetDraft.bleProvisioning
+                    d.bleDeviceId = oldTargetDraft.bleDeviceId
+                    d.bleToken = oldTargetDraft.bleToken
+                    d.blePeripheralUUID = oldTargetDraft.blePeripheralUUID
+                    d.bleStatus = oldTargetDraft.bleStatus
+                    d.bleStatusIsError = oldTargetDraft.bleStatusIsError
                 }
                 state.persistScreenIpDrop(
                     sourceDisplay: sourceDisplay,
                     targetDisplay: targetDisplay,
                     sourceIp: oldSourceIp,
-                    targetIp: oldTargetIp
+                    targetIp: oldTargetIp,
+                    sourceCustomName: oldSourceDraft.customName,
+                    targetCustomName: oldTargetDraft.customName
                 )
             } else {
-                // 转移 IP 给目标屏幕，清空源屏幕还原为普通屏
+                // 转移 IP（以及同属该显示器的蓝牙凭证）给目标屏幕，清空源屏幕还原为普通屏
+                let moveSourceBle = oldSourceDraft.blePaired || oldSourceDraft.bleEnabled
                 mutateDraft(for: targetDisplay.id) { d in
                     d.adbIp = oldSourceIp
                     d.adbEnabled = true
                     d.adbState = oldSourceDraft.adbState
                     d.adbMessage = oldSourceDraft.adbMessage
                     d.adbNeedsLocalNetwork = oldSourceDraft.adbNeedsLocalNetwork
+                    if moveSourceBle {
+                        d.bleEnabled = oldSourceDraft.bleEnabled
+                        d.blePaired = oldSourceDraft.blePaired
+                        d.bleMode = oldSourceDraft.bleMode
+                        d.bleProvisioning = oldSourceDraft.bleProvisioning
+                        d.bleDeviceId = oldSourceDraft.bleDeviceId
+                        d.bleToken = oldSourceDraft.bleToken
+                        d.blePeripheralUUID = oldSourceDraft.blePeripheralUUID
+                        d.bleStatus = oldSourceDraft.bleStatus
+                        d.bleStatusIsError = oldSourceDraft.bleStatusIsError
+                    }
                 }
                 mutateDraft(for: sourceDisplay.id) { d in
                     d.adbIp = ""
@@ -1456,17 +1488,23 @@ struct SettingsView: View {
                     d.adbState = .off
                     d.adbMessage = nil
                     d.adbNeedsLocalNetwork = false
-                    if !d.blePaired {
-                        d.bleEnabled = false
-                        d.bleMode = .none
-                        d.bleStatus = nil
-                    }
+                    d.bleEnabled = false
+                    d.blePaired = false
+                    d.bleMode = .none
+                    d.bleProvisioning = false
+                    d.bleDeviceId = ""
+                    d.bleToken = ""
+                    d.blePeripheralUUID = nil
+                    d.bleStatus = nil
+                    d.bleStatusIsError = false
                 }
                 state.persistScreenIpDrop(
                     sourceDisplay: sourceDisplay,
                     targetDisplay: targetDisplay,
                     sourceIp: oldSourceIp,
-                    targetIp: nil
+                    targetIp: nil,
+                    sourceCustomName: oldSourceDraft.customName,
+                    targetCustomName: oldTargetDraft.customName
                 )
             }
             selection = .display(targetDisplay.id)
