@@ -183,9 +183,9 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
    # 读取当前信号源
    settings get global mitv.tvplayer.hdmi.last.source
    ```
-2. **背光调节（MTK 寄存器三步直写）**：
-   该固件仅修改 `settings put` 不会改变实际硬件背光，需经系统 `TvService`（`mitv.internal.ITvService`，采用 `${IFS}` 空格编码约定）调用内嵌的 `MtkDirectTool.jar`：
-   - 寄存器直写：`MtkDirectTool set g_disp__disp_back_light <1..100>`
+2. **背光调节（MTK 寄存器三步直写，松手/停手防抖单次下发）**：
+   该固件仅修改 `settings put` 不会改变实际硬件背光，需经系统 `TvService`（`mitv.internal.ITvService`，采用 `${IFS}` 空格编码约定）调用内嵌的 `MtkDirectTool.jar`。为避免连续高频写寄存器引起闪烁，键盘/滑块调光采用松手/停手防抖单次直写方案；正常调节最低停在 `1%`，松手后再次长按亮度减 3 秒可下发 `0%` 彻底熄屏（不断开显示拓扑），单击任一亮度键即可恢复至 `10%`：
+   - 寄存器直写：`MtkDirectTool set g_disp__disp_back_light <0..100>`
    - 广播刷新：`am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7`
    - 系统记账：`settings put global picture_backlight <N>` 与 `xiaomi_picture_backlight <N>`
 3. **画面模式与 MiniLED 精密控光**：
@@ -194,7 +194,7 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
 4. **音量一步直写与默认静默隐藏显示器自带 OSD（自研 [`VolDirectTool`](../Assets/VolDirectTool.java)）**：
    固件上 `media_session --set` 会假成功（返回成功但不改实际音量），shell 走 `cmd` 也会因 AppOps 包归属校验抛异常。
    - **默认静默调音量 / 静音（无显示器 OSD）**：为避免与桌面原生音量浮层（HUD）重复遮挡画面，macOS（`MiDisplay.showMonitorVolumeOsd`）与 Windows（`ShowMonitorVolumeOsd`）默认关闭显示器自带音量条，并在设置中提供「显示显示器自带音量条」开关。
-   - **蓝牙模式**：BLE 协议扩展为 `VOLUME <0..100> [0|1]` 与 `MUTE [0|1]`（默认不传参数即 `showUi=0`，与旧版协议字节级 100% 兼容；开启开关时传 `1`，若旧版 APK 返回 `invalid_argument` 则自动无感回退旧格式）。APK 端优先调用本机 `AudioManager`（按需传 `0` 或 `FLAG_SHOW_UI`），未生效时优先走常驻 `MtkDirectTool v2.2` 热守护进程（`VOL_SET` / `VOL_MUTE`），再回退 `VolDirectTool`。
+   - **蓝牙模式**：BLE 协议扩展为 `VOLUME <0..100> [0|1]` 与 `MUTE [0|1]`（默认不传参数即 `showUi=0`，与旧版协议字节级 100% 兼容；开启开关时传 `1`，若旧版 APK 返回 `invalid_argument` 则自动无感回退旧格式）。APK 端优先调用本机 `AudioManager`（按需传 `0` 或 `FLAG_SHOW_UI`），未生效时回退 `VolDirectTool`。
    - **无线 ADB 模式**：通过 `TvService` 的 `app_process` 以 `system` 身份运行 `VolDirectTool.jar`（`set 3 <index> <0|1>` 与 `mute <0|1>`），`Looper.prepareMainLooper()` + `ActivityThread.systemMain()` 取得系统上下文后直调 `AudioManager.setStreamVolume` / `adjustStreamVolume`（与内置小爱同学同路径），一次调用瞬时生效且可静默不弹电视系统音量条；极端异常时回退 `keyevent`。
 5. **蓝牙断网链路与待机保活（macOS / Windows + Android）**：
    - 桌面端通过 Core Bluetooth（macOS）或 C++/WinRT `Windows.Devices.Bluetooth`（Windows）扫描自定义 GATT Service UUID（`7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00`），免系统配对弹窗直连，经 `AUTH <token>` 鉴权后收发单行指令并由 GATT Notify 推送实时状态。
