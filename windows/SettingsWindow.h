@@ -65,6 +65,8 @@ private:
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
     HWND m_hwnd{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_root{ nullptr };
+    std::vector<winrt::Microsoft::UI::Xaml::Controls::Border> m_sectionCards;
+    winrt::Microsoft::UI::Xaml::Controls::Button m_saveButton{ nullptr };
 
     // 多显示器编辑状态
     std::vector<Config::MonitorProfile> m_drafts;

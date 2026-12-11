@@ -27,27 +27,17 @@ namespace
         return Application::Current().Resources().Lookup(box_value(L"TextFillColorSecondaryBrush")).as<Brush>();
     }
 
-    Brush CardSurfaceBrush()
-    {
-        auto palette = Ui::Palette(!Ui::SystemUsesLightTheme());
-        return Ui::Brush(palette.CardBackground);
-    }
+    constexpr double kCardRadius = 26.0;
+    constexpr double kCardPadding = 14.0;
 
-    Brush CardStrokeBrush()
-    {
-        auto palette = Ui::Palette(!Ui::SystemUsesLightTheme());
-        return Ui::Brush(palette.CardBorder);
-    }
-
-    Border WrapSectionCard(UIElement const& child)
+    Border WrapSectionCard(UIElement const& child, std::vector<Border>& sectionCards)
     {
         Border card;
-        card.Padding(Thickness{ 18, 16, 18, 16 });
-        card.CornerRadius(CornerRadius{ Ui::kCardRadius, Ui::kCardRadius, Ui::kCardRadius, Ui::kCardRadius });
+        card.Padding(Thickness{ kCardPadding, kCardPadding, kCardPadding, kCardPadding });
+        card.CornerRadius(CornerRadius{ kCardRadius, kCardRadius, kCardRadius, kCardRadius });
         card.BorderThickness(Thickness{ 1, 1, 1, 1 });
-        card.Background(CardSurfaceBrush());
-        card.BorderBrush(CardStrokeBrush());
         card.Child(child);
+        sectionCards.push_back(card);
         return card;
     }
 
@@ -105,6 +95,7 @@ SettingsWindow::~SettingsWindow()
 
 void SettingsWindow::BuildUi()
 {
+    m_sectionCards.clear();
     m_root = Grid();
     m_root.Padding(Thickness{ 24, 20, 24, 20 });
 
@@ -185,7 +176,7 @@ void SettingsWindow::BuildUi()
         RefreshMonitorSelector();
     });
     monitorStack.Children().Append(m_nameField);
-    content.Children().Append(WrapSectionCard(monitorStack));
+    content.Children().Append(WrapSectionCard(monitorStack, m_sectionCards));
 
     // 2. 蓝牙（BLE 断网控制）卡片
     auto bleStack = StackPanel();
@@ -284,7 +275,7 @@ void SettingsWindow::BuildUi()
     m_bleDetailsPanel.Children().Append(m_provisionInfo);
 
     bleStack.Children().Append(m_bleDetailsPanel);
-    content.Children().Append(WrapSectionCard(bleStack));
+    content.Children().Append(WrapSectionCard(bleStack, m_sectionCards));
 
     // 3. 无线 ADB 通道卡片
     auto adbStack = StackPanel();
@@ -320,7 +311,7 @@ void SettingsWindow::BuildUi()
     adbStack.Children().Append(m_adbAddressField);
     adbStack.Children().Append(CreateHintText(
         L"端口可省略，默认 5555。与蓝牙同时开启时将自动选择延迟更低的通道，主通道断开时自动故障转移。"));
-    content.Children().Append(WrapSectionCard(adbStack));
+    content.Children().Append(WrapSectionCard(adbStack, m_sectionCards));
 
     // 校验错误提示
     m_errorInfo = InfoBar();
@@ -380,7 +371,7 @@ void SettingsWindow::BuildUi()
     monitorOsdSection.Children().Append(m_showMonitorVolumeOsdError);
     sysStack.Children().Append(monitorOsdSection);
 
-    content.Children().Append(WrapSectionCard(sysStack));
+    content.Children().Append(WrapSectionCard(sysStack, m_sectionCards));
 
     // 底部操作按钮
     auto buttons = StackPanel();
@@ -396,24 +387,14 @@ void SettingsWindow::BuildUi()
     cancel.Click([this](auto const&, auto const&) { Hide(); });
     buttons.Children().Append(cancel);
 
-    auto palette = Ui::Palette(!Ui::SystemUsesLightTheme());
-    auto inkBrush = Ui::Brush(palette.Accent);
-    auto onInkBrush = Ui::Brush(palette.PanelBackground);
-    Button save;
-    save.Content(box_value(L"保存设置"));
-    save.MinWidth(104);
-    save.Padding(Thickness{ 18, 7, 18, 7 });
-    save.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-    ApplyCapsuleCorners(save);
-    save.Background(inkBrush);
-    save.Foreground(onInkBrush);
-    save.BorderBrush(inkBrush);
-    save.Resources().Insert(box_value(L"ButtonBackgroundPointerOver"), inkBrush);
-    save.Resources().Insert(box_value(L"ButtonBackgroundPressed"), inkBrush);
-    save.Resources().Insert(box_value(L"ButtonForegroundPointerOver"), onInkBrush);
-    save.Resources().Insert(box_value(L"ButtonForegroundPressed"), onInkBrush);
-    save.Click([this](auto const&, auto const&) { Save(); });
-    buttons.Children().Append(save);
+    m_saveButton = Button();
+    m_saveButton.Content(box_value(L"保存设置"));
+    m_saveButton.MinWidth(104);
+    m_saveButton.Padding(Thickness{ 18, 7, 18, 7 });
+    m_saveButton.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+    ApplyCapsuleCorners(m_saveButton);
+    m_saveButton.Click([this](auto const&, auto const&) { Save(); });
+    buttons.Children().Append(m_saveButton);
     content.Children().Append(buttons);
 
     m_root.KeyDown([this](auto const&, KeyRoutedEventArgs const& args) {
@@ -438,9 +419,46 @@ void SettingsWindow::BuildUi()
 
 void SettingsWindow::ApplyTheme()
 {
+    if (!m_root)
+    {
+        return;
+    }
+
     m_root.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-    BOOL dark = m_root.ActualTheme() == ElementTheme::Dark;
-    DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+    auto const theme = m_root.ActualTheme();
+    bool const dark = (theme == ElementTheme::Default)
+        ? !Ui::SystemUsesLightTheme()
+        : (theme == ElementTheme::Dark);
+
+    BOOL dwmDark = dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dwmDark, sizeof(dwmDark));
+
+    auto const palette = Ui::Palette(dark);
+    auto const cardBg = Ui::Brush(palette.CardBackground);
+    auto const cardBorder = Ui::Brush(palette.CardBorder);
+    for (auto const& card : m_sectionCards)
+    {
+        if (card)
+        {
+            card.Background(cardBg);
+            card.BorderBrush(cardBorder);
+        }
+    }
+
+    if (m_saveButton)
+    {
+        auto const inkBrush = Ui::Brush(palette.Accent);
+        auto const onInkBrush = Ui::Brush(palette.PanelBackground);
+        m_saveButton.Background(inkBrush);
+        m_saveButton.Foreground(onInkBrush);
+        m_saveButton.BorderBrush(inkBrush);
+        auto resources = m_saveButton.Resources();
+        resources.Insert(box_value(L"ButtonBackgroundPointerOver"), inkBrush);
+        resources.Insert(box_value(L"ButtonBackgroundPressed"), inkBrush);
+        resources.Insert(box_value(L"ButtonForegroundPointerOver"), onInkBrush);
+        resources.Insert(box_value(L"ButtonForegroundPressed"), onInkBrush);
+    }
 }
 
 void SettingsWindow::ReloadDraftsFromConfig()

@@ -1950,11 +1950,11 @@ private struct SwapBindingOverlayView: View {
                             Text("已互换")
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .foregroundStyle(p.jade)
+                        .foregroundStyle(p.inkCapsuleText)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
                         .background {
-                            Capsule().fill(p.jadeWash)
+                            Capsule().fill(p.inkCapsuleFill)
                         }
                         .fixedSize()
 
