@@ -84,7 +84,14 @@ func runAppLoggerTests() {
             debugEnabled: false,
             mirrorToOSLog: false
         )
+        var evaluatedDebugMessage = false
+        func expensiveDebugMessage() -> String {
+            evaluatedDebugMessage = true
+            return "hidden-debug-lazy"
+        }
         logger.debug("hidden-debug-1", category: .ble)
+        logger.debug(expensiveDebugMessage(), category: .ble)
+        try alExpectEqual(evaluatedDebugMessage, false, "关闭 debug 时 @autoclosure 不得求值")
         logger.info("visible-info", category: .ble)
         logger.warning("visible-warn", category: .input)
         logger.error("visible-error", category: .hotkey)
@@ -127,6 +134,18 @@ func runAppLoggerTests() {
         try alExpectEqual(
             AppLogger.sanitize("ble_token='MySecretToken'"),
             "ble_token='My****'"
+        )
+        try alExpectEqual(
+            AppLogger.sanitize(#"auth token: Optional("abcdef") ok"#),
+            #"auth token: Optional("ab****") ok"#
+        )
+        try alExpectEqual(
+            AppLogger.sanitize(#"pair token=Optional("13663747")"#),
+            #"pair token=Optional("13****")"#
+        )
+        try alExpectEqual(
+            AppLogger.sanitize("ble_token=Optional(13663747) short_token=Optional('ab')"),
+            "ble_token=Optional(13****) short_token=Optional('****')"
         )
         let normal = "Display 2 brightness=80, volume=45, token count is 3, tokenizer=fast"
         try alExpectEqual(AppLogger.sanitize(normal), normal, "普通文本不应被误伤")
@@ -225,6 +244,11 @@ func runAppLoggerTests() {
         try alExpectEqual(AppLogger.formattedByteSize(48 * 1024), "48 KB")
         try alExpectEqual(AppLogger.formattedByteSize(1_468_006), "1.4 MB")
         try alExpectEqual(AppLogger.formattedByteSize(2 * 1024 * 1024), "2.0 MB")
+        try alExpectEqual(
+            AppLogger.defaultMaxTotalSizeBytes,
+            AppLogger.defaultMaxFileSizeBytes * UInt64(AppLogger.defaultMaxBackupCount + 1)
+        )
+        try alExpectEqual(AppLogger.formattedByteSize(AppLogger.defaultMaxTotalSizeBytes), "10.0 MB")
 
         let dir = try makeTempLogDir()
         defer { try? FileManager.default.removeItem(at: dir) }
