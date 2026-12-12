@@ -718,19 +718,272 @@ runTest("防全黑自动恢复：手动拓扑重建期间绝不误开内屏，�
     try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false), true)
 }
 
-runTest("防全黑自动恢复目标排序：内置屏最优先、其次已记录软关闭屏、再次其他在线软关闭屏且无重复") {
+runTest("防全黑自动恢复目标排序：内置屏最优先、其次在线已记录软关闭物理屏、再次其他在线物理屏、最后离线已记录物理屏且排除虚拟屏与重复") {
     let extTrackedOffline = SystemDisplayInfo(id: 4, name: "Mi Monitor (2)", isBuiltin: false, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
     let extOnlineUntracked = SystemDisplayInfo(id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
     let extTrackedOnline = SystemDisplayInfo(id: 2, name: "Mi Monitor (0)", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
     let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: true, isMain: false, width: 0, height: 0)
-    let displays = [extTrackedOffline, extOnlineUntracked, extTrackedOnline, builtinOff]
+    let virtualOff = SystemDisplayInfo(id: 5, name: "Virtual Dummy", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0, isVirtual: true)
+    let airPlayOff = SystemDisplayInfo(id: 6, name: "iPad Sidecar", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0, isAirPlay: true)
+    let displays = [extTrackedOffline, extOnlineUntracked, extTrackedOnline, builtinOff, virtualOff, airPlayOff]
 
-    // trackedDisabledIds 包含内置屏 1、在线外接 2、离线外接 4 以及不存在的陈旧 ID 99
+    // trackedDisabledIds 包含内置屏 1、在线外接 2、离线外接 4、虚拟屏 5、AirPlay 6 以及不存在的陈旧 ID 99
+    // 在线物理屏（2、3）优先于已离线外接屏（4），且虚拟屏与 AirPlay 绝不进入恢复目标
     let targets = DisplayPowerPolicy.headlessRecoveryTargets(
         displays: displays,
-        trackedDisabledIds: [99, 4, 1, 2]
+        trackedDisabledIds: [99, 6, 5, 4, 1, 2]
     )
-    try expectEqual(targets, [1, 2, 4, 3])
+    try expectEqual(targets, [1, 2, 3, 4])
+}
+
+runTest("物理/虚拟显示器识别 classifyDisplayFlags：区分内置屏、真实物理外接屏、虚拟占位屏、DFR 与 AirPlay/Sidecar") {
+    // 1. 内置屏永远识别为物理屏（即使传入异常标志）
+    let builtinFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: true,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: true,
+        isDfrFlag: true,
+        hasIODisplayLocation: false,
+        vendorId: 0x756e6b6e,
+        modelId: 0x76697274
+    )
+    try expectEqual(builtinFlags.isVirtual, false)
+    try expectEqual(builtinFlags.isAirPlay, false)
+
+    // 2. 真实物理外接屏
+    let realExtFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: false,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x61a9,
+        modelId: 0x27b2
+    )
+    try expectEqual(realExtFlags.isVirtual, false)
+    try expectEqual(realExtFlags.isAirPlay, false)
+
+    // 3. WindowServer 占位屏（vendorId='unkn' 或 modelId='virt'）
+    let unknVendorFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: false,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x756e6b6e,
+        modelId: 0x1234
+    )
+    try expectEqual(unknVendorFlags.isVirtual, true)
+    try expectEqual(unknVendorFlags.isAirPlay, false)
+
+    let virtModelFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: false,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x1234,
+        modelId: 0x76697274
+    )
+    try expectEqual(virtModelFlags.isVirtual, true)
+    try expectEqual(virtModelFlags.isAirPlay, false)
+
+    // 4. kCGDisplayIsVirtualDevice == true
+    let virtualDeviceFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x61a9,
+        modelId: 0x27b2
+    )
+    try expectEqual(virtualDeviceFlags.isVirtual, true)
+    try expectEqual(virtualDeviceFlags.isAirPlay, false)
+
+    // 5. kCGDisplayIsAirPlay == true（无 IODisplayLocation 且 vendor/model 为 0 时不误标为 isVirtual）
+    let airPlayFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: false,
+        isAirPlayFlag: true,
+        isDfrFlag: false,
+        hasIODisplayLocation: false,
+        vendorId: 0,
+        modelId: 0
+    )
+    try expectEqual(airPlayFlags.isVirtual, false)
+    try expectEqual(airPlayFlags.isAirPlay, true)
+
+    // 6. kCGDisplayIsDFR == true
+    let dfrFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: false,
+        isAirPlayFlag: false,
+        isDfrFlag: true,
+        hasIODisplayLocation: true,
+        vendorId: 0x0610,
+        modelId: 0x0001
+    )
+    try expectEqual(dfrFlags.isVirtual, true)
+    try expectEqual(dfrFlags.isAirPlay, false)
+
+    // 7. 无 IODisplayLocation 且 vendorId/modelId 全 0 的虚拟屏
+    let headlessZeroFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: false,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: false,
+        vendorId: 0,
+        modelId: 0
+    )
+    try expectEqual(headlessZeroFlags.isVirtual, true)
+    try expectEqual(headlessZeroFlags.isAirPlay, false)
+
+    // SystemDisplayInfo 物理属性计算校验
+    let builtinInfo = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964, isVirtual: true, isAirPlay: true)
+    let physExtInfo = SystemDisplayInfo(id: 2, name: "Mi Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440, vendorId: 0x61a9, modelId: 0x27b2)
+    let virtInfo = SystemDisplayInfo(id: 3, name: "Virtual", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1920, height: 1080, isVirtual: true)
+    let airPlayInfo = SystemDisplayInfo(id: 4, name: "iPad", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 2048, height: 1536, isAirPlay: true)
+    try expectEqual(builtinInfo.isPhysical, true)
+    try expectEqual(builtinInfo.isPhysicalExternal, false)
+    try expectEqual(physExtInfo.isPhysical, true)
+    try expectEqual(physExtInfo.isPhysicalExternal, true)
+    try expectEqual(virtInfo.isPhysical, false)
+    try expectEqual(virtInfo.isPhysicalExternal, false)
+    try expectEqual(airPlayInfo.isPhysical, false)
+    try expectEqual(airPlayInfo.isPhysicalExternal, false)
+}
+
+runTest("防全黑自动恢复：无物理外接屏但存在 WindowServer 虚拟占位屏活跃时仍必须恢复内置屏") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let virtualPlaceholder = SystemDisplayInfo(id: 99, name: "Headless Placeholder", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 1920, height: 1080, isVirtual: true, vendorId: 0x756e6b6e, modelId: 0x76697274)
+    let displays = [builtinOff, virtualPlaceholder]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false), true)
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: [1]), [1])
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: []), [1])
+}
+
+runTest("防全黑自动恢复：无物理外接屏但仅剩 AirPlay/Sidecar 活跃时仍必须恢复内置屏") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let airPlayActive = SystemDisplayInfo(id: 88, name: "iPad Pro", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2388, height: 1668, isAirPlay: true)
+    let displays = [builtinOff, airPlayActive]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false), true)
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: [1]), [1])
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: []), [1])
+}
+
+runTest("防全黑自动恢复：存在 1 台活跃物理外接屏 + 虚拟屏/AirPlay 时绝不误开内置屏") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let physExtActive = SystemDisplayInfo(id: 2, name: "Mi Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440, vendorId: 0x61a9, modelId: 0x27b2)
+    let virtualActive = SystemDisplayInfo(id: 3, name: "Virtual Dummy", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1920, height: 1080, isVirtual: true)
+    let airPlayActive = SystemDisplayInfo(id: 4, name: "iPad Sidecar", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 2048, height: 1536, isAirPlay: true)
+    let displays = [builtinOff, physExtActive, virtualActive, airPlayActive]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false, isClamshellClosed: false, knownBuiltinIds: [1]), false)
+    try expectEqual(DisplayPowerPolicy.headlessRecoveryTargets(displays: displays, trackedDisabledIds: [1], knownBuiltinIds: [1]), [])
+}
+
+runTest("防全黑自动恢复：合盖态拦截恢复，开盖后立即允许恢复") {
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    let virtualActive = SystemDisplayInfo(id: 99, name: "Placeholder", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 1920, height: 1080, isVirtual: true)
+    let displays = [builtinOff, virtualActive]
+
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false, isClamshellClosed: true), false)
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: displays, isTopologyRebuildBusy: false, isClamshellClosed: false), true)
+}
+
+runTest("防全黑自动恢复：内置屏临时缺席快照时凭 knownBuiltinIds 兜底恢复；无内置屏桌面机型按物理外接屏兜底") {
+    let virtualOnly = [
+        SystemDisplayInfo(id: 99, name: "Placeholder", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 1920, height: 1080, isVirtual: true),
+    ]
+
+    // 1. 快照中仅剩虚拟占位屏，但 knownBuiltinIds 记录了内置屏 1 -> 必须触发恢复
+    try expectEqual(
+        DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: virtualOnly, isTopologyRebuildBusy: false, isClamshellClosed: false, knownBuiltinIds: [1]),
+        true
+    )
+    try expectEqual(
+        DisplayPowerPolicy.headlessRecoveryTargets(displays: virtualOnly, trackedDisabledIds: [], knownBuiltinIds: [1]),
+        [1]
+    )
+
+    // 2. 手动拓扑重建期间即便有 knownBuiltinIds 也绝不误触发
+    try expectEqual(
+        DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: virtualOnly, isTopologyRebuildBusy: true, isClamshellClosed: false, knownBuiltinIds: [1]),
+        false
+    )
+
+    // 3. 无内置屏桌面机型仅剩虚拟占位屏且无非活跃物理外接屏 -> 不误触发
+    try expectEqual(
+        DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: virtualOnly, isTopologyRebuildBusy: false, isClamshellClosed: false, knownBuiltinIds: []),
+        false
+    )
+
+    // 4. 无内置屏桌面机型存在非活跃物理外接屏 + 虚拟占位屏 -> 兜底恢复物理外接屏
+    let desktopDisplays = [
+        SystemDisplayInfo(id: 2, name: "Mi Monitor", isBuiltin: false, isActive: false, isOnline: true, isMain: false, width: 0, height: 0, vendorId: 0x61a9, modelId: 0x27b2),
+        SystemDisplayInfo(id: 99, name: "Placeholder", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 1920, height: 1080, isVirtual: true),
+    ]
+    try expectEqual(
+        DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: desktopDisplays, isTopologyRebuildBusy: false, isClamshellClosed: false, knownBuiltinIds: []),
+        true
+    )
+    try expectEqual(
+        DisplayPowerPolicy.headlessRecoveryTargets(displays: desktopDisplays, trackedDisabledIds: [], knownBuiltinIds: []),
+        [2]
+    )
+}
+
+runTest("防全黑关闭护栏 canDisable：仅剩 1 台活跃物理屏 + 虚拟屏/AirPlay 时禁止关闭物理屏，双物理屏时允许关闭") {
+    let builtinActive = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: true, width: 3024, height: 1964)
+    let virtualActive = SystemDisplayInfo(id: 2, name: "Virtual Dummy", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1920, height: 1080, isVirtual: true)
+    let airPlayActive = SystemDisplayInfo(id: 3, name: "iPad Sidecar", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 2048, height: 1536, isAirPlay: true)
+    let physExtActive = SystemDisplayInfo(id: 4, name: "Mi Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 2560, height: 1440, vendorId: 0x61a9, modelId: 0x27b2)
+
+    // 仅剩内置屏 + 虚拟屏：拒绝关闭内置屏，允许关闭虚拟屏
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtinActive, virtualActive]), false)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 2, among: [builtinActive, virtualActive]), true)
+
+    // 仅剩内置屏 + AirPlay：拒绝关闭内置屏，允许关闭 AirPlay
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtinActive, airPlayActive]), false)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 3, among: [builtinActive, airPlayActive]), true)
+
+    // 仅剩内置屏 + 虚拟屏 + AirPlay：仍拒绝关闭唯一物理屏
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtinActive, virtualActive, airPlayActive]), false)
+
+    // 存在 2 台活跃真实物理屏：允许关闭任意一台
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtinActive, physExtActive, virtualActive]), true)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 4, among: [builtinActive, physExtActive, virtualActive]), true)
+}
+
+runTest("恢复诊断摘要与报告结构：格式紧凑可读且准确反映成功状态") {
+    let suite = "MonitorSwitchTests.diagnostic.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else {
+        throw AssertionFailure(description: "无法创建测试用 UserDefaults")
+    }
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let manager = SystemDisplayManager(defaults: defaults)
+    let sampleDisplays = [
+        SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0),
+        SystemDisplayInfo(id: 2, name: "Mi Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440, vendorId: 0x61a9, modelId: 0x27b2),
+        SystemDisplayInfo(id: 3, name: "Dummy", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1920, height: 1080, isVirtual: true),
+        SystemDisplayInfo(id: 4, name: "iPad", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 2048, height: 1536, isAirPlay: true),
+    ]
+    let summary = manager.diagnosticSnapshotSummary(displays: sampleDisplays)
+    try expect(summary.contains("id=1(builtin active=0 online=0)"), "应包含内置屏摘要: \(summary)")
+    try expect(summary.contains("id=2(ext-phys active=1 online=1 2560x1440 vendor=0x61a9 model=0x27b2)"), "应包含物理外接屏摘要: \(summary)")
+    try expect(summary.contains("id=3(ext-virtual active=1 online=1 1920x1080)"), "应包含虚拟屏摘要: \(summary)")
+    try expect(summary.contains("id=4(ext-airplay active=1 online=1 2048x1536)"), "应包含 AirPlay 摘要: \(summary)")
+
+    let failedReport = HeadlessRecoveryReport(targets: [1], attempts: [], activatedDisplayId: nil)
+    try expectEqual(failedReport.succeeded, false)
+    let okAttempt = DisplayRecoveryAttempt(displayId: 1, isBuiltin: true, scopeLabel: "forSession", configureStatus: 0, commitStatus: 0, isActiveAfterCommit: true)
+    let okReport = HeadlessRecoveryReport(targets: [1], attempts: [okAttempt], activatedDisplayId: 1)
+    try expectEqual(okReport.succeeded, true)
 }
 
 print("BrightnessKeys & DisplayCursorResolver:")
