@@ -701,6 +701,141 @@ namespace BleProtocol
         return true;
     }
 
+    // MARK: - 画面模式与 MiniLED 精密控光（Redmi G Pro 27U 实测映射，与 macOS Device.swift 逐数一致）
+
+    enum class LocalDimmingLevel : int
+    {
+        Off = 0,
+        Low = 1,
+        Medium = 2,
+        High = 3,
+    };
+
+    inline std::optional<LocalDimmingLevel> ParseLocalDimming(int raw) noexcept
+    {
+        if (raw < 0 || raw > 3) return std::nullopt;
+        return static_cast<LocalDimmingLevel>(raw);
+    }
+
+    inline std::optional<LocalDimmingLevel> ParseLocalDimmingText(std::string_view text) noexcept
+    {
+        auto trimmed = Detail::TrimAscii(text);
+        auto value = Detail::ParseDecimalInt(trimmed, 0, 3);
+        if (!value) return std::nullopt;
+        return ParseLocalDimming(*value);
+    }
+
+    inline std::string_view LocalDimmingLabel(LocalDimmingLevel level) noexcept
+    {
+        switch (level)
+        {
+        case LocalDimmingLevel::Off: return "关";
+        case LocalDimmingLevel::Low: return "低";
+        case LocalDimmingLevel::Medium: return "中";
+        case LocalDimmingLevel::High: return "高";
+        }
+        return "关";
+    }
+
+    enum class PictureMode : int
+    {
+        Unknown = -1,
+        Standard = 0,
+        Game = 1,
+        Movie = 2,
+    };
+
+    inline constexpr std::array<int, 12> kStandardPictureRawValues = { 14, 69, 70, 71, 72, 73, 18, 30, 31, 32, 33, 34 };
+    inline constexpr std::array<int, 13> kGamePictureRawValues = { 10, 64, 65, 66, 67, 68, 16, 25, 26, 27, 28, 29, 13 };
+    inline constexpr std::array<int, 2> kMoviePictureRawValues = { 9, 17 };
+    inline constexpr std::array<int, 25> kHdrPictureRawValues = {
+        4, 5, 6, 13, 15, 16, 17, 18, 19, 22,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+        55, 59, 61, 76,
+    };
+    inline constexpr std::array<int, 6> kValidTargetPictureRawValues = { 14, 18, 10, 16, 9, 17 };
+
+    namespace Detail
+    {
+        template <typename Container>
+        inline bool ContainsInt(Container const& values, int raw) noexcept
+        {
+            return std::find(values.begin(), values.end(), raw) != values.end();
+        }
+    }
+
+    inline PictureMode PictureModeFromRaw(int raw) noexcept
+    {
+        if (Detail::ContainsInt(kStandardPictureRawValues, raw)) return PictureMode::Standard;
+        if (Detail::ContainsInt(kGamePictureRawValues, raw)) return PictureMode::Game;
+        if (Detail::ContainsInt(kMoviePictureRawValues, raw)) return PictureMode::Movie;
+        return PictureMode::Unknown;
+    }
+
+    inline bool IsHdrPictureModeRaw(int raw) noexcept
+    {
+        return Detail::ContainsInt(kHdrPictureRawValues, raw);
+    }
+
+    inline bool IsValidTargetPictureModeRaw(int raw) noexcept
+    {
+        return Detail::ContainsInt(kValidTargetPictureRawValues, raw);
+    }
+
+    // SDR/HDR 目标值：标准 14/18、游戏 10/16、电影 9/17；Unknown 返回 -1
+    inline int TargetPictureModeRaw(PictureMode mode, bool isHdr) noexcept
+    {
+        switch (mode)
+        {
+        case PictureMode::Standard: return isHdr ? 18 : 14;
+        case PictureMode::Game: return isHdr ? 16 : 10;
+        case PictureMode::Movie: return isHdr ? 17 : 9;
+        case PictureMode::Unknown: break;
+        }
+        return -1;
+    }
+
+    inline std::optional<int> ParsePictureModeRawText(std::string_view text) noexcept
+    {
+        return Detail::ParseDecimalInt(Detail::TrimAscii(text), 0, 999);
+    }
+
+    inline std::string_view PictureModeLabel(PictureMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case PictureMode::Standard: return "标准";
+        case PictureMode::Game: return "游戏";
+        case PictureMode::Movie: return "电影";
+        case PictureMode::Unknown: break;
+        }
+        return "";
+    }
+
+    // 折叠卡片摘要（UTF-8），如 "标准 · 控光中" / "HDR 游戏 · 控光高"
+    inline std::string PictureSummary(PictureMode mode, bool isHdr, std::optional<LocalDimmingLevel> dimming)
+    {
+        std::string out;
+        auto append = [&out](std::string const& part) {
+            if (!out.empty()) out += " · ";
+            out += part;
+        };
+        if (mode != PictureMode::Unknown)
+        {
+            std::string label(PictureModeLabel(mode));
+            append(isHdr ? "HDR " + label : label);
+        }
+        else if (isHdr)
+        {
+            append("HDR");
+        }
+        if (dimming)
+        {
+            append("控光" + std::string(LocalDimmingLabel(*dimming)));
+        }
+        return out;
+    }
+
     enum class CommandName
     {
         Auth,
@@ -710,6 +845,8 @@ namespace BleProtocol
         Mute,
         Backlight,
         Ping,
+        PicMode,
+        Dimming,
     };
 
     inline std::string_view CommandNameToString(CommandName cmd) noexcept
@@ -723,6 +860,8 @@ namespace BleProtocol
         case CommandName::Mute: return "MUTE";
         case CommandName::Backlight: return "BACKLIGHT";
         case CommandName::Ping: return "PING";
+        case CommandName::PicMode: return "PICMODE";
+        case CommandName::Dimming: return "DIMMING";
         }
         return "PING";
     }
@@ -736,6 +875,8 @@ namespace BleProtocol
         if (raw == "MUTE") return CommandName::Mute;
         if (raw == "BACKLIGHT") return CommandName::Backlight;
         if (raw == "PING") return CommandName::Ping;
+        if (raw == "PICMODE") return CommandName::PicMode;
+        if (raw == "DIMMING") return CommandName::Dimming;
         return std::nullopt;
     }
 
@@ -781,6 +922,18 @@ namespace BleProtocol
             return Command{ CommandName::Ping, {}, 0, false };
         }
 
+        // targetRaw 必须是 SDR/HDR 目标值之一（14/18/10/16/9/17）
+        static Command PicMode(int targetRaw)
+        {
+            return Command{ CommandName::PicMode, {}, targetRaw, false };
+        }
+
+        // level: 0=关 1=低 2=中 3=高
+        static Command Dimming(int level)
+        {
+            return Command{ CommandName::Dimming, {}, level, false };
+        }
+
         std::optional<std::string> Encode() const
         {
             std::string line(CommandNameToString(name));
@@ -812,7 +965,17 @@ namespace BleProtocol
                 }
                 break;
             case CommandName::Backlight:
-                if (intArg < 1 || intArg > 100) return std::nullopt;
+                if (intArg < 0 || intArg > 100) return std::nullopt; // 0 用于软熄屏
+                line.push_back(' ');
+                line += std::to_string(intArg);
+                break;
+            case CommandName::PicMode:
+                if (!IsValidTargetPictureModeRaw(intArg)) return std::nullopt;
+                line.push_back(' ');
+                line += std::to_string(intArg);
+                break;
+            case CommandName::Dimming:
+                if (intArg < 0 || intArg > 3) return std::nullopt;
                 line.push_back(' ');
                 line += std::to_string(intArg);
                 break;
@@ -901,6 +1064,8 @@ namespace BleProtocol
         std::optional<int> volumeMax;
         std::optional<bool> muted;
         std::optional<int> backlight;
+        std::optional<int> pictureMode;   // 原始 picture_mode 值 0..999（兼容别名键 "pic"）
+        std::optional<int> localDimming;  // 精密控光档位 0..3（兼容别名键 "ld"）
 
         bool operator==(Response const& other) const = default;
 
@@ -1013,10 +1178,40 @@ namespace BleProtocol
             {
                 if (blNode->type == Detail::JsonValue::Type::Int)
                 {
-                    if (blNode->intVal < 1 || blNode->intVal > 100) return std::nullopt;
+                    if (blNode->intVal < 0 || blNode->intVal > 100) return std::nullopt;
                     resp.backlight = blNode->intVal;
                 }
                 else if (blNode->type != Detail::JsonValue::Type::Null)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            auto const* picNode = doc->Find("pictureMode");
+            if (!picNode || picNode->type == Detail::JsonValue::Type::Null) picNode = doc->Find("pic");
+            if (picNode)
+            {
+                if (picNode->type == Detail::JsonValue::Type::Int)
+                {
+                    if (picNode->intVal < 0 || picNode->intVal > 999) return std::nullopt;
+                    resp.pictureMode = picNode->intVal;
+                }
+                else if (picNode->type != Detail::JsonValue::Type::Null)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            auto const* ldNode = doc->Find("localDimming");
+            if (!ldNode || ldNode->type == Detail::JsonValue::Type::Null) ldNode = doc->Find("ld");
+            if (ldNode)
+            {
+                if (ldNode->type == Detail::JsonValue::Type::Int)
+                {
+                    if (ldNode->intVal < 0 || ldNode->intVal > 3) return std::nullopt;
+                    resp.localDimming = ldNode->intVal;
+                }
+                else if (ldNode->type != Detail::JsonValue::Type::Null)
                 {
                     return std::nullopt;
                 }
@@ -1075,8 +1270,54 @@ namespace BleProtocol
         bool operator==(TransportSelection const& other) const = default;
     };
 
+    // MARK: - BLE 失败后的回退决策（对齐 macOS TransportRouter.decideBleFallback）
+
+    enum class BleFallbackAction
+    {
+        // 无需回退（BLE 已正常处理，或无可用备用通道）
+        None,
+        // BLE 通信断连/超时：标记 BLE 故障并切换至在线 ADB
+        FailoverToAdb,
+        // 旧版 APK 不识别新增指令/参数：保持 BLE 在线，仅本次指令回退 ADB 执行
+        FallbackViaAdbKeepingBle,
+    };
+
+    inline constexpr std::string_view kUnknownCommandError = "unknown_command";
+    inline constexpr std::string_view kUnknownCmdError = "unknown_cmd";
+
+    inline bool IsUnknownCommandError(std::optional<std::string> const& err) noexcept
+    {
+        return err && (*err == kUnknownCommandError || *err == kUnknownCmdError);
+    }
+
+    // response == nullopt 表示断连/超时。newParamRequest 为 true 表示本次请求携带旧 APK 不支持的新参数
+    // （如 BACKLIGHT 0），此时 invalid_argument 同样视为旧 APK 不兼容并回退 ADB（不把 BLE 判死离线）。
+    // PICMODE / DIMMING 回包的 invalid_argument 一律视为旧 APK 不兼容。
+    inline BleFallbackAction DecideBleFallback(
+        std::optional<Response> const& response,
+        TransportHealth const& adb,
+        bool newParamRequest = false) noexcept
+    {
+        bool adbReady = adb.configured && adb.online;
+        if (!response) return adbReady ? BleFallbackAction::FailoverToAdb : BleFallbackAction::None;
+        if (response->ok) return BleFallbackAction::None;
+
+        bool legacyApk = IsUnknownCommandError(response->err);
+        if (!legacyApk && response->err && *response->err == kInvalidArgumentError)
+        {
+            legacyApk = newParamRequest ||
+                response->cmd == CommandName::PicMode ||
+                response->cmd == CommandName::Dimming;
+        }
+        if (legacyApk) return adbReady ? BleFallbackAction::FallbackViaAdbKeepingBle : BleFallbackAction::None;
+        return BleFallbackAction::None;
+    }
+
     namespace TransportRouter
     {
+        using ::BleProtocol::BleFallbackAction;
+        using ::BleProtocol::DecideBleFallback;
+
         inline TransportSelection Select(
             TransportHealth const& bluetooth,
             TransportHealth const& adb,
@@ -1312,6 +1553,8 @@ namespace BleProtocol
         {
             bool accepted{ false };
             std::optional<std::string> deviceId;
+            // 新版 APK 返回 data="<deviceId>:<effectiveToken>"，复用显示器已有 Token（旧版无此字段）
+            std::optional<std::string> effectiveToken;
         };
 
         // 解析 `am broadcast` 输出，例如 `Broadcast completed: result=-1, data="CB4E64FF"`
@@ -1326,7 +1569,18 @@ namespace BleProtocol
                 auto endQuote = rest.find('"');
                 if (endQuote != std::string_view::npos)
                 {
-                    res.deviceId = NormalizeDeviceId(rest.substr(0, endQuote));
+                    auto payload = rest.substr(0, endQuote);
+                    auto colon = payload.find(':');
+                    if (colon == std::string_view::npos)
+                    {
+                        res.deviceId = NormalizeDeviceId(payload);
+                    }
+                    else
+                    {
+                        res.deviceId = NormalizeDeviceId(payload.substr(0, colon));
+                        auto rawToken = payload.substr(colon + 1);
+                        if (IsValidToken(rawToken)) res.effectiveToken = std::string(rawToken);
+                    }
                 }
             }
             return res;
