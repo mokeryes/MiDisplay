@@ -37,7 +37,11 @@ if ((Get-ItemPropertyValue -LiteralPath $runKey -Name MiDisplay) -ne $startupCom
     throw 'Upgrade changed the startup preference.'
 }
 
-foreach ($name in @('MiDisplay.exe', 'unins000.exe', 'Microsoft.ui.xaml.dll', 'vcruntime140.dll', 'MtkDirectTool.jar', 'VolDirectTool.jar')) {
+foreach ($name in @(
+    'MiDisplay.exe', 'unins000.exe', 'Microsoft.ui.xaml.dll', 'vcruntime140.dll',
+    'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
+    'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar'
+)) {
     if (-not (Test-Path -LiteralPath (Join-Path $installDir $name))) { throw "Installed payload is missing $name." }
 }
 

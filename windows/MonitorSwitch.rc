@@ -1,12 +1,13 @@
 #include <windows.h>
+#include "Version.h"
 
 #define IDI_APPICON 101
 
 IDI_APPICON ICON "Assets\\AppIcon.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,3,1,0
- PRODUCTVERSION 1,3,1,0
+ FILEVERSION MIDISPLAY_VERSION_COMMA
+ PRODUCTVERSION MIDISPLAY_VERSION_COMMA
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -19,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MiDisplay"
             VALUE "FileDescription", "MiDisplay - Redmi G Pro 27U monitor control"
-            VALUE "FileVersion", "1.3.1.0"
+            VALUE "FileVersion", MIDISPLAY_VERSION_FILE_STR
             VALUE "InternalName", "MiDisplay"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "MiDisplay.exe"
             VALUE "ProductName", "MiDisplay"
-            VALUE "ProductVersion", "1.3.1.0"
+            VALUE "ProductVersion", MIDISPLAY_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

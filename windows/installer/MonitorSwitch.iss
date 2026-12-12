@@ -1,5 +1,5 @@
-#ifndef AppVersion
-  #define AppVersion "1.3.1"
+﻿#ifndef AppVersion
+  #define AppVersion "2.5.2"
 #endif
 #ifndef SourceDir
   #error SourceDir must point to the staged application directory.
@@ -23,7 +23,6 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-AppMutex=Local\MiDisplay.Tray.SingleInstance
 UninstallDisplayIcon={app}\MiDisplay.exe
 SetupIconFile=..\Assets\AppIcon.ico
 LicenseFile=..\..\LICENSE
@@ -36,7 +35,53 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "zhcn"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SetupAppTitle=安装 - MiDisplay
+SetupWindowTitle=安装 - %1
+UninstallAppTitle=卸载
+UninstallAppFullTitle=%1 卸载
+ButtonBack=< 上一步(&B)
+ButtonNext=下一步(&N) >
+ButtonInstall=安装(&I)
+ButtonFinish=完成(&F)
+ButtonCancel=取消
+ButtonBrowse=浏览(&R)...
+ClickNext=点击“下一步”继续，或点击“取消”退出安装程序。
+ClickFinish=点击“完成”退出安装程序。
+WelcomeLabel1=欢迎使用 [name] 安装向导
+WelcomeLabel2=本程序将在您的计算机上安装 [name/ver]。%n%n支持直接覆盖升级，原有配置与开机自启设置将自动保留。
+WizardLicense=许可协议
+LicenseLabel=请在继续安装前阅读以下重要信息。
+LicenseLabel3=请阅读以下许可协议。在继续安装之前，您必须接受此协议的条款。
+LicenseAccepted=我同意此协议(&A)
+LicenseNotAccepted=我不同意此协议(&D)
+WizardSelectDir=选择目标位置
+SelectDirDesc=您想将 [name] 安装在什么地方？
+SelectDirLabel3=安装程序将把 [name] 安装到下列文件夹中。
+SelectDirBrowseLabel=继续请点击“下一步”。如果您想选择其他文件夹，请点击“浏览”。
+WizardSelectTasks=选择附加任务
+SelectTasksDesc=您想要安装程序执行哪些附加任务？
+SelectTasksLabel2=选择在安装 [name] 期间您想要安装程序执行的附加任务，然后点击“下一步”。
+WizardReady=准备安装
+ReadyLabel1=安装程序已准备好开始在您的计算机上安装 [name]。
+ReadyLabel2a=点击“安装”继续此安装程序，如果您想回顾或更改任何设置，请点击“上一步”。
+WizardInstalling=正在安装
+InstallingLabel=安装程序正在您的计算机上安装 [name]，请稍候。
+FinishedHeadingLabel=[name] 安装完成
+FinishedLabelNoIcons=安装程序已在您的计算机上完成了 [name] 的安装。
+FinishedLabel=安装程序已在您的计算机上完成了 [name] 的安装。您可以通过选择已安装的快捷方式来运行此应用程序。
+ExitSetupTitle=退出安装程序
+ExitSetupMessage=安装尚未完成。如果现在退出，将不会安装此程序。%n%n您可以稍后再次运行安装程序以完成安装。%n%n确定要退出安装程序吗？
+ConfirmUninstall=您确定要完全卸载 %1 及其所有组件吗？
+UninstallStatusLabel=正在从您的计算机中卸载 %1，请稍候...
+UninstalledAll=已成功从您的计算机中卸载 %1。
+
+[CustomMessages]
+CreateDesktopIcon=创建桌面快捷方式
+AdditionalIcons=附加快捷方式：
+LaunchProgram=运行 %1
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -49,17 +94,63 @@ Name: "{autoprograms}\MiDisplay"; Filename: "{app}\MiDisplay.exe"
 Name: "{autodesktop}\MiDisplay"; Filename: "{app}\MiDisplay.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\MiDisplay.exe"; Description: "Launch MiDisplay"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\MiDisplay.exe"; Description: "{cm:LaunchProgram,MiDisplay}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+var
+  WasRunningBeforeInstall: Boolean;
+
+procedure GracefulCloseRunningMiDisplay;
+var
+  TrayWnd: HWND;
+  Attempt: Integer;
+begin
+  TrayWnd := FindWindowByClassName('MiDisplayTrayWindow');
+  if TrayWnd <> 0 then
+  begin
+    PostMessage(TrayWnd, $0010, 0, 0);
+    for Attempt := 1 to 30 do
+    begin
+      Sleep(100);
+      if FindWindowByClassName('MiDisplayTrayWindow') = 0 then
+        Break;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TrayWnd: HWND;
+begin
+  Result := '';
+  TrayWnd := FindWindowByClassName('MiDisplayTrayWindow');
+  WasRunningBeforeInstall := (TrayWnd <> 0);
+  if WasRunningBeforeInstall then
+    GracefulCloseRunningMiDisplay;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and WizardSilent() and WasRunningBeforeInstall then
+  begin
+    Exec(ExpandConstant('{app}\MiDisplay.exe'), '', ExpandConstant('{app}'),
+      SW_SHOWNORMAL, ewNoWait, ResultCode);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   StartupCommand: String;
 begin
-  { Only remove the entry belonging to this installation, preserving portable copies. }
-  if (CurUninstallStep = usUninstall) and
-     RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-       'MiDisplay', StartupCommand) and
-     (CompareText(StartupCommand, '"' + ExpandConstant('{app}\MiDisplay.exe') + '"') = 0) then
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MiDisplay');
+  if CurUninstallStep = usUninstall then
+  begin
+    GracefulCloseRunningMiDisplay;
+    { Only remove the entry belonging to this installation, preserving portable copies. }
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
+         'MiDisplay', StartupCommand) and
+       (CompareText(StartupCommand, '"' + ExpandConstant('{app}\MiDisplay.exe') + '"') = 0) then
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MiDisplay');
+  end;
 end;
