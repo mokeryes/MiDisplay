@@ -1380,6 +1380,8 @@ namespace BleProtocol
         std::string bleAddress;
         bool adbEnabled{ false };
         std::string adbAddress;
+        // 持久化绑定的物理屏幕 stableKey（UTF-8）；缺省为空串，向后兼容旧版注册表 JSON
+        std::string linkedDisplayKey;
 
         std::string DisplayName() const
         {
@@ -1435,6 +1437,7 @@ namespace BleProtocol
             out += ",\"adbEnabled\":";
             out += p.adbEnabled ? "true" : "false";
             out += ",\"adbAddress\":" + Detail::JsonEscape(p.adbAddress);
+            out += ",\"linkedDisplayKey\":" + Detail::JsonEscape(p.linkedDisplayKey);
             out.push_back('}');
         }
         out.push_back(']');
@@ -1482,6 +1485,9 @@ namespace BleProtocol
                 auto trimmed = Detail::TrimAscii(n->strVal);
                 p.adbAddress = NormalizeAdbAddress(trimmed).value_or(std::string(trimmed));
             }
+
+            if (auto const* n = item.Find("linkedDisplayKey"); n && n->type == Detail::JsonValue::Type::String)
+                p.linkedDisplayKey = std::string(Detail::TrimAscii(n->strVal));
 
             result.push_back(std::move(p));
         }

@@ -3,6 +3,7 @@
 #include "AppState.h"
 #include "Config.h"
 #include "Device.h"
+#include "GlobalHotkeys.h"
 #include "Log.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
@@ -18,7 +19,11 @@ namespace
     constexpr UINT_PTR FirstRunTimer = 2;
     constexpr UINT_PTR PublishRetryTimer = 3;
     constexpr UINT_PTR UiExitTimer = 4;
+    constexpr UINT_PTR CursorGateTimer = 5;
+    constexpr UINT_PTR DisplayChangeTimer = 6;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
+    // UI 进程至少稳定运行这么久后意外退出，才会被后台自动重新预拉起（避免崩溃循环）
+    constexpr ULONGLONG UiResidentMinUptimeMs = 5000;
 
 
     // Workers can finish during shutdown. The shared queue owns their callbacks
@@ -60,6 +65,8 @@ namespace
     public:
         int Run()
         {
+            // 右键直接唤出 WinUI Liquid Glass 自定义浮层（UI 常驻，0ms 瞬时弹出）
+            tray.SetContextMenuHandler([this] { Show(View::ContextMenu); });
             if (!tray.Install([this] { Show(View::TogglePanel); }, [this](int command) {
                 switch (command)
                 {
@@ -73,14 +80,20 @@ namespace
             callbacks->window = tray.Window();
             state = std::make_shared<AppState>([queue = callbacks](auto callback) { queue->Post(std::move(callback)); });
             state->AddChangeHandler([this] { Changed(); });
-            state->OnVolumeKeyFeedback = [this] { Show(View::Hud); };
-            if (Config::CaptureVolumeKeys().value_or(false) && !SetCapture(true))
+            state->OnHudFeedback = [this] { Show(View::Hud); };
+            Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
+            // 全新安装默认接管音量键；老用户显式关闭（写过 0）则尊重
+            if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
+            if (Config::EffectiveCaptureVolumeKeys() && !SetCapture(true))
                 Log::Line(L"Volume key listener could not start");
+            StartHotkeys();
             Changed();
             SetTimer(tray.Window(), PollTimer, 10000, nullptr);
             if (!Config::HasConfiguredMonitor()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
             state->Refresh();
             Log::Line(L"tray installed");
+            // 常驻隐藏预启动 WinUI 进程：之后任何时候点击托盘都是 0ms 瞬时弹出
+            if (!StartUi()) Log::Line(L"Resident WinUI process could not be pre-started");
 
             if (PreviewEnabled(L"MIDISPLAY_NO_AUTO_HIDE") || PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE")) Show(View::Panel);
             if (PreviewEnabled(L"MIDISPLAY_PREVIEW_SETTINGS") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS")) Show(View::Settings);
@@ -94,7 +107,10 @@ namespace
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            hotkeys.Stop();
             keys.Stop();
+            // 还原全部 Gamma 消隐，并尽力恢复软熄屏显示器的背光
+            state->PrepareForShutdown();
             callbacks->Close();
             if (child)
             {
@@ -139,6 +155,24 @@ namespace
                 host.CollectUi();
                 return 0;
             }
+            if (msg == WM_DISPLAYCHANGE)
+            {
+                // 显示配置重配置期间会连发多次：合并为一次延迟刷新，避免枚举到中间态
+                SetTimer(hwnd, DisplayChangeTimer, 300, nullptr);
+                return DefSubclassProc(hwnd, msg, w, l);
+            }
+            if (msg == WM_TIMER && w == DisplayChangeTimer)
+            {
+                KillTimer(hwnd, DisplayChangeTimer);
+                host.state->RefreshPhysicalDisplays();
+                host.Changed();
+                return 0;
+            }
+            if (msg == WM_TIMER && w == CursorGateTimer)
+            {
+                host.keys.SetCapture(host.capture && host.state->CanCaptureVolumeKeysForTarget());
+                return 0;
+            }
             if (msg == WM_TIMER && w == PollTimer)
             {
                 host.CollectUi();
@@ -171,15 +205,15 @@ namespace
                 GetWindowThreadProcessId(sender, &pid);
                 if (!host.child || host.retiring || pid != GetProcessId(host.child.get()) || host.endpoint) return 0;
                 host.endpoint = sender;
+                host.childReady = true;
                 // Finish the synchronous handshake before sending any state or views.
                 host.QueuePublish();
                 return 1;
             }
             if (msg == Retire)
             {
-                if (!sender || sender != host.endpoint || !host.pendingViews.empty() ||
-                    static_cast<UINT_PTR>(l) != host.serial) return 0;
-                return host.StopUi(0);
+                // UI 常驻隐藏：忽略回收请求，永不强杀 UI 子进程（仅托盘退出 / 子进程意外崩溃时才清理或按需重拉）
+                return 0;
             }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
                 return sender && sender == host.endpoint ? host.CommandFromUi(Command(msg), static_cast<int>(l)) : 0;
@@ -203,6 +237,26 @@ namespace
             case Command::SelectMonitor: state->SelectMonitor(value); break;
             case Command::DeviceChanged: state->DeviceChanged(); break;
             case Command::SetCapture: return SetCapture(value != 0);
+            case Command::SetPictureMode: state->SetPictureMode(value); break;
+            case Command::SetLocalDimming: state->SetLocalDimming(value); break;
+            case Command::SetSyncInputSwitch: state->SetSyncInputSwitch(value != 0); break;
+            case Command::RepairBleAuth: state->RepairBleAuthViaAdb(); break;
+            case Command::SwapDisplayBindings: state->SwapDisplayBindings(); break;
+            case Command::IdentifyMonitor: state->IdentifyMonitor(value); break;
+            case Command::SetShowPictureControls: state->SetShowPictureControls(value != 0); break;
+            case Command::SetShowDisplayCard: state->SetShowDisplayCard(value != 0); break;
+            case Command::SetHotkeysSuspended:
+                // 设置页录制快捷键期间暂停全局拦截，录制结束后恢复
+                if (value != 0) hotkeys.Suspend();
+                else LogHotkeyStatus(hotkeys.Resume());
+                break;
+            case Command::ReloadHotkeys:
+                state->ReloadHotkeyConfig();
+                LogHotkeyStatus(hotkeys.ApplyConfig(state->HotkeyConfig()));
+                ConfigureCursorGate();
+                keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
+                break;
+            case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -214,18 +268,61 @@ namespace
                 queue->Post([this, action] { if (capture) state->HandleVolumeKey(action); });
             })) return false;
             capture = enabled;
-            keys.SetCapture(enabled && state->CanCaptureVolumeKeys());
+            keys.SetCapture(enabled && state->CanCaptureVolumeKeysForTarget());
             if (!enabled)
             {
                 keys.Stop();
                 state->ResetVolumeAcceleration();
             }
+            ConfigureCursorGate();
             return true;
+        }
+
+        // 音量键"鼠标所在屏幕"路由：低级键盘钩子需同步决定是否吞键，因此以 200ms 轻量定时器
+        // 跟随鼠标所在屏幕刷新接管开关（内置屏 / 未绑定屏幕自动放行给系统）；不需要时不挂定时器。
+        void ConfigureCursorGate()
+        {
+            bool needed = capture && state->VolumeTargetFollowsCursor();
+            if (needed == cursorGateActive) return;
+            cursorGateActive = needed;
+            if (needed) SetTimer(tray.Window(), CursorGateTimer, 200, nullptr);
+            else KillTimer(tray.Window(), CursorGateTimer);
+        }
+
+        void StartHotkeys()
+        {
+            GlobalHotkeyCallbacks callbacksTable;
+            callbacksTable.onInputSwitch = [this](Hotkeys::HotkeyAction action) { state->HandleInputHotkey(action); };
+            callbacksTable.onBrightnessUpDown = [this](bool isRepeat) { state->HandleBrightnessKeyDown(1, isRepeat); };
+            callbacksTable.onBrightnessUpUp = [this] { state->HandleBrightnessKeyUp(1); };
+            callbacksTable.onBrightnessDownDown = [this](bool isRepeat) { state->HandleBrightnessKeyDown(-1, isRepeat); };
+            callbacksTable.onBrightnessDownUp = [this] { state->HandleBrightnessKeyUp(-1); };
+            callbacksTable.onBrightnessHoldPoll = [this](uint64_t elapsedMs) { state->HandleBrightnessHoldPoll(elapsedMs); };
+            if (!hotkeys.Start(std::move(callbacksTable)))
+            {
+                Log::Line(L"Global hotkeys could not start");
+                return;
+            }
+            LogHotkeyStatus(hotkeys.ApplyConfig(state->HotkeyConfig()));
+        }
+
+        void LogHotkeyStatus(std::array<bool, Hotkeys::kHotkeyActionCount> const& registered)
+        {
+            auto const& config = hotkeys.Config();
+            for (auto action : Hotkeys::kAllHotkeyActions)
+            {
+                if (config.Binding(action) && !registered[Hotkeys::HotkeyActionIndex(action)])
+                {
+                    Log::Line(L"Global hotkey registration failed: " +
+                        std::wstring(Hotkeys::HotkeyActionDisplayNameW(action)));
+                }
+            }
         }
 
         void Changed()
         {
-            keys.SetCapture(capture && state->CanCaptureVolumeKeys());
+            keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
+            ConfigureCursorGate();
             TrayVisualState visual = TrayVisualState::NotConfigured;
             if (state->AdbMissing())
             {
@@ -235,7 +332,7 @@ namespace
             {
                 visual = state->Online() ? TrayVisualState::Online : TrayVisualState::Offline;
             }
-            tray.SetVisualState(visual, state->TrayTooltip());
+            tray.SetVisualState(visual, state->TrayTooltip(), state->SelectedIsPortrait());
             QueuePublish();
         }
 
@@ -272,14 +369,18 @@ namespace
         void CollectUi()
         {
             if (!child || WaitForSingleObject(child.get(), 0) != WAIT_OBJECT_0) return;
+            bool wasReady = childReady;
+            bool livedLongEnough = GetTickCount64() - uiStartedAt >= UiResidentMinUptimeMs;
             child.close();
+            childReady = false;
             endpoint = nullptr;
             KillTimer(tray.Window(), PublishRetryTimer);
             KillTimer(tray.Window(), UiExitTimer);
             state->CancelDrags();
             if (!retiring) pendingViews.clear(); // Do not replay requests after a crash.
             retiring = false;
-            if (!pendingViews.empty() && !StartUi()) pendingViews.clear();
+            // 有待展示视图时立即重拉；否则仅当曾正常就绪且稳定运行过才后台重新预拉起，保持常驻 0ms 秒开
+            if ((!pendingViews.empty() || (wasReady && livedLongEnough)) && !StartUi()) pendingViews.clear();
         }
 
         bool Deliver(View view)
@@ -306,6 +407,7 @@ namespace
             CloseHandle(info.hThread);
             child.attach(info.hProcess);
             uiStartedAt = GetTickCount64();
+            childReady = false;
             return true;
         }
 
@@ -324,7 +426,10 @@ namespace
         std::shared_ptr<CallbackQueue> callbacks = std::make_shared<CallbackQueue>();
         std::shared_ptr<AppState> state;
         VolumeKeys keys;
+        GlobalHotkeys hotkeys;
         bool capture{};
+        bool cursorGateActive{};
+        bool childReady{};
         winrt::handle child;
         HWND endpoint{};
         UINT_PTR serial{};

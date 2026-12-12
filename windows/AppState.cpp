@@ -2,6 +2,7 @@
 
 #include "AppState.h"
 #include "Adb.h"
+#include "AppLogger.h"
 #include "Config.h"
 #include "Device.h"
 #include "Util.h"
@@ -40,15 +41,43 @@ namespace
         }
         dest[copyLen] = L'\0';
     }
+
+    constexpr auto kBacklightWriteDebounce = std::chrono::milliseconds(250);
+
+    RECT ToRect(SystemDisplay::Rect const& rect) noexcept
+    {
+        return RECT{ rect.left, rect.top, rect.right, rect.bottom };
+    }
+
+    // 枚举并按"内置屏优先 → 主屏优先 → 坐标稳定顺序"排序，同时计算左/中/右（上/中/下）空间方位标签
+    std::vector<SystemDisplay::DisplayInfo> EnumerateSortedDisplays()
+    {
+        auto displays = SystemDisplay::EnumerateActiveDisplays();
+        std::stable_sort(displays.begin(), displays.end(), SystemDisplay::CompareAllDisplayOrder);
+        SystemDisplay::PopulateSpatialTags(displays);
+        return displays;
+    }
+
+    std::wstring ScreenBadge(int screenIndex, std::wstring const& spatialTag)
+    {
+        std::wstring badge = L"屏幕 " + std::to_wstring(screenIndex);
+        if (!spatialTag.empty()) badge += L" · " + spatialTag;
+        return badge;
+    }
 }
 
 AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
 {
+    m_hotkeyConfig = Config::LoadHotkeys();
+    m_showPictureControls = Config::ShowPictureControlsInPanel();
+    m_showDisplayCard = Config::ShowDisplayCardInPanel();
+    m_displays = EnumerateSortedDisplays();
     ReloadProfiles();
 }
 
 AppState::~AppState()
 {
+    PrepareForShutdown();
     for (auto const& entry : m_monitors)
     {
         if (entry->adbVolumeQueue)
@@ -162,7 +191,7 @@ std::wstring AppState::TrayTooltip() const
     std::wstring prefix = L"MiDisplay";
     if (m_monitors.size() >= 2)
     {
-        prefix += L" · " + entry->profile.DisplayName();
+        prefix += L" · " + EntryName(*entry);
     }
     return prefix + L" · " + FormatStatusSummary(*entry);
 }
@@ -252,13 +281,65 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.monitorCount = count;
     snap.selectedMonitor = count > 0 ? std::clamp(m_selectedIndex, 0, count - 1) : 0;
     snap.syncInputSwitch = m_syncInputSwitch;
+    snap.showPictureControls = m_showPictureControls;
+    snap.showDisplayCard = m_showDisplayCard;
+
+    auto const identities = BuildIdentityEntries();
+    snap.canSwapDisplayBindings =
+        SystemDisplay::DisplayIdentityMapper::CanSwapBindings(m_displays, identities);
+    int const slotCount = std::min(static_cast<int>(m_displays.size()), TrayProtocol::MaxMonitors);
+    snap.physicalDisplayCount = slotCount;
+    for (int i = 0; i < slotCount; ++i)
+    {
+        auto const& display = m_displays[static_cast<size_t>(i)];
+        auto& slot = snap.physicalDisplays[i];
+        CopyWideTruncated(slot.title, std::size(slot.title),
+            SystemDisplay::DisplayIdentityMapper::ResolvedDisplayTitle(display, identities, m_displayMapping));
+        std::wstring subtitle = display.Subtitle();
+        if (!display.spatialTag.empty())
+        {
+            subtitle = subtitle.empty() ? display.spatialTag : display.spatialTag + L" · " + subtitle;
+        }
+        CopyWideTruncated(slot.subtitle, std::size(slot.subtitle), subtitle);
+        CopyWideTruncated(slot.stableKey, std::size(slot.stableKey), display.stableKey);
+        auto bound = m_displayMapping.monitorIdByDisplayKey.find(display.stableKey);
+        if (bound != m_displayMapping.monitorIdByDisplayKey.end())
+        {
+            for (auto const& monitor : m_monitors)
+            {
+                if (monitor->profile.id == bound->second)
+                {
+                    CopyWideTruncated(slot.boundMonitorName, std::size(slot.boundMonitorName), EntryName(*monitor));
+                    break;
+                }
+            }
+        }
+        slot.bounds = ToRect(display.bounds);
+        slot.isBuiltin = display.isBuiltin;
+        slot.isPrimary = display.isPrimary;
+        slot.isPortrait = display.IsPortrait();
+    }
+
+    snap.hudMode = m_hud.mode;
+    snap.hudValue = m_hud.value;
+    snap.hudMax = m_hud.max;
+    snap.hudMuted = m_hud.muted;
+    snap.hudRemainingSec = m_hud.remainingSec;
+    snap.hudProgressPermille = m_hud.progressPermille;
+    snap.hudScreenIndex = m_hud.screenIndex;
+    snap.hudIsPortrait = m_hud.isPortrait;
+    snap.hudHasTargetRect = m_hud.hasTargetRect;
+    snap.hudTargetRect = m_hud.targetRect;
+    CopyWideTruncated(snap.hudHeadline, std::size(snap.hudHeadline), m_hud.headline);
+    CopyWideTruncated(snap.hudSubtitle, std::size(snap.hudSubtitle), m_hud.subtitle);
+    CopyWideTruncated(snap.hudBadge, std::size(snap.hudBadge), m_hud.badge);
 
     for (int i = 0; i < count; ++i)
     {
         CopyWideTruncated(
             snap.monitors[i].name,
             std::size(snap.monitors[i].name),
-            m_monitors[static_cast<size_t>(i)]->profile.DisplayName());
+            EntryName(*m_monitors[static_cast<size_t>(i)]));
         snap.monitors[i].online = m_monitors[static_cast<size_t>(i)]->selection.IsOnline();
     }
 
@@ -272,6 +353,8 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.adbMissing = AdbMissing();
         snap.configured = entry->profile.HasAnyTransport();
         snap.muted = entry->muted;
+        snap.isScreenOff = entry->isScreenOff;
+        snap.selectedIsPortrait = entry->isPortrait;
         snap.activeChannel = ToProtocolChannel(entry->selection.primary);
         snap.standbyChannel = ToProtocolChannel(entry->selection.standbyOnline);
 
@@ -286,7 +369,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             snap.standbyLatencyMs = entry->bleHealth.latencyMs.value_or(-1);
         }
 
-        CopyWideTruncated(snap.selectedName, std::size(snap.selectedName), entry->profile.DisplayName());
+        CopyWideTruncated(snap.selectedName, std::size(snap.selectedName), EntryName(*entry));
         CopyWideTruncated(snap.statusSummary, std::size(snap.statusSummary), FormatStatusSummary(*entry));
 
         snap.pictureMode = entry->pictureMode;
@@ -398,6 +481,8 @@ void AppState::EnsureBleManager()
 void AppState::ReloadProfiles()
 {
     m_syncInputSwitch = Config::SyncInputSwitch();
+    m_showPictureControls = Config::ShowPictureControlsInPanel();
+    m_showDisplayCard = Config::ShowDisplayCardInPanel();
     auto profiles = Config::LoadMonitors();
     auto selectedId = Config::SelectedMonitorId();
 
@@ -472,6 +557,7 @@ void AppState::ReloadProfiles()
     {
         Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id);
     }
+    ApplyDisplayMapping();
 }
 
 void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
@@ -491,6 +577,11 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
     entry->adbError.clear();
     entry->bleError.clear();
     entry->currentSource.reset();
+    // 重新连接 / 重新配置会点亮显示器：清除软熄屏态并恢复 Gamma，作废尚未发出的防抖背光写入
+    ++entry->backlightWriteToken;
+    RestoreGamma(*entry);
+    entry->screenOff.Reset();
+    entry->isScreenOff = false;
     entry->lastKnownBacklight = -1;
     entry->lastKnownVolume = -1;
     entry->volume = 0;
@@ -547,6 +638,10 @@ void AppState::StopEntry(std::shared_ptr<MonitorEntry> const& entry)
     }
     entry->pendingBleVolume.reset();
     ++entry->bleDebounceToken;
+    ++entry->backlightWriteToken;
+    RestoreGamma(*entry);
+    entry->screenOff.Reset();
+    entry->isScreenOff = false;
     if (m_bleManager)
     {
         m_bleManager->RemoveTarget(entry->profile.id);
@@ -671,6 +766,7 @@ void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Respons
     {
         entry.lastKnownBacklight = *response.backlight;
         entry.backlight = *response.backlight;
+        ReconcileScreenOff(entry, *response.backlight);
     }
     if (response.pictureMode && now >= entry.pictureHoldUntil)
     {
@@ -897,6 +993,7 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                         {
                             entry->backlight = *backlight;
                             entry->lastKnownBacklight = *backlight;
+                            self->ReconcileScreenOff(*entry, *backlight);
                         }
                         if (volume)
                         {
@@ -976,6 +1073,10 @@ void AppState::DeviceChanged()
         }
     }
 
+    m_showPictureControls = Config::ShowPictureControlsInPanel();
+    m_showDisplayCard = Config::ShowDisplayCardInPanel();
+    ApplyDisplayMapping();
+
     for (auto const& entry : m_monitors)
     {
         StartEntry(entry);
@@ -1016,6 +1117,7 @@ void AppState::SwitchSource(int sourceId)
 void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId)
 {
     if (!entry->selection.primary) return;
+    ClearScreenOffForExternalWake(*entry);
 
     if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
     {
@@ -1140,14 +1242,22 @@ void AppState::SetVolume(int target)
 
 void AppState::HandleVolumeKey(VolumeKeyAction action)
 {
-    if (!CanCaptureVolumeKeys()) return;
-    auto* entry = ActiveEntry();
-    if (!entry) return;
+    // 按控制目标路由（鼠标所在屏幕 / 选中 / 固定 / 全部在线）；内置屏或未绑定屏幕时 targets 为空，直接放行
+    auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, true);
+    std::vector<std::shared_ptr<MonitorEntry>> targets;
+    for (auto const& candidate : route.entries)
+    {
+        if (candidate->selection.IsOnline() && candidate->lastKnownVolume >= 0)
+        {
+            targets.push_back(candidate);
+        }
+    }
+    if (targets.empty()) return;
 
     if (action.key == VolumeKey::Mute)
     {
         m_volumeAccelerator.Reset();
-        ToggleMute();
+        for (auto const& target : targets) ToggleMuteForEntry(target);
     }
     else
     {
@@ -1155,29 +1265,28 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
         double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         auto step = m_volumeAccelerator.Next(direction, action.repeat, now);
         if (!step) return;
-        int current = (entry->muted && entry->selection.primary == BleProtocol::TransportKind::Adb)
-            ? entry->restoreVolume
-            : entry->lastKnownVolume;
-        ApplyVolume(current + direction * *step, std::chrono::milliseconds(350));
+        for (auto const& target : targets)
+        {
+            int current = (target->muted && target->selection.primary == BleProtocol::TransportKind::Adb)
+                ? target->restoreVolume
+                : target->lastKnownVolume;
+            ApplyVolumeForEntry(target, current + direction * *step, std::chrono::milliseconds(350));
+        }
     }
-    if (OnVolumeKeyFeedback) OnVolumeKeyFeedback();
+    PublishVolumeHud(targets.front(), route.display);
 }
 
 void AppState::ApplyVolume(int target, std::chrono::milliseconds debounce)
 {
-    auto* raw = ActiveEntry();
-    if (!raw || raw->lastKnownVolume < 0 || !raw->selection.primary) return;
-
-    std::shared_ptr<MonitorEntry> entry;
-    for (auto const& candidate : m_monitors)
+    if (auto entry = ActiveEntryShared())
     {
-        if (candidate.get() == raw)
-        {
-            entry = candidate;
-            break;
-        }
+        ApplyVolumeForEntry(entry, target, debounce);
     }
-    if (!entry) return;
+}
+
+void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce)
+{
+    if (entry->lastKnownVolume < 0 || !entry->selection.primary) return;
 
     int maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
     int predicted = std::clamp(target, 0, maximum);
@@ -1364,31 +1473,70 @@ void AppState::BeginBacklightDrag()
 void AppState::SetBacklight(int target)
 {
     m_draggingBacklight = false;
-    auto* raw = ActiveEntry();
-    if (!raw || !raw->selection.primary) return;
+    auto entry = ActiveEntryShared();
+    if (!entry || !entry->selection.primary) return;
+    SetBacklightForEntry(entry, target, false, {});
+}
 
-    raw->backlightHoldUntil = std::chrono::steady_clock::now() + kBacklightHoldAfterSet;
-    if (raw->lastKnownBacklight < 0 || target == raw->lastKnownBacklight)
-    {
-        return;
-    }
+// force == true 用于全局热键 / 软熄屏路径：即便目标值与最近已知背光相同（例如熄屏态唤醒回同一数值）也必须落地硬件写入。
+void AppState::SetBacklightForEntry(
+    std::shared_ptr<MonitorEntry> const& entry,
+    int target,
+    bool force,
+    std::chrono::milliseconds debounce)
+{
+    if (!entry->selection.primary) return;
 
-    std::shared_ptr<MonitorEntry> entry;
-    for (auto const& candidate : m_monitors)
-    {
-        if (candidate.get() == raw)
-        {
-            entry = candidate;
-            break;
-        }
-    }
-    if (!entry) return;
+    entry->backlightHoldUntil = std::chrono::steady_clock::now() + kBacklightHoldAfterSet;
+    if (entry->lastKnownBacklight < 0) return;
+    if (!force && target == entry->lastKnownBacklight && !entry->isScreenOff) return;
 
     // 0 为软熄屏（需新版 APK；旧版返回 invalid_argument 时自动回退 ADB）
     int predicted = std::clamp(target, 0, 100);
     if (predicted >= 1) entry->lastKnownBacklight = predicted;
     entry->backlight = predicted;
+    if (!force)
+    {
+        // 面板滑块手动调光：同步软熄屏状态机（取消倒计时、清除 / 进入熄屏态）
+        entry->screenOff.HandleExternalBacklightChanged(predicted);
+        SyncScreenOffFlag(*entry);
+    }
     Notify();
+
+    uint64_t token = ++entry->backlightWriteToken;
+    if (debounce.count() <= 0)
+    {
+        SendBacklight(entry, predicted);
+        return;
+    }
+
+    // 250ms 防抖尾次合并：连按期间只把最后一个目标值直写硬件，界面 / HUD 立即使用预测值
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    uint64_t generation = entry->connectionGeneration;
+    try
+    {
+        std::thread([weakSelf, entry, token, generation, predicted, debounce, dispatch] {
+            std::this_thread::sleep_for(debounce);
+            dispatch([weakSelf, entry, token, generation, predicted] {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation || entry->backlightWriteToken != token)
+                {
+                    return;
+                }
+                self->SendBacklight(entry, predicted);
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        SendBacklight(entry, predicted);
+    }
+}
+
+void AppState::SendBacklight(std::shared_ptr<MonitorEntry> const& entry, int predicted)
+{
+    if (!entry->selection.primary) return;
 
     if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
     {
@@ -1421,6 +1569,7 @@ void AppState::SetBacklight(int target)
                         {
                             if (*value.backlight >= 1) entry->lastKnownBacklight = *value.backlight;
                             entry->backlight = *value.backlight;
+                            self->ReconcileScreenOff(*entry, *value.backlight);
                             self->Notify();
                         }
                     }
@@ -1483,19 +1632,15 @@ void AppState::SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
 
 void AppState::ToggleMute()
 {
-    auto* raw = ActiveEntry();
-    if (!raw || !raw->selection.primary) return;
-
-    std::shared_ptr<MonitorEntry> entry;
-    for (auto const& candidate : m_monitors)
+    if (auto entry = ActiveEntryShared())
     {
-        if (candidate.get() == raw)
-        {
-            entry = candidate;
-            break;
-        }
+        ToggleMuteForEntry(entry);
     }
-    if (!entry) return;
+}
+
+void AppState::ToggleMuteForEntry(std::shared_ptr<MonitorEntry> const& entry)
+{
+    if (!entry->selection.primary) return;
 
     m_volumeAccelerator.Reset();
 
@@ -1623,6 +1768,7 @@ void AppState::SetPictureMode(int modeIndex)
 void AppState::SetPictureModeForEntry(std::shared_ptr<MonitorEntry> const& entry, int modeIndex)
 {
     if (modeIndex < 0 || modeIndex > 2 || !entry->selection.primary) return;
+    ClearScreenOffForExternalWake(*entry);
 
     auto mode = static_cast<BleProtocol::PictureMode>(modeIndex);
     int targetRaw = BleProtocol::TargetPictureModeRaw(mode, entry->isHdr);
@@ -2012,5 +2158,688 @@ void AppState::RepairBleAuthViaAdb()
         entry->bleRepairing = false;
         entry->bleRepairMessage = L"无法启动蓝牙鉴权修复任务。";
         Notify();
+    }
+}
+
+// MARK: - 物理屏幕拓扑 / 控制目标路由
+
+std::vector<SystemDisplay::MonitorIdentityEntry> AppState::BuildIdentityEntries() const
+{
+    std::vector<SystemDisplay::MonitorIdentityEntry> identities;
+    identities.reserve(m_monitors.size());
+    for (auto const& entry : m_monitors)
+    {
+        SystemDisplay::MonitorIdentityEntry item;
+        item.monitorId = entry->profile.id;
+        item.name = entry->profile.name;
+        item.linkedDisplayKey = entry->profile.linkedDisplayKey;
+        item.isOnline = entry->selection.IsOnline();
+        identities.push_back(std::move(item));
+    }
+    return identities;
+}
+
+std::wstring AppState::EntryName(MonitorEntry const& entry) const
+{
+    // 用户未手动命名时回退系统友好屏幕名
+    if (Util::Trim(entry.profile.name).empty() && !entry.systemName.empty())
+    {
+        return entry.systemName;
+    }
+    return entry.profile.DisplayName();
+}
+
+SystemDisplay::DisplayInfo const* AppState::FindCachedDisplay(std::wstring const& stableKey) const
+{
+    if (stableKey.empty()) return nullptr;
+    for (auto const& display : m_displays)
+    {
+        if (display.stableKey == stableKey) return &display;
+    }
+    return nullptr;
+}
+
+std::optional<SystemDisplay::DisplayInfo> AppState::CachedDisplayAtCursor() const
+{
+    POINT point{};
+    if (!GetCursorPos(&point)) return std::nullopt;
+    return SystemDisplay::FindDisplayAtPoint(m_displays, point.x, point.y);
+}
+
+void AppState::ApplyDisplayMapping()
+{
+    auto identities = BuildIdentityEntries();
+    m_displayMapping = SystemDisplay::DisplayIdentityMapper::Resolve(m_displays, identities);
+
+    for (auto const& entry : m_monitors)
+    {
+        std::wstring previousGdi = entry->gdiDeviceName;
+
+        entry->hasPhysicalDisplay = false;
+        entry->physicalDisplayKey.clear();
+        entry->gdiDeviceName.clear();
+        entry->systemName.clear();
+        entry->physicalBounds = RECT{};
+        entry->isPortrait = false;
+        entry->screenIndex = 0;
+
+        auto bound = m_displayMapping.displayKeyByMonitorId.find(entry->profile.id);
+        if (bound != m_displayMapping.displayKeyByMonitorId.end())
+        {
+            for (size_t i = 0; i < m_displays.size(); ++i)
+            {
+                auto const& display = m_displays[i];
+                if (display.stableKey != bound->second) continue;
+                entry->hasPhysicalDisplay = true;
+                entry->physicalDisplayKey = display.stableKey;
+                entry->gdiDeviceName = display.gdiDeviceName;
+                entry->systemName = display.friendlyName;
+                entry->physicalBounds = ToRect(display.bounds);
+                entry->isPortrait = display.IsPortrait();
+                entry->screenIndex = static_cast<int>(i) + 1;
+                break;
+            }
+        }
+
+        // 软熄屏期间物理屏幕绑定发生变化（互换 / 热插拔）：还原旧屏 Gamma，并在新屏重新消隐
+        if (entry->isScreenOff && previousGdi != entry->gdiDeviceName)
+        {
+            if (!previousGdi.empty()) SystemDisplay::GammaBlanker::Instance().Restore(previousGdi);
+        }
+        if (entry->isScreenOff && !entry->gdiDeviceName.empty())
+        {
+            SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
+        }
+    }
+}
+
+void AppState::RefreshPhysicalDisplays()
+{
+    auto displays = EnumerateSortedDisplays();
+    if (displays.empty())
+    {
+        // 枚举瞬时失败（例如 WM_DISPLAYCHANGE 重配置窗口期）：保留上一次有效拓扑，避免丢失绑定
+        return;
+    }
+
+    bool displaysChanged = !(displays == m_displays);
+    auto previousMapping = m_displayMapping;
+    m_displays = std::move(displays);
+    ApplyDisplayMapping();
+    if (displaysChanged || !(m_displayMapping == previousMapping))
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "Display topology changed: " + std::to_string(m_displays.size()) + " active display(s)",
+            MiDisplay::LogCategory::Topology);
+        Notify();
+    }
+}
+
+bool AppState::CanSwapDisplayBindings() const
+{
+    return SystemDisplay::DisplayIdentityMapper::CanSwapBindings(m_displays, BuildIdentityEntries());
+}
+
+void AppState::SwapDisplayBindings()
+{
+    auto swapped = SystemDisplay::DisplayIdentityMapper::SwapBindings(m_displays, BuildIdentityEntries());
+    if (!swapped) return;
+
+    std::vector<Config::MonitorProfile> profiles;
+    profiles.reserve(m_monitors.size());
+    for (auto const& entry : m_monitors)
+    {
+        auto it = swapped->find(entry->profile.id);
+        if (it != swapped->end())
+        {
+            entry->profile.linkedDisplayKey = it->second;
+        }
+        profiles.push_back(entry->profile);
+    }
+    Config::SaveMonitors(profiles);
+    ApplyDisplayMapping();
+
+    MiDisplay::AppLogger::Shared().Info("Display bindings swapped", MiDisplay::LogCategory::Topology);
+
+    // 单一 HUD 载荷：在当前选中显示器互换后的新物理屏幕上弹出识别反馈
+    if (auto active = ActiveEntryShared(); active && active->hasPhysicalDisplay)
+    {
+        if (auto const* display = FindCachedDisplay(active->physicalDisplayKey))
+        {
+            PublishDisplayIdentify(*display, L"已互换屏幕对应",
+                EntryName(*active) + L" → 屏幕 " + std::to_wstring(active->screenIndex));
+            return;
+        }
+    }
+    Notify();
+}
+
+void AppState::IdentifyMonitor(int index)
+{
+    std::optional<SystemDisplay::DisplayInfo> display;
+    if (index >= 100)
+    {
+        size_t displayIndex = static_cast<size_t>(index - 100);
+        if (displayIndex < m_displays.size()) display = m_displays[displayIndex];
+    }
+    else if (index >= 0 && index < static_cast<int>(m_monitors.size()))
+    {
+        auto const& entry = m_monitors[static_cast<size_t>(index)];
+        if (entry->hasPhysicalDisplay)
+        {
+            if (auto const* found = FindCachedDisplay(entry->physicalDisplayKey)) display = *found;
+        }
+    }
+    if (!display)
+    {
+        // 未绑定物理屏幕：回退到主屏（再退而求其次取第一块）
+        for (auto const& candidate : m_displays)
+        {
+            if (candidate.isPrimary) { display = candidate; break; }
+        }
+        if (!display && !m_displays.empty()) display = m_displays.front();
+    }
+    if (!display) return;
+
+    auto identities = BuildIdentityEntries();
+    PublishDisplayIdentify(*display,
+        SystemDisplay::DisplayIdentityMapper::ResolvedDisplayTitle(*display, identities, m_displayMapping),
+        display->Subtitle());
+}
+
+AppState::RoutedTarget AppState::ResolveTargetMonitor(Hotkeys::ControlTargetConfig const& target, bool liveCursor) const
+{
+    RoutedTarget result;
+    auto selected = ActiveEntryShared();
+
+    switch (target.mode)
+    {
+    case Hotkeys::ControlTargetMode::AllOnline:
+        for (auto const& entry : m_monitors)
+        {
+            if (entry->selection.primary) result.entries.push_back(entry);
+        }
+        break;
+
+    case Hotkeys::ControlTargetMode::SelectedMonitor:
+        if (selected) result.entries.push_back(selected);
+        break;
+
+    case Hotkeys::ControlTargetMode::FixedMonitor:
+        for (auto const& entry : m_monitors)
+        {
+            if (entry->profile.id == target.fixedMonitorId)
+            {
+                result.entries.push_back(entry);
+                break;
+            }
+        }
+        // 固定显示器已被删除时回退当前选中显示器
+        if (result.entries.empty() && selected) result.entries.push_back(selected);
+        break;
+
+    case Hotkeys::ControlTargetMode::CursorScreen:
+    {
+        auto display = liveCursor ? SystemDisplay::DisplayAtCursor() : CachedDisplayAtCursor();
+        if (!display)
+        {
+            // 拓扑未知（枚举失败 / 非 Windows 桩）：回退当前选中显示器
+            if (selected) result.entries.push_back(selected);
+            break;
+        }
+        result.display = display;
+        if (display->isBuiltin)
+        {
+            // 鼠标停在笔记本内置屏：不误调外接屏，音量键临时放行给系统
+            result.passThrough = true;
+            break;
+        }
+        auto bound = m_displayMapping.monitorIdByDisplayKey.find(display->stableKey);
+        if (bound != m_displayMapping.monitorIdByDisplayKey.end())
+        {
+            for (auto const& entry : m_monitors)
+            {
+                if (entry->profile.id == bound->second)
+                {
+                    result.entries.push_back(entry);
+                    break;
+                }
+            }
+        }
+        if (result.entries.empty()) result.passThrough = true; // 未绑定任何显示器配置的外接屏
+        break;
+    }
+    }
+    return result;
+}
+
+bool AppState::CanCaptureVolumeKeysForTarget() const
+{
+    auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, false);
+    for (auto const& entry : route.entries)
+    {
+        if (entry->selection.IsOnline() && entry->lastKnownVolume >= 0) return true;
+    }
+    return false;
+}
+
+bool AppState::VolumeTargetFollowsCursor() const
+{
+    return m_hotkeyConfig.volumeTarget.mode == Hotkeys::ControlTargetMode::CursorScreen;
+}
+
+bool AppState::SelectedIsPortrait() const
+{
+    auto const* entry = ActiveEntry();
+    return entry && entry->isPortrait;
+}
+
+void AppState::ReloadHotkeyConfig()
+{
+    m_hotkeyConfig = Config::LoadHotkeys();
+    m_brightnessAccelerator.Reset();
+}
+
+void AppState::SetShowPictureControls(bool show)
+{
+    Config::SetShowPictureControlsInPanel(show);
+    m_showPictureControls = show;
+    Notify();
+}
+
+void AppState::SetShowDisplayCard(bool show)
+{
+    Config::SetShowDisplayCardInPanel(show);
+    m_showDisplayCard = show;
+    Notify();
+}
+
+// MARK: - HUD 多模态载荷
+
+void AppState::FillHudTarget(
+    HudPayload& hud,
+    MonitorEntry const* entry,
+    std::optional<SystemDisplay::DisplayInfo> const& display) const
+{
+    hud.hasTargetRect = false;
+    hud.targetRect = RECT{};
+    hud.screenIndex = 1;
+    hud.isPortrait = false;
+    hud.badge.clear();
+
+    std::wstring key;
+    std::wstring tag;
+    if (display)
+    {
+        hud.targetRect = ToRect(display->bounds);
+        hud.hasTargetRect = display->bounds.Width() > 0 && display->bounds.Height() > 0;
+        hud.isPortrait = display->IsPortrait();
+        key = display->stableKey;
+        tag = display->spatialTag;
+    }
+    else if (entry && entry->hasPhysicalDisplay)
+    {
+        hud.targetRect = entry->physicalBounds;
+        hud.hasTargetRect = entry->physicalBounds.right > entry->physicalBounds.left &&
+                            entry->physicalBounds.bottom > entry->physicalBounds.top;
+        hud.isPortrait = entry->isPortrait;
+        key = entry->physicalDisplayKey;
+    }
+
+    for (size_t i = 0; i < m_displays.size(); ++i)
+    {
+        if (!key.empty() && m_displays[i].stableKey == key)
+        {
+            hud.screenIndex = static_cast<int>(i) + 1;
+            if (tag.empty()) tag = m_displays[i].spatialTag;
+            break;
+        }
+    }
+    if (hud.hasTargetRect) hud.badge = ScreenBadge(hud.screenIndex, tag);
+}
+
+void AppState::PublishHud()
+{
+    Notify();
+    if (OnHudFeedback)
+    {
+        OnHudFeedback();
+    }
+    else if (OnVolumeKeyFeedback)
+    {
+        OnVolumeKeyFeedback();
+    }
+}
+
+void AppState::PublishVolumeHud(
+    std::shared_ptr<MonitorEntry> const& entry,
+    std::optional<SystemDisplay::DisplayInfo> const& display)
+{
+    HudPayload hud;
+    hud.mode = TrayProtocol::HudMode::Volume;
+    hud.value = static_cast<int>(std::lround(entry->volume));
+    hud.max = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
+    hud.muted = entry->muted;
+    hud.headline = EntryName(*entry);
+    FillHudTarget(hud, entry.get(), display);
+    m_hud = std::move(hud);
+    PublishHud();
+}
+
+void AppState::PublishBrightnessHud(
+    std::shared_ptr<MonitorEntry> const& entry,
+    int level,
+    std::optional<SystemDisplay::DisplayInfo> const& display)
+{
+    HudPayload hud;
+    hud.mode = TrayProtocol::HudMode::Brightness;
+    hud.value = std::clamp(level, 0, 100);
+    hud.max = 100;
+    hud.headline = EntryName(*entry);
+    hud.subtitle = L"亮度";
+    FillHudTarget(hud, entry.get(), display);
+    m_hud = std::move(hud);
+    PublishHud();
+}
+
+void AppState::PublishHoldHud(
+    std::shared_ptr<MonitorEntry> const& entry,
+    int remainingSec,
+    double progress,
+    std::optional<SystemDisplay::DisplayInfo> const& display)
+{
+    HudPayload hud;
+    hud.mode = TrayProtocol::HudMode::HoldToScreenOff;
+    hud.value = static_cast<int>(std::lround(entry->backlight));
+    hud.max = 100;
+    hud.remainingSec = std::max(0, remainingSec);
+    hud.progressPermille = std::clamp(static_cast<int>(std::lround(progress * 1000.0)), 0, 1000);
+    hud.headline = EntryName(*entry);
+    hud.subtitle = remainingSec > 0
+        ? L"继续按住，" + std::to_wstring(remainingSec) + L" 秒后关闭屏幕"
+        : std::wstring(L"屏幕已关闭，按任意亮度键唤醒");
+    FillHudTarget(hud, entry.get(), display);
+    m_hud = std::move(hud);
+    PublishHud();
+}
+
+void AppState::PublishInputSwitchHud(
+    std::shared_ptr<MonitorEntry> const& entry,
+    std::wstring const& headline,
+    std::wstring const& badge,
+    std::optional<SystemDisplay::DisplayInfo> const& display)
+{
+    HudPayload hud;
+    hud.mode = TrayProtocol::HudMode::InputSwitch;
+    hud.headline = headline;
+    FillHudTarget(hud, entry.get(), display);
+    if (!badge.empty()) hud.badge = badge;
+    m_hud = std::move(hud);
+    PublishHud();
+}
+
+void AppState::PublishDisplayIdentify(
+    SystemDisplay::DisplayInfo const& display,
+    std::wstring const& headline,
+    std::wstring const& subtitle)
+{
+    HudPayload hud;
+    hud.mode = TrayProtocol::HudMode::DisplayIdentify;
+    hud.headline = headline;
+    hud.subtitle = subtitle;
+    FillHudTarget(hud, nullptr, std::optional<SystemDisplay::DisplayInfo>(display));
+    m_hud = std::move(hud);
+    PublishHud();
+}
+
+// MARK: - 全局热键：切源与亮度 / 3 秒长按软熄屏
+
+void AppState::HandleInputHotkey(Hotkeys::HotkeyAction action)
+{
+    auto sourceId = Hotkeys::HotkeyActionSourceId(action);
+    if (!sourceId) return;
+
+    auto route = ResolveTargetMonitor(m_hotkeyConfig.inputSwitchTarget, true);
+    std::vector<std::shared_ptr<MonitorEntry>> targets;
+    for (auto const& entry : route.entries)
+    {
+        if (entry->selection.primary) targets.push_back(entry);
+    }
+    if (targets.empty()) return;
+
+    for (auto const& entry : targets)
+    {
+        SwitchSourceForEntry(entry, *sourceId);
+    }
+
+    std::wstring sourceName = SourceName(*sourceId);
+    MiDisplay::AppLogger::Shared().Info(
+        "Hotkey input switch to source " + std::to_string(*sourceId) + " on " +
+            std::to_string(targets.size()) + " monitor(s)",
+        MiDisplay::LogCategory::Hotkey);
+
+    if (targets.size() == 1)
+    {
+        PublishInputSwitchHud(targets.front(), EntryName(*targets.front()) + L" → " + sourceName, sourceName, route.display);
+    }
+    else
+    {
+        PublishInputSwitchHud(targets.front(),
+            L"已切换至 " + sourceName + L" · " + std::to_wstring(targets.size()) + L" 台显示器",
+            sourceName, std::nullopt);
+    }
+}
+
+void AppState::HandleBrightnessKeyDown(int direction, bool isRepeat)
+{
+    // 首次按下实时查询鼠标所在屏幕；连发期间复用缓存拓扑，避免每个 repeat 都重新枚举显示配置
+    auto route = ResolveTargetMonitor(m_hotkeyConfig.brightnessTarget, !isRepeat);
+    if (route.entries.empty()) return;
+
+    double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    // 多目标时同一次按键只推进一次加速器，保证各显示器步进一致
+    std::optional<std::optional<int>> cachedStep;
+    Brightness::BrightnessScreenOffStateMachine::NextStepFn nextStep =
+        [&](int stepDirection, bool stepRepeat) -> std::optional<int> {
+            if (!cachedStep)
+            {
+                auto raw = m_brightnessAccelerator.Next(stepDirection, stepRepeat, now);
+                std::optional<int> tier;
+                if (raw) tier = Brightness::TierStep(*raw);
+                cachedStep.emplace(tier);
+            }
+            return *cachedStep;
+        };
+
+    for (auto const& entry : route.entries)
+    {
+        if (!entry->selection.primary || entry->lastKnownBacklight < 0) continue;
+
+        int current = entry->isScreenOff
+            ? 0
+            : std::clamp(static_cast<int>(std::lround(entry->backlight)), 0, 100);
+        auto action = direction > 0
+            ? entry->screenOff.HandleUpPressed(isRepeat, current, nextStep)
+            : entry->screenOff.HandleDownPressed(isRepeat, current, nextStep);
+        ApplyScreenOffAction(entry, action, route.display);
+    }
+}
+
+void AppState::HandleBrightnessKeyUp(int direction)
+{
+    m_brightnessAccelerator.Reset();
+    for (auto const& entry : m_monitors)
+    {
+        auto action = direction > 0 ? entry->screenOff.HandleUpReleased() : entry->screenOff.HandleDownReleased();
+        ApplyScreenOffAction(entry, action, std::nullopt);
+    }
+}
+
+void AppState::HandleBrightnessHoldPoll(uint64_t elapsedMs)
+{
+    int elapsed = static_cast<int>(std::min<uint64_t>(elapsedMs, 1000000ull));
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry->screenOff.IsHoldingForScreenOff()) continue;
+        ApplyScreenOffAction(entry, entry->screenOff.Tick(elapsed), std::nullopt);
+    }
+}
+
+void AppState::ApplyScreenOffAction(
+    std::shared_ptr<MonitorEntry> const& entry,
+    Brightness::ScreenOffAction const& action,
+    std::optional<SystemDisplay::DisplayInfo> const& display)
+{
+    using Brightness::ScreenOffActionKind;
+    switch (action.kind)
+    {
+    case ScreenOffActionKind::None:
+        return;
+
+    case ScreenOffActionKind::SetBacklight:
+    {
+        bool wasScreenOff = entry->isScreenOff;
+        // 状态机已清除熄屏态（亮度键唤醒）：同步标记并还原 Gamma
+        SyncScreenOffFlag(*entry);
+        // 熄屏态唤醒立即落地；连按调光走 250ms 尾次合并
+        SetBacklightForEntry(entry, action.backlight, true,
+            wasScreenOff ? std::chrono::milliseconds(0) : kBacklightWriteDebounce);
+        if (action.showHud) PublishBrightnessHud(entry, action.backlight, display);
+        return;
+    }
+
+    case ScreenOffActionKind::StartHoldCountdown:
+    case ScreenOffActionKind::UpdateHoldCountdown:
+        PublishHoldHud(entry, action.remainingSeconds, action.progress, display);
+        return;
+
+    case ScreenOffActionKind::CancelHoldCountdown:
+        if (action.restoreHudAtOne) PublishBrightnessHud(entry, 1, display);
+        return;
+
+    case ScreenOffActionKind::EnterScreenOff:
+        SyncScreenOffFlag(*entry);
+        SetBacklightForEntry(entry, 0, true, {});
+        if (!entry->gdiDeviceName.empty())
+        {
+            SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
+        }
+        MiDisplay::AppLogger::Shared().Info("Soft screen-off entered", MiDisplay::LogCategory::DisplayPower);
+        PublishHoldHud(entry, 0, 0.0, display);
+        return;
+    }
+}
+
+void AppState::RestoreGamma(MonitorEntry const& entry)
+{
+    if (!entry.gdiDeviceName.empty())
+    {
+        SystemDisplay::GammaBlanker::Instance().Restore(entry.gdiDeviceName);
+    }
+}
+
+void AppState::SyncScreenOffFlag(MonitorEntry& entry)
+{
+    bool machineOff = entry.screenOff.IsScreenOff();
+    if (entry.isScreenOff && !machineOff)
+    {
+        RestoreGamma(entry);
+    }
+    entry.isScreenOff = machineOff;
+}
+
+void AppState::ReconcileScreenOff(MonitorEntry& entry, int reportedBacklight)
+{
+    // 仅在上报值与当前软熄屏标记矛盾时才干预，避免周期性状态上报打断正在进行的 3 秒倒计时
+    if (reportedBacklight > 0 && entry.isScreenOff)
+    {
+        entry.screenOff.HandleExternalBacklightChanged(reportedBacklight);
+        SyncScreenOffFlag(entry);
+    }
+    else if (reportedBacklight <= 0 && !entry.isScreenOff)
+    {
+        entry.screenOff.HandleExternalBacklightChanged(0);
+        SyncScreenOffFlag(entry);
+    }
+}
+
+void AppState::ClearScreenOffForExternalWake(MonitorEntry& entry)
+{
+    // 切换画面模式 / 信号源必然点亮显示器：清除软熄屏标记并还原 Gamma
+    entry.screenOff.HandleExternalInputSourceChanged();
+    SyncScreenOffFlag(entry);
+}
+
+void AppState::PrepareForShutdown()
+{
+    if (m_shutdownPrepared) return;
+    m_shutdownPrepared = true;
+
+    // 1. 无条件还原所有 Gamma 消隐，绝不把黑屏残留留给用户
+    SystemDisplay::GammaBlanker::Instance().RestoreAll();
+
+    // 2. 本会话软熄屏的显示器：尽力恢复非零背光（记忆值与 10% 取较大者）
+    struct WakeJob
+    {
+        std::wstring address;
+        int level;
+    };
+    std::vector<WakeJob> adbJobs;
+    bool bleSent = false;
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry->isScreenOff) continue;
+        int level = std::clamp(
+            std::max(Brightness::kWakeBacklightLevel, entry->lastKnownBacklight), 1, 100);
+        ++entry->backlightWriteToken;
+        entry->screenOff.Reset();
+        entry->isScreenOff = false;
+        entry->backlight = level;
+        if (!entry->selection.primary) continue;
+
+        if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
+        {
+            m_bleManager->Send(entry->profile.id, BleProtocol::Command::Backlight(level), {});
+            bleSent = true;
+        }
+        else if (auto address = entry->profile.NormalizedAdbAddress())
+        {
+            adbJobs.push_back({ *address, level });
+        }
+    }
+
+    if (adbJobs.empty() && !bleSent) return;
+
+    auto pending = std::make_shared<std::atomic<int>>(static_cast<int>(adbJobs.size()));
+    for (auto const& job : adbJobs)
+    {
+        try
+        {
+            std::thread([job, pending] {
+                try
+                {
+                    Mtk::SetBacklight(job.address, job.level);
+                }
+                catch (...)
+                {
+                }
+                --(*pending);
+            }).detach();
+        }
+        catch (...)
+        {
+            --(*pending);
+        }
+    }
+
+    // 限时等待（退出路径不能被慢速 ADB 无限拖住）；BLE 写入为异步，给传输留出短暂窗口
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(adbJobs.empty() ? 300 : 2500);
+    while (pending->load() > 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (bleSent && adbJobs.empty())
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 }
