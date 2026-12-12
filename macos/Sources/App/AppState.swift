@@ -374,6 +374,11 @@ final class AppState: ObservableObject {
         systemDisplays.contains { !$0.isActive }
     }
 
+    /// 是否存在由本应用软关闭、且当前仍处于关闭状态的本机屏幕
+    var hasTrackedDisabledSystemDisplay: Bool {
+        systemDisplays.contains { !$0.isActive && displayManager.isTrackedDisabled($0.id) }
+    }
+
     func refreshSystemDisplays() {
         reloadSystemDisplaysSnapshot()
         evaluateHeadlessDisplayRecovery()
@@ -501,7 +506,6 @@ final class AppState: ObservableObject {
             showDisplayPowerPref: showDisplayPowerInPanel,
             showTopologyRebuildPref: showTopologyRebuildInPanel,
             hasSystemDisplays: !systemDisplays.isEmpty,
-            hasDisabledSystemDisplay: hasDisabledSystemDisplay,
             supportsTopologyRebuild: showTopologyRebuildControl,
             isTopologyRebuildBusy: isTopologyRebuildBusy
         )

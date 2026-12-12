@@ -13,12 +13,11 @@ struct MenuBarPanelVisibility: Equatable {
         showDisplayPowerPref: Bool,
         showTopologyRebuildPref: Bool,
         hasSystemDisplays: Bool,
-        hasDisabledSystemDisplay: Bool,
         supportsTopologyRebuild: Bool,
         isTopologyRebuildBusy: Bool
     ) -> MenuBarPanelVisibility {
-        // 屏幕开关：用户开启时显示；即便用户关闭，若存在已被本应用软关闭的屏幕，仍兜底展示以便随时恢复
-        let showDisplayPower = hasSystemDisplays && (showDisplayPowerPref || hasDisabledSystemDisplay)
+        // 屏幕开关：完全尊重用户的显隐开关；即便曾通过本应用软关闭屏幕，也有退出自动恢复与拔线防全黑自愈兜底，不再锁死面板模块
+        let showDisplayPower = hasSystemDisplays && showDisplayPowerPref
         // 显示拓扑：需配置至少 2 台显示器；重建进行中时强制展示进度反馈
         let showTopology = supportsTopologyRebuild && (showTopologyRebuildPref || isTopologyRebuildBusy)
 

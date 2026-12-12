@@ -209,6 +209,27 @@ enum DisplayPowerPolicy {
         return targets
     }
 
+    /// 过滤 `CGSGetDisplayList` 返回的未连接空显示管线 / 离线幽灵占位条目：
+    /// - 活跃（`isActive`）或物理在线（`isOnline`）的屏幕始终保留；
+    /// - 由本应用软关闭并记录在 `trackedDisabledIds` 中的屏幕始终保留（以便随时恢复）；
+    /// - 内置屏仅在未合盖（`!isClamshellClosed`）时保留离线条目（兼容外部工具软关闭内屏与拔线防全黑自愈）；
+    /// - 既不活跃、又不在线、又非内置屏、且非本应用软关闭的空端口 / 离线占位条目一律过滤（如 Mac mini 未插线的显示管线）。
+    static func shouldIncludeDisplay(
+        isBuiltin: Bool,
+        isActive: Bool,
+        isOnline: Bool,
+        isTrackedDisabled: Bool,
+        isClamshellClosed: Bool
+    ) -> Bool {
+        if isActive || isOnline || isTrackedDisabled {
+            return true
+        }
+        if isBuiltin {
+            return !isClamshellClosed
+        }
+        return false
+    }
+
     /// 内置屏排在最前或主屏优先：内置屏 → 主屏 → 其他外接屏（按 ID 稳定排序）
     static func sorted(_ displays: [SystemDisplayInfo]) -> [SystemDisplayInfo] {
         displays.sorted { lhs, rhs in
@@ -617,11 +638,25 @@ final class SystemDisplayManager {
             appendUnique(disabledId)
         }
 
+        let clamshellClosed = Self.isClamshellClosed()
         var results: [SystemDisplayInfo] = []
         for id in orderedIds {
             let isBuiltin = CGDisplayIsBuiltin(id) != 0
             let isActive = CGDisplayIsActive(id) != 0
             let isOnline = CGDisplayIsOnline(id) != 0
+            if isActive {
+                trackedDisabledIds.remove(id)
+            }
+            let isTrackedDisabled = trackedDisabledIds.contains(id)
+            guard DisplayPowerPolicy.shouldIncludeDisplay(
+                isBuiltin: isBuiltin,
+                isActive: isActive,
+                isOnline: isOnline,
+                isTrackedDisabled: isTrackedDisabled,
+                isClamshellClosed: clamshellClosed
+            ) else {
+                continue
+            }
             let isMain = CGDisplayIsMain(id) != 0
             let width = isActive ? Int(CGDisplayPixelsWide(id)) : 0
             let height = isActive ? Int(CGDisplayPixelsHigh(id)) : 0
@@ -630,7 +665,6 @@ final class SystemDisplayManager {
             let refreshRateHz: Int?
             let bounds: CGRect
             if isActive {
-                trackedDisabledIds.remove(id)
                 let liveRotation = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
                 cachedRotations[id] = liveRotation
                 rotationDegrees = liveRotation
@@ -786,6 +820,11 @@ final class SystemDisplayManager {
 
     /// 是否仍有由本应用关闭、尚未恢复的显示器
     var hasTrackedDisabledDisplays: Bool { !trackedDisabledIds.isEmpty }
+
+    /// 指定显示器是否处于本应用记录的软关闭集合中
+    func isTrackedDisabled(_ displayId: CGDirectDisplayID) -> Bool {
+        trackedDisabledIds.contains(displayId)
+    }
 
     /// 重新打开所有由本应用关闭的显示器。
     /// 应用退出前调用（软关闭只能由本应用恢复，带着黑屏退出会让用户只能注销重登）；

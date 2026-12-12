@@ -644,6 +644,51 @@ runTest("显示器排序稳定：内置屏优先，其后主屏与外接屏按 I
     try expectEqual(DisplayPowerPolicy.sorted([d1, d2, d3]).map(\.id), [1, 2, 3])
 }
 
+runTest("幽灵离线端口过滤：过滤未插线外接空槽位与合盖内置屏，保留在线、开盖内屏及本应用软关闭屏") {
+    // 1. 正常活跃/在线外接屏保留
+    try expectEqual(
+        DisplayPowerPolicy.shouldIncludeDisplay(
+            isBuiltin: false, isActive: true, isOnline: true, isTrackedDisabled: false, isClamshellClosed: false
+        ),
+        true
+    )
+    // 2. Mac mini 等设备的未插线空外接端口（!active && !online && !builtin && !tracked）必须过滤
+    try expectEqual(
+        DisplayPowerPolicy.shouldIncludeDisplay(
+            isBuiltin: false, isActive: false, isOnline: false, isTrackedDisabled: false, isClamshellClosed: false
+        ),
+        false
+    )
+    // 3. 本应用软关闭的外接屏即便 !online 也必须保留以便重新开启
+    try expectEqual(
+        DisplayPowerPolicy.shouldIncludeDisplay(
+            isBuiltin: false, isActive: false, isOnline: false, isTrackedDisabled: true, isClamshellClosed: false
+        ),
+        true
+    )
+    // 4. MacBook 开盖时被软关闭（含外部工具关闭）的内置屏保留，支持恢复与防全黑自愈
+    try expectEqual(
+        DisplayPowerPolicy.shouldIncludeDisplay(
+            isBuiltin: true, isActive: false, isOnline: false, isTrackedDisabled: false, isClamshellClosed: false
+        ),
+        true
+    )
+    // 5. MacBook 合盖时非本应用软关闭的内置屏过滤，避免无效关闭提示
+    try expectEqual(
+        DisplayPowerPolicy.shouldIncludeDisplay(
+            isBuiltin: true, isActive: false, isOnline: false, isTrackedDisabled: false, isClamshellClosed: true
+        ),
+        false
+    )
+    // 6. 合盖前由本应用软关闭并落盘记录的内置屏仍保留，避免丢失恢复记录
+    try expectEqual(
+        DisplayPowerPolicy.shouldIncludeDisplay(
+            isBuiltin: true, isActive: false, isOnline: false, isTrackedDisabled: true, isClamshellClosed: true
+        ),
+        true
+    )
+}
+
 runTest("防全黑自动恢复：仅拔掉 1 台外接屏仍剩活跃外接屏时保持内屏禁用") {
     let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
     let extRemaining = SystemDisplayInfo(id: 2, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440)

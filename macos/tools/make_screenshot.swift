@@ -128,7 +128,6 @@ final class AppState: ObservableObject {
             showDisplayPowerPref: showDisplayPowerInPanel,
             showTopologyRebuildPref: showTopologyRebuildInPanel,
             hasSystemDisplays: !systemDisplays.isEmpty,
-            hasDisabledSystemDisplay: hasDisabledSystemDisplay,
             supportsTopologyRebuild: showTopologyRebuildControl,
             isTopologyRebuildBusy: isTopologyRebuildBusy
         )

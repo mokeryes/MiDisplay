@@ -61,7 +61,6 @@ func runMenuBarPanelTests() {
             showDisplayPowerPref: true,
             showTopologyRebuildPref: true,
             hasSystemDisplays: true,
-            hasDisabledSystemDisplay: false,
             supportsTopologyRebuild: true,
             isTopologyRebuildBusy: false
         )
@@ -78,7 +77,6 @@ func runMenuBarPanelTests() {
             showDisplayPowerPref: false,
             showTopologyRebuildPref: true,
             hasSystemDisplays: true,
-            hasDisabledSystemDisplay: false,
             supportsTopologyRebuild: true,
             isTopologyRebuildBusy: false
         )
@@ -95,7 +93,6 @@ func runMenuBarPanelTests() {
             showDisplayPowerPref: true,
             showTopologyRebuildPref: false,
             hasSystemDisplays: true,
-            hasDisabledSystemDisplay: false,
             supportsTopologyRebuild: true,
             isTopologyRebuildBusy: false
         )
@@ -106,21 +103,20 @@ func runMenuBarPanelTests() {
             showStandaloneTopologyCard: false
         ))
 
-        // 4. 安全兜底：即便隐藏了屏幕开关，若存在已软关闭的屏幕仍兜底展示；若拓扑正在重建中仍展示进度
-        let safetyFallback = MenuBarPanelVisibility.resolve(
+        // 4. 尊重用户关闭屏幕开关（不再锁死），而拓扑重建进行中仍展示独立拓扑进度卡片
+        let hiddenPowerBusyTopology = MenuBarPanelVisibility.resolve(
             showPictureControlsPref: false,
             showDisplayPowerPref: false,
             showTopologyRebuildPref: false,
             hasSystemDisplays: true,
-            hasDisabledSystemDisplay: true,
             supportsTopologyRebuild: true,
             isTopologyRebuildBusy: true
         )
-        try mbpExpectEqual(safetyFallback, MenuBarPanelVisibility(
+        try mbpExpectEqual(hiddenPowerBusyTopology, MenuBarPanelVisibility(
             showPictureControls: false,
-            showDisplayPowerSection: true,
-            showTopologyInDisplayPowerCard: true,
-            showStandaloneTopologyCard: false
+            showDisplayPowerSection: false,
+            showTopologyInDisplayPowerCard: false,
+            showStandaloneTopologyCard: true
         ))
 
         // 5. 单显示器主机关闭屏幕开关后：屏幕开关与拓扑均完全隐藏
@@ -129,7 +125,6 @@ func runMenuBarPanelTests() {
             showDisplayPowerPref: false,
             showTopologyRebuildPref: true,
             hasSystemDisplays: true,
-            hasDisabledSystemDisplay: false,
             supportsTopologyRebuild: false,
             isTopologyRebuildBusy: false
         )

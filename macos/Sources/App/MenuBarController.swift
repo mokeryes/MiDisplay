@@ -633,7 +633,7 @@ private struct ContextPopoverContent: View {
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let supportsTopology = state.showTopologyRebuildControl
-        let showPowerHint = !state.showDisplayPowerInPanel && state.hasDisabledSystemDisplay
+        let showPowerHint = !state.showDisplayPowerInPanel && state.hasTrackedDisabledSystemDisplay
 
         VStack(alignment: .leading, spacing: 10) {
             // 单行安静页眉（Air 上，无 eyebrow）
@@ -667,9 +667,9 @@ private struct ContextPopoverContent: View {
                     ContextModuleRow(
                         icon: "rectangle.on.rectangle",
                         title: "屏幕开关",
-                        hint: showPowerHint ? "有屏幕已关闭" : nil,
-                        hintIsEmber: true,
-                        hintHelp: showPowerHint ? "当前存在已关闭的屏幕，恢复全部屏幕后将自动隐藏" : nil,
+                        hint: showPowerHint ? "有屏幕由本应用关闭" : nil,
+                        hintIsEmber: false,
+                        hintHelp: showPowerHint ? "当前存在由本应用软关闭的屏幕，隐藏此模块不影响后台状态，退出应用时会自动恢复" : nil,
                         isOn: state.showDisplayPowerInPanel,
                         isDisabled: false
                     ) {
