@@ -1630,7 +1630,7 @@ void SettingsWindow::RebuildSidebar()
         auto normalBorder = isSelected ? p.InkCapsuleFill : Ui::Rgba(0, 0, 0, 0);
 
         screenRow.DragOver([this, weakRow, keyCopy, highlightBg, highlightBorder](
-            IInspectable const&, DragEventArgs const& args) {
+            winrt::Windows::Foundation::IInspectable const&, DragEventArgs const& args) {
             args.AcceptedOperation(DataPackageOperation::Move);
             try
             {
@@ -1648,7 +1648,7 @@ void SettingsWindow::RebuildSidebar()
         });
 
         screenRow.DragLeave([this, weakRow, keyCopy, isSelected, normalBg, normalBorder](
-            IInspectable const&, DragEventArgs const&) {
+            winrt::Windows::Foundation::IInspectable const&, DragEventArgs const&) {
             if (m_dropTargetDisplayKey == keyCopy)
             {
                 m_dropTargetDisplayKey.clear();
@@ -1661,7 +1661,7 @@ void SettingsWindow::RebuildSidebar()
             }
         });
 
-        screenRow.Drop([this, keyCopy](IInspectable const&, DragEventArgs const& args) {
+        screenRow.Drop([this, keyCopy](winrt::Windows::Foundation::IInspectable const&, DragEventArgs const& args) {
             m_dropTargetDisplayKey.clear();
             std::wstring fallbackPayload = m_draggingPayload;
             m_draggingPayload.clear();
