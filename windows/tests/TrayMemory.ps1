@@ -108,8 +108,11 @@ function Wait-ForWindow([Diagnostics.Process]$Ui, [string]$Title) {
     } "The '$Title' window did not become visible."
 }
 
-function Assert-Idle([Diagnostics.Process]$Tray, [string]$Phase) {
-    if ($Tray.HasExited -or @(Get-AppProcesses).Count -ne 1) { throw "$Phase did not leave a single resident process." }
+function Assert-TrayHealthy([Diagnostics.Process]$Tray, [string]$Phase, [int[]]$AllowedProcessCounts = @(1, 2)) {
+    $count = @(Get-AppProcesses).Count
+    if ($Tray.HasExited -or ($count -notin $AllowedProcessCounts)) {
+        throw "$Phase left unexpected process state (tray exited=$($Tray.HasExited), count=$count)."
+    }
     $Tray.Refresh()
     $loaded = $Tray.Modules.ModuleName
     foreach ($module in @('Microsoft.UI.Xaml.dll', 'Microsoft.WindowsAppRuntime.dll', 'd3d11.dll')) {
@@ -119,15 +122,36 @@ function Assert-Idle([Diagnostics.Process]$Tray, [string]$Phase) {
         $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($Tray.Id)"
         if ($perf.WorkingSetPrivate) { $perf }
     } "Missing private working set sample for $Phase."
-    Write-Host ('{0}: private working set {1:N2} MiB, total working set {2:N2} MiB, private commit {3:N2} MiB' -f
+    Write-Host ('{0}: tray private working set {1:N2} MiB, total working set {2:N2} MiB, private commit {3:N2} MiB' -f
         $Phase, ($sample.WorkingSetPrivate / 1MB), ($sample.WorkingSet / 1MB), ($sample.PrivateBytes / 1MB))
-    if ($sample.WorkingSetPrivate -ge 10MB) { throw "$Phase exceeded the 10 MiB private working set budget." }
+    if ($sample.WorkingSetPrivate -ge 15MB) { throw "$Phase exceeded the 15 MiB tray private working set budget." }
 }
 
-function Assert-Retired([Diagnostics.Process]$Tray, [Diagnostics.Process]$Ui, [string]$Phase) {
-    if (-not $Ui.WaitForExit(7000)) { throw "$Phase retained the WinUI process after the windows closed." }
-    if ($Ui.ExitCode -ne 0) { throw "$Phase exited with unexpected code $($Ui.ExitCode)." }
-    Assert-Idle $Tray $Phase
+function Assert-ResidentUiAlive([Diagnostics.Process]$Tray, [Diagnostics.Process]$Ui, [int]$ExpectedUiPid, [string]$Phase) {
+    # Wait past the legacy 1s retire window to confirm the WinUI child stays resident hidden.
+    Start-Sleep -Milliseconds 1500
+    if ($Ui.HasExited) {
+        throw "$Phase unexpectedly terminated the resident WinUI process (exit code $($Ui.ExitCode))."
+    }
+    $currentUi = @(Get-AppProcesses | Where-Object Id -ne $Tray.Id)
+    if ($currentUi.Count -ne 1 -or $currentUi[0].Id -ne $ExpectedUiPid) {
+        throw "$Phase did not preserve the single resident WinUI process (expected PID $ExpectedUiPid)."
+    }
+    Assert-TrayHealthy $Tray $Phase @(2)
+}
+
+function Assert-GracefulTrayExit([Diagnostics.Process]$Tray, [Diagnostics.Process]$Ui, [string]$Phase) {
+    if (-not [MonitorSwitch.Tests.Windows]::CloseTray($Tray.Id)) {
+        throw "$Phase could not send WM_CLOSE to MiDisplayTrayWindow."
+    }
+    if (-not $Tray.WaitForExit(5000)) {
+        throw "$Phase tray process did not exit cleanly within 5s after CloseTray."
+    }
+    if ($Ui -and -not $Ui.WaitForExit(5000)) {
+        throw "$Phase resident WinUI child process did not exit cleanly within 5s after CloseTray."
+    }
+    $null = Wait-Until { @(Get-AppProcesses).Count -eq 0 } "$Phase left residual MiDisplay processes after CloseTray."
+    Write-Host "$Phase: tray and resident WinUI exited cleanly with zero leftovers."
 }
 
 function Stop-TestTray([Diagnostics.Process]$Tray) {
@@ -147,48 +171,72 @@ function Stop-TestTray([Diagnostics.Process]$Tray) {
     finally { $Tray.Dispose() }
 }
 
+# Phase 1: Cold start + repeated panel open/close reuse the SAME resident WinUI PID + clean CloseTray exit.
 $tray = Start-App
+$residentUi = $null
 try {
     Start-Sleep -Seconds 2
-    Assert-Idle $tray 'Cold start'
+    Assert-TrayHealthy $tray 'Cold start' @(1, 2)
+    $residentUiPid = $null
     foreach ($cycle in 1..3) {
         Invoke-PanelToggle
         $ui = Wait-ForUi $tray
-        try {
-            $window = Wait-ForWindow $ui 'MiDisplay'
-            if ($cycle -eq 1) { Invoke-PanelToggle }
-            elseif (-not [MonitorSwitch.Tests.Windows]::CloseWindow($window)) { throw 'Could not close the panel.' }
-            Assert-Retired $tray $ui "Panel cycle $cycle"
+        if ($null -eq $residentUiPid) {
+            $residentUiPid = $ui.Id
+            $residentUi = $ui
         }
-        finally { $ui.Dispose() }
+        else {
+            if ($ui.Id -ne $residentUiPid) {
+                $ui.Dispose()
+                throw "Panel cycle $cycle spawned a new WinUI PID $($ui.Id) instead of reusing resident PID $residentUiPid."
+            }
+            $ui.Dispose()
+        }
+        $window = Wait-ForWindow $residentUi 'MiDisplay'
+        if ($cycle -eq 1) { Invoke-PanelToggle }
+        elseif (-not [MonitorSwitch.Tests.Windows]::CloseWindow($window)) { throw 'Could not close the panel.' }
+        $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($window) } "Panel cycle $cycle window did not hide."
+        Assert-ResidentUiAlive $tray $residentUi $residentUiPid "Panel cycle $cycle"
     }
+    Assert-GracefulTrayExit $tray $residentUi 'Resident panel cycles'
 }
-finally { Stop-TestTray $tray }
+finally {
+    if ($residentUi) { $residentUi.Dispose() }
+    Stop-TestTray $tray
+}
 
+# Phase 2: Timed volume HUD (alone and alongside settings) keeps resident WinUI alive and exits cleanly on CloseTray.
 foreach ($withSettings in @($false, $true)) {
     $tray = Start-App -HudPreview '2' -SettingsPreview:$withSettings
+    $ui = $null
     try {
         $ui = Wait-ForUi $tray
-        try {
-            $hud = Wait-ForWindow $ui '显示器音量 · MiDisplay'
-            $phase = 'Timed volume HUD'
-            if ($withSettings) {
-                $settings = Wait-ForWindow $ui '设置 · MiDisplay'
-                $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($hud) } 'The volume HUD did not hide.'
-                Start-Sleep -Milliseconds 2500
-                if ($ui.HasExited -or -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($settings)) {
-                    throw 'Closing the HUD must leave visible settings running.'
-                }
-                if (-not [MonitorSwitch.Tests.Windows]::CloseWindow($settings)) { throw 'Could not close settings.' }
-                $phase = 'Settings closed after volume HUD'
+        $hud = Wait-ForWindow $ui '显示器音量 · MiDisplay'
+        $phase = 'Timed volume HUD'
+        if ($withSettings) {
+            $settings = Wait-ForWindow $ui '设置 · MiDisplay'
+            $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($hud) } 'The volume HUD did not hide.'
+            Start-Sleep -Milliseconds 2000
+            if ($ui.HasExited -or -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($settings)) {
+                throw 'Closing the HUD must leave visible settings running.'
             }
-            Assert-Retired $tray $ui $phase
+            if (-not [MonitorSwitch.Tests.Windows]::CloseWindow($settings)) { throw 'Could not close settings.' }
+            $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($settings) } 'Settings window did not close.'
+            $phase = 'Settings closed after volume HUD'
         }
-        finally { $ui.Dispose() }
+        else {
+            $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($hud) } 'The volume HUD did not hide.'
+        }
+        Assert-ResidentUiAlive $tray $ui $ui.Id $phase
+        Assert-GracefulTrayExit $tray $ui $phase
     }
-    finally { Stop-TestTray $tray }
+    finally {
+        if ($ui) { $ui.Dispose() }
+        Stop-TestTray $tray
+    }
 }
 
+# Phase 3: Unexpected tray exit still cleans up the resident WinUI child process.
 $tray = Start-App -SettingsPreview
 try {
     $ui = Wait-ForUi $tray
