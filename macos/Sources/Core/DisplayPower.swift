@@ -183,6 +183,59 @@ enum DisplayPowerPolicy {
     /// 虚拟显示器判定常量（WindowServer 常见无头占位 / 虚拟设备标记）
     private static let unknownVendorFourCC: UInt32 = 0x756e6b6e // 'unkn'
     private static let virtualModelFourCC: UInt32 = 0x76697274  // 'virt'
+    private static let invalidVendorSentinel: UInt32 = 0xffff_ffff
+
+    /// 将跨架构 `boolean_t`（arm64 为 `Int32`，x86_64 为 `UInt32`）统一还原为有符号 `Int32`：
+    /// 当显示器 ID 在无头过渡期从 WindowServer 活跃表临时摘除时，`CGDisplayIsActive` / `CGDisplayIsOnline` / `CGDisplayIsBuiltin`
+    /// 会返回 `0xFFFFFFFF`（有符号 `-1`）而非 `0`；在 x86_64 下 `boolean_t` 为无符号 `UInt32.max`，直接 `!= 0` 或 `> 0` 均会误判为 `true`。
+    static func signedCGBoolean<T: FixedWidthInteger>(_ raw: T) -> Int32 {
+        Int32(bitPattern: UInt32(truncatingIfNeeded: raw))
+    }
+
+    static func isCGBooleanTrue<T: FixedWidthInteger>(_ raw: T) -> Bool {
+        signedCGBoolean(raw) > 0
+    }
+
+    /// 结合实时 `CGDisplayIsBuiltin` 与持久化 `knownBuiltinIds` 判定是否为内置屏，同时防御 DisplayID 复用与 `-1` 摘除态：
+    /// - `signedBuiltin > 0`：CoreGraphics 实时确认为内置屏，写入 `knownBuiltinIds` 并返回 `true`；
+    /// - `signedBuiltin == 0`：CoreGraphics 实时确认为非内置屏（外接屏或虚拟屏），绝不因缓存覆盖身份；若当前在线或活跃则清理过期的 `knownBuiltinIds`；
+    /// - `signedBuiltin < 0`：该 ID 处于 WindowServer 无头摘除态（返回 `-1` / `0xFFFFFFFF`），仅当此前已确认为内置屏时保底返回 `true`，绝不把未知 ID 写入 `knownBuiltinIds`。
+    static func resolveBuiltinIdentity<T: FixedWidthInteger>(
+        id: CGDirectDisplayID,
+        rawCGBuiltin: T,
+        isOnline: Bool,
+        isActive: Bool,
+        knownBuiltinIds: inout Set<CGDirectDisplayID>
+    ) -> Bool {
+        guard id != 0 else { return false }
+        let signedBuiltin = signedCGBoolean(rawCGBuiltin)
+        if signedBuiltin > 0 {
+            knownBuiltinIds.insert(id)
+            return true
+        }
+        if signedBuiltin == 0 {
+            if isOnline || isActive {
+                knownBuiltinIds.remove(id)
+            }
+            return false
+        }
+        return knownBuiltinIds.contains(id)
+    }
+
+    /// 清洗离线/摘除态 CoreGraphics 返回的 `0xFFFFFFFF` 哨兵厂商与型号（避免被误当作真实第三方 EDID 或污染日志）
+    static func sanitizeVendorAndModel<T1: FixedWidthInteger, T2: FixedWidthInteger>(
+        rawCGBuiltin: T1,
+        rawCGActive: T2,
+        vendorId: UInt32,
+        modelId: UInt32
+    ) -> (vendorId: UInt32, modelId: UInt32) {
+        if signedCGBoolean(rawCGBuiltin) < 0 || signedCGBoolean(rawCGActive) < 0 {
+            return (0, 0)
+        }
+        let cleanVendor = vendorId == invalidVendorSentinel ? 0 : vendorId
+        let cleanModel = modelId == invalidVendorSentinel ? 0 : modelId
+        return (cleanVendor, cleanModel)
+    }
 
     /// 区分真实物理显示器与虚拟占位屏 / AirPlay / Sidecar 无线投屏（纯函数，可单元测试）
     static func classifyDisplayFlags(
@@ -720,7 +773,9 @@ final class SystemDisplayManager {
             getDisplayListFn = nil
         }
 
-        if let sym = coreDisplay.flatMap({ dlsym($0, "CoreDisplay_DisplayCreateInfoDictionary") }) {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        if let sym = coreDisplay.flatMap({ dlsym($0, "CoreDisplay_DisplayCreateInfoDictionary") })
+            ?? dlsym(rtldDefault, "CoreDisplay_DisplayCreateInfoDictionary") {
             coreDisplayInfoFn = unsafeBitCast(sym, to: CoreDisplayInfoFn.self)
         } else {
             coreDisplayInfoFn = nil
@@ -781,12 +836,20 @@ final class SystemDisplayManager {
         let clamshellClosed = Self.isClamshellClosed()
         var results: [SystemDisplayInfo] = []
         for id in orderedIds {
-            let isBuiltin = CGDisplayIsBuiltin(id) != 0 || knownBuiltinDisplayIds.contains(id)
-            if isBuiltin && id != 0 {
-                knownBuiltinDisplayIds.insert(id)
-            }
-            let isActive = CGDisplayIsActive(id) != 0
-            let isOnline = CGDisplayIsOnline(id) != 0
+            let rawBuiltin = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsBuiltin(id))
+            let rawActive = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsActive(id))
+            let rawOnline = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsOnline(id))
+            let rawMain = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsMain(id))
+
+            let isActive = DisplayPowerPolicy.isCGBooleanTrue(rawActive)
+            let isOnline = DisplayPowerPolicy.isCGBooleanTrue(rawOnline)
+            let isBuiltin = DisplayPowerPolicy.resolveBuiltinIdentity(
+                id: id,
+                rawCGBuiltin: rawBuiltin,
+                isOnline: isOnline,
+                isActive: isActive,
+                knownBuiltinIds: &knownBuiltinDisplayIds
+            )
             if isActive {
                 trackedDisabledIds.remove(id)
             }
@@ -800,12 +863,18 @@ final class SystemDisplayManager {
             ) else {
                 continue
             }
-            let isMain = CGDisplayIsMain(id) != 0
+            let isMain = DisplayPowerPolicy.isCGBooleanTrue(rawMain)
             let width = isActive ? Int(CGDisplayPixelsWide(id)) : 0
             let height = isActive ? Int(CGDisplayPixelsHigh(id)) : 0
-            let vendorId = CGDisplayVendorNumber(id)
-            let modelId = CGDisplayModelNumber(id)
-            let infoDict = copyDisplayInfoDictionary(for: id)
+            let sanitizedEdid = DisplayPowerPolicy.sanitizeVendorAndModel(
+                rawCGBuiltin: rawBuiltin,
+                rawCGActive: rawActive,
+                vendorId: CGDisplayVendorNumber(id),
+                modelId: CGDisplayModelNumber(id)
+            )
+            let vendorId = sanitizedEdid.vendorId
+            let modelId = sanitizedEdid.modelId
+            let infoDict = (rawBuiltin < 0 && rawActive < 0) ? nil : copyDisplayInfoDictionary(for: id)
             let flags = DisplayPowerPolicy.classifyDisplayFlags(
                 isBuiltin: isBuiltin,
                 isVirtualDeviceFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsVirtualDevice"),
@@ -971,8 +1040,17 @@ final class SystemDisplayManager {
         var activatedDisplayId: CGDirectDisplayID?
 
         for id in targets {
-            let isBuiltin = displayById[id]?.isBuiltin
-                ?? (knownBuiltinDisplayIds.contains(id) || CGDisplayIsBuiltin(id) != 0)
+            let rawBuiltin = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsBuiltin(id))
+            let isBuiltin: Bool
+            if let snapshotBuiltin = displayById[id]?.isBuiltin {
+                isBuiltin = snapshotBuiltin
+            } else if rawBuiltin > 0 {
+                isBuiltin = true
+            } else if rawBuiltin == 0 {
+                isBuiltin = false
+            } else {
+                isBuiltin = knownBuiltinDisplayIds.contains(id)
+            }
             // 合盖状态下绝不对内置屏发起开启事务，且保留 trackedDisabledIds 以便开盖后继续恢复
             if isBuiltin && clamshellClosed {
                 AppLogger.shared.info("performHeadlessRecovery 跳过内置屏 id=\(id)：当前处于合盖状态", category: .displayPower)
@@ -999,12 +1077,68 @@ final class SystemDisplayManager {
                 activatedDisplayId = id
                 break
             }
+            if let liveActiveId = findLiveActivePhysicalDisplayId(preferBuiltin: isBuiltin) {
+                trackedDisabledIds.remove(id)
+                trackedDisabledIds.remove(liveActiveId)
+                activatedDisplayId = liveActiveId
+                break
+            }
+        }
 
-            // 仅当显式允许且目标为内置屏时，若 .forSession 后仍未点亮，尝试 .permanently 覆盖外部工具写入的持久禁用标记
-            if allowPermanentBuiltinFallback && isBuiltin {
+        // 阶段 2（关键兜底）：当内置屏此前通过 .forSession 被软关闭、拔光外接屏后 WindowServer 切入虚拟占位屏并将内置屏 ID
+        // 从活跃表临时摘除（CGDisplayIsActive 返回 -1）时，按单 ID 调用 CGSConfigureDisplayEnabled 可能无法重新挂载内屏。
+        // 此时机器已无任何活跃物理屏且未合盖，直接调用公开 API CGRestorePermanentDisplayConfiguration() 撤销全部 .forSession 禁用态，
+        // 让 WindowServer 立即按当前物理连接硬件重新挂载并点亮内置屏幕。
+        if activatedDisplayId == nil && !clamshellClosed && findLiveActivePhysicalDisplayId(preferBuiltin: false) == nil {
+            let builtinTargetId = targets.first(where: { id in
+                displayById[id]?.isBuiltin == true || isKnownOrLiveBuiltin(id)
+            }) ?? knownBuiltinDisplayIds.sorted().first
+
+            let anchorId = builtinTargetId ?? targets.first ?? 0
+            let anchorIsBuiltin = builtinTargetId != nil
+            AppLogger.shared.info(
+                "performHeadlessRecovery 阶段 1 未能点亮物理屏，调用 CGRestorePermanentDisplayConfiguration() 撤销会话级禁用态（anchorId=\(anchorId)）",
+                category: .displayPower
+            )
+            CGRestorePermanentDisplayConfiguration()
+
+            var restoredActiveId: CGDirectDisplayID?
+            for _ in 0..<4 {
+                if let liveId = findLiveActivePhysicalDisplayId(preferBuiltin: anchorIsBuiltin) {
+                    restoredActiveId = liveId
+                    break
+                }
+                usleep(60_000)
+            }
+
+            attempts.append(
+                DisplayRecoveryAttempt(
+                    displayId: anchorId,
+                    isBuiltin: anchorIsBuiltin,
+                    scopeLabel: "restorePermanentConfig",
+                    configureStatus: 0,
+                    commitStatus: 0,
+                    isActiveAfterCommit: restoredActiveId != nil
+                )
+            )
+
+            if let restoredActiveId {
+                if DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(restoredActiveId)) {
+                    knownBuiltinDisplayIds.insert(restoredActiveId)
+                }
+                trackedDisabledIds.removeAll()
+                activatedDisplayId = restoredActiveId
+            }
+        }
+
+        // 阶段 3：仅当显式允许（第 3 轮起）、未合盖、且实时 CGDisplayIsBuiltin(id) > 0 确认为真实内置屏时，
+        // 若 .forSession 与 CGRestorePermanentDisplayConfiguration 仍未点亮（例如第三方工具曾写入持久化禁用），才使用 .permanently 覆盖
+        if activatedDisplayId == nil && allowPermanentBuiltinFallback && !clamshellClosed {
+            let candidateIds = Set(targets).union(collectSystemKnownDisplayIds()).sorted()
+            for id in candidateIds where DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(id)) && !DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id)) {
                 let permanentAttempt = attemptEnableSingleDisplay(
                     id,
-                    isBuiltin: isBuiltin,
+                    isBuiltin: true,
                     option: .permanently,
                     scopeLabel: "permanently",
                     configureEnabledFn: configureEnabledFn
@@ -1018,6 +1152,7 @@ final class SystemDisplayManager {
                 }
 
                 if permanentAttempt.isActiveAfterCommit {
+                    knownBuiltinDisplayIds.insert(id)
                     trackedDisabledIds.remove(id)
                     activatedDisplayId = id
                     break
@@ -1038,6 +1173,49 @@ final class SystemDisplayManager {
         )
     }
 
+    /// 在当前 CoreGraphics 活跃显示列表中查找任意真实活跃物理显示器（优先返回内置屏），严格排除虚拟占位屏与 AirPlay/Sidecar
+    private func findLiveActivePhysicalDisplayId(preferBuiltin: Bool) -> CGDirectDisplayID? {
+        var activeCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &activeCount) == .success, activeCount > 0 else {
+            return nil
+        }
+        var activeIds = [CGDirectDisplayID](repeating: 0, count: Int(activeCount))
+        guard CGGetActiveDisplayList(activeCount, &activeIds, &activeCount) == .success else {
+            return nil
+        }
+
+        var firstPhysicalExternal: CGDirectDisplayID?
+        for id in activeIds.prefix(Int(activeCount)) where id != 0 {
+            guard DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id)) else { continue }
+            if DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(id)) {
+                return id
+            }
+            let sanitized = DisplayPowerPolicy.sanitizeVendorAndModel(
+                rawCGBuiltin: CGDisplayIsBuiltin(id),
+                rawCGActive: CGDisplayIsActive(id),
+                vendorId: CGDisplayVendorNumber(id),
+                modelId: CGDisplayModelNumber(id)
+            )
+            let infoDict = copyDisplayInfoDictionary(for: id)
+            let flags = DisplayPowerPolicy.classifyDisplayFlags(
+                isBuiltin: false,
+                isVirtualDeviceFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsVirtualDevice"),
+                isAirPlayFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsAirPlay"),
+                isDfrFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsDFR"),
+                hasIODisplayLocation: Self.hasIODisplayLocation(in: infoDict),
+                vendorId: sanitized.vendorId,
+                modelId: sanitized.modelId
+            )
+            if !flags.isVirtual && !flags.isAirPlay && firstPhysicalExternal == nil {
+                firstPhysicalExternal = id
+                if !preferBuiltin {
+                    return id
+                }
+            }
+        }
+        return firstPhysicalExternal
+    }
+
     private func attemptEnableSingleDisplay(
         _ id: CGDirectDisplayID,
         isBuiltin: Bool,
@@ -1054,7 +1232,7 @@ final class SystemDisplayManager {
                 scopeLabel: scopeLabel,
                 configureStatus: beginStatus.rawValue,
                 commitStatus: CGError.cannotComplete.rawValue,
-                isActiveAfterCommit: CGDisplayIsActive(id) != 0
+                isActiveAfterCommit: DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id))
             )
         }
 
@@ -1067,12 +1245,12 @@ final class SystemDisplayManager {
                 scopeLabel: scopeLabel,
                 configureStatus: configureStatus.rawValue,
                 commitStatus: CGError.cannotComplete.rawValue,
-                isActiveAfterCommit: CGDisplayIsActive(id) != 0
+                isActiveAfterCommit: DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id))
             )
         }
 
         let commitStatus = CGCompleteDisplayConfiguration(config, option)
-        let isActiveAfterCommit = CGDisplayIsActive(id) != 0
+        let isActiveAfterCommit = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id))
         return DisplayRecoveryAttempt(
             displayId: id,
             isBuiltin: isBuiltin,
@@ -1148,6 +1326,13 @@ final class SystemDisplayManager {
         trackedDisabledIds.contains(displayId)
     }
 
+    private func isKnownOrLiveBuiltin(_ id: CGDirectDisplayID) -> Bool {
+        let raw = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsBuiltin(id))
+        if raw > 0 { return true }
+        if raw == 0 { return false }
+        return knownBuiltinDisplayIds.contains(id)
+    }
+
     /// 重新打开所有由本应用关闭的显示器。
     /// 应用退出前调用（软关闭只能由本应用恢复，带着黑屏退出会让用户只能注销重登）；
     /// 启动时调用则用于收拾上次崩溃 / 被强杀遗留的黑屏。
@@ -1159,7 +1344,9 @@ final class SystemDisplayManager {
         let knownIds = collectSystemKnownDisplayIds()
         var pendingRestore: [CGDirectDisplayID] = []
         for id in ids {
-            if !knownIds.contains(id) || CGDisplayIsActive(id) != 0 {
+            if DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id)) {
+                trackedDisabledIds.remove(id)
+            } else if !knownIds.contains(id) && !isKnownOrLiveBuiltin(id) {
                 trackedDisabledIds.remove(id)
             } else {
                 pendingRestore.append(id)
@@ -1170,7 +1357,7 @@ final class SystemDisplayManager {
 
         func finalizeFailure() {
             // 提交失败时，非内置屏直接清理；内置屏（如合盖瞬间被拒绝）保留以便后续开盖/唤醒重试
-            for id in pendingRestore where CGDisplayIsBuiltin(id) == 0 {
+            for id in pendingRestore where !isKnownOrLiveBuiltin(id) {
                 trackedDisabledIds.remove(id)
             }
         }
@@ -1181,52 +1368,51 @@ final class SystemDisplayManager {
             return false
         }
 
-        var config: CGDisplayConfigRef?
-        let beginStatus = CGBeginDisplayConfiguration(&config)
-        guard beginStatus == .success, let config else {
-            AppLogger.shared.error("restoreTrackedDisabled CGBeginDisplayConfiguration 失败: status=\(beginStatus.rawValue)", category: .displayPower)
-            finalizeFailure()
-            return false
-        }
-        var appliedIds: [CGDirectDisplayID] = []
-        var failedIds: [CGDirectDisplayID] = []
+        let clamshellClosed = Self.isClamshellClosed()
+        var allSucceeded = true
         for id in pendingRestore {
-            let status = configureEnabledFn(config, id, true)
-            if status == .success {
-                appliedIds.append(id)
-            } else {
-                failedIds.append(id)
-                AppLogger.shared.warning("restoreTrackedDisabled configure 失败: id=\(id) status=\(status.rawValue)", category: .displayPower)
+            let isBuiltin = isKnownOrLiveBuiltin(id)
+            if isBuiltin && clamshellClosed {
+                allSucceeded = false
+                continue
             }
-        }
-        guard !appliedIds.isEmpty else {
-            CGCancelDisplayConfiguration(config)
-            AppLogger.shared.error("restoreTrackedDisabled 全部目标 configure 失败: failed=\(failedIds)", category: .displayPower)
-            finalizeFailure()
-            return false
-        }
-        let commitStatus = CGCompleteDisplayConfiguration(config, .forSession)
-        if commitStatus == .success {
-            for id in appliedIds {
+            let attempt = attemptEnableSingleDisplay(
+                id,
+                isBuiltin: isBuiltin,
+                option: .forSession,
+                scopeLabel: "forSession",
+                configureEnabledFn: configureEnabledFn
+            )
+            if attempt.isActiveAfterCommit {
                 trackedDisabledIds.remove(id)
-            }
-            for id in failedIds where CGDisplayIsBuiltin(id) == 0 {
-                trackedDisabledIds.remove(id)
-            }
-            if failedIds.isEmpty {
-                AppLogger.shared.info("restoreTrackedDisabled 完成: applied=\(appliedIds)", category: .displayPower)
             } else {
-                AppLogger.shared.warning("restoreTrackedDisabled 部分成功: applied=\(appliedIds) failed=\(failedIds)", category: .displayPower)
+                allSucceeded = false
+                if !isBuiltin {
+                    trackedDisabledIds.remove(id)
+                }
+                AppLogger.shared.warning(
+                    "restoreTrackedDisabled 单目标未激活: id=\(id) builtin=\(isBuiltin) cfg=\(attempt.configureStatus) commit=\(attempt.commitStatus)",
+                    category: .displayPower
+                )
             }
-            return failedIds.isEmpty
-        } else {
-            AppLogger.shared.error("restoreTrackedDisabled commit 失败: applied=\(appliedIds) status=\(commitStatus.rawValue)", category: .displayPower)
-            finalizeFailure()
-            return false
         }
+
+        // 若存在待恢复的内置屏在无头摘除态未能被单 ID 事务唤醒，且当前未合盖、无任何活跃物理屏，兜底撤销会话禁用态
+        if !allSucceeded && !clamshellClosed && pendingRestore.contains(where: isKnownOrLiveBuiltin)
+            && findLiveActivePhysicalDisplayId(preferBuiltin: false) == nil {
+            AppLogger.shared.info("restoreTrackedDisabled 调用 CGRestorePermanentDisplayConfiguration() 兜底恢复内置屏", category: .displayPower)
+            CGRestorePermanentDisplayConfiguration()
+            usleep(120_000)
+            if findLiveActivePhysicalDisplayId(preferBuiltin: true) != nil {
+                trackedDisabledIds.removeAll()
+                allSucceeded = true
+            }
+        }
+
+        return allSucceeded
     }
 
-    /// 一键恢复所有已关闭的显示器
+    /// 一键恢复所有已关闭的显示器（逐目标独立事务 + CGDisplayIsActive 实测校验）
     @discardableResult
     func enableAllDisabled(currentDisplays: [SystemDisplayInfo]) -> Bool {
         guard let configureEnabledFn else {
@@ -1238,34 +1424,55 @@ final class SystemDisplayManager {
         let disabledIds = disabled.map(\.id)
         AppLogger.shared.info("enableAllDisabled 开始恢复: targets=\(disabledIds)", category: .displayPower)
 
-        var config: CGDisplayConfigRef?
-        let beginStatus = CGBeginDisplayConfiguration(&config)
-        guard beginStatus == .success, let config else {
-            AppLogger.shared.error("enableAllDisabled CGBeginDisplayConfiguration 失败: status=\(beginStatus.rawValue)", category: .displayPower)
-            return false
-        }
-        var anyApplied = false
+        let clamshellClosed = Self.isClamshellClosed()
+        var allActivated = true
+        var hadFailedBuiltin = false
         for display in disabled {
-            let status = configureEnabledFn(config, display.id, true)
-            if status == .success {
-                anyApplied = true
+            if display.isBuiltin && clamshellClosed {
+                allActivated = false
+                continue
+            }
+            let attempt = attemptEnableSingleDisplay(
+                display.id,
+                isBuiltin: display.isBuiltin,
+                option: .forSession,
+                scopeLabel: "forSession",
+                configureEnabledFn: configureEnabledFn
+            )
+            if attempt.isActiveAfterCommit {
+                trackedDisabledIds.remove(display.id)
             } else {
-                AppLogger.shared.warning("enableAllDisabled configure 失败: id=\(display.id) status=\(status.rawValue)", category: .displayPower)
+                allActivated = false
+                if display.isBuiltin {
+                    hadFailedBuiltin = true
+                }
+                AppLogger.shared.warning(
+                    "enableAllDisabled 单目标未激活: id=\(display.id) builtin=\(display.isBuiltin) cfg=\(attempt.configureStatus) commit=\(attempt.commitStatus)",
+                    category: .displayPower
+                )
             }
         }
-        guard anyApplied else {
-            CGCancelDisplayConfiguration(config)
-            AppLogger.shared.error("enableAllDisabled 全部目标 configure 失败: targets=\(disabledIds)", category: .displayPower)
-            return false
+
+        if hadFailedBuiltin && !clamshellClosed {
+            AppLogger.shared.info("enableAllDisabled 调用 CGRestorePermanentDisplayConfiguration() 兜底恢复内置屏", category: .displayPower)
+            CGRestorePermanentDisplayConfiguration()
+            usleep(120_000)
+            if let liveBuiltin = findLiveActivePhysicalDisplayId(preferBuiltin: true),
+               DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(liveBuiltin)) {
+                for id in knownBuiltinDisplayIds {
+                    trackedDisabledIds.remove(id)
+                }
+                trackedDisabledIds.remove(liveBuiltin)
+                allActivated = disabled.allSatisfy { d in
+                    d.isBuiltin || DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(d.id))
+                }
+            }
         }
-        let committed = CGCompleteDisplayConfiguration(config, .forSession)
-        if committed == .success {
-            trackedDisabledIds.removeAll()
+
+        if allActivated {
             AppLogger.shared.info("enableAllDisabled 成功: targets=\(disabledIds)", category: .displayPower)
-            return true
         }
-        AppLogger.shared.error("enableAllDisabled commit 失败: targets=\(disabledIds) status=\(committed.rawValue)", category: .displayPower)
-        return false
+        return allActivated
     }
 
     private func resolveName(

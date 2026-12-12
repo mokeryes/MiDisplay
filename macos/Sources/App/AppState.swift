@@ -166,6 +166,8 @@ final class AppState: ObservableObject {
     private var clamshellNotificationPort: IONotificationPortRef?
     private var clamshellNotifier: io_object_t = 0
     private var headlessRecoveryTask: Task<Void, Never>?
+    private var headlessRecoveryCooldownRetryTask: Task<Void, Never>?
+    private var delayedDisconnectRecheckTask: Task<Void, Never>?
     private var headlessRecoveryGeneration: Int = 0
     private var headlessRecoveryCooldownUntil: Date?
     private var headlessRecoveryCooldownSignature: String?
@@ -446,6 +448,8 @@ final class AppState: ObservableObject {
             headlessRecoveryGeneration &+= 1
             headlessRecoveryTask?.cancel()
             headlessRecoveryTask = nil
+            headlessRecoveryCooldownRetryTask?.cancel()
+            headlessRecoveryCooldownRetryTask = nil
             headlessRecoveryCooldownUntil = nil
             headlessRecoveryCooldownSignature = nil
             return
@@ -458,9 +462,14 @@ final class AppState: ObservableObject {
             if Date() < cooldownUntil && currentSnapshotSummary == cooldownSignature {
                 return
             }
+            headlessRecoveryCooldownRetryTask?.cancel()
+            headlessRecoveryCooldownRetryTask = nil
             headlessRecoveryCooldownUntil = nil
             headlessRecoveryCooldownSignature = nil
         }
+
+        headlessRecoveryCooldownRetryTask?.cancel()
+        headlessRecoveryCooldownRetryTask = nil
 
         AppLogger.shared.warning(
             "检测到无活跃物理外接屏，启动内置屏自动恢复调度: \(currentSnapshotSummary)",
@@ -540,10 +549,34 @@ final class AppState: ObservableObject {
                 self.headlessRecoveryCooldownUntil = Date().addingTimeInterval(60)
                 self.headlessRecoveryCooldownSignature = exhaustedSummary
                 AppLogger.shared.error(
-                    "防全黑自动恢复 5 轮退避后仍未生效，进入 60s 同拓扑熔断冷却: \(exhaustedSummary)",
+                    "防全黑自动恢复 5 轮退避后仍未生效，进入 60s 同拓扑熔断冷却（到期将自动复查）: \(exhaustedSummary)",
                     category: .displayPower
                 )
+                self.scheduleHeadlessCooldownExpiryRecheck()
             }
+        }
+    }
+
+    private func scheduleHeadlessCooldownExpiryRecheck() {
+        headlessRecoveryCooldownRetryTask?.cancel()
+        headlessRecoveryCooldownRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.headlessRecoveryCooldownRetryTask = nil
+            self.headlessRecoveryCooldownUntil = nil
+            self.headlessRecoveryCooldownSignature = nil
+            AppLogger.shared.info("防全黑自动恢复 60s 熔断冷却到期，触发重检", category: .displayPower)
+            self.refreshSystemDisplays()
+        }
+    }
+
+    private func scheduleDelayedDisconnectRecheck() {
+        delayedDisconnectRecheckTask?.cancel()
+        delayedDisconnectRecheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.delayedDisconnectRecheckTask = nil
+            self.refreshSystemDisplays()
         }
     }
 
@@ -778,12 +811,20 @@ final class AppState: ObservableObject {
         let callback: CGDisplayReconfigurationCallBack = { displayId, flags, _ in
             guard !flags.contains(.beginConfigurationFlag) else { return }
             let rawFlags = flags.rawValue
+            let isDisconnectOrDisable = flags.contains(.removeFlag) || flags.contains(.disabledFlag)
+            let isTopologyLifecycle = isDisconnectOrDisable || flags.contains(.addFlag) || flags.contains(.enabledFlag)
             DispatchQueue.main.async {
-                AppLogger.shared.debug(
-                    "CGDisplayReconfiguration: displayId=\(displayId) flags=0x\(String(rawFlags, radix: 16))",
-                    category: .displayPower
-                )
-                AppState.current?.refreshSystemDisplays()
+                let message = "CGDisplayReconfiguration: displayId=\(displayId) flags=0x\(String(rawFlags, radix: 16))"
+                if isTopologyLifecycle {
+                    AppLogger.shared.info(message, category: .displayPower)
+                } else {
+                    AppLogger.shared.debug(message, category: .displayPower)
+                }
+                guard let state = AppState.current else { return }
+                state.refreshSystemDisplays()
+                if isDisconnectOrDisable {
+                    state.scheduleDelayedDisconnectRecheck()
+                }
             }
         }
         CGDisplayRegisterReconfigurationCallback(callback, nil)
@@ -798,6 +839,8 @@ final class AppState: ObservableObject {
         workspaceWakeObservers = names.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.headlessRecoveryCooldownRetryTask?.cancel()
+                    self?.headlessRecoveryCooldownRetryTask = nil
                     self?.headlessRecoveryCooldownUntil = nil
                     self?.headlessRecoveryCooldownSignature = nil
                     AppLogger.shared.info("收到系统唤醒事件: \(name.rawValue)", category: .displayPower)
@@ -814,6 +857,8 @@ final class AppState: ObservableObject {
         let closed = SystemDisplayManager.isClamshellClosed()
         if lastObservedClamshellClosed != closed {
             lastObservedClamshellClosed = closed
+            headlessRecoveryCooldownRetryTask?.cancel()
+            headlessRecoveryCooldownRetryTask = nil
             headlessRecoveryCooldownUntil = nil
             headlessRecoveryCooldownSignature = nil
             AppLogger.shared.info("合盖状态翻转: AppleClamshellState=\(closed ? "closed" : "open")", category: .displayPower)

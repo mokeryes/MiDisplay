@@ -20,7 +20,7 @@ enum SystemDisplayLabelFormatter {
         if let info = matchedInfo {
             isBuiltin = info.isBuiltin
         } else if let id = displayId {
-            isBuiltin = CGDisplayIsBuiltin(id) != 0
+            isBuiltin = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(id))
         } else {
             isBuiltin = false
         }
@@ -71,8 +71,8 @@ enum SystemDisplayLabelFormatter {
            info.width > 0, info.height > 0 {
             return info.subtitle
         }
-        let isBuiltin = displayId.map { CGDisplayIsBuiltin($0) != 0 } ?? false
-        let isMain = displayId.map { CGDisplayIsMain($0) != 0 } ?? false
+        let isBuiltin = displayId.map { DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin($0)) } ?? false
+        let isMain = displayId.map { DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsMain($0)) } ?? false
         let role = isBuiltin ? "内置" : (isMain ? "主屏" : "外接")
         let w = max(1, Int(round(fallbackPointSize.width)))
         let h = max(1, Int(round(fallbackPointSize.height)))
@@ -174,7 +174,7 @@ final class DisplayIdentifierOverlay {
             if let info = matchedInfo {
                 isBuiltin = info.isBuiltin
             } else if let id = displayId {
-                isBuiltin = CGDisplayIsBuiltin(id) != 0
+                isBuiltin = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(id))
             } else {
                 isBuiltin = false
             }

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // 零依赖 macOS Core 单元测试（兼容仅装 CommandLineTools 的环境，无需 Xcode/XCTest）
@@ -1062,6 +1063,119 @@ runTest("防全黑自动恢复：内置屏临时缺席快照时凭 knownBuiltinI
         DisplayPowerPolicy.headlessRecoveryTargets(displays: desktopDisplays, trackedDisabledIds: [], knownBuiltinIds: []),
         [2]
     )
+}
+
+runTest("回归：WindowServer 无头摘除态 CoreGraphics boolean_t 返回 -1 与 DisplayID 复用安全防护") {
+    // 1. CoreGraphics 对无效或无头摘除态的 DisplayID 返回 0xFFFFFFFF（arm64 为 Int32(-1)，x86_64 为 UInt32.max）
+    try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(Int32(-1)), false)
+    try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(UInt32(0xffff_ffff)), false)
+    try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(Int32(0)), false)
+    try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(UInt32(0)), false)
+    try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(Int32(1)), true)
+    try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(UInt32(1)), true)
+
+    // 实机挑选一个当前不在线的未分配小 ID（如 97..127）验证 CoreGraphics 返回 -1 时绝不误判为 true
+    var onlineCount: UInt32 = 0
+    _ = CGGetOnlineDisplayList(0, nil, &onlineCount)
+    var onlineIds = [CGDirectDisplayID](repeating: 0, count: Int(max(onlineCount, 1)))
+    if onlineCount > 0 {
+        _ = CGGetOnlineDisplayList(onlineCount, &onlineIds, &onlineCount)
+    }
+    let liveSet = Set(onlineIds.prefix(Int(onlineCount)))
+    if let unallocatedId = (CGDirectDisplayID(97)...CGDirectDisplayID(127)).first(where: { !liveSet.contains($0) }) {
+        try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(unallocatedId)), false)
+        try expectEqual(DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(unallocatedId)), false)
+    }
+
+    // 2. 复现真实故障现场（midisplay.log）：
+    // 拔掉唯一外接物理屏 id=2 后，WindowServer 切入虚拟占位屏 id=10(0x756e6b6e/0x76697274)，
+    // 并把此前软关闭的内置屏 id=1 从活跃表摘除（CGDisplayIsBuiltin/Active/Online 全返回 -1，vendor/model 返回 0xffffffff）。
+    var knownBuiltin: Set<CGDirectDisplayID> = [1]
+    let isActive1 = DisplayPowerPolicy.isCGBooleanTrue(-1)
+    let isOnline1 = DisplayPowerPolicy.isCGBooleanTrue(-1)
+    let isBuiltin1 = DisplayPowerPolicy.resolveBuiltinIdentity(
+        id: 1,
+        rawCGBuiltin: -1,
+        isOnline: isOnline1,
+        isActive: isActive1,
+        knownBuiltinIds: &knownBuiltin
+    )
+    let cleanEdid1 = DisplayPowerPolicy.sanitizeVendorAndModel(
+        rawCGBuiltin: -1,
+        rawCGActive: -1,
+        vendorId: 0xffff_ffff,
+        modelId: 0xffff_ffff
+    )
+    try expectEqual(isBuiltin1, true)
+    try expectEqual(isActive1, false)
+    try expectEqual(isOnline1, false)
+    try expectEqual(cleanEdid1.vendorId, 0)
+    try expectEqual(cleanEdid1.modelId, 0)
+
+    let detachedBuiltin = SystemDisplayInfo(
+        id: 1,
+        name: "内置显示器",
+        isBuiltin: isBuiltin1,
+        isActive: isActive1,
+        isOnline: isOnline1,
+        isMain: false,
+        width: 0,
+        height: 0,
+        vendorId: cleanEdid1.vendorId,
+        modelId: cleanEdid1.modelId
+    )
+    let headlessPlaceholder = SystemDisplayInfo(
+        id: 10,
+        name: "Headless Placeholder",
+        isBuiltin: false,
+        isActive: true,
+        isOnline: true,
+        isMain: true,
+        width: 1920,
+        height: 1080,
+        isVirtual: true,
+        vendorId: 0x756e6b6e,
+        modelId: 0x76697274
+    )
+    try expectEqual(
+        DisplayPowerPolicy.shouldAutoRecoverHeadless(
+            displays: [detachedBuiltin, headlessPlaceholder],
+            isTopologyRebuildBusy: false,
+            isClamshellClosed: false,
+            knownBuiltinIds: knownBuiltin
+        ),
+        true
+    )
+    try expectEqual(
+        DisplayPowerPolicy.headlessRecoveryTargets(
+            displays: [detachedBuiltin, headlessPlaceholder],
+            trackedDisabledIds: [],
+            knownBuiltinIds: knownBuiltin
+        ),
+        [1]
+    )
+
+    // 3. 已拔出的非内置外接屏（id=5, rawCGBuiltin = -1）绝不误判为内置屏、绝不污染 knownBuiltinIds
+    let isBuiltin5 = DisplayPowerPolicy.resolveBuiltinIdentity(
+        id: 5,
+        rawCGBuiltin: -1,
+        isOnline: false,
+        isActive: false,
+        knownBuiltinIds: &knownBuiltin
+    )
+    try expectEqual(isBuiltin5, false)
+    try expectEqual(knownBuiltin, [1])
+
+    // 4. DisplayID 复用防护：若外接屏复用了旧内置屏 ID（rawCGBuiltin == 0, isOnline == true），必须按实时外接屏处理并剔除过期缓存
+    let reusedByExternal = DisplayPowerPolicy.resolveBuiltinIdentity(
+        id: 1,
+        rawCGBuiltin: 0,
+        isOnline: true,
+        isActive: true,
+        knownBuiltinIds: &knownBuiltin
+    )
+    try expectEqual(reusedByExternal, false)
+    try expectEqual(knownBuiltin.contains(1), false)
 }
 
 runTest("防全黑关闭护栏 canDisable：仅剩 1 台活跃物理屏 + 虚拟屏/AirPlay 时禁止关闭物理屏，双物理屏时允许关闭") {
