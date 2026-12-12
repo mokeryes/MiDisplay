@@ -33,7 +33,10 @@ final class VolumeKeyInterceptor {
     @discardableResult
     func start() -> Bool {
         if eventTap != nil { return true }
-        guard Self.isAccessibilityTrusted(prompt: false) else { return false }
+        guard Self.isAccessibilityTrusted(prompt: false) else {
+            AppLogger.shared.debug("媒体键事件拦截启动跳过：未授予辅助功能权限", category: .hotkey)
+            return false
+        }
 
         let mask = CGEventMask(1) << Self.nxSysDefinedType
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
@@ -50,6 +53,7 @@ final class VolumeKeyInterceptor {
             callback: callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
+            AppLogger.shared.error("媒体键事件拦截启动失败：CGEvent.tapCreate 返回 nil", category: .hotkey)
             return false
         }
 
@@ -58,10 +62,12 @@ final class VolumeKeyInterceptor {
         CGEvent.tapEnable(tap: tap, enable: true)
         eventTap = tap
         runLoopSource = source
+        AppLogger.shared.info("媒体键事件拦截已启动（CGEventTap）", category: .hotkey)
         return true
     }
 
     func stop() {
+        let wasRunning = (eventTap != nil || runLoopSource != nil)
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
@@ -72,6 +78,9 @@ final class VolumeKeyInterceptor {
             eventTap = nil
         }
         policy.reset()
+        if wasRunning {
+            AppLogger.shared.info("媒体键事件拦截已停止", category: .hotkey)
+        }
     }
 
     deinit {
@@ -80,6 +89,8 @@ final class VolumeKeyInterceptor {
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
+            AppLogger.shared.warning("CGEventTap 被系统禁用（reason=\(reason)），自动重新启用", category: .hotkey)
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }

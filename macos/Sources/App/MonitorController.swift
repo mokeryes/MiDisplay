@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import os
 
 /// 单台显示器控制器：
 /// - 独立管理蓝牙（BLE）与无线 ADB 两条通道，互不互斥
@@ -77,8 +76,6 @@ final class MonitorController: ObservableObject, Identifiable {
         case adb(mode: String)
     }
     private var activeHpdLeaseTransport: HpdLeaseTransport?
-
-    private let volumeLog = Logger(subsystem: "com.midisplay.app", category: "volume")
 
     init(profile: MonitorProfile, bleManager: BleManager) {
         self.id = profile.id
@@ -265,11 +262,11 @@ final class MonitorController: ObservableObject, Identifiable {
             backend: .adb(address: address),
             workerQueue: DispatchQueue(label: "midisplay.volume.adb.\(id.uuidString)", qos: .userInitiated)
         )
-        queue.onDispatch = { [volumeLog, name = profile.displayName] target in
-            volumeLog.info("[\(name, privacy: .public)] ADB 下发目标音量 → \(target, privacy: .public)")
+        queue.onDispatch = { [name = profile.displayName] target in
+            AppLogger.shared.debug("[\(name)] ADB 下发目标音量 -> \(target)", category: .adb)
         }
-        queue.onFallback = { [volumeLog, name = profile.displayName] target, actual in
-            volumeLog.info("[\(name, privacy: .public)] ADB 直写未生效（当前 \(actual, privacy: .public)），回退 keyevent → \(target, privacy: .public)")
+        queue.onFallback = { [name = profile.displayName] target, actual in
+            AppLogger.shared.info("[\(name)] ADB 直写未生效（当前 \(actual)），回退 keyevent -> \(target)", category: .adb)
         }
         queue.onSettled = { [weak self] correctedValue in
             MainActor.assumeIsolated {
@@ -330,6 +327,12 @@ final class MonitorController: ObservableObject, Identifiable {
             failedPrimary: failedPrimary
         )
         if selection != previous {
+            if selection.primary != previous.primary {
+                AppLogger.shared.info(
+                    "[\(profile.displayName)] 活跃传输通道变更: \(previous.primary?.displayName ?? "无") -> \(selection.primary?.displayName ?? "无")",
+                    category: .app
+                )
+            }
             if selection.primary == nil && previous.primary != nil {
                 backlightDebounceItem?.cancel()
                 backlightDebounceItem = nil
@@ -339,6 +342,7 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 
     private func markPrimaryFailed(_ kind: TransportKind) {
+        AppLogger.shared.warning("[\(profile.displayName)] 主通道 \(kind.displayName) 指令失败，尝试故障转移", category: kind == .bluetooth ? .ble : .adb)
         switch kind {
         case .bluetooth:
             bluetoothHealth.online = false
@@ -351,6 +355,7 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 
     func handleBleStatus(_ status: BleStatus, latencyMs: Int?) {
+        let previousStatus = bluetoothStatus
         bluetoothStatus = status
         if status != .ready {
             bluetoothError = nil
@@ -360,6 +365,16 @@ final class MonitorController: ObservableObject, Identifiable {
         bluetoothHealth.online = (status == .ready)
         bluetoothHealth.latencyMs = (status == .ready) ? (latencyMs ?? bluetoothHealth.latencyMs) : nil
         bluetoothHealth.detail = status.label
+
+        if status != previousStatus {
+            if status == .authFailed {
+                let devId = profile.bluetooth.deviceId.map { Config.formatDeviceId($0) } ?? "未绑定"
+                AppLogger.shared.warning("[\(profile.displayName)] 蓝牙鉴权失败（deviceId=\(devId)，凭证已脱敏）", category: .ble)
+            } else {
+                let latencySuffix = latencyMs.map { " (\($0)ms)" } ?? ""
+                AppLogger.shared.info("[\(profile.displayName)] 蓝牙状态变更: \(previousStatus.label) -> \(status.label)\(latencySuffix)", category: .ble)
+            }
+        }
 
         if status == .ready {
             if bleVolumeQueue == nil {
@@ -489,6 +504,9 @@ final class MonitorController: ObservableObject, Identifiable {
         default:
             bluetoothError = "蓝牙指令失败（\(commandName.rawValue)）"
         }
+        if let errText = bluetoothError {
+            AppLogger.shared.warning("[\(profile.displayName)] 蓝牙指令 \(commandName.rawValue) 异常: \(response?.err ?? "no_response") (\(errText))", category: .ble)
+        }
     }
 
     private func refreshBleState(after commandError: String? = nil) {
@@ -559,9 +577,13 @@ final class MonitorController: ObservableObject, Identifiable {
             guard adbFound else {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionVersion == version else { return }
+                    let wasMissing = self.adbMissing
                     self.adbMissing = true
                     self.adbHealth.online = false
                     self.adbHealth.latencyMs = nil
+                    if !wasMissing {
+                        AppLogger.shared.error("[\(self.profile.displayName)] 未找到 adb 可执行文件，ADB 通道不可用", category: .adb)
+                    }
                     self.recomputeRouting()
                 }
                 return
@@ -569,11 +591,21 @@ final class MonitorController: ObservableObject, Identifiable {
             let probe = Adb.probeDetailed(address: address)
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
+                let wasOnline = self.adbHealth.online
+                let wasNeedsLN = self.adbNeedsLocalNetwork
                 self.adbMissing = false
                 self.adbHealth.online = probe.online
                 self.adbHealth.latencyMs = probe.latencyMs
                 self.adbError = probe.errorDetail
                 self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                if wasOnline != probe.online || wasNeedsLN != probe.needsLocalNetworkPermission {
+                    let detail = probe.errorDetail.map { ", detail=\($0)" } ?? ""
+                    let latency = probe.latencyMs.map { ", \($0)ms" } ?? ""
+                    AppLogger.shared.info(
+                        "[\(self.profile.displayName)] ADB 探测状态变更: \(wasOnline ? "在线" : "离线") -> \(probe.online ? "在线" : "离线") (\(address)\(latency)\(detail))",
+                        category: .adb
+                    )
+                }
                 self.recomputeRouting()
             }
         }
@@ -590,9 +622,13 @@ final class MonitorController: ObservableObject, Identifiable {
             guard adbFound else {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionVersion == version else { return }
+                    let wasMissing = self.adbMissing
                     self.adbMissing = true
                     self.adbHealth.online = false
                     self.adbHealth.latencyMs = nil
+                    if !wasMissing {
+                        AppLogger.shared.error("[\(self.profile.displayName)] 未找到 adb 可执行文件，ADB 同步跳过", category: .adb)
+                    }
                     self.recomputeRouting()
                 }
                 return
@@ -627,11 +663,21 @@ final class MonitorController: ObservableObject, Identifiable {
 
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
+                let wasOnline = self.adbHealth.online
+                let wasNeedsLN = self.adbNeedsLocalNetwork
                 self.adbMissing = false
                 self.adbHealth.online = probe.online
                 self.adbHealth.latencyMs = probe.latencyMs
                 self.adbError = probe.errorDetail
                 self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                if wasOnline != probe.online || wasNeedsLN != probe.needsLocalNetworkPermission {
+                    let detail = probe.errorDetail.map { ", detail=\($0)" } ?? ""
+                    let latency = probe.latencyMs.map { ", \($0)ms" } ?? ""
+                    AppLogger.shared.info(
+                        "[\(self.profile.displayName)] ADB 状态变更: \(wasOnline ? "在线" : "离线") -> \(probe.online ? "在线" : "离线") (\(address)\(latency)\(detail))",
+                        category: .adb
+                    )
+                }
                 self.recomputeRouting()
 
                 guard probe.online else { return }
@@ -694,17 +740,30 @@ final class MonitorController: ObservableObject, Identifiable {
         brightnessStateMachine.reset()
         blankedDisplayId = nil
         DisplayBlankingTransfer.restoreAll()
-        guard let primary = selection.primary else { return }
+        let sourceLabel = SourceItem.all.first(where: { $0.id == sourceId })?.name ?? "#\(sourceId)"
+        guard let primary = selection.primary else {
+            AppLogger.shared.warning("[\(profile.displayName)] 切源失败：当前无在线通道（target=\(sourceLabel)）", category: .input)
+            return
+        }
+        AppLogger.shared.info("[\(profile.displayName)] 请求切换信号源 -> \(sourceLabel) (id=\(sourceId), via=\(primary.displayName))", category: .input)
         switch primary {
         case .bluetooth:
             sendBle(.source(sourceId)) { [weak self] response in
                 guard let self else { return }
-                if response != nil {
+                if let response {
+                    if response.ok {
+                        AppLogger.shared.info("[\(self.profile.displayName)] BLE 切源成功 -> \(sourceLabel) (id=\(response.source ?? sourceId))", category: .input)
+                    } else {
+                        AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))", category: .input)
+                    }
                     let sourceError = self.bluetoothError
                     self.refreshBleState(after: sourceError)
                 } else if self.adbHealth.online {
+                    AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源无应答，自动回退无线 ADB -> \(sourceLabel)", category: .input)
                     self.markPrimaryFailed(.bluetooth)
                     self.switchSourceViaAdb(sourceId, allowBleFallback: false)
+                } else {
+                    AppLogger.shared.error("[\(self.profile.displayName)] BLE 切源无应答且无在线备用通道 -> \(sourceLabel)", category: .input)
                 }
             }
         case .adb:
@@ -715,11 +774,13 @@ final class MonitorController: ObservableObject, Identifiable {
     private func switchSourceViaAdb(_ sourceId: Int, allowBleFallback: Bool) {
         guard let address = profile.adb.normalizedAddress else { return }
         let version = connectionVersion
+        let sourceLabel = SourceItem.all.first(where: { $0.id == sourceId })?.name ?? "#\(sourceId)"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let probe = Adb.probe(address: address)
             guard probe.online else {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionVersion == version else { return }
+                    AppLogger.shared.warning("[\(self.profile.displayName)] ADB 切源探测离线 (\(address)) -> \(sourceLabel), allowBleFallback=\(allowBleFallback)", category: .input)
                     self.markPrimaryFailed(.adb)
                     if allowBleFallback && self.bluetoothHealth.online {
                         self.switchSource(sourceId)
@@ -750,6 +811,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     self.localDimming = updatedDimming
                 }
                 self.recomputeRouting()
+                AppLogger.shared.info("[\(self.profile.displayName)] ADB 切源完成 -> \(sourceLabel) (confirmedId=\(updatedSource))", category: .input)
             }
         }
     }
@@ -1706,18 +1768,22 @@ final class MonitorController: ObservableObject, Identifiable {
                     bluetoothError = nil
                 }
                 currentSource = response?.source ?? sourceId
+                AppLogger.shared.info("[\(profile.displayName)] 拓扑重建 BLE 切源成功 (id=\(currentSource ?? sourceId))", category: .input)
                 return true
             }
+            AppLogger.shared.warning("[\(profile.displayName)] 拓扑重建 BLE 切源失败 (err=\(response?.err ?? "no_response"))，尝试 ADB 回退", category: .input)
         }
 
         // 仅当蓝牙未在线或蓝牙返回失败时，回退无线 ADB 切源
         if profile.hasAdb, let address = profile.adb.normalizedAddress {
             if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
                 currentSource = sourceId
+                AppLogger.shared.info("[\(profile.displayName)] 拓扑重建 ADB 切源成功 (id=\(sourceId))", category: .input)
                 return true
             }
         }
 
+        AppLogger.shared.error("[\(profile.displayName)] 拓扑重建切源失败（双通道均不可用，id=\(sourceId)）", category: .input)
         return false
     }
 

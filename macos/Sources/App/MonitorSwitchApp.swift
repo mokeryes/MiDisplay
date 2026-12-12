@@ -37,14 +37,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.appState = state
         self.menuBarController = MenuBarController(state: state)
 
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? UpdateChecker.currentAppVersion
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "unknown"
+        #endif
+        let displaySnapshot = state.displayManager.diagnosticSnapshotSummary(displays: state.systemDisplays)
+        AppLogger.shared.info(
+            "=== MiDisplay 启动 === version=\(version) (\(build)) macOS=\(osVersion) arch=\(arch) debug=\(state.debugLoggingEnabled) \(displaySnapshot)",
+            category: .app
+        )
+
         state.applyDockPolicy()
         installStandardMenus()
         installTerminationSignalHandlers()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AppLogger.shared.info("应用即将退出，开始恢复软关闭屏幕与色彩曲线", category: .app)
         // 软关闭的屏幕只有本应用能重新打开：退出前必须全部恢复，否则用户只能注销重登
         appState?.restoreSystemDisplaysBeforeExit()
+        AppLogger.shared.info("=== MiDisplay 退出完成 ===", category: .app)
+        AppLogger.shared.flush()
     }
 
     /// SIGTERM / SIGINT（如 install.sh 的 pkill、注销）默认直接杀进程、不走 applicationWillTerminate，
