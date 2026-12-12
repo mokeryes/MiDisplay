@@ -2,26 +2,70 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.h>
 
-// 面板配色。WinUI 控件自身的配色跟随系统主题；这里只负责面板/卡片等自绘部分。
+// Liquid Glass 光学色彩令牌（对标根目录 DESIGN.md 与 macOS DesignSystem.swift）。
+// 彻底禁用 #0071E3 / #007AFF 系统蓝与纯黑 #000000，并完整保留旧字段以兼容现有调用方。
 struct UiPalette
 {
-    winrt::Windows::UI::Color PanelBackground;
-    winrt::Windows::UI::Color PanelBorder;
-    winrt::Windows::UI::Color Divider;
-    winrt::Windows::UI::Color PrimaryText;
-    winrt::Windows::UI::Color SecondaryText;
-    winrt::Windows::UI::Color CardBackground;
-    winrt::Windows::UI::Color CardBorder;
-    winrt::Windows::UI::Color Accent;
-    winrt::Windows::UI::Color AccentFill;
-    winrt::Windows::UI::Color Online;
-    winrt::Windows::UI::Color Offline;
-    winrt::Windows::UI::Color Unknown;
+    // 既有向后兼容字段（供 MainWindow / SettingsWindow 现有逻辑直接使用）
+    winrt::Windows::UI::Color PanelBackground{};
+    winrt::Windows::UI::Color PanelBorder{};
+    winrt::Windows::UI::Color Divider{};
+    winrt::Windows::UI::Color PrimaryText{};
+    winrt::Windows::UI::Color SecondaryText{};
+    winrt::Windows::UI::Color CardBackground{};
+    winrt::Windows::UI::Color CardBorder{};
+    winrt::Windows::UI::Color Accent{};
+    winrt::Windows::UI::Color AccentFill{};
+    winrt::Windows::UI::Color Online{};
+    winrt::Windows::UI::Color Offline{};
+    winrt::Windows::UI::Color Unknown{};
+
+    // 主题上下文标记
+    bool IsDark{ false };
+    bool HighContrast{ false };
+
+    // Level 0 · Air 微光画布色阶（ΔL 极轻，避免纯白与死灰）
+    winrt::Windows::UI::Color AirBase{};
+    winrt::Windows::UI::Color AirIce{};
+    winrt::Windows::UI::Color AirSilver{};
+    winrt::Windows::UI::Color AirMint{};
+
+    // Level 1 · Content 卡片与同心内嵌区块（内容层绝不模糊成玻璃）
+    winrt::Windows::UI::Color Surface{};
+    winrt::Windows::UI::Color Tile{};
+    winrt::Windows::UI::Color TileHover{};
+
+    // 文字与墨黑主色（Ink / Titanium 体系）
+    winrt::Windows::UI::Color Ink{};
+    winrt::Windows::UI::Color Titanium{};
+    winrt::Windows::UI::Color Titanium2{};
+    winrt::Windows::UI::Color InkCapsuleFill{};
+    winrt::Windows::UI::Color InkCapsuleText{};
+
+    // 细分割线、顶部受光 Rim Light 与柔和阴影
+    winrt::Windows::UI::Color Hairline{};
+    winrt::Windows::UI::Color RimTop{};
+    winrt::Windows::UI::Color RimBottom{};
+    winrt::Windows::UI::Color CardShadow{};
+
+    // 语义信号色（严格 ≤ 2% 面积：Jade 仅用于在线/健康信号，Ember 仅用于告警/删除）
+    winrt::Windows::UI::Color Jade{};
+    winrt::Windows::UI::Color JadeWash{};
+    winrt::Windows::UI::Color Ember{};
+    winrt::Windows::UI::Color EmberWash{};
+
+    // Level 2 · 悬浮光学玻璃层（顶部圆钮、分段胶囊、HUD 胶囊）
+    winrt::Windows::UI::Color GlassFill{};
+    winrt::Windows::UI::Color GlassHover{};
+    winrt::Windows::UI::Color GlassBorder{};
+    winrt::Windows::UI::Color GlassOuterStroke{};
 };
 
 namespace Ui
@@ -34,6 +78,13 @@ namespace Ui
     inline winrt::Windows::UI::Color Rgba(uint8_t alpha, uint8_t red, uint8_t green, uint8_t blue)
     {
         return winrt::Windows::UI::Color{ alpha, red, green, blue };
+    }
+
+    inline winrt::Windows::UI::Color WithAlpha(winrt::Windows::UI::Color const& color, double opacity)
+    {
+        double clamped = std::clamp(opacity, 0.0, 1.0);
+        uint8_t alpha = static_cast<uint8_t>(std::lround(clamped * 255.0));
+        return winrt::Windows::UI::Color{ alpha, color.R, color.G, color.B };
     }
 
     inline winrt::Microsoft::UI::Xaml::Media::SolidColorBrush Brush(winrt::Windows::UI::Color const& color)
@@ -53,43 +104,135 @@ namespace Ui
         return light != 0;
     }
 
-    // DESIGN.md concentric geometry tokens (dip)
-    inline constexpr double kCardRadius = 24.0;
+    inline bool SystemHighContrast()
+    {
+        HIGHCONTRASTW hc{};
+        hc.cbSize = sizeof(hc);
+        if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE)
+        {
+            return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+        }
+        return false;
+    }
+
+    // DESIGN.md 同心圆角几何令牌（DIP）：内圆角 = 外圆角 - 内边距
+    inline constexpr double kCardRadius = 26.0;
+    inline constexpr double kHeroCardRadius = 28.0;
+    inline constexpr double kCardPadding = 14.0;
+    inline constexpr double kHeroCardPadding = 20.0;
     inline constexpr double kTileRadius = 12.0;
-    inline constexpr double kCapsuleRadius = 16.0;
+    inline constexpr double kInnerTileRadius = 12.0;      // 26 - 14
+    inline constexpr double kLargeInnerTileRadius = 16.0; // 26 - 10 / 28 - 12
+    inline constexpr double kIconWellRadius = 9.0;
+    inline constexpr double kCapsuleRadius = 19.0;        // 38 DIP 胶囊半高
+
+    inline constexpr double ConcentricRadius(double outer, double inset) noexcept
+    {
+        return (outer - inset) > 6.0 ? (outer - inset) : 6.0;
+    }
+
+    inline UiPalette Palette(bool dark, bool highContrast)
+    {
+        UiPalette p{};
+        p.IsDark = dark;
+        p.HighContrast = highContrast;
+
+        if (!dark)
+        {
+            // Level 0 · Air 微光层
+            p.AirBase = Rgb(0xF3, 0xF4, 0xF6);
+            p.AirIce = Rgb(0xE4, 0xEC, 0xF4);
+            p.AirSilver = Rgb(0xF1, 0xEE, 0xEA);
+            p.AirMint = Rgb(0xE3, 0xF0, 0xEA);
+
+            // Level 1 · Content 层
+            p.Surface = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.96 : 0.90);
+            p.Tile = Rgb(0xF4, 0xF4, 0xF6);
+            p.TileHover = Rgb(0xEC, 0xEE, 0xF2);
+
+            // 文字与墨黑主色（禁用 #000000 与蓝色）
+            p.Ink = Rgb(0x11, 0x11, 0x14);
+            p.Titanium = Rgb(0x63, 0x63, 0x6A);
+            p.Titanium2 = Rgb(0x9C, 0x9C, 0xA3);
+            p.InkCapsuleFill = WithAlpha(p.Ink, highContrast ? 0.98 : 0.92);
+            p.InkCapsuleText = Rgb(0xFF, 0xFF, 0xFF);
+
+            // Rim Light 与分割线
+            p.Hairline = WithAlpha(p.Ink, highContrast ? 0.22 : 0.07);
+            p.RimTop = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), 0.90);
+            p.RimBottom = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), 0.20);
+            p.CardShadow = WithAlpha(Rgb(0x00, 0x00, 0x00), 0.05);
+
+            // 语义色
+            p.Jade = Rgb(0x1A, 0x9E, 0x6F);
+            p.JadeWash = WithAlpha(p.Jade, 0.11);
+            p.Ember = Rgb(0xD9, 0x48, 0x0F);
+            p.EmberWash = WithAlpha(p.Ember, 0.10);
+
+            // Level 2 · 悬浮玻璃层
+            p.GlassFill = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.92 : 0.76);
+            p.GlassHover = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.98 : 0.90);
+            p.GlassBorder = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 1.00 : 0.90);
+            p.GlassOuterStroke = WithAlpha(p.Ink, highContrast ? 0.20 : 0.06);
+        }
+        else
+        {
+            // Level 0 · Air 微光层（深色曜石）
+            p.AirBase = Rgb(0x11, 0x12, 0x15);
+            p.AirIce = Rgb(0x17, 0x20, 0x2B);
+            p.AirSilver = Rgb(0x1B, 0x19, 0x17);
+            p.AirMint = Rgb(0x12, 0x1F, 0x1B);
+
+            // Level 1 · Content 层
+            p.Surface = WithAlpha(Rgb(0x1C, 0x1D, 0x22), highContrast ? 0.98 : 0.92);
+            p.Tile = Rgb(0x26, 0x28, 0x2F);
+            p.TileHover = Rgb(0x2E, 0x30, 0x39);
+
+            // 文字与反相墨黑胶囊
+            p.Ink = Rgb(0xF4, 0xF4, 0xF7);
+            p.Titanium = Rgb(0x9C, 0x9C, 0xA5);
+            p.Titanium2 = Rgb(0x6E, 0x6E, 0x76);
+            p.InkCapsuleFill = WithAlpha(p.Ink, highContrast ? 0.98 : 0.95);
+            p.InkCapsuleText = Rgb(0x11, 0x11, 0x14);
+
+            // Rim Light 与分割线
+            p.Hairline = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.20 : 0.08);
+            p.RimTop = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.28 : 0.16);
+            p.RimBottom = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), 0.03);
+            p.CardShadow = WithAlpha(Rgb(0x00, 0x00, 0x00), 0.36);
+
+            // 语义色
+            p.Jade = Rgb(0x2C, 0xC2, 0x8B);
+            p.JadeWash = WithAlpha(p.Jade, 0.16);
+            p.Ember = Rgb(0xF2, 0x65, 0x38);
+            p.EmberWash = WithAlpha(p.Ember, 0.16);
+
+            // Level 2 · 悬浮玻璃层
+            p.GlassFill = WithAlpha(Rgb(0x23, 0x25, 0x2C), highContrast ? 0.95 : 0.84);
+            p.GlassHover = WithAlpha(Rgb(0x2E, 0x31, 0x3A), highContrast ? 0.98 : 0.92);
+            p.GlassBorder = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.28 : 0.14);
+            p.GlassOuterStroke = WithAlpha(Rgb(0x00, 0x00, 0x00), highContrast ? 0.50 : 0.35);
+        }
+
+        // 同步填充向后兼容字段
+        p.PanelBackground = p.AirBase;
+        p.PanelBorder = p.Hairline;
+        p.Divider = p.Hairline;
+        p.PrimaryText = p.Ink;
+        p.SecondaryText = p.Titanium;
+        p.CardBackground = p.Surface;
+        p.CardBorder = p.Hairline;
+        p.Accent = p.Ink;
+        p.AccentFill = p.Tile;
+        p.Online = p.Jade;
+        p.Offline = p.Ember;
+        p.Unknown = p.Titanium2;
+
+        return p;
+    }
 
     inline UiPalette Palette(bool dark)
     {
-        if (!dark)
-        {
-            return UiPalette{
-                Rgb(0xF3, 0xF4, 0xF6),        // PanelBackground (Air)
-                Rgba(0x12, 0x11, 0x11, 0x14), // PanelBorder (Hairline 7%)
-                Rgba(0x12, 0x11, 0x11, 0x14), // Divider (Hairline 7%)
-                Rgb(0x11, 0x11, 0x14),        // PrimaryText (Ink)
-                Rgb(0x63, 0x63, 0x6A),        // SecondaryText (Titanium)
-                Rgba(0xE6, 0xFF, 0xFF, 0xFF), // CardBackground (Surface 90%)
-                Rgba(0x12, 0x11, 0x11, 0x14), // CardBorder (Hairline 7%)
-                Rgb(0x11, 0x11, 0x14),        // Accent (Ink — no blue)
-                Rgb(0xF4, 0xF4, 0xF6),        // AccentFill (Tile)
-                Rgb(0x1A, 0x9E, 0x6F),        // Online (Jade)
-                Rgb(0xD9, 0x48, 0x0F),        // Offline (Ember)
-                Rgb(0x9C, 0x9C, 0xA3),        // Unknown (Titanium-2)
-            };
-        }
-        return UiPalette{
-            Rgb(0x11, 0x12, 0x15),        // PanelBackground (Dark Air)
-            Rgba(0x1F, 0xFF, 0xFF, 0xFF), // PanelBorder (Dark Hairline)
-            Rgba(0x1A, 0xFF, 0xFF, 0xFF), // Divider (Dark Hairline)
-            Rgb(0xF4, 0xF4, 0xF7),        // PrimaryText (Dark Ink)
-            Rgb(0x9C, 0x9C, 0xA5),        // SecondaryText (Dark Titanium)
-            Rgba(0xE6, 0x1C, 0x1D, 0x22), // CardBackground (Dark Surface 90%)
-            Rgba(0x1F, 0xFF, 0xFF, 0xFF), // CardBorder (Dark Hairline)
-            Rgb(0xF4, 0xF4, 0xF7),        // Accent (Dark Ink — no blue)
-            Rgb(0x26, 0x28, 0x2F),        // AccentFill (Dark Tile)
-            Rgb(0x2C, 0xC2, 0x8B),        // Online (Dark Jade)
-            Rgb(0xF2, 0x65, 0x38),        // Offline (Dark Ember)
-            Rgb(0x6E, 0x6E, 0x76),        // Unknown (Dark Titanium-2)
-        };
+        return Palette(dark, SystemHighContrast());
     }
 }
