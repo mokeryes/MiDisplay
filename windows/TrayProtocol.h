@@ -28,6 +28,11 @@ namespace TrayProtocol
         SelectMonitor,
         DeviceChanged,
         SetCapture,
+        // 新增命令必须保持在 Exit 之前：TrayHost 以 `Refresh..Exit` 闭区间判断是否为 UI 命令
+        SetPictureMode,      // value: 0=标准 1=游戏 2=电影
+        SetLocalDimming,     // value: 0=关 1=低 2=中 3=高
+        SetSyncInputSwitch,  // value: 0/1
+        RepairBleAuth,       // 通过无线 ADB 一键修复 BLE 鉴权
         Exit
     };
 
@@ -63,6 +68,17 @@ namespace TrayProtocol
         wchar_t selectedName[40]{};
         wchar_t statusSummary[160]{};
         MonitorTabItem monitors[MaxMonitors]{};
+
+        // —— 画面模式 / 精密控光 / 同步切源 / BLE 鉴权修复（新增字段均带默认值，保持 POD 与旧 UI 兼容）——
+        int pictureMode{ -1 };          // -1=Unknown 0=标准 1=游戏 2=电影
+        int localDimming{ -1 };         // -1=Unknown 0=关 1=低 2=中 3=高
+        bool isHdr{ false };
+        bool syncInputSwitch{ false };
+        bool bleAuthFailed{ false };
+        bool canRepairBleViaAdb{ false };
+        bool bleRepairing{ false };
+        wchar_t pictureSummary[48]{};
+        wchar_t bleRepairMessage[96]{};
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);

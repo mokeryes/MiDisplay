@@ -12,7 +12,8 @@ struct ProcResult
 };
 
 // 与 macOS 版一一对应的 adb 封装（支持多显示器按指定 address 独立操作）：
-//   * 所有设备 I/O 串行执行（长指令不会与轮询交错）
+//   * 按显示器 address 分桶串行：同一显示器的 I/O 串行执行（长指令不会与轮询交错），
+//     不同显示器互不阻塞（离线显示器超时不影响在线显示器）
 //   * 每次调用都有超时，超时直接杀进程（adb 碰上网络抖动可能无限挂起）
 namespace Adb
 {
@@ -25,6 +26,11 @@ namespace Adb
 
     std::optional<std::wstring> Binary();
     void InvalidateBinary();
+
+    // 解析 `adb devices` 中状态为 device 且形如 IPv4:port 的规范化地址列表
+    std::vector<std::wstring> ConnectedDevices();
+    // kill-server + start-server
+    void RestartServer();
 
     ProcResult Run(std::wstring const& executable, std::vector<std::wstring> const& arguments, int timeoutMs);
 

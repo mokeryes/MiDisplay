@@ -62,6 +62,10 @@ namespace Config
     std::optional<bool> ShowMonitorVolumeOsd();
     bool SetShowMonitorVolumeOsd(bool show);
 
+    // 多屏同步切源（注册表 SyncInputSwitch REG_DWORD，默认 false）
+    bool SyncInputSwitch();
+    bool SetSyncInputSwitch(bool enabled);
+
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
 }

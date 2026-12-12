@@ -1708,6 +1708,11 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
     }
     Adb::Shell(serial, L"settings put secure accessibility_enabled 1", 5000);
 
+    // 顺带预置三个硬件直写 JAR，确保蓝牙配置完成即 100% 就位（缺失资源时静默跳过，不阻断配对）
+    Mtk::DeployJar(serial);
+    VolDirect::DeployJar(serial);
+    Mtk::DeployHpdJar(serial);
+
     // 3. 生成或复用合法配对 Token，通过广播写入并读取 8 位设备短 ID
     if (progress) progress(L"正在写入配对 Token 并读取设备短 ID…");
     std::string token = BleProtocol::Provisioner::TokenToProvision(
@@ -1719,7 +1724,8 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
         serial,
         L"am broadcast --include-stopped-packages "
         L"-n 'com.monitorswitch.ble/.MainActivity$TokenReceiver' "
-        L"-a com.monitorswitch.ble.ACTION_SET_TOKEN --es token_hex " + hexToken,
+        L"-a com.monitorswitch.ble.ACTION_SET_TOKEN --es token_hex " + hexToken +
+        L" --ez preserve_existing true",
         10000);
     auto parsed = BleProtocol::Provisioner::ParseBroadcastOutput(
         broadcastOut ? Util::WideToUtf8(*broadcastOut) : "");
@@ -1769,7 +1775,9 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
     }
 
     outcome.ok = true;
-    outcome.token = std::move(token);
+    // 新版 APK 返回 data="<deviceId>:<effectiveToken>"：复用显示器已有的随机 Token，
+    // 绝不覆盖同一局域网已配对的 Mac，避免把对方踢下线；旧版仅返回 deviceId，沿用本地生成/已有 Token
+    outcome.token = parsed.effectiveToken ? *parsed.effectiveToken : std::move(token);
     outcome.deviceId = parsed.deviceId.value_or("");
     return outcome;
 }
