@@ -167,6 +167,8 @@ final class AppState: ObservableObject {
     private var clamshellNotifier: io_object_t = 0
     private var headlessRecoveryTask: Task<Void, Never>?
     private var headlessRecoveryGeneration: Int = 0
+    private var headlessRecoveryCooldownUntil: Date?
+    private var headlessRecoveryCooldownSignature: String?
     private var lastDisplaySnapshotSummary: String = ""
     private var lastObservedClamshellClosed: Bool?
     private var topologyRebuildTask: Task<Void, Never>?
@@ -444,12 +446,24 @@ final class AppState: ObservableObject {
             headlessRecoveryGeneration &+= 1
             headlessRecoveryTask?.cancel()
             headlessRecoveryTask = nil
+            headlessRecoveryCooldownUntil = nil
+            headlessRecoveryCooldownSignature = nil
             return
         }
         guard headlessRecoveryTask == nil else { return }
 
+        let currentSnapshotSummary = displayManager.diagnosticSnapshotSummary(displays: systemDisplays)
+        if let cooldownUntil = headlessRecoveryCooldownUntil,
+           let cooldownSignature = headlessRecoveryCooldownSignature {
+            if Date() < cooldownUntil && currentSnapshotSummary == cooldownSignature {
+                return
+            }
+            headlessRecoveryCooldownUntil = nil
+            headlessRecoveryCooldownSignature = nil
+        }
+
         AppLogger.shared.warning(
-            "检测到无活跃物理外接屏，启动内置屏自动恢复调度: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
+            "检测到无活跃物理外接屏，启动内置屏自动恢复调度: \(currentSnapshotSummary)",
             category: .displayPower
         )
 
@@ -521,8 +535,12 @@ final class AppState: ObservableObject {
             }
 
             if let self {
+                let exhaustedSummary = self.displayManager.diagnosticSnapshotSummary(displays: self.systemDisplays)
+                self.lastDisplaySnapshotSummary = exhaustedSummary
+                self.headlessRecoveryCooldownUntil = Date().addingTimeInterval(60)
+                self.headlessRecoveryCooldownSignature = exhaustedSummary
                 AppLogger.shared.error(
-                    "防全黑自动恢复 5 轮退避后仍未生效: \(self.displayManager.diagnosticSnapshotSummary(displays: self.systemDisplays))",
+                    "防全黑自动恢复 5 轮退避后仍未生效，进入 60s 同拓扑熔断冷却: \(exhaustedSummary)",
                     category: .displayPower
                 )
             }
@@ -780,6 +798,8 @@ final class AppState: ObservableObject {
         workspaceWakeObservers = names.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.headlessRecoveryCooldownUntil = nil
+                    self?.headlessRecoveryCooldownSignature = nil
                     AppLogger.shared.info("收到系统唤醒事件: \(name.rawValue)", category: .displayPower)
                     self?.refreshSystemDisplays()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -794,6 +814,8 @@ final class AppState: ObservableObject {
         let closed = SystemDisplayManager.isClamshellClosed()
         if lastObservedClamshellClosed != closed {
             lastObservedClamshellClosed = closed
+            headlessRecoveryCooldownUntil = nil
+            headlessRecoveryCooldownSignature = nil
             AppLogger.shared.info("合盖状态翻转: AppleClamshellState=\(closed ? "closed" : "open")", category: .displayPower)
         }
     }

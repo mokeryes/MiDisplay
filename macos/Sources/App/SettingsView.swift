@@ -2699,7 +2699,7 @@ struct SettingsView: View {
                             Text("诊断与日志")
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(p.ink)
-                            Text("已记录 \(state.logSizeDescription) · 最多保留 10 MB（自动轮转脱敏）")
+                            Text("已记录 \(state.logSizeDescription) · 最多保留 \(AppLogger.formattedByteSize(AppLogger.defaultMaxTotalSizeBytes))（自动轮转脱敏）")
                                 .font(.system(size: 12).monospacedDigit())
                                 .foregroundStyle(p.titanium)
                         }

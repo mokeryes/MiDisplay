@@ -198,10 +198,15 @@ enum DisplayPowerPolicy {
             return (isVirtual: false, isAirPlay: false)
         }
         let isAirPlay = isAirPlayFlag
-        let isVirtual = isVirtualDeviceFlag
-            || isDfrFlag
+        let appleVendorId: UInt32 = 0x610
+        let hasRealThirdPartyEdid = vendorId != 0
+            && vendorId != unknownVendorFourCC
+            && vendorId != appleVendorId
+            && modelId != virtualModelFourCC
+        let isVirtual = isDfrFlag
             || vendorId == unknownVendorFourCC
             || modelId == virtualModelFourCC
+            || (isVirtualDeviceFlag && !hasRealThirdPartyEdid)
             || (!isAirPlay && !hasIODisplayLocation && vendorId == 0 && modelId == 0)
         return (isVirtual: isVirtual, isAirPlay: isAirPlay)
     }
@@ -663,8 +668,17 @@ final class SystemDisplayManager {
     private var cachedRotations: [CGDirectDisplayID: Int] = [:]
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
-    /// 记录本会话已观测到的内置显示器 ID，防止极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
-    private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = []
+    /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
+    private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
+        didSet {
+            guard knownBuiltinDisplayIds != oldValue else { return }
+            if knownBuiltinDisplayIds.isEmpty {
+                defaults.removeObject(forKey: Self.knownBuiltinIdsKey)
+            } else {
+                defaults.set(knownBuiltinDisplayIds.map { Int($0) }.sorted(), forKey: Self.knownBuiltinIdsKey)
+            }
+        }
+    }
     /// 记录被本应用软件关闭过的显示器 ID，避免某些系统版本关闭后不再返回该 ID 时无法再开启
     /// 同步落盘：应用崩溃或被强杀后，下次启动可据此把仍处于关闭状态的屏幕重新打开
     private var trackedDisabledIds: Set<CGDirectDisplayID> = [] {
@@ -679,9 +693,12 @@ final class SystemDisplayManager {
     }
     private let defaults: UserDefaults
     static let trackedDisabledKey = "MonitorSwitch.softDisabledDisplayIds"
+    static let knownBuiltinIdsKey = "MonitorSwitch.knownBuiltinDisplayIds"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        let persistedBuiltin = (defaults.array(forKey: Self.knownBuiltinIdsKey) as? [Int]) ?? []
+        knownBuiltinDisplayIds = Set(persistedBuiltin.compactMap { CGDirectDisplayID(exactly: $0) }.filter { $0 != 0 })
         let persisted = (defaults.array(forKey: Self.trackedDisabledKey) as? [Int]) ?? []
         trackedDisabledIds = Set(persisted.compactMap { CGDirectDisplayID(exactly: $0) }.filter { $0 != 0 })
         let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)

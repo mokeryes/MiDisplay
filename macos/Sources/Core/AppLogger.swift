@@ -46,6 +46,9 @@ final class AppLogger: @unchecked Sendable {
     static let subsystem = "com.midisplay.app"
     static let defaultMaxFileSizeBytes: UInt64 = 2 * 1024 * 1024
     static let defaultMaxBackupCount: Int = 4
+    static var defaultMaxTotalSizeBytes: UInt64 {
+        defaultMaxFileSizeBytes * UInt64(defaultMaxBackupCount + 1)
+    }
 
     let logDirectoryURL: URL
     let activeLogFileURL: URL
@@ -63,7 +66,7 @@ final class AppLogger: @unchecked Sendable {
     private let osLoggers: [AppLogCategory: os.Logger]
 
     private static let tokenRegex: NSRegularExpression? = {
-        let pattern = #"(?i)([a-z0-9_]*token["']?\s*[:=]\s*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;}\]\)&"']+))"#
+        let pattern = #"(?i)([a-z0-9_]*token["']?\s*[:=]\s*)(?:Optional\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;}\]\)&"']+))\s*\)|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;}\]\)&"']+))"#
         return try? NSRegularExpression(pattern: pattern, options: [])
     }()
 
@@ -125,13 +128,13 @@ final class AppLogger: @unchecked Sendable {
 
     // MARK: - 写入 API
 
-    func log(_ level: AppLogLevel, category: AppLogCategory, _ message: String) {
+    func log(_ level: AppLogLevel, category: AppLogCategory, _ message: @autoclosure () -> String) {
         if level == .debug && !isDebugEnabled {
             return
         }
 
         let timestamp = Date()
-        let sanitized = Self.sanitize(message)
+        let sanitized = Self.sanitize(message())
 
         if mirrorToOSLog, let osLogger = osLoggers[category] {
             osLogger.log(level: level.osLogType, "\(sanitized, privacy: .public)")
@@ -144,20 +147,20 @@ final class AppLogger: @unchecked Sendable {
         }
     }
 
-    func debug(_ message: String, category: AppLogCategory = .app) {
-        log(.debug, category: category, message)
+    func debug(_ message: @autoclosure () -> String, category: AppLogCategory = .app) {
+        log(.debug, category: category, message())
     }
 
-    func info(_ message: String, category: AppLogCategory = .app) {
-        log(.info, category: category, message)
+    func info(_ message: @autoclosure () -> String, category: AppLogCategory = .app) {
+        log(.info, category: category, message())
     }
 
-    func warning(_ message: String, category: AppLogCategory = .app) {
-        log(.warning, category: category, message)
+    func warning(_ message: @autoclosure () -> String, category: AppLogCategory = .app) {
+        log(.warning, category: category, message())
     }
 
-    func error(_ message: String, category: AppLogCategory = .app) {
-        log(.error, category: category, message)
+    func error(_ message: @autoclosure () -> String, category: AppLogCategory = .app) {
+        log(.error, category: category, message())
     }
 
     // MARK: - 隐私脱敏与格式化
@@ -180,12 +183,24 @@ final class AppLogger: @unchecked Sendable {
             guard prefixRange.location != NSNotFound else { continue }
             let prefix = nsMessage.substring(with: prefixRange)
 
-            let doubleQuotedRange = match.range(at: 2)
-            let singleQuotedRange = match.range(at: 3)
-            let bareRange = match.range(at: 4)
+            let optionalDoubleQuotedRange = match.range(at: 2)
+            let optionalSingleQuotedRange = match.range(at: 3)
+            let optionalBareRange = match.range(at: 4)
+            let doubleQuotedRange = match.range(at: 5)
+            let singleQuotedRange = match.range(at: 6)
+            let bareRange = match.range(at: 7)
 
             let replacement: String
-            if doubleQuotedRange.location != NSNotFound {
+            if optionalDoubleQuotedRange.location != NSNotFound {
+                let rawValue = nsMessage.substring(with: optionalDoubleQuotedRange)
+                replacement = "\(prefix)Optional(\"\(maskSecret(rawValue))\")"
+            } else if optionalSingleQuotedRange.location != NSNotFound {
+                let rawValue = nsMessage.substring(with: optionalSingleQuotedRange)
+                replacement = "\(prefix)Optional('\(maskSecret(rawValue))')"
+            } else if optionalBareRange.location != NSNotFound {
+                let rawValue = nsMessage.substring(with: optionalBareRange)
+                replacement = "\(prefix)Optional(\(maskSecret(rawValue)))"
+            } else if doubleQuotedRange.location != NSNotFound {
                 let rawValue = nsMessage.substring(with: doubleQuotedRange)
                 replacement = "\(prefix)\"\(maskSecret(rawValue))\""
             } else if singleQuotedRange.location != NSNotFound {

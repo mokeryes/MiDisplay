@@ -788,8 +788,8 @@ runTest("物理/虚拟显示器识别 classifyDisplayFlags：区分内置屏、�
     try expectEqual(virtModelFlags.isVirtual, true)
     try expectEqual(virtModelFlags.isAirPlay, false)
 
-    // 4. kCGDisplayIsVirtualDevice == true
-    let virtualDeviceFlags = DisplayPowerPolicy.classifyDisplayFlags(
+    // 4a. DisplayLink 等带真实第三方 EDID 的外接屏（即使 kCGDisplayIsVirtualDevice == true 仍为物理外接屏）
+    let displayLinkFlags = DisplayPowerPolicy.classifyDisplayFlags(
         isBuiltin: false,
         isVirtualDeviceFlag: true,
         isAirPlayFlag: false,
@@ -798,8 +798,34 @@ runTest("物理/虚拟显示器识别 classifyDisplayFlags：区分内置屏、�
         vendorId: 0x61a9,
         modelId: 0x27b2
     )
-    try expectEqual(virtualDeviceFlags.isVirtual, true)
-    try expectEqual(virtualDeviceFlags.isAirPlay, false)
+    try expectEqual(displayLinkFlags.isVirtual, false)
+    try expectEqual(displayLinkFlags.isAirPlay, false)
+
+    // 4b. 有线 Sidecar / Apple 虚拟屏（vendorId == 0x610 且 kCGDisplayIsVirtualDevice == true）
+    let appleVirtualFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x610,
+        modelId: 0x1234
+    )
+    try expectEqual(appleVirtualFlags.isVirtual, true)
+    try expectEqual(appleVirtualFlags.isAirPlay, false)
+
+    // 4c. BetterDisplay 无厂商虚拟屏（vendorId == 0, modelId == 0 且 kCGDisplayIsVirtualDevice == true）
+    let betterDisplayVirtualFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0,
+        modelId: 0
+    )
+    try expectEqual(betterDisplayVirtualFlags.isVirtual, true)
+    try expectEqual(betterDisplayVirtualFlags.isAirPlay, false)
 
     // 5. kCGDisplayIsAirPlay == true（无 IODisplayLocation 且 vendor/model 为 0 时不误标为 isVirtual）
     let airPlayFlags = DisplayPowerPolicy.classifyDisplayFlags(
@@ -853,6 +879,107 @@ runTest("物理/虚拟显示器识别 classifyDisplayFlags：区分内置屏、�
     try expectEqual(virtInfo.isPhysicalExternal, false)
     try expectEqual(airPlayInfo.isPhysical, false)
     try expectEqual(airPlayInfo.isPhysicalExternal, false)
+}
+
+runTest("DisplayLink 真实外接屏不误判为虚拟屏，允许关闭内屏且不误触自动恢复；有线 Sidecar 与 BetterDisplay 虚拟屏仍触发恢复") {
+    // 1. DisplayLink 真实外接屏（isVirtualDeviceFlag: true, 真实第三方 vendorId/modelId）
+    let dlFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x61a9,
+        modelId: 0x27b2
+    )
+    try expectEqual(dlFlags.isVirtual, false)
+    let displayLink = SystemDisplayInfo(
+        id: 20,
+        name: "DisplayLink Monitor",
+        isBuiltin: false,
+        isActive: true,
+        isOnline: true,
+        isMain: true,
+        width: 2560,
+        height: 1440,
+        isVirtual: dlFlags.isVirtual,
+        isAirPlay: dlFlags.isAirPlay,
+        vendorId: 0x61a9,
+        modelId: 0x27b2
+    )
+    try expectEqual(displayLink.isPhysicalExternal, true)
+
+    let builtinOn = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964)
+    let builtinOff = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: false, isOnline: false, isMain: false, width: 0, height: 0)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtinOn, displayLink]), true)
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: [builtinOff, displayLink], isTopologyRebuildBusy: false), false)
+
+    // 2. 有线 Sidecar / Apple 虚拟屏（vendorId == 0x610, isVirtualDeviceFlag == true）-> 仍判定为虚拟屏并触发恢复内屏
+    let sidecarFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: true,
+        vendorId: 0x610,
+        modelId: 0x1234
+    )
+    try expectEqual(sidecarFlags.isVirtual, true)
+    let wiredSidecar = SystemDisplayInfo(
+        id: 21,
+        name: "Wired Sidecar",
+        isBuiltin: false,
+        isActive: true,
+        isOnline: true,
+        isMain: true,
+        width: 2388,
+        height: 1668,
+        isVirtual: sidecarFlags.isVirtual,
+        isAirPlay: sidecarFlags.isAirPlay,
+        vendorId: 0x610,
+        modelId: 0x1234
+    )
+    try expectEqual(wiredSidecar.isPhysicalExternal, false)
+    try expectEqual(DisplayPowerPolicy.canDisable(displayId: 1, among: [builtinOn, wiredSidecar]), false)
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: [builtinOff, wiredSidecar], isTopologyRebuildBusy: false), true)
+
+    // 3. BetterDisplay 无厂商虚拟屏（vendorId == 0, modelId == 0, isVirtualDeviceFlag == true）-> 仍判定为虚拟屏
+    let bdFlags = DisplayPowerPolicy.classifyDisplayFlags(
+        isBuiltin: false,
+        isVirtualDeviceFlag: true,
+        isAirPlayFlag: false,
+        isDfrFlag: false,
+        hasIODisplayLocation: false,
+        vendorId: 0,
+        modelId: 0
+    )
+    try expectEqual(bdFlags.isVirtual, true)
+    let betterDisplay = SystemDisplayInfo(
+        id: 22,
+        name: "BetterDisplay Dummy",
+        isBuiltin: false,
+        isActive: true,
+        isOnline: true,
+        isMain: true,
+        width: 1920,
+        height: 1080,
+        isVirtual: bdFlags.isVirtual,
+        isAirPlay: bdFlags.isAirPlay,
+        vendorId: 0,
+        modelId: 0
+    )
+    try expectEqual(betterDisplay.isPhysicalExternal, false)
+    try expectEqual(DisplayPowerPolicy.shouldAutoRecoverHeadless(displays: [builtinOff, betterDisplay], isTopologyRebuildBusy: false), true)
+}
+
+runTest("SystemDisplayManager 启动时加载持久化的 knownBuiltinDisplayIds") {
+    let suite = "com.midisplay.tests.knownBuiltin.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    defaults.set([0, 1, 7], forKey: SystemDisplayManager.knownBuiltinIdsKey)
+    let manager = SystemDisplayManager(defaults: defaults)
+    try expectEqual(manager.knownBuiltinDisplayIds, [1, 7])
 }
 
 runTest("防全黑自动恢复：无物理外接屏但存在 WindowServer 虚拟占位屏活跃时仍必须恢复内置屏") {
