@@ -123,17 +123,24 @@
     <ClInclude Include="VolumeSyncQueue.h" />
     <ClInclude Include="VolumeHud.h" />
     <ClInclude Include="Adb.h" />
+    <ClInclude Include="AppLogger.h" />
     <ClInclude Include="AppState.h" />
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
+    <ClInclude Include="BrightnessScreenOff.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="Device.h" />
+    <ClInclude Include="GlobalHotkeys.h" />
+    <ClInclude Include="HotkeyConfig.h" />
     <ClInclude Include="LanScanner.h" />
     <ClInclude Include="Log.h" />
+    <ClInclude Include="ScreenIpBinding.h" />
+    <ClInclude Include="SystemDisplay.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="TrayProtocol.h" />
     <ClInclude Include="UiTheme.h" />
+    <ClInclude Include="Updater.h" />
     <ClInclude Include="Util.h" />
   </ItemGroup>
 
@@ -156,12 +163,24 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="Adb.cpp" />
+    <ClCompile Include="AppLogger.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="AppState.cpp" />
     <ClCompile Include="BleClient.cpp" />
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Crash.cpp" />
     <ClCompile Include="Device.cpp" />
+    <ClCompile Include="GlobalHotkeys.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="SystemDisplay.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="TrayIcon.cpp" />
+    <ClCompile Include="Updater.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
 
   <ItemGroup>

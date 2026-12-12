@@ -134,12 +134,18 @@ void TrayIcon::Remove()
     }
 }
 
-void TrayIcon::SetVisualState(TrayVisualState state, std::wstring const& tooltip)
+void TrayIcon::SetVisualState(TrayVisualState state, std::wstring const& tooltip, bool isPortrait)
 {
-    if (m_installed && m_state == state && m_tooltip == tooltip) return;
+    if (m_installed && m_state == state && m_tooltip == tooltip && m_isPortrait == isPortrait) return;
     m_state = state;
     m_tooltip = tooltip;
+    m_isPortrait = isPortrait;
     UpdateIcon();
+}
+
+void TrayIcon::SetContextMenuHandler(std::function<void()> onContextMenu)
+{
+    m_onContextMenu = std::move(onContextMenu);
 }
 
 bool TrayIcon::GetIconRect(HWND window, RECT& rect)
@@ -217,72 +223,112 @@ HICON TrayIcon::RenderIcon() const
 
     int size = std::max(32, GetSystemMetrics(SM_CXSMICON) * 2);
     size = std::min(size, 64);
-    const float s = static_cast<float>(size);
+    // 几何坐标与 macOS MenuBarIcon.swift 一致：18x18 pt 画布、原点在左下；
+    // 这里按画布比例缩放并把 y 轴翻转为 GDI+ 的左上原点。
+    const float k = static_cast<float>(size) / 18.0f;
+    auto X = [k](float v) { return v * k; };
+    auto Y = [k](float v) { return (18.0f - v) * k; };
+    auto Pt = [&](float x, float y) { return Gdiplus::PointF(X(x), Y(y)); };
+    // macOS 坐标系下的 (x, y, w, h) -> GDI+ RectF
+    auto Rc = [&](float x, float y, float w, float h) { return Gdiplus::RectF(X(x), Y(y + h), w * k, h * k); };
 
     Gdiplus::Bitmap bitmap(size, size, PixelFormat32bppARGB);
     {
         Gdiplus::Graphics graphics(&bitmap);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
         graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        bool isOnline = (m_state == TrayVisualState::Online);
-        BYTE tone = m_darkTaskbar
-            ? (isOnline ? 0xFF : 0xB8)
-            : (isOnline ? 0x1B : 0x5E);
-        Gdiplus::Color color(255, tone, tone, tone);
-        Gdiplus::Pen pen(color, std::max(1.6f, s / 16.0f));
-        pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
-        Gdiplus::SolidBrush brush(color);
+        // 纯单色：深色任务栏高对比纯白，浅色任务栏深墨；仅用透明度层级区分状态，严禁彩色 / 渐变
+        BYTE tone = m_darkTaskbar ? 0xFF : 0x1A;
+        BYTE toneBlue = m_darkTaskbar ? 0xFF : 0x1E;
+        bool isActiveState = (m_state == TrayVisualState::Online);
+        Gdiplus::Color primary(255, tone, tone, toneBlue);
+        Gdiplus::Color muted(140, tone, tone, toneBlue); // 约 0.55 透明度
+        Gdiplus::Color frameColor = isActiveState ? primary : muted;
 
-        if (m_state == TrayVisualState::Online || m_state == TrayVisualState::Offline)
+        float const strokeWidth = 1.5f * k;
+        Gdiplus::Pen framePen(frameColor, strokeWidth);
+        framePen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        framePen.SetLineJoin(Gdiplus::LineJoinRound);
+        Gdiplus::Pen primaryPen(primary, strokeWidth);
+        primaryPen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        primaryPen.SetLineJoin(Gdiplus::LineJoinRound);
+        Gdiplus::SolidBrush primaryBrush(primary);
+
+        // 横屏 / 竖屏光学对齐几何（关键边线对齐 0.5 pt 网格；底座始终水平朝下）
+        float bx, by, bw, bh, cornerRadius, baseY, baseHalfWidth;
+        if (m_isPortrait)
         {
-            Gdiplus::GraphicsPath path;
-            AddRoundedRect(path, Gdiplus::RectF(s * 0.14f, s * 0.18f, s * 0.72f, s * 0.48f), s * 0.07f);
-            graphics.DrawPath(&pen, &path);
-            graphics.DrawLine(&pen, s * 0.5f, s * 0.66f, s * 0.5f, s * 0.79f);
-            graphics.DrawLine(&pen, s * 0.31f, s * 0.83f, s * 0.69f, s * 0.83f);
-
-            if (m_state == TrayVisualState::Online)
-            {
-                // 在线态：屏幕内部点亮左澎湃蓝（#1E6FFF / #26B8FF）+ 右小米活力橙（#FF6900）双色活力内芯
-                Gdiplus::RectF pill(s * 0.25f, s * 0.32f, s * 0.50f, s * 0.20f);
-                Gdiplus::GraphicsPath pillPath;
-                AddRoundedRect(pillPath, pill, pill.Height * 0.5f);
-
-                Gdiplus::LinearGradientBrush accentBrush(
-                    Gdiplus::PointF(pill.X, pill.Y + pill.Height * 0.5f),
-                    Gdiplus::PointF(pill.GetRight(), pill.Y + pill.Height * 0.5f),
-                    Gdiplus::Color(255, 0x26, 0xB8, 0xFF),
-                    Gdiplus::Color(255, 0xFF, 0x69, 0x00));
-                Gdiplus::Color stops[] = {
-                    Gdiplus::Color(255, 0x26, 0xB8, 0xFF),
-                    Gdiplus::Color(255, 0x1E, 0x6F, 0xFF),
-                    Gdiplus::Color(255, 0xFF, 0x69, 0x00),
-                    Gdiplus::Color(255, 0xFF, 0x95, 0x00),
-                };
-                Gdiplus::REAL positions[] = { 0.0f, 0.44f, 0.56f, 1.0f };
-                accentBrush.SetInterpolationColors(stops, positions, 4);
-                graphics.FillPath(&accentBrush, &pillPath);
-            }
-            else
-            {
-                graphics.DrawLine(&pen, s * 0.19f, s * 0.84f, s * 0.84f, s * 0.19f);
-            }
+            bx = 4.5f; by = 4.5f; bw = 9.0f; bh = 12.0f;
+            cornerRadius = 2.0f; baseY = 2.0f; baseHalfWidth = 3.0f;
         }
         else
         {
-            graphics.DrawEllipse(&pen, s * 0.12f, s * 0.12f, s * 0.76f, s * 0.76f);
+            bx = 1.5f; by = 5.0f; bw = 15.0f; bh = 10.0f;
+            cornerRadius = 2.25f; baseY = 2.5f; baseHalfWidth = 3.5f;
+        }
+        float const centerX = 9.0f;
+        float const midX = bx + bw * 0.5f;
+        float const midY = by + bh * 0.5f;
 
-            Gdiplus::FontFamily family(L"Segoe UI");
-            Gdiplus::Font font(&family, s * 0.48f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::StringFormat format;
-            format.SetAlignment(Gdiplus::StringAlignmentCenter);
-            format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            Gdiplus::RectF textRect(0.0f, -s * 0.02f, s, s);
-            graphics.DrawString(m_state == TrayVisualState::AdbMissing ? L"!" : L"?", -1, &font, textRect, &format, &brush);
+        // 1. 圆角显示器外框 + 居中立柱底座
+        {
+            Gdiplus::GraphicsPath path;
+            AddRoundedRect(path, Rc(bx, by, bw, bh), cornerRadius * k);
+            graphics.DrawPath(&framePen, &path);
+            graphics.DrawLine(&framePen, Pt(centerX, by), Pt(centerX, baseY));
+            graphics.DrawLine(&framePen, Pt(centerX - baseHalfWidth, baseY), Pt(centerX + baseHalfWidth, baseY));
+        }
+
+        // 2. 屏幕内部克制的单色符号
+        switch (m_state)
+        {
+        case TrayVisualState::Online:
+        {
+            // 在线：同色系圆角内屏微亮块（低透明度，不引入任何彩色）
+            Gdiplus::SolidBrush glow(Gdiplus::Color(64, tone, tone, toneBlue));
+            Gdiplus::GraphicsPath inner;
+            AddRoundedRect(inner, Rc(bx + 2.25f, by + 2.25f, bw - 4.5f, bh - 4.5f), 0.9f * k);
+            graphics.FillPath(&glow, &inner);
+            break;
+        }
+        case TrayVisualState::Offline:
+        {
+            // 离线：单色斜杠穿透显示器（先镂空细间隙保持轮廓可读，再描斜杠）
+            graphics.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+            Gdiplus::Pen gapPen(Gdiplus::Color(0, 0, 0, 0), 3.0f * k);
+            gapPen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+            graphics.DrawLine(&gapPen, Pt(3.0f, 3.0f), Pt(15.0f, 15.0f));
+            graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+            graphics.DrawLine(&primaryPen, Pt(3.0f, 3.0f), Pt(15.0f, 15.0f));
+            break;
+        }
+        case TrayVisualState::NotConfigured:
+        {
+            // 未配置：居中克制单色问号（二次曲线转三次贝塞尔）
+            auto quad = [&](Gdiplus::GraphicsPath& path, Gdiplus::PointF p0, Gdiplus::PointF c, Gdiplus::PointF p1) {
+                Gdiplus::PointF c1(p0.X + (c.X - p0.X) * 2.0f / 3.0f, p0.Y + (c.Y - p0.Y) * 2.0f / 3.0f);
+                Gdiplus::PointF c2(p1.X + (c.X - p1.X) * 2.0f / 3.0f, p1.Y + (c.Y - p1.Y) * 2.0f / 3.0f);
+                path.AddBezier(p0, c1, c2, p1);
+            };
+            Gdiplus::Pen glyphPen(primary, 1.35f * k);
+            glyphPen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+            glyphPen.SetLineJoin(Gdiplus::LineJoinRound);
+            Gdiplus::GraphicsPath curve;
+            quad(curve, Pt(midX - 1.3f, midY + 1.4f), Pt(midX + 0.1f, midY + 2.8f), Pt(midX + 1.3f, midY + 1.2f));
+            quad(curve, Pt(midX + 1.3f, midY + 1.2f), Pt(midX + 1.2f, midY + 0.05f), Pt(midX, midY - 0.55f));
+            graphics.DrawPath(&glyphPen, &curve);
+            graphics.FillEllipse(&primaryBrush, Rc(midX - 0.85f, midY - 3.0f, 1.7f, 1.7f));
+            break;
+        }
+        case TrayVisualState::AdbMissing:
+        {
+            // 缺少 adb：居中克制单色感叹号
+            graphics.DrawLine(&primaryPen, Pt(midX, midY + 2.5f), Pt(midX, midY - 0.6f));
+            graphics.FillEllipse(&primaryBrush, Rc(midX - 0.85f, midY - 3.0f, 1.7f, 1.7f));
+            break;
+        }
         }
     }
 
@@ -363,7 +409,14 @@ void TrayIcon::OnTrayEvent(UINT event)
         break;
     case WM_RBUTTONUP:
     case WM_CONTEXTMENU:
-        ShowContextMenu();
+        if (m_onContextMenu)
+        {
+            m_onContextMenu();
+        }
+        else
+        {
+            ShowContextMenu();
+        }
         break;
     default:
         break;

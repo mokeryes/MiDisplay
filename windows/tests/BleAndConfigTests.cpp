@@ -501,6 +501,42 @@ namespace
                 "Right BLE-only profile intact");
         });
 
+        t.Case("linkedDisplayKey JSON 往返、UTF-8 保真与旧版 JSON 向后兼容", [&] {
+            BleProtocol::MonitorProfileData bound;
+            bound.id = "mon-bound";
+            bound.name = "Redmi G Pro 27U";
+            bound.adbEnabled = true;
+            bound.adbAddress = "192.168.3.160:5555";
+            bound.linkedDisplayKey = "\\\\?\\DISPLAY#MIA0A01#5&abc&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+
+            BleProtocol::MonitorProfileData unbound;
+            unbound.id = "mon-unbound";
+            unbound.bleEnabled = true;
+            unbound.bleToken = "81927364";
+
+            BleProtocol::MonitorProfileData utf8Key;
+            utf8Key.id = "mon-utf8";
+            utf8Key.adbEnabled = true;
+            utf8Key.adbAddress = "192.168.3.161:5555";
+            utf8Key.linkedDisplayKey = "\\\\.\\DISPLAY2 \"主屏\"";
+
+            std::string json = BleProtocol::SerializeMonitorProfilesJson({ bound, unbound, utf8Key });
+            auto decoded = BleProtocol::DeserializeMonitorProfilesJson(json);
+            t.Check(decoded.has_value() && decoded->size() == 3, "Round-trip 3 profiles with linkedDisplayKey");
+            t.Check((*decoded)[0].linkedDisplayKey == bound.linkedDisplayKey, "Bound linkedDisplayKey intact (backslashes)");
+            t.Check((*decoded)[1].linkedDisplayKey.empty(), "Unbound profile keeps empty linkedDisplayKey");
+            t.Check((*decoded)[2].linkedDisplayKey == utf8Key.linkedDisplayKey, "UTF-8 / quote linkedDisplayKey intact");
+
+            // 旧版注册表 JSON 不含 linkedDisplayKey 字段：缺省为空串，其余字段无损
+            std::string legacy =
+                "[{\"id\":\"old-1\",\"name\":\"Redmi G Pro 27U\",\"bleEnabled\":false,\"bleDeviceId\":\"\","
+                "\"bleToken\":\"81927364\",\"bleAddress\":\"\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.160:5555\"}]";
+            auto legacyDecoded = BleProtocol::DeserializeMonitorProfilesJson(legacy);
+            t.Check(legacyDecoded.has_value() && legacyDecoded->size() == 1, "Decode legacy JSON without linkedDisplayKey");
+            t.Check((*legacyDecoded)[0].linkedDisplayKey.empty() && (*legacyDecoded)[0].HasValidAdb(),
+                "Legacy profile defaults linkedDisplayKey to empty and keeps ADB");
+        });
+
         t.Case("ADB 一键配对蓝牙辅助纯函数（Token 沿用、Hex 编码、广播解析与无障碍防注入合并）", [&] {
             using namespace BleProtocol::Provisioner;
             t.Check(TokenToProvision("71833459", "00000000") == "71833459", "Keep existing custom token");

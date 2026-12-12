@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "BleProtocol.h"
+#include "HotkeyConfig.h"
 
 // 多显示器配置与旧版注册表无损迁移。
 // 存储在 HKCU\Software\Wuhan\MiDisplay（Monitors JSON + SelectedMonitorId），
@@ -22,6 +23,8 @@ namespace Config
         std::string bleAddress;
         bool adbEnabled{ false };
         std::wstring adbAddress;
+        // 持久化绑定的物理屏幕 stableKey（EDID monitorDevicePath 或 GDI 名）；空 = 未显式绑定，走智能匹配
+        std::wstring linkedDisplayKey;
 
         std::wstring DisplayName() const;
         std::optional<std::wstring> NormalizedAdbAddress() const;
@@ -56,8 +59,13 @@ namespace Config
     std::optional<std::wstring> DeviceAddress();
     bool SetDeviceAddress(std::optional<std::wstring> const& address);
 
+    // 原语义保持不变：注册表无值时返回 false（旧 SettingsWindow / StartupTests 依赖）
     std::optional<bool> CaptureVolumeKeys();
     bool SetCaptureVolumeKeys(bool enabled);
+    // 注册表是否曾写入过 CaptureVolumeKeys（用于区分"全新安装"与"用户显式关闭"）
+    bool HasCaptureVolumeKeysPreference();
+    // 全新安装默认 true；老用户显式写过 0 则尊重 false
+    bool EffectiveCaptureVolumeKeys();
 
     std::optional<bool> ShowMonitorVolumeOsd();
     bool SetShowMonitorVolumeOsd(bool show);
@@ -65,6 +73,26 @@ namespace Config
     // 多屏同步切源（注册表 SyncInputSwitch REG_DWORD，默认 false）
     bool SyncInputSwitch();
     bool SetSyncInputSwitch(bool enabled);
+
+    // 全局快捷键配置（注册表 HotkeysJson 字符串值；缺省 / 损坏时返回默认空配置）
+    Hotkeys::HotkeyConfig LoadHotkeys();
+    bool SaveHotkeys(Hotkeys::HotkeyConfig const& config);
+
+    // 音量键控制目标（持久化于 HotkeysJson 的 volumeTarget）
+    Hotkeys::ControlTargetMode VolumeTargetMode();
+    bool SetVolumeTargetMode(Hotkeys::ControlTargetMode mode);
+    std::string VolumeFixedMonitorId();
+    bool SetVolumeFixedMonitorId(std::string const& monitorId);
+
+    // 面板模块可见性（供右键模块浮层定制，缺省均为 true）
+    bool ShowPictureControlsInPanel();
+    bool SetShowPictureControlsInPanel(bool show);
+    bool ShowDisplayCardInPanel();
+    bool SetShowDisplayCardInPanel(bool show);
+
+    // 诊断日志开关（缺省 false；读取 / 写入时同步 AppLogger::Shared().SetDebugEnabled）
+    bool DebugLoggingEnabled();
+    bool SetDebugLoggingEnabled(bool enabled);
 
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
