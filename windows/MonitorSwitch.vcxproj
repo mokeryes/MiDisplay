@@ -129,6 +129,7 @@
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="Device.h" />
+    <ClInclude Include="LanScanner.h" />
     <ClInclude Include="Log.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="TrayProtocol.h" />
@@ -149,6 +150,9 @@
     <ClCompile Include="VolumeKeys.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="VolumeSyncQueue.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="Startup.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="LanScanner.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="Adb.cpp" />
@@ -179,7 +183,7 @@
 
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
-      <DeviceJarFiles Include="$(ProjectDir)Assets\*.jar;$(ProjectDir)Assets\*.apk" />
+      <DeviceJarFiles Include="$(ProjectDir)..\Assets\*.jar;$(ProjectDir)Assets\*.apk" />
     </ItemGroup>
     <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

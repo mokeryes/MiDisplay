@@ -41,9 +41,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }
 
-$exe = Join-Path $root "build\$Configuration\MiDisplay.exe"
+$outDir = Join-Path $root "build\$Configuration"
+$exe = Join-Path $outDir "MiDisplay.exe"
 if (-not (Test-Path $exe)) {
     throw "未生成 $exe"
 }
+
+& (Join-Path $root "scripts\fetch-bundled-tools.ps1") -TargetDir $outDir
+
 Write-Host ""
 Write-Host "构建完成: $exe" -ForegroundColor Green
