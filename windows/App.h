@@ -29,6 +29,7 @@ private:
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Request(UINT message, LPARAM value = 0);
     void PostCommand(TrayProtocol::Command cmd, int value = 0);
+    void RequestExit();
     void EnsurePanel();
     void EnsureContextMenu();
     void PrewarmResidentViews();

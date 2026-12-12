@@ -109,6 +109,33 @@ void App::PostCommand(Command cmd, int value)
     PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
 }
 
+void App::RequestExit()
+{
+    Log::Line(L"UI requested application exit");
+    // 1. 0ms 立即收起全部可见窗口，给用户即时视觉反馈
+    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
+    if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
+    if (m_settings) m_settings->Hide();
+    if (m_hud) m_hud->HideImmediately();
+
+    // 2. 双重投递退出指令：既投递异步队列消息（不受 SMTO_ABORTIFHUNG 丢包影响，且 WM_CLOSE 不依赖 endpoint 匹配），
+    //    又尽力执行一次短超时同步通知，确保托盘宿主 100% 收到退出信号。
+    if (m_tray && IsWindow(m_tray))
+    {
+        PostMessageW(m_tray, UINT(Command::Exit), reinterpret_cast<WPARAM>(m_endpoint), 0);
+        PostMessageW(m_tray, WM_CLOSE, 0, 0);
+        DWORD_PTR result{};
+        SendMessageTimeoutW(m_tray, UINT(Command::Exit), reinterpret_cast<WPARAM>(m_endpoint), 0,
+            SMTO_NORMAL, 400, &result);
+    }
+
+    // 3. 兜底自毁保护：正常情况下托盘收到退出后会立即终止 --ui，若托盘异常失联则 1.5s 后自行干净结束进程
+    std::thread([] {
+        Sleep(1500);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }).detach();
+}
+
 void App::EnsurePanel()
 {
     if (m_panel)
@@ -120,7 +147,7 @@ void App::EnsurePanel()
     });
     m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
     m_panel->OnOpenSettings = [this] { Show(View::Settings); };
-    m_panel->OnExit = [this] { Request(UINT(Command::Exit)); };
+    m_panel->OnExit = [this] { RequestExit(); };
     Log::Line(L"panel created");
 }
 
@@ -135,7 +162,7 @@ void App::EnsureContextMenu()
     });
     m_contextMenu->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
     m_contextMenu->OnOpenSettings = [this] { Show(View::Settings); };
-    m_contextMenu->OnExit = [this] { Request(UINT(Command::Exit)); };
+    m_contextMenu->OnExit = [this] { RequestExit(); };
     Log::Line(L"context menu created");
 }
 
@@ -270,7 +297,7 @@ void App::Show(View view)
             m_settings->OnCommand = [this](Command cmd, int value) {
                 PostCommand(cmd, value);
             };
-            m_settings->OnExitForUpgrade = [this] { Request(UINT(Command::Exit)); };
+            m_settings->OnExitForUpgrade = [this] { RequestExit(); };
         }
         m_settings->ApplySnapshot(m_state);
         m_settings->Show();

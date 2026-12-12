@@ -107,19 +107,36 @@ namespace
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            hotkeys.Stop();
-            keys.Stop();
-            // 还原全部 Gamma 消隐，并尽力恢复软熄屏显示器的背光
-            state->PrepareForShutdown();
+            Log::Line(L"tray exiting");
+
+            // 1. 第一时间摘除窗口子类、移除托盘图标并终止 UI 子进程，确保用户点击退出后 0ms 视觉立即消失
             callbacks->Close();
+            if (tray.Window())
+            {
+                RemoveWindowSubclass(tray.Window(), WindowProc, 1);
+            }
+            tray.Remove();
             if (child)
             {
-                // Only the tray owns device operations. The renderer must not
-                // keep the executable in use after the user exits the tray.
                 TerminateProcess(child.get(), 0);
-                WaitForSingleObject(child.get(), 1000);
+                WaitForSingleObject(child.get(), 300);
+                child.close();
             }
-            RemoveWindowSubclass(tray.Window(), WindowProc, 1);
+
+            // 2. 卸载全局热键与低级键盘钩子，并还原全部 Gamma 消隐与软熄屏背光
+            hotkeys.Stop();
+            keys.Stop();
+            if (state)
+            {
+                state->PrepareForShutdown();
+            }
+
+            // 3. 兜底防僵尸保护：若底层蓝牙驱动或第三方线程在析构阶段阻塞超过 1.5s，强制结束进程绝不残留任务管理器
+            std::thread([] {
+                Sleep(1500);
+                TerminateProcess(GetCurrentProcess(), 0);
+            }).detach();
+            state.reset();
             return 0;
         }
 
@@ -216,7 +233,16 @@ namespace
                 return 0;
             }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
-                return sender && sender == host.endpoint ? host.CommandFromUi(Command(msg), static_cast<int>(l)) : 0;
+            {
+                bool authorized = (sender && sender == host.endpoint);
+                if (!authorized && Command(msg) == Command::Exit && sender && host.child)
+                {
+                    DWORD senderPid{};
+                    GetWindowThreadProcessId(sender, &senderPid);
+                    authorized = (senderPid != 0 && senderPid == GetProcessId(host.child.get()));
+                }
+                return authorized ? host.CommandFromUi(Command(msg), static_cast<int>(l)) : 0;
+            }
             return DefSubclassProc(hwnd, msg, w, l);
         }
 

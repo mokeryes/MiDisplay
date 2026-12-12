@@ -264,14 +264,20 @@ namespace Hotkeys
             }
         }
 
+        static constexpr bool IsFunctionKeyVk(uint32_t keyCode) noexcept
+        {
+            return keyCode >= kVkF1 && keyCode <= kVkF24;
+        }
+
         constexpr bool HasRequiredPrimaryModifier() const noexcept
         {
             return (modifiers & kRequiredPrimaryModifiersMask) != 0;
         }
 
+        // F1–F24 专用功能键支持单键直绑（或仅加 Shift）；普通字符/方向/编辑键必须至少包含 Ctrl / Alt / Win 之一
         constexpr bool IsValid() const noexcept
         {
-            return HasRequiredPrimaryModifier() && IsBindableVk(vk);
+            return IsBindableVk(vk) && (HasRequiredPrimaryModifier() || IsFunctionKeyVk(vk));
         }
 
         static constexpr std::optional<HotkeyBinding> MakeValid(uint32_t keyCode, uint32_t mods) noexcept

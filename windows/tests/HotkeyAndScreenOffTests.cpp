@@ -24,11 +24,12 @@ namespace
     {
         using namespace Hotkeys;
 
-        // 禁止裸键、单 Shift、Esc 与纯修饰键
+        // 禁止普通字符/方向键裸绑、单 Shift、Esc 与纯修饰键；允许 F1–F24 单键或搭配任意修饰键直绑
         Require(!HotkeyBinding('A', 0).IsValid(), "Bare letter must be rejected");
         Require(!HotkeyBinding('1', 0).IsValid(), "Bare digit must be rejected");
-        Require(!HotkeyBinding(kVkF1, 0).IsValid(), "Bare F1 must be rejected");
-        Require(!HotkeyBinding('A', kModShift).IsValid(), "Shift-only binding must be rejected");
+        Require(!HotkeyBinding(kVkUp, 0).IsValid(), "Bare arrow key must be rejected");
+        Require(!HotkeyBinding(kVkSpace, 0).IsValid(), "Bare Space must be rejected");
+        Require(!HotkeyBinding('A', kModShift).IsValid(), "Shift-only letter binding must be rejected");
         Require(!HotkeyBinding(kVkEscape, 0).IsValid(), "Bare Escape must be rejected");
         Require(!HotkeyBinding(kVkEscape, kModControl | kModAlt).IsValid(), "Modified Escape must be rejected");
         Require(!HotkeyBinding(kVkShift, kModControl).IsValid(), "Modifier key as main VK must be rejected");
@@ -38,6 +39,21 @@ namespace
         Require(!HotkeyBinding(kVkCapital, kModControl).IsValid(), "CapsLock must be rejected");
         Require(!HotkeyBinding(0, kModControl).IsValid(), "Zero VK must be rejected");
         Require(!HotkeyBinding(0xFFu, kModControl).IsValid(), "Out-of-range VK must be rejected");
+
+        // F1–F24 功能键单键直绑与 Shift+Fn
+        auto bareF1 = HotkeyBinding::MakeValid(kVkF1, 0);
+        Require(bareF1.has_value() && bareF1->IsValid(), "Bare F1 must be valid");
+        Require(bareF1->DisplayStringW() == L"F1", "Bare F1 display format must be 'F1'");
+        Require(bareF1->DisplayStringUtf8() == "F1", "Bare F1 UTF-8 format must be 'F1'");
+
+        auto bareF2 = HotkeyBinding::MakeValid(kVkF1 + 1, 0);
+        Require(bareF2.has_value() && bareF2->DisplayStringW() == L"F2", "Bare F2 must be valid");
+
+        auto bareF24 = HotkeyBinding::MakeValid(kVkF24, 0);
+        Require(bareF24.has_value() && bareF24->DisplayStringW() == L"F24", "Bare F24 must be valid");
+
+        auto shiftF2 = HotkeyBinding::MakeValid(kVkF1 + 1, kModShift);
+        Require(shiftF2.has_value() && shiftF2->DisplayStringW() == L"Shift + F2", "Shift + F2 must be valid");
 
         // 合法组合键与修饰位掩码归一化
         auto b1 = HotkeyBinding::MakeValid('1', kModControl | kModAlt);
@@ -110,13 +126,13 @@ namespace
         Require(!cfg.SetBinding(HotkeyAction::SwitchHdmi1, HotkeyBinding('A', kModShift)), "Invalid binding rejected");
         Require(cfg.Binding(HotkeyAction::SwitchHdmi1) == combo2, "Rejected binding must not alter existing binding");
 
-        // 完整 6 项绑定 + 全部目标路由模式 JSON 往返
+        // 完整 6 项绑定（含单键 F1 / F2 直绑亮度或信号源）+ 全部目标路由模式 JSON 往返
         Require(cfg.SetBinding(HotkeyAction::SwitchDp, HotkeyBinding('1', kModAlt)), "Bind DP Alt+1");
         Require(cfg.SetBinding(HotkeyAction::SwitchHdmi1, HotkeyBinding('2', kModAlt)), "Bind HDMI1 Alt+2");
         Require(cfg.SetBinding(HotkeyAction::SwitchHdmi2, HotkeyBinding('3', kModAlt)), "Bind HDMI2 Alt+3");
         Require(cfg.SetBinding(HotkeyAction::SwitchUsbc, HotkeyBinding('4', kModAlt)), "Bind USBC Alt+4");
-        Require(cfg.SetBinding(HotkeyAction::BrightnessUp, comboUp), "Bind BrightnessUp");
-        Require(cfg.SetBinding(HotkeyAction::BrightnessDown, comboDown), "Bind BrightnessDown");
+        Require(cfg.SetBinding(HotkeyAction::BrightnessDown, HotkeyBinding(kVkF1, 0)), "Bind BrightnessDown bare F1");
+        Require(cfg.SetBinding(HotkeyAction::BrightnessUp, HotkeyBinding(kVkF1 + 1, 0)), "Bind BrightnessUp bare F2");
         cfg.inputSwitchTarget = { ControlTargetMode::FixedMonitor, "mon-left-27u" };
         cfg.brightnessTarget = { ControlTargetMode::SelectedMonitor, "" };
         cfg.volumeTarget = { ControlTargetMode::CursorScreen, "" };

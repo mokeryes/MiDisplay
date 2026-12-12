@@ -56,45 +56,67 @@ std::string WideToUtf8(wchar_t const* text) {
     return out;
 }
 
-std::wstring ToLowerWide(wchar_t const* text) {
-    if (!text) {
-        return {};
+bool IsVirtualAdapterWide(wchar_t const* description, wchar_t const* friendlyName) {
+    if (IsVirtualOrTunnelAdapterName(WideToUtf8(description))) {
+        return true;
     }
-    std::wstring out;
-    for (wchar_t const* p = text; *p; ++p) {
-        out.push_back(static_cast<wchar_t>(std::towlower(*p)));
-    }
-    return out;
-}
-
-bool ContainsVirtualAdapterKeyword(wchar_t const* description, wchar_t const* friendlyName) {
-    static constexpr std::array<wchar_t const*, 8> kVirtualKeywords = {
-        L"hyper-v",
-        L"vethernet",
-        L"wsl",
-        L"vmware",
-        L"virtualbox",
-        L"tap-windows",
-        L"tailscale",
-        L"zerotier",
-    };
-
-    std::wstring descLower = ToLowerWide(description);
-    std::wstring nameLower = ToLowerWide(friendlyName);
-    for (auto const* kw : kVirtualKeywords) {
-        if (descLower.find(kw) != std::wstring::npos || nameLower.find(kw) != std::wstring::npos) {
-            return true;
-        }
+    if (IsVirtualOrTunnelAdapterName(WideToUtf8(friendlyName))) {
+        return true;
     }
     return false;
 }
+
+enum class ProbeStage {
+    Connecting,
+    SendingCnxn,
+    ReadingHeader,
+};
 
 struct InFlightSocket {
     SOCKET sock{ INVALID_SOCKET };
     std::string ip;
     uint32_t ipValue{ 0 };
     ULONGLONG deadlineMs{ 0 };
+    ProbeStage stage{ ProbeStage::Connecting };
+    size_t txSent{ 0 };
+    size_t rxReceived{ 0 };
+    std::array<uint8_t, kAdbHeaderSize> rxHeader{};
 };
+
+void AbortAndCloseSocket(SOCKET sock) noexcept {
+    if (sock == INVALID_SOCKET) {
+        return;
+    }
+    linger abortLinger{};
+    abortLinger.l_onoff = 1;
+    abortLinger.l_linger = 0;
+    ::setsockopt(sock, SOL_SOCKET, SO_LINGER, reinterpret_cast<char const*>(&abortLinger), sizeof(abortLinger));
+    ::closesocket(sock);
+}
+
+// 连接建立后立即尝试非阻塞发送 31B ADB CNXN 探测包；返回 false 表示连接出错应丢弃
+bool AdvanceSendCnxn(InFlightSocket& item, std::vector<uint8_t> const& cnxnPacket) noexcept {
+    while (item.txSent < cnxnPacket.size()) {
+        int remaining = static_cast<int>(cnxnPacket.size() - item.txSent);
+        int sent = ::send(
+            item.sock,
+            reinterpret_cast<char const*>(cnxnPacket.data() + item.txSent),
+            remaining,
+            0);
+        if (sent > 0) {
+            item.txSent += static_cast<size_t>(sent);
+            continue;
+        }
+        int err = ::WSAGetLastError();
+        if (sent == SOCKET_ERROR && (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS)) {
+            item.stage = ProbeStage::SendingCnxn;
+            return true;
+        }
+        return false;
+    }
+    item.stage = ProbeStage::ReadingHeader;
+    return true;
+}
 
 std::wstring FormatEndpointWide(std::string const& ip, uint16_t port) {
     std::string narrow = ip + ":" + std::to_string(port);
@@ -104,7 +126,7 @@ std::wstring FormatEndpointWide(std::string const& ip, uint16_t port) {
 } // namespace
 
 std::vector<InterfaceAddress> ActivePrivateInterfaces() {
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
     ULONG bufSize = 16 * 1024;
     std::vector<BYTE> buffer;
     ULONG rc = ERROR_BUFFER_OVERFLOW;
@@ -129,8 +151,26 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
         if (adapter->OperStatus != IfOperStatusUp) {
             continue;
         }
-        if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter->IfType == IF_TYPE_TUNNEL) {
+        // 仅接受真实有线以太网与 802.11 Wi-Fi，直接排除 Wintun (IF_TYPE_PROP_VIRTUAL=53)、TUN (IF_TYPE_TUNNEL=131) 等虚拟接口
+        bool isPhysicalType = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD ||
+                               adapter->IfType == IF_TYPE_IEEE80211);
+        if (!isPhysicalType || adapter->PhysicalAddressLength != 6) {
             continue;
+        }
+        // 彻底剔除 sing-box / Wintun / Clash / WSL / Hyper-V / Docker / VMware / 蓝牙 PAN / Wi-Fi Direct 等虚拟网卡
+        if (IsVirtualAdapterWide(adapter->Description, adapter->FriendlyName)) {
+            continue;
+        }
+
+        bool hasGateway = false;
+        for (auto* gw = adapter->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+            if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+                auto const* gwSin = reinterpret_cast<sockaddr_in const*>(gw->Address.lpSockaddr);
+                if (gwSin->sin_addr.s_addr != 0) {
+                    hasGateway = true;
+                    break;
+                }
+            }
         }
 
         for (PIP_ADAPTER_UNICAST_ADDRESS ua = adapter->FirstUnicastAddress;
@@ -152,12 +192,10 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
                 continue;
             }
 
-            bool isPhysicalType = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD ||
-                                   adapter->IfType == IF_TYPE_IEEE80211);
-            bool preferred = isPhysicalType &&
-                             !ContainsVirtualAdapterKeyword(adapter->Description, adapter->FriendlyName);
-
             std::string name = WideToUtf8(adapter->FriendlyName);
+            if (name.empty()) {
+                name = WideToUtf8(adapter->Description);
+            }
             if (name.empty() && adapter->AdapterName) {
                 name = adapter->AdapterName;
             }
@@ -166,7 +204,7 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
                 std::move(name),
                 FormatIPv4(ipHost),
                 FormatIPv4(maskHost),
-                preferred
+                hasGateway
             });
             break; // 仅取该适配器的首个有效私有单播 IPv4
         }
@@ -197,7 +235,9 @@ std::vector<std::wstring> ProbeHosts(
     }
 
     size_t concurrency = static_cast<size_t>(std::clamp(maxConcurrency, 1, 128));
-    ULONGLONG timeout = static_cast<ULONGLONG>(std::max(20, timeoutMs));
+    ULONGLONG connectTimeout = static_cast<ULONGLONG>(std::max(20, timeoutMs));
+    ULONGLONG handshakeTimeout = std::max<ULONGLONG>(connectTimeout, 450);
+    std::vector<uint8_t> const cnxnPacket = BuildAdbCnxnPacket();
 
     struct Target {
         std::string ip;
@@ -246,17 +286,26 @@ std::vector<std::wstring> ProbeHosts(
 
             int rc = ::connect(sock, reinterpret_cast<sockaddr const*>(&sin), sizeof(sin));
             if (rc == 0) {
-                openHosts.push_back(target);
-                ::closesocket(sock);
+                InFlightSocket connectedItem{};
+                connectedItem.sock = sock;
+                connectedItem.ip = target.ip;
+                connectedItem.ipValue = target.ipValue;
+                connectedItem.deadlineMs = nowStart + handshakeTimeout;
+                if (AdvanceSendCnxn(connectedItem, cnxnPacket)) {
+                    inFlight.push_back(std::move(connectedItem));
+                } else {
+                    AbortAndCloseSocket(sock);
+                }
             } else {
                 int err = ::WSAGetLastError();
                 if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
-                    inFlight.push_back(InFlightSocket{
-                        sock,
-                        target.ip,
-                        target.ipValue,
-                        nowStart + timeout
-                    });
+                    InFlightSocket pendingItem{};
+                    pendingItem.sock = sock;
+                    pendingItem.ip = target.ip;
+                    pendingItem.ipValue = target.ipValue;
+                    pendingItem.deadlineMs = nowStart + connectTimeout;
+                    pendingItem.stage = ProbeStage::Connecting;
+                    inFlight.push_back(std::move(pendingItem));
                 } else {
                     ::closesocket(sock);
                 }
@@ -277,7 +326,7 @@ std::vector<std::wstring> ProbeHosts(
 
         INT waitMs = 1;
         if (earliestDeadline > nowBeforePoll) {
-            ULONGLONG delta = std::min<ULONGLONG>(earliestDeadline - nowBeforePoll, timeout);
+            ULONGLONG delta = std::min<ULONGLONG>(earliestDeadline - nowBeforePoll, handshakeTimeout);
             waitMs = static_cast<INT>(std::max<ULONGLONG>(1, delta));
         }
 
@@ -286,7 +335,7 @@ std::vector<std::wstring> ProbeHosts(
         for (auto const& item : inFlight) {
             WSAPOLLFD pfd{};
             pfd.fd = item.sock;
-            pfd.events = POLLWRNORM;
+            pfd.events = (item.stage == ProbeStage::ReadingHeader) ? POLLRDNORM : POLLWRNORM;
             pfd.revents = 0;
             pollFds.push_back(pfd);
         }
@@ -304,28 +353,92 @@ std::vector<std::wstring> ProbeHosts(
         remaining.reserve(inFlight.size());
 
         for (size_t i = 0; i < inFlight.size(); ++i) {
-            auto const& item = inFlight[i];
+            auto item = std::move(inFlight[i]);
             SHORT revents = pollFds[i].revents;
-            if (revents != 0) {
-                int soErr = 0;
-                int optLen = sizeof(soErr);
-                bool gotOpt = (::getsockopt(
-                    item.sock,
-                    SOL_SOCKET,
-                    SO_ERROR,
-                    reinterpret_cast<char*>(&soErr),
-                    &optLen) == 0);
-                if (gotOpt &&
-                    soErr == 0 &&
-                    (revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 &&
-                    (revents & POLLWRNORM) != 0) {
-                    openHosts.push_back(Target{ item.ip, item.ipValue });
+
+            if (item.stage == ProbeStage::Connecting) {
+                if (revents != 0) {
+                    int soErr = 0;
+                    int optLen = sizeof(soErr);
+                    bool gotOpt = (::getsockopt(
+                        item.sock,
+                        SOL_SOCKET,
+                        SO_ERROR,
+                        reinterpret_cast<char*>(&soErr),
+                        &optLen) == 0);
+                    if (gotOpt &&
+                        soErr == 0 &&
+                        (revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 &&
+                        (revents & POLLWRNORM) != 0) {
+                        item.deadlineMs = nowAfterPoll + handshakeTimeout;
+                        if (AdvanceSendCnxn(item, cnxnPacket)) {
+                            remaining.push_back(std::move(item));
+                            continue;
+                        }
+                    }
+                    AbortAndCloseSocket(item.sock);
+                } else if (nowAfterPoll >= item.deadlineMs) {
+                    AbortAndCloseSocket(item.sock);
+                } else {
+                    remaining.push_back(std::move(item));
                 }
-                ::closesocket(item.sock);
-            } else if (nowAfterPoll >= item.deadlineMs) {
-                ::closesocket(item.sock);
-            } else {
-                remaining.push_back(item);
+            } else if (item.stage == ProbeStage::SendingCnxn) {
+                if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    AbortAndCloseSocket(item.sock);
+                } else if ((revents & POLLWRNORM) != 0) {
+                    if (AdvanceSendCnxn(item, cnxnPacket) && nowAfterPoll < item.deadlineMs) {
+                        remaining.push_back(std::move(item));
+                    } else {
+                        AbortAndCloseSocket(item.sock);
+                    }
+                } else if (nowAfterPoll >= item.deadlineMs) {
+                    AbortAndCloseSocket(item.sock);
+                } else {
+                    remaining.push_back(std::move(item));
+                }
+            } else { // ProbeStage::ReadingHeader
+                if ((revents & POLLNVAL) != 0) {
+                    AbortAndCloseSocket(item.sock);
+                    continue;
+                }
+                if ((revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
+                    bool closedOrError = false;
+                    while (item.rxReceived < kAdbHeaderSize) {
+                        int want = static_cast<int>(kAdbHeaderSize - item.rxReceived);
+                        int got = ::recv(
+                            item.sock,
+                            reinterpret_cast<char*>(item.rxHeader.data() + item.rxReceived),
+                            want,
+                            0);
+                        if (got > 0) {
+                            item.rxReceived += static_cast<size_t>(got);
+                        } else if (got == 0) {
+                            closedOrError = true;
+                            break;
+                        } else {
+                            int err = ::WSAGetLastError();
+                            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                                closedOrError = true;
+                            }
+                            break;
+                        }
+                    }
+
+                    if (item.rxReceived >= kAdbHeaderSize) {
+                        if (IsValidAdbPacketHeader(item.rxHeader.data(), item.rxReceived)) {
+                            openHosts.push_back(Target{ item.ip, item.ipValue });
+                        }
+                        AbortAndCloseSocket(item.sock);
+                    } else if (closedOrError || (revents & (POLLHUP | POLLERR)) != 0 || nowAfterPoll >= item.deadlineMs) {
+                        AbortAndCloseSocket(item.sock);
+                    } else {
+                        remaining.push_back(std::move(item));
+                    }
+                } else if (nowAfterPoll >= item.deadlineMs) {
+                    AbortAndCloseSocket(item.sock);
+                } else {
+                    remaining.push_back(std::move(item));
+                }
             }
         }
 

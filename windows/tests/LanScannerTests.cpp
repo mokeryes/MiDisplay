@@ -183,33 +183,122 @@ int main() {
         }
     });
 
-    check("CollectScanTargets：preferredPhysical 优先、同网段去重、排除所有本机 IP 与最多 3 子网限制", [] {
+    check("CollectScanTargets：彻底剔除 sing-box/WSL/Docker 虚拟网段，存在物理网关网卡时不外溢次级网段", [] {
         std::vector<LanScanner::InterfaceAddress> interfaces = {
-            {"vEthernet (WSL)", "172.24.0.1", "255.255.255.248", false},        // 非物理，排在物理之后
-            {"vEthernet (Docker)", "172.25.0.1", "255.255.255.248", false},     // 超出 3 子网应被截断
-            {"Wi-Fi", "192.168.10.20", "255.255.255.248", true},                // 物理 1: 192.168.10.17..22
-            {"Ethernet", "192.168.10.21", "255.255.255.248", true},             // 同 /24 重复子网，应去重且其 IP .21 也应被排除
-            {"Ethernet 2", "10.0.5.10", "255.255.255.248", true},               // 物理 2: 10.0.5.9..14
-            {"Public", "8.8.8.8", "255.255.255.0", true},                       // 公网应忽略
+            {"singbox_tun", "172.19.0.1", "255.255.255.252", false},             // sing-box TUN 必须彻底剔除
+            {"vEthernet (WSL)", "172.24.0.1", "255.255.255.248", false},         // WSL 虚拟交换机必须彻底剔除
+            {"vEthernet (Docker)", "172.25.0.1", "255.255.255.248", false},      // Docker 虚拟网卡必须彻底剔除
+            {"Ethernet 3", "172.18.0.1", "255.255.255.248", false},              // 无网关次级网卡，在有 preferred 网卡时不外溢扫描
+            {"Wi-Fi", "192.168.10.20", "255.255.255.248", true},                 // 物理 1: 192.168.10.17..22
+            {"Ethernet", "192.168.10.21", "255.255.255.248", true},              // 同 /24 重复子网，应去重且排除 .21
+            {"Ethernet 2", "10.0.5.10", "255.255.255.248", true},                // 物理 2: 10.0.5.9..14
+            {"Public", "8.8.8.8", "255.255.255.0", true},                        // 公网应忽略
         };
 
         auto targets = LanScanner::CollectScanTargets(interfaces, 3);
-        // 子网 1 (Wi-Fi 192.168.10.16/29): .17, .18, .19, .22 (排除 .20 和 .21) -> 4 个
-        // 子网 2 (Ethernet 2 10.0.5.8/29): .9, .11, .12, .13, .14 (排除 .10) -> 5 个
-        // 子网 3 (WSL 172.24.0.0/29): .2, .3, .4, .5, .6 (排除 .1) -> 5 个
-        // 子网 4 (Docker 172.25.0.0/29): 被 maxSubnets = 3 截断
-        ExpectEqual(targets.size(), static_cast<size_t>(14));
+        // 仅扫描物理 1 (4个) + 物理 2 (5个) = 9 个，绝不扫出任何 172.x 虚拟/次级网段
+        ExpectEqual(targets.size(), static_cast<size_t>(9));
         ExpectEqual(targets[0], std::string("192.168.10.17"), "物理网卡子网应排在最前");
         Expect(!Contains(targets, "192.168.10.20"), "应排除 Wi-Fi 本机 IP");
         Expect(!Contains(targets, "192.168.10.21"), "应排除同网段另一网卡本机 IP");
         Expect(Contains(targets, "10.0.5.9"), "应包含第二张物理网卡子网");
-        Expect(Contains(targets, "172.24.0.2"), "第 3 个子网名额应包含首个非物理网卡");
-        Expect(!Contains(targets, "172.25.0.2"), "超出 3 个子网限制的网段不应纳入");
+        Expect(!Contains(targets, "172.19.0.2"), "绝不扫描 sing-box TUN 网段");
+        Expect(!Contains(targets, "172.24.0.2"), "绝不扫描 WSL 虚拟网段");
+        Expect(!Contains(targets, "172.18.0.2"), "存在有网关物理局域网时不扫描无网关次级网口");
+
+        // 若主机仅有无网关直连物理网口（全部 preferredPhysical == false），仍可正常兜底扫描（虚拟网卡依然排除）
+        std::vector<LanScanner::InterfaceAddress> directOnly = {
+            {"Wintun Userspace Tunnel", "172.19.0.1", "255.255.255.0", false},
+            {"Ethernet Direct", "192.168.50.1", "255.255.255.248", false},
+        };
+        auto directTargets = LanScanner::CollectScanTargets(directOnly, 3);
+        ExpectEqual(directTargets.size(), static_cast<size_t>(5));
+        ExpectEqual(directTargets.front(), std::string("192.168.50.2"));
 
         // 显式测试 maxSubnets = 1 与 0
         auto oneSubnet = LanScanner::CollectScanTargets(interfaces, 1);
         ExpectEqual(oneSubnet.size(), static_cast<size_t>(4));
         Expect(LanScanner::CollectScanTargets(interfaces, 0).empty(), "maxSubnets=0 应返回空");
+    });
+
+    check("IsVirtualOrTunnelAdapterName：精准识别 sing-box/Wintun/Clash/WSL 且不误伤真实网卡", [] {
+        std::vector<std::string> virtualAdapters = {
+            "singbox_tun",
+            "sing-box Tunnel",
+            "Wintun Userspace Tunnel",
+            "Clash Meta Tun",
+            "Mihomo Tun Adapter",
+            "tun0",
+            "utun4",
+            "TAP-Windows Adapter V9",
+            "WireGuard Tunnel",
+            "Tailscale",
+            "ZeroTier One",
+            "vEthernet (WSL (Hyper-V firewall))",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Bluetooth Device (Personal Area Network)",
+            "Microsoft Wi-Fi Direct Virtual Adapter #2",
+        };
+        for (auto const& name : virtualAdapters) {
+            Expect(LanScanner::IsVirtualOrTunnelAdapterName(name), "应识别为虚拟/代理网卡: " + name);
+        }
+
+        std::vector<std::string> physicalAdapters = {
+            "Wi-Fi",
+            "Ethernet",
+            "以太网",
+            "WLAN",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Realtek PCIe 2.5GbE Family Controller",
+            "MediaTek Wi-Fi 7 MT7925 Wireless LAN Card",
+            "Fortune Gigabit Controller", // 含 tun 子串但非词边界，不应误判
+        };
+        for (auto const& name : physicalAdapters) {
+            Expect(!LanScanner::IsVirtualOrTunnelAdapterName(name), "不应误判真实物理网卡: " + name);
+        }
+    });
+
+    check("ADB Wire-Protocol CNXN 握手帧构造与响应头真伪校验（拦截 sing-box mixed 伪造连接）", [] {
+        auto pkt = LanScanner::BuildAdbCnxnPacket();
+        ExpectEqual(pkt.size(), LanScanner::kAdbCnxnProbeSize);
+        // CNXN 本身也应是合法 ADB 帧头
+        Expect(LanScanner::IsValidAdbPacketHeader(pkt.data(), pkt.size()), "CNXN 请求包头应合法");
+        ExpectEqual(LanScanner::Detail::ReadLe32(pkt.data() + 0), LanScanner::kAdbCmdCnxn);
+        ExpectEqual(LanScanner::Detail::ReadLe32(pkt.data() + 12), 7u, "host::\\0 长度应为 7");
+        ExpectEqual(LanScanner::Detail::ReadLe32(pkt.data() + 16), 562u, "host::\\0 字节累加校验和应为 562");
+        ExpectEqual(LanScanner::Detail::ReadLe32(pkt.data() + 20), LanScanner::kAdbCmdCnxn ^ 0xFFFFFFFFu);
+
+        // 模拟真实显示器 adbd 未授权时回复的 24B AUTH (ADB_AUTH_TOKEN=1, len=20)
+        std::vector<uint8_t> authReply(24, 0);
+        LanScanner::Detail::WriteLe32(authReply.data() + 0, LanScanner::kAdbCmdAuth);
+        LanScanner::Detail::WriteLe32(authReply.data() + 4, 1u);
+        LanScanner::Detail::WriteLe32(authReply.data() + 12, 20u);
+        LanScanner::Detail::WriteLe32(authReply.data() + 20, LanScanner::kAdbCmdAuth ^ 0xFFFFFFFFu);
+        Expect(LanScanner::IsValidAdbPacketHeader(authReply.data(), authReply.size()), "adbd AUTH 回复应通过校验");
+
+        // 模拟 STLS 回复
+        std::vector<uint8_t> stlsReply(24, 0);
+        LanScanner::Detail::WriteLe32(stlsReply.data() + 0, LanScanner::kAdbCmdStls);
+        LanScanner::Detail::WriteLe32(stlsReply.data() + 20, LanScanner::kAdbCmdStls ^ 0xFFFFFFFFu);
+        Expect(LanScanner::IsValidAdbPacketHeader(stlsReply.data(), stlsReply.size()), "adbd STLS 回复应通过校验");
+
+        // 模拟非 ADB 响应：空包、半包、HTTP 400、magic 不匹配、超大 payload 长度
+        Expect(!LanScanner::IsValidAdbPacketHeader(nullptr, 0), "空指针应拒绝");
+        Expect(!LanScanner::IsValidAdbPacketHeader(authReply.data(), 23), "不足 24B 应拒绝");
+        std::string httpResp = "HTTP/1.1 400 Bad Request\r\n";
+        Expect(!LanScanner::IsValidAdbPacketHeader(
+            reinterpret_cast<uint8_t const*>(httpResp.data()), httpResp.size()), "HTTP 响应应拒绝");
+
+        auto badMagic = authReply;
+        badMagic[20] ^= 0x01;
+        Expect(!LanScanner::IsValidAdbPacketHeader(badMagic.data(), badMagic.size()), "magic 损坏应拒绝");
+
+        std::vector<uint8_t> fakeCmd(24, 0);
+        LanScanner::Detail::WriteLe32(fakeCmd.data() + 0, 0x12345678u);
+        LanScanner::Detail::WriteLe32(fakeCmd.data() + 20, 0x12345678u ^ 0xFFFFFFFFu);
+        Expect(!LanScanner::IsValidAdbPacketHeader(fakeCmd.data(), fakeCmd.size()), "未知命令字应拒绝");
     });
 
     if (failed == 0) {

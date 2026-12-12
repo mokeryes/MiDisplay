@@ -88,17 +88,44 @@ namespace
         return line;
     }
 
-    void DrainPipe(HANDLE pipe, std::string& output)
+    // 非阻塞排空子进程管道：仅在 PeekNamedPipe 确认有可读字节时才调用 ReadFile。
+    // 原因：Windows 上首次调用 adb.exe 会派生常驻后台 `adb.exe fork-server server` 守护进程，
+    // 该守护进程会继承 stdoutWrite/stderrWrite 句柄且永不退出；若直接阻塞 ReadFile，
+    // outReader.join() 将永久挂起并拖住整个进程生命周期。
+    void DrainPipeNonBlocking(HANDLE pipe, std::string& output, std::atomic<bool> const& childExited)
     {
         char buffer[4096];
+        bool finalGraceChecked = false;
         for (;;)
         {
-            DWORD read = 0;
-            if (ReadFile(pipe, buffer, static_cast<DWORD>(sizeof(buffer)), &read, nullptr) == FALSE || read == 0)
+            DWORD avail = 0;
+            if (PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) == FALSE)
             {
-                break;
+                break; // 写端已全部关闭（ERROR_BROKEN_PIPE）
             }
-            output.append(buffer, read);
+            if (avail > 0)
+            {
+                finalGraceChecked = false;
+                DWORD toRead = std::min<DWORD>(static_cast<DWORD>(sizeof(buffer)), avail);
+                DWORD read = 0;
+                if (ReadFile(pipe, buffer, toRead, &read, nullptr) == FALSE || read == 0)
+                {
+                    break;
+                }
+                output.append(buffer, read);
+                continue;
+            }
+            if (childExited.load())
+            {
+                if (finalGraceChecked)
+                {
+                    break;
+                }
+                finalGraceChecked = true;
+                Sleep(10);
+                continue;
+            }
+            Sleep(5);
         }
     }
 
@@ -212,18 +239,63 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
     SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    startup.hStdOutput = stdoutWrite;
-    startup.hStdError = stderrWrite;
-    startup.hStdInput = nullptr;
+    STARTUPINFOEXW startupEx{};
+    startupEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    startupEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startupEx.StartupInfo.wShowWindow = SW_HIDE;
+    startupEx.StartupInfo.hStdOutput = stdoutWrite;
+    startupEx.StartupInfo.hStdError = stderrWrite;
+    startupEx.StartupInfo.hStdInput = nullptr;
+
+    // 显式指定仅继承当前调用的 stdoutWrite / stderrWrite 两个句柄，防止多线程并发执行 adb 时跨线程互相泄漏管道句柄
+    HANDLE inheritedHandles[2] = { stdoutWrite, stderrWrite };
+    std::vector<BYTE> attrListBuffer;
+    bool hasAttrList = false;
+    SIZE_T attrListSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrListSize);
+    if (attrListSize > 0)
+    {
+        attrListBuffer.resize(attrListSize);
+        auto attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrListBuffer.data());
+        if (InitializeProcThreadAttributeList(attrList, 1, 0, &attrListSize) != FALSE)
+        {
+            if (UpdateProcThreadAttribute(
+                    attrList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inheritedHandles,
+                    sizeof(inheritedHandles),
+                    nullptr,
+                    nullptr) != FALSE)
+            {
+                startupEx.lpAttributeList = attrList;
+                hasAttrList = true;
+            }
+            else
+            {
+                DeleteProcThreadAttributeList(attrList);
+            }
+        }
+    }
 
     PROCESS_INFORMATION process{};
     std::wstring commandLine = BuildCommandLine(executable, arguments);
-    BOOL created = CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-        nullptr, nullptr, &startup, &process);
+    DWORD createFlags = CREATE_NO_WINDOW | (hasAttrList ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    LPSTARTUPINFOW startupPtr = hasAttrList
+        ? &startupEx.StartupInfo
+        : reinterpret_cast<LPSTARTUPINFOW>(&startupEx.StartupInfo);
+    if (!hasAttrList)
+    {
+        startupEx.StartupInfo.cb = sizeof(STARTUPINFOW);
+    }
+
+    BOOL created = CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, TRUE, createFlags,
+        nullptr, nullptr, startupPtr, &process);
+
+    if (hasAttrList && startupEx.lpAttributeList)
+    {
+        DeleteProcThreadAttributeList(startupEx.lpAttributeList);
+    }
 
     CloseHandle(stdoutWrite);
     CloseHandle(stderrWrite);
@@ -235,11 +307,12 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
         return result;
     }
 
-    // 后台持续排空两个管道：子进程写满 64KB 缓冲会阻塞在 write 上导致永久死锁
+    // 后台非阻塞排空两个管道：既避免 64KB 缓冲写满死锁，又避免 adb server 守护进程继承写句柄导致永久挂起
+    std::atomic<bool> childExited{ false };
     std::string outBytes;
     std::string errBytes;
-    std::thread outReader([&outBytes, stdoutRead] { DrainPipe(stdoutRead, outBytes); });
-    std::thread errReader([&errBytes, stderrRead] { DrainPipe(stderrRead, errBytes); });
+    std::thread outReader([&outBytes, stdoutRead, &childExited] { DrainPipeNonBlocking(stdoutRead, outBytes, childExited); });
+    std::thread errReader([&errBytes, stderrRead, &childExited] { DrainPipeNonBlocking(stderrRead, errBytes, childExited); });
 
     DWORD wait = WaitForSingleObject(process.hProcess, static_cast<DWORD>(timeoutMs > 0 ? timeoutMs : 1));
     bool timedOut = wait == WAIT_TIMEOUT;
@@ -248,6 +321,7 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
         TerminateProcess(process.hProcess, 1);
         WaitForSingleObject(process.hProcess, 1000);
     }
+    childExited.store(true);
     DWORD exitCode = 0;
     GetExitCodeProcess(process.hProcess, &exitCode);
 

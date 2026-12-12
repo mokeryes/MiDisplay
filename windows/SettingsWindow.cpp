@@ -1124,18 +1124,29 @@ void SettingsWindow::StartLanScan()
             if (!alive->load()) return;
             m_lanScanning = false;
 
+            // 新一轮完整扫描完成后，清理上一轮残留的陈旧待分配 IP（仅保留用户本会话显式解绑的 IP）
+            std::vector<std::string> retainedUnboundPool;
+            for (auto const& oldIp : m_unassignedIps)
+            {
+                if (m_explicitlyUnboundIps.contains(oldIp))
+                {
+                    retainedUnboundPool.push_back(oldIp);
+                }
+            }
+
             // 记录扫描前各屏幕已绑定的 IP，以便对新增自动绑定发起探测
             auto beforeProfiles = m_bindableProfiles;
             auto result = ScreenIpBinding::ReconcileDiscoveredIps(
                 discoveredUtf8,
                 m_physicalDisplays,
                 m_bindableProfiles,
-                m_unassignedIps,
+                retainedUnboundPool,
                 m_explicitlyUnboundIps,
                 Config::GenerateId);
+            bool poolCleared = (result.unassignedIps != m_unassignedIps);
 
             bool profilesChanged = (result.profiles != beforeProfiles);
-            if (result.changed)
+            if (result.changed || poolCleared)
             {
                 m_bindableProfiles = std::move(result.profiles);
                 m_unassignedIps = std::move(result.unassignedIps);
@@ -1328,11 +1339,11 @@ void SettingsWindow::RebuildSidebar()
         if (!d.isBuiltin) ++externalCount;
     }
 
-    // 卡片内部布局：顶部标题行 + 中部可滚屏幕列表 + 底部可选「待分配 IP」池
+    // 卡片内部布局：顶部标题行 + 中部可滚屏幕列表 + 底部可独立滚轮浏览的「待分配 IP」池
     Grid cardLayout;
     cardLayout.RowSpacing(10.0);
     RowDefinition rTop;  rTop.Height(GridLength{ 0.0, GridUnitType::Auto });
-    RowDefinition rList; rList.Height(GridLength{ 1.0, GridUnitType::Star });
+    RowDefinition rList; rList.Height(GridLength{ 1.0, GridUnitType::Star }); rList.MinHeight(120.0);
     RowDefinition rPool; rPool.Height(GridLength{ 0.0, GridUnitType::Auto });
     cardLayout.RowDefinitions().Append(rTop);
     cardLayout.RowDefinitions().Append(rList);
@@ -1826,12 +1837,21 @@ void SettingsWindow::RebuildSidebar()
     Grid::SetRow(listScroll, 1);
     cardLayout.Children().Append(listScroll);
 
-    // 底部「待分配 IP」池（可拖拽到上方外接屏，也可直接点击一键绑定到当前选中外接屏）
+    // 底部「待分配 IP」池（独立受限高度 ScrollViewer：IP 较多时支持鼠标滚轮上下滚动，绝不挤没上方物理屏幕）
     if (!m_unassignedIps.empty())
     {
-        StackPanel poolBox;
-        poolBox.Spacing(6.0);
-        poolBox.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 4.0 }));
+        Grid poolSection;
+        poolSection.RowSpacing(6.0);
+        RowDefinition prDiv;  prDiv.Height(GridLength{ 0.0, GridUnitType::Auto });
+        RowDefinition prHead; prHead.Height(GridLength{ 0.0, GridUnitType::Auto });
+        RowDefinition prList; prList.Height(GridLength{ 0.0, GridUnitType::Auto });
+        poolSection.RowDefinitions().Append(prDiv);
+        poolSection.RowDefinitions().Append(prHead);
+        poolSection.RowDefinitions().Append(prList);
+
+        auto divider = CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 });
+        Grid::SetRow(divider, 0);
+        poolSection.Children().Append(divider);
 
         Grid poolHead;
         ColumnDefinition pc0; pc0.Width(GridLength{ 1.0, GridUnitType::Star });
@@ -1840,10 +1860,11 @@ void SettingsWindow::RebuildSidebar()
         poolHead.ColumnDefinitions().Append(pc1);
 
         TextBlock poolTitle;
-        poolTitle.Text(L"待分配 IP");
+        poolTitle.Text(hstring(L"待分配 IP (" + std::to_wstring(m_unassignedIps.size()) + L")"));
         poolTitle.FontSize(12.0);
         poolTitle.FontWeight(FontWeights::SemiBold());
         poolTitle.Foreground(Ui::Brush(p.Titanium));
+        LiquidGlass::SetTabularDigits(poolTitle);
         Grid::SetColumn(poolTitle, 0);
         poolHead.Children().Append(poolTitle);
 
@@ -1853,7 +1874,19 @@ void SettingsWindow::RebuildSidebar()
         poolHint.Foreground(Ui::Brush(p.Titanium2));
         Grid::SetColumn(poolHint, 1);
         poolHead.Children().Append(poolHint);
-        poolBox.Children().Append(poolHead);
+        Grid::SetRow(poolHead, 1);
+        poolSection.Children().Append(poolHead);
+
+        ScrollViewer poolScroll;
+        poolScroll.MaxHeight(156.0);
+        poolScroll.HorizontalScrollMode(ScrollMode::Disabled);
+        poolScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        poolScroll.VerticalScrollMode(ScrollMode::Auto);
+        poolScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+
+        StackPanel poolList;
+        poolList.Spacing(6.0);
+        poolList.Padding(Thickness{ 0.0, 0.0, 2.0, 2.0 });
 
         for (auto const& ipUtf8 : m_unassignedIps)
         {
@@ -1896,11 +1929,15 @@ void SettingsWindow::RebuildSidebar()
                 args.Data().RequestedOperation(DataPackageOperation::Move);
             });
             ToolTipService::SetToolTip(pill, box_value(L"拖动到上方外接屏幕，或点击直接绑定到当前选中屏幕"));
-            poolBox.Children().Append(pill);
+            poolList.Children().Append(pill);
         }
 
-        Grid::SetRow(poolBox, 2);
-        cardLayout.Children().Append(poolBox);
+        poolScroll.Content(poolList);
+        Grid::SetRow(poolScroll, 2);
+        poolSection.Children().Append(poolScroll);
+
+        Grid::SetRow(poolSection, 2);
+        cardLayout.Children().Append(poolSection);
     }
 
     auto card = LiquidGlass::CreateAirCard(cardLayout, p, Ui::kCardRadius, Ui::kCardPadding);
@@ -3854,7 +3891,7 @@ void SettingsWindow::RefreshHotkeyRecorderVisuals()
         {
             w.recordPill.Background(Ui::Brush(p.InkCapsuleFill));
             w.recordPill.BorderBrush(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
-            w.recordLabel.Text(L"按下组合键（Esc 取消）…");
+            w.recordLabel.Text(L"按下 F1–F24 或组合键（Esc 取消）…");
             w.recordLabel.Foreground(Ui::Brush(p.InkCapsuleText));
             w.recordLabel.FontWeight(FontWeights::SemiBold());
         }
@@ -3904,7 +3941,7 @@ void SettingsWindow::RefreshHotkeyRecorderVisuals()
         }
         else
         {
-            m_inputRecordHintText.Text(L"点击右侧胶囊后按下带 Ctrl、Alt 或 Win 的组合键（如 Ctrl + Alt + 1）即可保存，冲突快捷键自动解绑。");
+            m_inputRecordHintText.Text(L"F1–F24 支持单键直绑（如 F1、F2）；其他按键需搭配 Ctrl、Alt 或 Win 组合键，冲突快捷键自动解绑。");
             m_inputRecordHintText.Foreground(Ui::Brush(p.Titanium));
         }
     }
@@ -3986,10 +4023,28 @@ bool SettingsWindow::HandleHotkeyRecordingKeyDown(KeyRoutedEventArgs const& args
     auto valid = Hotkeys::HotkeyBinding::MakeValid(vk, mods);
     if (!valid)
     {
-        m_recordingHint = L"组合键需至少包含 Ctrl、Alt 或 Win 之一（按 Esc 取消）";
+        m_recordingHint = L"除 F1–F24 支持单键直绑外，其他按键需包含 Ctrl、Alt 或 Win 之一（按 Esc 取消）";
         RefreshHotkeyRecorderVisuals();
         args.Handled(true);
         return true;
+    }
+
+    // 录制期间托盘已暂停自身热键：当场试探系统级可用性，拦截被系统保留（如单键 F12）或其他软件占用的热键
+    if (m_hwnd != nullptr)
+    {
+        constexpr int kProbeHotkeyId = 0x7FFE;
+        UINT probeMods = static_cast<UINT>(valid->modifiers & Hotkeys::kAllowedModifiersMask) | MOD_NOREPEAT;
+        if (RegisterHotKey(m_hwnd, kProbeHotkeyId, probeMods, static_cast<UINT>(valid->vk)) == FALSE)
+        {
+            bool isBareF12 = (valid->vk == (Hotkeys::kVkF1 + 11) && valid->modifiers == 0);
+            m_recordingHint = isBareF12
+                ? L"单键 F12 被 Windows 系统调试器保留，请改用 F1–F11 或搭配修饰键（按 Esc 取消）"
+                : (L"快捷键 " + valid->DisplayStringW() + L" 已被系统或其他程序占用（按 Esc 取消）");
+            RefreshHotkeyRecorderVisuals();
+            args.Handled(true);
+            return true;
+        }
+        UnregisterHotKey(m_hwnd, kProbeHotkeyId);
     }
 
     auto targetAction = *m_recordingAction;
