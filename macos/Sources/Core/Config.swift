@@ -418,6 +418,7 @@ enum Config {
     static let showPictureControlsInPanelKey = "MiDisplay.panel.showPictureControls"
     static let showDisplayPowerInPanelKey = "MiDisplay.panel.showDisplayPower"
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
+    static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -642,6 +643,20 @@ enum Config {
     static var showTopologyRebuildInPanel: Bool {
         get { showTopologyRebuildInPanel() }
         set { setShowTopologyRebuildInPanel(newValue) }
+    }
+
+    static func debugLoggingEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: debugLoggingEnabledKey)
+    }
+
+    static func setDebugLoggingEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: debugLoggingEnabledKey)
+    }
+
+    /// 诊断调试日志开关（默认关闭，仅记录 INFO/WARN/ERROR；开启后追加记录 DEBUG）
+    static var debugLoggingEnabled: Bool {
+        get { debugLoggingEnabled() }
+        set { setDebugLoggingEnabled(newValue) }
     }
 
     /// 允许输入裸 IP，自动补 :5555
