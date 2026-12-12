@@ -2131,6 +2131,8 @@ struct SettingsView: View {
                         state: state,
                         downloadIsProminent: downloadUpdateIsProminent
                     )
+
+                    DiagnosticsLogCard(state: state)
                 }
 
                 Text("MiDisplay · v\(state.currentAppVersion)")
@@ -2672,6 +2674,98 @@ struct SettingsView: View {
                         .padding(.leading, 44)
                     }
                 }
+            }
+        }
+    }
+
+    private struct DiagnosticsLogCard: View {
+        @ObservedObject var state: AppState
+
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.colorSchemeContrast) private var colorContrast
+
+        private var palette: DS.Palette {
+            DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        }
+
+        var body: some View {
+            let p = palette
+            AirCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 12) {
+                        AirIconWell(systemImage: "doc.text.magnifyingglass")
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("诊断与日志")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(p.ink)
+                            Text("已记录 \(state.logSizeDescription) · 最多保留 10 MB（自动轮转脱敏）")
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(p.titanium)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+
+                    Rectangle()
+                        .fill(p.hairline)
+                        .frame(height: 0.5)
+                        .padding(.leading, 44)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("详细调试日志")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(p.ink)
+                            Text("记录屏幕重配标志与高频通道细节，排障时按需开启")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.titanium)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Spacer(minLength: 12)
+
+                        InkToggle(isOn: $state.debugLoggingEnabled)
+                            .accessibilityLabel("详细调试日志")
+                    }
+                    .padding(.leading, 44)
+
+                    if let notice = state.diagnosticLogNotice, !notice.isEmpty {
+                        Label(
+                            notice,
+                            systemImage: state.diagnosticLogNoticeIsError
+                                ? "exclamationmark.triangle.fill"
+                                : "checkmark.circle"
+                        )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(state.diagnosticLogNoticeIsError ? p.ember : p.titanium)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 44)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("打开日志目录") {
+                            state.openLogsInFinder()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Button("导出诊断日志") {
+                            state.exportDiagnosticLog()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Button("清空日志") {
+                            state.clearLogs()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, 44)
+                }
+            }
+            .onAppear {
+                state.refreshLogSize()
             }
         }
     }
