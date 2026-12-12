@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import IOKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppState: ObservableObject {
@@ -90,6 +91,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var debugLoggingEnabled: Bool {
+        didSet {
+            guard debugLoggingEnabled != oldValue else { return }
+            Config.debugLoggingEnabled = debugLoggingEnabled
+            AppLogger.shared.isDebugEnabled = debugLoggingEnabled
+            AppLogger.shared.info("详细调试日志已\(debugLoggingEnabled ? "开启" : "关闭")", category: .app)
+        }
+    }
+    @Published var logSizeDescription: String = AppLogger.formattedByteSize(AppLogger.shared.totalLogSizeBytes())
+    @Published var diagnosticLogNotice: String?
+    @Published var diagnosticLogNoticeIsError = false
+    private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
+
     @Published var inputHotkeys: [InputSource: HotkeyBinding]
     @Published var inputHotkeyTarget: InputHotkeyTarget {
         didSet {
@@ -153,6 +167,8 @@ final class AppState: ObservableObject {
     private var clamshellNotifier: io_object_t = 0
     private var headlessRecoveryTask: Task<Void, Never>?
     private var headlessRecoveryGeneration: Int = 0
+    private var lastDisplaySnapshotSummary: String = ""
+    private var lastObservedClamshellClosed: Bool?
     private var topologyRebuildTask: Task<Void, Never>?
     private var topologyResetTask: Task<Void, Never>?
     private var topologyRebuildGeneration: Int = 0
@@ -171,6 +187,10 @@ final class AppState: ObservableObject {
         self.showPictureControlsInPanel = Config.showPictureControlsInPanel
         self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
         self.showTopologyRebuildInPanel = Config.showTopologyRebuildInPanel
+        let initialDebugLogging = Config.debugLoggingEnabled
+        self.debugLoggingEnabled = initialDebugLogging
+        AppLogger.shared.isDebugEnabled = initialDebugLogging
+        self.lastObservedClamshellClosed = SystemDisplayManager.isClamshellClosed()
         let hotkeyStore = self.inputHotkeyStore
         self.inputHotkeys = hotkeyStore.allBindings()
         self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
@@ -392,14 +412,35 @@ final class AppState: ObservableObject {
             }
         }
         systemDisplays = displayManager.listDisplays(screenNames: names)
+        let summary = displayManager.diagnosticSnapshotSummary(displays: systemDisplays)
+        if summary != lastDisplaySnapshotSummary {
+            lastDisplaySnapshotSummary = summary
+            AppLogger.shared.info("显示拓扑变更: \(summary)", category: .displayPower)
+        }
     }
 
-    /// 防全黑自动恢复调度：当外接屏全部断开导致全机 0 台激活屏幕且未处于手动拓扑重建窗口时，自动恢复内置屏/软关闭屏
+    /// 防全黑自动恢复调度：当无任何活跃物理外接屏且未合盖、未处于手动拓扑重建窗口时，按 5 轮退避恢复内置屏/物理屏
     private func evaluateHeadlessDisplayRecovery() {
-        guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
+        let clamshellClosed = SystemDisplayManager.isClamshellClosed()
+        let knownBuiltinIds = displayManager.knownBuiltinDisplayIds
+        let shouldRecover = DisplayPowerPolicy.shouldAutoRecoverHeadless(
             displays: systemDisplays,
-            isTopologyRebuildBusy: isTopologyRebuildBusy
-        ) else {
+            isTopologyRebuildBusy: isTopologyRebuildBusy,
+            isClamshellClosed: clamshellClosed,
+            knownBuiltinIds: knownBuiltinIds
+        )
+        guard shouldRecover else {
+            if headlessRecoveryTask != nil {
+                let reason: String
+                if isTopologyRebuildBusy {
+                    reason = "手动拓扑重建中"
+                } else if clamshellClosed {
+                    reason = "合盖状态"
+                } else {
+                    reason = "已有活跃物理显示器或无需恢复"
+                }
+                AppLogger.shared.info("取消内置屏自动恢复调度（原因: \(reason)）", category: .displayPower)
+            }
             headlessRecoveryGeneration &+= 1
             headlessRecoveryTask?.cancel()
             headlessRecoveryTask = nil
@@ -407,8 +448,20 @@ final class AppState: ObservableObject {
         }
         guard headlessRecoveryTask == nil else { return }
 
+        AppLogger.shared.warning(
+            "检测到无活跃物理外接屏，启动内置屏自动恢复调度: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
+            category: .displayPower
+        )
+
         headlessRecoveryGeneration &+= 1
         let generation = headlessRecoveryGeneration
+        let attemptDelaysNs: [UInt64] = [
+            200_000_000,
+            450_000_000,
+            900_000_000,
+            1_500_000_000,
+            2_500_000_000,
+        ]
         headlessRecoveryTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.headlessRecoveryGeneration == generation {
@@ -416,46 +469,62 @@ final class AppState: ObservableObject {
                 }
             }
 
-            // 等待 250ms 给 WindowServer 完成外接屏拔出帧缓冲清理，避免瞬态抖动
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard let self, !Task.isCancelled else { return }
+            for (index, delayNs) in attemptDelaysNs.enumerated() {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, !Task.isCancelled else { return }
 
-            self.reloadSystemDisplaysSnapshot()
-            guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
-                displays: self.systemDisplays,
-                isTopologyRebuildBusy: self.isTopologyRebuildBusy
-            ) else {
-                return
+                self.reloadSystemDisplaysSnapshot()
+                let nowClamshellClosed = SystemDisplayManager.isClamshellClosed()
+                let stillNeedsRecovery = DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                    displays: self.systemDisplays,
+                    isTopologyRebuildBusy: self.isTopologyRebuildBusy,
+                    isClamshellClosed: nowClamshellClosed,
+                    knownBuiltinIds: self.displayManager.knownBuiltinDisplayIds
+                )
+                guard stillNeedsRecovery else {
+                    AppLogger.shared.info(
+                        "防全黑自动恢复第 \(index + 1)/\(attemptDelaysNs.count) 轮前已不再需要恢复（clamshell=\(nowClamshellClosed ? "closed" : "open"), topologyBusy=\(self.isTopologyRebuildBusy)）",
+                        category: .displayPower
+                    )
+                    return
+                }
+
+                // 前 2 轮仅使用 .forSession；第 3 轮起允许 .permanently 覆盖外部工具写入的持久禁用标记
+                let allowPermanent = index >= 2
+                let report = self.displayManager.performHeadlessRecovery(
+                    currentDisplays: self.systemDisplays,
+                    allowPermanentBuiltinFallback: allowPermanent
+                )
+                let attemptsSummary = report.attempts.map { attempt in
+                    "id=\(attempt.displayId)(builtin=\(attempt.isBuiltin ? 1 : 0),scope=\(attempt.scopeLabel),cfg=\(attempt.configureStatus),commit=\(attempt.commitStatus),activeAfter=\(attempt.isActiveAfterCommit ? 1 : 0))"
+                }.joined(separator: "; ")
+                AppLogger.shared.info(
+                    "防全黑自动恢复尝试 \(index + 1)/\(attemptDelaysNs.count): allowPermanent=\(allowPermanent) targets=\(report.targets) activated=\(report.activatedDisplayId.map(String.init) ?? "nil") attempts=[\(attemptsSummary)]",
+                    category: .displayPower
+                )
+
+                self.reloadSystemDisplaysSnapshot()
+                let postClamshellClosed = SystemDisplayManager.isClamshellClosed()
+                let stillPendingAfterAttempt = DisplayPowerPolicy.shouldAutoRecoverHeadless(
+                    displays: self.systemDisplays,
+                    isTopologyRebuildBusy: self.isTopologyRebuildBusy,
+                    isClamshellClosed: postClamshellClosed,
+                    knownBuiltinIds: self.displayManager.knownBuiltinDisplayIds
+                )
+                if report.succeeded || !stillPendingAfterAttempt {
+                    AppLogger.shared.info(
+                        "防全黑自动恢复成功（第 \(index + 1)/\(attemptDelaysNs.count) 轮, activated=\(report.activatedDisplayId.map(String.init) ?? "none")）: \(self.displayManager.diagnosticSnapshotSummary(displays: self.systemDisplays))",
+                        category: .displayPower
+                    )
+                    return
+                }
             }
 
-            _ = self.displayManager.recoverFromHeadlessIfNeeded(currentDisplays: self.systemDisplays)
-            self.reloadSystemDisplaysSnapshot()
-
-            // 开盖状态下若首次提交因 WindowServer 事务锁竞争未生效，按 [450ms, 900ms] 最多补试 2 次
-            let retryDelaysNs: [UInt64] = [450_000_000, 900_000_000]
-            for delayNs in retryDelaysNs {
-                guard !Task.isCancelled,
-                      DisplayPowerPolicy.shouldAutoRecoverHeadless(
-                          displays: self.systemDisplays,
-                          isTopologyRebuildBusy: self.isTopologyRebuildBusy
-                      ),
-                      !SystemDisplayManager.isClamshellClosed() else {
-                    return
-                }
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled else { return }
-
-                self.reloadSystemDisplaysSnapshot()
-                guard DisplayPowerPolicy.shouldAutoRecoverHeadless(
-                    displays: self.systemDisplays,
-                    isTopologyRebuildBusy: self.isTopologyRebuildBusy
-                ),
-                !SystemDisplayManager.isClamshellClosed() else {
-                    return
-                }
-
-                _ = self.displayManager.recoverFromHeadlessIfNeeded(currentDisplays: self.systemDisplays)
-                self.reloadSystemDisplaysSnapshot()
+            if let self {
+                AppLogger.shared.error(
+                    "防全黑自动恢复 5 轮退避后仍未生效: \(self.displayManager.diagnosticSnapshotSummary(displays: self.systemDisplays))",
+                    category: .displayPower
+                )
             }
         }
     }
@@ -466,13 +535,16 @@ final class AppState: ObservableObject {
 
     func setSystemDisplayEnabled(_ displayId: CGDirectDisplayID, enabled: Bool) {
         displayPowerError = nil
+        AppLogger.shared.info("用户操作屏幕开关: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
         if !enabled && !canDisableSystemDisplay(displayId) {
             displayPowerError = "至少需保留一台开启的显示器"
+            AppLogger.shared.warning("拒绝关闭屏幕 displayId=\(displayId)：至少需保留一台开启的物理显示器", category: .displayPower)
             return
         }
         let ok = displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: systemDisplays)
         if !ok {
             displayPowerError = enabled ? "无法开启该显示器（请确认物理连接或是否处于合盖状态）" : "无法关闭该显示器"
+            AppLogger.shared.warning("屏幕开关执行失败: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
         }
         // 给 WindowServer 短暂重组时间后再刷新拓扑状态
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -482,12 +554,14 @@ final class AppState: ObservableObject {
 
     /// 退出前恢复所有由本应用关闭的屏幕与纯黑传输曲线（同步执行）
     func restoreSystemDisplaysBeforeExit() {
+        AppLogger.shared.info("退出前恢复软关闭屏幕与纯黑传输曲线", category: .displayPower)
         DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled()
     }
 
     func enableAllSystemDisplays() {
         displayPowerError = nil
+        AppLogger.shared.info("用户触发一键恢复全部已关闭屏幕", category: .displayPower)
         _ = displayManager.enableAllDisabled(currentDisplays: systemDisplays)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshSystemDisplays()
@@ -535,6 +609,7 @@ final class AppState: ObservableObject {
         topologyRebuildGeneration &+= 1
         let generation = topologyRebuildGeneration
         isPreparingTopologyRebuild = true
+        AppLogger.shared.info("手动触发显示拓扑重建（已配置显示器: \(controllers.count)）", category: .topology)
 
         topologyRebuildTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -570,7 +645,12 @@ final class AppState: ObservableObject {
 
             // 3. 规划执行角色与策略
             let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: topologySnapshot)
+            AppLogger.shared.info(
+                "拓扑重建角色规划完成: plan=\(self.describeTopologyPlan(plan)) snapshot(ext=\(topologySnapshot.externalDisplayIds), hdmi=\(topologySnapshot.activeHdmiCount), dp=\(topologySnapshot.activeDpCount))",
+                category: .topology
+            )
             if case .insufficientMonitors(let reason) = plan {
+                AppLogger.shared.warning("拓扑重建中止: \(reason)", category: .topology)
                 self.isPreparingTopologyRebuild = false
                 self.topologyRebuildPhase = .failed(reason)
                 return
@@ -617,6 +697,14 @@ final class AppState: ObservableObject {
 
             guard self.topologyRebuildGeneration == generation else { return }
             self.topologyRebuildPhase = finalPhase
+            switch finalPhase {
+            case .succeeded:
+                AppLogger.shared.info("显示拓扑重建成功", category: .topology)
+            case .failed(let reason):
+                AppLogger.shared.error("显示拓扑重建失败: \(reason)", category: .topology)
+            default:
+                AppLogger.shared.info("显示拓扑重建结束: phase=\(finalPhase)", category: .topology)
+            }
 
             // 5. 立即刷新系统屏幕与显示器状态；成功态 5 秒后平滑归位为空闲态
             self.refreshSystemDisplays()
@@ -655,10 +743,28 @@ final class AppState: ObservableObject {
         return await controller.performHpdPulse(source: source, holdMs: holdMs)
     }
 
+    private func describeTopologyPlan(_ plan: TopologyRebuildPlan) -> String {
+        switch plan {
+        case .insufficientMonitors(let reason):
+            return "insufficientMonitors(\(reason))"
+        case .hdmiAndDp(let hdmiId, let hdmiSrc, let dpId, let dpSrc):
+            return "hdmiAndDp(hdmi=\(hdmiId.uuidString.prefix(8)) src=\(hdmiSrc), dp=\(dpId.uuidString.prefix(8)) src=\(dpSrc))"
+        case .dpAndHdmi(let dpId, let dpSrc, let hdmiId, let hdmiSrc):
+            return "dpAndHdmi(dp=\(dpId.uuidString.prefix(8)) src=\(dpSrc), hdmi=\(hdmiId.uuidString.prefix(8)) src=\(hdmiSrc))"
+        case .dualDpStagger(let firstId, let firstSrc, let secondId, let secondSrc):
+            return "dualDpStagger(first=\(firstId.uuidString.prefix(8)) src=\(firstSrc), second=\(secondId.uuidString.prefix(8)) src=\(secondSrc))"
+        }
+    }
+
     private func registerDisplayReconfigurationCallback() {
-        let callback: CGDisplayReconfigurationCallBack = { _, flags, _ in
+        let callback: CGDisplayReconfigurationCallBack = { displayId, flags, _ in
             guard !flags.contains(.beginConfigurationFlag) else { return }
+            let rawFlags = flags.rawValue
             DispatchQueue.main.async {
+                AppLogger.shared.debug(
+                    "CGDisplayReconfiguration: displayId=\(displayId) flags=0x\(String(rawFlags, radix: 16))",
+                    category: .displayPower
+                )
                 AppState.current?.refreshSystemDisplays()
             }
         }
@@ -674,9 +780,33 @@ final class AppState: ObservableObject {
         workspaceWakeObservers = names.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    AppLogger.shared.info("收到系统唤醒事件: \(name.rawValue)", category: .displayPower)
                     self?.refreshSystemDisplays()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        self?.refreshSystemDisplays()
+                    }
                 }
             }
+        }
+    }
+
+    private func recordClamshellStateIfChanged() {
+        let closed = SystemDisplayManager.isClamshellClosed()
+        if lastObservedClamshellClosed != closed {
+            lastObservedClamshellClosed = closed
+            AppLogger.shared.info("合盖状态翻转: AppleClamshellState=\(closed ? "closed" : "open")", category: .displayPower)
+        }
+    }
+
+    private func handleClamshellDomainNotification() {
+        recordClamshellStateIfChanged()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.recordClamshellStateIfChanged()
+            self?.refreshSystemDisplays()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+            self?.recordClamshellStateIfChanged()
+            self?.refreshSystemDisplays()
         }
     }
 
@@ -691,8 +821,8 @@ final class AppState: ObservableObject {
 
         IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
         let callback: IOServiceInterestCallback = { _, _, _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                AppState.current?.refreshSystemDisplays()
+            DispatchQueue.main.async {
+                AppState.current?.handleClamshellDomainNotification()
             }
         }
         var notifier: io_object_t = 0
@@ -1087,6 +1217,7 @@ final class AppState: ObservableObject {
         guard !isUpdateBusy else { return }
         updateState = .checking
         let currentVersion = currentAppVersion
+        AppLogger.shared.info("开始检查软件更新（当前版本 v\(currentVersion)）", category: .updater)
         Task { [weak self] in
             let outcome = await UpdateChecker.checkForUpdates(currentVersion: currentVersion)
             guard let self else { return }
@@ -1094,9 +1225,11 @@ final class AppState: ObservableObject {
             case .success(let result):
                 switch result {
                 case .upToDate(let current):
+                    AppLogger.shared.info("软件更新检查完成：已是最新版本 v\(current)", category: .updater)
                     self.lastAvailableUpdate = nil
                     self.updateState = .upToDate(current: current)
                 case .available(let version, let downloadURL, let checksumURL, let assetName, let releasePageURL):
+                    AppLogger.shared.info("发现新版本 v\(version)（asset=\(assetName ?? "unknown")）", category: .updater)
                     self.lastAvailableUpdate = (version, downloadURL, checksumURL, assetName, releasePageURL)
                     self.updateState = .available(
                         version: version,
@@ -1107,8 +1240,10 @@ final class AppState: ObservableObject {
                     )
                 }
             case .failure(let error):
+                let message = error.errorDescription ?? error.localizedDescription
+                AppLogger.shared.warning("检查更新失败: \(message)", category: .updater)
                 self.updateState = .failed(
-                    message: error.errorDescription ?? error.localizedDescription,
+                    message: message,
                     fallbackURL: UpdateChecker.fallbackReleasePageURL
                 )
             }
@@ -1121,6 +1256,7 @@ final class AppState: ObservableObject {
 
         // 先校验是否允许原地覆盖，避免白下几十 MB 后才报错
         if case .ineligible(let reason) = AppUpdater.evaluateInstallEligibility() {
+            AppLogger.shared.warning("无法原地覆盖更新 v\(target.version): \(reason)", category: .updater)
             updateState = .failed(message: reason, fallbackURL: target.downloadURL)
             return
         }
@@ -1128,6 +1264,7 @@ final class AppState: ObservableObject {
         let downloader = AppUpdateDownloader()
         activeUpdateDownloader = downloader
         updateState = .downloading(version: target.version, progress: 0)
+        AppLogger.shared.info("开始下载更新包 v\(target.version)（asset=\(target.assetName ?? "unknown")）", category: .updater)
 
         Task { [weak self] in
             do {
@@ -1145,6 +1282,7 @@ final class AppState: ObservableObject {
                     onPhaseVerify: {
                         Task { @MainActor [weak self] in
                             guard let self else { return }
+                            AppLogger.shared.info("更新包 v\(target.version) 下载完成，开始校验 SHA256 与代码签名", category: .updater)
                             self.updateState = .verifying(version: target.version)
                         }
                     }
@@ -1155,6 +1293,7 @@ final class AppState: ObservableObject {
 
                 // 若检测到从稳定签名退化为临时签名或切换证书，先弹窗确认防止意外丢权限
                 if case .warning(let reason) = prepared.signatureAssessment {
+                    AppLogger.shared.warning("更新包 v\(target.version) 代码签名差异提示: \(reason)", category: .updater)
                     let confirm = NSAlert()
                     confirm.alertStyle = .warning
                     confirm.messageText = "新版代码签名与当前版本不一致"
@@ -1163,6 +1302,7 @@ final class AppState: ObservableObject {
                     confirm.addButton(withTitle: "取消")
                     NSApp.activate(ignoringOtherApps: true)
                     if confirm.runModal() != .alertFirstButtonReturn {
+                        AppLogger.shared.info("用户在签名差异提示后取消更新 v\(target.version)", category: .updater)
                         try? FileManager.default.removeItem(at: prepared.workDirURL)
                         self.updateState = .available(
                             version: target.version,
@@ -1173,9 +1313,11 @@ final class AppState: ObservableObject {
                         )
                         return
                     }
+                    AppLogger.shared.warning("用户确认忽略签名差异，继续安装 v\(target.version)", category: .updater)
                 }
 
                 self.updateState = .installing(version: target.version)
+                AppLogger.shared.info("校验通过，启动脱离进程的更新脚本覆盖安装 v\(target.version)", category: .updater)
                 try AppUpdater.launchInstallerHelper(for: prepared)
 
                 // 给 UI 一帧刷新时间后优雅退出，确保 applicationWillTerminate 正常恢复软关闭屏幕
@@ -1186,6 +1328,7 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.activeUpdateDownloader = nil
                 if updateError == .cancelled {
+                    AppLogger.shared.info("已取消下载更新 v\(target.version)", category: .updater)
                     self.updateState = .available(
                         version: target.version,
                         downloadURL: target.downloadURL,
@@ -1194,14 +1337,17 @@ final class AppState: ObservableObject {
                         releasePageURL: target.releasePageURL
                     )
                 } else {
+                    let message = updateError.errorDescription ?? "更新安装失败"
+                    AppLogger.shared.error("更新 v\(target.version) 失败: \(message)", category: .updater)
                     self.updateState = .failed(
-                        message: updateError.errorDescription ?? "更新安装失败",
+                        message: message,
                         fallbackURL: target.downloadURL
                     )
                 }
             } catch {
                 guard let self else { return }
                 self.activeUpdateDownloader = nil
+                AppLogger.shared.error("更新 v\(target.version) 异常失败: \(error.localizedDescription)", category: .updater)
                 self.updateState = .failed(
                     message: error.localizedDescription,
                     fallbackURL: target.downloadURL
@@ -1211,6 +1357,7 @@ final class AppState: ObservableObject {
     }
 
     func cancelUpdateDownload() {
+        AppLogger.shared.info("用户请求取消更新下载", category: .updater)
         activeUpdateDownloader?.cancel()
         activeUpdateDownloader = nil
         if let target = lastAvailableUpdate {
@@ -1224,6 +1371,159 @@ final class AppState: ObservableObject {
         } else {
             updateState = .idle
         }
+    }
+
+    // MARK: - 诊断与日志操作
+
+    func refreshLogSize() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let bytes = AppLogger.shared.totalLogSizeBytes()
+            let formatted = AppLogger.formattedByteSize(bytes)
+            Task { @MainActor [weak self] in
+                self?.logSizeDescription = formatted
+            }
+        }
+    }
+
+    func openLogsInFinder() {
+        let fm = FileManager.default
+        let dirURL = AppLogger.shared.logDirectoryURL
+        if !fm.fileExists(atPath: dirURL.path) {
+            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        }
+        AppLogger.shared.flush()
+        let activeURL = AppLogger.shared.activeLogFileURL
+        if fm.fileExists(atPath: activeURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([activeURL])
+        } else {
+            NSWorkspace.shared.open(dirURL)
+        }
+        refreshLogSize()
+    }
+
+    func buildDiagnosticHeader() -> String {
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? currentAppVersion
+        let buildVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "unknown"
+        #endif
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        let timestamp = formatter.string(from: Date())
+
+        let localNetLabel: String = {
+            switch permissionSnapshot.localNetwork {
+            case .granted: return "granted"
+            case .blocked: return "blocked"
+            case .checking: return "checking"
+            }
+        }()
+        let blePermLabel: String = {
+            switch permissionSnapshot.bluetooth {
+            case .allowed: return "allowed"
+            case .denied: return "denied"
+            case .notDetermined: return "notDetermined"
+            case .restricted: return "restricted"
+            }
+        }()
+
+        var lines: [String] = [
+            "=== MiDisplay Diagnostic Log ===",
+            "Generated: \(timestamp)",
+            "App Version: \(shortVersion) (Build \(buildVersion))",
+            "macOS: \(osVersion)",
+            "Architecture: \(arch)",
+            "Debug Logging: \(debugLoggingEnabled ? "enabled" : "disabled")",
+            "Permissions: accessibility=\(permissionSnapshot.accessibility) (mediaTapActive=\(volumeTapActive)), bluetooth=\(blePermLabel), localNetwork=\(localNetLabel)",
+            "Display Snapshot: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
+            "Configured Monitors: \(controllers.count)",
+        ]
+
+        // 严禁输出任何 BLE Token 原文
+        for (idx, controller) in controllers.enumerated() {
+            let name = resolvedMonitorName(for: controller)
+            let linked = controller.profile.linkedDisplayId.map(String.init) ?? "auto"
+            let bleDesc: String
+            if controller.profile.hasBluetooth {
+                let devId = controller.profile.bluetooth.deviceId.map { Config.formatDeviceId($0) } ?? "unbound"
+                bleDesc = "enabled(status=\(controller.bluetoothStatus.label), online=\(controller.bluetoothHealth.online), deviceId=\(devId))"
+            } else {
+                bleDesc = "disabled"
+            }
+            let adbDesc: String
+            if controller.profile.hasAdb {
+                let addr = controller.profile.adb.normalizedAddress ?? controller.profile.adb.address
+                adbDesc = "enabled(addr=\(addr), online=\(controller.adbHealth.online))"
+            } else {
+                adbDesc = "disabled"
+            }
+            let primary = controller.activeTransport?.rawValue ?? "none"
+            lines.append("  [\(idx + 1)] \(name): linkedDisplay=\(linked), primary=\(primary), BLE=\(bleDesc), ADB=\(adbDesc)")
+        }
+
+        lines.append("=== Log Entries (Oldest -> Newest) ===")
+        return lines.joined(separator: "\n")
+    }
+
+    func exportDiagnosticLog() {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let defaultName = "MiDisplay-Diagnostic-\(formatter.string(from: Date())).log"
+
+        let panel = NSSavePanel()
+        panel.title = "导出诊断日志"
+        panel.prompt = "导出"
+        panel.nameFieldStringValue = defaultName
+        panel.allowedContentTypes = [.log, .plainText]
+        panel.canCreateDirectories = true
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let destinationURL = panel.url else {
+            return
+        }
+
+        do {
+            let header = buildDiagnosticHeader()
+            try AppLogger.shared.exportCombinedLog(header: header, to: destinationURL)
+            AppLogger.shared.info("已导出诊断日志: \(destinationURL.lastPathComponent)", category: .app)
+            showDiagnosticLogNotice("已导出至 \(destinationURL.lastPathComponent)", isError: false)
+            refreshLogSize()
+        } catch {
+            AppLogger.shared.error("导出诊断日志失败: \(error.localizedDescription)", category: .app)
+            showDiagnosticLogNotice("导出失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func clearLogs() {
+        AppLogger.shared.clearLogs()
+        AppLogger.shared.info("用户已清空历史诊断日志", category: .app)
+        AppLogger.shared.flush()
+        refreshLogSize()
+        showDiagnosticLogNotice("历史日志已清空", isError: false)
+    }
+
+    private func showDiagnosticLogNotice(_ message: String, isError: Bool) {
+        diagnosticNoticeClearWorkItem?.cancel()
+        diagnosticLogNotice = message
+        diagnosticLogNoticeIsError = isError
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.diagnosticLogNotice = nil
+                self?.diagnosticLogNoticeIsError = false
+            }
+        }
+        diagnosticNoticeClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
     }
 
     // MARK: - 多屏幕物理位置一键识别与背光闪烁定位
@@ -1694,12 +1994,27 @@ final class AppState: ObservableObject {
     }
 
     private func handlePermissionSnapshotUpdate(_ snapshot: SystemPermissionSnapshot) {
+        let previous = permissionSnapshot
         permissionSnapshot = snapshot
         accessibilityGranted = snapshot.accessibility
+
+        if previous != snapshot {
+            AppLogger.shared.info(
+                "系统权限状态变更: localNetwork=\(snapshot.localNetwork), bluetooth=\(snapshot.bluetooth), accessibility=\(snapshot.accessibility)",
+                category: .app
+            )
+            if previous.accessibility != snapshot.accessibility {
+                AppLogger.shared.info(
+                    "辅助功能权限变更: \(previous.accessibility) -> \(snapshot.accessibility)",
+                    category: .hotkey
+                )
+            }
+        }
 
         // 本地网络从待定/拦截变为就绪：后台重启一次内置 adb server 并重扫局域网，
         // 彻底解决先拉起 adb server 再点允许本地网络导致 No route to host 的问题。
         if localNetworkRecoveryGate.shouldTriggerAdbRestart(for: snapshot.localNetwork) {
+            AppLogger.shared.info("本地网络权限就绪，后台重启内置 ADB server 并重新扫描局域网", category: .adb)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 Adb.restartServer()
                 Task { @MainActor [weak self] in

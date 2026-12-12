@@ -856,18 +856,25 @@ final class SystemDisplayManager {
     /// 单独开启或关闭指定显示器（使用 .forSession 提交，确保重启后系统一定能恢复全部屏幕）
     @discardableResult
     func setDisplayEnabled(_ displayId: CGDirectDisplayID, enabled: Bool, currentDisplays: [SystemDisplayInfo]) -> Bool {
-        guard let configureEnabledFn else { return false }
+        guard let configureEnabledFn else {
+            AppLogger.shared.error("setDisplayEnabled 失败：SkyLight/CoreGraphics 符号不可用（displayId=\(displayId), enabled=\(enabled)）", category: .displayPower)
+            return false
+        }
         if !enabled && !DisplayPowerPolicy.canDisable(displayId: displayId, among: currentDisplays) {
+            AppLogger.shared.warning("setDisplayEnabled 被防全黑策略拦截：拒绝关闭最后一台活跃物理屏（displayId=\(displayId)）", category: .displayPower)
             return false
         }
 
         var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+        let beginStatus = CGBeginDisplayConfiguration(&config)
+        guard beginStatus == .success, let config else {
+            AppLogger.shared.error("setDisplayEnabled CGBeginDisplayConfiguration 失败: displayId=\(displayId) enabled=\(enabled) status=\(beginStatus.rawValue)", category: .displayPower)
             return false
         }
         let status = configureEnabledFn(config, displayId, enabled)
         guard status == .success else {
             CGCancelDisplayConfiguration(config)
+            AppLogger.shared.error("setDisplayEnabled configure 失败: displayId=\(displayId) enabled=\(enabled) status=\(status.rawValue)", category: .displayPower)
             return false
         }
         let committed = CGCompleteDisplayConfiguration(config, .forSession)
@@ -877,8 +884,10 @@ final class SystemDisplayManager {
             } else {
                 trackedDisabledIds.insert(displayId)
             }
+            AppLogger.shared.info("setDisplayEnabled 成功: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
             return true
         }
+        AppLogger.shared.error("setDisplayEnabled commit 失败: displayId=\(displayId) enabled=\(enabled) status=\(committed.rawValue)", category: .displayPower)
         return false
     }
 
@@ -929,10 +938,17 @@ final class SystemDisplayManager {
             knownBuiltinIds: knownBuiltinDisplayIds
         )
         guard let configureEnabledFn, !targets.isEmpty else {
+            if configureEnabledFn == nil && !targets.isEmpty {
+                AppLogger.shared.error("performHeadlessRecovery 失败：CGSConfigureDisplayEnabled 不可用，targets=\(targets)", category: .displayPower)
+            }
             return HeadlessRecoveryReport(targets: targets, attempts: [], activatedDisplayId: nil)
         }
 
         let clamshellClosed = Self.isClamshellClosed()
+        AppLogger.shared.info(
+            "performHeadlessRecovery 开始: targets=\(targets) allowPermanent=\(allowPermanentBuiltinFallback) clamshell=\(clamshellClosed ? "closed" : "open")",
+            category: .displayPower
+        )
         let displayById = Dictionary(displays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var attempts: [DisplayRecoveryAttempt] = []
         var activatedDisplayId: CGDirectDisplayID?
@@ -942,6 +958,7 @@ final class SystemDisplayManager {
                 ?? (knownBuiltinDisplayIds.contains(id) || CGDisplayIsBuiltin(id) != 0)
             // 合盖状态下绝不对内置屏发起开启事务，且保留 trackedDisabledIds 以便开盖后继续恢复
             if isBuiltin && clamshellClosed {
+                AppLogger.shared.info("performHeadlessRecovery 跳过内置屏 id=\(id)：当前处于合盖状态", category: .displayPower)
                 continue
             }
 
@@ -953,6 +970,12 @@ final class SystemDisplayManager {
                 configureEnabledFn: configureEnabledFn
             )
             attempts.append(sessionAttempt)
+            if sessionAttempt.configureStatus != 0 || sessionAttempt.commitStatus != 0 {
+                AppLogger.shared.warning(
+                    "performHeadlessRecovery 事务异常: id=\(id) builtin=\(isBuiltin) scope=\(sessionAttempt.scopeLabel) cfg=\(sessionAttempt.configureStatus) commit=\(sessionAttempt.commitStatus) activeAfter=\(sessionAttempt.isActiveAfterCommit)",
+                    category: .displayPower
+                )
+            }
 
             if sessionAttempt.isActiveAfterCommit {
                 trackedDisabledIds.remove(id)
@@ -970,6 +993,12 @@ final class SystemDisplayManager {
                     configureEnabledFn: configureEnabledFn
                 )
                 attempts.append(permanentAttempt)
+                if permanentAttempt.configureStatus != 0 || permanentAttempt.commitStatus != 0 {
+                    AppLogger.shared.warning(
+                        "performHeadlessRecovery 持久化兜底事务异常: id=\(id) scope=\(permanentAttempt.scopeLabel) cfg=\(permanentAttempt.configureStatus) commit=\(permanentAttempt.commitStatus) activeAfter=\(permanentAttempt.isActiveAfterCommit)",
+                        category: .displayPower
+                    )
+                }
 
                 if permanentAttempt.isActiveAfterCommit {
                     trackedDisabledIds.remove(id)
@@ -977,6 +1006,12 @@ final class SystemDisplayManager {
                     break
                 }
             }
+        }
+
+        if let activatedDisplayId {
+            AppLogger.shared.info("performHeadlessRecovery 成功点亮屏幕 id=\(activatedDisplayId)（尝试次数=\(attempts.count)）", category: .displayPower)
+        } else {
+            AppLogger.shared.warning("performHeadlessRecovery 本轮未点亮任何目标（targets=\(targets), attempts=\(attempts.count)）", category: .displayPower)
         }
 
         return HeadlessRecoveryReport(
@@ -1114,6 +1149,7 @@ final class SystemDisplayManager {
             }
         }
         guard !pendingRestore.isEmpty else { return true }
+        AppLogger.shared.info("restoreTrackedDisabled 开始恢复软关闭屏幕: pending=\(pendingRestore)", category: .displayPower)
 
         func finalizeFailure() {
             // 提交失败时，非内置屏直接清理；内置屏（如合盖瞬间被拒绝）保留以便后续开盖/唤醒重试
@@ -1123,39 +1159,51 @@ final class SystemDisplayManager {
         }
 
         guard let configureEnabledFn else {
+            AppLogger.shared.error("restoreTrackedDisabled 失败：CGSConfigureDisplayEnabled 不可用", category: .displayPower)
             finalizeFailure()
             return false
         }
 
         var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+        let beginStatus = CGBeginDisplayConfiguration(&config)
+        guard beginStatus == .success, let config else {
+            AppLogger.shared.error("restoreTrackedDisabled CGBeginDisplayConfiguration 失败: status=\(beginStatus.rawValue)", category: .displayPower)
             finalizeFailure()
             return false
         }
         var appliedIds: [CGDirectDisplayID] = []
         var failedIds: [CGDirectDisplayID] = []
         for id in pendingRestore {
-            if configureEnabledFn(config, id, true) == .success {
+            let status = configureEnabledFn(config, id, true)
+            if status == .success {
                 appliedIds.append(id)
             } else {
                 failedIds.append(id)
+                AppLogger.shared.warning("restoreTrackedDisabled configure 失败: id=\(id) status=\(status.rawValue)", category: .displayPower)
             }
         }
         guard !appliedIds.isEmpty else {
             CGCancelDisplayConfiguration(config)
+            AppLogger.shared.error("restoreTrackedDisabled 全部目标 configure 失败: failed=\(failedIds)", category: .displayPower)
             finalizeFailure()
             return false
         }
-        let committed = CGCompleteDisplayConfiguration(config, .forSession) == .success
-        if committed {
+        let commitStatus = CGCompleteDisplayConfiguration(config, .forSession)
+        if commitStatus == .success {
             for id in appliedIds {
                 trackedDisabledIds.remove(id)
             }
             for id in failedIds where CGDisplayIsBuiltin(id) == 0 {
                 trackedDisabledIds.remove(id)
             }
+            if failedIds.isEmpty {
+                AppLogger.shared.info("restoreTrackedDisabled 完成: applied=\(appliedIds)", category: .displayPower)
+            } else {
+                AppLogger.shared.warning("restoreTrackedDisabled 部分成功: applied=\(appliedIds) failed=\(failedIds)", category: .displayPower)
+            }
             return failedIds.isEmpty
         } else {
+            AppLogger.shared.error("restoreTrackedDisabled commit 失败: applied=\(appliedIds) status=\(commitStatus.rawValue)", category: .displayPower)
             finalizeFailure()
             return false
         }
@@ -1164,29 +1212,42 @@ final class SystemDisplayManager {
     /// 一键恢复所有已关闭的显示器
     @discardableResult
     func enableAllDisabled(currentDisplays: [SystemDisplayInfo]) -> Bool {
-        guard let configureEnabledFn else { return false }
+        guard let configureEnabledFn else {
+            AppLogger.shared.error("enableAllDisabled 失败：CGSConfigureDisplayEnabled 不可用", category: .displayPower)
+            return false
+        }
         let disabled = currentDisplays.filter { !$0.isActive }
         guard !disabled.isEmpty else { return true }
+        let disabledIds = disabled.map(\.id)
+        AppLogger.shared.info("enableAllDisabled 开始恢复: targets=\(disabledIds)", category: .displayPower)
 
         var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+        let beginStatus = CGBeginDisplayConfiguration(&config)
+        guard beginStatus == .success, let config else {
+            AppLogger.shared.error("enableAllDisabled CGBeginDisplayConfiguration 失败: status=\(beginStatus.rawValue)", category: .displayPower)
             return false
         }
         var anyApplied = false
         for display in disabled {
-            if configureEnabledFn(config, display.id, true) == .success {
+            let status = configureEnabledFn(config, display.id, true)
+            if status == .success {
                 anyApplied = true
+            } else {
+                AppLogger.shared.warning("enableAllDisabled configure 失败: id=\(display.id) status=\(status.rawValue)", category: .displayPower)
             }
         }
         guard anyApplied else {
             CGCancelDisplayConfiguration(config)
+            AppLogger.shared.error("enableAllDisabled 全部目标 configure 失败: targets=\(disabledIds)", category: .displayPower)
             return false
         }
         let committed = CGCompleteDisplayConfiguration(config, .forSession)
         if committed == .success {
             trackedDisabledIds.removeAll()
+            AppLogger.shared.info("enableAllDisabled 成功: targets=\(disabledIds)", category: .displayPower)
             return true
         }
+        AppLogger.shared.error("enableAllDisabled commit 失败: targets=\(disabledIds) status=\(committed.rawValue)", category: .displayPower)
         return false
     }
 

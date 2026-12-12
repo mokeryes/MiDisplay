@@ -1166,6 +1166,7 @@ runScreenSettingsTests()
 runTopologyRebuildTests()
 runMenuBarPanelTests()
 runAppUpdaterTests()
+runAppLoggerTests()
 
 print("")
 if failedTests == 0 {
