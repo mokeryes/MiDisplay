@@ -16,6 +16,7 @@ namespace
     constexpr wchar_t kSelectedMonitorIdValue[] = L"SelectedMonitorId";
     constexpr wchar_t kCaptureVolumeKeysValue[] = L"CaptureVolumeKeys";
     constexpr wchar_t kShowMonitorVolumeOsdValue[] = L"ShowMonitorVolumeOsd";
+    constexpr wchar_t kSyncInputSwitchValue[] = L"SyncInputSwitch";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -534,6 +535,27 @@ bool Config::SetShowMonitorVolumeOsd(bool show)
         KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
     DWORD value = show ? 1 : 0;
     auto status = RegSetValueExW(key, kShowMonitorVolumeOsdValue, 0, REG_DWORD,
+        reinterpret_cast<BYTE const*>(&value), sizeof(value));
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS;
+}
+
+bool Config::SyncInputSwitch()
+{
+    EnsureLegacyRegistryMigrated();
+    DWORD value = 0, size = sizeof(value);
+    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kSyncInputSwitchValue,
+        RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return status == ERROR_SUCCESS && value != 0; // 缺省 / 读取失败均为 false
+}
+
+bool Config::SetSyncInputSwitch(bool enabled)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    DWORD value = enabled ? 1 : 0;
+    auto status = RegSetValueExW(key, kSyncInputSwitchValue, 0, REG_DWORD,
         reinterpret_cast<BYTE const*>(&value), sizeof(value));
     RegCloseKey(key);
     return status == ERROR_SUCCESS;

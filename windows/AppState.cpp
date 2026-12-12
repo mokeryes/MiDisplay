@@ -251,6 +251,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     int count = std::min(static_cast<int>(m_monitors.size()), TrayProtocol::MaxMonitors);
     snap.monitorCount = count;
     snap.selectedMonitor = count > 0 ? std::clamp(m_selectedIndex, 0, count - 1) : 0;
+    snap.syncInputSwitch = m_syncInputSwitch;
 
     for (int i = 0; i < count; ++i)
     {
@@ -287,6 +288,23 @@ TrayProtocol::Snapshot AppState::Snapshot() const
 
         CopyWideTruncated(snap.selectedName, std::size(snap.selectedName), entry->profile.DisplayName());
         CopyWideTruncated(snap.statusSummary, std::size(snap.statusSummary), FormatStatusSummary(*entry));
+
+        snap.pictureMode = entry->pictureMode;
+        snap.localDimming = entry->localDimming;
+        snap.isHdr = entry->isHdr;
+        snap.bleAuthFailed = entry->bleStatus == BleStatus::AuthFailed;
+        snap.canRepairBleViaAdb = CanRepairBleViaAdb();
+        snap.bleRepairing = entry->bleRepairing;
+        CopyWideTruncated(snap.bleRepairMessage, std::size(snap.bleRepairMessage), entry->bleRepairMessage);
+
+        auto mode = entry->pictureMode >= 0 && entry->pictureMode <= 2
+            ? static_cast<BleProtocol::PictureMode>(entry->pictureMode)
+            : BleProtocol::PictureMode::Unknown;
+        std::optional<BleProtocol::LocalDimmingLevel> dimming = BleProtocol::ParseLocalDimming(entry->localDimming);
+        CopyWideTruncated(
+            snap.pictureSummary,
+            std::size(snap.pictureSummary),
+            Util::Utf8ToWide(BleProtocol::PictureSummary(mode, entry->isHdr, dimming)));
     }
     else
     {
@@ -379,6 +397,7 @@ void AppState::EnsureBleManager()
 
 void AppState::ReloadProfiles()
 {
+    m_syncInputSwitch = Config::SyncInputSwitch();
     auto profiles = Config::LoadMonitors();
     auto selectedId = Config::SelectedMonitorId();
 
@@ -477,6 +496,12 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
     entry->volume = 0;
     entry->volumeMax = 100;
     entry->backlight = 0;
+    entry->pictureMode = -1;
+    entry->rawPictureMode = -1;
+    entry->isHdr = false;
+    entry->localDimming = -1;
+    entry->pictureHoldUntil = {};
+    entry->dimmingHoldUntil = {};
     entry->muted = false;
     entry->volumeHoldUntil = {};
     entry->backlightHoldUntil = {};
@@ -569,6 +594,10 @@ void AppState::HandleBleStatus(std::string const& monitorId, BleStatus status, s
         ++entry->bleDebounceToken;
     }
 
+    if (status == BleStatus::Ready && !entry->bleRepairing)
+    {
+        entry->bleRepairMessage.clear();
+    }
     entry->bleHealth.configured = entry->profile.HasValidBle();
     entry->bleHealth.online = (status == BleStatus::Ready);
     if (status == BleStatus::Ready)
@@ -642,6 +671,14 @@ void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Respons
     {
         entry.lastKnownBacklight = *response.backlight;
         entry.backlight = *response.backlight;
+    }
+    if (response.pictureMode && now >= entry.pictureHoldUntil)
+    {
+        ApplyPictureRaw(entry, *response.pictureMode);
+    }
+    if (response.localDimming && now >= entry.dimmingHoldUntil)
+    {
+        entry.localDimming = *response.localDimming;
     }
     if (response.volumeMax)
     {
@@ -782,6 +819,8 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
             std::optional<int> source;
             std::optional<std::pair<int, int>> volume;
             std::optional<int> backlight;
+            std::optional<DevicePicture::PictureModeState> pictureState;
+            std::optional<BleProtocol::LocalDimmingLevel> dimming;
             bool deployed = false;
 
             try
@@ -797,20 +836,18 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                             source = Util::ParseInt(*raw);
                         }
                         volume = QueryVolume(address);
-                        if (auto raw = Adb::Shell(address, L"settings get global picture_backlight"))
-                        {
-                            backlight = Util::ParseInt(*raw);
-                        }
                         if (needDeploy)
                         {
                             deployed = true;
                             Mtk::DeployJar(address);
                             VolDirect::DeployJar(address);
-                            if (auto real = Mtk::ReadBacklight(address))
-                            {
-                                backlight = real;
-                            }
+                            Mtk::DeployHpdJar(address);
                         }
+                        // 背光 / 画面模式 / 精密控光均优先读 Settings.Global（零 logcat -c 污染），
+                        // 仅首轮全量同步且 Settings 无效时才回退 MTK 寄存器
+                        backlight = Mtk::ReadBacklight(address);
+                        pictureState = DevicePicture::ReadPictureMode(address, needDeploy);
+                        dimming = DevicePicture::ReadLocalDimming(address, needDeploy);
                     }
                 }
             }
@@ -818,7 +855,7 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
             {
             }
 
-            self->Post([self, entry, generation, volumeRev, adbFound, probe, source, volume, backlight, deployed, fullSync] {
+            self->Post([self, entry, generation, volumeRev, adbFound, probe, source, volume, backlight, pictureState, dimming, deployed, fullSync] {
                 entry->adbPolling = false;
                 if (entry->connectionGeneration != generation)
                 {
@@ -875,6 +912,22 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                             }
                         }
                     }
+
+                    if (fullSync)
+                    {
+                        // 旧版 BLE APK 的 STATE 不含画面模式 / 控光：ADB 仅回填尚缺失的字段，绝不覆盖 BLE 刚写入的新值
+                        auto now = std::chrono::steady_clock::now();
+                        if (pictureState && now >= entry->pictureHoldUntil &&
+                            (shouldApplyState || entry->rawPictureMode < 0))
+                        {
+                            ApplyPictureRaw(*entry, pictureState->rawValue);
+                        }
+                        if (dimming && now >= entry->dimmingHoldUntil &&
+                            (shouldApplyState || entry->localDimming < 0))
+                        {
+                            entry->localDimming = static_cast<int>(*dimming);
+                        }
+                    }
                 }
 
                 self->Notify();
@@ -894,6 +947,7 @@ void AppState::DeviceChanged()
     m_initialized = true;
 
     // 强制重新加载全部显示器配置，并对所有条目按最新配置启动
+    m_syncInputSwitch = Config::SyncInputSwitch();
     auto profiles = Config::LoadMonitors();
     for (auto const& old : m_monitors)
     {
@@ -931,6 +985,21 @@ void AppState::DeviceChanged()
 
 void AppState::SwitchSource(int sourceId)
 {
+    if (m_syncInputSwitch && m_monitors.size() >= 2)
+    {
+        // 多屏同步切源：并发对所有在线显示器执行（每台显示器各自走自己的主通道，互不阻塞）
+        int dispatched = 0;
+        for (auto const& entry : m_monitors)
+        {
+            if (entry->selection.primary)
+            {
+                SwitchSourceForEntry(entry, sourceId);
+                ++dispatched;
+            }
+        }
+        if (dispatched > 0) return;
+    }
+
     auto* raw = ActiveEntry();
     if (!raw || !raw->selection.primary) return;
 
@@ -1315,8 +1384,9 @@ void AppState::SetBacklight(int target)
     }
     if (!entry) return;
 
-    int predicted = std::clamp(target, 1, 100);
-    entry->lastKnownBacklight = predicted;
+    // 0 为软熄屏（需新版 APK；旧版返回 invalid_argument 时自动回退 ADB）
+    int predicted = std::clamp(target, 0, 100);
+    if (predicted >= 1) entry->lastKnownBacklight = predicted;
     entry->backlight = predicted;
     Notify();
 
@@ -1334,12 +1404,22 @@ void AppState::SetBacklight(int target)
                 dispatch([weakSelf, entry, generation, predicted, hasResp, value] {
                     auto self = weakSelf.lock();
                     if (!self || entry->connectionGeneration != generation) return;
-                    if (hasResp)
+                    if (hasResp && !value.ok)
+                    {
+                        // 旧版 APK 对 BACKLIGHT 0 返回 invalid_argument / unknown_command：保持 BLE 在线，仅本次回退 ADB
+                        if (BleProtocol::DecideBleFallback(value, entry->adbHealth, predicted == 0) ==
+                            BleProtocol::BleFallbackAction::FallbackViaAdbKeepingBle)
+                        {
+                            entry->bleError.clear();
+                            self->SetBacklightViaAdb(entry, predicted, false);
+                        }
+                    }
+                    else if (hasResp)
                     {
                         bool isActive = (self->ActiveEntry() == entry.get());
                         if (!(isActive && self->m_draggingBacklight) && value.backlight)
                         {
-                            entry->lastKnownBacklight = *value.backlight;
+                            if (*value.backlight >= 1) entry->lastKnownBacklight = *value.backlight;
                             entry->backlight = *value.backlight;
                             self->Notify();
                         }
@@ -1387,11 +1467,9 @@ void AppState::SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                         });
                         return;
                     }
+                    // 重试写入（含 RefreshPQ；predicted >= 1 时同步记账 picture_backlight / xiaomi_picture_backlight）
                     Mtk::SetBacklight(address, predicted);
                 }
-                Mtk::RefreshPQ(address);
-                Adb::Shell(address, L"settings put global picture_backlight " + std::to_wstring(predicted));
-                Adb::Shell(address, L"settings put global xiaomi_picture_backlight " + std::to_wstring(predicted));
             }
             catch (...)
             {
@@ -1486,4 +1564,453 @@ void AppState::SendBleMute(std::shared_ptr<MonitorEntry> const& entry, uint64_t 
                 }
             });
         });
+}
+
+// MARK: - 画面模式 / MiniLED 精密控光 / 同步切源 / BLE 鉴权一键修复
+
+std::shared_ptr<AppState::MonitorEntry> AppState::ActiveEntryShared() const
+{
+    auto const* raw = ActiveEntry();
+    if (!raw) return nullptr;
+    for (auto const& candidate : m_monitors)
+    {
+        if (candidate.get() == raw)
+        {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+void AppState::ApplyPictureRaw(MonitorEntry& entry, int raw)
+{
+    entry.rawPictureMode = raw;
+    entry.pictureMode = static_cast<int>(BleProtocol::PictureModeFromRaw(raw)); // Unknown == -1
+    entry.isHdr = BleProtocol::IsHdrPictureModeRaw(raw);
+}
+
+void AppState::RequestBleState(std::shared_ptr<MonitorEntry> const& entry)
+{
+    if (!m_bleManager || !entry->bleHealth.online)
+    {
+        return;
+    }
+    auto weakSelf = weak_from_this();
+    auto monitorId = entry->profile.id;
+    auto dispatch = m_dispatch;
+    m_bleManager->Send(monitorId, BleProtocol::Command::State(), [weakSelf, monitorId, dispatch](
+        std::optional<BleProtocol::Response> const& resp,
+        std::optional<int>) {
+        if (!resp || !resp->ok) return;
+        auto value = *resp;
+        dispatch([weakSelf, monitorId, value] {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandleBleState(monitorId, value);
+            }
+        });
+    });
+}
+
+void AppState::SetPictureMode(int modeIndex)
+{
+    if (auto entry = ActiveEntryShared())
+    {
+        SetPictureModeForEntry(entry, modeIndex);
+    }
+}
+
+void AppState::SetPictureModeForEntry(std::shared_ptr<MonitorEntry> const& entry, int modeIndex)
+{
+    if (modeIndex < 0 || modeIndex > 2 || !entry->selection.primary) return;
+
+    auto mode = static_cast<BleProtocol::PictureMode>(modeIndex);
+    int targetRaw = BleProtocol::TargetPictureModeRaw(mode, entry->isHdr);
+
+    // 乐观更新；切换画面模式会联动加载该模式对应的背光与控光参数，释放旧保持窗口以便随后同步最新值
+    entry->pictureMode = modeIndex;
+    entry->rawPictureMode = targetRaw;
+    entry->pictureHoldUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    entry->backlightHoldUntil = {};
+    entry->dimmingHoldUntil = {};
+    Notify();
+
+    if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
+    {
+        uint64_t generation = entry->connectionGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        m_bleManager->Send(entry->profile.id, BleProtocol::Command::PicMode(targetRaw),
+            [weakSelf, entry, generation, modeIndex, dispatch](
+                std::optional<BleProtocol::Response> const& resp,
+                std::optional<int>) {
+                dispatch([weakSelf, entry, generation, modeIndex, resp] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+
+                    if (resp && resp->ok)
+                    {
+                        entry->bleError.clear();
+                        entry->pictureHoldUntil = {};
+                        self->ApplyBleResponseToEntry(*entry, *resp);
+                        // 主动拉取一次完整状态，同步新模式下的最新背光与控光档位
+                        self->RequestBleState(entry);
+                        self->Notify();
+                        return;
+                    }
+
+                    switch (BleProtocol::DecideBleFallback(resp, entry->adbHealth))
+                    {
+                    case BleProtocol::BleFallbackAction::FallbackViaAdbKeepingBle:
+                        entry->bleError.clear();
+                        self->SetPictureModeViaAdb(entry, modeIndex, false);
+                        break;
+                    case BleProtocol::BleFallbackAction::FailoverToAdb:
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                        self->SetPictureModeViaAdb(entry, modeIndex, false);
+                        break;
+                    case BleProtocol::BleFallbackAction::None:
+                        if (resp && BleProtocol::IsUnknownCommandError(resp->err) && entry->profile.HasValidAdb())
+                        {
+                            entry->bleError.clear();
+                            self->SetPictureModeViaAdb(entry, modeIndex, false);
+                        }
+                        else
+                        {
+                            if (resp) entry->bleError = L"显示器未应用画面模式指令";
+                            entry->pictureHoldUntil = {};
+                            self->RequestBleState(entry);
+                            self->Notify();
+                        }
+                        break;
+                    }
+                });
+            });
+    }
+    else
+    {
+        SetPictureModeViaAdb(entry, modeIndex, entry->bleHealth.online);
+    }
+}
+
+void AppState::SetPictureModeViaAdb(std::shared_ptr<MonitorEntry> const& entry, int modeIndex, bool allowBleFallback)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt) return;
+    std::wstring address = *addressOpt;
+    uint64_t generation = entry->connectionGeneration;
+    bool cachedHdr = entry->isHdr;
+    auto self = shared_from_this();
+
+    try
+    {
+        std::thread([self, entry, address, generation, modeIndex, allowBleFallback, cachedHdr] {
+            try
+            {
+                auto probe = Adb::Probe(address);
+                if (!probe.online)
+                {
+                    self->Post([self, entry, generation, modeIndex, allowBleFallback] {
+                        if (entry->connectionGeneration != generation) return;
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Adb);
+                        if (allowBleFallback && entry->bleHealth.online)
+                        {
+                            self->SetPictureModeForEntry(entry, modeIndex);
+                        }
+                    });
+                    return;
+                }
+
+                auto mode = static_cast<BleProtocol::PictureMode>(modeIndex);
+                auto live = DevicePicture::ReadPictureMode(address, false);
+                bool liveHdr = live ? live->isHdr : cachedHdr;
+                int written = DevicePicture::SetPictureMode(address, mode, liveHdr);
+
+                // 等待画质服务加载新模式的背光与精密控光档位后回读同步
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                auto updated = DevicePicture::ReadPictureMode(address, true);
+                int updatedRaw = updated ? updated->rawValue : written;
+
+                std::optional<int> updatedBacklight;
+                if (auto rawBacklight = Adb::Shell(address, L"settings get global picture_backlight"))
+                {
+                    auto value = Util::ParseInt(*rawBacklight);
+                    if (value && *value >= 1 && *value <= 100) updatedBacklight = value;
+                }
+                auto updatedDimming = DevicePicture::ReadLocalDimming(address, false);
+
+                self->Post([self, entry, generation, probe, updatedRaw, updatedBacklight, updatedDimming] {
+                    if (entry->connectionGeneration != generation) return;
+                    entry->adbHealth.online = true;
+                    entry->adbHealth.latencyMs = probe.latencyMs;
+                    entry->pictureHoldUntil = {};
+                    if (updatedRaw >= 0)
+                    {
+                        ApplyPictureRaw(*entry, updatedRaw);
+                    }
+                    bool isActive = (self->ActiveEntry() == entry.get());
+                    if (updatedBacklight && !(isActive && self->m_draggingBacklight))
+                    {
+                        entry->lastKnownBacklight = *updatedBacklight;
+                        entry->backlight = *updatedBacklight;
+                    }
+                    if (updatedDimming)
+                    {
+                        entry->localDimming = static_cast<int>(*updatedDimming);
+                    }
+                    self->RecomputeRouting(*entry);
+                    self->Notify();
+                });
+            }
+            catch (...)
+            {
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+    }
+}
+
+void AppState::SetLocalDimming(int level)
+{
+    if (auto entry = ActiveEntryShared())
+    {
+        SetLocalDimmingForEntry(entry, level);
+    }
+}
+
+void AppState::SetLocalDimmingForEntry(std::shared_ptr<MonitorEntry> const& entry, int level)
+{
+    if (!BleProtocol::ParseLocalDimming(level) || !entry->selection.primary) return;
+
+    entry->localDimming = level;
+    entry->dimmingHoldUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    Notify();
+
+    if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
+    {
+        uint64_t generation = entry->connectionGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        m_bleManager->Send(entry->profile.id, BleProtocol::Command::Dimming(level),
+            [weakSelf, entry, generation, level, dispatch](
+                std::optional<BleProtocol::Response> const& resp,
+                std::optional<int>) {
+                dispatch([weakSelf, entry, generation, level, resp] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+
+                    if (resp && resp->ok)
+                    {
+                        entry->bleError.clear();
+                        if (resp->localDimming && BleProtocol::ParseLocalDimming(*resp->localDimming))
+                        {
+                            entry->localDimming = *resp->localDimming;
+                        }
+                        self->Notify();
+                        return;
+                    }
+
+                    switch (BleProtocol::DecideBleFallback(resp, entry->adbHealth))
+                    {
+                    case BleProtocol::BleFallbackAction::FallbackViaAdbKeepingBle:
+                        entry->bleError.clear();
+                        self->SetLocalDimmingViaAdb(entry, level, false);
+                        break;
+                    case BleProtocol::BleFallbackAction::FailoverToAdb:
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                        self->SetLocalDimmingViaAdb(entry, level, false);
+                        break;
+                    case BleProtocol::BleFallbackAction::None:
+                        if (resp && BleProtocol::IsUnknownCommandError(resp->err) && entry->profile.HasValidAdb())
+                        {
+                            entry->bleError.clear();
+                            self->SetLocalDimmingViaAdb(entry, level, false);
+                        }
+                        else
+                        {
+                            if (resp) entry->bleError = L"显示器未应用精密控光指令";
+                            entry->dimmingHoldUntil = {};
+                            self->RequestBleState(entry);
+                            self->Notify();
+                        }
+                        break;
+                    }
+                });
+            });
+    }
+    else
+    {
+        SetLocalDimmingViaAdb(entry, level, entry->bleHealth.online);
+    }
+}
+
+void AppState::SetLocalDimmingViaAdb(std::shared_ptr<MonitorEntry> const& entry, int level, bool allowBleFallback)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt) return;
+    std::wstring address = *addressOpt;
+    uint64_t generation = entry->connectionGeneration;
+    bool needDeployJar = !entry->jarReady;
+    auto self = shared_from_this();
+
+    try
+    {
+        std::thread([self, entry, address, generation, level, allowBleFallback, needDeployJar] {
+            try
+            {
+                auto probe = Adb::Probe(address);
+                if (!probe.online)
+                {
+                    self->Post([self, entry, generation, level, allowBleFallback] {
+                        if (entry->connectionGeneration != generation) return;
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Adb);
+                        if (allowBleFallback && entry->bleHealth.online)
+                        {
+                            self->SetLocalDimmingForEntry(entry, level);
+                        }
+                    });
+                    return;
+                }
+
+                if (needDeployJar)
+                {
+                    Mtk::DeployJar(address);
+                }
+                DevicePicture::SetLocalDimming(address, level);
+                auto verified = DevicePicture::ReadLocalDimming(address, false);
+                int confirmed = verified ? static_cast<int>(*verified) : level;
+
+                self->Post([self, entry, generation, probe, needDeployJar, confirmed] {
+                    if (entry->connectionGeneration != generation) return;
+                    if (needDeployJar) entry->jarReady = true;
+                    entry->adbHealth.online = true;
+                    entry->adbHealth.latencyMs = probe.latencyMs;
+                    entry->localDimming = confirmed;
+                    entry->dimmingHoldUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    self->RecomputeRouting(*entry);
+                    self->Notify();
+                });
+            }
+            catch (...)
+            {
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+    }
+}
+
+void AppState::SetSyncInputSwitch(bool enabled)
+{
+    m_syncInputSwitch = enabled;
+    Config::SetSyncInputSwitch(enabled);
+    Notify();
+}
+
+bool AppState::CanRepairBleViaAdb() const
+{
+    auto const* entry = ActiveEntry();
+    return entry &&
+           !entry->bleRepairing &&
+           entry->bleStatus == BleStatus::AuthFailed &&
+           entry->profile.HasValidAdb();
+}
+
+void AppState::RepairBleAuthViaAdb()
+{
+    auto entry = ActiveEntryShared();
+    if (!entry || !CanRepairBleViaAdb()) return;
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt) return;
+
+    entry->bleRepairing = true;
+    entry->bleRepairMessage = L"正在通过无线 ADB 同步蓝牙 Token…";
+    Notify();
+
+    std::wstring address = *addressOpt;
+    std::string monitorId = entry->profile.id;
+    auto self = shared_from_this();
+
+    auto fail = [self, entry](std::wstring message) {
+        self->Post([self, entry, message = std::move(message)] {
+            entry->bleRepairing = false;
+            entry->bleRepairMessage = message;
+            self->Notify();
+        });
+    };
+
+    try
+    {
+        std::thread([self, entry, address, monitorId, fail] {
+            BleProvisioner::ProvisionOutcome outcome;
+            try
+            {
+                // existingToken 留空 + preserve_existing：显示器返回其当前有效 Token 与 deviceId，不改动已配对的其他主机
+                outcome = BleProvisioner::ProvisionViaAdb(address, "", [self, entry](std::wstring const& message) {
+                    self->Post([self, entry, message] {
+                        if (!entry->bleRepairing) return;
+                        entry->bleRepairMessage = message;
+                        self->Notify();
+                    });
+                });
+            }
+            catch (...)
+            {
+                outcome.ok = false;
+                outcome.errorMessage = L"修复蓝牙鉴权时发生内部错误。";
+            }
+
+            if (!outcome.ok || !BleProtocol::IsValidToken(outcome.token))
+            {
+                fail(outcome.errorMessage.empty() ? std::wstring(L"无法从显示器同步蓝牙 Token。") : outcome.errorMessage);
+                return;
+            }
+
+            self->Post([self, entry, monitorId, outcome] {
+                auto profiles = Config::LoadMonitors();
+                bool found = false;
+                bool changed = false;
+                for (auto& profile : profiles)
+                {
+                    if (profile.id != monitorId) continue;
+                    found = true;
+                    changed = profile.bleToken != outcome.token || !profile.bleEnabled;
+                    profile.bleToken = outcome.token;
+                    profile.bleEnabled = true;
+                    if (auto deviceId = BleProtocol::NormalizeDeviceId(outcome.deviceId))
+                    {
+                        changed = changed || profile.bleDeviceId != *deviceId;
+                        profile.bleDeviceId = *deviceId;
+                    }
+                    break;
+                }
+
+                entry->bleRepairing = false;
+                if (!found || !Config::SaveMonitors(profiles))
+                {
+                    entry->bleRepairMessage = L"已读取显示器 Token，但保存配置失败。";
+                    self->Notify();
+                    return;
+                }
+
+                entry->bleRepairMessage = L"已从显示器同步蓝牙 Token，正在重连…";
+                self->ReloadProfiles();
+                if (!changed && self->m_initialized)
+                {
+                    // Token 未变（鉴权被临时锁定等）：ReloadProfiles 不会重启通道，这里显式重建 BLE 会话
+                    self->StartEntry(entry);
+                }
+                self->Notify();
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        entry->bleRepairing = false;
+        entry->bleRepairMessage = L"无法启动蓝牙鉴权修复任务。";
+        Notify();
+    }
 }

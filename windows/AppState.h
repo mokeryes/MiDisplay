@@ -61,6 +61,19 @@ public:
 
     void ToggleMute();
 
+    // 画面模式（modeIndex: 0=标准 1=游戏 2=电影，按当前 SDR/HDR 自动选择目标值）与 MiniLED 精密控光（0=关 1=低 2=中 3=高）。
+    // 主通道为 BLE 时旧版 APK 返回 unknown_command 会透明回退 ADB（BLE 保持在线）。
+    void SetPictureMode(int modeIndex);
+    void SetLocalDimming(int level);
+
+    // 多屏同步切源：开启且配置 >= 2 台显示器时，SwitchSource 并发对所有在线显示器切源
+    bool SyncInputSwitch() const { return m_syncInputSwitch; }
+    void SetSyncInputSwitch(bool enabled);
+
+    // 当前选中显示器 BLE 鉴权失败且配置了有效无线 ADB 时，一键从显示器同步/修复 Token 并重连 BLE
+    bool CanRepairBleViaAdb() const;
+    void RepairBleAuthViaAdb();
+
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
     {
@@ -80,6 +93,18 @@ private:
         double volume{ 0 };
         double volumeMax{ 100 };
         double backlight{ 0 };
+
+        // 画面模式 / 精密控光（pictureMode: -1=Unknown 0=标准 1=游戏 2=电影；localDimming: -1=Unknown 0..3）
+        int pictureMode{ -1 };
+        int rawPictureMode{ -1 };
+        bool isHdr{ false };
+        int localDimming{ -1 };
+        std::chrono::steady_clock::time_point pictureHoldUntil{};
+        std::chrono::steady_clock::time_point dimmingHoldUntil{};
+
+        // BLE 鉴权一键修复
+        bool bleRepairing{ false };
+        std::wstring bleRepairMessage;
 
         int lastKnownVolume{ -1 };
         int lastKnownBacklight{ -1 };
@@ -124,6 +149,14 @@ private:
     void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
+    std::shared_ptr<MonitorEntry> ActiveEntryShared() const;
+    static void ApplyPictureRaw(MonitorEntry& entry, int raw);
+    void RequestBleState(std::shared_ptr<MonitorEntry> const& entry);
+    void SetPictureModeForEntry(std::shared_ptr<MonitorEntry> const& entry, int modeIndex);
+    void SetPictureModeViaAdb(std::shared_ptr<MonitorEntry> const& entry, int modeIndex, bool allowBleFallback);
+    void SetLocalDimmingForEntry(std::shared_ptr<MonitorEntry> const& entry, int level);
+    void SetLocalDimmingViaAdb(std::shared_ptr<MonitorEntry> const& entry, int level, bool allowBleFallback);
+
     void ApplyVolume(int target, std::chrono::milliseconds debounce = {});
     void EnqueueAdbVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
     void EnqueueBleVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
@@ -138,6 +171,7 @@ private:
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };
     bool m_initialized{ false };
+    bool m_syncInputSwitch{ false };
 
     bool m_draggingVolume{ false };
     bool m_draggingBacklight{ false };

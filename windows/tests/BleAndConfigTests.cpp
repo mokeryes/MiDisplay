@@ -164,7 +164,8 @@ namespace
             t.Check(!BleProtocol::Command::Auth("bad\x7F").Encode().has_value(), "Reject DEL (127) in token");
 
             t.Check(!BleProtocol::Command::Source(25).Encode().has_value(), "Reject unknown source ID");
-            t.Check(!BleProtocol::Command::Backlight(0).Encode().has_value(), "Reject backlight 0");
+            t.Check(BleProtocol::Command::Backlight(0).Encode() == "BACKLIGHT 0\n", "Encode BACKLIGHT 0 soft screen-off");
+            t.Check(!BleProtocol::Command::Backlight(-1).Encode().has_value(), "Reject backlight -1");
             t.Check(!BleProtocol::Command::Backlight(101).Encode().has_value(), "Reject backlight 101");
             t.Check(!BleProtocol::Command::Volume(-1).Encode().has_value(), "Reject volume -1");
             t.Check(!BleProtocol::Command::Volume(-1, true).Encode().has_value(), "Reject volume -1 with showOsd=true");
@@ -242,7 +243,11 @@ namespace
                 std::string_view(R"({"ok":true,"cmd":"AUTH","err":"unexpected"})"),
                 std::string_view(R"({"ok":true,"cmd":"AUTH","deviceId":"not-hex"})"),
                 std::string_view(R"({"ok":true,"cmd":"STATE","volume":101})"),
-                std::string_view(R"({"ok":true,"cmd":"STATE","backlight":0})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","backlight":-1})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","backlight":101})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","pictureMode":1000})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","localDimming":4})"),
+                std::string_view(R"({"ok":true,"cmd":"STATE","localDimming":-1})"),
                 std::string_view(R"({"ok":true,"cmd":"STATE","source":99})"),
                 std::string_view(R"({"ok":true,"cmd":"STATE","volumeMax":50})"),
                 std::string_view(R"([1,2,3])"),
@@ -268,6 +273,122 @@ namespace
             auto locked = BleProtocol::ComputeRetryBackoffMs(1000, BleProtocol::kRateLimitedError);
             t.Check(locked.waitMs == 30000 && locked.nextBackoffMs == 2000,
                 "rate_limited enforces 30000ms lockout wait");
+        });
+    }
+
+    void TestPictureAndDimming(TestRunner& t)
+    {
+        using namespace BleProtocol;
+
+        t.Case("PictureMode 分类、HDR 集合与 SDR/HDR 目标值全映射（与 macOS 逐数一致）", [&] {
+            for (int raw : { 14, 69, 70, 71, 72, 73, 18, 30, 31, 32, 33, 34 })
+                t.Check(PictureModeFromRaw(raw) == PictureMode::Standard, "Standard raw " + std::to_string(raw));
+            for (int raw : { 10, 64, 65, 66, 67, 68, 16, 25, 26, 27, 28, 29, 13 })
+                t.Check(PictureModeFromRaw(raw) == PictureMode::Game, "Game raw " + std::to_string(raw));
+            for (int raw : { 9, 17 })
+                t.Check(PictureModeFromRaw(raw) == PictureMode::Movie, "Movie raw " + std::to_string(raw));
+            t.Check(PictureModeFromRaw(0) == PictureMode::Unknown && PictureModeFromRaw(999) == PictureMode::Unknown,
+                "Unknown raw");
+
+            std::vector<int> hdr = { 4, 5, 6, 13, 15, 16, 17, 18, 19, 22, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+                                     55, 59, 61, 76 };
+            t.Check(hdr.size() == 25 && kHdrPictureRawValues.size() == 25, "HDR raw count matches macOS (25 entries)");
+            for (int raw = 0; raw <= 999; ++raw)
+            {
+                bool expected = std::find(hdr.begin(), hdr.end(), raw) != hdr.end();
+                t.Check(IsHdrPictureModeRaw(raw) == expected, "HDR membership raw " + std::to_string(raw));
+            }
+            t.Check(!IsHdrPictureModeRaw(14) && !IsHdrPictureModeRaw(10) && !IsHdrPictureModeRaw(9), "SDR targets not HDR");
+            t.Check(IsHdrPictureModeRaw(18) && IsHdrPictureModeRaw(16) && IsHdrPictureModeRaw(17), "HDR targets are HDR");
+
+            t.Check(TargetPictureModeRaw(PictureMode::Standard, false) == 14, "Standard SDR");
+            t.Check(TargetPictureModeRaw(PictureMode::Standard, true) == 18, "Standard HDR");
+            t.Check(TargetPictureModeRaw(PictureMode::Game, false) == 10, "Game SDR");
+            t.Check(TargetPictureModeRaw(PictureMode::Game, true) == 16, "Game HDR");
+            t.Check(TargetPictureModeRaw(PictureMode::Movie, false) == 9, "Movie SDR");
+            t.Check(TargetPictureModeRaw(PictureMode::Movie, true) == 17, "Movie HDR");
+            t.Check(TargetPictureModeRaw(PictureMode::Unknown, false) == -1, "Unknown has no target");
+
+            for (int raw = -2; raw <= 1000; ++raw)
+            {
+                bool expected = raw == 14 || raw == 18 || raw == 10 || raw == 16 || raw == 9 || raw == 17;
+                t.Check(IsValidTargetPictureModeRaw(raw) == expected, "Valid target raw " + std::to_string(raw));
+            }
+            t.Check(ParsePictureModeRawText(" 14\n") == 14 && !ParsePictureModeRawText("1000").has_value() &&
+                    !ParsePictureModeRawText("null").has_value() && !ParsePictureModeRawText("").has_value(),
+                "Parse picture_mode text");
+        });
+
+        t.Case("LocalDimming 四档解析与摘要文案", [&] {
+            t.Check(ParseLocalDimming(0) == LocalDimmingLevel::Off && ParseLocalDimming(3) == LocalDimmingLevel::High,
+                "Parse 0 and 3");
+            t.Check(!ParseLocalDimming(4).has_value() && !ParseLocalDimming(-1).has_value(), "Reject out of range");
+            t.Check(ParseLocalDimmingText(" 2\n") == LocalDimmingLevel::Medium, "Parse text with whitespace");
+            t.Check(!ParseLocalDimmingText("null").has_value() && !ParseLocalDimmingText("").has_value() &&
+                    !ParseLocalDimmingText("9").has_value(), "Reject invalid text");
+
+            t.Check(PictureSummary(PictureMode::Standard, false, LocalDimmingLevel::Medium) == "标准 · 控光中", "SDR summary");
+            t.Check(PictureSummary(PictureMode::Game, true, LocalDimmingLevel::High) == "HDR 游戏 · 控光高", "HDR summary");
+            t.Check(PictureSummary(PictureMode::Unknown, true, std::nullopt) == "HDR", "HDR only summary");
+            t.Check(PictureSummary(PictureMode::Unknown, false, std::nullopt).empty(), "Empty summary");
+            t.Check(PictureSummary(PictureMode::Movie, false, std::nullopt) == "电影", "Mode only summary");
+        });
+
+        t.Case("PICMODE / DIMMING / BACKLIGHT 0 编码与 STATE JSON 解析", [&] {
+            t.Check(Command::PicMode(14).Encode() == "PICMODE 14\n", "Encode PICMODE 14");
+            t.Check(Command::PicMode(17).Encode() == "PICMODE 17\n", "Encode PICMODE 17");
+            t.Check(!Command::PicMode(69).Encode().has_value() && !Command::PicMode(0).Encode().has_value(),
+                "Reject non-target PICMODE");
+            t.Check(Command::Dimming(0).Encode() == "DIMMING 0\n" && Command::Dimming(3).Encode() == "DIMMING 3\n",
+                "Encode DIMMING 0..3");
+            t.Check(!Command::Dimming(4).Encode().has_value() && !Command::Dimming(-1).Encode().has_value(),
+                "Reject DIMMING out of range");
+            t.Check(Command::Backlight(0).Encode() == "BACKLIGHT 0\n", "Encode BACKLIGHT 0");
+            t.Check(ParseCommandName("PICMODE") == CommandName::PicMode && ParseCommandName("DIMMING") == CommandName::Dimming,
+                "Parse new command names");
+
+            auto state = Response::Decode(
+                R"({"ok":true,"cmd":"STATE","source":29,"volume":24,"volumeMax":100,"muted":false,"backlight":0,"pictureMode":18,"localDimming":3})");
+            t.Check(state && state->backlight == 0 && state->pictureMode == 18 && state->localDimming == 3,
+                "Decode STATE with pictureMode / localDimming / backlight 0");
+            auto alias = Response::Decode(R"({"ok":true,"cmd":"PICMODE","pic":10,"ld":1})");
+            t.Check(alias && alias->cmd == CommandName::PicMode && alias->pictureMode == 10 && alias->localDimming == 1,
+                "Decode pic / ld aliases");
+            auto legacy = Response::Decode(R"({"ok":true,"cmd":"STATE","backlight":65})");
+            t.Check(legacy && !legacy->pictureMode && !legacy->localDimming, "Legacy STATE lacks new fields");
+        });
+
+        t.Case("DecideBleFallback：断连走 ADB、旧 APK 保留 BLE 并单次回退 ADB", [&] {
+            TransportHealth adbOk{ true, true, 30, {} };
+            TransportHealth adbOff{ true, false, std::nullopt, {} };
+            TransportHealth adbUnconfigured{ false, false, std::nullopt, {} };
+
+            t.Check(DecideBleFallback(std::nullopt, adbOk) == BleFallbackAction::FailoverToAdb, "Timeout -> failover");
+            t.Check(DecideBleFallback(std::nullopt, adbOff) == BleFallbackAction::None, "Timeout without ADB -> none");
+            t.Check(DecideBleFallback(std::nullopt, adbUnconfigured) == BleFallbackAction::None, "Timeout unconfigured");
+
+            auto unknown = Response::Decode(R"({"ok":false,"cmd":"PICMODE","err":"unknown_command"})");
+            auto unknownCmd = Response::Decode(R"({"ok":false,"cmd":"DIMMING","err":"unknown_cmd"})");
+            t.Check(unknown && unknownCmd, "Decode unknown_command responses");
+            t.Check(DecideBleFallback(unknown, adbOk) == BleFallbackAction::FallbackViaAdbKeepingBle, "unknown_command");
+            t.Check(DecideBleFallback(unknownCmd, adbOk) == BleFallbackAction::FallbackViaAdbKeepingBle, "unknown_cmd");
+            t.Check(DecideBleFallback(unknown, adbOff) == BleFallbackAction::None, "unknown_command without ADB");
+
+            auto invalidZero = Response::Decode(R"({"ok":false,"cmd":"BACKLIGHT","err":"invalid_argument"})");
+            t.Check(DecideBleFallback(invalidZero, adbOk, true) == BleFallbackAction::FallbackViaAdbKeepingBle,
+                "BACKLIGHT 0 invalid_argument -> ADB, BLE kept");
+            t.Check(DecideBleFallback(invalidZero, adbOk, false) == BleFallbackAction::None,
+                "Genuine invalid_argument does not fall back");
+            auto invalidPic = Response::Decode(R"({"ok":false,"cmd":"PICMODE","err":"invalid_argument"})");
+            t.Check(DecideBleFallback(invalidPic, adbOk) == BleFallbackAction::FallbackViaAdbKeepingBle,
+                "PICMODE invalid_argument -> ADB");
+
+            auto okResp = Response::Decode(R"({"ok":true,"cmd":"PICMODE","pictureMode":14})");
+            t.Check(DecideBleFallback(okResp, adbOk) == BleFallbackAction::None, "ok -> none");
+            auto unauth = Response::Decode(R"({"ok":false,"cmd":"STATE","err":"unauthorized"})");
+            t.Check(DecideBleFallback(unauth, adbOk) == BleFallbackAction::None, "unauthorized -> none");
+            t.Check(TransportRouter::DecideBleFallback(unknown, adbOk) == BleFallbackAction::FallbackViaAdbKeepingBle,
+                "Reachable via TransportRouter namespace");
         });
     }
 
@@ -392,7 +513,21 @@ namespace
             auto b1 = ParseBroadcastOutput("Broadcasting: Intent {}\nBroadcast completed: result=-1, data=\"CB4E64FF\"");
             t.Check(b1.accepted && b1.deviceId == "CB4E64FF", "Parse accepted broadcast with deviceId");
             auto b2 = ParseBroadcastOutput("Broadcast completed: result=0");
-            t.Check(!b2.accepted && !b2.deviceId.has_value(), "Detect rejected broadcast");
+            t.Check(!b2.accepted && !b2.deviceId.has_value() && !b2.effectiveToken.has_value(), "Detect rejected broadcast");
+            t.Check(!b1.effectiveToken.has_value(), "Legacy data=\"<deviceId>\" has no effectiveToken");
+
+            // 双机（Mac + Windows）复用显示器已有 Token：新版 data="<deviceId>:<effectiveToken>"
+            auto b3 = ParseBroadcastOutput("Broadcast completed: result=-1, data=\"cb4e-64ff:59035748\"");
+            t.Check(b3.accepted && b3.deviceId == "CB4E64FF" && b3.effectiveToken == "59035748",
+                "Parse deviceId:effectiveToken and keep existing token");
+            auto b4 = ParseBroadcastOutput("Broadcast completed: result=-1, data=\"CB4E64FF:Tok:with:colons\"");
+            t.Check(b4.deviceId == "CB4E64FF" && b4.effectiveToken == "Tok:with:colons",
+                "Split only at first colon");
+            auto b5 = ParseBroadcastOutput("Broadcast completed: result=-1, data=\"CB4E64FF:\"");
+            t.Check(b5.accepted && b5.deviceId == "CB4E64FF" && !b5.effectiveToken.has_value(),
+                "Empty token after colon is ignored");
+            auto b6 = ParseBroadcastOutput("Broadcast completed: result=-1, data=\"zzzz:59035748\"");
+            t.Check(!b6.deviceId.has_value() && b6.effectiveToken == "59035748", "Invalid id does not drop token");
 
             t.Check(MergedAccessibilityServices("null") == kAccessibilityService, "Enable accessibility from null");
             t.Check(MergedAccessibilityServices("a.b/.C") == std::string("a.b/.C:") + std::string(kAccessibilityService),
@@ -415,6 +550,7 @@ int RunBleAndConfigTests(bool verbose = true)
     TestUuidsAndDeviceShortId(runner);
     TestCommandsAndLineBuffer(runner);
     TestResponseDecodeAndBackoff(runner);
+    TestPictureAndDimming(runner);
     TestTransportRouterAndConfig(runner);
     return runner.passed;
 }
