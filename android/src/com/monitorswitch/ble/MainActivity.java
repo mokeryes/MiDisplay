@@ -670,6 +670,16 @@ public final class MainActivity extends Activity {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (!SET_TOKEN.equals(intent.getAction())) return;
+            boolean preserveExisting = intent.getBooleanExtra("preserve_existing", false);
+            if (preserveExisting) {
+                String existing = preferences(context).getString(TOKEN_KEY, null);
+                if (isValidToken(existing) && !LEGACY_DEFAULT_TOKEN.equals(existing)) {
+                    BleControlService.requestCheck(context);
+                    setResultCode(Activity.RESULT_OK);
+                    setResultData(deviceId(context) + ":" + existing);
+                    return;
+                }
+            }
             String token = decodeToken(intent.getStringExtra("token_hex"));
             if (token == null || !preferences(context).edit().putString(TOKEN_KEY, token).commit()) {
                 setResultCode(Activity.RESULT_CANCELED);
@@ -677,8 +687,19 @@ public final class MainActivity extends Activity {
             }
             BleControlService.requestCheck(context);
             setResultCode(Activity.RESULT_OK);
-            // 把设备短 ID 回传给调用方（am broadcast 会打印 data="XXXXXXXX"），供电脑端一键配置直接绑定
-            setResultData(deviceId(context));
+            // 把设备短 ID（启用 preserve_existing 时附带实际生效 Token）回传给调用方，供电脑端一键配置直接绑定
+            setResultData(preserveExisting ? deviceId(context) + ":" + token : deviceId(context));
+        }
+
+        private static boolean isValidToken(String token) {
+            if (token == null || token.isEmpty()) return false;
+            byte[] bytes = token.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length == 0 || bytes.length > 113) return false;
+            for (byte b : bytes) {
+                int value = b & 0xff;
+                if (value < 32 || value == 127) return false;
+            }
+            return true;
         }
 
         private static String decodeToken(String hex) {

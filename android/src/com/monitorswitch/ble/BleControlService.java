@@ -55,6 +55,8 @@ public final class BleControlService extends Service {
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final int MAX_COMMAND_BYTES = 119;
     private static final int MAX_PENDING_REPLIES = 64;
+    private static final int MAX_BLE_SESSIONS = 4;
+    private static final long RESUME_ADV_DELAY_MS = 350;
     private static final long START_TIMEOUT_MS = 8_000;
     private static final long JAR_RETRY_MS = 60_000;
     /** AUTH 防爆破：全局累计失败达到上限后整体锁定一段时间（BLE 地址可随意伪造，按设备计数无意义）。 */
@@ -91,6 +93,14 @@ public final class BleControlService extends Service {
     private final Map<BluetoothDevice, Session> sessions = new HashMap<>();
     private final ArrayDeque<Reply> replies = new ArrayDeque<>();
     private boolean notifying;
+    private boolean advertisingResumePending;
+    private final Runnable resumeAdvertising = () -> {
+        advertisingResumePending = false;
+        if (!destroyed && gatt != null && serviceReady
+                && advertisingEvents == null && sessions.size() < MAX_BLE_SESSIONS) {
+            checkHealth(false);
+        }
+    };
 
     private static final class Session {
         final BluetoothDevice device;
@@ -295,6 +305,8 @@ public final class BleControlService extends Service {
     }
 
     private void startAdvertising(BluetoothAdapter adapter) {
+        worker.removeCallbacks(resumeAdvertising);
+        advertisingResumePending = false;
         advertiser = adapter.getBluetoothLeAdvertiser();
         if (advertiser == null) {
             status = "BLE 广播不可用";
@@ -324,6 +336,16 @@ public final class BleControlService extends Service {
         status = message;
     }
 
+    private void scheduleAdvertisingResume() {
+        if (destroyed || gatt == null || !serviceReady
+                || advertisingEvents != null || sessions.size() >= MAX_BLE_SESSIONS
+                || advertisingResumePending) {
+            return;
+        }
+        advertisingResumePending = true;
+        worker.postDelayed(resumeAdvertising, RESUME_ADV_DELAY_MS);
+    }
+
     private void stopAdvertising() {
         AdvertisingEvents previous = advertisingEvents;
         advertisingEvents = null;
@@ -338,6 +360,8 @@ public final class BleControlService extends Service {
     }
 
     private void closeGatt() {
+        worker.removeCallbacks(resumeAdvertising);
+        advertisingResumePending = false;
         stopAdvertising();
         BluetoothGattServer previous = gatt;
         gatt = null;
@@ -401,12 +425,16 @@ public final class BleControlService extends Service {
         public void onAdvertisingEnabled(AdvertisingSet set, boolean enable, int result) {
             if (advertisingEvents == this && (!enable || result != ADVERTISE_SUCCESS)) {
                 advertisingLost("BLE 广播已停止");
+                scheduleAdvertisingResume();
             }
         }
 
         @Override
         public void onAdvertisingSetStopped(AdvertisingSet set) {
-            if (advertisingEvents == this) advertisingLost("BLE 广播已停止");
+            if (advertisingEvents == this) {
+                advertisingLost("BLE 广播已停止");
+                scheduleAdvertisingResume();
+            }
         }
     }
 
@@ -442,10 +470,14 @@ public final class BleControlService extends Service {
             dispatch(() -> {
                 if (result == BluetoothGatt.GATT_SUCCESS && state == BluetoothProfile.STATE_CONNECTED) {
                     sessions.putIfAbsent(device, new Session(device));
-                    if (advertisingEvents == null) checkHealth(false);
+                    if (advertisingEvents == null && sessions.size() < MAX_BLE_SESSIONS) {
+                        scheduleAdvertisingResume();
+                    }
                 } else if (state == BluetoothProfile.STATE_DISCONNECTED || result != BluetoothGatt.GATT_SUCCESS) {
                     removeSession(device);
-                    if (advertisingEvents == null) checkHealth(false);
+                    if (advertisingEvents == null && sessions.size() < MAX_BLE_SESSIONS) {
+                        scheduleAdvertisingResume();
+                    }
                 }
             });
         }

@@ -381,6 +381,29 @@ func runSystemUXTests() {
         try suxExpectEqual(mock.openSettingsCallCount, 1)
     }
 
+    check("BleProvisioner：parseBroadcastDetailed 兼容旧格式、双机复用已有 Token 与含冒号自定义 Token") {
+        // 1. 旧格式仅返回 deviceId
+        let legacy = BleProvisioner.parseBroadcastDetailed(#"Broadcast completed: result=-1, data="CB4E64FF""#)
+        try suxExpect(legacy.accepted, "旧格式应判定为 accepted")
+        try suxExpectEqual(legacy.deviceId, "CB4E64FF")
+        try suxExpectEqual(legacy.effectiveToken, nil)
+        let legacyCompat = BleProvisioner.parseBroadcast(#"Broadcast completed: result=-1, data="CB4E64FF""#)
+        try suxExpect(legacyCompat.accepted, "parseBroadcast 兼容接口应判定为 accepted")
+        try suxExpectEqual(legacyCompat.deviceId, "CB4E64FF")
+
+        // 2. 新格式双机复用返回已有 Token
+        let reused = BleProvisioner.parseBroadcastDetailed(#"Broadcast completed: result=-1, data="CB4E64FF:48291037""#)
+        try suxExpect(reused.accepted, "新格式应判定为 accepted")
+        try suxExpectEqual(reused.deviceId, "CB4E64FF")
+        try suxExpectEqual(reused.effectiveToken, "48291037")
+
+        // 3. 含冒号的自定义合法 Token 只按首个冒号切分且完整保留
+        let withColons = BleProvisioner.parseBroadcastDetailed(#"Broadcast completed: result=-1, data="CB4E64FF:my:custom:tok""#)
+        try suxExpect(withColons.accepted, "含冒号 Token 应判定为 accepted")
+        try suxExpectEqual(withColons.deviceId, "CB4E64FF")
+        try suxExpectEqual(withColons.effectiveToken, "my:custom:tok")
+    }
+
     if failed > 0 {
         fputs("❌ SystemUXTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
