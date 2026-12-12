@@ -514,7 +514,7 @@ final class AppState: ObservableObject {
 
                 // 前 2 轮仅使用 .forSession；第 3 轮起允许 .permanently 覆盖外部工具写入的持久禁用标记
                 let allowPermanent = index >= 2
-                let report = self.displayManager.performHeadlessRecovery(
+                let report = await self.displayManager.performHeadlessRecovery(
                     currentDisplays: self.systemDisplays,
                     allowPermanentBuiltinFallback: allowPermanent
                 )
@@ -541,9 +541,10 @@ final class AppState: ObservableObject {
                     )
                     return
                 }
+                guard !Task.isCancelled else { return }
             }
 
-            if let self {
+            if let self, !Task.isCancelled {
                 let exhaustedSummary = self.displayManager.diagnosticSnapshotSummary(displays: self.systemDisplays)
                 self.lastDisplaySnapshotSummary = exhaustedSummary
                 self.headlessRecoveryCooldownUntil = Date().addingTimeInterval(60)
@@ -607,15 +608,19 @@ final class AppState: ObservableObject {
     func restoreSystemDisplaysBeforeExit() {
         AppLogger.shared.info("退出前恢复软关闭屏幕与纯黑传输曲线", category: .displayPower)
         DisplayBlankingTransfer.restoreAll()
-        displayManager.restoreTrackedDisabled()
+        displayManager.restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: true)
     }
 
     func enableAllSystemDisplays() {
         displayPowerError = nil
         AppLogger.shared.info("用户触发一键恢复全部已关闭屏幕", category: .displayPower)
-        _ = displayManager.enableAllDisabled(currentDisplays: systemDisplays)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.refreshSystemDisplays()
+        let snapshot = systemDisplays
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.displayManager.enableAllDisabled(currentDisplays: snapshot)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            self.refreshSystemDisplays()
         }
     }
 

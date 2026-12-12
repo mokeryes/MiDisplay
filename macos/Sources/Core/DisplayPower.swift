@@ -386,6 +386,23 @@ enum DisplayPowerPolicy {
         return false
     }
 
+    /// 是否允许调用 `CGRestorePermanentDisplayConfiguration()` 撤销全局会话级配置：
+    /// 必须同时满足「未合盖」且「全机当前无任何活跃真实物理屏」，杜绝在外接屏仍亮着时误重置其他工具的 `.forSession` 临时显示设置。
+    static func shouldFallbackToRestorePermanentConfig(
+        clamshellClosed: Bool,
+        hasLiveActivePhysicalDisplay: Bool
+    ) -> Bool {
+        !clamshellClosed && !hasLiveActivePhysicalDisplay
+    }
+
+    /// 按各 ID 实时活跃状态精确剔除已点亮的受追踪屏幕，保留仍处于关闭/离线态的其余屏幕记录（替代粗暴 `removeAll()`）。
+    static func prunedTrackedDisabledIds(
+        _ trackedDisabledIds: Set<CGDirectDisplayID>,
+        isActive: (CGDirectDisplayID) -> Bool
+    ) -> Set<CGDirectDisplayID> {
+        trackedDisabledIds.filter { !isActive($0) }
+    }
+
     /// 内置屏排在最前或主屏优先：内置屏 → 主屏 → 其他外接屏（按 ID 稳定排序）
     static func sorted(_ displays: [SystemDisplayInfo]) -> [SystemDisplayInfo] {
         displays.sorted { lhs, rhs in
@@ -997,22 +1014,24 @@ final class SystemDisplayManager {
     }
 
     /// 防全黑自动恢复：当无任何活跃真实物理屏时，逐个目标使用独立显示事务恢复内置屏或软关闭物理屏
+    @MainActor
     @discardableResult
     func recoverFromHeadlessIfNeeded(
         currentDisplays: [SystemDisplayInfo]? = nil,
         allowPermanentBuiltinFallback: Bool = false
-    ) -> Bool {
-        performHeadlessRecovery(
+    ) async -> Bool {
+        await performHeadlessRecovery(
             currentDisplays: currentDisplays,
             allowPermanentBuiltinFallback: allowPermanentBuiltinFallback
         ).succeeded
     }
 
     /// 执行逐目标独立事务的防全黑恢复，并返回详细可观测结果（供上层调度与诊断日志使用）
+    @MainActor
     func performHeadlessRecovery(
         currentDisplays: [SystemDisplayInfo]? = nil,
         allowPermanentBuiltinFallback: Bool = false
-    ) -> HeadlessRecoveryReport {
+    ) async -> HeadlessRecoveryReport {
         let displays = currentDisplays ?? listDisplays()
         for display in displays where display.isBuiltin && display.id != 0 {
             knownBuiltinDisplayIds.insert(display.id)
@@ -1089,7 +1108,10 @@ final class SystemDisplayManager {
         // 从活跃表临时摘除（CGDisplayIsActive 返回 -1）时，按单 ID 调用 CGSConfigureDisplayEnabled 可能无法重新挂载内屏。
         // 此时机器已无任何活跃物理屏且未合盖，直接调用公开 API CGRestorePermanentDisplayConfiguration() 撤销全部 .forSession 禁用态，
         // 让 WindowServer 立即按当前物理连接硬件重新挂载并点亮内置屏幕。
-        if activatedDisplayId == nil && !clamshellClosed && findLiveActivePhysicalDisplayId(preferBuiltin: false) == nil {
+        if activatedDisplayId == nil && DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+            clamshellClosed: clamshellClosed,
+            hasLiveActivePhysicalDisplay: findLiveActivePhysicalDisplayId(preferBuiltin: false) != nil
+        ) {
             let builtinTargetId = targets.first(where: { id in
                 displayById[id]?.isBuiltin == true || isKnownOrLiveBuiltin(id)
             }) ?? knownBuiltinDisplayIds.sorted().first
@@ -1108,7 +1130,11 @@ final class SystemDisplayManager {
                     restoredActiveId = liveId
                     break
                 }
-                usleep(60_000)
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
+            if restoredActiveId == nil {
+                restoredActiveId = findLiveActivePhysicalDisplayId(preferBuiltin: anchorIsBuiltin)
             }
 
             attempts.append(
@@ -1123,10 +1149,14 @@ final class SystemDisplayManager {
             )
 
             if let restoredActiveId {
-                if DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(restoredActiveId)) {
+                let restoredIsBuiltin = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(restoredActiveId))
+                if restoredIsBuiltin {
                     knownBuiltinDisplayIds.insert(restoredActiveId)
                 }
-                trackedDisabledIds.removeAll()
+                pruneActiveFromTrackedDisabled(
+                    alsoRemoving: restoredActiveId,
+                    clearKnownBuiltins: restoredIsBuiltin
+                )
                 activatedDisplayId = restoredActiveId
             }
         }
@@ -1333,13 +1363,61 @@ final class SystemDisplayManager {
         return knownBuiltinDisplayIds.contains(id)
     }
 
+    /// 仅从 `trackedDisabledIds` 中移除当前实测已恢复活跃（`CGDisplayIsActive > 0`）的屏幕，保留仍处于关闭/离线态的其他受追踪屏幕
+    private func pruneActiveFromTrackedDisabled(
+        alsoRemoving confirmedActiveId: CGDirectDisplayID? = nil,
+        clearKnownBuiltins: Bool = false
+    ) {
+        let builtinIdsToClear = clearKnownBuiltins ? knownBuiltinDisplayIds : []
+        let updated = DisplayPowerPolicy.prunedTrackedDisabledIds(trackedDisabledIds) { id in
+            id == confirmedActiveId
+                || builtinIdsToClear.contains(id)
+                || DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id))
+        }
+        if updated != trackedDisabledIds {
+            trackedDisabledIds = updated
+        }
+    }
+
     /// 重新打开所有由本应用关闭的显示器。
     /// 应用退出前调用（软关闭只能由本应用恢复，带着黑屏退出会让用户只能注销重登）；
     /// 启动时调用则用于收拾上次崩溃 / 被强杀遗留的黑屏。
+    /// - Parameter allowUntrackedHeadlessBuiltinFallback: 仅退出路径传 `true`。当追踪记录意外为空且退出瞬间整机无任何活跃物理屏、未合盖时，兜底唤醒内置屏。
     @discardableResult
-    func restoreTrackedDisabled() -> Bool {
+    func restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: Bool = false) -> Bool {
         let ids = trackedDisabledIds
-        guard !ids.isEmpty else { return true }
+        if ids.isEmpty {
+            guard allowUntrackedHeadlessBuiltinFallback else { return true }
+            let clamshellClosed = Self.isClamshellClosed()
+            guard DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+                clamshellClosed: clamshellClosed,
+                hasLiveActivePhysicalDisplay: findLiveActivePhysicalDisplayId(preferBuiltin: false) != nil
+            ) else {
+                return true
+            }
+            let builtinCandidates = knownBuiltinDisplayIds.union(
+                collectSystemKnownDisplayIds().filter { DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin($0)) }
+            ).sorted()
+            if let configureEnabledFn {
+                for id in builtinCandidates where id != 0 {
+                    let attempt = attemptEnableSingleDisplay(
+                        id,
+                        isBuiltin: true,
+                        option: .forSession,
+                        scopeLabel: "forSession",
+                        configureEnabledFn: configureEnabledFn
+                    )
+                    if attempt.isActiveAfterCommit || findLiveActivePhysicalDisplayId(preferBuiltin: true) != nil {
+                        AppLogger.shared.info("restoreTrackedDisabled 退出无记录无头兜底：单目标唤醒成功 id=\(id)", category: .displayPower)
+                        return true
+                    }
+                }
+            }
+            AppLogger.shared.info("restoreTrackedDisabled 退出无记录无头兜底：调用 CGRestorePermanentDisplayConfiguration()", category: .displayPower)
+            CGRestorePermanentDisplayConfiguration()
+            usleep(120_000)
+            return findLiveActivePhysicalDisplayId(preferBuiltin: true) != nil
+        }
 
         let knownIds = collectSystemKnownDisplayIds()
         var pendingRestore: [CGDirectDisplayID] = []
@@ -1398,23 +1476,35 @@ final class SystemDisplayManager {
         }
 
         // 若存在待恢复的内置屏在无头摘除态未能被单 ID 事务唤醒，且当前未合盖、无任何活跃物理屏，兜底撤销会话禁用态
-        if !allSucceeded && !clamshellClosed && pendingRestore.contains(where: isKnownOrLiveBuiltin)
-            && findLiveActivePhysicalDisplayId(preferBuiltin: false) == nil {
+        if !allSucceeded && pendingRestore.contains(where: isKnownOrLiveBuiltin)
+            && DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+                clamshellClosed: clamshellClosed,
+                hasLiveActivePhysicalDisplay: findLiveActivePhysicalDisplayId(preferBuiltin: false) != nil
+            ) {
             AppLogger.shared.info("restoreTrackedDisabled 调用 CGRestorePermanentDisplayConfiguration() 兜底恢复内置屏", category: .displayPower)
             CGRestorePermanentDisplayConfiguration()
             usleep(120_000)
-            if findLiveActivePhysicalDisplayId(preferBuiltin: true) != nil {
-                trackedDisabledIds.removeAll()
-                allSucceeded = true
+            if let restoredId = findLiveActivePhysicalDisplayId(preferBuiltin: true) {
+                let restoredIsBuiltin = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(restoredId))
+                pruneActiveFromTrackedDisabled(
+                    alsoRemoving: restoredId,
+                    clearKnownBuiltins: restoredIsBuiltin
+                )
+                allSucceeded = pendingRestore.allSatisfy { id in
+                    id == restoredId
+                        || (restoredIsBuiltin && isKnownOrLiveBuiltin(id))
+                        || DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(id))
+                }
             }
         }
 
         return allSucceeded
     }
 
-    /// 一键恢复所有已关闭的显示器（逐目标独立事务 + CGDisplayIsActive 实测校验）
+    /// 一键恢复所有已关闭的显示器（逐目标独立事务 + CGDisplayIsActive 实测校验 + 非阻塞异步等待）
+    @MainActor
     @discardableResult
-    func enableAllDisabled(currentDisplays: [SystemDisplayInfo]) -> Bool {
+    func enableAllDisabled(currentDisplays: [SystemDisplayInfo]) async -> Bool {
         guard let configureEnabledFn else {
             AppLogger.shared.error("enableAllDisabled 失败：CGSConfigureDisplayEnabled 不可用", category: .displayPower)
             return false
@@ -1453,16 +1543,35 @@ final class SystemDisplayManager {
             }
         }
 
-        if hadFailedBuiltin && !clamshellClosed {
+        // 仅在未合盖且当前全机无任何活跃真实物理屏时才允许调用全局 CGRestorePermanentDisplayConfiguration()，
+        // 避免在外接屏亮着时因单次内屏开启失败而误重置外接屏上的会话级临时配置
+        if hadFailedBuiltin && DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+            clamshellClosed: clamshellClosed,
+            hasLiveActivePhysicalDisplay: findLiveActivePhysicalDisplayId(preferBuiltin: false) != nil
+        ) {
             AppLogger.shared.info("enableAllDisabled 调用 CGRestorePermanentDisplayConfiguration() 兜底恢复内置屏", category: .displayPower)
             CGRestorePermanentDisplayConfiguration()
-            usleep(120_000)
-            if let liveBuiltin = findLiveActivePhysicalDisplayId(preferBuiltin: true),
-               DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(liveBuiltin)) {
-                for id in knownBuiltinDisplayIds {
-                    trackedDisabledIds.remove(id)
+            var restoredBuiltin: CGDirectDisplayID?
+            for _ in 0..<4 {
+                if let liveBuiltin = findLiveActivePhysicalDisplayId(preferBuiltin: true),
+                   DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(liveBuiltin)) {
+                    restoredBuiltin = liveBuiltin
+                    break
                 }
-                trackedDisabledIds.remove(liveBuiltin)
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
+            if restoredBuiltin == nil,
+               let liveBuiltin = findLiveActivePhysicalDisplayId(preferBuiltin: true),
+               DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(liveBuiltin)) {
+                restoredBuiltin = liveBuiltin
+            }
+            if let liveBuiltin = restoredBuiltin {
+                knownBuiltinDisplayIds.insert(liveBuiltin)
+                pruneActiveFromTrackedDisabled(
+                    alsoRemoving: liveBuiltin,
+                    clearKnownBuiltins: true
+                )
                 allActivated = disabled.allSatisfy { d in
                     d.isBuiltin || DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(d.id))
                 }

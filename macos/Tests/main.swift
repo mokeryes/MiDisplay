@@ -1178,6 +1178,47 @@ runTest("回归：WindowServer 无头摘除态 CoreGraphics boolean_t 返回 -1 
     try expectEqual(knownBuiltin.contains(1), false)
 }
 
+runTest("会话级配置回滚门禁与精确清理追踪集合：外接屏活跃时禁调全局回滚，部分点亮时保留未激活屏追踪") {
+    // 1. 仅在「未合盖 + 全机无活跃物理屏」时才允许调用 CGRestorePermanentDisplayConfiguration()
+    try expectEqual(
+        DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+            clamshellClosed: false,
+            hasLiveActivePhysicalDisplay: false
+        ),
+        true
+    )
+    try expectEqual(
+        DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+            clamshellClosed: false,
+            hasLiveActivePhysicalDisplay: true
+        ),
+        false,
+        "外接物理屏仍活跃时不得触发全局会话回滚，避免误重置外接屏临时配置"
+    )
+    try expectEqual(
+        DisplayPowerPolicy.shouldFallbackToRestorePermanentConfig(
+            clamshellClosed: true,
+            hasLiveActivePhysicalDisplay: false
+        ),
+        false,
+        "合盖状态下不得触发全局会话回滚点亮内屏"
+    )
+
+    // 2. 部分屏幕恢复活跃时仅剔除已活跃 ID，保留仍处于关闭/离线态的其余受追踪屏幕（禁止粗暴 removeAll）
+    let tracked: Set<CGDirectDisplayID> = [1, 4, 7]
+    let activeNow: Set<CGDirectDisplayID> = [1]
+    let remaining = DisplayPowerPolicy.prunedTrackedDisabledIds(tracked) { id in
+        activeNow.contains(id)
+    }
+    try expectEqual(remaining, [4, 7])
+
+    let allActive: Set<CGDirectDisplayID> = [1, 4, 7]
+    let emptyRemaining = DisplayPowerPolicy.prunedTrackedDisabledIds(tracked) { id in
+        allActive.contains(id)
+    }
+    try expectEqual(emptyRemaining, [])
+}
+
 runTest("防全黑关闭护栏 canDisable：仅剩 1 台活跃物理屏 + 虚拟屏/AirPlay 时禁止关闭物理屏，双物理屏时允许关闭") {
     let builtinActive = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: true, width: 3024, height: 1964)
     let virtualActive = SystemDisplayInfo(id: 2, name: "Virtual Dummy", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1920, height: 1080, isVirtual: true)
