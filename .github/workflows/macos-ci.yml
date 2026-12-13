@@ -1,23 +1,9 @@
-name: macOS CI
+name: macOS CI (manual fallback)
 
+# 默认不在 push / pull_request 自动触发，规避 GitHub 免费托管 macos-15 (arm64) 算力池
+# 高峰期排队 15 分钟超时失败。日常与发版前请在本机运行 ./test.sh 与 ./build.sh
+# （或发版时运行 ./scripts/release-macos-local.sh）；仅在无本地 Mac 环境时手动触发本工作流兜底。
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - "macos/**"
-      - "Assets/**"
-      - "build.sh"
-      - "test.sh"
-      - "VERSION.txt"
-      - ".github/workflows/macos-ci.yml"
-  pull_request:
-    paths:
-      - "macos/**"
-      - "Assets/**"
-      - "build.sh"
-      - "test.sh"
-      - "VERSION.txt"
-      - ".github/workflows/macos-ci.yml"
   workflow_dispatch:
 
 concurrency:

@@ -25,10 +25,30 @@
 
 任何新版本交付都必须支持**无需先卸载旧软件即可直接覆盖安装**：
 - **应用内一键自动更新**（`macos/Sources/Core/AppUpdater.swift` + `UpdateChecker.swift`）：在「设置 → 通用与快捷键 → 软件更新」内自动下载 `.zip`、校验 `SHA256SUMS.txt` 与 `codesign --verify --deep --strict`、拦截签名退化（稳定签名 → `ad-hoc` 弹窗提醒）、启动脱离进程的更新脚本，调用 `NSApp.terminate(nil)` 优雅退出（确保 `applicationWillTerminate` 恢复软关闭屏幕）后同卷原子备份/替换并自动重启（失败自动回滚）。
-- **GitHub Release `.pkg` 安装包**（`scripts/package-pkg.sh` + `.github/workflows/release.yml`）：随 `.zip` 同步发布 `MiDisplay-<version>-macOS.pkg`，禁用 `BundleIsRelocatable`，内置 `preinstall`（优雅退出运行中的旧实例）与 `postinstall`（清理 quarantine 并自动重启新版）。
+- **GitHub Release `.pkg` 安装包**（`scripts/package-pkg.sh` + `scripts/release-macos-local.sh`）：随 `.zip` 同步发布 `MiDisplay-<version>-macOS.pkg`，禁用 `BundleIsRelocatable`，内置 `preinstall`（优雅退出运行中的旧实例）与 `postinstall`（清理 quarantine 并自动重启新版）。
 - **本地 `./install.sh`**：优雅等待旧进程退出，同卷暂存并原子备份/替换 `/Applications/MiDisplay.app`（失败自动回滚）。
 
 ## 3. UI 设计与兼容底线
 
 - 永久保留根目录 [DESIGN.md](DESIGN.md)，所有平台图形化界面均须遵循其 Liquid Glass / 单色极简规范（禁用 `#0071E3`/`#007AFF` 蓝与 Emoji，严禁使用 Apple 商标或原业务素材）。
 - macOS 应用须保持 `-target arm64-apple-macos13.0`（及 `x86_64`）纯 `swiftc` 无 Xcode 工程直编，高版本 API 必须使用 `#available` 守卫。
+
+## 4. 双端混合发布工作流规范（Mac 本地构建 + Windows/APK 云端构建，强制）
+
+为彻底规避 GitHub 免费托管 `macos-15`（Apple Silicon `arm64`）节点池高峰期 15 分钟排队超时失败，本项目统一采用 **「方式一：Mac 本地构建上传 + Windows/APK 云端自动构建」** 作为标准发版流程：
+
+- **禁止恢复 `macos-15` 自动触发**：
+  - `.github/workflows/macos-ci.yml` 与 `.github/workflows/release.yml` 仅保留 `workflow_dispatch` 手动触发作为无本地 Mac 时的应急兜底，**严禁**恢复 `push` / `pull_request` / `tags` 自动触发去抢占云端 `macos-15` 节点。
+  - 日常修改 macOS 代码后，直接在本机运行 `./test.sh` 与 `./build.sh` 验证。
+- **云端自动流水线职责**（`.github/workflows/release-windows.yml` + `.github/workflows/android-ci.yml`）：
+  - 推送 `vX.Y.Z` 标签时，云端仅调度秒分配的 `ubuntu-latest`（用仓库 Secret 固定密钥签名产出 `MiDisplayBLE-<version>.apk` 与 `release-ble-assets` 制品）和 `windows-2022`（编译自包含 WinUI 3 `Setup.exe` + 便携 `.zip`、跑完安装与驻留内存冒烟测试后自动发布/追加到同一 GitHub Release）。
+- **标准发版操作步骤**（由本机一键脚本 `./scripts/release-macos-local.sh` 驱动）：
+  1. 同步更新 `VERSION.txt`、`windows/Version.h`（及 `windows/installer/MonitorSwitch.iss` 默认兜底版本号）并提交。
+  2. 在本机执行一键发布命令：
+     `./scripts/release-macos-local.sh --push-tag --wait-windows`
+  3. 该脚本会自动完成：
+     - 校验双端版本号一致与 Git 工作区干净，打标签 `vX.Y.Z` 并推送 `main` + `vX.Y.Z` 触发云端构建；
+     - 等待云端 `ubuntu-latest` 约 25 秒完成 `build-apk` 后，自动拉取并校验固定密钥签名的 `MiDisplayBLE-<version>.apk` 与设备端 JAR（无需本机配置 Android SDK 或密钥，且保证与 Windows 端内置 APK 签名 100% 一致）；
+     - 自动缓存并校验 Google 官方通用架构（`arm64 + x86_64`）`adb`；
+     - 在本机运行 `./test.sh` → `./build.sh`（使用本机钥匙串稳定证书签名，强制校验通用架构且 DR 不含 `cdhash`）→ `./scripts/package-pkg.sh` 生成 `.pkg`、`.zip` 与 `SHA256SUMS.txt`；
+     - 自动创建或幂等合并上传 macOS 产物与说明到 GitHub Release `vX.Y.Z`，并等待云端 Windows 产物合流后输出全量 8 项资产清单。

@@ -33,10 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -73,13 +73,40 @@ jobs:
           ./android/build-apk.sh
           test -s android/build/MiDisplayBLE.apk
 
+      - name: Stage signed BLE release assets
+        shell: bash
+        run: |
+          VERSION="$(tr -d '\r\n' < VERSION.txt)"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG_VER="${GITHUB_REF_NAME#windows-}"
+            TAG_VER="${TAG_VER#v}"
+            test "$TAG_VER" = "$VERSION"
+          fi
+          mkdir -p android/release-assets
+          cp "android/build/MiDisplayBLE.apk" "android/release-assets/MiDisplayBLE-${VERSION}.apk"
+          (
+            cd android/release-assets
+            shasum -a 256 "MiDisplayBLE-${VERSION}.apk" > "MiDisplayBLE-${VERSION}-SHA256SUMS.txt"
+            shasum -a 256 -c "MiDisplayBLE-${VERSION}-SHA256SUMS.txt"
+          )
+          cp "android/build/VolDirectTool.jar" "android/release-assets/VolDirectTool.jar"
+          cp "android/build/HpdDirectTool.jar" "android/release-assets/HpdDirectTool.jar"
+
       - name: Upload MiDisplayBLE APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-ble-apk
           path: android/build/MiDisplayBLE.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
+
+      - name: Upload signed BLE release assets (for GitHub Release & local macOS bundler)
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-ble-assets
+          path: android/release-assets/*
+          if-no-files-found: error
+          retention-days: 14
 
   build:
     needs: build-apk
@@ -88,10 +115,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download MiDisplayBLE APK artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-ble-apk
           path: windows/Assets
@@ -183,7 +210,7 @@ jobs:
         run: ./windows/tests/InstallerSmoke.ps1 -SetupPath "$pwd/windows/dist/MiDisplay-$env:PACKAGE_VERSION-Windows-x64-Setup.exe"
 
       - name: Upload packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MiDisplay-Windows-x64
           path: windows/dist/*
@@ -192,7 +219,7 @@ jobs:
 
       - name: Upload diagnostic logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Windows-build-logs
           path: |
@@ -201,15 +228,26 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build-apk, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: MiDisplay-Windows-x64
           path: packages
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-ble-assets
+          path: ble-assets
+
+      - name: Stage APK and checksums alongside Windows packages
+        shell: bash
+        run: |
+          cp ble-assets/MiDisplayBLE-*.apk packages/
+          cp ble-assets/MiDisplayBLE-*-SHA256SUMS.txt packages/
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

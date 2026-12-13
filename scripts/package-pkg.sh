@@ -116,4 +116,4 @@ if [[ -n "${INSTALLER_SIGN_IDENTITY:-}" ]]; then
 fi
 
 productbuild "${PRODUCT_ARGS[@]}" "$OUT_PKG" >/dev/null
-echo "✅ 已生成免卸载覆盖安装包: $PWD/$OUT_PKG"
+echo "✅ 已生成免卸载覆盖安装包: ${OUT_PKG:A}"

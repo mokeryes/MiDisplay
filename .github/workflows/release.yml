@@ -1,12 +1,14 @@
-name: macOS build and release
+name: macOS build and release (manual cloud fallback)
 
+# 正式发版采用「方式一：Mac 本地构建上传 + Windows/APK 云端自动构建」：
+#   - 推送 v* 标签时仅自动触发云端 ubuntu-latest (APK) + windows-2022 (Windows)，彻底告别 macos-15 节点排队失败；
+#   - macOS 发布包由本机执行 ./scripts/release-macos-local.sh 一键拉取云端固定签名 APK、本机稳定签名打包并合并上传至同一 Release；
+#   - 本工作流仅保留 workflow_dispatch 手动触发作为无本机 Mac 时的云端应急兜底。
 on:
-  push:
-    tags: ["v*", "macos-v*"]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag (for example macos-v1.3.1)
+        description: Existing release tag (for example v2.6.0)
         required: true
         type: string
 
