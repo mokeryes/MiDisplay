@@ -110,8 +110,33 @@ if (-not $cacheComplete) {
     }
 }
 
+# 覆盖复制前：若目标目录已有同名且大小+哈希完全一致的 adb 组件则跳过重写；若需更新且目标目录的 adb 正在后台驻留则自动停止释放文件锁
+$targetAdbExe = Join-Path $resolvedTargetDir 'adb.exe'
+$runningTargetAdb = @(Get-Process -Name 'adb' -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and [string]::Equals($_.Path, $targetAdbExe, [System.StringComparison]::OrdinalIgnoreCase)
+})
+$needCopyAdb = $false
 foreach ($name in $adbFiles) {
-    Copy-Item -LiteralPath (Join-Path $cacheDir $name) -Destination (Join-Path $resolvedTargetDir $name) -Force
+    $srcPath = Join-Path $cacheDir $name
+    $dstPath = Join-Path $resolvedTargetDir $name
+    if (-not (Test-Path -LiteralPath $dstPath)) {
+        $needCopyAdb = $true
+        break
+    }
+    if ((Get-Item -LiteralPath $srcPath).Length -ne (Get-Item -LiteralPath $dstPath).Length) {
+        $needCopyAdb = $true
+        break
+    }
+}
+if ($needCopyAdb -and $runningTargetAdb.Count -gt 0) {
+    try { & $targetAdbExe kill-server *> $null } catch {}
+    $runningTargetAdb | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 250
+}
+if ($needCopyAdb) {
+    foreach ($name in $adbFiles) {
+        Copy-Item -LiteralPath (Join-Path $cacheDir $name) -Destination (Join-Path $resolvedTargetDir $name) -Force
+    }
 }
 $cachedNotice = Join-Path $cacheDir 'NOTICE-adb.txt'
 if (Test-Path -LiteralPath $cachedNotice) {

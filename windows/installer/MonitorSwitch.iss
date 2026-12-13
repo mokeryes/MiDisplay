@@ -31,7 +31,8 @@ OutputBaseFilename=MiDisplay-{#AppVersion}-Windows-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=force
+CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 
 [Languages]
@@ -100,6 +101,31 @@ Filename: "{app}\MiDisplay.exe"; Description: "{cm:LaunchProgram,MiDisplay}"; Fl
 var
   WasRunningBeforeInstall: Boolean;
 
+procedure StopBundledAdbInAppDir;
+var
+  AppDir: String;
+  EscapedDir: String;
+  AdbPath: String;
+  PsArgs: String;
+  ResultCode: Integer;
+begin
+  AppDir := ExpandConstant('{app}');
+  AdbPath := AppDir + '\adb.exe';
+  if FileExists(AdbPath) then
+  begin
+    Exec(AdbPath, 'kill-server', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  EscapedDir := AppDir;
+  StringChangeEx(EscapedDir, '''', '''''', True);
+  PsArgs := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "' +
+    '$dir = ''' + EscapedDir + '''; ' +
+    'Get-Process -Name ''MiDisplay'',''adb'' -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'Stop-Process -Force -ErrorAction SilentlyContinue"';
+  Exec('powershell.exe', PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(200);
+end;
+
 procedure GracefulCloseRunningMiDisplay;
 var
   TrayWnd: HWND;
@@ -116,6 +142,7 @@ begin
         Break;
     end;
   end;
+  StopBundledAdbInAppDir;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -125,8 +152,7 @@ begin
   Result := '';
   TrayWnd := FindWindowByClassName('MiDisplayTrayWindow');
   WasRunningBeforeInstall := (TrayWnd <> 0);
-  if WasRunningBeforeInstall then
-    GracefulCloseRunningMiDisplay;
+  GracefulCloseRunningMiDisplay;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

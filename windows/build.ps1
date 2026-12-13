@@ -74,13 +74,31 @@ if (-not $msbuild -or -not (Test-Path $msbuild)) {
     throw "未找到 MSBuild，请先安装 Visual Studio 2022（勾选「使用 C++ 的桌面开发」）"
 }
 
+$outDir = Join-Path $root "build\$Configuration"
+
+# 编译前自动释放本构建目录下的 MiDisplay.exe 与后台驻留 adb.exe 文件锁，无需手动退出托盘或开任务管理器杀 adb
+if (Test-Path -LiteralPath $outDir) {
+    $resolvedOutDir = (Resolve-Path -LiteralPath $outDir).Path
+    $localAdb = Join-Path $resolvedOutDir "adb.exe"
+    $runningLocalProcs = @(Get-Process -Name "MiDisplay", "adb" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($resolvedOutDir, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($runningLocalProcs.Count -gt 0) {
+        Write-Host "检测到构建目录内有正在运行的 MiDisplay / adb 进程，正在自动释放文件锁..."
+        if (Test-Path -LiteralPath $localAdb) {
+            try { & $localAdb kill-server *> $null } catch {}
+        }
+        $runningLocalProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+    }
+}
+
 Write-Host "MSBuild: $msbuild"
 & $msbuild $project /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" /v:minimal
 if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }
 
-$outDir = Join-Path $root "build\$Configuration"
 $exe = Join-Path $outDir "MiDisplay.exe"
 if (-not (Test-Path $exe)) {
     throw "未生成 $exe"

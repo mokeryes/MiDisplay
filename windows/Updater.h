@@ -21,7 +21,7 @@ namespace MiDisplay::Updater
     inline constexpr std::string_view kReleasesEndpointHost = "api.github.com";
     inline constexpr std::string_view kReleasesEndpointPath = "/repos/mokeryes/MiDisplay/releases?per_page=15";
     inline constexpr std::string_view kFallbackReleasePage = "https://github.com/mokeryes/MiDisplay/releases";
-    inline constexpr std::string_view kSilentInstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
+    inline constexpr std::string_view kSilentInstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS";
 
     // ------------------------------------------------------------------ SemVer
 

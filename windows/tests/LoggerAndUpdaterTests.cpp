@@ -605,14 +605,15 @@ namespace
 
         t.Case("升级命令行：本地文件名 / 静默参数 / PowerShell 拼装与引号转义", [&] {
             t.Eq(LocalInstallerFileName(*ParseSemVer("windows-v2.6.0")), std::string("MiDisplay-2.6.0-Setup.exe"), "local name");
-            t.Check(BuildSilentInstallArgs() == L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS", "inno args");
+            t.Check(BuildSilentInstallArgs() == L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS", "inno args");
 
             auto cmd = BuildUpgradeCommandLine(L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.6.0-Setup.exe",
                 L"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe");
             t.Check(cmd.rfind(L"powershell.exe -NoProfile", 0) == 0, "powershell host");
             t.Check(cmd.find(L"-WindowStyle Hidden") != std::wstring::npos, "hidden window");
+            t.Check(cmd.find(L"kill-server") != std::wstring::npos, "stops bundled adb server before replacing files");
             t.Check(cmd.find(L"Start-Process -FilePath 'C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.6.0-Setup.exe' "
-                             L"-ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS' -Wait") != std::wstring::npos,
+                             L"-ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS' -Wait") != std::wstring::npos,
                 "installer launched silently and awaited");
             t.Check(cmd.find(L"Test-Path -LiteralPath 'C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe'") != std::wstring::npos,
                 "relaunch fallback guarded by Test-Path");

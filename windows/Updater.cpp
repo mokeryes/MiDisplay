@@ -669,9 +669,23 @@ namespace MiDisplay::Updater
         std::wstring app = EscapePsSingleQuoted(appExePath);
         std::wstring args = BuildSilentInstallArgs();
 
+        // 在拉起静默安装包前：
+        // 1) 等待目标目录下的 MiDisplay.exe 优雅退出（最多 4s），超时则按路径精确结束该目录残留进程；
+        // 2) 对目标目录下的内置 adb.exe 执行 kill-server 并结束该目录下的后台 adb 守护进程，彻底释放 adb.exe / AdbWinApi.dll 文件锁；
+        // 3) 静默执行 Setup.exe 覆盖安装，完成后自动重新拉起新版 MiDisplay.exe。
         std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"";
-        cmd += L"Start-Sleep -Seconds 1; ";
-        cmd += L"Start-Process -FilePath '" + installer + L"' -ArgumentList '" + args + L"' -Wait; ";
+        cmd += L"$app = '" + app + L"'; ";
+        cmd += L"$dir = Split-Path -Parent $app; ";
+        cmd += L"for ($i = 0; $i -lt 20; $i++) { ";
+        cmd += L"if (-not (Get-Process -Name 'MiDisplay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app })) { break }; ";
+        cmd += L"Start-Sleep -Milliseconds 200 }; ";
+        cmd += L"Get-Process -Name 'MiDisplay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app } | Stop-Process -Force -ErrorAction SilentlyContinue; ";
+        cmd += L"$adb = Join-Path $dir 'adb.exe'; ";
+        cmd += L"if (Test-Path -LiteralPath $adb) { ";
+        cmd += L"try { & $adb kill-server *> $null } catch {}; ";
+        cmd += L"Get-Process -Name 'adb' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $adb } | Stop-Process -Force -ErrorAction SilentlyContinue; ";
+        cmd += L"Start-Sleep -Milliseconds 250 }; ";
+        cmd += L"$proc = Start-Process -FilePath '" + installer + L"' -ArgumentList '" + args + L"' -Wait -PassThru; ";
         cmd += L"if (Test-Path -LiteralPath '" + app + L"') { Start-Process -FilePath '" + app + L"' }";
         cmd += L"\"";
         return cmd;
@@ -1015,23 +1029,32 @@ namespace MiDisplay::Updater
         if (!LooksLikePeExecutable(verifiedInstallerPath))
             return MakeError(UpdateErrorCode::InvalidInstaller, "安装包不存在或已损坏");
 
-        // 新版主程序默认安装位置（per-user 安装）
+        // 优先定位当前正在运行的安装目录（若当前目录含 Inno Setup 卸载器 unins000.exe 则原地升级并重启该路径），
+        // 便携目录运行时回退至默认 per-user 安装位置 %LOCALAPPDATA%\Programs\MiDisplay\MiDisplay.exe。
         std::wstring appExe;
         {
-            wchar_t buf[MAX_PATH * 2]{};
-            DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-            if (n > 0 && n < std::size(buf))
-                appExe = std::wstring(buf, n) + L"\\Programs\\MiDisplay\\MiDisplay.exe";
+            wchar_t selfBuf[MAX_PATH * 2]{};
+            DWORD selfLen = GetModuleFileNameW(nullptr, selfBuf, static_cast<DWORD>(std::size(selfBuf)));
+            if (selfLen > 0 && selfLen < std::size(selfBuf))
+            {
+                std::error_code ec;
+                fs::path selfPath(std::wstring(selfBuf, selfLen));
+                fs::path selfDir = selfPath.parent_path();
+                if (!selfDir.empty() && fs::exists(selfDir / L"unins000.exe", ec))
+                {
+                    appExe = (selfDir / L"MiDisplay.exe").wstring();
+                }
+            }
+            if (appExe.empty())
+            {
+                wchar_t buf[MAX_PATH * 2]{};
+                DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+                if (n > 0 && n < std::size(buf))
+                    appExe = std::wstring(buf, n) + L"\\Programs\\MiDisplay\\MiDisplay.exe";
+            }
         }
 
         std::wstring cmd = BuildUpgradeCommandLine(verifiedInstallerPath.wstring(), appExe);
-
-        // 先优雅还原软熄屏 Gamma 等状态
-        if (onBeforeTerminate)
-        {
-            try { onBeforeTerminate(); }
-            catch (...) {}
-        }
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -1043,7 +1066,7 @@ namespace MiDisplay::Updater
         mutableCmd.push_back(L'\0');
 
         DWORD flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        // 优先脱离父进程的 Job（若 Job 不允许 breakaway 则回退）
+        // 先拉起脱离进程树的独立升级助手（它会等待当前 MiDisplay 优雅退出并清理内置 adb 文件锁），再通知宿主优雅退出
         BOOL created = CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
             flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
         if (!created)
@@ -1059,7 +1082,16 @@ namespace MiDisplay::Updater
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
 
-        PostQuitMessage(0);
+        // 触发托盘与 UI 全链路优雅退出（还原软熄屏 Gamma 与背光）
+        if (onBeforeTerminate)
+        {
+            try { onBeforeTerminate(); }
+            catch (...) {}
+        }
+        else
+        {
+            PostQuitMessage(0);
+        }
         return {};
     }
 }
