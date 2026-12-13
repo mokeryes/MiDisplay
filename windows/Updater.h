@@ -21,7 +21,8 @@ namespace MiDisplay::Updater
     inline constexpr std::string_view kReleasesEndpointHost = "api.github.com";
     inline constexpr std::string_view kReleasesEndpointPath = "/repos/mokeryes/MiDisplay/releases?per_page=15";
     inline constexpr std::string_view kFallbackReleasePage = "https://github.com/mokeryes/MiDisplay/releases";
-    inline constexpr std::string_view kSilentInstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS";
+    inline constexpr std::string_view kSilentInstallArgs =
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LAUNCHAFTERINSTALL";
 
     // ------------------------------------------------------------------ SemVer
 
@@ -135,12 +136,21 @@ namespace MiDisplay::Updater
     // `MiDisplay-<ver>-Setup.exe`
     std::string LocalInstallerFileName(SemVer const& version);
 
-    // Inno Setup 静默安装参数
+    // Inno Setup 静默覆盖安装基础参数（含 /SP- 与 /LAUNCHAFTERINSTALL）
     std::wstring BuildSilentInstallArgs();
 
-    // PowerShell 守护命令：等待安装包静默安装完成后，若新版主程序存在则拉起。
-    // 返回完整命令行（含 powershell.exe）。路径中的单引号会按 PowerShell 规则转义。
-    std::wstring BuildUpgradeCommandLine(std::wstring const& installerPath, std::wstring const& appExePath);
+    // 拼装传给 Setup.exe 的参数串（自动剥离目录末尾斜杠，防止 Win32 CommandLineToArgvW 将 \" 误解析为转义引号）
+    std::wstring BuildInstallerParameters(
+        std::wstring const& targetInstallDir = {},
+        std::wstring const& logFilePath = {});
+
+    // 原生直拉 GUI 安装包命令行（零 PowerShell / 零控制台闪烁）：
+    //   "<installerPath>" /VERYSILENT ... [/DIR="<targetDir>"] [/LOG="<logFilePath>"]
+    // 若传入的 targetPath 以 .exe 结尾（兼容旧调用签名传入 appExePath），自动取其父目录作为 /DIR。
+    std::wstring BuildUpgradeCommandLine(
+        std::wstring const& installerPath,
+        std::wstring const& targetInstallDirOrAppExe = {},
+        std::wstring const& logFilePath = {});
 
     // ------------------------------------------------------------------ 错误 / 回调
 

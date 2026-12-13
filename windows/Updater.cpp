@@ -1,5 +1,6 @@
 #include "Updater.h"
 
+#include "AppLogger.h"
 #include "BleProtocol.h"
 
 #include <algorithm>
@@ -22,9 +23,17 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <exdisp.h>
+#include <oleauto.h>
+#include <servprov.h>
+#include <shldisp.h>
+#include <shlobj.h>
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "shell32.lib")
 #endif
 
 namespace fs = std::filesystem;
@@ -650,44 +659,66 @@ namespace MiDisplay::Updater
 
     namespace
     {
-        std::wstring EscapePsSingleQuoted(std::wstring const& text)
+        // 剥离路径末尾的 '\' 或 '/'（保留盘符根如 "C:\" -> "C:"），防止放在 "..." 末尾时触发 \" 转义把闭合引号吞掉
+        std::wstring StripTrailingSlashes(std::wstring path)
         {
-            std::wstring out;
-            out.reserve(text.size());
-            for (wchar_t ch : text)
+            while (path.size() > 1 && (path.back() == L'\\' || path.back() == L'/'))
             {
-                if (ch == L'\'') out += L"''";
-                else out.push_back(ch);
+                path.pop_back();
             }
-            return out;
+            return path;
+        }
+
+        bool EndsWithExeNoCase(std::wstring const& path)
+        {
+            if (path.size() < 4) return false;
+            std::wstring tail = path.substr(path.size() - 4);
+            for (auto& ch : tail)
+            {
+                if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            return tail == L".exe";
+        }
+
+        std::wstring NormalizeInstallDirArg(std::wstring const& dirOrExe)
+        {
+            if (dirOrExe.empty()) return {};
+            std::wstring cleaned = StripTrailingSlashes(dirOrExe);
+            if (EndsWithExeNoCase(cleaned))
+            {
+                auto sep = cleaned.find_last_of(L"\\/");
+                if (sep == std::wstring::npos) return {};
+                cleaned = StripTrailingSlashes(cleaned.substr(0, sep));
+            }
+            return cleaned;
         }
     }
 
-    std::wstring BuildUpgradeCommandLine(std::wstring const& installerPath, std::wstring const& appExePath)
+    std::wstring BuildInstallerParameters(
+        std::wstring const& targetInstallDir,
+        std::wstring const& logFilePath)
     {
-        std::wstring installer = EscapePsSingleQuoted(installerPath);
-        std::wstring app = EscapePsSingleQuoted(appExePath);
-        std::wstring args = BuildSilentInstallArgs();
+        std::wstring params = BuildSilentInstallArgs();
+        std::wstring cleanDir = NormalizeInstallDirArg(targetInstallDir);
+        if (!cleanDir.empty())
+        {
+            params += L" /DIR=\"" + cleanDir + L"\"";
+        }
+        std::wstring cleanLog = StripTrailingSlashes(logFilePath);
+        if (!cleanLog.empty())
+        {
+            params += L" /LOG=\"" + cleanLog + L"\"";
+        }
+        return params;
+    }
 
-        // 在拉起静默安装包前：
-        // 1) 等待目标目录下的 MiDisplay.exe 优雅退出（最多 4s），超时则按路径精确结束该目录残留进程；
-        // 2) 对目标目录下的内置 adb.exe 执行 kill-server 并结束该目录下的后台 adb 守护进程，彻底释放 adb.exe / AdbWinApi.dll 文件锁；
-        // 3) 静默执行 Setup.exe 覆盖安装，完成后自动重新拉起新版 MiDisplay.exe。
-        std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"";
-        cmd += L"$app = '" + app + L"'; ";
-        cmd += L"$dir = Split-Path -Parent $app; ";
-        cmd += L"for ($i = 0; $i -lt 20; $i++) { ";
-        cmd += L"if (-not (Get-Process -Name 'MiDisplay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app })) { break }; ";
-        cmd += L"Start-Sleep -Milliseconds 200 }; ";
-        cmd += L"Get-Process -Name 'MiDisplay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app } | Stop-Process -Force -ErrorAction SilentlyContinue; ";
-        cmd += L"$adb = Join-Path $dir 'adb.exe'; ";
-        cmd += L"if (Test-Path -LiteralPath $adb) { ";
-        cmd += L"try { & $adb kill-server *> $null } catch {}; ";
-        cmd += L"Get-Process -Name 'adb' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $adb } | Stop-Process -Force -ErrorAction SilentlyContinue; ";
-        cmd += L"Start-Sleep -Milliseconds 250 }; ";
-        cmd += L"$proc = Start-Process -FilePath '" + installer + L"' -ArgumentList '" + args + L"' -Wait -PassThru; ";
-        cmd += L"if (Test-Path -LiteralPath '" + app + L"') { Start-Process -FilePath '" + app + L"' }";
-        cmd += L"\"";
+    std::wstring BuildUpgradeCommandLine(
+        std::wstring const& installerPath,
+        std::wstring const& targetInstallDirOrAppExe,
+        std::wstring const& logFilePath)
+    {
+        std::wstring cmd = L"\"" + installerPath + L"\" ";
+        cmd += BuildInstallerParameters(targetInstallDirOrAppExe, logFilePath);
         return cmd;
     }
 }
@@ -1024,14 +1055,134 @@ namespace MiDisplay::Updater
         return outcome;
     }
 
+    namespace
+    {
+        bool IsCurrentJobKillOnClose() noexcept
+        {
+            BOOL inJob = FALSE;
+            if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob)
+            {
+                return false;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+            if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr))
+            {
+                return false;
+            }
+            return (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
+        }
+
+        // 当宿主位于禁止 breakaway 且带 KILL_ON_JOB_CLOSE 的父 Job（例如终端复用器 / 任务宿主）时，
+        // 委托桌面 Shell (explorer.exe) 在独立会话进程树中启动 GUI 安装包，避免宿主退出时连带杀死安装包。
+        bool TryLaunchViaDesktopExplorer(
+            std::wstring const& exePath,
+            std::wstring const& parameters,
+            std::wstring const& workingDir) noexcept
+        {
+            HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            bool const shouldUninit = SUCCEEDED(hrInit);
+            if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE)
+            {
+                return false;
+            }
+
+            // 使用 __uuidof 与内联 GUID 常量，避免 MinimalCoreWin=true 下依赖外部 uuid.lib 符号
+            static constexpr GUID kSidSTopLevelBrowser =
+                { 0x4C96BE40, 0x915C, 0x11CF, { 0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37 } };
+
+            bool launched = false;
+            IShellWindows* shellWindows = nullptr;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(ShellWindows), nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&shellWindows))) && shellWindows)
+            {
+                VARIANT empty{};
+                VariantInit(&empty);
+                long hwndDesktop = 0;
+                IDispatch* desktopDisp = nullptr;
+                if (shellWindows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &hwndDesktop, SWFO_NEEDDISPATCH, &desktopDisp) == S_OK && desktopDisp)
+                {
+                    IShellBrowser* browser = nullptr;
+                    IServiceProvider* provider = nullptr;
+                    if (SUCCEEDED(desktopDisp->QueryInterface(IID_PPV_ARGS(&provider))) && provider)
+                    {
+                        provider->QueryService(kSidSTopLevelBrowser, IID_PPV_ARGS(&browser));
+                        provider->Release();
+                    }
+                    if (browser)
+                    {
+                        IShellView* shellView = nullptr;
+                        if (SUCCEEDED(browser->QueryActiveShellView(&shellView)) && shellView)
+                        {
+                            IDispatch* folderViewDisp = nullptr;
+                            if (SUCCEEDED(shellView->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&folderViewDisp))) && folderViewDisp)
+                            {
+                                IShellFolderViewDual* folderView = nullptr;
+                                if (SUCCEEDED(folderViewDisp->QueryInterface(IID_PPV_ARGS(&folderView))) && folderView)
+                                {
+                                    IDispatch* appDisp = nullptr;
+                                    if (SUCCEEDED(folderView->get_Application(&appDisp)) && appDisp)
+                                    {
+                                        IShellDispatch2* shellDisp = nullptr;
+                                        if (SUCCEEDED(appDisp->QueryInterface(IID_PPV_ARGS(&shellDisp))) && shellDisp)
+                                        {
+                                            BSTR bFile = SysAllocString(exePath.c_str());
+                                            VARIANT vArgs{};
+                                            vArgs.vt = VT_BSTR;
+                                            vArgs.bstrVal = SysAllocString(parameters.c_str());
+                                            VARIANT vDir{};
+                                            vDir.vt = VT_BSTR;
+                                            vDir.bstrVal = SysAllocString(workingDir.c_str());
+                                            VARIANT vOp{};
+                                            vOp.vt = VT_BSTR;
+                                            vOp.bstrVal = SysAllocString(L"open");
+                                            VARIANT vShow{};
+                                            vShow.vt = VT_I4;
+                                            vShow.lVal = SW_SHOWNORMAL;
+
+                                            if (bFile && vArgs.bstrVal && vDir.bstrVal && vOp.bstrVal)
+                                            {
+                                                launched = SUCCEEDED(shellDisp->ShellExecute(bFile, vArgs, vDir, vOp, vShow));
+                                            }
+
+                                            SysFreeString(bFile);
+                                            VariantClear(&vArgs);
+                                            VariantClear(&vDir);
+                                            VariantClear(&vOp);
+                                            shellDisp->Release();
+                                        }
+                                        appDisp->Release();
+                                    }
+                                    folderView->Release();
+                                }
+                                folderViewDisp->Release();
+                            }
+                            shellView->Release();
+                        }
+                        browser->Release();
+                    }
+                    desktopDisp->Release();
+                }
+                shellWindows->Release();
+            }
+
+            if (shouldUninit)
+            {
+                CoUninitialize();
+            }
+            return launched;
+        }
+    }
+
     UpdateError LaunchSilentUpgradeAndExit(fs::path const& verifiedInstallerPath, std::function<void()> onBeforeTerminate)
     {
         if (!LooksLikePeExecutable(verifiedInstallerPath))
+        {
+            AppLogger::Shared().Error("LaunchSilentUpgradeAndExit blocked: invalid installer PE file", LogCategory::Updater);
             return MakeError(UpdateErrorCode::InvalidInstaller, "安装包不存在或已损坏");
+        }
 
-        // 优先定位当前正在运行的安装目录（若当前目录含 Inno Setup 卸载器 unins000.exe 则原地升级并重启该路径），
-        // 便携目录运行时回退至默认 per-user 安装位置 %LOCALAPPDATA%\Programs\MiDisplay\MiDisplay.exe。
-        std::wstring appExe;
+        // 若当前运行目录含 Inno Setup 卸载器 unins000.exe，显式传 /DIR 原地覆盖该安装目录；
+        // 便携目录运行时不传 /DIR，交由 Inno Setup 沿用历史注册表 InstallLocation 或默认 %LOCALAPPDATA%\Programs\MiDisplay。
+        std::wstring targetInstallDir;
         {
             wchar_t selfBuf[MAX_PATH * 2]{};
             DWORD selfLen = GetModuleFileNameW(nullptr, selfBuf, static_cast<DWORD>(std::size(selfBuf)));
@@ -1042,47 +1193,69 @@ namespace MiDisplay::Updater
                 fs::path selfDir = selfPath.parent_path();
                 if (!selfDir.empty() && fs::exists(selfDir / L"unins000.exe", ec))
                 {
-                    appExe = (selfDir / L"MiDisplay.exe").wstring();
+                    targetInstallDir = selfDir.wstring();
                 }
-            }
-            if (appExe.empty())
-            {
-                wchar_t buf[MAX_PATH * 2]{};
-                DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-                if (n > 0 && n < std::size(buf))
-                    appExe = std::wstring(buf, n) + L"\\Programs\\MiDisplay\\MiDisplay.exe";
             }
         }
 
-        std::wstring cmd = BuildUpgradeCommandLine(verifiedInstallerPath.wstring(), appExe);
+        fs::path tempDirPath = verifiedInstallerPath.parent_path();
+        std::wstring workDir = tempDirPath.empty() ? std::wstring{} : tempDirPath.wstring();
+        std::wstring logFilePath = (tempDirPath / (verifiedInstallerPath.stem().wstring() + L"-install.log")).wstring();
+        std::wstring installerW = verifiedInstallerPath.wstring();
+        std::wstring params = BuildInstallerParameters(targetInstallDir, logFilePath);
+        std::wstring cmd = BuildUpgradeCommandLine(installerW, targetInstallDir, logFilePath);
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
 
         std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
         mutableCmd.push_back(L'\0');
 
-        DWORD flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        // 先拉起脱离进程树的独立升级助手（它会等待当前 MiDisplay 优雅退出并清理内置 adb 文件锁），再通知宿主优雅退出
-        BOOL created = CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
-            flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
-        if (!created)
-        {
-            created = CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
-                flags, nullptr, nullptr, &si, &pi);
-        }
-        if (!created)
-        {
-            return MakeError(UpdateErrorCode::LaunchFailed,
-                "无法启动自动覆盖安装助手（错误 " + std::to_string(GetLastError()) + "）");
-        }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        // Setup.exe 本身即为 IMAGE_SUBSYSTEM_WINDOWS_GUI (PrivilegesRequired=lowest / asInvoker)：
+        // 直接以原生 GUI 进程拉起，彻底根除 powershell.exe + DETACHED_PROCESS | CREATE_NO_WINDOW 控制台句柄冲突与杀软误拦；
+        // 同时将工作目录显式切至 %TEMP%\MiDisplay-Update，杜绝子进程继承并锁住旧安装目录 {app}。
+        DWORD const baseFlags = CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+        wchar_t const* cwdPtr = workDir.empty() ? nullptr : workDir.c_str();
 
-        // 触发托盘与 UI 全链路优雅退出（还原软熄屏 Gamma 与背光）
+        BOOL created = CreateProcessW(installerW.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+            baseFlags | CREATE_BREAKAWAY_FROM_JOB, nullptr, cwdPtr, &si, &pi);
+        char const* launchMethod = "CreateProcessW(breakaway)";
+
+        if (!created && IsCurrentJobKillOnClose())
+        {
+            if (TryLaunchViaDesktopExplorer(installerW, params, workDir))
+            {
+                created = TRUE;
+                launchMethod = "ExplorerShellDispatch(job-escape)";
+            }
+        }
+
+        if (!created)
+        {
+            std::vector<wchar_t> retryCmd(cmd.begin(), cmd.end());
+            retryCmd.push_back(L'\0');
+            created = CreateProcessW(installerW.c_str(), retryCmd.data(), nullptr, nullptr, FALSE,
+                baseFlags, nullptr, cwdPtr, &si, &pi);
+            launchMethod = "CreateProcessW(direct)";
+        }
+
+        if (!created)
+        {
+            DWORD const err = GetLastError();
+            AppLogger::Shared().Error("Failed to launch silent installer (" + std::to_string(err) + "): " + WideToUtf8(installerW),
+                LogCategory::Updater);
+            return MakeError(UpdateErrorCode::LaunchFailed,
+                "无法启动自动覆盖安装程序（错误 " + std::to_string(err) + "）");
+        }
+
+        if (pi.hThread) CloseHandle(pi.hThread);
+        if (pi.hProcess) CloseHandle(pi.hProcess);
+
+        AppLogger::Shared().Info(std::string("Silent upgrade installer launched via ") + launchMethod +
+            ", log=" + WideToUtf8(logFilePath), LogCategory::Updater);
+
+        // 触发托盘与 UI 全链路优雅退出（还原软熄屏 Gamma 与背光；Setup.exe 内部将等待单实例互斥体释放并重启新版）
         if (onBeforeTerminate)
         {
             try { onBeforeTerminate(); }

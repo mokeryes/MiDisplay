@@ -98,32 +98,41 @@ Name: "{autodesktop}\MiDisplay"; Filename: "{app}\MiDisplay.exe"; Tasks: desktop
 Filename: "{app}\MiDisplay.exe"; Description: "{cm:LaunchProgram,MiDisplay}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  TraySingleInstanceMutex = 'Local\MiDisplay.Tray.SingleInstance';
+
 var
   WasRunningBeforeInstall: Boolean;
+
+function HasCmdLineFlag(const FlagName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), FlagName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
 
 procedure StopBundledAdbInAppDir;
 var
   AppDir: String;
-  EscapedDir: String;
   AdbPath: String;
-  PsArgs: String;
   ResultCode: Integer;
 begin
   AppDir := ExpandConstant('{app}');
   AdbPath := AppDir + '\adb.exe';
   if FileExists(AdbPath) then
   begin
-    Exec(AdbPath, 'kill-server', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    { 使用 {tmp} 作为工作目录，避免 adb 子进程占住 {app} 目录句柄；剩余残留交由 Inno RestartManager (CloseApplications=force) 兜底 }
+    Exec(AdbPath, 'kill-server', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(250);
   end;
-  EscapedDir := AppDir;
-  StringChangeEx(EscapedDir, '''', '''''', True);
-  PsArgs := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "' +
-    '$dir = ''' + EscapedDir + '''; ' +
-    'Get-Process -Name ''MiDisplay'',''adb'' -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
-    'Stop-Process -Force -ErrorAction SilentlyContinue"';
-  Exec('powershell.exe', PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(200);
 end;
 
 procedure GracefulCloseRunningMiDisplay;
@@ -135,12 +144,14 @@ begin
   if TrayWnd <> 0 then
   begin
     PostMessage(TrayWnd, $0010, 0, 0);
-    for Attempt := 1 to 30 do
-    begin
-      Sleep(100);
-      if FindWindowByClassName('MiDisplayTrayWindow') = 0 then
-        Break;
-    end;
+  end;
+  { 同时等待托盘窗口销毁与单实例互斥体释放（确保 PrepareForShutdown 完整还原 Gamma/背光并退出进程） }
+  for Attempt := 1 to 50 do
+  begin
+    if (FindWindowByClassName('MiDisplayTrayWindow') = 0) and
+       (not CheckForMutexes(TraySingleInstanceMutex)) then
+      Break;
+    Sleep(100);
   end;
   StopBundledAdbInAppDir;
 end;
@@ -151,18 +162,27 @@ var
 begin
   Result := '';
   TrayWnd := FindWindowByClassName('MiDisplayTrayWindow');
-  WasRunningBeforeInstall := (TrayWnd <> 0);
+  WasRunningBeforeInstall :=
+    (TrayWnd <> 0) or
+    CheckForMutexes(TraySingleInstanceMutex) or
+    HasCmdLineFlag('/LAUNCHAFTERINSTALL');
   GracefulCloseRunningMiDisplay;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
+  AppExe: String;
+  AppDir: String;
   ResultCode: Integer;
 begin
   if (CurStep = ssPostInstall) and WizardSilent() and WasRunningBeforeInstall then
   begin
-    Exec(ExpandConstant('{app}\MiDisplay.exe'), '', ExpandConstant('{app}'),
-      SW_SHOWNORMAL, ewNoWait, ResultCode);
+    AppDir := ExpandConstant('{app}');
+    AppExe := AppDir + '\MiDisplay.exe';
+    if not ExecAsOriginalUser(AppExe, '', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode) then
+    begin
+      Exec(AppExe, '', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode);
+    end;
   end;
 end;
 

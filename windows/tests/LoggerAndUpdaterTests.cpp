@@ -603,25 +603,36 @@ namespace
             t.Check(!Sha256HexOfFile(tmp.path / "nope.exe").has_value(), "hash of missing file");
         });
 
-        t.Case("升级命令行：本地文件名 / 静默参数 / PowerShell 拼装与引号转义", [&] {
-            t.Eq(LocalInstallerFileName(*ParseSemVer("windows-v2.6.0")), std::string("MiDisplay-2.6.0-Setup.exe"), "local name");
-            t.Check(BuildSilentInstallArgs() == L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS", "inno args");
+        t.Case("升级命令行：原生直拉 GUI Setup.exe（零 PowerShell）/ /LAUNCHAFTERINSTALL / /DIR 末尾斜杠清洗", [&] {
+            t.Eq(LocalInstallerFileName(*ParseSemVer("windows-v2.7.1")), std::string("MiDisplay-2.7.1-Setup.exe"), "local name");
+            t.Check(BuildSilentInstallArgs() ==
+                L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LAUNCHAFTERINSTALL",
+                "inno args include /SP- and /LAUNCHAFTERINSTALL");
 
-            auto cmd = BuildUpgradeCommandLine(L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.6.0-Setup.exe",
-                L"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe");
-            t.Check(cmd.rfind(L"powershell.exe -NoProfile", 0) == 0, "powershell host");
-            t.Check(cmd.find(L"-WindowStyle Hidden") != std::wstring::npos, "hidden window");
-            t.Check(cmd.find(L"kill-server") != std::wstring::npos, "stops bundled adb server before replacing files");
-            t.Check(cmd.find(L"Start-Process -FilePath 'C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.6.0-Setup.exe' "
-                             L"-ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS' -Wait") != std::wstring::npos,
-                "installer launched silently and awaited");
-            t.Check(cmd.find(L"Test-Path -LiteralPath 'C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe'") != std::wstring::npos,
-                "relaunch fallback guarded by Test-Path");
-            t.Check(cmd.back() == L'"', "-Command argument closed");
+            auto cmd = BuildUpgradeCommandLine(
+                L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.7.1-Setup.exe",
+                L"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe",
+                L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\install.log");
+            t.Check(cmd.find(L"powershell") == std::wstring::npos, "zero powershell wrapper");
+            t.Check(cmd.rfind(L"\"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.7.1-Setup.exe\" ", 0) == 0,
+                "quoted GUI Setup.exe launched directly");
+            t.Check(cmd.find(L"/LAUNCHAFTERINSTALL") != std::wstring::npos, "explicit relaunch flag present");
+            t.Check(cmd.find(L"/DIR=\"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\"") != std::wstring::npos,
+                "appExePath automatically normalized to parent /DIR without trailing backslash");
+            t.Check(cmd.find(L"/LOG=\"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\install.log\"") != std::wstring::npos,
+                "installer log flag present");
 
-            auto quote = BuildUpgradeCommandLine(L"C:\\Users\\O'Brien\\setup.exe", L"C:\\Users\\O'Brien\\app.exe");
-            t.Check(quote.find(L"O''Brien\\setup.exe") != std::wstring::npos, "single quote doubled");
-            t.Check(quote.find(L"O'Brien") == std::wstring::npos, "no unescaped quote");
+            // 目录直接传入且末尾带反斜杠时必须剥离，防止 \" 吞掉闭合引号
+            auto trailingSlash = BuildUpgradeCommandLine(
+                L"C:\\Temp\\MiDisplay-2.7.1-Setup.exe",
+                L"D:\\Apps\\MiDisplay\\");
+            t.Check(trailingSlash.find(L"/DIR=\"D:\\Apps\\MiDisplay\"") != std::wstring::npos, "trailing backslash stripped");
+            t.Check(trailingSlash.find(L"MiDisplay\\\"") == std::wstring::npos, "no escaped quote at end of /DIR");
+
+            // 便携版运行时未传目标安装目录：不包含 /DIR=
+            auto portable = BuildUpgradeCommandLine(L"C:\\Temp\\MiDisplay-2.7.1-Setup.exe");
+            t.Check(portable.find(L"/DIR=") == std::wstring::npos, "portable omits /DIR");
+            t.Check(portable.find(L"/LAUNCHAFTERINSTALL") != std::wstring::npos, "portable still requests post-install launch");
         });
     }
 }
