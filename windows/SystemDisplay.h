@@ -4,6 +4,7 @@
 // 头文件零 Win32 依赖，可在 macOS (clang++ -std=c++20) 与 Windows (MSVC) 上直接编译和单元测试。
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cwctype>
@@ -62,7 +63,134 @@ namespace SystemDisplay
                 || (ch >= L'A' && ch <= L'Z')
                 || (ch >= L'a' && ch <= L'z');
         }
+
+        inline bool IsAsciiAlpha(wchar_t ch) noexcept
+        {
+            return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+        }
+
+        inline bool IsAsciiHex(wchar_t ch) noexcept
+        {
+            return (ch >= L'0' && ch <= L'9')
+                || (ch >= L'A' && ch <= L'F')
+                || (ch >= L'a' && ch <= L'f');
+        }
+
+        inline wchar_t ToAsciiUpper(wchar_t ch) noexcept
+        {
+            return (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
+        }
     } // namespace Detail
+
+    // 显示器物理视频传输协议族（供端口归属引擎筛选候选端口：HDMI -> {23,24}, DP -> {29,30}）
+    enum class DisplayTransportFamily
+    {
+        Unknown = 0,
+        Hdmi = 1,
+        Dp = 2,
+    };
+
+    // 智能显示器 EDID 白名单目录（仅白名单内的智能显示器允许配置/接管/消隐，普通外接屏一律只读隔离）
+    struct SmartMonitorCatalog
+    {
+        // 目前已支持的智能显示器 PnP 7 位 EDID 硬件 ID 列表：
+        // - XMI27B3: Redmi G Pro 27U (4K MiniLED)
+        static constexpr std::array<std::wstring_view, 1> kSupportedHardwareIds = {
+            L"XMI27B3",
+        };
+
+        // 从 Windows PnP monitorDevicePath / 实例路径中提取 7 位 EDID Vendor+Product 硬件 ID（规范化大写）。
+        // 例：L"\\\\?\\DISPLAY#XMI27B3#5&1a2b3c&0&UID4352#{e6f07b5f-...}" -> L"XMI27B3"
+        //     L"\\\\?\\DISPLAY#XMI27B2#..." -> L"XMI27B2"
+        //     L"\\\\.\\DISPLAY1" -> L""
+        static std::wstring ExtractEdidHardwareId(std::wstring_view stableKey)
+        {
+            static constexpr std::wstring_view kDisplay = L"DISPLAY";
+            size_t const n = stableKey.size();
+            if (n < kDisplay.size() + 1 + 7)
+            {
+                return {};
+            }
+
+            for (size_t i = 0; i + kDisplay.size() < n; ++i)
+            {
+                if (i > 0)
+                {
+                    wchar_t prev = stableKey[i - 1];
+                    if (prev != L'\\' && prev != L'/' && prev != L'?' && prev != L'#')
+                    {
+                        continue;
+                    }
+                }
+
+                bool matchedPrefix = true;
+                for (size_t k = 0; k < kDisplay.size(); ++k)
+                {
+                    if (Detail::ToAsciiUpper(stableKey[i + k]) != kDisplay[k])
+                    {
+                        matchedPrefix = false;
+                        break;
+                    }
+                }
+                if (!matchedPrefix) continue;
+
+                wchar_t sep = stableKey[i + kDisplay.size()];
+                if (sep != L'#' && sep != L'\\') continue;
+
+                size_t tokenStart = i + kDisplay.size() + 1;
+                size_t tokenEnd = tokenStart;
+                while (tokenEnd < n
+                    && stableKey[tokenEnd] != L'#'
+                    && stableKey[tokenEnd] != L'\\'
+                    && stableKey[tokenEnd] != L'/')
+                {
+                    ++tokenEnd;
+                }
+
+                size_t tokenLen = tokenEnd - tokenStart;
+                if (tokenLen != 7) continue;
+
+                bool valid = true;
+                for (size_t k = 0; k < 3; ++k)
+                {
+                    if (!Detail::IsAsciiAlpha(stableKey[tokenStart + k]))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                for (size_t k = 3; valid && k < 7; ++k)
+                {
+                    if (!Detail::IsAsciiHex(stableKey[tokenStart + k]))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) continue;
+
+                std::wstring result;
+                result.reserve(7);
+                for (size_t k = 0; k < 7; ++k)
+                {
+                    result.push_back(Detail::ToAsciiUpper(stableKey[tokenStart + k]));
+                }
+                return result;
+            }
+            return {};
+        }
+
+        static bool IsSupportedSmartMonitor(std::wstring_view stableKey)
+        {
+            std::wstring hwId = ExtractEdidHardwareId(stableKey);
+            if (hwId.empty()) return false;
+            for (auto const& supported : kSupportedHardwareIds)
+            {
+                if (hwId == supported) return true;
+            }
+            return false;
+        }
+    };
 
     struct DisplayInfo
     {
@@ -71,6 +199,8 @@ namespace SystemDisplay
         std::wstring friendlyName;   // 如 L"Redmi G Pro 27U" 或 L"内置显示器"
         bool isBuiltin{ false };
         bool isPrimary{ false };
+        bool isSmartMonitor{ true }; // 实机枚举由 SmartMonitorCatalog::IsSupportedSmartMonitor 判定；单测合成结构默认 true
+        DisplayTransportFamily transportFamily{ DisplayTransportFamily::Unknown };
         int pixelWidth{ 0 };
         int pixelHeight{ 0 };
         int refreshRateHz{ 0 };
@@ -78,6 +208,41 @@ namespace SystemDisplay
         Rect bounds{};
         Rect workArea{};
         std::wstring spatialTag;     // L"左屏" / L"右屏" / L"上屏" / L"下屏" / L"中屏" / L""
+
+        bool IsConfigurableSmartMonitor() const noexcept
+        {
+            return !isBuiltin && isSmartMonitor && !stableKey.empty();
+        }
+
+        static DisplayInfo FromHardware(
+            std::wstring stableKeyVal,
+            std::wstring gdiNameVal,
+            std::wstring friendlyNameVal,
+            bool builtinVal,
+            bool primaryVal,
+            int widthVal,
+            int heightVal,
+            int hzVal,
+            int rotationVal,
+            Rect boundsVal,
+            DisplayTransportFamily transportVal = DisplayTransportFamily::Unknown)
+        {
+            DisplayInfo d;
+            d.stableKey = std::move(stableKeyVal);
+            d.gdiDeviceName = std::move(gdiNameVal);
+            d.friendlyName = std::move(friendlyNameVal);
+            d.isBuiltin = builtinVal;
+            d.isPrimary = primaryVal;
+            d.isSmartMonitor = !builtinVal && SmartMonitorCatalog::IsSupportedSmartMonitor(d.stableKey);
+            d.transportFamily = transportVal;
+            d.pixelWidth = widthVal;
+            d.pixelHeight = heightVal;
+            d.refreshRateHz = hzVal;
+            d.rotationDegrees = rotationVal;
+            d.bounds = boundsVal;
+            d.workArea = boundsVal;
+            return d;
+        }
 
         bool IsPortrait() const noexcept
         {
@@ -337,12 +502,13 @@ namespace SystemDisplay
             return *detected.begin();
         }
 
-        // 三级智能匹配：
-        // 1. 显式 linkedDisplayKey 精确命中在线外接屏；
-        // 2. 名称中含唯一刷新率且与唯一未占用外接屏的 refreshRateHz 匹配；
-        // 3. 按确定性顺序（主屏优先 → 左/上坐标升序 → stableKey 字典序）一对一分配给剩余外接屏
-        //    （未显式绑定配置优先，其次对离线/未知 linkedDisplayKey 配置进行兜底回退）。
-        // 内置笔记本屏永远排除在映射之外。
+        // 三级智能匹配（零误绑版）：
+        // 0. 硬门禁：仅允许 `!isBuiltin && isSmartMonitor && !stableKey.empty()` 的智能外接屏参与映射；
+        //    内置屏与普通外接屏（如 XMI27B2）绝不会被绑定到任何显示器配置；
+        // 1. 显式 linkedDisplayKey 精确命中在线智能外接屏；
+        //    若 linkedDisplayKey 非空但未命中当前在线智能屏，说明该显示器已从本机物理断开，绝不盲目回退劫持其他屏幕！
+        // 2. 仅针对未显式绑定配置（linkedDisplayKey 为空），按名称唯一刷新率配对未占用智能外接屏；
+        // 3. 仅针对剩余未显式绑定配置，按确定性顺序一对一分配给剩余智能外接屏。
         static Mapping Resolve(
             std::vector<DisplayInfo> const& displays,
             std::vector<MonitorIdentityEntry> const& monitors)
@@ -352,7 +518,7 @@ namespace SystemDisplay
             std::unordered_set<std::wstring> externalKeySet;
             for (auto const& d : displays)
             {
-                if (!d.isBuiltin && !d.stableKey.empty())
+                if (d.IsConfigurableSmartMonitor())
                 {
                     if (externalKeySet.insert(d.stableKey).second)
                     {
@@ -372,7 +538,7 @@ namespace SystemDisplay
                 claimedMonitorIds.insert(monitorId);
             };
 
-            // 第一优先级：显式 linkedDisplayKey 精确命中在线外接屏幕
+            // 第一优先级：显式 linkedDisplayKey 精确命中在线智能外接屏幕
             for (auto const& m : monitors)
             {
                 if (m.monitorId.empty() || m.linkedDisplayKey.empty()) continue;
@@ -382,19 +548,15 @@ namespace SystemDisplay
                 bind(m.linkedDisplayKey, m.monitorId);
             }
 
-            // 收集未显式绑定配置与离线/未知 key 配置
+            // 仅收集未显式绑定配置（linkedDisplayKey 为空）。
+            // 显式绑定到其他屏幕（当前已物理断开或指向非智能/内置屏）的配置绝不盲目回退劫持本机其他屏幕。
             std::vector<MonitorIdentityEntry const*> unlinkedMonitors;
-            std::vector<MonitorIdentityEntry const*> staleKeyMonitors;
             for (auto const& m : monitors)
             {
                 if (m.monitorId.empty() || claimedMonitorIds.contains(m.monitorId)) continue;
                 if (m.linkedDisplayKey.empty())
                 {
                     unlinkedMonitors.push_back(&m);
-                }
-                else
-                {
-                    staleKeyMonitors.push_back(&m);
                 }
             }
 
@@ -433,11 +595,10 @@ namespace SystemDisplay
                 }
             };
 
-            // 第二优先级：名称刷新率智能配对（先未绑定配置，再离线/未知 key 配置）
+            // 第二优先级：名称刷新率智能配对（仅未绑定配置）
             runHzMatching(unlinkedMonitors);
-            runHzMatching(staleKeyMonitors);
 
-            // 第三优先级：确定性顺序一对一分配剩余外接屏幕
+            // 第三优先级：确定性顺序一对一分配剩余智能外接屏幕（仅未绑定配置）
             std::vector<DisplayInfo const*> remainingDisplays;
             for (auto const* d : externalDisplays)
             {
@@ -452,13 +613,6 @@ namespace SystemDisplay
 
             std::vector<MonitorIdentityEntry const*> remainingMonitors;
             for (auto const* m : unlinkedMonitors)
-            {
-                if (!claimedMonitorIds.contains(m->monitorId))
-                {
-                    remainingMonitors.push_back(m);
-                }
-            }
-            for (auto const* m : staleKeyMonitors)
             {
                 if (!claimedMonitorIds.contains(m->monitorId))
                 {
@@ -482,7 +636,7 @@ namespace SystemDisplay
             Mapping const& mapping)
         {
             std::wstring fallback = display.friendlyName.empty() ? display.gdiDeviceName : display.friendlyName;
-            if (display.isBuiltin) return fallback;
+            if (!display.IsConfigurableSmartMonitor()) return fallback;
 
             auto it = mapping.monitorIdByDisplayKey.find(display.stableKey);
             if (it == mapping.monitorIdByDisplayKey.end()) return fallback;
@@ -498,7 +652,7 @@ namespace SystemDisplay
             return fallback;
         }
 
-        // 计算两台已映射外接屏互换后的显式 linkedDisplayKey 字典 [monitorId -> newDisplayKey]
+        // 计算两台已映射智能外接屏互换后的显式 linkedDisplayKey 字典 [monitorId -> newDisplayKey]
         static std::optional<std::unordered_map<std::string, std::wstring>> SwapBindings(
             std::vector<DisplayInfo> const& displays,
             std::vector<MonitorIdentityEntry> const& monitors)
@@ -506,7 +660,7 @@ namespace SystemDisplay
             std::vector<DisplayInfo const*> externalDisplays;
             for (auto const& d : displays)
             {
-                if (!d.isBuiltin && !d.stableKey.empty())
+                if (d.IsConfigurableSmartMonitor())
                 {
                     externalDisplays.push_back(&d);
                 }
@@ -551,7 +705,7 @@ namespace SystemDisplay
             return SwapBindings(displays, monitors).has_value();
         }
 
-        // 根据鼠标所在屏幕 stableKey 决定快捷键目标显示器 ID（内置屏或目标离线返回 nullopt）
+        // 根据鼠标所在屏幕 stableKey 决定快捷键目标显示器 ID（内置屏、普通非智能外接屏或目标离线返回 nullopt）
         static std::optional<std::string> ResolveMonitorAtDisplay(
             std::wstring const& displayKey,
             std::vector<DisplayInfo> const& displays,
@@ -559,7 +713,7 @@ namespace SystemDisplay
         {
             for (auto const& d : displays)
             {
-                if (d.stableKey == displayKey && d.isBuiltin)
+                if (d.stableKey == displayKey && !d.IsConfigurableSmartMonitor())
                 {
                     return std::nullopt;
                 }

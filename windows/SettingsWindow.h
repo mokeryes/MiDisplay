@@ -118,6 +118,8 @@ private:
     ScreenIpBinding::BindableProfile& EnsureProfileForCurrentSelection();
     std::wstring CurrentSelectionRuntimeKey() const;
     std::optional<int> FindProfileIndexById(std::string const& profileId) const;
+    std::optional<int> FindSnapshotMonitorIndexById(std::string const& profileId) const;
+    bool IsProfileWirelessOnline(ScreenIpBinding::BindableProfile const& profile) const;
     bool SaveProfilesAndNotify();
 
     // IP 胶囊绑定 / 拖拽 / 解绑 / 识别

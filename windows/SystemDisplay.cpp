@@ -28,6 +28,7 @@ namespace SystemDisplay
             std::wstring friendlyName;
             std::wstring monitorDevicePath;
             bool isBuiltin{ false };
+            DisplayTransportFamily transportFamily{ DisplayTransportFamily::Unknown };
             int refreshRateHz{ 0 };
             int rotationDegrees{ 0 };
             int sourceWidth{ 0 };
@@ -45,6 +46,20 @@ namespace SystemDisplay
                 return true;
             default:
                 return false;
+            }
+        }
+
+        DisplayTransportFamily TransportFamilyFromCcd(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech) noexcept
+        {
+            switch (tech)
+            {
+            case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI:
+                return DisplayTransportFamily::Hdmi;
+            case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL:
+            case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL:
+                return DisplayTransportFamily::Dp;
+            default:
+                return DisplayTransportFamily::Unknown;
             }
         }
 
@@ -134,6 +149,7 @@ namespace SystemDisplay
 
                 CcdTargetMeta meta;
                 meta.isBuiltin = IsBuiltinOutputTechnology(path.targetInfo.outputTechnology);
+                meta.transportFamily = TransportFamilyFromCcd(path.targetInfo.outputTechnology);
                 meta.rotationDegrees = RotationFromCcd(path.targetInfo.rotation);
 
                 if (path.targetInfo.refreshRate.Denominator != 0 && path.targetInfo.refreshRate.Numerator != 0)
@@ -177,6 +193,10 @@ namespace SystemDisplay
                     {
                         meta.isBuiltin = true;
                     }
+                    if (meta.transportFamily == DisplayTransportFamily::Unknown)
+                    {
+                        meta.transportFamily = TransportFamilyFromCcd(targetName.outputTechnology);
+                    }
                 }
 
                 // 同一 GDI 名称若存在克隆多目标，优先保留带 EDID 名称或外接信息的条目
@@ -195,6 +215,11 @@ namespace SystemDisplay
                     if (existing.monitorDevicePath.empty() && !meta.monitorDevicePath.empty())
                     {
                         existing.monitorDevicePath = std::move(meta.monitorDevicePath);
+                    }
+                    if (existing.transportFamily == DisplayTransportFamily::Unknown
+                        && meta.transportFamily != DisplayTransportFamily::Unknown)
+                    {
+                        existing.transportFamily = meta.transportFamily;
                     }
                     if (existing.refreshRateHz <= 0 && meta.refreshRateHz > 0)
                     {
@@ -239,6 +264,7 @@ namespace SystemDisplay
                 {
                     auto const& meta = it->second;
                     info.isBuiltin = meta.isBuiltin;
+                    info.transportFamily = meta.transportFamily;
                     info.friendlyName = meta.friendlyName;
                     info.stableKey = meta.monitorDevicePath;
                     info.refreshRateHz = meta.refreshRateHz;
@@ -278,6 +304,7 @@ namespace SystemDisplay
             {
                 info.stableKey = info.gdiDeviceName;
             }
+            info.isSmartMonitor = !info.isBuiltin && SmartMonitorCatalog::IsSupportedSmartMonitor(info.stableKey);
             if (info.friendlyName.empty())
             {
                 info.friendlyName = info.isBuiltin

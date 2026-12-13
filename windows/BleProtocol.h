@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -49,6 +50,56 @@ namespace BleProtocol
     };
 
     inline constexpr std::array<int, 4> kValidSourceIds = { 29, 23, 24, 30 };
+
+    // 端口归属主机操作系统（1:1 对齐 Android MiDisplayBLE.apk & macOS 线协议）
+    enum class ConnectedHostOS : int
+    {
+        None = 0,
+        Mac = 1,
+        Win = 2,
+    };
+
+    inline std::optional<ConnectedHostOS> ParseHostOs(std::string_view raw) noexcept
+    {
+        auto lowerEq = [](std::string_view a, std::string_view b) noexcept {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                char ch = a[i];
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                if (ch != b[i]) return false;
+            }
+            return true;
+        };
+        if (lowerEq(raw, "mac")) return ConnectedHostOS::Mac;
+        if (lowerEq(raw, "win")) return ConnectedHostOS::Win;
+        return std::nullopt;
+    }
+
+    inline std::string_view HostOsToString(ConnectedHostOS os) noexcept
+    {
+        switch (os)
+        {
+        case ConnectedHostOS::Mac: return "mac";
+        case ConnectedHostOS::Win: return "win";
+        case ConnectedHostOS::None: break;
+        }
+        return "";
+    }
+
+    inline bool IsValidHostId(std::string_view hostId) noexcept
+    {
+        if (hostId.empty() || hostId.size() > 32) return false;
+        for (char ch : hostId)
+        {
+            bool ok = (ch >= '0' && ch <= '9')
+                || (ch >= 'A' && ch <= 'Z')
+                || (ch >= 'a' && ch <= 'z')
+                || ch == '-' || ch == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
 
     namespace Detail
     {
@@ -847,6 +898,7 @@ namespace BleProtocol
         Ping,
         PicMode,
         Dimming,
+        PortHost,
     };
 
     inline std::string_view CommandNameToString(CommandName cmd) noexcept
@@ -862,6 +914,7 @@ namespace BleProtocol
         case CommandName::Ping: return "PING";
         case CommandName::PicMode: return "PICMODE";
         case CommandName::Dimming: return "DIMMING";
+        case CommandName::PortHost: return "PORT_HOST";
         }
         return "PING";
     }
@@ -877,6 +930,7 @@ namespace BleProtocol
         if (raw == "PING") return CommandName::Ping;
         if (raw == "PICMODE") return CommandName::PicMode;
         if (raw == "DIMMING") return CommandName::Dimming;
+        if (raw == "PORT_HOST") return CommandName::PortHost;
         return std::nullopt;
     }
 
@@ -886,52 +940,65 @@ namespace BleProtocol
         std::string tokenArg;
         int intArg{ 0 };
         bool showOsd{ false };
+        std::string secondArg;
 
         static Command Auth(std::string token)
         {
-            return Command{ CommandName::Auth, std::move(token), 0, false };
+            return Command{ CommandName::Auth, std::move(token), 0, false, {} };
         }
 
         static Command State()
         {
-            return Command{ CommandName::State, {}, 0, false };
+            return Command{ CommandName::State, {}, 0, false, {} };
         }
 
         static Command Source(int sourceId)
         {
-            return Command{ CommandName::Source, {}, sourceId, false };
+            return Command{ CommandName::Source, {}, sourceId, false, {} };
         }
 
         static Command Volume(int level, bool showOsd = false)
         {
-            return Command{ CommandName::Volume, {}, level, showOsd };
+            return Command{ CommandName::Volume, {}, level, showOsd, {} };
         }
 
         static Command Mute(bool showOsd = false)
         {
-            return Command{ CommandName::Mute, {}, 0, showOsd };
+            return Command{ CommandName::Mute, {}, 0, showOsd, {} };
         }
 
         static Command Backlight(int level)
         {
-            return Command{ CommandName::Backlight, {}, level, false };
+            return Command{ CommandName::Backlight, {}, level, false, {} };
         }
 
         static Command Ping()
         {
-            return Command{ CommandName::Ping, {}, 0, false };
+            return Command{ CommandName::Ping, {}, 0, false, {} };
         }
 
         // targetRaw 必须是 SDR/HDR 目标值之一（14/18/10/16/9/17）
         static Command PicMode(int targetRaw)
         {
-            return Command{ CommandName::PicMode, {}, targetRaw, false };
+            return Command{ CommandName::PicMode, {}, targetRaw, false, {} };
         }
 
         // level: 0=关 1=低 2=中 3=高
         static Command Dimming(int level)
         {
-            return Command{ CommandName::Dimming, {}, level, false };
+            return Command{ CommandName::Dimming, {}, level, false, {} };
+        }
+
+        // 声明端口归属租约："PORT_HOST <source> <os> <hostId>\n"（source in {23,24,29,30}, os in {"mac","win"}）
+        static Command PortHostClaim(int source, std::string_view os, std::string_view hostId)
+        {
+            return Command{ CommandName::PortHost, std::string(os), source, false, std::string(hostId) };
+        }
+
+        // 清除端口归属租约："PORT_HOST <source> clear <hostId>\n"（source == 0 或 {23,24,29,30}）
+        static Command PortHostClear(int source, std::string_view hostId)
+        {
+            return Command{ CommandName::PortHost, "clear", source, false, std::string(hostId) };
         }
 
         std::optional<std::string> Encode() const
@@ -978,6 +1045,27 @@ namespace BleProtocol
                 if (intArg < 0 || intArg > 3) return std::nullopt;
                 line.push_back(' ');
                 line += std::to_string(intArg);
+                break;
+            case CommandName::PortHost:
+                if (!IsValidHostId(secondArg)) return std::nullopt;
+                if (tokenArg == "clear")
+                {
+                    if (intArg != 0 && !IsValidSourceId(intArg)) return std::nullopt;
+                }
+                else if (tokenArg == "mac" || tokenArg == "win")
+                {
+                    if (!IsValidSourceId(intArg)) return std::nullopt;
+                }
+                else
+                {
+                    return std::nullopt;
+                }
+                line.push_back(' ');
+                line += std::to_string(intArg);
+                line.push_back(' ');
+                line += tokenArg;
+                line.push_back(' ');
+                line += secondArg;
                 break;
             case CommandName::State:
             case CommandName::Ping:
@@ -1066,6 +1154,9 @@ namespace BleProtocol
         std::optional<int> backlight;
         std::optional<int> pictureMode;   // 原始 picture_mode 值 0..999（兼容别名键 "pic"）
         std::optional<int> localDimming;  // 精密控光档位 0..3（兼容别名键 "ld"）
+        // 可选端口主机归属表 {"29":"win","30":"mac"} 与硬件插入端口列表 [23,29]
+        std::optional<std::unordered_map<int, ConnectedHostOS>> portHosts;
+        std::optional<std::vector<int>> pluggedPorts;
 
         bool operator==(Response const& other) const = default;
 
@@ -1212,6 +1303,52 @@ namespace BleProtocol
                     resp.localDimming = ldNode->intVal;
                 }
                 else if (ldNode->type != Detail::JsonValue::Type::Null)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            if (auto const* portsNode = doc->Find("ports"))
+            {
+                if (portsNode->type == Detail::JsonValue::Type::Object)
+                {
+                    std::unordered_map<int, ConnectedHostOS> parsedPorts;
+                    for (auto const& kv : portsNode->objectVal)
+                    {
+                        auto src = Detail::ParseDecimalInt(kv.first, 0, 999);
+                        if (!src || !IsValidSourceId(*src)) continue;
+                        if (kv.second.type != Detail::JsonValue::Type::String) continue;
+                        if (auto os = ParseHostOs(kv.second.strVal))
+                        {
+                            parsedPorts[*src] = *os;
+                        }
+                    }
+                    resp.portHosts = std::move(parsedPorts);
+                }
+                else if (portsNode->type != Detail::JsonValue::Type::Null)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            if (auto const* pluggedNode = doc->Find("plugged"))
+            {
+                if (pluggedNode->type == Detail::JsonValue::Type::Array)
+                {
+                    std::vector<int> parsedPlugged;
+                    for (auto const& elem : pluggedNode->arrayVal)
+                    {
+                        if (elem.type == Detail::JsonValue::Type::Int && IsValidSourceId(elem.intVal))
+                        {
+                            if (std::find(parsedPlugged.begin(), parsedPlugged.end(), elem.intVal) == parsedPlugged.end())
+                            {
+                                parsedPlugged.push_back(elem.intVal);
+                            }
+                        }
+                    }
+                    resp.pluggedPorts = std::move(parsedPlugged);
+                }
+                else if (pluggedNode->type != Detail::JsonValue::Type::Null)
                 {
                     return std::nullopt;
                 }

@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "BleClient.h"
@@ -13,6 +14,7 @@
 #include "BrightnessScreenOff.h"
 #include "Config.h"
 #include "HotkeyConfig.h"
+#include "PortHostSync.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
 #include "VolumeKeyPolicy.h"
@@ -39,6 +41,7 @@ public:
     void AddChangeHandler(std::function<void()> handler);
 
     bool Online() const;
+    bool IsMonitorOnline(std::string const& monitorId) const;
     bool AdbMissing() const;
     bool Configured() const;
     std::optional<int> CurrentSource() const;
@@ -122,6 +125,16 @@ private:
         RECT physicalBounds{};
         bool isPortrait{ false };
         int screenIndex{ 0 };        // 1-based，对应展示排序后的物理屏幕序号
+        SystemDisplay::DisplayTransportFamily physicalTransportFamily{ SystemDisplay::DisplayTransportFamily::Unknown };
+
+        // 端口-主机 OS 租约同步（Choice B 粘性状态）
+        std::optional<int> lockedLocalPort;
+        bool publishedPortHostLease{ false };
+        bool blePortHostUnsupported{ false };
+        bool apkUpgradeAttempted{ false };
+        std::unordered_map<int, BleProtocol::ConnectedHostOS> portHosts;
+        std::optional<std::vector<int>> pluggedPorts;
+        std::atomic<bool> portHostAdbSyncing{ false };
 
         // 3 秒长按亮度减 0% 软熄屏
         Brightness::BrightnessScreenOffStateMachine screenOff;
@@ -226,11 +239,19 @@ private:
 
     // 物理屏幕拓扑与路由
     void ApplyDisplayMapping();
+    std::wstring ResolveLiveGdiDeviceName(MonitorEntry const& entry) const;
     std::vector<SystemDisplay::MonitorIdentityEntry> BuildIdentityEntries() const;
     std::wstring EntryName(MonitorEntry const& entry) const;
     std::optional<SystemDisplay::DisplayInfo> CachedDisplayAtCursor() const;
     SystemDisplay::DisplayInfo const* FindCachedDisplay(std::wstring const& stableKey) const;
     RoutedTarget ResolveTargetMonitor(Hotkeys::ControlTargetConfig const& target, bool liveCursor) const;
+
+    // 端口-主机 OS 租约同步（BLE PORT_HOST 优先，旧 APK / 无 BLE 回退 ADB Settings.Global）
+    void ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& entry, bool queryWhenIdle = false);
+    void ReconcileAllPortHosts(bool queryWhenIdle = false);
+    void SchedulePostSwitchPortHostReconcile(std::shared_ptr<MonitorEntry> const& entry);
+    void SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry);
+    void TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> const& entry);
     void FillHudTarget(HudPayload& hud, MonitorEntry const* entry, std::optional<SystemDisplay::DisplayInfo> const& display) const;
     void PublishHud();
     void PublishVolumeHud(std::shared_ptr<MonitorEntry> const& entry, std::optional<SystemDisplay::DisplayInfo> const& display);
@@ -278,6 +299,7 @@ private:
     std::vector<std::function<void()>> m_handlers;
 
     std::unique_ptr<BleManager> m_bleManager;
+    std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };
     bool m_initialized{ false };

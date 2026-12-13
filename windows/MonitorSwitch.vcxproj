@@ -137,6 +137,7 @@
     <ClInclude Include="HotkeyConfig.h" />
     <ClInclude Include="LanScanner.h" />
     <ClInclude Include="Log.h" />
+    <ClInclude Include="PortHostSync.h" />
     <ClInclude Include="ScreenIpBinding.h" />
     <ClInclude Include="SystemDisplay.h" />
     <ClInclude Include="TrayIcon.h" />

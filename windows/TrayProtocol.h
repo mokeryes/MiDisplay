@@ -62,6 +62,7 @@ namespace TrayProtocol
 
     struct MonitorTabItem
     {
+        char id[40]{};
         wchar_t name[40]{};
         bool online{};
     };
@@ -77,6 +78,7 @@ namespace TrayProtocol
         bool isBuiltin{};
         bool isPrimary{};
         bool isPortrait{};
+        bool isSmartMonitor{ true };
     };
 
     struct Snapshot
@@ -118,6 +120,10 @@ namespace TrayProtocol
         bool selectedIsPortrait{ false };
         int physicalDisplayCount{ 0 };
         PhysicalDisplaySlot physicalDisplays[MaxMonitors]{};
+
+        // 各输入端口（顺序对应 kSourceItems: 0=DP(29), 1=HDMI1(23), 2=HDMI2(24), 3=USB-C(30)）
+        // 归属主机 OS：0=None, 1=Mac, 2=Win
+        int portHostOs[4]{};
 
         // —— 多模态 HUD 载荷（每次触发音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别时更新并请求 View::Hud）——
         HudMode hudMode{ HudMode::Volume };

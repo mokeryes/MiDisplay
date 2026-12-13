@@ -11,6 +11,7 @@
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Shapes.h>
 
 #include "LiquidGlass.h"
 #include "PanelPlacement.h"
@@ -49,6 +50,10 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::Border root{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::FontIcon icon{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::TextBlock label{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Grid osEmblemHost{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Grid winLogoGrid{ nullptr };
+        std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 4> winLogoPanes{ nullptr, nullptr, nullptr, nullptr };
+        winrt::Microsoft::UI::Xaml::Shapes::Path appleLogoPath{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::FontIcon check{ nullptr };
         bool hovered{ false };
         bool pressed{ false };
@@ -82,6 +87,7 @@ private:
         std::wstring boundMonitorName;
         bool isBuiltin{ false };
         bool isPortrait{ false };
+        bool isSmartMonitor{ true };
         bool operator==(DisplaySignatureItem const&) const = default;
     };
 
