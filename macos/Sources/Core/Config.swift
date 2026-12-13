@@ -151,6 +151,24 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
     var hasDualTransport: Bool { hasBluetooth && hasAdb }
 }
 
+extension MonitorProfile {
+    /// 把配置绑定到某块物理智能屏：同时固化会话内 DisplayID 与跨插拔稳定的 UUID / EDID 厂商型号。
+    mutating func bindDisplayIdentity(to display: SystemDisplayInfo) {
+        linkedDisplayId = display.id
+        linkedDisplayUUID = display.displayUUID
+        linkedVendorId = display.vendorId
+        linkedModelId = display.modelId
+    }
+
+    /// 解除与物理屏的绑定（DisplayID 与稳定身份一并清除）
+    mutating func clearDisplayIdentity() {
+        linkedDisplayId = nil
+        linkedDisplayUUID = nil
+        linkedVendorId = nil
+        linkedModelId = nil
+    }
+}
+
 // MARK: - 屏幕列表与 IP 拖拽绑定纯逻辑引擎（与 SwiftUI 解耦，便于单测）
 
 struct ScreenIpSlot: Equatable {

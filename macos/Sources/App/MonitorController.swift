@@ -37,8 +37,25 @@ final class MonitorController: ObservableObject, Identifiable {
 
     var onStateChange: (() -> Void)?
     var resolveLinkedDisplayId: (() -> CGDirectDisplayID?)?
+    /// 当前真实映射到本机的白名单智能屏；nil = 此显示器未通过视频线连接到本机（仍可经 Wi-Fi ADB / BLE 无线控制）
+    var resolveLinkedSmartDisplay: (() -> SystemDisplayInfo?)?
 
-    private unowned let bleManager: BleManager
+    // MARK: 端口 -> 主机 OS 租约同步状态（逻辑见 MonitorController+PortHost.swift）
+    /// 各物理输入口当前连接的主机 OS（含本机已锁定端口，供输入源磁贴展示 Apple / Windows 标识）
+    @Published var portHosts: [Int: ConnectedHostOS] = [:]
+    var portHostLockedPort: Int?
+    var portHostBleLeases: [PortHostLease]?
+    var portHostBlePlugged: Set<Int>?
+    var portHostAdbSnapshot: PortHostAdbSnapshot?
+    var portHostBleUnsupported = false
+    var portHostNeedsApkUpgrade = false
+    var portHostLastClaimAt = Date.distantPast
+    var portHostLastClearAt = Date.distantPast
+    var portHostTimer: Timer?
+    var portHostFollowUpWork: DispatchWorkItem?
+    static var portHostApkUpgradeAttempted: Set<UUID> = []
+
+    unowned let bleManager: BleManager
     private var adbVolumeQueue: VolumeSyncQueue?
     private var bleVolumeQueue: VolumeSyncQueue?
     private var volumeAccelerator = VolumeStepAccelerator()
@@ -52,7 +69,7 @@ final class MonitorController: ObservableObject, Identifiable {
     private var backlightDebounceItem: DispatchWorkItem?
     private var backlightWriteInFlightCount: Int = 0
 
-    private var connectionVersion = 0
+    var connectionVersion = 0
     private var jarReady = false
     private var lastKnownBacklight = -1
     private var backlightHoldUntil = Date.distantPast
@@ -196,6 +213,9 @@ final class MonitorController: ObservableObject, Identifiable {
         confirmedBleMuted = false
         lastAdbProbeAt = .distantPast
         activeHpdLeaseTransport = nil
+        portHostBleLeases = nil
+        portHostBlePlugged = nil
+        portHostAdbSnapshot = nil
 
         bluetoothHealth = TransportHealth(configured: profile.hasBluetooth, online: false, latencyMs: nil, detail: "")
         adbHealth = TransportHealth(configured: profile.hasAdb, online: false, latencyMs: nil, detail: "")
@@ -224,6 +244,7 @@ final class MonitorController: ObservableObject, Identifiable {
         }
 
         recomputeRouting()
+        startPortHostSync()
     }
 
     func updateProfile(_ newProfile: MonitorProfile) {
@@ -254,6 +275,7 @@ final class MonitorController: ObservableObject, Identifiable {
         restoreBlankingForSelf()
         isScreenOff = false
         activeHpdLeaseTransport = nil
+        stopPortHostSync()
         bleManager.removeTarget(monitorId: id)
     }
 
@@ -388,6 +410,8 @@ final class MonitorController: ObservableObject, Identifiable {
             bleVolumeQueue = nil
             confirmedBleVolume = nil
             confirmedBleMuted = false
+            portHostBleLeases = nil
+            portHostBlePlugged = nil
             if wasOnline && profile.hasAdb {
                 // 蓝牙掉线时立刻触发 ADB 探测接管
                 probeAndSyncAdb(forceFullSync: true)
@@ -418,6 +442,7 @@ final class MonitorController: ObservableObject, Identifiable {
     // MARK: - 手动刷新
 
     func refresh() {
+        reconcilePortHost()
         if profile.hasBluetooth {
             if bluetoothHealth.online {
                 bleManager.ping(monitorId: id)
@@ -431,7 +456,7 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    private func sendBle(_ command: BleProtocol.Command, completion: @escaping (BleProtocol.Response?) -> Void) {
+    func sendBle(_ command: BleProtocol.Command, completion: @escaping (BleProtocol.Response?) -> Void) {
         bleManager.send(monitorId: id, command: command) { [weak self] response in
             MainActor.assumeIsolated {
                 if let self, self.bluetoothHealth.online {
@@ -509,7 +534,7 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    private func refreshBleState(after commandError: String? = nil) {
+    func refreshBleState(after commandError: String? = nil) {
         sendBle(.state) { [weak self] response in
             guard let self else { return }
             if let response, response.ok {
@@ -559,6 +584,7 @@ final class MonitorController: ObservableObject, Identifiable {
            Date() >= dimmingHoldUntil {
             localDimming = level
         }
+        recordBlePortHosts(response)
         recordBleAudio(response)
         if let value = response.volumeMax { volumeMax = Double(value) }
         if !isVolumeBusy, Date() >= volumeHoldUntil, let value = confirmedBleVolume {
@@ -589,6 +615,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 return
             }
             let probe = Adb.probeDetailed(address: address)
+            let portSnapshot: PortHostAdbSnapshot? = probe.online ? Self.readPortHostSnapshot(address: address) : nil
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
                 let wasOnline = self.adbHealth.online
@@ -607,6 +634,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     )
                 }
                 self.recomputeRouting()
+                self.applyPortHostAdbSnapshot(portSnapshot)
             }
         }
     }
@@ -660,6 +688,8 @@ final class MonitorController: ObservableObject, Identifiable {
                 polledPicture = DevicePicture.readPictureMode(address: address)
                 polledDimming = DevicePicture.readLocalDimming(address: address)
             }
+            // 端口租约：与上面的探测合并为单次 ADB 往返（uptime + 租约表 + tv_input 插拔状态）
+            let portSnapshot: PortHostAdbSnapshot? = probe.online ? Self.readPortHostSnapshot(address: address) : nil
 
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
@@ -679,6 +709,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     )
                 }
                 self.recomputeRouting()
+                self.applyPortHostAdbSnapshot(portSnapshot)
 
                 guard probe.online else { return }
                 if deployed {
@@ -753,6 +784,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 if let response {
                     if response.ok {
                         AppLogger.shared.info("[\(self.profile.displayName)] BLE 切源成功 -> \(sourceLabel) (id=\(response.source ?? sourceId))", category: .input)
+                        self.handlePortHostSourceSwitched()
                     } else {
                         AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))", category: .input)
                     }
@@ -812,6 +844,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 }
                 self.recomputeRouting()
                 AppLogger.shared.info("[\(self.profile.displayName)] ADB 切源完成 -> \(sourceLabel) (confirmedId=\(updatedSource))", category: .input)
+                self.handlePortHostSourceSwitched()
             }
         }
     }
@@ -1051,14 +1084,14 @@ final class MonitorController: ObservableObject, Identifiable {
         applyBrightnessStateMachineAction(
             action,
             previousBacklight: previousBacklight,
-            displayId: holdCountdownDisplayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+            displayId: holdCountdownDisplayId ?? resolveLinkedDisplayId?()
         )
     }
 
     /// 若当前处于 3s 息屏倒计时中（如切换目标屏或关闭亮度键接管），安全中止倒计时并恢复常规 HUD
     func cancelBrightnessHoldCountdownIfNeeded() {
         guard brightnessStateMachine.isHoldingForScreenOff else { return }
-        let hudDisplayId = holdCountdownDisplayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+        let hudDisplayId = holdCountdownDisplayId ?? resolveLinkedDisplayId?()
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         VolumeHUDController.shared.showBrightness(
@@ -1073,7 +1106,7 @@ final class MonitorController: ObservableObject, Identifiable {
         guard selection.isOnline else { return }
         VolumeHUDController.shared.hideImmediately()
 
-        if let targetDisplayId = displayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId {
+        if let targetDisplayId = displayId ?? resolveLinkedDisplayId?() {
             if DisplayBlankingTransfer.blank(displayId: targetDisplayId) {
                 blankedDisplayId = targetDisplayId
             }
@@ -1128,7 +1161,7 @@ final class MonitorController: ObservableObject, Identifiable {
             startHoldCountdownTimer(duration: duration, displayId: displayId)
 
         case .cancelHoldCountdown(let restoreHUDAtOne):
-            let hudDisplayId = holdCountdownDisplayId ?? displayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+            let hudDisplayId = holdCountdownDisplayId ?? displayId ?? resolveLinkedDisplayId?()
             stopHoldCountdownTimer()
             if restoreHUDAtOne {
                 VolumeHUDController.shared.showBrightness(
@@ -1139,7 +1172,7 @@ final class MonitorController: ObservableObject, Identifiable {
             }
 
         case .enterScreenOff:
-            let targetDisplayId = holdCountdownDisplayId ?? displayId ?? resolveLinkedDisplayId?() ?? profile.linkedDisplayId
+            let targetDisplayId = holdCountdownDisplayId ?? displayId ?? resolveLinkedDisplayId?()
             stopHoldCountdownTimer()
             backlightAccelerator.reset()
             setBacklightToZeroForScreenOff(displayId: targetDisplayId)
@@ -1224,7 +1257,7 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         if let preferred = preferredDisplayId, DisplayBlankingTransfer.shared.isBlanked(preferred) {
             DisplayBlankingTransfer.restore(displayId: preferred)
-        } else if let linked = resolveLinkedDisplayId?() ?? profile.linkedDisplayId,
+        } else if let linked = resolveLinkedDisplayId?(),
                   DisplayBlankingTransfer.shared.isBlanked(linked) {
             DisplayBlankingTransfer.restore(displayId: linked)
         }
@@ -1769,6 +1802,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 }
                 currentSource = response?.source ?? sourceId
                 AppLogger.shared.info("[\(profile.displayName)] 拓扑重建 BLE 切源成功 (id=\(currentSource ?? sourceId))", category: .input)
+                handlePortHostSourceSwitched()
                 return true
             }
             AppLogger.shared.warning("[\(profile.displayName)] 拓扑重建 BLE 切源失败 (err=\(response?.err ?? "no_response"))，尝试 ADB 回退", category: .input)
@@ -1779,6 +1813,7 @@ final class MonitorController: ObservableObject, Identifiable {
             if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
                 currentSource = sourceId
                 AppLogger.shared.info("[\(profile.displayName)] 拓扑重建 ADB 切源成功 (id=\(sourceId))", category: .input)
+                handlePortHostSourceSwitched()
                 return true
             }
         }
@@ -1787,7 +1822,7 @@ final class MonitorController: ObservableObject, Identifiable {
         return false
     }
 
-    private func sendBleRawAsync(_ command: BleProtocol.Command) async -> BleProtocol.Response? {
+    func sendBleRawAsync(_ command: BleProtocol.Command) async -> BleProtocol.Response? {
         await withCheckedContinuation { continuation in
             bleManager.send(monitorId: id, command: command) { response in
                 continuation.resume(returning: response)

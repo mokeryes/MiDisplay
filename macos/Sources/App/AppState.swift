@@ -249,6 +249,8 @@ final class AppState: ObservableObject {
             let controller = makeController(for: profile)
             controllers.append(controller)
         }
+        // 启动即把已映射到智能屏的配置固化为 UUID 身份（旧版仅含 DisplayID 的配置在此无损升级）
+        syncLinkedDisplayIdentities()
 
         if let saved = Config.selectedMonitorId, controllers.contains(where: { $0.id == saved }) {
             selectedMonitorId = saved
@@ -299,10 +301,10 @@ final class AppState: ObservableObject {
             return (match.controller, match.displayId)
         case .selected:
             guard let controller = selectedController else { return nil }
-            return (controller, controller.profile.linkedDisplayId)
+            return (controller, displayIdentityMapping.displayIdByMonitorId[controller.id])
         case .monitor(let id):
             guard let controller = controllers.first(where: { $0.id == id }) ?? selectedController else { return nil }
-            return (controller, controller.profile.linkedDisplayId)
+            return (controller, displayIdentityMapping.displayIdByMonitorId[controller.id])
         }
     }
 
@@ -406,6 +408,38 @@ final class AppState: ObservableObject {
     func refreshSystemDisplays() {
         reloadSystemDisplaysSnapshot()
         evaluateHeadlessDisplayRecovery()
+        syncLinkedDisplayIdentities()
+        for controller in controllers {
+            controller.reconcilePortHost()
+        }
+    }
+
+    /// 凡是已映射到带 UUID 的智能物理屏的配置，立即固化 `linkedDisplayUUID / linkedVendorId / linkedModelId / linkedDisplayId`。
+    /// 此后按 UUID 精确匹配；物理未连接（UUID 在线列表中不存在）的显示器不再回退到其他屏幕。
+    private func syncLinkedDisplayIdentities() {
+        let mapping = displayIdentityMapping
+        var changed = false
+        for controller in controllers {
+            guard let displayId = mapping.displayIdByMonitorId[controller.id],
+                  let display = systemDisplays.first(where: { $0.id == displayId }),
+                  display.isSmartMonitor,
+                  let uuid = display.displayUUID, !uuid.isEmpty else { continue }
+            let profile = controller.profile
+            if profile.linkedDisplayUUID == uuid,
+               profile.linkedDisplayId == display.id,
+               profile.linkedVendorId == display.vendorId,
+               profile.linkedModelId == display.modelId {
+                continue
+            }
+            var updated = profile
+            updated.bindDisplayIdentity(to: display)
+            controller.updateProfile(updated)
+            changed = true
+        }
+        if changed {
+            persistMonitors()
+            objectWillChange.send()
+        }
     }
 
     private func reloadSystemDisplaysSnapshot() {
@@ -609,6 +643,14 @@ final class AppState: ObservableObject {
         AppLogger.shared.info("退出前恢复软关闭屏幕与纯黑传输曲线", category: .displayPower)
         DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: true)
+        releasePortHostsBeforeExit()
+    }
+
+    /// 退出前对仍持有端口租约的显示器发出尽力而为的 `clear`，让其他电脑上的标识立刻消失
+    func releasePortHostsBeforeExit() {
+        for controller in controllers where controller.lockedLocalPort != nil {
+            controller.releasePortHostLeaseBeforeExit()
+        }
     }
 
     func enableAllSystemDisplays() {
@@ -694,7 +736,7 @@ final class AppState: ObservableObject {
                     id: controller.id,
                     name: self.resolvedMonitorName(for: controller),
                     currentSource: controller.currentSource,
-                    linkedDisplayId: controller.profile.linkedDisplayId ?? identityMap[controller.id],
+                    linkedDisplayId: identityMap[controller.id],
                     isReachable: controller.online || controller.bluetoothStatus == .ready || controller.adbHealth.online
                 )
             }
@@ -919,10 +961,14 @@ final class AppState: ObservableObject {
         controller.onStateChange = { [weak self] in
             self?.objectWillChange.send()
         }
+        // 只信任"当前真实映射"：陈旧的 profile.linkedDisplayId（如已指向普通 2K 屏）绝不用于亮度键 / 软熄屏 / HUD 路由
         controller.resolveLinkedDisplayId = { [weak self, weak controller] in
             guard let self, let controller else { return nil }
-            return controller.profile.linkedDisplayId
-                ?? self.displayIdentityMapping.displayIdByMonitorId[controller.id]
+            return self.displayIdentityMapping.displayIdByMonitorId[controller.id]
+        }
+        controller.resolveLinkedSmartDisplay = { [weak self, weak controller] in
+            guard let self, let controller else { return nil }
+            return self.resolvedSystemDisplay(for: controller)
         }
         return controller
     }
@@ -1522,7 +1568,12 @@ final class AppState: ObservableObject {
         // 严禁输出任何 BLE Token 原文
         for (idx, controller) in controllers.enumerated() {
             let name = resolvedMonitorName(for: controller)
-            let linked = controller.profile.linkedDisplayId.map(String.init) ?? "auto"
+            let mappedDisplayId = displayIdentityMapping.displayIdByMonitorId[controller.id]
+            let linkedUUID = controller.profile.linkedDisplayUUID.map { String($0.prefix(8)) } ?? "-"
+            let linked = mappedDisplayId.map { "\($0)(uuid=\(linkedUUID))" } ?? "unplugged(uuid=\(linkedUUID))"
+            let portHostDesc = controller.portHosts.isEmpty
+                ? "-"
+                : controller.portHosts.keys.sorted().map { "\($0):\(controller.portHosts[$0]?.rawValue ?? "?")" }.joined(separator: ",")
             let bleDesc: String
             if controller.profile.hasBluetooth {
                 let devId = controller.profile.bluetooth.deviceId.map { Config.formatDeviceId($0) } ?? "unbound"
@@ -1538,7 +1589,7 @@ final class AppState: ObservableObject {
                 adbDesc = "disabled"
             }
             let primary = controller.activeTransport?.rawValue ?? "none"
-            lines.append("  [\(idx + 1)] \(name): linkedDisplay=\(linked), primary=\(primary), BLE=\(bleDesc), ADB=\(adbDesc)")
+            lines.append("  [\(idx + 1)] \(name): linkedDisplay=\(linked), lockedPort=\(controller.lockedLocalPort.map(String.init) ?? "-"), portHosts=\(portHostDesc), primary=\(primary), BLE=\(bleDesc), ADB=\(adbDesc)")
         }
 
         lines.append("=== Log Entries (Oldest -> Newest) ===")
@@ -1635,7 +1686,8 @@ final class AppState: ObservableObject {
                 monitorId: $0.id,
                 displayName: $0.profile.customName ?? "",
                 linkedDisplayId: $0.profile.linkedDisplayId,
-                isOnline: $0.online
+                isOnline: $0.online,
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID
             )
         }
     }
@@ -1658,17 +1710,10 @@ final class AppState: ObservableObject {
         return controller.profile.displayName
     }
 
-    /// 按物理屏幕查找已关联的控制器（显式 linkedDisplayId 优先，其次回退映射结果）
+    /// 按物理屏幕查找已关联的控制器：仅依据当前真实映射（UUID 优先；普通外接屏 / 内置屏永远返回 nil）
     func controller(forDisplayId displayId: CGDirectDisplayID) -> MonitorController? {
-        if let explicit = controllers.first(where: { $0.profile.linkedDisplayId == displayId }) {
-            return explicit
-        }
-        if let mappedId = displayIdentityMapping.monitorIdByDisplayId[displayId],
-           let mapped = controllers.first(where: { $0.id == mappedId }),
-           mapped.profile.linkedDisplayId == nil {
-            return mapped
-        }
-        return nil
+        guard let mappedId = displayIdentityMapping.monitorIdByDisplayId[displayId] else { return nil }
+        return controllers.first(where: { $0.id == mappedId })
     }
 
     /// 历史配置中当前未插视频线（未映射到任何在连外接屏）的已保存显示器
@@ -1686,7 +1731,7 @@ final class AppState: ObservableObject {
         if let existing = controller(forDisplayId: display.id) {
             clearConflictingLinkedDisplay(display.id, excluding: existing.id)
             var updated = existing.profile
-            updated.linkedDisplayId = display.id
+            updated.bindDisplayIdentity(to: display)
             updated.fallbackName = display.name
             mutate(&updated)
             updateMonitor(updated)
@@ -1701,6 +1746,7 @@ final class AppState: ObservableObject {
             linkedDisplayId: display.id,
             fallbackName: display.name
         )
+        profile.bindDisplayIdentity(to: display)
         mutate(&profile)
         return addMonitor(profile)
     }
@@ -1736,12 +1782,12 @@ final class AppState: ObservableObject {
                     bleManager.removeTarget(monitorId: targetController.id)
                 }
 
-                srcProfile.linkedDisplayId = sourceDisplay.id
+                srcProfile.bindDisplayIdentity(to: sourceDisplay)
                 srcProfile.fallbackName = sourceDisplay.name
                 srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
                 srcProfile.bluetooth = targetBluetooth
 
-                dstProfile.linkedDisplayId = targetDisplay.id
+                dstProfile.bindDisplayIdentity(to: targetDisplay)
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
                 dstProfile.bluetooth = sourceBluetooth
@@ -1753,7 +1799,7 @@ final class AppState: ObservableObject {
             } else if let sourceController {
                 let sourceBluetooth = sourceController.profile.bluetooth
                 var srcProfile = sourceController.profile
-                srcProfile.linkedDisplayId = sourceDisplay.id
+                srcProfile.bindDisplayIdentity(to: sourceDisplay)
                 srcProfile.fallbackName = sourceDisplay.name
                 srcProfile.adb = AdbConfig(enabled: true, address: normalizedTargetIp)
                 srcProfile.bluetooth = BluetoothConfig()
@@ -1770,7 +1816,7 @@ final class AppState: ObservableObject {
             } else if let targetController {
                 let targetBluetooth = targetController.profile.bluetooth
                 var dstProfile = targetController.profile
-                dstProfile.linkedDisplayId = targetDisplay.id
+                dstProfile.bindDisplayIdentity(to: targetDisplay)
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
                 dstProfile.bluetooth = BluetoothConfig()
@@ -1793,7 +1839,7 @@ final class AppState: ObservableObject {
             let movedBluetooth = sourceController.profile.bluetooth
             if let targetController, targetController.id != sourceController.id {
                 var dstProfile = targetController.profile
-                dstProfile.linkedDisplayId = targetDisplay.id
+                dstProfile.bindDisplayIdentity(to: targetDisplay)
                 dstProfile.fallbackName = targetDisplay.name
                 dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
                 if movedBluetooth.hasPairedCredentials || movedBluetooth.enabled {
@@ -1803,7 +1849,7 @@ final class AppState: ObservableObject {
                 updateMonitor(dstProfile)
             } else {
                 var moved = sourceController.profile
-                moved.linkedDisplayId = targetDisplay.id
+                moved.bindDisplayIdentity(to: targetDisplay)
                 moved.fallbackName = targetDisplay.name
                 moved.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
                 if let targetCustomName {
@@ -1813,7 +1859,7 @@ final class AppState: ObservableObject {
             }
         } else if let targetController {
             var dstProfile = targetController.profile
-            dstProfile.linkedDisplayId = targetDisplay.id
+            dstProfile.bindDisplayIdentity(to: targetDisplay)
             dstProfile.fallbackName = targetDisplay.name
             dstProfile.adb = AdbConfig(enabled: true, address: normalizedSourceIp)
             updateMonitor(dstProfile)
@@ -1825,7 +1871,7 @@ final class AppState: ObservableObject {
         guard let existing = controller(forDisplayId: display.id) else { return }
         if existing.profile.bluetooth.hasPairedCredentials || existing.profile.bluetooth.enabled {
             var updated = existing.profile
-            updated.linkedDisplayId = display.id
+            updated.bindDisplayIdentity(to: display)
             updated.fallbackName = display.name
             updated.adb = AdbConfig(enabled: false, address: "")
             updateMonitor(updated)
@@ -1872,17 +1918,25 @@ final class AppState: ObservableObject {
     func setLinkedDisplayId(_ displayId: CGDirectDisplayID?, for monitorId: UUID) -> Bool {
         guard let controller = controllers.first(where: { $0.id == monitorId }) else { return false }
         var changed = false
+        let display = displayId.flatMap { id in systemDisplays.first(where: { $0.id == id }) }
         if let displayId {
-            for other in controllers where other.id != monitorId && other.profile.linkedDisplayId == displayId {
+            for other in controllers where other.id != monitorId && Self.profile(other.profile, isBoundTo: displayId, display: display) {
                 var cleared = other.profile
-                cleared.linkedDisplayId = nil
+                cleared.clearDisplayIdentity()
                 other.updateProfile(cleared)
                 changed = true
             }
         }
-        if controller.profile.linkedDisplayId != displayId {
-            var updated = controller.profile
+        var updated = controller.profile
+        if let display {
+            updated.bindDisplayIdentity(to: display)
+        } else if let displayId {
+            updated.clearDisplayIdentity()
             updated.linkedDisplayId = displayId
+        } else {
+            updated.clearDisplayIdentity()
+        }
+        if updated != controller.profile {
             controller.updateProfile(updated)
             changed = true
         }
@@ -1893,12 +1947,21 @@ final class AppState: ObservableObject {
         return changed
     }
 
+    /// 配置是否绑定到某块物理屏：UUID 优先；仅当配置尚无 UUID 时才比较会话内 DisplayID
+    private static func profile(_ profile: MonitorProfile, isBoundTo displayId: CGDirectDisplayID, display: SystemDisplayInfo?) -> Bool {
+        if let uuid = profile.linkedDisplayUUID {
+            return display?.displayUUID == uuid
+        }
+        return profile.linkedDisplayId == displayId
+    }
+
     /// 清除其他显示器对同一物理屏幕的冲突绑定（在引导页新建或更新显示器前调用）
     func clearConflictingLinkedDisplay(_ displayId: CGDirectDisplayID, excluding monitorId: UUID? = nil) {
         var changed = false
-        for other in controllers where other.id != monitorId && other.profile.linkedDisplayId == displayId {
+        let display = systemDisplays.first(where: { $0.id == displayId })
+        for other in controllers where other.id != monitorId && Self.profile(other.profile, isBoundTo: displayId, display: display) {
             var cleared = other.profile
-            cleared.linkedDisplayId = nil
+            cleared.clearDisplayIdentity()
             other.updateProfile(cleared)
             changed = true
         }
@@ -1920,7 +1983,11 @@ final class AppState: ObservableObject {
         for (monitorId, newDisplayId) in swapped {
             guard let controller = controllers.first(where: { $0.id == monitorId }) else { continue }
             var updated = controller.profile
-            updated.linkedDisplayId = newDisplayId
+            if let newDisplay = systemDisplays.first(where: { $0.id == newDisplayId }) {
+                updated.bindDisplayIdentity(to: newDisplay)
+            } else {
+                updated.linkedDisplayId = newDisplayId
+            }
             controller.updateProfile(updated)
         }
         persistMonitors()
@@ -1962,7 +2029,8 @@ final class AppState: ObservableObject {
                 monitorId: $0.id,
                 linkedDisplayId: $0.profile.linkedDisplayId,
                 isOnline: $0.online,
-                displayName: $0.profile.displayName
+                displayName: $0.profile.displayName,
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID
             )
         }
         guard let targetId = DisplayCursorResolver.resolveMonitor(
@@ -2200,7 +2268,8 @@ final class AppState: ObservableObject {
             InputHotkeyResolver.MonitorCandidate(
                 id: $0.id,
                 linkedDisplayId: $0.profile.linkedDisplayId,
-                isOnline: $0.online
+                isOnline: $0.online,
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID
             )
         }
     }
@@ -2295,7 +2364,7 @@ final class AppState: ObservableObject {
                 title: "\(resolvedMonitorName(for: single)) → \(source.displayName)",
                 subtitle: nil,
                 isOnline: true,
-                targetDisplayId: single.profile.linkedDisplayId ?? cursorDisplay
+                targetDisplayId: displayIdentityMapping.displayIdByMonitorId[single.id] ?? cursorDisplay
             )
         }
     }
