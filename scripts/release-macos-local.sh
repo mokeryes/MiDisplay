@@ -90,7 +90,7 @@ RELEASE_TAG="v${VERSION}"
 
 # 校验 Windows 端 Version.h 与 VERSION.txt 完全一致，防止双端发版版本号漂移
 if [[ -f "windows/Version.h" ]]; then
-  WIN_VER="$(sed -n 's/^#define MIDISPLAY_VERSION_UTF8 "\([^"]*\)".*/\1/p' windows/Version.h | head -n 1)"
+  WIN_VER="$(sed -n 's/^#define MIDISPLAY_VERSION_STR "\([^"]*\)".*/\1/p' windows/Version.h | head -n 1)"
   if [[ -n "$WIN_VER" && "$WIN_VER" != "$VERSION" ]]; then
     echo "❌ windows/Version.h ($WIN_VER) 与 VERSION.txt ($VERSION) 版本号不一致！" >&2
     exit 1
