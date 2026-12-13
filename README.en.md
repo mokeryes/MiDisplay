@@ -40,8 +40,8 @@
 - **Native Keyboard Brightness & Volume Keys**: Press your keyboard's brightness and volume keys to adjust monitor backlight and speakers. **Silently hides the monitor's built-in full-screen volume OSD by default** (can be re-enabled in Settings).
 - **Picture Modes & MiniLED Local Dimming**: Switch between Standard / Game / Movie picture modes and MiniLED local dimming levels (Off / Low / Medium / High) directly from the panel.
 - **Native Multi-Monitor & Orientation Support**: Shortcuts automatically target whichever monitor your mouse cursor is on. Includes visual physical display selection, one-click **`⇄ 互换对应` (Swap Mapping)** in the main panel, and monitor icons that adapt to portrait/landscape rotation.
-- **Dual-Channel Bluetooth + Wi-Fi Failover**: The macOS app pre-bundles `adb` and the companion monitor service APK—no CLI tools required. One-click pairing with automatic preference for the lower-latency channel.
-- **Minimal Menu Bar & On-Demand Modules (macOS)**: Monochrome template menu bar icon blends natively into macOS; **left-click** opens the control panel, while **right-click** toggles optional sections (**画面与控光** / **屏幕开关** / **显示拓扑**) on the fly to keep single-monitor setups ultra-clean.
+- **Dual-Channel Bluetooth + Wi-Fi Failover (Mac + Windows Multi-Host Coexistence)**: Both macOS and Windows editions pre-bundle `adb` and the multi-host companion monitor APK—zero CLI dependencies required. One-click pairing preserves existing tokens across computers (up to 4 hosts connected over BLE simultaneously without kicking each other offline) and automatically prefers the lower-latency channel.
+- **Minimal Menu Bar / System Tray & 0ms Instant Open**: Monochrome icon blends natively into macOS and Windows; **left-click** opens the Liquid Glass control panel instantaneously, while **right-click** toggles optional sections (**画面与控光** / **屏幕开关** / **显示拓扑**) on the fly to keep single-monitor setups ultra-clean.
 - **One-Click Rebuild Display Topology & Headless Protection (macOS)**: Fixes the common Apple Silicon dual-4K high-refresh issue (`HDMI + DP` or `DP + DP`) where one external monitor fails to get a signal after boot, wake, or hotplug—click **重建显示拓扑** (Rebuild Display Topology) in the panel to re-handshake in software without physically replugging cables. Built-in **Headless Protection** also automatically re-enables the MacBook built-in screen if you unplug all external displays while it is soft-disabled.
 
 ## 🖥️ Supported Devices & Platforms
@@ -86,11 +86,10 @@ On first launch, the onboarding wizard guides you through granting all three per
 2. If macOS blocks the first launch with an "unverified developer" or "damaged" warning, go to **System Settings → Privacy & Security** and click **Open Anyway** at the bottom, or run `xattr -cr /Applications/MiDisplay.app` in Terminal to clear the quarantine attribute.
 
 <details>
-<summary>Windows installation steps</summary>
+<summary>Windows installation steps (zero external dependencies)</summary>
 
-1. To use Wireless ADB or one-click Bluetooth setup, install `adb` first (`winget install Google.PlatformTools` or download [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)).
-2. Download and run `MiDisplay-*-Windows-x64-Setup.exe` from [Releases](https://github.com/mokeryes/MiDisplay/releases) (a portable `MiDisplay-*-Windows-x64.zip` is also available).
-3. Open Settings to connect via Wireless ADB or Bluetooth (BLE); choose **Always allow** (始终允许) on the monitor when prompted. See [Windows Documentation](windows/README.md) for details.
+1. Download and run `MiDisplay-*-Windows-x64-Setup.exe` from [Releases](https://github.com/mokeryes/MiDisplay/releases) (per-user install, no UAC admin prompt, supports seamless in-place upgrade; a portable `MiDisplay-*-Windows-x64.zip` is also available). Both packages **pre-bundle Windows App SDK, VC++ Runtime, official `adb.exe`, and `MiDisplayBLE.apk`** out of the box.
+2. Open Display Settings—MiDisplay automatically scans your LAN for monitor IPs (even while TUN proxies such as `sing-box` / Clash are active, verifying real monitors via Android ADB protocol handshakes). Drag or click an IP pill to bind it to a screen, choose **Always allow** (始终允许) on the monitor, and click **One-Click Setup via ADB (Recommended)** to pair Bluetooth. Future releases can be upgraded with one click under **Settings → General & Shortcuts → Software Update**. See [Windows Documentation](windows/README.md) for details.
 
 </details>
 

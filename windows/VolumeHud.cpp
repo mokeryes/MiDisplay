@@ -198,8 +198,15 @@ namespace
 VolumeHud::VolumeHud()
 {
     wchar_t preview[8]{};
-    m_preview = (GetEnvironmentVariableW(L"MIDISPLAY_PREVIEW_HUD", preview, 8) > 0 && preview[0] == L'1')
-        || (GetEnvironmentVariableW(L"MONITORSWITCH_PREVIEW_HUD", preview, 8) > 0 && preview[0] == L'1');
+    DWORD n1 = GetEnvironmentVariableW(L"MIDISPLAY_PREVIEW_HUD", preview, 8);
+    wchar_t modeCh = (n1 > 0) ? preview[0] : L'\0';
+    if (modeCh == L'\0')
+    {
+        DWORD n2 = GetEnvironmentVariableW(L"MONITORSWITCH_PREVIEW_HUD", preview, 8);
+        if (n2 > 0) modeCh = preview[0];
+    }
+    m_preview = (modeCh == L'1');
+    m_timedPreview = (modeCh == L'2');
 
     EnsureWindow();
     EnsureGraphicsResources();
@@ -647,7 +654,7 @@ void VolumeHud::RenderAndPresent(
 
     if (autoHide && autoHideMs > 0)
     {
-        StartAutoHideTimer(autoHideMs);
+        StartAutoHideTimer(m_timedPreview ? std::max(autoHideMs, 2400) : autoHideMs);
     }
 }
 

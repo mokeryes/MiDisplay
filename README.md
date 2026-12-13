@@ -38,8 +38,8 @@
 - **键盘原生亮度 / 音量键同步**：直接按键盘亮度键、音量键调节显示器背光与扬声器音量，**默认静默隐藏显示器自带的全屏音量条 UI**（可在设置中按需恢复）。
 - **画面模式与 MiniLED 精密控光**：面板内直接切换「标准 / 游戏 / 电影」模式及 MiniLED 控光档位（关 / 低 / 中 / 高）。
 - **原生多屏与横竖屏适配**：鼠标指针停在哪块屏幕，快捷键就自动调节哪台显示器；内置可视化物理选屏、主面板一键 **`⇄ 互换对应`** 以及自动跟随屏幕旋转方向的显示器图标。
-- **蓝牙 + Wi-Fi 双通道热备**：macOS 版开箱内置 `adb` 与显示器端服务包，无需安装任何命令行工具，一键完成配对，日常自动择优低延迟通道。
-- **菜单栏极简按需定制（macOS）**：纯单色菜单栏图标融入顶栏，**左键**打开控制面板，**右键**随时按需开关「画面与控光 / 屏幕开关 / 显示拓扑」模块，单屏用户也能保持极致精简。
+- **蓝牙 + Wi-Fi 双通道热备（支持 Mac + Windows 双机共存）**：macOS 与 Windows 双端均开箱内置 `adb` 与多主机版显示器服务包，无需安装任何命令行工具，一键完成配对（自动保留已有配对 Token、支持多达 4 台电脑同时保持蓝牙连接不互踢），日常自动择优低延迟通道。
+- **菜单栏 / 托盘极简常驻秒开**：纯单色图标融入系统栏，**左键** 0ms 秒开 Liquid Glass 控制面板，**右键**随时按需开关「画面与控光 / 屏幕开关 / 显示拓扑」模块，单屏用户也能保持极致精简。
 - **一键重建显示拓扑（macOS 多屏救星）**：针对 Apple Silicon Mac 同时外接双 4K 高刷显示器（如 `HDMI + DP` 混接、重启/唤醒或先后插线）时常见的「其中一台无信号不亮屏」问题，无需反复插拔视频线，面板内一键 **「重建显示拓扑」** 即可从软件层面重握手点亮双屏；内置屏幕开关还具备**拔掉全部外接屏自动恢复 MacBook 内屏**的防全黑保护。
 
 ## 🖥️ 支持设备与环境
@@ -84,11 +84,10 @@
 2. 若首次打开提示「无法验证开发者」或「已损坏」，前往 **系统设置 → 隐私与安全性** 页面底部点击 **「仍要打开」** 即可；也可直接在终端执行一行命令移除下载隔离属性：`xattr -cr /Applications/MiDisplay.app`。
 
 <details>
-<summary>Windows 用户点此查看安装方式</summary>
+<summary>Windows 用户点此查看安装方式（开箱即用，无需另装 adb）</summary>
 
-1. 如需使用无线 ADB 或通过 ADB 一键配置蓝牙，请先安装 `adb`（在终端运行 `winget install Google.PlatformTools`，或下载解压 [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)）。
-2. 前往 [Releases 页面](https://github.com/mokeryes/MiDisplay/releases) 下载并运行 `MiDisplay-*-Windows-x64-Setup.exe`（也提供免安装便携版 `MiDisplay-*-Windows-x64.zip`）。
-3. 打开软件设置，通过无线 ADB 或蓝牙（BLE）连接显示器；首次通过 ADB 连接时在显示器弹窗选择 **「始终允许」**。更多细节可参阅 [Windows 专项说明](windows/README.md)。
+1. 前往 [Releases 页面](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe` 双击安装（当前用户安装，无需管理员权限，支持直接覆盖升级；也提供免安装便携版 `MiDisplay-*-Windows-x64.zip`）。安装包与便携包均已**内置 Windows App SDK、VC++ 运行库、官方 `adb.exe` 与显示器端 `MiDisplayBLE.apk`**，无需手动安装任何依赖。
+2. 打开软件设置，软件会自动扫描局域网内的显示器 IP（支持开启 `sing-box` / Clash 等 TUN 代理环境下精准过滤虚拟网段并握手验真），拖拽或点击 IP 胶囊绑定屏幕后，首次通过 ADB 连接在显示器弹窗选择 **「始终允许」**，再点击 **「通过 ADB 一键配置（推荐）」** 即可启用蓝牙通道。后续版本可在 **「设置 → 通用与快捷键 → 软件更新」** 中一键静默升级。更多细节参阅 [Windows 专项说明](windows/README.md)。
 
 </details>
 

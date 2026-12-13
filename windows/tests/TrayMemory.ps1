@@ -151,7 +151,7 @@ function Assert-GracefulTrayExit([Diagnostics.Process]$Tray, [Diagnostics.Proces
         throw "$Phase resident WinUI child process did not exit cleanly within 5s after CloseTray."
     }
     $null = Wait-Until { @(Get-AppProcesses).Count -eq 0 } "$Phase left residual MiDisplay processes after CloseTray."
-    Write-Host "$Phase: tray and resident WinUI exited cleanly with zero leftovers."
+    Write-Host "${Phase}: tray and resident WinUI exited cleanly with zero leftovers."
 }
 
 function Stop-TestTray([Diagnostics.Process]$Tray) {
@@ -211,10 +211,10 @@ foreach ($withSettings in @($false, $true)) {
     $ui = $null
     try {
         $ui = Wait-ForUi $tray
-        $hud = Wait-ForWindow $ui '显示器音量 · MiDisplay'
+        $hud = Wait-ForWindow $ui 'MiDisplay HUD'
         $phase = 'Timed volume HUD'
         if ($withSettings) {
-            $settings = Wait-ForWindow $ui '设置 · MiDisplay'
+            $settings = Wait-ForWindow $ui 'MiDisplay — 显示器设置'
             $null = Wait-Until { -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($hud) } 'The volume HUD did not hide.'
             Start-Sleep -Milliseconds 2000
             if ($ui.HasExited -or -not [MonitorSwitch.Tests.Windows]::IsWindowVisible($settings)) {
@@ -241,7 +241,7 @@ $tray = Start-App -SettingsPreview
 try {
     $ui = Wait-ForUi $tray
     try {
-        $null = Wait-ForWindow $ui '设置 · MiDisplay'
+        $null = Wait-ForWindow $ui 'MiDisplay — 显示器设置'
         $tray.Kill()
         if (-not $ui.WaitForExit(5000) -or $ui.ExitCode -ne 0) {
             throw 'An unexpected tray exit left its renderer running or failed to stop it cleanly.'

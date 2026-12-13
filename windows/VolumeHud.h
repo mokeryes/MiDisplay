@@ -99,6 +99,7 @@ private:
     std::uint8_t m_currentAlpha{ 0 };
     bool m_fadingOut{ false };
     bool m_preview{ false };
+    bool m_timedPreview{ false };
 
     UiPalette m_palette{};
     Mode m_mode{ Mode::Volume };

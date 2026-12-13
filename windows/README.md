@@ -29,15 +29,13 @@ Redmi 显示器 G Pro 27U 的 Windows 托盘控制工具：切换信号源（DP 
 
 - Windows 10 1809（17763）或更高 / Windows 11，x64
 - **蓝牙模式（推荐，可关闭显示器 Wi-Fi 断网使用）**：本机具备 BLE 蓝牙适配器，显示器端已运行 `MiDisplayBLE.apk`（包名保持 `com.monitorswitch.ble`）
-- **无线 ADB 模式（或用于首次一键配对蓝牙）**：显示器已开启「网络 ADB 调试」且与电脑同一局域网，电脑装有 `adb`（Android platform-tools）。程序依次查找：exe 同目录、PATH、`%LOCALAPPDATA%\Android\Sdk\platform-tools`、WinGet Links、Scoop（shims / android-clt / android-platform-tools）、Chocolatey、`C:\platform-tools`、`C:\Android\platform-tools`
+- **无线 ADB 模式（或用于首次一键配对蓝牙）**：显示器已开启「网络 ADB 调试」且与电脑同一局域网。安装包与便携包**已内置官方 `adb.exe`**（开箱即用，无需单独安装 Android platform-tools）。
 
-## 下载安装
+## 下载安装与升级
 
-从 [GitHub Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe`，按向导安装即可。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\MiDisplay`，无需管理员权限；可通过开始菜单打开，在 Windows「已安装的应用」中卸载。
+从 [GitHub Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe` 直接双击安装或覆盖升级。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\MiDisplay`，无需管理员权限，自动释放内置 `adb` 文件锁并保留全部配置与开机自启偏好。
 
-便携版为 `MiDisplay-*-Windows-x64.zip`，解压后运行 `MiDisplay.exe`。安装包和便携包均附带 Windows App SDK 与 Visual C++ 运行库，不需要另装这两个运行库。ADB 仍需单独安装。
-
-升级或卸载前，请从托盘右键菜单退出 MiDisplay。卸载保留显示器地址配置，重新安装后可继续使用。
+便携版为 `MiDisplay-*-Windows-x64.zip`，解压后运行 `MiDisplay.exe`。安装包和便携包均已内置 Windows App SDK、Visual C++ 运行库、官方 `adb.exe`、硬件直写 JAR 与显示器端 `MiDisplayBLE.apk`。已安装版本亦可在 **「设置 → 通用与快捷键 → 软件更新」** 中经 SHA-256 强校验一键静默覆盖升级。
 
 ## 从源码构建
 
