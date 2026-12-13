@@ -41,9 +41,11 @@ enum BleProtocol {
         portHostSources.contains(source)
     }
 
-    /// 主机 ID 令牌（`^[0-9A-Z_-]+$`），与 Android / Windows 端线协议保持一致
+    /// 主机 ID 令牌（`^[0-9A-Z_-]{4,16}$`），与 Android `PortHostRegistry` 严格对齐
+    static let hostTokenLengthRange = 4...16
+
     static func isValidHostToken(_ token: String) -> Bool {
-        !token.isEmpty && token.utf8.allSatisfy {
+        hostTokenLengthRange.contains(token.utf8.count) && token.utf8.allSatisfy {
             ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || $0 == 95 || $0 == 45
         }
     }

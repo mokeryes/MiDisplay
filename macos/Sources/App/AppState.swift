@@ -688,7 +688,8 @@ final class AppState: ObservableObject {
     }
 
     var onlineExternalDisplayCount: Int {
-        systemDisplays.filter { !$0.isBuiltin && $0.isOnline }.count
+        // 仅统计智能外接显示器：1 台普通屏 + 1 台 G Pro 27U 不能被算作 2 台已就绪
+        systemDisplays.filter { !$0.isBuiltin && $0.isOnline && $0.isSmartMonitor }.count
     }
 
     var hasMissingExternalDisplay: Bool {

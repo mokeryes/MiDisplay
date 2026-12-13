@@ -312,11 +312,20 @@ func runSmartTopologyTests() {
             String(decoding: try BleProtocol.Command.portHostClear(source: 23, hostId: "E5F60718").encode(), as: UTF8.self),
             "PORT_HOST 23 clear E5F60718\n"
         )
-        try stExpectEqual(BleProtocol.Command.portHostClaim(source: 23, os: .mac, hostId: "X").name, .portHost)
-        try stExpect((try? BleProtocol.Command.portHostClaim(source: 25, os: .mac, hostId: "AB").encode()) == nil, "非法端口")
+        try stExpectEqual(BleProtocol.Command.portHostClaim(source: 23, os: .mac, hostId: "XYZ1").name, .portHost)
+        try stExpect((try? BleProtocol.Command.portHostClaim(source: 25, os: .mac, hostId: "ABCD").encode()) == nil, "非法端口")
         try stExpect((try? BleProtocol.Command.portHostClaim(source: 23, os: .mac, hostId: "ab cd").encode()) == nil, "非法 hostId")
-        try stExpect((try? BleProtocol.Command.portHostClear(source: 7, hostId: "AB").encode()) == nil, "非法清除端口")
+        try stExpect((try? BleProtocol.Command.portHostClear(source: 7, hostId: "ABCD").encode()) == nil, "非法清除端口")
         try stExpect((try? BleProtocol.Command.portHostClaim(source: 23, os: .mac, hostId: "").encode()) == nil, "空 hostId")
+        // hostId 长度严格对齐 Android PortHostRegistry：[0-9A-Z_-]{4,16}
+        for (token, valid) in [("ABC", false), ("ABCD", true), ("A1B2C3D4E5F6A7B8", true), ("A1B2C3D4E5F6A7B89", false), ("AB-_", true)] {
+            let encoded = try? BleProtocol.Command.portHostClaim(source: 23, os: .mac, hostId: token).encode()
+            try stExpect((encoded != nil) == valid, "hostId \(token) 合法性应为 \(valid)")
+            let cleared = try? BleProtocol.Command.portHostClear(hostId: token).encode()
+            try stExpect((cleared != nil) == valid, "clear hostId \(token)")
+        }
+        try stExpect(PortHostSync.parseLeases("29:win:ABC:1").isEmpty, "不足 4 位的租约 token 被丢弃")
+        try stExpect(PortHostSync.parseLeases("29:win:A1B2C3D4E5F6A7B89:1").isEmpty, "超过 16 位的租约 token 被丢弃")
     }
 
     check("BleProtocol.Response 解码 ports / plugged；非法端口键被拒绝；缺省为 nil") {
