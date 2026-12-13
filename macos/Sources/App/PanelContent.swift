@@ -571,7 +571,8 @@ private struct MonitorPanelBody: View {
                                     SourceTileButton(
                                         item: item,
                                         selected: controller.online && controller.currentSource == item.id,
-                                        isEnabled: canSwitch
+                                        isEnabled: canSwitch,
+                                        hostOS: controller.portHosts[item.id]
                                     ) {
                                         if let source = InputSource.from(sourceId: item.id) {
                                             onSwitchInput(source)
@@ -1014,16 +1015,34 @@ private struct SyncInputCapsuleToggle: View {
     }
 }
 
+private extension ConnectedHostOS {
+    /// 面向用户的连接说明（`.help` / VoiceOver）
+    var connectedHostDescription: String {
+        switch self {
+        case .mac: return "已连接 Mac"
+        case .win: return "已连接 Windows"
+        }
+    }
+}
+
 private struct SourceTileButton: View {
     let item: SourceItem
     let selected: Bool
     let isEnabled: Bool
+    /// 该物理输入口当前连接的主机 OS（来自端口租约同步）；nil 时不显示任何标识
+    var hostOS: ConnectedHostOS? = nil
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
+
+    private static func accessibilityValue(selected: Bool, hostOS: ConnectedHostOS?) -> String {
+        [selected ? "当前信号源" : nil, hostOS?.connectedHostDescription]
+            .compactMap { $0 }
+            .joined(separator: "，")
+    }
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
@@ -1035,6 +1054,12 @@ private struct SourceTileButton: View {
                 Text(item.name)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
                 Spacer(minLength: 0)
+                if let hostOS {
+                    HostOSLogo(os: hostOS)
+                        .frame(width: 13, height: 13)
+                        .foregroundStyle(selected ? p.inkCapsuleText.opacity(0.92) : p.titanium.opacity(0.88))
+                        .accessibilityHidden(true)
+                }
                 if selected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
@@ -1068,8 +1093,8 @@ private struct SourceTileButton: View {
         .onHover { hovering = $0 && isEnabled }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .accessibilityLabel("信号源 \(item.name)")
-        .accessibilityValue(selected ? "当前信号源" : "")
-        .help("切换至 \(item.name)")
+        .accessibilityValue(Self.accessibilityValue(selected: selected, hostOS: hostOS))
+        .help(hostOS.map { "切换至 \(item.name)（\($0.connectedHostDescription)）" } ?? "切换至 \(item.name)")
     }
 }
 

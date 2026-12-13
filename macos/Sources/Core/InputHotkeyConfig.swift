@@ -268,6 +268,7 @@ enum InputHotkeyResolver {
         let id: UUID
         let linkedDisplayId: UInt32?
         let isOnline: Bool
+        var linkedDisplayUUID: String? = nil
     }
 
     /// 解析全局切源热键命中的在线目标显示器列表（保持配置顺序）
@@ -301,7 +302,8 @@ enum InputHotkeyResolver {
                     DisplayCursorResolver.MonitorBinding(
                         monitorId: $0.id,
                         linkedDisplayId: $0.linkedDisplayId,
-                        isOnline: $0.isOnline
+                        isOnline: $0.isOnline,
+                        linkedDisplayUUID: $0.linkedDisplayUUID
                     )
                 }
                 if let matched = DisplayCursorResolver.resolveMonitor(

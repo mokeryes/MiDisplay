@@ -91,6 +91,11 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
     var adb: AdbConfig
     /// 关联的 macOS 物理显示器 ID（CGDirectDisplayID），用于按鼠标所在屏幕路由亮度键
     var linkedDisplayId: UInt32?
+    /// 关联物理屏幕的稳定 CoreGraphics UUID（大写），跨插拔 / 重启 / DisplayID 复用保持不变
+    var linkedDisplayUUID: String?
+    /// 关联物理屏幕的 EDID 厂商 / 型号（便于诊断与后续迁移）
+    var linkedVendorId: UInt32?
+    var linkedModelId: UInt32?
     /// 关联物理屏幕的系统识别名称缓存（当 `name` 留空时回退展示，如 `Mi Monitor (2)`）
     var fallbackName: String?
 
@@ -100,7 +105,10 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
         bluetooth: BluetoothConfig = BluetoothConfig(),
         adb: AdbConfig = AdbConfig(),
         linkedDisplayId: UInt32? = nil,
-        fallbackName: String? = nil
+        fallbackName: String? = nil,
+        linkedDisplayUUID: String? = nil,
+        linkedVendorId: UInt32? = nil,
+        linkedModelId: UInt32? = nil
     ) {
         self.id = id
         self.name = name
@@ -108,6 +116,9 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
         self.adb = adb
         self.linkedDisplayId = linkedDisplayId
         self.fallbackName = fallbackName
+        self.linkedDisplayUUID = linkedDisplayUUID
+        self.linkedVendorId = linkedVendorId
+        self.linkedModelId = linkedModelId
     }
 
     /// 用户显式填写的自定义名称；留空时返回 nil（界面与全局回退到系统识别名）
@@ -138,6 +149,24 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
     var hasAdb: Bool { adb.isValid }
     var hasAnyTransport: Bool { hasBluetooth || hasAdb }
     var hasDualTransport: Bool { hasBluetooth && hasAdb }
+}
+
+extension MonitorProfile {
+    /// 把配置绑定到某块物理智能屏：同时固化会话内 DisplayID 与跨插拔稳定的 UUID / EDID 厂商型号。
+    mutating func bindDisplayIdentity(to display: SystemDisplayInfo) {
+        linkedDisplayId = display.id
+        linkedDisplayUUID = display.displayUUID
+        linkedVendorId = display.vendorId
+        linkedModelId = display.modelId
+    }
+
+    /// 解除与物理屏的绑定（DisplayID 与稳定身份一并清除）
+    mutating func clearDisplayIdentity() {
+        linkedDisplayId = nil
+        linkedDisplayUUID = nil
+        linkedVendorId = nil
+        linkedModelId = nil
+    }
 }
 
 // MARK: - 屏幕列表与 IP 拖拽绑定纯逻辑引擎（与 SwiftUI 解耦，便于单测）
@@ -212,9 +241,12 @@ enum ScreenIpBindingEngine {
         discoveredIps: [String],
         slots: [ScreenIpSlot],
         unassignedIps: [String],
-        explicitlyUnboundIps: Set<String> = []
+        explicitlyUnboundIps: Set<String> = [],
+        reservedIps: Set<String> = []
     ) -> ScreenIpAssignmentResult {
         var nextSlots = slots
+        // 已配置在其他已保存显示器（如仅无线在线、未接视频线的离线项）上的 IP 绝不进入「待分配 IP」
+        let reserved = Set(reservedIps.compactMap { Config.normalize($0) })
         var assignedIps = Set<String>()
         for slot in nextSlots where !slot.isBuiltin {
             if let normalized = Config.normalize(slot.adbIp) {
@@ -226,7 +258,7 @@ enum ScreenIpBindingEngine {
         var seenUnassigned = Set<String>()
         for raw in unassignedIps {
             let normalized = Config.normalize(raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !normalized.isEmpty, !assignedIps.contains(normalized) else { continue }
+            guard !normalized.isEmpty, !assignedIps.contains(normalized), !reserved.contains(normalized) else { continue }
             if seenUnassigned.insert(normalized).inserted {
                 nextUnassigned.append(normalized)
             }
@@ -244,7 +276,7 @@ enum ScreenIpBindingEngine {
         }
 
         for ip in normalizedDiscovered {
-            if assignedIps.contains(ip) || seenUnassigned.contains(ip) {
+            if assignedIps.contains(ip) || seenUnassigned.contains(ip) || reserved.contains(ip) {
                 continue
             }
             if explicitlyUnboundIps.contains(ip) {
@@ -408,6 +440,7 @@ enum Config {
 
     // 新版多显示器配置键（保持键名不变以确保跨版本 100% 无损兼容）
     private static let monitorsKey = "MonitorSwitch.monitors.v2"
+    static let hostIdKey = "MiDisplay.hostId"
     private static let selectedMonitorKey = "MonitorSwitch.selectedMonitorId"
     private static let captureVolumeKeysKey = "MonitorSwitch.captureVolumeKeys"
     private static let captureBrightnessKeysKey = "MonitorSwitch.captureBrightnessKeys"
@@ -523,6 +556,30 @@ enum Config {
                 UserDefaults.standard.removeObject(forKey: selectedMonitorKey)
             }
         }
+    }
+
+    /// 本机持久端口租约身份：8 位大写十六进制，首次访问时生成并写入 UserDefaults（`MiDisplay.hostId`）
+    static var hostId: String {
+        hostId(in: .standard)
+    }
+
+    static func hostId(in defaults: UserDefaults) -> String {
+        if let existing = defaults.string(forKey: hostIdKey), isValidHostId(existing) {
+            return existing
+        }
+        let generated = generateHostId()
+        defaults.set(generated, forKey: hostIdKey)
+        return generated
+    }
+
+    static func isValidHostId(_ raw: String) -> Bool {
+        raw.count == 8 && raw.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 70)
+        }
+    }
+
+    static func generateHostId() -> String {
+        String(format: "%08X", UInt32.random(in: 0...UInt32.max))
     }
 
     static var captureVolumeKeys: Bool {

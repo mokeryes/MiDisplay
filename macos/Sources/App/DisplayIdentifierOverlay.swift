@@ -148,24 +148,26 @@ final class DisplayIdentifierOverlay {
         dismissWorkItem?.cancel()
         dismissAllImmediately()
 
-        var boundByDisplayId: [CGDirectDisplayID: String] = [:]
-        for controller in controllers {
-            if let linkedId = controller.profile.linkedDisplayId {
-                boundByDisplayId[linkedId] = controller.profile.displayName
-            }
-        }
         let identityEntries = controllers.map {
             DisplayIdentityMapper.MonitorEntry(
                 monitorId: $0.id,
                 displayName: $0.profile.displayName,
                 linkedDisplayId: $0.profile.linkedDisplayId,
-                isOnline: $0.online
+                isOnline: $0.online,
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID
             )
         }
         let identityMapping = DisplayIdentityMapper.resolvedMonitorMap(
             displays: systemDisplays,
             monitors: identityEntries
         )
+        // 仅依据真实映射标注"已绑定"：陈旧 linkedDisplayId / 普通外接屏不会被误标为某台显示器
+        var boundByDisplayId: [CGDirectDisplayID: String] = [:]
+        for controller in controllers {
+            if let displayId = identityMapping.displayIdByMonitorId[controller.id] {
+                boundByDisplayId[displayId] = controller.profile.displayName
+            }
+        }
 
         for screen in screens {
             let displayId = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value

@@ -156,13 +156,19 @@ struct SettingsView: View {
         )
     }
 
-    private var externalSystemDisplays: [SystemDisplayInfo] {
-        state.systemDisplays.filter { !$0.isBuiltin }
+    /// 仅白名单智能显示器可配置（创建 IP 槽位 / 参与 IP 绑定与默认选中）；普通外接屏只读展示
+    private var configurableExternalDisplays: [SystemDisplayInfo] {
+        state.systemDisplays.filter { !$0.isBuiltin && $0.isSmartMonitor }
+    }
+
+    /// 已保存配置的 ADB 地址：这些 IP 不得再泄漏进「待分配 IP」
+    private var reservedAdbAddresses: Set<String> {
+        Set(state.controllers.compactMap { $0.profile.hasAdb ? $0.profile.adb.normalizedAddress : nil })
     }
 
     private var selectedExternalDisplay: SystemDisplayInfo? {
         if case .display(let id) = selection {
-            return externalSystemDisplays.first(where: { $0.id == id })
+            return configurableExternalDisplays.first(where: { $0.id == id })
         }
         return nil
     }
@@ -309,7 +315,7 @@ struct SettingsView: View {
     private var screenSidebarCard: some View {
         let p = palette
         let offlineMonitors = state.offlineControllers
-        let externalCount = externalSystemDisplays.count
+        let externalCount = configurableExternalDisplays.count
         return AirCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
@@ -336,6 +342,8 @@ struct SettingsView: View {
                         ForEach(state.systemDisplays) { display in
                             if display.isBuiltin {
                                 builtinScreenRow(display: display, p: p)
+                            } else if !display.isSmartMonitor {
+                                readOnlyScreenRow(display: display, p: p)
                             } else {
                                 externalScreenRow(display: display, p: p)
                             }
@@ -386,6 +394,11 @@ struct SettingsView: View {
     }
 
     private func builtinScreenRow(display: SystemDisplayInfo, p: DS.Palette) -> some View {
+        readOnlyScreenRow(display: display, p: p)
+    }
+
+    /// 只读灰显行：MacBook 内置屏与非白名单的普通外接屏（如 Redmi 2K `0x27B2`）共用——虚线描边、整体降亮、不可选中、不接收 IP 拖放。
+    private func readOnlyScreenRow(display: SystemDisplayInfo, p: DS.Palette) -> some View {
         HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
@@ -395,9 +408,9 @@ struct SettingsView: View {
                             .strokeBorder(p.hairline, lineWidth: 0.75)
                     }
                 MonitorOrientationIcon(
-                    isBuiltin: true,
-                    isPortrait: false,
-                    rotationDegrees: 0,
+                    isBuiltin: display.isBuiltin,
+                    isPortrait: display.isPortrait,
+                    rotationDegrees: display.isBuiltin ? 0 : display.rotationDegrees,
                     isActive: display.isActive,
                     size: 17
                 )
@@ -580,12 +593,27 @@ struct SettingsView: View {
 
             Spacer(minLength: 4)
 
-            Text("离线")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(p.titanium)
+            if controller.online {
+                // 未插视频线但经 Wi-Fi ADB / BLE 在线：翠绿「无线在线」状态胶囊
+                HStack(spacing: 4) {
+                    Circle().fill(p.jade).frame(width: 6, height: 6)
+                    Text("无线在线")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.jade)
+                        .fixedSize()
+                }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
-                .background(p.surface, in: Capsule())
+                .background(p.jadeWash, in: Capsule())
+                .accessibilityLabel("无线在线")
+            } else {
+                Text("离线")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(p.titanium)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(p.surface, in: Capsule())
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
@@ -1066,7 +1094,25 @@ struct SettingsView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.ink)
                     Spacer()
-                    ScreenStatusPill(text: "未连接屏幕", style: .neutral)
+                    ScreenStatusPill(
+                        text: controller.online ? "无线在线" : "未连接屏幕",
+                        style: controller.online ? .online : .neutral
+                    )
+                }
+
+                Label {
+                    Text(
+                        controller.online
+                            ? "当前未通过视频线连接此 Mac，正通过无线通道连接控制"
+                            : "显示器当前离线：未通过视频线连接此 Mac，且无线通道暂不可达"
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(p.titanium)
+                    .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: controller.online ? "wifi" : "wifi.slash")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(controller.online ? p.jade : p.titanium2)
                 }
 
                 if let addr = controller.profile.adb.normalizedAddress {
@@ -1216,7 +1262,7 @@ struct SettingsView: View {
 
     private func mutateDraft(for displayId: CGDirectDisplayID, _ body: (inout ScreenDraftState) -> Void) {
         var current = draftsByDisplayId[displayId] ?? {
-            if let display = externalSystemDisplays.first(where: { $0.id == displayId }) {
+            if let display = configurableExternalDisplays.first(where: { $0.id == displayId }) {
                 return makeInitialDraft(for: display)
             }
             return ScreenDraftState()
@@ -1286,7 +1332,7 @@ struct SettingsView: View {
                 if let existing = state.controller(forDisplayId: display.id) {
                     var updated = existing.profile
                     updated.name = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                    updated.linkedDisplayId = display.id
+                    updated.bindDisplayIdentity(to: display)
                     updated.fallbackName = display.name
                     state.updateMonitor(updated)
                 }
@@ -1319,7 +1365,7 @@ struct SettingsView: View {
                 // 仅更新 ADB 开关，绝不联动关闭已配对开启的蓝牙通道
                 if let existing = controller {
                     var updated = existing.profile
-                    updated.linkedDisplayId = display.id
+                    updated.bindDisplayIdentity(to: display)
                     updated.fallbackName = display.name
                     updated.adb.enabled = enabled
                     if enabled, let normalized = Config.normalize(resolvedDraft(for: display).adbIp) {
@@ -1373,7 +1419,7 @@ struct SettingsView: View {
     }
 
     private func syncDraftsAndSelection(reconcileDiscovered: Bool) {
-        let externals = externalSystemDisplays
+        let externals = configurableExternalDisplays
         let activeExternalIds = Set(externals.map(\.id))
 
         for display in externals {
@@ -1423,7 +1469,8 @@ struct SettingsView: View {
 
     private func currentIpSlots() -> [ScreenIpSlot] {
         state.systemDisplays.map { display in
-            if display.isBuiltin {
+            // 内置屏与普通外接屏一律不可配置：不创建可分配 IP 的槽位
+            if display.isBuiltin || !display.isSmartMonitor {
                 return ScreenIpSlot(displayId: display.id, isBuiltin: true)
             }
             let draft = resolvedDraft(for: display)
@@ -1445,7 +1492,10 @@ struct SettingsView: View {
             discoveredIps: mergedDiscoveredAdbAddresses,
             slots: slots,
             unassignedIps: unassignedIps,
-            explicitlyUnboundIps: explicitlyUnboundIps
+            explicitlyUnboundIps: explicitlyUnboundIps,
+            reservedIps: reservedAdbAddresses.subtracting(
+                Set(slots.compactMap { Config.normalize($0.adbIp) })
+            )
         )
         guard result.changed else { return }
 
@@ -1467,7 +1517,7 @@ struct SettingsView: View {
     // MARK: - 拖拽投放与解绑 IP
 
     private func handleIpDrop(providers: [NSItemProvider], targetDisplay: SystemDisplayInfo) -> Bool {
-        guard !targetDisplay.isBuiltin,
+        guard !targetDisplay.isBuiltin, targetDisplay.isSmartMonitor,
               let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
             return false
         }
@@ -1499,7 +1549,7 @@ struct SettingsView: View {
 
         switch source {
         case .screen(let fromDisplayId):
-            guard let sourceDisplay = externalSystemDisplays.first(where: { $0.id == fromDisplayId }) else {
+            guard let sourceDisplay = configurableExternalDisplays.first(where: { $0.id == fromDisplayId }) else {
                 return
             }
             let oldSourceDraft = resolvedDraft(for: sourceDisplay)
@@ -1608,7 +1658,7 @@ struct SettingsView: View {
             }
             if let existing = state.controller(forDisplayId: targetDisplay.id) {
                 var updated = existing.profile
-                updated.linkedDisplayId = targetDisplay.id
+                updated.bindDisplayIdentity(to: targetDisplay)
                 updated.fallbackName = targetDisplay.name
                 updated.adb = AdbConfig(enabled: true, address: ip)
                 state.updateMonitor(updated)
@@ -1748,7 +1798,7 @@ struct SettingsView: View {
             }
             if let existing = state.controller(forDisplayId: display.id) {
                 var updated = existing.profile
-                updated.linkedDisplayId = display.id
+                updated.bindDisplayIdentity(to: display)
                 updated.fallbackName = display.name
                 updated.bluetooth.enabled = false
                 state.updateMonitor(updated)
@@ -1772,7 +1822,7 @@ struct SettingsView: View {
             }
             if let existing = state.controller(forDisplayId: display.id) {
                 var updated = existing.profile
-                updated.linkedDisplayId = display.id
+                updated.bindDisplayIdentity(to: display)
                 updated.fallbackName = display.name
                 updated.bluetooth.enabled = true
                 state.updateMonitor(updated)

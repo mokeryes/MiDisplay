@@ -67,7 +67,14 @@ enum DisplayTransportInspector {
         guard CGGetOnlineDisplayList(count, &ids, &count) == .success else {
             return []
         }
-        return ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 }
+        // 仅统计白名单智能外接屏：普通外接屏（如 0x61A9:0x27B2）不计入"已就绪的智能外接屏"
+        return ids.prefix(Int(count)).filter {
+            CGDisplayIsBuiltin($0) == 0
+                && SmartMonitorCatalog.isSupportedSmartMonitor(
+                    vendorId: CGDisplayVendorNumber($0),
+                    modelId: CGDisplayModelNumber($0)
+                )
+        }
     }
 
     private static func captureIOKitTransportCounts() -> (hdmi: Int, dp: Int) {
