@@ -130,6 +130,21 @@ func runSmartTopologyTests() {
         try stExpectEqual(legacyDecoded.name, "横屏")
     }
 
+    check("MonitorProfile.bindDisplayIdentity / clearDisplayIdentity：固化 UUID + EDID，清除时全部归零") {
+        var profile = MonitorProfile(name: "竖屏")
+        let display = smartDisplay(id: 7, uuid: "uuid-seven")
+        profile.bindDisplayIdentity(to: display)
+        try stExpectEqual(profile.linkedDisplayId, 7)
+        try stExpectEqual(profile.linkedDisplayUUID, "UUID-SEVEN")
+        try stExpectEqual(profile.linkedVendorId, 0x61A9)
+        try stExpectEqual(profile.linkedModelId, 0x27B3)
+        profile.clearDisplayIdentity()
+        try stExpectEqual(profile.linkedDisplayId, nil)
+        try stExpectEqual(profile.linkedDisplayUUID, nil)
+        try stExpectEqual(profile.linkedVendorId, nil)
+        try stExpectEqual(profile.linkedModelId, nil)
+    }
+
     check("硬门禁：普通外接屏 0x27B2 永不被任何 MonitorProfile 劫持（含 linkedDisplayId / Hz / 顺序兜底）") {
         let ordinary = ordinaryDisplay(id: 2)
         let monitorA = UUID()
