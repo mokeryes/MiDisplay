@@ -20,6 +20,10 @@ on:
       - ".github/workflows/macos-ci.yml"
   workflow_dispatch:
 
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: macos-15

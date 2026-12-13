@@ -73,7 +73,12 @@ finally {
 # A configured loopback address keeps this disposable runner in normal tray
 # mode without depending on a monitor or opening first-run settings.
 Set-ItemProperty -LiteralPath $configKey -Name DeviceAddress -Value '127.0.0.1:1' -Type String
-& (Join-Path $PSScriptRoot 'TrayMemory.ps1') -Executable (Join-Path $installDir 'MiDisplay.exe')
+try {
+    & (Join-Path $PSScriptRoot 'TrayMemory.ps1') -Executable (Join-Path $installDir 'MiDisplay.exe')
+}
+finally {
+    if (Test-Path -LiteralPath $appLog) { Copy-Item -LiteralPath $appLog -Destination $logDir -Force }
+}
 
 Invoke-Installer (Join-Path $installDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$logDir\uninstall.log")
 if (Test-Path -LiteralPath (Join-Path $installDir 'MiDisplay.exe')) { throw 'Uninstall left the application executable behind.' }

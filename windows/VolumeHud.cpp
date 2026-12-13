@@ -263,6 +263,10 @@ bool VolumeHud::EnsureWindow()
         nullptr,
         instance,
         this);
+    if (m_hwnd != nullptr)
+    {
+        SetWindowTextW(m_hwnd, L"MiDisplay HUD");
+    }
     return m_hwnd != nullptr;
 }
 
@@ -386,18 +390,22 @@ LRESULT CALLBACK VolumeHud::WindowProc(HWND hwnd, UINT message, WPARAM wParam, L
     {
         auto const* cs = reinterpret_cast<CREATESTRUCTW const*>(lParam);
         auto* self = static_cast<VolumeHud*>(cs->lpCreateParams);
+        if (self != nullptr)
+        {
+            self->m_hwnd = hwnd;
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        return TRUE;
+        return DefWindowProcW(hwnd, message, wParam, lParam);
     }
     auto* self = reinterpret_cast<VolumeHud*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self != nullptr)
     {
-        return self->HandleMessage(message, wParam, lParam);
+        return self->HandleMessage(hwnd, message, wParam, lParam);
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-LRESULT VolumeHud::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT VolumeHud::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (message == WM_MOUSEACTIVATE)
     {
@@ -434,7 +442,7 @@ LRESULT VolumeHud::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             return 0;
         }
     }
-    return DefWindowProcW(m_hwnd, message, wParam, lParam);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void VolumeHud::StopTimers()

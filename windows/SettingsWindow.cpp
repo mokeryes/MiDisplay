@@ -513,6 +513,7 @@ SettingsWindow::SettingsWindow()
     m_window = Window();
     m_window.ExtendsContentIntoTitleBar(true);
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
+    m_window.Title(L"MiDisplay — 显示器设置");
     m_appWindow = m_window.AppWindow();
     m_appWindow.Title(L"MiDisplay — 显示器设置");
 
@@ -815,9 +816,14 @@ void SettingsWindow::SwitchPane(Pane pane)
     {
         m_headerTitle.Text(pane == Pane::Monitors ? L"显示器设置" : L"通用与快捷键");
     }
+    wchar_t const* winTitle = (pane == Pane::Monitors) ? L"MiDisplay — 显示器设置" : L"MiDisplay — 通用与快捷键";
+    if (m_window)
+    {
+        m_window.Title(winTitle);
+    }
     if (m_appWindow)
     {
-        m_appWindow.Title(pane == Pane::Monitors ? L"MiDisplay — 显示器设置" : L"MiDisplay — 通用与快捷键");
+        m_appWindow.Title(winTitle);
     }
     m_paneSegment.SetSelectedIndex(pane == Pane::Monitors ? 0 : 1, false);
     if (m_monitorsPaneHost)
