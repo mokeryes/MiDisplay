@@ -51,6 +51,7 @@ final class MonitorController {
 
     private final Context context;
     private final AudioManager audio;
+    private final PortHostRegistry portHosts;
     private int backlight = -1; // 最近一次成功写入/校准的背光值，0..100 有效（0 表示键盘长按熄屏态）
     private int localDimming = -1; // 最近一次成功写入的精密控光档位，0..3 有效
     private long localDimmingHoldUntil;
@@ -62,6 +63,7 @@ final class MonitorController {
     MonitorController(Context context) {
         this.context = context;
         audio = context.getSystemService(AudioManager.class);
+        portHosts = new PortHostRegistry(context);
     }
 
     // MARK: 内置工具部署
@@ -497,6 +499,25 @@ final class MonitorController {
         return null;
     }
 
+    // MARK: 端口宿主 OS 租约
+
+    Boolean claimPortHost(int source, String os, String hostId) {
+        return portHosts.claim(source, os, hostId);
+    }
+
+    Boolean clearPortHost(int source, String hostId) {
+        return portHosts.clear(source, hostId);
+    }
+
+    void addPortHosts(JSONObject body) throws JSONException {
+        portHosts.addPortHosts(body);
+    }
+
+    int currentSource() {
+        int source = setting(LAST_SOURCE);
+        return isSource(source) ? source : -1;
+    }
+
     // MARK: 状态
 
     void addState(JSONObject body) throws JSONException {
@@ -510,6 +531,7 @@ final class MonitorController {
         }
         addAudio(body);
         addPicture(body);
+        portHosts.addStatePorts(body);
     }
 
     void addPicture(JSONObject body) throws JSONException {

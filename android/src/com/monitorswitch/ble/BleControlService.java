@@ -41,8 +41,10 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -672,11 +674,16 @@ public final class BleControlService extends Service {
                         if (deviceId != null) state.put("deviceId", deviceId);
                     }
                     break;
-                case "SOURCE":
+                case "SOURCE": {
                     int source = integer(argument);
+                    int previous = monitor.currentSource();
                     error = MonitorController.isSource(source) ? monitor.switchSource(source) : "invalid_argument";
                     monitor.addSource(state);
+                    if (error == null && previous != source) {
+                        scheduleStateBroadcast(session);
+                    }
                     break;
+                }
                 case "VOLUME":
                     error = handleVolumeCommand(argument);
                     monitor.addAudio(state);
@@ -725,6 +732,17 @@ public final class BleControlService extends Service {
                 case "HPD_PULSE":
                     error = handleHpdPulseCommand(argument);
                     break;
+                case "PORT_HOST": {
+                    boolean[] changed = new boolean[1];
+                    error = handlePortHostCommand(argument, changed);
+                    if (error == null) {
+                        monitor.addPortHosts(state);
+                        if (changed[0]) {
+                            scheduleStateBroadcast(session);
+                        }
+                    }
+                    break;
+                }
                 default:
                     error = "unknown_command";
             }
@@ -806,6 +824,60 @@ public final class BleControlService extends Service {
             return "invalid_argument";
         }
         return monitor.hpdPulse(sourceId, holdMs);
+    }
+
+    private String handlePortHostCommand(byte[] argument, boolean[] changedOut) {
+        if (argument.length == 0) return "invalid_argument";
+        String text = new String(argument, StandardCharsets.UTF_8);
+        int firstSpace = text.indexOf(' ');
+        if (firstSpace <= 0 || firstSpace >= text.length() - 1) return "invalid_argument";
+        int secondSpace = text.indexOf(' ', firstSpace + 1);
+        if (secondSpace <= firstSpace + 1 || secondSpace >= text.length() - 1) return "invalid_argument";
+        if (text.indexOf(' ', secondSpace + 1) >= 0) return "invalid_argument";
+
+        String sourceToken = text.substring(0, firstSpace);
+        String actionToken = text.substring(firstSpace + 1, secondSpace);
+        String hostIdToken = text.substring(secondSpace + 1);
+
+        int source = positiveInt(sourceToken.getBytes(StandardCharsets.UTF_8), 3);
+        if (source < 0) return "invalid_argument";
+
+        Boolean changed = "clear".equalsIgnoreCase(actionToken)
+                ? monitor.clearPortHost(source, hostIdToken)
+                : monitor.claimPortHost(source, actionToken, hostIdToken);
+        if (changed == null) return "invalid_argument";
+        changedOut[0] = changed;
+        return null;
+    }
+
+    private void scheduleStateBroadcast(Session origin) {
+        worker.post(() -> {
+            if (destroyed || gatt == null) return;
+            broadcastStateToOthers(origin);
+        });
+    }
+
+    private void broadcastStateToOthers(Session origin) {
+        List<Session> targets = null;
+        for (Session other : sessions.values()) {
+            if (other != origin && other.authorized && other.subscribed) {
+                if (targets == null) targets = new ArrayList<>();
+                targets.add(other);
+            }
+        }
+        if (targets == null) return;
+        JSONObject state = new JSONObject();
+        try {
+            monitor.addState(state);
+            if (deviceId != null) state.put("deviceId", deviceId);
+        } catch (JSONException | RuntimeException failure) {
+            Log.w(TAG, "构建跨会话状态广播失败", failure);
+            return;
+        }
+        byte[] payload = reply("STATE", null, state);
+        for (Session target : targets) {
+            enqueueReply(target, payload);
+        }
     }
 
     private static int indexOfSpace(byte[] bytes) {
