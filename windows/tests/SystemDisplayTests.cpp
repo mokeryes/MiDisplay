@@ -200,15 +200,15 @@ int main()
         ExpectEqual(explicitMap.displayKeyByMonitorId.at("mon-144"), std::wstring(L"EXT_B_160"), "显式绑定应精确命中");
     });
 
-    check("DisplayIdentityMapper::Resolve：离线/未知 key 回退与确定性顺序", [] {
+    check("DisplayIdentityMapper::Resolve：离线/未知 key 绝不盲目劫持其他屏幕，仅未绑定配置参与自动配对", [] {
         std::vector<SystemDisplay::DisplayInfo> displays = {
             MakeDisplay(L"BUILTIN", L"\\\\.\\DISPLAY0", L"Built-in", true, false, 1920, 1200, 60, 0, { 0, 0, 1920, 1200 }),
             MakeDisplay(L"EXT_RIGHT", L"\\\\.\\DISPLAY2", L"Right", false, false, 2560, 1440, 60, 0, { 2560, 0, 5120, 1440 }),
             MakeDisplay(L"EXT_PRIMARY", L"\\\\.\\DISPLAY1", L"Primary", false, true, 2560, 1440, 60, 0, { 0, 0, 2560, 1440 }),
         };
 
-        // mon-stale 指向已离线/内置 key，mon-fresh 无显式绑定
-        // 未绑定配置优先拿主屏 EXT_PRIMARY，离线 key 配置回退到剩余外接屏 EXT_RIGHT
+        // mon-stale 显式绑定了已断开的屏幕 key，mon-fresh 未显式绑定：
+        // 未绑定配置按确定性顺序匹配主屏 EXT_PRIMARY；显式绑定已断开的 mon-stale 必须保持未映射，绝不劫持 EXT_RIGHT！
         std::vector<SystemDisplay::MonitorIdentityEntry> monitors = {
             { "mon-stale", L"Old Monitor", L"OFFLINE_OR_UNKNOWN_KEY", true },
             { "mon-fresh", L"Fresh Monitor", L"", true },
@@ -217,15 +217,76 @@ int main()
         auto mapping = SystemDisplay::DisplayIdentityMapper::Resolve(displays, monitors);
         Expect(!mapping.monitorIdByDisplayKey.contains(L"BUILTIN"), "内置屏始终排除");
         ExpectEqual(mapping.displayKeyByMonitorId.at("mon-fresh"), std::wstring(L"EXT_PRIMARY"), "未绑定配置优先匹配主屏");
-        ExpectEqual(mapping.displayKeyByMonitorId.at("mon-stale"), std::wstring(L"EXT_RIGHT"), "离线/未知 key 应按确定性顺序回退到剩余外接屏");
+        Expect(!mapping.displayKeyByMonitorId.contains("mon-stale"), "显式绑定已离线屏幕的配置绝不能劫持其他在线屏幕");
+        Expect(!mapping.monitorIdByDisplayKey.contains(L"EXT_RIGHT"), "未认领的 EXT_RIGHT 绝不能被离线配置占用");
 
-        // 即使某配置显式填了内置屏 key，也不会绑定到内置屏
+        // 显式指向内置屏 key 时同样绝不绑定内置屏，且不劫持其他屏幕
         std::vector<SystemDisplay::MonitorIdentityEntry> builtinAttempt = {
             { "mon-bad", L"Bad", L"BUILTIN", true },
         };
         auto m2 = SystemDisplay::DisplayIdentityMapper::Resolve(displays, builtinAttempt);
         Expect(!m2.monitorIdByDisplayKey.contains(L"BUILTIN"), "显式指向内置屏 key 也绝不能映射内置屏");
-        ExpectEqual(m2.displayKeyByMonitorId.at("mon-bad"), std::wstring(L"EXT_PRIMARY"), "应回退到主外接屏");
+        Expect(!m2.displayKeyByMonitorId.contains("mon-bad"), "显式指向无效/内置 key 不得盲目回退劫持外接屏");
+    });
+
+    check("SmartMonitorCatalog：EDID 硬件 ID 提取、XMI27B3 白名单与普通外接屏零误绑隔离", [] {
+        using SystemDisplay::SmartMonitorCatalog;
+        using SystemDisplay::DisplayInfo;
+        using SystemDisplay::DisplayTransportFamily;
+
+        ExpectEqual(
+            SmartMonitorCatalog::ExtractEdidHardwareId(L"\\\\?\\DISPLAY#XMI27B3#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"),
+            std::wstring(L"XMI27B3"),
+            "标准 PnP monitorDevicePath 应提取 XMI27B3");
+        ExpectEqual(
+            SmartMonitorCatalog::ExtractEdidHardwareId(L"\\\\?\\display#xmi27b2#5&deadbeef&0&UID256#{e6f07b5f}"),
+            std::wstring(L"XMI27B2"),
+            "大小写不敏感并规范化为大写 XMI27B2");
+        ExpectEqual(
+            SmartMonitorCatalog::ExtractEdidHardwareId(L"DISPLAY\\xmi27b3\\5&1a2b3c"),
+            std::wstring(L"XMI27B3"),
+            "反斜杠路径格式应提取 XMI27B3");
+        ExpectEqual(
+            SmartMonitorCatalog::ExtractEdidHardwareId(L"\\\\.\\DISPLAY1"),
+            std::wstring(L""),
+            "GDI 兜底名称不含 EDID 硬件 ID");
+
+        Expect(SmartMonitorCatalog::IsSupportedSmartMonitor(
+            L"\\\\?\\DISPLAY#XMI27B3#5&1a2b3c&0&UID4352#{e6f07b5f}"), "XMI27B3 (Redmi G Pro 27U) 应在白名单内");
+        Expect(!SmartMonitorCatalog::IsSupportedSmartMonitor(
+            L"\\\\?\\DISPLAY#XMI27B2#5&1a2b3c&0&UID4352#{e6f07b5f}"), "XMI27B2 普通 2K 屏必须排除在白名单外");
+        Expect(!SmartMonitorCatalog::IsSupportedSmartMonitor(L"\\\\.\\DISPLAY1"), "GDI 兜底路径不在白名单内");
+
+        auto smart27u = DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, true, 3840, 2160, 160, 0, { 0, 0, 3840, 2160 }, DisplayTransportFamily::Dp);
+        auto ordinary2k = DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B2#5&2222&0&UID256#{e6f07b5f}", L"\\\\.\\DISPLAY2", L"Redmi 27 2K",
+            false, false, 2560, 1440, 165, 0, { 3840, 0, 6400, 1440 }, DisplayTransportFamily::Hdmi);
+        Expect(smart27u.isSmartMonitor && smart27u.IsConfigurableSmartMonitor(), "27U 应判定为可配置智能屏");
+        Expect(!ordinary2k.isSmartMonitor && !ordinary2k.IsConfigurableSmartMonitor(), "XMI27B2 必须判定为不可配置普通屏");
+
+        // 场景：仅插着普通屏 XMI27B2，同时已保存一台无线在线的 27U 配置（无论显式绑定还是未绑定）
+        std::vector<DisplayInfo> onlyOrdinary = { ordinary2k };
+        std::vector<SystemDisplay::MonitorIdentityEntry> savedMonitors = {
+            { "mon-unlinked", L"Redmi 165Hz", L"", true },
+            { "mon-explicit-ord", L"Bad Explicit", ordinary2k.stableKey, true },
+        };
+        auto mapOrd = SystemDisplay::DisplayIdentityMapper::Resolve(onlyOrdinary, savedMonitors);
+        Expect(mapOrd.displayKeyByMonitorId.empty(), "普通外接屏绝不能被任何配置绑定或劫持");
+        Expect(mapOrd.monitorIdByDisplayKey.empty(), "普通外接屏反向表必须为空");
+        Expect(!SystemDisplay::DisplayIdentityMapper::ResolveMonitorAtDisplay(
+            ordinary2k.stableKey, onlyOrdinary, savedMonitors).has_value(),
+            "光标停在普通外接屏必须放行给系统");
+        ExpectEqual(
+            SystemDisplay::DisplayIdentityMapper::ResolvedDisplayTitle(ordinary2k, savedMonitors, mapOrd),
+            std::wstring(L"Redmi 27 2K"),
+            "普通外接屏标题应保持系统名称");
+
+        // 场景：一台 27U + 一台普通屏 XMI27B2，不可互换绑定
+        std::vector<DisplayInfo> mixed = { smart27u, ordinary2k };
+        Expect(!SystemDisplay::DisplayIdentityMapper::CanSwapBindings(mixed, savedMonitors),
+            "1 台智能屏 + 1 台普通屏不可互换绑定");
     });
 
     check("DisplayIdentityMapper：CanSwapBindings & SwapBindings & ResolveMonitorAtDisplay", [] {
@@ -460,6 +521,54 @@ int main()
 
         // 非法空 Token 且无 ADB -> 锁定
         Expect(!ScreenIpBinding::IsBluetoothCardUnlocked(false, true, "A3F91C02", ""), "空 Token 无效且无 ADB 时应锁定");
+    });
+
+    check("ScreenIpBinding：普通非智能外接屏拦截与离线无线配置 IP 保留保护", [] {
+        auto smart27u = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, true, 3840, 2160, 160, 0, { 0, 0, 3840, 2160 });
+        auto ordinary2k = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B2#5&2222&0&UID256#{e6f07b5f}", L"\\\\.\\DISPLAY2", L"Redmi 2K",
+            false, false, 2560, 1440, 144, 0, { 3840, 0, 6400, 1440 });
+
+        // 场景 1：仅连接普通外接屏 + 存在一台物理断开但无线在线的已保存配置（192.168.1.50:5555）
+        ScreenIpBinding::BindableProfile wirelessSaved;
+        wirelessSaved.id = "mon-wireless";
+        wirelessSaved.name = L"客厅 27U";
+        wirelessSaved.linkedDisplayKey = L"\\\\?\\DISPLAY#XMI27B3#5&9999&0&UID4352#{e6f07b5f}";
+        wirelessSaved.adbEnabled = true;
+        wirelessSaved.adbAddress = "192.168.1.50:5555";
+
+        auto r = ScreenIpBinding::ReconcileDiscoveredIps(
+            { "192.168.1.50", "192.168.1.60", "192.168.1.70" },
+            { ordinary2k },
+            { wirelessSaved },
+            {},
+            {},
+            nullptr,
+            { "192.168.1.70:5555" });
+        ExpectEqual(r.profiles.size(), size_t(1), "普通屏绝不自动创建新配置");
+        ExpectEqual(r.unassignedIps.size(), size_t(1), "仅未归属的 .60 进待分配池；无线已保存的 .50 与 reservedIps 的 .70 均不得进入待分配池");
+        ExpectEqual(r.unassignedIps[0], std::string("192.168.1.60:5555"));
+
+        // 场景 2：BindIpToScreen / MoveOrSwapScreenBinding / UnbindScreenIp 对普通外接屏一律安全忽略
+        auto bindOrd = ScreenIpBinding::BindIpToScreen(
+            ordinary2k.stableKey, "192.168.1.60", { smart27u, ordinary2k }, {}, { "192.168.1.60:5555" });
+        Expect(!bindOrd.changed, "拖入普通外接屏必须忽略");
+
+        ScreenIpBinding::BindableProfile boundSmart;
+        boundSmart.id = "mon-smart";
+        boundSmart.linkedDisplayKey = smart27u.stableKey;
+        boundSmart.adbEnabled = true;
+        boundSmart.adbAddress = "192.168.1.10:5555";
+
+        auto swapOrd = ScreenIpBinding::MoveOrSwapScreenBinding(
+            smart27u.stableKey, ordinary2k.stableKey, { smart27u, ordinary2k }, { boundSmart });
+        Expect(!swapOrd.changed, "向普通外接屏迁移/互换必须忽略");
+
+        auto unbindOrd = ScreenIpBinding::UnbindScreenIp(
+            ordinary2k.stableKey, { smart27u, ordinary2k }, { boundSmart });
+        Expect(!unbindOrd.state.changed, "普通外接屏解绑必须忽略");
     });
 
     check("非 Windows 平台空桩可安全调用且零崩溃", [] {

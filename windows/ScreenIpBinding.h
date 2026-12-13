@@ -105,7 +105,7 @@ namespace ScreenIpBinding
             if (screenKey.empty()) return nullptr;
             for (auto const& d : displays)
             {
-                if (!d.isBuiltin && d.stableKey == screenKey)
+                if (d.IsConfigurableSmartMonitor() && d.stableKey == screenKey)
                 {
                     return &d;
                 }
@@ -222,17 +222,19 @@ namespace ScreenIpBinding
         return adbConnected || profile.HasValidBle() || profile.HasPairedBleCredentials();
     }
 
-    // 将扫描发现的 IP 与物理外接屏及现有配置对账：
-    // - 已绑定到配置的 IP 保持在对应屏幕上；
-    // - 未分配的新 IP（且未被用户显式解绑）按空闲外接屏自动关联（开启 adbEnabled = true）；
-    // - 超出空闲外接屏数量或曾被用户显式解绑的 IP 归入 unassignedIps 待分配池。
+    // 将扫描发现的 IP 与物理智能外接屏及现有配置对账：
+    // - 已绑定到任意现有配置（含离线/无线在线配置）或位于 reservedIps 的 IP 绝不丢入待分配池；
+    // - 普通非智能外接屏（!isSmartMonitor）与内置屏一律排除在可分配槽位之外；
+    // - 未分配的新 IP（且未被用户显式解绑）按空闲智能外接屏自动关联（开启 adbEnabled = true）；
+    // - 超出空闲智能外接屏数量或曾被用户显式解绑的 IP 归入 unassignedIps 待分配池。
     inline ReconcileResult ReconcileDiscoveredIps(
         std::vector<std::string> const& discoveredIps,
         std::vector<SystemDisplay::DisplayInfo> const& displays,
         std::vector<BindableProfile> const& existingProfiles,
         std::vector<std::string> const& existingUnassignedIps = {},
         std::unordered_set<std::string> const& explicitlyUnboundIps = {},
-        std::function<std::string()> idGenerator = nullptr)
+        std::function<std::string()> idGenerator = nullptr,
+        std::unordered_set<std::string> const& reservedIps = {})
     {
         std::vector<BindableProfile> nextProfiles = existingProfiles;
         std::unordered_set<std::string> assignedIps;
@@ -242,6 +244,11 @@ namespace ScreenIpBinding
             {
                 assignedIps.insert(*normalized);
             }
+        }
+        for (auto const& raw : reservedIps)
+        {
+            std::string norm = Detail::NormalizeOrTrimIp(raw);
+            if (!norm.empty()) assignedIps.insert(std::move(norm));
         }
 
         std::unordered_set<std::string> normalizedUnbound;
@@ -280,7 +287,7 @@ namespace ScreenIpBinding
         std::vector<SystemDisplay::DisplayInfo const*> externalDisplays;
         for (auto const& d : displays)
         {
-            if (!d.isBuiltin && !d.stableKey.empty())
+            if (d.IsConfigurableSmartMonitor())
             {
                 externalDisplays.push_back(&d);
             }

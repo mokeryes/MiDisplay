@@ -41,6 +41,9 @@ namespace Config
 
     std::string GenerateId();
 
+    // 本机持久 8 位大写十六进制主机 ID（用于多主机端口 OS 租约同步，持久化于 HKCU\Software\Wuhan\MiDisplay\HostId）
+    std::string HostId();
+
     std::vector<MonitorProfile> LoadMonitors();
     bool SaveMonitors(std::vector<MonitorProfile> const& monitors);
 

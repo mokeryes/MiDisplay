@@ -7,8 +7,10 @@
 #include <limits>
 #include <commctrl.h>
 #include <microsoft.ui.xaml.window.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Windows.System.h>
 
+#include "BleProtocol.h"
 #include "Device.h"
 #include "Log.h"
 
@@ -23,6 +25,9 @@ using winrt::Windows::UI::Text::FontWeights;
 
 namespace
 {
+    // 严禁 using namespace winrt::Microsoft::UI::Xaml::Shapes（避免与 wingdi.h 的 Rectangle / Ellipse 冲突）
+    using XamlPath = winrt::Microsoft::UI::Xaml::Shapes::Path;
+
     constexpr double kPanelWidthDip = 376.0;
     constexpr double kDefaultMaxHeightDip = 760.0;
     constexpr double kPanelMarginDip = 8.0;
@@ -58,6 +63,68 @@ namespace
         line.HorizontalAlignment(HorizontalAlignment::Stretch);
         line.Background(Ui::Brush(p.Hairline));
         return line;
+    }
+
+    // 2×2 单色精密 Windows 四格徽标（13×13 DIP，每格约 5.75×5.75 DIP + 1.5 DIP 间距，全 DPI 像素级锐利）
+    Grid CreateWindowsLogoGrid(std::array<Border, 4>& panesOut)
+    {
+        Grid grid;
+        grid.Width(13.0);
+        grid.Height(13.0);
+        grid.ColumnSpacing(1.5);
+        grid.RowSpacing(1.5);
+        grid.HorizontalAlignment(HorizontalAlignment::Center);
+        grid.VerticalAlignment(VerticalAlignment::Center);
+        grid.IsHitTestVisible(false);
+        AddColumn(grid, GridUnitType::Star, 1.0);
+        AddColumn(grid, GridUnitType::Star, 1.0);
+        AddRow(grid, GridUnitType::Star, 1.0);
+        AddRow(grid, GridUnitType::Star, 1.0);
+
+        for (size_t i = 0; i < 4; ++i)
+        {
+            Border pane;
+            pane.CornerRadius(LiquidGlass::UniformRadius(0.5));
+            pane.HorizontalAlignment(HorizontalAlignment::Stretch);
+            pane.VerticalAlignment(VerticalAlignment::Stretch);
+            pane.IsHitTestVisible(false);
+            Grid::SetRow(pane, static_cast<int>(i / 2));
+            Grid::SetColumn(pane, static_cast<int>(i % 2));
+            grid.Children().Append(pane);
+            panesOut[i] = pane;
+        }
+        return grid;
+    }
+
+    // 单色矢量 Apple 轮廓徽标（13×13 DIP，经 XamlReader 安全加载并严格 try/catch 兜底）
+    XamlPath CreateAppleLogoPath()
+    {
+        try
+        {
+            static constexpr wchar_t kApplePathXaml[] =
+                L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                L"Width=\"13\" Height=\"13\" Stretch=\"Uniform\" "
+                L"Data=\"M 18.71,19.5 c -0.83,1.24 -1.71,2.45 -3.05,2.47 -1.34,0.03 -1.77,-0.79 -3.29,-0.79 "
+                L"-1.53,0 -2,0.77 -3.27,0.82 -1.31,0.05 -2.3,-1.32 -3.14,-2.53 "
+                L"C 4.25,17 2.94,12.45 4.7,9.39 c 0.87,-1.52 2.43,-2.48 4.12,-2.51 "
+                L"1.28,-0.02 2.5,0.87 3.29,0.87 0.78,0 2.26,-1.07 3.81,-0.91 "
+                L"0.65,0.03 2.47,0.26 3.64,1.98 -0.09,0.06 -2.17,1.28 -2.15,3.81 "
+                L"0.03,3.02 2.65,4.03 2.68,4.04 -0.03,0.07 -0.42,1.44 -1.38,2.83 z "
+                L"M 13,3.5 c 0.73,-0.83 1.94,-1.46 2.94,-1.5 0.13,1.17 -0.34,2.35 -1.04,3.19 "
+                L"-0.69,0.85 -1.83,1.51 -2.95,1.42 -0.15,-1.15 0.41,-2.35 1.05,-3.11 z\" />";
+            auto loaded = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kApplePathXaml);
+            if (auto path = loaded.try_as<XamlPath>())
+            {
+                path.HorizontalAlignment(HorizontalAlignment::Center);
+                path.VerticalAlignment(VerticalAlignment::Center);
+                path.IsHitTestVisible(false);
+                return path;
+            }
+        }
+        catch (...)
+        {
+        }
+        return nullptr;
     }
 
     bool IsSuccessRepairMessage(std::wstring const& msg)
@@ -611,14 +678,39 @@ UIElement MainWindow::BuildSourceCard()
         Grid::SetColumn(tile.label, 1);
         row.Children().Append(tile.label);
 
+        StackPanel trailing;
+        trailing.Orientation(Orientation::Horizontal);
+        trailing.Spacing(5.0);
+        trailing.VerticalAlignment(VerticalAlignment::Center);
+
+        tile.osEmblemHost = Grid();
+        tile.osEmblemHost.Width(13.0);
+        tile.osEmblemHost.Height(13.0);
+        tile.osEmblemHost.VerticalAlignment(VerticalAlignment::Center);
+        tile.osEmblemHost.Visibility(Visibility::Collapsed);
+
+        tile.winLogoGrid = CreateWindowsLogoGrid(tile.winLogoPanes);
+        tile.winLogoGrid.Visibility(Visibility::Collapsed);
+        tile.osEmblemHost.Children().Append(tile.winLogoGrid);
+
+        tile.appleLogoPath = CreateAppleLogoPath();
+        if (tile.appleLogoPath)
+        {
+            tile.appleLogoPath.Visibility(Visibility::Collapsed);
+            tile.osEmblemHost.Children().Append(tile.appleLogoPath);
+        }
+        trailing.Children().Append(tile.osEmblemHost);
+
         tile.check = FontIcon();
         tile.check.FontFamily(LiquidGlass::IconFontFamily());
         tile.check.Glyph(L"\uE73E");
         tile.check.FontSize(11.5);
         tile.check.VerticalAlignment(VerticalAlignment::Center);
         tile.check.Visibility(Visibility::Collapsed);
-        Grid::SetColumn(tile.check, 2);
-        row.Children().Append(tile.check);
+        trailing.Children().Append(tile.check);
+
+        Grid::SetColumn(trailing, 2);
+        row.Children().Append(trailing);
 
         tile.root.Child(row);
         Automation::AutomationProperties::SetName(tile.root, hstring(std::wstring(L"信号源 ") + item.name));
@@ -1717,8 +1809,9 @@ void MainWindow::UpdateSourceTiles()
     bool canSwitch = m_state.online || (m_state.monitorCount >= 2 && m_state.syncInputSwitch && HasAnyOnlineMonitor());
     int currentSource = m_state.source;
 
-    for (auto& tile : m_sourceTiles)
+    for (size_t i = 0; i < m_sourceTiles.size(); ++i)
     {
+        auto& tile = m_sourceTiles[i];
         tile.enabled = canSwitch;
         tile.selected = m_state.online && (currentSource == tile.id);
 
@@ -1745,6 +1838,42 @@ void MainWindow::UpdateSourceTiles()
             tile.label.Foreground(fg);
             tile.label.FontWeight(FontWeights::SemiBold());
             tile.check.Visibility(Visibility::Collapsed);
+        }
+
+        // 单色矢量主机 OS 徽标（仅在端口已知归属 macOS / Windows 时显示，严禁彩色/蓝色）
+        auto hostOs = (m_state.online && i < std::size(m_state.portHostOs))
+            ? static_cast<BleProtocol::ConnectedHostOS>(m_state.portHostOs[i])
+            : BleProtocol::ConnectedHostOS::None;
+        auto emblemBrush = Ui::Brush(tile.selected ? m_palette.InkCapsuleText : m_palette.Titanium);
+
+        if (tile.osEmblemHost)
+        {
+            if (hostOs == BleProtocol::ConnectedHostOS::Win && tile.winLogoGrid)
+            {
+                tile.osEmblemHost.Visibility(Visibility::Visible);
+                tile.winLogoGrid.Visibility(Visibility::Visible);
+                for (auto& pane : tile.winLogoPanes)
+                {
+                    if (pane) pane.Background(emblemBrush);
+                }
+                if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
+                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · Windows"));
+            }
+            else if (hostOs == BleProtocol::ConnectedHostOS::Mac && tile.appleLogoPath)
+            {
+                tile.osEmblemHost.Visibility(Visibility::Visible);
+                if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
+                tile.appleLogoPath.Fill(emblemBrush);
+                tile.appleLogoPath.Visibility(Visibility::Visible);
+                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · macOS"));
+            }
+            else
+            {
+                tile.osEmblemHost.Visibility(Visibility::Collapsed);
+                if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
+                if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
+                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name));
+            }
         }
     }
 }
@@ -1980,7 +2109,8 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
             slot.subtitle,
             slot.boundMonitorName,
             slot.isBuiltin,
-            slot.isPortrait
+            slot.isPortrait,
+            slot.isSmartMonitor
         });
     }
 

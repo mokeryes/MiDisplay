@@ -22,6 +22,7 @@ namespace
     constexpr wchar_t kShowPictureControlsValue[] = L"ShowPictureControlsInPanel";
     constexpr wchar_t kShowDisplayCardValue[] = L"ShowDisplayCardInPanel";
     constexpr wchar_t kDebugLoggingValue[] = L"DebugLogging";
+    constexpr wchar_t kHostIdValue[] = L"HostId";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -245,6 +246,40 @@ std::string Config::GenerateId()
         out.push_back(kHex[bytes[i] & 0x0F]);
     }
     return out;
+}
+
+std::string Config::HostId()
+{
+    static std::mutex mutex;
+    static std::string cached;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!cached.empty())
+    {
+        return cached;
+    }
+
+    if (auto stored = ReadRegistryString(kHostIdValue))
+    {
+        auto utf8 = Util::WideToUtf8(*stored);
+        if (auto norm = BleProtocol::NormalizeDeviceId(utf8))
+        {
+            cached = *norm;
+            return cached;
+        }
+    }
+
+    std::random_device rd;
+    uint32_t word = rd();
+    static constexpr char kUpperHex[] = "0123456789ABCDEF";
+    std::string generated;
+    generated.reserve(8);
+    for (int shift = 28; shift >= 0; shift -= 4)
+    {
+        generated.push_back(kUpperHex[(word >> shift) & 0xF]);
+    }
+    WriteRegistryString(kHostIdValue, Util::Utf8ToWide(generated));
+    cached = std::move(generated);
+    return cached;
 }
 
 std::vector<Config::MonitorProfile> Config::LoadMonitors()

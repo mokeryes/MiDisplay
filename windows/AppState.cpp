@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
 
 namespace
@@ -42,6 +43,17 @@ namespace
         dest[copyLen] = L'\0';
     }
 
+    void CopyAsciiTruncated(char* dest, size_t destCount, std::string const& src) noexcept
+    {
+        if (!dest || destCount == 0) return;
+        size_t copyLen = std::min(destCount - 1, src.size());
+        if (copyLen > 0)
+        {
+            std::memcpy(dest, src.data(), copyLen);
+        }
+        dest[copyLen] = '\0';
+    }
+
     constexpr auto kBacklightWriteDebounce = std::chrono::milliseconds(250);
 
     RECT ToRect(SystemDisplay::Rect const& rect) noexcept
@@ -68,6 +80,7 @@ namespace
 
 AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
 {
+    m_hostId = Config::HostId();
     m_hotkeyConfig = Config::LoadHotkeys();
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
@@ -121,6 +134,18 @@ bool AppState::Online() const
 {
     auto const* entry = ActiveEntry();
     return entry && entry->selection.IsOnline();
+}
+
+bool AppState::IsMonitorOnline(std::string const& monitorId) const
+{
+    for (auto const& item : m_monitors)
+    {
+        if (item->profile.id == monitorId)
+        {
+            return item->selection.IsOnline();
+        }
+    }
+    return false;
 }
 
 bool AppState::AdbMissing() const
@@ -318,6 +343,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         slot.isBuiltin = display.isBuiltin;
         slot.isPrimary = display.isPrimary;
         slot.isPortrait = display.IsPortrait();
+        slot.isSmartMonitor = display.isSmartMonitor;
     }
 
     snap.hudMode = m_hud.mode;
@@ -336,11 +362,16 @@ TrayProtocol::Snapshot AppState::Snapshot() const
 
     for (int i = 0; i < count; ++i)
     {
+        auto const& mon = m_monitors[static_cast<size_t>(i)];
+        CopyAsciiTruncated(
+            snap.monitors[i].id,
+            std::size(snap.monitors[i].id),
+            mon->profile.id);
         CopyWideTruncated(
             snap.monitors[i].name,
             std::size(snap.monitors[i].name),
-            EntryName(*m_monitors[static_cast<size_t>(i)]));
-        snap.monitors[i].online = m_monitors[static_cast<size_t>(i)]->selection.IsOnline();
+            EntryName(*mon));
+        snap.monitors[i].online = mon->selection.IsOnline();
     }
 
     if (auto const* entry = ActiveEntry())
@@ -388,6 +419,14 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             snap.pictureSummary,
             std::size(snap.pictureSummary),
             Util::Utf8ToWide(BleProtocol::PictureSummary(mode, entry->isHdr, dimming)));
+
+        for (size_t i = 0; i < kSourceCount && i < std::size(snap.portHostOs); ++i)
+        {
+            auto it = entry->portHosts.find(kSourceItems[i].id);
+            snap.portHostOs[i] = (it != entry->portHosts.end())
+                ? static_cast<int>(it->second)
+                : static_cast<int>(BleProtocol::ConnectedHostOS::None);
+        }
     }
     else
     {
@@ -597,6 +636,11 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
     entry->volumeHoldUntil = {};
     entry->backlightHoldUntil = {};
     entry->lastAdbProbeAt = {};
+    entry->lockedLocalPort.reset();
+    entry->publishedPortHostLease = false;
+    entry->blePortHostUnsupported = false;
+    entry->portHosts.clear();
+    entry->pluggedPorts.reset();
 
     entry->bleHealth = BleProtocol::TransportHealth{ entry->profile.HasValidBle(), false, std::nullopt, {} };
     entry->adbHealth = BleProtocol::TransportHealth{ entry->profile.HasValidAdb(), false, std::nullopt, {} };
@@ -697,6 +741,7 @@ void AppState::HandleBleStatus(std::string const& monitorId, BleStatus status, s
     entry->bleHealth.online = (status == BleStatus::Ready);
     if (status == BleStatus::Ready)
     {
+        entry->blePortHostUnsupported = false;
         if (latencyMs)
         {
             entry->bleHealth.latencyMs = latencyMs;
@@ -744,19 +789,53 @@ void AppState::HandleBleIdentify(
 
 void AppState::HandleBleState(std::string const& monitorId, BleProtocol::Response const& response)
 {
-    auto* entry = FindEntry(monitorId);
-    if (!entry)
+    std::shared_ptr<MonitorEntry> sharedEntry;
+    for (auto const& item : m_monitors)
+    {
+        if (item->profile.id == monitorId)
+        {
+            sharedEntry = item;
+            break;
+        }
+    }
+    if (!sharedEntry)
     {
         return;
     }
-    ApplyBleResponseToEntry(*entry, response);
+    ApplyBleResponseToEntry(*sharedEntry, response);
     Notify();
+
+    if (response.cmd == BleProtocol::CommandName::State && response.ok)
+    {
+        // 旧版 BLE APK 的 STATE 不含 ports 字段：即便本机未物理连线（无线只读，action == None），
+        // 也应标记 blePortHostUnsupported 并回退 SyncPortHostViaAdb 读取远端主机接口状态（与 macOS 一致）
+        bool legacyWithoutPorts = !response.portHosts.has_value();
+        sharedEntry->blePortHostUnsupported = legacyWithoutPorts;
+        if (legacyWithoutPorts && sharedEntry->profile.HasValidAdb())
+        {
+            TryBackgroundUpgradeMonitorApk(sharedEntry);
+        }
+        ReconcilePortHostForEntry(sharedEntry, legacyWithoutPorts);
+    }
 }
 
 void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Response const& response)
 {
     auto now = std::chrono::steady_clock::now();
     bool isActive = (ActiveEntry() == &entry);
+
+    if (response.pluggedPorts.has_value())
+    {
+        entry.pluggedPorts = *response.pluggedPorts;
+    }
+    if (response.portHosts.has_value())
+    {
+        entry.portHosts = PortHostSync::FilterPortHostsByPlugged(*response.portHosts, entry.pluggedPorts);
+    }
+    else if (response.pluggedPorts.has_value() && !entry.portHosts.empty())
+    {
+        entry.portHosts = PortHostSync::FilterPortHostsByPlugged(entry.portHosts, entry.pluggedPorts);
+    }
 
     if (response.source)
     {
@@ -873,17 +952,23 @@ void AppState::Refresh(bool fromTimer)
             if (fromTimer && entry->selection.primary == BleProtocol::TransportKind::Bluetooth)
             {
                 // 蓝牙当前为主通道且健康在线时，降低后台 ADB 探测至 60s 一次轻量测速，避免每 10s 拉起多个子进程
-                if (entry->lastAdbProbeAt != std::chrono::steady_clock::time_point{} &&
-                    (now - entry->lastAdbProbeAt) < kStandbyAdbProbeInterval)
+                if (entry->lastAdbProbeAt == std::chrono::steady_clock::time_point{} ||
+                    (now - entry->lastAdbProbeAt) >= kStandbyAdbProbeInterval)
                 {
-                    continue;
+                    ProbeAdbForEntry(entry, false);
                 }
-                ProbeAdbForEntry(entry, false);
             }
             else
             {
                 ProbeAdbForEntry(entry, entry->selection.primary != BleProtocol::TransportKind::Bluetooth || !fromTimer);
             }
+        }
+
+        // 周期刷新（10s < 45s TTL）与手动刷新：续约本机端口 OS 租约并同步远端主机（Mac/Win）端口徽标
+        if (entry->selection.IsOnline() || entry->publishedPortHostLease || entry->lockedLocalPort.has_value())
+        {
+            bool queryWhenIdle = fromTimer || entry->blePortHostUnsupported || !entry->bleHealth.online;
+            ReconcilePortHostForEntry(entry, queryWhenIdle);
         }
     }
 }
@@ -1024,6 +1109,10 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                         {
                             entry->localDimming = static_cast<int>(*dimming);
                         }
+                        if (!entry->bleHealth.online || entry->blePortHostUnsupported)
+                        {
+                            self->ReconcilePortHostForEntry(entry, true);
+                        }
                     }
                 }
 
@@ -1139,6 +1228,7 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                         {
                             entry->bleError.clear();
                             entry->currentSource = value.source.value_or(sourceId);
+                            self->SchedulePostSwitchPortHostReconcile(entry);
                         }
                         else
                         {
@@ -1203,6 +1293,7 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                     entry->adbHealth.latencyMs = probe.latencyMs;
                     entry->currentSource = parsed.value_or(sourceId);
                     self->RecomputeRouting(*entry);
+                    self->SchedulePostSwitchPortHostReconcile(entry);
                     self->Notify();
                 });
             }
@@ -2222,6 +2313,7 @@ void AppState::ApplyDisplayMapping()
         entry->physicalBounds = RECT{};
         entry->isPortrait = false;
         entry->screenIndex = 0;
+        entry->physicalTransportFamily = SystemDisplay::DisplayTransportFamily::Unknown;
 
         auto bound = m_displayMapping.displayKeyByMonitorId.find(entry->profile.id);
         if (bound != m_displayMapping.displayKeyByMonitorId.end())
@@ -2237,6 +2329,7 @@ void AppState::ApplyDisplayMapping()
                 entry->physicalBounds = ToRect(display.bounds);
                 entry->isPortrait = display.IsPortrait();
                 entry->screenIndex = static_cast<int>(i) + 1;
+                entry->physicalTransportFamily = display.transportFamily;
                 break;
             }
         }
@@ -2271,8 +2364,32 @@ void AppState::RefreshPhysicalDisplays()
         MiDisplay::AppLogger::Shared().Info(
             "Display topology changed: " + std::to_string(m_displays.size()) + " active display(s)",
             MiDisplay::LogCategory::Topology);
+        if (m_initialized)
+        {
+            ReconcileAllPortHosts(false);
+        }
         Notify();
     }
+}
+
+std::wstring AppState::ResolveLiveGdiDeviceName(MonitorEntry const& entry) const
+{
+    auto liveDisplays = SystemDisplay::EnumerateActiveDisplays();
+    auto const& displays = liveDisplays.empty() ? m_displays : liveDisplays;
+    if (displays.empty()) return {};
+
+    auto liveMapping = SystemDisplay::DisplayIdentityMapper::Resolve(displays, BuildIdentityEntries());
+    auto it = liveMapping.displayKeyByMonitorId.find(entry.profile.id);
+    if (it == liveMapping.displayKeyByMonitorId.end()) return {};
+
+    for (auto const& d : displays)
+    {
+        if (d.IsConfigurableSmartMonitor() && d.stableKey == it->second)
+        {
+            return d.gdiDeviceName;
+        }
+    }
+    return {};
 }
 
 bool AppState::CanSwapDisplayBindings() const
@@ -2388,25 +2505,47 @@ AppState::RoutedTarget AppState::ResolveTargetMonitor(Hotkeys::ControlTargetConf
             break;
         }
         result.display = display;
-        if (display->isBuiltin)
+        if (!display->IsConfigurableSmartMonitor())
         {
-            // 鼠标停在笔记本内置屏：不误调外接屏，音量键临时放行给系统
+            // 鼠标停在笔记本内置屏或普通非智能外接屏（如 XMI27B2）：绝不误调，放行给系统
             result.passThrough = true;
             break;
         }
-        auto bound = m_displayMapping.monitorIdByDisplayKey.find(display->stableKey);
-        if (bound != m_displayMapping.monitorIdByDisplayKey.end())
+
+        // 实时光标路径使用即时 DisplayIdentityMapper::Resolve，避免热插拔窗口期沿用陈旧绑定
+        std::optional<std::string> resolvedMonitorId;
+        if (liveCursor)
+        {
+            auto liveDisplays = SystemDisplay::EnumerateActiveDisplays();
+            auto const& displaysToUse = liveDisplays.empty() ? m_displays : liveDisplays;
+            auto liveMapping = SystemDisplay::DisplayIdentityMapper::Resolve(displaysToUse, BuildIdentityEntries());
+            auto bound = liveMapping.monitorIdByDisplayKey.find(display->stableKey);
+            if (bound != liveMapping.monitorIdByDisplayKey.end())
+            {
+                resolvedMonitorId = bound->second;
+            }
+        }
+        else
+        {
+            auto bound = m_displayMapping.monitorIdByDisplayKey.find(display->stableKey);
+            if (bound != m_displayMapping.monitorIdByDisplayKey.end())
+            {
+                resolvedMonitorId = bound->second;
+            }
+        }
+
+        if (resolvedMonitorId)
         {
             for (auto const& entry : m_monitors)
             {
-                if (entry->profile.id == bound->second)
+                if (entry->profile.id == *resolvedMonitorId)
                 {
                     result.entries.push_back(entry);
                     break;
                 }
             }
         }
-        if (result.entries.empty()) result.passThrough = true; // 未绑定任何显示器配置的外接屏
+        if (result.entries.empty()) result.passThrough = true; // 未绑定任何显示器配置的智能外接屏
         break;
     }
     }
@@ -2718,15 +2857,386 @@ void AppState::ApplyScreenOffAction(
         return;
 
     case ScreenOffActionKind::EnterScreenOff:
+    {
         SyncScreenOffFlag(*entry);
         SetBacklightForEntry(entry, 0, true, {});
-        if (!entry->gdiDeviceName.empty())
+        // 使用实时 DisplayIdentityMapper::Resolve 解析目标 GDI 设备，防止未物理插线的无线显示器误熄屏普通外接屏
+        std::wstring liveGdi = ResolveLiveGdiDeviceName(*entry);
+        if (!liveGdi.empty())
         {
-            SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
+            entry->gdiDeviceName = liveGdi;
+            SystemDisplay::GammaBlanker::Instance().Blank(liveGdi);
         }
         MiDisplay::AppLogger::Shared().Info("Soft screen-off entered", MiDisplay::LogCategory::DisplayPower);
         PublishHoldHud(entry, 0, 0.0, display);
         return;
+    }
+    }
+}
+
+// MARK: - 端口-主机 OS 租约同步（Choice B 粘性归属）
+
+void AppState::ReconcileAllPortHosts(bool queryWhenIdle)
+{
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->selection.IsOnline() || entry->publishedPortHostLease || entry->lockedLocalPort.has_value())
+        {
+            ReconcilePortHostForEntry(entry, queryWhenIdle);
+        }
+    }
+}
+
+void AppState::SchedulePostSwitchPortHostReconcile(std::shared_ptr<MonitorEntry> const& entry)
+{
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    uint64_t generation = entry->connectionGeneration;
+    try
+    {
+        std::thread([weakSelf, entry, generation, dispatch] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            dispatch([weakSelf, entry, generation] {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation) return;
+                self->ReconcilePortHostForEntry(entry, true);
+                if (entry->bleHealth.online && self->m_bleManager)
+                {
+                    self->RequestBleState(entry);
+                }
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+    }
+}
+
+void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& entry, bool queryWhenIdle)
+{
+    if (!entry || m_hostId.empty()) return;
+
+    PortHostSync::PortHostAttributionEngine::Input input;
+    input.localOs = BleProtocol::ConnectedHostOS::Win;
+    input.localHostId = m_hostId;
+    if (entry->hasPhysicalDisplay)
+    {
+        input.localPhysicalLink = entry->physicalTransportFamily;
+    }
+    input.currentSource = entry->currentSource;
+    input.pluggedPorts = entry->pluggedPorts;
+    input.reportedPortHosts = entry->portHosts;
+    input.previousLockedLocalPort = entry->lockedLocalPort;
+    input.previouslyPublishedLease = entry->publishedPortHostLease;
+
+    auto decision = PortHostSync::PortHostAttributionEngine::Evaluate(input);
+    entry->lockedLocalPort = decision.lockedLocalPort;
+    if (decision.displayPortHosts != entry->portHosts)
+    {
+        entry->portHosts = decision.displayPortHosts;
+        Notify();
+    }
+
+    using ActionKind = PortHostSync::PortHostAttributionEngine::ActionKind;
+
+    if (entry->bleHealth.online && m_bleManager && !entry->blePortHostUnsupported)
+    {
+        uint64_t generation = entry->connectionGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+
+        if (decision.action == ActionKind::Claim)
+        {
+            if (decision.clearPreviousPort.has_value())
+            {
+                m_bleManager->Send(
+                    entry->profile.id,
+                    BleProtocol::Command::PortHostClear(*decision.clearPreviousPort, m_hostId),
+                    {});
+            }
+            m_bleManager->Send(
+                entry->profile.id,
+                BleProtocol::Command::PortHostClaim(decision.actionSource, "win", m_hostId),
+                [weakSelf, entry, generation, dispatch](
+                    std::optional<BleProtocol::Response> const& resp,
+                    std::optional<int>) {
+                    dispatch([weakSelf, entry, generation, resp] {
+                        auto self = weakSelf.lock();
+                        if (!self || entry->connectionGeneration != generation) return;
+                        if (resp && resp->ok)
+                        {
+                            entry->publishedPortHostLease = true;
+                            bool changed = false;
+                            if (resp->pluggedPorts.has_value())
+                            {
+                                entry->pluggedPorts = *resp->pluggedPorts;
+                            }
+                            if (resp->portHosts.has_value())
+                            {
+                                auto filtered = PortHostSync::FilterPortHostsByPlugged(*resp->portHosts, entry->pluggedPorts);
+                                if (filtered != entry->portHosts)
+                                {
+                                    entry->portHosts = std::move(filtered);
+                                    changed = true;
+                                }
+                            }
+                            if (changed) self->Notify();
+                            return;
+                        }
+                        if (resp && BleProtocol::IsUnknownCommandError(resp->err))
+                        {
+                            entry->blePortHostUnsupported = true;
+                            if (entry->profile.HasValidAdb())
+                            {
+                                self->SyncPortHostViaAdb(entry);
+                                self->TryBackgroundUpgradeMonitorApk(entry);
+                            }
+                        }
+                        else if (!resp && entry->adbHealth.online)
+                        {
+                            self->SyncPortHostViaAdb(entry);
+                        }
+                    });
+                });
+        }
+        else if (decision.action == ActionKind::Clear)
+        {
+            m_bleManager->Send(
+                entry->profile.id,
+                BleProtocol::Command::PortHostClear(decision.actionSource, m_hostId),
+                [weakSelf, entry, generation, dispatch](
+                    std::optional<BleProtocol::Response> const& resp,
+                    std::optional<int>) {
+                    dispatch([weakSelf, entry, generation, resp] {
+                        auto self = weakSelf.lock();
+                        if (!self || entry->connectionGeneration != generation) return;
+                        if (resp && resp->ok)
+                        {
+                            entry->publishedPortHostLease = false;
+                            bool changed = false;
+                            if (resp->pluggedPorts.has_value())
+                            {
+                                entry->pluggedPorts = *resp->pluggedPorts;
+                            }
+                            if (resp->portHosts.has_value())
+                            {
+                                auto filtered = PortHostSync::FilterPortHostsByPlugged(*resp->portHosts, entry->pluggedPorts);
+                                if (filtered != entry->portHosts)
+                                {
+                                    entry->portHosts = std::move(filtered);
+                                    changed = true;
+                                }
+                            }
+                            if (changed) self->Notify();
+                            return;
+                        }
+                        if (resp && BleProtocol::IsUnknownCommandError(resp->err))
+                        {
+                            entry->blePortHostUnsupported = true;
+                            if (entry->profile.HasValidAdb())
+                            {
+                                self->SyncPortHostViaAdb(entry);
+                                self->TryBackgroundUpgradeMonitorApk(entry);
+                            }
+                        }
+                        else if (!resp && entry->adbHealth.online)
+                        {
+                            self->SyncPortHostViaAdb(entry);
+                        }
+                    });
+                });
+        }
+        else if (queryWhenIdle)
+        {
+            RequestBleState(entry);
+        }
+        return;
+    }
+
+    if (entry->profile.HasValidAdb() && (entry->adbHealth.online || entry->blePortHostUnsupported))
+    {
+        if (decision.action != ActionKind::None || queryWhenIdle)
+        {
+            SyncPortHostViaAdb(entry);
+        }
+    }
+}
+
+void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
+{
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    if (!addressOpt || !entry->profile.HasValidAdb()) return;
+    if (entry->portHostAdbSyncing.exchange(true)) return;
+
+    std::wstring address = *addressOpt;
+    uint64_t generation = entry->connectionGeneration;
+    std::string hostId = m_hostId;
+    std::optional<SystemDisplay::DisplayTransportFamily> localLink = entry->hasPhysicalDisplay
+        ? std::optional<SystemDisplay::DisplayTransportFamily>(entry->physicalTransportFamily)
+        : std::nullopt;
+    std::optional<int> currentSource = entry->currentSource;
+    std::optional<int> prevLocked = entry->lockedLocalPort;
+    bool prevPublished = entry->publishedPortHostLease;
+    auto self = shared_from_this();
+
+    try
+    {
+        std::thread([self, entry, address, generation, hostId, localLink, currentSource, prevLocked, prevPublished] {
+            std::optional<int> nextLocked = prevLocked;
+            bool nextPublished = prevPublished;
+            std::optional<std::vector<int>> nextPlugged;
+            std::optional<std::unordered_map<int, BleProtocol::ConnectedHostOS>> nextPortHosts;
+
+            try
+            {
+                auto combinedWide = Adb::Shell(
+                    address,
+                    L"cat /proc/uptime; echo ___MIDISPLAY_SEP___; settings get global midisplay_port_hosts; echo ___MIDISPLAY_SEP___; dumpsys tv_input",
+                    4000);
+                if (combinedWide)
+                {
+                    std::string combined = Util::WideToUtf8(*combinedWide);
+                    static constexpr std::string_view kSep = "___MIDISPLAY_SEP___";
+                    auto p1 = combined.find(kSep);
+                    auto p2 = (p1 == std::string::npos) ? std::string::npos : combined.find(kSep, p1 + kSep.size());
+                    if (p1 != std::string::npos && p2 != std::string::npos)
+                    {
+                        std::string_view uptimeRaw(combined.data(), p1);
+                        std::string_view settingsRaw(combined.data() + p1 + kSep.size(), p2 - (p1 + kSep.size()));
+                        std::string_view dumpsysRaw(combined.data() + p2 + kSep.size(), combined.size() - (p2 + kSep.size()));
+
+                        if (auto nowUptime = PortHostSync::ParseUptimeSeconds(uptimeRaw))
+                        {
+                            auto existingLeases = PortHostSync::ParseSettingsGlobal(settingsRaw, *nowUptime);
+                            auto plugged = PortHostSync::ParseDumpsysTvInput(dumpsysRaw);
+                            nextPlugged = plugged;
+
+                            PortHostSync::PortHostAttributionEngine::Input input;
+                            input.localOs = BleProtocol::ConnectedHostOS::Win;
+                            input.localHostId = hostId;
+                            input.localPhysicalLink = localLink;
+                            input.currentSource = currentSource;
+                            input.pluggedPorts = plugged;
+                            input.existingLeases = existingLeases;
+                            input.previousLockedLocalPort = prevLocked;
+                            input.previouslyPublishedLease = prevPublished;
+
+                            auto decision = PortHostSync::PortHostAttributionEngine::Evaluate(input);
+                            nextLocked = decision.lockedLocalPort;
+
+                            std::vector<PortHostSync::PortHostLease> finalLeases = existingLeases;
+                            using ActionKind = PortHostSync::PortHostAttributionEngine::ActionKind;
+                            if (decision.action == ActionKind::Claim)
+                            {
+                                finalLeases = PortHostSync::ApplyClaimToLeases(
+                                    existingLeases,
+                                    decision.actionSource,
+                                    BleProtocol::ConnectedHostOS::Win,
+                                    hostId,
+                                    *nowUptime);
+                                std::string encoded = PortHostSync::SerializeSettingsGlobal(finalLeases);
+                                if (Adb::Shell(address, L"settings put global midisplay_port_hosts " + Util::Utf8ToWide(encoded), 3000))
+                                {
+                                    nextPublished = true;
+                                }
+                            }
+                            else if (decision.action == ActionKind::Clear)
+                            {
+                                finalLeases = PortHostSync::ApplyClearToLeases(
+                                    existingLeases,
+                                    decision.actionSource,
+                                    hostId,
+                                    *nowUptime);
+                                std::string encoded = PortHostSync::SerializeSettingsGlobal(finalLeases);
+                                if (Adb::Shell(address, L"settings put global midisplay_port_hosts " + Util::Utf8ToWide(encoded), 3000))
+                                {
+                                    nextPublished = false;
+                                }
+                            }
+
+                            nextPortHosts = PortHostSync::ToPortOsMap(finalLeases, plugged);
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+
+            self->Post([self, entry, generation, nextLocked, nextPublished, nextPlugged, nextPortHosts] {
+                entry->portHostAdbSyncing = false;
+                if (entry->connectionGeneration != generation) return;
+
+                entry->lockedLocalPort = nextLocked;
+                entry->publishedPortHostLease = nextPublished;
+                bool changed = false;
+                if (nextPlugged.has_value())
+                {
+                    entry->pluggedPorts = *nextPlugged;
+                }
+                if (nextPortHosts.has_value() && *nextPortHosts != entry->portHosts)
+                {
+                    entry->portHosts = *nextPortHosts;
+                    changed = true;
+                }
+                if (changed)
+                {
+                    self->Notify();
+                }
+            });
+        }).detach();
+    }
+    catch (...)
+    {
+        entry->portHostAdbSyncing = false;
+    }
+}
+
+void AppState::TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> const& entry)
+{
+    if (!entry || entry->apkUpgradeAttempted || !entry->profile.HasValidAdb()) return;
+    auto addressOpt = entry->profile.NormalizedAdbAddress();
+    auto apkPath = BleProvisioner::BundledApkPath();
+    if (!addressOpt || !apkPath) return;
+
+    entry->apkUpgradeAttempted = true;
+    std::wstring address = *addressOpt;
+    std::wstring apk = *apkPath;
+    uint64_t generation = entry->connectionGeneration;
+    auto self = shared_from_this();
+
+    try
+    {
+        std::thread([self, entry, address, apk, generation] {
+            bool upgraded = false;
+            try
+            {
+                if (auto res = Adb::Exec(address, { L"install", L"-r", apk }, 30000))
+                {
+                    if (res->exitCode == 0 && res->output.find(L"Success") != std::wstring::npos)
+                    {
+                        upgraded = true;
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+
+            if (upgraded)
+            {
+                self->Post([self, entry, generation] {
+                    if (entry->connectionGeneration != generation) return;
+                    entry->blePortHostUnsupported = false;
+                    MiDisplay::AppLogger::Shared().Info(
+                        "Monitor BLE APK upgraded in background for PORT_HOST support",
+                        MiDisplay::LogCategory::Ble);
+                });
+            }
+        }).detach();
+    }
+    catch (...)
+    {
     }
 }
 
@@ -2778,16 +3288,33 @@ void AppState::PrepareForShutdown()
     // 1. 无条件还原所有 Gamma 消隐，绝不把黑屏残留留给用户
     SystemDisplay::GammaBlanker::Instance().RestoreAll();
 
-    // 2. 本会话软熄屏的显示器：尽力恢复非零背光（记忆值与 10% 取较大者）
+    // 2. 本会话软熄屏的显示器：尽力恢复非零背光（记忆值与 10% 取较大者），同时尽力清理本机端口 OS 租约
     struct WakeJob
     {
         std::wstring address;
         int level;
     };
     std::vector<WakeJob> adbJobs;
+    std::vector<std::wstring> adbClearHosts;
     bool bleSent = false;
     for (auto const& entry : m_monitors)
     {
+        // 2a. 尽力释放本机在显示器上持有的端口 OS 租约（避免退出后图标残留至 45s TTL 过期）
+        if ((entry->publishedPortHostLease || entry->lockedLocalPort.has_value()) && !m_hostId.empty())
+        {
+            if (entry->bleHealth.online && !entry->blePortHostUnsupported && m_bleManager)
+            {
+                m_bleManager->Send(entry->profile.id, BleProtocol::Command::PortHostClear(0, m_hostId), {});
+                bleSent = true;
+            }
+            else if (auto address = entry->profile.NormalizedAdbAddress(); address && entry->profile.HasValidAdb())
+            {
+                adbClearHosts.push_back(*address);
+            }
+            entry->lockedLocalPort.reset();
+            entry->publishedPortHostLease = false;
+        }
+
         if (!entry->isScreenOff) continue;
         int level = std::clamp(
             std::max(Brightness::kWakeBacklightLevel, entry->lastKnownBacklight), 1, 100);
@@ -2808,9 +3335,9 @@ void AppState::PrepareForShutdown()
         }
     }
 
-    if (adbJobs.empty() && !bleSent) return;
+    if (adbJobs.empty() && adbClearHosts.empty() && !bleSent) return;
 
-    auto pending = std::make_shared<std::atomic<int>>(static_cast<int>(adbJobs.size()));
+    auto pending = std::make_shared<std::atomic<int>>(static_cast<int>(adbJobs.size() + adbClearHosts.size()));
     for (auto const& job : adbJobs)
     {
         try
@@ -2831,14 +3358,58 @@ void AppState::PrepareForShutdown()
             --(*pending);
         }
     }
+    for (auto const& clearAddr : adbClearHosts)
+    {
+        std::string hostId = m_hostId;
+        try
+        {
+            std::thread([clearAddr, hostId, pending] {
+                try
+                {
+                    auto combinedWide = Adb::Shell(
+                        clearAddr,
+                        L"cat /proc/uptime; echo ___MIDISPLAY_SEP___; settings get global midisplay_port_hosts",
+                        1200);
+                    if (combinedWide)
+                    {
+                        std::string combined = Util::WideToUtf8(*combinedWide);
+                        static constexpr std::string_view kSep = "___MIDISPLAY_SEP___";
+                        auto pos = combined.find(kSep);
+                        if (pos != std::string::npos)
+                        {
+                            auto uptime = PortHostSync::ParseUptimeSeconds(std::string_view(combined.data(), pos));
+                            if (uptime)
+                            {
+                                auto existing = PortHostSync::ParseSettingsGlobal(
+                                    std::string_view(combined.data() + pos + kSep.size(), combined.size() - (pos + kSep.size())),
+                                    *uptime);
+                                auto cleared = PortHostSync::ApplyClearToLeases(existing, 0, hostId, *uptime);
+                                std::string encoded = PortHostSync::SerializeSettingsGlobal(cleared);
+                                Adb::Shell(clearAddr, L"settings put global midisplay_port_hosts " + Util::Utf8ToWide(encoded), 1200);
+                            }
+                        }
+                    }
+                }
+                catch (...)
+                {
+                }
+                --(*pending);
+            }).detach();
+        }
+        catch (...)
+        {
+            --(*pending);
+        }
+    }
 
     // 限时等待（退出路径不能被慢速 ADB 无限拖住）；BLE 写入为异步，给传输留出短暂窗口
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(adbJobs.empty() ? 300 : 2500);
+    bool hasAdbWork = !adbJobs.empty() || !adbClearHosts.empty();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(hasAdbWork ? 1500 : 300);
     while (pending->load() > 0 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    if (bleSent && adbJobs.empty())
+    if (bleSent && !hasAdbWork)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }

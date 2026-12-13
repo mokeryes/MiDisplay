@@ -180,6 +180,25 @@ namespace
         return badge;
     }
 
+    Border CreateJadeTagPill(std::wstring const& text, UiPalette const& p)
+    {
+        Border badge;
+        badge.CornerRadius(LiquidGlass::UniformRadius(9.0));
+        badge.Padding(Thickness{ 8.0, 2.0, 8.0, 2.0 });
+        badge.Background(Ui::Brush(p.JadeWash));
+        badge.BorderThickness(LiquidGlass::UniformThickness(0.75));
+        badge.BorderBrush(Ui::Brush(Ui::WithAlpha(p.Jade, 0.28)));
+        badge.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock txt;
+        txt.Text(hstring(text));
+        txt.FontSize(11.5);
+        txt.FontWeight(FontWeights::SemiBold());
+        txt.Foreground(Ui::Brush(p.Jade));
+        badge.Child(txt);
+        return badge;
+    }
+
     // 2×3 精密拖拽握点（与 macOS DragGripDots 1:1 视觉一致）
     StackPanel CreateDragGripDots(winrt::Windows::UI::Color const& color)
     {
@@ -942,9 +961,12 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
     auto mapping = SystemDisplay::DisplayIdentityMapper::Resolve(
         m_physicalDisplays, BuildIdentityEntries(m_bindableProfiles));
 
-    for (size_t i = 0; i < m_bindableProfiles.size() && static_cast<int>(i) < m_snapshot.monitorCount; ++i)
+    for (auto const& prof : m_bindableProfiles)
     {
-        auto const& prof = m_bindableProfiles[i];
+        auto snapIdxOpt = FindSnapshotMonitorIndexById(prof.id);
+        if (!snapIdxOpt || *snapIdxOpt < 0 || *snapIdxOpt >= m_snapshot.monitorCount) continue;
+        int snapIdx = *snapIdxOpt;
+
         std::wstring rtKey;
         auto it = mapping.displayKeyByMonitorId.find(prof.id);
         if (it != mapping.displayKeyByMonitorId.end())
@@ -957,14 +979,14 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         }
 
         auto& rt = m_runtimeByKey[rtKey];
-        bool isSelectedSnap = (static_cast<int>(i) == m_snapshot.selectedMonitor);
+        bool isSelectedSnap = (snapIdx == m_snapshot.selectedMonitor);
         bool adbOnline = false;
         if (isSelectedSnap)
         {
             adbOnline = (m_snapshot.activeChannel == TrayProtocol::TransportChannel::Adb
                 || m_snapshot.standbyChannel == TrayProtocol::TransportChannel::Adb);
         }
-        else if (prof.adbEnabled && !prof.bleEnabled && m_snapshot.monitors[i].online)
+        else if (prof.adbEnabled && !prof.bleEnabled && m_snapshot.monitors[snapIdx].online)
         {
             adbOnline = true;
         }
@@ -1061,7 +1083,7 @@ void SettingsWindow::EnsureValidSelection()
     {
         for (auto const& d : m_physicalDisplays)
         {
-            if (!d.isBuiltin && d.stableKey == m_selectedDisplayKey)
+            if (d.IsConfigurableSmartMonitor() && d.stableKey == m_selectedDisplayKey)
             {
                 return;
             }
@@ -1078,10 +1100,10 @@ void SettingsWindow::EnsureValidSelection()
         }
     }
 
-    // 默认选中第一块外接物理屏
+    // 默认选中第一块可配置的智能外接物理屏
     for (auto const& d : m_physicalDisplays)
     {
-        if (!d.isBuiltin)
+        if (d.IsConfigurableSmartMonitor())
         {
             m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
             m_selectedDisplayKey = d.stableKey;
@@ -1090,13 +1112,16 @@ void SettingsWindow::EnsureValidSelection()
         }
     }
 
-    // 若没有外接物理屏（如远程桌面），兜底选中第一个历史配置
-    if (!m_bindableProfiles.empty())
+    // 若本机未物理连接智能外接屏（仅有内置屏 / 普通外接屏 / 远程桌面），默认选中第一个未物理连接的已保存配置
+    for (auto const& p : m_bindableProfiles)
     {
-        m_selectionKind = SidebarSelectionKind::OfflineProfile;
-        m_selectedOfflineProfileId = m_bindableProfiles.front().id;
-        m_selectedDisplayKey.clear();
-        return;
+        if (!mapping.displayKeyByMonitorId.contains(p.id))
+        {
+            m_selectionKind = SidebarSelectionKind::OfflineProfile;
+            m_selectedOfflineProfileId = p.id;
+            m_selectedDisplayKey.clear();
+            return;
+        }
     }
 
     m_selectionKind = SidebarSelectionKind::None;
@@ -1216,7 +1241,7 @@ SystemDisplay::DisplayInfo const* SettingsWindow::FindSelectedPhysicalDisplay() 
     }
     for (auto const& d : m_physicalDisplays)
     {
-        if (!d.isBuiltin && d.stableKey == m_selectedDisplayKey)
+        if (d.IsConfigurableSmartMonitor() && d.stableKey == m_selectedDisplayKey)
         {
             return &d;
         }
@@ -1304,6 +1329,49 @@ std::optional<int> SettingsWindow::FindProfileIndexById(std::string const& profi
     return std::nullopt;
 }
 
+std::optional<int> SettingsWindow::FindSnapshotMonitorIndexById(std::string const& profileId) const
+{
+    if (!m_hasSnapshot || profileId.empty()) return std::nullopt;
+    int count = std::clamp(m_snapshot.monitorCount, 0, TrayProtocol::MaxMonitors);
+    bool anyHasId = false;
+    for (int i = 0; i < count; ++i)
+    {
+        if (m_snapshot.monitors[i].id[0] != '\0')
+        {
+            anyHasId = true;
+            if (profileId == m_snapshot.monitors[i].id)
+            {
+                return i;
+            }
+        }
+    }
+    if (!anyHasId)
+    {
+        if (auto idx = FindProfileIndexById(profileId); idx && *idx < count)
+        {
+            return idx;
+        }
+    }
+    return std::nullopt;
+}
+
+bool SettingsWindow::IsProfileWirelessOnline(ScreenIpBinding::BindableProfile const& profile) const
+{
+    if (auto snapIdx = FindSnapshotMonitorIndexById(profile.id))
+    {
+        if (*snapIdx >= 0 && *snapIdx < m_snapshot.monitorCount && m_snapshot.monitors[*snapIdx].online)
+        {
+            return true;
+        }
+    }
+    auto rtIt = m_runtimeByKey.find(L"offline:" + Util::Utf8ToWide(profile.id));
+    if (rtIt != m_runtimeByKey.end() && profile.adbEnabled && rtIt->second.adbVisual == AdbVisualState::Connected)
+    {
+        return true;
+    }
+    return false;
+}
+
 bool SettingsWindow::SaveProfilesAndNotify()
 {
     std::vector<Config::MonitorProfile> toSave;
@@ -1351,9 +1419,11 @@ void SettingsWindow::RebuildSidebar()
         m_physicalDisplays, BuildIdentityEntries(m_bindableProfiles));
 
     int externalCount = 0;
+    int smartCount = 0;
     for (auto const& d : m_physicalDisplays)
     {
         if (!d.isBuiltin) ++externalCount;
+        if (d.IsConfigurableSmartMonitor()) ++smartCount;
     }
 
     // 卡片内部布局：顶部标题行 + 中部可滚屏幕列表 + 底部可独立滚轮浏览的「待分配 IP」池
@@ -1426,11 +1496,11 @@ void SettingsWindow::RebuildSidebar()
 
     for (auto const& d : m_physicalDisplays)
     {
-        if (d.isBuiltin)
+        if (d.isBuiltin || !d.isSmartMonitor)
         {
-            // 内置笔记本屏行：虚线框 + 笔记本图标 + 「内置显示器」+ 「不可设置」
-            Grid builtinWrap;
-            builtinWrap.Opacity(0.65);
+            // 内置笔记本屏与普通非智能外接屏（如 XMI27B2）：统一渲染为虚线降权只读行（不可点选、不接收拖放）
+            Grid readonlyWrap;
+            readonlyWrap.Opacity(0.65);
 
             XamlRectangle dashedOutline;
             dashedOutline.RadiusX(Ui::kInnerTileRadius);
@@ -1442,7 +1512,7 @@ void SettingsWindow::RebuildSidebar()
             dashes.Append(3.0);
             dashedOutline.StrokeDashArray(dashes);
             dashedOutline.IsHitTestVisible(false);
-            builtinWrap.Children().Append(dashedOutline);
+            readonlyWrap.Children().Append(dashedOutline);
 
             Grid row;
             row.Padding(Thickness{ 10.0, 10.0, 10.0, 10.0 });
@@ -1461,20 +1531,40 @@ void SettingsWindow::RebuildSidebar()
             iconWell.Background(Ui::Brush(p.Surface));
             iconWell.BorderThickness(LiquidGlass::UniformThickness(0.75));
             iconWell.BorderBrush(Ui::Brush(p.Hairline));
-            iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(true, false, true, p, 22.0));
+            iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(
+                d.isBuiltin, d.isBuiltin ? false : d.IsPortrait(), true, p, 22.0));
             Grid::SetColumn(iconWell, 0);
             row.Children().Append(iconWell);
 
+            Grid nameAndBadge;
+            nameAndBadge.ColumnSpacing(6.0);
+            nameAndBadge.VerticalAlignment(VerticalAlignment::Center);
+            ColumnDefinition nc0; nc0.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition nc1; nc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+            nameAndBadge.ColumnDefinitions().Append(nc0);
+            nameAndBadge.ColumnDefinitions().Append(nc1);
+
             TextBlock nameTxt;
-            nameTxt.Text(hstring(d.friendlyName.empty() ? L"内置显示器" : d.friendlyName));
+            std::wstring fallbackTitle = d.isBuiltin ? std::wstring(L"内置显示器") : d.gdiDeviceName;
+            nameTxt.Text(hstring(d.friendlyName.empty() ? fallbackTitle : d.friendlyName));
             nameTxt.FontSize(13.5);
             nameTxt.FontWeight(FontWeights::SemiBold());
             nameTxt.Foreground(Ui::Brush(p.Ink));
             nameTxt.MaxLines(1);
             nameTxt.TextTrimming(TextTrimming::CharacterEllipsis);
             nameTxt.VerticalAlignment(VerticalAlignment::Center);
-            Grid::SetColumn(nameTxt, 1);
-            row.Children().Append(nameTxt);
+            Grid::SetColumn(nameTxt, 0);
+            nameAndBadge.Children().Append(nameTxt);
+
+            if (d.isPrimary)
+            {
+                auto mainBadge = CreateMainDisplayBadge(p);
+                Grid::SetColumn(mainBadge, 1);
+                nameAndBadge.Children().Append(mainBadge);
+            }
+
+            Grid::SetColumn(nameAndBadge, 1);
+            row.Children().Append(nameAndBadge);
 
             TextBlock unavail;
             unavail.Text(L"不可设置");
@@ -1485,8 +1575,8 @@ void SettingsWindow::RebuildSidebar()
             Grid::SetColumn(unavail, 2);
             row.Children().Append(unavail);
 
-            builtinWrap.Children().Append(row);
-            listPanel.Children().Append(builtinWrap);
+            readonlyWrap.Children().Append(row);
+            listPanel.Children().Append(readonlyWrap);
             continue;
         }
 
@@ -1744,7 +1834,7 @@ void SettingsWindow::RebuildSidebar()
         }
     }
 
-    if (!offlineProfiles.empty() || externalCount == 0)
+    if (!offlineProfiles.empty() || smartCount == 0)
     {
         if (!m_physicalDisplays.empty())
         {
@@ -1758,7 +1848,7 @@ void SettingsWindow::RebuildSidebar()
         offHeader.ColumnDefinitions().Append(oc1);
 
         TextBlock offTitle;
-        offTitle.Text(externalCount == 0 ? L"手动显示器配置" : L"未连接的历史配置");
+        offTitle.Text(smartCount == 0 ? L"手动显示器配置" : L"未连接的历史配置");
         offTitle.FontSize(12.0);
         offTitle.FontWeight(FontWeights::SemiBold());
         offTitle.Foreground(Ui::Brush(p.Titanium));
@@ -1832,7 +1922,10 @@ void SettingsWindow::RebuildSidebar()
             Grid::SetColumn(titleTxt, 1);
             row.Children().Append(titleTxt);
 
-            auto tag = CreateCompactTagPill(L"离线", p);
+            bool wirelessOnline = IsProfileWirelessOnline(*op);
+            auto tag = wirelessOnline
+                ? CreateJadeTagPill(L"无线在线", p)
+                : CreateCompactTagPill(L"离线", p);
             Grid::SetColumn(tag, 2);
             row.Children().Append(tag);
 
@@ -1926,7 +2019,7 @@ void SettingsWindow::RebuildSidebar()
                     {
                         for (auto const& d : m_physicalDisplays)
                         {
-                            if (!d.isBuiltin)
+                            if (d.IsConfigurableSmartMonitor())
                             {
                                 targetKey = d.stableKey;
                                 break;
@@ -2061,7 +2154,7 @@ void SettingsWindow::RebuildMonitorDetail()
     bool snapBleAuthFailed = false;
     if (m_hasSnapshot && profilePtr)
     {
-        if (auto profIdx = FindProfileIndexById(profilePtr->id))
+        if (auto profIdx = FindSnapshotMonitorIndexById(profilePtr->id))
         {
             snapIsSelected = (*profIdx == m_snapshot.selectedMonitor);
             if (snapIsSelected)
@@ -2750,7 +2843,7 @@ void SettingsWindow::RefreshLiveIndicatorsFromSnapshot()
     bool snapBleAuthFailed = false;
     if (m_hasSnapshot && profilePtr)
     {
-        if (auto profIdx = FindProfileIndexById(profilePtr->id))
+        if (auto profIdx = FindSnapshotMonitorIndexById(profilePtr->id))
         {
             if (*profIdx == m_snapshot.selectedMonitor)
             {

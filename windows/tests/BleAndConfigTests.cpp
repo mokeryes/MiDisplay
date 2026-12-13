@@ -1,4 +1,5 @@
 #include "../BleProtocol.h"
+#include "../PortHostSync.h"
 
 #include <cstdint>
 #include <iostream>
@@ -577,6 +578,211 @@ namespace
                 .signatureMismatch, "Detect APK signature mismatch");
         });
     }
+
+    void TestPortHostProtocolAndAttribution(TestRunner& t)
+    {
+        using namespace BleProtocol;
+        using namespace PortHostSync;
+        using SystemDisplay::DisplayTransportFamily;
+
+        t.Case("PORT_HOST 指令编解码、JSON ports/plugged 解析与旧 APK 回退", [&] {
+            t.Check(ParseCommandName("PORT_HOST") == CommandName::PortHost, "Parse PORT_HOST command name");
+            t.Check(CommandNameToString(CommandName::PortHost) == "PORT_HOST", "Stringify PORT_HOST");
+
+            t.Check(Command::PortHostClaim(29, "win", "A1B2C3D4").Encode() == "PORT_HOST 29 win A1B2C3D4\n",
+                "Encode PORT_HOST claim win on DP");
+            t.Check(Command::PortHostClaim(29, "win", "a1b2c3d4").Encode() == "PORT_HOST 29 win A1B2C3D4\n",
+                "Encode PORT_HOST claim uppercases hostId");
+            t.Check(Command::PortHostClaim(30, "mac", "DEADBEEF").Encode() == "PORT_HOST 30 mac DEADBEEF\n",
+                "Encode PORT_HOST claim mac on USB-C");
+            t.Check(Command::PortHostClaim(23, "win", "ab-1").Encode() == "PORT_HOST 23 win AB-1\n",
+                "Accept 4-char hostId boundary with hyphen and uppercase");
+            t.Check(Command::PortHostClaim(24, "mac", "a1b2_c3d4-e5f600").Encode() == "PORT_HOST 24 mac A1B2_C3D4-E5F600\n",
+                "Accept 16-char hostId boundary with underscore/hyphen and uppercase");
+            t.Check(Command::PortHostClear(0, "a1b2c3d4").Encode() == "PORT_HOST 0 clear A1B2C3D4\n",
+                "Encode PORT_HOST clear all uppercases hostId");
+            t.Check(Command::PortHostClear(23, "A1B2C3D4").Encode() == "PORT_HOST 23 clear A1B2C3D4\n",
+                "Encode PORT_HOST clear specific port");
+
+            // 非法参数拒绝（含 4..16 位 hostId 长度边界，严格对齐 Android PortHostRegistry）
+            t.Check(!Command::PortHostClaim(0, "win", "A1B2C3D4").Encode().has_value(), "Reject source 0 for claim");
+            t.Check(!Command::PortHostClaim(99, "win", "A1B2C3D4").Encode().has_value(), "Reject invalid source");
+            t.Check(!Command::PortHostClaim(29, "linux", "A1B2C3D4").Encode().has_value(), "Reject unsupported OS");
+            t.Check(!Command::PortHostClaim(29, "win", "").Encode().has_value(), "Reject empty hostId");
+            t.Check(!Command::PortHostClaim(29, "win", "ABC").Encode().has_value(), "Reject <4-char hostId");
+            t.Check(!Command::PortHostClaim(29, "win", "0123456789ABCDEF0").Encode().has_value(), "Reject >16-char hostId");
+            t.Check(!Command::PortHostClaim(29, "win", "bad id").Encode().has_value(), "Reject spaces in hostId");
+            t.Check(!Command::PortHostClear(0, "A1B").Encode().has_value(), "Reject <4-char hostId in clear");
+            t.Check(!Command::PortHostClear(99, "A1B2C3D4").Encode().has_value(), "Reject invalid clear source");
+
+            // STATE / PORT_HOST JSON 解析 ports & plugged
+            auto stateWithPorts = Response::Decode(
+                R"({"ok":true,"cmd":"STATE","source":29,"ports":{"29":"win","30":"mac"},"plugged":[23,29]})");
+            t.Check(stateWithPorts.has_value() && stateWithPorts->portHosts.has_value() && stateWithPorts->pluggedPorts.has_value(),
+                "Decode STATE with ports and plugged");
+            t.Check(stateWithPorts->portHosts->at(29) == ConnectedHostOS::Win &&
+                    stateWithPorts->portHosts->at(30) == ConnectedHostOS::Mac &&
+                    stateWithPorts->pluggedPorts->size() == 2 &&
+                    (*stateWithPorts->pluggedPorts)[0] == 23 && (*stateWithPorts->pluggedPorts)[1] == 29,
+                "Verify parsed ports and plugged arrays");
+
+            auto emptyPorts = Response::Decode(R"({"ok":true,"cmd":"PORT_HOST","ports":{},"plugged":[]})");
+            t.Check(emptyPorts.has_value() && emptyPorts->cmd == CommandName::PortHost &&
+                    emptyPorts->portHosts.has_value() && emptyPorts->portHosts->empty() &&
+                    emptyPorts->pluggedPorts.has_value() && emptyPorts->pluggedPorts->empty(),
+                "Empty ports object is engaged and empty");
+
+            // 非法 ports / plugged 类型应拒绝
+            t.Check(!Response::Decode(R"({"ok":true,"cmd":"PORT_HOST","ports":[1,2]})").has_value(),
+                "Reject non-object ports");
+            t.Check(!Response::Decode(R"({"ok":true,"cmd":"PORT_HOST","plugged":"23"})").has_value(),
+                "Reject non-array plugged");
+
+            // 旧 APK 返回 unknown_command 走 ADB 回退并保活 BLE
+            auto legacyErr = Response::Decode(R"({"ok":false,"cmd":"PORT_HOST","err":"unknown_command"})");
+            TransportHealth adbOk{ true, true, 25, {} };
+            t.Check(legacyErr.has_value() &&
+                    DecideBleFallback(legacyErr, adbOk) == BleFallbackAction::FallbackViaAdbKeepingBle,
+                "PORT_HOST unknown_command falls back to ADB keeping BLE alive");
+        });
+
+        t.Case("Settings.Global 编解码、45s TTL 与 dumpsys tv_input 硬件插拔解析", [&] {
+            t.Check(ParseUptimeSeconds("12345.67 89012.34\n") == 12345, "Parse /proc/uptime integer seconds");
+            t.Check(ParseUptimeSeconds("  0.50 1.00") == 0, "Parse zero uptime");
+            t.Check(!ParseUptimeSeconds("abc").has_value() && !ParseUptimeSeconds("").has_value(), "Reject invalid uptime");
+
+            // 往返编解码与排序
+            std::vector<PortHostLease> leases = {
+                { 30, ConnectedHostOS::Mac, "MAC11111", 1000 },
+                { 23, ConnectedHostOS::Win, "WIN22222", 1020 },
+            };
+            std::string encoded = SerializeSettingsGlobal(leases);
+            t.Check(encoded == "23:win:WIN22222:1020,30:mac:MAC11111:1000", "Sorted ascending by source");
+            t.Check(SerializeSettingsGlobal({}) == "none", "Empty leases serialize to none");
+
+            // TTL = 45s 精确边界：now = 1045 -> 1000 (diff 45) 存活；now = 1046 -> 1000 (diff 46) 过期
+            auto live45 = ParseSettingsGlobal(encoded, 1045);
+            t.Check(live45.size() == 2, "45s exact boundary stays live");
+            auto expired46 = ParseSettingsGlobal(encoded, 1046);
+            t.Check(expired46.size() == 1 && expired46[0].source == 23, "46s lease pruned while fresh lease kept");
+            // 显示器重启导致 uptime 回绕（lease ts > nowUptime）应判定过期
+            auto rebooted = ParseSettingsGlobal(encoded, 500);
+            t.Check(rebooted.empty(), "Future timestamps after reboot are pruned");
+
+            // Claim 替换同 hostId 旧端口，Clear(0, hostId) 只清理本机保留远端
+            auto moved = ApplyClaimToLeases(live45, 29, ConnectedHostOS::Win, "WIN22222", 1040);
+            t.Check(SerializeSettingsGlobal(moved) == "29:win:WIN22222:1040,30:mac:MAC11111:1000",
+                "Claim moves hostId from old port 23 to 29 without touching Mac on 30");
+            auto cleared = ApplyClearToLeases(moved, 0, "WIN22222", 1041);
+            t.Check(SerializeSettingsGlobal(cleared) == "30:mac:MAC11111:1000",
+                "Clear(0, winHost) removes Windows lease and preserves Mac lease");
+
+            // dumpsys tv_input 单行与多行格式解析
+            std::string dumpsysSingle =
+                "mInputStateMap:\n"
+                "  com.mitv.tvinput/.HDMIInputService/HW5: state: 0\n"
+                "  com.mitv.tvinput/.HDMIInputService/HW6: state: 2\n"
+                "  com.mitv.tvinput/.DpInputService/HW9: state: 0\n";
+            auto plugged1 = ParseDumpsysTvInput(dumpsysSingle);
+            t.Check(plugged1.has_value() && *plugged1 == std::vector<int>({ 23, 29 }),
+                "Single-line dumpsys parses HW5(0)=23, HW6(2)=unplugged, HW9(0)=29");
+
+            std::string dumpsysMulti =
+                "  com.xiaomi.tv/.HDMIInputService/HW5:\n"
+                "    info: TvInputInfo{id=HW5}\n"
+                "    state: 2\n"
+                "  com.xiaomi.tv/.HDMIInputService/HW6:\n"
+                "    state: 0\n"
+                "  com.xiaomi.tv/.DpInputService/HW9:\n"
+                "    state: 2\n";
+            auto plugged2 = ParseDumpsysTvInput(dumpsysMulti);
+            t.Check(plugged2.has_value() && *plugged2 == std::vector<int>({ 24 }),
+                "Multi-line dumpsys parses only HW6(0)=24");
+
+            t.Check(!ParseDumpsysTvInput("unrelated output").has_value(),
+                "Unknown dumpsys returns nullopt");
+
+            // USB-C (30) 永不被 pluggedPorts (23/24/29) 误过滤
+            auto osMap = ToPortOsMap(moved, plugged1);
+            t.Check(osMap.size() == 2 && osMap.at(29) == ConnectedHostOS::Win && osMap.at(30) == ConnectedHostOS::Mac,
+                "USB-C (30) preserved even though pluggedPorts only tracks 23/24/29");
+        });
+
+        t.Case("PortHostAttributionEngine：Choice B 粘性归属全状态转移", [&] {
+            using Engine = PortHostAttributionEngine;
+            using ActionKind = Engine::ActionKind;
+
+            // 1. 规则 3a：Windows 通过 DP 连接，当前信号源为 DP(29) -> 锁定 29 并 Claim
+            Engine::Input s1;
+            s1.localHostId = "WIN00001";
+            s1.localPhysicalLink = DisplayTransportFamily::Dp;
+            s1.currentSource = 29;
+            s1.pluggedPorts = std::vector<int>{ 29 };
+            s1.existingLeases = { { 30, ConnectedHostOS::Mac, "MAC00001", 100 } };
+            auto d1 = Engine::Evaluate(s1);
+            t.Check(d1.lockedLocalPort == 29 && d1.action == ActionKind::Claim && d1.actionSource == 29 &&
+                    d1.displayPortHosts.at(29) == ConnectedHostOS::Win &&
+                    d1.displayPortHosts.at(30) == ConnectedHostOS::Mac,
+                "Rule 3a locks currentSource DP(29) alongside Mac on USB-C(30)");
+
+            // 2. 规则 2（粘性）：切源到 Mac(30) 后，Windows 仍物理连着 DP -> 必须粘性保持 29 并续租，不抢 30！
+            Engine::Input s2 = s1;
+            s2.currentSource = 30;
+            s2.previousLockedLocalPort = 29;
+            s2.previouslyPublishedLease = true;
+            auto d2 = Engine::Evaluate(s2);
+            t.Check(d2.lockedLocalPort == 29 && d2.action == ActionKind::Claim && d2.actionSource == 29 &&
+                    d2.displayPortHosts.at(29) == ConnectedHostOS::Win &&
+                    d2.displayPortHosts.at(30) == ConnectedHostOS::Mac,
+                "Rule 2 keeps DP(29) sticky even when monitor switches to Mac port 30");
+
+            // 3. 规则 3b：Windows 刚启动时显示器正显示 Mac(30)，尚未锁定，但 30 已被 Mac 占用 -> Dp 候选仅剩 29，立即锁定 29！
+            Engine::Input s3;
+            s3.localHostId = "WIN00001";
+            s3.localPhysicalLink = DisplayTransportFamily::Dp;
+            s3.currentSource = 30;
+            s3.pluggedPorts = std::vector<int>{ 29 };
+            s3.existingLeases = { { 30, ConnectedHostOS::Mac, "MAC00001", 100 } };
+            auto d3 = Engine::Evaluate(s3);
+            t.Check(d3.lockedLocalPort == 29 && d3.action == ActionKind::Claim && d3.actionSource == 29,
+                "Rule 3b locks sole remaining candidate 29 immediately without switching source");
+
+            // 4. 规则 1：拔掉 Windows 线缆（localPhysicalLink == nullopt）-> 清除锁定、发 Clear(0, hostId)，仅展示 Mac
+            Engine::Input s4 = s2;
+            s4.localPhysicalLink = std::nullopt;
+            s4.existingLeases = {
+                { 29, ConnectedHostOS::Win, "WIN00001", 100 },
+                { 30, ConnectedHostOS::Mac, "MAC00001", 100 },
+            };
+            auto d4 = Engine::Evaluate(s4);
+            t.Check(!d4.lockedLocalPort.has_value() && d4.action == ActionKind::Clear && d4.actionSource == 0 &&
+                    !d4.displayPortHosts.contains(29) && d4.displayPortHosts.at(30) == ConnectedHostOS::Mac,
+                "Rule 1 clears Windows lease when unplugged and retains remote Mac lease");
+
+            // 5. 换线转移：之前锁定 DP(29)，用户拔掉 DP 改插 HDMI 1(23) -> 旧锁失效并自动锁定唯一已插 HDMI 23，附带 clearPreviousPort=29
+            Engine::Input s5;
+            s5.localHostId = "WIN00001";
+            s5.localPhysicalLink = DisplayTransportFamily::Hdmi;
+            s5.currentSource = 30;
+            s5.pluggedPorts = std::vector<int>{ 23 };
+            s5.previousLockedLocalPort = 29;
+            s5.previouslyPublishedLease = true;
+            auto d5 = Engine::Evaluate(s5);
+            t.Check(d5.lockedLocalPort == 23 && d5.action == ActionKind::Claim && d5.actionSource == 23 &&
+                    d5.clearPreviousPort == 29,
+                "Re-plugging from DP to HDMI invalidates 29 and locks unique plugged HDMI 23");
+
+            // 6. 歧义保护：HDMI1 & HDMI2 同时插线、当前源在 USB-C(30) 且两口均无其他租约 -> 暂不盲猜
+            Engine::Input s6;
+            s6.localHostId = "WIN00001";
+            s6.localPhysicalLink = DisplayTransportFamily::Hdmi;
+            s6.currentSource = 30;
+            s6.pluggedPorts = std::vector<int>{ 23, 24 };
+            auto d6 = Engine::Evaluate(s6);
+            t.Check(!d6.lockedLocalPort.has_value() && d6.action == ActionKind::None,
+                "Ambiguous dual-HDMI does not guess blindly");
+        });
+    }
 }
 
 int RunBleAndConfigTests(bool verbose = true)
@@ -588,6 +794,7 @@ int RunBleAndConfigTests(bool verbose = true)
     TestResponseDecodeAndBackoff(runner);
     TestPictureAndDimming(runner);
     TestTransportRouterAndConfig(runner);
+    TestPortHostProtocolAndAttribution(runner);
     return runner.passed;
 }
 
