@@ -129,7 +129,7 @@ begin
   AdbPath := AppDir + '\adb.exe';
   if FileExists(AdbPath) then
   begin
-    { 使用 {tmp} 作为工作目录，避免 adb 子进程占住 {app} 目录句柄；剩余残留交由 Inno RestartManager (CloseApplications=force) 兜底 }
+    // Use temporary directory as working dir so adb does not hold a handle on the app directory.
     Exec(AdbPath, 'kill-server', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(250);
   end;
@@ -145,7 +145,7 @@ begin
   begin
     PostMessage(TrayWnd, $0010, 0, 0);
   end;
-  { 同时等待托盘窗口销毁与单实例互斥体释放（确保 PrepareForShutdown 完整还原 Gamma/背光并退出进程） }
+  // Wait for both tray window teardown and single-instance mutex release.
   for Attempt := 1 to 50 do
   begin
     if (FindWindowByClassName('MiDisplayTrayWindow') = 0) and
@@ -171,18 +171,12 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppExe: String;
-  AppDir: String;
   ResultCode: Integer;
 begin
   if (CurStep = ssPostInstall) and WizardSilent() and WasRunningBeforeInstall then
   begin
-    AppDir := ExpandConstant('{app}');
-    AppExe := AppDir + '\MiDisplay.exe';
-    if not ExecAsOriginalUser(AppExe, '', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode) then
-    begin
-      Exec(AppExe, '', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode);
-    end;
+    Exec(ExpandConstant('{app}\MiDisplay.exe'), '', ExpandConstant('{app}'),
+      SW_SHOWNORMAL, ewNoWait, ResultCode);
   end;
 end;
 
