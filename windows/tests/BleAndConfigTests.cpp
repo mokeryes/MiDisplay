@@ -591,19 +591,28 @@ namespace
 
             t.Check(Command::PortHostClaim(29, "win", "A1B2C3D4").Encode() == "PORT_HOST 29 win A1B2C3D4\n",
                 "Encode PORT_HOST claim win on DP");
+            t.Check(Command::PortHostClaim(29, "win", "a1b2c3d4").Encode() == "PORT_HOST 29 win A1B2C3D4\n",
+                "Encode PORT_HOST claim uppercases hostId");
             t.Check(Command::PortHostClaim(30, "mac", "DEADBEEF").Encode() == "PORT_HOST 30 mac DEADBEEF\n",
                 "Encode PORT_HOST claim mac on USB-C");
-            t.Check(Command::PortHostClear(0, "A1B2C3D4").Encode() == "PORT_HOST 0 clear A1B2C3D4\n",
-                "Encode PORT_HOST clear all for hostId");
+            t.Check(Command::PortHostClaim(23, "win", "ab-1").Encode() == "PORT_HOST 23 win AB-1\n",
+                "Accept 4-char hostId boundary with hyphen and uppercase");
+            t.Check(Command::PortHostClaim(24, "mac", "a1b2_c3d4-e5f600").Encode() == "PORT_HOST 24 mac A1B2_C3D4-E5F600\n",
+                "Accept 16-char hostId boundary with underscore/hyphen and uppercase");
+            t.Check(Command::PortHostClear(0, "a1b2c3d4").Encode() == "PORT_HOST 0 clear A1B2C3D4\n",
+                "Encode PORT_HOST clear all uppercases hostId");
             t.Check(Command::PortHostClear(23, "A1B2C3D4").Encode() == "PORT_HOST 23 clear A1B2C3D4\n",
                 "Encode PORT_HOST clear specific port");
 
-            // 非法参数拒绝
+            // 非法参数拒绝（含 4..16 位 hostId 长度边界，严格对齐 Android PortHostRegistry）
             t.Check(!Command::PortHostClaim(0, "win", "A1B2C3D4").Encode().has_value(), "Reject source 0 for claim");
             t.Check(!Command::PortHostClaim(99, "win", "A1B2C3D4").Encode().has_value(), "Reject invalid source");
             t.Check(!Command::PortHostClaim(29, "linux", "A1B2C3D4").Encode().has_value(), "Reject unsupported OS");
             t.Check(!Command::PortHostClaim(29, "win", "").Encode().has_value(), "Reject empty hostId");
+            t.Check(!Command::PortHostClaim(29, "win", "ABC").Encode().has_value(), "Reject <4-char hostId");
+            t.Check(!Command::PortHostClaim(29, "win", "0123456789ABCDEF0").Encode().has_value(), "Reject >16-char hostId");
             t.Check(!Command::PortHostClaim(29, "win", "bad id").Encode().has_value(), "Reject spaces in hostId");
+            t.Check(!Command::PortHostClear(0, "A1B").Encode().has_value(), "Reject <4-char hostId in clear");
             t.Check(!Command::PortHostClear(99, "A1B2C3D4").Encode().has_value(), "Reject invalid clear source");
 
             // STATE / PORT_HOST JSON 解析 ports & plugged

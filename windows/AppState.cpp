@@ -807,7 +807,15 @@ void AppState::HandleBleState(std::string const& monitorId, BleProtocol::Respons
 
     if (response.cmd == BleProtocol::CommandName::State && response.ok)
     {
-        ReconcilePortHostForEntry(sharedEntry, false);
+        // 旧版 BLE APK 的 STATE 不含 ports 字段：即便本机未物理连线（无线只读，action == None），
+        // 也应标记 blePortHostUnsupported 并回退 SyncPortHostViaAdb 读取远端主机接口状态（与 macOS 一致）
+        bool legacyWithoutPorts = !response.portHosts.has_value();
+        sharedEntry->blePortHostUnsupported = legacyWithoutPorts;
+        if (legacyWithoutPorts && sharedEntry->profile.HasValidAdb())
+        {
+            TryBackgroundUpgradeMonitorApk(sharedEntry);
+        }
+        ReconcilePortHostForEntry(sharedEntry, legacyWithoutPorts);
     }
 }
 
@@ -959,7 +967,8 @@ void AppState::Refresh(bool fromTimer)
         // 周期刷新（10s < 45s TTL）与手动刷新：续约本机端口 OS 租约并同步远端主机（Mac/Win）端口徽标
         if (entry->selection.IsOnline() || entry->publishedPortHostLease || entry->lockedLocalPort.has_value())
         {
-            ReconcilePortHostForEntry(entry, fromTimer);
+            bool queryWhenIdle = fromTimer || entry->blePortHostUnsupported || !entry->bleHealth.online;
+            ReconcilePortHostForEntry(entry, queryWhenIdle);
         }
     }
 }

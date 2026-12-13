@@ -89,7 +89,7 @@ namespace BleProtocol
 
     inline bool IsValidHostId(std::string_view hostId) noexcept
     {
-        if (hostId.empty() || hostId.size() > 32) return false;
+        if (hostId.size() < 4 || hostId.size() > 16) return false;
         for (char ch : hostId)
         {
             bool ok = (ch >= '0' && ch <= '9')
@@ -99,6 +99,19 @@ namespace BleProtocol
             if (!ok) return false;
         }
         return true;
+    }
+
+    inline std::optional<std::string> NormalizeHostId(std::string_view hostId)
+    {
+        if (!IsValidHostId(hostId)) return std::nullopt;
+        std::string out;
+        out.reserve(hostId.size());
+        for (char ch : hostId)
+        {
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            out.push_back(ch);
+        }
+        return out;
     }
 
     namespace Detail
@@ -1047,7 +1060,9 @@ namespace BleProtocol
                 line += std::to_string(intArg);
                 break;
             case CommandName::PortHost:
-                if (!IsValidHostId(secondArg)) return std::nullopt;
+            {
+                auto normHostId = NormalizeHostId(secondArg);
+                if (!normHostId) return std::nullopt;
                 if (tokenArg == "clear")
                 {
                     if (intArg != 0 && !IsValidSourceId(intArg)) return std::nullopt;
@@ -1065,8 +1080,9 @@ namespace BleProtocol
                 line.push_back(' ');
                 line += tokenArg;
                 line.push_back(' ');
-                line += secondArg;
+                line += *normHostId;
                 break;
+            }
             case CommandName::State:
             case CommandName::Ping:
                 break;

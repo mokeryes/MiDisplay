@@ -113,16 +113,17 @@ namespace PortHostSync
 
                     auto srcOpt = BleProtocol::Detail::ParseDecimalInt(srcStr, 0, 999);
                     auto osOpt = BleProtocol::ParseHostOs(osStr);
+                    auto normHostOpt = BleProtocol::NormalizeHostId(hostIdStr);
                     auto tsOpt = Detail::ParseNonNegativeInt64(tsStr);
 
                     if (srcOpt && BleProtocol::IsValidSourceId(*srcOpt)
                         && osOpt && *osOpt != BleProtocol::ConnectedHostOS::None
-                        && BleProtocol::IsValidHostId(hostIdStr)
+                        && normHostOpt
                         && tsOpt)
                     {
                         if (!nowUptimeSec || IsLeaseLive(*tsOpt, *nowUptimeSec))
                         {
-                            PortHostLease lease{ *srcOpt, *osOpt, std::string(hostIdStr), *tsOpt };
+                            PortHostLease lease{ *srcOpt, *osOpt, std::move(*normHostOpt), *tsOpt };
                             auto it = bySource.find(*srcOpt);
                             if (it == bySource.end() || lease.uptimeSec >= it->second.uptimeSec)
                             {
@@ -157,12 +158,14 @@ namespace PortHostSync
         {
             if (!BleProtocol::IsValidSourceId(l.source)) continue;
             if (l.os == BleProtocol::ConnectedHostOS::None) continue;
-            if (!BleProtocol::IsValidHostId(l.hostId)) continue;
+            auto normHost = BleProtocol::NormalizeHostId(l.hostId);
+            if (!normHost) continue;
             if (l.uptimeSec < 0) continue;
+            PortHostLease normalized{ l.source, l.os, std::move(*normHost), l.uptimeSec };
             auto it = bySource.find(l.source);
-            if (it == bySource.end() || l.uptimeSec >= it->second.uptimeSec)
+            if (it == bySource.end() || normalized.uptimeSec >= it->second.uptimeSec)
             {
-                bySource[l.source] = l;
+                bySource[l.source] = std::move(normalized);
             }
         }
 
@@ -204,20 +207,23 @@ namespace PortHostSync
         std::string_view hostId,
         int64_t nowUptimeSec)
     {
+        auto normHost = BleProtocol::NormalizeHostId(hostId);
         std::vector<PortHostLease> next;
         next.reserve(existing.size() + 1);
         for (auto const& l : existing)
         {
             if (!IsLeaseLive(l.uptimeSec, nowUptimeSec)) continue;
-            if (l.hostId == hostId || l.source == source) continue;
-            next.push_back(l);
+            auto existingHost = BleProtocol::NormalizeHostId(l.hostId);
+            if (!existingHost) continue;
+            if ((normHost && *existingHost == *normHost) || l.source == source) continue;
+            next.push_back(PortHostLease{ l.source, l.os, std::move(*existingHost), l.uptimeSec });
         }
         if (BleProtocol::IsValidSourceId(source)
             && os != BleProtocol::ConnectedHostOS::None
-            && BleProtocol::IsValidHostId(hostId)
+            && normHost
             && nowUptimeSec >= 0)
         {
-            next.push_back(PortHostLease{ source, os, std::string(hostId), nowUptimeSec });
+            next.push_back(PortHostLease{ source, os, std::move(*normHost), nowUptimeSec });
         }
         std::sort(next.begin(), next.end(), [](PortHostLease const& a, PortHostLease const& b) {
             return a.source < b.source;
@@ -231,13 +237,16 @@ namespace PortHostSync
         std::string_view hostId,
         int64_t nowUptimeSec)
     {
+        auto normHost = BleProtocol::NormalizeHostId(hostId);
         std::vector<PortHostLease> next;
         next.reserve(existing.size());
         for (auto const& l : existing)
         {
             if (!IsLeaseLive(l.uptimeSec, nowUptimeSec)) continue;
-            if (l.hostId == hostId && (source == 0 || l.source == source)) continue;
-            next.push_back(l);
+            auto existingHost = BleProtocol::NormalizeHostId(l.hostId);
+            if (!existingHost) continue;
+            if (normHost && *existingHost == *normHost && (source == 0 || l.source == source)) continue;
+            next.push_back(PortHostLease{ l.source, l.os, std::move(*existingHost), l.uptimeSec });
         }
         std::sort(next.begin(), next.end(), [](PortHostLease const& a, PortHostLease const& b) {
             return a.source < b.source;
@@ -480,6 +489,7 @@ namespace PortHostSync
             std::unordered_set<int> otherHostLeasedPorts;
             std::unordered_map<int, BleProtocol::ConnectedHostOS> baseRemoteMap;
 
+            auto normLocalHost = BleProtocol::NormalizeHostId(in.localHostId);
             if (!in.existingLeases.empty())
             {
                 for (auto const& l : in.existingLeases)
@@ -488,7 +498,8 @@ namespace PortHostSync
                     {
                         continue;
                     }
-                    if (l.hostId == in.localHostId)
+                    auto normLeaseHost = BleProtocol::NormalizeHostId(l.hostId);
+                    if (normLocalHost && normLeaseHost && *normLeaseHost == *normLocalHost)
                     {
                         hasOwnExistingLease = true;
                     }
