@@ -1,7 +1,54 @@
+import ColorSync
 import CoreGraphics
 import Darwin
 import Foundation
 import IOKit
+
+/// 外接屏视频链路族：HDMI 输入口（23/24）或 DisplayPort / USB-C 输入口（29/30）
+enum DisplayTransportFamily: String, Codable, Equatable, Sendable {
+    case hdmi
+    case dp
+}
+
+/// 视频链路族判定（纯函数，可单元测试）
+enum DisplayTransportClassifier {
+    /// - Parameters:
+    ///   - isHDMISink: `IODisplayIsHDMISink`（键缺失为 nil）
+    ///   - ioDisplayLocation: `IODisplayLocation` 注册表路径
+    ///   - downstream: 匹配到的 `IOMobileFramebuffer` `Transport.Downstream`（`"HDMI"` / `"DP"`）
+    static func classify(
+        isHDMISink: Bool?,
+        ioDisplayLocation: String?,
+        downstream: String?
+    ) -> DisplayTransportFamily? {
+        if isHDMISink == true { return .hdmi }
+        if let downstream {
+            let upper = downstream.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if upper.contains("HDMI") { return .hdmi }
+            if upper == "DP" || upper.contains("DISPLAYPORT") || upper.hasPrefix("DP") { return .dp }
+        }
+        let hasLocation = !(ioDisplayLocation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasLocation, isHDMISink == false { return .dp }
+        return nil
+    }
+}
+
+/// 智能显示器 EDID 白名单：仅白名单内的外接屏才会参与 `MonitorProfile` 绑定，普通外接屏一律只读展示。
+enum SmartMonitorCatalog {
+    struct HardwareModel: Hashable, Sendable {
+        let vendorId: UInt32
+        let modelId: UInt32
+    }
+
+    /// 已支持的智能显示器（后续新增机型只需在此追加）
+    static let supportedModels: Set<HardwareModel> = [
+        HardwareModel(vendorId: 0x61A9, modelId: 0x27B3), // Redmi G Pro 27U
+    ]
+
+    static func isSupportedSmartMonitor(vendorId: UInt32, modelId: UInt32) -> Bool {
+        supportedModels.contains(HardwareModel(vendorId: vendorId, modelId: modelId))
+    }
+}
 
 /// 本机 macOS 物理显示器信息（包括外接屏与 MacBook 内置屏）
 struct SystemDisplayInfo: Identifiable, Equatable {
@@ -20,6 +67,10 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let isAirPlay: Bool
     let vendorId: UInt32
     let modelId: UInt32
+    /// 规范化（大写）的 CoreGraphics 显示器 UUID，跨插拔 / 重启稳定
+    let displayUUID: String?
+    /// 视频链路族（HDMI / DP），无法判定时为 nil
+    let transportFamily: DisplayTransportFamily?
 
     init(
         id: CGDirectDisplayID,
@@ -36,7 +87,9 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         isVirtual: Bool = false,
         isAirPlay: Bool = false,
         vendorId: UInt32 = 0,
-        modelId: UInt32 = 0
+        modelId: UInt32 = 0,
+        displayUUID: String? = nil,
+        transportFamily: DisplayTransportFamily? = nil
     ) {
         self.id = id
         self.name = name
@@ -57,6 +110,9 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.isAirPlay = isAirPlay
         self.vendorId = vendorId
         self.modelId = modelId
+        let trimmedUUID = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
+        self.transportFamily = transportFamily
     }
 
     /// 是否为真实物理显示器（内置屏始终视为物理屏；外接屏需排除虚拟占位屏与 AirPlay/Sidecar 无线投屏）
@@ -67,6 +123,11 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     /// 是否为真实物理外接显示器
     var isPhysicalExternal: Bool {
         !isBuiltin && isPhysical
+    }
+
+    /// 是否为白名单内的智能显示器（物理外接屏 + EDID 命中 `SmartMonitorCatalog`）
+    var isSmartMonitor: Bool {
+        isPhysicalExternal && SmartMonitorCatalog.isSupportedSmartMonitor(vendorId: vendorId, modelId: modelId)
     }
 
     /// 规范化旋转角度为 0 / 90 / 180 / 270
@@ -417,27 +478,37 @@ enum DisplayPowerPolicy {
     }
 }
 
-/// 物理屏幕与用户自定义显示器配置的双向映射（纯函数，可单元测试）：
-/// 1. 显式设置了 `linkedDisplayId` 的显示器优先精确匹配；
-/// 2. 未显式绑定时，若自定义名称中含唯一明确刷新率（如 `144hz` / `160hz`）且未绑定外接屏中存在唯一匹配的 `refreshRateHz`，优先精准配对；
-/// 3. 其余未绑定项按活跃优先 → 主屏优先 → DisplayID 稳定顺序一一兜底对应。
+/// 物理屏幕与用户自定义显示器配置的双向映射（纯函数，可单元测试）。
+///
+/// **硬门禁**：只有 EDID 白名单内的智能显示器（`SystemDisplayInfo.isSmartMonitor`）才可能参与任何绑定；
+/// 普通外接屏（如 `0x61A9:0x27B2` Redmi 2K）永远不会被任何 `MonitorProfile` 劫持。
+///
+/// 1. `linkedDisplayUUID` 非空：仅精确匹配 UUID 相同的在线智能屏；找不到即视为该显示器**物理未连接本机**，
+///    绝不回退到 `linkedDisplayId` / 刷新率 / 顺序兜底而误绑到其他屏幕；
+/// 2. 旧版 / 未绑定（`linkedDisplayUUID == nil`）：
+///    2a. 匹配 `linkedDisplayId`（仅限未被占用的智能屏）；
+///    2b. 仅当 `linkedDisplayId == nil`：自定义名称中的唯一刷新率与未占用智能屏唯一 `refreshRateHz` 精准配对；
+///    2c. 仅当 `linkedDisplayId == nil`：活跃优先 → 主屏优先 → DisplayID 稳定顺序一一兜底。
 enum DisplayIdentityMapper {
     struct MonitorEntry: Equatable {
         let monitorId: UUID
         let displayName: String
         let linkedDisplayId: UInt32?
+        let linkedDisplayUUID: String?
         let isOnline: Bool
 
         init(
             monitorId: UUID,
             displayName: String,
             linkedDisplayId: UInt32? = nil,
-            isOnline: Bool = true
+            isOnline: Bool = true,
+            linkedDisplayUUID: String? = nil
         ) {
             self.monitorId = monitorId
             self.displayName = displayName
             self.linkedDisplayId = linkedDisplayId
             self.isOnline = isOnline
+            self.linkedDisplayUUID = DisplayIdentityMapper.normalizeUUID(linkedDisplayUUID)
         }
     }
 
@@ -450,6 +521,13 @@ enum DisplayIdentityMapper {
         pattern: #"(?:^|[^0-9])([0-9]{2,3})\s*[hH][zZ](?:$|[^A-Za-z0-9])"#,
         options: []
     )
+
+    /// 规范化 UUID（去空白 + 大写）；空串返回 nil
+    static func normalizeUUID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
 
     /// 从自定义显示器名称中提取唯一明确的刷新率数字（例如 `"Redmi G Pro 27U 160hz"` -> `160`）。
     /// 若名称不含刷新率或出现多个不同刷新率，返回 nil。
@@ -470,12 +548,17 @@ enum DisplayIdentityMapper {
         return detected.count == 1 ? detected.first : nil
     }
 
+    /// 可参与绑定的智能外接屏
+    static func smartExternalDisplays(_ displays: [SystemDisplayInfo]) -> [SystemDisplayInfo] {
+        displays.filter { !$0.isBuiltin && $0.isSmartMonitor }
+    }
+
     static func resolvedMonitorMap(
         displays: [SystemDisplayInfo],
         monitors: [MonitorEntry],
         includeInactiveForFallback: Bool = true
     ) -> Mapping {
-        let externalDisplays = displays.filter { !$0.isBuiltin }
+        let externalDisplays = smartExternalDisplays(displays)
         var monitorIdByDisplayId: [CGDirectDisplayID: UUID] = [:]
         var displayIdByMonitorId: [UUID: CGDirectDisplayID] = [:]
         var claimedDisplayIds = Set<CGDirectDisplayID>()
@@ -488,8 +571,22 @@ enum DisplayIdentityMapper {
             claimedMonitorIds.insert(monitorId)
         }
 
-        // 1. 显式 linkedDisplayId 优先精确绑定（仅限外接屏）
+        // 1. linkedDisplayUUID 精确匹配；UUID 已设置但无在线智能屏 -> 该显示器未物理连接本机，禁止任何回退
+        var uuidPinnedMonitorIds = Set<UUID>()
         for monitor in monitors {
+            guard let uuid = DisplayIdentityMapper.normalizeUUID(monitor.linkedDisplayUUID) else { continue }
+            uuidPinnedMonitorIds.insert(monitor.monitorId)
+            guard !claimedMonitorIds.contains(monitor.monitorId),
+                  let display = externalDisplays.first(where: {
+                      !claimedDisplayIds.contains($0.id) && $0.displayUUID == uuid
+                  }) else {
+                continue
+            }
+            bind(displayId: display.id, monitorId: monitor.monitorId)
+        }
+
+        // 2a. 旧版（无 UUID）显式 linkedDisplayId 精确匹配（仅未占用智能屏）
+        for monitor in monitors where !uuidPinnedMonitorIds.contains(monitor.monitorId) {
             guard let linkedId = monitor.linkedDisplayId,
                   !claimedDisplayIds.contains(linkedId),
                   !claimedMonitorIds.contains(monitor.monitorId),
@@ -499,13 +596,17 @@ enum DisplayIdentityMapper {
             bind(displayId: linkedId, monitorId: monitor.monitorId)
         }
 
-        // 2. 自动匹配候选集：仅尚未显式指定 linkedDisplayId 的显示器与尚未被占用的外接屏
-        let autoCandidates = monitors.filter { $0.linkedDisplayId == nil && !claimedMonitorIds.contains($0.monitorId) }
+        // 自动匹配候选集：既无 UUID 也无显式 DisplayID 的显示器 + 尚未被占用的智能屏
+        let autoCandidates = monitors.filter {
+            $0.linkedDisplayId == nil
+                && !uuidPinnedMonitorIds.contains($0.monitorId)
+                && !claimedMonitorIds.contains($0.monitorId)
+        }
         let fallbackDisplaysPool = externalDisplays.filter { display in
             !claimedDisplayIds.contains(display.id) && (includeInactiveForFallback || display.isActive)
         }
 
-        // 2a. 智能刷新率感知配对：自定义名称里的唯一 Hz 与未绑定外接屏的唯一 refreshRateHz 精准匹配
+        // 2b. 智能刷新率感知配对：自定义名称里的唯一 Hz 与未绑定智能屏的唯一 refreshRateHz 精准匹配
         var monitorsByHintHz: [Int: [MonitorEntry]] = [:]
         for monitor in autoCandidates {
             if let hz = extractRefreshRateHz(from: monitor.displayName) {
@@ -526,7 +627,7 @@ enum DisplayIdentityMapper {
             }
         }
 
-        // 2b. 稳定顺序兜底：活跃优先 → 主屏优先 → DisplayID 升序
+        // 2c. 稳定顺序兜底：活跃优先 → 主屏优先 → DisplayID 升序
         let remainingDisplays = fallbackDisplaysPool
             .filter { !claimedDisplayIds.contains($0.id) }
             .sorted { lhs, rhs in
@@ -561,13 +662,13 @@ enum DisplayIdentityMapper {
         return trimmed.isEmpty ? display.name : trimmed
     }
 
-    /// 当存在 2 台已映射物理屏幕的显示器配置（或恰好 2 台外接屏与 2 台配置）时，
+    /// 当存在 2 台已映射物理屏幕的显示器配置（或恰好 2 台智能外接屏与 2 台配置）时，
     /// 基于当前实际生效的映射关系，返回交叉互换后的显式绑定字典 `[monitorId: newDisplayId]`。
     static func swappedBindings(
         displays: [SystemDisplayInfo],
         monitors: [MonitorEntry]
     ) -> [UUID: CGDirectDisplayID]? {
-        let externalDisplays = displays.filter { !$0.isBuiltin }
+        let externalDisplays = smartExternalDisplays(displays)
         guard externalDisplays.count >= 2, monitors.count >= 2 else {
             return nil
         }
@@ -587,12 +688,14 @@ enum DisplayIdentityMapper {
                 second.monitorId: first.displayId,
             ]
         }
-        // 兜底：若恰好 2 台外接屏且 2 台配置，其中一台因陈旧 DisplayID 失配、另一台已映射，互换同时自愈绑定
+        // 兜底：若恰好 2 台智能外接屏且 2 台配置，其中一台因陈旧 DisplayID 失配、另一台已映射，互换同时自愈绑定
+        // （UUID 已固化且未在线的显示器属于"物理未连接"，不参与互换）
         if externalDisplays.count == 2,
            monitors.count == 2,
            mappedPairs.count == 1,
            let mapped = mappedPairs.first,
            let otherMonitor = monitors.first(where: { $0.monitorId != mapped.monitorId }),
+           otherMonitor.linkedDisplayUUID == nil,
            let otherDisplay = externalDisplays.first(where: { $0.id != mapped.displayId }) {
             return [
                 mapped.monitorId: otherDisplay.id,
@@ -602,17 +705,18 @@ enum DisplayIdentityMapper {
         return nil
     }
 
-    /// 引导页自动预选：挑选第一块尚未被已保存显示器占用的外接物理屏幕（活跃优先 → 主屏优先 → DisplayID 升序）。
+    /// 引导页自动预选：挑选第一块尚未被已保存显示器占用的智能外接屏幕（活跃优先 → 主屏优先 → DisplayID 升序）。
     static func preferredUnboundExternalDisplayId(
         displays: [SystemDisplayInfo],
         existingMonitors: [MonitorEntry],
         excludingMonitorId: UUID? = nil
     ) -> CGDirectDisplayID? {
-        let externalDisplays = displays.filter { !$0.isBuiltin }
+        let externalDisplays = smartExternalDisplays(displays)
         guard !externalDisplays.isEmpty else { return nil }
 
         let otherMonitors = existingMonitors.filter { $0.monitorId != excludingMonitorId }
-        let explicitClaimed = Set(otherMonitors.compactMap(\.linkedDisplayId))
+        let claimedUUIDs = Set(otherMonitors.compactMap(\.linkedDisplayUUID))
+        let explicitClaimed = Set(otherMonitors.filter { $0.linkedDisplayUUID == nil }.compactMap(\.linkedDisplayId))
         let resolvedClaimed = Set(
             resolvedMonitorMap(displays: displays, monitors: otherMonitors).monitorIdByDisplayId.keys
         )
@@ -622,13 +726,18 @@ enum DisplayIdentityMapper {
             if lhs.isMain != rhs.isMain { return lhs.isMain }
             return lhs.id < rhs.id
         }
+        func isUUIDClaimed(_ display: SystemDisplayInfo) -> Bool {
+            display.displayUUID.map { claimedUUIDs.contains($0) } ?? false
+        }
 
         if let untouched = orderedExternal.first(where: {
-            !explicitClaimed.contains($0.id) && !resolvedClaimed.contains($0.id)
+            !explicitClaimed.contains($0.id) && !resolvedClaimed.contains($0.id) && !isUUIDClaimed($0)
         }) {
             return untouched.id
         }
-        if let notExplicitlyBound = orderedExternal.first(where: { !explicitClaimed.contains($0.id) }) {
+        if let notExplicitlyBound = orderedExternal.first(where: {
+            !explicitClaimed.contains($0.id) && !isUUIDClaimed($0)
+        }) {
             return notExplicitlyBound.id
         }
         return nil
@@ -640,6 +749,7 @@ enum DisplayCursorResolver {
     struct MonitorBinding: Equatable {
         let monitorId: UUID
         let linkedDisplayId: UInt32?
+        let linkedDisplayUUID: String?
         let isOnline: Bool
         let displayName: String
 
@@ -647,38 +757,36 @@ enum DisplayCursorResolver {
             monitorId: UUID,
             linkedDisplayId: UInt32?,
             isOnline: Bool,
-            displayName: String = ""
+            displayName: String = "",
+            linkedDisplayUUID: String? = nil
         ) {
             self.monitorId = monitorId
             self.linkedDisplayId = linkedDisplayId
+            self.linkedDisplayUUID = DisplayIdentityMapper.normalizeUUID(linkedDisplayUUID)
             self.isOnline = isOnline
             self.displayName = displayName
         }
     }
 
-    /// 返回应接管亮度键的显示器 ID；返回 nil 表示放行给 macOS 原生亮度调节（如内置屏或目标离线）。
+    /// 返回应接管亮度键的显示器 ID；返回 nil 表示放行给 macOS 原生亮度调节（如内置屏、普通外接屏或目标离线）。
     static func resolveMonitor(
         atDisplayId displayId: CGDirectDisplayID,
         displays: [SystemDisplayInfo],
         monitors: [MonitorBinding]
     ) -> UUID? {
-        // 鼠标在 MacBook 内置屏上时始终放行给系统原生亮度调节
-        if let info = displays.first(where: { $0.id == displayId }), info.isBuiltin {
+        // 仅白名单智能显示器才可能被接管；内置屏与普通外接屏始终放行给系统原生调节
+        guard let info = displays.first(where: { $0.id == displayId }),
+              !info.isBuiltin, info.isSmartMonitor else {
             return nil
         }
 
-        // 1. 优先精确匹配已手动关联到该 macOS 屏幕的在线显示器
-        if let exact = monitors.first(where: { $0.linkedDisplayId == displayId }) {
-            return exact.isOnline ? exact.monitorId : nil
-        }
-
-        // 2. 自动兜底（含自定义名称刷新率智能配对 + 主屏/ID 稳定顺序兜底）
         let entries = monitors.map {
             DisplayIdentityMapper.MonitorEntry(
                 monitorId: $0.monitorId,
                 displayName: $0.displayName,
                 linkedDisplayId: $0.linkedDisplayId,
-                isOnline: $0.isOnline
+                isOnline: $0.isOnline,
+                linkedDisplayUUID: $0.linkedDisplayUUID
             )
         }
         let mapping = DisplayIdentityMapper.resolvedMonitorMap(
@@ -738,6 +846,9 @@ final class SystemDisplayManager {
     private var cachedRotations: [CGDirectDisplayID: Int] = [:]
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
+    /// 缓存最近一次观测到的显示器 UUID / 视频链路族（软关闭或临时离线时仍可保持身份）
+    private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
+    private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
     /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
     private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
         didSet {
@@ -931,6 +1042,25 @@ final class SystemDisplayManager {
                 bounds = cachedBounds[id] ?? .zero
             }
 
+            var displayUUID: String?
+            var transportFamily: DisplayTransportFamily?
+            if isActive || isOnline {
+                displayUUID = Self.normalizedUUID(from: infoDict) ?? Self.systemUUIDString(for: id)
+                if let displayUUID { cachedUUIDs[id] = displayUUID }
+                if !isBuiltin {
+                    transportFamily = Self.resolveTransportFamily(infoDict: infoDict)
+                    if let transportFamily {
+                        cachedTransports[id] = transportFamily
+                    } else {
+                        cachedTransports.removeValue(forKey: id)
+                    }
+                }
+            }
+            if displayUUID == nil { displayUUID = cachedUUIDs[id] }
+            if transportFamily == nil, !isBuiltin, !(isActive || isOnline) {
+                transportFamily = cachedTransports[id]
+            }
+
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames, infoDict: infoDict)
             results.append(
                 SystemDisplayInfo(
@@ -948,7 +1078,9 @@ final class SystemDisplayManager {
                     isVirtual: flags.isVirtual,
                     isAirPlay: flags.isAirPlay,
                     vendorId: vendorId,
-                    modelId: modelId
+                    modelId: modelId,
+                    displayUUID: displayUUID,
+                    transportFamily: transportFamily
                 )
             )
         }
@@ -1646,6 +1778,64 @@ final class SystemDisplayManager {
             return nil
         }
         return unmanaged.takeRetainedValue() as? [String: Any]
+    }
+
+    private static func normalizedUUID(from dict: [String: Any]?) -> String? {
+        DisplayIdentityMapper.normalizeUUID(dict?["kCGDisplayUUID"] as? String)
+    }
+
+    private static func systemUUIDString(for id: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+              let string = CFUUIDCreateString(nil, uuid) as String? else {
+            return nil
+        }
+        return DisplayIdentityMapper.normalizeUUID(string)
+    }
+
+    /// 综合 `IODisplayIsHDMISink`、`IODisplayLocation` 与 `IOMobileFramebuffer` `Transport.Downstream` 判定 HDMI / DP
+    private static func resolveTransportFamily(infoDict: [String: Any]?) -> DisplayTransportFamily? {
+        let sinkFlag = (infoDict?["IODisplayIsHDMISink"] as? NSNumber)?.boolValue
+        let location = infoDict?["IODisplayLocation"] as? String
+        var downstream: String?
+        if let location, !location.isEmpty {
+            downstream = framebufferDownstream(matchingLocation: location)
+        }
+        return DisplayTransportClassifier.classify(
+            isHDMISink: sinkFlag,
+            ioDisplayLocation: location,
+            downstream: downstream
+        )
+    }
+
+    /// 遍历 `IOMobileFramebuffer`，用注册表路径匹配 `IODisplayLocation`，读取 `Transport.Downstream`
+    private static func framebufferDownstream(matchingLocation location: String) -> String? {
+        guard let matching = IOServiceMatching("IOMobileFramebuffer") else { return nil }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+
+        let normalizedLocation = location.hasPrefix("IOService:") ? String(location.dropFirst("IOService:".count)) : location
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            var pathBuffer = [CChar](repeating: 0, count: 512)
+            guard IORegistryEntryGetPath(service, kIOServicePlane, &pathBuffer) == KERN_SUCCESS else { continue }
+            let path = String(cString: pathBuffer)
+            let normalizedPath = path.hasPrefix("IOService:") ? String(path.dropFirst("IOService:".count)) : path
+            guard !normalizedPath.isEmpty,
+                  normalizedLocation.hasPrefix(normalizedPath) || normalizedPath.hasPrefix(normalizedLocation) else {
+                continue
+            }
+            guard let prop = IORegistryEntryCreateCFProperty(service, "Transport" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue(),
+                  let transport = prop as? [String: Any],
+                  let downstream = transport["Downstream"] as? String else {
+                continue
+            }
+            return downstream
+        }
+        return nil
     }
 
     private static func boolFlag(in dict: [String: Any]?, key: String) -> Bool {

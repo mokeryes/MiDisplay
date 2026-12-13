@@ -1293,8 +1293,8 @@ runTest("亮度键独立拦截：开启时成对消费亮度增减，按住 Opti
 
 runTest("鼠标所在屏幕路由：内置屏放行、显式绑定优先、未绑定按外接屏顺序兜底") {
     let builtin = SystemDisplayInfo(id: 1, name: "内置显示器", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964)
-    let extMain = SystemDisplayInfo(id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440)
-    let extSide = SystemDisplayInfo(id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1440, height: 2560)
+    let extMain = SystemDisplayInfo(id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 2560, height: 1440, vendorId: 0x61A9, modelId: 0x27B3)
+    let extSide = SystemDisplayInfo(id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 1440, height: 2560, vendorId: 0x61A9, modelId: 0x27B3)
     let displays = [builtin, extMain, extSide]
 
     let mA = UUID()
@@ -1449,6 +1449,7 @@ runTopologyRebuildTests()
 runMenuBarPanelTests()
 runAppUpdaterTests()
 runAppLoggerTests()
+runSmartTopologyTests()
 
 print("")
 if failedTests == 0 {

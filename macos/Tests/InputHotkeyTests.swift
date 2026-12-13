@@ -208,8 +208,8 @@ func runInputHotkeyTests() {
 
         let displays: [SystemDisplayInfo] = [
             SystemDisplayInfo(id: 1, name: "Built-in", isBuiltin: true, isActive: true, isOnline: true, isMain: false, width: 3024, height: 1964),
-            SystemDisplayInfo(id: 10, name: "Redmi Left", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 3840, height: 2160),
-            SystemDisplayInfo(id: 20, name: "Redmi Right", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 3840, height: 2160),
+            SystemDisplayInfo(id: 10, name: "Redmi Left", isBuiltin: false, isActive: true, isOnline: true, isMain: true, width: 3840, height: 2160, vendorId: 0x61A9, modelId: 0x27B3),
+            SystemDisplayInfo(id: 20, name: "Redmi Right", isBuiltin: false, isActive: true, isOnline: true, isMain: false, width: 3840, height: 2160, vendorId: 0x61A9, modelId: 0x27B3),
         ]
         let monitors: [InputHotkeyResolver.MonitorCandidate] = [
             .init(id: leftId, linkedDisplayId: 10, isOnline: true),

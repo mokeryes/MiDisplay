@@ -1,5 +1,11 @@
 import Foundation
 
+/// 显示器某个物理输入口当前连接的主机操作系统（用于输入源磁贴上的 Apple / Windows 单色标识）
+enum ConnectedHostOS: String, Codable, Equatable, CaseIterable, Sendable {
+    case mac
+    case win
+}
+
 enum BleProtocol {
     static let serviceUUID = "7E3A0001-9B4C-4F12-A8D5-6C1E2B3A4D00"
     static let commandUUID = "7E3A0002-9B4C-4F12-A8D5-6C1E2B3A4D00"
@@ -28,6 +34,20 @@ enum BleProtocol {
         source == 0 || SourceItem.all.contains(where: { $0.id == source })
     }
 
+    /// 端口租约允许的物理输入源（HDMI 1/2 = 23/24，DP / USB-C = 29/30）
+    static let portHostSources: Set<Int> = [23, 24, 29, 30]
+
+    static func isValidPortHostSource(_ source: Int) -> Bool {
+        portHostSources.contains(source)
+    }
+
+    /// 主机 ID 令牌（`^[0-9A-Z_-]+$`），与 Android / Windows 端线协议保持一致
+    static func isValidHostToken(_ token: String) -> Bool {
+        !token.isEmpty && token.utf8.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || $0 == 95 || $0 == 45
+        }
+    }
+
     enum CommandName: String, Decodable {
         case auth = "AUTH"
         case state = "STATE"
@@ -41,6 +61,7 @@ enum BleProtocol {
         case hpdHold = "HPD_HOLD"
         case hpdRelease = "HPD_RELEASE"
         case hpdPulse = "HPD_PULSE"
+        case portHost = "PORT_HOST"
     }
 
     enum Command {
@@ -51,6 +72,8 @@ enum BleProtocol {
         case hpdHold(source: Int, leaseMs: Int)
         case hpdRelease(source: Int = 0)
         case hpdPulse(source: Int, holdMs: Int)
+        case portHostClaim(source: Int, os: ConnectedHostOS, hostId: String)
+        case portHostClear(source: Int = 0, hostId: String)
 
         /// 向后兼容无参 `.mute` 写法（等价于 `.mute(showOsd: false)`）
         static var mute: Self { .mute(showOsd: false) }
@@ -79,6 +102,7 @@ enum BleProtocol {
             case .hpdHold: return .hpdHold
             case .hpdRelease: return .hpdRelease
             case .hpdPulse: return .hpdPulse
+            case .portHostClaim, .portHostClear: return .portHost
             }
         }
 
@@ -121,6 +145,15 @@ enum BleProtocol {
                 guard BleProtocol.isValidHpdSource(source), (300...5_000).contains(holdMs)
                 else { throw ProtocolError.invalidCommand }
                 argument = "\(source) \(holdMs)"
+            case .portHostClaim(let source, let os, let hostId):
+                guard BleProtocol.isValidPortHostSource(source), BleProtocol.isValidHostToken(hostId)
+                else { throw ProtocolError.invalidCommand }
+                argument = "\(source) \(os.rawValue) \(hostId)"
+            case .portHostClear(let source, let hostId):
+                guard source == 0 || BleProtocol.isValidPortHostSource(source),
+                      BleProtocol.isValidHostToken(hostId)
+                else { throw ProtocolError.invalidCommand }
+                argument = "\(source) clear \(hostId)"
             }
             let data = Data((name.rawValue + (argument.map { " " + $0 } ?? "") + "\n").utf8)
             guard data.count < 120 else { throw ProtocolError.invalidCommand }
@@ -146,6 +179,10 @@ enum BleProtocol {
         let backlight: Int?
         let pictureMode: Int?
         let localDimming: Int?
+        /// 各物理输入口当前被哪类主机占用（`"ports": {"29":"win","30":"mac"}`）
+        let ports: [Int: ConnectedHostOS]?
+        /// 显示器上报当前有视频线插入的端口（可选 `"plugged": [23,29]`）
+        let pluggedPorts: Set<Int>?
 
         var resolvedPictureMode: PictureMode? {
             pictureMode.flatMap(PictureMode.from(rawValue:))
@@ -163,6 +200,7 @@ enum BleProtocol {
             case ok, cmd, err, deviceId, source, volume, volumeMax, muted, backlight
             case pictureMode, pic
             case localDimming, ld
+            case ports, plugged
         }
 
         init(from decoder: Decoder) throws {
@@ -180,6 +218,33 @@ enum BleProtocol {
                 ?? (try c.decodeIfPresent(Int.self, forKey: .pic))
             self.localDimming = try c.decodeIfPresent(Int.self, forKey: .localDimming)
                 ?? (try c.decodeIfPresent(Int.self, forKey: .ld))
+            if let rawPorts = try c.decodeIfPresent([String: String].self, forKey: .ports) {
+                var parsed: [Int: ConnectedHostOS] = [:]
+                for (rawKey, rawOS) in rawPorts {
+                    guard let port = Int(rawKey), BleProtocol.isValidPortHostSource(port) else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: .ports, in: c, debugDescription: "invalid port key \(rawKey)"
+                        )
+                    }
+                    // 未知 OS 字符串（未来扩展）静默忽略，不影响其余端口
+                    if let os = ConnectedHostOS(rawValue: rawOS) {
+                        parsed[port] = os
+                    }
+                }
+                self.ports = parsed
+            } else {
+                self.ports = nil
+            }
+            if let rawPlugged = try c.decodeIfPresent([Int].self, forKey: .plugged) {
+                guard rawPlugged.allSatisfy({ BleProtocol.isValidPortHostSource($0) }) else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .plugged, in: c, debugDescription: "invalid plugged port"
+                    )
+                }
+                self.pluggedPorts = Set(rawPlugged)
+            } else {
+                self.pluggedPorts = nil
+            }
         }
 
         static func decode(_ line: Data) throws -> Self {
@@ -188,6 +253,8 @@ enum BleProtocol {
                 switch response.cmd {
                 case .hpdHold, .hpdRelease, .hpdPulse:
                     return BleProtocol.isValidHpdSource(value)
+                case .portHost:
+                    return value == 0 || BleProtocol.isValidPortHostSource(value)
                 default:
                     return SourceItem.all.contains { $0.id == value }
                 }

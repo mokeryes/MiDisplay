@@ -157,11 +157,11 @@ func runDisplayIdentityRotationTests() {
         )
         let main160 = SystemDisplayInfo(
             id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
-            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 160
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 160, vendorId: 0x61A9, modelId: 0x27B3
         )
         let side144 = SystemDisplayInfo(
             id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
-            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 144
+            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 144, vendorId: 0x61A9, modelId: 0x27B3
         )
         let third60 = SystemDisplayInfo(
             id: 4, name: "Dell U2723QE", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
@@ -231,11 +231,11 @@ func runDisplayIdentityRotationTests() {
         // 4. 刷新率冲突（两台外接屏同为 144Hz）时不盲猜，回退到主屏优先 → ID 升序
         let dupA = SystemDisplayInfo(
             id: 10, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
-            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 144
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 144, vendorId: 0x61A9, modelId: 0x27B3
         )
         let dupB = SystemDisplayInfo(
             id: 20, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
-            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 144
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 144, vendorId: 0x61A9, modelId: 0x27B3
         )
         let dupMap = DisplayIdentityMapper.resolvedMonitorMap(displays: [dupA, dupB], monitors: hzMonitors)
         try dirExpectEqual(dupMap.monitorIdByDisplayId[20], id144, "主屏应按稳定顺序匹配列表第一个未绑定配置")
@@ -245,11 +245,11 @@ func runDisplayIdentityRotationTests() {
     check("软关闭外接屏保留缓存刷新率时仍维持自定义名称映射，且光标亮度键路由共享智能 Hz 匹配") {
         let main160 = SystemDisplayInfo(
             id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
-            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 160
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 160, vendorId: 0x61A9, modelId: 0x27B3
         )
         let disabled144 = SystemDisplayInfo(
             id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: false, isOnline: true, isMain: false,
-            width: 0, height: 0, rotationDegrees: 90, refreshRateHz: 144
+            width: 0, height: 0, rotationDegrees: 90, refreshRateHz: 144, vendorId: 0x61A9, modelId: 0x27B3
         )
         let id144 = UUID()
         let id160 = UUID()
@@ -266,7 +266,7 @@ func runDisplayIdentityRotationTests() {
         // 光标路由同样享受智能 Hz 配对
         let activeSide144 = SystemDisplayInfo(
             id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
-            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 144
+            width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 144, vendorId: 0x61A9, modelId: 0x27B3
         )
         let bindings = [
             DisplayCursorResolver.MonitorBinding(monitorId: id144, linkedDisplayId: nil, isOnline: true, displayName: "Redmi G Pro 27U 144hz"),
@@ -291,12 +291,12 @@ func runDisplayIdentityRotationTests() {
         let mainLandscape = SystemDisplayInfo(
             id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
             width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
-            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         let sidePortrait = SystemDisplayInfo(
             id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
             width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 120,
-            bounds: CGRect(x: 2560, y: -560, width: 1440, height: 2560)
+            bounds: CGRect(x: 2560, y: -560, width: 1440, height: 2560), vendorId: 0x61A9, modelId: 0x27B3
         )
         let displays = [builtin, mainLandscape, sidePortrait]
 
@@ -347,9 +347,9 @@ func runDisplayIdentityRotationTests() {
             nil
         )
         let thirdExternal = SystemDisplayInfo(
-            id: 4, name: "Dell", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            id: 4, name: "Third Smart", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
             width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 60,
-            bounds: CGRect(x: 4000, y: 0, width: 2560, height: 1440)
+            bounds: CGRect(x: 4000, y: 0, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         // 3 外接屏但仅 2 台配置：允许互换这 2 台已映射配置
         try dirExpectEqual(
@@ -375,12 +375,12 @@ func runDisplayIdentityRotationTests() {
         let leftLandscape = SystemDisplayInfo(
             id: 2, name: "Mi Monitor (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
             width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
-            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         let rightPortrait = SystemDisplayInfo(
             id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
             width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 120,
-            bounds: CGRect(x: 2560, y: -560, width: 1440, height: 2560)
+            bounds: CGRect(x: 2560, y: -560, width: 1440, height: 2560), vendorId: 0x61A9, modelId: 0x27B3
         )
         let horizontalDisplays = [builtin, leftLandscape, rightPortrait]
 
@@ -393,7 +393,7 @@ func runDisplayIdentityRotationTests() {
         let leftPortraitNegX = SystemDisplayInfo(
             id: 3, name: "Mi Monitor (1)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
             width: 1440, height: 2560, rotationDegrees: 90, refreshRateHz: 120,
-            bounds: CGRect(x: -1440, y: -560, width: 1440, height: 2560)
+            bounds: CGRect(x: -1440, y: -560, width: 1440, height: 2560), vendorId: 0x61A9, modelId: 0x27B3
         )
         try dirExpectEqual(leftPortraitNegX.spatialTag(among: [leftPortraitNegX, leftLandscape]), "左屏")
         try dirExpectEqual(leftLandscape.spatialTag(among: [leftPortraitNegX, leftLandscape]), "右屏")
@@ -402,12 +402,12 @@ func runDisplayIdentityRotationTests() {
         let topScreen = SystemDisplayInfo(
             id: 10, name: "Top", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
             width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
-            bounds: CGRect(x: 0, y: -1440, width: 2560, height: 1440)
+            bounds: CGRect(x: 0, y: -1440, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         let bottomScreen = SystemDisplayInfo(
             id: 11, name: "Bottom", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
             width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 120,
-            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         try dirExpectEqual(topScreen.spatialTag(among: [topScreen, bottomScreen]), "上屏")
         try dirExpectEqual(bottomScreen.spatialTag(among: [topScreen, bottomScreen]), "下屏")
@@ -415,11 +415,11 @@ func runDisplayIdentityRotationTests() {
         // 镜像重合或无几何信息返回 nil
         let mirroredA = SystemDisplayInfo(
             id: 20, name: "Mirror A", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
-            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         let mirroredB = SystemDisplayInfo(
             id: 21, name: "Mirror B", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
-            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)
+            width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), vendorId: 0x61A9, modelId: 0x27B3
         )
         try dirExpectEqual(mirroredA.spatialTag(among: [mirroredA, mirroredB]), nil)
 
