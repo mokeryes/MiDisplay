@@ -2,22 +2,26 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
 
-#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
-#include <winrt/Microsoft.UI.Dispatching.h>
-#include <winrt/Microsoft.UI.Windowing.h>
-#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
 
 #include "UiTheme.h"
 
-// 延迟创建，不激活、鼠标穿透的多模态 Liquid Glass 悬浮胶囊 HUD 与物理屏幕识别浮标。
-// 统一承载：音量 / 亮度 / 3 秒熄屏倒计时 / 全局切源提示 / 物理屏幕识别卡片。
+// 逐像素 Alpha 分层透明（WS_EX_LAYERED + Direct2D/DirectWrite + UpdateLayeredWindow）的
+// Liquid Glass 悬浮胶囊 HUD 与物理屏幕识别浮标。
+// 胶囊外部像素 100% 纯透明（RGBA = 0），彻底杜绝 WinUI/DWM 8px 圆角矩形底框残留，自带柔和光学投影与淡出动画。
 class VolumeHud
 {
 public:
     VolumeHud();
     ~VolumeHud();
+
+    VolumeHud(VolumeHud const&) = delete;
+    VolumeHud& operator=(VolumeHud const&) = delete;
 
     // 向后兼容旧版签名（App.cpp 零改动可编译）
     void Show(int volume, int maximum, bool muted, wchar_t const* monitorName = nullptr);
@@ -35,7 +39,7 @@ public:
         wchar_t const* badgeText, bool isPortrait, RECT const* targetMonitorRect = nullptr);
 
     void HideImmediately();
-    bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE; }
+    bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE && m_currentAlpha > 0; }
 
 private:
     enum class Mode
@@ -47,60 +51,75 @@ private:
         DisplayIdentify
     };
 
-    static LRESULT CALLBACK FrameProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
-    void BuildCapsuleUi();
-    void BuildIdentifyUi();
-    void ApplyTheme();
-    void UpdateProgressBar();
-    void RebuildIdentifyGraphics();
-    void PresentWindow(double dipWidth, double dipHeight, bool centerOnMonitor,
-        RECT const* targetMonitorRect, bool autoHide, int autoHideMs);
+    bool EnsureWindow();
+    bool EnsureGraphicsResources();
+    bool EnsureBitmapBuffer(int pixelWidth, int pixelHeight);
+    void ReleaseBitmapBuffer();
 
-    winrt::Microsoft::UI::Xaml::Window m_window{ nullptr };
-    winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_surface{ nullptr };
+    void RenderAndPresent(
+        double bodyWidthDip,
+        double bodyHeightDip,
+        bool centerOnMonitor,
+        RECT const* targetMonitorRect,
+        bool autoHide,
+        int autoHideMs);
 
-    // 胶囊模式（296×72 DIP）：音量 / 亮度 / 熄屏倒计时 / 切源反馈
-    winrt::Microsoft::UI::Xaml::Controls::Border m_capsuleBorder{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_iconWell{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::FontIcon m_icon{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::FontIcon m_monitorGlyph{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_headline{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_progressTrack{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_progressBg{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_progressFill{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_switchSubtitle{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_metricPanel{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_value{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_unit{ nullptr };
+    void DrawScene(ID2D1RenderTarget* rt, float totalWidthDip, float totalHeightDip, float bodyWidthDip, float bodyHeightDip);
+    void DrawLiquidGlassSurface(ID2D1RenderTarget* rt, D2D1_ROUNDED_RECT const& shape, float totalW, float totalH);
+    void DrawCapsuleContent(ID2D1RenderTarget* rt, D2D1_RECT_F const& bodyRect);
+    void DrawIdentifyContent(ID2D1RenderTarget* rt, D2D1_RECT_F const& bodyRect);
+    void DrawMonitorOrientationGraphic(
+        ID2D1RenderTarget* rt,
+        D2D1_RECT_F const& box,
+        bool isBuiltin,
+        bool isPortrait,
+        D2D1_COLOR_F const& strokeColor,
+        D2D1_COLOR_F const& fillColor);
 
-    // 屏幕识别浮标模式（360×118 DIP，居中弹出 1.5s）
-    winrt::Microsoft::UI::Xaml::Controls::Border m_identifyBorder{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_identifyWell{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_identifyIndexText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_identifyBigIconHost{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Grid m_identifyMiniIconHost{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_identifyTitle{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_identifySubtitle{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_identifyBadgeHost{ nullptr };
+    bool UpdateWindowAlpha(std::uint8_t alpha);
+    void StartAutoHideTimer(int holdMs);
+    void StopTimers();
 
-    winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController m_backdrop{ nullptr };
-    winrt::Microsoft::UI::Composition::SystemBackdrops::SystemBackdropConfiguration m_backdropConfig{ nullptr };
-    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_hideTimer{ nullptr };
-
-    winrt::event_token m_themeToken{};
-    winrt::event_token m_progressSizeToken{};
-    winrt::event_token m_hideTimerToken{};
+    Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_dcTarget;
+    Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
+    std::wstring m_iconFontName{ L"Segoe Fluent Icons" };
 
     HWND m_hwnd{ nullptr };
+    HDC m_memDc{ nullptr };
+    HBITMAP m_dib{ nullptr };
+    HGDIOBJ m_oldBmp{ nullptr };
+    void* m_dibBits{ nullptr };
+    int m_bmpWidth{ 0 };
+    int m_bmpHeight{ 0 };
+    POINT m_windowPos{ 0, 0 };
+    std::uint8_t m_currentAlpha{ 0 };
+    bool m_fadingOut{ false };
     bool m_preview{ false };
 
     UiPalette m_palette{};
     Mode m_mode{ Mode::Volume };
     bool m_muted{ false };
     double m_progress{ 0.0 };
+
+    // 胶囊模式展示模型
+    wchar_t m_iconGlyph{ L'\uE994' };
+    bool m_showMonitorGlyph{ true };
+    std::wstring m_headline{ L"Redmi G Pro 27U" };
+    std::wstring m_subtitle{};
+    bool m_showProgress{ true };
+    bool m_showMetric{ true };
+    std::wstring m_valueText{};
+    std::wstring m_unitText{};
+    bool m_valueIsWord{ false };
+
+    // 屏幕识别浮标展示模型
     int m_identifyScreenIndex{ 0 };
     bool m_identifyIsPortrait{ false };
+    std::wstring m_identifyTitle{};
+    std::wstring m_identifySubtitle{};
     std::wstring m_identifyBadgeText{};
 };

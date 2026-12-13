@@ -39,6 +39,14 @@ namespace
         Require(!HotkeyBinding(kVkCapital, kModControl).IsValid(), "CapsLock must be rejected");
         Require(!HotkeyBinding(0, kModControl).IsValid(), "Zero VK must be rejected");
         Require(!HotkeyBinding(0xFFu, kModControl).IsValid(), "Out-of-range VK must be rejected");
+        Require(!HotkeyBinding::IsBindableVk(0xE5u), "IME VK_PROCESSKEY (229) must not be treated as bindable VK");
+        Require(!HotkeyBinding(0xE5u, 0).IsValid(), "Bare IME VK_PROCESSKEY must be rejected");
+        Require(!HotkeyBinding(0xE5u, kModControl).IsValid(), "Modified IME VK_PROCESSKEY must be rejected");
+        Require(!HotkeyBinding::IsBindableVk(0xE7u), "VK_PACKET must not be treated as bindable VK");
+        Require(!HotkeyBinding::IsBindableVk(0x19u), "IME Kanji/Hanja mode key must not be bindable");
+        Require(!HotkeyBinding::IsBindableVk(0xADu), "VK_VOLUME_MUTE must be reserved for dedicated volume capture");
+        Require(!HotkeyBinding::IsBindableVk(0xAEu), "VK_VOLUME_DOWN must be reserved for dedicated volume capture");
+        Require(!HotkeyBinding::IsBindableVk(0xAFu), "VK_VOLUME_UP must be reserved for dedicated volume capture");
 
         // F1–F24 功能键单键直绑与 Shift+Fn
         auto bareF1 = HotkeyBinding::MakeValid(kVkF1, 0);

@@ -82,7 +82,7 @@
       <SubSystem>Windows</SubSystem>
       <DelayLoadDLLs>dbghelp.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>windowsapp.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>app.manifest</AdditionalManifestFiles>

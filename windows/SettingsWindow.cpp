@@ -503,6 +503,8 @@ namespace
         std::wstring wide = Util::Utf8ToWide(urlUtf8);
         ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
+
+    std::atomic<SettingsWindow*> g_activeHotkeyRecorder{ nullptr };
 } // namespace
 
 SettingsWindow::SettingsWindow()
@@ -528,6 +530,13 @@ SettingsWindow::SettingsWindow()
     m_appWindow.Closing([this](auto const&, AppWindowClosingEventArgs const& args) {
         args.Cancel(true);
         Hide();
+    });
+
+    m_window.Activated([this](auto const&, WindowActivatedEventArgs const& args) {
+        if (args.WindowActivationState() == WindowActivationState::Deactivated)
+        {
+            CancelHotkeyRecording();
+        }
     });
 
     m_palette = Ui::Palette(!Ui::SystemUsesLightTheme());
@@ -557,6 +566,7 @@ SettingsWindow::~SettingsWindow()
         m_updateCancelFlag->store(true);
     }
     CancelHotkeyRecording();
+    UninstallRecordingKeyboardHook();
     StopBleDiscovery();
 }
 
@@ -903,6 +913,7 @@ void SettingsWindow::Show()
 void SettingsWindow::Hide()
 {
     CancelHotkeyRecording();
+    UninstallRecordingKeyboardHook();
     StopBleDiscovery();
     if (m_appWindow)
     {
@@ -3399,6 +3410,8 @@ void SettingsWindow::RebuildGeneralPane()
         recPill.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
         recPill.BorderThickness(LiquidGlass::UniformThickness(0.75));
         recPill.VerticalAlignment(VerticalAlignment::Center);
+        recPill.IsTabStop(true);
+        recPill.UseSystemFocusVisuals(false);
 
         TextBlock recLabel;
         recLabel.FontSize(12.0);
@@ -3927,7 +3940,7 @@ void SettingsWindow::RefreshHotkeyRecorderVisuals()
         }
         else
         {
-            m_brightnessRecordHintText.Text(L"亮度减到 1% 松手后再按住 3 秒可触发 0% 软熄屏（不断开桌面拓扑，按亮度加或任意唤醒）。");
+            m_brightnessRecordHintText.Text(L"支持 F1–F24 单键（如 F1/F2，注意单键 F2 会全局接管文件重命名）或组合键；减至 1% 松手后再按住 3 秒可 0% 软熄屏。");
             m_brightnessRecordHintText.Foreground(Ui::Brush(p.Titanium));
         }
     }
@@ -3941,10 +3954,83 @@ void SettingsWindow::RefreshHotkeyRecorderVisuals()
         }
         else
         {
-            m_inputRecordHintText.Text(L"F1–F24 支持单键直绑（如 F1、F2）；其他按键需搭配 Ctrl、Alt 或 Win 组合键，冲突快捷键自动解绑。");
+            m_inputRecordHintText.Text(L"支持 F1–F24 单键直绑（除系统保留的 F12）或搭配 Ctrl / Alt / Win 组合键，冲突快捷键自动解绑。");
             m_inputRecordHintText.Foreground(Ui::Brush(p.Titanium));
         }
     }
+}
+
+void SettingsWindow::InstallRecordingKeyboardHook()
+{
+    g_activeHotkeyRecorder.store(this, std::memory_order_release);
+    if (m_recordingHook == nullptr)
+    {
+        m_recordingHook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            &SettingsWindow::RecordingKeyboardHookProc,
+            GetModuleHandleW(nullptr),
+            0);
+    }
+}
+
+void SettingsWindow::UninstallRecordingKeyboardHook()
+{
+    if (m_recordingHook != nullptr)
+    {
+        UnhookWindowsHookEx(m_recordingHook);
+        m_recordingHook = nullptr;
+    }
+    SettingsWindow* expected = this;
+    g_activeHotkeyRecorder.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+}
+
+LRESULT CALLBACK SettingsWindow::RecordingKeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+    {
+        auto* self = g_activeHotkeyRecorder.load(std::memory_order_acquire);
+        if (self != nullptr && self->m_recordingAction.has_value() && self->m_hwnd != nullptr)
+        {
+            HWND fg = GetForegroundWindow();
+            if (fg == self->m_hwnd || (fg != nullptr && IsChild(self->m_hwnd, fg)))
+            {
+                auto const* kb = reinterpret_cast<KBDLLHOOKSTRUCT const*>(lParam);
+                uint32_t vk = kb->vkCode;
+
+                // 纯修饰键按下时放行给系统更新状态，等待主键按下
+                switch (vk)
+                {
+                case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+                case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+                case VK_MENU: case VK_LMENU: case VK_RMENU:
+                case VK_LWIN: case VK_RWIN:
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                default:
+                    break;
+                }
+
+                uint32_t mods = 0;
+                auto isDown = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+                if (isDown(VK_CONTROL) || isDown(VK_LCONTROL) || isDown(VK_RCONTROL)) mods |= Hotkeys::kModControl;
+                if ((kb->flags & LLKHF_ALTDOWN) != 0 || isDown(VK_MENU) || isDown(VK_LMENU) || isDown(VK_RMENU))
+                {
+                    mods |= Hotkeys::kModAlt;
+                }
+                if (isDown(VK_SHIFT) || isDown(VK_LSHIFT) || isDown(VK_RSHIFT)) mods |= Hotkeys::kModShift;
+                if (isDown(VK_LWIN) || isDown(VK_RWIN)) mods |= Hotkeys::kModWin;
+
+                auto alive = self->m_alive;
+                auto dispatcher = self->m_dispatcher;
+                dispatcher.TryEnqueue([self, alive, vk, mods] {
+                    if (!alive->load()) return;
+                    self->ProcessRecordedKeystroke(vk, mods);
+                });
+                // 吞掉录制期这一下原始击键，彻底绕过中文输入法 VK_PROCESSKEY 改写、XAML 焦点丢失以及 F1 弹出浏览器帮助
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 void SettingsWindow::StartHotkeyRecording(Hotkeys::HotkeyAction action)
@@ -3952,22 +4038,40 @@ void SettingsWindow::StartHotkeyRecording(Hotkeys::HotkeyAction action)
     bool alreadyRecording = m_recordingAction.has_value();
     m_recordingAction = action;
     m_recordingHint.clear();
-    if (!alreadyRecording && OnCommand)
+    if (!alreadyRecording)
     {
-        OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 1);
+        if (OnSyncCommand)
+        {
+            OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 1);
+        }
+        else if (OnCommand)
+        {
+            OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 1);
+        }
+    }
+    InstallRecordingKeyboardHook();
+    if (auto it = m_hotkeyRows.find(Hotkeys::HotkeyActionIndex(action));
+        it != m_hotkeyRows.end() && it->second.recordPill)
+    {
+        it->second.recordPill.Focus(FocusState::Programmatic);
     }
     RefreshHotkeyRecorderVisuals();
 }
 
 void SettingsWindow::CancelHotkeyRecording()
 {
+    UninstallRecordingKeyboardHook();
     if (!m_recordingAction.has_value())
     {
         return;
     }
     m_recordingAction.reset();
     m_recordingHint.clear();
-    if (OnCommand)
+    if (OnSyncCommand)
+    {
+        OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+    }
+    else if (OnCommand)
     {
         OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
     }
@@ -3982,8 +4086,102 @@ void SettingsWindow::ClearHotkeyBinding(Hotkeys::HotkeyAction action)
     }
     m_hotkeyConfig.ClearBinding(action);
     Config::SaveHotkeys(m_hotkeyConfig);
-    if (OnCommand)
+    if (OnSyncCommand)
     {
+        OnSyncCommand(TrayProtocol::Command::ReloadHotkeys, 0);
+    }
+    else if (OnCommand)
+    {
+        OnCommand(TrayProtocol::Command::ReloadHotkeys, 0);
+    }
+    RefreshHotkeyRecorderVisuals();
+}
+
+void SettingsWindow::ProcessRecordedKeystroke(uint32_t vk, uint32_t mods)
+{
+    if (!m_recordingAction.has_value())
+    {
+        return;
+    }
+
+    if (vk == Hotkeys::kVkEscape)
+    {
+        CancelHotkeyRecording();
+        return;
+    }
+
+    if (vk == 0xADu || vk == 0xAEu || vk == 0xAFu)
+    {
+        m_recordingHint = L"检测到媒体音量键：笔记本或紧凑键盘请按 Fn + F1/F2（或切换 Fn 锁），音量键由上方开关独立接管";
+        RefreshHotkeyRecorderVisuals();
+        return;
+    }
+
+    // 忽略纯修饰键、OEM Fn 前缀键或输入法伪键，继续等待主键
+    if (!Hotkeys::HotkeyBinding::IsBindableVk(vk))
+    {
+        return;
+    }
+
+    auto valid = Hotkeys::HotkeyBinding::MakeValid(vk, mods);
+    if (!valid)
+    {
+        m_recordingHint = L"检测到 " + Hotkeys::HotkeyBinding::KeyNameW(vk) +
+            L"：仅 F1–F24 支持单键直绑，其他按键需搭配 Ctrl、Alt 或 Win（Esc 取消）";
+        RefreshHotkeyRecorderVisuals();
+        return;
+    }
+
+    auto targetAction = *m_recordingAction;
+
+    // 录制期间托盘已同步暂停自身热键：按与 GlobalHotkeys::RegisterAll 完全一致的标志试探系统可用性
+    if (m_hwnd != nullptr)
+    {
+        constexpr int kProbeHotkeyId = 0x7FFE;
+        UINT probeMods = static_cast<UINT>(valid->modifiers & Hotkeys::kAllowedModifiersMask);
+        if (Hotkeys::ShouldUseNoRepeat(targetAction))
+        {
+            probeMods |= MOD_NOREPEAT;
+        }
+        SetLastError(0);
+        if (RegisterHotKey(m_hwnd, kProbeHotkeyId, probeMods, static_cast<UINT>(valid->vk)) == FALSE)
+        {
+            DWORD err = GetLastError();
+            bool isBareF12 = (valid->vk == (Hotkeys::kVkF1 + 11) && valid->modifiers == 0);
+            if (isBareF12)
+            {
+                m_recordingHint = L"单键 F12 被 Windows 系统调试器保留，请改用 F1–F11 / F13–F24 或搭配修饰键（Esc 取消）";
+            }
+            else if (err == ERROR_HOTKEY_ALREADY_REGISTERED)
+            {
+                m_recordingHint = L"快捷键 " + valid->DisplayStringW() +
+                    L" 已被系统或其他后台软件（如截图/效率工具）占用，请关闭冲突热键或换键（Esc 取消）";
+            }
+            else
+            {
+                m_recordingHint = L"Windows 无法注册快捷键 " + valid->DisplayStringW() +
+                    L"（错误码 " + std::to_wstring(err) + L"，按 Esc 取消）";
+            }
+            RefreshHotkeyRecorderVisuals();
+            return;
+        }
+        UnregisterHotKey(m_hwnd, kProbeHotkeyId);
+    }
+
+    UninstallRecordingKeyboardHook();
+    m_hotkeyConfig.SetBinding(targetAction, *valid);
+    Config::SaveHotkeys(m_hotkeyConfig);
+
+    m_recordingAction.reset();
+    m_recordingHint.clear();
+    if (OnSyncCommand)
+    {
+        OnSyncCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
+        OnSyncCommand(TrayProtocol::Command::ReloadHotkeys, 0);
+    }
+    else if (OnCommand)
+    {
+        OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
         OnCommand(TrayProtocol::Command::ReloadHotkeys, 0);
     }
     RefreshHotkeyRecorderVisuals();
@@ -3996,19 +4194,18 @@ bool SettingsWindow::HandleHotkeyRecordingKeyDown(KeyRoutedEventArgs const& args
         return false;
     }
 
-    uint32_t vk = static_cast<uint32_t>(args.Key());
-    if (vk == Hotkeys::kVkEscape)
+    // 低级键盘钩子已激活时由钩子直接采集原始硬件键码，此处仅兜底消费 XAML 路由事件避免重复触发
+    if (m_recordingHook != nullptr)
     {
-        CancelHotkeyRecording();
         args.Handled(true);
         return true;
     }
 
-    // 忽略纯修饰键自身按下事件，等待主键
-    if (!Hotkeys::HotkeyBinding::IsBindableVk(vk))
+    uint32_t vk = static_cast<uint32_t>(args.Key());
+    if (vk == 0 || vk == 0xE5u || vk == Hotkeys::kVkMenu)
     {
-        args.Handled(true);
-        return true;
+        uint32_t orig = static_cast<uint32_t>(args.OriginalKey());
+        if (orig != 0) vk = orig;
     }
 
     uint32_t mods = 0;
@@ -4020,45 +4217,7 @@ bool SettingsWindow::HandleHotkeyRecordingKeyDown(KeyRoutedEventArgs const& args
         mods |= Hotkeys::kModWin;
     }
 
-    auto valid = Hotkeys::HotkeyBinding::MakeValid(vk, mods);
-    if (!valid)
-    {
-        m_recordingHint = L"除 F1–F24 支持单键直绑外，其他按键需包含 Ctrl、Alt 或 Win 之一（按 Esc 取消）";
-        RefreshHotkeyRecorderVisuals();
-        args.Handled(true);
-        return true;
-    }
-
-    // 录制期间托盘已暂停自身热键：当场试探系统级可用性，拦截被系统保留（如单键 F12）或其他软件占用的热键
-    if (m_hwnd != nullptr)
-    {
-        constexpr int kProbeHotkeyId = 0x7FFE;
-        UINT probeMods = static_cast<UINT>(valid->modifiers & Hotkeys::kAllowedModifiersMask) | MOD_NOREPEAT;
-        if (RegisterHotKey(m_hwnd, kProbeHotkeyId, probeMods, static_cast<UINT>(valid->vk)) == FALSE)
-        {
-            bool isBareF12 = (valid->vk == (Hotkeys::kVkF1 + 11) && valid->modifiers == 0);
-            m_recordingHint = isBareF12
-                ? L"单键 F12 被 Windows 系统调试器保留，请改用 F1–F11 或搭配修饰键（按 Esc 取消）"
-                : (L"快捷键 " + valid->DisplayStringW() + L" 已被系统或其他程序占用（按 Esc 取消）");
-            RefreshHotkeyRecorderVisuals();
-            args.Handled(true);
-            return true;
-        }
-        UnregisterHotKey(m_hwnd, kProbeHotkeyId);
-    }
-
-    auto targetAction = *m_recordingAction;
-    m_hotkeyConfig.SetBinding(targetAction, *valid);
-    Config::SaveHotkeys(m_hotkeyConfig);
-
-    m_recordingAction.reset();
-    m_recordingHint.clear();
-    if (OnCommand)
-    {
-        OnCommand(TrayProtocol::Command::SetHotkeysSuspended, 0);
-        OnCommand(TrayProtocol::Command::ReloadHotkeys, 0);
-    }
-    RefreshHotkeyRecorderVisuals();
+    ProcessRecordedKeystroke(vk, mods);
     args.Handled(true);
     return true;
 }

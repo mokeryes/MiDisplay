@@ -240,8 +240,15 @@ namespace Hotkeys
         static constexpr bool IsBindableVk(uint32_t keyCode) noexcept
         {
             if (keyCode == 0 || keyCode >= 0xFFu) return false;
+            // 排除输入法模式/转换伪键（0x15..0x1A, 0x1C..0x1F）以及中文输入法激活态下的 VK_PROCESSKEY(0xE5) / VK_PACKET(0xE7)
+            if ((keyCode >= 0x15u && keyCode <= 0x1Au) || (keyCode >= 0x1Cu && keyCode <= 0x1Fu)) return false;
             switch (keyCode)
             {
+            case 0xADu: // VK_VOLUME_MUTE（由音量键接管模块独立处理）
+            case 0xAEu: // VK_VOLUME_DOWN
+            case 0xAFu: // VK_VOLUME_UP
+            case 0xE5u: // VK_PROCESSKEY（IME 虚拟占位码）
+            case 0xE7u: // VK_PACKET
             case kVkEscape:
             case kVkShift:
             case kVkControl:

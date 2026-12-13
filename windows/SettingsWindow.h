@@ -42,6 +42,7 @@ public:
     std::function<void()> OnSaved;
     std::function<bool(bool)> OnCaptureChanged;
     std::function<void(TrayProtocol::Command, int)> OnCommand;
+    std::function<bool(TrayProtocol::Command, int)> OnSyncCommand;
     std::function<void()> OnExitForUpgrade;
 
     bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE; }
@@ -143,6 +144,10 @@ private:
     void CancelHotkeyRecording();
     void ClearHotkeyBinding(Hotkeys::HotkeyAction action);
     bool HandleHotkeyRecordingKeyDown(winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& args);
+    void ProcessRecordedKeystroke(uint32_t vk, uint32_t mods);
+    void InstallRecordingKeyboardHook();
+    void UninstallRecordingKeyboardHook();
+    static LRESULT CALLBACK RecordingKeyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
 
     // 软件更新与诊断日志
     void StartCheckForUpdates();
@@ -225,6 +230,7 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputTargetDescText{ nullptr };
     std::optional<Hotkeys::HotkeyAction> m_recordingAction;
     std::wstring m_recordingHint;
+    HHOOK m_recordingHook{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_brightnessRecordHintText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputRecordHintText{ nullptr };
 

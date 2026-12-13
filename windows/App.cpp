@@ -297,6 +297,9 @@ void App::Show(View view)
             m_settings->OnCommand = [this](Command cmd, int value) {
                 PostCommand(cmd, value);
             };
+            m_settings->OnSyncCommand = [this](Command cmd, int value) {
+                return Request(UINT(cmd), value) != 0;
+            };
             m_settings->OnExitForUpgrade = [this] { RequestExit(); };
         }
         m_settings->ApplySnapshot(m_state);
