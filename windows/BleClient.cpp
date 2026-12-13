@@ -395,92 +395,111 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         });
     }
 
-    void EnsureWatcherLocked()
+    struct DetachedWatcher
+    {
+        BluetoothLEAdvertisementWatcher instance{ nullptr };
+        winrt::event_token received{};
+        winrt::event_token stopped{};
+
+        // 必须在释放 Impl::mutex 之后调用：WinRT 事件注销会同步等待正在回调的 MTA 线程返回，
+        // 而 HandleAdvertisement / HandleWatcherStopped 内部会获取 Impl::mutex，持锁注销必死锁。
+        void Cleanup() noexcept
+        {
+            if (!instance)
+            {
+                return;
+            }
+            try
+            {
+                instance.Stop();
+            }
+            catch (...)
+            {
+            }
+            try
+            {
+                instance.Received(received);
+            }
+            catch (...)
+            {
+            }
+            try
+            {
+                instance.Stopped(stopped);
+            }
+            catch (...)
+            {
+            }
+            instance = nullptr;
+        }
+    };
+
+    DetachedWatcher DetachWatcherLocked() noexcept
+    {
+        DetachedWatcher detached;
+        detached.instance = std::move(watcher);
+        detached.received = receivedToken;
+        detached.stopped = stoppedToken;
+        watcher = nullptr;
+        receivedToken = {};
+        stoppedToken = {};
+        watcherRunning = false;
+        return detached;
+    }
+
+    DetachedWatcher ReconcileWatcherLocked()
     {
         bool needWatcher = userDiscovering || activeScanWaiters > 0;
         if (!needWatcher)
         {
-            StopWatcherLocked();
-            return;
+            return DetachWatcherLocked();
         }
-        if (watcherRunning)
+        if (watcherRunning && watcher)
         {
-            return;
+            return {};
         }
 
+        auto stale = DetachWatcherLocked();
         try
         {
-            if (!watcher)
-            {
-                watcher = BluetoothLEAdvertisementWatcher();
-                watcher.ScanningMode(BluetoothLEScanningMode::Active);
-                std::weak_ptr<Impl> weakSelf = shared_from_this();
+            BluetoothLEAdvertisementWatcher created;
+            created.ScanningMode(BluetoothLEScanningMode::Active);
+            std::weak_ptr<Impl> weakSelf = shared_from_this();
 
-                receivedToken = watcher.Received([weakSelf](
-                    BluetoothLEAdvertisementWatcher const&,
-                    BluetoothLEAdvertisementReceivedEventArgs const& args) {
-                    if (auto self = weakSelf.lock())
-                    {
-                        self->HandleAdvertisement(args);
-                    }
-                });
+            auto recTok = created.Received([weakSelf](
+                BluetoothLEAdvertisementWatcher const&,
+                BluetoothLEAdvertisementReceivedEventArgs const& args) {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleAdvertisement(args);
+                }
+            });
 
-                stoppedToken = watcher.Stopped([weakSelf](
-                    BluetoothLEAdvertisementWatcher const&,
-                    BluetoothLEAdvertisementWatcherStoppedEventArgs const& args) {
-                    if (auto self = weakSelf.lock())
-                    {
-                        self->HandleWatcherStopped(args);
-                    }
-                });
-            }
-            watcher.Start();
+            auto stopTok = created.Stopped([weakSelf](
+                BluetoothLEAdvertisementWatcher const& sender,
+                BluetoothLEAdvertisementWatcherStoppedEventArgs const& args) {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleWatcherStopped(sender, args);
+                }
+            });
+
+            created.Start();
+            watcher = std::move(created);
+            receivedToken = recTok;
+            stoppedToken = stopTok;
             watcherRunning = true;
         }
         catch (...)
         {
             watcherRunning = false;
         }
+        return stale;
     }
 
-    void StopWatcherLocked()
-    {
-        if (!watcher)
-        {
-            watcherRunning = false;
-            return;
-        }
-        if (watcherRunning)
-        {
-            try
-            {
-                watcher.Stop();
-            }
-            catch (...)
-            {
-            }
-            watcherRunning = false;
-        }
-    }
-
-    void DestroyWatcherLocked()
-    {
-        StopWatcherLocked();
-        if (watcher)
-        {
-            try
-            {
-                watcher.Received(receivedToken);
-                watcher.Stopped(stoppedToken);
-            }
-            catch (...)
-            {
-            }
-            watcher = nullptr;
-        }
-    }
-
-    void HandleWatcherStopped(BluetoothLEAdvertisementWatcherStoppedEventArgs const& args)
+    void HandleWatcherStopped(
+        BluetoothLEAdvertisementWatcher const& sender,
+        BluetoothLEAdvertisementWatcherStoppedEventArgs const& args)
     {
         BleStatus mapped = BleStatus::Waiting;
         try
@@ -496,11 +515,16 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
             mapped = BleStatus::Unavailable;
         }
 
+        bool isCurrentWatcher = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            watcherRunning = false;
+            if (watcher && watcher == sender)
+            {
+                watcherRunning = false;
+                isCurrentWatcher = true;
+            }
         }
-        if (mapped != BleStatus::Waiting)
+        if (isCurrentWatcher && mapped != BleStatus::Waiting)
         {
             EmitCentralState(mapped);
         }
@@ -841,10 +865,18 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
             {
                 EmitStatus(session, BleStatus::Scanning, std::nullopt);
                 auto scanDeadline = std::chrono::steady_clock::now() + kScanTimeout;
+                DetachedWatcher staleOnEnter;
+                DetachedWatcher staleOnExit;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     ++activeScanWaiters;
-                    EnsureWatcherLocked();
+                    staleOnEnter = ReconcileWatcherLocked();
+                    if (staleOnEnter.instance)
+                    {
+                        lock.unlock();
+                        staleOnEnter.Cleanup();
+                        lock.lock();
+                    }
                     while (!session->stopped.load())
                     {
                         targetAddress = MatchDiscoveredForSessionLocked(session->target, rejectedAddresses);
@@ -859,8 +891,9 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                         scanCv.wait_until(lock, std::min(scanDeadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(100)));
                     }
                     --activeScanWaiters;
-                    EnsureWatcherLocked();
+                    staleOnExit = ReconcileWatcherLocked();
                 }
+                staleOnExit.Cleanup();
 
                 if (session->stopped.load())
                 {
@@ -1450,6 +1483,7 @@ void BleManager::Reconnect(std::string const& monitorId)
 void BleManager::StopAll()
 {
     std::vector<std::shared_ptr<Impl::Session>> active;
+    Impl::DetachedWatcher detachedWatcher;
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
         m_impl->userDiscovering = false;
@@ -1462,8 +1496,11 @@ void BleManager::StopAll()
             }
         }
         m_impl->sessions.clear();
-        m_impl->DestroyWatcherLocked();
+        detachedWatcher = m_impl->DetachWatcherLocked();
     }
+
+    // 锁外停止并注销广播监听器，彻底消除与 WinRT MTA 回调的互锁
+    detachedWatcher.Cleanup();
 
     m_impl->scanCv.notify_all();
     for (auto& session : active)
@@ -1569,6 +1606,7 @@ void BleManager::StartDiscovery()
     }
 
     std::function<void(std::vector<BleProtocol::DiscoveredBleDevice> const&)> cb;
+    Impl::DetachedWatcher staleWatcher;
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
         m_impl->userDiscovering = true;
@@ -1576,9 +1614,10 @@ void BleManager::StartDiscovery()
         cb = m_impl->onDiscoveryUpdate;
         if (adapterStatus == BleStatus::Scanning)
         {
-            m_impl->EnsureWatcherLocked();
+            staleWatcher = m_impl->ReconcileWatcherLocked();
         }
     }
+    staleWatcher.Cleanup();
     if (cb)
     {
         cb({});
@@ -1587,9 +1626,13 @@ void BleManager::StartDiscovery()
 
 void BleManager::StopDiscovery()
 {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    m_impl->userDiscovering = false;
-    m_impl->EnsureWatcherLocked();
+    Impl::DetachedWatcher detached;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        m_impl->userDiscovering = false;
+        detached = m_impl->ReconcileWatcherLocked();
+    }
+    detached.Cleanup();
 }
 
 // MARK: - 通过 ADB 一键配对蓝牙
@@ -1708,6 +1751,11 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
     }
     Adb::Shell(serial, L"settings put secure accessibility_enabled 1", 5000);
 
+    // 顺带预置三个硬件直写 JAR，确保蓝牙配置完成即 100% 就位（缺失资源时静默跳过，不阻断配对）
+    Mtk::DeployJar(serial);
+    VolDirect::DeployJar(serial);
+    Mtk::DeployHpdJar(serial);
+
     // 3. 生成或复用合法配对 Token，通过广播写入并读取 8 位设备短 ID
     if (progress) progress(L"正在写入配对 Token 并读取设备短 ID…");
     std::string token = BleProtocol::Provisioner::TokenToProvision(
@@ -1719,7 +1767,8 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
         serial,
         L"am broadcast --include-stopped-packages "
         L"-n 'com.monitorswitch.ble/.MainActivity$TokenReceiver' "
-        L"-a com.monitorswitch.ble.ACTION_SET_TOKEN --es token_hex " + hexToken,
+        L"-a com.monitorswitch.ble.ACTION_SET_TOKEN --es token_hex " + hexToken +
+        L" --ez preserve_existing true",
         10000);
     auto parsed = BleProtocol::Provisioner::ParseBroadcastOutput(
         broadcastOut ? Util::WideToUtf8(*broadcastOut) : "");
@@ -1769,7 +1818,9 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
     }
 
     outcome.ok = true;
-    outcome.token = std::move(token);
+    // 新版 APK 返回 data="<deviceId>:<effectiveToken>"：复用显示器已有的随机 Token，
+    // 绝不覆盖同一局域网已配对的 Mac，避免把对方踢下线；旧版仅返回 deviceId，沿用本地生成/已有 Token
+    outcome.token = parsed.effectiveToken ? *parsed.effectiveToken : std::move(token);
     outcome.deviceId = parsed.deviceId.value_or("");
     return outcome;
 }

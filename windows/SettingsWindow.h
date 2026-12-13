@@ -3,7 +3,10 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <winrt/Microsoft.UI.Dispatching.h>
@@ -12,8 +15,17 @@
 
 #include "BleClient.h"
 #include "Config.h"
+#include "HotkeyConfig.h"
+#include "LiquidGlass.h"
+#include "ScreenIpBinding.h"
+#include "SystemDisplay.h"
+#include "TrayProtocol.h"
+#include "UiTheme.h"
+#include "Updater.h"
 
-// 多显示器 + 蓝牙（BLE）/ 无线 ADB 双通道设置窗口（原生 WinUI 3）。
+// 1:1 对标 macOS SettingsView 的无边框双页签 Liquid Glass 设置中心（780×600 DIP）。
+// 页签 1「显示器」：物理屏幕拓扑 + 自动局域网扫 IP + 拖拽/点选胶囊绑定 + 无线 ADB / 蓝牙二阶段配对；
+// 页签 2「通用与快捷键」：开机自启 + 音量/亮度接管 + 6 路热键录制器 + 一键更新 + 脱敏诊断日志。
 class SettingsWindow
 {
 public:
@@ -25,89 +37,224 @@ public:
 
     void Show();
     void Hide();
+    void ApplySnapshot(TrayProtocol::Snapshot const& state);
+
     std::function<void()> OnSaved;
     std::function<bool(bool)> OnCaptureChanged;
+    std::function<void(TrayProtocol::Command, int)> OnCommand;
+    std::function<bool(TrayProtocol::Command, int)> OnSyncCommand;
+    std::function<void()> OnExitForUpgrade;
 
-    bool IsVisible() const { return IsWindowVisible(m_hwnd) != FALSE; }
+    bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE; }
 
 private:
+    enum class Pane
+    {
+        Monitors = 0,
+        General = 1,
+    };
+
+    enum class SidebarSelectionKind
+    {
+        None = 0,
+        PhysicalDisplay = 1,
+        OfflineProfile = 2,
+    };
+
+    enum class AdbVisualState
+    {
+        Off = 0,
+        Unverified = 1,
+        Connecting = 2,
+        Connected = 3,
+        Failed = 4,
+    };
+
+    struct ScreenRuntimeState
+    {
+        AdbVisualState adbVisual{ AdbVisualState::Off };
+        std::wstring adbMessage;
+        int adbLatencyMs{ -1 };
+        bool bleProvisioning{ false };
+        std::wstring bleStatusMessage;
+        bool bleStatusIsError{ false };
+        bool bleAdvancedExpanded{ false };
+        bool bleManualUnlocked{ false };
+    };
+
+    enum class UpdateStage
+    {
+        Idle = 0,
+        Checking = 1,
+        UpToDate = 2,
+        Available = 3,
+        Downloading = 4,
+        Verifying = 5,
+        Installing = 6,
+        Failed = 7,
+    };
+
+    // 窗口初始化、主题与顶栏
     void BuildUi();
     void ApplyTheme();
-    void ResizeToContent();
+    void ApplyTitleBarTheme();
+    void ConfigureWindowSize(bool center);
     void CenterOnScreen();
+    void SwitchPane(Pane pane);
+    void RebuildTopContextButton();
 
-    void ReloadDraftsFromConfig();
-    void RefreshMonitorSelector();
-    void LoadDraftToForm(int index);
-    void CommitFormToCurrentDraft();
-    void AddMonitor();
-    void RemoveCurrentMonitor();
-    void UpdateChannelControlsState();
+    // 页签 1：物理屏幕拓扑、配置同步与局域网扫描
+    void ReloadMonitorsAndDisplays();
+    void EnsureValidSelection();
+    void StartLanScan();
+    void RebuildMonitorsPane();
+    void RebuildSidebar();
+    void RebuildMonitorDetail();
+    void RefreshLiveIndicatorsFromSnapshot();
 
-    void ToggleScan();
-    void StopScan();
-    void RenderDiscoveredDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
+    ScreenIpBinding::BindableProfile* FindSelectedProfile();
+    ScreenIpBinding::BindableProfile const* FindSelectedProfile() const;
+    SystemDisplay::DisplayInfo const* FindSelectedPhysicalDisplay() const;
+    ScreenIpBinding::BindableProfile& EnsureProfileForCurrentSelection();
+    std::wstring CurrentSelectionRuntimeKey() const;
+    std::optional<int> FindProfileIndexById(std::string const& profileId) const;
+    bool SaveProfilesAndNotify();
 
-    void StartAdbProvisioning();
-    void Save();
+    // IP 胶囊绑定 / 拖拽 / 解绑 / 识别
+    void HandleIpDropPayload(std::wstring const& payload, std::wstring const& targetDisplayKey);
+    void BindPoolIpToDisplay(std::wstring const& targetDisplayKey, std::string const& utf8Ip);
+    void HandleUnbindScreenIp(std::wstring const& displayKey);
+    void IdentifySelectedDisplay();
+    void AddManualMonitorProfile();
+    void DeleteSelectedOfflineProfile();
 
-    void SyncStartupSwitch();
-    void ChangeStartup();
-    void SyncVolumeKeySwitch();
-    void ChangeVolumeKeys();
-    void SyncShowMonitorVolumeOsdSwitch();
-    void ChangeShowMonitorVolumeOsd();
+    // 无线 ADB 与蓝牙通道
+    void ProbeAdbForKey(std::wstring const& runtimeKey, std::wstring const& rawAddress, bool saveOnValid);
+    void StartBleProvisioningForCurrent();
+    void ToggleBleDiscovery();
+    void StopBleDiscovery();
+    void RenderDiscoveredBleDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
+    void SaveManualBleConfigForCurrent();
 
+    // 页签 2：通用与快捷键
+    void RebuildGeneralPane();
+    void SyncGeneralControlsFromConfig();
+    void RefreshHotkeyRecorderVisuals();
+    void StartHotkeyRecording(Hotkeys::HotkeyAction action);
+    void CancelHotkeyRecording();
+    void ClearHotkeyBinding(Hotkeys::HotkeyAction action);
+    bool HandleHotkeyRecordingKeyDown(winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& args);
+    void ProcessRecordedKeystroke(uint32_t vk, uint32_t mods);
+    void InstallRecordingKeyboardHook();
+    void UninstallRecordingKeyboardHook();
+    static LRESULT CALLBACK RecordingKeyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
+
+    // 软件更新与诊断日志
+    void StartCheckForUpdates();
+    void StartDownloadAndInstallUpdate();
+    void CancelUpdateDownload();
+    void RebuildUpdateStatusSection();
+    void RefreshLogSizeLabel();
+    void OpenLogDirectory();
+    void ExportDiagnosticLog();
+    void ClearDiagnosticLogs();
+
+    // 生命周期与窗口宿主
     std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     winrt::Microsoft::UI::Dispatching::DispatcherQueue m_dispatcher{ nullptr };
-
     winrt::Microsoft::UI::Xaml::Window m_window{ nullptr };
     winrt::Microsoft::UI::Windowing::AppWindow m_appWindow{ nullptr };
     HWND m_hwnd{ nullptr };
+    UiPalette m_palette{};
+
+    // 根骨架与顶栏
     winrt::Microsoft::UI::Xaml::Controls::Grid m_root{ nullptr };
-    std::vector<winrt::Microsoft::UI::Xaml::Controls::Border> m_sectionCards;
-    winrt::Microsoft::UI::Xaml::Controls::Button m_saveButton{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_backdrop{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_dragRegion{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_headerTitle{ nullptr };
+    LiquidGlass::SegmentedCapsule m_paneSegment{};
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_contextActionHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_generalPaneHost{ nullptr };
+    Pane m_activePane{ Pane::Monitors };
+    bool m_rebuildingUi{ false };
 
-    // 多显示器编辑状态
-    std::vector<Config::MonitorProfile> m_drafts;
-    int m_editingIndex{ 0 };
-    bool m_loadingForm{ false };
+    // 托盘实时快照
+    TrayProtocol::Snapshot m_snapshot{};
+    bool m_hasSnapshot{ false };
 
-    winrt::Microsoft::UI::Xaml::Controls::ComboBox m_monitorSelector{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Button m_addMonitorButton{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Button m_deleteMonitorButton{ nullptr };
+    // 页签 1 数据与控件
+    std::vector<SystemDisplay::DisplayInfo> m_physicalDisplays;
+    std::vector<ScreenIpBinding::BindableProfile> m_bindableProfiles;
+    std::vector<std::string> m_unassignedIps;
+    std::unordered_set<std::string> m_explicitlyUnboundIps;
+    std::unordered_map<std::wstring, ScreenRuntimeState> m_runtimeByKey;
+    SidebarSelectionKind m_selectionKind{ SidebarSelectionKind::None };
+    std::wstring m_selectedDisplayKey;
+    std::string m_selectedOfflineProfileId;
+    std::wstring m_dropTargetDisplayKey;
+    std::wstring m_draggingPayload;
+    bool m_lanScanning{ false };
+    bool m_hasAutoScanned{ false };
+
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_sidebarCardHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_detailStack{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_nameField{ nullptr };
-
-    // 蓝牙（BLE）配置控件
-    winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_bleSwitch{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_bleDetailsPanel{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Button m_scanButton{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_scanStatusText{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_scanListPanel{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_adbIpField{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_bleDeviceIdField{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_bleTokenField{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Button m_provisionButton{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::InfoBar m_provisionInfo{ nullptr };
-    bool m_scanning{ false };
-    bool m_provisioning{ false };
-    std::unique_ptr<BleManager> m_scanner;
+    LiquidGlass::InkToggle m_adbToggle{};
+    LiquidGlass::InkToggle m_bleToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_statusPillHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_bleScanStatusText{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_bleScanListPanel{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_bleScanButtonHost{ nullptr };
 
-    // 无线 ADB 配置控件
-    winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_adbSwitch{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBox m_adbAddressField{ nullptr };
+    bool m_bleScanning{ false };
+    std::unique_ptr<BleManager> m_bleScanner;
+    std::vector<BleProtocol::DiscoveredBleDevice> m_lastBleDevices;
 
-    winrt::Microsoft::UI::Xaml::Controls::InfoBar m_errorInfo{ nullptr };
+    // 页签 2 数据与控件
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_generalStack{ nullptr };
+    LiquidGlass::InkToggle m_startupToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_startupErrorText{ nullptr };
+    LiquidGlass::InkToggle m_volumeKeyToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeKeyErrorText{ nullptr };
+    LiquidGlass::InkToggle m_monitorOsdToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_monitorOsdErrorText{ nullptr };
 
-    // 全局系统选项
-    winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_startupSwitch{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::InfoBar m_startupError{ nullptr };
-    bool m_syncingStartup{ false };
+    Hotkeys::HotkeyConfig m_hotkeyConfig{};
+    LiquidGlass::SegmentedCapsule m_mediaTargetSegment{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_mediaTargetDescText{ nullptr };
+    LiquidGlass::SegmentedCapsule m_inputTargetSegment{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputTargetDescText{ nullptr };
+    std::optional<Hotkeys::HotkeyAction> m_recordingAction;
+    std::wstring m_recordingHint;
+    HHOOK m_recordingHook{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_brightnessRecordHintText{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputRecordHintText{ nullptr };
 
-    winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_volumeKeySwitch{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::InfoBar m_volumeKeyError{ nullptr };
-    bool m_syncingVolumeKeys{ false };
+    struct HotkeyRowWidgets
+    {
+        winrt::Microsoft::UI::Xaml::Controls::Border recordPill{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock recordLabel{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Border clearButton{ nullptr };
+    };
+    std::unordered_map<size_t, HotkeyRowWidgets> m_hotkeyRows;
 
-    winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch m_showMonitorVolumeOsdSwitch{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::InfoBar m_showMonitorVolumeOsdError{ nullptr };
-    bool m_syncingShowMonitorVolumeOsd{ false };
+    // 软件更新状态与控件
+    UpdateStage m_updateStage{ UpdateStage::Idle };
+    MiDisplay::Updater::ReleaseAssetInfo m_availableRelease{};
+    int m_downloadPercent{ 0 };
+    std::uint64_t m_downloadedBytes{ 0 };
+    std::uint64_t m_downloadTotalBytes{ 0 };
+    std::wstring m_updateErrorMessage;
+    std::shared_ptr<std::atomic<bool>> m_updateCancelFlag;
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_updateCheckButtonHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_updateStatusContainer{ nullptr };
+
+    // 诊断日志控件
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logSizeText{ nullptr };
+    LiquidGlass::InkToggle m_debugLogToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logNoticeText{ nullptr };
 };

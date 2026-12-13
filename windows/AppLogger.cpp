@@ -1,0 +1,513 @@
+#include "AppLogger.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iterator>
+#include <regex>
+#include <system_error>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace MiDisplay
+{
+    std::string_view LogLevelTag(LogLevel level) noexcept
+    {
+        switch (level)
+        {
+        case LogLevel::Debug: return "DEBUG";
+        case LogLevel::Info: return "INFO";
+        case LogLevel::Warn: return "WARN";
+        case LogLevel::Error: return "ERROR";
+        }
+        return "INFO";
+    }
+
+    std::string_view LogCategoryName(LogCategory category) noexcept
+    {
+        switch (category)
+        {
+        case LogCategory::App: return "App";
+        case LogCategory::DisplayPower: return "DisplayPower";
+        case LogCategory::Topology: return "Topology";
+        case LogCategory::Ble: return "BLE";
+        case LogCategory::Adb: return "ADB";
+        case LogCategory::Input: return "Input";
+        case LogCategory::Hotkey: return "Hotkey";
+        case LogCategory::Updater: return "Updater";
+        }
+        return "App";
+    }
+
+    namespace
+    {
+        constexpr std::string_view kRedacted = "[REDACTED]";
+
+        std::string ToLowerAscii(std::string_view text)
+        {
+            std::string out(text);
+            for (auto& ch : out)
+            {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return out;
+        }
+
+        // 以回调替换正则的全部匹配；回调返回 nullopt 表示保持原文
+        template <typename Fn>
+        std::string ReplaceAll(std::string const& text, std::regex const& re, Fn&& fn)
+        {
+            std::string out;
+            out.reserve(text.size());
+            auto begin = std::sregex_iterator(text.begin(), text.end(), re);
+            auto end = std::sregex_iterator();
+            std::size_t last = 0;
+            for (auto it = begin; it != end; ++it)
+            {
+                std::smatch const& m = *it;
+                auto pos = static_cast<std::size_t>(m.position(0));
+                out.append(text, last, pos - last);
+                out.append(fn(m));
+                last = pos + static_cast<std::size_t>(m.length(0));
+            }
+            out.append(text, last, std::string::npos);
+            return out;
+        }
+
+        bool IsQuoted(std::string const& value, char quote)
+        {
+            return value.size() >= 2 && value.front() == quote && value.back() == quote;
+        }
+
+        // 保留引号外形，仅替换值本体
+        std::string RedactValue(std::string const& value)
+        {
+            if (IsQuoted(value, '"')) return std::string("\"") + std::string(kRedacted) + "\"";
+            if (IsQuoted(value, '\'')) return std::string("'") + std::string(kRedacted) + "'";
+            return std::string(kRedacted);
+        }
+
+        bool AlreadyRedacted(std::string const& value)
+        {
+            // 裸值时正则会在 ']' 处截断，因此同时识别 "[REDACTED" 与 "[REDACTED]"
+            return value.find("[REDACTED") != std::string::npos;
+        }
+
+        // key=value / "key":"value"，key 以 token 结尾（bleToken / token / auth_token ...）
+        std::regex const& KeyTokenRegex()
+        {
+            static std::regex const re(
+                R"(([A-Za-z0-9_]*token["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\])&"']+))",
+                std::regex::ECMAScript | std::regex::icase);
+            return re;
+        }
+
+        // token_hex <hex> / token_hex=<hex>（adb --es token_hex <hex>）。仅匹配 >= 8 位十六进制，避免误伤普通词。
+        std::regex const& TokenHexRegex()
+        {
+            static std::regex const re(
+                R"((\btoken_hex(?:\s*[:=]\s*|\s+))([0-9A-Fa-f]{8,})(?![0-9A-Za-z_]))",
+                std::regex::ECMAScript | std::regex::icase);
+            return re;
+        }
+
+        // AUTH <token>（BLE 命令行）。大小写敏感，避免把普通英文 auth 当命令。
+        std::regex const& AuthRegex()
+        {
+            static std::regex const re(
+                R"(\b(AUTH[ \t]+)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+))",
+                std::regex::ECMAScript);
+            return re;
+        }
+
+        bool IsAuthStatusWord(std::string const& value)
+        {
+            static constexpr std::string_view kWords[] = {
+                "ok", "failed", "fail", "failure", "error", "errors", "timeout", "timed", "required",
+                "rejected", "denied", "success", "succeeded", "response", "command", "request",
+                "step", "state", "status", "result", "and", "or", "the", "is", "was", "to", "for",
+                "with", "after", "before", "retry", "unauthorized", "invalid", "missing", "expired",
+            };
+            auto lower = ToLowerAscii(value);
+            while (!lower.empty() && (lower.back() == ':' || lower.back() == '.' || lower.back() == '!' ||
+                lower.back() == '?' || lower.back() == ')'))
+            {
+                lower.pop_back();
+            }
+            return std::any_of(std::begin(kWords), std::end(kWords),
+                [&](std::string_view w) { return lower == w; });
+        }
+
+        std::string FormatTimestamp()
+        {
+            using namespace std::chrono;
+            auto now = system_clock::now();
+            auto ms = duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000;
+            std::time_t t = system_clock::to_time_t(now);
+            std::tm tmv{};
+#ifdef _WIN32
+            localtime_s(&tmv, &t);
+#else
+            localtime_r(&t, &tmv);
+#endif
+            char buf[40]{};
+            std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+                tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+                static_cast<int>(ms));
+            return buf;
+        }
+
+        std::string ReplaceAllLiteral(std::string text, std::string_view from, std::string_view to)
+        {
+            std::size_t pos = 0;
+            while ((pos = text.find(from, pos)) != std::string::npos)
+            {
+                text.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+            return text;
+        }
+
+        bool ReadWholeFile(fs::path const& file, std::string& out)
+        {
+            std::ifstream in(file, std::ios::binary);
+            if (!in) return false;
+            out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 构造 / 目录
+
+    fs::path AppLogger::DefaultLogDirectory()
+    {
+        std::string base;
+#ifdef _WIN32
+        char* env = nullptr;
+        std::size_t len = 0;
+        if (_dupenv_s(&env, &len, "LOCALAPPDATA") == 0 && env != nullptr)
+        {
+            base = env;
+            std::free(env);
+        }
+#else
+        if (char const* env = std::getenv("LOCALAPPDATA"))
+        {
+            base = env;
+        }
+#endif
+        if (!base.empty())
+        {
+            return fs::path(base) / "MiDisplay" / "Logs";
+        }
+        std::error_code ec;
+        auto tmp = fs::temp_directory_path(ec);
+        if (ec) tmp = fs::path(".");
+        return tmp / "MiDisplay" / "Logs";
+    }
+
+    AppLogger::AppLogger(AppLoggerOptions options)
+        : m_directory(options.directory.empty() ? DefaultLogDirectory() : std::move(options.directory))
+        , m_fileName(options.fileName.empty() ? std::string("midisplay.log") : std::move(options.fileName))
+        , m_maxFileSizeBytes(std::max<std::uint64_t>(1, options.maxFileSizeBytes))
+        , m_maxBackupCount(std::max(0, options.maxBackupCount))
+        , m_mirrorToDebugger(options.mirrorToDebugger)
+        , m_debugEnabled(options.debugEnabled)
+    {
+        m_activeFile = m_directory / m_fileName;
+    }
+
+    AppLogger& AppLogger::Shared()
+    {
+        static AppLogger instance{};
+        return instance;
+    }
+
+    fs::path AppLogger::BackupFile(int index) const
+    {
+        return m_directory / (m_fileName + "." + std::to_string(index));
+    }
+
+    // ------------------------------------------------------------------ 脱敏 / 格式化
+
+    std::string AppLogger::Sanitize(std::string_view message)
+    {
+        if (message.empty()) return {};
+        std::string text(message);
+
+        // 1) token=... / "bleToken":"..." / 'authToken': '...'
+        text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
+            std::string value = m[2].str();
+            if (AlreadyRedacted(value)) return m[0].str();
+            return m[1].str() + RedactValue(value);
+        });
+
+        // 2) token_hex <hex>
+        text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
+            return m[1].str() + std::string(kRedacted);
+        });
+
+        // 3) AUTH <token>
+        text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
+            std::string value = m[2].str();
+            if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
+            return m[1].str() + RedactValue(value);
+        });
+
+        return text;
+    }
+
+    std::string AppLogger::FormatByteSize(std::uint64_t bytes)
+    {
+        if (bytes == 0) return "0 KB";
+        constexpr std::uint64_t oneMB = 1024ull * 1024ull;
+        char buf[48]{};
+        if (bytes < oneMB)
+        {
+            long long kb = static_cast<long long>(static_cast<double>(bytes) / 1024.0 + 0.5);
+            if (kb < 1) kb = 1;
+            std::snprintf(buf, sizeof(buf), "%lld KB", kb);
+            return buf;
+        }
+        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / static_cast<double>(oneMB));
+        return buf;
+    }
+
+    std::string AppLogger::FormatLine(LogLevel level, LogCategory category, std::string_view sanitized)
+    {
+        std::string flattened(sanitized);
+        flattened = ReplaceAllLiteral(std::move(flattened), "\r\n", " \xE2\x8F\x8E ");
+        flattened = ReplaceAllLiteral(std::move(flattened), "\r", " \xE2\x8F\x8E ");
+        flattened = ReplaceAllLiteral(std::move(flattened), "\n", " \xE2\x8F\x8E ");
+
+        std::string line = FormatTimestamp();
+        line += " [";
+        line += LogLevelTag(level);
+        line += "] [";
+        line += LogCategoryName(category);
+        line += "] ";
+        line += flattened;
+        line += '\n';
+        return line;
+    }
+
+    // ------------------------------------------------------------------ 写入
+
+    void AppLogger::Log(LogLevel level, LogCategory category, std::string_view message)
+    {
+        if (level == LogLevel::Debug && !m_debugEnabled.load())
+        {
+            return;
+        }
+
+        std::string line = FormatLine(level, category, Sanitize(message));
+
+#ifdef _WIN32
+        if (m_mirrorToDebugger)
+        {
+            OutputDebugStringA(("[MiDisplay] " + line).c_str());
+        }
+#else
+        (void)m_mirrorToDebugger; // 非 Windows 无调试器镜像
+#endif
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        AppendLocked(line);
+    }
+
+    void AppLogger::Debug(std::string_view message, LogCategory category) { Log(LogLevel::Debug, category, message); }
+    void AppLogger::Info(std::string_view message, LogCategory category) { Log(LogLevel::Info, category, message); }
+    void AppLogger::Warn(std::string_view message, LogCategory category) { Log(LogLevel::Warn, category, message); }
+    void AppLogger::Error(std::string_view message, LogCategory category) { Log(LogLevel::Error, category, message); }
+
+    std::uint64_t AppLogger::FileSizeOrZero(fs::path const& file)
+    {
+        std::error_code ec;
+        auto size = fs::file_size(file, ec);
+        return ec ? 0 : static_cast<std::uint64_t>(size);
+    }
+
+    void AppLogger::AppendLocked(std::string const& data)
+    {
+        std::error_code ec;
+        fs::create_directories(m_directory, ec);
+
+        std::uint64_t current = FileSizeOrZero(m_activeFile);
+        if (current > 0 && current + data.size() > m_maxFileSizeBytes)
+        {
+            RotateLocked();
+        }
+
+        std::ofstream out(m_activeFile, std::ios::binary | std::ios::app);
+        if (!out) return; // 磁盘异常时静默降级，不阻塞主业务流程
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+
+    void AppLogger::RotateLocked()
+    {
+        std::error_code ec;
+        if (m_maxBackupCount == 0)
+        {
+            fs::remove(m_activeFile, ec);
+            return;
+        }
+
+        fs::remove(BackupFile(m_maxBackupCount), ec);
+        for (int index = m_maxBackupCount - 1; index >= 1; --index)
+        {
+            auto src = BackupFile(index);
+            if (fs::exists(src, ec))
+            {
+                auto dst = BackupFile(index + 1);
+                fs::remove(dst, ec);
+                fs::rename(src, dst, ec);
+            }
+        }
+
+        if (fs::exists(m_activeFile, ec))
+        {
+            auto first = BackupFile(1);
+            fs::remove(first, ec);
+            fs::rename(m_activeFile, first, ec);
+        }
+    }
+
+    // ------------------------------------------------------------------ 查询 / 导出 / 清理
+
+    std::vector<fs::path> AppLogger::LogFilesOldestFirstLocked() const
+    {
+        std::vector<fs::path> files;
+        std::error_code ec;
+        for (int index = m_maxBackupCount; index >= 1; --index)
+        {
+            auto candidate = BackupFile(index);
+            if (fs::exists(candidate, ec)) files.push_back(std::move(candidate));
+        }
+        if (fs::exists(m_activeFile, ec)) files.push_back(m_activeFile);
+        return files;
+    }
+
+    std::vector<fs::path> AppLogger::LogFilesOldestFirst() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return LogFilesOldestFirstLocked();
+    }
+
+    std::uint64_t AppLogger::TotalLogSizeBytes() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::uint64_t total = 0;
+        for (auto const& file : LogFilesOldestFirstLocked())
+        {
+            total += FileSizeOrZero(file);
+        }
+        return total;
+    }
+
+    std::vector<std::string> AppLogger::ReadRecentLines(std::size_t maxLines) const
+    {
+        std::vector<std::string> collected;
+        if (maxLines == 0) return collected;
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto files = LogFilesOldestFirstLocked();
+        for (auto it = files.rbegin(); it != files.rend(); ++it)
+        {
+            std::string content;
+            if (!ReadWholeFile(*it, content)) continue;
+
+            std::vector<std::string> lines;
+            std::size_t start = 0;
+            while (start < content.size())
+            {
+                auto nl = content.find('\n', start);
+                if (nl == std::string::npos)
+                {
+                    lines.push_back(content.substr(start));
+                    break;
+                }
+                lines.push_back(content.substr(start, nl - start));
+                start = nl + 1;
+            }
+            if (lines.empty()) continue;
+
+            collected.insert(collected.begin(), lines.begin(), lines.end());
+            if (collected.size() >= maxLines)
+            {
+                collected.erase(collected.begin(), collected.end() - static_cast<std::ptrdiff_t>(maxLines));
+                return collected;
+            }
+        }
+        return collected;
+    }
+
+    bool AppLogger::ExportCombinedLog(fs::path const& destFile, std::string_view diagnosticHeader)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        std::error_code ec;
+        auto parent = destFile.parent_path();
+        if (!parent.empty())
+        {
+            fs::create_directories(parent, ec);
+            if (ec) return false;
+        }
+
+        std::string combined;
+        if (!diagnosticHeader.empty())
+        {
+            combined = Sanitize(diagnosticHeader);
+            if (combined.back() != '\n') combined.push_back('\n');
+        }
+
+        for (auto const& file : LogFilesOldestFirstLocked())
+        {
+            std::string chunk;
+            if (ReadWholeFile(file, chunk)) combined += chunk;
+        }
+
+        // 先写临时文件再替换，避免导出中断留下半截文件
+        fs::path tmp = destFile;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            out.write(combined.data(), static_cast<std::streamsize>(combined.size()));
+            out.flush();
+            if (!out) return false;
+        }
+        fs::rename(tmp, destFile, ec);
+        if (ec)
+        {
+            fs::remove(tmp, ec);
+            return false;
+        }
+        return true;
+    }
+
+    void AppLogger::ClearLogs()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::error_code ec;
+        fs::remove(m_activeFile, ec);
+        for (int index = 1; index <= m_maxBackupCount; ++index)
+        {
+            fs::remove(BackupFile(index), ec);
+        }
+        fs::create_directories(m_directory, ec);
+    }
+}

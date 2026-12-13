@@ -7,10 +7,11 @@
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 
+#include "ContextMenuWindow.h"
 #include "MainWindow.h"
 #include "SettingsWindow.h"
-#include "VolumeHud.h"
 #include "TrayProtocol.h"
+#include "VolumeHud.h"
 
 class App : public winrt::Microsoft::UI::Xaml::ApplicationT<App, winrt::Microsoft::UI::Xaml::Markup::IXamlMetadataProvider>
 {
@@ -27,17 +28,21 @@ private:
     winrt::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Request(UINT message, LPARAM value = 0);
+    void PostCommand(TrayProtocol::Command cmd, int value = 0);
+    void RequestExit();
+    void EnsurePanel();
+    void EnsureContextMenu();
+    void PrewarmResidentViews();
     void Show(TrayProtocol::View view);
-    void CheckLifetime();
+    void ShowHud();
 
     HWND m_tray{};
     HWND m_endpoint{};
-    UINT_PTR m_serial{};
-    ULONGLONG m_hiddenSince{};
     bool m_updateQueued{};
-    TrayProtocol::Snapshot m_state;
+    bool m_prewarmed{};
+    TrayProtocol::Snapshot m_state{};
     std::unique_ptr<MainWindow> m_panel;
+    std::unique_ptr<ContextMenuWindow> m_contextMenu;
     std::unique_ptr<SettingsWindow> m_settings;
     std::unique_ptr<VolumeHud> m_hud;
-    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_lifetime{ nullptr };
 };

@@ -75,15 +75,25 @@ void App::OnLaunched(LaunchActivatedEventArgs const&)
     if (!m_endpoint) throw_last_error();
     SetWindowLongPtrW(m_endpoint, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     Resources().MergedDictionaries().Append(Controls::XamlControlsResources());
-    m_lifetime = DispatcherQueue::GetForCurrentThread().CreateTimer();
-    m_lifetime.Interval(std::chrono::milliseconds(500));
-    m_lifetime.Tick([this](auto const&, auto const&) { CheckLifetime(); });
+
+    // 握手成功后 UI 进程常驻隐藏待命，不再设自毁定时器（彻底消除 1s Retire 销毁/冷启延迟）
     if (!Request(Ready))
     {
         TerminateProcess(GetCurrentProcess(), ERROR_CANCELLED);
         return;
     }
-    m_lifetime.Start();
+
+    // 后台低优先级预热常驻隐藏的主面板与右键浮层，保证首次点击托盘即 0ms 瞬时弹出
+    DispatcherQueue::GetForCurrentThread().TryEnqueue(DispatcherQueuePriority::Low, [this] {
+        try
+        {
+            PrewarmResidentViews();
+        }
+        catch (hresult_error const& error)
+        {
+            Log::Line(L"WinUI prewarm error: " + std::wstring(error.message()));
+        }
+    });
 }
 
 LRESULT App::Request(UINT message, LPARAM value)
@@ -92,6 +102,79 @@ LRESULT App::Request(UINT message, LPARAM value)
     if (!SendMessageTimeoutW(m_tray, message, reinterpret_cast<WPARAM>(m_endpoint), value,
         SMTO_ABORTIFHUNG, 1000, &result)) return 0;
     return static_cast<LRESULT>(result);
+}
+
+void App::PostCommand(Command cmd, int value)
+{
+    PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
+}
+
+void App::RequestExit()
+{
+    Log::Line(L"UI requested application exit");
+    // 1. 0ms 立即收起全部可见窗口，给用户即时视觉反馈
+    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
+    if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
+    if (m_settings) m_settings->Hide();
+    if (m_hud) m_hud->HideImmediately();
+
+    // 2. 双重投递退出指令：既投递异步队列消息（不受 SMTO_ABORTIFHUNG 丢包影响，且 WM_CLOSE 不依赖 endpoint 匹配），
+    //    又尽力执行一次短超时同步通知，确保托盘宿主 100% 收到退出信号。
+    if (m_tray && IsWindow(m_tray))
+    {
+        PostMessageW(m_tray, UINT(Command::Exit), reinterpret_cast<WPARAM>(m_endpoint), 0);
+        PostMessageW(m_tray, WM_CLOSE, 0, 0);
+        DWORD_PTR result{};
+        SendMessageTimeoutW(m_tray, UINT(Command::Exit), reinterpret_cast<WPARAM>(m_endpoint), 0,
+            SMTO_NORMAL, 400, &result);
+    }
+
+    // 3. 兜底自毁保护：正常情况下托盘收到退出后会立即终止 --ui，若托盘异常失联则 1.5s 后自行干净结束进程
+    std::thread([] {
+        Sleep(1500);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }).detach();
+}
+
+void App::EnsurePanel()
+{
+    if (m_panel)
+    {
+        return;
+    }
+    m_panel = std::make_unique<MainWindow>(m_state, [this](Command cmd, int value) {
+        PostCommand(cmd, value);
+    });
+    m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
+    m_panel->OnOpenSettings = [this] { Show(View::Settings); };
+    m_panel->OnExit = [this] { RequestExit(); };
+    Log::Line(L"panel created");
+}
+
+void App::EnsureContextMenu()
+{
+    if (m_contextMenu)
+    {
+        return;
+    }
+    m_contextMenu = std::make_unique<ContextMenuWindow>(m_state, [this](Command cmd, int value) {
+        PostCommand(cmd, value);
+    });
+    m_contextMenu->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
+    m_contextMenu->OnOpenSettings = [this] { Show(View::Settings); };
+    m_contextMenu->OnExit = [this] { RequestExit(); };
+    Log::Line(L"context menu created");
+}
+
+void App::PrewarmResidentViews()
+{
+    if (m_prewarmed)
+    {
+        return;
+    }
+    m_prewarmed = true;
+    EnsurePanel();
+    EnsureContextMenu();
 }
 
 LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
@@ -111,20 +194,70 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     {
         if (message == Present)
         {
-            self->m_serial = static_cast<UINT_PTR>(l);
-            self->m_hiddenSince = 0;
             self->Show(static_cast<View>(w));
             return 0;
         }
         if (message == StateChanged)
         {
             self->m_updateQueued = false;
-            if (self->m_panel && self->m_panel->IsVisible()) self->m_panel->ApplyState();
+            self->PrewarmResidentViews();
+            if (self->m_panel) self->m_panel->ApplyState();
+            if (self->m_contextMenu) self->m_contextMenu->ApplyState();
+            if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
             return 0;
         }
     }
     catch (hresult_error const& error) { Log::Line(L"WinUI window error: " + std::wstring(error.message())); }
     return DefWindowProcW(hwnd, message, w, l);
+}
+
+void App::ShowHud()
+{
+    if (!m_hud)
+    {
+        m_hud = std::make_unique<VolumeHud>();
+    }
+
+    RECT const* targetRect = m_state.hudHasTargetRect ? &m_state.hudTargetRect : nullptr;
+    wchar_t const* headline = (m_state.hudHeadline[0] != L'\0')
+        ? m_state.hudHeadline
+        : m_state.selectedName;
+
+    switch (m_state.hudMode)
+    {
+    case HudMode::Volume:
+        m_hud->ShowVolume(m_state.hudValue, m_state.hudMax, m_state.hudMuted, headline, targetRect);
+        break;
+    case HudMode::Brightness:
+        m_hud->ShowBrightness(m_state.hudValue, headline, targetRect);
+        break;
+    case HudMode::HoldToScreenOff:
+        if (m_state.hudRemainingSec <= 0 || m_state.isScreenOff)
+        {
+            m_hud->HideImmediately();
+        }
+        else
+        {
+            m_hud->ShowHoldToScreenOff(
+                m_state.hudRemainingSec,
+                static_cast<double>(m_state.hudProgressPermille) / 1000.0,
+                headline,
+                targetRect);
+        }
+        break;
+    case HudMode::InputSwitch:
+        m_hud->ShowInputSwitch(m_state.hudHeadline, m_state.hudSubtitle, targetRect);
+        break;
+    case HudMode::DisplayIdentify:
+        m_hud->ShowDisplayIdentify(
+            m_state.hudScreenIndex,
+            m_state.hudHeadline,
+            m_state.hudSubtitle,
+            m_state.hudBadge,
+            m_state.hudIsPortrait,
+            targetRect);
+        break;
+    }
 }
 
 void App::Show(View view)
@@ -133,53 +266,54 @@ void App::Show(View view)
     {
     case View::Panel:
     case View::TogglePanel:
-        if (!m_panel)
+        if (m_contextMenu && m_contextMenu->IsVisible())
         {
-            m_panel = std::make_unique<MainWindow>(m_state, [this](Command cmd, int value) {
-                PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
-            });
-            m_panel->SetTrayRectProvider([this](RECT& rect) { return TrayIcon::GetIconRect(m_tray, rect); });
-            m_panel->OnOpenSettings = [this] { Show(View::Settings); };
-            m_panel->OnExit = [this] { Request(UINT(Command::Exit)); };
-            Log::Line(L"panel created");
+            m_contextMenu->HideMenu();
         }
+        EnsurePanel();
         if (view == View::Panel) m_panel->ShowPanel();
         else m_panel->TogglePanel();
         break;
+
+    case View::ContextMenu:
+        if (m_panel && m_panel->IsVisible())
+        {
+            m_panel->HidePanel();
+        }
+        EnsureContextMenu();
+        m_contextMenu->ToggleMenu();
+        break;
+
     case View::Settings:
+        if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
+        if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
         if (!m_settings)
         {
             m_settings = std::make_unique<SettingsWindow>();
-            m_settings->OnCaptureChanged = [this](bool enabled) { return Request(UINT(Command::SetCapture), enabled) != 0; };
+            m_settings->OnCaptureChanged = [this](bool enabled) {
+                return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
+            };
             m_settings->OnSaved = [this] { Request(UINT(Command::DeviceChanged)); };
+            m_settings->OnCommand = [this](Command cmd, int value) {
+                PostCommand(cmd, value);
+            };
+            m_settings->OnSyncCommand = [this](Command cmd, int value) {
+                return Request(UINT(cmd), value) != 0;
+            };
+            m_settings->OnExitForUpgrade = [this] { RequestExit(); };
         }
+        m_settings->ApplySnapshot(m_state);
         m_settings->Show();
         break;
+
     case View::Hud:
+        ShowHud();
+        break;
+
     case View::PreviewHud:
         if (!m_hud) m_hud = std::make_unique<VolumeHud>();
-        if (view == View::PreviewHud)
-        {
-            m_hud->Show(37, 100, false);
-            Log::Line(L"volume HUD preview created");
-        }
-        else m_hud->Show(m_state.volume, m_state.maximum, m_state.muted, m_state.selectedName);
+        m_hud->Show(37, 100, false);
+        Log::Line(L"volume HUD preview created");
         break;
     }
-}
-
-void App::CheckLifetime()
-{
-    if (!m_serial || (m_panel && m_panel->IsVisible()) || (m_settings && m_settings->IsVisible()) ||
-        (m_hud && m_hud->IsVisible()))
-    {
-        m_hiddenSince = 0;
-        return;
-    }
-    // Allow back-to-back presses and pending slider commits to reuse this UI.
-    auto now = GetTickCount64();
-    if (!m_hiddenSince) m_hiddenSince = now;
-    // Queue retirement behind any slider/device commands posted by this UI.
-    if (now - m_hiddenSince >= 1000)
-        PostMessageW(m_tray, Retire, reinterpret_cast<WPARAM>(m_endpoint), static_cast<LPARAM>(m_serial));
 }

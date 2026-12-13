@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "AppLogger.h"
 #include "Config.h"
 #include "Util.h"
 
@@ -16,6 +17,11 @@ namespace
     constexpr wchar_t kSelectedMonitorIdValue[] = L"SelectedMonitorId";
     constexpr wchar_t kCaptureVolumeKeysValue[] = L"CaptureVolumeKeys";
     constexpr wchar_t kShowMonitorVolumeOsdValue[] = L"ShowMonitorVolumeOsd";
+    constexpr wchar_t kSyncInputSwitchValue[] = L"SyncInputSwitch";
+    constexpr wchar_t kHotkeysJsonValue[] = L"HotkeysJson";
+    constexpr wchar_t kShowPictureControlsValue[] = L"ShowPictureControlsInPanel";
+    constexpr wchar_t kShowDisplayCardValue[] = L"ShowDisplayCardInPanel";
+    constexpr wchar_t kDebugLoggingValue[] = L"DebugLogging";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -82,6 +88,17 @@ namespace
                 status = ERROR_SUCCESS;
             }
         }
+        RegCloseKey(key);
+        return status == ERROR_SUCCESS;
+    }
+
+    bool WriteRegistryDword(wchar_t const* valueName, DWORD value)
+    {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+        auto status = RegSetValueExW(key, valueName, 0, REG_DWORD,
+            reinterpret_cast<BYTE const*>(&value), sizeof(value));
         RegCloseKey(key);
         return status == ERROR_SUCCESS;
     }
@@ -174,6 +191,7 @@ BleProtocol::MonitorProfileData Config::MonitorProfile::ToData() const
     data.bleToken = bleToken;
     data.bleAddress = BleProtocol::NormalizeBluetoothAddress(bleAddress);
     data.adbEnabled = adbEnabled;
+    data.linkedDisplayKey = Util::WideToUtf8(Util::Trim(linkedDisplayKey));
     auto trimmedAdb = Util::Trim(adbAddress);
     if (auto norm = Config::Normalize(trimmedAdb))
     {
@@ -197,6 +215,7 @@ Config::MonitorProfile Config::MonitorProfile::FromData(BleProtocol::MonitorProf
     profile.bleAddress = data.bleAddress;
     profile.adbEnabled = data.adbEnabled;
     profile.adbAddress = Util::Utf8ToWide(data.adbAddress);
+    profile.linkedDisplayKey = Util::Utf8ToWide(data.linkedDisplayKey);
     return profile;
 }
 
@@ -537,4 +556,119 @@ bool Config::SetShowMonitorVolumeOsd(bool show)
         reinterpret_cast<BYTE const*>(&value), sizeof(value));
     RegCloseKey(key);
     return status == ERROR_SUCCESS;
+}
+
+bool Config::SyncInputSwitch()
+{
+    EnsureLegacyRegistryMigrated();
+    DWORD value = 0, size = sizeof(value);
+    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kSyncInputSwitchValue,
+        RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return status == ERROR_SUCCESS && value != 0; // 缺省 / 读取失败均为 false
+}
+
+bool Config::SetSyncInputSwitch(bool enabled)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    DWORD value = enabled ? 1 : 0;
+    auto status = RegSetValueExW(key, kSyncInputSwitchValue, 0, REG_DWORD,
+        reinterpret_cast<BYTE const*>(&value), sizeof(value));
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS;
+}
+
+bool Config::HasCaptureVolumeKeysPreference()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kCaptureVolumeKeysValue).has_value();
+}
+
+bool Config::EffectiveCaptureVolumeKeys()
+{
+    EnsureLegacyRegistryMigrated();
+    if (auto stored = ReadRegistryDwordFrom(kRegistryPath, kCaptureVolumeKeysValue))
+    {
+        return *stored != 0;
+    }
+    return true; // 全新安装默认接管音量键
+}
+
+Hotkeys::HotkeyConfig Config::LoadHotkeys()
+{
+    if (auto raw = ReadRegistryString(kHotkeysJsonValue))
+    {
+        if (auto parsed = Hotkeys::DeserializeHotkeyConfigJson(Util::WideToUtf8(*raw)))
+        {
+            return *parsed;
+        }
+    }
+    return Hotkeys::HotkeyConfig{};
+}
+
+bool Config::SaveHotkeys(Hotkeys::HotkeyConfig const& config)
+{
+    return WriteRegistryString(kHotkeysJsonValue, Util::Utf8ToWide(Hotkeys::SerializeHotkeyConfigJson(config)));
+}
+
+Hotkeys::ControlTargetMode Config::VolumeTargetMode()
+{
+    return LoadHotkeys().volumeTarget.mode;
+}
+
+bool Config::SetVolumeTargetMode(Hotkeys::ControlTargetMode mode)
+{
+    auto config = LoadHotkeys();
+    config.volumeTarget.mode = mode;
+    return SaveHotkeys(config);
+}
+
+std::string Config::VolumeFixedMonitorId()
+{
+    return LoadHotkeys().volumeTarget.fixedMonitorId;
+}
+
+bool Config::SetVolumeFixedMonitorId(std::string const& monitorId)
+{
+    auto config = LoadHotkeys();
+    config.volumeTarget.fixedMonitorId = monitorId;
+    return SaveHotkeys(config);
+}
+
+bool Config::ShowPictureControlsInPanel()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kShowPictureControlsValue).value_or(1) != 0;
+}
+
+bool Config::SetShowPictureControlsInPanel(bool show)
+{
+    return WriteRegistryDword(kShowPictureControlsValue, show ? 1 : 0);
+}
+
+bool Config::ShowDisplayCardInPanel()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kShowDisplayCardValue).value_or(1) != 0;
+}
+
+bool Config::SetShowDisplayCardInPanel(bool show)
+{
+    return WriteRegistryDword(kShowDisplayCardValue, show ? 1 : 0);
+}
+
+bool Config::DebugLoggingEnabled()
+{
+    EnsureLegacyRegistryMigrated();
+    bool enabled = ReadRegistryDwordFrom(kRegistryPath, kDebugLoggingValue).value_or(0) != 0;
+    MiDisplay::AppLogger::Shared().SetDebugEnabled(enabled);
+    return enabled;
+}
+
+bool Config::SetDebugLoggingEnabled(bool enabled)
+{
+    bool ok = WriteRegistryDword(kDebugLoggingValue, enabled ? 1 : 0);
+    MiDisplay::AppLogger::Shared().SetDebugEnabled(enabled);
+    return ok;
 }

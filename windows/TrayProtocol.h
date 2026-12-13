@@ -14,7 +14,17 @@ namespace TrayProtocol
     constexpr ULONG_PTR SnapshotId = 1;
     constexpr int MaxMonitors = 8;
 
-    enum class View { TogglePanel, Panel, Settings, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, Hud, PreviewHud };
+
+    // HUD 多模态载荷类型（音量 / 亮度 / 3 秒长按软熄屏倒计时 / 热键切源 / 屏幕识别）
+    enum class HudMode : int
+    {
+        Volume = 0,
+        Brightness = 1,
+        HoldToScreenOff = 2,
+        InputSwitch = 3,
+        DisplayIdentify = 4,
+    };
 
     enum class Command : UINT
     {
@@ -28,6 +38,18 @@ namespace TrayProtocol
         SelectMonitor,
         DeviceChanged,
         SetCapture,
+        // 新增命令必须保持在 Exit 之前：TrayHost 以 `Refresh..Exit` 闭区间判断是否为 UI 命令
+        SetPictureMode,      // value: 0=标准 1=游戏 2=电影
+        SetLocalDimming,     // value: 0=关 1=低 2=中 3=高
+        SetSyncInputSwitch,  // value: 0/1
+        RepairBleAuth,       // 通过无线 ADB 一键修复 BLE 鉴权
+        SwapDisplayBindings, // 互换两台外接显示器与物理屏幕的对应关系
+        IdentifyMonitor,     // value: 显示器索引（在其对应物理屏幕正中央弹出识别卡片）
+        SetShowPictureControls, // value: 0/1（面板「画面模式 / 精密控光」模块）
+        SetShowDisplayCard,     // value: 0/1（面板「物理屏幕」模块）
+        SetHotkeysSuspended,    // value: 0/1（设置页录制热键期间暂停全局拦截）
+        ReloadHotkeys,          // 设置页保存热键 / 控制目标后通知托盘重新加载
+        SetDebugLogging,        // value: 0/1
         Exit
     };
 
@@ -42,6 +64,19 @@ namespace TrayProtocol
     {
         wchar_t name[40]{};
         bool online{};
+    };
+
+    // 单块物理屏幕摘要（供主面板显示屏幕状态与「⇄ 互换对应」）
+    struct PhysicalDisplaySlot
+    {
+        wchar_t title[48]{};
+        wchar_t subtitle[64]{};
+        wchar_t stableKey[96]{};
+        wchar_t boundMonitorName[40]{};
+        RECT bounds{};
+        bool isBuiltin{};
+        bool isPrimary{};
+        bool isPortrait{};
     };
 
     struct Snapshot
@@ -63,6 +98,41 @@ namespace TrayProtocol
         wchar_t selectedName[40]{};
         wchar_t statusSummary[160]{};
         MonitorTabItem monitors[MaxMonitors]{};
+
+        // —— 画面模式 / 精密控光 / 同步切源 / BLE 鉴权修复（新增字段均带默认值，保持 POD 与旧 UI 兼容）——
+        int pictureMode{ -1 };          // -1=Unknown 0=标准 1=游戏 2=电影
+        int localDimming{ -1 };         // -1=Unknown 0=关 1=低 2=中 3=高
+        bool isHdr{ false };
+        bool syncInputSwitch{ false };
+        bool bleAuthFailed{ false };
+        bool canRepairBleViaAdb{ false };
+        bool bleRepairing{ false };
+        wchar_t pictureSummary[48]{};
+        wchar_t bleRepairMessage[96]{};
+
+        // —— 面板模块开关 / 软熄屏 / 物理屏幕 ——
+        bool showPictureControls{ true };
+        bool showDisplayCard{ true };
+        bool isScreenOff{ false };
+        bool canSwapDisplayBindings{ false };
+        bool selectedIsPortrait{ false };
+        int physicalDisplayCount{ 0 };
+        PhysicalDisplaySlot physicalDisplays[MaxMonitors]{};
+
+        // —— 多模态 HUD 载荷（每次触发音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别时更新并请求 View::Hud）——
+        HudMode hudMode{ HudMode::Volume };
+        int hudValue{ 0 };
+        int hudMax{ 100 };
+        bool hudMuted{ false };
+        int hudRemainingSec{ 3 };
+        int hudProgressPermille{ 1000 }; // 0..1000 -> 0.0..1.0
+        int hudScreenIndex{ 1 };
+        bool hudIsPortrait{ false };
+        bool hudHasTargetRect{ false };
+        RECT hudTargetRect{};
+        wchar_t hudHeadline[64]{};
+        wchar_t hudSubtitle[64]{};
+        wchar_t hudBadge[48]{};
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);

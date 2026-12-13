@@ -12,7 +12,46 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $root
 $project = Join-Path $root "MonitorSwitch.vcxproj"
+
+$versionFile = Join-Path $repoRoot "VERSION.txt"
+if (-not (Test-Path -LiteralPath $versionFile)) {
+    throw "缺少仓库根目录 VERSION.txt: $versionFile"
+}
+$rawVersion = (Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8).Trim()
+if ($rawVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$') {
+    throw "根目录 VERSION.txt 版本格式非法: $rawVersion"
+}
+$verMajor = $Matches[1]
+$verMinor = $Matches[2]
+$verPatch = $Matches[3]
+$verBuild = 0
+$versionHeaderPath = Join-Path $root "Version.h"
+$versionHeaderContent = @"
+#pragma once
+
+#define MIDISPLAY_VERSION_MAJOR $verMajor
+#define MIDISPLAY_VERSION_MINOR $verMinor
+#define MIDISPLAY_VERSION_PATCH $verPatch
+#define MIDISPLAY_VERSION_BUILD $verBuild
+
+#define MIDISPLAY_VERSION_COMMA $verMajor,$verMinor,$verPatch,$verBuild
+#define MIDISPLAY_VERSION_STR "$rawVersion"
+#define MIDISPLAY_VERSION_FILE_STR "$verMajor.$verMinor.$verPatch.$verBuild"
+#define MIDISPLAY_VERSION_WSTR L"$rawVersion"
+"@
+$normalizedHeader = ($versionHeaderContent -replace "`r`n", "`n") + "`n"
+$existingHeader = if (Test-Path -LiteralPath $versionHeaderPath) {
+    (Get-Content -LiteralPath $versionHeaderPath -Raw -Encoding UTF8) -replace "`r`n", "`n"
+} else {
+    $null
+}
+if ($existingHeader -ne $normalizedHeader) {
+    Write-Host "同步 Version.h -> $rawVersion"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($versionHeaderPath, $normalizedHeader, $utf8NoBom)
+}
 
 if (-not (Test-Path (Join-Path $root "Assets\AppIcon.ico"))) {
     Write-Host "生成应用图标…"
@@ -41,9 +80,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }
 
-$exe = Join-Path $root "build\$Configuration\MiDisplay.exe"
+$outDir = Join-Path $root "build\$Configuration"
+$exe = Join-Path $outDir "MiDisplay.exe"
 if (-not (Test-Path $exe)) {
     throw "未生成 $exe"
 }
+
+& (Join-Path $root "scripts\fetch-bundled-tools.ps1") -TargetDir $outDir
+
 Write-Host ""
 Write-Host "构建完成: $exe" -ForegroundColor Green

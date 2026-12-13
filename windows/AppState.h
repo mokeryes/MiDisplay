@@ -10,7 +10,10 @@
 
 #include "BleClient.h"
 #include "BleProtocol.h"
+#include "BrightnessScreenOff.h"
 #include "Config.h"
+#include "HotkeyConfig.h"
+#include "SystemDisplay.h"
 #include "TrayProtocol.h"
 #include "VolumeKeyPolicy.h"
 #include "VolumeSyncQueue.h"
@@ -30,6 +33,9 @@ public:
     TrayProtocol::Snapshot Snapshot() const;
     void CancelDrags();
 
+    // 退出 / 崩溃安全兜底：还原全部 Gamma 消隐，并尽力恢复本会话软熄屏显示器的背光（幂等，析构中自动兜底调用）
+    void PrepareForShutdown();
+
     void AddChangeHandler(std::function<void()> handler);
 
     bool Online() const;
@@ -41,6 +47,10 @@ public:
     double Backlight() const;
     bool Muted() const;
     bool CanCaptureVolumeKeys() const;
+    // 按音量键控制目标（含"鼠标所在屏幕"路由）判断是否应接管：鼠标停在笔记本内置屏 / 未绑定屏幕时返回 false，临时放行给系统
+    bool CanCaptureVolumeKeysForTarget() const;
+    bool VolumeTargetFollowsCursor() const;
+    bool SelectedIsPortrait() const;
     std::wstring CurrentSourceName() const;
     std::wstring TrayTooltip() const;
 
@@ -49,7 +59,31 @@ public:
     void DeviceChanged();
     void HandleVolumeKey(VolumeKeyAction action);
     void ResetVolumeAcceleration() { m_volumeAccelerator.Reset(); }
+    // HUD 反馈回调（音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别）；载荷通过 Snapshot().hud* 字段发布
+    std::function<void()> OnHudFeedback;
+    // 旧版回调，仅在 OnHudFeedback 未设置时触发
     std::function<void()> OnVolumeKeyFeedback;
+
+    // —— 物理屏幕拓扑 ——
+    // 重新枚举物理屏幕并与显示器配置做一对一智能匹配（显示器热插拔 / WM_DISPLAYCHANGE 时调用）
+    void RefreshPhysicalDisplays();
+    bool CanSwapDisplayBindings() const;
+    void SwapDisplayBindings();
+    // index < 100：显示器索引；index >= 100：物理屏幕索引（index - 100），在对应物理屏幕正中央弹出识别卡片
+    void IdentifyMonitor(int index);
+
+    // —— 全局热键（均在托盘线程回调）——
+    Hotkeys::HotkeyConfig const& HotkeyConfig() const { return m_hotkeyConfig; }
+    void ReloadHotkeyConfig();
+    void HandleInputHotkey(Hotkeys::HotkeyAction action);
+    // direction: +1 亮度加 / -1 亮度减
+    void HandleBrightnessKeyDown(int direction, bool isRepeat);
+    void HandleBrightnessKeyUp(int direction);
+    void HandleBrightnessHoldPoll(uint64_t elapsedMs);
+
+    // —— 面板模块可见性 ——
+    void SetShowPictureControls(bool show);
+    void SetShowDisplayCard(bool show);
 
     void SwitchSource(int sourceId);
 
@@ -61,11 +95,38 @@ public:
 
     void ToggleMute();
 
+    // 画面模式（modeIndex: 0=标准 1=游戏 2=电影，按当前 SDR/HDR 自动选择目标值）与 MiniLED 精密控光（0=关 1=低 2=中 3=高）。
+    // 主通道为 BLE 时旧版 APK 返回 unknown_command 会透明回退 ADB（BLE 保持在线）。
+    void SetPictureMode(int modeIndex);
+    void SetLocalDimming(int level);
+
+    // 多屏同步切源：开启且配置 >= 2 台显示器时，SwitchSource 并发对所有在线显示器切源
+    bool SyncInputSwitch() const { return m_syncInputSwitch; }
+    void SetSyncInputSwitch(bool enabled);
+
+    // 当前选中显示器 BLE 鉴权失败且配置了有效无线 ADB 时，一键从显示器同步/修复 Token 并重连 BLE
+    bool CanRepairBleViaAdb() const;
+    void RepairBleAuthViaAdb();
+
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
     {
         Config::MonitorProfile profile;
         uint64_t connectionGeneration{ 0 };
+
+        // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
+        bool hasPhysicalDisplay{ false };
+        std::wstring physicalDisplayKey;
+        std::wstring gdiDeviceName;
+        std::wstring systemName;     // 系统友好屏幕名（用户未命名时回退）
+        RECT physicalBounds{};
+        bool isPortrait{ false };
+        int screenIndex{ 0 };        // 1-based，对应展示排序后的物理屏幕序号
+
+        // 3 秒长按亮度减 0% 软熄屏
+        Brightness::BrightnessScreenOffStateMachine screenOff;
+        bool isScreenOff{ false };
+        uint64_t backlightWriteToken{ 0 };
 
         BleProtocol::TransportHealth bleHealth;
         BleProtocol::TransportHealth adbHealth;
@@ -80,6 +141,18 @@ private:
         double volume{ 0 };
         double volumeMax{ 100 };
         double backlight{ 0 };
+
+        // 画面模式 / 精密控光（pictureMode: -1=Unknown 0=标准 1=游戏 2=电影；localDimming: -1=Unknown 0..3）
+        int pictureMode{ -1 };
+        int rawPictureMode{ -1 };
+        bool isHdr{ false };
+        int localDimming{ -1 };
+        std::chrono::steady_clock::time_point pictureHoldUntil{};
+        std::chrono::steady_clock::time_point dimmingHoldUntil{};
+
+        // BLE 鉴权一键修复
+        bool bleRepairing{ false };
+        std::wstring bleRepairMessage;
 
         int lastKnownVolume{ -1 };
         int lastKnownBacklight{ -1 };
@@ -97,6 +170,31 @@ private:
         std::chrono::steady_clock::time_point backlightHoldUntil{};
         std::chrono::steady_clock::time_point lastAdbProbeAt{};
         std::atomic<bool> adbPolling{ false };
+    };
+
+    struct HudPayload
+    {
+        TrayProtocol::HudMode mode{ TrayProtocol::HudMode::Volume };
+        int value{ 0 };
+        int max{ 100 };
+        bool muted{ false };
+        int remainingSec{ 3 };
+        int progressPermille{ 1000 };
+        int screenIndex{ 1 };
+        bool isPortrait{ false };
+        bool hasTargetRect{ false };
+        RECT targetRect{};
+        std::wstring headline;
+        std::wstring subtitle;
+        std::wstring badge;
+    };
+
+    // 控制目标路由结果：passThrough == true 表示应放行给系统（鼠标停在笔记本内置屏 / 未绑定外接屏）
+    struct RoutedTarget
+    {
+        std::vector<std::shared_ptr<MonitorEntry>> entries;
+        bool passThrough{ false };
+        std::optional<SystemDisplay::DisplayInfo> display;
     };
 
     MonitorEntry* ActiveEntry();
@@ -124,6 +222,51 @@ private:
     void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
+    std::shared_ptr<MonitorEntry> ActiveEntryShared() const;
+
+    // 物理屏幕拓扑与路由
+    void ApplyDisplayMapping();
+    std::vector<SystemDisplay::MonitorIdentityEntry> BuildIdentityEntries() const;
+    std::wstring EntryName(MonitorEntry const& entry) const;
+    std::optional<SystemDisplay::DisplayInfo> CachedDisplayAtCursor() const;
+    SystemDisplay::DisplayInfo const* FindCachedDisplay(std::wstring const& stableKey) const;
+    RoutedTarget ResolveTargetMonitor(Hotkeys::ControlTargetConfig const& target, bool liveCursor) const;
+    void FillHudTarget(HudPayload& hud, MonitorEntry const* entry, std::optional<SystemDisplay::DisplayInfo> const& display) const;
+    void PublishHud();
+    void PublishVolumeHud(std::shared_ptr<MonitorEntry> const& entry, std::optional<SystemDisplay::DisplayInfo> const& display);
+    void PublishBrightnessHud(std::shared_ptr<MonitorEntry> const& entry, int level, std::optional<SystemDisplay::DisplayInfo> const& display);
+    void PublishDisplayIdentify(SystemDisplay::DisplayInfo const& display, std::wstring const& headline, std::wstring const& subtitle);
+    void PublishHoldHud(std::shared_ptr<MonitorEntry> const& entry, int remainingSec, double progress, std::optional<SystemDisplay::DisplayInfo> const& display);
+    void PublishInputSwitchHud(
+        std::shared_ptr<MonitorEntry> const& entry,
+        std::wstring const& headline,
+        std::wstring const& badge,
+        std::optional<SystemDisplay::DisplayInfo> const& display);
+
+    // 软熄屏
+    void ApplyScreenOffAction(
+        std::shared_ptr<MonitorEntry> const& entry,
+        Brightness::ScreenOffAction const& action,
+        std::optional<SystemDisplay::DisplayInfo> const& display);
+    void SyncScreenOffFlag(MonitorEntry& entry);
+    void ReconcileScreenOff(MonitorEntry& entry, int reportedBacklight);
+    void ClearScreenOffForExternalWake(MonitorEntry& entry);
+    void RestoreGamma(MonitorEntry const& entry);
+    void SetBacklightForEntry(
+        std::shared_ptr<MonitorEntry> const& entry,
+        int target,
+        bool force,
+        std::chrono::milliseconds debounce);
+    void SendBacklight(std::shared_ptr<MonitorEntry> const& entry, int predicted);
+    void ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
+    void ToggleMuteForEntry(std::shared_ptr<MonitorEntry> const& entry);
+    static void ApplyPictureRaw(MonitorEntry& entry, int raw);
+    void RequestBleState(std::shared_ptr<MonitorEntry> const& entry);
+    void SetPictureModeForEntry(std::shared_ptr<MonitorEntry> const& entry, int modeIndex);
+    void SetPictureModeViaAdb(std::shared_ptr<MonitorEntry> const& entry, int modeIndex, bool allowBleFallback);
+    void SetLocalDimmingForEntry(std::shared_ptr<MonitorEntry> const& entry, int level);
+    void SetLocalDimmingViaAdb(std::shared_ptr<MonitorEntry> const& entry, int level, bool allowBleFallback);
+
     void ApplyVolume(int target, std::chrono::milliseconds debounce = {});
     void EnqueueAdbVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
     void EnqueueBleVolume(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce);
@@ -138,6 +281,16 @@ private:
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };
     bool m_initialized{ false };
+    bool m_syncInputSwitch{ false };
+    bool m_showPictureControls{ true };
+    bool m_showDisplayCard{ true };
+    bool m_shutdownPrepared{ false };
+
+    std::vector<SystemDisplay::DisplayInfo> m_displays;
+    SystemDisplay::DisplayIdentityMapper::Mapping m_displayMapping;
+    Hotkeys::HotkeyConfig m_hotkeyConfig;
+    HudPayload m_hud;
+    VolumeStepAccelerator m_brightnessAccelerator;
 
     bool m_draggingVolume{ false };
     bool m_draggingBacklight{ false };

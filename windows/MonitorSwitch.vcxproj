@@ -82,7 +82,7 @@
       <SubSystem>Windows</SubSystem>
       <DelayLoadDLLs>dbghelp.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>windowsapp.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>app.manifest</AdditionalManifestFiles>
@@ -114,6 +114,8 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="App.h" />
+    <ClInclude Include="ContextMenuWindow.h" />
+    <ClInclude Include="LiquidGlass.h" />
     <ClInclude Include="MainWindow.h" />
     <ClInclude Include="PanelPlacement.h" />
     <ClInclude Include="SettingsWindow.h" />
@@ -123,17 +125,26 @@
     <ClInclude Include="VolumeSyncQueue.h" />
     <ClInclude Include="VolumeHud.h" />
     <ClInclude Include="Adb.h" />
+    <ClInclude Include="AppLogger.h" />
     <ClInclude Include="AppState.h" />
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
+    <ClInclude Include="BrightnessScreenOff.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="Device.h" />
+    <ClInclude Include="GlobalHotkeys.h" />
+    <ClInclude Include="HotkeyConfig.h" />
+    <ClInclude Include="LanScanner.h" />
     <ClInclude Include="Log.h" />
+    <ClInclude Include="ScreenIpBinding.h" />
+    <ClInclude Include="SystemDisplay.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="TrayProtocol.h" />
     <ClInclude Include="UiTheme.h" />
+    <ClInclude Include="Updater.h" />
     <ClInclude Include="Util.h" />
+    <ClInclude Include="Version.h" />
   </ItemGroup>
 
   <ItemGroup>
@@ -143,6 +154,7 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="TrayHost.cpp" />
     <ClCompile Include="App.cpp" />
+    <ClCompile Include="ContextMenuWindow.cpp" />
     <ClCompile Include="MainWindow.cpp" />
     <ClCompile Include="SettingsWindow.cpp" />
     <ClCompile Include="VolumeHud.cpp" />
@@ -151,13 +163,28 @@
     <ClCompile Include="Startup.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="LanScanner.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Adb.cpp" />
+    <ClCompile Include="AppLogger.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="AppState.cpp" />
     <ClCompile Include="BleClient.cpp" />
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Crash.cpp" />
     <ClCompile Include="Device.cpp" />
+    <ClCompile Include="GlobalHotkeys.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="SystemDisplay.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="TrayIcon.cpp" />
+    <ClCompile Include="Updater.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
 
   <ItemGroup>
@@ -179,7 +206,7 @@
 
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
-      <DeviceJarFiles Include="$(ProjectDir)Assets\*.jar;$(ProjectDir)Assets\*.apk" />
+      <DeviceJarFiles Include="$(ProjectDir)..\Assets\*.jar;$(ProjectDir)Assets\*.apk" />
     </ItemGroup>
     <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

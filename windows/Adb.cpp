@@ -1,12 +1,41 @@
 #include "pch.h"
 
 #include "Adb.h"
+#include "BleProtocol.h"
 #include "Config.h"
 #include "Util.h"
 
 namespace
 {
-    std::mutex g_ioMutex;
+    // 按显示器地址分桶的独立串行锁池：同一显示器的 I/O 串行（长指令不与轮询交错），
+    // 不同显示器互不阻塞（离线显示器的超时不再卡住在线显示器）。
+    std::mutex g_addrMapMutex;
+    std::unordered_map<std::wstring, std::shared_ptr<std::mutex>> g_addrMutexes;
+
+    std::wstring AddressKey(std::wstring const& address)
+    {
+        auto utf8 = Util::WideToUtf8(Util::Trim(address));
+        if (auto normalized = BleProtocol::NormalizeAdbAddress(utf8))
+        {
+            return Util::Utf8ToWide(*normalized);
+        }
+        std::wstring key = Util::Trim(address);
+        std::transform(key.begin(), key.end(), key.begin(), [](wchar_t ch) { return static_cast<wchar_t>(towlower(ch)); });
+        return key;
+    }
+
+    std::shared_ptr<std::mutex> LockForAddress(std::wstring const& address)
+    {
+        auto key = AddressKey(address);
+        std::lock_guard<std::mutex> guard(g_addrMapMutex);
+        auto& slot = g_addrMutexes[key];
+        if (!slot)
+        {
+            slot = std::make_shared<std::mutex>();
+        }
+        return slot;
+    }
+
     std::mutex g_binaryMutex;
     std::optional<std::wstring> g_cachedBinary;
 
@@ -59,17 +88,44 @@ namespace
         return line;
     }
 
-    void DrainPipe(HANDLE pipe, std::string& output)
+    // 非阻塞排空子进程管道：仅在 PeekNamedPipe 确认有可读字节时才调用 ReadFile。
+    // 原因：Windows 上首次调用 adb.exe 会派生常驻后台 `adb.exe fork-server server` 守护进程，
+    // 该守护进程会继承 stdoutWrite/stderrWrite 句柄且永不退出；若直接阻塞 ReadFile，
+    // outReader.join() 将永久挂起并拖住整个进程生命周期。
+    void DrainPipeNonBlocking(HANDLE pipe, std::string& output, std::atomic<bool> const& childExited)
     {
         char buffer[4096];
+        bool finalGraceChecked = false;
         for (;;)
         {
-            DWORD read = 0;
-            if (ReadFile(pipe, buffer, static_cast<DWORD>(sizeof(buffer)), &read, nullptr) == FALSE || read == 0)
+            DWORD avail = 0;
+            if (PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) == FALSE)
             {
-                break;
+                break; // 写端已全部关闭（ERROR_BROKEN_PIPE）
             }
-            output.append(buffer, read);
+            if (avail > 0)
+            {
+                finalGraceChecked = false;
+                DWORD toRead = std::min<DWORD>(static_cast<DWORD>(sizeof(buffer)), avail);
+                DWORD read = 0;
+                if (ReadFile(pipe, buffer, toRead, &read, nullptr) == FALSE || read == 0)
+                {
+                    break;
+                }
+                output.append(buffer, read);
+                continue;
+            }
+            if (childExited.load())
+            {
+                if (finalGraceChecked)
+                {
+                    break;
+                }
+                finalGraceChecked = true;
+                Sleep(10);
+                continue;
+            }
+            Sleep(5);
         }
     }
 
@@ -80,6 +136,7 @@ namespace
         // 1. 与 exe 放在一起的便携版 adb
         auto exeDirectory = Util::ExeDirectory();
         candidates.push_back(Util::JoinPath(exeDirectory, L"adb.exe"));
+        candidates.push_back(Util::JoinPath(exeDirectory, L"platform-tools\\adb.exe"));
 
         // 2. PATH
         wchar_t pathBuffer[MAX_PATH * 4]{};
@@ -182,18 +239,63 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
     SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    startup.hStdOutput = stdoutWrite;
-    startup.hStdError = stderrWrite;
-    startup.hStdInput = nullptr;
+    STARTUPINFOEXW startupEx{};
+    startupEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    startupEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startupEx.StartupInfo.wShowWindow = SW_HIDE;
+    startupEx.StartupInfo.hStdOutput = stdoutWrite;
+    startupEx.StartupInfo.hStdError = stderrWrite;
+    startupEx.StartupInfo.hStdInput = nullptr;
+
+    // 显式指定仅继承当前调用的 stdoutWrite / stderrWrite 两个句柄，防止多线程并发执行 adb 时跨线程互相泄漏管道句柄
+    HANDLE inheritedHandles[2] = { stdoutWrite, stderrWrite };
+    std::vector<BYTE> attrListBuffer;
+    bool hasAttrList = false;
+    SIZE_T attrListSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrListSize);
+    if (attrListSize > 0)
+    {
+        attrListBuffer.resize(attrListSize);
+        auto attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrListBuffer.data());
+        if (InitializeProcThreadAttributeList(attrList, 1, 0, &attrListSize) != FALSE)
+        {
+            if (UpdateProcThreadAttribute(
+                    attrList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inheritedHandles,
+                    sizeof(inheritedHandles),
+                    nullptr,
+                    nullptr) != FALSE)
+            {
+                startupEx.lpAttributeList = attrList;
+                hasAttrList = true;
+            }
+            else
+            {
+                DeleteProcThreadAttributeList(attrList);
+            }
+        }
+    }
 
     PROCESS_INFORMATION process{};
     std::wstring commandLine = BuildCommandLine(executable, arguments);
-    BOOL created = CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-        nullptr, nullptr, &startup, &process);
+    DWORD createFlags = CREATE_NO_WINDOW | (hasAttrList ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    LPSTARTUPINFOW startupPtr = hasAttrList
+        ? &startupEx.StartupInfo
+        : reinterpret_cast<LPSTARTUPINFOW>(&startupEx.StartupInfo);
+    if (!hasAttrList)
+    {
+        startupEx.StartupInfo.cb = sizeof(STARTUPINFOW);
+    }
+
+    BOOL created = CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, TRUE, createFlags,
+        nullptr, nullptr, startupPtr, &process);
+
+    if (hasAttrList && startupEx.lpAttributeList)
+    {
+        DeleteProcThreadAttributeList(startupEx.lpAttributeList);
+    }
 
     CloseHandle(stdoutWrite);
     CloseHandle(stderrWrite);
@@ -205,11 +307,12 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
         return result;
     }
 
-    // 后台持续排空两个管道：子进程写满 64KB 缓冲会阻塞在 write 上导致永久死锁
+    // 后台非阻塞排空两个管道：既避免 64KB 缓冲写满死锁，又避免 adb server 守护进程继承写句柄导致永久挂起
+    std::atomic<bool> childExited{ false };
     std::string outBytes;
     std::string errBytes;
-    std::thread outReader([&outBytes, stdoutRead] { DrainPipe(stdoutRead, outBytes); });
-    std::thread errReader([&errBytes, stderrRead] { DrainPipe(stderrRead, errBytes); });
+    std::thread outReader([&outBytes, stdoutRead, &childExited] { DrainPipeNonBlocking(stdoutRead, outBytes, childExited); });
+    std::thread errReader([&errBytes, stderrRead, &childExited] { DrainPipeNonBlocking(stderrRead, errBytes, childExited); });
 
     DWORD wait = WaitForSingleObject(process.hProcess, static_cast<DWORD>(timeoutMs > 0 ? timeoutMs : 1));
     bool timedOut = wait == WAIT_TIMEOUT;
@@ -218,6 +321,7 @@ ProcResult Adb::Run(std::wstring const& executable, std::vector<std::wstring> co
         TerminateProcess(process.hProcess, 1);
         WaitForSingleObject(process.hProcess, 1000);
     }
+    childExited.store(true);
     DWORD exitCode = 0;
     GetExitCodeProcess(process.hProcess, &exitCode);
 
@@ -256,8 +360,66 @@ std::optional<ProcResult> Adb::Exec(std::wstring const& address, std::vector<std
     full.push_back(address);
     full.insert(full.end(), arguments.begin(), arguments.end());
 
-    std::lock_guard<std::mutex> lock(g_ioMutex);
+    auto addressMutex = LockForAddress(address);
+    std::lock_guard<std::mutex> lock(*addressMutex);
     return Run(*binary, full, timeoutMs);
+}
+
+std::vector<std::wstring> Adb::ConnectedDevices()
+{
+    std::vector<std::wstring> devices;
+    auto binary = Binary();
+    if (!binary)
+    {
+        return devices;
+    }
+
+    // `adb devices` 不针对单台设备，不占用任何显示器的串行锁
+    auto result = Run(*binary, { L"devices" }, 3000);
+    if (result.exitCode != 0)
+    {
+        return devices;
+    }
+
+    size_t pos = 0;
+    while (pos < result.output.size())
+    {
+        auto newline = result.output.find(L'\n', pos);
+        auto line = Util::Trim(result.output.substr(pos, newline == std::wstring::npos ? std::wstring::npos : newline - pos));
+        pos = newline == std::wstring::npos ? result.output.size() : newline + 1;
+
+        auto separator = line.find_first_of(L" \t");
+        if (separator == std::wstring::npos)
+        {
+            continue;
+        }
+        auto serial = line.substr(0, separator);
+        auto state = Util::Trim(line.substr(separator + 1));
+        if (state != L"device" || serial.find(L':') == std::wstring::npos)
+        {
+            continue;
+        }
+        if (auto normalized = BleProtocol::NormalizeAdbAddress(Util::WideToUtf8(serial)))
+        {
+            auto wide = Util::Utf8ToWide(*normalized);
+            if (std::find(devices.begin(), devices.end(), wide) == devices.end())
+            {
+                devices.push_back(std::move(wide));
+            }
+        }
+    }
+    return devices;
+}
+
+void Adb::RestartServer()
+{
+    auto binary = Binary();
+    if (!binary)
+    {
+        return;
+    }
+    Run(*binary, { L"kill-server" }, 5000);
+    Run(*binary, { L"start-server" }, 8000);
 }
 
 bool Adb::Connect(std::wstring const& address)
@@ -275,7 +437,8 @@ Adb::ProbeResult Adb::Probe(std::wstring const& address)
         return probe;
     }
 
-    std::lock_guard<std::mutex> lock(g_ioMutex);
+    auto addressMutex = LockForAddress(address);
+    std::lock_guard<std::mutex> lock(*addressMutex);
 
     // 若已处于 device 状态，直接采样真实单次命令往返延迟
     auto started = std::chrono::steady_clock::now();

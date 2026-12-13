@@ -13,6 +13,7 @@ on:
     paths:
       - 'windows/**'
       - '.github/workflows/release-windows.yml'
+      - 'VERSION.txt'
       - 'LICENSE'
   workflow_dispatch:
 
@@ -24,13 +25,79 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ensure Android SDK 34 platform and build-tools
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -f "$SDK/platforms/android-34/android.jar" || ! -x "$SDK/build-tools/34.0.0/apksigner" ]]; then
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" >/dev/null)
+          fi
+          test -f "$SDK/platforms/android-34/android.jar"
+          test -x "$SDK/build-tools/34.0.0/apksigner"
+
+      - name: Build MiDisplayBLE APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/monitorswitch.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/monitorswitch.jks"
+            export ANDROID_REQUIRE_KEYSTORE=1
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            echo "::error::正式发版 tag 缺少 Secret ANDROID_KEYSTORE_BASE64（以及 ANDROID_KEY_ALIAS / ANDROID_KEYSTORE_PASS / ANDROID_KEY_PASS），拒绝用临时密钥发布 APK。"
+            exit 1
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64（非正式发版 CI），将使用临时密钥构建 APK 仅供安装冒烟测试。"
+          fi
+          ./android/build-apk.sh
+          test -s android/build/MiDisplayBLE.apk
+
+      - name: Upload MiDisplayBLE APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ble-apk
+          path: android/build/MiDisplayBLE.apk
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: build-apk
     runs-on: windows-2022
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download MiDisplayBLE APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-ble-apk
+          path: windows/Assets
+
+      - name: Verify staged MiDisplayBLE APK
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'windows/Assets/MiDisplayBLE.apk')) {
+            throw 'Missing windows/Assets/MiDisplayBLE.apk after artifact download.'
+          }
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -42,7 +109,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME -replace '^(windows-)?v', ''
           } else {
-            $baseVersion = (Get-Content windows/VERSION.txt -Raw).Trim()
+            $baseVersion = (Get-Content VERSION.txt -Raw).Trim()
             $version = "$baseVersion-dev.$env:GITHUB_RUN_NUMBER"
           }
           if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
@@ -75,6 +142,35 @@ jobs:
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
         run: ./windows/package.ps1 -Version $env:PACKAGE_VERSION
+
+      - name: Verify bundled adb, JARs, and MiDisplayBLE APK in ZIP
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          $zipPath = "windows/dist/MiDisplay-$env:PACKAGE_VERSION-Windows-x64.zip"
+          if (-not (Test-Path -LiteralPath $zipPath)) {
+            throw "Missing portable ZIP: $zipPath"
+          }
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          try {
+            $entries = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($entry in $zip.Entries) {
+              [void]$entries.Add($entry.FullName.Replace('\', '/'))
+            }
+            foreach ($required in @(
+              'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
+              'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
+              'MiDisplayBLE.apk'
+            )) {
+              if (-not $entries.Contains($required)) {
+                throw "Portable ZIP is missing required bundled asset: $required"
+              }
+            }
+          }
+          finally {
+            $zip.Dispose()
+          }
 
       - name: Test install, upgrade, WinUI startup, and uninstall
         shell: pwsh
@@ -122,5 +218,5 @@ jobs:
           body: |
             ## Windows（x64）
 
-            - 下载 `MiDisplay-*-Windows-x64-Setup.exe` 安装（当前用户安装，无需管理员权限），或下载便携版 `MiDisplay-*-Windows-x64.zip` 解压运行（均内置 Windows App SDK 与 Visual C++ 运行库）。
-            - 支持 **蓝牙（BLE）断网通道**、**无线 ADB 通道** 与 **多显示器切换**（使用无线 ADB 或通过 ADB 一键配对蓝牙时需安装 Android platform-tools `adb`）。
+            - 下载 `MiDisplay-*-Windows-x64-Setup.exe` 安装（当前用户安装，无需管理员权限），或下载便携版 `MiDisplay-*-Windows-x64.zip` 解压运行（均内置 Windows App SDK、Visual C++ 运行库、`adb` 与显示器端 `MiDisplayBLE.apk`，开箱即用）。
+            - 支持 **蓝牙（BLE）断网通道**、**无线 ADB 通道** 与 **多显示器切换**。

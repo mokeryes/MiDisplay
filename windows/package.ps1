@@ -5,7 +5,7 @@
 #>
 param(
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
-    [string]$Version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION.txt') -Raw).Trim(),
+    [string]$Version = (Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'VERSION.txt') -Raw).Trim(),
     [string]$IsccPath
 )
 
@@ -20,6 +20,10 @@ $localPrograms = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')
 
 if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplay.exe'))) {
     throw 'Build Release x64 with windows/build.ps1 before packaging.'
+}
+
+if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'adb.exe'))) {
+    & (Join-Path $PSScriptRoot 'scripts\fetch-bundled-tools.ps1') -TargetDir $buildDir
 }
 
 if (-not $IsccPath) {
@@ -68,7 +72,9 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-
 
 foreach ($required in @(
     'MiDisplay.exe', 'Microsoft.ui.xaml.dll', 'Microsoft.UI.Xaml.Controls.pri',
-    'MtkDirectTool.jar', 'VolDirectTool.jar', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+    'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
+    'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
+    'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) {
         throw "The package is missing $required."

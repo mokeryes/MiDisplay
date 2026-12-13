@@ -82,17 +82,33 @@ enum BleProvisioner {
         text.utf8.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 解析 `am broadcast` 输出，例如 `Broadcast completed: result=-1, data="CB4E64FF"`
-    static func parseBroadcast(_ output: String) -> (accepted: Bool, deviceId: String?) {
+    /// 解析 `am broadcast` 输出，兼容旧格式 `data="CB4E64FF"` 与新格式 `data="CB4E64FF:<effectiveToken>"`
+    static func parseBroadcastDetailed(_ output: String) -> (accepted: Bool, deviceId: String?, effectiveToken: String?) {
         let accepted = output.contains("result=-1")
         var deviceId: String?
+        var effectiveToken: String?
         if let range = output.range(of: "data=\"") {
             let rest = output[range.upperBound...]
             if let end = rest.firstIndex(of: "\"") {
-                deviceId = Config.normalizeDeviceId(String(rest[..<end]))
+                let raw = String(rest[..<end])
+                let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                deviceId = Config.normalizeDeviceId(String(parts[0]))
+                if parts.count == 2 {
+                    let tok = String(parts[1])
+                    if !tok.isEmpty, tok.utf8.count <= 113,
+                       (try? BleProtocol.Command.auth(tok).encode()) != nil {
+                        effectiveToken = tok
+                    }
+                }
             }
         }
-        return (accepted, deviceId)
+        return (accepted, deviceId, effectiveToken)
+    }
+
+    /// 解析 `am broadcast` 输出，例如 `Broadcast completed: result=-1, data="CB4E64FF"`
+    static func parseBroadcast(_ output: String) -> (accepted: Bool, deviceId: String?) {
+        let detailed = parseBroadcastDetailed(output)
+        return (detailed.accepted, detailed.deviceId)
     }
 
     /// 把保活无障碍服务并入已启用列表；返回 nil 表示无需改动，或现有列表含不安全字符而放弃改动
@@ -206,11 +222,11 @@ enum BleProvisioner {
         let broadcast = Adb.shell(
             "am broadcast --include-stopped-packages "
                 + "-n '\(package)/.MainActivity$TokenReceiver' "
-                + "-a \(package).ACTION_SET_TOKEN --es token_hex \(hexEncode(token))",
+                + "-a \(package).ACTION_SET_TOKEN --es token_hex \(hexEncode(token)) --ez preserve_existing true",
             address: serial,
             timeout: 10
         ) ?? ""
-        let parsed = parseBroadcast(broadcast)
+        let parsed = parseBroadcastDetailed(broadcast)
         guard parsed.accepted else { return .failure(.tokenRejected) }
 
         progress("正在启动蓝牙服务…")
@@ -234,6 +250,6 @@ enum BleProvisioner {
 
         guard running else { return .failure(.serviceNotRunning) }
         guard let deviceId = parsed.deviceId else { return .failure(.deviceIdMissing) }
-        return .success(Result(token: token, deviceId: deviceId))
+        return .success(Result(token: parsed.effectiveToken ?? token, deviceId: deviceId))
     }
 }
