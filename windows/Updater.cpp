@@ -23,16 +23,10 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
-#include <exdisp.h>
-#include <oleauto.h>
-#include <servprov.h>
-#include <shldisp.h>
-#include <shlobj.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "shell32.lib")
 #endif
 
@@ -1055,123 +1049,6 @@ namespace MiDisplay::Updater
         return outcome;
     }
 
-    namespace
-    {
-        bool IsCurrentJobKillOnClose() noexcept
-        {
-            BOOL inJob = FALSE;
-            if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob)
-            {
-                return false;
-            }
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
-            if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr))
-            {
-                return false;
-            }
-            return (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
-        }
-
-        // 当宿主位于禁止 breakaway 且带 KILL_ON_JOB_CLOSE 的父 Job（例如终端复用器 / 任务宿主）时，
-        // 委托桌面 Shell (explorer.exe) 在独立会话进程树中启动 GUI 安装包，避免宿主退出时连带杀死安装包。
-        bool TryLaunchViaDesktopExplorer(
-            std::wstring const& exePath,
-            std::wstring const& parameters,
-            std::wstring const& workingDir) noexcept
-        {
-            HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            bool const shouldUninit = SUCCEEDED(hrInit);
-            if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE)
-            {
-                return false;
-            }
-
-            // 使用 __uuidof 与内联 GUID 常量，避免 MinimalCoreWin=true 下依赖外部 uuid.lib 符号
-            static constexpr GUID kSidSTopLevelBrowser =
-                { 0x4C96BE40, 0x915C, 0x11CF, { 0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37 } };
-
-            bool launched = false;
-            IShellWindows* shellWindows = nullptr;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(ShellWindows), nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&shellWindows))) && shellWindows)
-            {
-                VARIANT empty{};
-                VariantInit(&empty);
-                long hwndDesktop = 0;
-                IDispatch* desktopDisp = nullptr;
-                if (shellWindows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &hwndDesktop, SWFO_NEEDDISPATCH, &desktopDisp) == S_OK && desktopDisp)
-                {
-                    IShellBrowser* browser = nullptr;
-                    IServiceProvider* provider = nullptr;
-                    if (SUCCEEDED(desktopDisp->QueryInterface(IID_PPV_ARGS(&provider))) && provider)
-                    {
-                        provider->QueryService(kSidSTopLevelBrowser, IID_PPV_ARGS(&browser));
-                        provider->Release();
-                    }
-                    if (browser)
-                    {
-                        IShellView* shellView = nullptr;
-                        if (SUCCEEDED(browser->QueryActiveShellView(&shellView)) && shellView)
-                        {
-                            IDispatch* folderViewDisp = nullptr;
-                            if (SUCCEEDED(shellView->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&folderViewDisp))) && folderViewDisp)
-                            {
-                                IShellFolderViewDual* folderView = nullptr;
-                                if (SUCCEEDED(folderViewDisp->QueryInterface(IID_PPV_ARGS(&folderView))) && folderView)
-                                {
-                                    IDispatch* appDisp = nullptr;
-                                    if (SUCCEEDED(folderView->get_Application(&appDisp)) && appDisp)
-                                    {
-                                        IShellDispatch2* shellDisp = nullptr;
-                                        if (SUCCEEDED(appDisp->QueryInterface(IID_PPV_ARGS(&shellDisp))) && shellDisp)
-                                        {
-                                            BSTR bFile = SysAllocString(exePath.c_str());
-                                            VARIANT vArgs{};
-                                            vArgs.vt = VT_BSTR;
-                                            vArgs.bstrVal = SysAllocString(parameters.c_str());
-                                            VARIANT vDir{};
-                                            vDir.vt = VT_BSTR;
-                                            vDir.bstrVal = SysAllocString(workingDir.c_str());
-                                            VARIANT vOp{};
-                                            vOp.vt = VT_BSTR;
-                                            vOp.bstrVal = SysAllocString(L"open");
-                                            VARIANT vShow{};
-                                            vShow.vt = VT_I4;
-                                            vShow.lVal = SW_SHOWNORMAL;
-
-                                            if (bFile && vArgs.bstrVal && vDir.bstrVal && vOp.bstrVal)
-                                            {
-                                                launched = SUCCEEDED(shellDisp->ShellExecute(bFile, vArgs, vDir, vOp, vShow));
-                                            }
-
-                                            SysFreeString(bFile);
-                                            VariantClear(&vArgs);
-                                            VariantClear(&vDir);
-                                            VariantClear(&vOp);
-                                            shellDisp->Release();
-                                        }
-                                        appDisp->Release();
-                                    }
-                                    folderView->Release();
-                                }
-                                folderViewDisp->Release();
-                            }
-                            shellView->Release();
-                        }
-                        browser->Release();
-                    }
-                    desktopDisp->Release();
-                }
-                shellWindows->Release();
-            }
-
-            if (shouldUninit)
-            {
-                CoUninitialize();
-            }
-            return launched;
-        }
-    }
-
     UpdateError LaunchSilentUpgradeAndExit(fs::path const& verifiedInstallerPath, std::function<void()> onBeforeTerminate)
     {
         if (!LooksLikePeExecutable(verifiedInstallerPath))
@@ -1222,15 +1099,6 @@ namespace MiDisplay::Updater
             baseFlags | CREATE_BREAKAWAY_FROM_JOB, nullptr, cwdPtr, &si, &pi);
         char const* launchMethod = "CreateProcessW(breakaway)";
 
-        if (!created && IsCurrentJobKillOnClose())
-        {
-            if (TryLaunchViaDesktopExplorer(installerW, params, workDir))
-            {
-                created = TRUE;
-                launchMethod = "ExplorerShellDispatch(job-escape)";
-            }
-        }
-
         if (!created)
         {
             std::vector<wchar_t> retryCmd(cmd.begin(), cmd.end());
@@ -1238,6 +1106,23 @@ namespace MiDisplay::Updater
             created = CreateProcessW(installerW.c_str(), retryCmd.data(), nullptr, nullptr, FALSE,
                 baseFlags, nullptr, cwdPtr, &si, &pi);
             launchMethod = "CreateProcessW(direct)";
+        }
+
+        if (!created)
+        {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            sei.lpVerb = L"open";
+            sei.lpFile = installerW.c_str();
+            sei.lpParameters = params.c_str();
+            sei.lpDirectory = cwdPtr;
+            sei.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&sei))
+            {
+                created = TRUE;
+                launchMethod = "ShellExecuteExW";
+            }
         }
 
         if (!created)

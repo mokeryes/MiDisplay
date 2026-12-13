@@ -164,6 +164,8 @@ fetch_signed_ble_assets() {
   fi
 
   echo "☁️  正在查找云端 ${RELEASE_TAG} 的固定密钥签名 MiDisplayBLE-${VERSION}.apk 产物..."
+  local expected_sha
+  expected_sha="$(git rev-parse HEAD)"
   local run_id=""
   local attempt=0
   local max_attempts=18
@@ -173,8 +175,8 @@ fetch_signed_ble_assets() {
 
   while (( attempt < max_attempts )); do
     run_id="$(gh run list -R "$REPO" -w "Windows build and release" -b "$RELEASE_TAG" --limit 5 \
-      --json databaseId,status,conclusion \
-      --jq '[.[] | select(.conclusion != "cancelled")][0].databaseId // empty' 2>/dev/null || true)"
+      --json databaseId,status,conclusion,headSha \
+      --jq "[.[] | select(.headSha == \"${expected_sha}\" and .conclusion != \"cancelled\")][0].databaseId // empty" 2>/dev/null || true)"
     if [[ -n "$run_id" ]]; then
       break
     fi
@@ -390,9 +392,10 @@ rm -rf "$STAGE_BLE_DIR" "$OUT_DIR"/.macos-release-notes.md "$OUT_DIR"/.merged-re
 echo "✅ macOS 产物已上传至: https://github.com/${REPO}/releases/tag/${RELEASE_TAG}"
 
 if [[ "$WAIT_WINDOWS" == "1" ]]; then
+  EXPECTED_SHA="$(git rev-parse HEAD)"
   WIN_RUN_ID="$(gh run list -R "$REPO" -w "Windows build and release" -b "$RELEASE_TAG" --limit 5 \
-    --json databaseId,conclusion \
-    --jq '[.[] | select(.conclusion != "cancelled")][0].databaseId // empty' 2>/dev/null || true)"
+    --json databaseId,conclusion,headSha \
+    --jq "[.[] | select(.headSha == \"${EXPECTED_SHA}\" and .conclusion != \"cancelled\")][0].databaseId // empty" 2>/dev/null || true)"
   if [[ -n "$WIN_RUN_ID" ]]; then
     echo "⏳ 正在等待云端 Windows 构建并合流上传完成 (Run #${WIN_RUN_ID})..."
     gh run watch "$WIN_RUN_ID" -R "$REPO" --exit-status
