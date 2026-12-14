@@ -52,3 +52,11 @@
      - 自动缓存并校验 Google 官方通用架构（`arm64 + x86_64`）`adb`；
      - 在本机运行 `./test.sh` → `./build.sh`（使用本机钥匙串稳定证书签名，强制校验通用架构且 DR 不含 `cdhash`）→ `./scripts/package-pkg.sh` 生成 `.pkg`、`.zip` 与 `SHA256SUMS.txt`；
      - 自动创建或幂等合并上传 macOS 产物与说明到 GitHub Release `vX.Y.Z`，并等待云端 Windows 产物合流后输出全量 8 项资产清单。
+  4. 发版完成后，将 `dev` 同步对齐至 `main` 最新发布提交，并将本地工作区切回 `dev` 分支待命（若需更新本机 `/Applications/MiDisplay.app`，一并执行 `./install.sh`）。
+
+## 5. 分支开发与测试规范（强制）
+
+- **日常开发与测试一律从 `dev` 开始**：
+  - 任何新功能开发、Bug 修复、方案对比试验（含派生临时特性分支或 Herdr Worktree 子分支）均须基于 **`dev`** 分支开展，**严禁直接在 `main` 分支上进行开发或测试提交**。
+  - 临时特性分支验收通过后，先合并回 `dev` 并及时清理本地与远端临时分支，保持仓库常驻分支整洁（仅保留 `main` 与 `dev`）。
+  - `main` 分支仅承载经用户在 `dev` 验证通过后的正式发版合并（`git merge --no-ff dev`）。
