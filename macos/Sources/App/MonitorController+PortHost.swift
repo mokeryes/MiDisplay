@@ -12,6 +12,7 @@ extension MonitorController {
     private static let portHostTickInterval: TimeInterval = 10
 
     var lockedLocalPort: Int? { portHostLockedPort }
+    var effectiveLocalPort: Int? { portHostLockedPort ?? autoSoftDisconnectPin?.localPort }
 
     // MARK: 生命周期
 
@@ -112,28 +113,66 @@ extension MonitorController {
     /// 运行归属状态机并按结果发送 claim / clear。触发点：周期 tick、显示拓扑变化、面板打开 / 手动刷新、切源后、STATE 推送。
     func reconcilePortHost() {
         let display = resolveLinkedSmartDisplay?()
-        let transport: PortHostAttributionEngine.LinkedTransport = display.map { .connected($0.transportFamily) } ?? .none
+        let pin = autoSoftDisconnectPin
+        let sources = currentPortHostSources()
+        let localHostId = Config.hostId
 
-        guard let sources = currentPortHostSources() else {
-            // 显示器当前不可达：无法判断远端租约，不展示陈旧标识；物理拔线仍需解除本地锁定
+        let pinClaimedByOtherHost: Bool = {
+            guard let pin, let leases = sources?.leases else { return false }
+            return leases.contains { lease in
+                guard lease.port == pin.localPort else { return false }
+                if let hostId = lease.hostId {
+                    return hostId != localHostId
+                }
+                return lease.os != .mac
+            }
+        }()
+        let activePin: AutoSoftDisconnectPin? = {
+            guard let pin else { return nil }
+            if display?.isOnline != true && pinClaimedByOtherHost {
+                return nil
+            }
+            return pin
+        }()
+
+        let transport: PortHostAttributionEngine.LinkedTransport
+        if let display {
+            transport = .connected(display.transportFamily ?? activePin?.transportFamily)
+        } else if let activePin {
+            transport = .connected(activePin.transportFamily)
+        } else {
+            transport = .none
+        }
+
+        guard let sources else {
+            // 显示器当前不可达：无法判断远端租约，不展示陈旧标识；仅在非自动软断开且物理拔线时解除本地锁定
             if !portHosts.isEmpty { portHosts = [:] }
-            if case .none = transport, portHostLockedPort != nil {
+            if activePin == nil, case .none = transport, portHostLockedPort != nil {
                 portHostLockedPort = nil
             }
             return
         }
 
-        let previousLock = portHostLockedPort
+        let previousLock = portHostLockedPort ?? activePin?.localPort
+        let effectivePlugged: Set<Int>? = {
+            guard let plugged = sources.plugged else { return nil }
+            if let activePin {
+                return plugged.union([activePin.localPort])
+            }
+            return plugged
+        }()
+        let confirmedDp = display?.isConfirmedDpDownstream ?? activePin?.isConfirmedDpDownstream ?? false
+
         let output = PortHostAttributionEngine.evaluate(.init(
-            localHostId: Config.hostId,
+            localHostId: localHostId,
             localOS: .mac,
             linkedTransport: transport,
             currentSource: currentSource,
             lockedLocalPort: previousLock,
             rawLeases: sources.leases,
-            pluggedPorts: sources.plugged,
+            pluggedPorts: effectivePlugged,
             supportedPorts: supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts,
-            allowDpToHdmiFallback: !(display?.isConfirmedDpDownstream ?? false)
+            allowDpToHdmiFallback: !confirmedDp
         ))
 
         portHostLockedPort = output.lockedLocalPort

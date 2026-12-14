@@ -51,6 +51,7 @@ namespace TrayProtocol
         SetHotkeysSuspended,    // value: 0/1（设置页录制热键期间暂停全局拦截）
         ReloadHotkeys,          // 设置页保存热键 / 控制目标后通知托盘重新加载
         SetDebugLogging,        // value: 0/1
+        ReloadOffHostAutoDisconnect, // 设置页切换「异机分屏自动软断开拓扑」后通知托盘立即对账/恢复
         Exit
     };
 
@@ -70,6 +71,7 @@ namespace TrayProtocol
         bool bleOnline{};
         bool adbOnline{};
         uint8_t supportedInputsMask{ 0x07 }; // bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)
+        bool isAutoSoftDisconnected{ false };
     };
 
     // 单块物理屏幕摘要（供主面板显示屏幕状态与「⇄ 互换对应」）

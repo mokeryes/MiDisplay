@@ -484,6 +484,7 @@ enum Config {
     static let showPictureControlsInPanelKey = "MiDisplay.panel.showPictureControls"
     static let showDisplayPowerInPanelKey = "MiDisplay.panel.showDisplayPower"
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
+    static let offHostAutoDisconnectEnabledKey = "MiDisplay.offHostAutoDisconnect.enabled"
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
@@ -752,6 +753,23 @@ enum Config {
     static var showTopologyRebuildInPanel: Bool {
         get { showTopologyRebuildInPanel() }
         set { setShowTopologyRebuildInPanel(newValue) }
+    }
+
+    static func offHostAutoDisconnectEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: offHostAutoDisconnectEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: offHostAutoDisconnectEnabledKey)
+    }
+
+    static func setOffHostAutoDisconnectEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: offHostAutoDisconnectEnabledKey)
+    }
+
+    /// 异机分屏自动软断开拓扑开关（默认开启）
+    static var offHostAutoDisconnectEnabled: Bool {
+        get { offHostAutoDisconnectEnabled() }
+        set { setOffHostAutoDisconnectEnabled(newValue) }
     }
 
     static func debugLoggingEnabled(in defaults: UserDefaults = .standard) -> Bool {

@@ -22,6 +22,7 @@ namespace
     constexpr wchar_t kShowPictureControlsValue[] = L"ShowPictureControlsInPanel";
     constexpr wchar_t kShowDisplayCardValue[] = L"ShowDisplayCardInPanel";
     constexpr wchar_t kDebugLoggingValue[] = L"DebugLogging";
+    constexpr wchar_t kOffHostAutoDisconnectValue[] = L"OffHostAutoDisconnectEnabled";
     constexpr wchar_t kHostIdValue[] = L"HostId";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
@@ -708,4 +709,15 @@ bool Config::SetDebugLoggingEnabled(bool enabled)
     bool ok = WriteRegistryDword(kDebugLoggingValue, enabled ? 1 : 0);
     MiDisplay::AppLogger::Shared().SetDebugEnabled(enabled);
     return ok;
+}
+
+bool Config::OffHostAutoDisconnectEnabled()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kOffHostAutoDisconnectValue).value_or(1) != 0;
+}
+
+bool Config::SetOffHostAutoDisconnectEnabled(bool enabled)
+{
+    return WriteRegistryDword(kOffHostAutoDisconnectValue, enabled ? 1 : 0);
 }
