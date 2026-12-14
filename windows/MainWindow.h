@@ -50,6 +50,7 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::Border root{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::FontIcon icon{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::TextBlock label{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::StackPanel trailing{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::Grid osEmblemHost{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::Grid winLogoGrid{ nullptr };
         std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 4> winLogoPanes{ nullptr, nullptr, nullptr, nullptr };

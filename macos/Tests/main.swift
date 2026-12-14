@@ -1452,6 +1452,7 @@ runAppLoggerTests()
 runSmartTopologyTests()
 runWave1CoreProtocolTests()
 runWave1MediaKeysTests()
+runOffHostDisconnectTests()
 
 print("")
 if failedTests == 0 {

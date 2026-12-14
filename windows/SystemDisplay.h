@@ -902,4 +902,32 @@ namespace SystemDisplay
         GammaBlanker(GammaBlanker const&) = delete;
         GammaBlanker& operator=(GammaBlanker const&) = delete;
     };
+
+    // Win32 CCD 临时软断开与无损恢复管理器（严禁附带 SDC_SAVE_TO_DATABASE，保持 Windows 多屏持久布局库原封不动）
+    class CcdSoftDisconnectManager
+    {
+    public:
+        static CcdSoftDisconnectManager& Instance() noexcept;
+        // 零锁原子标记：供 Crash 紧急恢复钩子在无分配、无互斥锁上下文中快速判断
+        static bool HasDisconnectedDisplaysAtomic() noexcept;
+
+        // 查询 QDC_ALL_PATHS 判断目标显示器物理线缆 / HPD 是否仍连接可用
+        bool IsTargetPhysicallyAvailable(std::wstring const& stableKey) const;
+        bool IsSoftDisconnected(std::wstring const& stableKey) const;
+
+        // 临时软断开指定显示器（至少保留 1 块活跃物理屏，自动守护 (0,0) 主屏原点，不写系统数据库）
+        bool SoftDisconnect(std::wstring const& stableKey);
+        // 恢复已软断开的显示器（完整还原位置、分辨率、刷新率及横/竖屏旋转方向）
+        bool SoftReconnect(std::wstring const& stableKey);
+        // 软断开期间确认物理线缆已拔除时清理内部记录
+        void ForgetDisconnected(std::wstring const& stableKey) noexcept;
+        // 退出进程或关闭功能开关时无损恢复全部软断开显示器
+        void RestoreAll() noexcept;
+
+    private:
+        CcdSoftDisconnectManager() = default;
+        ~CcdSoftDisconnectManager();
+        CcdSoftDisconnectManager(CcdSoftDisconnectManager const&) = delete;
+        CcdSoftDisconnectManager& operator=(CcdSoftDisconnectManager const&) = delete;
+    };
 } // namespace SystemDisplay

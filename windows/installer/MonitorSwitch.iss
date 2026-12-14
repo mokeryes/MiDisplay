@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "2.7.2"
+  #define AppVersion "2.7.3"
 #endif
 #ifndef SourceDir
   #error SourceDir must point to the staged application directory.

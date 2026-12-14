@@ -13,10 +13,10 @@ enum MenuBarVisualState: Equatable {
 /// 矢量绘制的 MiDisplay macOS 单色菜单栏模板图标（18×18 pt）：
 /// - 采用 `isTemplate = true` 纯单色模板绘制，零色彩 / 零渐变，由 macOS 自动适配深浅菜单栏与非活跃屏幕调暗；
 /// - 使用连续超椭圆圆角（`.continuous`）与 0.5 pt 视网膜像素对齐网格，保证 1x / 2x 锐利清晰；
-/// - 支持根据当前选中显示器方向切换横屏 / 底座始终水平朝下的竖屏造型；
+/// - 统一使用经典横向宽屏显示器造型（已弃用竖向图标造型）；
 /// - 全部 5 种状态（online / partial / offline / unconfigured / adbMissing）通过单色透明度层级与几何符号清晰区分。
 enum MenuBarIcon {
-    static func image(for state: MenuBarVisualState, isPortrait: Bool = false) -> NSImage {
+    static func image(for state: MenuBarVisualState, isPortrait _: Bool = false) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -30,23 +30,11 @@ enum MenuBarIcon {
             let isActiveState = (state == .online || state == .partial)
             let frameColor = isActiveState ? primaryColor : mutedColor
 
-            // 横屏 / 竖屏光学对齐几何（CoreGraphics 原点在左下；关键边线对齐 0.5 pt 网格）
-            let bezel: CGRect
-            let cornerRadius: CGFloat
-            let baseY: CGFloat
-            let baseHalfWidth: CGFloat
-
-            if isPortrait {
-                bezel = CGRect(x: 4.5, y: 4.5, width: 9.0, height: 12.0)
-                cornerRadius = 2.0
-                baseY = 2.0
-                baseHalfWidth = 3.0
-            } else {
-                bezel = CGRect(x: 1.5, y: 5.0, width: 15.0, height: 10.0)
-                cornerRadius = 2.25
-                baseY = 2.5
-                baseHalfWidth = 3.5
-            }
+            // 统一横向显示器光学对齐几何（CoreGraphics 原点在左下；关键边线对齐 0.5 pt 网格）
+            let bezel = CGRect(x: 1.5, y: 5.0, width: 15.0, height: 10.0)
+            let cornerRadius: CGFloat = 2.25
+            let baseY: CGFloat = 2.5
+            let baseHalfWidth: CGFloat = 3.5
 
             let centerX: CGFloat = 9.0
             let standTopY = bezel.minY
@@ -74,15 +62,8 @@ enum MenuBarIcon {
             case .partial:
                 // 部分在线：一颗实心主点 + 一颗柔和空心环，表达多屏部分就绪
                 let dotSize: CGFloat = 2.6
-                let solidRect: CGRect
-                let hollowRect: CGRect
-                if isPortrait {
-                    solidRect = CGRect(x: bezel.midX - dotSize * 0.5, y: bezel.midY + 0.7, width: dotSize, height: dotSize)
-                    hollowRect = CGRect(x: bezel.midX - dotSize * 0.5, y: bezel.midY - 0.7 - dotSize, width: dotSize, height: dotSize)
-                } else {
-                    solidRect = CGRect(x: bezel.midX - 0.9 - dotSize, y: bezel.midY - dotSize * 0.5, width: dotSize, height: dotSize)
-                    hollowRect = CGRect(x: bezel.midX + 0.9, y: bezel.midY - dotSize * 0.5, width: dotSize, height: dotSize)
-                }
+                let solidRect = CGRect(x: bezel.midX - 0.9 - dotSize, y: bezel.midY - dotSize * 0.5, width: dotSize, height: dotSize)
+                let hollowRect = CGRect(x: bezel.midX + 0.9, y: bezel.midY - dotSize * 0.5, width: dotSize, height: dotSize)
 
                 ctx.setFillColor(primaryColor)
                 ctx.fillEllipse(in: solidRect)

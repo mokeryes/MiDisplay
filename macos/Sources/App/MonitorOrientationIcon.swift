@@ -1,21 +1,19 @@
 import SwiftUI
 
-/// 跟随物理屏幕旋转方向的原生矢量显示器图标：
+/// 原生矢量显示器图标：
 /// - MacBook 内置屏保持笔记本符号；
-/// - 外接横屏绘制宽屏 16:10 连续圆角外框 + 同心内屏 + 底部居中立柱与水平底座；
-/// - 外接竖屏（90° / 270°）绘制竖立 10:16 连续圆角外框 + 同心内屏 + 底部居中短立柱与水平底座（底座绝不侧翻）；
+/// - 外接显示器统一绘制宽屏 16:10 连续圆角外框 + 同心内屏 + 底部居中立柱与水平底座（已弃用竖向显示器图标造型）；
 /// - 默认遵循调用方单色前景着色（或可选 `tint`），按 `isActive` 呈现克制的墨色 / 钛灰光学层级，无硬编码蓝色。
 struct MonitorOrientationIcon: View {
     let isBuiltin: Bool
-    let isPortrait: Bool
+    var isPortrait: Bool = false
     var rotationDegrees: Int = 0
     var isActive: Bool = true
     var size: CGFloat = 16
     var tint: Color? = nil
 
     private var effectivePortrait: Bool {
-        let normalized = SystemDisplayInfo.normalizeRotation(rotationDegrees)
-        return !isBuiltin && (isPortrait || normalized == 90 || normalized == 270)
+        false
     }
 
     var body: some View {

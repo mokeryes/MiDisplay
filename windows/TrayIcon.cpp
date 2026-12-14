@@ -136,10 +136,11 @@ void TrayIcon::Remove()
 
 void TrayIcon::SetVisualState(TrayVisualState state, std::wstring const& tooltip, bool isPortrait)
 {
-    if (m_installed && m_state == state && m_tooltip == tooltip && m_isPortrait == isPortrait) return;
+    (void)isPortrait;
+    if (m_installed && m_state == state && m_tooltip == tooltip && !m_isPortrait) return;
     m_state = state;
     m_tooltip = tooltip;
-    m_isPortrait = isPortrait;
+    m_isPortrait = false;
     UpdateIcon();
 }
 
@@ -256,18 +257,14 @@ HICON TrayIcon::RenderIcon() const
         primaryPen.SetLineJoin(Gdiplus::LineJoinRound);
         Gdiplus::SolidBrush primaryBrush(primary);
 
-        // 横屏 / 竖屏光学对齐几何（关键边线对齐 0.5 pt 网格；底座始终水平朝下）
-        float bx, by, bw, bh, cornerRadius, baseY, baseHalfWidth;
-        if (m_isPortrait)
-        {
-            bx = 4.5f; by = 4.5f; bw = 9.0f; bh = 12.0f;
-            cornerRadius = 2.0f; baseY = 2.0f; baseHalfWidth = 3.0f;
-        }
-        else
-        {
-            bx = 1.5f; by = 5.0f; bw = 15.0f; bh = 10.0f;
-            cornerRadius = 2.25f; baseY = 2.5f; baseHalfWidth = 3.5f;
-        }
+        // 统一横向显示器光学对齐几何（关键边线对齐 0.5 pt 网格）
+        float const bx = 1.5f;
+        float const by = 5.0f;
+        float const bw = 15.0f;
+        float const bh = 10.0f;
+        float const cornerRadius = 2.25f;
+        float const baseY = 2.5f;
+        float const baseHalfWidth = 3.5f;
         float const centerX = 9.0f;
         float const midX = bx + bw * 0.5f;
         float const midY = by + bh * 0.5f;

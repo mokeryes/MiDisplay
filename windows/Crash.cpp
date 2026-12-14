@@ -5,6 +5,7 @@
 
 #include <dbghelp.h>
 
+#include <atomic>
 #include <cstdio>
 #include <string>
 
@@ -14,8 +15,21 @@ namespace
 {
     SRWLOCK g_lock = SRWLOCK_INIT;
     LONG g_handling = 0;
+    LONG g_emergencyRan = 0;
     LONG g_vectoredCount = 0;
+    std::atomic<void (*)() noexcept> g_emergencyCleanup{ nullptr };
     thread_local bool g_insideHandler = false;
+
+    void RunEmergencyCleanupOnce() noexcept
+    {
+        if (InterlockedExchange(&g_emergencyRan, 1) == 0)
+        {
+            if (auto fn = g_emergencyCleanup.load(std::memory_order_acquire))
+            {
+                fn();
+            }
+        }
+    }
 
     // 崩溃时不能再走 Log::Line 的互斥锁（可能正是持锁线程出错），这里直接写文件。
     void AppendRaw(std::wstring const& text)
@@ -178,6 +192,7 @@ namespace
 
     LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* info)
     {
+        RunEmergencyCleanupOnce();
         if (InterlockedExchange(&g_handling, 1) != 0)
         {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -219,6 +234,7 @@ namespace
 
     void OnTerminate()
     {
+        RunEmergencyCleanupOnce();
         AppendRaw(L"std::terminate called");
         std::abort();
     }
@@ -239,4 +255,9 @@ void Crash::Install()
     AddVectoredExceptionHandler(1, &OnVectoredException);
     std::set_terminate(&OnTerminate);
     _set_invalid_parameter_handler(&OnInvalidParameter);
+}
+
+void Crash::SetEmergencyCleanup(void (*fn)() noexcept) noexcept
+{
+    g_emergencyCleanup.store(fn, std::memory_order_release);
 }

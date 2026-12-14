@@ -133,6 +133,7 @@ private:
     std::optional<int> FindProfileIndexById(std::string const& profileId) const;
     std::optional<int> FindSnapshotMonitorIndexById(std::string const& profileId) const;
     bool IsProfileWirelessOnline(ScreenIpBinding::BindableProfile const& profile) const;
+    bool IsProfileAutoSoftDisconnected(ScreenIpBinding::BindableProfile const& profile) const;
     bool SaveProfilesAndNotify();
 
     // IP 胶囊绑定 / 拖拽 / 解绑 / 识别
@@ -251,6 +252,7 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_mediaTargetDescText{ nullptr };
     LiquidGlass::SegmentedCapsule m_inputTargetSegment{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_inputTargetDescText{ nullptr };
+    LiquidGlass::InkToggle m_offHostDisconnectToggle{};
     std::optional<Hotkeys::HotkeyAction> m_recordingAction;
     std::wstring m_recordingHint;
     HHOOK m_recordingHook{ nullptr };

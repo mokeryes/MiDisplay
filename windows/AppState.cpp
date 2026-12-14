@@ -125,6 +125,7 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_hotkeyConfig = Config::LoadHotkeys();
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
+    m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
     m_displays = EnumerateSortedDisplays();
     ReloadProfiles();
 }
@@ -416,6 +417,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.monitors[i].bleOnline = mon->bleHealth.online;
         snap.monitors[i].adbOnline = mon->adbHealth.online;
         snap.monitors[i].supportedInputsMask = mon->supportedInputsMask;
+        snap.monitors[i].isAutoSoftDisconnected = mon->isAutoSoftDisconnected;
     }
 
     if (auto const* entry = ActiveEntry())
@@ -567,6 +569,7 @@ void AppState::ReloadProfiles()
     m_syncInputSwitch = Config::SyncInputSwitch();
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
+    m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
     auto profiles = Config::LoadMonitors();
     auto selectedId = Config::SelectedMonitorId();
 
@@ -642,9 +645,13 @@ void AppState::ReloadProfiles()
         Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id);
     }
     bool const mappingChanged = ApplyDisplayMapping();
-    if (mappingChanged && m_initialized)
+    if (m_initialized)
     {
-        ReconcileAllPortHosts(true);
+        if (mappingChanged)
+        {
+            ReconcileAllPortHosts(true);
+        }
+        ReconcileOffHostDisconnect();
     }
 }
 
@@ -652,6 +659,14 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
     ++entry->connectionGeneration;
     entry->sourceSwitchGeneration = 0;
+    entry->pendingLocalSwitchTarget.reset();
+    entry->pendingLocalSwitchExpiresAt = {};
+    if (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty())
+    {
+        SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(entry->pinnedDisplayKey);
+        ClearEntrySoftDisconnectPin(*entry);
+        m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
+    }
     if (entry->adbVolumeQueue)
     {
         entry->adbVolumeQueue->Cancel();
@@ -732,7 +747,14 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
 void AppState::StopEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
     ++entry->connectionGeneration;
-    if (entry->adbVolumeQueue)
+    entry->pendingLocalSwitchTarget.reset();
+    entry->pendingLocalSwitchExpiresAt = {};
+    if (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty())
+    {
+        SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(entry->pinnedDisplayKey);
+        ClearEntrySoftDisconnectPin(*entry);
+        m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
+    }
     {
         entry->adbVolumeQueue->Cancel();
         entry->adbVolumeQueue.reset();
@@ -848,6 +870,7 @@ void AppState::HandleBleStatus(std::string const& monitorId, BleStatus status, s
     }
 
     RecomputeRouting(*entry);
+    ReconcileOffHostDisconnect();
     Notify();
 }
 
@@ -900,6 +923,7 @@ void AppState::HandleBleState(std::string const& monitorId, BleProtocol::Respons
         }
         ReconcilePortHostForEntry(sharedEntry, legacyWithoutPorts);
     }
+    ReconcileOffHostDisconnect();
 }
 
 void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Response const& response)
@@ -924,6 +948,15 @@ void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Respons
     if (response.pluggedPorts.has_value())
     {
         entry.pluggedPorts = *response.pluggedPorts;
+        // 软断开期间显卡关闭 TMDS/DP 输出可能令显示器 TvInputManager 误报本机端口无信号：只要物理线未拔除，保留钉住端口在 plugged 集合内
+        if (entry.isAutoSoftDisconnected && entry.pinnedLocalPort.has_value())
+        {
+            auto& vec = *entry.pluggedPorts;
+            if (std::find(vec.begin(), vec.end(), *entry.pinnedLocalPort) == vec.end())
+            {
+                vec.push_back(*entry.pinnedLocalPort);
+            }
+        }
     }
     if (response.portHosts.has_value())
     {
@@ -937,6 +970,11 @@ void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Respons
     if (response.source)
     {
         entry.currentSource = *response.source;
+        if (entry.pendingLocalSwitchTarget.has_value() && *entry.pendingLocalSwitchTarget == *response.source)
+        {
+            entry.pendingLocalSwitchTarget.reset();
+            entry.pendingLocalSwitchExpiresAt = {};
+        }
     }
     if (response.backlight && !(isActive && m_draggingBacklight) && now >= entry.backlightHoldUntil)
     {
@@ -997,6 +1035,7 @@ void AppState::Refresh(bool fromTimer)
         {
             StartEntry(entry);
         }
+        ReconcileOffHostDisconnect();
         Notify();
         return;
     }
@@ -1075,6 +1114,7 @@ void AppState::Refresh(bool fromTimer)
             ReconcilePortHostForEntry(entry, queryWhenIdle);
         }
     }
+    ReconcileOffHostDisconnect();
 }
 
 void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync)
@@ -1239,6 +1279,7 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                     }
                 }
 
+                self->ReconcileOffHostDisconnect();
                 self->Notify();
             });
         }).detach();
@@ -1319,6 +1360,10 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
     if (!entry->selection.primary) return;
     ClearScreenOffForExternalWake(*entry);
     uint64_t const switchGen = ++entry->sourceSwitchGeneration;
+    entry->pendingLocalSwitchTarget = sourceId;
+    entry->pendingLocalSwitchExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    // 0ms 即时重连 / 预启动 900ms 断开防抖：若目标即为本机端口，立刻在切源指令发出的同一毫秒恢复 Windows 显示拓扑
+    ReconcileOffHostDisconnect();
 
     if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
     {
@@ -1342,7 +1387,10 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                         {
                             entry->bleError.clear();
                             entry->currentSource = value.source.value_or(sourceId);
+                            entry->pendingLocalSwitchTarget.reset();
+                            entry->pendingLocalSwitchExpiresAt = {};
                             self->SchedulePostSwitchPortHostReconcile(entry);
+                            self->ReconcileOffHostDisconnect();
                         }
                         else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
                         {
@@ -1361,6 +1409,9 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                         else
                         {
                             entry->bleError = L"显示器未应用蓝牙切源指令";
+                            entry->pendingLocalSwitchTarget.reset();
+                            entry->pendingLocalSwitchExpiresAt = {};
+                            self->ReconcileOffHostDisconnect();
                         }
                         self->Notify();
                     }
@@ -1369,6 +1420,13 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                         // 蓝牙主通道失败，即时故障转移到在线 ADB 热备通道
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
                         self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
+                    }
+                    else
+                    {
+                        entry->pendingLocalSwitchTarget.reset();
+                        entry->pendingLocalSwitchExpiresAt = {};
+                        self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
+                        self->ReconcileOffHostDisconnect();
                     }
                 });
             });
@@ -1382,7 +1440,16 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
 void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen)
 {
     auto addressOpt = entry->profile.NormalizedAdbAddress();
-    if (!addressOpt) return;
+    if (!addressOpt)
+    {
+        if (entry->sourceSwitchGeneration == switchGen)
+        {
+            entry->pendingLocalSwitchTarget.reset();
+            entry->pendingLocalSwitchExpiresAt = {};
+            ReconcileOffHostDisconnect();
+        }
+        return;
+    }
     std::wstring address = *addressOpt;
     uint64_t generation = entry->connectionGeneration;
     auto self = shared_from_this();
@@ -1402,6 +1469,12 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                             && entry->sourceSwitchGeneration == switchGen)
                         {
                             self->SwitchSourceForEntry(entry, sourceId);
+                        }
+                        else if (entry->sourceSwitchGeneration == switchGen)
+                        {
+                            entry->pendingLocalSwitchTarget.reset();
+                            entry->pendingLocalSwitchExpiresAt = {};
+                            self->ReconcileOffHostDisconnect();
                         }
                     });
                     return;
@@ -1424,22 +1497,40 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                     if (entry->sourceSwitchGeneration == switchGen)
                     {
                         entry->currentSource = parsed.value_or(sourceId);
+                        entry->pendingLocalSwitchTarget.reset();
+                        entry->pendingLocalSwitchExpiresAt = {};
                     }
                     self->RecomputeRouting(*entry);
                     if (entry->sourceSwitchGeneration == switchGen)
                     {
                         self->SchedulePostSwitchPortHostReconcile(entry);
+                        self->ReconcileOffHostDisconnect();
                     }
                     self->Notify();
                 });
             }
             catch (...)
             {
+                self->Post([self, entry, generation, switchGen] {
+                    if (entry->connectionGeneration != generation) return;
+                    if (entry->sourceSwitchGeneration == switchGen)
+                    {
+                        entry->pendingLocalSwitchTarget.reset();
+                        entry->pendingLocalSwitchExpiresAt = {};
+                        self->ReconcileOffHostDisconnect();
+                    }
+                });
             }
         }).detach();
     }
     catch (...)
     {
+        if (entry->sourceSwitchGeneration == switchGen)
+        {
+            entry->pendingLocalSwitchTarget.reset();
+            entry->pendingLocalSwitchExpiresAt = {};
+            ReconcileOffHostDisconnect();
+        }
     }
 }
 
@@ -2409,6 +2500,7 @@ void AppState::RepairBleAuthViaAdb()
                     // Token 未变（鉴权被临时锁定等）：ReloadProfiles 不会重启通道，这里显式重建 BLE 会话
                     self->StartEntry(entry);
                 }
+                self->ReconcileOffHostDisconnect();
                 self->Notify();
             });
         }).detach();
@@ -2432,7 +2524,9 @@ std::vector<SystemDisplay::MonitorIdentityEntry> AppState::BuildIdentityEntries(
         SystemDisplay::MonitorIdentityEntry item;
         item.monitorId = entry->profile.id;
         item.name = entry->profile.name;
-        item.linkedDisplayKey = entry->profile.linkedDisplayKey;
+        item.linkedDisplayKey = (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty())
+            ? entry->pinnedDisplayKey
+            : entry->profile.linkedDisplayKey;
         item.manualDisplayOverride = entry->profile.manualDisplayOverride;
         item.isOnline = entry->selection.IsOnline();
         identities.push_back(std::move(item));
@@ -2508,9 +2602,31 @@ bool AppState::ApplyDisplayMapping()
             }
         }
 
-        // 物理屏幕重新绑定：清除端口粘性锁，使 ReconcilePortHostForEntry 立即丢弃错误端口并认领真实端口
-        if (previousKey != entry->physicalDisplayKey || previousTransport != entry->physicalTransportFamily)
+        if (entry->hasPhysicalDisplay && entry->isAutoSoftDisconnected)
         {
+            // 该屏幕已重新出现在活跃拓扑中（例如软重连完成或用户通过系统显示设置手动点亮）：同步解除软断开钉住状态
+            SystemDisplay::CcdSoftDisconnectManager::Instance().ForgetDisconnected(entry->pinnedDisplayKey);
+            auto restoredPort = entry->pinnedLocalPort;
+            ClearEntrySoftDisconnectPin(*entry);
+            m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
+            if (!entry->lockedLocalPort.has_value() && restoredPort.has_value())
+            {
+                entry->lockedLocalPort = restoredPort;
+            }
+        }
+        else if (!entry->hasPhysicalDisplay && entry->isAutoSoftDisconnected)
+        {
+            // 软断开期间屏幕从 QDC_ONLY_ACTIVE_PATHS 暂时隐藏：保留友好名称/方向展示，且严禁清空 lockedLocalPort 与 lastClaimedPort！
+            entry->systemName = entry->pinnedSystemName;
+            entry->isPortrait = entry->pinnedIsPortrait;
+            if (!entry->lockedLocalPort.has_value() && entry->pinnedLocalPort.has_value())
+            {
+                entry->lockedLocalPort = entry->pinnedLocalPort;
+            }
+        }
+        else if (previousKey != entry->physicalDisplayKey || previousTransport != entry->physicalTransportFamily)
+        {
+            // 物理屏幕重新绑定或真拔线：清除端口粘性锁，使 ReconcilePortHostForEntry 立即丢弃错误端口并认领真实端口
             mappingChanged = true;
             entry->lockedLocalPort.reset();
             entry->lastClaimedPort.reset();
@@ -2569,8 +2685,13 @@ void AppState::RefreshPhysicalDisplays()
         if (m_initialized)
         {
             ReconcileAllPortHosts(false);
+            ReconcileOffHostDisconnect();
         }
         Notify();
+    }
+    else if (m_initialized)
+    {
+        ReconcileOffHostDisconnect();
     }
 }
 
@@ -3150,10 +3271,24 @@ void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& en
     {
         input.localPhysicalLink = entry->physicalTransportFamily;
     }
+    else if (entry->isAutoSoftDisconnected)
+    {
+        input.localPhysicalLink = entry->pinnedTransportFamily;
+    }
     input.currentSource = entry->currentSource;
     input.pluggedPorts = entry->pluggedPorts;
+    if (entry->isAutoSoftDisconnected && entry->pinnedLocalPort.has_value() && input.pluggedPorts.has_value())
+    {
+        auto& vec = *input.pluggedPorts;
+        if (std::find(vec.begin(), vec.end(), *entry->pinnedLocalPort) == vec.end())
+        {
+            vec.push_back(*entry->pinnedLocalPort);
+        }
+    }
     input.reportedPortHosts = entry->portHosts;
-    input.previousLockedLocalPort = entry->lockedLocalPort;
+    input.previousLockedLocalPort = (entry->isAutoSoftDisconnected && entry->pinnedLocalPort.has_value())
+        ? entry->pinnedLocalPort
+        : entry->lockedLocalPort;
     input.previouslyPublishedLease = entry->publishedPortHostLease;
     // 仅把显示器真正存在的端口交给归属引擎（默认 29/23/24，含 USB-C 掩码位才加 30）
     input.supportedPorts = SupportedPortsFromMask(entry->supportedInputsMask);
@@ -3164,11 +3299,21 @@ void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& en
     }
 
     auto decision = PortHostSync::PortHostAttributionEngine::Evaluate(input);
-    entry->lockedLocalPort = decision.lockedLocalPort;
+    auto nextLockedPort = decision.lockedLocalPort;
+    if (entry->isAutoSoftDisconnected && !nextLockedPort.has_value() && entry->pinnedLocalPort.has_value())
+    {
+        nextLockedPort = entry->pinnedLocalPort;
+    }
+    bool const portLockChanged = (entry->lockedLocalPort != nextLockedPort);
+    entry->lockedLocalPort = nextLockedPort;
     if (decision.displayPortHosts != entry->portHosts)
     {
         entry->portHosts = decision.displayPortHosts;
         Notify();
+    }
+    if (portLockChanged && m_initialized)
+    {
+        ReconcileOffHostDisconnect();
     }
 
     using ActionKind = PortHostSync::PortHostAttributionEngine::ActionKind;
@@ -3335,18 +3480,24 @@ void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
     std::wstring address = *addressOpt;
     uint64_t generation = entry->connectionGeneration;
     std::string hostId = m_hostId;
+    bool const isSoftDisconnected = entry->isAutoSoftDisconnected;
+    std::optional<int> const pinnedPort = entry->pinnedLocalPort;
     std::optional<SystemDisplay::DisplayTransportFamily> localLink = entry->hasPhysicalDisplay
         ? std::optional<SystemDisplay::DisplayTransportFamily>(entry->physicalTransportFamily)
-        : std::nullopt;
+        : (isSoftDisconnected
+            ? std::optional<SystemDisplay::DisplayTransportFamily>(entry->pinnedTransportFamily)
+            : std::nullopt);
     std::optional<int> currentSource = entry->currentSource;
-    std::optional<int> prevLocked = entry->lockedLocalPort;
+    std::optional<int> prevLocked = (isSoftDisconnected && pinnedPort.has_value())
+        ? pinnedPort
+        : entry->lockedLocalPort;
     bool prevPublished = entry->publishedPortHostLease;
     std::vector<int> supportedPorts = SupportedPortsFromMask(entry->supportedInputsMask);
     auto self = shared_from_this();
 
     try
     {
-        std::thread([self, entry, address, generation, hostId, localLink, currentSource, prevLocked, prevPublished, supportedPorts] {
+        std::thread([self, entry, address, generation, hostId, localLink, currentSource, prevLocked, prevPublished, supportedPorts, isSoftDisconnected, pinnedPort] {
             std::optional<int> nextLocked = prevLocked;
             bool nextPublished = prevPublished;
             std::optional<std::vector<int>> nextPlugged;
@@ -3374,6 +3525,13 @@ void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
                         {
                             auto existingLeases = PortHostSync::ParseSettingsGlobal(settingsRaw, *nowUptime);
                             auto plugged = PortHostSync::ParseDumpsysTvInput(dumpsysRaw);
+                            if (isSoftDisconnected && pinnedPort.has_value() && plugged.has_value())
+                            {
+                                if (std::find(plugged->begin(), plugged->end(), *pinnedPort) == plugged->end())
+                                {
+                                    plugged->push_back(*pinnedPort);
+                                }
+                            }
                             nextPlugged = plugged;
 
                             PortHostSync::PortHostAttributionEngine::Input input;
@@ -3433,7 +3591,13 @@ void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
                 entry->portHostAdbSyncing = false;
                 if (entry->connectionGeneration != generation) return;
 
-                entry->lockedLocalPort = nextLocked;
+                auto resolvedLocked = nextLocked;
+                if (entry->isAutoSoftDisconnected && !resolvedLocked.has_value() && entry->pinnedLocalPort.has_value())
+                {
+                    resolvedLocked = entry->pinnedLocalPort;
+                }
+                bool const portLockChanged = (entry->lockedLocalPort != resolvedLocked);
+                entry->lockedLocalPort = resolvedLocked;
                 entry->publishedPortHostLease = nextPublished;
                 bool changed = false;
                 if (nextPlugged.has_value())
@@ -3444,6 +3608,10 @@ void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
                 {
                     entry->portHosts = *nextPortHosts;
                     changed = true;
+                }
+                if (portLockChanged && self->m_initialized)
+                {
+                    self->ReconcileOffHostDisconnect();
                 }
                 if (changed)
                 {
@@ -3564,13 +3732,304 @@ void AppState::ClearScreenOffForExternalWake(MonitorEntry& entry)
     SyncScreenOffFlag(entry);
 }
 
+void AppState::ClearEntrySoftDisconnectPin(MonitorEntry& entry) noexcept
+{
+    entry.isAutoSoftDisconnected = false;
+    entry.pinnedDisplayKey.clear();
+    entry.pinnedSystemName.clear();
+    entry.pinnedIsPortrait = false;
+    entry.pinnedTransportFamily = SystemDisplay::DisplayTransportFamily::Unknown;
+    entry.pinnedLocalPort.reset();
+}
+
+uint64_t AppState::MonotonicNowMs() const noexcept
+{
+    auto delta = std::chrono::steady_clock::now() - m_monotonicEpoch;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
+    return 1000ULL + static_cast<uint64_t>(ms > 0 ? ms : 0);
+}
+
+void AppState::ReloadOffHostAutoDisconnectSetting()
+{
+    bool const enabled = Config::OffHostAutoDisconnectEnabled();
+    m_offHostAutoDisconnectEnabled = enabled;
+
+    if (!enabled)
+    {
+        if (OnScheduleOffHostTimer)
+        {
+            OnScheduleOffHostTimer(std::nullopt);
+        }
+        SystemDisplay::CcdSoftDisconnectManager::Instance().RestoreAll();
+        bool anyRestored = false;
+        for (auto const& entry : m_monitors)
+        {
+            if (entry->isAutoSoftDisconnected)
+            {
+                auto restoredPort = entry->pinnedLocalPort;
+                ClearEntrySoftDisconnectPin(*entry);
+                if (!entry->lockedLocalPort.has_value() && restoredPort.has_value())
+                {
+                    entry->lockedLocalPort = restoredPort;
+                }
+                anyRestored = true;
+            }
+        }
+        m_offHostCoordinator.Reset();
+        if (anyRestored)
+        {
+            MiDisplay::AppLogger::Shared().Info(
+                "Off-host auto-disconnect disabled; restored all soft-disconnected displays",
+                MiDisplay::LogCategory::Topology);
+            RefreshPhysicalDisplays();
+        }
+        Notify();
+        return;
+    }
+
+    ReconcileOffHostDisconnect();
+    Notify();
+}
+
+void AppState::TickOffHostDisconnect()
+{
+    ReconcileOffHostDisconnect();
+}
+
+void AppState::ReconcileOffHostDisconnect()
+{
+    if (m_shutdownPrepared || m_reconcilingOffHost) return;
+    if (!m_initialized)
+    {
+        if (!m_offHostAutoDisconnectEnabled)
+        {
+            SystemDisplay::CcdSoftDisconnectManager::Instance().RestoreAll();
+        }
+        return;
+    }
+
+    struct ReentrancyGuard
+    {
+        bool& flag;
+        explicit ReentrancyGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~ReentrancyGuard() noexcept { flag = false; }
+    } guard(m_reconcilingOffHost);
+
+    auto const steadyNow = std::chrono::steady_clock::now();
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->pendingLocalSwitchTarget.has_value()
+            && entry->pendingLocalSwitchExpiresAt != std::chrono::steady_clock::time_point{}
+            && steadyNow >= entry->pendingLocalSwitchExpiresAt)
+        {
+            entry->pendingLocalSwitchTarget.reset();
+            entry->pendingLocalSwitchExpiresAt = {};
+        }
+    }
+
+    std::vector<OffHostDisconnect::MonitorEvaluationInput> inputs;
+    inputs.reserve(m_monitors.size());
+    for (auto const& entry : m_monitors)
+    {
+        OffHostDisconnect::MonitorEvaluationInput in;
+        in.monitorId = entry->profile.id;
+        in.isOnline = entry->selection.IsOnline();
+        in.hasPhysicalDisplay = entry->hasPhysicalDisplay;
+        in.physicalDisplayKey = entry->physicalDisplayKey;
+        in.isAutoSoftDisconnected = entry->isAutoSoftDisconnected;
+        in.pinnedDisplayKey = entry->pinnedDisplayKey;
+        in.lockedLocalPort = entry->lockedLocalPort;
+        in.pinnedLocalPort = entry->pinnedLocalPort;
+        in.currentSource = entry->currentSource;
+        in.pendingLocalSwitchTarget = entry->pendingLocalSwitchTarget;
+        if (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty())
+        {
+            in.targetPhysicallyAvailable =
+                SystemDisplay::CcdSoftDisconnectManager::Instance().IsTargetPhysicallyAvailable(entry->pinnedDisplayKey);
+        }
+        inputs.push_back(std::move(in));
+    }
+
+    uint64_t const nowMs = MonotonicNowMs();
+    auto const actions = m_offHostCoordinator.Evaluate(
+        nowMs,
+        m_offHostAutoDisconnectEnabled,
+        m_displays,
+        inputs);
+
+    bool topologyMutated = false;
+    bool stateChanged = false;
+    bool refreshedAfterReconnects = false;
+    std::vector<std::shared_ptr<MonitorEntry>> unpluggedEntriesToReconcile;
+
+    auto findSharedEntry = [this](std::string const& monitorId) -> std::shared_ptr<MonitorEntry> {
+        for (auto const& item : m_monitors)
+        {
+            if (item->profile.id == monitorId) return item;
+        }
+        return nullptr;
+    };
+
+    using ActionKind = OffHostDisconnect::ActionKind;
+    for (auto const& act : actions)
+    {
+        auto entry = findSharedEntry(act.monitorId);
+        if (!entry) continue;
+
+        if (act.kind == ActionKind::Reconnect)
+        {
+            std::wstring const key = !entry->pinnedDisplayKey.empty() ? entry->pinnedDisplayKey : act.displayKey;
+            if (SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(key))
+            {
+                auto restoredPort = entry->pinnedLocalPort;
+                ClearEntrySoftDisconnectPin(*entry);
+                m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
+                if (!entry->lockedLocalPort.has_value() && restoredPort.has_value())
+                {
+                    entry->lockedLocalPort = restoredPort;
+                }
+                topologyMutated = true;
+                stateChanged = true;
+                MiDisplay::AppLogger::Shared().Info(
+                    "Auto-reconnected soft-disconnected display topology for monitor " + entry->profile.id,
+                    MiDisplay::LogCategory::Topology);
+            }
+            else
+            {
+                MiDisplay::AppLogger::Shared().Debug(
+                    "SoftReconnect deferred during HPD settling for monitor " + entry->profile.id,
+                    MiDisplay::LogCategory::Topology);
+            }
+        }
+        else if (act.kind == ActionKind::DropPhysicalUnplug)
+        {
+            std::wstring const key = !entry->pinnedDisplayKey.empty() ? entry->pinnedDisplayKey : act.displayKey;
+            SystemDisplay::CcdSoftDisconnectManager::Instance().ForgetDisconnected(key);
+            ClearEntrySoftDisconnectPin(*entry);
+            m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
+            entry->lockedLocalPort.reset();
+            entry->lastClaimedPort.reset();
+            entry->lastPortHostClaimAt = {};
+            stateChanged = true;
+            unpluggedEntriesToReconcile.push_back(entry);
+            MiDisplay::AppLogger::Shared().Info(
+                "Physical cable unplugged while soft-disconnected; releasing pinned lease for monitor " + entry->profile.id,
+                MiDisplay::LogCategory::Topology);
+        }
+        else if (act.kind == ActionKind::Disconnect)
+        {
+            if (topologyMutated && !refreshedAfterReconnects)
+            {
+                auto liveDisplays = EnumerateSortedDisplays();
+                if (!liveDisplays.empty())
+                {
+                    m_displays = std::move(liveDisplays);
+                    ApplyDisplayMapping();
+                }
+                refreshedAfterReconnects = true;
+            }
+
+            std::wstring const keyToPin = !entry->physicalDisplayKey.empty() ? entry->physicalDisplayKey : act.displayKey;
+            if (keyToPin.empty()) continue;
+
+            // 二次确认至少仍有 1 块其他活跃物理屏（防止同批状态漂移）
+            size_t otherActiveCount = 0;
+            for (auto const& disp : m_displays)
+            {
+                if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyToPin))
+                {
+                    ++otherActiveCount;
+                }
+            }
+            if (otherActiveCount < 1) continue;
+
+            auto const transportToPin = entry->physicalTransportFamily;
+            auto const portToPin = act.localPort.has_value() ? act.localPort : entry->lockedLocalPort;
+            if (!portToPin.has_value()) continue;
+            std::wstring const sysNameToPin = entry->systemName;
+            bool const portraitToPin = entry->isPortrait;
+
+            RestoreGamma(*entry);
+            if (SystemDisplay::CcdSoftDisconnectManager::Instance().SoftDisconnect(keyToPin))
+            {
+                entry->isAutoSoftDisconnected = true;
+                entry->pinnedDisplayKey = keyToPin;
+                entry->pinnedSystemName = sysNameToPin;
+                entry->pinnedIsPortrait = portraitToPin;
+                entry->pinnedTransportFamily = transportToPin;
+                entry->pinnedLocalPort = portToPin;
+                entry->lockedLocalPort = portToPin;
+                m_offHostCoordinator.NotifyDisconnectSucceeded(entry->profile.id);
+                topologyMutated = true;
+                stateChanged = true;
+                MiDisplay::AppLogger::Shared().Info(
+                    "Auto-soft-disconnected off-host display topology for monitor " + entry->profile.id,
+                    MiDisplay::LogCategory::Topology);
+            }
+            else
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "Win32 CCD SoftDisconnect rejected for monitor " + entry->profile.id,
+                    MiDisplay::LogCategory::Topology);
+            }
+        }
+    }
+
+    if (topologyMutated)
+    {
+        auto liveDisplays = EnumerateSortedDisplays();
+        if (!liveDisplays.empty())
+        {
+            m_displays = std::move(liveDisplays);
+            ApplyDisplayMapping();
+        }
+    }
+
+    for (auto const& unplugged : unpluggedEntriesToReconcile)
+    {
+        ReconcilePortHostForEntry(unplugged, false);
+    }
+
+    if (OnScheduleOffHostTimer)
+    {
+        auto nextDelay = m_offHostCoordinator.NextWakeupDelayMs(MonotonicNowMs());
+        if (nextDelay.has_value())
+        {
+            uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(*nextDelay, 60000ULL));
+            OnScheduleOffHostTimer(clamped);
+        }
+        else
+        {
+            OnScheduleOffHostTimer(std::nullopt);
+        }
+    }
+
+    if (stateChanged)
+    {
+        Notify();
+    }
+}
+
 void AppState::PrepareForShutdown()
 {
     if (m_shutdownPrepared) return;
     m_shutdownPrepared = true;
 
-    // 1. 无条件还原所有 Gamma 消隐，绝不把黑屏残留留给用户
+    // 1. 无条件还原所有 Gamma 消隐与本会话临时软断开的显示拓扑，绝不把黑屏或断开残留留给用户
     SystemDisplay::GammaBlanker::Instance().RestoreAll();
+    SystemDisplay::CcdSoftDisconnectManager::Instance().RestoreAll();
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->isAutoSoftDisconnected)
+        {
+            auto restoredPort = entry->pinnedLocalPort;
+            ClearEntrySoftDisconnectPin(*entry);
+            if (!entry->lockedLocalPort.has_value() && restoredPort.has_value())
+            {
+                entry->lockedLocalPort = restoredPort;
+            }
+        }
+    }
 
     // 2. 本会话软熄屏的显示器：尽力恢复非零背光（记忆值与 10% 取较大者），同时尽力清理本机端口 OS 租约
     struct WakeJob

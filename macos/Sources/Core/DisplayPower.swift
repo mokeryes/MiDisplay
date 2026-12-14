@@ -313,6 +313,48 @@ enum DisplayPowerPolicy {
         return (cleanVendor, cleanModel)
     }
 
+    /// 判断清洗后的 EDID 厂商/型号是否为可缓存的真实设备值（排除 0、`0xFFFFFFFF` 哨兵以及 `'unkn'` / `'virt'` 占位值）
+    static func isValidCacheableEdid(vendorId: UInt32, modelId: UInt32) -> Bool {
+        vendorId != 0
+            && modelId != 0
+            && vendorId != invalidVendorSentinel
+            && modelId != invalidVendorSentinel
+            && vendorId != unknownVendorFourCC
+            && modelId != virtualModelFourCC
+    }
+
+    /// 结合实时清洗后的 EDID 与软关闭缓存解析 `vendorId` / `modelId`（纯函数，可单元测试）：
+    /// - 实时 EDID 有效（非 0、非 `0xFFFFFFFF`、非 `'unkn'`/`'virt'`）时更新缓存并采用实时值；
+    /// - 显示器处于本应用软关闭追踪态（`isTrackedDisabled`）且实时 EDID 丢失/退化时，回退至缓存的真实第三方 EDID，
+    ///   防止 WindowServer 摘除管线或对端切源 HPD 脉冲期间 `isVirtual` 误翻转为 `true`、`isSmartMonitor` 丢失；
+    /// - 活跃态（`isActive`）且非软关闭、实时 EDID 无效时（如 DisplayID 被无厂商虚拟屏复用），清除旧缓存避免串用。
+    static func resolveVendorAndModel(
+        sanitizedVendorId: UInt32,
+        sanitizedModelId: UInt32,
+        isBuiltin: Bool,
+        isActive: Bool,
+        isTrackedDisabled: Bool,
+        cachedVendorId: UInt32?,
+        cachedModelId: UInt32?
+    ) -> (vendorId: UInt32, modelId: UInt32, updatedCachedVendorId: UInt32?, updatedCachedModelId: UInt32?) {
+        if isValidCacheableEdid(vendorId: sanitizedVendorId, modelId: sanitizedModelId) {
+            let nextCacheVendor: UInt32? = isBuiltin ? cachedVendorId : sanitizedVendorId
+            let nextCacheModel: UInt32? = isBuiltin ? cachedModelId : sanitizedModelId
+            return (sanitizedVendorId, sanitizedModelId, nextCacheVendor, nextCacheModel)
+        }
+        if !isBuiltin,
+           isTrackedDisabled,
+           let cVendor = cachedVendorId,
+           let cModel = cachedModelId,
+           isValidCacheableEdid(vendorId: cVendor, modelId: cModel) {
+            return (cVendor, cModel, cVendor, cModel)
+        }
+        if isActive && !isTrackedDisabled {
+            return (sanitizedVendorId, sanitizedModelId, nil, nil)
+        }
+        return (sanitizedVendorId, sanitizedModelId, cachedVendorId, cachedModelId)
+    }
+
     /// 区分真实物理显示器与虚拟占位屏 / AirPlay / Sidecar 无线投屏（纯函数，可单元测试）
     static func classifyDisplayFlags(
         isBuiltin: Bool,
@@ -1112,10 +1154,12 @@ final class SystemDisplayManager {
     private var cachedRotations: [CGDirectDisplayID: Int] = [:]
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
-    /// 缓存最近一次观测到的显示器 UUID / 视频链路族（软关闭或临时离线时仍可保持身份）
+    /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
     private var cachedConfirmedDpDownstream: [CGDirectDisplayID: Bool] = [:]
+    private var cachedVendorIds: [CGDirectDisplayID: UInt32] = [:]
+    private var cachedModelIds: [CGDirectDisplayID: UInt32] = [:]
     /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
     private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
         didSet {
@@ -1267,8 +1311,25 @@ final class SystemDisplayManager {
                 vendorId: CGDisplayVendorNumber(id),
                 modelId: CGDisplayModelNumber(id)
             )
-            let vendorId = sanitizedEdid.vendorId
-            let modelId = sanitizedEdid.modelId
+            let resolvedEdid = DisplayPowerPolicy.resolveVendorAndModel(
+                sanitizedVendorId: sanitizedEdid.vendorId,
+                sanitizedModelId: sanitizedEdid.modelId,
+                isBuiltin: isBuiltin,
+                isActive: isActive,
+                isTrackedDisabled: isTrackedDisabled,
+                cachedVendorId: cachedVendorIds[id],
+                cachedModelId: cachedModelIds[id]
+            )
+            let vendorId = resolvedEdid.vendorId
+            let modelId = resolvedEdid.modelId
+            if let nextVendor = resolvedEdid.updatedCachedVendorId,
+               let nextModel = resolvedEdid.updatedCachedModelId {
+                cachedVendorIds[id] = nextVendor
+                cachedModelIds[id] = nextModel
+            } else {
+                cachedVendorIds.removeValue(forKey: id)
+                cachedModelIds.removeValue(forKey: id)
+            }
             let infoDict = (rawBuiltin < 0 && rawActive < 0) ? nil : copyDisplayInfoDictionary(for: id)
             let flags = DisplayPowerPolicy.classifyDisplayFlags(
                 isBuiltin: isBuiltin,
@@ -1321,17 +1382,16 @@ final class SystemDisplayManager {
                     isConfirmedDpDownstream = transportInfo.confirmedDpDownstream
                     if let transportFamily {
                         cachedTransports[id] = transportFamily
-                    } else {
+                        cachedConfirmedDpDownstream[id] = isConfirmedDpDownstream
+                    } else if isActive {
                         cachedTransports.removeValue(forKey: id)
+                        cachedConfirmedDpDownstream[id] = false
                     }
-                    cachedConfirmedDpDownstream[id] = isConfirmedDpDownstream
                 }
             }
             if displayUUID == nil { displayUUID = cachedUUIDs[id] }
-            if !isBuiltin, !(isActive || isOnline) {
-                if transportFamily == nil {
-                    transportFamily = cachedTransports[id]
-                }
+            if !isBuiltin, !isActive, transportFamily == nil {
+                transportFamily = cachedTransports[id]
                 isConfirmedDpDownstream = cachedConfirmedDpDownstream[id] ?? false
             }
 
@@ -1359,6 +1419,19 @@ final class SystemDisplayManager {
                 )
             )
         }
+
+        let retainedIds = Set(results.map(\.id))
+            .union(trackedDisabledIds)
+            .union(knownBuiltinDisplayIds)
+        cachedNames = cachedNames.filter { retainedIds.contains($0.key) }
+        cachedRotations = cachedRotations.filter { retainedIds.contains($0.key) }
+        cachedRefreshRates = cachedRefreshRates.filter { retainedIds.contains($0.key) }
+        cachedBounds = cachedBounds.filter { retainedIds.contains($0.key) }
+        cachedUUIDs = cachedUUIDs.filter { retainedIds.contains($0.key) }
+        cachedTransports = cachedTransports.filter { retainedIds.contains($0.key) }
+        cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }
+        cachedVendorIds = cachedVendorIds.filter { retainedIds.contains($0.key) }
+        cachedModelIds = cachedModelIds.filter { retainedIds.contains($0.key) }
 
         return DisplayPowerPolicy.sorted(results)
     }
