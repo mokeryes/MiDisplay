@@ -502,12 +502,47 @@ namespace SystemDisplay
             return *detected.begin();
         }
 
+        // 自定义名称中的屏幕方向提示（如 L"竖屏" / L"横屏" / L"Portrait" / L"Landscape"）
+        enum class OrientationHint
+        {
+            None = 0,
+            Portrait = 1,
+            Landscape = 2,
+        };
+
+        // 从自定义名称中提取唯一明确的方向提示；同时含竖/横关键字（如 L"横竖屏"）或均不含时返回 None。
+        // 中文关键字使用 \u 转义，规避源码页差异：竖=\u7AD6 横=\u6A2A 屏=\u5C4F 向=\u5411 纵=\u7EB5。
+        static OrientationHint ExtractOrientationHint(std::wstring_view name)
+        {
+            auto trimmed = Detail::TrimWide(name);
+            std::wstring lowered;
+            lowered.reserve(trimmed.size());
+            for (wchar_t ch : trimmed)
+            {
+                lowered.push_back((ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch);
+            }
+
+            auto contains = [&](std::wstring_view needle) {
+                return lowered.find(needle) != std::wstring::npos;
+            };
+
+            bool const hasPortrait = contains(L"\u7AD6\u5C4F") || contains(L"\u7AD6\u5411")
+                || contains(L"\u7EB5\u5411") || contains(L"\u7AD6")
+                || contains(L"portrait") || contains(L"vertical");
+            bool const hasLandscape = contains(L"\u6A2A\u5C4F") || contains(L"\u6A2A\u5411")
+                || contains(L"\u6A2A") || contains(L"landscape") || contains(L"horizontal");
+
+            if (hasPortrait == hasLandscape) return OrientationHint::None;
+            return hasPortrait ? OrientationHint::Portrait : OrientationHint::Landscape;
+        }
+
         // 三级智能匹配（零误绑版）：
         // 0. 硬门禁：仅允许 `!isBuiltin && isSmartMonitor && !stableKey.empty()` 的智能外接屏参与映射；
         //    内置屏与普通外接屏（如 XMI27B2）绝不会被绑定到任何显示器配置；
         // 1. 显式 linkedDisplayKey 精确命中在线智能外接屏；
         //    若 linkedDisplayKey 非空但未命中当前在线智能屏，说明该显示器已从本机物理断开，绝不盲目回退劫持其他屏幕！
-        // 2. 仅针对未显式绑定配置（linkedDisplayKey 为空），按名称唯一刷新率配对未占用智能外接屏；
+        //    之后对相互颠倒的竖/横屏名称配置做方向交叉绑定自愈；
+        // 2. 仅针对未显式绑定配置（linkedDisplayKey 为空），先按名称竖/横方向提示、再按名称唯一刷新率配对未占用智能外接屏；
         // 3. 仅针对剩余未显式绑定配置，按确定性顺序一对一分配给剩余智能外接屏。
         static Mapping Resolve(
             std::vector<DisplayInfo> const& displays,
@@ -546,6 +581,64 @@ namespace SystemDisplay
                 if (claimedDisplayKeys.contains(m.linkedDisplayKey)) continue;
                 if (!externalKeySet.contains(m.linkedDisplayKey)) continue;
                 bind(m.linkedDisplayKey, m.monitorId);
+            }
+
+            // 第一优先级之后：方向交叉绑定自愈。
+            // 两块 EDID 完全相同的显示器，其 linkedDisplayKey 可能在换线后互相颠倒（名称为 L"竖屏" 的配置绑到了横屏，反之亦然）。
+            // 仅当一对配置名称方向提示相反、且各自当前绑定屏幕方向均与其提示相反、而互换后恰好都吻合时才互换，绝不触碰其他情形。
+            {
+                std::vector<MonitorIdentityEntry const*> boundList;
+                for (auto const& m : monitors)
+                {
+                    if (m.monitorId.empty()) continue;
+                    if (!mapping.displayKeyByMonitorId.contains(m.monitorId)) continue;
+                    boundList.push_back(&m);
+                }
+
+                auto findDisplay = [&](std::wstring const& key) -> DisplayInfo const* {
+                    for (auto const* d : externalDisplays)
+                    {
+                        if (d->stableKey == key) return d;
+                    }
+                    return nullptr;
+                };
+
+                std::vector<bool> healed(boundList.size(), false);
+                for (size_t i = 0; i < boundList.size(); ++i)
+                {
+                    if (healed[i]) continue;
+                    for (size_t j = i + 1; j < boundList.size(); ++j)
+                    {
+                        if (healed[i]) break;
+                        if (healed[j]) continue;
+
+                        auto const* mA = boundList[i];
+                        auto const* mB = boundList[j];
+                        auto const* dA = findDisplay(mapping.displayKeyByMonitorId.at(mA->monitorId));
+                        auto const* dB = findDisplay(mapping.displayKeyByMonitorId.at(mB->monitorId));
+                        if (dA == nullptr || dB == nullptr) continue;
+                        if (!(dA->pixelWidth > 0 && dA->pixelHeight > 0 && dB->pixelWidth > 0 && dB->pixelHeight > 0)) continue;
+
+                        auto const hintA = ExtractOrientationHint(mA->name);
+                        auto const hintB = ExtractOrientationHint(mB->name);
+                        if (hintA == OrientationHint::None || hintB == OrientationHint::None || hintA == hintB) continue;
+
+                        bool const aWantsPortrait = (hintA == OrientationHint::Portrait);
+                        bool const bWantsPortrait = (hintB == OrientationHint::Portrait);
+                        if (dA->IsPortrait() != aWantsPortrait && dB->IsPortrait() != bWantsPortrait
+                            && dB->IsPortrait() == aWantsPortrait && dA->IsPortrait() == bWantsPortrait)
+                        {
+                            std::wstring const keyA = dA->stableKey;
+                            std::wstring const keyB = dB->stableKey;
+                            mapping.displayKeyByMonitorId[mA->monitorId] = keyB;
+                            mapping.displayKeyByMonitorId[mB->monitorId] = keyA;
+                            mapping.monitorIdByDisplayKey[keyB] = mA->monitorId;
+                            mapping.monitorIdByDisplayKey[keyA] = mB->monitorId;
+                            healed[i] = true;
+                            healed[j] = true;
+                        }
+                    }
+                }
             }
 
             // 仅收集未显式绑定配置（linkedDisplayKey 为空）。
@@ -594,6 +687,45 @@ namespace SystemDisplay
                     }
                 }
             };
+
+            // 方向优先：名称含竖/横提示的未绑定配置，按屏幕实际方向无歧义地一对一（N 对 N）配对，
+            // 避免“主屏优先”的顺序兜底把 L"竖屏" 误配到横屏（EDID 完全相同的双屏场景）。
+            auto runOrientationMatching = [&](std::vector<MonitorIdentityEntry const*> const& candidates) {
+                for (OrientationHint targetHint : { OrientationHint::Portrait, OrientationHint::Landscape })
+                {
+                    bool const wantPortrait = (targetHint == OrientationHint::Portrait);
+
+                    std::vector<MonitorIdentityEntry const*> matchingMonitors;
+                    for (auto const* m : candidates)
+                    {
+                        if (claimedMonitorIds.contains(m->monitorId)) continue;
+                        if (ExtractOrientationHint(m->name) == targetHint) matchingMonitors.push_back(m);
+                    }
+
+                    std::vector<DisplayInfo const*> matchingDisplays;
+                    for (auto const* d : externalDisplays)
+                    {
+                        if (claimedDisplayKeys.contains(d->stableKey)) continue;
+                        if (d->pixelWidth > 0 && d->pixelHeight > 0 && d->IsPortrait() == wantPortrait)
+                        {
+                            matchingDisplays.push_back(d);
+                        }
+                    }
+                    std::sort(matchingDisplays.begin(), matchingDisplays.end(), [](DisplayInfo const* a, DisplayInfo const* b) {
+                        return CompareExternalDisplayOrder(*a, *b);
+                    });
+
+                    if (!matchingMonitors.empty() && matchingMonitors.size() == matchingDisplays.size())
+                    {
+                        for (size_t k = 0; k < matchingMonitors.size(); ++k)
+                        {
+                            bind(matchingDisplays[k]->stableKey, matchingMonitors[k]->monitorId);
+                        }
+                    }
+                }
+            };
+
+            runOrientationMatching(unlinkedMonitors);
 
             // 第二优先级：名称刷新率智能配对（仅未绑定配置）
             runHzMatching(unlinkedMonitors);
