@@ -365,8 +365,8 @@ final class MonitorController {
         }
         boolean dispatchedViaTool = launchSourceViaSystemTool(id, true);
         if (dispatchedViaTool) {
-            if (waitForSourceApplied(id, 10)) return null;
-            // TvService 异步派生 app_process，若 1.0s 后仍未生效则回退本进程直接拉起一次。
+            if (waitForSourceApplied(id, 16)) return null;
+            // TvService 异步派生 app_process，若 1.6s 后仍未生效则回退本进程直接拉起一次。
             if (startSourceActivityDirectly(id) && waitForSourceApplied(id, 6)) return null;
             return "not_applied";
         }
