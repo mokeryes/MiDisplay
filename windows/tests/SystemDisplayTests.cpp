@@ -229,6 +229,83 @@ int main()
         Expect(!m2.displayKeyByMonitorId.contains("mon-bad"), "显式指向无效/内置 key 不得盲目回退劫持外接屏");
     });
 
+    check("DisplayIdentityMapper::ExtractOrientationHint：竖/横关键字识别与歧义回退", [] {
+        using Hint = SystemDisplay::DisplayIdentityMapper::OrientationHint;
+        auto hint = [](std::wstring const& n) { return SystemDisplay::DisplayIdentityMapper::ExtractOrientationHint(n); };
+        Expect(hint(L"竖屏") == Hint::Portrait, "竖屏 -> Portrait");
+        Expect(hint(L"副屏-竖向") == Hint::Portrait, "副屏-竖向 -> Portrait");
+        Expect(hint(L"纵向屏") == Hint::Portrait, "纵向 -> Portrait");
+        Expect(hint(L"  Portrait Monitor ") == Hint::Portrait, "Portrait Monitor -> Portrait");
+        Expect(hint(L"VERTICAL") == Hint::Portrait, "VERTICAL -> Portrait");
+        Expect(hint(L"横屏") == Hint::Landscape, "横屏 -> Landscape");
+        Expect(hint(L"主屏 Landscape") == Hint::Landscape, "主屏 Landscape -> Landscape");
+        Expect(hint(L"Horizontal") == Hint::Landscape, "Horizontal -> Landscape");
+        Expect(hint(L"Redmi G Pro 27U") == Hint::None, "无方向关键字 -> None");
+        Expect(hint(L"横竖屏") == Hint::None, "同时含横竖 -> None");
+        Expect(hint(L"") == Hint::None, "空名称 -> None");
+    });
+
+    check("DisplayIdentityMapper::Resolve：未绑定 竖屏/横屏 按方向配对，击败主屏优先交叉绑定陷阱", [] {
+        std::vector<SystemDisplay::DisplayInfo> displays = {
+            MakeDisplay(L"XMI27B3_LANDSCAPE", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U", false, true, 2560, 1440, 160, 0, { 0, 0, 2560, 1440 }),
+            MakeDisplay(L"XMI27B3_PORTRAIT", L"\\\\.\\DISPLAY2", L"Redmi G Pro 27U", false, false, 1440, 2560, 160, 90, { 2560, 0, 4000, 2560 }),
+        };
+        std::vector<SystemDisplay::MonitorIdentityEntry> monitors = {
+            { "mon-portrait", L"竖屏", L"", true },
+            { "mon-landscape", L"横屏", L"", true },
+        };
+        auto mapping = SystemDisplay::DisplayIdentityMapper::Resolve(displays, monitors);
+        ExpectEqual(mapping.displayKeyByMonitorId.at("mon-portrait"), std::wstring(L"XMI27B3_PORTRAIT"), "竖屏 -> 竖屏幕");
+        ExpectEqual(mapping.displayKeyByMonitorId.at("mon-landscape"), std::wstring(L"XMI27B3_LANDSCAPE"), "横屏 -> 横屏幕");
+        ExpectEqual(mapping.monitorIdByDisplayKey.at(L"XMI27B3_PORTRAIT"), std::string("mon-portrait"));
+        ExpectEqual(mapping.monitorIdByDisplayKey.at(L"XMI27B3_LANDSCAPE"), std::string("mon-landscape"));
+    });
+
+    check("DisplayIdentityMapper::Resolve：交叉颠倒的 linkedDisplayKey 自愈，正常显式绑定不被触碰", [] {
+        std::vector<SystemDisplay::DisplayInfo> displays = {
+            MakeDisplay(L"XMI27B3_LANDSCAPE", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U", false, true, 2560, 1440, 160, 0, { 0, 0, 2560, 1440 }),
+            MakeDisplay(L"XMI27B3_PORTRAIT", L"\\\\.\\DISPLAY2", L"Redmi G Pro 27U", false, false, 1440, 2560, 160, 90, { 2560, 0, 4000, 2560 }),
+        };
+
+        // 颠倒：竖屏 -> 横屏幕，横屏 -> 竖屏幕 => 自愈互换
+        std::vector<SystemDisplay::MonitorIdentityEntry> inverted = {
+            { "mon-portrait", L"竖屏", L"XMI27B3_LANDSCAPE", true },
+            { "mon-landscape", L"横屏", L"XMI27B3_PORTRAIT", true },
+        };
+        auto healed = SystemDisplay::DisplayIdentityMapper::Resolve(displays, inverted);
+        ExpectEqual(healed.displayKeyByMonitorId.at("mon-portrait"), std::wstring(L"XMI27B3_PORTRAIT"), "竖屏自愈 -> 竖屏幕");
+        ExpectEqual(healed.displayKeyByMonitorId.at("mon-landscape"), std::wstring(L"XMI27B3_LANDSCAPE"), "横屏自愈 -> 横屏幕");
+        ExpectEqual(healed.monitorIdByDisplayKey.at(L"XMI27B3_PORTRAIT"), std::string("mon-portrait"));
+        ExpectEqual(healed.monitorIdByDisplayKey.at(L"XMI27B3_LANDSCAPE"), std::string("mon-landscape"));
+
+        // 正确的显式绑定保持不变
+        std::vector<SystemDisplay::MonitorIdentityEntry> correct = {
+            { "mon-portrait", L"竖屏", L"XMI27B3_PORTRAIT", true },
+            { "mon-landscape", L"横屏", L"XMI27B3_LANDSCAPE", true },
+        };
+        auto keep = SystemDisplay::DisplayIdentityMapper::Resolve(displays, correct);
+        ExpectEqual(keep.displayKeyByMonitorId.at("mon-portrait"), std::wstring(L"XMI27B3_PORTRAIT"));
+        ExpectEqual(keep.displayKeyByMonitorId.at("mon-landscape"), std::wstring(L"XMI27B3_LANDSCAPE"));
+
+        // 名称无方向提示：即便绑定“看似颠倒”也绝不触碰用户显式绑定
+        std::vector<SystemDisplay::MonitorIdentityEntry> noHint = {
+            { "mon-a", L"Redmi A", L"XMI27B3_LANDSCAPE", true },
+            { "mon-b", L"Redmi B", L"XMI27B3_PORTRAIT", true },
+        };
+        auto untouched = SystemDisplay::DisplayIdentityMapper::Resolve(displays, noHint);
+        ExpectEqual(untouched.displayKeyByMonitorId.at("mon-a"), std::wstring(L"XMI27B3_LANDSCAPE"), "无方向提示不得自愈");
+        ExpectEqual(untouched.displayKeyByMonitorId.at("mon-b"), std::wstring(L"XMI27B3_PORTRAIT"), "无方向提示不得自愈");
+
+        // 仅一侧有方向提示（另一侧无）：不触碰
+        std::vector<SystemDisplay::MonitorIdentityEntry> oneHint = {
+            { "mon-a", L"竖屏", L"XMI27B3_LANDSCAPE", true },
+            { "mon-b", L"Redmi B", L"XMI27B3_PORTRAIT", true },
+        };
+        auto oneSide = SystemDisplay::DisplayIdentityMapper::Resolve(displays, oneHint);
+        ExpectEqual(oneSide.displayKeyByMonitorId.at("mon-a"), std::wstring(L"XMI27B3_LANDSCAPE"), "单侧提示不得自愈");
+        ExpectEqual(oneSide.displayKeyByMonitorId.at("mon-b"), std::wstring(L"XMI27B3_PORTRAIT"), "单侧提示不得自愈");
+    });
+
     check("SmartMonitorCatalog：EDID 硬件 ID 提取、XMI27B3 白名单与普通外接屏零误绑隔离", [] {
         using SystemDisplay::SmartMonitorCatalog;
         using SystemDisplay::DisplayInfo;

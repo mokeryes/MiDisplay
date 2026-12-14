@@ -1336,6 +1336,16 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                             entry->currentSource = value.source.value_or(sourceId);
                             self->SchedulePostSwitchPortHostReconcile(entry);
                         }
+                        else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
+                        {
+                            // BLE GATT 本身健康（音量/背光仍走低延迟蓝牙），仅切源需 ADB 执行：不降级主通道，直接 ADB 兜底
+                            MiDisplay::AppLogger::Shared().Warn(
+                                "BLE SOURCE returned err=" + value.err.value_or(std::string{}) + ", falling back to Wireless ADB",
+                                MiDisplay::LogCategory::Input);
+                            entry->bleError.clear();
+                            self->SwitchSourceViaAdb(entry, sourceId, false);
+                            return;
+                        }
                         else
                         {
                             entry->bleError = L"显示器未应用蓝牙切源指令";
@@ -2440,10 +2450,13 @@ void AppState::ApplyDisplayMapping()
 {
     auto identities = BuildIdentityEntries();
     m_displayMapping = SystemDisplay::DisplayIdentityMapper::Resolve(m_displays, identities);
+    bool persistedProfilesChanged = false;
 
     for (auto const& entry : m_monitors)
     {
         std::wstring previousGdi = entry->gdiDeviceName;
+        std::wstring previousKey = entry->physicalDisplayKey;
+        auto previousTransport = entry->physicalTransportFamily;
 
         entry->hasPhysicalDisplay = false;
         entry->physicalDisplayKey.clear();
@@ -2473,6 +2486,22 @@ void AppState::ApplyDisplayMapping()
             }
         }
 
+        // 物理屏幕重新绑定：清除端口粘性锁，使 ReconcilePortHostForEntry 立即丢弃错误端口并认领真实端口
+        if (previousKey != entry->physicalDisplayKey || previousTransport != entry->physicalTransportFamily)
+        {
+            entry->lockedLocalPort.reset();
+            entry->lastClaimedPort.reset();
+            entry->lastPortHostClaimAt = {};
+        }
+
+        // 自愈修正了反向交叉的 linkedDisplayKey：持久化新的绑定
+        if (entry->hasPhysicalDisplay && !entry->profile.linkedDisplayKey.empty()
+            && entry->profile.linkedDisplayKey != entry->physicalDisplayKey)
+        {
+            entry->profile.linkedDisplayKey = entry->physicalDisplayKey;
+            persistedProfilesChanged = true;
+        }
+
         // 软熄屏期间物理屏幕绑定发生变化（互换 / 热插拔）：还原旧屏 Gamma，并在新屏重新消隐
         if (entry->isScreenOff && previousGdi != entry->gdiDeviceName)
         {
@@ -2482,6 +2511,15 @@ void AppState::ApplyDisplayMapping()
         {
             SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
         }
+    }
+
+    if (persistedProfilesChanged)
+    {
+        std::vector<Config::MonitorProfile> healedProfiles;
+        healedProfiles.reserve(m_monitors.size());
+        for (auto const& e : m_monitors) healedProfiles.push_back(e->profile);
+        Config::SaveMonitors(healedProfiles);
+        MiDisplay::AppLogger::Shared().Info("Self-healed cross-bound display orientation mapping", MiDisplay::LogCategory::Topology);
     }
 }
 
@@ -2554,6 +2592,10 @@ void AppState::SwapDisplayBindings()
     }
     Config::SaveMonitors(profiles);
     ApplyDisplayMapping();
+    if (m_initialized)
+    {
+        ReconcileAllPortHosts(true);
+    }
 
     MiDisplay::AppLogger::Shared().Info("Display bindings swapped", MiDisplay::LogCategory::Topology);
 
