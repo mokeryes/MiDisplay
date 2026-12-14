@@ -125,6 +125,8 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
     var linkedModelId: UInt32?
     /// 关联物理屏幕的系统识别名称缓存（当 `name` 留空时回退展示，如 `Mi Monitor (2)`）
     var fallbackName: String?
+    /// 用户是否通过“互换对应”显式覆盖了物理屏幕绑定（为 true 时禁止方向自愈自动撤销）
+    var manualDisplayOverride: Bool?
 
     init(
         id: UUID = UUID(),
@@ -135,7 +137,8 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
         fallbackName: String? = nil,
         linkedDisplayUUID: String? = nil,
         linkedVendorId: UInt32? = nil,
-        linkedModelId: UInt32? = nil
+        linkedModelId: UInt32? = nil,
+        manualDisplayOverride: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -146,6 +149,7 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
         self.linkedDisplayUUID = linkedDisplayUUID
         self.linkedVendorId = linkedVendorId
         self.linkedModelId = linkedModelId
+        self.manualDisplayOverride = manualDisplayOverride
     }
 
     /// 用户显式填写的自定义名称；留空时返回 nil（界面与全局回退到系统识别名）
@@ -193,6 +197,7 @@ extension MonitorProfile {
         linkedDisplayUUID = nil
         linkedVendorId = nil
         linkedModelId = nil
+        manualDisplayOverride = nil
     }
 }
 

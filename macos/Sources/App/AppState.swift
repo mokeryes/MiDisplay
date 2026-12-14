@@ -322,7 +322,8 @@ final class AppState: ObservableObject {
                     linkedDisplayId: $0.profile.linkedDisplayId,
                     isOnline: $0.online,
                     displayName: $0.profile.displayName,
-                    linkedDisplayUUID: $0.profile.linkedDisplayUUID
+                    linkedDisplayUUID: $0.profile.linkedDisplayUUID,
+                    manualDisplayOverride: $0.profile.manualDisplayOverride == true
                 )
             }
             switch DisplayCursorResolver.classifyScreen(
@@ -1854,7 +1855,8 @@ final class AppState: ObservableObject {
                 displayName: $0.profile.customName ?? "",
                 linkedDisplayId: $0.profile.linkedDisplayId,
                 isOnline: $0.online,
-                linkedDisplayUUID: $0.profile.linkedDisplayUUID
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID,
+                manualDisplayOverride: $0.profile.manualDisplayOverride == true
             )
         }
     }
@@ -2155,6 +2157,7 @@ final class AppState: ObservableObject {
             } else {
                 updated.linkedDisplayId = newDisplayId
             }
+            updated.manualDisplayOverride = true
             controller.updateProfile(updated)
         }
         persistMonitors()
@@ -2197,7 +2200,8 @@ final class AppState: ObservableObject {
                 linkedDisplayId: $0.profile.linkedDisplayId,
                 isOnline: $0.online,
                 displayName: $0.profile.displayName,
-                linkedDisplayUUID: $0.profile.linkedDisplayUUID
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID,
+                manualDisplayOverride: $0.profile.manualDisplayOverride == true
             )
         }
         guard let targetId = DisplayCursorResolver.resolveMonitor(

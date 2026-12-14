@@ -511,19 +511,22 @@ enum DisplayIdentityMapper {
         let linkedDisplayId: UInt32?
         let linkedDisplayUUID: String?
         let isOnline: Bool
+        let manualDisplayOverride: Bool
 
         init(
             monitorId: UUID,
             displayName: String,
             linkedDisplayId: UInt32? = nil,
             isOnline: Bool = true,
-            linkedDisplayUUID: String? = nil
+            linkedDisplayUUID: String? = nil,
+            manualDisplayOverride: Bool = false
         ) {
             self.monitorId = monitorId
             self.displayName = displayName
             self.linkedDisplayId = linkedDisplayId
             self.isOnline = isOnline
             self.linkedDisplayUUID = DisplayIdentityMapper.normalizeUUID(linkedDisplayUUID)
+            self.manualDisplayOverride = manualDisplayOverride
         }
     }
 
@@ -542,17 +545,10 @@ enum DisplayIdentityMapper {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
-        let hasPortrait = lower.contains("竖屏")
-            || lower.contains("竖向")
-            || lower.contains("纵向")
-            || lower.contains("portrait")
-            || lower.contains("vertical")
-            || trimmed.contains("竖")
-        let hasLandscape = lower.contains("横屏")
-            || lower.contains("横向")
-            || lower.contains("landscape")
-            || lower.contains("horizontal")
-            || trimmed.contains("横")
+        let portraitKeywords = ["竖屏", "竖向", "纵向", "竖放", "portrait", "vertical"]
+        let landscapeKeywords = ["横屏", "横向", "横放", "landscape", "horizontal"]
+        let hasPortrait = trimmed == "竖" || portraitKeywords.contains { lower.contains($0) }
+        let hasLandscape = trimmed == "横" || landscapeKeywords.contains { lower.contains($0) }
         if hasPortrait == hasLandscape {
             return nil
         }
@@ -639,9 +635,11 @@ enum DisplayIdentityMapper {
         }
 
         // 2a-heal. 交叉错绑自愈：若两台已绑定且具明确横/竖屏命名的显示器均与当前物理方向相反，且互换后双双匹配，自动互换映射
+        // 若用户通过“互换对应”显式覆盖了绑定（manualDisplayOverride == true），跳过自愈以尊重用户意图
         let displayById = Dictionary(externalDisplays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let boundPairs: [(monitor: MonitorEntry, display: SystemDisplayInfo)] = monitors.compactMap { monitor in
-            guard let displayId = displayIdByMonitorId[monitor.monitorId],
+            guard !monitor.manualDisplayOverride,
+                  let displayId = displayIdByMonitorId[monitor.monitorId],
                   let display = displayById[displayId],
                   display.isActive || (display.width > 0 && display.height > 0) else {
                 return nil
@@ -852,19 +850,22 @@ enum DisplayCursorResolver {
         let linkedDisplayUUID: String?
         let isOnline: Bool
         let displayName: String
+        let manualDisplayOverride: Bool
 
         init(
             monitorId: UUID,
             linkedDisplayId: UInt32?,
             isOnline: Bool,
             displayName: String = "",
-            linkedDisplayUUID: String? = nil
+            linkedDisplayUUID: String? = nil,
+            manualDisplayOverride: Bool = false
         ) {
             self.monitorId = monitorId
             self.linkedDisplayId = linkedDisplayId
             self.linkedDisplayUUID = DisplayIdentityMapper.normalizeUUID(linkedDisplayUUID)
             self.isOnline = isOnline
             self.displayName = displayName
+            self.manualDisplayOverride = manualDisplayOverride
         }
     }
 
@@ -916,7 +917,8 @@ enum DisplayCursorResolver {
                 displayName: $0.displayName,
                 linkedDisplayId: $0.linkedDisplayId,
                 isOnline: $0.isOnline,
-                linkedDisplayUUID: $0.linkedDisplayUUID
+                linkedDisplayUUID: $0.linkedDisplayUUID,
+                manualDisplayOverride: $0.manualDisplayOverride
             )
         }
         let mapping = DisplayIdentityMapper.resolvedMonitorMap(

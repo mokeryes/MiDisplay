@@ -598,6 +598,106 @@ func runWave1CoreProtocolTests() {
         try w1ExpectEqual(mapping.monitorIdByDisplayId[3], landscapeMonitorId)
     }
 
+    check("Orientation: manualDisplayOverride=true 尊重用户手动互换，禁止交叉自愈撤销") {
+        let portraitMonitorId = UUID()
+        let landscapeMonitorId = UUID()
+        let displays = [
+            SystemDisplayInfo(
+                id: 3, name: "Redmi G Pro 27U", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+                width: 2560, height: 1440, rotationDegrees: 0,
+                vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "UUID_LANDSCAPE"
+            ),
+            SystemDisplayInfo(
+                id: 2, name: "Redmi G Pro 27U (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1440, height: 2560, rotationDegrees: 90,
+                vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "UUID_PORTRAIT"
+            ),
+        ]
+
+        // manualDisplayOverride == true：保持用户手动互换后的映射，绝不自动回滚
+        let manualMonitors = [
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: portraitMonitorId,
+                displayName: "竖屏",
+                linkedDisplayUUID: "UUID_LANDSCAPE",
+                manualDisplayOverride: true
+            ),
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: landscapeMonitorId,
+                displayName: "横屏",
+                linkedDisplayUUID: "UUID_PORTRAIT",
+                manualDisplayOverride: true
+            ),
+        ]
+        let manualMapping = DisplayIdentityMapper.resolvedMonitorMap(displays: displays, monitors: manualMonitors)
+        try w1ExpectEqual(manualMapping.displayIdByMonitorId[portraitMonitorId], 3)
+        try w1ExpectEqual(manualMapping.displayIdByMonitorId[landscapeMonitorId], 2)
+        try w1ExpectEqual(manualMapping.monitorIdByDisplayId[3], portraitMonitorId)
+        try w1ExpectEqual(manualMapping.monitorIdByDisplayId[2], landscapeMonitorId)
+
+        // manualDisplayOverride == false：仍自动自愈
+        let autoMonitors = [
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: portraitMonitorId,
+                displayName: "竖屏",
+                linkedDisplayUUID: "UUID_LANDSCAPE",
+                manualDisplayOverride: false
+            ),
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: landscapeMonitorId,
+                displayName: "横屏",
+                linkedDisplayUUID: "UUID_PORTRAIT",
+                manualDisplayOverride: false
+            ),
+        ]
+        let autoMapping = DisplayIdentityMapper.resolvedMonitorMap(displays: displays, monitors: autoMonitors)
+        try w1ExpectEqual(autoMapping.displayIdByMonitorId[portraitMonitorId], 2)
+        try w1ExpectEqual(autoMapping.displayIdByMonitorId[landscapeMonitorId], 3)
+    }
+
+    check("Orientation: extractOrientationHint 精准匹配横/竖屏关键词，避免误伤普通汉字词组") {
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "横店影视"), nil)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "纵横四海"), nil)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "竖"), .portrait)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "竖屏"), .portrait)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "右竖放主屏"), .portrait)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "Portrait Display"), .portrait)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "横"), .landscape)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "横屏"), .landscape)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "Landscape 27U"), .landscape)
+        try w1ExpectEqual(DisplayIdentityMapper.extractOrientationHint(from: "横屏竖屏"), nil)
+    }
+
+    check("MonitorProfile JSON 向后兼容：缺少 manualDisplayOverride 字段的旧版 JSON 无损解码") {
+        let legacyId = UUID()
+        let legacyJson = """
+        {
+            "id": "\(legacyId.uuidString)",
+            "name": "主屏",
+            "bluetooth": {
+                "enabled": true,
+                "token": "test-token"
+            },
+            "adb": {
+                "enabled": true,
+                "address": "192.168.1.50:5555"
+            },
+            "linkedDisplayId": 3,
+            "linkedDisplayUUID": "UUID-MAIN"
+        }
+        """
+        var decoded = try JSONDecoder().decode(MonitorProfile.self, from: Data(legacyJson.utf8))
+        try w1ExpectEqual(decoded.id, legacyId)
+        try w1ExpectEqual(decoded.name, "主屏")
+        try w1ExpectEqual(decoded.linkedDisplayUUID, "UUID-MAIN")
+        try w1ExpectEqual(decoded.manualDisplayOverride, nil)
+
+        decoded.manualDisplayOverride = true
+        decoded.clearDisplayIdentity()
+        try w1ExpectEqual(decoded.manualDisplayOverride, nil)
+        try w1ExpectEqual(decoded.linkedDisplayUUID, nil)
+    }
+
     if failed > 0 {
         fputs("❌ Wave1CoreProtocolTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
