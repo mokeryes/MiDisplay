@@ -52,7 +52,7 @@ public:
 
     void SetTarget(BleTarget const& target);
     void RemoveTarget(std::string const& monitorId);
-    void Reconnect(std::string const& monitorId);
+    // 手动重连：非 Ready 会话立即打破退避；Ready 会话默认不打断（force == true 才强制断开重连）\n    void Reconnect(std::string const& monitorId, bool force = false);\n    // 系统唤醒：立即唤醒所有非 Ready 会话重连（重置退避与临时黑名单）\n    void ReconnectAll();
     void StopAll();
 
     void Send(
