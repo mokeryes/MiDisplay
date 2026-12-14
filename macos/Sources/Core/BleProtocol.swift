@@ -181,10 +181,14 @@ enum BleProtocol {
         let backlight: Int?
         let pictureMode: Int?
         let localDimming: Int?
-        /// 各物理输入口当前被哪类主机占用（`"ports": {"29":"win","30":"mac"}`）
+        /// 各物理输入口当前被哪类主机占用（`"ports": {"29":"win","30":"mac"}`，亦兼容 `"mac:0DDC4E64"` 格式）
         let ports: [Int: ConnectedHostOS]?
+        /// 带 `hostId` 的端口主机租约列表（优先解析 `"portHosts": {"23":"mac:0DDC4E64"}`，兼容从 `"ports"` 提取 `:<hostId>`）
+        let portHostLeases: [PortHostLease]?
         /// 显示器上报当前有视频线插入的端口（可选 `"plugged": [23,29]`）
         let pluggedPorts: Set<Int>?
+        /// 显示器上报物理支持的输入源列表（可选 `"inputs": [23,24,29]`，已过滤为合法 source ID）
+        let supportedInputs: [Int]?
 
         var resolvedPictureMode: PictureMode? {
             pictureMode.flatMap(PictureMode.from(rawValue:))
@@ -202,7 +206,22 @@ enum BleProtocol {
             case ok, cmd, err, deviceId, source, volume, volumeMax, muted, backlight
             case pictureMode, pic
             case localDimming, ld
-            case ports, plugged
+            case ports, portHosts, plugged, inputs
+        }
+
+        /// 解析 `"mac"` 或 `"mac:0DDC4E64"` 形式的端口主机值；未知 OS 静默返回 nil
+        private static func parsePortHostValue(_ rawValue: String) -> (os: ConnectedHostOS, hostId: String?)? {
+            let parts = rawValue.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = parts.first,
+                  let os = ConnectedHostOS(rawValue: String(first)) else {
+                return nil
+            }
+            if parts.count == 2 {
+                let candidateHostId = String(parts[1])
+                let validHostId = BleProtocol.isValidHostToken(candidateHostId) ? candidateHostId : nil
+                return (os, validHostId)
+            }
+            return (os, nil)
         }
 
         init(from decoder: Decoder) throws {
@@ -220,23 +239,50 @@ enum BleProtocol {
                 ?? (try c.decodeIfPresent(Int.self, forKey: .pic))
             self.localDimming = try c.decodeIfPresent(Int.self, forKey: .localDimming)
                 ?? (try c.decodeIfPresent(Int.self, forKey: .ld))
-            if let rawPorts = try c.decodeIfPresent([String: String].self, forKey: .ports) {
-                var parsed: [Int: ConnectedHostOS] = [:]
-                for (rawKey, rawOS) in rawPorts {
+
+            let rawPorts = try c.decodeIfPresent([String: String].self, forKey: .ports)
+            let rawPortHosts = try c.decodeIfPresent([String: String].self, forKey: .portHosts)
+
+            var parsedPorts: [Int: ConnectedHostOS] = [:]
+            var parsedLeasesByPort: [Int: PortHostLease] = [:]
+
+            if let rawPorts {
+                for (rawKey, rawValue) in rawPorts {
                     guard let port = Int(rawKey), BleProtocol.isValidPortHostSource(port) else {
                         throw DecodingError.dataCorruptedError(
                             forKey: .ports, in: c, debugDescription: "invalid port key \(rawKey)"
                         )
                     }
                     // 未知 OS 字符串（未来扩展）静默忽略，不影响其余端口
-                    if let os = ConnectedHostOS(rawValue: rawOS) {
-                        parsed[port] = os
+                    if let entry = Self.parsePortHostValue(rawValue) {
+                        parsedPorts[port] = entry.os
+                        parsedLeasesByPort[port] = PortHostLease(port: port, os: entry.os, hostId: entry.hostId)
                     }
                 }
-                self.ports = parsed
+            }
+
+            if let rawPortHosts {
+                for (rawKey, rawValue) in rawPortHosts {
+                    guard let port = Int(rawKey), BleProtocol.isValidPortHostSource(port) else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: .portHosts, in: c, debugDescription: "invalid portHosts key \(rawKey)"
+                        )
+                    }
+                    if let entry = Self.parsePortHostValue(rawValue) {
+                        parsedPorts[port] = entry.os
+                        parsedLeasesByPort[port] = PortHostLease(port: port, os: entry.os, hostId: entry.hostId)
+                    }
+                }
+            }
+
+            if rawPorts != nil || rawPortHosts != nil {
+                self.ports = parsedPorts
+                self.portHostLeases = parsedLeasesByPort.values.sorted { $0.port < $1.port }
             } else {
                 self.ports = nil
+                self.portHostLeases = nil
             }
+
             if let rawPlugged = try c.decodeIfPresent([Int].self, forKey: .plugged) {
                 guard rawPlugged.allSatisfy({ BleProtocol.isValidPortHostSource($0) }) else {
                     throw DecodingError.dataCorruptedError(
@@ -246,6 +292,19 @@ enum BleProtocol {
                 self.pluggedPorts = Set(rawPlugged)
             } else {
                 self.pluggedPorts = nil
+            }
+
+            if let rawInputs = try c.decodeIfPresent([Int].self, forKey: .inputs) {
+                var seen = Set<Int>()
+                var valid: [Int] = []
+                for id in rawInputs where BleProtocol.isValidPortHostSource(id) {
+                    if seen.insert(id).inserted {
+                        valid.append(id)
+                    }
+                }
+                self.supportedInputs = valid
+            } else {
+                self.supportedInputs = nil
             }
         }
 

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import IOKit
 
@@ -30,15 +31,80 @@ struct MacTopologySnapshot: Equatable, Sendable {
 
 /// macOS CoreGraphics + IOKit 显示物理链路只读探测器
 enum DisplayTransportInspector {
-    /// 采集当前系统的外接显示器列表及 IOKit 物理链路（HDMI / DP）数量
+    private typealias CoreDisplayInfoFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
+
+    private static let coreDisplayInfoFn: CoreDisplayInfoFn? = {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        let coreDisplay = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
+        guard let sym = coreDisplay.flatMap({ dlsym($0, "CoreDisplay_DisplayCreateInfoDictionary") })
+            ?? dlsym(rtldDefault, "CoreDisplay_DisplayCreateInfoDictionary") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CoreDisplayInfoFn.self)
+    }()
+
+    /// 采集当前系统的智能外接显示器列表及扣除普通非智能外接屏后的物理链路（HDMI / DP）数量
     static func captureSnapshot() -> MacTopologySnapshot {
-        let externalIds = captureOnlineExternalDisplayIds()
-        let counts = captureIOKitTransportCounts()
-        return MacTopologySnapshot(
-            externalDisplayIds: externalIds,
-            activeHdmiCount: counts.hdmi,
-            activeDpCount: counts.dp
+        let partitioned = captureOnlineExternalDisplayIdsPartitioned()
+        let ioKitData = captureIOKitFramebuffers()
+        let rawCounts = countTransports(downstreams: ioKitData.downstreams)
+
+        let smartTransports = partitioned.smart.map {
+            resolveTransportFamily(for: $0, framebuffers: ioKitData.framebuffers)
+        }
+        let nonSmartTransports = partitioned.nonSmart.map {
+            resolveTransportFamily(for: $0, framebuffers: ioKitData.framebuffers)
+        }
+        let adjusted = adjustedSmartTransportCounts(
+            rawCounts: rawCounts,
+            smartDisplayTransports: smartTransports,
+            nonSmartExternalTransports: nonSmartTransports
         )
+        return MacTopologySnapshot(
+            externalDisplayIds: partitioned.smart,
+            activeHdmiCount: adjusted.hdmi,
+            activeDpCount: adjusted.dp
+        )
+    }
+
+    /// 从已解析的 `[SystemDisplayInfo]` 构建仅含白名单智能外接屏的拓扑快照（纯函数，便于单测与上层复用）
+    static func captureSnapshot(from displays: [SystemDisplayInfo]) -> MacTopologySnapshot {
+        let onlineSmart = displays.filter { $0.isOnline && $0.isSmartMonitor }
+        let hdmi = onlineSmart.filter { $0.transportFamily == .hdmi }.count
+        let dp = onlineSmart.filter { $0.transportFamily == .dp }.count
+        return MacTopologySnapshot(
+            externalDisplayIds: onlineSmart.map(\.id),
+            activeHdmiCount: hdmi,
+            activeDpCount: dp
+        )
+    }
+
+    /// 从 IOKit 原始外接链路计数中扣除普通非智能外接屏（如 `0x61A9:0x27B2`）占用的 HDMI/DP 链路，
+    /// 防止普通外接屏干扰拓扑重建的链路判断与收敛计数（纯函数，便于单测）。
+    static func adjustedSmartTransportCounts(
+        rawCounts: (hdmi: Int, dp: Int),
+        smartDisplayTransports: [DisplayTransportFamily?],
+        nonSmartExternalTransports: [DisplayTransportFamily?]
+    ) -> (hdmi: Int, dp: Int) {
+        guard !smartDisplayTransports.isEmpty else {
+            return (0, 0)
+        }
+
+        let knownSmartHdmi = smartDisplayTransports.filter { $0 == .hdmi }.count
+        let knownSmartDp = smartDisplayTransports.filter { $0 == .dp }.count
+        let unknownSmartCount = smartDisplayTransports.filter { $0 == nil }.count
+
+        // 所有在线智能屏均已精确识别到物理链路族时，直接采用智能屏链路统计（彻底隔离普通外接屏）
+        if unknownSmartCount == 0 {
+            return (knownSmartHdmi, knownSmartDp)
+        }
+
+        // 部分智能屏链路族未知时，从 IOKit 原始总数中扣除已知普通外接屏占用的链路，且不低于已知智能屏数量
+        let knownNonSmartHdmi = nonSmartExternalTransports.filter { $0 == .hdmi }.count
+        let knownNonSmartDp = nonSmartExternalTransports.filter { $0 == .dp }.count
+        let deductedHdmi = max(knownSmartHdmi, max(0, rawCounts.hdmi - knownNonSmartHdmi))
+        let deductedDp = max(knownSmartDp, max(0, rawCounts.dp - knownNonSmartDp))
+        return (deductedHdmi, deductedDp)
     }
 
     /// 统计 `Transport.Downstream` 原始字符串列表中的 HDMI / DP 数量（纯函数，便于单测）
@@ -58,27 +124,39 @@ enum DisplayTransportInspector {
         return (hdmi, dp)
     }
 
-    private static func captureOnlineExternalDisplayIds() -> [CGDirectDisplayID] {
+    private static func captureOnlineExternalDisplayIdsPartitioned() -> (smart: [CGDirectDisplayID], nonSmart: [CGDirectDisplayID]) {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
-            return []
+            return ([], [])
         }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetOnlineDisplayList(count, &ids, &count) == .success else {
-            return []
+            return ([], [])
         }
-        // 仅统计白名单智能外接屏：普通外接屏（如 0x61A9:0x27B2）不计入"已就绪的智能外接屏"
-        return ids.prefix(Int(count)).filter {
-            CGDisplayIsBuiltin($0) == 0
-                && SmartMonitorCatalog.isSupportedSmartMonitor(
-                    vendorId: CGDisplayVendorNumber($0),
-                    modelId: CGDisplayModelNumber($0)
-                )
+        var smart: [CGDirectDisplayID] = []
+        var nonSmart: [CGDirectDisplayID] = []
+        for id in ids.prefix(Int(count)) where CGDisplayIsBuiltin(id) == 0 {
+            // 仅统计白名单智能外接屏：普通外接屏（如 0x61A9:0x27B2）单独归入 nonSmart 供链路扣除
+            if SmartMonitorCatalog.isSupportedSmartMonitor(
+                vendorId: CGDisplayVendorNumber(id),
+                modelId: CGDisplayModelNumber(id)
+            ) {
+                smart.append(id)
+            } else {
+                nonSmart.append(id)
+            }
         }
+        return (smart, nonSmart)
     }
 
-    private static func captureIOKitTransportCounts() -> (hdmi: Int, dp: Int) {
+    private struct FramebufferEntry {
+        let normalizedPath: String
+        let downstream: String
+    }
+
+    private static func captureIOKitFramebuffers() -> (downstreams: [String], framebuffers: [FramebufferEntry]) {
         var downstreams: [String] = []
+        var framebuffers: [FramebufferEntry] = []
         var matchedAnyFramebuffer = false
 
         // 优先直接匹配 Apple Silicon 帧缓冲 IOMobileFramebuffer（含 IOMobileFramebufferShim 子类）
@@ -91,6 +169,9 @@ enum DisplayTransportInspector {
                     matchedAnyFramebuffer = true
                     if let downstream = readDownstreamTransport(from: entry) {
                         downstreams.append(downstream)
+                        if let path = normalizedRegistryPath(for: entry) {
+                            framebuffers.append(FramebufferEntry(normalizedPath: path, downstream: downstream))
+                        }
                     }
                     IOObjectRelease(entry)
                     entry = IOIteratorNext(iterator)
@@ -117,6 +198,9 @@ enum DisplayTransportInspector {
                     if (!gotId || visitedIds.insert(entryId).inserted),
                        let downstream = readDownstreamTransport(from: entry) {
                         downstreams.append(downstream)
+                        if let path = normalizedRegistryPath(for: entry) {
+                            framebuffers.append(FramebufferEntry(normalizedPath: path, downstream: downstream))
+                        }
                     }
                     IOObjectRelease(entry)
                     entry = IOIteratorNext(fallbackIterator)
@@ -124,7 +208,44 @@ enum DisplayTransportInspector {
             }
         }
 
-        return countTransports(downstreams: downstreams)
+        return (downstreams, framebuffers)
+    }
+
+    private static func normalizedRegistryPath(for entry: io_registry_entry_t) -> String? {
+        var pathBuffer = [CChar](repeating: 0, count: 512)
+        guard IORegistryEntryGetPath(entry, kIOServicePlane, &pathBuffer) == KERN_SUCCESS else { return nil }
+        let path = String(cString: pathBuffer)
+        let normalized = path.hasPrefix("IOService:") ? String(path.dropFirst("IOService:".count)) : path
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func resolveTransportFamily(
+        for id: CGDirectDisplayID,
+        framebuffers: [FramebufferEntry]
+    ) -> DisplayTransportFamily? {
+        guard let fn = coreDisplayInfoFn,
+              let unmanaged = fn(id),
+              let infoDict = unmanaged.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        let sinkFlag = (infoDict["IODisplayIsHDMISink"] as? NSNumber)?.boolValue
+        let location = infoDict["IODisplayLocation"] as? String
+        var downstream: String?
+        if let location, !location.isEmpty {
+            let normalizedLocation = location.hasPrefix("IOService:")
+                ? String(location.dropFirst("IOService:".count))
+                : location
+            if let matched = framebuffers.first(where: {
+                normalizedLocation.hasPrefix($0.normalizedPath) || $0.normalizedPath.hasPrefix(normalizedLocation)
+            }) {
+                downstream = matched.downstream
+            }
+        }
+        return DisplayTransportClassifier.classify(
+            isHDMISink: sinkFlag,
+            ioDisplayLocation: location,
+            downstream: downstream
+        )
     }
 
     /// 仅读取当前节点自身的 `Transport` 字典中的 `Downstream` 字段（避免递归读取父节点导致重复计数）

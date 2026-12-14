@@ -43,6 +43,8 @@ enum PortHostSync {
     static let settingsKey = "midisplay_port_hosts"
     static let leaseTTLSeconds = 45
     static let allPorts: [Int] = [23, 24, 29, 30]
+    /// 默认物理支持端口集合（剔除 Redmi G Pro 27U 不存在的幽灵 USB-C 30）
+    static let defaultSupportedPorts: Set<Int> = Set(SourceItem.defaultPhysicalIds)
     /// `TvInputManager` 可探测物理插拔的端口（USB-C / DP2 口 30 无独立探测）
     static let detectablePorts: Set<Int> = [23, 24, 29]
 
@@ -222,6 +224,21 @@ enum PortHostSync {
         }
     }
 
+    /// 从 BLE `STATE` / `PORT_HOST` 响应构建带 `hostId` 的端口租约列表：
+    /// 优先使用 `response.portHostLeases`（含 `"portHosts"` 与 `"ports"` 中的 `os:hostId`），
+    /// 若缺失则回退至 `response.ports`（`hostId == nil`）。
+    static func leases(from response: BleProtocol.Response) -> [PortHostLease]? {
+        if let leases = response.portHostLeases {
+            return leases
+        }
+        if let ports = response.ports {
+            return ports
+                .map { PortHostLease(port: $0.key, os: $0.value, hostId: nil) }
+                .sorted { $0.port < $1.port }
+        }
+        return nil
+    }
+
     /// 租约 -> UI 用的 `[port: os]`
     static func hostMap(from leases: [PortHostLease]) -> [Int: ConnectedHostOS] {
         var map: [Int: ConnectedHostOS] = [:]
@@ -247,6 +264,9 @@ enum PortHostAttributionEngine {
         let rawLeases: [PortHostLease]
         /// 显示器上报仍插线的端口（nil = 未知）
         let pluggedPorts: Set<Int>?
+        /// 显示器支持的物理端口集合；传 `nil` 时兼容全协议集合 `[23, 24, 29, 30]`，
+        /// 推荐生产路径传入 `response.supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts`（默认 `[29, 23, 24]` 排除幽灵 `30`）。
+        let supportedPorts: Set<Int>?
 
         init(
             localHostId: String,
@@ -255,7 +275,8 @@ enum PortHostAttributionEngine {
             currentSource: Int?,
             lockedLocalPort: Int?,
             rawLeases: [PortHostLease],
-            pluggedPorts: Set<Int>? = nil
+            pluggedPorts: Set<Int>? = nil,
+            supportedPorts: Set<Int>? = nil
         ) {
             self.localHostId = localHostId
             self.localOS = localOS
@@ -264,6 +285,7 @@ enum PortHostAttributionEngine {
             self.lockedLocalPort = lockedLocalPort
             self.rawLeases = rawLeases
             self.pluggedPorts = pluggedPorts
+            self.supportedPorts = supportedPorts
         }
     }
 
@@ -305,7 +327,23 @@ enum PortHostAttributionEngine {
     }
 
     static func evaluate(_ input: Input) -> Output {
+        let effectiveSupported: Set<Int>
+        if let explicit = input.supportedPorts {
+            let valid = explicit.intersection(PortHostSync.allPorts)
+            effectiveSupported = valid.isEmpty ? PortHostSync.defaultSupportedPorts : valid
+        } else {
+            effectiveSupported = Set(PortHostSync.allPorts)
+        }
+
         let remoteLeases = input.rawLeases.filter { $0.hostId != input.localHostId }
+        /// 明确属于“其他主机”的活跃租约：有 `hostId` 时严格比对 `hostId != localHostId`（绝不排除本机上一轮租约），
+        /// 无 `hostId`（旧版 BLE APK）时按 `os != localOS` 区分对端，防止 45s TTL 内重启自锁。
+        let otherHostLeases = input.rawLeases.filter { lease in
+            if let hostId = lease.hostId {
+                return hostId != input.localHostId
+            }
+            return lease.os != input.localOS
+        }
         let ownRawLease = input.rawLeases.contains { $0.hostId == input.localHostId }
 
         // Rule 1：未物理连接本机
@@ -325,11 +363,29 @@ enum PortHostAttributionEngine {
         }
 
         let unplugged = unpluggedPorts(from: input.pluggedPorts)
-        let candidates = candidatePorts(for: family)
+        let strictCandidates = candidatePorts(for: family).filter { effectiveSupported.contains($0) }
+        let otherHostOccupied = Set(otherHostLeases.map(\.port))
+        let strictRemaining = strictCandidates.filter { port in
+            !unplugged.contains(port) && !otherHostOccupied.contains(port)
+        }
+
+        // #02 USB-C / DP 转 HDMI 转接线回退候选集：
+        // 当显卡上报 `.dp` 但严格 DP 候选均未插线或被对端主机占用时，回退至已插线且未被对端占用的 HDMI 口。
+        let fallbackHdmiCandidates: [Int] = (family == .dp)
+            ? candidatePorts(for: .hdmi).filter { effectiveSupported.contains($0) }
+            : []
+        let fallbackHdmiRemaining: [Int] = fallbackHdmiCandidates.filter { port in
+            !unplugged.contains(port) && !otherHostOccupied.contains(port)
+        }
 
         // Rule 2：已锁定端口 P
         if let locked = input.lockedLocalPort {
-            if candidates.contains(locked), !unplugged.contains(locked) {
+            let validStrict = strictCandidates.contains(locked) && !unplugged.contains(locked)
+            let validAdapterFallback = (family == .dp)
+                && fallbackHdmiCandidates.contains(locked)
+                && !unplugged.contains(locked)
+                && !otherHostOccupied.contains(locked)
+            if validStrict || validAdapterFallback {
                 var hosts = PortHostSync.hostMap(from: remoteLeases.filter { $0.port != locked })
                 hosts[locked] = input.localOS
                 return Output(
@@ -343,11 +399,13 @@ enum PortHostAttributionEngine {
         }
 
         // Rule 3：未锁定
-        let remaining = candidates.filter { port in
-            if unplugged.contains(port) { return false }
-            // 被其他存活主机持有的端口排除（hostId 未知的 BLE 租约一律视为他机）
-            if remoteLeases.contains(where: { $0.port == port }) { return false }
-            return true
+        let remaining: [Int]
+        if !strictRemaining.isEmpty {
+            remaining = strictRemaining
+        } else if family == .dp {
+            remaining = fallbackHdmiRemaining
+        } else {
+            remaining = []
         }
 
         var newLock: Int?
