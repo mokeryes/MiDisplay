@@ -64,10 +64,45 @@ public class VolDirectTool {
                         .invoke(intent, "input", inputId);
                 intentClass.getMethod("addFlags", int.class)
                         .invoke(intent, 0x10000000); // Intent.FLAG_ACTIVITY_NEW_TASK
-                Class.forName("android.content.Context")
-                        .getMethod("startActivity", intentClass)
-                        .invoke(ctx, intent);
-                log("SOURCE input=" + inputId + " forceStop=" + forceStop + " started");
+                Object atm = Class.forName("android.app.ActivityTaskManager")
+                        .getMethod("getService")
+                        .invoke(null);
+                java.lang.reflect.Method startMethod = null;
+                for (java.lang.reflect.Method candidate : atm.getClass().getMethods()) {
+                    if (!"startActivity".equals(candidate.getName())) continue;
+                    Class<?>[] pts = candidate.getParameterTypes();
+                    if ((pts.length == 11 || pts.length == 10)
+                            && "android.app.IApplicationThread".equals(pts[0].getName())
+                            && pts[1] == String.class) {
+                        startMethod = candidate;
+                        if (pts.length == 11) break; // Android 11-14 standard 11-arg signature preferred
+                    }
+                }
+                if (startMethod != null) {
+                    Class<?>[] pts = startMethod.getParameterTypes();
+                    Object[] invokeArgs = new Object[pts.length];
+                    invokeArgs[0] = null;        // caller == null -> ATMS uses Binder.getCallingUid() (1000)
+                    invokeArgs[1] = "android";   // callingPackage owned by UID 1000
+                    for (int i = 2; i < pts.length; i++) {
+                        if (pts[i] == intentClass) {
+                            invokeArgs[i] = intent;
+                        } else if (pts[i] == int.class) {
+                            invokeArgs[i] = Integer.valueOf(0);
+                        } else if (pts[i] == boolean.class) {
+                            invokeArgs[i] = Boolean.FALSE;
+                        } else {
+                            invokeArgs[i] = null;
+                        }
+                    }
+                    Object result = startMethod.invoke(atm, invokeArgs);
+                    log("SOURCE input=" + inputId + " forceStop=" + forceStop + " atmsResult=" + result);
+                } else {
+                    // Last-resort fallback if reflection didn't find IActivityTaskManager.startActivity
+                    Class.forName("android.content.Context")
+                            .getMethod("startActivity", intentClass)
+                            .invoke(ctx, intent);
+                    log("SOURCE input=" + inputId + " forceStop=" + forceStop + " ctxFallback");
+                }
                 return;
             }
 
