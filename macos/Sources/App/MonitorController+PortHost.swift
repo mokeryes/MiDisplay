@@ -132,7 +132,8 @@ extension MonitorController {
             lockedLocalPort: previousLock,
             rawLeases: sources.leases,
             pluggedPorts: sources.plugged,
-            supportedPorts: supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts
+            supportedPorts: supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts,
+            allowDpToHdmiFallback: !(display?.isConfirmedDpDownstream ?? false)
         ))
 
         portHostLockedPort = output.lockedLocalPort

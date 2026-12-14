@@ -492,6 +492,112 @@ func runWave1CoreProtocolTests() {
         try w1ExpectEqual(silentMiss, [])
     }
 
+    // MARK: - Confirmed-DP Guard & Orientation Smart Matching / Self-Healing
+
+    check("Confirmed-DP: DisplayTransportClassifier.isConfirmedDpDownstream 精准区分原生 DP 与 HDMI / 未知链路") {
+        try w1Expect(DisplayTransportClassifier.isConfirmedDpDownstream(isHDMISink: nil, downstream: "DP"), "downstream=DP, isHDMISink=nil 应返回 true")
+        try w1Expect(DisplayTransportClassifier.isConfirmedDpDownstream(isHDMISink: false, downstream: "DP"), "downstream=DP, isHDMISink=false 应返回 true")
+        try w1Expect(DisplayTransportClassifier.isConfirmedDpDownstream(isHDMISink: false, downstream: "DisplayPort"), "downstream=DisplayPort 应返回 true")
+        try w1Expect(!DisplayTransportClassifier.isConfirmedDpDownstream(isHDMISink: nil, downstream: "HDMI"), "downstream=HDMI 应返回 false")
+        try w1Expect(!DisplayTransportClassifier.isConfirmedDpDownstream(isHDMISink: false, downstream: nil), "downstream=nil 应返回 false")
+        try w1Expect(!DisplayTransportClassifier.isConfirmedDpDownstream(isHDMISink: true, downstream: "DP"), "isHDMISink=true 即使 downstream=DP 也必须返回 false")
+    }
+
+    check("Confirmed-DP: allowDpToHdmiFallback=false 阻止原生 DP 误回退认领 HDMI 23，true 仍保持转接线回退") {
+        let macId = "0DDC4E64"
+        let winLeaseOnDp = PortHostLease(port: 29, os: .win, hostId: "WIN00001")
+
+        let guarded = PortHostAttributionEngine.evaluate(.init(
+            localHostId: macId,
+            localOS: .mac,
+            linkedTransport: .connected(.dp),
+            currentSource: 29,
+            lockedLocalPort: nil,
+            rawLeases: [winLeaseOnDp],
+            pluggedPorts: [23, 29],
+            supportedPorts: PortHostSync.defaultSupportedPorts,
+            allowDpToHdmiFallback: false
+        ))
+        try w1ExpectEqual(guarded.lockedLocalPort, nil)
+        try w1ExpectEqual(guarded.portHosts, [29: .win])
+
+        let allowed = PortHostAttributionEngine.evaluate(.init(
+            localHostId: macId,
+            localOS: .mac,
+            linkedTransport: .connected(.dp),
+            currentSource: 29,
+            lockedLocalPort: nil,
+            rawLeases: [winLeaseOnDp],
+            pluggedPorts: [23, 29],
+            supportedPorts: PortHostSync.defaultSupportedPorts,
+            allowDpToHdmiFallback: true
+        ))
+        try w1ExpectEqual(allowed.lockedLocalPort, 23)
+        try w1ExpectEqual(allowed.action, .claim(source: 23))
+    }
+
+    check("Orientation: DisplayIdentityMapper 未绑定时按横/竖屏名称精准配对，忽略 isMain 顺序干扰") {
+        let portraitMonitorId = UUID()
+        let landscapeMonitorId = UUID()
+        let monitors = [
+            DisplayIdentityMapper.MonitorEntry(monitorId: portraitMonitorId, displayName: "竖屏"),
+            DisplayIdentityMapper.MonitorEntry(monitorId: landscapeMonitorId, displayName: "横屏"),
+        ]
+        let displays = [
+            SystemDisplayInfo(
+                id: 3, name: "Redmi G Pro 27U", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+                width: 2560, height: 1440, rotationDegrees: 0,
+                vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "UUID-LANDSCAPE"
+            ),
+            SystemDisplayInfo(
+                id: 2, name: "Redmi G Pro 27U (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1440, height: 2560, rotationDegrees: 90,
+                vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "UUID-PORTRAIT"
+            ),
+        ]
+
+        let mapping = DisplayIdentityMapper.resolvedMonitorMap(displays: displays, monitors: monitors)
+        try w1ExpectEqual(mapping.displayIdByMonitorId[portraitMonitorId], 2)
+        try w1ExpectEqual(mapping.displayIdByMonitorId[landscapeMonitorId], 3)
+        try w1ExpectEqual(mapping.monitorIdByDisplayId[2], portraitMonitorId)
+        try w1ExpectEqual(mapping.monitorIdByDisplayId[3], landscapeMonitorId)
+    }
+
+    check("Orientation: DisplayIdentityMapper 交叉错绑 UUID（竖屏绑横屏 / 横屏绑竖屏）自动互换自愈") {
+        let portraitMonitorId = UUID()
+        let landscapeMonitorId = UUID()
+        let monitors = [
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: portraitMonitorId,
+                displayName: "竖屏",
+                linkedDisplayUUID: "UUID_LANDSCAPE"
+            ),
+            DisplayIdentityMapper.MonitorEntry(
+                monitorId: landscapeMonitorId,
+                displayName: "横屏",
+                linkedDisplayUUID: "UUID_PORTRAIT"
+            ),
+        ]
+        let displays = [
+            SystemDisplayInfo(
+                id: 3, name: "Redmi G Pro 27U", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+                width: 2560, height: 1440, rotationDegrees: 0,
+                vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "UUID_LANDSCAPE"
+            ),
+            SystemDisplayInfo(
+                id: 2, name: "Redmi G Pro 27U (2)", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1440, height: 2560, rotationDegrees: 90,
+                vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "UUID_PORTRAIT"
+            ),
+        ]
+
+        let mapping = DisplayIdentityMapper.resolvedMonitorMap(displays: displays, monitors: monitors)
+        try w1ExpectEqual(mapping.displayIdByMonitorId[portraitMonitorId], 2)
+        try w1ExpectEqual(mapping.displayIdByMonitorId[landscapeMonitorId], 3)
+        try w1ExpectEqual(mapping.monitorIdByDisplayId[2], portraitMonitorId)
+        try w1ExpectEqual(mapping.monitorIdByDisplayId[3], landscapeMonitorId)
+    }
+
     if failed > 0 {
         fputs("❌ Wave1CoreProtocolTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

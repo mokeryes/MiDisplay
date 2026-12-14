@@ -284,10 +284,17 @@ final class MonitorController: ObservableObject, Identifiable {
         let transportChanged =
             newProfile.bluetooth != profile.bluetooth ||
             newProfile.adb != profile.adb
+        let displayBindingChanged =
+            newProfile.linkedDisplayUUID != profile.linkedDisplayUUID ||
+            newProfile.linkedDisplayId != profile.linkedDisplayId
         profile = newProfile
         if transportChanged {
             start()
         } else {
+            if displayBindingChanged {
+                portHostLockedPort = nil
+                reconcilePortHost()
+            }
             onStateChange?()
         }
     }
@@ -917,6 +924,18 @@ final class MonitorController: ObservableObject, Identifiable {
                         }
                         self.handlePortHostSourceSwitched()
                     } else {
+                        if response.err != BleProtocol.invalidArgumentError,
+                           self.profile.hasAdb,
+                           self.profile.adb.normalizedAddress != nil {
+                            AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))，自动回退无线 ADB", category: .input)
+                            self.switchSourceViaAdb(
+                                sourceId,
+                                allowBleFallback: false,
+                                previousSource: previousSource,
+                                switchGeneration: switchGen
+                            )
+                            return
+                        }
                         AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))", category: .input)
                         if isLatest {
                             self.switchingTargetSource = nil
