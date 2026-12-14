@@ -626,14 +626,11 @@ UIElement MainWindow::BuildSourceCard()
     header.Children().Append(rightHead);
     body.Children().Append(header);
 
-    // 2×2 同心瓷片网格（DP / HDMI 1 / HDMI 2 / USB-C）
-    Grid sourceGrid;
-    sourceGrid.ColumnSpacing(8.0);
-    sourceGrid.RowSpacing(8.0);
-    AddColumn(sourceGrid, GridUnitType::Star, 1.0);
-    AddColumn(sourceGrid, GridUnitType::Star, 1.0);
-    AddRow(sourceGrid, GridUnitType::Auto, 0.0);
-    AddRow(sourceGrid, GridUnitType::Auto, 0.0);
+    // 动态同心瓷片网格（根据 supportedInputsMask 自动在单行 3 列 / 2×2 等布局间切换）
+    m_sourceGrid = Grid();
+    m_sourceGrid.ColumnSpacing(8.0);
+    m_sourceGrid.RowSpacing(8.0);
+    m_lastSourceLayoutMask = 0;
 
     m_sourceTiles.clear();
     m_sourceTiles.reserve(kSourceCount);
@@ -718,7 +715,7 @@ UIElement MainWindow::BuildSourceCard()
 
         Grid::SetRow(tile.root, static_cast<int>(i / 2));
         Grid::SetColumn(tile.root, static_cast<int>(i % 2));
-        sourceGrid.Children().Append(tile.root);
+        m_sourceGrid.Children().Append(tile.root);
         m_sourceTiles.push_back(std::move(tile));
 
         size_t tileIndex = i;
@@ -740,7 +737,7 @@ UIElement MainWindow::BuildSourceCard()
             });
     }
 
-    body.Children().Append(sourceGrid);
+    body.Children().Append(m_sourceGrid);
     m_sourceCard = LiquidGlass::CreateAirCard(body, m_palette, Ui::kCardRadius, Ui::kCardPadding);
     return m_sourceCard;
 }
@@ -811,18 +808,33 @@ UIElement MainWindow::BuildSlidersCard()
 
     m_backlightSlider = LiquidGlass::PrecisionSlider(m_palette, 1.0, 100.0);
     m_backlightSlider.SetAccessibleName(L"背光");
-    m_backlightSlider.OnValueChanged([this](double) {
+    m_backlightSlider.OnValueChanged([this](double value) {
         UpdateBacklightReadout();
+        if (m_backlightDragging)
+        {
+            int target = std::clamp(static_cast<int>(std::lround(value)), 1, 100);
+            ULONGLONG now = GetTickCount64();
+            if (target != m_lastBacklightSentValue && (now - m_lastBacklightSendTick) >= 80ULL)
+            {
+                m_lastBacklightSendTick = now;
+                m_lastBacklightSentValue = target;
+                m_send(TrayProtocol::Command::SetBacklight, target);
+            }
+        }
     });
     m_backlightSlider.OnEditingChanged([this](bool editing) {
         m_backlightDragging = editing;
         if (editing)
         {
+            m_lastBacklightSendTick = 0;
+            m_lastBacklightSentValue = -1;
             m_send(TrayProtocol::Command::BeginBacklightDrag, 0);
         }
         else
         {
             int target = std::clamp(static_cast<int>(std::lround(m_backlightSlider.Value())), 1, 100);
+            m_lastBacklightSendTick = GetTickCount64();
+            m_lastBacklightSentValue = target;
             m_send(TrayProtocol::Command::SetBacklight, target);
         }
         UpdateBacklightReadout();
@@ -916,20 +928,36 @@ UIElement MainWindow::BuildSlidersCard()
 
     m_volumeSlider = LiquidGlass::PrecisionSlider(m_palette, 0.0, 100.0);
     m_volumeSlider.SetAccessibleName(L"音量");
-    m_volumeSlider.OnValueChanged([this](double) {
+    m_volumeSlider.OnValueChanged([this](double value) {
         UpdateVolumeReadout();
         UpdateMuteButtonVisual();
+        if (m_volumeDragging)
+        {
+            int maxVol = std::max(1, m_state.maximum);
+            int target = std::clamp(static_cast<int>(std::lround(value)), 0, maxVol);
+            ULONGLONG now = GetTickCount64();
+            if (target != m_lastVolumeSentValue && (now - m_lastVolumeSendTick) >= 80ULL)
+            {
+                m_lastVolumeSendTick = now;
+                m_lastVolumeSentValue = target;
+                m_send(TrayProtocol::Command::SetVolume, target);
+            }
+        }
     });
     m_volumeSlider.OnEditingChanged([this](bool editing) {
         m_volumeDragging = editing;
         if (editing)
         {
+            m_lastVolumeSendTick = 0;
+            m_lastVolumeSentValue = -1;
             m_send(TrayProtocol::Command::BeginVolumeDrag, 0);
         }
         else
         {
             int maxVol = std::max(1, m_state.maximum);
             int target = std::clamp(static_cast<int>(std::lround(m_volumeSlider.Value())), 0, maxVol);
+            m_lastVolumeSendTick = GetTickCount64();
+            m_lastVolumeSentValue = target;
             m_send(TrayProtocol::Command::SetVolume, target);
         }
         UpdateVolumeReadout();
@@ -1808,10 +1836,28 @@ void MainWindow::UpdateSourceTiles()
 {
     bool canSwitch = m_state.online || (m_state.monitorCount >= 2 && m_state.syncInputSwitch && HasAnyOnlineMonitor());
     int currentSource = m_state.source;
+    uint8_t effectiveMask = (m_state.supportedInputsMask != 0)
+        ? m_state.supportedInputsMask
+        : BleProtocol::kDefaultSupportedInputsMask;
+
+    std::vector<size_t> visibleIndices;
+    visibleIndices.reserve(m_sourceTiles.size());
 
     for (size_t i = 0; i < m_sourceTiles.size(); ++i)
     {
         auto& tile = m_sourceTiles[i];
+        bool supported = BleProtocol::IsSourceSupportedByMask(tile.id, effectiveMask);
+        tile.root.Visibility(supported ? Visibility::Visible : Visibility::Collapsed);
+        if (!supported)
+        {
+            tile.enabled = false;
+            tile.selected = false;
+            tile.hovered = false;
+            tile.pressed = false;
+            continue;
+        }
+        visibleIndices.push_back(i);
+
         tile.enabled = canSwitch;
         tile.selected = m_state.online && (currentSource == tile.id);
 
@@ -1873,6 +1919,60 @@ void MainWindow::UpdateSourceTiles()
                 if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
                 if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name));
+            }
+        }
+    }
+
+    if (m_sourceGrid && effectiveMask != m_lastSourceLayoutMask)
+    {
+        m_lastSourceLayoutMask = effectiveMask;
+        m_sourceGrid.ColumnDefinitions().Clear();
+        m_sourceGrid.RowDefinitions().Clear();
+
+        size_t count = visibleIndices.size();
+        if (count == 3)
+        {
+            // 3 个物理输入源（DP / HDMI 1 / HDMI 2）采用单行 3 等分列对称排布
+            AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
+            AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
+            AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
+            AddRow(m_sourceGrid, GridUnitType::Auto, 0.0);
+            for (size_t k = 0; k < count; ++k)
+            {
+                auto& tile = m_sourceTiles[visibleIndices[k]];
+                Grid::SetRow(tile.root, 0);
+                Grid::SetColumn(tile.root, static_cast<int>(k));
+                Grid::SetColumnSpan(tile.root, 1);
+                tile.root.Padding(Thickness{ 9.0, 0.0, 9.0, 0.0 });
+            }
+        }
+        else if (count == 1)
+        {
+            AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
+            AddRow(m_sourceGrid, GridUnitType::Auto, 0.0);
+            auto& tile = m_sourceTiles[visibleIndices[0]];
+            Grid::SetRow(tile.root, 0);
+            Grid::SetColumn(tile.root, 0);
+            Grid::SetColumnSpan(tile.root, 1);
+            tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+        }
+        else
+        {
+            // 4 个（2×2）或 2 个（1×2）保持双列等宽布局
+            AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
+            AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
+            size_t rows = (count + 1) / 2;
+            for (size_t r = 0; r < rows; ++r)
+            {
+                AddRow(m_sourceGrid, GridUnitType::Auto, 0.0);
+            }
+            for (size_t k = 0; k < count; ++k)
+            {
+                auto& tile = m_sourceTiles[visibleIndices[k]];
+                Grid::SetRow(tile.root, static_cast<int>(k / 2));
+                Grid::SetColumn(tile.root, static_cast<int>(k % 2));
+                Grid::SetColumnSpan(tile.root, 1);
+                tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
             }
         }
     }
