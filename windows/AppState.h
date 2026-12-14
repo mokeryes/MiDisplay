@@ -118,6 +118,8 @@ private:
     {
         Config::MonitorProfile profile;
         uint64_t connectionGeneration{ 0 };
+        // 切源请求代次：仅最新一次切源的异步回调可更新 currentSource / 安排端口重对账
+        uint64_t sourceSwitchGeneration{ 0 };
 
         // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
         bool hasPhysicalDisplay{ false };
@@ -246,13 +248,13 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
-    void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback);
+    void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
     std::shared_ptr<MonitorEntry> ActiveEntryShared() const;
 
     // 物理屏幕拓扑与路由
-    void ApplyDisplayMapping();
+    bool ApplyDisplayMapping();
     std::wstring ResolveLiveGdiDeviceName(MonitorEntry const& entry) const;
     std::vector<SystemDisplay::MonitorIdentityEntry> BuildIdentityEntries() const;
     std::wstring EntryName(MonitorEntry const& entry) const;
