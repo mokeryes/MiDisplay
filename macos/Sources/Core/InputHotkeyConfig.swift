@@ -43,6 +43,20 @@ enum InputSource: String, CaseIterable, Codable, Equatable, Hashable, Identifiab
         }
     }
 
+    /// 默认支持的物理信号源（剔除 Redmi G Pro 27U 不存在的幽灵 USB-C 30）
+    static let defaultSupportedCases: [InputSource] = [.dp, .hdmi1, .hdmi2]
+
+    /// 根据显示器上报的 `supportedSourceIds` 返回可展示/可绑定的信号源列表：
+    /// - 未传或为空时默认返回 `[.dp, .hdmi1, .hdmi2]`；
+    /// - 仅当 `supportedSourceIds` 显式包含 `30` 时才包含 `.usbc`。
+    static func supportedCases(for supportedSourceIds: Set<Int>?) -> [InputSource] {
+        guard let supportedSourceIds, !supportedSourceIds.isEmpty else {
+            return defaultSupportedCases
+        }
+        let filtered = allCases.filter { supportedSourceIds.contains($0.sourceId) }
+        return filtered.isEmpty ? defaultSupportedCases : filtered
+    }
+
     static func from(sourceId: Int) -> InputSource? {
         allCases.first { $0.sourceId == sourceId }
     }
