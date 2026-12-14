@@ -1346,6 +1346,10 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                         }
                         else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
                         {
+                            if (value.err == "not_applied")
+                            {
+                                self->TryBackgroundUpgradeMonitorApk(entry);
+                            }
                             // BLE GATT 本身健康（音量/背光仍走低延迟蓝牙），仅切源需 ADB 执行：不降级主通道，直接 ADB 兜底
                             MiDisplay::AppLogger::Shared().Warn(
                                 "BLE SOURCE returned err=" + value.err.value_or(std::string{}) + ", falling back to Wireless ADB",
@@ -3487,13 +3491,14 @@ void AppState::TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> cons
 
             if (upgraded)
             {
-                // #21 覆盖安装会终止旧进程：立即主动拉起 BleControlService 前台服务（旧系统回退 startservice）
+                // #21 覆盖安装会终止旧进程：通过已导出的 BootReceiver 广播唤醒 BleControlService 前台服务
                 try
                 {
                     Adb::Shell(
                         address,
-                        L"am start-foreground-service -n com.monitorswitch.ble/.BleControlService || "
-                        L"am startservice -n com.monitorswitch.ble/.BleControlService",
+                        L"am broadcast --include-stopped-packages "
+                        L"-n com.monitorswitch.ble/.BootReceiver "
+                        L"-a com.monitorswitch.ble.ACTION_KEEP_ALIVE",
                         5000);
                 }
                 catch (...)

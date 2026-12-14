@@ -926,6 +926,10 @@ final class MonitorController: ObservableObject, Identifiable {
                         }
                         self.handlePortHostSourceSwitched()
                     } else {
+                        if response.err == "not_applied" {
+                            self.portHostNeedsApkUpgrade = true
+                            self.maybeUpgradePortHostApk()
+                        }
                         if response.err != BleProtocol.invalidArgumentError,
                            self.profile.hasAdb,
                            self.profile.adb.normalizedAddress != nil {

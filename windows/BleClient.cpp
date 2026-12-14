@@ -1781,11 +1781,12 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
             }
             return outcome;
         }
-        // 覆盖安装会终止旧进程：立即主动拉起 BleControlService 前台服务（API 26+ 用 start-foreground-service，旧系统回退 startservice）
+        // 覆盖安装会终止旧进程：通过已导出的 BootReceiver 广播唤醒 BleControlService 前台服务
         Adb::Shell(
             serial,
-            L"am start-foreground-service -n com.monitorswitch.ble/.BleControlService || "
-            L"am startservice -n com.monitorswitch.ble/.BleControlService",
+            L"am broadcast --include-stopped-packages "
+            L"-n com.monitorswitch.ble/.BootReceiver "
+            L"-a com.monitorswitch.ble.ACTION_KEEP_ALIVE",
             5000);
     }
     else

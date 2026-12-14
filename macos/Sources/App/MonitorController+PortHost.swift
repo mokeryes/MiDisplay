@@ -373,7 +373,7 @@ extension MonitorController {
             let success = result?.code == 0 && output.contains("Success")
             if success {
                 _ = Adb.shell(
-                    "am start-foreground-service -n com.monitorswitch.ble/.BleControlService || am startservice -n com.monitorswitch.ble/.BleControlService",
+                    "am broadcast --include-stopped-packages -n com.monitorswitch.ble/.BootReceiver -a com.monitorswitch.ble.ACTION_KEEP_ALIVE",
                     address: address,
                     timeout: 10
                 )
