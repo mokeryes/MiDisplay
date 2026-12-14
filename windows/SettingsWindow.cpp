@@ -92,7 +92,11 @@ namespace
             SystemDisplay::MonitorIdentityEntry e;
             e.monitorId = p.id;
             e.name = p.name;
-            e.linkedDisplayKey = p.linkedDisplayKey;
+            e.linkedDisplayKey = !p.linkedDisplayKey.empty()
+                ? p.linkedDisplayKey
+                : (p.isAutoSoftDisconnected
+                    ? (L"__soft_disconnected__:" + Util::Utf8ToWide(p.id))
+                    : std::wstring{});
             e.isOnline = true;
             entries.push_back(std::move(e));
         }
@@ -971,8 +975,46 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         m_snapshot.canRepairBleViaAdb != state.canRepairBleViaAdb ||
         std::wstring_view(m_snapshot.bleRepairMessage) != std::wstring_view(state.bleRepairMessage));
 
+    bool softDisconnectChanged = false;
+    if (m_hasSnapshot)
+    {
+        if (m_snapshot.monitorCount != state.monitorCount)
+        {
+            softDisconnectChanged = true;
+        }
+        else
+        {
+            int count = std::clamp(state.monitorCount, 0, TrayProtocol::MaxMonitors);
+            for (int i = 0; i < count; ++i)
+            {
+                if (m_snapshot.monitors[i].isAutoSoftDisconnected != state.monitors[i].isAutoSoftDisconnected)
+                {
+                    softDisconnectChanged = true;
+                    break;
+                }
+            }
+        }
+    }
+
     m_snapshot = state;
     m_hasSnapshot = true;
+
+    for (auto& prof : m_bindableProfiles)
+    {
+        bool autoDisc = false;
+        if (auto snapIdxOpt = FindSnapshotMonitorIndexById(prof.id))
+        {
+            if (*snapIdxOpt >= 0 && *snapIdxOpt < m_snapshot.monitorCount)
+            {
+                autoDisc = m_snapshot.monitors[*snapIdxOpt].isAutoSoftDisconnected;
+            }
+        }
+        if (prof.isAutoSoftDisconnected != autoDisc)
+        {
+            prof.isAutoSoftDisconnected = autoDisc;
+            softDisconnectChanged = true;
+        }
+    }
 
     // 同步在线状态到运行时缓存（绝不打断正在进行的手动输入）
     auto mapping = SystemDisplay::DisplayIdentityMapper::Resolve(
@@ -1026,9 +1068,20 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
             (m_adbIpField && m_adbIpField.FocusState() != FocusState::Unfocused) ||
             (m_bleDeviceIdField && m_bleDeviceIdField.FocusState() != FocusState::Unfocused) ||
             (m_bleTokenField && m_bleTokenField.FocusState() != FocusState::Unfocused);
-        if (authRepairStateChanged && !anyFieldFocused)
+        if ((authRepairStateChanged || softDisconnectChanged) && !anyFieldFocused)
         {
-            RebuildMonitorDetail();
+            if (softDisconnectChanged)
+            {
+                m_physicalDisplays = SystemDisplay::EnumerateActiveDisplays();
+                std::stable_sort(m_physicalDisplays.begin(), m_physicalDisplays.end(), SystemDisplay::CompareAllDisplayOrder);
+                SystemDisplay::PopulateSpatialTags(m_physicalDisplays);
+                EnsureValidSelection();
+                RebuildMonitorsPane();
+            }
+            else
+            {
+                RebuildMonitorDetail();
+            }
         }
         RefreshLiveIndicatorsFromSnapshot();
     }
@@ -1403,6 +1456,22 @@ bool SettingsWindow::IsProfileWirelessOnline(ScreenIpBinding::BindableProfile co
     return false;
 }
 
+bool SettingsWindow::IsProfileAutoSoftDisconnected(ScreenIpBinding::BindableProfile const& profile) const
+{
+    if (profile.isAutoSoftDisconnected)
+    {
+        return true;
+    }
+    if (auto snapIdx = FindSnapshotMonitorIndexById(profile.id))
+    {
+        if (*snapIdx >= 0 && *snapIdx < m_snapshot.monitorCount)
+        {
+            return m_snapshot.monitors[*snapIdx].isAutoSoftDisconnected;
+        }
+    }
+    return false;
+}
+
 bool SettingsWindow::SaveProfilesAndNotify()
 {
     std::vector<Config::MonitorProfile> toSave;
@@ -1635,7 +1704,8 @@ std::wstring SettingsWindow::BuildSidebarSignature() const
         if (!mapping.displayKeyByMonitorId.contains(bp.id))
         {
             sig += L"O:" + Util::Utf8ToWide(bp.id) + L":" + bp.name + L":"
-                + (IsProfileWirelessOnline(bp) ? L"1" : L"0") + L";";
+                + (IsProfileWirelessOnline(bp) ? L"1" : L"0") + L":"
+                + (IsProfileAutoSoftDisconnected(bp) ? L"1" : L"0") + L";";
         }
     }
 
@@ -2087,19 +2157,134 @@ void SettingsWindow::RebuildSidebar()
         listPanel.Children().Append(screenRow);
     }
 
-    // 历史离线配置 / 未匹配物理屏兜底列表
+    // 异机临时软断开配置 与 历史离线配置 分区展示（绝不将异机占用的已连线屏幕误标为「未连接的历史配置」）
+    std::vector<ScreenIpBinding::BindableProfile const*> softDisconnectedProfiles;
     std::vector<ScreenIpBinding::BindableProfile const*> offlineProfiles;
     for (auto const& bp : m_bindableProfiles)
     {
         if (!mapping.displayKeyByMonitorId.contains(bp.id))
         {
-            offlineProfiles.push_back(&bp);
+            if (IsProfileAutoSoftDisconnected(bp))
+            {
+                softDisconnectedProfiles.push_back(&bp);
+            }
+            else
+            {
+                offlineProfiles.push_back(&bp);
+            }
         }
     }
 
-    if (!offlineProfiles.empty() || smartCount == 0)
+    auto appendUnmappedProfileRow = [&](ScreenIpBinding::BindableProfile const* op, bool isSoftDisc) {
+        bool isSelected = (m_selectionKind == SidebarSelectionKind::OfflineProfile
+            && m_selectedOfflineProfileId == op->id);
+
+        Border offRow;
+        offRow.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+        offRow.Padding(Thickness{ 10.0, 10.0, 10.0, 10.0 });
+        offRow.BorderThickness(LiquidGlass::UniformThickness(isSelected ? 1.5 : 1.0));
+        offRow.Background(Ui::Brush(isSelected ? p.Surface : Ui::WithAlpha(p.Tile, isSoftDisc ? 0.92 : 0.78)));
+        offRow.BorderBrush(Ui::Brush(isSelected ? p.InkCapsuleFill : Ui::Rgba(0, 0, 0, 0)));
+
+        Grid row;
+        row.ColumnSpacing(10.0);
+        ColumnDefinition c0; c0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition c1; c1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition c2; c2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(c0);
+        row.ColumnDefinitions().Append(c1);
+        row.ColumnDefinitions().Append(c2);
+
+        Border iconWell;
+        iconWell.Width(32.0);
+        iconWell.Height(32.0);
+        iconWell.CornerRadius(LiquidGlass::UniformRadius(Ui::kIconWellRadius));
+        if (isSelected)
+        {
+            iconWell.Background(Ui::Brush(p.InkCapsuleFill));
+            UiPalette inv = p;
+            inv.Ink = p.InkCapsuleText;
+            iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, false, isSoftDisc, inv, 22.0));
+        }
+        else
+        {
+            iconWell.Background(Ui::Brush(p.Surface));
+            iconWell.BorderThickness(LiquidGlass::UniformThickness(0.75));
+            iconWell.BorderBrush(Ui::Brush(p.Hairline));
+            iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, false, isSoftDisc, p, 22.0));
+        }
+        Grid::SetColumn(iconWell, 0);
+        row.Children().Append(iconWell);
+
+        TextBlock titleTxt;
+        auto displayName = Util::Trim(op->name).empty() ? std::wstring(L"Redmi G Pro 27U") : op->name;
+        titleTxt.Text(hstring(displayName));
+        titleTxt.FontSize(13.5);
+        titleTxt.FontWeight(FontWeights::SemiBold());
+        titleTxt.Foreground(Ui::Brush(p.Ink));
+        titleTxt.MaxLines(1);
+        titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        titleTxt.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(titleTxt, 1);
+        row.Children().Append(titleTxt);
+
+        Border tag{ nullptr };
+        if (isSoftDisc)
+        {
+            tag = CreateCompactTagPill(L"异机占用", p);
+        }
+        else
+        {
+            bool wirelessOnline = IsProfileWirelessOnline(*op);
+            tag = wirelessOnline
+                ? CreateJadeTagPill(L"无线在线", p)
+                : CreateCompactTagPill(L"离线", p);
+        }
+        Grid::SetColumn(tag, 2);
+        row.Children().Append(tag);
+
+        offRow.Child(row);
+
+        std::string profId = op->id;
+        offRow.Tapped([this, profId](auto const&, TappedRoutedEventArgs const&) {
+            if (m_selectionKind == SidebarSelectionKind::OfflineProfile && m_selectedOfflineProfileId == profId)
+            {
+                return;
+            }
+            CommitPendingEdits();
+            StopBleDiscovery();
+            m_selectionKind = SidebarSelectionKind::OfflineProfile;
+            m_selectedOfflineProfileId = profId;
+            m_selectedDisplayKey.clear();
+            RebuildMonitorsPane();
+        });
+        listPanel.Children().Append(offRow);
+    };
+
+    if (!softDisconnectedProfiles.empty())
     {
         if (!m_physicalDisplays.empty())
+        {
+            listPanel.Children().Append(CreateHairline(p, Thickness{ 0.0, 4.0, 0.0, 4.0 }));
+        }
+
+        TextBlock softTitle;
+        softTitle.Text(L"已自动临时断开（异机占用中）");
+        softTitle.FontSize(12.0);
+        softTitle.FontWeight(FontWeights::SemiBold());
+        softTitle.Foreground(Ui::Brush(p.Titanium));
+        softTitle.VerticalAlignment(VerticalAlignment::Center);
+        listPanel.Children().Append(softTitle);
+
+        for (auto const* sp : softDisconnectedProfiles)
+        {
+            appendUnmappedProfileRow(sp, /*isSoftDisc=*/true);
+        }
+    }
+
+    if (!offlineProfiles.empty() || (smartCount == 0 && softDisconnectedProfiles.empty()))
+    {
+        if (!m_physicalDisplays.empty() || !softDisconnectedProfiles.empty())
         {
             listPanel.Children().Append(CreateHairline(p, Thickness{ 0.0, 4.0, 0.0, 4.0 }));
         }
@@ -2133,81 +2318,7 @@ void SettingsWindow::RebuildSidebar()
 
         for (auto const* op : offlineProfiles)
         {
-            bool isSelected = (m_selectionKind == SidebarSelectionKind::OfflineProfile
-                && m_selectedOfflineProfileId == op->id);
-
-            Border offRow;
-            offRow.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
-            offRow.Padding(Thickness{ 10.0, 10.0, 10.0, 10.0 });
-            offRow.BorderThickness(LiquidGlass::UniformThickness(isSelected ? 1.5 : 1.0));
-            offRow.Background(Ui::Brush(isSelected ? p.Surface : Ui::WithAlpha(p.Tile, 0.78)));
-            offRow.BorderBrush(Ui::Brush(isSelected ? p.InkCapsuleFill : Ui::Rgba(0, 0, 0, 0)));
-
-            Grid row;
-            row.ColumnSpacing(10.0);
-            ColumnDefinition c0; c0.Width(GridLength{ 0.0, GridUnitType::Auto });
-            ColumnDefinition c1; c1.Width(GridLength{ 1.0, GridUnitType::Star });
-            ColumnDefinition c2; c2.Width(GridLength{ 0.0, GridUnitType::Auto });
-            row.ColumnDefinitions().Append(c0);
-            row.ColumnDefinitions().Append(c1);
-            row.ColumnDefinitions().Append(c2);
-
-            Border iconWell;
-            iconWell.Width(32.0);
-            iconWell.Height(32.0);
-            iconWell.CornerRadius(LiquidGlass::UniformRadius(Ui::kIconWellRadius));
-            if (isSelected)
-            {
-                iconWell.Background(Ui::Brush(p.InkCapsuleFill));
-                UiPalette inv = p;
-                inv.Ink = p.InkCapsuleText;
-                iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, false, false, inv, 22.0));
-            }
-            else
-            {
-                iconWell.Background(Ui::Brush(p.Surface));
-                iconWell.BorderThickness(LiquidGlass::UniformThickness(0.75));
-                iconWell.BorderBrush(Ui::Brush(p.Hairline));
-                iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, false, false, p, 22.0));
-            }
-            Grid::SetColumn(iconWell, 0);
-            row.Children().Append(iconWell);
-
-            TextBlock titleTxt;
-            auto displayName = Util::Trim(op->name).empty() ? std::wstring(L"Redmi G Pro 27U") : op->name;
-            titleTxt.Text(hstring(displayName));
-            titleTxt.FontSize(13.5);
-            titleTxt.FontWeight(FontWeights::SemiBold());
-            titleTxt.Foreground(Ui::Brush(p.Ink));
-            titleTxt.MaxLines(1);
-            titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
-            titleTxt.VerticalAlignment(VerticalAlignment::Center);
-            Grid::SetColumn(titleTxt, 1);
-            row.Children().Append(titleTxt);
-
-            bool wirelessOnline = IsProfileWirelessOnline(*op);
-            auto tag = wirelessOnline
-                ? CreateJadeTagPill(L"无线在线", p)
-                : CreateCompactTagPill(L"离线", p);
-            Grid::SetColumn(tag, 2);
-            row.Children().Append(tag);
-
-            offRow.Child(row);
-
-            std::string profId = op->id;
-            offRow.Tapped([this, profId](auto const&, TappedRoutedEventArgs const&) {
-                if (m_selectionKind == SidebarSelectionKind::OfflineProfile && m_selectedOfflineProfileId == profId)
-                {
-                    return;
-                }
-                CommitPendingEdits();
-                StopBleDiscovery();
-                m_selectionKind = SidebarSelectionKind::OfflineProfile;
-                m_selectedOfflineProfileId = profId;
-                m_selectedDisplayKey.clear();
-                RebuildMonitorsPane();
-            });
-            listPanel.Children().Append(offRow);
+            appendUnmappedProfileRow(op, /*isSoftDisc=*/false);
         }
     }
 
@@ -2496,7 +2607,8 @@ void SettingsWindow::RebuildMonitorDetail()
             Grid::SetColumn(identifyBtn, 3);
             topRow.Children().Append(identifyBtn);
         }
-        else if (m_selectionKind == SidebarSelectionKind::OfflineProfile)
+        else if (m_selectionKind == SidebarSelectionKind::OfflineProfile
+            && !(profilePtr && IsProfileAutoSoftDisconnected(*profilePtr)))
         {
             auto delBtn = CreateEmberCapsuleButton(
                 L"删除配置",
@@ -2556,6 +2668,15 @@ void SettingsWindow::RebuildMonitorDetail()
                 LiquidGlass::SetTabularDigits(meta);
                 nameCard.Children().Append(meta);
             }
+        }
+        else if (profilePtr && IsProfileAutoSoftDisconnected(*profilePtr))
+        {
+            TextBlock meta;
+            meta.Text(L"已自动临时断开（异机占用中） · 信号源切回本机时将自动恢复显示拓扑");
+            meta.FontSize(12.0);
+            meta.Foreground(Ui::Brush(p.Titanium));
+            meta.TextWrapping(TextWrapping::Wrap);
+            nameCard.Children().Append(meta);
         }
 
         m_detailStack.Children().Append(LiquidGlass::CreateAirCard(nameCard, p));
@@ -4044,6 +4165,29 @@ void SettingsWindow::RebuildGeneralPane()
     }
 
     // ========================================================================
+    // 卡片 3.5：异机分屏自动软断开拓扑
+    // ========================================================================
+    {
+        StackPanel cardOffHost;
+        cardOffHost.Spacing(8.0);
+
+        m_offHostDisconnectToggle = LiquidGlass::InkToggle(p, Config::OffHostAutoDisconnectEnabled(), false);
+        m_offHostDisconnectToggle.SetAccessibleName(L"异机分屏自动软断开拓扑");
+        m_offHostDisconnectToggle.OnToggled([this](bool on) {
+            Config::SetOffHostAutoDisconnectEnabled(on);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadOffHostAutoDisconnect, 0);
+        });
+
+        cardOffHost.Children().Append(makeSectionRow(
+            L"\uE7F4",
+            L"异机分屏自动软断开拓扑",
+            L"显示器切至其他电脑且本机仍有可见屏时，自动从系统显示拓扑临时断开该屏幕，彻底消除鼠标越界与隐身窗口，切回本机时自动重连恢复",
+            m_offHostDisconnectToggle.Root()));
+
+        m_generalStack.Children().Append(LiquidGlass::CreateAirCard(cardOffHost, p));
+    }
+
+    // ========================================================================
     // 卡片 4：软件更新与诊断日志（关于 MiDisplay vX.Y.Z）
     // ========================================================================
     {
@@ -4217,6 +4361,7 @@ void SettingsWindow::SyncGeneralControlsFromConfig()
         m_inputTargetDescText.Text(hstring(InputTargetModeDescription(m_hotkeyConfig.inputSwitchTarget.mode)));
     }
 
+    m_offHostDisconnectToggle.SetIsOn(Config::OffHostAutoDisconnectEnabled(), false);
     m_debugLogToggle.SetIsOn(Config::DebugLoggingEnabled(), false);
     RefreshHotkeyRecorderVisuals();
 }

@@ -29,6 +29,8 @@ namespace ScreenIpBinding
         std::string bleDeviceId;
         std::string bleToken{ std::string(BleProtocol::kDefaultBleToken) };
         std::string bleAddress;
+        // 当前是否正处于异机分屏临时软断开态（为 true 且未显式持久化 linkedDisplayKey 时阻止误劫持其他在线屏）
+        bool isAutoSoftDisconnected{ false };
 
         std::optional<std::string> NormalizedAdbAddress() const
         {
@@ -91,7 +93,11 @@ namespace ScreenIpBinding
                 SystemDisplay::MonitorIdentityEntry e;
                 e.monitorId = p.id;
                 e.name = p.name;
-                e.linkedDisplayKey = p.linkedDisplayKey;
+                e.linkedDisplayKey = !p.linkedDisplayKey.empty()
+                    ? p.linkedDisplayKey
+                    : (p.isAutoSoftDisconnected
+                        ? (L"__soft_disconnected__:" + std::wstring(p.id.begin(), p.id.end()))
+                        : std::wstring{});
                 e.isOnline = true;
                 entries.push_back(std::move(e));
             }

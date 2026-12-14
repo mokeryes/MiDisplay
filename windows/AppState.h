@@ -14,6 +14,7 @@
 #include "BrightnessScreenOff.h"
 #include "Config.h"
 #include "HotkeyConfig.h"
+#include "OffHostDisconnect.h"
 #include "PortHostSync.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
@@ -68,6 +69,8 @@ public:
     std::function<void()> OnHudFeedback;
     // 旧版回调，仅在 OnHudFeedback 未设置时触发
     std::function<void()> OnVolumeKeyFeedback;
+    // 异机软断开防抖 / HPD 重试 / 15s 离线逃生阀精准单次唤醒定时器调度回调（nullopt 表示取消定时器）
+    std::function<void(std::optional<uint32_t>)> OnScheduleOffHostTimer;
 
     // —— 物理屏幕拓扑 ——
     // 重新枚举物理屏幕并与显示器配置做一对一智能匹配（显示器热插拔 / WM_DISPLAYCHANGE 时调用）
@@ -113,6 +116,10 @@ public:
     bool CanRepairBleViaAdb() const;
     void RepairBleAuthViaAdb();
 
+    // —— 异机分屏自动软断开拓扑 ——
+    void ReloadOffHostAutoDisconnectSetting();
+    void TickOffHostDisconnect();
+
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
     {
@@ -130,6 +137,16 @@ private:
         bool isPortrait{ false };
         int screenIndex{ 0 };        // 1-based，对应展示排序后的物理屏幕序号
         SystemDisplay::DisplayTransportFamily physicalTransportFamily{ SystemDisplay::DisplayTransportFamily::Unknown };
+
+        // 异机分屏自动软断开拓扑钉住状态（软断开后屏幕从 QDC_ONLY_ACTIVE_PATHS 隐藏，必须保留绑定与端口租约）
+        bool isAutoSoftDisconnected{ false };
+        std::wstring pinnedDisplayKey;
+        std::wstring pinnedSystemName;
+        bool pinnedIsPortrait{ false };
+        SystemDisplay::DisplayTransportFamily pinnedTransportFamily{ SystemDisplay::DisplayTransportFamily::Unknown };
+        std::optional<int> pinnedLocalPort;
+        std::optional<int> pendingLocalSwitchTarget;
+        std::chrono::steady_clock::time_point pendingLocalSwitchExpiresAt{};
 
         // 端口-主机 OS 租约同步（Choice B 粘性状态）
         std::optional<int> lockedLocalPort;
@@ -268,6 +285,9 @@ private:
     void SchedulePostSwitchPortHostReconcile(std::shared_ptr<MonitorEntry> const& entry);
     void SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry);
     void TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> const& entry);
+    void ReconcileOffHostDisconnect();
+    static void ClearEntrySoftDisconnectPin(MonitorEntry& entry) noexcept;
+    uint64_t MonotonicNowMs() const noexcept;
     void FillHudTarget(HudPayload& hud, MonitorEntry const* entry, std::optional<SystemDisplay::DisplayInfo> const& display) const;
     void PublishHud();
     void PublishVolumeHud(std::shared_ptr<MonitorEntry> const& entry, std::optional<SystemDisplay::DisplayInfo> const& display);
@@ -324,7 +344,12 @@ private:
     bool m_syncInputSwitch{ false };
     bool m_showPictureControls{ true };
     bool m_showDisplayCard{ true };
+    bool m_offHostAutoDisconnectEnabled{ true };
+    bool m_reconcilingOffHost{ false };
     bool m_shutdownPrepared{ false };
+
+    OffHostDisconnect::Coordinator m_offHostCoordinator;
+    std::chrono::steady_clock::time_point m_monotonicEpoch{ std::chrono::steady_clock::now() };
 
     std::vector<SystemDisplay::DisplayInfo> m_displays;
     SystemDisplay::DisplayIdentityMapper::Mapping m_displayMapping;

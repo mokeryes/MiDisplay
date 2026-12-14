@@ -98,6 +98,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var offHostAutoDisconnectEnabled: Bool {
+        didSet {
+            guard offHostAutoDisconnectEnabled != oldValue else { return }
+            Config.offHostAutoDisconnectEnabled = offHostAutoDisconnectEnabled
+            AppLogger.shared.info("异机分屏自动软断开拓扑已\(offHostAutoDisconnectEnabled ? "开启" : "关闭")", category: .displayPower)
+            evaluateOffHostDisconnect()
+        }
+    }
+
     @Published var debugLoggingEnabled: Bool {
         didSet {
             guard debugLoggingEnabled != oldValue else { return }
@@ -183,6 +192,10 @@ final class AppState: ObservableObject {
     private var topologyRebuildTask: Task<Void, Never>?
     private var topologyResetTask: Task<Void, Never>?
     private var topologyRebuildGeneration: Int = 0
+    private var offHostDisconnectState = OffHostDisconnectState()
+    private var offHostDisconnectWakeupWorkItem: DispatchWorkItem?
+    private var isEvaluatingOffHostDisconnect = false
+    private var hasPendingOffHostReevaluation = false
 
     init() {
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
@@ -199,6 +212,7 @@ final class AppState: ObservableObject {
         self.showPictureControlsInPanel = Config.showPictureControlsInPanel
         self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
         self.showTopologyRebuildInPanel = Config.showTopologyRebuildInPanel
+        self.offHostAutoDisconnectEnabled = Config.offHostAutoDisconnectEnabled
         let initialDebugLogging = Config.debugLoggingEnabled
         self.debugLoggingEnabled = initialDebugLogging
         AppLogger.shared.isDebugEnabled = initialDebugLogging
@@ -438,6 +452,7 @@ final class AppState: ObservableObject {
         controller.updateProfile(profile)
         Config.onboardingCompleted = true
         persistMonitors()
+        evaluateOffHostDisconnect()
         objectWillChange.send()
     }
 
@@ -482,6 +497,7 @@ final class AppState: ObservableObject {
             inputHotkeyTarget = .allOnline
         }
         persistMonitors()
+        evaluateOffHostDisconnect()
         objectWillChange.send()
     }
 
@@ -529,6 +545,7 @@ final class AppState: ObservableObject {
         for controller in controllers {
             controller.reconcilePortHost()
         }
+        evaluateOffHostDisconnect()
     }
 
     /// 凡是已映射到带 UUID 的智能物理屏的配置，立即固化 `linkedDisplayUUID / linkedVendorId / linkedModelId / linkedDisplayId`。
@@ -744,8 +761,26 @@ final class AppState: ObservableObject {
             AppLogger.shared.warning("拒绝关闭屏幕 displayId=\(displayId)：至少需保留一台开启的物理显示器", category: .displayPower)
             return
         }
+        let targetController = resolvedMonitor(for: displayId)
         let ok = displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: systemDisplays)
-        if !ok {
+        if ok {
+            if enabled {
+                if let targetController {
+                    offHostDisconnectState.noteUserManualEnable(
+                        monitorId: targetController.id,
+                        effectiveSource: targetController.switchingTargetSource ?? targetController.currentSource,
+                        effectiveLocalPort: targetController.effectiveLocalPort
+                    )
+                    targetController.autoSoftDisconnectPin = nil
+                    targetController.reconcilePortHost()
+                } else {
+                    offHostDisconnectState.noteUserManualEnableByDisplayId(displayId)
+                }
+            } else if let targetController {
+                offHostDisconnectState.noteUserManualDisable(monitorId: targetController.id)
+                targetController.autoSoftDisconnectPin = nil
+            }
+        } else {
             displayPowerError = enabled ? "无法开启该显示器（请确认物理连接或是否处于合盖状态）" : "无法关闭该显示器"
             AppLogger.shared.warning("屏幕开关执行失败: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
         }
@@ -755,9 +790,143 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 异机分屏自动软断开与立即重连调度
+
+    func evaluateOffHostDisconnect() {
+        if isEvaluatingOffHostDisconnect {
+            hasPendingOffHostReevaluation = true
+            return
+        }
+        isEvaluatingOffHostDisconnect = true
+        defer {
+            isEvaluatingOffHostDisconnect = false
+            if hasPendingOffHostReevaluation {
+                hasPendingOffHostReevaluation = false
+                evaluateOffHostDisconnect()
+            }
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let mapping = displayIdentityMapping.displayIdByMonitorId
+        let displayById = Dictionary(systemDisplays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let monitorSnapshots: [OffHostMonitorSnapshot] = controllers.map { controller in
+            OffHostMonitorSnapshot(
+                monitorId: controller.id,
+                linkedDisplayId: mapping[controller.id],
+                isOnline: controller.online,
+                currentSource: controller.currentSource,
+                switchingTargetSource: controller.switchingTargetSource,
+                lockedLocalPort: controller.lockedLocalPort,
+                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort
+            )
+        }
+
+        let input = OffHostDisconnectInput(
+            featureEnabled: offHostAutoDisconnectEnabled,
+            isTopologyRebuildBusy: isTopologyRebuildBusy,
+            currentDisplays: systemDisplays,
+            monitors: monitorSnapshots
+        )
+
+        var nextState = offHostDisconnectState
+        let evaluation = OffHostDisconnectPolicy.evaluate(
+            input,
+            state: &nextState,
+            now: now,
+            performSetDisplayEnabled: { [displayManager] displayId, enabled, currentDisplays in
+                displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: currentDisplays)
+            }
+        )
+        offHostDisconnectState = nextState
+
+        offHostDisconnectWakeupWorkItem?.cancel()
+        offHostDisconnectWakeupWorkItem = nil
+        if let delay = evaluation.nextWakeupDelay {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.offHostDisconnectWakeupWorkItem = nil
+                    self.evaluateOffHostDisconnect()
+                }
+            }
+            offHostDisconnectWakeupWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
+        guard !evaluation.actions.isEmpty else { return }
+
+        for action in evaluation.actions {
+            switch action {
+            case .disconnect(let monitorId, let displayId, let localPort, let remoteSource):
+                let controller = controllers.first(where: { $0.id == monitorId })
+                let display = displayById[displayId]
+                if let controller {
+                    controller.autoSoftDisconnectPin = .init(
+                        localPort: localPort,
+                        transportFamily: display?.transportFamily ?? controller.autoSoftDisconnectPin?.transportFamily,
+                        isConfirmedDpDownstream: display?.isConfirmedDpDownstream ?? controller.autoSoftDisconnectPin?.isConfirmedDpDownstream ?? false
+                    )
+                    controller.reconcilePortHost()
+                }
+                let monitorName = controller.map { resolvedMonitorName(for: $0) } ?? monitorId.uuidString
+                AppLogger.shared.info(
+                    "异机分屏自动软断开拓扑: [\(monitorName)] displayId=\(displayId) localPort=\(localPort) -> remoteSource=\(remoteSource)",
+                    category: .displayPower
+                )
+
+            case .reconnect(let monitorId, let displayId, let reason):
+                let controller = controllers.first(where: { $0.id == monitorId })
+                if let controller {
+                    controller.autoSoftDisconnectPin = nil
+                    controller.reconcilePortHost()
+                }
+                let monitorName = controller.map { resolvedMonitorName(for: $0) } ?? monitorId.uuidString
+                AppLogger.shared.info(
+                    "异机分屏自动重连恢复拓扑: [\(monitorName)] displayId=\(displayId) reason=\(reason)",
+                    category: .displayPower
+                )
+            }
+        }
+
+        reloadSystemDisplaysSnapshot()
+        objectWillChange.send()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.refreshSystemDisplays()
+        }
+    }
+
+    private func reconnectAutoDisconnectedDisplaysForTopologyRebuild() {
+        offHostDisconnectWakeupWorkItem?.cancel()
+        offHostDisconnectWakeupWorkItem = nil
+        var nextState = offHostDisconnectState
+        let actions = OffHostDisconnectPolicy.reconnectAllForTopologyRebuild(
+            currentDisplays: systemDisplays,
+            state: &nextState,
+            performSetDisplayEnabled: { [displayManager] displayId, enabled, currentDisplays in
+                displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: currentDisplays)
+            }
+        )
+        offHostDisconnectState = nextState
+        guard !actions.isEmpty else { return }
+        for action in actions {
+            if case .reconnect(let monitorId, let displayId, _) = action {
+                if let controller = controllers.first(where: { $0.id == monitorId }) {
+                    controller.autoSoftDisconnectPin = nil
+                }
+                AppLogger.shared.info("手动拓扑重建前恢复异机自动软断开屏幕: displayId=\(displayId)", category: .topology)
+            }
+        }
+        reloadSystemDisplaysSnapshot()
+    }
+
     /// 退出前恢复所有由本应用关闭的屏幕与纯黑传输曲线（同步执行）
     func restoreSystemDisplaysBeforeExit() {
         AppLogger.shared.info("退出前恢复软关闭屏幕与纯黑传输曲线", category: .displayPower)
+        offHostDisconnectWakeupWorkItem?.cancel()
+        offHostDisconnectWakeupWorkItem = nil
+        for controller in controllers {
+            controller.autoSoftDisconnectPin = nil
+        }
         DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: true)
         releasePortHostsBeforeExit()
@@ -787,6 +956,15 @@ final class AppState: ObservableObject {
     func enableAllSystemDisplays() {
         displayPowerError = nil
         AppLogger.shared.info("用户触发一键恢复全部已关闭屏幕", category: .displayPower)
+        for controller in controllers where offHostDisconnectState.isAutoDisconnected(controller.id) {
+            offHostDisconnectState.noteUserManualEnable(
+                monitorId: controller.id,
+                effectiveSource: controller.switchingTargetSource ?? controller.currentSource,
+                effectiveLocalPort: controller.effectiveLocalPort
+            )
+            controller.autoSoftDisconnectPin = nil
+            controller.reconcilePortHost()
+        }
         let snapshot = systemDisplays
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -864,6 +1042,7 @@ final class AppState: ObservableObject {
         topologyResetTask = nil
         topologyRebuildGeneration &+= 1
         let generation = topologyRebuildGeneration
+        reconnectAutoDisconnectedDisplaysForTopologyRebuild()
         isPreparingTopologyRebuild = true
         AppLogger.shared.info("手动触发显示拓扑重建（已配置显示器: \(controllers.count)）", category: .topology)
 
@@ -1128,6 +1307,9 @@ final class AppState: ObservableObject {
         let controller = MonitorController(profile: profile, bleManager: bleManager)
         controller.onStateChange = { [weak self] in
             self?.objectWillChange.send()
+        }
+        controller.onOwnershipStateChange = { [weak self] in
+            self?.evaluateOffHostDisconnect()
         }
         // 只信任"当前真实映射"：陈旧的 profile.linkedDisplayId（如已指向普通 2K 屏）绝不用于亮度键 / 软熄屏 / HUD 路由
         controller.resolveLinkedDisplayId = { [weak self, weak controller] in
@@ -1728,6 +1910,7 @@ final class AppState: ObservableObject {
             "macOS: \(osVersion)",
             "Architecture: \(arch)",
             "Debug Logging: \(debugLoggingEnabled ? "enabled" : "disabled")",
+            "Off-Host Auto-Disconnect: \(offHostAutoDisconnectEnabled ? "enabled" : "disabled") (activeAutoDisconnected=\(offHostDisconnectState.autoDisconnectedMonitorIds.count))",
             "Permissions: accessibility=\(permissionSnapshot.accessibility) (mediaTapActive=\(volumeTapActive)), bluetooth=\(blePermLabel), localNetwork=\(localNetLabel)",
             "Display Snapshot: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
             "Configured Monitors: \(controllers.count)",
@@ -2111,6 +2294,7 @@ final class AppState: ObservableObject {
         }
         if changed {
             persistMonitors()
+            evaluateOffHostDisconnect()
             objectWillChange.send()
         }
         return changed
@@ -2136,6 +2320,7 @@ final class AppState: ObservableObject {
         }
         if changed {
             persistMonitors()
+            evaluateOffHostDisconnect()
             objectWillChange.send()
         }
     }
@@ -2161,6 +2346,7 @@ final class AppState: ObservableObject {
             controller.updateProfile(updated)
         }
         persistMonitors()
+        evaluateOffHostDisconnect()
         objectWillChange.send()
 
         let overlayItems: [SwapBindingOverlayItem] = swapped.compactMap { monitorId, displayId in

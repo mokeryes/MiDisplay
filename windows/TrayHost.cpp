@@ -2,9 +2,11 @@
 
 #include "AppState.h"
 #include "Config.h"
+#include "Crash.h"
 #include "Device.h"
 #include "GlobalHotkeys.h"
 #include "Log.h"
+#include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
 #include "VolumeKeys.h"
@@ -21,7 +23,17 @@ namespace
     constexpr UINT_PTR UiExitTimer = 4;
     constexpr UINT_PTR CursorGateTimer = 5;
     constexpr UINT_PTR DisplayChangeTimer = 6;
+    constexpr UINT_PTR OffHostDisconnectTimer = 7;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
+
+    // 崩溃紧急拓扑恢复（仅托盘主进程注册：零堆内存分配、零互斥锁，仅当存在软断开屏幕时回滚至系统持久 CCD 数据库）
+    void EmergencyRestoreDisplaysOnCrash() noexcept
+    {
+        if (SystemDisplay::CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic())
+        {
+            ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        }
+    }
     // UI 进程至少稳定运行这么久后意外退出，才会被后台自动重新预拉起（避免崩溃循环）
     constexpr ULONGLONG UiResidentMinUptimeMs = 5000;
 
@@ -81,6 +93,18 @@ namespace
             state = std::make_shared<AppState>([queue = callbacks](auto callback) { queue->Post(std::move(callback)); });
             state->AddChangeHandler([this] { Changed(); });
             state->OnHudFeedback = [this] { Show(View::Hud); };
+            state->OnScheduleOffHostTimer = [this](std::optional<uint32_t> delayMs) {
+                if (!tray.Window()) return;
+                if (delayMs.has_value())
+                {
+                    UINT elapse = std::max<UINT>(15u, static_cast<UINT>(std::min<uint32_t>(*delayMs, 60000u)));
+                    SetTimer(tray.Window(), OffHostDisconnectTimer, elapse, nullptr);
+                }
+                else
+                {
+                    KillTimer(tray.Window(), OffHostDisconnectTimer);
+                }
+            };
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
             // 全新安装默认接管音量键；老用户显式关闭（写过 0）则尊重
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
@@ -195,6 +219,15 @@ namespace
                 host.Changed();
                 return 0;
             }
+            if (msg == WM_TIMER && w == OffHostDisconnectTimer)
+            {
+                KillTimer(hwnd, OffHostDisconnectTimer);
+                if (host.state)
+                {
+                    host.state->TickOffHostDisconnect();
+                }
+                return 0;
+            }
             if (msg == WM_TIMER && w == CursorGateTimer)
             {
                 host.keys.SetCapture(host.capture && host.state->CanCaptureVolumeKeysForTarget());
@@ -293,6 +326,7 @@ namespace
                 keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
+            case Command::ReloadOffHostAutoDisconnect: state->ReloadOffHostAutoDisconnectSetting(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -498,6 +532,7 @@ int RunTray()
         CloseHandle(instance);
         return window ? 0 : 1;
     }
+    Crash::SetEmergencyCleanup(&EmergencyRestoreDisplaysOnCrash);
     int result = TrayHost().Run();
     CloseHandle(instance);
     return result;

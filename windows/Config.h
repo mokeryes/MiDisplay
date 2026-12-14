@@ -99,6 +99,10 @@ namespace Config
     bool DebugLoggingEnabled();
     bool SetDebugLoggingEnabled(bool enabled);
 
+    // 异机分屏自动软断开拓扑开关（注册表 OffHostAutoDisconnectEnabled REG_DWORD，缺省 true）
+    bool OffHostAutoDisconnectEnabled();
+    bool SetOffHostAutoDisconnectEnabled(bool enabled);
+
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
 }

@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace SystemDisplay
@@ -61,6 +63,384 @@ namespace SystemDisplay
             default:
                 return DisplayTransportFamily::Unknown;
             }
+        }
+
+        bool SameLuid(LUID const& a, LUID const& b) noexcept
+        {
+            return a.HighPart == b.HighPart && a.LowPart == b.LowPart;
+        }
+
+        std::wstring NormalizeDevicePathKey(std::wstring_view raw)
+        {
+            auto trimmed = Detail::TrimWide(raw);
+            std::wstring out;
+            out.reserve(trimmed.size());
+            for (wchar_t ch : trimmed)
+            {
+                out.push_back(Detail::ToAsciiUpper(ch));
+            }
+            return out;
+        }
+
+        std::optional<UINT32> GetPathSourceModeIdx(DISPLAYCONFIG_PATH_INFO const& path, size_t modeCount) noexcept
+        {
+#ifdef DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE
+            if ((path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0)
+            {
+                UINT32 idx = path.sourceInfo.sourceModeInfoIdx;
+                return (idx != 0xFFFFu && idx < modeCount) ? std::optional<UINT32>(idx) : std::nullopt;
+            }
+#endif
+            UINT32 idx = path.sourceInfo.modeInfoIdx;
+            return (idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && idx < modeCount)
+                ? std::optional<UINT32>(idx)
+                : std::nullopt;
+        }
+
+        std::optional<UINT32> GetPathTargetModeIdx(DISPLAYCONFIG_PATH_INFO const& path, size_t modeCount) noexcept
+        {
+#ifdef DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE
+            if ((path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0)
+            {
+                UINT32 idx = path.targetInfo.targetModeInfoIdx;
+                return (idx != 0xFFFFu && idx < modeCount) ? std::optional<UINT32>(idx) : std::nullopt;
+            }
+#endif
+            UINT32 idx = path.targetInfo.modeInfoIdx;
+            return (idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && idx < modeCount)
+                ? std::optional<UINT32>(idx)
+                : std::nullopt;
+        }
+
+        std::optional<UINT32> GetPathDesktopModeIdx(DISPLAYCONFIG_PATH_INFO const& path, size_t modeCount) noexcept
+        {
+#ifdef DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE
+            if ((path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0)
+            {
+                UINT32 idx = path.targetInfo.desktopModeInfoIdx;
+                return (idx != 0xFFFFu && idx < modeCount) ? std::optional<UINT32>(idx) : std::nullopt;
+            }
+#else
+            (void)path;
+            (void)modeCount;
+#endif
+            return std::nullopt;
+        }
+
+        void SetPathSourceModeIdx(DISPLAYCONFIG_PATH_INFO& path, std::optional<UINT32> idx) noexcept
+        {
+#ifdef DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE
+            if ((path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0)
+            {
+                if (idx.has_value())
+                {
+                    path.sourceInfo.sourceModeInfoIdx = (*idx & 0xFFFFu);
+                }
+                else
+                {
+                    path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                }
+                return;
+            }
+#endif
+            path.sourceInfo.modeInfoIdx = idx.value_or(DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+        }
+
+        void SetPathTargetModeIdx(
+            DISPLAYCONFIG_PATH_INFO& path,
+            std::optional<UINT32> tgtIdx,
+            std::optional<UINT32> deskIdx) noexcept
+        {
+#ifdef DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE
+            if ((path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0)
+            {
+                path.targetInfo.targetModeInfoIdx = tgtIdx.has_value() ? (*tgtIdx & 0xFFFFu) : 0xFFFFu;
+                path.targetInfo.desktopModeInfoIdx = deskIdx.has_value() ? (*deskIdx & 0xFFFFu) : 0xFFFFu;
+                return;
+            }
+#else
+            (void)deskIdx;
+#endif
+            path.targetInfo.modeInfoIdx = tgtIdx.value_or(DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+        }
+
+        bool QueryCcdPathsAndModes(
+            UINT32 queryFlags,
+            std::vector<DISPLAYCONFIG_PATH_INFO>& outPaths,
+            std::vector<DISPLAYCONFIG_MODE_INFO>& outModes)
+        {
+            outPaths.clear();
+            outModes.clear();
+
+            LONG status = ERROR_SUCCESS;
+            for (int attempt = 0; attempt < 4; ++attempt)
+            {
+                UINT32 pathCount = 0;
+                UINT32 modeCount = 0;
+                status = ::GetDisplayConfigBufferSizes(queryFlags, &pathCount, &modeCount);
+                if (status != ERROR_SUCCESS || pathCount == 0)
+                {
+                    outPaths.clear();
+                    outModes.clear();
+                    return false;
+                }
+                outPaths.resize(pathCount);
+                outModes.resize(modeCount);
+                status = ::QueryDisplayConfig(
+                    queryFlags,
+                    &pathCount,
+                    outPaths.data(),
+                    &modeCount,
+                    outModes.empty() ? nullptr : outModes.data(),
+                    nullptr);
+                if (status == ERROR_SUCCESS)
+                {
+                    outPaths.resize(pathCount);
+                    outModes.resize(modeCount);
+                    return !outPaths.empty();
+                }
+                if (status != ERROR_INSUFFICIENT_BUFFER)
+                {
+                    outPaths.clear();
+                    outModes.clear();
+                    return false;
+                }
+            }
+            outPaths.clear();
+            outModes.clear();
+            return false;
+        }
+
+        std::wstring ResolvePathMonitorKey(DISPLAYCONFIG_PATH_INFO const& path)
+        {
+            DISPLAYCONFIG_TARGET_DEVICE_NAME targetName{};
+            targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            targetName.header.size = sizeof(targetName);
+            targetName.header.adapterId = path.targetInfo.adapterId;
+            targetName.header.id = path.targetInfo.id;
+            if (::DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS
+                && targetName.monitorDevicePath[0] != L'\0')
+            {
+                return std::wstring(targetName.monitorDevicePath);
+            }
+
+            if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0)
+            {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+                sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                sourceName.header.size = sizeof(sourceName);
+                sourceName.header.adapterId = path.sourceInfo.adapterId;
+                sourceName.header.id = path.sourceInfo.id;
+                if (::DisplayConfigGetDeviceInfo(&sourceName.header) == ERROR_SUCCESS
+                    && sourceName.viewGdiDeviceName[0] != L'\0')
+                {
+                    return std::wstring(sourceName.viewGdiDeviceName);
+                }
+            }
+            return {};
+        }
+
+        // 严禁包含 SDC_SAVE_TO_DATABASE：确保会话软断开完全临时化，不污染 Windows 持久多屏拓扑数据库
+        bool ApplySuppliedDisplayConfig(
+            std::vector<DISPLAYCONFIG_PATH_INFO> const& paths,
+            std::vector<DISPLAYCONFIG_MODE_INFO> const& modes,
+            bool tryExactFirst = true)
+        {
+            if (paths.empty()) return false;
+
+            if (tryExactFirst)
+            {
+                auto pathsCopy = paths;
+                auto modesCopy = modes;
+                LONG exactStatus = ::SetDisplayConfig(
+                    static_cast<UINT32>(pathsCopy.size()),
+                    pathsCopy.data(),
+                    static_cast<UINT32>(modesCopy.size()),
+                    modesCopy.empty() ? nullptr : modesCopy.data(),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+                if (exactStatus == ERROR_SUCCESS)
+                {
+                    return true;
+                }
+            }
+
+            auto pathsCopy = paths;
+            auto modesCopy = modes;
+            LONG flexStatus = ::SetDisplayConfig(
+                static_cast<UINT32>(pathsCopy.size()),
+                pathsCopy.data(),
+                static_cast<UINT32>(modesCopy.size()),
+                modesCopy.empty() ? nullptr : modesCopy.data(),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            return flexStatus == ERROR_SUCCESS;
+        }
+
+        // 确保活跃路径中始终存在 (0, 0) 主屏原点（若原主屏被临时软断开，将剩余屏幕整体平移至以首块剩余屏为 (0, 0)）
+        void EnsurePrimaryZeroOrigin(
+            std::vector<DISPLAYCONFIG_PATH_INFO> const& activePaths,
+            std::vector<DISPLAYCONFIG_MODE_INFO>& modes) noexcept
+        {
+            std::vector<UINT32> activeSourceModeIndices;
+            activeSourceModeIndices.reserve(activePaths.size());
+            bool hasZeroOrigin = false;
+
+            for (auto const& path : activePaths)
+            {
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                auto srcIdx = GetPathSourceModeIdx(path, modes.size());
+                if (!srcIdx.has_value()) continue;
+                auto const& mode = modes[*srcIdx];
+                if (mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+
+                if (std::find(activeSourceModeIndices.begin(), activeSourceModeIndices.end(), *srcIdx)
+                    == activeSourceModeIndices.end())
+                {
+                    activeSourceModeIndices.push_back(*srcIdx);
+                }
+                if (mode.sourceMode.position.x == 0 && mode.sourceMode.position.y == 0)
+                {
+                    hasZeroOrigin = true;
+                }
+            }
+
+            if (hasZeroOrigin || activeSourceModeIndices.empty())
+            {
+                return;
+            }
+
+            LONG const ox = modes[activeSourceModeIndices.front()].sourceMode.position.x;
+            LONG const oy = modes[activeSourceModeIndices.front()].sourceMode.position.y;
+            for (UINT32 idx : activeSourceModeIndices)
+            {
+                modes[idx].sourceMode.position.x -= ox;
+                modes[idx].sourceMode.position.y -= oy;
+            }
+        }
+
+        bool BuildFilteredActiveConfig(
+            std::vector<DISPLAYCONFIG_PATH_INFO> const& srcPaths,
+            std::vector<DISPLAYCONFIG_MODE_INFO> const& srcModes,
+            std::unordered_set<std::wstring> const& excludedNormKeys,
+            std::vector<DISPLAYCONFIG_PATH_INFO>& outPaths,
+            std::vector<DISPLAYCONFIG_MODE_INFO>& outModes,
+            size_t* outRemainingUniqueMonitors = nullptr)
+        {
+            outPaths.clear();
+            outModes.clear();
+
+            std::unordered_set<std::wstring> remainingMonitors;
+            std::unordered_map<UINT32, UINT32> remappedModes;
+
+            auto remapMode = [&](std::optional<UINT32> oldIdx) -> std::optional<UINT32> {
+                if (!oldIdx.has_value() || *oldIdx >= srcModes.size()) return std::nullopt;
+                auto it = remappedModes.find(*oldIdx);
+                if (it != remappedModes.end()) return it->second;
+                UINT32 newIdx = static_cast<UINT32>(outModes.size());
+                outModes.push_back(srcModes[*oldIdx]);
+                remappedModes.emplace(*oldIdx, newIdx);
+                return newIdx;
+            };
+
+            for (auto const& path : srcPaths)
+            {
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                std::wstring normKey = NormalizeDevicePathKey(ResolvePathMonitorKey(path));
+                if (!normKey.empty() && excludedNormKeys.contains(normKey))
+                {
+                    continue;
+                }
+
+                if (!normKey.empty())
+                {
+                    remainingMonitors.insert(normKey);
+                }
+
+                DISPLAYCONFIG_PATH_INFO copy = path;
+                auto newSrcIdx = remapMode(GetPathSourceModeIdx(path, srcModes.size()));
+                auto newTgtIdx = remapMode(GetPathTargetModeIdx(path, srcModes.size()));
+                auto newDeskIdx = remapMode(GetPathDesktopModeIdx(path, srcModes.size()));
+                SetPathSourceModeIdx(copy, newSrcIdx);
+                SetPathTargetModeIdx(copy, newTgtIdx, newDeskIdx);
+                outPaths.push_back(copy);
+            }
+
+            if (outRemainingUniqueMonitors)
+            {
+                *outRemainingUniqueMonitors = remainingMonitors.size();
+            }
+            if (remainingMonitors.empty() || outPaths.empty())
+            {
+                outPaths.clear();
+                outModes.clear();
+                return false;
+            }
+
+            EnsurePrimaryZeroOrigin(outPaths, outModes);
+            return true;
+        }
+
+        struct SavedTargetTopology
+        {
+            std::wstring originalStableKey;
+            DISPLAYCONFIG_PATH_INFO savedPath{};
+            bool hasSourceMode{ false };
+            DISPLAYCONFIG_MODE_INFO sourceMode{};
+            bool hasTargetMode{ false };
+            DISPLAYCONFIG_MODE_INFO targetMode{};
+            bool hasDesktopMode{ false };
+            DISPLAYCONFIG_MODE_INFO desktopMode{};
+        };
+
+        std::mutex g_ccdMutex;
+        std::atomic<bool> g_hasSoftDisconnectedDisplays{ false };
+        std::vector<DISPLAYCONFIG_PATH_INFO> g_baselineActivePaths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> g_baselineActiveModes;
+        std::unordered_map<std::wstring, SavedTargetTopology> g_disconnectedTargets;
+
+        bool IsTargetPhysicallyAvailableUnlocked(std::wstring const& normTargetKey)
+        {
+            if (normTargetKey.empty()) return false;
+
+            std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
+            if (!QueryCcdPathsAndModes(QDC_ALL_PATHS, allPaths, allModes))
+            {
+                return false;
+            }
+
+            for (auto const& path : allPaths)
+            {
+                if (path.targetInfo.targetAvailable == FALSE) continue;
+                std::wstring pathKey = NormalizeDevicePathKey(ResolvePathMonitorKey(path));
+                if (!pathKey.empty() && pathKey == normTargetKey)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool IsTargetCurrentlyActiveUnlocked(std::wstring const& normTargetKey)
+        {
+            if (normTargetKey.empty()) return false;
+
+            std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
+            if (!QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, activePaths, activeModes))
+            {
+                return false;
+            }
+
+            for (auto const& path : activePaths)
+            {
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                std::wstring pathKey = NormalizeDevicePathKey(ResolvePathMonitorKey(path));
+                if (!pathKey.empty() && pathKey == normTargetKey)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         int RotationFromCcd(DISPLAYCONFIG_ROTATION rot) noexcept
@@ -162,10 +542,9 @@ namespace SystemDisplay
                     }
                 }
 
-                if (path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                    && path.sourceInfo.modeInfoIdx < modes.size())
+                if (auto srcIdx = GetPathSourceModeIdx(path, modes.size()))
                 {
-                    auto const& mode = modes[path.sourceInfo.modeInfoIdx];
+                    auto const& mode = modes[*srcIdx];
                     if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
                     {
                         meta.sourceWidth = static_cast<int>(mode.sourceMode.width);
@@ -457,6 +836,431 @@ namespace SystemDisplay
         std::lock_guard<std::mutex> lock(g_gammaMutex);
         return g_savedRamps.find(gdiDeviceName) != g_savedRamps.end();
     }
+
+    CcdSoftDisconnectManager& CcdSoftDisconnectManager::Instance() noexcept
+    {
+        static CcdSoftDisconnectManager instance;
+        return instance;
+    }
+
+    bool CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic() noexcept
+    {
+        return g_hasSoftDisconnectedDisplays.load(std::memory_order_acquire);
+    }
+
+    CcdSoftDisconnectManager::~CcdSoftDisconnectManager()
+    {
+        RestoreAll();
+    }
+
+    bool CcdSoftDisconnectManager::IsTargetPhysicallyAvailable(std::wstring const& stableKey) const
+    {
+        std::wstring normKey = NormalizeDevicePathKey(stableKey);
+        if (normKey.empty()) return false;
+        return IsTargetPhysicallyAvailableUnlocked(normKey);
+    }
+
+    bool CcdSoftDisconnectManager::IsSoftDisconnected(std::wstring const& stableKey) const
+    {
+        std::wstring normKey = NormalizeDevicePathKey(stableKey);
+        if (normKey.empty()) return false;
+        std::lock_guard<std::mutex> lock(g_ccdMutex);
+        return g_disconnectedTargets.contains(normKey);
+    }
+
+    bool CcdSoftDisconnectManager::SoftDisconnect(std::wstring const& stableKey)
+    {
+        std::wstring const normTargetKey = NormalizeDevicePathKey(stableKey);
+        if (normTargetKey.empty()) return false;
+
+        std::lock_guard<std::mutex> lock(g_ccdMutex);
+        if (g_disconnectedTargets.contains(normTargetKey))
+        {
+            return !IsTargetCurrentlyActiveUnlocked(normTargetKey);
+        }
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
+        if (!QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, activePaths, activeModes))
+        {
+            return false;
+        }
+
+        // 查找目标显示器的活跃路径，同时统计排除该目标后剩余的唯一活跃物理屏数量（< 1 严禁断开！）
+        std::optional<size_t> matchedPathIndex;
+        std::unordered_set<std::wstring> remainingUniqueMonitors;
+        for (size_t i = 0; i < activePaths.size(); ++i)
+        {
+            auto const& path = activePaths[i];
+            if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+            std::wstring normKey = NormalizeDevicePathKey(ResolvePathMonitorKey(path));
+            if (normKey == normTargetKey)
+            {
+                if (!matchedPathIndex.has_value())
+                {
+                    matchedPathIndex = i;
+                }
+            }
+            else if (!normKey.empty())
+            {
+                remainingUniqueMonitors.insert(normKey);
+            }
+        }
+
+        if (!matchedPathIndex.has_value() || remainingUniqueMonitors.size() < 1)
+        {
+            return false;
+        }
+
+        // 保存断开该显示器前的拓扑快照（含横竖屏 rotation、刷新率及 Win10/11 VirtualMode 联合体索引指向的 Mode 结构）
+        auto const& targetPath = activePaths[*matchedPathIndex];
+        SavedTargetTopology saved;
+        saved.originalStableKey = stableKey;
+        saved.savedPath = targetPath;
+        if (auto srcIdx = GetPathSourceModeIdx(targetPath, activeModes.size()))
+        {
+            saved.hasSourceMode = true;
+            saved.sourceMode = activeModes[*srcIdx];
+        }
+        if (auto tgtIdx = GetPathTargetModeIdx(targetPath, activeModes.size()))
+        {
+            saved.hasTargetMode = true;
+            saved.targetMode = activeModes[*tgtIdx];
+        }
+        if (auto deskIdx = GetPathDesktopModeIdx(targetPath, activeModes.size()))
+        {
+            saved.hasDesktopMode = true;
+            saved.desktopMode = activeModes[*deskIdx];
+        }
+
+        std::unordered_set<std::wstring> excludedKeys{ normTargetKey };
+        std::vector<DISPLAYCONFIG_PATH_INFO> nextPaths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> nextModes;
+        size_t remainingCount = 0;
+        if (!BuildFilteredActiveConfig(activePaths, activeModes, excludedKeys, nextPaths, nextModes, &remainingCount)
+            || remainingCount < 1)
+        {
+            return false;
+        }
+
+        bool applied = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/true);
+        if (!applied)
+        {
+            // 驱动兼容兜底：基于 QDC_ALL_PATHS 显式清除目标路径 DISPLAYCONFIG_PATH_ACTIVE 与模式索引
+            std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
+            if (QueryCcdPathsAndModes(QDC_ALL_PATHS, allPaths, allModes))
+            {
+                for (auto& path : allPaths)
+                {
+                    if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                    if (NormalizeDevicePathKey(ResolvePathMonitorKey(path)) == normTargetKey)
+                    {
+                        path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+                        SetPathSourceModeIdx(path, std::nullopt);
+                        SetPathTargetModeIdx(path, std::nullopt, std::nullopt);
+                    }
+                }
+                EnsurePrimaryZeroOrigin(allPaths, allModes);
+                applied = ApplySuppliedDisplayConfig(allPaths, allModes, /*tryExactFirst=*/false);
+            }
+        }
+
+        if (!applied)
+        {
+            return false;
+        }
+
+        if (g_disconnectedTargets.empty())
+        {
+            g_baselineActivePaths = std::move(activePaths);
+            g_baselineActiveModes = std::move(activeModes);
+        }
+        g_disconnectedTargets[normTargetKey] = std::move(saved);
+        g_hasSoftDisconnectedDisplays.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool CcdSoftDisconnectManager::SoftReconnect(std::wstring const& stableKey)
+    {
+        std::wstring const normTargetKey = NormalizeDevicePathKey(stableKey);
+        if (normTargetKey.empty()) return false;
+
+        std::lock_guard<std::mutex> lock(g_ccdMutex);
+        auto it = g_disconnectedTargets.find(normTargetKey);
+        if (it == g_disconnectedTargets.end())
+        {
+            return true;
+        }
+
+        // 若外部（例如系统显示设置 / Win+P）已提前重新点亮该屏幕，直接同步清理内部账本即可
+        if (IsTargetCurrentlyActiveUnlocked(normTargetKey))
+        {
+            g_disconnectedTargets.erase(it);
+            if (g_disconnectedTargets.empty())
+            {
+                g_baselineActivePaths.clear();
+                g_baselineActiveModes.clear();
+                g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
+            }
+            return true;
+        }
+
+        // 检查物理 HPD 是否已就绪（切源握手脉冲低电平期间返回 false，由上层 +600/+1400/+2600ms 非阻塞重试）
+        if (!IsTargetPhysicallyAvailableUnlocked(normTargetKey))
+        {
+            return false;
+        }
+
+        // 情形 1：当前仅这一台屏幕处于软断开态（重连后 0 台软断开）-> 优先还原完整基线快照，回退未受污染的系统 CCD 数据库
+        if (g_disconnectedTargets.size() == 1)
+        {
+            bool restored = false;
+            if (!g_baselineActivePaths.empty())
+            {
+                restored = ApplySuppliedDisplayConfig(g_baselineActivePaths, g_baselineActiveModes, /*tryExactFirst=*/true);
+            }
+            if (!restored)
+            {
+                restored = (::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT) == ERROR_SUCCESS);
+            }
+            if (!restored)
+            {
+                restored = (::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND) == ERROR_SUCCESS);
+            }
+            if (!restored)
+            {
+                return false;
+            }
+
+            g_disconnectedTargets.clear();
+            g_baselineActivePaths.clear();
+            g_baselineActiveModes.clear();
+            g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
+            return true;
+        }
+
+        // 情形 2：3+ 屏场景下仍有其他显示器保持软断开 -> 仅精确激活目标屏幕，绝不误唤醒仍处于异机的其他软断开屏
+        bool restored = false;
+        {
+            std::unordered_set<std::wstring> remainingExcluded;
+            for (auto const& [k, _] : g_disconnectedTargets)
+            {
+                if (k != normTargetKey) remainingExcluded.insert(k);
+            }
+            std::vector<DISPLAYCONFIG_PATH_INFO> filteredPaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> filteredModes;
+            if (!g_baselineActivePaths.empty()
+                && BuildFilteredActiveConfig(g_baselineActivePaths, g_baselineActiveModes, remainingExcluded, filteredPaths, filteredModes))
+            {
+                bool containsTarget = false;
+                for (auto const& p : filteredPaths)
+                {
+                    if (NormalizeDevicePathKey(ResolvePathMonitorKey(p)) == normTargetKey)
+                    {
+                        containsTarget = true;
+                        break;
+                    }
+                }
+                if (containsTarget)
+                {
+                    restored = ApplySuppliedDisplayConfig(filteredPaths, filteredModes, /*tryExactFirst=*/true);
+                }
+            }
+        }
+
+        if (!restored)
+        {
+            SavedTargetTopology const& saved = it->second;
+            std::vector<DISPLAYCONFIG_PATH_INFO> curActivePaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> curActiveModes;
+            std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
+            if (QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, curActivePaths, curActiveModes)
+                && QueryCcdPathsAndModes(QDC_ALL_PATHS, allPaths, allModes))
+            {
+                auto isSourceUsed = [&](LUID const& adapterId, UINT32 sourceId) {
+                    for (auto const& ap : curActivePaths)
+                    {
+                        if ((ap.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                        if (SameLuid(ap.sourceInfo.adapterId, adapterId) && ap.sourceInfo.id == sourceId)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                bool hasZeroOrigin = false;
+                LONG maxActiveRight = 0;
+                for (auto const& ap : curActivePaths)
+                {
+                    if (auto sIdx = GetPathSourceModeIdx(ap, curActiveModes.size()))
+                    {
+                        auto const& sm = curActiveModes[*sIdx];
+                        if (sm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                        {
+                            if (sm.sourceMode.position.x == 0 && sm.sourceMode.position.y == 0)
+                            {
+                                hasZeroOrigin = true;
+                            }
+                            LONG rightEdge = sm.sourceMode.position.x + static_cast<LONG>(sm.sourceMode.width);
+                            maxActiveRight = std::max(maxActiveRight, rightEdge);
+                        }
+                    }
+                }
+
+                DISPLAYCONFIG_PATH_INFO const* preferredCandidate = nullptr;
+                DISPLAYCONFIG_PATH_INFO const* fallbackCandidate = nullptr;
+                for (auto const& candidate : allPaths)
+                {
+                    if ((candidate.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0) continue;
+                    if (candidate.targetInfo.targetAvailable == FALSE) continue;
+                    if (NormalizeDevicePathKey(ResolvePathMonitorKey(candidate)) != normTargetKey) continue;
+                    if (isSourceUsed(candidate.sourceInfo.adapterId, candidate.sourceInfo.id)) continue;
+
+                    if (SameLuid(candidate.sourceInfo.adapterId, saved.savedPath.sourceInfo.adapterId)
+                        && candidate.sourceInfo.id == saved.savedPath.sourceInfo.id)
+                    {
+                        preferredCandidate = &candidate;
+                        break;
+                    }
+                    if (!fallbackCandidate)
+                    {
+                        fallbackCandidate = &candidate;
+                    }
+                }
+
+                DISPLAYCONFIG_PATH_INFO const* chosen = preferredCandidate ? preferredCandidate : fallbackCandidate;
+                if (chosen)
+                {
+                    // 2a. 拼接完整保存的 sourceMode / targetMode / desktopMode 与旋转方向
+                    {
+                        auto nextPaths = curActivePaths;
+                        auto nextModes = curActiveModes;
+                        DISPLAYCONFIG_PATH_INFO newPath = *chosen;
+                        newPath.flags = (saved.savedPath.flags | DISPLAYCONFIG_PATH_ACTIVE);
+                        newPath.targetInfo.rotation = saved.savedPath.targetInfo.rotation;
+                        newPath.targetInfo.scaling = saved.savedPath.targetInfo.scaling;
+                        newPath.targetInfo.refreshRate = saved.savedPath.targetInfo.refreshRate;
+                        newPath.targetInfo.scanLineOrdering = saved.savedPath.targetInfo.scanLineOrdering;
+
+                        std::optional<UINT32> newSrcIdx;
+                        if (saved.hasSourceMode)
+                        {
+                            DISPLAYCONFIG_MODE_INFO sm = saved.sourceMode;
+                            sm.id = newPath.sourceInfo.id;
+                            sm.adapterId = newPath.sourceInfo.adapterId;
+                            if (hasZeroOrigin && sm.sourceMode.position.x == 0 && sm.sourceMode.position.y == 0)
+                            {
+                                sm.sourceMode.position.x = (maxActiveRight > 0) ? maxActiveRight : 1920;
+                            }
+                            newSrcIdx = static_cast<UINT32>(nextModes.size());
+                            nextModes.push_back(sm);
+                        }
+                        std::optional<UINT32> newTgtIdx;
+                        if (saved.hasTargetMode)
+                        {
+                            DISPLAYCONFIG_MODE_INFO tm = saved.targetMode;
+                            tm.id = newPath.targetInfo.id;
+                            tm.adapterId = newPath.targetInfo.adapterId;
+                            newTgtIdx = static_cast<UINT32>(nextModes.size());
+                            nextModes.push_back(tm);
+                        }
+                        std::optional<UINT32> newDeskIdx;
+                        if (saved.hasDesktopMode)
+                        {
+                            DISPLAYCONFIG_MODE_INFO dm = saved.desktopMode;
+                            dm.id = newPath.targetInfo.id;
+                            dm.adapterId = newPath.targetInfo.adapterId;
+                            newDeskIdx = static_cast<UINT32>(nextModes.size());
+                            nextModes.push_back(dm);
+                        }
+
+                        SetPathSourceModeIdx(newPath, newSrcIdx);
+                        SetPathTargetModeIdx(newPath, newTgtIdx, newDeskIdx);
+                        nextPaths.push_back(newPath);
+                        restored = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/false);
+                    }
+
+                    // 2b. 若精确模式结构体不兼容，保留 DISPLAYCONFIG_PATH_ACTIVE + rotation 并交由 CCD 自动求解最佳模式
+                    if (!restored)
+                    {
+                        auto nextPaths = curActivePaths;
+                        auto nextModes = curActiveModes;
+                        DISPLAYCONFIG_PATH_INFO autoPath = *chosen;
+                        autoPath.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+                        autoPath.targetInfo.rotation = saved.savedPath.targetInfo.rotation;
+                        SetPathSourceModeIdx(autoPath, std::nullopt);
+                        SetPathTargetModeIdx(autoPath, std::nullopt, std::nullopt);
+                        nextPaths.push_back(autoPath);
+                        restored = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/false);
+                    }
+                }
+            }
+        }
+
+        if (!restored)
+        {
+            return false;
+        }
+
+        g_disconnectedTargets.erase(it);
+        g_hasSoftDisconnectedDisplays.store(!g_disconnectedTargets.empty(), std::memory_order_release);
+        return true;
+    }
+
+    void CcdSoftDisconnectManager::ForgetDisconnected(std::wstring const& stableKey) noexcept
+    {
+        try
+        {
+            std::wstring normKey = NormalizeDevicePathKey(stableKey);
+            if (normKey.empty()) return;
+            std::lock_guard<std::mutex> lock(g_ccdMutex);
+            g_disconnectedTargets.erase(normKey);
+            if (g_disconnectedTargets.empty())
+            {
+                g_baselineActivePaths.clear();
+                g_baselineActiveModes.clear();
+                g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void CcdSoftDisconnectManager::RestoreAll() noexcept
+    {
+        try
+        {
+            std::lock_guard<std::mutex> lock(g_ccdMutex);
+            if (g_disconnectedTargets.empty() && !g_hasSoftDisconnectedDisplays.load(std::memory_order_acquire))
+            {
+                return;
+            }
+
+            bool restored = false;
+            if (!g_baselineActivePaths.empty())
+            {
+                restored = ApplySuppliedDisplayConfig(g_baselineActivePaths, g_baselineActiveModes, /*tryExactFirst=*/true);
+            }
+            if (!restored)
+            {
+                ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+            }
+
+            g_disconnectedTargets.clear();
+            g_baselineActivePaths.clear();
+            g_baselineActiveModes.clear();
+            g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
+        }
+        catch (...)
+        {
+            ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+            g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
+        }
+    }
 } // namespace SystemDisplay
 
 #else
@@ -503,6 +1307,47 @@ namespace SystemDisplay
     bool GammaBlanker::IsBlanked(std::wstring const& /*gdiDeviceName*/) const
     {
         return false;
+    }
+
+    CcdSoftDisconnectManager& CcdSoftDisconnectManager::Instance() noexcept
+    {
+        static CcdSoftDisconnectManager instance;
+        return instance;
+    }
+
+    bool CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic() noexcept
+    {
+        return false;
+    }
+
+    CcdSoftDisconnectManager::~CcdSoftDisconnectManager() = default;
+
+    bool CcdSoftDisconnectManager::IsTargetPhysicallyAvailable(std::wstring const& /*stableKey*/) const
+    {
+        return false;
+    }
+
+    bool CcdSoftDisconnectManager::IsSoftDisconnected(std::wstring const& /*stableKey*/) const
+    {
+        return false;
+    }
+
+    bool CcdSoftDisconnectManager::SoftDisconnect(std::wstring const& /*stableKey*/)
+    {
+        return false;
+    }
+
+    bool CcdSoftDisconnectManager::SoftReconnect(std::wstring const& /*stableKey*/)
+    {
+        return false;
+    }
+
+    void CcdSoftDisconnectManager::ForgetDisconnected(std::wstring const& /*stableKey*/) noexcept
+    {
+    }
+
+    void CcdSoftDisconnectManager::RestoreAll() noexcept
+    {
     }
 } // namespace SystemDisplay
 

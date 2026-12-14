@@ -650,7 +650,7 @@ UIElement MainWindow::BuildSourceCard()
         tile.root.HorizontalAlignment(HorizontalAlignment::Stretch);
 
         Grid row;
-        row.ColumnSpacing(8.0);
+        row.ColumnSpacing(0.0);
         row.VerticalAlignment(VerticalAlignment::Center);
         row.IsHitTestVisible(false);
         AddColumn(row, GridUnitType::Auto, 0.0);
@@ -661,6 +661,7 @@ UIElement MainWindow::BuildSourceCard()
         tile.icon.FontFamily(LiquidGlass::IconFontFamily());
         tile.icon.Glyph(item.id == 30 ? L"\uE88E" : L"\uE7F4");
         tile.icon.FontSize(14.0);
+        tile.icon.Margin(Thickness{ 0.0, 0.0, 8.0, 0.0 });
         tile.icon.VerticalAlignment(VerticalAlignment::Center);
         Grid::SetColumn(tile.icon, 0);
         row.Children().Append(tile.icon);
@@ -675,10 +676,11 @@ UIElement MainWindow::BuildSourceCard()
         Grid::SetColumn(tile.label, 1);
         row.Children().Append(tile.label);
 
-        StackPanel trailing;
-        trailing.Orientation(Orientation::Horizontal);
-        trailing.Spacing(5.0);
-        trailing.VerticalAlignment(VerticalAlignment::Center);
+        tile.trailing = StackPanel();
+        tile.trailing.Orientation(Orientation::Horizontal);
+        tile.trailing.Spacing(5.0);
+        tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
+        tile.trailing.VerticalAlignment(VerticalAlignment::Center);
 
         tile.osEmblemHost = Grid();
         tile.osEmblemHost.Width(13.0);
@@ -696,7 +698,7 @@ UIElement MainWindow::BuildSourceCard()
             tile.appleLogoPath.Visibility(Visibility::Collapsed);
             tile.osEmblemHost.Children().Append(tile.appleLogoPath);
         }
-        trailing.Children().Append(tile.osEmblemHost);
+        tile.trailing.Children().Append(tile.osEmblemHost);
 
         tile.check = FontIcon();
         tile.check.FontFamily(LiquidGlass::IconFontFamily());
@@ -704,10 +706,10 @@ UIElement MainWindow::BuildSourceCard()
         tile.check.FontSize(11.5);
         tile.check.VerticalAlignment(VerticalAlignment::Center);
         tile.check.Visibility(Visibility::Collapsed);
-        trailing.Children().Append(tile.check);
+        tile.trailing.Children().Append(tile.check);
 
-        Grid::SetColumn(trailing, 2);
-        row.Children().Append(trailing);
+        Grid::SetColumn(tile.trailing, 2);
+        row.Children().Append(tile.trailing);
 
         tile.root.Child(row);
         Automation::AutomationProperties::SetName(tile.root, hstring(std::wstring(L"信号源 ") + item.name));
@@ -1932,7 +1934,7 @@ void MainWindow::UpdateSourceTiles()
         size_t count = visibleIndices.size();
         if (count == 3)
         {
-            // 3 个物理输入源（DP / HDMI 1 / HDMI 2）采用单行 3 等分列对称排布
+            // 3 个物理输入源（DP / HDMI 1 / HDMI 2）采用单行 3 等分紧凑排布（与 macOS 对齐：隐藏冗余前置显示器图标，确保 HDMI 1 完整不截断）
             AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
             AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
             AddColumn(m_sourceGrid, GridUnitType::Star, 1.0);
@@ -1943,7 +1945,14 @@ void MainWindow::UpdateSourceTiles()
                 Grid::SetRow(tile.root, 0);
                 Grid::SetColumn(tile.root, static_cast<int>(k));
                 Grid::SetColumnSpan(tile.root, 1);
-                tile.root.Padding(Thickness{ 9.0, 0.0, 9.0, 0.0 });
+                if (tile.icon) tile.icon.Visibility(Visibility::Collapsed);
+                if (tile.label) tile.label.FontSize(13.0);
+                if (tile.trailing)
+                {
+                    tile.trailing.Spacing(4.0);
+                    tile.trailing.Margin(Thickness{ 4.0, 0.0, 0.0, 0.0 });
+                }
+                tile.root.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
             }
         }
         else if (count == 1)
@@ -1954,6 +1963,13 @@ void MainWindow::UpdateSourceTiles()
             Grid::SetRow(tile.root, 0);
             Grid::SetColumn(tile.root, 0);
             Grid::SetColumnSpan(tile.root, 1);
+            if (tile.icon) tile.icon.Visibility(Visibility::Visible);
+            if (tile.label) tile.label.FontSize(13.5);
+            if (tile.trailing)
+            {
+                tile.trailing.Spacing(5.0);
+                tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
+            }
             tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
         }
         else
@@ -1972,6 +1988,13 @@ void MainWindow::UpdateSourceTiles()
                 Grid::SetRow(tile.root, static_cast<int>(k / 2));
                 Grid::SetColumn(tile.root, static_cast<int>(k % 2));
                 Grid::SetColumnSpan(tile.root, 1);
+                if (tile.icon) tile.icon.Visibility(Visibility::Visible);
+                if (tile.label) tile.label.FontSize(13.5);
+                if (tile.trailing)
+                {
+                    tile.trailing.Spacing(5.0);
+                    tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
+                }
                 tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
             }
         }

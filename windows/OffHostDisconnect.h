@@ -1,0 +1,552 @@
+#pragma once
+
+// 跨平台异机分屏自动软断开拓扑与 0ms 即时重连策略状态机。
+// 零 <windows.h> 依赖，可在 macOS (clang++ -std=c++20) 与 Windows (MSVC) 上直接编译和单元测试。
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "BleProtocol.h"
+#include "PortHostSync.h"
+#include "SystemDisplay.h"
+
+namespace OffHostDisconnect
+{
+    // 断开防抖（900ms）：防止用户在显示器 OSD 轮切端口时频繁闪烁重排 Windows DWM 桌面
+    inline constexpr uint64_t kDisconnectDebounceMs = 900;
+    // 离线安全逃生阀（15s）：已自动软断开的显示器若连续离线满 15s，自动恢复重连避免蓝牙/网络掉线困死屏幕
+    inline constexpr uint64_t kOfflineEscapeHatchMs = 15000;
+    // 物理线缆真拔线宽限期（4s）：容忍显示器切源瞬间 HPD 脉冲导致的短暂 targetAvailable=FALSE
+    inline constexpr uint64_t kUnplugGracePeriodMs = 4000;
+    // HPD 切源握手重连阶梯重试偏移（相对首次 0ms 重连触发时刻：+600ms / +1400ms / +2600ms）
+    inline constexpr std::array<uint64_t, 3> kReconnectRetryDelaysMs = { 600, 1400, 2600 };
+    // 三轮快速 HPD 重试后若显示器仍在慢速 DP Link Training，按低频兜底重试
+    inline constexpr uint64_t kPostRetrySlowIntervalMs = 2500;
+
+    namespace Detail
+    {
+        inline std::wstring NormalizeDisplayKey(std::wstring_view raw)
+        {
+            auto trimmed = SystemDisplay::Detail::TrimWide(raw);
+            std::wstring out;
+            out.reserve(trimmed.size());
+            for (wchar_t ch : trimmed)
+            {
+                out.push_back(SystemDisplay::Detail::ToAsciiUpper(ch));
+            }
+            return out;
+        }
+
+        inline bool DisplayKeysEqual(std::wstring_view a, std::wstring_view b)
+        {
+            return NormalizeDisplayKey(a) == NormalizeDisplayKey(b);
+        }
+    } // namespace Detail
+
+    enum class HostOwnership
+    {
+        Unknown = 0,
+        OnLocalHost = 1,
+        OnOtherHost = 2,
+    };
+
+    enum class ActionKind
+    {
+        Reconnect = 0,
+        Disconnect = 1,
+        DropPhysicalUnplug = 2,
+    };
+
+    enum class ReconnectReason
+    {
+        None = 0,
+        ReturnedToLocalHost = 1,
+        FeatureDisabled = 2,
+        OfflineSafetyTimeout = 3,
+    };
+
+    struct MonitorEvaluationInput
+    {
+        std::string monitorId;
+        bool isOnline{ false };
+        bool hasPhysicalDisplay{ false };
+        std::wstring physicalDisplayKey;
+        bool isAutoSoftDisconnected{ false };
+        std::wstring pinnedDisplayKey;
+        std::optional<int> lockedLocalPort;
+        std::optional<int> pinnedLocalPort;
+        std::optional<int> currentSource;
+        std::optional<int> pendingLocalSwitchTarget;
+        // 仅当 isAutoSoftDisconnected == true 时有意义（来自 CcdSoftDisconnectManager::IsTargetPhysicallyAvailable）
+        bool targetPhysicallyAvailable{ true };
+    };
+
+    struct PlannedAction
+    {
+        ActionKind kind{ ActionKind::Reconnect };
+        std::string monitorId;
+        std::wstring displayKey;
+        std::optional<int> localPort;
+        ReconnectReason reconnectReason{ ReconnectReason::None };
+
+        bool operator==(PlannedAction const& other) const = default;
+    };
+
+    // 解析本机已知的物理输入端口（lockedLocalPort 优先，已软断开期间回退 pinnedLocalPort；未知或非法端口返回 nullopt）
+    inline std::optional<int> EffectiveLocalPort(MonitorEvaluationInput const& in) noexcept
+    {
+        if (in.lockedLocalPort.has_value() && BleProtocol::IsValidSourceId(*in.lockedLocalPort))
+        {
+            return in.lockedLocalPort;
+        }
+        if (in.pinnedLocalPort.has_value() && BleProtocol::IsValidSourceId(*in.pinnedLocalPort))
+        {
+            return in.pinnedLocalPort;
+        }
+        return std::nullopt;
+    }
+
+    // 解析当前有效输入源（本机发起切源在途期间优先采用 pendingLocalSwitchTarget，实现 0ms 乐观预重连）
+    inline std::optional<int> EffectiveSource(MonitorEvaluationInput const& in) noexcept
+    {
+        return in.pendingLocalSwitchTarget.has_value() ? in.pendingLocalSwitchTarget : in.currentSource;
+    }
+
+    // 严格归属分类：仅在同时明确知晓本机端口与合法当前源时才判定 OnLocalHost / OnOtherHost，其余一律 Unknown（Fail-Open）
+    inline HostOwnership ClassifyOwnership(MonitorEvaluationInput const& in) noexcept
+    {
+        auto localPort = EffectiveLocalPort(in);
+        auto source = EffectiveSource(in);
+        if (!localPort.has_value() || !source.has_value() || !BleProtocol::IsValidSourceId(*source))
+        {
+            return HostOwnership::Unknown;
+        }
+        return (*source == *localPort) ? HostOwnership::OnLocalHost : HostOwnership::OnOtherHost;
+    }
+
+    class Coordinator
+    {
+    public:
+        // 单轮状态对账与动作规划：
+        // 1. 严格保证所有 Reconnect / DropPhysicalUnplug 排在 Disconnect 之前（双屏对调时先恢复切回本机的屏幕，绝不出现 0 屏真空）；
+        // 2. Headless / 最后一块可见屏守卫：仅当 activeDisplays 中存在至少 1 块不属于自身、且未处于 OnOtherHost 的活跃物理屏时才允许断开；
+        // 3. 断开走 900ms 防抖并在到期时二次复核全部条件；重连 0ms 立即执行并附带 +600/+1400/+2600ms HPD 阶梯重试；
+        // 4. 已软断开屏幕连续离线 >= 15s 自动触发安全重连逃生阀。
+        std::vector<PlannedAction> Evaluate(
+            uint64_t nowMs,
+            bool featureEnabled,
+            std::vector<SystemDisplay::DisplayInfo> const& activeDisplays,
+            std::vector<MonitorEvaluationInput> const& monitors)
+        {
+            std::unordered_set<std::string> seenMonitorIds;
+            seenMonitorIds.reserve(monitors.size());
+            for (auto const& m : monitors)
+            {
+                if (!m.monitorId.empty())
+                {
+                    seenMonitorIds.insert(m.monitorId);
+                }
+            }
+            for (auto it = m_trackers.begin(); it != m_trackers.end();)
+            {
+                if (!seenMonitorIds.contains(it->first))
+                {
+                    it = m_trackers.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+
+            // 收集当前在线且明确切至异机（OnOtherHost）的活跃物理屏 key（供最后一块可见屏守卫排除同时切走的屏幕）
+            std::unordered_set<std::wstring> onOtherHostDisplayKeys;
+            for (auto const& m : monitors)
+            {
+                if (m.monitorId.empty() || m.isAutoSoftDisconnected) continue;
+                if (!m.isOnline || !m.hasPhysicalDisplay || m.physicalDisplayKey.empty()) continue;
+                if (ClassifyOwnership(m) == HostOwnership::OnOtherHost)
+                {
+                    auto normKey = Detail::NormalizeDisplayKey(m.physicalDisplayKey);
+                    if (!normKey.empty())
+                    {
+                        onOtherHostDisplayKeys.insert(std::move(normKey));
+                    }
+                }
+            }
+
+            std::vector<PlannedAction> reconnectActions;
+            std::vector<PlannedAction> disconnectActions;
+
+            // ================================================================
+            // 阶段 1：优先评估所有已自动软断开显示器的重连与真拔线释放（始终先于断开执行）
+            // ================================================================
+            for (auto const& m : monitors)
+            {
+                if (m.monitorId.empty() || !m.isAutoSoftDisconnected)
+                {
+                    continue;
+                }
+
+                auto& tracker = m_trackers[m.monitorId];
+                tracker.otherHostSinceMs.reset();
+                tracker.waitingOnTopologyForDisconnect = false;
+
+                std::wstring const targetKey = !m.pinnedDisplayKey.empty()
+                    ? m.pinnedDisplayKey
+                    : m.physicalDisplayKey;
+                auto const localPort = EffectiveLocalPort(m);
+                auto const ownership = ClassifyOwnership(m);
+
+                // 1a. 功能开关被关闭：无条件立即重连恢复
+                if (!featureEnabled)
+                {
+                    tracker.unplugSinceMs.reset();
+                    tracker.offlineSinceMs.reset();
+                    if (ShouldEmitReconnectAttempt(tracker, nowMs, m.targetPhysicallyAvailable) && !targetKey.empty())
+                    {
+                        reconnectActions.push_back(PlannedAction{
+                            ActionKind::Reconnect,
+                            m.monitorId,
+                            targetKey,
+                            localPort,
+                            ReconnectReason::FeatureDisabled
+                        });
+                    }
+                    continue;
+                }
+
+                // 1b. 软断开期间检测物理线缆真拔线（给予 4s 宽限期以跳过切源 HPD 低脉冲）
+                if (!m.targetPhysicallyAvailable)
+                {
+                    if (!tracker.unplugSinceMs.has_value())
+                    {
+                        tracker.unplugSinceMs = nowMs;
+                    }
+                    if (!tracker.unplugDropFired
+                        && nowMs >= *tracker.unplugSinceMs
+                        && (nowMs - *tracker.unplugSinceMs) >= kUnplugGracePeriodMs)
+                    {
+                        tracker.unplugDropFired = true;
+                        tracker.reconnectStartedAtMs.reset();
+                        tracker.lastReconnectAttemptAtMs.reset();
+                        tracker.nextRetryIndex = 0;
+                        if (!targetKey.empty())
+                        {
+                            reconnectActions.push_back(PlannedAction{
+                                ActionKind::DropPhysicalUnplug,
+                                m.monitorId,
+                                targetKey,
+                                localPort,
+                                ReconnectReason::None
+                            });
+                        }
+                        continue;
+                    }
+                }
+                else
+                {
+                    tracker.unplugSinceMs.reset();
+                    tracker.unplugDropFired = false;
+                }
+
+                // 1c. 离线计时（用于 15s 离线安全重连逃生阀）
+                bool offlineTimedOut = false;
+                if (!m.isOnline)
+                {
+                    if (!tracker.offlineSinceMs.has_value())
+                    {
+                        tracker.offlineSinceMs = nowMs;
+                    }
+                    if (nowMs >= *tracker.offlineSinceMs
+                        && (nowMs - *tracker.offlineSinceMs) >= kOfflineEscapeHatchMs)
+                    {
+                        offlineTimedOut = true;
+                    }
+                }
+                else
+                {
+                    tracker.offlineSinceMs.reset();
+                }
+
+                // 1d. 判定是否应恢复重连：本机发起切回 / 远端切回本机端口 / 离线满 15s 逃生阀
+                ReconnectReason reason = ReconnectReason::None;
+                bool const localReturnKnown =
+                    (m.isOnline || m.pendingLocalSwitchTarget.has_value())
+                    && (ownership == HostOwnership::OnLocalHost);
+                if (localReturnKnown)
+                {
+                    reason = ReconnectReason::ReturnedToLocalHost;
+                }
+                else if (offlineTimedOut)
+                {
+                    reason = ReconnectReason::OfflineSafetyTimeout;
+                }
+
+                if (reason == ReconnectReason::None)
+                {
+                    tracker.reconnectStartedAtMs.reset();
+                    tracker.lastReconnectAttemptAtMs.reset();
+                    tracker.nextRetryIndex = 0;
+                    tracker.wasTargetUnavailable = !m.targetPhysicallyAvailable;
+                    continue;
+                }
+
+                if (ShouldEmitReconnectAttempt(tracker, nowMs, m.targetPhysicallyAvailable) && !targetKey.empty())
+                {
+                    reconnectActions.push_back(PlannedAction{
+                        ActionKind::Reconnect,
+                        m.monitorId,
+                        targetKey,
+                        localPort,
+                        reason
+                    });
+                }
+            }
+
+            // ================================================================
+            // 阶段 2：评估活跃显示器的防抖软断开（排在全部重连动作之后）
+            // ================================================================
+            std::unordered_set<std::wstring> disconnectedThisBatchKeys;
+            for (auto const& m : monitors)
+            {
+                if (m.monitorId.empty() || m.isAutoSoftDisconnected)
+                {
+                    continue;
+                }
+
+                auto& tracker = m_trackers[m.monitorId];
+                tracker.offlineSinceMs.reset();
+                tracker.unplugSinceMs.reset();
+                tracker.unplugDropFired = false;
+                tracker.reconnectStartedAtMs.reset();
+                tracker.lastReconnectAttemptAtMs.reset();
+                tracker.nextRetryIndex = 0;
+                tracker.wasTargetUnavailable = false;
+
+                auto const localPort = EffectiveLocalPort(m);
+                auto const ownership = ClassifyOwnership(m);
+                bool const eligibleForOtherHost =
+                    featureEnabled
+                    && m.isOnline
+                    && m.hasPhysicalDisplay
+                    && !m.physicalDisplayKey.empty()
+                    && localPort.has_value()
+                    && (ownership == HostOwnership::OnOtherHost);
+
+                if (!eligibleForOtherHost)
+                {
+                    tracker.otherHostSinceMs.reset();
+                    tracker.waitingOnTopologyForDisconnect = false;
+                    continue;
+                }
+
+                if (!tracker.otherHostSinceMs.has_value())
+                {
+                    tracker.otherHostSinceMs = nowMs;
+                    tracker.waitingOnTopologyForDisconnect = false;
+                }
+
+                // 900ms 断开防抖尚未到期
+                if (nowMs < *tracker.otherHostSinceMs
+                    || (nowMs - *tracker.otherHostSinceMs) < kDisconnectDebounceMs)
+                {
+                    tracker.waitingOnTopologyForDisconnect = false;
+                    continue;
+                }
+
+                // 防抖已到期：二次复核 Headless / 最后一块可见屏守卫
+                std::wstring const normSelfKey = Detail::NormalizeDisplayKey(m.physicalDisplayKey);
+                bool hasRemainingVisibleDisplay = false;
+                for (auto const& disp : activeDisplays)
+                {
+                    std::wstring normOtherKey = Detail::NormalizeDisplayKey(disp.stableKey);
+                    if (normOtherKey.empty() || normOtherKey == normSelfKey) continue;
+                    if (disconnectedThisBatchKeys.contains(normOtherKey)) continue;
+                    if (onOtherHostDisplayKeys.contains(normOtherKey)) continue;
+                    hasRemainingVisibleDisplay = true;
+                    break;
+                }
+
+                if (!hasRemainingVisibleDisplay)
+                {
+                    // 当前无其他非异机活跃屏幕（例如合盖双外接同时切往 Mac，或双屏互换中另一台屏幕尚在 HPD 重连握手）：
+                    // 保持 otherHostSinceMs 已满足状态并暂停定时器轮询，一旦另一台屏幕重连进 activeDisplays 即可无缝断开。
+                    tracker.waitingOnTopologyForDisconnect = true;
+                    continue;
+                }
+
+                tracker.waitingOnTopologyForDisconnect = false;
+                disconnectedThisBatchKeys.insert(normSelfKey);
+                // 若底层 CCD SoftDisconnect 瞬时失败，重置锚点使下次在 900ms 后温和重试，避免 0ms 紧循环
+                tracker.otherHostSinceMs = nowMs;
+
+                disconnectActions.push_back(PlannedAction{
+                    ActionKind::Disconnect,
+                    m.monitorId,
+                    m.physicalDisplayKey,
+                    localPort,
+                    ReconnectReason::None
+                });
+            }
+
+            std::vector<PlannedAction> ordered;
+            ordered.reserve(reconnectActions.size() + disconnectActions.size());
+            for (auto& act : reconnectActions) ordered.push_back(std::move(act));
+            for (auto& act : disconnectActions) ordered.push_back(std::move(act));
+            return ordered;
+        }
+
+        // 计算距离下一次需要唤醒状态机（防抖到期 / HPD 阶梯重试 / 4s 拔线宽限 / 15s 离线逃生阀）的毫秒数；无需定时唤醒时返回 nullopt
+        std::optional<uint64_t> NextWakeupDelayMs(uint64_t nowMs) const noexcept
+        {
+            std::optional<uint64_t> earliestDueMs;
+            auto considerDue = [&](uint64_t dueMs) noexcept {
+                if (!earliestDueMs.has_value() || dueMs < *earliestDueMs)
+                {
+                    earliestDueMs = dueMs;
+                }
+            };
+
+            for (auto const& [id, tracker] : m_trackers)
+            {
+                (void)id;
+                if (tracker.otherHostSinceMs.has_value() && !tracker.waitingOnTopologyForDisconnect)
+                {
+                    considerDue(*tracker.otherHostSinceMs + kDisconnectDebounceMs);
+                }
+
+                if (tracker.reconnectStartedAtMs.has_value())
+                {
+                    if (tracker.nextRetryIndex < kReconnectRetryDelaysMs.size())
+                    {
+                        considerDue(*tracker.reconnectStartedAtMs + kReconnectRetryDelaysMs[tracker.nextRetryIndex]);
+                    }
+                    else
+                    {
+                        uint64_t base = tracker.lastReconnectAttemptAtMs.value_or(*tracker.reconnectStartedAtMs);
+                        considerDue(base + kPostRetrySlowIntervalMs);
+                    }
+                }
+
+                if (tracker.offlineSinceMs.has_value() && !tracker.reconnectStartedAtMs.has_value())
+                {
+                    considerDue(*tracker.offlineSinceMs + kOfflineEscapeHatchMs);
+                }
+
+                if (tracker.unplugSinceMs.has_value() && !tracker.unplugDropFired)
+                {
+                    considerDue(*tracker.unplugSinceMs + kUnplugGracePeriodMs);
+                }
+            }
+
+            if (!earliestDueMs.has_value())
+            {
+                return std::nullopt;
+            }
+            return (*earliestDueMs > nowMs) ? (*earliestDueMs - nowMs) : 0;
+        }
+
+        void NotifyReconnectSucceeded(std::string const& monitorId) noexcept
+        {
+            auto it = m_trackers.find(monitorId);
+            if (it == m_trackers.end()) return;
+            it->second.offlineSinceMs.reset();
+            it->second.unplugSinceMs.reset();
+            it->second.unplugDropFired = false;
+            it->second.reconnectStartedAtMs.reset();
+            it->second.lastReconnectAttemptAtMs.reset();
+            it->second.nextRetryIndex = 0;
+            it->second.wasTargetUnavailable = false;
+        }
+
+        void NotifyDisconnectSucceeded(std::string const& monitorId) noexcept
+        {
+            auto it = m_trackers.find(monitorId);
+            if (it == m_trackers.end()) return;
+            it->second.otherHostSinceMs.reset();
+            it->second.waitingOnTopologyForDisconnect = false;
+        }
+
+        void Reset() noexcept
+        {
+            m_trackers.clear();
+        }
+
+    private:
+        struct PerMonitorTracker
+        {
+            std::optional<uint64_t> otherHostSinceMs;
+            bool waitingOnTopologyForDisconnect{ false };
+
+            std::optional<uint64_t> offlineSinceMs;
+            std::optional<uint64_t> unplugSinceMs;
+            bool unplugDropFired{ false };
+
+            std::optional<uint64_t> reconnectStartedAtMs;
+            std::optional<uint64_t> lastReconnectAttemptAtMs;
+            size_t nextRetryIndex{ 0 };
+            bool wasTargetUnavailable{ false };
+        };
+
+        static bool ShouldEmitReconnectAttempt(
+            PerMonitorTracker& tracker,
+            uint64_t nowMs,
+            bool targetPhysicallyAvailable) noexcept
+        {
+            bool const hpdRecoveredEdge = tracker.wasTargetUnavailable && targetPhysicallyAvailable;
+            tracker.wasTargetUnavailable = !targetPhysicallyAvailable;
+
+            if (!tracker.reconnectStartedAtMs.has_value())
+            {
+                // 首次重连：0ms 立即执行
+                tracker.reconnectStartedAtMs = nowMs;
+                tracker.lastReconnectAttemptAtMs = nowMs;
+                tracker.nextRetryIndex = 0;
+                return true;
+            }
+
+            if (hpdRecoveredEdge)
+            {
+                // HPD 从脉冲低电平重新拉高：立即尝试重连，同时保持阶梯索引单调前进
+                while (tracker.nextRetryIndex < kReconnectRetryDelaysMs.size()
+                    && nowMs >= (*tracker.reconnectStartedAtMs + kReconnectRetryDelaysMs[tracker.nextRetryIndex]))
+                {
+                    ++tracker.nextRetryIndex;
+                }
+                tracker.lastReconnectAttemptAtMs = nowMs;
+                return true;
+            }
+
+            if (tracker.nextRetryIndex < kReconnectRetryDelaysMs.size())
+            {
+                uint64_t const dueMs = *tracker.reconnectStartedAtMs + kReconnectRetryDelaysMs[tracker.nextRetryIndex];
+                if (nowMs >= dueMs)
+                {
+                    ++tracker.nextRetryIndex;
+                    tracker.lastReconnectAttemptAtMs = nowMs;
+                    return true;
+                }
+                return false;
+            }
+
+            uint64_t const base = tracker.lastReconnectAttemptAtMs.value_or(*tracker.reconnectStartedAtMs);
+            if (nowMs >= base + kPostRetrySlowIntervalMs)
+            {
+                tracker.lastReconnectAttemptAtMs = nowMs;
+                return true;
+            }
+            return false;
+        }
+
+        std::unordered_map<std::string, PerMonitorTracker> m_trackers;
+    };
+} // namespace OffHostDisconnect

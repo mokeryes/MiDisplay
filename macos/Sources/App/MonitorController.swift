@@ -12,7 +12,13 @@ final class MonitorController: ObservableObject, Identifiable {
     @Published var profile: MonitorProfile
     @Published var bluetoothHealth = TransportHealth()
     @Published var adbHealth = TransportHealth()
-    @Published var selection = TransportSelection()
+    @Published var selection = TransportSelection() {
+        didSet {
+            if selection.isOnline != oldValue.isOnline {
+                onOwnershipStateChange?()
+            }
+        }
+    }
 
     @Published var bluetoothStatus: BleStatus = .stopped
     @Published var bluetoothError: String?
@@ -20,8 +26,20 @@ final class MonitorController: ObservableObject, Identifiable {
     @Published var adbError: String?
     @Published var adbNeedsLocalNetwork = false
 
-    @Published var currentSource: Int?
-    @Published private(set) var switchingTargetSource: Int?
+    @Published var currentSource: Int? {
+        didSet {
+            if currentSource != oldValue {
+                onOwnershipStateChange?()
+            }
+        }
+    }
+    @Published private(set) var switchingTargetSource: Int? {
+        didSet {
+            if switchingTargetSource != oldValue {
+                onOwnershipStateChange?()
+            }
+        }
+    }
     @Published private(set) var supportedInputs: [Int]?
     @Published var volume: Double = 0
     @Published var volumeMax: Double = 100
@@ -43,14 +61,37 @@ final class MonitorController: ObservableObject, Identifiable {
     var standbyTransport: TransportKind? { selection.standbyOnline }
 
     var onStateChange: (() -> Void)?
+    /// 当影响异机分屏归属判定的核心状态（`currentSource` / `switchingTargetSource` / `portHostLockedPort` / `portHosts` / `selection.isOnline`）变化时触发
+    var onOwnershipStateChange: (() -> Void)?
     var resolveLinkedDisplayId: (() -> CGDirectDisplayID?)?
     /// 当前真实映射到本机的白名单智能屏；nil = 此显示器未通过视频线连接到本机（仍可经 Wi-Fi ADB / BLE 无线控制）
     var resolveLinkedSmartDisplay: (() -> SystemDisplayInfo?)?
 
+    /// 异机自动软断开期间钉住的本机端口与物理链路身份，防止软关闭 DP/HDMI 输出期间误触发 Rule 1 清空端口租约
+    struct AutoSoftDisconnectPin: Equatable {
+        let localPort: Int
+        let transportFamily: DisplayTransportFamily?
+        let isConfirmedDpDownstream: Bool
+    }
+    var autoSoftDisconnectPin: AutoSoftDisconnectPin?
+    var isAutoSoftDisconnected: Bool { autoSoftDisconnectPin != nil }
+
     // MARK: 端口 -> 主机 OS 租约同步状态（逻辑见 MonitorController+PortHost.swift）
     /// 各物理输入口当前连接的主机 OS（含本机已锁定端口，供输入源磁贴展示 Apple / Windows 标识）
-    @Published var portHosts: [Int: ConnectedHostOS] = [:]
-    var portHostLockedPort: Int?
+    @Published var portHosts: [Int: ConnectedHostOS] = [:] {
+        didSet {
+            if portHosts != oldValue {
+                onOwnershipStateChange?()
+            }
+        }
+    }
+    var portHostLockedPort: Int? {
+        didSet {
+            if portHostLockedPort != oldValue {
+                onOwnershipStateChange?()
+            }
+        }
+    }
     var portHostBleLeases: [PortHostLease]?
     var portHostBlePlugged: Set<Int>?
     var portHostAdbSnapshot: PortHostAdbSnapshot?
@@ -292,6 +333,7 @@ final class MonitorController: ObservableObject, Identifiable {
             start()
         } else {
             if displayBindingChanged {
+                autoSoftDisconnectPin = nil
                 portHostLockedPort = nil
                 Task { @MainActor [weak self] in
                     self?.reconcilePortHost()
@@ -332,6 +374,7 @@ final class MonitorController: ObservableObject, Identifiable {
         restoreBlankingForSelf()
         isScreenOff = false
         activeHpdLeaseTransport = nil
+        autoSoftDisconnectPin = nil
         stopPortHostSync()
         bleManager.removeTarget(monitorId: id)
     }
@@ -904,8 +947,8 @@ final class MonitorController: ObservableObject, Identifiable {
         let previousSource = currentSource
         sourceSwitchGeneration &+= 1
         let switchGen = sourceSwitchGeneration
-        currentSource = sourceId
         switchingTargetSource = sourceId
+        currentSource = sourceId
         sourceHoldUntil = Date().addingTimeInterval(2.5)
 
         AppLogger.shared.info("[\(profile.displayName)] 请求切换信号源 -> \(sourceLabel) (id=\(sourceId), via=\(primary.displayName))", category: .input)

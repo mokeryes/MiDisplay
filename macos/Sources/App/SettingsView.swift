@@ -2375,7 +2375,31 @@ struct SettingsView: View {
                     GlobalInputHotkeySettingsCard(state: state)
                 }
 
-                // 分组 4：关于与更新
+                // 分组 4：异机分屏防越界
+                VStack(alignment: .leading, spacing: 10) {
+                    AirSectionHeader(title: "异机分屏防越界", subtitle: "双机多屏 · 原生拓扑隔离", size: 17)
+                        .padding(.horizontal, 4)
+
+                    AirCard {
+                        HStack(spacing: 12) {
+                            AirIconWell(systemImage: "display.2")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("异机分屏自动软断开拓扑")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                Text("显示器切至其他电脑且本机仍有可见屏时，自动从系统显示拓扑临时断开该屏幕，彻底消除鼠标越界与隐身窗口，切回本机时自动重连恢复")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 12)
+                            InkToggle(isOn: $state.offHostAutoDisconnectEnabled)
+                                .accessibilityLabel("异机分屏自动软断开拓扑")
+                        }
+                    }
+                }
+
+                // 分组 5：关于与更新
                 VStack(alignment: .leading, spacing: 10) {
                     AirSectionHeader(title: "关于 MiDisplay", subtitle: "v\(state.currentAppVersion)", size: 17)
                         .monospacedDigit()
