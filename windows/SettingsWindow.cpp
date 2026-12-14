@@ -824,6 +824,10 @@ void SettingsWindow::SwitchPane(Pane pane)
     {
         return;
     }
+    if (m_activePane == Pane::Monitors)
+    {
+        CommitPendingEdits();
+    }
     CancelHotkeyRecording();
     if (pane != Pane::Monitors)
     {
@@ -855,6 +859,10 @@ void SettingsWindow::SwitchPane(Pane pane)
     }
     if (pane == Pane::General)
     {
+        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
+        {
+            RebuildGeneralPane();
+        }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
     }
@@ -903,12 +911,20 @@ void SettingsWindow::Show()
     if (wasHidden)
     {
         ReloadMonitorsAndDisplays();
+        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
+        {
+            RebuildGeneralPane();
+        }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
         ConfigureWindowSize(true);
     }
     else
     {
+        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
+        {
+            RebuildGeneralPane();
+        }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
     }
@@ -937,6 +953,7 @@ void SettingsWindow::Show()
 
 void SettingsWindow::Hide()
 {
+    CommitPendingEdits();
     CancelHotkeyRecording();
     UninstallRecordingKeyboardHook();
     StopBleDiscovery();
@@ -980,16 +997,9 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
 
         auto& rt = m_runtimeByKey[rtKey];
         bool isSelectedSnap = (snapIdx == m_snapshot.selectedMonitor);
-        bool adbOnline = false;
-        if (isSelectedSnap)
-        {
-            adbOnline = (m_snapshot.activeChannel == TrayProtocol::TransportChannel::Adb
-                || m_snapshot.standbyChannel == TrayProtocol::TransportChannel::Adb);
-        }
-        else if (prof.adbEnabled && !prof.bleEnabled && m_snapshot.monitors[snapIdx].online)
-        {
-            adbOnline = true;
-        }
+        bool adbOnline = m_snapshot.monitors[snapIdx].adbOnline ||
+            (isSelectedSnap && (m_snapshot.activeChannel == TrayProtocol::TransportChannel::Adb
+                || m_snapshot.standbyChannel == TrayProtocol::TransportChannel::Adb));
 
         if (adbOnline && prof.adbEnabled && rt.adbVisual != AdbVisualState::Connecting)
         {
@@ -1022,6 +1032,14 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         }
         RefreshLiveIndicatorsFromSnapshot();
     }
+    else if (IsVisible() && m_activePane == Pane::General && !m_recordingAction.has_value())
+    {
+        if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
+        {
+            RebuildGeneralPane();
+            SyncGeneralControlsFromConfig();
+        }
+    }
 }
 
 // ============================================================================
@@ -1037,10 +1055,23 @@ void SettingsWindow::ReloadMonitorsAndDisplays()
     auto loaded = Config::LoadMonitors();
     m_bindableProfiles.clear();
     m_bindableProfiles.reserve(loaded.size());
+    m_lastSavedProfiles.clear();
+    m_lastSavedProfiles.reserve(loaded.size());
     for (auto const& m : loaded)
     {
         m_bindableProfiles.push_back(ToBindable(m));
+        Config::MonitorProfile normalized = FromBindable(m_bindableProfiles.back());
+        if (auto normAdb = Config::Normalize(normalized.adbAddress))
+        {
+            normalized.adbAddress = *normAdb;
+        }
+        if (!normalized.bleDeviceId.empty())
+        {
+            normalized.bleDeviceId = BleProtocol::NormalizeDeviceId(normalized.bleDeviceId).value_or(normalized.bleDeviceId);
+        }
+        m_lastSavedProfiles.push_back(std::move(normalized));
     }
+    m_hasSavedProfilesSnapshot = true;
 
     // 初始化运行时状态（保留已有的探测结果）
     auto mapping = SystemDisplay::DisplayIdentityMapper::Resolve(
@@ -1390,17 +1421,248 @@ bool SettingsWindow::SaveProfilesAndNotify()
         toSave.push_back(std::move(mp));
     }
 
+    if (m_hasSavedProfilesSnapshot && toSave == m_lastSavedProfiles)
+    {
+        return true;
+    }
+
     if (auto const* selected = FindSelectedProfile())
     {
         Config::SetSelectedMonitorId(selected->id);
     }
 
     bool ok = Config::SaveMonitors(toSave);
-    if (ok && OnSaved)
+    if (ok)
     {
-        OnSaved();
+        m_lastSavedProfiles = toSave;
+        m_hasSavedProfilesSnapshot = true;
+        if (OnSaved)
+        {
+            OnSaved();
+        }
     }
     return ok;
+}
+
+void SettingsWindow::CommitPendingEdits()
+{
+    if (m_rebuildingUi) return;
+
+    bool dirty = false;
+
+    if (m_nameField)
+    {
+        std::wstring nextName = Util::Trim(std::wstring(m_nameField.Text()));
+        auto* prof = FindSelectedProfile();
+        if (prof || !nextName.empty())
+        {
+            auto& ensured = EnsureProfileForCurrentSelection();
+            if (ensured.name != nextName)
+            {
+                ensured.name = nextName;
+                dirty = true;
+            }
+        }
+    }
+
+    if (m_adbIpField)
+    {
+        std::wstring trimmed = Util::Trim(std::wstring(m_adbIpField.Text()));
+        auto* prof = FindSelectedProfile();
+        if (trimmed.empty())
+        {
+            if (prof && !prof->adbAddress.empty())
+            {
+                prof->adbAddress.clear();
+                dirty = true;
+            }
+        }
+        else if (auto norm = Config::Normalize(trimmed))
+        {
+            auto& ensured = EnsureProfileForCurrentSelection();
+            std::string normUtf8 = Util::WideToUtf8(*norm);
+            if (ensured.adbAddress != normUtf8)
+            {
+                ensured.adbAddress = normUtf8;
+            }
+            dirty = true;
+        }
+    }
+
+    if (m_bleTokenField && m_bleDeviceIdField)
+    {
+        auto* prof = FindSelectedProfile();
+        std::string tokenUtf8 = Util::WideToUtf8(Util::Trim(std::wstring(m_bleTokenField.Text())));
+        std::string rawDevId = Util::WideToUtf8(Util::Trim(std::wstring(m_bleDeviceIdField.Text())));
+        if (BleProtocol::IsValidToken(tokenUtf8))
+        {
+            std::optional<std::string> normDevIdOpt;
+            bool devIdValid = rawDevId.empty();
+            if (!devIdValid)
+            {
+                normDevIdOpt = BleProtocol::NormalizeDeviceId(rawDevId);
+                devIdValid = normDevIdOpt.has_value();
+            }
+            if (devIdValid)
+            {
+                std::string normDevId = normDevIdOpt.value_or(std::string{});
+                std::string curToken = prof ? prof->bleToken : std::string(BleProtocol::kDefaultBleToken);
+                std::string curDevId = prof ? prof->bleDeviceId : std::string{};
+                if (tokenUtf8 != curToken || normDevId != curDevId)
+                {
+                    auto& ensured = EnsureProfileForCurrentSelection();
+                    ensured.bleToken = tokenUtf8;
+                    ensured.bleDeviceId = normDevId;
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    if (dirty)
+    {
+        SaveProfilesAndNotify();
+    }
+}
+
+SettingsWindow::StatusBadgeInfo SettingsWindow::ComputeStatusBadge(
+    ScreenIpBinding::BindableProfile const* profilePtr,
+    ScreenRuntimeState const& rt) const
+{
+    bool adbEnabled = profilePtr && profilePtr->adbEnabled;
+    bool bleEnabled = profilePtr && profilePtr->bleEnabled;
+    bool blePaired = profilePtr && profilePtr->HasPairedBleCredentials();
+
+    bool snapBleOnline = false;
+    bool snapAdbOnline = false;
+    bool snapBleAuthFailed = false;
+    if (m_hasSnapshot && profilePtr)
+    {
+        if (auto profIdx = FindSnapshotMonitorIndexById(profilePtr->id))
+        {
+            if (*profIdx >= 0 && *profIdx < m_snapshot.monitorCount)
+            {
+                snapBleOnline = m_snapshot.monitors[*profIdx].bleOnline;
+                snapAdbOnline = m_snapshot.monitors[*profIdx].adbOnline;
+                if (*profIdx == m_snapshot.selectedMonitor)
+                {
+                    snapBleAuthFailed = m_snapshot.bleAuthFailed;
+                }
+            }
+        }
+    }
+
+    bool adbConnected = adbEnabled && profilePtr && !profilePtr->adbAddress.empty()
+        && (rt.adbVisual == AdbVisualState::Connected || snapAdbOnline);
+
+    StatusBadgeInfo badge;
+    if (blePaired && bleEnabled && snapBleAuthFailed)
+    {
+        badge.text = L"蓝牙鉴权失败";
+        badge.online = false;
+        badge.error = true;
+    }
+    else if (snapBleOnline && adbConnected)
+    {
+        badge.text = L"蓝牙 · Wi-Fi";
+        badge.online = true;
+    }
+    else if (snapBleOnline)
+    {
+        badge.text = L"蓝牙已连接";
+        badge.online = true;
+    }
+    else if (adbConnected)
+    {
+        badge.text = L"ADB 已连接";
+        badge.online = true;
+    }
+    else if (blePaired && bleEnabled && !snapBleOnline)
+    {
+        badge.text = L"蓝牙未连接";
+        badge.online = false;
+    }
+    else if (adbEnabled && rt.adbVisual == AdbVisualState::Failed)
+    {
+        badge.text = L"连接失败";
+        badge.error = true;
+    }
+    return badge;
+}
+
+std::wstring SettingsWindow::BuildSidebarSignature() const
+{
+    auto mapping = SystemDisplay::DisplayIdentityMapper::Resolve(
+        m_physicalDisplays, BuildIdentityEntries(m_bindableProfiles));
+
+    std::wstring sig;
+    sig.reserve(512);
+    sig += m_palette.IsDark ? L"D1|" : L"D0|";
+    sig += m_lanScanning ? L"S1|" : L"S0|";
+    sig += std::to_wstring(static_cast<int>(m_selectionKind)) + L"|";
+    sig += m_selectedDisplayKey + L"|";
+    sig += Util::Utf8ToWide(m_selectedOfflineProfileId) + L"|";
+    sig += m_dropTargetDisplayKey + L"|";
+
+    for (auto const& d : m_physicalDisplays)
+    {
+        sig += L"P:" + d.stableKey + L":" + d.friendlyName + L":";
+        sig += d.isBuiltin ? L"1" : L"0";
+        sig += d.isSmartMonitor ? L"1" : L"0";
+        sig += d.isPrimary ? L"1" : L"0";
+        auto mapIt = mapping.monitorIdByDisplayKey.find(d.stableKey);
+        if (mapIt != mapping.monitorIdByDisplayKey.end())
+        {
+            for (auto const& bp : m_bindableProfiles)
+            {
+                if (bp.id == mapIt->second)
+                {
+                    auto rtIt = m_runtimeByKey.find(d.stableKey);
+                    int adbVis = (rtIt != m_runtimeByKey.end()) ? static_cast<int>(rtIt->second.adbVisual) : 1;
+                    sig += L"=" + Util::Utf8ToWide(bp.id) + L":" + bp.name + L":"
+                        + (bp.adbEnabled ? L"1" : L"0") + L":"
+                        + Util::Utf8ToWide(bp.adbAddress) + L":"
+                        + std::to_wstring(adbVis);
+                    break;
+                }
+            }
+        }
+        sig += L";";
+    }
+
+    for (auto const& bp : m_bindableProfiles)
+    {
+        if (!mapping.displayKeyByMonitorId.contains(bp.id))
+        {
+            sig += L"O:" + Util::Utf8ToWide(bp.id) + L":" + bp.name + L":"
+                + (IsProfileWirelessOnline(bp) ? L"1" : L"0") + L";";
+        }
+    }
+
+    sig += L"U:";
+    for (auto const& ip : m_unassignedIps)
+    {
+        sig += Util::Utf8ToWide(ip) + L",";
+    }
+    return sig;
+}
+
+uint8_t SettingsWindow::ComputeUnionSupportedInputsMask() const
+{
+    uint8_t mask = 0;
+    if (m_hasSnapshot)
+    {
+        int count = std::clamp(m_snapshot.monitorCount, 0, TrayProtocol::MaxMonitors);
+        for (int i = 0; i < count; ++i)
+        {
+            mask |= m_snapshot.monitors[i].supportedInputsMask;
+        }
+        if (mask == 0)
+        {
+            mask = m_snapshot.supportedInputsMask;
+        }
+    }
+    return (mask != 0) ? mask : BleProtocol::kDefaultSupportedInputsMask;
 }
 
 void SettingsWindow::RebuildMonitorsPane()
@@ -1733,6 +1995,7 @@ void SettingsWindow::RebuildSidebar()
             {
                 return;
             }
+            CommitPendingEdits();
             StopBleDiscovery();
             m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
             m_selectedDisplayKey = keyCopy;
@@ -1933,6 +2196,11 @@ void SettingsWindow::RebuildSidebar()
 
             std::string profId = op->id;
             offRow.Tapped([this, profId](auto const&, TappedRoutedEventArgs const&) {
+                if (m_selectionKind == SidebarSelectionKind::OfflineProfile && m_selectedOfflineProfileId == profId)
+                {
+                    return;
+                }
+                CommitPendingEdits();
                 StopBleDiscovery();
                 m_selectionKind = SidebarSelectionKind::OfflineProfile;
                 m_selectedOfflineProfileId = profId;
@@ -2054,6 +2322,7 @@ void SettingsWindow::RebuildSidebar()
     card.HorizontalAlignment(HorizontalAlignment::Stretch);
     card.VerticalAlignment(VerticalAlignment::Stretch);
     m_sidebarCardHost.Children().Append(card);
+    m_lastSidebarSig = BuildSidebarSignature();
 }
 
 void SettingsWindow::RebuildMonitorDetail()
@@ -2148,7 +2417,7 @@ void SettingsWindow::RebuildMonitorDetail()
     std::string bleDeviceId = profilePtr ? profilePtr->bleDeviceId : "";
     std::string bleToken = profilePtr ? profilePtr->bleToken : std::string(BleProtocol::kDefaultBleToken);
 
-    // 检查快照中的实时状态（含 bleAuthFailed）
+    // 检查快照中的实时状态（直接读取每屏真实 bleOnline / adbOnline，含 bleAuthFailed）
     bool snapIsSelected = false;
     bool snapAdbOnline = false;
     bool snapBleAuthFailed = false;
@@ -2156,16 +2425,14 @@ void SettingsWindow::RebuildMonitorDetail()
     {
         if (auto profIdx = FindSnapshotMonitorIndexById(profilePtr->id))
         {
-            snapIsSelected = (*profIdx == m_snapshot.selectedMonitor);
-            if (snapIsSelected)
+            if (*profIdx >= 0 && *profIdx < m_snapshot.monitorCount)
             {
-                snapAdbOnline = (m_snapshot.activeChannel == TrayProtocol::TransportChannel::Adb
-                    || m_snapshot.standbyChannel == TrayProtocol::TransportChannel::Adb);
-                snapBleAuthFailed = m_snapshot.bleAuthFailed;
-            }
-            else if (*profIdx < m_snapshot.monitorCount && m_snapshot.monitors[*profIdx].online && adbEnabled && !bleEnabled)
-            {
-                snapAdbOnline = true;
+                snapIsSelected = (*profIdx == m_snapshot.selectedMonitor);
+                snapAdbOnline = m_snapshot.monitors[*profIdx].adbOnline;
+                if (snapIsSelected)
+                {
+                    snapBleAuthFailed = m_snapshot.bleAuthFailed;
+                }
             }
         }
     }
@@ -2204,43 +2471,16 @@ void SettingsWindow::RebuildMonitorDetail()
         Grid::SetColumn(cardTitle, 1);
         topRow.Children().Append(cardTitle);
 
-        // 状态胶囊（与 macOS connectionBadge 1:1 对齐）
-        std::wstring badgeText = L"未连接";
-        bool badgeOnline = false;
-        bool badgeError = false;
-        bool bleActive = blePaired && bleEnabled;
-        if (bleActive && adbConnected)
-        {
-            badgeText = L"蓝牙 · Wi-Fi";
-            badgeOnline = true;
-        }
-        else if (bleActive)
-        {
-            if (snapBleAuthFailed)
-            {
-                badgeText = L"鉴权失败";
-                badgeError = true;
-            }
-            else
-            {
-                badgeText = L"蓝牙已连接";
-                badgeOnline = true;
-            }
-        }
-        else if (adbConnected)
-        {
-            badgeText = L"ADB 已连接";
-            badgeOnline = true;
-        }
-        else if (adbEnabled && rt.adbVisual == AdbVisualState::Failed)
-        {
-            badgeText = L"连接失败";
-            badgeError = true;
-        }
+        // 状态胶囊（真实读取 bleOnline / adbOnline，区分 蓝牙已连接 vs 蓝牙未连接）
+        StatusBadgeInfo badge = ComputeStatusBadge(profilePtr, rt);
+        m_lastStatusBadgeText = badge.text;
+        m_lastStatusBadgeOnline = badge.online;
+        m_lastStatusBadgeError = badge.error;
+        m_statusBadgeInitialized = true;
 
         m_statusPillHost = Grid();
         m_statusPillHost.VerticalAlignment(VerticalAlignment::Center);
-        m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(badgeText, badgeOnline, p, badgeError));
+        m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(badge.text, badge.online, p, badge.error));
         Grid::SetColumn(m_statusPillHost, 2);
         topRow.Children().Append(m_statusPillHost);
 
@@ -2420,14 +2660,26 @@ void SettingsWindow::RebuildMonitorDetail()
             m_adbIpField.LostFocus([this](auto const&, auto const&) {
                 if (m_rebuildingUi || !m_adbIpField) return;
                 std::wstring trimmed = Util::Trim(std::wstring(m_adbIpField.Text()));
+                if (trimmed.empty())
+                {
+                    if (auto* prof = FindSelectedProfile())
+                    {
+                        prof->adbAddress.clear();
+                        SaveProfilesAndNotify();
+                        if (BuildSidebarSignature() != m_lastSidebarSig)
+                        {
+                            RebuildSidebar();
+                        }
+                    }
+                    return;
+                }
                 if (auto norm = Config::Normalize(trimmed))
                 {
                     auto& prof = EnsureProfileForCurrentSelection();
-                    std::string normUtf8 = Util::WideToUtf8(*norm);
-                    if (prof.adbAddress != normUtf8)
+                    prof.adbAddress = Util::WideToUtf8(*norm);
+                    SaveProfilesAndNotify();
+                    if (BuildSidebarSignature() != m_lastSidebarSig)
                     {
-                        prof.adbAddress = normUtf8;
-                        SaveProfilesAndNotify();
                         RebuildSidebar();
                     }
                 }
@@ -2835,64 +3087,27 @@ void SettingsWindow::RefreshLiveIndicatorsFromSnapshot()
     std::wstring rtKey = CurrentSelectionRuntimeKey();
     ScreenRuntimeState const& rt = m_runtimeByKey[rtKey];
 
-    bool adbEnabled = profilePtr && profilePtr->adbEnabled;
-    bool bleEnabled = profilePtr && profilePtr->bleEnabled;
-    bool blePaired = profilePtr && profilePtr->HasPairedBleCredentials();
-
-    bool snapAdbOnline = false;
-    bool snapBleAuthFailed = false;
-    if (m_hasSnapshot && profilePtr)
+    StatusBadgeInfo badge = ComputeStatusBadge(profilePtr, rt);
+    if (!m_statusBadgeInitialized ||
+        badge.text != m_lastStatusBadgeText ||
+        badge.online != m_lastStatusBadgeOnline ||
+        badge.error != m_lastStatusBadgeError)
     {
-        if (auto profIdx = FindSnapshotMonitorIndexById(profilePtr->id))
-        {
-            if (*profIdx == m_snapshot.selectedMonitor)
-            {
-                snapAdbOnline = (m_snapshot.activeChannel == TrayProtocol::TransportChannel::Adb
-                    || m_snapshot.standbyChannel == TrayProtocol::TransportChannel::Adb);
-                snapBleAuthFailed = m_snapshot.bleAuthFailed;
-            }
-            else if (*profIdx < m_snapshot.monitorCount && m_snapshot.monitors[*profIdx].online && adbEnabled && !bleEnabled)
-            {
-                snapAdbOnline = true;
-            }
-        }
+        m_lastStatusBadgeText = badge.text;
+        m_lastStatusBadgeOnline = badge.online;
+        m_lastStatusBadgeError = badge.error;
+        m_statusBadgeInitialized = true;
+        m_statusPillHost.Children().Clear();
+        m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(badge.text, badge.online, m_palette, badge.error));
     }
-
-    bool adbConnected = adbEnabled && profilePtr && !profilePtr->adbAddress.empty()
-        && (rt.adbVisual == AdbVisualState::Connected || snapAdbOnline);
-
-    std::wstring badgeText = L"未连接";
-    bool badgeOnline = false;
-    bool badgeError = false;
-    bool bleActive = blePaired && bleEnabled;
-    if (bleActive && adbConnected)
-    {
-        badgeText = L"蓝牙 · Wi-Fi";
-        badgeOnline = true;
-    }
-    else if (bleActive)
-    {
-        badgeText = snapBleAuthFailed ? L"鉴权失败" : L"蓝牙已连接";
-        badgeOnline = !snapBleAuthFailed;
-        badgeError = snapBleAuthFailed;
-    }
-    else if (adbConnected)
-    {
-        badgeText = L"ADB 已连接";
-        badgeOnline = true;
-    }
-    else if (adbEnabled && rt.adbVisual == AdbVisualState::Failed)
-    {
-        badgeText = L"连接失败";
-        badgeError = true;
-    }
-
-    m_statusPillHost.Children().Clear();
-    m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(badgeText, badgeOnline, m_palette, badgeError));
 
     if (m_draggingPayload.empty())
     {
-        RebuildSidebar();
+        std::wstring sig = BuildSidebarSignature();
+        if (sig != m_lastSidebarSig)
+        {
+            RebuildSidebar();
+        }
     }
 }
 
@@ -3792,12 +4007,30 @@ void SettingsWindow::RebuildGeneralPane()
         });
         card3.Children().Append(m_inputTargetSegment.Root());
 
+        uint8_t unionMask = ComputeUnionSupportedInputsMask();
+        m_lastRenderedHotkeyInputsMask = unionMask;
+
         StackPanel sourceRows;
         sourceRows.Spacing(8.0);
-        sourceRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::SwitchDp, L"\uE7F4", L"DP"));
-        sourceRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::SwitchHdmi1, L"\uE7F4", L"HDMI 1"));
-        sourceRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::SwitchHdmi2, L"\uE7F4", L"HDMI 2"));
-        sourceRows.Children().Append(makeHotkeyRecorderRow(Hotkeys::HotkeyAction::SwitchUsbc, L"\uE88E", L"USB-C"));
+        struct InputHotkeySpec
+        {
+            Hotkeys::HotkeyAction action;
+            wchar_t const* glyph;
+            wchar_t const* label;
+        };
+        constexpr InputHotkeySpec kInputHotkeySpecs[] = {
+            { Hotkeys::HotkeyAction::SwitchDp, L"\uE7F4", L"DP" },
+            { Hotkeys::HotkeyAction::SwitchHdmi1, L"\uE7F4", L"HDMI 1" },
+            { Hotkeys::HotkeyAction::SwitchHdmi2, L"\uE7F4", L"HDMI 2" },
+            { Hotkeys::HotkeyAction::SwitchUsbc, L"\uE88E", L"USB-C" },
+        };
+        for (auto const& spec : kInputHotkeySpecs)
+        {
+            if (Hotkeys::IsHotkeyActionSupported(spec.action, unionMask))
+            {
+                sourceRows.Children().Append(makeHotkeyRecorderRow(spec.action, spec.glyph, spec.label));
+            }
+        }
         card3.Children().Append(sourceRows);
 
         m_inputRecordHintText = TextBlock();
