@@ -42,12 +42,22 @@ final class PortHostRegistry {
     private static final int[] HARDWARE_PORTS = {23, 24, 29};
 
     private final Context context;
+    private final boolean supportsUsbC;
     private String preWriteRaw;
     private String pendingFallbackValue;
     private long pendingFallbackAtMs;
 
     PortHostRegistry(Context context) {
+        this(context, false);
+    }
+
+    PortHostRegistry(Context context, boolean supportsUsbC) {
         this.context = context;
+        this.supportsUsbC = supportsUsbC;
+    }
+
+    private boolean isSupportedSource(int source) {
+        return source == 23 || source == 24 || source == 29 || (source == 30 && supportsUsbC);
     }
 
     static final class Entry {
@@ -93,7 +103,7 @@ final class PortHostRegistry {
      * @return 参数无效返回 null；成功返回 active {port -> os} 映射是否发生变化。
      */
     Boolean claim(int source, String osRaw, String hostIdRaw) {
-        if (!MonitorController.isSource(source)) return null;
+        if (!isSupportedSource(source)) return null;
         String os = normalizeOs(osRaw);
         String hostId = normalizeHostId(hostIdRaw);
         if (os == null || hostId == null) return null;
@@ -101,7 +111,7 @@ final class PortHostRegistry {
         long nowSec = nowUptimeSec();
         HardwareState hw = queryHardwareState();
         ParsedState current = readAndPrune(hw, nowSec);
-        Map<Integer, String> before = toPortOsMap(current.entries);
+        Map<Integer, String> before = toPortHostMap(current.entries);
 
         boolean removedOther = false;
         Iterator<Map.Entry<Integer, Entry>> it = current.entries.entrySet().iterator();
@@ -126,13 +136,13 @@ final class PortHostRegistry {
             persist(current.entries, current.rawFromSettings);
         }
 
-        Map<Integer, String> after = toPortOsMap(current.entries);
+        Map<Integer, String> after = toPortHostMap(current.entries);
         return !before.equals(after);
     }
 
     /**
      * 清除端口宿主租约。
-     * @return 参数无效返回 null；成功返回 active {port -> os} 映射是否发生变化。
+     * @return 参数无效返回 null；成功返回 active {port -> os:hostId} 映射是否发生变化。
      */
     Boolean clear(int source, String hostIdRaw) {
         boolean wildcard = false;
@@ -140,7 +150,7 @@ final class PortHostRegistry {
         if (source == 0) {
             hostId = normalizeHostId(hostIdRaw);
             if (hostId == null) return null;
-        } else if (MonitorController.isSource(source)) {
+        } else if (isSupportedSource(source)) {
             if ("*".equals(hostIdRaw)) {
                 wildcard = true;
             } else {
@@ -154,7 +164,7 @@ final class PortHostRegistry {
         long nowSec = nowUptimeSec();
         HardwareState hw = queryHardwareState();
         ParsedState current = readAndPrune(hw, nowSec);
-        Map<Integer, String> before = toPortOsMap(current.entries);
+        Map<Integer, String> before = toPortHostMap(current.entries);
 
         boolean removed = false;
         if (source == 0) {
@@ -177,11 +187,11 @@ final class PortHostRegistry {
             persist(current.entries, current.rawFromSettings);
         }
 
-        Map<Integer, String> after = toPortOsMap(current.entries);
+        Map<Integer, String> after = toPortHostMap(current.entries);
         return !before.equals(after);
     }
 
-    /** 仅写入 "ports" 字段（用于 PORT_HOST 回复）。 */
+    /** 写入 "ports" 与 "portHosts" 字段（用于 PORT_HOST 回复）。 */
     void addPortHosts(JSONObject body) throws JSONException {
         long nowSec = nowUptimeSec();
         HardwareState hw = queryHardwareState();
@@ -190,9 +200,10 @@ final class PortHostRegistry {
             persist(current.entries, current.rawFromSettings);
         }
         body.put("ports", buildPortsJson(current.entries));
+        body.put("portHosts", buildPortHostsJson(current.entries));
     }
 
-    /** 写入 "ports" 与可选 "plugged" 字段（用于 STATE 回复，单次硬件查询）。 */
+    /** 写入 "ports"、"portHosts" 与可选 "plugged" 字段（用于 STATE 回复，单次硬件查询）。 */
     void addStatePorts(JSONObject body) throws JSONException {
         long nowSec = nowUptimeSec();
         HardwareState hw = queryHardwareState();
@@ -201,6 +212,7 @@ final class PortHostRegistry {
             persist(current.entries, current.rawFromSettings);
         }
         body.put("ports", buildPortsJson(current.entries));
+        body.put("portHosts", buildPortHostsJson(current.entries));
         if (hw.available) {
             JSONArray plugged = new JSONArray();
             for (int port : hw.plugged) {
@@ -334,7 +346,7 @@ final class PortHostRegistry {
         return 0;
     }
 
-    private static Entry parseEntry(String raw) {
+    private Entry parseEntry(String raw) {
         if (raw == null) return null;
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) return null;
@@ -347,7 +359,7 @@ final class PortHostRegistry {
         } catch (NumberFormatException error) {
             return null;
         }
-        if (!MonitorController.isSource(source)) return null;
+        if (!isSupportedSource(source)) return null;
 
         String os = normalizeOs(fields[1]);
         String hostId = normalizeHostId(fields[2]);
@@ -390,10 +402,24 @@ final class PortHostRegistry {
         return ports;
     }
 
-    private static Map<Integer, String> toPortOsMap(TreeMap<Integer, Entry> entries) {
+    private static JSONObject buildPortHostsJson(TreeMap<Integer, Entry> entries) throws JSONException {
+        JSONObject portHosts = new JSONObject();
+        for (Entry entry : entries.values()) {
+            String value = (entry.hostId != null && !entry.hostId.isEmpty())
+                    ? (entry.os + ":" + entry.hostId)
+                    : entry.os;
+            portHosts.put(Integer.toString(entry.source), value);
+        }
+        return portHosts;
+    }
+
+    private static Map<Integer, String> toPortHostMap(TreeMap<Integer, Entry> entries) {
         Map<Integer, String> map = new HashMap<>(entries.size());
         for (Entry entry : entries.values()) {
-            map.put(entry.source, entry.os);
+            String value = (entry.hostId != null && !entry.hostId.isEmpty())
+                    ? (entry.os + ":" + entry.hostId)
+                    : entry.os;
+            map.put(entry.source, value);
         }
         return map;
     }
