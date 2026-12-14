@@ -120,6 +120,9 @@ struct SettingsView: View {
 
     @State private var selection: ScreenSidebarSelection?
     @State private var draftsByDisplayId: [CGDirectDisplayID: ScreenDraftState] = [:]
+    /// 「无线在线 / 未接视频线」显示器卡片的名称与 ADB 地址编辑草稿（回车或关窗时落盘）
+    @State private var offlineNameDrafts: [UUID: String] = [:]
+    @State private var offlineAdbIpDrafts: [UUID: String] = [:]
     @State private var unassignedIps: [String] = []
     @State private var explicitlyUnboundIps: Set<String> = []
     @State private var dropTargetedDisplayId: CGDirectDisplayID?
@@ -220,6 +223,7 @@ struct SettingsView: View {
             syncDraftsAndSelection(reconcileDiscovered: false)
         }
         .onDisappear {
+            flushUnsavedDrafts()
             state.stopBleDiscovery()
         }
     }
@@ -282,6 +286,17 @@ struct SettingsView: View {
         .padding(.top, 28)
         .padding(.bottom, 12)
         .padding(.horizontal, 20)
+        .background {
+            // 毛玻璃底衬：杜绝下方卡片上滚时文字穿透标题栏重叠
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea(edges: .top)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(p.hairline)
+                .frame(height: 0.5)
+        }
     }
 
     // MARK: - 页签 1：屏幕中心化显示器设置
@@ -336,6 +351,15 @@ struct SettingsView: View {
                     .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
                     .disabled(state.isScanningLan)
                 }
+
+                Button("识别屏幕") {
+                    state.identifyAllScreens(
+                        pulsing: selectedExternalDisplay.flatMap { state.controller(forDisplayId: $0.id) }
+                            ?? selectedOfflineController
+                    )
+                }
+                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                .help("在所有屏幕上浮现编号，并让当前选中的显示器背光脉冲闪烁")
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -458,9 +482,8 @@ struct SettingsView: View {
         let controller = state.controller(forDisplayId: display.id)
         let title = resolvedRowTitle(for: display, draft: draft, controller: controller)
         let ipText = draft.adbIp.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isBlePaired = draft.blePaired || (controller?.profile.bluetooth.hasPairedCredentials == true)
         let isAdbConnected = draft.adbEnabled && (draft.adbState == .connected || controller?.adbHealth.online == true)
-        let isFailed = draft.adbState == .failed || (!draft.adbEnabled && !isBlePaired)
+        let isFailed = draft.adbEnabled && draft.adbState == .failed
         let ipPillState: ScreenIpPillView.PillState = isFailed ? .failed : (isAdbConnected ? .connected : .neutral)
 
         return VStack(alignment: .leading, spacing: 7) {
@@ -500,7 +523,7 @@ struct SettingsView: View {
                 Spacer(minLength: 0)
             }
 
-            if !ipText.isEmpty {
+            if draft.adbEnabled && !ipText.isEmpty {
                 ScreenIpPillView(
                     ip: ipText,
                     state: ipPillState,
@@ -733,6 +756,7 @@ struct SettingsView: View {
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(p.ink)
                                 .onSubmit {
+                                    persistDraftIfMeaningful(for: display, overwriteExisting: true)
                                     if canConnect {
                                         connectAdb(for: display)
                                     }
@@ -1084,8 +1108,46 @@ struct SettingsView: View {
     private func offlineMonitorDetailStack(for controller: MonitorController) -> some View {
         let p = palette
         let title = state.resolvedMonitorName(for: controller)
-        let hasAdb = controller.profile.adb.normalizedAddress != nil
+        let hasAdb = controller.profile.hasAdb
+        let adbEnabled = controller.profile.adb.enabled
         let hasBle = controller.profile.bluetooth.hasPairedCredentials
+        let nameBinding = Binding<String>(
+            get: { offlineNameDrafts[controller.id] ?? controller.profile.name },
+            set: { newValue in
+                offlineNameDrafts[controller.id] = newValue
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.upsertMonitorProfile(id: controller.id) { profile in
+                    profile.name = trimmed
+                }
+            }
+        )
+        let adbToggleBinding = Binding<Bool>(
+            get: { controller.profile.adb.enabled },
+            set: { enabled in
+                let draftAddress = offlineAdbIpDrafts[controller.id].flatMap { Config.normalize($0) }
+                state.upsertMonitorProfile(id: controller.id) { profile in
+                    profile.adb.enabled = enabled
+                    if enabled, let draftAddress {
+                        profile.adb.address = draftAddress
+                    }
+                }
+                if enabled, draftAddress != nil {
+                    offlineAdbIpDrafts[controller.id] = nil
+                }
+            }
+        )
+        let adbIpBinding = Binding<String>(
+            get: { offlineAdbIpDrafts[controller.id] ?? controller.profile.adb.address },
+            set: { offlineAdbIpDrafts[controller.id] = $0 }
+        )
+        let bleToggleBinding = Binding<Bool>(
+            get: { controller.profile.bluetooth.enabled },
+            set: { enabled in
+                state.upsertMonitorProfile(id: controller.id) { profile in
+                    profile.bluetooth.enabled = enabled
+                }
+            }
+        )
         return AirCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
@@ -1093,6 +1155,7 @@ struct SettingsView: View {
                     Text(title)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.ink)
+                        .lineLimit(1)
                     Spacer()
                     ScreenStatusPill(
                         text: controller.online ? "无线在线" : "未连接屏幕",
@@ -1103,7 +1166,7 @@ struct SettingsView: View {
                 Label {
                     Text(
                         controller.online
-                            ? "当前未通过视频线连接此 Mac，正通过无线通道连接控制"
+                            ? "该显示器当前未接入本机视频信号（例如视频源已切到其他设备），正通过无线通道受控"
                             : "显示器当前离线：未通过视频线连接此 Mac，且无线通道暂不可达"
                     )
                     .font(.system(size: 12.5))
@@ -1115,17 +1178,52 @@ struct SettingsView: View {
                         .foregroundStyle(controller.online ? p.jade : p.titanium2)
                 }
 
-                if let addr = controller.profile.adb.normalizedAddress {
-                    Rectangle().fill(p.hairline).frame(height: 0.5)
-                    HStack(spacing: 12) {
-                        AirIconWell(systemImage: "wifi")
-                        Text("无线 ADB")
-                            .font(.system(size: 14, weight: .medium))
+                AirInnerTile(radius: DS.innerTileRadius, padding: 9) {
+                    TextField(
+                        controller.profile.fallbackName ?? "显示器名称",
+                        text: nameBinding
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(p.ink)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                        .strokeBorder(p.hairline, lineWidth: 0.5)
+                }
+
+                Rectangle().fill(p.hairline).frame(height: 0.5)
+                HStack(spacing: 12) {
+                    AirIconWell(systemImage: "wifi")
+                    Text("无线 ADB")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                    // 仅在 ADB 已启用时展示在线/离线状态，关闭后不再残留误导性旧 IP 状态
+                    if hasAdb {
+                        ScreenStatusPill(
+                            text: controller.adbHealth.online ? "已连接" : "未连接",
+                            style: controller.adbHealth.online ? .online : .neutral
+                        )
+                    }
+                    InkToggle(isOn: adbToggleBinding)
+                        .accessibilityLabel("启用无线 ADB")
+                }
+
+                if adbEnabled {
+                    AirInnerTile(radius: DS.innerTileRadius, padding: 9) {
+                        TextField("192.168.3.160:5555", text: adbIpBinding)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(p.ink)
-                        Spacer()
-                        Text(addr)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .foregroundStyle(p.titanium)
+                            .onSubmit {
+                                commitOfflineAdbIp(for: controller)
+                                controller.refresh()
+                            }
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                            .strokeBorder(p.hairline, lineWidth: 0.5)
                     }
                 }
 
@@ -1133,22 +1231,38 @@ struct SettingsView: View {
                     Rectangle()
                         .fill(p.hairline)
                         .frame(height: 0.5)
-                        .padding(.leading, hasAdb ? 44 : 0)
+                        .padding(.leading, 44)
                     HStack(spacing: 12) {
                         AirIconWell(systemImage: "dot.radiowaves.left.and.right")
-                        Text("蓝牙（BLE）")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(p.ink)
-                        Spacer()
-                        if let deviceId = controller.profile.bluetooth.deviceId {
-                            Text(Config.formatDeviceId(deviceId))
-                                .font(.system(size: 13, weight: .medium, design: .monospaced))
-                                .foregroundStyle(p.titanium)
-                        } else {
-                            Text("已配对")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(p.titanium)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("蓝牙（BLE）")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(p.ink)
+                            if let deviceId = controller.profile.bluetooth.deviceId {
+                                Text(Config.formatDeviceId(deviceId))
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(p.titanium)
+                            } else {
+                                Text("已配对")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(p.titanium)
+                            }
                         }
+                        Spacer()
+                        if controller.profile.bluetooth.enabled {
+                            ScreenStatusPill(
+                                text: controller.bluetoothHealth.online ? "已连接" : "未连接",
+                                style: controller.bluetoothHealth.online ? .online : .neutral
+                            )
+                            if !controller.bluetoothHealth.online {
+                                Button("重新连接") {
+                                    controller.refresh()
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                            }
+                        }
+                        InkToggle(isOn: bleToggleBinding)
+                            .accessibilityLabel("启用蓝牙通道")
                     }
                 }
 
@@ -1271,6 +1385,61 @@ struct SettingsView: View {
         draftsByDisplayId[displayId] = current
     }
 
+    /// 将草稿中已有实质内容（自定义名称、已启用且有效的 ADB IP）落盘到 `MonitorProfile`。
+    /// - `overwriteExisting == false` 时对已存在的档案仅补全空缺字段，不覆盖其他入口已写入的值。
+    private func persistDraftIfMeaningful(for display: SystemDisplayInfo, overwriteExisting: Bool) {
+        let draft = resolvedDraft(for: display)
+        let name = draft.customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let adbAddress = draft.adbEnabled ? Config.normalize(draft.adbIp) : nil
+
+        if let controller = state.controller(forDisplayId: display.id) {
+            let profile = controller.profile
+            let nameChanged = !name.isEmpty
+                && name != profile.name
+                && (overwriteExisting || profile.customName == nil)
+            let adbChanged = adbAddress.map { address in
+                let differs = !profile.adb.enabled || profile.adb.normalizedAddress != address
+                return differs && (overwriteExisting || profile.adb.normalizedAddress == nil)
+            } ?? false
+            guard nameChanged || adbChanged else { return }
+            state.upsertProfile(for: display) { updated in
+                if nameChanged { updated.name = name }
+                if adbChanged, let adbAddress {
+                    updated.adb = AdbConfig(enabled: true, address: adbAddress)
+                }
+            }
+        } else {
+            guard !name.isEmpty || adbAddress != nil else { return }
+            state.upsertProfile(for: display) { created in
+                if !name.isEmpty { created.name = name }
+                if let adbAddress {
+                    created.adb = AdbConfig(enabled: true, address: adbAddress)
+                }
+            }
+        }
+    }
+
+    /// 关窗 / 视图销毁时收敛尚未失焦提交的草稿，防止未按回车直接关窗丢失输入
+    private func flushUnsavedDrafts() {
+        for display in configurableExternalDisplays {
+            persistDraftIfMeaningful(for: display, overwriteExisting: false)
+        }
+        for controller in state.offlineControllers {
+            commitOfflineAdbIp(for: controller)
+        }
+    }
+
+    private func commitOfflineAdbIp(for controller: MonitorController) {
+        guard let raw = offlineAdbIpDrafts[controller.id] else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalized = Config.normalize(trimmed),
+              state.controllers.contains(where: { $0.id == controller.id }) else { return }
+        offlineAdbIpDrafts[controller.id] = nil
+        state.upsertMonitorProfile(id: controller.id) { profile in
+            profile.adb = AdbConfig(enabled: true, address: normalized)
+        }
+    }
+
     private func resolvedRowTitle(
         for display: SystemDisplayInfo,
         draft: ScreenDraftState,
@@ -1300,21 +1469,26 @@ struct SettingsView: View {
         draft: ScreenDraftState,
         controller: MonitorController?
     ) -> (text: String, style: ScreenStatusPill.Style) {
-        let adbReady = isAdbReadyForBle(draft: draft, controller: controller)
         let blePaired = isBlePaired(draft: draft, controller: controller)
         let bleActive = blePaired && draft.bleEnabled
+        // 真实在线检测：配对且开关开启不等于蓝牙已连接，绝不以翡翠绿误导用户
+        let bleOnline = controller?.bluetoothHealth.online == true
+        let adbOnline = (controller?.adbHealth.online == true) || (draft.adbEnabled && draft.adbState == .connected)
 
-        if bleActive && adbReady {
+        if bleActive && controller?.bluetoothStatus == .authFailed {
+            return ("蓝牙鉴权失败", .error)
+        }
+        if bleOnline && adbOnline {
             return ("蓝牙 · Wi-Fi", .online)
         }
-        if bleActive {
-            if controller?.bluetoothStatus == .authFailed {
-                return ("连接失败", .error)
-            }
+        if bleOnline {
             return ("蓝牙已连接", .online)
         }
-        if adbReady {
+        if adbOnline {
             return ("ADB 已连接", .online)
+        }
+        if bleActive && !bleOnline {
+            return ("蓝牙未连接", .neutral)
         }
         if draft.adbEnabled && draft.adbState == .failed {
             return ("连接失败", .error)
@@ -1329,12 +1503,12 @@ struct SettingsView: View {
                 mutateDraft(for: display.id) { d in
                     d.customName = newValue
                 }
-                if let existing = state.controller(forDisplayId: display.id) {
-                    var updated = existing.profile
-                    updated.name = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                    updated.bindDisplayIdentity(to: display)
-                    updated.fallbackName = display.name
-                    state.updateMonitor(updated)
+                let trimmedName = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                // 无对应控制器且名称为空时无内容可落盘；否则一律落盘（含首次命名新建档案），防止关窗丢稿
+                if state.controller(forDisplayId: display.id) != nil || !trimmedName.isEmpty {
+                    state.upsertProfile(for: display) { profile in
+                        profile.name = trimmedName
+                    }
                 }
             }
         )
@@ -1363,15 +1537,20 @@ struct SettingsView: View {
                 }
 
                 // 仅更新 ADB 开关，绝不联动关闭已配对开启的蓝牙通道
-                if let existing = controller {
-                    var updated = existing.profile
-                    updated.bindDisplayIdentity(to: display)
-                    updated.fallbackName = display.name
-                    updated.adb.enabled = enabled
-                    if enabled, let normalized = Config.normalize(resolvedDraft(for: display).adbIp) {
-                        updated.adb.address = normalized
+                // 无控制器时仅在开启且已有有效 IP 时才新建档案落盘
+                let latestDraft = resolvedDraft(for: display)
+                let normalizedIp = Config.normalize(latestDraft.adbIp)
+                if controller != nil || (enabled && normalizedIp != nil) {
+                    let draftName = latestDraft.customName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    state.upsertProfile(for: display) { profile in
+                        if controller == nil, !draftName.isEmpty {
+                            profile.name = draftName
+                        }
+                        profile.adb.enabled = enabled
+                        if enabled, let normalizedIp {
+                            profile.adb.address = normalizedIp
+                        }
                     }
-                    state.updateMonitor(updated)
                 }
             }
         )
@@ -1509,6 +1688,10 @@ struct SettingsView: View {
                     if !slot.adbIp.isEmpty && d.adbState == .off {
                         d.adbState = .unverified
                     }
+                }
+                // 自动发现为智能外接屏匹配到唯一候选 IP：立即落盘，避免重开窗口后丢失
+                if let display = configurableExternalDisplays.first(where: { $0.id == slot.displayId }) {
+                    persistDraftIfMeaningful(for: display, overwriteExisting: true)
                 }
             }
         }
@@ -1656,12 +1839,14 @@ struct SettingsView: View {
                 d.adbMessage = nil
                 d.adbNeedsLocalNetwork = false
             }
-            if let existing = state.controller(forDisplayId: targetDisplay.id) {
-                var updated = existing.profile
-                updated.bindDisplayIdentity(to: targetDisplay)
-                updated.fallbackName = targetDisplay.name
-                updated.adb = AdbConfig(enabled: true, address: ip)
-                state.updateMonitor(updated)
+            let poolDraftName = resolvedDraft(for: targetDisplay).customName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let hadController = state.controller(forDisplayId: targetDisplay.id) != nil
+            state.upsertProfile(for: targetDisplay) { profile in
+                if !hadController, !poolDraftName.isEmpty {
+                    profile.name = poolDraftName
+                }
+                profile.adb = AdbConfig(enabled: true, address: ip)
             }
             selection = .display(targetDisplay.id)
             showBleMenu = false
@@ -2093,6 +2278,25 @@ struct SettingsView: View {
                                 InkToggle(isOn: $state.captureBrightnessKeys)
                             }
 
+                            if !state.controllers.isEmpty {
+                                HStack(spacing: 12) {
+                                    Text("亮度键控制目标")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(p.titanium)
+                                        .padding(.leading, 44)
+                                    Spacer()
+                                    Picker("", selection: brightnessTargetTagBinding) {
+                                        Text("跟随鼠标所在屏幕").tag("cursor")
+                                        Text("跟随面板当前选中").tag("selected")
+                                        ForEach(state.controllers) { controller in
+                                            Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 220)
+                                }
+                            }
+
                             Rectangle()
                                 .fill(p.hairline)
                                 .frame(height: 0.5)
@@ -2195,6 +2399,28 @@ struct SettingsView: View {
             .padding(.bottom, 24)
         }
         .softTopScrollEdge()
+    }
+
+    private var brightnessTargetTagBinding: Binding<String> {
+        Binding<String>(
+            get: {
+                switch state.brightnessKeyTarget {
+                case .cursor: return "cursor"
+                case .selected: return "selected"
+                case .monitor(let id): return "monitor:\(id.uuidString)"
+                }
+            },
+            set: { tag in
+                if tag == "cursor" {
+                    state.brightnessKeyTarget = .cursor
+                } else if tag == "selected" {
+                    state.brightnessKeyTarget = .selected
+                } else if tag.hasPrefix("monitor:"),
+                          let uuid = UUID(uuidString: String(tag.dropFirst("monitor:".count))) {
+                    state.brightnessKeyTarget = .monitor(uuid)
+                }
+            }
+        )
     }
 
     private var volumeTargetTagBinding: Binding<String> {
@@ -2304,7 +2530,7 @@ struct SettingsView: View {
                         .padding(.leading, 44)
 
                     VStack(spacing: 8) {
-                        ForEach(InputSource.allCases) { source in
+                        ForEach(InputSource.supportedCases(for: state.unionSupportedInputSourceIds)) { source in
                             HotkeyRecorderRow(
                                 source: source,
                                 binding: state.inputHotkeys[source],

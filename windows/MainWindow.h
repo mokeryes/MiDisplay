@@ -176,6 +176,8 @@ private:
 
     // 4. 信号源卡片
     winrt::Microsoft::UI::Xaml::Controls::Border m_sourceCard{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_sourceGrid{ nullptr };
+    uint8_t m_lastSourceLayoutMask{ 0 };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_sourceTitleText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_currentSourceText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_syncToggleBorder{ nullptr };
@@ -249,6 +251,10 @@ private:
     std::function<bool(RECT&)> m_trayRectProvider;
     bool m_volumeDragging{ false };
     bool m_backlightDragging{ false };
+    ULONGLONG m_lastBacklightSendTick{ 0 };
+    int m_lastBacklightSentValue{ -1 };
+    ULONGLONG m_lastVolumeSendTick{ 0 };
+    int m_lastVolumeSentValue{ -1 };
     double m_panelWidthDip{ 376.0 };
     std::chrono::steady_clock::time_point m_lastHidden{};
 };

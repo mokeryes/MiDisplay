@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -20,6 +22,19 @@ inline constexpr SourceItem kSourceItems[] = {
     { 30, L"USB-C" },
 };
 inline constexpr size_t kSourceCount = sizeof(kSourceItems) / sizeof(kSourceItems[0]);
+
+// 默认物理输入源（Redmi G Pro 27U）：DP(29) / HDMI 1(23) / HDMI 2(24)，不含幽灵 USB-C(30)；
+// 输入源位掩码：bit0=DP bit1=HDMI1 bit2=HDMI2 bit3=USB-C，默认 0x07；
+// mask == 0 时 IsSourceSupportedByMask 按 kDefaultSupportedInputsMask (0x07) 处理。
+// 以 using 声明导出（与 BleProtocol 内同一实体，不会和 `using namespace BleProtocol` 产生歧义）。
+using BleProtocol::kDefaultPhysicalSourceIds;
+using BleProtocol::kInputMaskDp;
+using BleProtocol::kInputMaskHdmi1;
+using BleProtocol::kInputMaskHdmi2;
+using BleProtocol::kInputMaskUsbc;
+using BleProtocol::kDefaultSupportedInputsMask;
+using BleProtocol::SourceIdToMaskBit;
+using BleProtocol::IsSourceSupportedByMask;
 
 inline wchar_t const* SourceName(int id)
 {

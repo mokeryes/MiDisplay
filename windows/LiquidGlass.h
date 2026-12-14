@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Microsoft.UI.Input.h>
@@ -1099,6 +1100,50 @@ namespace LiquidGlass
             };
             m_state->root.PointerCanceled(finishDragOnCancel);
             m_state->root.PointerCaptureLost(finishDragOnCancel);
+
+            m_state->root.PointerWheelChanged([weakState](auto const&, PointerRoutedEventArgs const& args) {
+                std::function<void(double)> valueCb;
+                std::function<void(bool)> editCb;
+                double newVal = 0.0;
+                bool changed = false;
+                {
+                    auto s = weakState.lock();
+                    if (!s || !s->enabled || s->dragging)
+                    {
+                        return;
+                    }
+                    int delta = args.GetCurrentPoint(s->root).Properties().MouseWheelDelta();
+                    if (delta == 0)
+                    {
+                        return;
+                    }
+                    bool shiftDown = (static_cast<uint32_t>(args.KeyModifiers()) &
+                        static_cast<uint32_t>(winrt::Windows::System::VirtualKeyModifiers::Shift)) != 0;
+                    double stepPerNotch = shiftDown ? 1.0 : 2.0;
+                    double deltaVal = (static_cast<double>(delta) / 120.0) * stepPerNotch;
+                    newVal = std::clamp(s->value + deltaVal, s->minValue, s->maxValue);
+                    if (std::abs(newVal - s->value) > 1e-6)
+                    {
+                        s->value = newVal;
+                        UpdateLayout(*s);
+                        valueCb = s->onValueChanged;
+                        editCb = s->onEditingChanged;
+                        changed = true;
+                    }
+                    args.Handled(true);
+                }
+                if (changed)
+                {
+                    if (valueCb)
+                    {
+                        valueCb(newVal);
+                    }
+                    if (editCb)
+                    {
+                        editCb(false);
+                    }
+                }
+            });
 
             ApplyPalette(palette);
         }

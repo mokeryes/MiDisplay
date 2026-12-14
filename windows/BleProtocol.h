@@ -533,6 +533,37 @@ namespace BleProtocol
         return false;
     }
 
+    // 显示器有效输入源位掩码（与 Android MiDisplayBLE STATE `inputs` 数组对应）：
+    // bit0=DP(29) bit1=HDMI 1(23) bit2=HDMI 2(24) bit3=USB-C(30)。
+    inline constexpr uint8_t kInputMaskDp = 1u << 0;
+    inline constexpr uint8_t kInputMaskHdmi1 = 1u << 1;
+    inline constexpr uint8_t kInputMaskHdmi2 = 1u << 2;
+    inline constexpr uint8_t kInputMaskUsbc = 1u << 3;
+    // 默认仅 DP / HDMI 1 / HDMI 2（Redmi G Pro 27U 无 USB-C 视频输入，不含幽灵 USB-C 30）
+    inline constexpr uint8_t kDefaultSupportedInputsMask = 0x07;
+    inline constexpr std::array<int, 3> kDefaultPhysicalSourceIds = { 29, 23, 24 };
+
+    // 未知 source ID 返回 0
+    inline constexpr uint8_t SourceIdToMaskBit(int id) noexcept
+    {
+        switch (id)
+        {
+        case 29: return kInputMaskDp;
+        case 23: return kInputMaskHdmi1;
+        case 24: return kInputMaskHdmi2;
+        case 30: return kInputMaskUsbc;
+        default: return 0;
+        }
+    }
+
+    // mask == 0（未知 / 未上报）按默认掩码 0x07 处理
+    inline constexpr bool IsSourceSupportedByMask(int id, uint8_t mask) noexcept
+    {
+        uint8_t effective = mask == 0 ? kDefaultSupportedInputsMask : mask;
+        uint8_t bit = SourceIdToMaskBit(id);
+        return bit != 0 && (effective & bit) != 0;
+    }
+
     // 规范化 8 位十六进制蓝牙设备短 ID（兼容 A3F9-1C02 / a3:f9:1c:02 / 首尾空白）
     inline std::optional<std::string> NormalizeDeviceId(std::string_view raw)
     {
@@ -1157,6 +1188,15 @@ namespace BleProtocol
         std::string m_pending;
     };
 
+    // 带主机 ID 的端口租约（STATE `portHosts`: {"23":"mac:0DDC4E64"}）
+    struct BlePortLeaseInfo
+    {
+        ConnectedHostOS os{ ConnectedHostOS::None };
+        std::string hostId;
+
+        bool operator==(BlePortLeaseInfo const& other) const = default;
+    };
+
     struct Response
     {
         bool ok{ false };
@@ -1173,8 +1213,21 @@ namespace BleProtocol
         // 可选端口主机归属表 {"29":"win","30":"mac"} 与硬件插入端口列表 [23,29]
         std::optional<std::unordered_map<int, ConnectedHostOS>> portHosts;
         std::optional<std::vector<int>> pluggedPorts;
+        // 带 hostId 的端口租约明细（`portHosts` 优先，其次 `ports` 中的 "os:hostId" 形式）
+        std::optional<std::unordered_map<int, BlePortLeaseInfo>> portLeaseDetails;
+        // 显示器真实支持的输入源 ID（STATE `inputs` 数组，仅保留有效 source ID）
+        std::optional<std::vector<int>> supportedInputs;
 
         bool operator==(Response const& other) const = default;
+
+        // supportedInputs 转位掩码；未上报或无有效项时返回默认 0x07（DP / HDMI 1 / HDMI 2）
+        uint8_t SupportedInputsMask() const noexcept
+        {
+            if (!supportedInputs.has_value()) return kDefaultSupportedInputsMask;
+            uint8_t mask = 0;
+            for (int id : *supportedInputs) mask |= SourceIdToMaskBit(id);
+            return mask == 0 ? kDefaultSupportedInputsMask : mask;
+        }
 
         // 解析单行 JSON 应答（忽略未知扩展键值，严格校验协议约束，与 macOS BleProtocol.Response.decode 完全一致）
         static std::optional<Response> Decode(std::string_view line)
@@ -1324,24 +1377,105 @@ namespace BleProtocol
                 }
             }
 
+            // 解析 "ports" / "portHosts" 对象：值为 "mac" / "win" 或携带主机 ID 的 "mac:0DDC4E64"
+            auto parseHostMap = [](Detail::JsonValue const& node,
+                                   std::unordered_map<int, ConnectedHostOS>& osOut,
+                                   std::unordered_map<int, BlePortLeaseInfo>& leaseOut) {
+                for (auto const& kv : node.objectVal)
+                {
+                    auto src = Detail::ParseDecimalInt(kv.first, 0, 999);
+                    if (!src || !IsValidSourceId(*src)) continue;
+                    if (kv.second.type != Detail::JsonValue::Type::String) continue;
+                    std::string_view raw = kv.second.strVal;
+                    std::string_view osPart = raw;
+                    std::string_view hostPart;
+                    if (auto colon = raw.find(':'); colon != std::string_view::npos)
+                    {
+                        osPart = raw.substr(0, colon);
+                        hostPart = raw.substr(colon + 1);
+                    }
+                    auto os = ParseHostOs(osPart);
+                    if (!os) continue;
+                    osOut[*src] = *os;
+                    BlePortLeaseInfo info{ *os, {} };
+                    if (!hostPart.empty())
+                    {
+                        if (auto normalized = NormalizeHostId(hostPart)) info.hostId = std::move(*normalized);
+                    }
+                    leaseOut[*src] = std::move(info);
+                }
+            };
+
+            std::unordered_map<int, ConnectedHostOS> portsOs;
+            std::unordered_map<int, BlePortLeaseInfo> portsLeases;
+            bool hasPorts = false;
             if (auto const* portsNode = doc->Find("ports"))
             {
                 if (portsNode->type == Detail::JsonValue::Type::Object)
                 {
-                    std::unordered_map<int, ConnectedHostOS> parsedPorts;
-                    for (auto const& kv : portsNode->objectVal)
-                    {
-                        auto src = Detail::ParseDecimalInt(kv.first, 0, 999);
-                        if (!src || !IsValidSourceId(*src)) continue;
-                        if (kv.second.type != Detail::JsonValue::Type::String) continue;
-                        if (auto os = ParseHostOs(kv.second.strVal))
-                        {
-                            parsedPorts[*src] = *os;
-                        }
-                    }
-                    resp.portHosts = std::move(parsedPorts);
+                    parseHostMap(*portsNode, portsOs, portsLeases);
+                    hasPorts = true;
                 }
                 else if (portsNode->type != Detail::JsonValue::Type::Null)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            std::unordered_map<int, ConnectedHostOS> hostsOs;
+            std::unordered_map<int, BlePortLeaseInfo> hostsLeases;
+            bool hasPortHosts = false;
+            if (auto const* hostsNode = doc->Find("portHosts"))
+            {
+                if (hostsNode->type == Detail::JsonValue::Type::Object)
+                {
+                    parseHostMap(*hostsNode, hostsOs, hostsLeases);
+                    hasPortHosts = true;
+                }
+                else if (hostsNode->type != Detail::JsonValue::Type::Null)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            if (hasPorts)
+            {
+                resp.portHosts = portsOs;
+            }
+            else if (hasPortHosts)
+            {
+                resp.portHosts = hostsOs;
+            }
+            if (hasPorts || hasPortHosts)
+            {
+                // portHosts 优先；ports 中的 hostId 作补充（portHosts 条目缺 hostId 时从 ports 回填）
+                auto merged = hostsLeases;
+                for (auto& kv : portsLeases)
+                {
+                    auto it = merged.find(kv.first);
+                    if (it == merged.end()) merged.emplace(kv.first, std::move(kv.second));
+                    else if (it->second.hostId.empty() && it->second.os == kv.second.os)
+                        it->second.hostId = std::move(kv.second.hostId);
+                }
+                resp.portLeaseDetails = std::move(merged);
+            }
+
+            if (auto const* inputsNode = doc->Find("inputs"))
+            {
+                if (inputsNode->type == Detail::JsonValue::Type::Array)
+                {
+                    std::vector<int> parsedInputs;
+                    for (auto const& elem : inputsNode->arrayVal)
+                    {
+                        if (elem.type == Detail::JsonValue::Type::Int && IsValidSourceId(elem.intVal)
+                            && std::find(parsedInputs.begin(), parsedInputs.end(), elem.intVal) == parsedInputs.end())
+                        {
+                            parsedInputs.push_back(elem.intVal);
+                        }
+                    }
+                    resp.supportedInputs = std::move(parsedInputs);
+                }
+                else if (inputsNode->type != Detail::JsonValue::Type::Null)
                 {
                     return std::nullopt;
                 }
@@ -1535,6 +1669,8 @@ namespace BleProtocol
         std::string adbAddress;
         // 持久化绑定的物理屏幕 stableKey（UTF-8）；缺省为空串，向后兼容旧版注册表 JSON
         std::string linkedDisplayKey;
+        // 用户显式「互换对应」后置 true，自愈逻辑绝不撤销；缺省 false，向后兼容旧版注册表 JSON
+        bool manualDisplayOverride{ false };
 
         std::string DisplayName() const
         {
@@ -1591,6 +1727,8 @@ namespace BleProtocol
             out += p.adbEnabled ? "true" : "false";
             out += ",\"adbAddress\":" + Detail::JsonEscape(p.adbAddress);
             out += ",\"linkedDisplayKey\":" + Detail::JsonEscape(p.linkedDisplayKey);
+            out += ",\"manualDisplayOverride\":";
+            out += p.manualDisplayOverride ? "true" : "false";
             out.push_back('}');
         }
         out.push_back(']');
@@ -1641,6 +1779,9 @@ namespace BleProtocol
 
             if (auto const* n = item.Find("linkedDisplayKey"); n && n->type == Detail::JsonValue::Type::String)
                 p.linkedDisplayKey = std::string(Detail::TrimAscii(n->strVal));
+
+            if (auto const* n = item.Find("manualDisplayOverride"); n && n->type == Detail::JsonValue::Type::Bool)
+                p.manualDisplayOverride = n->boolVal;
 
             result.push_back(std::move(p));
         }

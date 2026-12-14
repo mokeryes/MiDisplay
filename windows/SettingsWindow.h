@@ -94,6 +94,13 @@ private:
         Failed = 7,
     };
 
+    struct StatusBadgeInfo
+    {
+        std::wstring text{ L"未连接" };
+        bool online{ false };
+        bool error{ false };
+    };
+
     // 窗口初始化、主题与顶栏
     void BuildUi();
     void ApplyTheme();
@@ -111,6 +118,12 @@ private:
     void RebuildSidebar();
     void RebuildMonitorDetail();
     void RefreshLiveIndicatorsFromSnapshot();
+    void CommitPendingEdits();
+    StatusBadgeInfo ComputeStatusBadge(
+        ScreenIpBinding::BindableProfile const* profilePtr,
+        ScreenRuntimeState const& rt) const;
+    std::wstring BuildSidebarSignature() const;
+    uint8_t ComputeUnionSupportedInputsMask() const;
 
     ScreenIpBinding::BindableProfile* FindSelectedProfile();
     ScreenIpBinding::BindableProfile const* FindSelectedProfile() const;
@@ -188,6 +201,14 @@ private:
     // 页签 1 数据与控件
     std::vector<SystemDisplay::DisplayInfo> m_physicalDisplays;
     std::vector<ScreenIpBinding::BindableProfile> m_bindableProfiles;
+    std::vector<Config::MonitorProfile> m_lastSavedProfiles;
+    bool m_hasSavedProfilesSnapshot{ false };
+    std::wstring m_lastSidebarSig;
+    std::wstring m_lastStatusBadgeText;
+    bool m_lastStatusBadgeOnline{ false };
+    bool m_lastStatusBadgeError{ false };
+    bool m_statusBadgeInitialized{ false };
+    uint8_t m_lastRenderedHotkeyInputsMask{ BleProtocol::kDefaultSupportedInputsMask };
     std::vector<std::string> m_unassignedIps;
     std::unordered_set<std::string> m_explicitlyUnboundIps;
     std::unordered_map<std::wstring, ScreenRuntimeState> m_runtimeByKey;

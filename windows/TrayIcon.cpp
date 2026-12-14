@@ -398,15 +398,27 @@ void TrayIcon::OnTrayEvent(UINT event)
 {
     switch (event)
     {
-    case WM_LBUTTONUP:
     case WM_LBUTTONDBLCLK:
+        // 双击的第二次点击不再 toggle（否则面板闪现即关）；顺延防抖窗口，吞掉紧随其后的 WM_LBUTTONUP
+        m_lastActivateTick = GetTickCount64();
+        break;
+    case WM_LBUTTONUP:
     case NIN_SELECT:
     case NIN_KEYSELECT:
+    {
+        // WM_LBUTTONUP 与 NIN_SELECT 会在几十毫秒内连发，窗口内重复到达的左键激活只响应一次
+        ULONGLONG const now = GetTickCount64();
+        if (m_lastActivateTick != 0 && now - m_lastActivateTick < kActivateDebounceMs)
+        {
+            break;
+        }
+        m_lastActivateTick = now;
         if (m_onActivate)
         {
             m_onActivate();
         }
         break;
+    }
     case WM_RBUTTONUP:
     case WM_CONTEXTMENU:
         if (m_onContextMenu)

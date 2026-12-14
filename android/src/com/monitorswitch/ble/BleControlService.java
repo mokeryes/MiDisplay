@@ -677,7 +677,7 @@ public final class BleControlService extends Service {
                 case "SOURCE": {
                     int source = integer(argument);
                     int previous = monitor.currentSource();
-                    error = MonitorController.isSource(source) ? monitor.switchSource(source) : "invalid_argument";
+                    error = monitor.isSupportedSource(source) ? monitor.switchSource(source) : "invalid_argument";
                     monitor.addSource(state);
                     if (error == null && previous != source) {
                         scheduleStateBroadcast(session);
@@ -687,16 +687,25 @@ public final class BleControlService extends Service {
                 case "VOLUME":
                     error = handleVolumeCommand(argument);
                     monitor.addAudio(state);
+                    if (error == null) {
+                        scheduleStateBroadcast(session);
+                    }
                     break;
                 case "MUTE":
                     error = handleMuteCommand(hasArgument, argument);
                     monitor.addAudio(state);
+                    if (error == null) {
+                        scheduleStateBroadcast(session);
+                    }
                     break;
                 case "BACKLIGHT":
                     int level = integer(argument);
                     if (level >= 0 && level <= 100) {
                         error = monitor.setBacklight(level);
-                        if (error == null) state.put("backlight", level);
+                        if (error == null) {
+                            state.put("backlight", level);
+                            scheduleStateBroadcast(session);
+                        }
                     } else {
                         error = "invalid_argument";
                     }
@@ -707,6 +716,7 @@ public final class BleControlService extends Service {
                         error = monitor.setPictureMode(targetMode);
                         if (error == null) {
                             monitor.addState(state);
+                            scheduleStateBroadcast(session);
                         }
                     } else {
                         error = "invalid_argument";
@@ -718,6 +728,7 @@ public final class BleControlService extends Service {
                         error = monitor.setLocalDimming(dimming);
                         if (error == null) {
                             state.put("localDimming", dimming);
+                            scheduleStateBroadcast(session);
                         }
                     } else {
                         error = "invalid_argument";
@@ -801,7 +812,7 @@ public final class BleControlService extends Service {
         if (space <= 0 || space >= argument.length - 1) return "invalid_argument";
         int sourceId = positiveInt(Arrays.copyOfRange(argument, 0, space), 3);
         int leaseMs = positiveInt(Arrays.copyOfRange(argument, space + 1, argument.length), 5);
-        if ((sourceId != 0 && !MonitorController.isSource(sourceId)) || leaseMs < 500 || leaseMs > 15000) {
+        if ((sourceId != 0 && !monitor.isSupportedSource(sourceId)) || leaseMs < 500 || leaseMs > 15000) {
             return "invalid_argument";
         }
         return monitor.hpdHold(sourceId, leaseMs);
@@ -809,7 +820,7 @@ public final class BleControlService extends Service {
 
     private String handleHpdReleaseCommand(boolean hasArgument, byte[] argument) {
         int sourceId = hasArgument ? positiveInt(argument, 3) : 0;
-        if (sourceId != 0 && !MonitorController.isSource(sourceId)) {
+        if (sourceId != 0 && !monitor.isSupportedSource(sourceId)) {
             return "invalid_argument";
         }
         return monitor.hpdRelease(sourceId);
@@ -820,7 +831,7 @@ public final class BleControlService extends Service {
         if (space <= 0 || space >= argument.length - 1) return "invalid_argument";
         int sourceId = positiveInt(Arrays.copyOfRange(argument, 0, space), 3);
         int holdMs = positiveInt(Arrays.copyOfRange(argument, space + 1, argument.length), 5);
-        if ((sourceId != 0 && !MonitorController.isSource(sourceId)) || holdMs < 300 || holdMs > 5000) {
+        if ((sourceId != 0 && !monitor.isSupportedSource(sourceId)) || holdMs < 300 || holdMs > 5000) {
             return "invalid_argument";
         }
         return monitor.hpdPulse(sourceId, holdMs);

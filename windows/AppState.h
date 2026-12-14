@@ -60,6 +60,8 @@ public:
     void SelectMonitor(int index);
     void Refresh(bool fromTimer = false);
     void DeviceChanged();
+    // 系统睡眠唤醒（WM_POWERBROADCAST）：立即打破 BLE 退避重连并刷新显示器拓扑与状态
+    void HandleSystemWake();
     void HandleVolumeKey(VolumeKeyAction action);
     void ResetVolumeAcceleration() { m_volumeAccelerator.Reset(); }
     // HUD 反馈回调（音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别）；载荷通过 Snapshot().hud* 字段发布
@@ -116,6 +118,8 @@ private:
     {
         Config::MonitorProfile profile;
         uint64_t connectionGeneration{ 0 };
+        // 切源请求代次：仅最新一次切源的异步回调可更新 currentSource / 安排端口重对账
+        uint64_t sourceSwitchGeneration{ 0 };
 
         // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
         bool hasPhysicalDisplay{ false };
@@ -135,6 +139,18 @@ private:
         std::unordered_map<int, BleProtocol::ConnectedHostOS> portHosts;
         std::optional<std::vector<int>> pluggedPorts;
         std::atomic<bool> portHostAdbSyncing{ false };
+
+        // 端口能力掩码（默认 0x07 = DP/HDMI1/HDMI2，无幽灵 USB-C 30）与含 hostId 的 BLE 端口租约
+        uint8_t supportedInputsMask{ BleProtocol::kDefaultSupportedInputsMask };
+        std::vector<PortHostSync::PortHostLease> blePortLeases;
+        // 同端口 Claim 9 秒节流（阻断 STATE -> claim -> STATE 乒乓）
+        std::chrono::steady_clock::time_point lastPortHostClaimAt{};
+        std::optional<int> lastClaimedPort;
+
+        // 传输通道 EWMA 平滑延迟（0.7 * prev + 0.3 * sample）与 BLE 周期 STATE 拉取节拍
+        std::optional<double> bleSmoothedMs;
+        std::optional<double> adbSmoothedMs;
+        std::chrono::steady_clock::time_point lastBleStatePollAt{};
 
         // 3 秒长按亮度减 0% 软熄屏
         Brightness::BrightnessScreenOffStateMachine screenOff;
@@ -232,13 +248,13 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
-    void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback);
+    void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
     std::shared_ptr<MonitorEntry> ActiveEntryShared() const;
 
     // 物理屏幕拓扑与路由
-    void ApplyDisplayMapping();
+    bool ApplyDisplayMapping();
     std::wstring ResolveLiveGdiDeviceName(MonitorEntry const& entry) const;
     std::vector<SystemDisplay::MonitorIdentityEntry> BuildIdentityEntries() const;
     std::wstring EntryName(MonitorEntry const& entry) const;
@@ -283,6 +299,8 @@ private:
     void ToggleMuteForEntry(std::shared_ptr<MonitorEntry> const& entry);
     static void ApplyPictureRaw(MonitorEntry& entry, int raw);
     void RequestBleState(std::shared_ptr<MonitorEntry> const& entry);
+    // 物理已连接且 BLE 为主通道时按 ~10s 节拍拉取 STATE（HDR / 音量 / 静音 / 亮度 / 双机状态持续同步）；节拍内幂等跳过
+    void RequestBleStateIfDue(std::shared_ptr<MonitorEntry> const& entry);
     void SetPictureModeForEntry(std::shared_ptr<MonitorEntry> const& entry, int modeIndex);
     void SetPictureModeViaAdb(std::shared_ptr<MonitorEntry> const& entry, int modeIndex, bool allowBleFallback);
     void SetLocalDimmingForEntry(std::shared_ptr<MonitorEntry> const& entry, int level);

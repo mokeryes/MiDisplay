@@ -427,6 +427,28 @@ namespace PortHostSync
         }
     }
 
+    // 将 BLE STATE 应答中带 hostId 的 `portLeaseDetails` 转换为租约列表（uptimeSec 由调用方给定的当前时间戳填充，
+    // 表示“刚刚由显示器上报仍活跃”；缺 hostId 的条目无法区分主机，跳过）。
+    inline std::vector<PortHostLease> LeasesFromBleResponse(
+        BleProtocol::Response const& resp,
+        int64_t nowUptimeSec = 0)
+    {
+        std::vector<PortHostLease> leases;
+        if (!resp.portLeaseDetails.has_value()) return leases;
+        for (auto const& kv : *resp.portLeaseDetails)
+        {
+            if (!BleProtocol::IsValidSourceId(kv.first)) continue;
+            if (kv.second.os == BleProtocol::ConnectedHostOS::None) continue;
+            auto normHost = BleProtocol::NormalizeHostId(kv.second.hostId);
+            if (!normHost) continue;
+            leases.push_back(PortHostLease{ kv.first, kv.second.os, std::move(*normHost), nowUptimeSec });
+        }
+        std::sort(leases.begin(), leases.end(), [](PortHostLease const& a, PortHostLease const& b) {
+            return a.source < b.source;
+        });
+        return leases;
+    }
+
     inline bool MatchesTransportFamily(int source, SystemDisplay::DisplayTransportFamily family) noexcept
     {
         switch (family)
@@ -468,6 +490,8 @@ namespace PortHostSync
             std::optional<std::unordered_map<int, BleProtocol::ConnectedHostOS>> reportedPortHosts;
             std::optional<int> previousLockedLocalPort;
             bool previouslyPublishedLease{ false };
+            // 当前显示器真正存在的物理输入端口（默认 DP/HDMI1/HDMI2，不含幽灵 USB-C 30）
+            std::vector<int> supportedPorts{ 29, 23, 24 };
         };
 
         struct Decision
@@ -489,6 +513,10 @@ namespace PortHostSync
             std::unordered_set<int> otherHostLeasedPorts;
             std::unordered_map<int, BleProtocol::ConnectedHostOS> baseRemoteMap;
 
+            auto isSupported = [&](int port) {
+                return std::find(in.supportedPorts.begin(), in.supportedPorts.end(), port) != in.supportedPorts.end();
+            };
+
             auto normLocalHost = BleProtocol::NormalizeHostId(in.localHostId);
             if (!in.existingLeases.empty())
             {
@@ -499,7 +527,9 @@ namespace PortHostSync
                         continue;
                     }
                     auto normLeaseHost = BleProtocol::NormalizeHostId(l.hostId);
-                    if (normLocalHost && normLeaseHost && *normLeaseHost == *normLocalHost)
+                    // 本机自身租约（hostId 与 localHostId 相同）绝不当作对端占用，防 45s TTL 重启后自锁
+                    bool isOwnLease = !l.hostId.empty() && l.hostId == in.localHostId;
+                    if (isOwnLease || (normLocalHost && normLeaseHost && *normLeaseHost == *normLocalHost))
                     {
                         hasOwnExistingLease = true;
                     }
@@ -553,8 +583,13 @@ namespace PortHostSync
             if (in.previousLockedLocalPort.has_value())
             {
                 int locked = *in.previousLockedLocalPort;
+                // DP 族经 USB-C/DP 转 HDMI 线接入时，粘性保持此前回退锁定的 HDMI 端口（23/24），前提是未被对端显式抢占
+                bool dpFallbackLock = family == SystemDisplay::DisplayTransportFamily::Dp
+                    && (locked == 23 || locked == 24)
+                    && !otherHostLeasedPorts.contains(locked);
                 if (BleProtocol::IsValidSourceId(locked)
-                    && MatchesTransportFamily(locked, family)
+                    && isSupported(locked)
+                    && (MatchesTransportFamily(locked, family) || dpFallbackLock)
                     && !IsHardwareUnplugged(locked, in.pluggedPorts))
                 {
                     decision.lockedLocalPort = locked;
@@ -569,12 +604,23 @@ namespace PortHostSync
             }
 
             // 规则 3：尚未锁定（或旧锁定已因换线/拔线失效）-> 按协议族、插拔状态、排除其他主机租约筛选候选端口
-            std::vector<int> remaining;
-            for (int candidate : CandidatesForTransport(family))
+            auto collectRemaining = [&](std::vector<int> const& base) {
+                std::vector<int> out;
+                for (int candidate : base)
+                {
+                    if (!isSupported(candidate)) continue;
+                    if (IsHardwareUnplugged(candidate, in.pluggedPorts)) continue;
+                    if (otherHostLeasedPorts.contains(candidate)) continue;
+                    out.push_back(candidate);
+                }
+                return out;
+            };
+            std::vector<int> remaining = collectRemaining(CandidatesForTransport(family));
+            // #02：显卡上报 DP 但实际经 Type-C/DP 转 HDMI 线接入显示器 HDMI 口时，
+            // 严格 DP 候选（29/30）被占用或未插线 -> 回退放宽到 HDMI 1/2（23/24）
+            if (remaining.empty() && family == SystemDisplay::DisplayTransportFamily::Dp)
             {
-                if (IsHardwareUnplugged(candidate, in.pluggedPorts)) continue;
-                if (otherHostLeasedPorts.contains(candidate)) continue;
-                remaining.push_back(candidate);
+                remaining = collectRemaining({ 23, 24 });
             }
 
             std::optional<int> chosen;

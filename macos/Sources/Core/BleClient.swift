@@ -200,6 +200,51 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         configureTarget(target, skipPreferredIfIdentified: true)
     }
 
+    /// 判断某会话状态是否应被 `reconnectIfNeeded` 立即打断退避/过期扫描（不打断已在线或正在握手中的健康会话）
+    static func shouldInterruptForReconnect(status: BleStatus) -> Bool {
+        switch status {
+        case .ready, .connecting, .authenticating, .authFailed, .invalidToken:
+            return false
+        case .retrying, .scanning, .waiting, .stopped, .poweredOff, .unavailable, .permissionDenied:
+            return true
+        }
+    }
+
+    /// 立即唤醒所有已配置但未在线（如处于退避定时器等待或休眠后过期扫描中）的 BLE 会话，不打断健康连接。
+    func reconnectAllIfNeeded() {
+        for monitorId in Array(sessions.keys) {
+            reconnectIfNeeded(monitorId: monitorId)
+        }
+    }
+
+    /// 立即打断指定显示器的退避等待或过期扫描并启动新一轮重连（若已在线或正在连接/认证握手则原样保持）。
+    func reconnectIfNeeded(monitorId: UUID) {
+        guard let session = sessions[monitorId],
+              session.authData != nil,
+              Self.shouldInterruptForReconnect(status: session.status) else {
+            return
+        }
+
+        let wasScanning = (session.status == .scanning)
+        session.timer?.cancel()
+        session.timer = nil
+        session.retryDelay = 1
+        session.triedPreferred = false
+        session.rejectedPeripherals.removeAll()
+
+        ensureCentral()
+        guard let central else { return }
+        if central.state == .poweredOn {
+            if wasScanning && central.isScanning {
+                central.stopScan()
+                scanningWithDuplicates = false
+            }
+            discover(for: session)
+        } else {
+            applyCentralState(central, to: session)
+        }
+    }
+
     private func configureTarget(_ target: BleTarget, skipPreferredIfIdentified: Bool) {
         removeTarget(monitorId: target.monitorId)
 

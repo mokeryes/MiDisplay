@@ -25,6 +25,8 @@ namespace Config
         std::wstring adbAddress;
         // 持久化绑定的物理屏幕 stableKey（EDID monitorDevicePath 或 GDI 名）；空 = 未显式绑定，走智能匹配
         std::wstring linkedDisplayKey;
+        // 用户显式「互换对应」标记：为 true 时自动自愈不得撤销
+        bool manualDisplayOverride{ false };
 
         std::wstring DisplayName() const;
         std::optional<std::wstring> NormalizedAdbAddress() const;

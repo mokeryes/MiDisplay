@@ -196,6 +196,39 @@ namespace
         Require(!manager.IsRunning(), "Not running after Stop");
     }
 
+    void TestQuickRetapAndInputSupport()
+    {
+        using namespace Hotkeys;
+
+        // #24：亮度热键未加 MOD_NOREPEAT（保留连发加速）-> 依赖物理规律区分长按连发与快速双击
+        Require(!ShouldUseNoRepeat(HotkeyAction::BrightnessDown), "BrightnessDown must not use MOD_NOREPEAT");
+        Require(!ShouldUseNoRepeat(HotkeyAction::BrightnessUp), "BrightnessUp must not use MOD_NOREPEAT");
+        Require(ClassifyBrightnessPress(false, 5000, 0) == BrightnessPressKind::FreshPress, "Not held -> fresh press");
+        Require(ClassifyBrightnessPress(true, 1100, 1000) == BrightnessPressKind::QuickRetap,
+            "100ms second WM_HOTKEY is a quick double tap, not auto-repeat");
+        Require(ClassifyBrightnessPress(true, 1179, 1000) == BrightnessPressKind::QuickRetap,
+            "179ms second WM_HOTKEY is still a quick double tap");
+        Require(ClassifyBrightnessPress(true, 1180, 1000) == BrightnessPressKind::Repeat,
+            "180ms boundary onward is treated as auto-repeat");
+        Require(ClassifyBrightnessPress(true, 1260, 1000) == BrightnessPressKind::Repeat,
+            "250ms keyboard repeat delay is auto-repeat");
+        Require(ClassifyBrightnessPress(true, 4000, 1000) == BrightnessPressKind::Repeat, "Long hold is repeat");
+        Require(ClassifyBrightnessPress(true, 900, 1000) == BrightnessPressKind::Repeat,
+            "Tick rollback is never misclassified as a quick retap");
+
+        // #01：SwitchUsbc 保留反序列化，但默认掩码（无 USB-C）下不受支持
+        Require(!IsHotkeyActionSupported(HotkeyAction::SwitchUsbc), "SwitchUsbc unsupported under default mask");
+        Require(!IsHotkeyActionSupported(HotkeyAction::SwitchUsbc, 0x07), "SwitchUsbc unsupported under 0x07");
+        Require(IsHotkeyActionSupported(HotkeyAction::SwitchUsbc, 0x0F), "SwitchUsbc supported when mask has USB-C");
+        Require(IsHotkeyActionSupported(HotkeyAction::SwitchDp) && IsHotkeyActionSupported(HotkeyAction::SwitchHdmi1) &&
+                IsHotkeyActionSupported(HotkeyAction::SwitchHdmi2),
+            "DP / HDMI1 / HDMI2 supported by default");
+        Require(IsHotkeyActionSupported(HotkeyAction::BrightnessUp, 0x01) && IsHotkeyActionSupported(HotkeyAction::BrightnessDown, 0x01),
+            "Brightness actions are always supported");
+        Require(!IsHotkeyActionSupported(HotkeyAction::SwitchHdmi1, 0x01), "HDMI1 unsupported when mask lacks bit1");
+        Require(IsHotkeyActionSupported(HotkeyAction::SwitchHdmi1, 0x00), "mask 0 falls back to default 0x07");
+    }
+
     void TestBrightnessTierStepAndClampProtection()
     {
         using namespace Brightness;
@@ -396,6 +429,7 @@ int main()
         TestHotkeyBindingValidationAndFormatting();
         TestHotkeyConfigActionsConflictsAndJson();
         TestGlobalHotkeysLifecycle();
+        TestQuickRetapAndInputSupport();
         TestBrightnessTierStepAndClampProtection();
         TestBrightness3sHoldCountdownAndEarlyCancel();
         TestScreenOffTriggerWakeAndExternalSync();

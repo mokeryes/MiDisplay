@@ -160,8 +160,22 @@ struct OnboardingView: View {
             }
             .softTopScrollEdge()
 
-            // Level 2 · 悬浮玻璃操作栏（单一烟熏墨黑主胶囊 + 左侧次级玻璃圆钮，无实底遮罩）
-            HStack {
+            // Level 2 · 悬浮玻璃操作栏（左侧非阻塞跳过入口 + 右侧刷新圆钮与烟熏墨黑主胶囊，无实底遮罩）
+            HStack(alignment: .center, spacing: 10) {
+                if !snapshot.allGranted {
+                    Button {
+                        Config.onboardingCompleted = true
+                        onFinish()
+                        state.openSettings(pane: .monitors)
+                    } label: {
+                        Text("稍后设置（仅使用菜单栏点控）")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 44))
+                    .help("跳过系统权限引导，直接进入显示器设置并仅通过菜单栏面板控制")
+                }
+
                 Spacer(minLength: 0)
 
                 GlassControlGroup(spacing: 10) {
@@ -175,18 +189,15 @@ struct OnboardingView: View {
 
                     Button {
                         Config.onboardingCompleted = true
-                        UserDefaults.standard.set(
-                            SettingsPane.monitors.rawValue,
-                            forKey: "MonitorSwitch.lastSettingsPane"
-                        )
                         onFinish()
-                        state.openSettings()
+                        state.openSettings(pane: .monitors)
                     } label: {
                         HStack(spacing: 6) {
                             Text("进入显示器设置")
                             Image(systemName: "arrow.right")
                                 .font(.system(size: 12, weight: .semibold))
                         }
+                        .lineLimit(1)
                     }
                     .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 44))
                     .disabled(!snapshot.allGranted)

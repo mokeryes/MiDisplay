@@ -55,6 +55,47 @@ namespace
     }
 
     constexpr auto kBacklightWriteDebounce = std::chrono::milliseconds(250);
+    // 面板滑块拖动期间高频 SetBacklight / SetVolume 的尾次合并窗口（远小于 UI ~80ms 发送节拍，保证平滑跟手）
+    constexpr auto kSliderDragDebounce = std::chrono::milliseconds(40);
+    // 同端口 PORT_HOST claim 节流（与 macOS 对齐），阻断 STATE -> claim -> STATE 乒乓风暴
+    constexpr auto kPortHostClaimThrottle = std::chrono::seconds(9);
+    // BLE 主通道周期 STATE 拉取最小间隔（略小于 10s 轮询节拍，节拍内幂等去重）
+    constexpr auto kBleStatePollInterval = std::chrono::seconds(8);
+    // BLE 粘性迟滞阈值：BLE 当前为主通道时仅在平滑延迟 > 350ms 才考虑切 ADB；ADB 为主恢复回切 BLE 时要求 BLE <= 250ms
+    constexpr int kBleDegradedWhilePrimaryMs = 350;
+    constexpr int kBleDegradedWhileRecoveringMs = 250;
+    constexpr int kAdbAdvantageMs = 150;
+
+    // EWMA 平滑：0.7 * prev + 0.3 * sample；sample 缺失且 resetWhenMissing 时清空
+    void ApplyLatencySample(
+        std::optional<double>& smoothed,
+        std::optional<int>& latency,
+        std::optional<int> sample,
+        bool resetWhenMissing = false)
+    {
+        if (!sample)
+        {
+            if (resetWhenMissing)
+            {
+                smoothed.reset();
+                latency.reset();
+            }
+            return;
+        }
+        smoothed = smoothed ? (0.7 * *smoothed + 0.3 * static_cast<double>(*sample)) : static_cast<double>(*sample);
+        latency = std::max(1, static_cast<int>(std::lround(*smoothed)));
+    }
+
+    // 按显示器端口能力掩码生成可参与归属判定的物理端口（mask 为 0 视为默认 0x07，不含幽灵 USB-C 30）
+    std::vector<int> SupportedPortsFromMask(uint8_t mask)
+    {
+        std::vector<int> ports;
+        for (int id : { 29, 23, 24, 30 })
+        {
+            if (BleProtocol::IsSourceSupportedByMask(id, mask)) ports.push_back(id);
+        }
+        return ports;
+    }
 
     RECT ToRect(SystemDisplay::Rect const& rect) noexcept
     {
@@ -372,6 +413,9 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             std::size(snap.monitors[i].name),
             EntryName(*mon));
         snap.monitors[i].online = mon->selection.IsOnline();
+        snap.monitors[i].bleOnline = mon->bleHealth.online;
+        snap.monitors[i].adbOnline = mon->adbHealth.online;
+        snap.monitors[i].supportedInputsMask = mon->supportedInputsMask;
     }
 
     if (auto const* entry = ActiveEntry())
@@ -386,6 +430,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.muted = entry->muted;
         snap.isScreenOff = entry->isScreenOff;
         snap.selectedIsPortrait = entry->isPortrait;
+        snap.supportedInputsMask = entry->supportedInputsMask;
         snap.activeChannel = ToProtocolChannel(entry->selection.primary);
         snap.standbyChannel = ToProtocolChannel(entry->selection.standbyOnline);
 
@@ -596,12 +641,17 @@ void AppState::ReloadProfiles()
     {
         Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id);
     }
-    ApplyDisplayMapping();
+    bool const mappingChanged = ApplyDisplayMapping();
+    if (mappingChanged && m_initialized)
+    {
+        ReconcileAllPortHosts(true);
+    }
 }
 
 void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
     ++entry->connectionGeneration;
+    entry->sourceSwitchGeneration = 0;
     if (entry->adbVolumeQueue)
     {
         entry->adbVolumeQueue->Cancel();
@@ -641,6 +691,13 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
     entry->blePortHostUnsupported = false;
     entry->portHosts.clear();
     entry->pluggedPorts.reset();
+    entry->supportedInputsMask = BleProtocol::kDefaultSupportedInputsMask;
+    entry->blePortLeases.clear();
+    entry->lastPortHostClaimAt = {};
+    entry->lastClaimedPort.reset();
+    entry->bleSmoothedMs.reset();
+    entry->adbSmoothedMs.reset();
+    entry->lastBleStatePollAt = {};
 
     entry->bleHealth = BleProtocol::TransportHealth{ entry->profile.HasValidBle(), false, std::nullopt, {} };
     entry->adbHealth = BleProtocol::TransportHealth{ entry->profile.HasValidAdb(), false, std::nullopt, {} };
@@ -696,7 +753,30 @@ void AppState::RecomputeRouting(MonitorEntry& entry, std::optional<BleProtocol::
 {
     entry.bleHealth.configured = entry.profile.HasValidBle();
     entry.adbHealth.configured = entry.profile.HasValidAdb();
-    entry.selection = BleProtocol::TransportRouter::Select(entry.bleHealth, entry.adbHealth, failedPrimary);
+    auto selection = BleProtocol::TransportRouter::Select(entry.bleHealth, entry.adbHealth, failedPrimary);
+
+    // BLE 优先粘性迟滞（与 macOS 对齐）：两通道均在线时，延迟为 EWMA 平滑值，BLE 默认保持主通道，
+    // 仅当 BLE 严重退化且 ADB 明显更优时才切 ADB，避免 30s 心跳采样横跳。
+    bool bleReady = entry.bleHealth.configured && entry.bleHealth.online &&
+                    failedPrimary != BleProtocol::TransportKind::Bluetooth;
+    bool adbReady = entry.adbHealth.configured && entry.adbHealth.online &&
+                    failedPrimary != BleProtocol::TransportKind::Adb;
+    if (bleReady && adbReady)
+    {
+        bool adbWasPrimary = entry.selection.primary == BleProtocol::TransportKind::Adb;
+        int degradedThreshold = adbWasPrimary ? kBleDegradedWhileRecoveringMs : kBleDegradedWhilePrimaryMs;
+        bool preferAdb = false;
+        if (entry.bleHealth.latencyMs && entry.adbHealth.latencyMs)
+        {
+            int bleMs = *entry.bleHealth.latencyMs;
+            int adbMs = *entry.adbHealth.latencyMs;
+            preferAdb = bleMs > degradedThreshold && adbMs + kAdbAdvantageMs < bleMs;
+        }
+        selection.primary = preferAdb ? BleProtocol::TransportKind::Adb : BleProtocol::TransportKind::Bluetooth;
+        selection.standbyOnline = preferAdb ? BleProtocol::TransportKind::Bluetooth : BleProtocol::TransportKind::Adb;
+        selection.configuredBackup = selection.standbyOnline;
+    }
+    entry.selection = selection;
 }
 
 void AppState::MarkPrimaryFailed(MonitorEntry& entry, BleProtocol::TransportKind kind)
@@ -705,11 +785,13 @@ void AppState::MarkPrimaryFailed(MonitorEntry& entry, BleProtocol::TransportKind
     {
         entry.bleHealth.online = false;
         entry.bleHealth.latencyMs.reset();
+        entry.bleSmoothedMs.reset();
     }
     else
     {
         entry.adbHealth.online = false;
         entry.adbHealth.latencyMs.reset();
+        entry.adbSmoothedMs.reset();
     }
     RecomputeRouting(entry, kind);
     Notify();
@@ -744,12 +826,13 @@ void AppState::HandleBleStatus(std::string const& monitorId, BleStatus status, s
         entry->blePortHostUnsupported = false;
         if (latencyMs)
         {
-            entry->bleHealth.latencyMs = latencyMs;
+            ApplyLatencySample(entry->bleSmoothedMs, entry->bleHealth.latencyMs, latencyMs);
         }
     }
     else
     {
         entry->bleHealth.latencyMs.reset();
+        entry->bleSmoothedMs.reset();
         if (wasOnline && entry->profile.HasValidAdb())
         {
             // 蓝牙断线时立即唤醒 ADB 全量探测无缝接管
@@ -823,6 +906,20 @@ void AppState::ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Respons
 {
     auto now = std::chrono::steady_clock::now();
     bool isActive = (ActiveEntry() == &entry);
+
+    if (response.supportedInputs.has_value())
+    {
+        entry.supportedInputsMask = response.SupportedInputsMask();
+    }
+    if (response.portLeaseDetails.has_value())
+    {
+        // 保存含 hostId 的 BLE 租约：作为归属引擎 existingLeases，消除 45s TTL 重启自锁并激活 DP -> HDMI 转接线回退
+        entry.blePortLeases = PortHostSync::LeasesFromBleResponse(response);
+    }
+    else if (response.portHosts.has_value())
+    {
+        entry.blePortLeases.clear();
+    }
 
     if (response.pluggedPorts.has_value())
     {
@@ -964,6 +1061,13 @@ void AppState::Refresh(bool fromTimer)
             }
         }
 
+        // #06 物理已连接且 BLE 为主通道时，reconcile 恒为 Claim（节流跳过后不会再轮询 STATE）：
+        // 定时器节拍内显式拉取一次 STATE，确保 HDR / 音量 / 静音 / 亮度 / 双机状态持续同步
+        if (fromTimer && entry->selection.primary == BleProtocol::TransportKind::Bluetooth && entry->bleHealth.online)
+        {
+            RequestBleStateIfDue(entry);
+        }
+
         // 周期刷新（10s < 45s TTL）与手动刷新：续约本机端口 OS 租约并同步远端主机（Mac/Win）端口徽标
         if (entry->selection.IsOnline() || entry->publishedPortHostLease || entry->lockedLocalPort.has_value())
         {
@@ -990,16 +1094,19 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
     uint64_t generation = entry->connectionGeneration;
     uint64_t volumeRev = entry->volumeRevision;
     bool needDeploy = !entry->jarReady && fullSync;
+    // #23 软熄屏期间 Settings.Global picture_backlight 仍保留熄屏前的 1..100 值：需要硬件寄存器确认才允许解除软熄屏
+    bool wasScreenOff = entry->isScreenOff;
     auto self = shared_from_this();
 
     try
     {
-        std::thread([self, entry, address, generation, volumeRev, needDeploy, fullSync] {
+        std::thread([self, entry, address, generation, volumeRev, needDeploy, fullSync, wasScreenOff] {
             bool adbFound = false;
             Adb::ProbeResult probe{};
             std::optional<int> source;
             std::optional<std::pair<int, int>> volume;
             std::optional<int> backlight;
+            std::optional<int> hardwareBacklight;
             std::optional<DevicePicture::PictureModeState> pictureState;
             std::optional<BleProtocol::LocalDimmingLevel> dimming;
             bool deployed = false;
@@ -1027,6 +1134,10 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                         // 背光 / 画面模式 / 精密控光均优先读 Settings.Global（零 logcat -c 污染），
                         // 仅首轮全量同步且 Settings 无效时才回退 MTK 寄存器
                         backlight = Mtk::ReadBacklight(address);
+                        if (wasScreenOff)
+                        {
+                            hardwareBacklight = Mtk::ReadRegister(address, L"g_disp__disp_back_light");
+                        }
                         pictureState = DevicePicture::ReadPictureMode(address, needDeploy);
                         dimming = DevicePicture::ReadLocalDimming(address, needDeploy);
                     }
@@ -1036,7 +1147,7 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
             {
             }
 
-            self->Post([self, entry, generation, volumeRev, adbFound, probe, source, volume, backlight, pictureState, dimming, deployed, fullSync] {
+            self->Post([self, entry, generation, volumeRev, adbFound, probe, source, volume, backlight, hardwareBacklight, pictureState, dimming, deployed, fullSync] {
                 entry->adbPolling = false;
                 if (entry->connectionGeneration != generation)
                 {
@@ -1046,7 +1157,11 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                 entry->adbMissing = !adbFound;
                 entry->adbHealth.configured = entry->profile.HasValidAdb();
                 entry->adbHealth.online = adbFound && probe.online;
-                entry->adbHealth.latencyMs = (adbFound && probe.online) ? probe.latencyMs : std::nullopt;
+                ApplyLatencySample(
+                    entry->adbSmoothedMs,
+                    entry->adbHealth.latencyMs,
+                    (adbFound && probe.online) ? probe.latencyMs : std::nullopt,
+                    true);
                 entry->adbError = (adbFound && !probe.online) ? probe.errorDetail : std::wstring{};
 
                 if (!entry->adbHealth.online && entry->adbVolumeQueue)
@@ -1074,7 +1189,15 @@ void AppState::ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool
                         {
                             entry->currentSource = source;
                         }
-                        if (backlight && !(isActive && self->m_draggingBacklight) && now >= entry->backlightHoldUntil)
+                        // 软熄屏中：仅当硬件背光寄存器确已 > 0（被遥控器 / OSD 调亮）才解除；
+                        // 寄存器仍为 0 或不可读时保持 backlight = 0 且不触碰软熄屏 / Gamma 遮罩
+                        bool keepScreenOff = backlight && entry->isScreenOff &&
+                                             !(hardwareBacklight && *hardwareBacklight > 0);
+                        if (keepScreenOff)
+                        {
+                            entry->backlight = 0;
+                        }
+                        else if (backlight && !(isActive && self->m_draggingBacklight) && now >= entry->backlightHoldUntil)
                         {
                             entry->backlight = *backlight;
                             entry->lastKnownBacklight = *backlight;
@@ -1130,47 +1253,35 @@ void AppState::DeviceChanged()
 {
     CancelDrags();
     m_volumeAccelerator.Reset();
-    m_initialized = true;
 
-    // 强制重新加载全部显示器配置，并对所有条目按最新配置启动
-    m_syncInputSwitch = Config::SyncInputSwitch();
-    auto profiles = Config::LoadMonitors();
-    for (auto const& old : m_monitors)
+    // #27 增量 diff：复用 ReloadProfiles 逻辑——仅当某台显示器的 BLE / ADB 开关、地址、deviceId 或 token 真正变化时
+    // 才重启其传输会话；纯改名 / linkedDisplayKey 调整仅原地更新 profile 并重新发布快照，绝不打断现有 BLE 连接。
+    bool wasInitialized = m_initialized;
+    ReloadProfiles();
+    if (!wasInitialized)
     {
-        StopEntry(old);
-    }
-    m_monitors.clear();
-
-    for (auto const& profile : profiles)
-    {
-        auto entry = std::make_shared<MonitorEntry>();
-        entry->profile = profile;
-        m_monitors.push_back(entry);
-    }
-
-    auto selectedId = Config::SelectedMonitorId();
-    m_selectedIndex = 0;
-    if (selectedId)
-    {
-        for (size_t i = 0; i < m_monitors.size(); ++i)
+        // 首次初始化前 ReloadProfiles 不会启动会话：此处统一按最新配置启动
+        m_initialized = true;
+        for (auto const& entry : m_monitors)
         {
-            if (m_monitors[i]->profile.id == *selectedId)
-            {
-                m_selectedIndex = static_cast<int>(i);
-                break;
-            }
+            StartEntry(entry);
         }
     }
-
-    m_showPictureControls = Config::ShowPictureControlsInPanel();
-    m_showDisplayCard = Config::ShowDisplayCardInPanel();
-    ApplyDisplayMapping();
-
-    for (auto const& entry : m_monitors)
-    {
-        StartEntry(entry);
-    }
     Notify();
+}
+
+void AppState::HandleSystemWake()
+{
+    if (!m_initialized) return;
+
+    // 睡眠唤醒：打破全部非 Ready BLE 会话的 15s 指数退避，立即重新扫描 / 直连
+    if (m_bleManager)
+    {
+        m_bleManager->ReconnectAll();
+    }
+    // 唤醒后显示器拓扑可能已变化（热插拔 / 分辨率 / 绑定），随后全量刷新各显示器通道与状态
+    RefreshPhysicalDisplays();
+    Refresh(false);
 }
 
 void AppState::SwitchSource(int sourceId)
@@ -1207,6 +1318,7 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
 {
     if (!entry->selection.primary) return;
     ClearScreenOffForExternalWake(*entry);
+    uint64_t const switchGen = ++entry->sourceSwitchGeneration;
 
     if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
     {
@@ -1214,14 +1326,16 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
         auto weakSelf = weak_from_this();
         auto dispatch = m_dispatch;
         m_bleManager->Send(entry->profile.id, BleProtocol::Command::Source(sourceId),
-            [weakSelf, entry, generation, sourceId, dispatch](
+            [weakSelf, entry, generation, sourceId, switchGen, dispatch](
                 std::optional<BleProtocol::Response> const& resp,
                 std::optional<int>) {
                 bool hasResp = resp.has_value();
                 BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
-                dispatch([weakSelf, entry, generation, sourceId, hasResp, value] {
+                dispatch([weakSelf, entry, generation, sourceId, switchGen, hasResp, value] {
                     auto self = weakSelf.lock();
                     if (!self || entry->connectionGeneration != generation) return;
+                    // 已有更新一次切源请求：丢弃过期回调，避免回滚 currentSource 或触发陈旧 ADB 切源
+                    if (entry->sourceSwitchGeneration != switchGen) return;
                     if (hasResp)
                     {
                         if (value.ok)
@@ -1229,6 +1343,20 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                             entry->bleError.clear();
                             entry->currentSource = value.source.value_or(sourceId);
                             self->SchedulePostSwitchPortHostReconcile(entry);
+                        }
+                        else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
+                        {
+                            if (value.err == "not_applied")
+                            {
+                                self->TryBackgroundUpgradeMonitorApk(entry);
+                            }
+                            // BLE GATT 本身健康（音量/背光仍走低延迟蓝牙），仅切源需 ADB 执行：不降级主通道，直接 ADB 兜底
+                            MiDisplay::AppLogger::Shared().Warn(
+                                "BLE SOURCE returned err=" + value.err.value_or(std::string{}) + ", falling back to Wireless ADB",
+                                MiDisplay::LogCategory::Input);
+                            entry->bleError.clear();
+                            self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
+                            return;
                         }
                         else
                         {
@@ -1240,18 +1368,18 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                     {
                         // 蓝牙主通道失败，即时故障转移到在线 ADB 热备通道
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
-                        self->SwitchSourceViaAdb(entry, sourceId, false);
+                        self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
                     }
                 });
             });
     }
     else
     {
-        SwitchSourceViaAdb(entry, sourceId, entry->bleHealth.online);
+        SwitchSourceViaAdb(entry, sourceId, entry->bleHealth.online, switchGen);
     }
 }
 
-void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback)
+void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen)
 {
     auto addressOpt = entry->profile.NormalizedAdbAddress();
     if (!addressOpt) return;
@@ -1261,16 +1389,17 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
 
     try
     {
-        std::thread([self, entry, address, generation, sourceId, allowBleFallback] {
+        std::thread([self, entry, address, generation, sourceId, allowBleFallback, switchGen] {
             try
             {
                 auto probe = Adb::Probe(address);
                 if (!probe.online)
                 {
-                    self->Post([self, entry, generation, sourceId, allowBleFallback] {
+                    self->Post([self, entry, generation, sourceId, allowBleFallback, switchGen] {
                         if (entry->connectionGeneration != generation) return;
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Adb);
-                        if (allowBleFallback && entry->bleHealth.online)
+                        if (allowBleFallback && entry->bleHealth.online
+                            && entry->sourceSwitchGeneration == switchGen)
                         {
                             self->SwitchSourceForEntry(entry, sourceId);
                         }
@@ -1288,12 +1417,19 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
 
                 auto raw = Adb::Shell(address, L"settings get global mitv.tvplayer.hdmi.last.source");
                 auto parsed = raw ? Util::ParseInt(*raw) : std::nullopt;
-                self->Post([self, entry, generation, probe, parsed, sourceId] {
+                self->Post([self, entry, generation, probe, parsed, sourceId, switchGen] {
                     if (entry->connectionGeneration != generation) return;
-                    entry->adbHealth.latencyMs = probe.latencyMs;
-                    entry->currentSource = parsed.value_or(sourceId);
+                    ApplyLatencySample(entry->adbSmoothedMs, entry->adbHealth.latencyMs, probe.latencyMs);
+                    // 仅最新一次切源请求可覆盖 currentSource 并安排端口重对账
+                    if (entry->sourceSwitchGeneration == switchGen)
+                    {
+                        entry->currentSource = parsed.value_or(sourceId);
+                    }
                     self->RecomputeRouting(*entry);
-                    self->SchedulePostSwitchPortHostReconcile(entry);
+                    if (entry->sourceSwitchGeneration == switchGen)
+                    {
+                        self->SchedulePostSwitchPortHostReconcile(entry);
+                    }
                     self->Notify();
                 });
             }
@@ -1322,19 +1458,28 @@ void AppState::BeginVolumeDrag()
 
 void AppState::SetVolume(int target)
 {
+    // 拖动期间前端每 ~80ms 发送一次 SetVolume，松手再发送最终值：每次都立即把目标值推入异步同步队列并刷新保持窗口，
+    // 旧轮询快照不会回弹覆盖，且仅入队 / 起防抖线程，不阻塞托盘消息泵。
     m_draggingVolume = false;
     m_volumeAccelerator.Reset();
+    std::chrono::milliseconds debounce{};
     if (auto* entry = ActiveEntry())
     {
         entry->volumeHoldUntil = std::chrono::steady_clock::now() + kVolumeHoldAfterRelease;
+        // ADB 通道经子进程直写，拖动期间用短防抖尾次合并；BLE 通道由「单飞 + 最新值覆盖」天然合并
+        if (entry->selection.primary == BleProtocol::TransportKind::Adb)
+        {
+            debounce = kSliderDragDebounce;
+        }
     }
-    ApplyVolume(target);
+    ApplyVolume(target, debounce);
 }
 
 void AppState::HandleVolumeKey(VolumeKeyAction action)
 {
     // 按控制目标路由（鼠标所在屏幕 / 选中 / 固定 / 全部在线）；内置屏或未绑定屏幕时 targets 为空，直接放行
-    auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, true);
+    // 首次按下实时采样光标；长按连发（action.repeat）复用拓扑缓存，避免每秒 ~66 次 EnumerateActiveDisplays() 阻塞键盘钩子
+    auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, /*liveCursor=*/!action.repeat);
     std::vector<std::shared_ptr<MonitorEntry>> targets;
     for (auto const& candidate : route.entries)
     {
@@ -1566,7 +1711,9 @@ void AppState::SetBacklight(int target)
     m_draggingBacklight = false;
     auto entry = ActiveEntryShared();
     if (!entry || !entry->selection.primary) return;
-    SetBacklightForEntry(entry, target, false, {});
+    // 拖动期间的高频 SetBacklight：SetBacklightForEntry 立即刷新 backlightHoldUntil 并以短防抖尾次合并（token 作废旧写入），
+    // 旧轮询快照不会回弹覆盖；松手最终值同样走该路径落地最新目标
+    SetBacklightForEntry(entry, target, false, kSliderDragDebounce);
 }
 
 // force == true 用于全局热键 / 软熄屏路径：即便目标值与最近已知背光相同（例如熄屏态唤醒回同一数值）也必须落地硬件写入。
@@ -1589,8 +1736,14 @@ void AppState::SetBacklightForEntry(
     if (!force)
     {
         // 面板滑块手动调光：同步软熄屏状态机（取消倒计时、清除 / 进入熄屏态）
+        bool wasHolding = entry->screenOff.IsHoldingForScreenOff();
         entry->screenOff.HandleExternalBacklightChanged(predicted);
         SyncScreenOffFlag(*entry);
+        if (wasHolding && !entry->screenOff.IsHoldingForScreenOff() && !entry->isScreenOff)
+        {
+            // 打断了进行中的长按倒计时：立即收起置顶倒计时 HUD，避免残留
+            PublishHoldHud(entry, 0, 0.0, std::nullopt);
+        }
     }
     Notify();
 
@@ -1632,17 +1785,20 @@ void AppState::SendBacklight(std::shared_ptr<MonitorEntry> const& entry, int pre
     if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
     {
         uint64_t generation = entry->connectionGeneration;
+        uint64_t writeToken = entry->backlightWriteToken;
         auto weakSelf = weak_from_this();
         auto dispatch = m_dispatch;
         m_bleManager->Send(entry->profile.id, BleProtocol::Command::Backlight(predicted),
-            [weakSelf, entry, generation, predicted, dispatch](
+            [weakSelf, entry, generation, writeToken, predicted, dispatch](
                 std::optional<BleProtocol::Response> const& resp,
                 std::optional<int>) {
                 bool hasResp = resp.has_value();
                 BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
-                dispatch([weakSelf, entry, generation, predicted, hasResp, value] {
+                dispatch([weakSelf, entry, generation, writeToken, predicted, hasResp, value] {
                     auto self = weakSelf.lock();
                     if (!self || entry->connectionGeneration != generation) return;
+                    // 更新的写入已在途（拖动滑块连发）：丢弃旧应答，避免回弹抖动
+                    bool superseded = entry->backlightWriteToken != writeToken;
                     if (hasResp && !value.ok)
                     {
                         // 旧版 APK 对 BACKLIGHT 0 返回 invalid_argument / unknown_command：保持 BLE 在线，仅本次回退 ADB
@@ -1656,7 +1812,7 @@ void AppState::SendBacklight(std::shared_ptr<MonitorEntry> const& entry, int pre
                     else if (hasResp)
                     {
                         bool isActive = (self->ActiveEntry() == entry.get());
-                        if (!(isActive && self->m_draggingBacklight) && value.backlight)
+                        if (!superseded && !(isActive && self->m_draggingBacklight) && value.backlight)
                         {
                             if (*value.backlight >= 1) entry->lastKnownBacklight = *value.backlight;
                             entry->backlight = *value.backlight;
@@ -1848,6 +2004,19 @@ void AppState::RequestBleState(std::shared_ptr<MonitorEntry> const& entry)
     });
 }
 
+void AppState::RequestBleStateIfDue(std::shared_ptr<MonitorEntry> const& entry)
+{
+    if (!m_bleManager || !entry->bleHealth.online) return;
+    auto now = std::chrono::steady_clock::now();
+    if (entry->lastBleStatePollAt != std::chrono::steady_clock::time_point{} &&
+        (now - entry->lastBleStatePollAt) < kBleStatePollInterval)
+    {
+        return;
+    }
+    entry->lastBleStatePollAt = now;
+    RequestBleState(entry);
+}
+
 void AppState::SetPictureMode(int modeIndex)
 {
     if (auto entry = ActiveEntryShared())
@@ -1979,7 +2148,7 @@ void AppState::SetPictureModeViaAdb(std::shared_ptr<MonitorEntry> const& entry, 
                 self->Post([self, entry, generation, probe, updatedRaw, updatedBacklight, updatedDimming] {
                     if (entry->connectionGeneration != generation) return;
                     entry->adbHealth.online = true;
-                    entry->adbHealth.latencyMs = probe.latencyMs;
+                    ApplyLatencySample(entry->adbSmoothedMs, entry->adbHealth.latencyMs, probe.latencyMs);
                     entry->pictureHoldUntil = {};
                     if (updatedRaw >= 0)
                     {
@@ -2123,7 +2292,7 @@ void AppState::SetLocalDimmingViaAdb(std::shared_ptr<MonitorEntry> const& entry,
                     if (entry->connectionGeneration != generation) return;
                     if (needDeployJar) entry->jarReady = true;
                     entry->adbHealth.online = true;
-                    entry->adbHealth.latencyMs = probe.latencyMs;
+                    ApplyLatencySample(entry->adbSmoothedMs, entry->adbHealth.latencyMs, probe.latencyMs);
                     entry->localDimming = confirmed;
                     entry->dimmingHoldUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
                     self->RecomputeRouting(*entry);
@@ -2264,6 +2433,7 @@ std::vector<SystemDisplay::MonitorIdentityEntry> AppState::BuildIdentityEntries(
         item.monitorId = entry->profile.id;
         item.name = entry->profile.name;
         item.linkedDisplayKey = entry->profile.linkedDisplayKey;
+        item.manualDisplayOverride = entry->profile.manualDisplayOverride;
         item.isOnline = entry->selection.IsOnline();
         identities.push_back(std::move(item));
     }
@@ -2297,14 +2467,18 @@ std::optional<SystemDisplay::DisplayInfo> AppState::CachedDisplayAtCursor() cons
     return SystemDisplay::FindDisplayAtPoint(m_displays, point.x, point.y);
 }
 
-void AppState::ApplyDisplayMapping()
+bool AppState::ApplyDisplayMapping()
 {
     auto identities = BuildIdentityEntries();
     m_displayMapping = SystemDisplay::DisplayIdentityMapper::Resolve(m_displays, identities);
+    bool persistedProfilesChanged = false;
+    bool mappingChanged = false;
 
     for (auto const& entry : m_monitors)
     {
         std::wstring previousGdi = entry->gdiDeviceName;
+        std::wstring previousKey = entry->physicalDisplayKey;
+        auto previousTransport = entry->physicalTransportFamily;
 
         entry->hasPhysicalDisplay = false;
         entry->physicalDisplayKey.clear();
@@ -2334,6 +2508,23 @@ void AppState::ApplyDisplayMapping()
             }
         }
 
+        // 物理屏幕重新绑定：清除端口粘性锁，使 ReconcilePortHostForEntry 立即丢弃错误端口并认领真实端口
+        if (previousKey != entry->physicalDisplayKey || previousTransport != entry->physicalTransportFamily)
+        {
+            mappingChanged = true;
+            entry->lockedLocalPort.reset();
+            entry->lastClaimedPort.reset();
+            entry->lastPortHostClaimAt = {};
+        }
+
+        // 自愈修正了反向交叉的 linkedDisplayKey：持久化新的绑定
+        if (entry->hasPhysicalDisplay && !entry->profile.linkedDisplayKey.empty()
+            && entry->profile.linkedDisplayKey != entry->physicalDisplayKey)
+        {
+            entry->profile.linkedDisplayKey = entry->physicalDisplayKey;
+            persistedProfilesChanged = true;
+        }
+
         // 软熄屏期间物理屏幕绑定发生变化（互换 / 热插拔）：还原旧屏 Gamma，并在新屏重新消隐
         if (entry->isScreenOff && previousGdi != entry->gdiDeviceName)
         {
@@ -2344,6 +2535,17 @@ void AppState::ApplyDisplayMapping()
             SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
         }
     }
+
+    if (persistedProfilesChanged)
+    {
+        std::vector<Config::MonitorProfile> healedProfiles;
+        healedProfiles.reserve(m_monitors.size());
+        for (auto const& e : m_monitors) healedProfiles.push_back(e->profile);
+        Config::SaveMonitors(healedProfiles);
+        MiDisplay::AppLogger::Shared().Info("Self-healed cross-bound display orientation mapping", MiDisplay::LogCategory::Topology);
+    }
+
+    return persistedProfilesChanged || mappingChanged;
 }
 
 void AppState::RefreshPhysicalDisplays()
@@ -2410,11 +2612,16 @@ void AppState::SwapDisplayBindings()
         if (it != swapped->end())
         {
             entry->profile.linkedDisplayKey = it->second;
+            entry->profile.manualDisplayOverride = true;
         }
         profiles.push_back(entry->profile);
     }
     Config::SaveMonitors(profiles);
     ApplyDisplayMapping();
+    if (m_initialized)
+    {
+        ReconcileAllPortHosts(true);
+    }
 
     MiDisplay::AppLogger::Shared().Info("Display bindings swapped", MiDisplay::LogCategory::Topology);
 
@@ -2739,10 +2946,22 @@ void AppState::HandleInputHotkey(Hotkeys::HotkeyAction action)
     if (!sourceId) return;
 
     auto route = ResolveTargetMonitor(m_hotkeyConfig.inputSwitchTarget, true);
+    // #25 「跟随鼠标所在屏幕」且鼠标停在笔记本内屏 / 普通非智能屏（无命中智能显示器）：按设置页文案回退到当前选中显示器
+    if (route.entries.empty() &&
+        m_hotkeyConfig.inputSwitchTarget.mode == Hotkeys::ControlTargetMode::CursorScreen)
+    {
+        if (auto selected = ActiveEntryShared())
+        {
+            route.entries.push_back(selected);
+        }
+    }
     std::vector<std::shared_ptr<MonitorEntry>> targets;
     for (auto const& entry : route.entries)
     {
-        if (entry->selection.primary) targets.push_back(entry);
+        if (!entry->selection.primary) continue;
+        // 目标显示器不具备该输入端口（如无 USB-C 的机型收到 USB-C 热键）时跳过，避免切到幽灵端口黑屏
+        if (!BleProtocol::IsSourceSupportedByMask(*sourceId, entry->supportedInputsMask)) continue;
+        targets.push_back(entry);
     }
     if (targets.empty()) return;
 
@@ -2853,7 +3072,15 @@ void AppState::ApplyScreenOffAction(
         return;
 
     case ScreenOffActionKind::CancelHoldCountdown:
-        if (action.restoreHudAtOne) PublishBrightnessHud(entry, 1, display);
+        if (action.restoreHudAtOne)
+        {
+            PublishBrightnessHud(entry, 1, display);
+        }
+        else
+        {
+            // 在 > 1% 时提前松手取消倒计时：剩余秒数 0 会令 HUD 立即收起，彻底清除置顶倒计时残留
+            PublishHoldHud(entry, 0, 0.0, display);
+        }
         return;
 
     case ScreenOffActionKind::EnterScreenOff:
@@ -2928,6 +3155,13 @@ void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& en
     input.reportedPortHosts = entry->portHosts;
     input.previousLockedLocalPort = entry->lockedLocalPort;
     input.previouslyPublishedLease = entry->publishedPortHostLease;
+    // 仅把显示器真正存在的端口交给归属引擎（默认 29/23/24，含 USB-C 掩码位才加 30）
+    input.supportedPorts = SupportedPortsFromMask(entry->supportedInputsMask);
+    // BLE 路径：带 hostId 的租约作为 existingLeases（本机自身租约不再被当作对端占用，消除 45s TTL 重启自锁并激活 DP -> HDMI 回退）
+    if (entry->bleHealth.online && !entry->blePortHostUnsupported)
+    {
+        input.existingLeases = entry->blePortLeases;
+    }
 
     auto decision = PortHostSync::PortHostAttributionEngine::Evaluate(input);
     entry->lockedLocalPort = decision.lockedLocalPort;
@@ -2947,6 +3181,23 @@ void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& en
 
         if (decision.action == ActionKind::Claim)
         {
+            // 9 秒同端口 Claim 节流（与 macOS 对齐）：已发布租约、同端口、无需清理旧端口且距上次成功 claim < 9s 时跳过，
+            // 彻底阻断 STATE -> claim -> STATE 乒乓风暴；跳过期间仍按节拍拉取 STATE 保持 HDR / 音量 / 亮度等同步
+            auto claimNow = std::chrono::steady_clock::now();
+            bool throttled = !decision.clearPreviousPort.has_value() &&
+                             entry->publishedPortHostLease &&
+                             entry->lastClaimedPort == decision.actionSource &&
+                             entry->lastPortHostClaimAt != std::chrono::steady_clock::time_point{} &&
+                             (claimNow - entry->lastPortHostClaimAt) < kPortHostClaimThrottle;
+            if (throttled)
+            {
+                if (entry->selection.primary == BleProtocol::TransportKind::Bluetooth && entry->bleHealth.online)
+                {
+                    RequestBleStateIfDue(entry);
+                }
+                return;
+            }
+
             if (decision.clearPreviousPort.has_value())
             {
                 m_bleManager->Send(
@@ -2954,18 +3205,25 @@ void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& en
                     BleProtocol::Command::PortHostClear(*decision.clearPreviousPort, m_hostId),
                     {});
             }
+            int claimedPort = decision.actionSource;
             m_bleManager->Send(
                 entry->profile.id,
                 BleProtocol::Command::PortHostClaim(decision.actionSource, "win", m_hostId),
-                [weakSelf, entry, generation, dispatch](
+                [weakSelf, entry, generation, dispatch, claimedPort](
                     std::optional<BleProtocol::Response> const& resp,
                     std::optional<int>) {
-                    dispatch([weakSelf, entry, generation, resp] {
+                    dispatch([weakSelf, entry, generation, resp, claimedPort] {
                         auto self = weakSelf.lock();
                         if (!self || entry->connectionGeneration != generation) return;
                         if (resp && resp->ok)
                         {
                             entry->publishedPortHostLease = true;
+                            entry->lastClaimedPort = claimedPort;
+                            entry->lastPortHostClaimAt = std::chrono::steady_clock::now();
+                            if (resp->portLeaseDetails.has_value())
+                            {
+                                entry->blePortLeases = PortHostSync::LeasesFromBleResponse(*resp);
+                            }
                             bool changed = false;
                             if (resp->pluggedPorts.has_value())
                             {
@@ -3013,6 +3271,12 @@ void AppState::ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& en
                         if (resp && resp->ok)
                         {
                             entry->publishedPortHostLease = false;
+                            entry->lastClaimedPort.reset();
+                            entry->lastPortHostClaimAt = {};
+                            if (resp->portLeaseDetails.has_value())
+                            {
+                                entry->blePortLeases = PortHostSync::LeasesFromBleResponse(*resp);
+                            }
                             bool changed = false;
                             if (resp->pluggedPorts.has_value())
                             {
@@ -3077,11 +3341,12 @@ void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
     std::optional<int> currentSource = entry->currentSource;
     std::optional<int> prevLocked = entry->lockedLocalPort;
     bool prevPublished = entry->publishedPortHostLease;
+    std::vector<int> supportedPorts = SupportedPortsFromMask(entry->supportedInputsMask);
     auto self = shared_from_this();
 
     try
     {
-        std::thread([self, entry, address, generation, hostId, localLink, currentSource, prevLocked, prevPublished] {
+        std::thread([self, entry, address, generation, hostId, localLink, currentSource, prevLocked, prevPublished, supportedPorts] {
             std::optional<int> nextLocked = prevLocked;
             bool nextPublished = prevPublished;
             std::optional<std::vector<int>> nextPlugged;
@@ -3120,6 +3385,7 @@ void AppState::SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry)
                             input.existingLeases = existingLeases;
                             input.previousLockedLocalPort = prevLocked;
                             input.previouslyPublishedLease = prevPublished;
+                            input.supportedPorts = supportedPorts;
 
                             auto decision = PortHostSync::PortHostAttributionEngine::Evaluate(input);
                             nextLocked = decision.lockedLocalPort;
@@ -3225,9 +3491,27 @@ void AppState::TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> cons
 
             if (upgraded)
             {
+                // #21 覆盖安装会终止旧进程：通过已导出的 BootReceiver 广播唤醒 BleControlService 前台服务
+                try
+                {
+                    Adb::Shell(
+                        address,
+                        L"am broadcast --include-stopped-packages "
+                        L"-n com.monitorswitch.ble/.BootReceiver "
+                        L"-a com.monitorswitch.ble.ACTION_KEEP_ALIVE",
+                        5000);
+                }
+                catch (...)
+                {
+                }
                 self->Post([self, entry, generation] {
                     if (entry->connectionGeneration != generation) return;
                     entry->blePortHostUnsupported = false;
+                    // 升级后启用了 BLE 的显示器：立即打破退避快速重连新进程
+                    if (entry->profile.HasValidBle() && self->m_bleManager)
+                    {
+                        self->m_bleManager->Reconnect(entry->profile.id);
+                    }
                     MiDisplay::AppLogger::Shared().Info(
                         "Monitor BLE APK upgraded in background for PORT_HOST support",
                         MiDisplay::LogCategory::Ble);

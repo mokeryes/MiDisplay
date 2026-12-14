@@ -9,10 +9,98 @@ enum LanScanner {
     static let defaultMaxConcurrency: Int = 64
     static let defaultTimeoutMs: Int = 350
 
+    // Android ADB 传输层协议常量（与 windows/LanScanner.h 对齐）
+    static let adbCmdCnxn: UInt32 = 0x4E58_4E43 // 'CNXN'
+    static let adbCmdAuth: UInt32 = 0x4854_5541 // 'AUTH'
+    static let adbCmdStls: UInt32 = 0x534C_5453 // 'STLS'
+    static let adbVersion: UInt32 = 0x0100_0000
+    static let adbMaxPayload: UInt32 = 4096
+    static let adbHeaderSize: Int = 24
+
     struct InterfaceAddress: Equatable {
         let name: String
         let ipv4: String
         let netmask: String
+    }
+
+    // MARK: - 虚拟/隧道/桥接网卡过滤与 ADB CNXN 协议帧工具（纯函数，便于单测）
+
+    /// 过滤 macOS 虚拟/隧道/桥接/代理网卡前缀（如 `utun`, `awdl`, `llw`, `bridge`, `vmenet`, `vmnet`, `vboxnet`, `docker`, `lo`, `gif`, `stf`, `anpi`）
+    static func isVirtualOrTunnelInterfaceName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        let blockedPrefixes = [
+            "utun", "awdl", "llw", "bridge", "vmenet", "vmnet", "vboxnet",
+            "docker", "lo", "gif", "stf", "anpi", "feth", "tun", "tap", "wg",
+            "tailscale", "zt", "ap",
+        ]
+        for prefix in blockedPrefixes {
+            if lower == prefix { return true }
+            if lower.hasPrefix(prefix) {
+                if prefix.count <= 2 {
+                    let nextIdx = lower.index(lower.startIndex, offsetBy: prefix.count)
+                    let nextChar = lower[nextIdx]
+                    if nextChar.isNumber || !nextChar.isLetter {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func appendLe32(_ value: UInt32, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func readLe32(from data: Data, offset: Int) -> UInt32 {
+        let b0 = UInt32(data[data.startIndex + offset])
+        let b1 = UInt32(data[data.startIndex + offset + 1]) << 8
+        let b2 = UInt32(data[data.startIndex + offset + 2]) << 16
+        let b3 = UInt32(data[data.startIndex + offset + 3]) << 24
+        return b0 | b1 | b2 | b3
+    }
+
+    /// 构造标准 ADB `CNXN` 握手包（24 字节头 `0x4e584e43` + `"host::\0"` 7 字节负载）
+    static func buildAdbCnxnPacket() -> Data {
+        let banner = Array("host::\0".utf8)
+        let payloadLen = UInt32(banner.count)
+        let checksum = banner.reduce(UInt32(0)) { $0 &+ UInt32($1) }
+        var packet = Data()
+        packet.reserveCapacity(adbHeaderSize + banner.count)
+        appendLe32(adbCmdCnxn, to: &packet)
+        appendLe32(adbVersion, to: &packet)
+        appendLe32(adbMaxPayload, to: &packet)
+        appendLe32(payloadLen, to: &packet)
+        appendLe32(checksum, to: &packet)
+        appendLe32(adbCmdCnxn ^ 0xFFFF_FFFF, to: &packet)
+        packet.append(contentsOf: banner)
+        return packet
+    }
+
+    /// 校验响应前 4 字节是否为合法 ADB 握手响应命令（`CNXN` / `AUTH` / `STLS`）
+    static func isValidAdbResponseCommand(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        let cmd = readLe32(from: data, offset: 0)
+        return cmd == adbCmdCnxn || cmd == adbCmdAuth || cmd == adbCmdStls
+    }
+
+    /// 校验对端首包 24 字节是否为合法 Android `adbd` 协议帧头（`CNXN` / `AUTH` / `STLS` 且 `magic == cmd ^ 0xFFFFFFFF`）
+    static func isValidAdbPacketHeader(_ data: Data) -> Bool {
+        guard data.count >= adbHeaderSize else { return false }
+        let cmd = readLe32(from: data, offset: 0)
+        guard cmd == adbCmdCnxn || cmd == adbCmdAuth || cmd == adbCmdStls else {
+            return false
+        }
+        let dataLen = readLe32(from: data, offset: 12)
+        let magic = readLe32(from: data, offset: 20)
+        guard magic == (cmd ^ 0xFFFF_FFFF), dataLen <= 1_048_576 else {
+            return false
+        }
+        return true
     }
 
     // MARK: - IPv4 纯函数计算（便于单元测试覆盖）
@@ -129,6 +217,7 @@ enum LanScanner {
             guard isPrivateIPv4(ipVal), isValidNetmask(maskVal) else { continue }
 
             let name = String(cString: ifa.ifa_name)
+            guard !isVirtualOrTunnelInterfaceName(name) else { continue }
             interfaces.append(InterfaceAddress(
                 name: name,
                 ipv4: formatIPv4(ipVal),
@@ -145,29 +234,41 @@ enum LanScanner {
         }
     }
 
-    // MARK: - 非阻塞 POSIX TCP 扫描
+    // MARK: - 非阻塞 POSIX TCP 扫描 + 可选 ADB CNXN 协议握手校验
+
+    private enum SocketStage {
+        case connecting
+        case sendingHandshake(sent: Int)
+        case readingHandshake(buffer: Data)
+    }
 
     private struct InFlightSocket {
         let fd: Int32
         let ip: String
         let ipValue: UInt32
-        let deadlineMs: UInt64
+        var deadlineMs: UInt64
+        var stage: SocketStage
     }
 
     private static func uptimeMilliseconds() -> UInt64 {
         DispatchTime.now().uptimeNanoseconds / 1_000_000
     }
 
-    /// 并发探测给定 IPv4 主机列表的目标 TCP 端口，按 IP 数值升序返回开放端口的 `"<ip>:<port>"` 列表
+    /// 并发探测给定 IPv4 主机列表的目标 TCP 端口，按 IP 数值升序返回开放端口的 `"<ip>:<port>"` 列表。
+    /// - Parameter verifyAdbHandshake: 为 `true` 时，TCP 连上后发送 ADB `CNXN` 握手包并校验响应 24 字节帧头（`CNXN`/`AUTH`/`STLS`），
+    ///   剔除开放 5555 端口的非 ADB 服务及代理 TUN 伪造连接；默认 `false` 以保留纯端口探测高速单测钩子。
     static func probeHosts(
         _ hosts: [String],
         port: UInt16 = defaultAdbPort,
         maxConcurrency: Int = defaultMaxConcurrency,
-        timeoutMs: Int = defaultTimeoutMs
+        timeoutMs: Int = defaultTimeoutMs,
+        verifyAdbHandshake: Bool = false
     ) -> [String] {
         guard port > 0 else { return [] }
         let concurrency = max(1, min(maxConcurrency, 128))
         let timeout = UInt64(max(20, timeoutMs))
+        let handshakeTimeout = UInt64(max(120, min(timeoutMs, 500)))
+        let cnxnPacket = verifyAdbHandshake ? buildAdbCnxnPacket() : Data()
 
         var targets: [(ip: String, ipValue: UInt32)] = []
         var seen = Set<UInt32>()
@@ -183,6 +284,28 @@ enum LanScanner {
         var inFlight: [InFlightSocket] = []
         inFlight.reserveCapacity(concurrency)
         var openHosts: [(ip: String, ipValue: UInt32)] = []
+
+        func startHandshake(_ item: InFlightSocket, now: UInt64) -> InFlightSocket? {
+            var next = item
+            next.deadlineMs = now + handshakeTimeout
+            let sent = cnxnPacket.withUnsafeBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.send(next.fd, base, cnxnPacket.count, 0)
+            }
+            if sent == cnxnPacket.count {
+                next.stage = .readingHandshake(buffer: Data())
+                return next
+            } else if sent > 0 {
+                next.stage = .sendingHandshake(sent: sent)
+                return next
+            } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                next.stage = .sendingHandshake(sent: 0)
+                return next
+            } else {
+                Darwin.close(next.fd)
+                return nil
+            }
+        }
 
         while nextIndex < targets.count || !inFlight.isEmpty {
             let nowStart = uptimeMilliseconds()
@@ -215,14 +338,28 @@ enum LanScanner {
                 }
 
                 if rc == 0 {
-                    openHosts.append(target)
-                    Darwin.close(fd)
+                    if verifyAdbHandshake {
+                        let candidate = InFlightSocket(
+                            fd: fd,
+                            ip: target.ip,
+                            ipValue: target.ipValue,
+                            deadlineMs: nowStart + handshakeTimeout,
+                            stage: .sendingHandshake(sent: 0)
+                        )
+                        if let active = startHandshake(candidate, now: nowStart) {
+                            inFlight.append(active)
+                        }
+                    } else {
+                        openHosts.append(target)
+                        Darwin.close(fd)
+                    }
                 } else if errno == EINPROGRESS {
                     inFlight.append(InFlightSocket(
                         fd: fd,
                         ip: target.ip,
                         ipValue: target.ipValue,
-                        deadlineMs: nowStart + timeout
+                        deadlineMs: nowStart + timeout,
+                        stage: .connecting
                     ))
                 } else {
                     Darwin.close(fd)
@@ -233,12 +370,20 @@ enum LanScanner {
 
             let nowBeforePoll = uptimeMilliseconds()
             let earliestDeadline = inFlight.map(\.deadlineMs).min() ?? nowBeforePoll
+            let maxWait = max(timeout, handshakeTimeout)
             let waitMs: Int32 = earliestDeadline > nowBeforePoll
-                ? Int32(min(earliestDeadline - nowBeforePoll, UInt64(timeout)))
+                ? Int32(min(earliestDeadline - nowBeforePoll, maxWait))
                 : 1
 
-            var pollFds = inFlight.map {
-                pollfd(fd: $0.fd, events: Int16(POLLOUT), revents: 0)
+            var pollFds = inFlight.map { item -> pollfd in
+                let ev: Int16
+                switch item.stage {
+                case .connecting, .sendingHandshake:
+                    ev = Int16(POLLOUT)
+                case .readingHandshake:
+                    ev = Int16(POLLIN)
+                }
+                return pollfd(fd: item.fd, events: ev, revents: 0)
             }
             let pollRc = Darwin.poll(&pollFds, nfds_t(pollFds.count), waitMs)
             if pollRc < 0 && errno == EINTR {
@@ -249,20 +394,90 @@ enum LanScanner {
             var remaining: [InFlightSocket] = []
             remaining.reserveCapacity(inFlight.count)
 
-            for (idx, item) in inFlight.enumerated() {
+            for (idx, var item) in inFlight.enumerated() {
                 let revents = pollFds[idx].revents
-                if revents != 0 {
+                if revents == 0 {
+                    if nowAfterPoll >= item.deadlineMs {
+                        Darwin.close(item.fd)
+                    } else {
+                        remaining.append(item)
+                    }
+                    continue
+                }
+
+                switch item.stage {
+                case .connecting:
                     var soError: Int32 = 0
                     var optLen = socklen_t(MemoryLayout<Int32>.size)
                     let gotOpt = Darwin.getsockopt(item.fd, SOL_SOCKET, SO_ERROR, &soError, &optLen) == 0
                     if gotOpt && soError == 0 && (revents & Int16(POLLERR | POLLNVAL)) == 0 {
-                        openHosts.append((item.ip, item.ipValue))
+                        if verifyAdbHandshake {
+                            if let next = startHandshake(item, now: nowAfterPoll) {
+                                remaining.append(next)
+                            }
+                        } else {
+                            openHosts.append((item.ip, item.ipValue))
+                            Darwin.close(item.fd)
+                        }
+                    } else {
+                        Darwin.close(item.fd)
                     }
-                    Darwin.close(item.fd)
-                } else if nowAfterPoll >= item.deadlineMs {
-                    Darwin.close(item.fd)
-                } else {
-                    remaining.append(item)
+
+                case .sendingHandshake(let alreadySent):
+                    if (revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        Darwin.close(item.fd)
+                        continue
+                    }
+                    let left = cnxnPacket.count - alreadySent
+                    let written = cnxnPacket.withUnsafeBytes { rawBuf -> Int in
+                        guard let base = rawBuf.baseAddress else { return -1 }
+                        return Darwin.send(item.fd, base.advanced(by: alreadySent), left, 0)
+                    }
+                    if written > 0 {
+                        let totalSent = alreadySent + written
+                        if totalSent >= cnxnPacket.count {
+                            item.stage = .readingHandshake(buffer: Data())
+                            remaining.append(item)
+                        } else if nowAfterPoll < item.deadlineMs {
+                            item.stage = .sendingHandshake(sent: totalSent)
+                            remaining.append(item)
+                        } else {
+                            Darwin.close(item.fd)
+                        }
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) && nowAfterPoll < item.deadlineMs {
+                        remaining.append(item)
+                    } else {
+                        Darwin.close(item.fd)
+                    }
+
+                case .readingHandshake(var buffer):
+                    if (revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                        Darwin.close(item.fd)
+                        continue
+                    }
+                    var chunk = [UInt8](repeating: 0, count: adbHeaderSize - buffer.count)
+                    let n = Darwin.recv(item.fd, &chunk, chunk.count, 0)
+                    if n > 0 {
+                        buffer.append(contentsOf: chunk[0..<n])
+                        if buffer.count >= 4 && !isValidAdbResponseCommand(buffer) {
+                            Darwin.close(item.fd)
+                        } else if buffer.count >= adbHeaderSize {
+                            if isValidAdbPacketHeader(buffer) {
+                                openHosts.append((item.ip, item.ipValue))
+                            }
+                            Darwin.close(item.fd)
+                        } else if nowAfterPoll < item.deadlineMs {
+                            item.stage = .readingHandshake(buffer: buffer)
+                            remaining.append(item)
+                        } else {
+                            Darwin.close(item.fd)
+                        }
+                    } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) && nowAfterPoll < item.deadlineMs {
+                        item.stage = .readingHandshake(buffer: buffer)
+                        remaining.append(item)
+                    } else {
+                        Darwin.close(item.fd)
+                    }
                 }
             }
             inFlight = remaining
@@ -273,11 +488,13 @@ enum LanScanner {
             .map { "\($0.ip):\(port)" }
     }
 
-    /// 扫描本机所有活跃私有 IPv4 网段（最多取前 3 个不同 `/24` 子网，防止虚拟机网桥拖慢），返回开放 5555 端口的 `"<ip>:5555"` 列表
+    /// 扫描本机所有活跃私有 IPv4 网段（最多取前 3 个不同 `/24` 子网，已过滤虚拟/隧道/桥接网卡），
+    /// 默认启用 ADB `CNXN` 协议握手校验，返回确认开放 ADB 服务的 `"<ip>:5555"` 列表
     static func scanAdbMonitors(
         port: UInt16 = defaultAdbPort,
         maxConcurrency: Int = defaultMaxConcurrency,
-        timeoutMs: Int = defaultTimeoutMs
+        timeoutMs: Int = defaultTimeoutMs,
+        verifyAdbHandshake: Bool = true
     ) -> [String] {
         let interfaces = activePrivateInterfaces()
         guard !interfaces.isEmpty else { return [] }
@@ -299,6 +516,12 @@ enum LanScanner {
             if visitedSubnets.count >= 3 { break }
         }
 
-        return probeHosts(allHosts, port: port, maxConcurrency: maxConcurrency, timeoutMs: timeoutMs)
+        return probeHosts(
+            allHosts,
+            port: port,
+            maxConcurrency: maxConcurrency,
+            timeoutMs: timeoutMs,
+            verifyAdbHandshake: verifyAdbHandshake
+        )
     }
 }

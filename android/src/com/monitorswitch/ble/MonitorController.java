@@ -9,14 +9,21 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * 显示器本机控制执行器：与 macOS 端 AppState.swift / Device.swift 的设备命令完全一致。
@@ -48,11 +55,17 @@ final class MonitorController {
     private static final int SOURCE_POLLS = 12;
     private static final long LOCAL_DIMMING_HOLD_MS = 1_000L;
     private static final long JAR_DEPLOY_SETTLE_MS = 150L;
+    private static final String MITV_CONFIG_PATH = "/vendor/odm/etc/mitv.config.xml";
+    private static final int MAX_MITV_CONFIG_CHARS = 256 * 1024;
+    private static final int[] SOURCES_WITHOUT_USB_C = {29, 23, 24};
+    private static final int[] SOURCES_WITH_USB_C = {29, 23, 24, 30};
 
     private final Context context;
     private final AudioManager audio;
+    private final boolean usbCSupported;
     private final PortHostRegistry portHosts;
-    private int backlight = -1; // 最近一次成功写入/校准的背光值，0..100 有效（0 表示键盘长按熄屏态）
+    private int backlight = -1; // 最近一次成功写入/校准的背光值，0..100 有效
+    private boolean softScreenOff; // true 表示当前处于 setBacklight(0) 软熄屏态
     private int localDimming = -1; // 最近一次成功写入的精密控光档位，0..3 有效
     private long localDimmingHoldUntil;
     private boolean mtkDeployed;
@@ -63,7 +76,183 @@ final class MonitorController {
     MonitorController(Context context) {
         this.context = context;
         audio = context.getSystemService(AudioManager.class);
-        portHosts = new PortHostRegistry(context);
+        usbCSupported = detectUsbCSupport();
+        portHosts = new PortHostRegistry(context, usbCSupported);
+    }
+
+    boolean supportsUsbC() {
+        return usbCSupported;
+    }
+
+    int[] supportedSources() {
+        return usbCSupported ? SOURCES_WITH_USB_C.clone() : SOURCES_WITHOUT_USB_C.clone();
+    }
+
+    boolean isSupportedSource(int id) {
+        return id == 23 || id == 24 || id == 29 || (id == 30 && usbCSupported);
+    }
+
+    private static boolean detectUsbCSupport() {
+        String unique = getSystemProperty("ro.product.unique", "");
+        if (unique.contains("1380") || unique.contains("+OM2+")) {
+            return false;
+        }
+        Boolean fromConfig = readUsbCSupportFromConfig(unique);
+        if (fromConfig != null) {
+            return fromConfig;
+        }
+        return unique.contains("+PM2+")
+                || unique.contains("1523")
+                || unique.contains("1524")
+                || unique.contains("1525");
+    }
+
+    private static String getSystemProperty(String key, String fallback) {
+        try {
+            Class<?> props = Class.forName("android.os.SystemProperties");
+            Method get = props.getMethod("get", String.class, String.class);
+            Object value = get.invoke(null, key, fallback);
+            return value instanceof String ? (String) value : fallback;
+        } catch (Throwable error) {
+            Log.w(TAG, "无法读取系统属性 " + key, error);
+            return fallback;
+        }
+    }
+
+    private static Boolean readUsbCSupportFromConfig(String unique) {
+        File file = new File(MITV_CONFIG_PATH);
+        if (!file.isFile() || !file.canRead()) {
+            return null;
+        }
+        StringBuilder content = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            char[] buffer = new char[4096];
+            int read;
+            while ((read = reader.read(buffer)) != -1) {
+                int remaining = MAX_MITV_CONFIG_CHARS - content.length();
+                if (remaining <= 0) break;
+                content.append(buffer, 0, Math.min(read, remaining));
+            }
+        } catch (IOException | RuntimeException error) {
+            Log.w(TAG, "无法读取 " + MITV_CONFIG_PATH, error);
+            return null;
+        }
+
+        String xml = content.toString();
+        boolean sawPlatformScoped = false;
+        boolean globalYes = false;
+        boolean globalNo = false;
+        String activePlatformId = null;
+        String activePlatformTag = null;
+
+        int pos = 0;
+        while (pos < xml.length()) {
+            int start = xml.indexOf('<', pos);
+            if (start < 0) break;
+            if (xml.startsWith("<!--", start)) {
+                int commentEnd = xml.indexOf("-->", start + 4);
+                if (commentEnd < 0) break;
+                pos = commentEnd + 3;
+                continue;
+            }
+            int end = xml.indexOf('>', start + 1);
+            if (end < 0) break;
+            pos = end + 1;
+
+            String tag = xml.substring(start, end + 1);
+            String lower = tag.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("<?") || lower.startsWith("<!")) continue;
+
+            if (lower.startsWith("</")) {
+                if (activePlatformTag != null && lower.startsWith("</" + activePlatformTag)) {
+                    activePlatformId = null;
+                    activePlatformTag = null;
+                }
+                continue;
+            }
+
+            boolean selfClosing = tag.endsWith("/>");
+            String tagName = extractXmlTagName(lower);
+            String tagPlatformId = extractXmlAttr(tag, lower, "platformid");
+            if (tagPlatformId != null && !tagPlatformId.isEmpty() && !selfClosing && tagName != null) {
+                activePlatformId = tagPlatformId;
+                activePlatformTag = tagName;
+            }
+
+            if (lower.indexOf("support_port_usb_c") < 0) continue;
+
+            String usbVal = extractXmlAttr(tag, lower, "support_port_usb_c");
+            if (usbVal == null) continue;
+            boolean isYes = "yes".equalsIgnoreCase(usbVal);
+            boolean isNo = "no".equalsIgnoreCase(usbVal);
+            if (!isYes && !isNo) continue;
+
+            String effectivePlatformId = (tagPlatformId != null && !tagPlatformId.isEmpty())
+                    ? tagPlatformId
+                    : activePlatformId;
+            if (effectivePlatformId != null && !effectivePlatformId.isEmpty()) {
+                sawPlatformScoped = true;
+                if (!unique.isEmpty() && unique.contains(effectivePlatformId)) {
+                    return isYes;
+                }
+            } else {
+                if (isYes) globalYes = true;
+                if (isNo) globalNo = true;
+            }
+        }
+
+        if (!sawPlatformScoped) {
+            if (globalYes) return Boolean.TRUE;
+            if (globalNo) return Boolean.FALSE;
+        }
+        return null;
+    }
+
+    private static String extractXmlTagName(String lowerTag) {
+        int i = 1;
+        int len = lowerTag.length();
+        while (i < len && Character.isWhitespace(lowerTag.charAt(i))) i++;
+        int start = i;
+        while (i < len) {
+            char c = lowerTag.charAt(i);
+            if (Character.isWhitespace(c) || c == '/' || c == '>') break;
+            i++;
+        }
+        return i > start ? lowerTag.substring(start, i) : null;
+    }
+
+    private static String extractXmlAttr(String rawTag, String lowerTag, String attrName) {
+        int idx = lowerTag.indexOf(attrName);
+        while (idx >= 0) {
+            boolean boundaryBefore = idx == 0 || !isXmlIdentChar(lowerTag.charAt(idx - 1));
+            int after = idx + attrName.length();
+            if (boundaryBefore) {
+                int eq = after;
+                while (eq < lowerTag.length() && Character.isWhitespace(lowerTag.charAt(eq))) eq++;
+                if (eq < lowerTag.length() && lowerTag.charAt(eq) == '=') {
+                    int qStart = eq + 1;
+                    while (qStart < rawTag.length() && Character.isWhitespace(rawTag.charAt(qStart))) {
+                        qStart++;
+                    }
+                    if (qStart < rawTag.length()) {
+                        char quote = rawTag.charAt(qStart);
+                        if (quote == '"' || quote == '\'') {
+                            int qEnd = rawTag.indexOf(quote, qStart + 1);
+                            if (qEnd > qStart) {
+                                return rawTag.substring(qStart + 1, qEnd).trim();
+                            }
+                        }
+                    }
+                }
+            }
+            idx = lowerTag.indexOf(attrName, after);
+        }
+        return null;
+    }
+
+    private static boolean isXmlIdentChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     }
 
     // MARK: 内置工具部署
@@ -167,52 +356,55 @@ final class MonitorController {
     // MARK: 切源
 
     String switchSource(int id) {
-        if (!isSource(id)) return "invalid_argument";
+        if (!isSupportedSource(id)) return "invalid_argument";
         if (setting(LAST_SOURCE) == id) {
             // 若显示器刚被遥控器唤醒停在电视主页，LAST_SOURCE 仍为旧值；不带 force-stop 的 start 可零闪烁拉回外部信号源页。
             ensureSourceActivityForeground(id);
+            clearSoftScreenOff();
             return null;
         }
-        if (!launchSource(id)) return "unsupported";
-        // 与 AppState.swift 一致：等系统把 hdmi.last.source 写完（最多约 1.2s）。
-        for (int attempt = 0; attempt < SOURCE_POLLS; attempt++) {
-            if (setting(LAST_SOURCE) == id) return null;
+        boolean dispatchedViaTool = launchSourceViaSystemTool(id, true);
+        if (dispatchedViaTool) {
+            if (waitForSourceApplied(id, 16)) return null;
+            // TvService 异步派生 app_process，若 1.6s 后仍未生效则回退本进程直接拉起一次。
+            if (startSourceActivityDirectly(id) && waitForSourceApplied(id, 6)) return null;
+            return "not_applied";
+        }
+        if (!startSourceActivityDirectly(id)) return "unsupported";
+        return waitForSourceApplied(id, SOURCE_POLLS) ? null : "not_applied";
+    }
+
+    private boolean waitForSourceApplied(int id, int polls) {
+        for (int attempt = 0; attempt < polls; attempt++) {
+            if (setting(LAST_SOURCE) == id) {
+                clearSoftScreenOff();
+                return true;
+            }
             SystemClock.sleep(100);
         }
-        return "not_applied";
+        return false;
+    }
+
+    private void clearSoftScreenOff() {
+        softScreenOff = false;
+        if (backlight == 0) {
+            backlight = -1;
+        }
     }
 
     private void ensureSourceActivityForeground(int id) {
-        if (TvServiceBridge.isAvailable() && TvServiceBridge.runArgs("am", "start",
-                "-a", TV_PLAYER + ".EXTSRC_PLAY",
-                "-n", TV_PLAYER + "/.ExternalSourceActivity",
-                "--ei", "input", Integer.toString(id),
-                "-f", "0x10000000")) {
-            return;
-        }
-        Intent intent = new Intent(TV_PLAYER + ".EXTSRC_PLAY")
-                .setClassName(TV_PLAYER, TV_PLAYER + ".ExternalSourceActivity")
-                .putExtra("input", id)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            context.startActivity(intent);
-        } catch (ActivityNotFoundException | SecurityException error) {
-            Log.w(TAG, "无法唤起外部信号源前台页", error);
-        }
+        if (launchSourceViaSystemTool(id, false)) return;
+        startSourceActivityDirectly(id);
     }
 
-    private boolean launchSource(int id) {
-        if (TvServiceBridge.isAvailable()) {
-            // 与 Toolbox 相同的顺序：先停播放器再拉起目标源，避免停在原 Activity 上。
-            TvServiceBridge.runArgs("am", "force-stop", TV_PLAYER);
-            if (TvServiceBridge.runArgs("am", "start",
-                    "-a", TV_PLAYER + ".EXTSRC_PLAY",
-                    "-n", TV_PLAYER + "/.ExternalSourceActivity",
-                    "--ei", "input", Integer.toString(id),
-                    "-f", "0x10000000")) {
-                return true;
-            }
-        }
+    private boolean launchSourceViaSystemTool(int id, boolean forceStop) {
+        if (!TvServiceBridge.isAvailable() || !ensureVolJar()) return false;
+        return TvServiceBridge.runArgs(
+                "CLASSPATH=" + VOL_JAR, "/system/bin/app_process", CACHE_DIR,
+                "VolDirectTool", "source", Integer.toString(id), forceStop ? "1" : "0");
+    }
+
+    private boolean startSourceActivityDirectly(int id) {
         Intent intent = new Intent(TV_PLAYER + ".EXTSRC_PLAY")
                 .setClassName(TV_PLAYER, TV_PLAYER + ".ExternalSourceActivity")
                 .putExtra("input", id)
@@ -238,6 +430,7 @@ final class MonitorController {
         if (!written) return "unavailable";
         refreshPictureMode();
         backlight = value;
+        softScreenOff = (value == 0);
         if (value >= 1) {
             writeBacklightSettings(value);
         }
@@ -274,6 +467,7 @@ final class MonitorController {
         }
         if (!written) return "unavailable";
         // 切换画面模式后显示器会加载该模式对应的背光与控光参数，清空缓存并稍候以便回读最新值
+        softScreenOff = false;
         backlight = -1;
         localDimming = -1;
         localDimmingHoldUntil = 0L;
@@ -434,12 +628,12 @@ final class MonitorController {
     private String resolveHpdMode(int sourceId) {
         int resolved = sourceId == 0 ? setting(LAST_SOURCE) : sourceId;
         if (resolved == 23 || resolved == 24) return "hdmi";
-        if (resolved == 29 || resolved == 30) return "dp";
+        if (resolved == 29 || (resolved == 30 && usbCSupported)) return "dp";
         return null;
     }
 
     String hpdHold(int sourceId, int leaseMs) {
-        if ((sourceId != 0 && !isSource(sourceId)) || leaseMs < 500 || leaseMs > 15000) {
+        if ((sourceId != 0 && !isSupportedSource(sourceId)) || leaseMs < 500 || leaseMs > 15000) {
             return "invalid_argument";
         }
         String mode = resolveHpdMode(sourceId);
@@ -459,7 +653,7 @@ final class MonitorController {
     }
 
     String hpdRelease(int sourceId) {
-        if (sourceId != 0 && !isSource(sourceId)) return "invalid_argument";
+        if (sourceId != 0 && !isSupportedSource(sourceId)) return "invalid_argument";
         if (!TvServiceBridge.isAvailable()) return "unsupported";
         if (!ensureHpdJar()) return "unavailable";
         String mode = resolveHpdMode(sourceId);
@@ -480,7 +674,7 @@ final class MonitorController {
     }
 
     String hpdPulse(int sourceId, int holdMs) {
-        if ((sourceId != 0 && !isSource(sourceId)) || holdMs < 300 || holdMs > 5000) {
+        if ((sourceId != 0 && !isSupportedSource(sourceId)) || holdMs < 300 || holdMs > 5000) {
             return "invalid_argument";
         }
         String mode = resolveHpdMode(sourceId);
@@ -515,19 +709,29 @@ final class MonitorController {
 
     int currentSource() {
         int source = setting(LAST_SOURCE);
-        return isSource(source) ? source : -1;
+        return isSupportedSource(source) ? source : -1;
     }
 
     // MARK: 状态
 
     void addState(JSONObject body) throws JSONException {
         addSource(body);
-        int value = backlight;
-        if (value < 0 || value > 100) value = setting("picture_backlight");
-        if (value < 0 || value > 100) value = setting("xiaomi_picture_backlight");
-        if (value >= 0 && value <= 100) {
-            backlight = value; // 用设备端持久值校准缓存，同时保留 0 熄屏态不被非零持久值覆盖
-            body.put("backlight", value);
+        JSONArray inputs = new JSONArray();
+        for (int src : supportedSources()) {
+            inputs.put(src);
+        }
+        body.put("inputs", inputs);
+        if (softScreenOff) {
+            body.put("backlight", 0);
+        } else {
+            int live = setting("picture_backlight");
+            if (live < 1 || live > 100) live = setting("xiaomi_picture_backlight");
+            if (live >= 1 && live <= 100) {
+                backlight = live;
+                body.put("backlight", live);
+            } else if (backlight >= 0 && backlight <= 100) {
+                body.put("backlight", backlight);
+            }
         }
         addAudio(body);
         addPicture(body);
@@ -553,7 +757,7 @@ final class MonitorController {
 
     void addSource(JSONObject body) throws JSONException {
         int source = setting(LAST_SOURCE);
-        if (isSource(source)) body.put("source", source);
+        if (isSupportedSource(source)) body.put("source", source);
     }
 
     void addAudio(JSONObject body) throws JSONException {

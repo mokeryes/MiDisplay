@@ -54,6 +54,9 @@ private:
     TrayVisualState m_state{ TrayVisualState::NotConfigured };
     std::wstring m_tooltip{ L"MiDisplay" };
     bool m_installed{ false };
+    // 左键激活防抖：WM_LBUTTONUP / NIN_SELECT / 双击在 kActivateDebounceMs 内只触发一次 m_onActivate
+    static constexpr ULONGLONG kActivateDebounceMs = 220;
+    ULONGLONG m_lastActivateTick{ 0 };
     bool m_darkTaskbar{ false };
     bool m_isPortrait{ false };
     std::function<void()> m_onActivate;

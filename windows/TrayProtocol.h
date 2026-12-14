@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdint>
 #include <type_traits>
 
 // The tray is the sole owner of device state. Only fixed-size values cross
@@ -65,6 +66,10 @@ namespace TrayProtocol
         char id[40]{};
         wchar_t name[40]{};
         bool online{};
+        // —— 实时通道在线与端口能力快照（Wave 2 AppState 写入，MainWindow / SettingsWindow 读取）——
+        bool bleOnline{};
+        bool adbOnline{};
+        uint8_t supportedInputsMask{ 0x07 }; // bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)
     };
 
     // 单块物理屏幕摘要（供主面板显示屏幕状态与「⇄ 互换对应」）
@@ -124,6 +129,9 @@ namespace TrayProtocol
         // 各输入端口（顺序对应 kSourceItems: 0=DP(29), 1=HDMI1(23), 2=HDMI2(24), 3=USB-C(30)）
         // 归属主机 OS：0=None, 1=Mac, 2=Win
         int portHostOs[4]{};
+
+        // 当前选中显示器的有效输入源掩码（bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)）
+        uint8_t supportedInputsMask{ 0x07 };
 
         // —— 多模态 HUD 载荷（每次触发音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别时更新并请求 View::Hud）——
         HudMode hudMode{ HudMode::Volume };

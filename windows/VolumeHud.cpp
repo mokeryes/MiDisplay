@@ -26,6 +26,8 @@ namespace
     constexpr float kProgressHeightDip = 5.0f;
 
     constexpr int kDefaultAutoHideMs = 1200;
+    // 持续按住熄屏倒计时 HUD 的保底看门狗：外层状态机异常中断、不再刷新超过该时长即自动淡出，防永久置顶残留
+    constexpr int kHoldToScreenOffWatchdogMs = 2500;
     constexpr int kInputSwitchAutoHideMs = 1250;
     constexpr int kDisplayIdentifyAutoHideMs = 1500;
 
@@ -1460,8 +1462,10 @@ void VolumeHud::ShowHoldToScreenOff(
     m_unitText = L"s";
     m_valueIsWord = false;
 
-    // 持续按住倒计时不自动隐藏，等待外部 HideImmediately() 或后续 Show* 替换
-    RenderAndPresent(kCapsuleWidthDip, kCapsuleHeightDip, false, targetMonitorRect, false, 0);
+    // 持续按住倒计时不按常规时长自动隐藏（外部 HideImmediately() 或后续 Show* 会替换它），
+    // 但仍挂一个 2.5s 保底看门狗：每次刷新进度都会重置（RenderAndPresent 先 StopTimers 再重新计时），
+    // 一旦停止刷新超过 2.5s 即自动淡出，避免状态机异常中断时 HUD 永久置顶残留。
+    RenderAndPresent(kCapsuleWidthDip, kCapsuleHeightDip, false, targetMonitorRect, true, kHoldToScreenOffWatchdogMs);
 }
 
 void VolumeHud::ShowInputSwitch(

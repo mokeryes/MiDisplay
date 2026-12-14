@@ -4,12 +4,39 @@ struct SourceItem: Identifiable, Equatable {
     let id: Int
     let name: String
 
+    /// 完整物理输入源目录（含 USB-C 30，用于协议编解码、既有配置兼容及支持 USB-C 的机型）
     static let all: [SourceItem] = [
         SourceItem(id: 29, name: "DP"),
         SourceItem(id: 23, name: "HDMI 1"),
         SourceItem(id: 24, name: "HDMI 2"),
         SourceItem(id: 30, name: "USB-C"),
     ]
+
+    /// 完整物理输入源目录别名（显式包含 USB-C 30）
+    static let allIncludingUsbC: [SourceItem] = all
+
+    /// 默认物理输入源 ID（Redmi G Pro 27U 仅具备 DP 29 / HDMI 1 23 / HDMI 2 24，剔除幽灵 USB-C 30）
+    static let defaultPhysicalIds: [Int] = [29, 23, 24]
+
+    /// 默认物理输入源（仅 DP / HDMI 1 / HDMI 2）
+    static let defaultPhysical: [SourceItem] = all.filter { defaultPhysicalIds.contains($0.id) }
+
+    /// 默认受支持输入源别名
+    static let defaultSupported: [SourceItem] = defaultPhysical
+
+    /// 按显示器上报的 `inputs` 过滤可展示输入源；未传、为空或无合法项时回退 `defaultPhysical`。
+    static func items(for supportedIds: [Int]?) -> [SourceItem] {
+        guard let supportedIds, !supportedIds.isEmpty else {
+            return defaultPhysical
+        }
+        let validSet = Set(supportedIds)
+        let filtered = all.filter { validSet.contains($0.id) }
+        return filtered.isEmpty ? defaultPhysical : filtered
+    }
+
+    static func filtered(supportedIds: Set<Int>?) -> [SourceItem] {
+        items(for: supportedIds.map(Array.init))
+    }
 }
 
 // MARK: - 传输通道与多显示器配置
@@ -98,6 +125,8 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
     var linkedModelId: UInt32?
     /// 关联物理屏幕的系统识别名称缓存（当 `name` 留空时回退展示，如 `Mi Monitor (2)`）
     var fallbackName: String?
+    /// 用户是否通过“互换对应”显式覆盖了物理屏幕绑定（为 true 时禁止方向自愈自动撤销）
+    var manualDisplayOverride: Bool?
 
     init(
         id: UUID = UUID(),
@@ -108,7 +137,8 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
         fallbackName: String? = nil,
         linkedDisplayUUID: String? = nil,
         linkedVendorId: UInt32? = nil,
-        linkedModelId: UInt32? = nil
+        linkedModelId: UInt32? = nil,
+        manualDisplayOverride: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -119,6 +149,7 @@ struct MonitorProfile: Identifiable, Codable, Equatable {
         self.linkedDisplayUUID = linkedDisplayUUID
         self.linkedVendorId = linkedVendorId
         self.linkedModelId = linkedModelId
+        self.manualDisplayOverride = manualDisplayOverride
     }
 
     /// 用户显式填写的自定义名称；留空时返回 nil（界面与全局回退到系统识别名）
@@ -166,6 +197,7 @@ extension MonitorProfile {
         linkedDisplayUUID = nil
         linkedVendorId = nil
         linkedModelId = nil
+        manualDisplayOverride = nil
     }
 }
 
@@ -445,6 +477,7 @@ enum Config {
     private static let captureVolumeKeysKey = "MonitorSwitch.captureVolumeKeys"
     private static let captureBrightnessKeysKey = "MonitorSwitch.captureBrightnessKeys"
     private static let volumeKeyTargetKey = "MonitorSwitch.volumeKeyTarget"
+    static let brightnessKeyTargetKey = "MonitorSwitch.brightnessKeyTarget"
     private static let showDockIconKey = "MonitorSwitch.showDockIcon"
     private static let onboardingCompletedKey = "MonitorSwitch.onboardingCompleted"
     static let showMonitorVolumeOsdKey = "MiDisplay.showMonitorVolumeOsd"
@@ -611,6 +644,25 @@ enum Config {
                 UserDefaults.standard.set(data, forKey: volumeKeyTargetKey)
             }
         }
+    }
+
+    static func brightnessKeyTarget(in defaults: UserDefaults = .standard) -> VolumeKeyTarget {
+        guard let data = defaults.data(forKey: brightnessKeyTargetKey),
+              let decoded = try? JSONDecoder().decode(VolumeKeyTarget.self, from: data) else {
+            return .cursor
+        }
+        return decoded
+    }
+
+    static func setBrightnessKeyTarget(_ target: VolumeKeyTarget, in defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(target) {
+            defaults.set(data, forKey: brightnessKeyTargetKey)
+        }
+    }
+
+    static var brightnessKeyTarget: VolumeKeyTarget {
+        get { brightnessKeyTarget(in: .standard) }
+        set { setBrightnessKeyTarget(newValue, in: .standard) }
     }
 
     /// 默认常驻 Dock（可在设置中关闭）
