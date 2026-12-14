@@ -21,15 +21,22 @@ final class MonitorController: ObservableObject, Identifiable {
     @Published var adbNeedsLocalNetwork = false
 
     @Published var currentSource: Int?
+    @Published private(set) var switchingTargetSource: Int?
+    @Published private(set) var supportedInputs: [Int]?
     @Published var volume: Double = 0
     @Published var volumeMax: Double = 100
     @Published var isMuted = false
+    @Published private(set) var volumeRollbackRevision: Int = 0
     @Published var backlight: Double = 0
     @Published private(set) var isScreenOff = false
     @Published var pictureMode: PictureMode?
     @Published var rawPictureMode: Int?
     @Published var isHdr = false
     @Published var localDimming: LocalDimmingLevel?
+
+    var availableSourceItems: [SourceItem] {
+        SourceItem.items(for: supportedInputs)
+    }
 
     var online: Bool { selection.isOnline }
     var activeTransport: TransportKind? { selection.primary }
@@ -71,17 +78,29 @@ final class MonitorController: ObservableObject, Identifiable {
 
     var connectionVersion = 0
     private var jarReady = false
+    private static let sliderPreviewThrottleInterval: TimeInterval = 0.08
+
     private var lastKnownBacklight = -1
     private var backlightHoldUntil = Date.distantPast
     private(set) var isDraggingBacklight = false
+    private var lastBacklightPreviewSentAt: TimeInterval = 0
+    private var lastSentPreviewBacklight: Int?
+    private var pendingPreviewBacklight: Int?
+    private var backlightPreviewTimer: DispatchWorkItem?
 
     private var lastKnownVolume = -1
     private var volumeHoldUntil = Date.distantPast
     private(set) var isDraggingVolume = false
+    private var lastVolumePreviewSentAt: TimeInterval = 0
+    private var lastSentPreviewVolume: Int?
+    private var pendingPreviewVolume: Int?
+    private var volumePreviewTimer: DispatchWorkItem?
 
     private var confirmedBleVolume: Int?
     private var confirmedBleMuted = false
 
+    private var sourceHoldUntil = Date.distantPast
+    private var sourceSwitchGeneration: Int = 0
     private var pictureHoldUntil = Date.distantPast
     private var dimmingHoldUntil = Date.distantPast
 
@@ -184,6 +203,10 @@ final class MonitorController: ObservableObject, Identifiable {
         restoreBlankingForSelf()
         backlightDebounceItem?.cancel()
         backlightDebounceItem = nil
+        backlightPreviewTimer?.cancel()
+        backlightPreviewTimer = nil
+        volumePreviewTimer?.cancel()
+        volumePreviewTimer = nil
         backlightWriteInFlightCount = 0
 
         jarReady = false
@@ -192,11 +215,21 @@ final class MonitorController: ObservableObject, Identifiable {
         adbNeedsLocalNetwork = false
         bluetoothError = nil
         currentSource = nil
+        switchingTargetSource = nil
+        supportedInputs = nil
+        sourceHoldUntil = .distantPast
+        sourceSwitchGeneration &+= 1
         lastKnownBacklight = -1
         isScreenOff = false
         lastKnownVolume = -1
         isDraggingBacklight = false
         isDraggingVolume = false
+        lastBacklightPreviewSentAt = 0
+        lastSentPreviewBacklight = nil
+        pendingPreviewBacklight = nil
+        lastVolumePreviewSentAt = 0
+        lastSentPreviewVolume = nil
+        pendingPreviewVolume = nil
         backlightHoldUntil = .distantPast
         volumeHoldUntil = .distantPast
         volume = 0
@@ -269,7 +302,22 @@ final class MonitorController: ObservableObject, Identifiable {
         bleVolumeQueue = nil
         backlightDebounceItem?.cancel()
         backlightDebounceItem = nil
+        backlightPreviewTimer?.cancel()
+        backlightPreviewTimer = nil
+        volumePreviewTimer?.cancel()
+        volumePreviewTimer = nil
         backlightWriteInFlightCount = 0
+        switchingTargetSource = nil
+        sourceHoldUntil = .distantPast
+        sourceSwitchGeneration &+= 1
+        isDraggingBacklight = false
+        isDraggingVolume = false
+        lastSentPreviewBacklight = nil
+        pendingPreviewBacklight = nil
+        lastSentPreviewVolume = nil
+        pendingPreviewVolume = nil
+        backlightHoldUntil = .distantPast
+        volumeHoldUntil = .distantPast
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
@@ -341,12 +389,21 @@ final class MonitorController: ObservableObject, Identifiable {
 
     // MARK: - 路由决策与通道回调
 
+    func updateSupportedInputs(_ inputs: [Int]?) {
+        guard let inputs, !inputs.isEmpty else { return }
+        if supportedInputs != inputs {
+            supportedInputs = inputs
+            onStateChange?()
+        }
+    }
+
     private func recomputeRouting(failedPrimary: TransportKind? = nil) {
         let previous = selection
-        selection = TransportRouter.select(
+        selection = TransportRouter.selectSticky(
             bluetooth: bluetoothHealth,
             adb: adbHealth,
-            failedPrimary: failedPrimary
+            failedPrimary: failedPrimary,
+            currentPrimary: previous.primary
         )
         if selection != previous {
             if selection.primary != previous.primary {
@@ -369,9 +426,11 @@ final class MonitorController: ObservableObject, Identifiable {
         case .bluetooth:
             bluetoothHealth.online = false
             bluetoothHealth.latencyMs = nil
+            bluetoothHealth.smoothedLatencyMs = nil
         case .adb:
             adbHealth.online = false
             adbHealth.latencyMs = nil
+            adbHealth.smoothedLatencyMs = nil
         }
         recomputeRouting(failedPrimary: kind)
     }
@@ -385,7 +444,14 @@ final class MonitorController: ObservableObject, Identifiable {
         let wasOnline = bluetoothHealth.online
         bluetoothHealth.configured = profile.hasBluetooth
         bluetoothHealth.online = (status == .ready)
-        bluetoothHealth.latencyMs = (status == .ready) ? (latencyMs ?? bluetoothHealth.latencyMs) : nil
+        if status == .ready {
+            if let latencyMs {
+                bluetoothHealth.recordLatencySample(latencyMs)
+            }
+        } else {
+            bluetoothHealth.latencyMs = nil
+            bluetoothHealth.smoothedLatencyMs = nil
+        }
         bluetoothHealth.detail = status.label
 
         if status != previousStatus {
@@ -453,6 +519,37 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         if profile.hasAdb {
             probeAndSyncAdb(forceFullSync: selection.primary != .bluetooth)
+        }
+    }
+
+    /// 面板打开时对离线控制器执行一次非阻塞通道探测（不打断健康连接或正在握手的 BLE 会话）
+    func probeIfOffline() {
+        guard !online else { return }
+        if profile.hasBluetooth {
+            bleManager.reconnectIfNeeded(monitorId: id)
+        }
+        if profile.hasAdb {
+            probeAndSyncAdb(forceFullSync: true)
+        }
+    }
+
+    /// 系统唤醒时的轻量状态刷新：打破 BLE 退避并按需刷新在线状态/离线通道，不打断健康握手
+    func refreshAfterSystemWake() {
+        reconcilePortHost()
+        if profile.hasBluetooth {
+            if bluetoothHealth.online {
+                bleManager.ping(monitorId: id)
+                refreshBleState()
+            } else {
+                bleManager.reconnectIfNeeded(monitorId: id)
+            }
+        }
+        if profile.hasAdb {
+            if !online || selection.primary == .adb {
+                probeAndSyncAdb(forceFullSync: selection.primary != .bluetooth)
+            } else if Date().timeIntervalSince(lastAdbProbeAt) >= 15 {
+                probeAdbLatencyOnly()
+            }
         }
     }
 
@@ -562,7 +659,7 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 
     private func applyBleState(_ response: BleProtocol.Response) {
-        if let src = response.source {
+        if let src = response.source, Date() >= sourceHoldUntil || src == switchingTargetSource {
             currentSource = src
         }
         if let value = response.backlight, !isBacklightBusy, Date() >= backlightHoldUntil {
@@ -607,6 +704,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     self.adbMissing = true
                     self.adbHealth.online = false
                     self.adbHealth.latencyMs = nil
+                    self.adbHealth.smoothedLatencyMs = nil
                     if !wasMissing {
                         AppLogger.shared.error("[\(self.profile.displayName)] 未找到 adb 可执行文件，ADB 通道不可用", category: .adb)
                     }
@@ -622,7 +720,14 @@ final class MonitorController: ObservableObject, Identifiable {
                 let wasNeedsLN = self.adbNeedsLocalNetwork
                 self.adbMissing = false
                 self.adbHealth.online = probe.online
-                self.adbHealth.latencyMs = probe.latencyMs
+                if probe.online {
+                    if let ms = probe.latencyMs {
+                        self.adbHealth.recordLatencySample(ms)
+                    }
+                } else {
+                    self.adbHealth.latencyMs = nil
+                    self.adbHealth.smoothedLatencyMs = nil
+                }
                 self.adbError = probe.errorDetail
                 self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
                 if wasOnline != probe.online || wasNeedsLN != probe.needsLocalNetworkPermission {
@@ -654,6 +759,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     self.adbMissing = true
                     self.adbHealth.online = false
                     self.adbHealth.latencyMs = nil
+                    self.adbHealth.smoothedLatencyMs = nil
                     if !wasMissing {
                         AppLogger.shared.error("[\(self.profile.displayName)] 未找到 adb 可执行文件，ADB 同步跳过", category: .adb)
                     }
@@ -697,7 +803,14 @@ final class MonitorController: ObservableObject, Identifiable {
                 let wasNeedsLN = self.adbNeedsLocalNetwork
                 self.adbMissing = false
                 self.adbHealth.online = probe.online
-                self.adbHealth.latencyMs = probe.latencyMs
+                if probe.online {
+                    if let ms = probe.latencyMs {
+                        self.adbHealth.recordLatencySample(ms)
+                    }
+                } else {
+                    self.adbHealth.latencyMs = nil
+                    self.adbHealth.smoothedLatencyMs = nil
+                }
                 self.adbError = probe.errorDetail
                 self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
                 if wasOnline != probe.online || wasNeedsLN != probe.needsLocalNetworkPermission {
@@ -733,7 +846,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 let shouldApplyState = !fillMissingPictureOnly && (self.selection.primary == .adb || self.currentSource == nil)
                 guard shouldApplyState else { return }
 
-                if let source {
+                if let source, Date() >= self.sourceHoldUntil || source == self.switchingTargetSource {
                     self.currentSource = source
                 }
                 if let polledBacklight,
@@ -764,47 +877,97 @@ final class MonitorController: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - 切源（主通道优先，失败自动切备用通道）
+    // MARK: - 切源（乐观状态更新 + 主通道优先 + 单屏恢复软熄屏）
 
     func switchSource(_ sourceId: Int) {
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
-        blankedDisplayId = nil
-        DisplayBlankingTransfer.restoreAll()
+        restoreBlankingForSelf()
+        if isScreenOff {
+            isScreenOff = false
+        }
         let sourceLabel = SourceItem.all.first(where: { $0.id == sourceId })?.name ?? "#\(sourceId)"
         guard let primary = selection.primary else {
             AppLogger.shared.warning("[\(profile.displayName)] 切源失败：当前无在线通道（target=\(sourceLabel)）", category: .input)
             return
         }
+
+        let previousSource = currentSource
+        sourceSwitchGeneration &+= 1
+        let switchGen = sourceSwitchGeneration
+        currentSource = sourceId
+        switchingTargetSource = sourceId
+        sourceHoldUntil = Date().addingTimeInterval(2.5)
+
         AppLogger.shared.info("[\(profile.displayName)] 请求切换信号源 -> \(sourceLabel) (id=\(sourceId), via=\(primary.displayName))", category: .input)
         switch primary {
         case .bluetooth:
             sendBle(.source(sourceId)) { [weak self] response in
                 guard let self else { return }
+                let isLatest = (self.sourceSwitchGeneration == switchGen)
                 if let response {
                     if response.ok {
                         AppLogger.shared.info("[\(self.profile.displayName)] BLE 切源成功 -> \(sourceLabel) (id=\(response.source ?? sourceId))", category: .input)
+                        if isLatest {
+                            self.switchingTargetSource = nil
+                            if let confirmed = response.source {
+                                self.currentSource = confirmed
+                            }
+                            self.sourceHoldUntil = Date().addingTimeInterval(1.0)
+                        }
                         self.handlePortHostSourceSwitched()
                     } else {
                         AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))", category: .input)
+                        if isLatest {
+                            self.switchingTargetSource = nil
+                            self.sourceHoldUntil = .distantPast
+                            self.currentSource = response.source ?? previousSource
+                        }
                     }
                     let sourceError = self.bluetoothError
                     self.refreshBleState(after: sourceError)
                 } else if self.adbHealth.online {
                     AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源无应答，自动回退无线 ADB -> \(sourceLabel)", category: .input)
                     self.markPrimaryFailed(.bluetooth)
-                    self.switchSourceViaAdb(sourceId, allowBleFallback: false)
+                    self.switchSourceViaAdb(
+                        sourceId,
+                        allowBleFallback: false,
+                        previousSource: previousSource,
+                        switchGeneration: switchGen
+                    )
                 } else {
                     AppLogger.shared.error("[\(self.profile.displayName)] BLE 切源无应答且无在线备用通道 -> \(sourceLabel)", category: .input)
+                    if isLatest {
+                        self.switchingTargetSource = nil
+                        self.sourceHoldUntil = .distantPast
+                        self.currentSource = previousSource
+                    }
                 }
             }
         case .adb:
-            switchSourceViaAdb(sourceId, allowBleFallback: bluetoothHealth.online)
+            switchSourceViaAdb(
+                sourceId,
+                allowBleFallback: bluetoothHealth.online,
+                previousSource: previousSource,
+                switchGeneration: switchGen
+            )
         }
     }
 
-    private func switchSourceViaAdb(_ sourceId: Int, allowBleFallback: Bool) {
-        guard let address = profile.adb.normalizedAddress else { return }
+    private func switchSourceViaAdb(
+        _ sourceId: Int,
+        allowBleFallback: Bool,
+        previousSource: Int?,
+        switchGeneration: Int
+    ) {
+        guard let address = profile.adb.normalizedAddress else {
+            if sourceSwitchGeneration == switchGeneration {
+                switchingTargetSource = nil
+                sourceHoldUntil = .distantPast
+                currentSource = previousSource
+            }
+            return
+        }
         let version = connectionVersion
         let sourceLabel = SourceItem.all.first(where: { $0.id == sourceId })?.name ?? "#\(sourceId)"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -812,39 +975,74 @@ final class MonitorController: ObservableObject, Identifiable {
             guard probe.online else {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionVersion == version else { return }
+                    let isLatest = (self.sourceSwitchGeneration == switchGeneration)
                     AppLogger.shared.warning("[\(self.profile.displayName)] ADB 切源探测离线 (\(address)) -> \(sourceLabel), allowBleFallback=\(allowBleFallback)", category: .input)
                     self.markPrimaryFailed(.adb)
-                    if allowBleFallback && self.bluetoothHealth.online {
+                    if allowBleFallback && self.bluetoothHealth.online && isLatest {
+                        self.currentSource = previousSource
+                        self.switchingTargetSource = nil
+                        self.sourceHoldUntil = .distantPast
                         self.switchSource(sourceId)
+                    } else if isLatest {
+                        self.switchingTargetSource = nil
+                        self.sourceHoldUntil = .distantPast
+                        self.currentSource = previousSource
                     }
                 }
                 return
             }
             _ = Adb.shell("am force-stop com.xiaomi.mitv.tvplayer", address: address)
-            _ = Adb.shell(
+            let startOutput = Adb.shell(
                 "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
                     + "-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
                     + "--ei input \(sourceId) -f 0x10000000",
                 address: address
             )
-            Thread.sleep(forTimeInterval: 1.0)
-            let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? ""
-            let updatedSource = Int(raw) ?? sourceId
-            let updatedPicture = DevicePicture.readPictureMode(address: address, allowMtkFallback: false)
-            let updatedDimming = DevicePicture.readLocalDimming(address: address, preferMtk: false)
+            let succeeded = (startOutput != nil)
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
-                self.adbHealth.latencyMs = probe.latencyMs
-                self.currentSource = updatedSource
-                if let updatedPicture, Date() >= self.pictureHoldUntil {
-                    self.applyPictureModeState(updatedPicture)
+                let isLatest = (self.sourceSwitchGeneration == switchGeneration)
+                if let ms = probe.latencyMs {
+                    self.adbHealth.recordLatencySample(ms)
                 }
-                if let updatedDimming, Date() >= self.dimmingHoldUntil {
-                    self.localDimming = updatedDimming
+                if isLatest {
+                    self.switchingTargetSource = nil
+                    if succeeded {
+                        self.currentSource = sourceId
+                        self.sourceHoldUntil = Date().addingTimeInterval(1.5)
+                    } else {
+                        self.sourceHoldUntil = .distantPast
+                        self.currentSource = previousSource
+                    }
                 }
                 self.recomputeRouting()
-                AppLogger.shared.info("[\(self.profile.displayName)] ADB 切源完成 -> \(sourceLabel) (confirmedId=\(updatedSource))", category: .input)
+                guard succeeded else {
+                    AppLogger.shared.warning("[\(self.profile.displayName)] ADB 切源指令执行失败 -> \(sourceLabel)", category: .input)
+                    return
+                }
+                AppLogger.shared.info("[\(self.profile.displayName)] ADB 切源已下发 -> \(sourceLabel) (id=\(sourceId))", category: .input)
                 self.handlePortHostSourceSwitched()
+
+                // 非阻塞延迟回读信号源与画质状态，彻底消除原先阻塞线程的 1.0s Thread.sleep
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    let raw = Adb.shell("settings get global mitv.tvplayer.hdmi.last.source", address: address) ?? ""
+                    let confirmedSource = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let updatedPicture = DevicePicture.readPictureMode(address: address, allowMtkFallback: false)
+                    let updatedDimming = DevicePicture.readLocalDimming(address: address, preferMtk: false)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connectionVersion == version else { return }
+                        if self.sourceSwitchGeneration == switchGeneration, let confirmedSource {
+                            self.currentSource = confirmedSource
+                            self.sourceHoldUntil = .distantPast
+                        }
+                        if let updatedPicture, Date() >= self.pictureHoldUntil {
+                            self.applyPictureModeState(updatedPicture)
+                        }
+                        if let updatedDimming, Date() >= self.dimmingHoldUntil {
+                            self.localDimming = updatedDimming
+                        }
+                    }
+                }
             }
         }
     }
@@ -912,16 +1110,77 @@ final class MonitorController: ObservableObject, Identifiable {
     func beginVolumeDrag() {
         isDraggingVolume = true
         volumeHoldUntil = .distantFuture
+        volumePreviewTimer?.cancel()
+        volumePreviewTimer = nil
+        lastSentPreviewVolume = nil
+        pendingPreviewVolume = nil
+    }
+
+    /// 拖动音量滑块期间实时预览（约 80ms 节流下发硬件音量，未知音量时静默拦截不发硬件指令）
+    func previewVolume(_ target: Int) {
+        guard lastKnownVolume >= 0 else {
+            return
+        }
+        isDraggingVolume = true
+        volumeHoldUntil = .distantFuture
+        let predicted = min(max(target, 0), max(Int(volumeMax), 1))
+        if predicted > 0 { isMuted = false }
+        lastKnownVolume = predicted
+        volume = Double(predicted)
+        pendingPreviewVolume = predicted
+
+        guard selection.isOnline else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastVolumePreviewSentAt
+        if elapsed >= Self.sliderPreviewThrottleInterval {
+            flushPreviewVolumeIfNeeded(now: now)
+        } else if volumePreviewTimer == nil {
+            let delay = max(0.01, Self.sliderPreviewThrottleInterval - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.volumePreviewTimer = nil
+                    guard self.isDraggingVolume else { return }
+                    self.flushPreviewVolumeIfNeeded(now: ProcessInfo.processInfo.systemUptime)
+                }
+            }
+            volumePreviewTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func flushPreviewVolumeIfNeeded(now: TimeInterval) {
+        volumePreviewTimer?.cancel()
+        volumePreviewTimer = nil
+        guard let target = pendingPreviewVolume,
+              lastKnownVolume >= 0,
+              selection.isOnline else { return }
+        guard lastSentPreviewVolume != target else { return }
+        lastVolumePreviewSentAt = now
+        lastSentPreviewVolume = target
+        enqueueVolume(target, debounce: 0)
     }
 
     func setVolume(_ target: Int) {
+        volumePreviewTimer?.cancel()
+        volumePreviewTimer = nil
+        let lastSent = lastSentPreviewVolume
+        let hadPendingPreview = (pendingPreviewVolume != nil)
+        lastSentPreviewVolume = nil
+        pendingPreviewVolume = nil
+
         isDraggingVolume = false
+        guard lastKnownVolume >= 0 else {
+            volumeHoldUntil = Date()
+            volumeRollbackRevision &+= 1
+            return
+        }
         volumeHoldUntil = Date().addingTimeInterval(2.0)
-        guard lastKnownVolume >= 0 else { return }
         let current = lastKnownVolume
         let predicted = min(max(target, 0), max(Int(volumeMax), 1))
         let wasMuted = isMuted
-        guard predicted != current || wasMuted else { return }
+        let hasUnsentPreview = hadPendingPreview && (lastSent != predicted)
+        guard predicted != current || wasMuted || hasUnsentPreview else { return }
         if predicted > 0 { isMuted = false }
         lastKnownVolume = predicted
         volume = Double(predicted)
@@ -1004,10 +1263,69 @@ final class MonitorController: ObservableObject, Identifiable {
         isDraggingBacklight = true
         backlightDebounceItem?.cancel()
         backlightDebounceItem = nil
+        backlightPreviewTimer?.cancel()
+        backlightPreviewTimer = nil
+        lastSentPreviewBacklight = nil
+        pendingPreviewBacklight = nil
         backlightHoldUntil = .distantFuture
     }
 
+    /// 拖动亮度滑块期间实时预览（约 80ms 节流下发硬件背光，保持拖动锁并同步更新展示缓存）
+    func previewBacklight(_ target: Int) {
+        isDraggingBacklight = true
+        backlightDebounceItem?.cancel()
+        backlightDebounceItem = nil
+        backlightHoldUntil = .distantFuture
+
+        let predicted = min(max(target, 1), 100)
+        if target > 0 && (isScreenOff || blankedDisplayId != nil) {
+            handleExternalBacklightExitFromScreenOff(predicted)
+            isScreenOff = false
+        }
+        lastKnownBacklight = predicted
+        backlight = Double(predicted)
+        pendingPreviewBacklight = predicted
+
+        guard selection.isOnline else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastBacklightPreviewSentAt
+        if elapsed >= Self.sliderPreviewThrottleInterval {
+            flushPreviewBacklightIfNeeded(now: now)
+        } else if backlightPreviewTimer == nil {
+            let delay = max(0.01, Self.sliderPreviewThrottleInterval - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.backlightPreviewTimer = nil
+                    guard self.isDraggingBacklight else { return }
+                    self.flushPreviewBacklightIfNeeded(now: ProcessInfo.processInfo.systemUptime)
+                }
+            }
+            backlightPreviewTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func flushPreviewBacklightIfNeeded(now: TimeInterval) {
+        backlightPreviewTimer?.cancel()
+        backlightPreviewTimer = nil
+        guard let target = pendingPreviewBacklight, selection.isOnline else { return }
+        guard lastSentPreviewBacklight != target else { return }
+        // ADB 背光写入较慢，避免拖动期间并发堆积多个 adb 子进程
+        if selection.primary == .adb && backlightWriteInFlightCount > 0 {
+            return
+        }
+        lastBacklightPreviewSentAt = now
+        lastSentPreviewBacklight = target
+        commitBacklight(target)
+    }
+
     func setBacklight(_ target: Int) {
+        backlightPreviewTimer?.cancel()
+        backlightPreviewTimer = nil
+        lastSentPreviewBacklight = nil
+        pendingPreviewBacklight = nil
+
         isDraggingBacklight = false
         backlightDebounceItem?.cancel()
         backlightDebounceItem = nil
@@ -1019,6 +1337,46 @@ final class MonitorController: ObservableObject, Identifiable {
         isScreenOff = false
         backlight = Double(predicted)
         commitBacklight(predicted)
+    }
+
+    /// 幂等复位全部滑块拖动锁（用于 Esc / 面板失焦关闭时，防止 holdUntil 永久卡在 `.distantFuture`）
+    func cancelActiveDrags() {
+        backlightPreviewTimer?.cancel()
+        backlightPreviewTimer = nil
+        let unsentBacklight = pendingPreviewBacklight
+        let lastSentBacklight = lastSentPreviewBacklight
+        pendingPreviewBacklight = nil
+        lastSentPreviewBacklight = nil
+
+        if isDraggingBacklight || backlightHoldUntil == .distantFuture {
+            isDraggingBacklight = false
+            if let unsentBacklight, unsentBacklight != lastSentBacklight, selection.isOnline {
+                backlightHoldUntil = Date().addingTimeInterval(1.5)
+                commitBacklight(unsentBacklight)
+            } else {
+                backlightHoldUntil = Date()
+            }
+        }
+
+        volumePreviewTimer?.cancel()
+        volumePreviewTimer = nil
+        let unsentVolume = pendingPreviewVolume
+        let lastSentVolume = lastSentPreviewVolume
+        pendingPreviewVolume = nil
+        lastSentPreviewVolume = nil
+
+        if isDraggingVolume || volumeHoldUntil == .distantFuture {
+            isDraggingVolume = false
+            if lastKnownVolume < 0 {
+                volumeHoldUntil = Date()
+                volumeRollbackRevision &+= 1
+            } else if let unsentVolume, unsentVolume != lastSentVolume, selection.isOnline {
+                volumeHoldUntil = Date().addingTimeInterval(1.5)
+                enqueueVolume(unsentVolume, debounce: 0)
+            } else {
+                volumeHoldUntil = Date()
+            }
+        }
     }
 
     private func scheduleBacklightCommit(_ target: Int) {
@@ -1274,8 +1632,19 @@ final class MonitorController: ObservableObject, Identifiable {
         let finish: (Int?) -> Void = { [weak self] confirmedValue in
             guard let self, self.connectionVersion == version else { return }
             self.backlightWriteInFlightCount = max(0, self.backlightWriteInFlightCount - 1)
-            guard !self.isDraggingBacklight,
-                  self.backlightDebounceItem == nil,
+            if self.isDraggingBacklight {
+                if self.backlightWriteInFlightCount == 0,
+                   let pending = self.pendingPreviewBacklight,
+                   pending != self.lastSentPreviewBacklight,
+                   self.backlightPreviewTimer == nil {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - self.lastBacklightPreviewSentAt >= Self.sliderPreviewThrottleInterval {
+                        self.flushPreviewBacklightIfNeeded(now: now)
+                    }
+                }
+                return
+            }
+            guard self.backlightDebounceItem == nil,
                   self.backlightWriteInFlightCount == 0 else { return }
             if let confirmedValue, (0...100).contains(confirmedValue) {
                 self.lastKnownBacklight = confirmedValue
@@ -1436,7 +1805,9 @@ final class MonitorController: ObservableObject, Identifiable {
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
                 self.adbHealth.online = true
-                self.adbHealth.latencyMs = probe.latencyMs
+                if let ms = probe.latencyMs {
+                    self.adbHealth.recordLatencySample(ms)
+                }
                 self.pictureHoldUntil = .distantPast
                 self.applyPictureModeState(updatedPic)
                 if let updatedBacklight, (1...100).contains(updatedBacklight), !self.isBacklightBusy {
@@ -1522,7 +1893,9 @@ final class MonitorController: ObservableObject, Identifiable {
                     self.jarReady = true
                 }
                 self.adbHealth.online = true
-                self.adbHealth.latencyMs = probe.latencyMs
+                if let ms = probe.latencyMs {
+                    self.adbHealth.recordLatencySample(ms)
+                }
                 self.localDimming = verified
                 self.dimmingHoldUntil = Date().addingTimeInterval(1.0)
                 self.recomputeRouting()
@@ -1580,11 +1953,19 @@ final class MonitorController: ObservableObject, Identifiable {
                     self.adbMissing = true
                     self.adbHealth.online = false
                     self.adbHealth.latencyMs = nil
+                    self.adbHealth.smoothedLatencyMs = nil
                     self.recomputeRouting()
                 } else if let probe = outcome.probe {
                     self.adbMissing = false
                     self.adbHealth.online = probe.online
-                    self.adbHealth.latencyMs = probe.latencyMs
+                    if probe.online {
+                        if let ms = probe.latencyMs {
+                            self.adbHealth.recordLatencySample(ms)
+                        }
+                    } else {
+                        self.adbHealth.latencyMs = nil
+                        self.adbHealth.smoothedLatencyMs = nil
+                    }
                     self.adbError = probe.errorDetail
                     self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
                     self.recomputeRouting()
@@ -1688,7 +2069,9 @@ final class MonitorController: ObservableObject, Identifiable {
         if connectionVersion == version {
             adbMissing = false
             adbHealth.online = true
-            adbHealth.latencyMs = outcome.latencyMs ?? adbHealth.latencyMs
+            if let ms = outcome.latencyMs {
+                adbHealth.recordLatencySample(ms)
+            }
             adbError = nil
             adbNeedsLocalNetwork = false
             recomputeRouting()
@@ -1779,7 +2162,9 @@ final class MonitorController: ObservableObject, Identifiable {
         if connectionVersion == version {
             adbMissing = false
             adbHealth.online = true
-            adbHealth.latencyMs = outcome.latencyMs ?? adbHealth.latencyMs
+            if let ms = outcome.latencyMs {
+                adbHealth.recordLatencySample(ms)
+            }
             adbError = nil
             adbNeedsLocalNetwork = false
             recomputeRouting()
@@ -1793,6 +2178,9 @@ final class MonitorController: ObservableObject, Identifiable {
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
+        if isScreenOff {
+            isScreenOff = false
+        }
 
         if bluetoothHealth.online || bluetoothStatus == .ready {
             let response = await sendBleRawAsync(.source(sourceId))
@@ -1876,7 +2264,9 @@ final class MonitorController: ObservableObject, Identifiable {
         if connectionVersion == version {
             adbMissing = false
             adbHealth.online = true
-            adbHealth.latencyMs = outcome.latencyMs ?? adbHealth.latencyMs
+            if let ms = outcome.latencyMs {
+                adbHealth.recordLatencySample(ms)
+            }
             adbError = nil
             adbNeedsLocalNetwork = false
             recomputeRouting()
