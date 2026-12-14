@@ -285,6 +285,9 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         std::optional<int> latencyMs;
         std::deque<PendingCommand> queue;
         bool wakeRequested{ false };
+        // 健康在线（Ready 主循环内）：Reconnect 不得无故打断；退避重置请求由 Reconnect / ReconnectAll 置位
+        std::atomic<bool> ready{ false };
+        std::atomic<bool> resetBackoffRequested{ false };
         std::thread worker;
     };
 
@@ -806,9 +809,15 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
     static bool InterruptibleSleep(std::shared_ptr<Session> const& session, std::chrono::milliseconds duration)
     {
         std::unique_lock<std::mutex> lock(session->mutex);
+        // 睡眠开始前已挂起的退避重置请求（睡眠期之外到达的 Reconnect）不得丢失：立即返回交给循环顶部消费
+        if (session->resetBackoffRequested.load())
+        {
+            session->wakeRequested = false;
+            return !session->stopped.load();
+        }
         session->wakeRequested = false;
         session->cv.wait_for(lock, duration, [&session] {
-            return session->stopped.load() || session->wakeRequested;
+            return session->stopped.load() || session->wakeRequested || session->resetBackoffRequested.load();
         });
         session->wakeRequested = false;
         return !session->stopped.load();
@@ -830,6 +839,14 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
 
         while (!session->stopped.load())
         {
+            // 睡眠 / 扫描期间收到手动重连或系统唤醒：重置指数退避、允许重新直连记住的地址并清空临时黑名单
+            if (session->resetBackoffRequested.exchange(false))
+            {
+                currentBackoffMs = BleProtocol::kInitialRetryBackoffMs;
+                triedPreferredDirect = false;
+                rejectedAddresses.clear();
+            }
+
             // 1. 检查本机蓝牙适配器与开关状态
             BleStatus adapterState = ProbeAdapterStatus(session->stopped);
             if (session->stopped.load())
@@ -884,7 +901,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                         {
                             break;
                         }
-                        if (std::chrono::steady_clock::now() >= scanDeadline)
+                        if (std::chrono::steady_clock::now() >= scanDeadline || session->resetBackoffRequested.load())
                         {
                             break;
                         }
@@ -898,6 +915,10 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 if (session->stopped.load())
                 {
                     break;
+                }
+                if (!targetAddress && session->resetBackoffRequested.load())
+                {
+                    continue;
                 }
                 if (!targetAddress)
                 {
@@ -1190,6 +1211,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                     session->target.bleAddress = formattedAddr;
                                 }
                                 EmitIdentify(session->monitorId, resolvedId, formattedAddr);
+                                {
+                                    // 进入健康在线态：清掉连接过程中积压的唤醒 / 退避重置请求，避免随后误打断刚建立的 GATT 连接
+                                    std::lock_guard<std::mutex> lock(session->mutex);
+                                    session->wakeRequested = false;
+                                    session->resetBackoffRequested.store(false);
+                                    session->ready.store(true);
+                                }
                                 EmitStatus(session, BleStatus::Ready, authRtt);
 
                                 // 立即同步一次完整状态（STATE\n）
@@ -1343,6 +1371,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 {
                 }
 
+                session->ready.store(false);
                 closeGattResources();
             }
 
@@ -1457,7 +1486,7 @@ void BleManager::RemoveTarget(std::string const& monitorId)
     m_impl->EmitStatus(removed, BleStatus::Stopped, std::nullopt);
 }
 
-void BleManager::Reconnect(std::string const& monitorId)
+void BleManager::Reconnect(std::string const& monitorId, bool force)
 {
     std::shared_ptr<Impl::Session> session;
     {
@@ -1472,11 +1501,47 @@ void BleManager::Reconnect(std::string const& monitorId)
     {
         return;
     }
+    // 已处于 Ready 健康在线态：不要无故打断关闭现有 GATT 连接（除非显式强制重置）
+    if (session->ready.load() && !force)
+    {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(session->mutex);
+        session->resetBackoffRequested.store(true);
         session->wakeRequested = true;
     }
     session->cv.notify_all();
+    m_impl->scanCv.notify_all();
+}
+
+void BleManager::ReconnectAll()
+{
+    std::vector<std::shared_ptr<Impl::Session>> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        for (auto const& kv : m_impl->sessions)
+        {
+            if (kv.second && !kv.second->ready.load())
+            {
+                pending.push_back(kv.second);
+            }
+        }
+    }
+    for (auto const& session : pending)
+    {
+        {
+            std::lock_guard<std::mutex> lock(session->mutex);
+            // 鉴权失败（Token 错误）的会话不随唤醒重试，避免触发显示器端 rate_limited 锁定
+            if (session->status == BleStatus::AuthFailed || session->status == BleStatus::InvalidToken)
+            {
+                continue;
+            }
+            session->resetBackoffRequested.store(true);
+            session->wakeRequested = true;
+        }
+        session->cv.notify_all();
+    }
     m_impl->scanCv.notify_all();
 }
 
@@ -1716,6 +1781,12 @@ BleProvisioner::ProvisionOutcome BleProvisioner::ProvisionViaAdb(
             }
             return outcome;
         }
+        // 覆盖安装会终止旧进程：立即主动拉起 BleControlService 前台服务（API 26+ 用 start-foreground-service，旧系统回退 startservice）
+        Adb::Shell(
+            serial,
+            L"am start-foreground-service -n com.monitorswitch.ble/.BleControlService || "
+            L"am startservice -n com.monitorswitch.ble/.BleControlService",
+            5000);
     }
     else
     {

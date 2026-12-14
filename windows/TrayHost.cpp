@@ -172,6 +172,16 @@ namespace
                 host.CollectUi();
                 return 0;
             }
+            if (msg == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND))
+            {
+                // 睡眠唤醒：立即打破 BLE 15s 指数退避并刷新显示器拓扑 / 状态（自动唤醒与用户唤醒通知可能先后到达，重复调用幂等）
+                if (host.state)
+                {
+                    host.state->HandleSystemWake();
+                    host.Changed();
+                }
+                return TRUE;
+            }
             if (msg == WM_DISPLAYCHANGE)
             {
                 // 显示配置重配置期间会连发多次：合并为一次延迟刷新，避免枚举到中间态
