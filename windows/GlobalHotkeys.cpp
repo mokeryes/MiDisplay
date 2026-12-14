@@ -267,7 +267,19 @@ void GlobalHotkeys::HandleHotKey(int id)
 
     if (*action == Hotkeys::HotkeyAction::BrightnessUp)
     {
-        bool isRepeat = m_brightnessUpHeld;
+        uint64_t const now = GetTickCount64();
+        auto kind = ClassifyBrightnessPress(m_brightnessUpHeld, now, m_brightnessUpStartTick);
+        if (kind == BrightnessPressKind::QuickRetap)
+        {
+            // 快速双击：补发上一次的松开，再按全新一次点按处理（不误判为连发加速）
+            if (m_callbacks.onBrightnessUpUp)
+            {
+                try { m_callbacks.onBrightnessUpUp(); }
+                catch (...) {}
+            }
+        }
+        bool isRepeat = kind == BrightnessPressKind::Repeat;
+        if (!isRepeat) m_brightnessUpStartTick = now;
         m_brightnessUpHeld = true;
         EnsureHoldPollTimer();
         if (m_callbacks.onBrightnessUpDown)
@@ -280,11 +292,22 @@ void GlobalHotkeys::HandleHotKey(int id)
 
     if (*action == Hotkeys::HotkeyAction::BrightnessDown)
     {
-        bool isRepeat = m_brightnessDownHeld;
+        uint64_t const now = GetTickCount64();
+        auto kind = ClassifyBrightnessPress(m_brightnessDownHeld, now, m_brightnessDownStartTick);
+        if (kind == BrightnessPressKind::QuickRetap)
+        {
+            // 快速双击：补发上一次的松开（复位熄屏倒计时 / 状态机），再按全新一次点按处理
+            if (m_callbacks.onBrightnessDownUp)
+            {
+                try { m_callbacks.onBrightnessDownUp(); }
+                catch (...) {}
+            }
+        }
+        bool isRepeat = kind == BrightnessPressKind::Repeat;
         if (!isRepeat)
         {
             m_brightnessDownHeld = true;
-            m_brightnessDownStartTick = GetTickCount64();
+            m_brightnessDownStartTick = now;
         }
         EnsureHoldPollTimer();
         if (m_callbacks.onBrightnessDownDown)
