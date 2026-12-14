@@ -279,12 +279,12 @@ final class AppState: ObservableObject {
         updatePermissionPollingState()
         applyDockPolicy()
 
-        // 首次安装未配置显示器时：权限未全满弹出权限引导；三项权限已全就绪则直接打开显示器设置
+        // 首次安装未配置显示器时：权限未全满弹出权限引导；三项权限已全就绪或已跳过引导则直接打开显示器设置
         if controllers.isEmpty && !Config.onboardingCompleted {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self else { return }
                 self.refreshSystemPermissions(reprobeLocalNetwork: false)
-                if self.permissionSnapshot.allGranted {
+                if Config.onboardingCompleted || self.permissionSnapshot.allGranted {
                     Config.onboardingCompleted = true
                     self.openSettings(pane: .monitors)
                 } else {
@@ -1405,7 +1405,7 @@ final class AppState: ObservableObject {
     func openMainWindowOrOnboarding() {
         MenuBarController.shared?.closePanel()
         if controllers.isEmpty {
-            if permissionSnapshot.allGranted {
+            if Config.onboardingCompleted || permissionSnapshot.allGranted {
                 Config.onboardingCompleted = true
                 openSettings(pane: .monitors)
             } else {

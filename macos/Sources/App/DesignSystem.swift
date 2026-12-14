@@ -674,11 +674,14 @@ struct PrecisionSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let isEnabled: Bool
+    var onPreview: ((Double) -> Void)? = nil
     let onEditingChanged: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
     @State private var isDragging = false
+    @State private var isScrollEditing = false
+    @State private var scrollCommitWorkItem: DispatchWorkItem?
 
     private var fraction: CGFloat {
         let span = range.upperBound - range.lowerBound
@@ -716,17 +719,32 @@ struct PrecisionSlider: View {
                     .shadow(color: Color.black.opacity(isEnabled ? 0.18 : 0.05), radius: 3, x: 0, y: 1.5)
                     .position(x: thumbCenterX, y: geo.size.height / 2)
             }
+            .background {
+                SliderScrollWheelBridge(
+                    isEnabled: isEnabled,
+                    isDragging: isDragging,
+                    onStep: handleScrollStep
+                )
+            }
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
                         guard isEnabled else { return }
+                        scrollCommitWorkItem?.cancel()
+                        scrollCommitWorkItem = nil
                         if !isDragging {
                             isDragging = true
-                            onEditingChanged(true)
+                            if isScrollEditing {
+                                isScrollEditing = false
+                            } else {
+                                onEditingChanged(true)
+                            }
                         }
                         let ratio = min(max((gesture.location.x - thumbSize / 2) / usableWidth, 0), 1)
-                        value = range.lowerBound + Double(ratio) * (range.upperBound - range.lowerBound)
+                        let newValue = range.lowerBound + Double(ratio) * (range.upperBound - range.lowerBound)
+                        value = newValue
+                        onPreview?(newValue)
                     }
                     .onEnded { _ in
                         guard isDragging else { return }
@@ -737,6 +755,200 @@ struct PrecisionSlider: View {
         }
         .frame(height: 24)
         .opacity(isEnabled ? 1.0 : 0.55)
+        .onChange(of: isEnabled) { enabled in
+            if !enabled {
+                endActiveInteractionIfNeeded()
+            }
+        }
+        .onDisappear {
+            endActiveInteractionIfNeeded()
+        }
+    }
+
+    private func handleScrollStep(_ deltaSteps: Double) {
+        guard isEnabled, !isDragging, deltaSteps != 0 else { return }
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return }
+        let base = span >= 1 ? value.rounded() : value
+        let next = min(max(base + deltaSteps, range.lowerBound), range.upperBound)
+        guard next != value else { return }
+
+        if !isScrollEditing {
+            isScrollEditing = true
+            onEditingChanged(true)
+        }
+        value = next
+        onPreview?(next)
+
+        scrollCommitWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            guard isScrollEditing else { return }
+            isScrollEditing = false
+            scrollCommitWorkItem = nil
+            onEditingChanged(false)
+        }
+        scrollCommitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+    }
+
+    private func endActiveInteractionIfNeeded() {
+        scrollCommitWorkItem?.cancel()
+        scrollCommitWorkItem = nil
+        if isDragging || isScrollEditing {
+            isDragging = false
+            isScrollEditing = false
+            onEditingChanged(false)
+        }
+    }
+}
+
+/// 滑块轨道悬停滚轮微调桥接：hitTest 返回 nil 绝不拦截 SwiftUI 拖动；仅在指针位于滑块热区且启用/非拖动时消费微调滚轮事件
+private struct SliderScrollWheelBridge: NSViewRepresentable {
+    let isEnabled: Bool
+    let isDragging: Bool
+    let onStep: (Double) -> Void
+
+    func makeNSView(context: Context) -> SliderScrollWheelNSView {
+        let view = SliderScrollWheelNSView()
+        view.isInteractionEnabled = isEnabled
+        view.isDragging = isDragging
+        view.onStep = onStep
+        return view
+    }
+
+    func updateNSView(_ nsView: SliderScrollWheelNSView, context: Context) {
+        nsView.isInteractionEnabled = isEnabled
+        nsView.isDragging = isDragging
+        nsView.onStep = onStep
+    }
+
+    static func dismantleNSView(_ nsView: SliderScrollWheelNSView, coordinator: ()) {
+        nsView.tearDownMonitor()
+    }
+}
+
+private final class SliderScrollWheelNSView: NSView {
+    var isInteractionEnabled = false
+    var isDragging = false
+    var onStep: ((Double) -> Void)?
+
+    private var scrollMonitor: Any?
+    private var preciseAccumulator: CGFloat = 0
+    private var lastPreciseEventUptime: TimeInterval = 0
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            installMonitorIfNeeded()
+        } else {
+            tearDownMonitor()
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            tearDownMonitor()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    deinit {
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+        }
+    }
+
+    func tearDownMonitor() {
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+            self.scrollMonitor = nil
+        }
+        preciseAccumulator = 0
+    }
+
+    private func installMonitorIfNeeded() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self else { return event }
+            return self.handleScrollEvent(event)
+        }
+    }
+
+    private func handleScrollEvent(_ event: NSEvent) -> NSEvent? {
+        guard isInteractionEnabled,
+              !isDragging,
+              let window,
+              event.window === window,
+              !isHiddenOrHasHiddenAncestor else {
+            return event
+        }
+
+        let localPoint = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(localPoint) else {
+            return event
+        }
+
+        if event.phase == .ended || event.phase == .cancelled {
+            preciseAccumulator = 0
+            return event
+        }
+
+        // 惯性滚动放行外层容器，避免滑块漂移
+        if event.momentumPhase != [] {
+            return event
+        }
+
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        let absX = abs(dx)
+        let absY = abs(dy)
+        guard absX > 0.001 || absY > 0.001 else {
+            return event
+        }
+
+        // 垂直大幅滚动放行外层 ScrollView
+        let isVerticalDominant = absY >= absX
+        if isVerticalDominant {
+            let passthroughThreshold: CGFloat = event.hasPreciseScrollingDeltas ? 28 : 10
+            if absY >= passthroughThreshold && absY > absX * 1.5 {
+                preciseAccumulator = 0
+                return event
+            }
+        }
+
+        let directionalDelta: CGFloat
+        if isVerticalDominant {
+            directionalDelta = event.isDirectionInvertedFromDevice ? -dy : dy
+        } else {
+            directionalDelta = event.isDirectionInvertedFromDevice ? dx : -dx
+        }
+
+        if event.hasPreciseScrollingDeltas {
+            let now = ProcessInfo.processInfo.systemUptime
+            if event.phase == .began || now - lastPreciseEventUptime > 0.25 {
+                preciseAccumulator = 0
+            }
+            lastPreciseEventUptime = now
+            preciseAccumulator += directionalDelta
+
+            let unitThreshold: CGFloat = 8
+            let steps = Int((preciseAccumulator / unitThreshold).rounded(.towardZero))
+            if steps != 0 {
+                preciseAccumulator -= CGFloat(steps) * unitThreshold
+                onStep?(Double(steps))
+            }
+            return nil
+        } else {
+            preciseAccumulator = 0
+            let stepSize: Double = event.modifierFlags.contains(.shift) ? 1.0 : 2.0
+            let direction: Double = directionalDelta > 0 ? 1.0 : -1.0
+            onStep?(direction * stepSize)
+            return nil
+        }
     }
 }
 
