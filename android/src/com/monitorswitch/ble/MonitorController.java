@@ -363,16 +363,26 @@ final class MonitorController {
             clearSoftScreenOff();
             return null;
         }
-        if (!launchSource(id)) return "unsupported";
-        // 与 AppState.swift 一致：等系统把 hdmi.last.source 写完（最多约 1.2s）。
-        for (int attempt = 0; attempt < SOURCE_POLLS; attempt++) {
+        boolean dispatchedViaTool = launchSourceViaSystemTool(id, true);
+        if (dispatchedViaTool) {
+            if (waitForSourceApplied(id, 10)) return null;
+            // TvService 异步派生 app_process，若 1.0s 后仍未生效则回退本进程直接拉起一次。
+            if (startSourceActivityDirectly(id) && waitForSourceApplied(id, 6)) return null;
+            return "not_applied";
+        }
+        if (!startSourceActivityDirectly(id)) return "unsupported";
+        return waitForSourceApplied(id, SOURCE_POLLS) ? null : "not_applied";
+    }
+
+    private boolean waitForSourceApplied(int id, int polls) {
+        for (int attempt = 0; attempt < polls; attempt++) {
             if (setting(LAST_SOURCE) == id) {
                 clearSoftScreenOff();
-                return null;
+                return true;
             }
             SystemClock.sleep(100);
         }
-        return "not_applied";
+        return false;
     }
 
     private void clearSoftScreenOff() {
@@ -383,36 +393,18 @@ final class MonitorController {
     }
 
     private void ensureSourceActivityForeground(int id) {
-        if (TvServiceBridge.isAvailable() && TvServiceBridge.runArgs("am", "start",
-                "-a", TV_PLAYER + ".EXTSRC_PLAY",
-                "-n", TV_PLAYER + "/.ExternalSourceActivity",
-                "--ei", "input", Integer.toString(id),
-                "-f", "0x10000000")) {
-            return;
-        }
-        Intent intent = new Intent(TV_PLAYER + ".EXTSRC_PLAY")
-                .setClassName(TV_PLAYER, TV_PLAYER + ".ExternalSourceActivity")
-                .putExtra("input", id)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            context.startActivity(intent);
-        } catch (ActivityNotFoundException | SecurityException error) {
-            Log.w(TAG, "无法唤起外部信号源前台页", error);
-        }
+        if (launchSourceViaSystemTool(id, false)) return;
+        startSourceActivityDirectly(id);
     }
 
-    private boolean launchSource(int id) {
-        if (TvServiceBridge.isAvailable()) {
-            // 与 Toolbox 相同的顺序：先停播放器再拉起目标源，避免停在原 Activity 上。
-            TvServiceBridge.runArgs("am", "force-stop", TV_PLAYER);
-            if (TvServiceBridge.runArgs("am", "start",
-                    "-a", TV_PLAYER + ".EXTSRC_PLAY",
-                    "-n", TV_PLAYER + "/.ExternalSourceActivity",
-                    "--ei", "input", Integer.toString(id),
-                    "-f", "0x10000000")) {
-                return true;
-            }
-        }
+    private boolean launchSourceViaSystemTool(int id, boolean forceStop) {
+        if (!TvServiceBridge.isAvailable() || !ensureVolJar()) return false;
+        return TvServiceBridge.runArgs(
+                "CLASSPATH=" + VOL_JAR, "/system/bin/app_process", CACHE_DIR,
+                "VolDirectTool", "source", Integer.toString(id), forceStop ? "1" : "0");
+    }
+
+    private boolean startSourceActivityDirectly(int id) {
         Intent intent = new Intent(TV_PLAYER + ".EXTSRC_PLAY")
                 .setClassName(TV_PLAYER, TV_PLAYER + ".ExternalSourceActivity")
                 .putExtra("input", id)
