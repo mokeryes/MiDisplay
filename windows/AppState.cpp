@@ -641,12 +641,17 @@ void AppState::ReloadProfiles()
     {
         Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id);
     }
-    ApplyDisplayMapping();
+    bool const mappingChanged = ApplyDisplayMapping();
+    if (mappingChanged && m_initialized)
+    {
+        ReconcileAllPortHosts(true);
+    }
 }
 
 void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
     ++entry->connectionGeneration;
+    entry->sourceSwitchGeneration = 0;
     if (entry->adbVolumeQueue)
     {
         entry->adbVolumeQueue->Cancel();
@@ -1313,6 +1318,7 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
 {
     if (!entry->selection.primary) return;
     ClearScreenOffForExternalWake(*entry);
+    uint64_t const switchGen = ++entry->sourceSwitchGeneration;
 
     if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
     {
@@ -1320,14 +1326,16 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
         auto weakSelf = weak_from_this();
         auto dispatch = m_dispatch;
         m_bleManager->Send(entry->profile.id, BleProtocol::Command::Source(sourceId),
-            [weakSelf, entry, generation, sourceId, dispatch](
+            [weakSelf, entry, generation, sourceId, switchGen, dispatch](
                 std::optional<BleProtocol::Response> const& resp,
                 std::optional<int>) {
                 bool hasResp = resp.has_value();
                 BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
-                dispatch([weakSelf, entry, generation, sourceId, hasResp, value] {
+                dispatch([weakSelf, entry, generation, sourceId, switchGen, hasResp, value] {
                     auto self = weakSelf.lock();
                     if (!self || entry->connectionGeneration != generation) return;
+                    // 已有更新一次切源请求：丢弃过期回调，避免回滚 currentSource 或触发陈旧 ADB 切源
+                    if (entry->sourceSwitchGeneration != switchGen) return;
                     if (hasResp)
                     {
                         if (value.ok)
@@ -1343,7 +1351,7 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                                 "BLE SOURCE returned err=" + value.err.value_or(std::string{}) + ", falling back to Wireless ADB",
                                 MiDisplay::LogCategory::Input);
                             entry->bleError.clear();
-                            self->SwitchSourceViaAdb(entry, sourceId, false);
+                            self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
                             return;
                         }
                         else
@@ -1356,18 +1364,18 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                     {
                         // 蓝牙主通道失败，即时故障转移到在线 ADB 热备通道
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
-                        self->SwitchSourceViaAdb(entry, sourceId, false);
+                        self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
                     }
                 });
             });
     }
     else
     {
-        SwitchSourceViaAdb(entry, sourceId, entry->bleHealth.online);
+        SwitchSourceViaAdb(entry, sourceId, entry->bleHealth.online, switchGen);
     }
 }
 
-void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback)
+void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen)
 {
     auto addressOpt = entry->profile.NormalizedAdbAddress();
     if (!addressOpt) return;
@@ -1377,16 +1385,17 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
 
     try
     {
-        std::thread([self, entry, address, generation, sourceId, allowBleFallback] {
+        std::thread([self, entry, address, generation, sourceId, allowBleFallback, switchGen] {
             try
             {
                 auto probe = Adb::Probe(address);
                 if (!probe.online)
                 {
-                    self->Post([self, entry, generation, sourceId, allowBleFallback] {
+                    self->Post([self, entry, generation, sourceId, allowBleFallback, switchGen] {
                         if (entry->connectionGeneration != generation) return;
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Adb);
-                        if (allowBleFallback && entry->bleHealth.online)
+                        if (allowBleFallback && entry->bleHealth.online
+                            && entry->sourceSwitchGeneration == switchGen)
                         {
                             self->SwitchSourceForEntry(entry, sourceId);
                         }
@@ -1404,12 +1413,19 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
 
                 auto raw = Adb::Shell(address, L"settings get global mitv.tvplayer.hdmi.last.source");
                 auto parsed = raw ? Util::ParseInt(*raw) : std::nullopt;
-                self->Post([self, entry, generation, probe, parsed, sourceId] {
+                self->Post([self, entry, generation, probe, parsed, sourceId, switchGen] {
                     if (entry->connectionGeneration != generation) return;
                     ApplyLatencySample(entry->adbSmoothedMs, entry->adbHealth.latencyMs, probe.latencyMs);
-                    entry->currentSource = parsed.value_or(sourceId);
+                    // 仅最新一次切源请求可覆盖 currentSource 并安排端口重对账
+                    if (entry->sourceSwitchGeneration == switchGen)
+                    {
+                        entry->currentSource = parsed.value_or(sourceId);
+                    }
                     self->RecomputeRouting(*entry);
-                    self->SchedulePostSwitchPortHostReconcile(entry);
+                    if (entry->sourceSwitchGeneration == switchGen)
+                    {
+                        self->SchedulePostSwitchPortHostReconcile(entry);
+                    }
                     self->Notify();
                 });
             }
@@ -2413,6 +2429,7 @@ std::vector<SystemDisplay::MonitorIdentityEntry> AppState::BuildIdentityEntries(
         item.monitorId = entry->profile.id;
         item.name = entry->profile.name;
         item.linkedDisplayKey = entry->profile.linkedDisplayKey;
+        item.manualDisplayOverride = entry->profile.manualDisplayOverride;
         item.isOnline = entry->selection.IsOnline();
         identities.push_back(std::move(item));
     }
@@ -2446,11 +2463,12 @@ std::optional<SystemDisplay::DisplayInfo> AppState::CachedDisplayAtCursor() cons
     return SystemDisplay::FindDisplayAtPoint(m_displays, point.x, point.y);
 }
 
-void AppState::ApplyDisplayMapping()
+bool AppState::ApplyDisplayMapping()
 {
     auto identities = BuildIdentityEntries();
     m_displayMapping = SystemDisplay::DisplayIdentityMapper::Resolve(m_displays, identities);
     bool persistedProfilesChanged = false;
+    bool mappingChanged = false;
 
     for (auto const& entry : m_monitors)
     {
@@ -2489,6 +2507,7 @@ void AppState::ApplyDisplayMapping()
         // 物理屏幕重新绑定：清除端口粘性锁，使 ReconcilePortHostForEntry 立即丢弃错误端口并认领真实端口
         if (previousKey != entry->physicalDisplayKey || previousTransport != entry->physicalTransportFamily)
         {
+            mappingChanged = true;
             entry->lockedLocalPort.reset();
             entry->lastClaimedPort.reset();
             entry->lastPortHostClaimAt = {};
@@ -2521,6 +2540,8 @@ void AppState::ApplyDisplayMapping()
         Config::SaveMonitors(healedProfiles);
         MiDisplay::AppLogger::Shared().Info("Self-healed cross-bound display orientation mapping", MiDisplay::LogCategory::Topology);
     }
+
+    return persistedProfilesChanged || mappingChanged;
 }
 
 void AppState::RefreshPhysicalDisplays()
@@ -2587,6 +2608,7 @@ void AppState::SwapDisplayBindings()
         if (it != swapped->end())
         {
             entry->profile.linkedDisplayKey = it->second;
+            entry->profile.manualDisplayOverride = true;
         }
         profiles.push_back(entry->profile);
     }

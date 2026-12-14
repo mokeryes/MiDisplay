@@ -193,6 +193,7 @@ BleProtocol::MonitorProfileData Config::MonitorProfile::ToData() const
     data.bleAddress = BleProtocol::NormalizeBluetoothAddress(bleAddress);
     data.adbEnabled = adbEnabled;
     data.linkedDisplayKey = Util::WideToUtf8(Util::Trim(linkedDisplayKey));
+    data.manualDisplayOverride = manualDisplayOverride;
     auto trimmedAdb = Util::Trim(adbAddress);
     if (auto norm = Config::Normalize(trimmedAdb))
     {
@@ -217,6 +218,7 @@ Config::MonitorProfile Config::MonitorProfile::FromData(BleProtocol::MonitorProf
     profile.adbEnabled = data.adbEnabled;
     profile.adbAddress = Util::Utf8ToWide(data.adbAddress);
     profile.linkedDisplayKey = Util::Utf8ToWide(data.linkedDisplayKey);
+    profile.manualDisplayOverride = data.manualDisplayOverride;
     return profile;
 }
 

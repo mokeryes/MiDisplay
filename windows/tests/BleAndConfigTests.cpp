@@ -539,6 +539,35 @@ namespace
                 "Legacy profile defaults linkedDisplayKey to empty and keeps ADB");
         });
 
+        t.Case("manualDisplayOverride JSON 往返与旧版 JSON 缺省为 false", [&] {
+            BleProtocol::MonitorProfileData manual;
+            manual.id = "mon-manual";
+            manual.adbEnabled = true;
+            manual.adbAddress = "192.168.3.160:5555";
+            manual.linkedDisplayKey = "\\\\.\\DISPLAY2";
+            manual.manualDisplayOverride = true;
+
+            BleProtocol::MonitorProfileData automatic;
+            automatic.id = "mon-auto";
+            automatic.adbEnabled = true;
+            automatic.adbAddress = "192.168.3.161:5555";
+
+            auto decoded = BleProtocol::DeserializeMonitorProfilesJson(
+                BleProtocol::SerializeMonitorProfilesJson({ manual, automatic }));
+            t.Check(decoded.has_value() && decoded->size() == 2, "Round-trip 2 profiles with manualDisplayOverride");
+            t.Check((*decoded)[0].manualDisplayOverride, "manualDisplayOverride=true survives round-trip");
+            t.Check(!(*decoded)[1].manualDisplayOverride, "manualDisplayOverride=false survives round-trip");
+
+            std::string legacy =
+                "[{\"id\":\"old-1\",\"name\":\"Redmi G Pro 27U\",\"bleEnabled\":false,\"bleDeviceId\":\"\","
+                "\"bleToken\":\"81927364\",\"bleAddress\":\"\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.160:5555\","
+                "\"linkedDisplayKey\":\"\\\\\\\\.\\\\DISPLAY1\"}]";
+            auto legacyDecoded = BleProtocol::DeserializeMonitorProfilesJson(legacy);
+            t.Check(legacyDecoded.has_value() && legacyDecoded->size() == 1, "Decode legacy JSON without manualDisplayOverride");
+            t.Check(!(*legacyDecoded)[0].manualDisplayOverride && !(*legacyDecoded)[0].linkedDisplayKey.empty(),
+                "Legacy profile defaults manualDisplayOverride to false and keeps linkedDisplayKey");
+        });
+
         t.Case("ADB 一键配对蓝牙辅助纯函数（Token 沿用、Hex 编码、广播解析与无障碍防注入合并）", [&] {
             using namespace BleProtocol::Provisioner;
             t.Check(TokenToProvision("71833459", "00000000") == "71833459", "Keep existing custom token");

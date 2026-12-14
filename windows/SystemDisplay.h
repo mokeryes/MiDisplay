@@ -441,6 +441,8 @@ namespace SystemDisplay
         std::wstring name;
         std::wstring linkedDisplayKey;
         bool isOnline{ true };
+        // 用户显式「互换对应」后为 true：方向交叉自愈必须跳过（置于末尾以保持既有位置初始化兼容）
+        bool manualDisplayOverride{ false };
 
         bool operator==(MonitorIdentityEntry const& other) const = default;
     };
@@ -526,11 +528,15 @@ namespace SystemDisplay
                 return lowered.find(needle) != std::wstring::npos;
             };
 
-            bool const hasPortrait = contains(L"\u7AD6\u5C4F") || contains(L"\u7AD6\u5411")
-                || contains(L"\u7EB5\u5411") || contains(L"\u7AD6")
+            // 单字「竖」/「横」仅在整个名称恰为该字时才算提示，避免误伤 L"横店" / L"纵横" 等无关词。
+            bool const hasPortrait = lowered == L"\u7AD6"
+                || contains(L"\u7AD6\u5C4F") || contains(L"\u7AD6\u5411")
+                || contains(L"\u7EB5\u5411") || contains(L"\u7AD6\u653E")
                 || contains(L"portrait") || contains(L"vertical");
-            bool const hasLandscape = contains(L"\u6A2A\u5C4F") || contains(L"\u6A2A\u5411")
-                || contains(L"\u6A2A") || contains(L"landscape") || contains(L"horizontal");
+            bool const hasLandscape = lowered == L"\u6A2A"
+                || contains(L"\u6A2A\u5C4F") || contains(L"\u6A2A\u5411")
+                || contains(L"\u6A2A\u653E")
+                || contains(L"landscape") || contains(L"horizontal");
 
             if (hasPortrait == hasLandscape) return OrientationHint::None;
             return hasPortrait ? OrientationHint::Portrait : OrientationHint::Landscape;
@@ -591,6 +597,7 @@ namespace SystemDisplay
                 for (auto const& m : monitors)
                 {
                     if (m.monitorId.empty()) continue;
+                    if (m.manualDisplayOverride) continue;
                     if (!mapping.displayKeyByMonitorId.contains(m.monitorId)) continue;
                     boundList.push_back(&m);
                 }
