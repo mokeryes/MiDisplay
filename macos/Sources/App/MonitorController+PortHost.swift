@@ -30,7 +30,7 @@ extension MonitorController {
         portHostTimer = nil
         portHostFollowUpWork?.cancel()
         portHostFollowUpWork = nil
-        if portHostLockedPort != nil {
+        if hasOwnPortHostLeaseToRelease {
             releasePortHostLeaseBeforeExit()
         }
         portHostLockedPort = nil
@@ -67,10 +67,11 @@ extension MonitorController {
     // MARK: 输入采集
 
     func recordBlePortHosts(_ response: BleProtocol.Response) {
-        if let ports = response.ports {
-            portHostBleLeases = ports
-                .map { PortHostLease(port: $0.key, os: $0.value, hostId: nil) }
-                .sorted { $0.port < $1.port }
+        if let inputs = response.supportedInputs, !inputs.isEmpty {
+            updateSupportedInputs(inputs)
+        }
+        if let leases = PortHostSync.leases(from: response) {
+            portHostBleLeases = leases
             portHostBleUnsupported = false
         } else if response.cmd == .state {
             // 旧版 APK 的 STATE 不含 ports：改用 ADB 共享设置通道
@@ -130,7 +131,8 @@ extension MonitorController {
             currentSource: currentSource,
             lockedLocalPort: previousLock,
             rawLeases: sources.leases,
-            pluggedPorts: sources.plugged
+            pluggedPorts: sources.plugged,
+            supportedPorts: supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts
         ))
 
         portHostLockedPort = output.lockedLocalPort
@@ -188,7 +190,7 @@ extension MonitorController {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if let response, response.ok {
-                        if response.ports != nil || response.pluggedPorts != nil {
+                        if response.ports != nil || response.portHostLeases != nil || response.pluggedPorts != nil || response.supportedInputs != nil {
                             self.recordBlePortHosts(response)
                         }
                         return
@@ -257,27 +259,99 @@ extension MonitorController {
         }
     }
 
-    /// 应用退出 / 停用监控前的尽力而为清除（BLE 异步发出；无 BLE 时短超时同步写 ADB）
-    func releasePortHostLeaseBeforeExit() {
+    /// 当前是否持有或缓存了属于本机的端口租约（即使 `portHostLockedPort == nil`，只要缓存租约里含本机 `hostId` 也应发送 `clear`）
+    var hasOwnPortHostLeaseToRelease: Bool {
+        if portHostLockedPort != nil { return true }
         let hostId = Config.hostId
-        if bluetoothHealth.online, !portHostBleUnsupported {
-            bleManager.send(monitorId: id, command: .portHostClear(source: 0, hostId: hostId)) { _ in }
+        if portHostBleLeases?.contains(where: { $0.hostId == hostId }) == true {
+            return true
         }
-        guard profile.hasAdb, adbHealth.online, let address = profile.adb.normalizedAddress else { return }
-        guard !(bluetoothHealth.online && !portHostBleUnsupported) else { return }
-        if let snapshot = Self.readPortHostSnapshot(address: address), let now = snapshot.uptimeSec {
-            let merged = PortHostSync.clearing(
-                existing: snapshot.rawLeases, source: 0, hostId: hostId,
-                nowUptimeSec: now, pluggedPorts: snapshot.pluggedPorts
-            )
-            _ = Adb.shell(PortHostSync.adbPutCommand(for: merged), address: address, timeout: 2)
+        if portHostAdbSnapshot?.rawLeases.contains(where: { $0.hostId == hostId }) == true {
+            return true
+        }
+        return false
+    }
+
+    /// 派发退出前 `clear` 释放请求并通过 `onComplete` 回调通知完成（供单控制器及 `AppState` 共享总预算冲刷）
+    @discardableResult
+    func dispatchPortHostClearBeforeExit(onComplete: (() -> Void)? = nil) -> Bool {
+        let hostId = Config.hostId
+        let cachedAdbSnapshot = portHostAdbSnapshot
+        stripOwnPortHostLeases(previousLockedPort: portHostLockedPort)
+
+        let canUseBle = bluetoothHealth.online && !portHostBleUnsupported
+        let adbAddress: String? = (profile.hasAdb && adbHealth.online) ? profile.adb.normalizedAddress : nil
+        guard canUseBle || adbAddress != nil else {
+            onComplete?()
+            return false
+        }
+
+        if canUseBle {
+            bleManager.send(monitorId: id, command: .portHostClear(source: 0, hostId: hostId)) { _ in
+                onComplete?()
+            }
+            // 若 ADB 同时在线且本地缓存了本机 ADB 租约，异步短超时顺带清理一份，不阻塞主线程退出
+            if let address = adbAddress,
+               let snapshot = cachedAdbSnapshot,
+               snapshot.rawLeases.contains(where: { $0.hostId == hostId }) {
+                let merged = PortHostSync.clearing(
+                    existing: snapshot.rawLeases, source: 0, hostId: hostId,
+                    nowUptimeSec: snapshot.uptimeSec, pluggedPorts: snapshot.pluggedPorts
+                )
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = Adb.shell(PortHostSync.adbPutCommand(for: merged), address: address, timeout: 0.18)
+                }
+            }
+            return true
+        }
+
+        if let address = adbAddress {
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let snapshot = cachedAdbSnapshot {
+                    let merged = PortHostSync.clearing(
+                        existing: snapshot.rawLeases, source: 0, hostId: hostId,
+                        nowUptimeSec: snapshot.uptimeSec, pluggedPorts: snapshot.pluggedPorts
+                    )
+                    _ = Adb.shell(PortHostSync.adbPutCommand(for: merged), address: address, timeout: 0.18)
+                } else if let output = Adb.shell(PortHostSync.probeShellCommand, address: address, timeout: 0.1),
+                          !output.isEmpty {
+                    let snapshot = PortHostSync.parseProbeOutput(output)
+                    if let now = snapshot.uptimeSec {
+                        let merged = PortHostSync.clearing(
+                            existing: snapshot.rawLeases, source: 0, hostId: hostId,
+                            nowUptimeSec: now, pluggedPorts: snapshot.pluggedPorts
+                        )
+                        _ = Adb.shell(PortHostSync.adbPutCommand(for: merged), address: address, timeout: 0.1)
+                    }
+                }
+                DispatchQueue.main.async {
+                    onComplete?()
+                }
+            }
+            return true
+        }
+
+        onComplete?()
+        return false
+    }
+
+    /// 应用退出 / 停用监控前的尽力而为清除（给予短暂 RunLoop 冲刷窗口，总阻塞上限 160ms，绝不卡死 `NSApp.terminate`）
+    func releasePortHostLeaseBeforeExit() {
+        var finished = false
+        let dispatched = dispatchPortHostClearBeforeExit {
+            finished = true
+        }
+        guard dispatched else { return }
+        let deadline = Date().addingTimeInterval(0.16)
+        while !finished && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
     }
 
     // MARK: 静默升级显示器端 APK
 
     /// 当显示器 BLE 服务过旧（`PORT_HOST` 返回 `unknown_command`）且 ADB 在线、已配对蓝牙凭证、App 内置 APK 可用时，
-    /// 每个会话仅一次后台 `adb install -r`（保留数据，不重置 Token / deviceId）。
+    /// 每个会话仅一次后台 `adb install -r`（保留数据，不重置 Token / deviceId），成功后主动拉起 `BleControlService` 前台服务。
     func maybeUpgradePortHostApk() {
         guard portHostNeedsApkUpgrade,
               profile.bluetooth.hasPairedCredentials,
@@ -289,14 +363,32 @@ extension MonitorController {
         Self.portHostApkUpgradeAttempted.insert(id)
         portHostNeedsApkUpgrade = false
         let name = profile.displayName
+        let monitorId = profile.id
+        let version = connectionVersion
         AppLogger.shared.info("[\(name)] 显示器端 BLE 服务较旧，后台静默升级 APK（adb install -r，保留配对凭证）", category: .adb)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Adb.execDetailed(["install", "-r", apkPath], address: address, timeout: 120)
             let output = (result?.out ?? "") + "\n" + (result?.err ?? "")
             let success = result?.code == 0 && output.contains("Success")
-            Task { @MainActor in
+            if success {
+                _ = Adb.shell(
+                    "am start-foreground-service -n com.monitorswitch.ble/.BleControlService || am startservice -n com.monitorswitch.ble/.BleControlService",
+                    address: address,
+                    timeout: 10
+                )
+            }
+            Task { @MainActor [weak self] in
                 if success {
-                    AppLogger.shared.info("[\(name)] 显示器端 APK 静默升级完成", category: .adb)
+                    AppLogger.shared.info("[\(name)] 显示器端 APK 静默升级完成，已拉起 BleControlService 前台服务", category: .adb)
+                    guard let self, self.connectionVersion == version else { return }
+                    self.portHostBleUnsupported = false
+                    if self.profile.hasBluetooth {
+                        self.bleManager.reconnectIfNeeded(monitorId: monitorId)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                            guard let self, self.connectionVersion == version, self.profile.hasBluetooth else { return }
+                            self.bleManager.reconnectIfNeeded(monitorId: monitorId)
+                        }
+                    }
                 } else {
                     AppLogger.shared.warning("[\(name)] 显示器端 APK 静默升级失败: \(output.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))", category: .adb)
                 }

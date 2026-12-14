@@ -63,6 +63,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var brightnessKeyTarget: VolumeKeyTarget {
+        didSet {
+            guard brightnessKeyTarget != oldValue else { return }
+            Config.brightnessKeyTarget = brightnessKeyTarget
+        }
+    }
+
     @Published var showMonitorVolumeOsd: Bool {
         didSet {
             guard showMonitorVolumeOsd != oldValue else { return }
@@ -187,6 +194,7 @@ final class AppState: ObservableObject {
         self.captureVolumeKeys = Config.captureVolumeKeys
         self.captureBrightnessKeys = Config.captureBrightnessKeys
         self.volumeKeyTarget = Config.volumeKeyTarget
+        self.brightnessKeyTarget = Config.brightnessKeyTarget
         self.showMonitorVolumeOsd = Config.showMonitorVolumeOsd
         self.showPictureControlsInPanel = Config.showPictureControlsInPanel
         self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
@@ -294,18 +302,85 @@ final class AppState: ObservableObject {
         return controllers.first
     }
 
-    func resolvedVolumeKeyTarget() -> (controller: MonitorController, displayId: CGDirectDisplayID?)? {
-        switch volumeKeyTarget {
-        case .cursor:
-            guard let match = monitorTargetUnderMouse() else { return nil }
-            return (match.controller, match.displayId)
-        case .selected:
-            guard let controller = selectedController else { return nil }
-            return (controller, displayIdentityMapping.displayIdByMonitorId[controller.id])
-        case .monitor(let id):
-            guard let controller = controllers.first(where: { $0.id == id }) ?? selectedController else { return nil }
-            return (controller, displayIdentityMapping.displayIdByMonitorId[controller.id])
+    private var fallbackOnlineController: MonitorController? {
+        if let selected = selectedController, selected.online {
+            return selected
         }
+        return controllers.first(where: \.online)
+    }
+
+    private func resolveMediaKeyTarget(for policy: VolumeKeyTarget) -> MonitorController? {
+        switch policy {
+        case .cursor:
+            guard let displayId = displayIdUnderMouse() else {
+                let hasActiveBuiltin = systemDisplays.contains(where: { $0.isBuiltin && $0.isActive })
+                return hasActiveBuiltin ? nil : fallbackOnlineController
+            }
+            let bindings = controllers.map {
+                DisplayCursorResolver.MonitorBinding(
+                    monitorId: $0.id,
+                    linkedDisplayId: $0.profile.linkedDisplayId,
+                    isOnline: $0.online,
+                    displayName: $0.profile.displayName,
+                    linkedDisplayUUID: $0.profile.linkedDisplayUUID
+                )
+            }
+            switch DisplayCursorResolver.classifyScreen(
+                atDisplayId: displayId,
+                displays: systemDisplays,
+                monitors: bindings
+            ) {
+            case .builtin:
+                return nil
+            case .smartMonitor(let id):
+                return controllers.first(where: { $0.id == id && $0.online })
+            case .ordinaryExternal, .offlineOrUnboundSmartMonitor:
+                return fallbackOnlineController
+            case .unknown:
+                if CGDisplayIsBuiltin(displayId) != 0 {
+                    return nil
+                }
+                return fallbackOnlineController
+            }
+        case .selected:
+            guard let controller = selectedController, controller.online else { return nil }
+            return controller
+        case .monitor(let id):
+            if let bound = controllers.first(where: { $0.id == id }) {
+                return bound.online ? bound : nil
+            }
+            guard let selected = selectedController, selected.online else { return nil }
+            return selected
+        }
+    }
+
+    private func hudDisplayId(for controller: MonitorController, policy: VolumeKeyTarget) -> CGDirectDisplayID? {
+        if let linked = displayIdentityMapping.displayIdByMonitorId[controller.id] {
+            return linked
+        }
+        if policy == .cursor {
+            return displayIdUnderMouse()
+        }
+        return nil
+    }
+
+    func resolvedVolumeKeyTarget() -> MonitorController? {
+        resolveMediaKeyTarget(for: volumeKeyTarget)
+    }
+
+    func resolvedBrightnessKeyTarget() -> MonitorController? {
+        resolveMediaKeyTarget(for: brightnessKeyTarget)
+    }
+
+    /// 汇总所有已配置显示器上报的物理输入源并集；若全部尚未上报或为空，默认回退 `[29, 23, 24]`（剔除幽灵 USB-C 30）
+    var unionSupportedInputSourceIds: Set<Int> {
+        var union = Set<Int>()
+        for controller in controllers {
+            if let inputs = controller.supportedInputs, !inputs.isEmpty {
+                union.formUnion(inputs)
+            }
+        }
+        return union.isEmpty ? Set(SourceItem.defaultPhysicalIds) : union
     }
 
     var selectedMonitorIsPortrait: Bool {
@@ -365,6 +440,29 @@ final class AppState: ObservableObject {
         objectWillChange.send()
     }
 
+    /// 通用建档/更新辅助方法：若 `id` 命中现有显示器则原地修改并走 `updateMonitor` 持久化；
+    /// 若未命中则新建 `MonitorProfile` 应用 `mutate` 后走 `addMonitor` 持久化并返回新建档案。
+    @discardableResult
+    func upsertMonitorProfile(
+        id: UUID?,
+        defaultName: String = "",
+        mutate: (inout MonitorProfile) -> Void
+    ) -> MonitorProfile {
+        if let id, let existing = controllers.first(where: { $0.id == id }) {
+            var updated = existing.profile
+            mutate(&updated)
+            updateMonitor(updated)
+            return updated
+        }
+        var created = MonitorProfile(
+            id: id ?? UUID(),
+            name: defaultName
+        )
+        mutate(&created)
+        addMonitor(created)
+        return created
+    }
+
     func removeMonitor(id: UUID) {
         guard let idx = controllers.firstIndex(where: { $0.id == id }) else { return }
         let removed = controllers.remove(at: idx)
@@ -375,6 +473,9 @@ final class AppState: ObservableObject {
         }
         if case .monitor(let boundId) = volumeKeyTarget, boundId == id {
             volumeKeyTarget = .cursor
+        }
+        if case .monitor(let boundId) = brightnessKeyTarget, boundId == id {
+            brightnessKeyTarget = .cursor
         }
         if case .monitor(let boundId) = inputHotkeyTarget, boundId == id {
             inputHotkeyTarget = .allOnline
@@ -387,6 +488,21 @@ final class AppState: ObservableObject {
         refreshSystemDisplays()
         for controller in controllers {
             controller.refresh()
+        }
+    }
+
+    /// 菜单栏面板打开时：立即打破 BLE 退避并对离线控制器发起非阻塞状态探测
+    func onPanelOpened() {
+        bleManager.reconnectAllIfNeeded()
+        for controller in controllers where !controller.online {
+            controller.probeIfOffline()
+        }
+    }
+
+    /// 菜单栏面板关闭/失焦时：幂等复位全部控制器的滑块拖动锁，防止状态同步被永久冻结
+    func onPanelClosed() {
+        for controller in controllers {
+            controller.cancelActiveDrags()
         }
     }
 
@@ -646,10 +762,24 @@ final class AppState: ObservableObject {
         releasePortHostsBeforeExit()
     }
 
-    /// 退出前对仍持有端口租约的显示器发出尽力而为的 `clear`，让其他电脑上的标识立刻消失
+    /// 退出前对仍持有或缓存本机端口租约的显示器发出尽力而为的 `clear`，合并一次 RunLoop 冲刷（总阻塞上限 180ms）
     func releasePortHostsBeforeExit() {
-        for controller in controllers where controller.lockedLocalPort != nil {
-            controller.releasePortHostLeaseBeforeExit()
+        let targets = controllers.filter(\.hasOwnPortHostLeaseToRelease)
+        guard !targets.isEmpty else { return }
+        var remaining = 0
+        for controller in targets {
+            remaining += 1
+            let dispatched = controller.dispatchPortHostClearBeforeExit {
+                remaining = max(0, remaining - 1)
+            }
+            if !dispatched {
+                remaining = max(0, remaining - 1)
+            }
+        }
+        guard remaining > 0 else { return }
+        let deadline = Date().addingTimeInterval(0.18)
+        while remaining > 0 && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
     }
 
@@ -692,8 +822,34 @@ final class AppState: ObservableObject {
         systemDisplays.filter { !$0.isBuiltin && $0.isOnline && $0.isSmartMonitor }.count
     }
 
+    /// 判断某台控制器当前是否明确切到了对端主机（如 Windows），属于正常跨机使用而非 macOS 拓扑异常
+    private func isControllerSwitchedToOtherHost(_ controller: MonitorController) -> Bool {
+        guard controller.online, let src = controller.currentSource else {
+            return false
+        }
+        if controller.portHosts[src] == .win {
+            return true
+        }
+        if let locked = controller.lockedLocalPort, src != locked {
+            return true
+        }
+        return false
+    }
+
     var hasMissingExternalDisplay: Bool {
-        showTopologyRebuildControl && controllers.count > onlineExternalDisplayCount
+        guard showTopologyRebuildControl else { return false }
+        let onlineSmartDisplayIds = Set(
+            systemDisplays.filter { !$0.isBuiltin && $0.isOnline && $0.isSmartMonitor }.map(\.id)
+        )
+        let mappedByMonitor = displayIdentityMapping.displayIdByMonitorId
+        let expectedOnlineCount = controllers.reduce(0) { count, controller in
+            let isDisplayOnlineInMac = mappedByMonitor[controller.id].map { onlineSmartDisplayIds.contains($0) } ?? false
+            if !isDisplayOnlineInMac && isControllerSwitchedToOtherHost(controller) {
+                return count
+            }
+            return count + 1
+        }
+        return expectedOnlineCount > onlineExternalDisplayCount
     }
 
     func rebuildDisplayTopology() {
@@ -887,14 +1043,24 @@ final class AppState: ObservableObject {
         workspaceWakeObservers = names.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.headlessRecoveryCooldownRetryTask?.cancel()
-                    self?.headlessRecoveryCooldownRetryTask = nil
-                    self?.headlessRecoveryCooldownUntil = nil
-                    self?.headlessRecoveryCooldownSignature = nil
+                    guard let self else { return }
+                    self.headlessRecoveryCooldownRetryTask?.cancel()
+                    self.headlessRecoveryCooldownRetryTask = nil
+                    self.headlessRecoveryCooldownUntil = nil
+                    self.headlessRecoveryCooldownSignature = nil
                     AppLogger.shared.info("收到系统唤醒事件: \(name.rawValue)", category: .displayPower)
-                    self?.refreshSystemDisplays()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                        self?.refreshSystemDisplays()
+                    self.refreshSystemDisplays()
+                    self.bleManager.reconnectAllIfNeeded()
+                    for controller in self.controllers {
+                        controller.refreshAfterSystemWake()
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                        guard let self else { return }
+                        self.refreshSystemDisplays()
+                        self.bleManager.reconnectAllIfNeeded()
+                        for controller in self.controllers {
+                            controller.refreshAfterSystemWake()
+                        }
                     }
                 }
             }
@@ -2050,16 +2216,16 @@ final class AppState: ObservableObject {
     private func wireVolumeKeyInterceptor() {
         volumeKeyInterceptor.shouldCapture = { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.captureVolumeKeys, let target = self.resolvedVolumeKeyTarget() else {
+                guard let self, self.captureVolumeKeys, let controller = self.resolvedVolumeKeyTarget() else {
                     return false
                 }
-                return target.controller.canHandleVolumeKey
+                return controller.canHandleVolumeKey
             }
         }
         volumeKeyInterceptor.shouldCaptureBrightness = { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.captureBrightnessKeys else { return false }
-                return self.monitorTargetUnderMouse() != nil
+                return self.resolvedBrightnessKeyTarget() != nil
             }
         }
         volumeKeyInterceptor.onAction = { [weak self] action in
@@ -2067,22 +2233,25 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 switch action {
                 case .volumeUp, .volumeDown, .mute:
-                    if let target = self.resolvedVolumeKeyTarget() {
-                        target.controller.handleVolumeKeyAction(action, displayId: target.displayId)
+                    if let controller = self.resolvedVolumeKeyTarget() {
+                        let hudDisplay = self.hudDisplayId(for: controller, policy: self.volumeKeyTarget)
+                        controller.handleVolumeKeyAction(action, displayId: hudDisplay)
                     }
                 case .brightnessUp(let isRepeat):
-                    if let target = self.monitorTargetUnderMouse() {
-                        for other in self.controllers where other.id != target.controller.id {
+                    if let controller = self.resolvedBrightnessKeyTarget() {
+                        for other in self.controllers where other.id != controller.id {
                             other.cancelBrightnessHoldCountdownIfNeeded()
                         }
-                        target.controller.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: target.displayId)
+                        let hudDisplay = self.hudDisplayId(for: controller, policy: self.brightnessKeyTarget)
+                        controller.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: hudDisplay)
                     }
                 case .brightnessDown(let isRepeat):
-                    if let target = self.monitorTargetUnderMouse() {
-                        for other in self.controllers where other.id != target.controller.id {
+                    if let controller = self.resolvedBrightnessKeyTarget() {
+                        for other in self.controllers where other.id != controller.id {
                             other.cancelBrightnessHoldCountdownIfNeeded()
                         }
-                        target.controller.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: target.displayId)
+                        let hudDisplay = self.hudDisplayId(for: controller, policy: self.brightnessKeyTarget)
+                        controller.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: hudDisplay)
                     }
                 case .brightnessUpReleased:
                     for controller in self.controllers {
