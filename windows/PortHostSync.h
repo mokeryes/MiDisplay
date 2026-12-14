@@ -583,9 +583,10 @@ namespace PortHostSync
             if (in.previousLockedLocalPort.has_value())
             {
                 int locked = *in.previousLockedLocalPort;
-                // DP 族经 USB-C/DP 转 HDMI 线接入时，粘性保持此前回退锁定的 HDMI 端口（23/24）
+                // DP 族经 USB-C/DP 转 HDMI 线接入时，粘性保持此前回退锁定的 HDMI 端口（23/24），前提是未被对端显式抢占
                 bool dpFallbackLock = family == SystemDisplay::DisplayTransportFamily::Dp
-                    && (locked == 23 || locked == 24);
+                    && (locked == 23 || locked == 24)
+                    && !otherHostLeasedPorts.contains(locked);
                 if (BleProtocol::IsValidSourceId(locked)
                     && isSupported(locked)
                     && (MatchesTransportFamily(locked, family) || dpFallbackLock)

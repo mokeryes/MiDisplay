@@ -1501,13 +1501,13 @@ void BleManager::Reconnect(std::string const& monitorId, bool force)
     {
         return;
     }
-    // 已处于 Ready 健康在线态：不要无故打断关闭现有 GATT 连接（除非显式强制重置）
-    if (session->ready.load() && !force)
-    {
-        return;
-    }
     {
         std::lock_guard<std::mutex> lock(session->mutex);
+        // 已处于 Ready 健康在线态：不要无故打断关闭现有 GATT 连接（除非显式强制重置）
+        if ((session->ready.load() || session->status == BleStatus::Ready) && !force)
+        {
+            return;
+        }
         session->resetBackoffRequested.store(true);
         session->wakeRequested = true;
     }
