@@ -90,6 +90,19 @@ namespace SystemDisplay
         Dp = 2,
     };
 
+    // 三级显示器控制后端分级：
+    // - None: 笔记本内置屏幕（始终放行给系统，绝不劫持）
+    // - Smart: 白名单智能显示器（如 XMI27B3，沿用 BLE + ADB 双通道）
+    // - Ddc: 通用外接显示器，支持 DDC/CI 硬件控制（VCP 0x10/0x62/0x8D/0x60）
+    // - SoftwareGamma: 通用外接显示器降级至 GDI Gamma LUT 软件调光（0..100）
+    enum class DisplayBackendKind : int
+    {
+        None = 0,
+        Smart = 1,
+        Ddc = 2,
+        SoftwareGamma = 3,
+    };
+
     // 智能显示器 EDID 白名单目录（仅白名单内的智能显示器允许配置/接管/消隐，普通外接屏一律只读隔离）
     struct SmartMonitorCatalog
     {
@@ -212,6 +225,16 @@ namespace SystemDisplay
         bool IsConfigurableSmartMonitor() const noexcept
         {
             return !isBuiltin && isSmartMonitor && !stableKey.empty();
+        }
+
+        bool IsExternalDisplay() const noexcept
+        {
+            return !isBuiltin && !stableKey.empty();
+        }
+
+        std::wstring EdidHardwareId() const
+        {
+            return SmartMonitorCatalog::ExtractEdidHardwareId(stableKey);
         }
 
         static DisplayInfo FromHardware(
@@ -876,21 +899,109 @@ namespace SystemDisplay
         }
     };
 
+    // 三级控制后端纯逻辑判定：内置屏 -> None，白名单智能屏 -> Smart，外接屏按 DDC 能力与强制开关分流至 Ddc / SoftwareGamma
+    inline DisplayBackendKind ClassifyDisplayBackend(
+        DisplayInfo const& display,
+        bool ddcSupported,
+        bool forceSoftwareGamma = false) noexcept
+    {
+        if (display.isBuiltin || display.stableKey.empty())
+        {
+            return DisplayBackendKind::None;
+        }
+        if (display.IsConfigurableSmartMonitor())
+        {
+            return DisplayBackendKind::Smart;
+        }
+        if (!forceSoftwareGamma && ddcSupported)
+        {
+            return DisplayBackendKind::Ddc;
+        }
+        return DisplayBackendKind::SoftwareGamma;
+    }
+
+    // GDI 256 级 3 通道 Gamma LUT 原始数据结构（与 Win32 WORD[3][256] 内存布局 1:1 一致）
+    using GammaRampData = std::array<std::array<uint16_t, 256>, 3>;
+
+    // 标准线性单位 Gamma LUT（0..65535 均匀分布）
+    inline GammaRampData BuildIdentityGammaRamp() noexcept
+    {
+        GammaRampData ramp{};
+        for (size_t i = 0; i < 256; ++i)
+        {
+            uint16_t val = static_cast<uint16_t>(i * 257u);
+            ramp[0][i] = val;
+            ramp[1][i] = val;
+            ramp[2][i] = val;
+        }
+        return ramp;
+    }
+
+    // SoftwareGamma 0..100 亮度曲线缩放因子：
+    // - 100% 精确返回 1.0（原样还原基线 ICC/OS 曲线，零色偏）；
+    // - 0% 保留 0.15 安全最低可见亮度（与 3 秒长按软熄屏纯黑消隐分离，防止误拖至 0% 看不清恢复）。
+    inline double SoftwareGammaScaleFactor(int brightnessPercent) noexcept
+    {
+        int clamped = std::clamp(brightnessPercent, 0, 100);
+        if (clamped >= 100) return 1.0;
+        constexpr double kMinVisibleFactor = 0.15;
+        double normalized = static_cast<double>(clamped) / 100.0;
+        // 轻微感知平滑曲线（gamma ~ 1.15），兼顾低亮度微调手感与单调递增
+        double curved = std::pow(normalized, 1.15);
+        return kMinVisibleFactor + (1.0 - kMinVisibleFactor) * curved;
+    }
+
+    // 基于已捕获的系统基线 Gamma LUT 生成目标亮度（或纯黑软熄屏）Gamma 曲线。
+    // brightnessPercent == 100 && !blanked 时精确逐元素返回 baseline。
+    inline GammaRampData ScaleGammaRamp(
+        GammaRampData const& baseline,
+        int brightnessPercent,
+        bool blanked) noexcept
+    {
+        if (blanked)
+        {
+            return GammaRampData{};
+        }
+        int clamped = std::clamp(brightnessPercent, 0, 100);
+        if (clamped >= 100)
+        {
+            return baseline;
+        }
+
+        double const factor = SoftwareGammaScaleFactor(clamped);
+        GammaRampData scaled{};
+        for (size_t c = 0; c < 3; ++c)
+        {
+            for (size_t i = 0; i < 256; ++i)
+            {
+                long v = std::lround(static_cast<double>(baseline[c][i]) * factor);
+                scaled[c][i] = static_cast<uint16_t>(std::clamp<long>(v, 0L, 65535L));
+            }
+        }
+        return scaled;
+    }
+
     // 平台实现接口（Windows 使用 QueryDisplayConfig + EnumDisplayMonitors，非 Windows 提供安全空桩）
     std::vector<DisplayInfo> EnumerateActiveDisplays();
     std::optional<DisplayInfo> DisplayAtPoint(int screenX, int screenY);
     std::optional<DisplayInfo> DisplayAtCursor();
 
-    // Gamma 纯黑消隐与可靠还原器（配合硬件背光 0 实现不断开拓扑的软熄屏）
+    // Gamma 纯黑消隐、连续 SoftwareGamma 调光（0..100）与可靠基线还原器
     class GammaBlanker
     {
     public:
         static GammaBlanker& Instance() noexcept;
+        // 零锁、零堆分配紧急恢复接口（供 Crash.cpp / TrayHost 崩溃钩子安全还原所有已修改屏幕的 Gamma 基线）
+        static bool HasModifiedGammaAtomic() noexcept;
+        static void EmergencyRestoreAllAtomic() noexcept;
 
         bool Blank(std::wstring const& gdiDeviceName);
+        bool SetBrightness(std::wstring const& gdiDeviceName, int brightnessPercent);
+        int CurrentBrightness(std::wstring const& gdiDeviceName) const;
         bool Restore(std::wstring const& gdiDeviceName);
         void RestoreAll();
         bool IsBlanked(std::wstring const& gdiDeviceName) const;
+        bool IsModified(std::wstring const& gdiDeviceName) const;
 
         // 便捷别名
         bool BlankDisplay(std::wstring const& gdiDeviceName) { return Blank(gdiDeviceName); }

@@ -695,13 +695,51 @@ namespace SystemDisplay
             return TRUE;
         }
 
-        struct SavedGammaRamp
+        struct SavedGammaState
         {
-            std::array<std::array<WORD, 256>, 3> data{};
+            GammaRampData original{};
+            bool blanked{ false };
+            int brightnessPercent{ 100 };
         };
 
+        // 零堆分配、零锁崩溃恢复槽位表（支持最多 16 块显示器同时记录基线 Gamma）
+        struct EmergencyGammaSlot
+        {
+            std::atomic<bool> active{ false };
+            wchar_t deviceName[64]{};
+            GammaRampData original{};
+        };
+
+        constexpr size_t kMaxEmergencyGammaSlots = 16;
+        std::array<EmergencyGammaSlot, kMaxEmergencyGammaSlots> g_emergencyGammaSlots{};
+        std::atomic<bool> g_hasModifiedGamma{ false };
+
         std::mutex g_gammaMutex;
-        std::unordered_map<std::wstring, SavedGammaRamp> g_savedRamps;
+        std::unordered_map<std::wstring, SavedGammaState> g_savedRamps;
+
+        // 调用方须持有 g_gammaMutex
+        void SyncEmergencyGammaSlotsUnlocked() noexcept
+        {
+            size_t idx = 0;
+            for (auto const& [deviceName, state] : g_savedRamps)
+            {
+                if (idx >= kMaxEmergencyGammaSlots) break;
+                auto& slot = g_emergencyGammaSlots[idx];
+                slot.active.store(false, std::memory_order_release);
+                size_t copyLen = std::min(deviceName.size(), std::size(slot.deviceName) - 1);
+                for (size_t k = 0; k < copyLen; ++k) slot.deviceName[k] = deviceName[k];
+                slot.deviceName[copyLen] = L'\0';
+                slot.original = state.original;
+                slot.active.store(true, std::memory_order_release);
+                ++idx;
+            }
+            for (; idx < kMaxEmergencyGammaSlots; ++idx)
+            {
+                g_emergencyGammaSlots[idx].active.store(false, std::memory_order_release);
+                g_emergencyGammaSlots[idx].deviceName[0] = L'\0';
+            }
+            g_hasModifiedGamma.store(!g_savedRamps.empty(), std::memory_order_release);
+        }
     } // namespace
 
     std::vector<DisplayInfo> EnumerateActiveDisplays()
@@ -755,6 +793,32 @@ namespace SystemDisplay
         return instance;
     }
 
+    bool GammaBlanker::HasModifiedGammaAtomic() noexcept
+    {
+        return g_hasModifiedGamma.load(std::memory_order_acquire);
+    }
+
+    void GammaBlanker::EmergencyRestoreAllAtomic() noexcept
+    {
+        if (!g_hasModifiedGamma.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        for (size_t i = 0; i < kMaxEmergencyGammaSlots; ++i)
+        {
+            auto& slot = g_emergencyGammaSlots[i];
+            if (!slot.active.load(std::memory_order_acquire)) continue;
+            if (slot.deviceName[0] == L'\0') continue;
+            if (HDC dc = ::CreateDCW(L"DISPLAY", slot.deviceName, nullptr, nullptr))
+            {
+                ::SetDeviceGammaRamp(dc, slot.original.data());
+                ::DeleteDC(dc);
+            }
+            slot.active.store(false, std::memory_order_release);
+        }
+        g_hasModifiedGamma.store(false, std::memory_order_release);
+    }
+
     GammaBlanker::~GammaBlanker()
     {
         RestoreAll();
@@ -768,18 +832,21 @@ namespace SystemDisplay
         HDC dc = ::CreateDCW(L"DISPLAY", gdiDeviceName.c_str(), nullptr, nullptr);
         if (!dc) return false;
 
-        bool const alreadySaved = (g_savedRamps.find(gdiDeviceName) != g_savedRamps.end());
-        SavedGammaRamp original{};
+        auto it = g_savedRamps.find(gdiDeviceName);
+        bool const alreadySaved = (it != g_savedRamps.end());
+        SavedGammaState newState{};
         if (!alreadySaved)
         {
-            if (!::GetDeviceGammaRamp(dc, original.data.data()))
+            static_assert(sizeof(GammaRampData) == sizeof(WORD) * 3 * 256);
+            if (!::GetDeviceGammaRamp(dc, newState.original.data()))
             {
                 ::DeleteDC(dc);
                 return false;
             }
         }
 
-        std::array<std::array<WORD, 256>, 3> zeroRamp{};
+        GammaRampData zeroRamp = ScaleGammaRamp(
+            alreadySaved ? it->second.original : newState.original, 0, /*blanked=*/true);
         BOOL ok = ::SetDeviceGammaRamp(dc, zeroRamp.data());
         ::DeleteDC(dc);
 
@@ -787,9 +854,84 @@ namespace SystemDisplay
 
         if (!alreadySaved)
         {
-            g_savedRamps.emplace(gdiDeviceName, original);
+            newState.blanked = true;
+            newState.brightnessPercent = 100;
+            g_savedRamps.emplace(gdiDeviceName, newState);
         }
+        else
+        {
+            it->second.blanked = true;
+        }
+        SyncEmergencyGammaSlotsUnlocked();
         return true;
+    }
+
+    bool GammaBlanker::SetBrightness(std::wstring const& gdiDeviceName, int brightnessPercent)
+    {
+        if (gdiDeviceName.empty()) return false;
+        int const clamped = std::clamp(brightnessPercent, 0, 100);
+
+        std::lock_guard<std::mutex> lock(g_gammaMutex);
+        auto it = g_savedRamps.find(gdiDeviceName);
+
+        // 100% 且未修改过：无需写 GDI，直接成功
+        if (clamped >= 100 && it == g_savedRamps.end())
+        {
+            return true;
+        }
+
+        HDC dc = ::CreateDCW(L"DISPLAY", gdiDeviceName.c_str(), nullptr, nullptr);
+        if (!dc) return false;
+
+        if (clamped >= 100 && it != g_savedRamps.end())
+        {
+            BOOL ok = ::SetDeviceGammaRamp(dc, it->second.original.data());
+            ::DeleteDC(dc);
+            if (!ok) return false;
+            g_savedRamps.erase(it);
+            SyncEmergencyGammaSlotsUnlocked();
+            return true;
+        }
+
+        bool const alreadySaved = (it != g_savedRamps.end());
+        SavedGammaState newState{};
+        if (!alreadySaved)
+        {
+            if (!::GetDeviceGammaRamp(dc, newState.original.data()))
+            {
+                ::DeleteDC(dc);
+                return false;
+            }
+        }
+
+        GammaRampData const& baseline = alreadySaved ? it->second.original : newState.original;
+        GammaRampData targetRamp = ScaleGammaRamp(baseline, clamped, /*blanked=*/false);
+        BOOL ok = ::SetDeviceGammaRamp(dc, targetRamp.data());
+        ::DeleteDC(dc);
+
+        if (!ok) return false;
+
+        if (!alreadySaved)
+        {
+            newState.blanked = false;
+            newState.brightnessPercent = clamped;
+            g_savedRamps.emplace(gdiDeviceName, newState);
+        }
+        else
+        {
+            it->second.blanked = false;
+            it->second.brightnessPercent = clamped;
+        }
+        SyncEmergencyGammaSlotsUnlocked();
+        return true;
+    }
+
+    int GammaBlanker::CurrentBrightness(std::wstring const& gdiDeviceName) const
+    {
+        std::lock_guard<std::mutex> lock(g_gammaMutex);
+        auto it = g_savedRamps.find(gdiDeviceName);
+        if (it == g_savedRamps.end()) return 100;
+        return it->second.blanked ? 0 : it->second.brightnessPercent;
     }
 
     bool GammaBlanker::Restore(std::wstring const& gdiDeviceName)
@@ -804,34 +946,44 @@ namespace SystemDisplay
         if (!dc)
         {
             g_savedRamps.erase(it);
+            SyncEmergencyGammaSlotsUnlocked();
             return false;
         }
 
-        BOOL ok = ::SetDeviceGammaRamp(dc, it->second.data.data());
+        BOOL ok = ::SetDeviceGammaRamp(dc, it->second.original.data());
         ::DeleteDC(dc);
         g_savedRamps.erase(it);
+        SyncEmergencyGammaSlotsUnlocked();
         return ok != FALSE;
     }
 
     void GammaBlanker::RestoreAll()
     {
-        std::unordered_map<std::wstring, SavedGammaRamp> toRestore;
+        std::unordered_map<std::wstring, SavedGammaState> toRestore;
         {
             std::lock_guard<std::mutex> lock(g_gammaMutex);
             toRestore.swap(g_savedRamps);
+            SyncEmergencyGammaSlotsUnlocked();
         }
 
-        for (auto& [deviceName, ramp] : toRestore)
+        for (auto& [deviceName, state] : toRestore)
         {
             if (HDC dc = ::CreateDCW(L"DISPLAY", deviceName.c_str(), nullptr, nullptr))
             {
-                ::SetDeviceGammaRamp(dc, ramp.data.data());
+                ::SetDeviceGammaRamp(dc, state.original.data());
                 ::DeleteDC(dc);
             }
         }
     }
 
     bool GammaBlanker::IsBlanked(std::wstring const& gdiDeviceName) const
+    {
+        std::lock_guard<std::mutex> lock(g_gammaMutex);
+        auto it = g_savedRamps.find(gdiDeviceName);
+        return it != g_savedRamps.end() && it->second.blanked;
+    }
+
+    bool GammaBlanker::IsModified(std::wstring const& gdiDeviceName) const
     {
         std::lock_guard<std::mutex> lock(g_gammaMutex);
         return g_savedRamps.find(gdiDeviceName) != g_savedRamps.end();
@@ -1288,11 +1440,30 @@ namespace SystemDisplay
         return instance;
     }
 
+    bool GammaBlanker::HasModifiedGammaAtomic() noexcept
+    {
+        return false;
+    }
+
+    void GammaBlanker::EmergencyRestoreAllAtomic() noexcept
+    {
+    }
+
     GammaBlanker::~GammaBlanker() = default;
 
     bool GammaBlanker::Blank(std::wstring const& /*gdiDeviceName*/)
     {
         return false;
+    }
+
+    bool GammaBlanker::SetBrightness(std::wstring const& /*gdiDeviceName*/, int /*brightnessPercent*/)
+    {
+        return false;
+    }
+
+    int GammaBlanker::CurrentBrightness(std::wstring const& /*gdiDeviceName*/) const
+    {
+        return 100;
     }
 
     bool GammaBlanker::Restore(std::wstring const& /*gdiDeviceName*/)
@@ -1305,6 +1476,11 @@ namespace SystemDisplay
     }
 
     bool GammaBlanker::IsBlanked(std::wstring const& /*gdiDeviceName*/) const
+    {
+        return false;
+    }
+
+    bool GammaBlanker::IsModified(std::wstring const& /*gdiDeviceName*/) const
     {
         return false;
     }
