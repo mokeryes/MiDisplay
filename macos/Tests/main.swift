@@ -1450,6 +1450,8 @@ runMenuBarPanelTests()
 runAppUpdaterTests()
 runAppLoggerTests()
 runSmartTopologyTests()
+runWave1CoreProtocolTests()
+runWave1MediaKeysTests()
 
 print("")
 if failedTests == 0 {
