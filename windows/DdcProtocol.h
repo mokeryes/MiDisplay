@@ -1037,7 +1037,7 @@ namespace DdcProtocol
         std::string edidHardwareId;  // 7 位 EDID 硬件 ID（供 Peer Link 识别）
         bool captureVolumeKeys{ false };
         bool forceSoftwareGamma{ false };
-        int cachedBrightness{ 50 };
+        int cachedBrightness{ 100 };
         int cachedVolume{ 50 };
         std::optional<uint8_t> anchoredLocalInputCode;
         std::vector<CustomInputPort> customInputPorts;

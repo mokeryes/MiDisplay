@@ -117,6 +117,8 @@ private:
     void RebuildMonitorsPane();
     void RebuildSidebar();
     void RebuildMonitorDetail();
+    void RebuildExternalMonitorDetail(SystemDisplay::DisplayInfo const& disp);
+    TrayProtocol::PhysicalDisplaySlot const* FindSnapshotPhysicalSlot(std::wstring const& stableKey) const;
     void RefreshLiveIndicatorsFromSnapshot();
     void CommitPendingEdits();
     StatusBadgeInfo ComputeStatusBadge(
@@ -229,6 +231,11 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_bleTokenField{ nullptr };
     LiquidGlass::InkToggle m_adbToggle{};
     LiquidGlass::InkToggle m_bleToggle{};
+    LiquidGlass::InkToggle m_extForceGammaToggle{};
+    LiquidGlass::InkToggle m_extCaptureVolumeToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortCodeField{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortLabelField{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_ddcPortErrorText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_statusPillHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_bleScanStatusText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_bleScanListPanel{ nullptr };

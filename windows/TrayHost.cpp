@@ -26,9 +26,10 @@ namespace
     constexpr UINT_PTR OffHostDisconnectTimer = 7;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
 
-    // 崩溃紧急拓扑恢复（仅托盘主进程注册：零堆内存分配、零互斥锁，仅当存在软断开屏幕时回滚至系统持久 CCD 数据库）
+    // 崩溃紧急拓扑与 Gamma 恢复（仅托盘主进程注册：零堆内存分配、零互斥锁）
     void EmergencyRestoreDisplaysOnCrash() noexcept
     {
+        SystemDisplay::GammaBlanker::EmergencyRestoreAllAtomic();
         if (SystemDisplay::CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic())
         {
             ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
@@ -113,7 +114,7 @@ namespace
             StartHotkeys();
             Changed();
             SetTimer(tray.Window(), PollTimer, 10000, nullptr);
-            if (!Config::HasConfiguredMonitor()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
+            if (!state->Configured()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
             state->Refresh();
             Log::Line(L"tray installed");
             // 常驻隐藏预启动 WinUI 进程：之后任何时候点击托盘都是 0ms 瞬时弹出
@@ -249,7 +250,7 @@ namespace
             if (msg == WM_TIMER && w == FirstRunTimer)
             {
                 KillTimer(hwnd, FirstRunTimer);
-                if (!Config::HasConfiguredMonitor()) host.Show(View::Settings);
+                if (!host.state->Configured()) host.Show(View::Settings);
                 return 0;
             }
             if (msg == WM_TIMER && w == PublishRetryTimer)
@@ -327,6 +328,15 @@ namespace
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
             case Command::ReloadOffHostAutoDisconnect: state->ReloadOffHostAutoDisconnectSetting(); break;
+            case Command::SwitchDdcInput:
+                if (value > 0 && value < 255) state->SwitchDdcInput(static_cast<uint8_t>(value));
+                break;
+            case Command::ReprobeDdc: state->ReprobeDdc(value); break;
+            case Command::ReloadExternalDisplayPrefs:
+                state->ReloadExternalDisplayPrefs();
+                ConfigureCursorGate();
+                keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
+                break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;

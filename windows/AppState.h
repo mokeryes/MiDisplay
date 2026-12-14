@@ -13,6 +13,8 @@
 #include "BleProtocol.h"
 #include "BrightnessScreenOff.h"
 #include "Config.h"
+#include "DdcMonitor.h"
+#include "DdcProtocol.h"
 #include "HotkeyConfig.h"
 #include "OffHostDisconnect.h"
 #include "PortHostSync.h"
@@ -94,6 +96,9 @@ public:
     void SetShowDisplayCard(bool show);
 
     void SwitchSource(int sourceId);
+    void SwitchDdcInput(uint8_t inputCode);
+    void ReprobeDdc(int monitorIndex = -1);
+    void ReloadExternalDisplayPrefs();
 
     void BeginVolumeDrag();
     void SetVolume(int target);
@@ -127,6 +132,20 @@ private:
         uint64_t connectionGeneration{ 0 };
         // 切源请求代次：仅最新一次切源的异步回调可更新 currentSource / 安排端口重对账
         uint64_t sourceSwitchGeneration{ 0 };
+
+        // —— 三级显示器后端（Smart / Ddc / SoftwareGamma）——
+        SystemDisplay::DisplayBackendKind backendKind{ SystemDisplay::DisplayBackendKind::Smart };
+        bool isSyntheticExternal{ false }; // 非智能外接屏由系统物理拓扑自动合成，绝不写入 Smart Monitors 配置表
+        DdcProtocol::ExternalDisplayPref extPref{};
+        bool ddcProbed{ false };
+        bool ddcProbing{ false };
+        bool ddcHardwareSupported{ false };
+        DdcProtocol::VcpFeatureCache ddcBrightness{};
+        DdcProtocol::VcpFeatureCache ddcVolume{};
+        DdcProtocol::AudioMuteState ddcMute{};
+        bool ddcInputSupported{ false };
+        std::vector<uint8_t> ddcCapInputCodes;
+        std::vector<DdcProtocol::InputPortOption> ddcResolvedInputs;
 
         // 物理屏幕绑定（由 ApplyDisplayMapping 一对一匹配填充）
         bool hasPhysicalDisplay{ false };
@@ -253,6 +272,14 @@ private:
     void StartEntry(std::shared_ptr<MonitorEntry> const& entry);
     void StopEntry(std::shared_ptr<MonitorEntry> const& entry);
     void EnsureBleManager();
+    void EnsureDdcManager();
+    void ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry);
+    void RefreshDdcResolvedInputs(MonitorEntry& entry) const;
+    static bool IsEntryOnline(MonitorEntry const& entry) noexcept;
+    static bool IsEntryConfigured(MonitorEntry const& entry) noexcept;
+    static bool CanEntryControlVolume(MonitorEntry const& entry) noexcept;
+    static bool CanEntryCaptureVolumeKeys(MonitorEntry const& entry) noexcept;
+    static TrayProtocol::DisplayBackend ToProtocolBackend(SystemDisplay::DisplayBackendKind kind) noexcept;
 
     void RecomputeRouting(MonitorEntry& entry, std::optional<BleProtocol::TransportKind> failedPrimary = std::nullopt);
     void MarkPrimaryFailed(MonitorEntry& entry, BleProtocol::TransportKind kind);
@@ -337,6 +364,7 @@ private:
     std::vector<std::function<void()>> m_handlers;
 
     std::unique_ptr<BleManager> m_bleManager;
+    std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
     std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };
