@@ -293,7 +293,9 @@ final class MonitorController: ObservableObject, Identifiable {
         } else {
             if displayBindingChanged {
                 portHostLockedPort = nil
-                reconcilePortHost()
+                Task { @MainActor [weak self] in
+                    self?.reconcilePortHost()
+                }
             }
             onStateChange?()
         }
@@ -927,7 +929,14 @@ final class MonitorController: ObservableObject, Identifiable {
                         if response.err != BleProtocol.invalidArgumentError,
                            self.profile.hasAdb,
                            self.profile.adb.normalizedAddress != nil {
+                            guard isLatest else {
+                                let sourceError = self.bluetoothError
+                                self.refreshBleState(after: sourceError)
+                                return
+                            }
                             AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))，自动回退无线 ADB", category: .input)
+                            // 续期乐观态保持窗口，防止 ADB 切源执行期间（~1.5s）被周期 BLE STATE 轮询提前覆盖回旧源闪烁
+                            self.sourceHoldUntil = Date().addingTimeInterval(4.0)
                             self.switchSourceViaAdb(
                                 sourceId,
                                 allowBleFallback: false,
