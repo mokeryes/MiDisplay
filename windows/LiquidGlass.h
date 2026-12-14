@@ -392,17 +392,18 @@ namespace LiquidGlass
             return container;
         }
 
+        (void)isPortrait;
         double const s = std::max(0.45, boxSize / 32.0);
         double const stroke = std::max(1.2, 1.75 * s);
 
-        // 横屏 16:10 (24.0 × 15.0) / 竖屏 10:16 (13.5 × 21.6)
-        double const panelW = (isPortrait ? 13.5 : 24.0) * s;
-        double const panelH = (isPortrait ? 21.6 : 15.0) * s;
-        double const outerR = (isPortrait ? 2.8 : 3.2) * s;
+        // 外接显示器统一使用经典横向 16:10 (24.0 × 15.0) 造型（已弃用竖向图标造型）
+        double const panelW = 24.0 * s;
+        double const panelH = 15.0 * s;
+        double const outerR = 3.2 * s;
         double const innerInset = std::max(1.0, 1.2 * s);
         double const innerR = std::max(0.8, outerR - stroke * 0.75);
-        double const pillarH = (isPortrait ? 2.8 : 3.6) * s;
-        double const baseW = (isPortrait ? 9.0 : 10.6) * s;
+        double const pillarH = 3.6 * s;
+        double const baseW = 10.6 * s;
 
         StackPanel assembly;
         assembly.Orientation(Orientation::Vertical);

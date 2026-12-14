@@ -41,7 +41,6 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     private struct IconRenderKey: Equatable {
         let state: MenuBarVisualState
-        let isPortrait: Bool
     }
 
     init(state: AppState) {
@@ -106,16 +105,10 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     private func updateIcon(force: Bool) {
-        let key = IconRenderKey(
-            state: state.menuBarVisualState,
-            isPortrait: state.selectedMonitorIsPortrait
-        )
+        let key = IconRenderKey(state: state.menuBarVisualState)
         guard force || key != lastRenderedIconKey else { return }
         lastRenderedIconKey = key
-        statusItem.button?.image = MenuBarIcon.image(
-            for: key.state,
-            isPortrait: key.isPortrait
-        )
+        statusItem.button?.image = MenuBarIcon.image(for: key.state)
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {

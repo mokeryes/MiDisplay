@@ -1169,14 +1169,15 @@ void VolumeHud::DrawMonitorOrientationGraphic(
         return;
     }
 
-    // 1:1 复刻 MonitorOrientationIcon：横屏 16:10 / 竖屏 10:16 + 稳稳朝下的立柱与底座
+    // 统一横向 16:10 显示器图形 + 稳稳朝下的立柱与底座（已弃用竖向显示器图标造型）
+    (void)isPortrait;
     float const s = std::max(0.45f, boxSize / 32.0f);
     float const stroke = std::max(1.2f, 1.75f * s);
-    float const panelW = (isPortrait ? 13.5f : 24.0f) * s;
-    float const panelH = (isPortrait ? 21.6f : 15.0f) * s;
-    float const outerR = (isPortrait ? 2.8f : 3.2f) * s;
+    float const panelW = 24.0f * s;
+    float const panelH = 15.0f * s;
+    float const outerR = 3.2f * s;
     float const standH = 3.2f * s;
-    float const baseW = (isPortrait ? 8.8f : 10.6f) * s;
+    float const baseW = 10.6f * s;
 
     float const totalH = panelH + standH + stroke;
     float const topY = cy - totalH * 0.5f;
