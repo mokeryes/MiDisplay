@@ -679,6 +679,8 @@ void ContextMenuWindow::CaptureAnchor()
         };
     };
     m_anchor = PanelPlacement::FromMonitor(toRect(info.rcMonitor), toRect(info.rcWork));
+    // 记录托盘图标中心 / 鼠标点击点，菜单据此水平跟随而不是永远贴到工作区最右下角
+    m_anchor->point = PanelPlacement::Position{ static_cast<int>(point.x), static_cast<int>(point.y) };
 }
 
 void ContextMenuWindow::PositionMenu()
@@ -686,7 +688,7 @@ void ContextMenuWindow::PositionMenu()
     if (!m_appWindow || !m_anchor) return;
     auto size = m_appWindow.Size();
     int margin = static_cast<int>(std::lround(kMenuMarginDip * ScaleFactor()));
-    auto position = PanelPlacement::Place(*m_anchor, size.Width, size.Height, margin);
+    auto position = PanelPlacement::PlaceMenu(*m_anchor, size.Width, size.Height, margin);
     auto current = m_appWindow.Position();
     if (current.X != position.x || current.Y != position.y)
     {

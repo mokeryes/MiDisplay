@@ -1,4 +1,5 @@
 #include "../BleProtocol.h"
+#include "../Device.h"
 #include "../PortHostSync.h"
 
 #include <cstdint>
@@ -781,6 +782,117 @@ namespace
             auto d6 = Engine::Evaluate(s6);
             t.Check(!d6.lockedLocalPort.has_value() && d6.action == ActionKind::None,
                 "Ambiguous dual-HDMI does not guess blindly");
+        });
+
+        t.Case("Wave1 契约：输入源掩码、inputs / portHosts(hostId) 解析与幽灵 USB-C 过滤", [&] {
+            using Engine = PortHostAttributionEngine;
+            using ActionKind = Engine::ActionKind;
+
+            // #01 掩码辅助：默认 0x07 不含 USB-C；mask==0 按默认处理
+            t.Check(kDefaultSupportedInputsMask == 0x07 && kInputMaskUsbc == 0x08, "Default mask is DP|HDMI1|HDMI2");
+            t.Check(kDefaultPhysicalSourceIds[0] == 29 && kDefaultPhysicalSourceIds[1] == 23 && kDefaultPhysicalSourceIds[2] == 24,
+                "Default physical source ids are 29/23/24");
+            t.Check(SourceIdToMaskBit(29) == 1 && SourceIdToMaskBit(23) == 2 && SourceIdToMaskBit(24) == 4 &&
+                    SourceIdToMaskBit(30) == 8 && SourceIdToMaskBit(99) == 0,
+                "SourceIdToMaskBit maps all sources");
+            t.Check(!IsSourceSupportedByMask(30, 0x07) && IsSourceSupportedByMask(23, 0x07), "0x07 excludes USB-C");
+            t.Check(!IsSourceSupportedByMask(30, 0) && IsSourceSupportedByMask(29, 0), "mask 0 falls back to 0x07");
+            t.Check(IsSourceSupportedByMask(30, 0x0F), "0x0F includes USB-C");
+
+            // inputs 解析
+            auto withInputs = Response::Decode(R"({"ok":true,"cmd":"STATE","inputs":[29,23,24,99,29]})");
+            t.Check(withInputs.has_value() && withInputs->supportedInputs.has_value() &&
+                    *withInputs->supportedInputs == std::vector<int>({ 29, 23, 24 }) &&
+                    withInputs->SupportedInputsMask() == 0x07,
+                "inputs filters invalid and duplicate ids");
+            auto withUsbc = Response::Decode(R"({"ok":true,"cmd":"STATE","inputs":[29,30]})");
+            t.Check(withUsbc.has_value() && withUsbc->SupportedInputsMask() == 0x09, "inputs with USB-C yields mask 0x09");
+            auto noInputs = Response::Decode(R"({"ok":true,"cmd":"STATE","source":29})");
+            t.Check(noInputs.has_value() && !noInputs->supportedInputs.has_value() &&
+                    noInputs->SupportedInputsMask() == 0x07,
+                "Missing inputs defaults to 0x07");
+            t.Check(!Response::Decode(R"({"ok":true,"cmd":"STATE","inputs":"29"})").has_value(), "Reject non-array inputs");
+
+            // #03 ports 带 hostId（"mac:0DDC4E64"）不再解析失败；portHosts 解析 hostId
+            auto colonPorts = Response::Decode(R"({"ok":true,"cmd":"STATE","ports":{"23":"mac:0DDC4E64","29":"win"}})");
+            t.Check(colonPorts.has_value() && colonPorts->portHosts.has_value() &&
+                    colonPorts->portHosts->at(23) == ConnectedHostOS::Mac &&
+                    colonPorts->portHosts->at(29) == ConnectedHostOS::Win &&
+                    colonPorts->portLeaseDetails.has_value() &&
+                    colonPorts->portLeaseDetails->at(23).hostId == "0DDC4E64" &&
+                    colonPorts->portLeaseDetails->at(29).hostId.empty(),
+                "ports value 'mac:hostId' parses os and hostId");
+            auto hostsState = Response::Decode(R"({"ok":true,"cmd":"STATE","portHosts":{"23":"mac:0DDC4E64"}})");
+            t.Check(hostsState.has_value() && hostsState->portLeaseDetails.has_value() &&
+                    hostsState->portLeaseDetails->at(23).os == ConnectedHostOS::Mac &&
+                    hostsState->portLeaseDetails->at(23).hostId == "0DDC4E64" &&
+                    hostsState->portHosts.has_value() && hostsState->portHosts->at(23) == ConnectedHostOS::Mac,
+                "portHosts parses os and hostId");
+            auto leases = LeasesFromBleResponse(*hostsState, 500);
+            t.Check(leases.size() == 1 && leases[0].source == 23 && leases[0].hostId == "0DDC4E64" &&
+                    leases[0].os == ConnectedHostOS::Mac && leases[0].uptimeSec == 500,
+                "LeasesFromBleResponse converts hostId leases");
+
+            // #03 本机自身租约（hostId 相同）不排除自己，防重启 45s TTL 自锁
+            Engine::Input own;
+            own.localHostId = "WIN00001";
+            own.localPhysicalLink = DisplayTransportFamily::Hdmi;
+            own.currentSource = 23;
+            own.existingLeases = { { 23, ConnectedHostOS::Win, "WIN00001", 100 }, { 24, ConnectedHostOS::Mac, "MAC00001", 100 } };
+            auto dOwn = Engine::Evaluate(own);
+            t.Check(dOwn.lockedLocalPort == 23 && dOwn.action == ActionKind::Claim,
+                "Own-hostId lease on 23 is not treated as peer occupancy");
+
+            // #01 默认 supportedPorts 不含 30：Unknown 族不会把 Windows 归属到 30
+            Engine::Input unk;
+            unk.localHostId = "WIN00001";
+            unk.localPhysicalLink = DisplayTransportFamily::Unknown;
+            unk.currentSource = 30;
+            unk.pluggedPorts = std::vector<int>{ 29 };
+            unk.existingLeases = { { 23, ConnectedHostOS::Mac, "MAC00001", 100 }, { 24, ConnectedHostOS::Mac, "MAC00001", 100 } };
+            auto dUnk = Engine::Evaluate(unk);
+            t.Check(dUnk.lockedLocalPort == 29 && dUnk.actionSource == 29, "Ghost USB-C 30 never chosen; unique 29 locked");
+            unk.currentSource = 30;
+            unk.supportedPorts = { 29, 23, 24, 30 };
+            unk.pluggedPorts = std::nullopt;
+            unk.existingLeases.clear();
+            auto dUsbc = Engine::Evaluate(unk);
+            t.Check(dUsbc.lockedLocalPort == 30, "Explicit supportedPorts with 30 still allows USB-C");
+
+            // #02 DP 转 HDMI：29 被 Mac 占用 -> 回退 HDMI 1/2
+            Engine::Input dpHdmi;
+            dpHdmi.localHostId = "WIN00001";
+            dpHdmi.localPhysicalLink = DisplayTransportFamily::Dp;
+            dpHdmi.currentSource = 23;
+            dpHdmi.existingLeases = { { 29, ConnectedHostOS::Mac, "MAC00001", 100 } };
+            auto dFall = Engine::Evaluate(dpHdmi);
+            t.Check(dFall.lockedLocalPort == 23 && dFall.action == ActionKind::Claim && dFall.actionSource == 23,
+                "DP transport falls back to HDMI 1 when DP 29 occupied by Mac");
+
+            // 29 未插线同样回退，且唯一候选才直接锁定
+            Engine::Input dpUnplugged;
+            dpUnplugged.localHostId = "WIN00001";
+            dpUnplugged.localPhysicalLink = DisplayTransportFamily::Dp;
+            dpUnplugged.currentSource = 29;
+            dpUnplugged.pluggedPorts = std::vector<int>{ 24 };
+            auto dFall2 = Engine::Evaluate(dpUnplugged);
+            t.Check(dFall2.lockedLocalPort == 24, "DP transport falls back to the only plugged HDMI 2 when DP unplugged");
+
+            // 严格 DP 可用时不回退
+            Engine::Input dpStrict;
+            dpStrict.localHostId = "WIN00001";
+            dpStrict.localPhysicalLink = DisplayTransportFamily::Dp;
+            dpStrict.currentSource = 29;
+            auto dStrict = Engine::Evaluate(dpStrict);
+            t.Check(dStrict.lockedLocalPort == 29, "DP transport keeps strict DP 29 when free");
+
+            // 回退锁定后粘性保持（切到其他主机端口时不抖动）
+            Engine::Input dpSticky = dpHdmi;
+            dpSticky.currentSource = 29;
+            dpSticky.previousLockedLocalPort = 23;
+            auto dSticky = Engine::Evaluate(dpSticky);
+            t.Check(dSticky.lockedLocalPort == 23 && !dSticky.clearPreviousPort.has_value(),
+                "Fallback HDMI lock stays sticky under DP transport");
         });
     }
 }

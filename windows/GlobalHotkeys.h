@@ -13,6 +13,29 @@
 #include <windows.h>
 #endif
 
+// 亮度热键（未加 MOD_NOREPEAT）WM_HOTKEY 到达时的判定：
+// OS 键盘自动连发的初始延迟（KeyboardDelay）最短 250ms，因此距本轮首次按下 < kQuickRetapWindowMs 到达的
+// 第二次 WM_HOTKEY 物理上不可能是长按自动连发，必为“松开后快速再按”（<100ms 轮询来不及发现松开）。
+inline constexpr uint64_t kBrightnessQuickRetapWindowMs = 180;
+
+enum class BrightnessPressKind
+{
+    FreshPress,   // 本轮首次按下
+    Repeat,       // 长按自动连发
+    QuickRetap,   // 快速双击：视为新的一次独立点按（先补发松开，再重新开始本轮）
+};
+
+inline constexpr BrightnessPressKind ClassifyBrightnessPress(
+    bool heldFlag, uint64_t nowMs, uint64_t pressStartMs) noexcept
+{
+    if (!heldFlag) return BrightnessPressKind::FreshPress;
+    if (nowMs >= pressStartMs && nowMs - pressStartMs < kBrightnessQuickRetapWindowMs)
+    {
+        return BrightnessPressKind::QuickRetap;
+    }
+    return BrightnessPressKind::Repeat;
+}
+
 struct GlobalHotkeyCallbacks
 {
     std::function<void(Hotkeys::HotkeyAction)> onInputSwitch;
@@ -73,6 +96,7 @@ private:
     bool m_brightnessUpHeld{ false };
     bool m_brightnessDownHeld{ false };
     uint64_t m_brightnessDownStartTick{ 0 };
+    uint64_t m_brightnessUpStartTick{ 0 };
 #else
     bool m_running{ false };
 #endif

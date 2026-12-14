@@ -483,7 +483,8 @@ Adb::ProbeResult Adb::Probe(std::wstring const& address)
 std::optional<std::wstring> Adb::Shell(std::wstring const& address, std::wstring const& command, int timeoutMs)
 {
     auto result = Exec(address, { L"shell", command }, timeoutMs);
-    if (!result)
+    // 超时（exitCode == -1）或远端命令非零退出一律视为失败，避免上层把空串当成功而无法切换到 BLE 兜底
+    if (!result || result->exitCode != 0)
     {
         return std::nullopt;
     }
