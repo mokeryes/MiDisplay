@@ -267,6 +267,9 @@ enum PortHostAttributionEngine {
         /// 显示器支持的物理端口集合；传 `nil` 时兼容全协议集合 `[23, 24, 29, 30]`，
         /// 推荐生产路径传入 `response.supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts`（默认 `[29, 23, 24]` 排除幽灵 `30`）。
         let supportedPorts: Set<Int>?
+        /// 是否允许 `.dp` 链路在 DP 口不可用时回退至 HDMI 口（USB-C/DP 转 HDMI 转接线场景）。
+        /// 当 macOS `IOMobileFramebuffer` `Transport.Downstream` 明确报告原生 `"DP"` 时应传 `false`，防止误认领 HDMI 口。
+        let allowDpToHdmiFallback: Bool
 
         init(
             localHostId: String,
@@ -276,7 +279,8 @@ enum PortHostAttributionEngine {
             lockedLocalPort: Int?,
             rawLeases: [PortHostLease],
             pluggedPorts: Set<Int>? = nil,
-            supportedPorts: Set<Int>? = nil
+            supportedPorts: Set<Int>? = nil,
+            allowDpToHdmiFallback: Bool = true
         ) {
             self.localHostId = localHostId
             self.localOS = localOS
@@ -286,6 +290,7 @@ enum PortHostAttributionEngine {
             self.rawLeases = rawLeases
             self.pluggedPorts = pluggedPorts
             self.supportedPorts = supportedPorts
+            self.allowDpToHdmiFallback = allowDpToHdmiFallback
         }
     }
 
@@ -370,8 +375,8 @@ enum PortHostAttributionEngine {
         }
 
         // #02 USB-C / DP 转 HDMI 转接线回退候选集：
-        // 当显卡上报 `.dp` 但严格 DP 候选均未插线或被对端主机占用时，回退至已插线且未被对端占用的 HDMI 口。
-        let fallbackHdmiCandidates: [Int] = (family == .dp)
+        // 当显卡上报 `.dp` 且允许转接线回退时，若严格 DP 候选均未插线或被对端主机占用，回退至已插线且未被对端占用的 HDMI 口。
+        let fallbackHdmiCandidates: [Int] = (family == .dp && input.allowDpToHdmiFallback)
             ? candidatePorts(for: .hdmi).filter { effectiveSupported.contains($0) }
             : []
         let fallbackHdmiRemaining: [Int] = fallbackHdmiCandidates.filter { port in
@@ -381,7 +386,7 @@ enum PortHostAttributionEngine {
         // Rule 2：已锁定端口 P
         if let locked = input.lockedLocalPort {
             let validStrict = strictCandidates.contains(locked) && !unplugged.contains(locked)
-            let validAdapterFallback = (family == .dp)
+            let validAdapterFallback = (family == .dp && input.allowDpToHdmiFallback)
                 && fallbackHdmiCandidates.contains(locked)
                 && !unplugged.contains(locked)
                 && !otherHostOccupied.contains(locked)
@@ -402,7 +407,7 @@ enum PortHostAttributionEngine {
         let remaining: [Int]
         if !strictRemaining.isEmpty {
             remaining = strictRemaining
-        } else if family == .dp {
+        } else if family == .dp && input.allowDpToHdmiFallback {
             remaining = fallbackHdmiRemaining
         } else {
             remaining = []

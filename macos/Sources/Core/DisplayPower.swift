@@ -31,6 +31,17 @@ enum DisplayTransportClassifier {
         if hasLocation, isHDMISink == false { return .dp }
         return nil
     }
+
+    /// 是否由底层 `IOMobileFramebuffer` `Transport.Downstream` 明确确认为原生 DisplayPort 下游链路
+    /// （若明确为原生 DP，则不应触发 `#02` USB-C/DP 转 HDMI 适配器回退）。
+    static func isConfirmedDpDownstream(isHDMISink: Bool?, downstream: String?) -> Bool {
+        if isHDMISink == true { return false }
+        if let downstream {
+            let upper = downstream.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return upper == "DP" || upper.contains("DISPLAYPORT") || upper.hasPrefix("DP")
+        }
+        return false
+    }
 }
 
 /// 智能显示器 EDID 白名单：仅白名单内的外接屏才会参与 `MonitorProfile` 绑定，普通外接屏一律只读展示。
@@ -71,6 +82,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let displayUUID: String?
     /// 视频链路族（HDMI / DP），无法判定时为 nil
     let transportFamily: DisplayTransportFamily?
+    /// 是否由 `IOMobileFramebuffer` `Transport.Downstream` 明确确认为原生 DP 下游链路
+    let isConfirmedDpDownstream: Bool
 
     init(
         id: CGDirectDisplayID,
@@ -89,7 +102,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         vendorId: UInt32 = 0,
         modelId: UInt32 = 0,
         displayUUID: String? = nil,
-        transportFamily: DisplayTransportFamily? = nil
+        transportFamily: DisplayTransportFamily? = nil,
+        isConfirmedDpDownstream: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -113,6 +127,7 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         let trimmedUUID = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
         self.transportFamily = transportFamily
+        self.isConfirmedDpDownstream = isConfirmedDpDownstream
     }
 
     /// 是否为真实物理显示器（内置屏始终视为物理屏；外接屏需排除虚拟占位屏与 AirPlay/Sidecar 无线投屏）
@@ -517,6 +532,33 @@ enum DisplayIdentityMapper {
         let displayIdByMonitorId: [UUID: CGDirectDisplayID]
     }
 
+    enum OrientationHint: Equatable, Sendable {
+        case portrait
+        case landscape
+    }
+
+    /// 从自定义显示器名称中提取明确的方向提示（竖屏 / 横屏）；同时出现或均未出现时返回 nil。
+    static func extractOrientationHint(from name: String) -> OrientationHint? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let hasPortrait = lower.contains("竖屏")
+            || lower.contains("竖向")
+            || lower.contains("纵向")
+            || lower.contains("portrait")
+            || lower.contains("vertical")
+            || trimmed.contains("竖")
+        let hasLandscape = lower.contains("横屏")
+            || lower.contains("横向")
+            || lower.contains("landscape")
+            || lower.contains("horizontal")
+            || trimmed.contains("横")
+        if hasPortrait == hasLandscape {
+            return nil
+        }
+        return hasPortrait ? .portrait : .landscape
+    }
+
     private static let hzPattern = try? NSRegularExpression(
         pattern: #"(?:^|[^0-9])([0-9]{2,3})\s*[hH][zZ](?:$|[^A-Za-z0-9])"#,
         options: []
@@ -596,6 +638,44 @@ enum DisplayIdentityMapper {
             bind(displayId: linkedId, monitorId: monitor.monitorId)
         }
 
+        // 2a-heal. 交叉错绑自愈：若两台已绑定且具明确横/竖屏命名的显示器均与当前物理方向相反，且互换后双双匹配，自动互换映射
+        let displayById = Dictionary(externalDisplays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let boundPairs: [(monitor: MonitorEntry, display: SystemDisplayInfo)] = monitors.compactMap { monitor in
+            guard let displayId = displayIdByMonitorId[monitor.monitorId],
+                  let display = displayById[displayId],
+                  display.isActive || (display.width > 0 && display.height > 0) else {
+                return nil
+            }
+            return (monitor, display)
+        }
+        var healedMonitorIds = Set<UUID>()
+        for i in 0..<boundPairs.count {
+            let (mA, dA) = boundPairs[i]
+            guard !healedMonitorIds.contains(mA.monitorId),
+                  let hintA = extractOrientationHint(from: mA.displayName),
+                  (hintA == .portrait) != dA.isPortrait else {
+                continue
+            }
+            for j in (i + 1)..<boundPairs.count {
+                let (mB, dB) = boundPairs[j]
+                guard !healedMonitorIds.contains(mB.monitorId),
+                      let hintB = extractOrientationHint(from: mB.displayName),
+                      hintA != hintB,
+                      (hintB == .portrait) != dB.isPortrait,
+                      (hintA == .portrait) == dB.isPortrait,
+                      (hintB == .portrait) == dA.isPortrait else {
+                    continue
+                }
+                monitorIdByDisplayId[dB.id] = mA.monitorId
+                monitorIdByDisplayId[dA.id] = mB.monitorId
+                displayIdByMonitorId[mA.monitorId] = dB.id
+                displayIdByMonitorId[mB.monitorId] = dA.id
+                healedMonitorIds.insert(mA.monitorId)
+                healedMonitorIds.insert(mB.monitorId)
+                break
+            }
+        }
+
         // 自动匹配候选集：既无 UUID 也无显式 DisplayID 的显示器 + 尚未被占用的智能屏
         let autoCandidates = monitors.filter {
             $0.linkedDisplayId == nil
@@ -604,6 +684,26 @@ enum DisplayIdentityMapper {
         }
         let fallbackDisplaysPool = externalDisplays.filter { display in
             !claimedDisplayIds.contains(display.id) && (includeInactiveForFallback || display.isActive)
+        }
+
+        // 2b-orient. 方向感知配对：自定义名称含明确“竖屏/横屏”提示时，优先与物理方向一致的未占用智能屏配对
+        let sortDisplays: (SystemDisplayInfo, SystemDisplayInfo) -> Bool = { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive }
+            if lhs.isMain != rhs.isMain { return lhs.isMain }
+            return lhs.id < rhs.id
+        }
+        for targetHint in [OrientationHint.portrait, OrientationHint.landscape] {
+            let matchingMonitors = autoCandidates.filter {
+                !claimedMonitorIds.contains($0.monitorId) && extractOrientationHint(from: $0.displayName) == targetHint
+            }
+            let matchingDisplays = fallbackDisplaysPool
+                .filter { !claimedDisplayIds.contains($0.id) && $0.isPortrait == (targetHint == .portrait) }
+                .sorted(by: sortDisplays)
+            if !matchingMonitors.isEmpty, matchingMonitors.count == matchingDisplays.count {
+                for (display, monitor) in zip(matchingDisplays, matchingMonitors) {
+                    bind(displayId: display.id, monitorId: monitor.monitorId)
+                }
+            }
         }
 
         // 2b. 智能刷新率感知配对：自定义名称里的唯一 Hz 与未绑定智能屏的唯一 refreshRateHz 精准匹配
@@ -1013,6 +1113,7 @@ final class SystemDisplayManager {
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族（软关闭或临时离线时仍可保持身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
+    private var cachedConfirmedDpDownstream: [CGDirectDisplayID: Bool] = [:]
     /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
     private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
         didSet {
@@ -1208,21 +1309,28 @@ final class SystemDisplayManager {
 
             var displayUUID: String?
             var transportFamily: DisplayTransportFamily?
+            var isConfirmedDpDownstream = false
             if isActive || isOnline {
                 displayUUID = Self.normalizedUUID(from: infoDict) ?? Self.systemUUIDString(for: id)
                 if let displayUUID { cachedUUIDs[id] = displayUUID }
                 if !isBuiltin {
-                    transportFamily = Self.resolveTransportFamily(infoDict: infoDict)
+                    let transportInfo = Self.resolveTransportInfo(infoDict: infoDict)
+                    transportFamily = transportInfo.family
+                    isConfirmedDpDownstream = transportInfo.confirmedDpDownstream
                     if let transportFamily {
                         cachedTransports[id] = transportFamily
                     } else {
                         cachedTransports.removeValue(forKey: id)
                     }
+                    cachedConfirmedDpDownstream[id] = isConfirmedDpDownstream
                 }
             }
             if displayUUID == nil { displayUUID = cachedUUIDs[id] }
-            if transportFamily == nil, !isBuiltin, !(isActive || isOnline) {
-                transportFamily = cachedTransports[id]
+            if !isBuiltin, !(isActive || isOnline) {
+                if transportFamily == nil {
+                    transportFamily = cachedTransports[id]
+                }
+                isConfirmedDpDownstream = cachedConfirmedDpDownstream[id] ?? false
             }
 
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames, infoDict: infoDict)
@@ -1244,7 +1352,8 @@ final class SystemDisplayManager {
                     vendorId: vendorId,
                     modelId: modelId,
                     displayUUID: displayUUID,
-                    transportFamily: transportFamily
+                    transportFamily: transportFamily,
+                    isConfirmedDpDownstream: isConfirmedDpDownstream
                 )
             )
         }
@@ -1956,19 +2065,24 @@ final class SystemDisplayManager {
         return DisplayIdentityMapper.normalizeUUID(string)
     }
 
-    /// 综合 `IODisplayIsHDMISink`、`IODisplayLocation` 与 `IOMobileFramebuffer` `Transport.Downstream` 判定 HDMI / DP
-    private static func resolveTransportFamily(infoDict: [String: Any]?) -> DisplayTransportFamily? {
+    /// 综合 `IODisplayIsHDMISink`、`IODisplayLocation` 与 `IOMobileFramebuffer` `Transport.Downstream` 判定 HDMI / DP 及原生 DP 确认态
+    private static func resolveTransportInfo(infoDict: [String: Any]?) -> (family: DisplayTransportFamily?, confirmedDpDownstream: Bool) {
         let sinkFlag = (infoDict?["IODisplayIsHDMISink"] as? NSNumber)?.boolValue
         let location = infoDict?["IODisplayLocation"] as? String
         var downstream: String?
         if let location, !location.isEmpty {
             downstream = framebufferDownstream(matchingLocation: location)
         }
-        return DisplayTransportClassifier.classify(
+        let family = DisplayTransportClassifier.classify(
             isHDMISink: sinkFlag,
             ioDisplayLocation: location,
             downstream: downstream
         )
+        let confirmedDp = DisplayTransportClassifier.isConfirmedDpDownstream(
+            isHDMISink: sinkFlag,
+            downstream: downstream
+        )
+        return (family, confirmedDp)
     }
 
     /// 遍历 `IOMobileFramebuffer`，用注册表路径匹配 `IODisplayLocation`，读取 `Transport.Downstream`
