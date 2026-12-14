@@ -768,6 +768,36 @@ enum DisplayCursorResolver {
         }
     }
 
+    /// 光标所在物理屏幕的精细分类，供上层区分内置屏、在线智能屏、离线/未绑定智能屏与普通外接屏
+    enum CursorScreenResolution: Equatable {
+        case builtin
+        case smartMonitor(UUID)
+        case offlineOrUnboundSmartMonitor
+        case ordinaryExternal
+        case unknown
+    }
+
+    /// 对光标所在的物理屏幕进行精细分类
+    static func classifyScreen(
+        atDisplayId displayId: CGDirectDisplayID,
+        displays: [SystemDisplayInfo],
+        monitors: [MonitorBinding]
+    ) -> CursorScreenResolution {
+        guard let info = displays.first(where: { $0.id == displayId }) else {
+            return .unknown
+        }
+        if info.isBuiltin {
+            return .builtin
+        }
+        if info.isSmartMonitor {
+            if let matchedId = resolveMonitor(atDisplayId: displayId, displays: displays, monitors: monitors) {
+                return .smartMonitor(matchedId)
+            }
+            return .offlineOrUnboundSmartMonitor
+        }
+        return .ordinaryExternal
+    }
+
     /// 返回应接管亮度键的显示器 ID；返回 nil 表示放行给 macOS 原生亮度调节（如内置屏、普通外接屏或目标离线）。
     static func resolveMonitor(
         atDisplayId displayId: CGDirectDisplayID,
@@ -799,6 +829,140 @@ enum DisplayCursorResolver {
             return nil
         }
         return candidate.isOnline ? candidate.monitorId : nil
+    }
+}
+
+/// 键盘亮度键映射纯函数（外接 PC 键盘 F14/F15 与 HID Consumer 亮度事件，可单元测试）
+enum BrightnessKeyMapper {
+    /// macOS 标准虚拟键码：F14（降亮度）与 F15（升亮度）
+    static let keyCodeF14: Int64 = 107
+    static let keyCodeF15: Int64 = 113
+
+    /// USB HID Consumer Page (0x0C) 亮度增减 Usage
+    static let hidPageConsumer: UInt32 = 0x0C
+    static let hidUsageBrightnessUp: UInt32 = 0x006F
+    static let hidUsageBrightnessDown: UInt32 = 0x0070
+
+    /// 将 CGEventFlags 提取为 VolumeKeyModifiers（仅保留用户主动按下的修饰键）
+    static func extractModifiers(from flags: CGEventFlags) -> VolumeKeyModifiers {
+        var modifiers: VolumeKeyModifiers = []
+        if flags.contains(.maskAlternate) { modifiers.insert(.option) }
+        if flags.contains(.maskShift) { modifiers.insert(.shift) }
+        if flags.contains(.maskCommand) { modifiers.insert(.command) }
+        if flags.contains(.maskControl) { modifiers.insert(.control) }
+        return modifiers
+    }
+
+    /// 解码外接 PC/机械键盘发送的 F14/F15 标准键盘事件。
+    /// 仅当 keyCode 为 107 (F14) 或 113 (F15) 且不含 Command/Control 时返回对应的亮度事件。
+    static func decodeFunctionBrightnessKey(
+        keyCode: Int64,
+        isDown: Bool,
+        isRepeat: Bool,
+        modifiers: VolumeKeyModifiers
+    ) -> VolumeKeyEvent? {
+        let mappedKeyCode: Int32
+        switch keyCode {
+        case keyCodeF14:
+            mappedKeyCode = VolumeKeyEvent.keyBrightnessDown
+        case keyCodeF15:
+            mappedKeyCode = VolumeKeyEvent.keyBrightnessUp
+        default:
+            return nil
+        }
+        guard !modifiers.contains(.command), !modifiers.contains(.control) else {
+            return nil
+        }
+        return VolumeKeyEvent(
+            keyCode: mappedKeyCode,
+            state: isDown ? .down : .up,
+            isRepeat: isDown && isRepeat,
+            modifiers: modifiers
+        )
+    }
+
+    /// 解码 HID Consumer Page (0x0C) 的亮度增减输入值（0x006F 升亮度 / 0x0070 降亮度）。
+    static func decodeHIDConsumerBrightness(
+        usagePage: UInt32,
+        usage: UInt32,
+        integerValue: Int,
+        modifiers: VolumeKeyModifiers = []
+    ) -> VolumeKeyEvent? {
+        guard usagePage == hidPageConsumer else { return nil }
+        let mappedKeyCode: Int32
+        switch usage {
+        case hidUsageBrightnessUp:
+            mappedKeyCode = VolumeKeyEvent.keyBrightnessUp
+        case hidUsageBrightnessDown:
+            mappedKeyCode = VolumeKeyEvent.keyBrightnessDown
+        default:
+            return nil
+        }
+        return VolumeKeyEvent(
+            keyCode: mappedKeyCode,
+            state: integerValue != 0 ? .down : .up,
+            isRepeat: false,
+            modifiers: modifiers
+        )
+    }
+}
+
+/// CGEventTap 与 IOHIDManager 亮度键双向时间窗去重器（纯状态机，默认 40ms 窗口，可单元测试）
+struct BrightnessKeyDeduplicator {
+    struct KeyAction: Hashable {
+        let keyCode: Int32
+        let state: VolumeKeyState
+    }
+
+    let windowSeconds: TimeInterval
+    private var lastCGEventTimestamps: [KeyAction: TimeInterval] = [:]
+    private var lastHIDEventTimestamps: [KeyAction: TimeInterval] = [:]
+
+    init(windowSeconds: TimeInterval = 0.040) {
+        self.windowSeconds = windowSeconds
+    }
+
+    /// 记录 CGEventTap 捕获到的亮度键事件；
+    /// 返回 `true` 表示应派发动作，`false` 表示同一按键动作刚在去重窗口内由 IOHID 派发过。
+    mutating func recordCGEventAndShouldDispatch(
+        keyCode: Int32,
+        state: VolumeKeyState,
+        isRepeat: Bool,
+        at timestamp: TimeInterval
+    ) -> Bool {
+        let key = KeyAction(keyCode: keyCode, state: state)
+        if !isRepeat,
+           let hidTime = lastHIDEventTimestamps[key],
+           timestamp >= hidTime,
+           (timestamp - hidTime) <= windowSeconds {
+            lastHIDEventTimestamps.removeValue(forKey: key)
+            return false
+        }
+        lastCGEventTimestamps[key] = timestamp
+        return true
+    }
+
+    /// 判定 IOHID 捕获到的亮度键事件是否应处理；
+    /// 返回 `false` 表示同一按键动作刚在去重窗口内由 CGEventTap 处理过，应直接忽略。
+    mutating func shouldAcceptHIDEvent(
+        keyCode: Int32,
+        state: VolumeKeyState,
+        at timestamp: TimeInterval
+    ) -> Bool {
+        let key = KeyAction(keyCode: keyCode, state: state)
+        if let cgTime = lastCGEventTimestamps[key],
+           timestamp >= cgTime,
+           (timestamp - cgTime) <= windowSeconds {
+            lastCGEventTimestamps.removeValue(forKey: key)
+            return false
+        }
+        lastHIDEventTimestamps[key] = timestamp
+        return true
+    }
+
+    mutating func reset() {
+        lastCGEventTimestamps.removeAll()
+        lastHIDEventTimestamps.removeAll()
     }
 }
 

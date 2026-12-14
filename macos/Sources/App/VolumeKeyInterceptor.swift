@@ -1,7 +1,8 @@
 import AppKit
 import ApplicationServices
+import IOKit.hid
 
-/// 全局系统音量键拦截器（基于 CGEventTap，需辅助功能权限）。
+/// 全局系统音量/亮度键拦截器（基于 CGEventTap + IOHIDManager Consumer 辅助监听，需辅助功能权限）。
 /// 事件分类与修饰键策略完全委托给纯状态机 VolumeKeyPolicy，便于单测覆盖。
 final class VolumeKeyInterceptor {
     // IOKit hidsystem 稳定常量，避免直接依赖 C 宏导入差异
@@ -14,7 +15,9 @@ final class VolumeKeyInterceptor {
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var hidManager: IOHIDManager?
     private var policy = VolumeKeyPolicy()
+    private var brightnessDedup = BrightnessKeyDeduplicator()
 
     var shouldCapture: () -> Bool = { false }
     var shouldCaptureBrightness: () -> Bool = { false }
@@ -38,7 +41,9 @@ final class VolumeKeyInterceptor {
             return false
         }
 
-        let mask = CGEventMask(1) << Self.nxSysDefinedType
+        let mask = (CGEventMask(1) << Self.nxSysDefinedType)
+            | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let interceptor = Unmanaged<VolumeKeyInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
@@ -62,12 +67,16 @@ final class VolumeKeyInterceptor {
         CGEvent.tapEnable(tap: tap, enable: true)
         eventTap = tap
         runLoopSource = source
-        AppLogger.shared.info("媒体键事件拦截已启动（CGEventTap）", category: .hotkey)
+
+        startHIDBrightnessListener()
+
+        AppLogger.shared.info("媒体键事件拦截已启动（CGEventTap + IOHID）", category: .hotkey)
         return true
     }
 
     func stop() {
-        let wasRunning = (eventTap != nil || runLoopSource != nil)
+        let wasRunning = (eventTap != nil || runLoopSource != nil || hidManager != nil)
+        stopHIDBrightnessListener()
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
@@ -78,6 +87,7 @@ final class VolumeKeyInterceptor {
             eventTap = nil
         }
         policy.reset()
+        brightnessDedup.reset()
         if wasRunning {
             AppLogger.shared.info("媒体键事件拦截已停止", category: .hotkey)
         }
@@ -86,6 +96,92 @@ final class VolumeKeyInterceptor {
     deinit {
         stop()
     }
+
+    // MARK: - IOHIDManager Consumer 亮度键辅助监听（兜底 Apple Silicon / Magic Keyboard F1/F2）
+
+    private func startHIDBrightnessListener() {
+        guard hidManager == nil else { return }
+
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let matching: CFDictionary = [
+            kIOHIDDeviceUsagePageKey as String: Int(BrightnessKeyMapper.hidPageConsumer),
+        ] as CFDictionary
+        IOHIDManagerSetDeviceMatching(manager, matching)
+
+        let hidCallback: IOHIDValueCallback = { context, _, _, value in
+            guard let context else { return }
+            let interceptor = Unmanaged<VolumeKeyInterceptor>.fromOpaque(context).takeUnretainedValue()
+            interceptor.handleHIDValue(value)
+        }
+        IOHIDManagerRegisterInputValueCallback(
+            manager,
+            hidCallback,
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+
+        let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        if openResult != kIOReturnSuccess {
+            IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            AppLogger.shared.debug("IOHIDManager 亮度键辅助监听启动跳过（code=\(openResult)），不影响 CGEventTap", category: .hotkey)
+            return
+        }
+
+        hidManager = manager
+    }
+
+    private func stopHIDBrightnessListener() {
+        guard let manager = hidManager else { return }
+        hidManager = nil
+        IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
+        IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    }
+
+    private func handleHIDValue(_ value: IOHIDValue) {
+        let element = IOHIDValueGetElement(value)
+        let usagePage = IOHIDElementGetUsagePage(element)
+        guard usagePage == BrightnessKeyMapper.hidPageConsumer else { return }
+
+        let usage = IOHIDElementGetUsage(element)
+        guard usage == BrightnessKeyMapper.hidUsageBrightnessUp
+            || usage == BrightnessKeyMapper.hidUsageBrightnessDown else {
+            return
+        }
+
+        let integerValue = IOHIDValueGetIntegerValue(value)
+        let modifiers = BrightnessKeyMapper.extractModifiers(
+            from: CGEventSource.flagsState(.combinedSessionState)
+        )
+        guard let keyEvent = BrightnessKeyMapper.decodeHIDConsumerBrightness(
+            usagePage: usagePage,
+            usage: usage,
+            integerValue: integerValue,
+            modifiers: modifiers
+        ) else {
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        guard brightnessDedup.shouldAcceptHIDEvent(
+            keyCode: keyEvent.keyCode,
+            state: keyEvent.state,
+            at: now
+        ) else {
+            return
+        }
+
+        if case .consume(let action) = policy.decide(
+            event: keyEvent,
+            shouldCaptureVolume: false,
+            shouldCaptureBrightness: shouldCaptureBrightness()
+        ), let action {
+            onAction(action)
+        }
+    }
+
+    // MARK: - CGEventTap 处理
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -97,6 +193,25 @@ final class VolumeKeyInterceptor {
             return Unmanaged.passUnretained(event)
         }
 
+        // O(1) 快速路径：标准键盘事件仅拦截 F14(107) / F15(113)，其余按键零开销原样放行
+        if type == .keyDown || type == .keyUp {
+            let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            guard rawKeyCode == BrightnessKeyMapper.keyCodeF14
+                || rawKeyCode == BrightnessKeyMapper.keyCodeF15 else {
+                return Unmanaged.passUnretained(event)
+            }
+            let modifiers = BrightnessKeyMapper.extractModifiers(from: event.flags)
+            guard let keyEvent = BrightnessKeyMapper.decodeFunctionBrightnessKey(
+                keyCode: rawKeyCode,
+                isDown: type == .keyDown,
+                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                modifiers: modifiers
+            ) else {
+                return Unmanaged.passUnretained(event)
+            }
+            return processKeyEvent(keyEvent, cgEvent: event)
+        }
+
         guard type.rawValue == Self.nxSysDefinedType,
               let nsEvent = NSEvent(cgEvent: event),
               nsEvent.type == .systemDefined,
@@ -105,22 +220,41 @@ final class VolumeKeyInterceptor {
         }
 
         let keyEvent = Self.decodeEvent(nsEvent: nsEvent, flags: event.flags)
+        return processKeyEvent(keyEvent, cgEvent: event)
+    }
+
+    private func processKeyEvent(_ keyEvent: VolumeKeyEvent, cgEvent: CGEvent) -> Unmanaged<CGEvent>? {
+        let shouldDispatchAction: Bool
+        if keyEvent.isSupportedBrightnessKey {
+            shouldDispatchAction = brightnessDedup.recordCGEventAndShouldDispatch(
+                keyCode: keyEvent.keyCode,
+                state: keyEvent.state,
+                isRepeat: keyEvent.isRepeat,
+                at: ProcessInfo.processInfo.systemUptime
+            )
+        } else {
+            shouldDispatchAction = true
+        }
+
         switch policy.decide(
             event: keyEvent,
             shouldCaptureVolume: shouldCapture(),
             shouldCaptureBrightness: shouldCaptureBrightness()
         ) {
         case .passThrough:
-            return Unmanaged.passUnretained(event)
+            if keyEvent.isSupportedBrightnessKey && !shouldDispatchAction && shouldCaptureBrightness() {
+                return nil
+            }
+            return Unmanaged.passUnretained(cgEvent)
 
         case .passThroughStrippingOption:
-            var flags = event.flags
+            var flags = cgEvent.flags
             flags.subtract(Self.optionStripMask)
-            event.flags = flags
-            return Unmanaged.passUnretained(event)
+            cgEvent.flags = flags
+            return Unmanaged.passUnretained(cgEvent)
 
         case .consume(let action):
-            if let action {
+            if shouldDispatchAction, let action {
                 onAction(action)
             }
             return nil
@@ -143,18 +277,11 @@ final class VolumeKeyInterceptor {
             state = .other
         }
 
-        // 仅提取用户主动按下的修饰键，忽略 Fn / CapsLock 等状态位
-        var modifiers: VolumeKeyModifiers = []
-        if flags.contains(.maskAlternate) { modifiers.insert(.option) }
-        if flags.contains(.maskShift) { modifiers.insert(.shift) }
-        if flags.contains(.maskCommand) { modifiers.insert(.command) }
-        if flags.contains(.maskControl) { modifiers.insert(.control) }
-
         return VolumeKeyEvent(
             keyCode: keyCode,
             state: state,
             isRepeat: isRepeat,
-            modifiers: modifiers
+            modifiers: BrightnessKeyMapper.extractModifiers(from: flags)
         )
     }
 }
