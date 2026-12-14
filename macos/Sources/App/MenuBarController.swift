@@ -88,6 +88,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         }
         panel.orderOut(nil)
         activeMode = nil
+        hostingController?.rootView = AnyView(EmptyView())
+        state.onPanelClosed()
         statusItem.button?.highlight(false)
         removeDismissMonitors()
     }
@@ -181,6 +183,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         let contentHeight = resolvedHeight(measured: measured, mode: mode, maxHeight: maxHeight)
         let contentSize = CGSize(width: width(for: mode), height: contentHeight)
 
+        // 销毁旧视图树前先释放可能残留的滑块拖动锁
+        state.onPanelClosed()
         panelGeneration += 1
         hostingController.rootView = makeRootView(for: mode, maxHeight: maxHeight)
 
@@ -201,6 +205,10 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         panel.invalidateShadow()
         button.highlight(true)
         installDismissMonitors()
+
+        if mode == .main {
+            state.onPanelOpened()
+        }
     }
 
     private func resolvedHeight(measured: CGFloat, mode: PopoverMode, maxHeight: CGFloat) -> CGFloat {

@@ -16,6 +16,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             window.contentView = NSHostingView(rootView: root)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            state.onPanelOpened()
             return
         }
         let newWindow = NSWindow(
@@ -37,9 +38,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         newWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window = newWindow
+        state.onPanelOpened()
     }
 
     func windowWillClose(_ notification: Notification) {
+        boundState?.onPanelClosed()
         boundState?.applyDockPolicy()
     }
 }
@@ -461,10 +464,28 @@ struct PanelContent: View {
                     }
                 }
 
-                HStack {
-                    Spacer()
+                let canOpenSettingsDirectly = Config.onboardingCompleted || state.permissionSnapshot.allGranted
+                HStack(alignment: .center, spacing: 8) {
+                    if canOpenSettingsDirectly && !state.permissionSnapshot.allGranted {
+                        Button {
+                            state.openOnboarding()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("补授权限（还差 \(state.permissionSnapshot.pendingCount) 项）")
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                            .padding(.vertical, 4)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看或补授本地网络、蓝牙与辅助功能权限")
+                    }
+                    Spacer(minLength: 4)
                     Button {
-                        if state.permissionSnapshot.allGranted {
+                        if canOpenSettingsDirectly {
                             Config.onboardingCompleted = true
                             state.openSettings(pane: .monitors)
                         } else {
@@ -472,7 +493,7 @@ struct PanelContent: View {
                         }
                     } label: {
                         Label(
-                            state.permissionSnapshot.allGranted ? "去设置显示器" : "开始设置引导",
+                            canOpenSettingsDirectly ? "去设置显示器" : "开始设置引导",
                             systemImage: "arrow.right"
                         )
                     }
@@ -516,10 +537,14 @@ private struct MonitorPanelBody: View {
         let items: [SourceItem]
     }
 
-    /// 信号源按每行 2 个静态分组（DP / HDMI 1 / HDMI 2 / USB-C → 2×2）
+    /// 仅渲染当前显示器物理支持的输入源：3 项时采用单行 3 列等宽排布，其余按每行 2 项静态分组
     private var sourceRows: [SourceRow] {
-        stride(from: 0, to: SourceItem.all.count, by: 2).map { start in
-            SourceRow(id: start, items: Array(SourceItem.all[start..<min(start + 2, SourceItem.all.count)]))
+        let items = controller.availableSourceItems
+        if items.count == 3 {
+            return [SourceRow(id: 0, items: items)]
+        }
+        return stride(from: 0, to: items.count, by: 2).map { start in
+            SourceRow(id: start, items: Array(items[start..<min(start + 2, items.count)]))
         }
     }
 
@@ -562,16 +587,19 @@ private struct MonitorPanelBody: View {
                         PanelStatusPill(text: shortStatusBadge, isOnline: controller.online)
                     }
 
-                    // 静态 2×2 排布（非 Lazy）：SwiftUI 可确定性计算固有高度，菜单栏弹窗离屏测高不再失真
+                    // 静态排布（非 Lazy）：3 接口时单行 3 列等宽，其余 2 列分组，确保菜单栏弹窗离屏测高确定性准确
                     let canSwitch = controller.online || (showMultiMonitorSync && syncInputSwitch && hasAnyOnlineMonitor)
+                    let rows = sourceRows
                     VStack(spacing: 8) {
-                        ForEach(sourceRows) { row in
+                        ForEach(rows) { row in
                             HStack(spacing: 8) {
                                 ForEach(row.items) { item in
                                     SourceTileButton(
                                         item: item,
                                         selected: controller.online && controller.currentSource == item.id,
+                                        isSwitching: controller.online && controller.switchingTargetSource == item.id,
                                         isEnabled: canSwitch,
+                                        compact: row.items.count >= 3,
                                         hostOS: controller.portHosts[item.id]
                                     ) {
                                         if let source = InputSource.from(sourceId: item.id) {
@@ -581,7 +609,7 @@ private struct MonitorPanelBody: View {
                                         }
                                     }
                                 }
-                                if row.items.count < 2 {
+                                if rows.count > 1 && row.items.count < 2 {
                                     Color.clear.frame(maxWidth: .infinity, maxHeight: 0)
                                 }
                             }
@@ -620,7 +648,10 @@ private struct MonitorPanelBody: View {
                             PrecisionSlider(
                                 value: $backlightSlider,
                                 range: 1...100,
-                                isEnabled: controller.online
+                                isEnabled: controller.online,
+                                onPreview: { val in
+                                    controller.previewBacklight(Int(val.rounded()))
+                                }
                             ) { editing in
                                 backlightDragging = editing
                                 if editing {
@@ -685,7 +716,10 @@ private struct MonitorPanelBody: View {
                             PrecisionSlider(
                                 value: $sliderValue,
                                 range: 0...max(controller.volumeMax, 1),
-                                isEnabled: controller.online
+                                isEnabled: controller.online,
+                                onPreview: { val in
+                                    controller.previewVolume(Int(val.rounded()))
+                                }
                             ) { editing in
                                 dragging = editing
                                 if editing {
@@ -697,10 +731,14 @@ private struct MonitorPanelBody: View {
                             .accessibilityLabel("音量")
                             .accessibilityValue("\(Int(sliderValue.rounded()))，最大 \(Int(controller.volumeMax))")
                             .onAppear {
-                                if !dragging { sliderValue = controller.volume }
+                                if !dragging { sliderValue = max(0, controller.volume) }
                             }
                             .onChange(of: controller.volume) { polled in
-                                if !dragging { sliderValue = polled }
+                                if !dragging { sliderValue = max(0, polled) }
+                            }
+                            .onChange(of: controller.volumeRollbackRevision) { _ in
+                                dragging = false
+                                sliderValue = max(0, controller.volume)
                             }
 
                             Image(systemName: "speaker.wave.3.fill")
@@ -716,6 +754,11 @@ private struct MonitorPanelBody: View {
             if showPictureControls {
                 pictureAndDimmingCard(p)
             }
+        }
+        .onDisappear {
+            backlightDragging = false
+            dragging = false
+            controller.cancelActiveDrags()
         }
     }
 
@@ -1028,7 +1071,9 @@ private extension ConnectedHostOS {
 private struct SourceTileButton: View {
     let item: SourceItem
     let selected: Bool
+    var isSwitching: Bool = false
     let isEnabled: Bool
+    var compact: Bool = false
     /// 该物理输入口当前连接的主机 OS（来自端口租约同步）；nil 时不显示任何标识
     var hostOS: ConnectedHostOS? = nil
     let action: () -> Void
@@ -1038,29 +1083,43 @@ private struct SourceTileButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
-    private static func accessibilityValue(selected: Bool, hostOS: ConnectedHostOS?) -> String {
-        [selected ? "当前信号源" : nil, hostOS?.connectedHostDescription]
-            .compactMap { $0 }
-            .joined(separator: "，")
+    private static func accessibilityValue(selected: Bool, isSwitching: Bool, hostOS: ConnectedHostOS?) -> String {
+        [
+            isSwitching ? "正在切换" : (selected ? "当前信号源" : nil),
+            hostOS?.connectedHostDescription
+        ]
+        .compactMap { $0 }
+        .joined(separator: "，")
     }
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: item.id == 30 ? "cable.connector" : "display")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 18)
+            HStack(spacing: compact ? 5 : 8) {
+                if !compact {
+                    Image(systemName: item.id == 30 ? "cable.connector" : "display")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 18)
+                }
                 Text(item.name)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
                 if let hostOS {
                     HostOSLogo(os: hostOS)
-                        .frame(width: 13, height: 13)
+                        .frame(width: compact ? 12 : 13, height: compact ? 12 : 13)
                         .foregroundStyle(selected ? p.inkCapsuleText.opacity(0.92) : p.titanium.opacity(0.88))
                         .accessibilityHidden(true)
                 }
-                if selected {
+                if isSwitching {
+                    MonochromeMiniSpinner(
+                        tint: selected ? p.inkCapsuleText : p.ink,
+                        reduceMotion: reduceMotion
+                    )
+                    .frame(width: 11, height: 11)
+                    .accessibilityHidden(true)
+                } else if selected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
                 }
@@ -1070,7 +1129,8 @@ private struct SourceTileButton: View {
                     ? p.inkCapsuleText
                     : (isEnabled ? p.ink : p.titanium2)
             )
-            .padding(.horizontal, 12)
+            .padding(.horizontal, compact ? 10 : 12)
+            .frame(maxWidth: .infinity)
             .frame(height: 40)
             .background {
                 RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
@@ -1091,10 +1151,36 @@ private struct SourceTileButton: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .onHover { hovering = $0 && isEnabled }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .accessibilityLabel("信号源 \(item.name)")
-        .accessibilityValue(Self.accessibilityValue(selected: selected, hostOS: hostOS))
+        .accessibilityValue(Self.accessibilityValue(selected: selected, isSwitching: isSwitching, hostOS: hostOS))
         .help(hostOS.map { "切换至 \(item.name)（\($0.connectedHostDescription)）" } ?? "切换至 \(item.name)")
+    }
+}
+
+/// 单色微动效切源指示器（严格遵循单色规范，绝不使用系统蓝色，且适配浅/深色墨黑反相胶囊）
+private struct MonochromeMiniSpinner: View {
+    let tint: Color
+    let reduceMotion: Bool
+    @State private var rotating = false
+
+    var body: some View {
+        if reduceMotion {
+            Circle()
+                .fill(tint.opacity(0.75))
+                .frame(width: 6, height: 6)
+        } else {
+            Circle()
+                .trim(from: 0, to: 0.72)
+                .stroke(tint, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .rotationEffect(.degrees(rotating ? 360 : 0))
+                .onAppear {
+                    withAnimation(.linear(duration: 0.75).repeatForever(autoreverses: false)) {
+                        rotating = true
+                    }
+                }
+        }
     }
 }
 
