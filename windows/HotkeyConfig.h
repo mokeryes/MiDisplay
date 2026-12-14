@@ -123,6 +123,24 @@ namespace Hotkeys
                action == HotkeyAction::SwitchUsbc;
     }
 
+    // 动作是否被当前显示器的有效输入源掩码支持（SwitchUsbc 保留以兼容旧配置反序列化，但无 USB-C 时不可用）
+    inline constexpr bool IsHotkeyActionSupported(
+        HotkeyAction action,
+        uint8_t supportedInputsMask = BleProtocol::kDefaultSupportedInputsMask) noexcept
+    {
+        switch (action)
+        {
+        case HotkeyAction::SwitchDp: return BleProtocol::IsSourceSupportedByMask(29, supportedInputsMask);
+        case HotkeyAction::SwitchHdmi1: return BleProtocol::IsSourceSupportedByMask(23, supportedInputsMask);
+        case HotkeyAction::SwitchHdmi2: return BleProtocol::IsSourceSupportedByMask(24, supportedInputsMask);
+        case HotkeyAction::SwitchUsbc: return BleProtocol::IsSourceSupportedByMask(30, supportedInputsMask);
+        case HotkeyAction::BrightnessUp:
+        case HotkeyAction::BrightnessDown:
+            return true;
+        }
+        return false;
+    }
+
     inline constexpr bool IsBrightnessAction(HotkeyAction action) noexcept
     {
         return action == HotkeyAction::BrightnessUp ||
