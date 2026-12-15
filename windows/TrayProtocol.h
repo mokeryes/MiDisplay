@@ -69,6 +69,8 @@ namespace TrayProtocol
         DismissRemoteFileIndex,     // 主面板点击 × 忽略当前待粘贴跨机文件索引
         CancelFileTransfer,         // 悬浮胶囊或主面板点击 × 取消当前发送/接收传输
         CollapseTransferCapsule,    // 收起右下角传输进度悬浮胶囊
+        ReloadSoftKvmConfig,        // 设置页更新跨屏键鼠配置（开关/热键/互换CmdCtrl/切源跟随）后重载
+        SetElevatedStartupTask,     // value: 0/1（免 UAC HighestAvailable 计划任务自启开关）
         Exit
     };
 
@@ -311,6 +313,12 @@ namespace TrayProtocol
         wchar_t transferError[96]{};
         wchar_t transferFirstPath[260]{};
         wchar_t transferDestDir[260]{};
+
+        // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 状态快照（严格 POD）——
+        bool kvmEnabled{ true };
+        int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
+        bool kvmProcessElevated{ false };
+        bool kvmElevatedTaskInstalled{ false };
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);

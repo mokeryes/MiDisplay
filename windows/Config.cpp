@@ -30,6 +30,7 @@ namespace
     constexpr wchar_t kPeerLinkJsonValue[] = L"PeerLinkJson";
     constexpr wchar_t kClipboardSyncEnabledValue[] = L"ClipboardSyncEnabled";
     constexpr wchar_t kDefaultPasteDirectoryValue[] = L"DefaultPasteDirectory";
+    constexpr wchar_t kSoftKvmJsonValue[] = L"SoftKvmJson";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -880,4 +881,23 @@ bool Config::SetDefaultPasteDirectory(std::wstring const& directory)
         return WriteRegistryString(kDefaultPasteDirectoryValue, std::nullopt);
     }
     return WriteRegistryString(kDefaultPasteDirectoryValue, trimmed);
+}
+
+SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
+{
+    EnsureLegacyRegistryMigrated();
+    if (auto raw = ReadRegistryString(kSoftKvmJsonValue))
+    {
+        if (auto parsed = SoftKvm::ParseSoftKvmConfigJson(Util::WideToUtf8(*raw)))
+        {
+            return *parsed;
+        }
+    }
+    return SoftKvm::SoftKvmConfig{};
+}
+
+bool Config::SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config)
+{
+    auto encoded = SoftKvm::SerializeSoftKvmConfigJson(config);
+    return WriteRegistryString(kSoftKvmJsonValue, Util::Utf8ToWide(encoded));
 }

@@ -22,6 +22,8 @@
 #include "PeerLink.h"
 #include "PeerProtocol.h"
 #include "PortHostSync.h"
+#include "SoftKvmEngine.h"
+#include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
 #include "VolumeKeyPolicy.h"
@@ -69,6 +71,7 @@ public:
     void DeviceChanged();
     // 系统睡眠唤醒（WM_POWERBROADCAST）：立即打破 BLE 退避重连并刷新显示器拓扑与状态
     void HandleSystemWake();
+    void HandleSystemSuspend();
     void HandleVolumeKey(VolumeKeyAction action);
     void ResetVolumeAcceleration() { m_volumeAccelerator.Reset(); }
     // HUD 反馈回调（音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别）；载荷通过 Snapshot().hud* 字段发布
@@ -149,6 +152,11 @@ public:
     void DismissRemoteFileIndex();
     void CancelFileTransfer();
     void CollapseTransferCapsule();
+
+    // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) ——
+    void StartSoftKvm();
+    void ReloadSoftKvmConfig();
+    void SetElevatedStartupTaskEnabled(bool enabled);
 
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
@@ -390,6 +398,7 @@ private:
     PeerProtocol::PeerHostTopology BuildLocalPeerTopology() const;
     void SendPeerTopologyIfConnected();
     void SendPeerLayoutIfConnected();
+    void SyncSoftKvmContext();
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
     void HandlePeerControlMessage(PeerProtocol::PeerMessageType msgType, uint16_t streamId, std::vector<uint8_t> const& payload);
     void HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const& peer);
@@ -413,6 +422,10 @@ private:
     std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
     std::unique_ptr<PeerLink::Manager> m_peerLink;
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
+    std::unique_ptr<SoftKvm::Engine> m_softKvm;
+    SoftKvm::SoftKvmConfig m_softKvmConfig{};
+    bool m_processElevated{ false };
+    bool m_elevatedTaskInstalled{ false };
     PeerProtocol::PeerLinkConfig m_peerConfig{};
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;

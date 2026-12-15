@@ -6,6 +6,7 @@
 #include "Device.h"
 #include "GlobalHotkeys.h"
 #include "Log.h"
+#include "SoftKvmEngine.h"
 #include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
@@ -30,6 +31,7 @@ namespace
     // 崩溃紧急拓扑与 Gamma 恢复（仅托盘主进程注册：零堆内存分配、零互斥锁）
     void EmergencyRestoreDisplaysOnCrash() noexcept
     {
+        SoftKvm::Engine::EmergencyUnlockCursorAtomic();
         SystemDisplay::GammaBlanker::EmergencyRestoreAllAtomic();
         if (SystemDisplay::CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic())
         {
@@ -124,6 +126,7 @@ namespace
                 }
             };
             state->StartClipboardAndFileSync(tray.Window());
+            state->StartSoftKvm();
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
             // 全新安装默认接管音量键；老用户显式关闭（写过 0）则尊重
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
@@ -214,6 +217,14 @@ namespace
             {
                 host.CollectUi();
                 return 0;
+            }
+            if (msg == WM_POWERBROADCAST && w == PBT_APMSUSPEND)
+            {
+                if (host.state)
+                {
+                    host.state->HandleSystemSuspend();
+                }
+                return TRUE;
             }
             if (msg == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND))
             {
@@ -391,6 +402,8 @@ namespace
             case Command::DismissRemoteFileIndex: state->DismissRemoteFileIndex(); break;
             case Command::CancelFileTransfer: state->CancelFileTransfer(); break;
             case Command::CollapseTransferCapsule: state->CollapseTransferCapsule(); break;
+            case Command::ReloadSoftKvmConfig: state->ReloadSoftKvmConfig(); break;
+            case Command::SetElevatedStartupTask: state->SetElevatedStartupTaskEnabled(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;

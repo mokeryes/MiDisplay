@@ -20,6 +20,8 @@
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 #include "ScreenIpBinding.h"
+#include "SoftKvmEngine.h"
+#include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
 #include "UiTheme.h"
@@ -157,11 +159,14 @@ private:
     void RenderDiscoveredBleDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
     void SaveManualBleConfigForCurrent();
 
-    // 页签 2：双机协同（配对状态卡 + 物理毫米多主机显示布局画布）
+    // 页签 2：双机协同（配对状态卡 + 物理毫米多主机显示布局画布 + 剪贴板 + Soft KVM）
     void RebuildSynergyPane();
     void UpdateSynergyCanvasVisuals();
     void CommitSynergyLayoutEdit(PeerLayout::AdjacencyEdge edge, double offsetMm);
     std::wstring BuildSynergySignature() const;
+    void StartKvmTriggerRecording();
+    void CancelKvmTriggerRecording();
+    void CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk);
 
     // 页签 3：通用与快捷键
     void RebuildGeneralPane();
@@ -307,6 +312,12 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerCodeInputField{ nullptr };
     LiquidGlass::InkToggle m_clipboardSyncToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_defaultPasteDirText{ nullptr };
+    LiquidGlass::InkToggle m_kvmEnabledToggle{};
+    LiquidGlass::InkToggle m_kvmSwapCmdCtrlToggle{};
+    LiquidGlass::InkToggle m_kvmFollowSwitchToggle{};
+    LiquidGlass::InkToggle m_kvmElevatedTaskToggle{};
+    bool m_recordingKvmTrigger{ false };
+    uint32_t m_kvmRecordingSeenMods{ 0 };
     winrt::Microsoft::UI::Xaml::Controls::Canvas m_synergyCanvas{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_synergyAnchorBox{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_synergyPeerBox{ nullptr };
