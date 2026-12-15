@@ -1,22 +1,21 @@
 import CoreGraphics
 import Foundation
 
-// MARK: - MiDisplay Peer Link Wire Contract v1 常量与消息注册表
+// MARK: - MiDisplay Peer Synergy v2 Wire Contract 常量与消息注册表
 
 enum PeerWireConstants {
-    static let protocolVersion: Int = 1
+    static let protocolVersion: Int = 2
     static let udpDiscoveryPort: UInt16 = 49527
     static let controlPort: UInt16 = 49528
     static let bulkPort: UInt16 = 49529
 
     static let udpMagic = Data([0x4D, 0x44, 0x50, 0x31])       // "MDP1"
-    static let handshakeMagic = Data([0x4D, 0x44, 0x48, 0x31]) // "MDH1"
+    static let handshakeMagic = Data([0x4D, 0x44, 0x48, 0x32]) // "MDH2"
 
     static let maxUdpPacketBytes: Int = 512
     static let maxHandshakeJsonBytes: Int = 16384
-    static let maxEncryptedPayloadBytes: Int = 1_048_576
-    static let encryptedHeaderSize: Int = 12
-    static let gcmTagSize: Int = 16
+    static let maxPayloadBytes: Int = 1_048_576
+    static let frameHeaderSize: Int = 12
 }
 
 enum PeerChannelKind: String, Codable, Equatable, Sendable {
@@ -24,15 +23,11 @@ enum PeerChannelKind: String, Codable, Equatable, Sendable {
     case bulk
 }
 
-enum PeerHandshakeMode: String, Codable, Equatable, Sendable {
-    case pair
-    case resume
-}
-
 enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendable {
-    // Phase 2: Heartbeat, Topology, Multi-Host Layout & Bidirectional DDC Relay
+    // Phase 2: Heartbeat, Unpair, Topology, Unified Multi-Screen Layout & Bidirectional DDC Relay
     case heartbeatPing = 0x01
     case heartbeatPong = 0x02
+    case peerUnpairNotify = 0x03
     case topologyHello = 0x10
     case sharedLayoutSync = 0x11
     case ddcRelayRequest = 0x12
@@ -82,20 +77,18 @@ enum PeerWireError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-// MARK: - 1. UDP Discovery & RTT Probe 数据包（"MDP1" + UTF-8 JSON <= 512B）
+// MARK: - 1. UDP Discovery & RTT Probe 数据包（"MDP1" + UTF-8 JSON <= 512B, v: 2）
 
 struct PeerBeaconPacket: Codable, Equatable, Sendable {
     let v: Int
-    let kind: String
+    let kind: String // "beacon" | "discover"
     let hostId: String
     let hostName: String
-    let os: String
+    let os: String   // "macos" | "windows"
     let ctrlPort: UInt16
     let bulkPort: UInt16
     let isLinkLocal: Bool
     let isWiredHint: Bool
-    let pairingOpen: Bool
-    let idFingerprint: String
     let tsMs: Int64
 
     init(
@@ -106,24 +99,34 @@ struct PeerBeaconPacket: Codable, Equatable, Sendable {
         os: String = "macos",
         ctrlPort: UInt16 = PeerWireConstants.controlPort,
         bulkPort: UInt16 = PeerWireConstants.bulkPort,
-        isLinkLocal: Bool,
-        isWiredHint: Bool,
-        pairingOpen: Bool,
-        idFingerprint: String,
-        tsMs: Int64
+        isLinkLocal: Bool = false,
+        isWiredHint: Bool = false,
+        tsMs: Int64 = PeerLayoutEngine.currentEpochMs()
     ) {
         self.v = v
         self.kind = kind
         self.hostId = hostId
         self.hostName = hostName
-        self.os = os
+        self.os = os.lowercased()
         self.ctrlPort = ctrlPort
         self.bulkPort = bulkPort
         self.isLinkLocal = isLinkLocal
         self.isWiredHint = isWiredHint
-        self.pairingOpen = pairingOpen
-        self.idFingerprint = idFingerprint
         self.tsMs = tsMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.v = try c.decode(Int.self, forKey: .v)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        self.hostId = try c.decode(String.self, forKey: .hostId)
+        self.hostName = try c.decode(String.self, forKey: .hostName)
+        self.os = (try c.decodeIfPresent(String.self, forKey: .os) ?? "windows").lowercased()
+        self.ctrlPort = try c.decodeIfPresent(UInt16.self, forKey: .ctrlPort) ?? PeerWireConstants.controlPort
+        self.bulkPort = try c.decodeIfPresent(UInt16.self, forKey: .bulkPort) ?? PeerWireConstants.bulkPort
+        self.isLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .isLinkLocal) ?? false
+        self.isWiredHint = try c.decodeIfPresent(Bool.self, forKey: .isWiredHint) ?? false
+        self.tsMs = try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0
     }
 }
 
@@ -151,6 +154,7 @@ struct PeerRttProbePacket: Codable, Equatable, Sendable {
 
 enum PeerUdpPacket: Equatable, Sendable {
     case beacon(PeerBeaconPacket)
+    case discover(PeerBeaconPacket)
     case rttProbe(PeerRttProbePacket)
 }
 
@@ -206,6 +210,9 @@ enum PeerUdpCodec {
         case "beacon":
             let pkt = try decoder.decode(PeerBeaconPacket.self, from: body)
             return .beacon(pkt)
+        case "discover":
+            let pkt = try decoder.decode(PeerBeaconPacket.self, from: body)
+            return .discover(pkt)
         case "ping", "pong":
             let pkt = try decoder.decode(PeerRttProbePacket.self, from: body)
             return .rttProbe(pkt)
@@ -215,7 +222,7 @@ enum PeerUdpCodec {
     }
 }
 
-// MARK: - 2. 握手前明文帧（[4B "MDH1"][4B uint32_be jsonLen][UTF-8 JSON]）
+// MARK: - 2. 握手前明文帧（[4B "MDH2"][4B uint32_be jsonLen][UTF-8 JSON]）
 
 enum PeerHandshakeFraming {
     static let headerSize = 8
@@ -273,7 +280,7 @@ struct PeerHandshakeFrameDecoder {
         return frames
     }
 
-    /// 将当前剩余未消费字节原样移交（用于握手 `server_ack` 完成后，同包黏连的后续密文帧无缝交接给加密解码器）。
+    /// 将当前剩余未消费字节原样移交（用于 `server_hello` 完成后，同包黏连的后续二进制帧无缝交接给流解码器）。
     mutating func drainRemainingBytes() -> Data {
         let remaining = buffer
         buffer.removeAll(keepingCapacity: false)
@@ -281,123 +288,239 @@ struct PeerHandshakeFrameDecoder {
     }
 }
 
-// MARK: - 3. 握手 JSON 报文（严格匹配 Wire Contract 2.3 字段名）
+// MARK: - 3. v2 探测与无码握手 JSON 报文（"MDH2"，严格匹配 Contract Section 1.2 & 2.2）
+
+struct PeerHandshakeTypeProbe: Decodable {
+    let type: String
+    let v: Int?
+}
+
+struct PeerProbeHello: Codable, Equatable, Sendable {
+    let type: String
+    let v: Int
+    let hostId: String
+    let hostName: String
+    let os: String
+    let ctrlPort: UInt16
+    let bulkPort: UInt16
+    let tsMs: Int64
+
+    init(
+        hostId: String,
+        hostName: String,
+        os: String = "macos",
+        ctrlPort: UInt16 = PeerWireConstants.controlPort,
+        bulkPort: UInt16 = PeerWireConstants.bulkPort,
+        tsMs: Int64 = PeerLayoutEngine.currentEpochMs()
+    ) {
+        self.type = "probe_hello"
+        self.v = PeerWireConstants.protocolVersion
+        self.hostId = hostId
+        self.hostName = hostName
+        self.os = os.lowercased()
+        self.ctrlPort = ctrlPort
+        self.bulkPort = bulkPort
+        self.tsMs = tsMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try c.decode(String.self, forKey: .type)
+        self.v = try c.decode(Int.self, forKey: .v)
+        self.hostId = try c.decode(String.self, forKey: .hostId)
+        self.hostName = try c.decode(String.self, forKey: .hostName)
+        self.os = (try c.decodeIfPresent(String.self, forKey: .os) ?? "windows").lowercased()
+        self.ctrlPort = try c.decodeIfPresent(UInt16.self, forKey: .ctrlPort) ?? PeerWireConstants.controlPort
+        self.bulkPort = try c.decodeIfPresent(UInt16.self, forKey: .bulkPort) ?? PeerWireConstants.bulkPort
+        self.tsMs = try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0
+    }
+}
+
+struct PeerProbeAck: Codable, Equatable, Sendable {
+    let type: String
+    let v: Int
+    let ok: Bool
+    let hostId: String
+    let hostName: String
+    let os: String
+    let ctrlPort: UInt16
+    let bulkPort: UInt16
+    let tsMs: Int64
+
+    init(
+        ok: Bool = true,
+        hostId: String,
+        hostName: String,
+        os: String = "macos",
+        ctrlPort: UInt16 = PeerWireConstants.controlPort,
+        bulkPort: UInt16 = PeerWireConstants.bulkPort,
+        tsMs: Int64 = PeerLayoutEngine.currentEpochMs()
+    ) {
+        self.type = "probe_ack"
+        self.v = PeerWireConstants.protocolVersion
+        self.ok = ok
+        self.hostId = hostId
+        self.hostName = hostName
+        self.os = os.lowercased()
+        self.ctrlPort = ctrlPort
+        self.bulkPort = bulkPort
+        self.tsMs = tsMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try c.decode(String.self, forKey: .type)
+        self.v = try c.decode(Int.self, forKey: .v)
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        self.hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? ""
+        self.hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? ""
+        self.os = (try c.decodeIfPresent(String.self, forKey: .os) ?? "windows").lowercased()
+        self.ctrlPort = try c.decodeIfPresent(UInt16.self, forKey: .ctrlPort) ?? PeerWireConstants.controlPort
+        self.bulkPort = try c.decodeIfPresent(UInt16.self, forKey: .bulkPort) ?? PeerWireConstants.bulkPort
+        self.tsMs = try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0
+    }
+}
 
 struct PeerClientHello: Codable, Equatable, Sendable {
     let type: String
     let v: Int
-    let mode: String
     let channel: String
     let hostId: String
     let hostName: String
     let os: String
-    let ephPubHex: String
-    let idPubHex: String
-    let nonceHex: String
+    let clientTsMs: Int64
 
     init(
-        mode: PeerHandshakeMode,
         channel: PeerChannelKind,
         hostId: String,
         hostName: String,
         os: String = "macos",
-        ephPubHex: String,
-        idPubHex: String,
-        nonceHex: String
+        clientTsMs: Int64 = PeerLayoutEngine.currentEpochMs()
     ) {
         self.type = "client_hello"
         self.v = PeerWireConstants.protocolVersion
-        self.mode = mode.rawValue
         self.channel = channel.rawValue
         self.hostId = hostId
         self.hostName = hostName
-        self.os = os
-        self.ephPubHex = ephPubHex
-        self.idPubHex = idPubHex
-        self.nonceHex = nonceHex
+        self.os = os.lowercased()
+        self.clientTsMs = clientTsMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try c.decode(String.self, forKey: .type)
+        self.v = try c.decode(Int.self, forKey: .v)
+        self.channel = try c.decode(String.self, forKey: .channel)
+        self.hostId = try c.decode(String.self, forKey: .hostId)
+        self.hostName = try c.decode(String.self, forKey: .hostName)
+        self.os = (try c.decodeIfPresent(String.self, forKey: .os) ?? "windows").lowercased()
+        self.clientTsMs = try c.decodeIfPresent(Int64.self, forKey: .clientTsMs) ?? 0
     }
 }
 
 struct PeerServerHello: Codable, Equatable, Sendable {
+    enum CodingKeys: String, CodingKey {
+        case type, v, ok, error, hostId, hostName, os, clientTsEchoMs, serverTsMs
+    }
+
     let type: String
+    let v: Int
     let ok: Bool
     let error: String?
     let hostId: String?
     let hostName: String?
     let os: String?
-    let ephPubHex: String?
-    let idPubHex: String?
-    let nonceHex: String?
-    let authTagHex: String?
-    let idSigHex: String?
+    let clientTsEchoMs: Int64?
+    let serverTsMs: Int64?
 
     static func accepted(
         hostId: String,
         hostName: String,
         os: String = "macos",
-        ephPubHex: String,
-        idPubHex: String,
-        nonceHex: String,
-        authTagHex: String,
-        idSigHex: String
+        clientTsEchoMs: Int64,
+        serverTsMs: Int64 = PeerLayoutEngine.currentEpochMs()
     ) -> PeerServerHello {
         PeerServerHello(
             type: "server_hello",
+            v: PeerWireConstants.protocolVersion,
             ok: true,
             error: nil,
             hostId: hostId,
             hostName: hostName,
-            os: os,
-            ephPubHex: ephPubHex,
-            idPubHex: idPubHex,
-            nonceHex: nonceHex,
-            authTagHex: authTagHex,
-            idSigHex: idSigHex
+            os: os.lowercased(),
+            clientTsEchoMs: clientTsEchoMs,
+            serverTsMs: serverTsMs
         )
     }
 
     static func rejected(error: String) -> PeerServerHello {
         PeerServerHello(
             type: "server_hello",
+            v: PeerWireConstants.protocolVersion,
             ok: false,
             error: error,
             hostId: nil,
             hostName: nil,
             os: nil,
-            ephPubHex: nil,
-            idPubHex: nil,
-            nonceHex: nil,
-            authTagHex: nil,
-            idSigHex: nil
+            clientTsEchoMs: nil,
+            serverTsMs: nil
         )
     }
-}
 
-struct PeerClientAuth: Codable, Equatable, Sendable {
-    let type: String
-    let authTagHex: String
-    let idSigHex: String
-
-    init(authTagHex: String, idSigHex: String) {
-        self.type = "client_auth"
-        self.authTagHex = authTagHex
-        self.idSigHex = idSigHex
-    }
-}
-
-struct PeerServerAck: Codable, Equatable, Sendable {
-    let type: String
-    let ok: Bool
-    let error: String?
-
-    init(ok: Bool, error: String? = nil) {
-        self.type = "server_ack"
+    init(
+        type: String,
+        v: Int = PeerWireConstants.protocolVersion,
+        ok: Bool,
+        error: String?,
+        hostId: String?,
+        hostName: String?,
+        os: String?,
+        clientTsEchoMs: Int64?,
+        serverTsMs: Int64?
+    ) {
+        self.type = type
+        self.v = v
         self.ok = ok
         self.error = error
+        self.hostId = hostId
+        self.hostName = hostName
+        self.os = os?.lowercased()
+        self.clientTsEchoMs = clientTsEchoMs
+        self.serverTsMs = serverTsMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try c.decode(String.self, forKey: .type)
+        self.v = try c.decodeIfPresent(Int.self, forKey: .v) ?? PeerWireConstants.protocolVersion
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.hostId = try c.decodeIfPresent(String.self, forKey: .hostId)
+        self.hostName = try c.decodeIfPresent(String.self, forKey: .hostName)
+        self.os = (try c.decodeIfPresent(String.self, forKey: .os))?.lowercased()
+        self.clientTsEchoMs = try c.decodeIfPresent(Int64.self, forKey: .clientTsEchoMs)
+        self.serverTsMs = try c.decodeIfPresent(Int64.self, forKey: .serverTsMs)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type, forKey: .type)
+        try c.encode(v, forKey: .v)
+        try c.encode(ok, forKey: .ok)
+        if let error {
+            try c.encode(error, forKey: .error)
+        } else {
+            try c.encodeNil(forKey: .error)
+        }
+        try c.encodeIfPresent(hostId, forKey: .hostId)
+        try c.encodeIfPresent(hostName, forKey: .hostName)
+        try c.encodeIfPresent(os, forKey: .os)
+        try c.encodeIfPresent(clientTsEchoMs, forKey: .clientTsEchoMs)
+        try c.encodeIfPresent(serverTsMs, forKey: .serverTsMs)
     }
 }
 
-// MARK: - 4. 握手后 12 字节加密二进制帧头与流重组器（Big-Endian, AAD）
+// MARK: - 4. 握手后 12 字节 Big-Endian 明文二进制帧头与流重组器（Contract Section 2.3）
 
 struct PeerFrameHeader: Equatable, Sendable {
     let payloadLen: UInt32
@@ -412,7 +535,7 @@ struct PeerFrameHeader: Equatable, Sendable {
 
     func encode() -> Data {
         var out = Data()
-        out.reserveCapacity(PeerWireConstants.encryptedHeaderSize)
+        out.reserveCapacity(PeerWireConstants.frameHeaderSize)
         appendBE32(payloadLen, to: &out)
         out.append(msgType)
         out.append(flags)
@@ -422,11 +545,11 @@ struct PeerFrameHeader: Equatable, Sendable {
     }
 
     static func decode(_ data: Data) throws -> PeerFrameHeader {
-        guard data.count >= PeerWireConstants.encryptedHeaderSize else {
+        guard data.count >= PeerWireConstants.frameHeaderSize else {
             throw PeerWireError.malformedHeader
         }
         let payloadLen = readBE32(data, offset: 0)
-        guard payloadLen <= UInt32(PeerWireConstants.maxEncryptedPayloadBytes) else {
+        guard payloadLen <= UInt32(PeerWireConstants.maxPayloadBytes) else {
             throw PeerWireError.payloadTooLarge(Int(payloadLen))
         }
         let msgType = data[data.index(data.startIndex, offsetBy: 4)]
@@ -443,53 +566,88 @@ struct PeerFrameHeader: Equatable, Sendable {
     }
 }
 
-struct PeerEncryptedWireFrame: Equatable, Sendable {
+struct PeerPlaintextWireFrame: Equatable, Sendable {
     let header: PeerFrameHeader
-    let headerBytes: Data
-    let ciphertext: Data
-    let tag: Data
+    let payload: Data
 }
 
-struct PeerEncryptedFrameStreamDecoder {
+enum PeerPlaintextFrameCodec {
+    static func encode(
+        msgType: UInt8,
+        flags: UInt8 = 0,
+        streamId: UInt16 = 0,
+        seqLow32: UInt32,
+        payload: Data
+    ) throws -> Data {
+        guard payload.count <= PeerWireConstants.maxPayloadBytes else {
+            throw PeerWireError.payloadTooLarge(payload.count)
+        }
+        let header = PeerFrameHeader(
+            payloadLen: UInt32(payload.count),
+            msgType: msgType,
+            flags: flags,
+            streamId: streamId,
+            seqLow32: seqLow32
+        )
+        var out = Data()
+        out.reserveCapacity(PeerWireConstants.frameHeaderSize + payload.count)
+        out.append(header.encode())
+        out.append(payload)
+        return out
+    }
+
+    static func encode(
+        msgType: PeerMessageType,
+        flags: UInt8 = 0,
+        streamId: UInt16 = 0,
+        seqLow32: UInt32,
+        payload: Data
+    ) throws -> Data {
+        try encode(msgType: msgType.rawValue, flags: flags, streamId: streamId, seqLow32: seqLow32, payload: payload)
+    }
+}
+
+struct PeerPlaintextFrameStreamDecoder {
     private var buffer = Data()
 
     var bufferedByteCount: Int { buffer.count }
 
-    mutating func append(_ chunk: Data) throws -> [PeerEncryptedWireFrame] {
+    mutating func append(_ chunk: Data) throws -> [PeerPlaintextWireFrame] {
         if !chunk.isEmpty {
             buffer.append(chunk)
         }
-        var frames: [PeerEncryptedWireFrame] = []
-        while buffer.count >= PeerWireConstants.encryptedHeaderSize {
-            let headerEnd = buffer.index(buffer.startIndex, offsetBy: PeerWireConstants.encryptedHeaderSize)
+        var frames: [PeerPlaintextWireFrame] = []
+        while buffer.count >= PeerWireConstants.frameHeaderSize {
+            let headerEnd = buffer.index(buffer.startIndex, offsetBy: PeerWireConstants.frameHeaderSize)
             let headerSlice = Data(buffer[buffer.startIndex..<headerEnd])
             let header = try PeerFrameHeader.decode(headerSlice)
-            let totalLen = PeerWireConstants.encryptedHeaderSize
-                + Int(header.payloadLen)
-                + PeerWireConstants.gcmTagSize
+            let totalLen = PeerWireConstants.frameHeaderSize + Int(header.payloadLen)
             guard buffer.count >= totalLen else {
                 break
             }
-            let cipherEnd = buffer.index(headerEnd, offsetBy: Int(header.payloadLen))
-            let tagEnd = buffer.index(cipherEnd, offsetBy: PeerWireConstants.gcmTagSize)
-            let ciphertext = Data(buffer[headerEnd..<cipherEnd])
-            let tag = Data(buffer[cipherEnd..<tagEnd])
-            frames.append(PeerEncryptedWireFrame(
-                header: header,
-                headerBytes: headerSlice,
-                ciphertext: ciphertext,
-                tag: tag
-            ))
-            buffer.removeSubrange(buffer.startIndex..<tagEnd)
+            let payloadEnd = buffer.index(headerEnd, offsetBy: Int(header.payloadLen))
+            let payload = Data(buffer[headerEnd..<payloadEnd])
+            frames.append(PeerPlaintextWireFrame(header: header, payload: payload))
+            buffer.removeSubrange(buffer.startIndex..<payloadEnd)
         }
         return frames
     }
 }
 
-// MARK: - 5. Phase 2 控制信道 JSON 载荷模型（严格匹配 Wire Contract Section 3）
+// MARK: - 5. 控制信道 JSON 载荷模型（心跳、解绑、拓扑、统一多屏布局、DDC 接力）
 
 struct PeerHeartbeatPacket: Codable, Equatable, Sendable {
     let tsMs: Int64
+    let echoTsMs: Int64?
+
+    init(tsMs: Int64, echoTsMs: Int64? = nil) {
+        self.tsMs = tsMs
+        self.echoTsMs = echoTsMs
+    }
+}
+
+struct PeerUnpairNotifyPacket: Codable, Equatable, Sendable {
+    let hostId: String
 }
 
 struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
@@ -508,11 +666,81 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     let orientedWidthMm: Double
     let orientedHeightMm: Double
     let isActive: Bool
+    let isBuiltin: Bool
+    let isPrimary: Bool
     let isSmartMonitor: Bool
     let supportsDdcInput: Bool
     let anchoredVcp60: UInt16
 
     var id: String { displayKey }
+
+    init(
+        displayKey: String,
+        name: String,
+        pnpId: String,
+        serialNumber: UInt32,
+        boundsX: Double,
+        boundsY: Double,
+        boundsW: Double,
+        boundsH: Double,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scaleFactor: Double,
+        rotationDegrees: Int,
+        orientedWidthMm: Double,
+        orientedHeightMm: Double,
+        isActive: Bool,
+        isBuiltin: Bool = false,
+        isPrimary: Bool = false,
+        isSmartMonitor: Bool,
+        supportsDdcInput: Bool,
+        anchoredVcp60: UInt16
+    ) {
+        self.displayKey = displayKey
+        self.name = name
+        self.pnpId = pnpId
+        self.serialNumber = serialNumber
+        self.boundsX = boundsX
+        self.boundsY = boundsY
+        self.boundsW = boundsW
+        self.boundsH = boundsH
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.scaleFactor = scaleFactor
+        self.rotationDegrees = rotationDegrees
+        self.orientedWidthMm = orientedWidthMm
+        self.orientedHeightMm = orientedHeightMm
+        self.isActive = isActive
+        self.isBuiltin = isBuiltin
+        self.isPrimary = isPrimary
+        self.isSmartMonitor = isSmartMonitor
+        self.supportsDdcInput = supportsDdcInput
+        self.anchoredVcp60 = anchoredVcp60
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.displayKey = try c.decode(String.self, forKey: .displayKey)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.pnpId = try c.decodeIfPresent(String.self, forKey: .pnpId) ?? ""
+        self.serialNumber = try c.decodeIfPresent(UInt32.self, forKey: .serialNumber) ?? 0
+        self.boundsX = try c.decodeIfPresent(Double.self, forKey: .boundsX) ?? 0
+        self.boundsY = try c.decodeIfPresent(Double.self, forKey: .boundsY) ?? 0
+        self.boundsW = try c.decodeIfPresent(Double.self, forKey: .boundsW) ?? 1920
+        self.boundsH = try c.decodeIfPresent(Double.self, forKey: .boundsH) ?? 1080
+        self.pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth) ?? Int(boundsW.rounded())
+        self.pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight) ?? Int(boundsH.rounded())
+        self.scaleFactor = try c.decodeIfPresent(Double.self, forKey: .scaleFactor) ?? 1.0
+        self.rotationDegrees = try c.decodeIfPresent(Int.self, forKey: .rotationDegrees) ?? 0
+        self.orientedWidthMm = try c.decodeIfPresent(Double.self, forKey: .orientedWidthMm) ?? 508.0
+        self.orientedHeightMm = try c.decodeIfPresent(Double.self, forKey: .orientedHeightMm) ?? 285.75
+        self.isActive = try c.decodeIfPresent(Bool.self, forKey: .isActive) ?? true
+        self.isBuiltin = try c.decodeIfPresent(Bool.self, forKey: .isBuiltin) ?? false
+        self.isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        self.isSmartMonitor = try c.decodeIfPresent(Bool.self, forKey: .isSmartMonitor) ?? false
+        self.supportsDdcInput = try c.decodeIfPresent(Bool.self, forKey: .supportsDdcInput) ?? false
+        self.anchoredVcp60 = try c.decodeIfPresent(UInt16.self, forKey: .anchoredVcp60) ?? 0
+    }
 }
 
 struct PeerHostTopology: Codable, Equatable, Sendable {
@@ -552,6 +780,7 @@ enum PeerScreenEdge: String, Codable, CaseIterable, Equatable, Sendable {
     }
 }
 
+// 保留 v1 结构用于兼容旧 `peer_identity.json` 无损反序列化
 struct PeerScreenAdjacency: Codable, Equatable, Sendable {
     let anchorHostId: String
     let anchorDisplayKey: String
@@ -566,6 +795,183 @@ struct SharedPeerLayout: Codable, Equatable, Sendable {
     let updatedByHostId: String
     let updatedAtMs: Int64
     let adjacency: PeerScreenAdjacency
+}
+
+// MARK: - 5.1 Unified Multi-Screen Workspace Layout (0x11 SharedLayoutSync v2)
+
+struct UnifiedDisplayPlacement: Codable, Equatable, Identifiable, Sendable {
+    var hostId: String
+    var hostOs: String
+    var hostName: String
+    var displayKey: String
+    var pnpId: String
+    var serialNumber: UInt32
+    var name: String
+    var isBuiltin: Bool
+    var isPrimary: Bool
+    var rotationDegrees: Int
+    var widthMm: Double
+    var heightMm: Double
+    var logicalW: Double
+    var logicalH: Double
+    var xMm: Double
+    var yMm: Double
+
+    var id: String { "\(hostId)#\(displayKey)" }
+    var maxXMm: Double { xMm + widthMm }
+    var maxYMm: Double { yMm + heightMm }
+    var midXMm: Double { xMm + widthMm * 0.5 }
+    var midYMm: Double { yMm + heightMm * 0.5 }
+
+    init(
+        hostId: String,
+        hostOs: String,
+        hostName: String,
+        displayKey: String,
+        pnpId: String = "",
+        serialNumber: UInt32 = 0,
+        name: String,
+        isBuiltin: Bool = false,
+        isPrimary: Bool = false,
+        rotationDegrees: Int = 0,
+        widthMm: Double,
+        heightMm: Double,
+        logicalW: Double,
+        logicalH: Double,
+        xMm: Double,
+        yMm: Double
+    ) {
+        self.hostId = hostId
+        self.hostOs = hostOs.lowercased()
+        self.hostName = hostName
+        self.displayKey = displayKey
+        self.pnpId = pnpId
+        self.serialNumber = serialNumber
+        self.name = name
+        self.isBuiltin = isBuiltin
+        self.isPrimary = isPrimary
+        self.rotationDegrees = rotationDegrees
+        self.widthMm = widthMm
+        self.heightMm = heightMm
+        self.logicalW = logicalW
+        self.logicalH = logicalH
+        self.xMm = xMm
+        self.yMm = yMm
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hostId = try c.decode(String.self, forKey: .hostId)
+        self.hostOs = (try c.decodeIfPresent(String.self, forKey: .hostOs) ?? "windows").lowercased()
+        self.hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? ""
+        self.displayKey = try c.decode(String.self, forKey: .displayKey)
+        self.pnpId = try c.decodeIfPresent(String.self, forKey: .pnpId) ?? ""
+        self.serialNumber = try c.decodeIfPresent(UInt32.self, forKey: .serialNumber) ?? 0
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.isBuiltin = try c.decodeIfPresent(Bool.self, forKey: .isBuiltin) ?? false
+        self.isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        self.rotationDegrees = try c.decodeIfPresent(Int.self, forKey: .rotationDegrees) ?? 0
+        self.widthMm = try c.decode(Double.self, forKey: .widthMm)
+        self.heightMm = try c.decode(Double.self, forKey: .heightMm)
+        self.logicalW = try c.decodeIfPresent(Double.self, forKey: .logicalW) ?? 1920
+        self.logicalH = try c.decodeIfPresent(Double.self, forKey: .logicalH) ?? 1080
+        self.xMm = try c.decode(Double.self, forKey: .xMm)
+        self.yMm = try c.decode(Double.self, forKey: .yMm)
+    }
+}
+
+struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
+    var v: Int
+    var updatedAtMs: Int64
+    var updatedByHostId: String
+    var applyToSystem: Bool
+    var displays: [UnifiedDisplayPlacement]
+
+    init(
+        v: Int = PeerWireConstants.protocolVersion,
+        updatedAtMs: Int64,
+        updatedByHostId: String,
+        applyToSystem: Bool = false,
+        displays: [UnifiedDisplayPlacement]
+    ) {
+        self.v = v
+        self.updatedAtMs = updatedAtMs
+        self.updatedByHostId = updatedByHostId
+        self.applyToSystem = applyToSystem
+        self.displays = displays
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.v = try c.decodeIfPresent(Int.self, forKey: .v) ?? PeerWireConstants.protocolVersion
+        self.updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+        self.updatedByHostId = try c.decode(String.self, forKey: .updatedByHostId)
+        self.applyToSystem = try c.decodeIfPresent(Bool.self, forKey: .applyToSystem) ?? false
+        self.displays = try c.decode([UnifiedDisplayPlacement].self, forKey: .displays)
+    }
+}
+
+struct ProjectedOsDisplayOrigin: Equatable, Sendable {
+    let displayKey: String
+    let osX: Int
+    let osY: Int
+    let osW: Int
+    let osH: Int
+}
+
+// MARK: - 5.2 Canonical Network Clock Calibrator (Contract Section 2.4)
+
+struct PeerClockCalibrator: Equatable, Sendable {
+    private(set) var peerMinusLocalOffsetMs: Int64 = 0
+    private(set) var lastClockBiasMs: Int64 = 0
+    private(set) var hasSample: Bool = false
+
+    init(initialBiasMs: Int64 = 0) {
+        self.lastClockBiasMs = initialBiasMs
+    }
+
+    /// 根据 `client_hello`/`server_hello` 或 `HeartbeatPing`/`HeartbeatPong` 校准 `peerMinusLocalOffsetMs = t2 - (t1 + t3) / 2`
+    @discardableResult
+    mutating func recordSample(
+        localSendTsMs t1: Int64,
+        peerTsMs t2: Int64,
+        localRecvTsMs t3: Int64,
+        localHostId: String,
+        peerHostId: String
+    ) -> Int64 {
+        let midpoint = t1 + (t3 - t1) / 2
+        let sample = t2 - midpoint
+        if !hasSample || abs(sample - peerMinusLocalOffsetMs) > 250 {
+            peerMinusLocalOffsetMs = sample
+            hasSample = true
+        } else {
+            peerMinusLocalOffsetMs = Int64((Double(peerMinusLocalOffsetMs) * 0.5 + Double(sample) * 0.5).rounded())
+        }
+        updateBias(localHostId: localHostId, peerHostId: peerHostId)
+        return lastClockBiasMs
+    }
+
+    mutating func updateBias(localHostId: String, peerHostId: String?) {
+        guard let peerHostId, !peerHostId.isEmpty else {
+            return // 离线保留上次校准值
+        }
+        if localHostId.lowercased() < peerHostId.lowercased() {
+            lastClockBiasMs = 0
+        } else if localHostId.lowercased() > peerHostId.lowercased() {
+            lastClockBiasMs = peerMinusLocalOffsetMs
+        } else {
+            lastClockBiasMs = 0
+        }
+    }
+
+    func canonicalNowMs(
+        localEpochMs: Int64 = PeerLayoutEngine.currentEpochMs(),
+        currentLayoutUpdatedAtMs: Int64? = nil
+    ) -> Int64 {
+        let adjusted = localEpochMs + lastClockBiasMs
+        let floor = (currentLayoutUpdatedAtMs ?? 0) + 1
+        return max(adjusted, floor)
+    }
 }
 
 struct DdcRelayRequest: Codable, Equatable, Sendable {
@@ -615,7 +1021,7 @@ struct DdcRelayAck: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - 6. 物理毫米坐标映射、重叠接缝计算与多机布局版本冲突解决（纯函数，100% 可单测）
+// MARK: - 6. 物理毫米坐标映射、统一多屏布局引擎与每系统投影算法（纯函数，100% 可单测）
 
 struct PeerOverlapSeam: Equatable, Sendable {
     let edgeOnAnchor: PeerScreenEdge
@@ -630,7 +1036,7 @@ struct PeerOverlapSeam: Equatable, Sendable {
 }
 
 enum PeerLayoutEngine {
-    /// 首次配对默认布局：对端主屏放在本机主屏右侧，并在物理毫米上垂直居中对齐。
+    /// 首次默认布局（用于单屏对回退）：对端主屏放在本机主屏右侧，并在物理毫米上垂直居中对齐。
     static func defaultAdjacency(
         anchorHostId: String,
         anchorDisplay: PeerDisplayDescriptor,
@@ -668,23 +1074,599 @@ enum PeerLayoutEngine {
         )
     }
 
-    /// 冲突仲裁：高 `revision` 胜出；同版本高 `updatedAtMs` 胜出；仍相同则字典序更大的 `updatedByHostId` 胜出。
-    static func resolveConflict(local: SharedPeerLayout?, remote: SharedPeerLayout) -> SharedPeerLayout {
+    /// 严格 Latest-`updatedAtMs`-Wins 冲突仲裁（Contract Section 3.2）
+    static func resolveConflict(
+        local: UnifiedWorkspaceLayout?,
+        remote: UnifiedWorkspaceLayout
+    ) -> UnifiedWorkspaceLayout {
         guard let local else { return remote }
-        if remote.revision != local.revision {
-            return remote.revision > local.revision ? remote : local
-        }
         if remote.updatedAtMs != local.updatedAtMs {
             return remote.updatedAtMs > local.updatedAtMs ? remote : local
         }
         return remote.updatedByHostId >= local.updatedByHostId ? remote : local
     }
 
-    static func nextRevision(local: SharedPeerLayout?, remote: SharedPeerLayout? = nil) -> Int64 {
-        max(local?.revision ?? 0, remote?.revision ?? 0) + 1
+    /// 兼容 v1 测试/回退的冲突仲裁（同样以最新 `updatedAtMs` 优先）
+    static func resolveConflict(local: SharedPeerLayout?, remote: SharedPeerLayout) -> SharedPeerLayout {
+        guard let local else { return remote }
+        if remote.updatedAtMs != local.updatedAtMs {
+            return remote.updatedAtMs > local.updatedAtMs ? remote : local
+        }
+        return remote.updatedByHostId >= local.updatedByHostId ? remote : local
     }
 
-    /// Anchor 屏幕边缘穿越到 Peer 屏幕入口的物理毫米坐标映射（严格遵循 Wire Contract Section 3.2）
+    // MARK: - 6.1 OS 活跃显示拓扑 -> 物理毫米集群（Edge-Preserving BFS，Contract Section 3.3）
+
+    static func convertHostTopologyToMmPlacements(
+        topology: PeerHostTopology,
+        anchorOriginMm: CGPoint = .zero
+    ) -> [UnifiedDisplayPlacement] {
+        let active = topology.displays.filter(\.isActive)
+        guard !active.isEmpty else { return [] }
+
+        let primary = active.first(where: \.isPrimary)
+            ?? active.first(where: { abs($0.boundsX) < 0.5 && abs($0.boundsY) < 0.5 })
+            ?? active[0]
+
+        func makePlacement(_ desc: PeerDisplayDescriptor, xMm: Double, yMm: Double) -> UnifiedDisplayPlacement {
+            UnifiedDisplayPlacement(
+                hostId: topology.hostId,
+                hostOs: topology.os,
+                hostName: topology.hostName,
+                displayKey: desc.displayKey,
+                pnpId: desc.pnpId,
+                serialNumber: desc.serialNumber,
+                name: desc.name,
+                isBuiltin: desc.isBuiltin,
+                isPrimary: desc.isPrimary || desc.displayKey == primary.displayKey,
+                rotationDegrees: desc.rotationDegrees,
+                widthMm: round1(max(desc.orientedWidthMm, 10.0)),
+                heightMm: round1(max(desc.orientedHeightMm, 10.0)),
+                logicalW: max(desc.boundsW, 1.0),
+                logicalH: max(desc.boundsH, 1.0),
+                xMm: round1(xMm),
+                yMm: round1(yMm)
+            )
+        }
+
+        let primaryPlaced = makePlacement(primary, xMm: Double(anchorOriginMm.x), yMm: Double(anchorOriginMm.y))
+        var placed: [(desc: PeerDisplayDescriptor, placement: UnifiedDisplayPlacement)] = [(primary, primaryPlaced)]
+        var remaining = active.filter { $0.displayKey != primary.displayKey }
+
+        while !remaining.isEmpty {
+            var matchedIndex: Int?
+            var matchedPlacement: UnifiedDisplayPlacement?
+
+            outer: for (idx, d) in remaining.enumerated() {
+                for (aDesc, aPl) in placed {
+                    if let pos = adjacentMmPosition(candidate: d, anchorDesc: aDesc, anchorPlacement: aPl) {
+                        matchedIndex = idx
+                        matchedPlacement = makePlacement(d, xMm: pos.xMm, yMm: pos.yMm)
+                        break outer
+                    }
+                }
+            }
+
+            if let idx = matchedIndex, let placement = matchedPlacement {
+                let desc = remaining.remove(at: idx)
+                placed.append((desc, placement))
+            } else {
+                // Fallback: non-touching display scaled by primary mm/pt ratio
+                let desc = remaining.removeFirst()
+                let scale = primaryPlaced.widthMm / max(primary.boundsW, 1.0)
+                let xMm = primaryPlaced.xMm + (desc.boundsX - primary.boundsX) * scale
+                let yMm = primaryPlaced.yMm + (desc.boundsY - primary.boundsY) * scale
+                placed.append((desc, makePlacement(desc, xMm: xMm, yMm: yMm)))
+            }
+        }
+
+        return placed.map(\.placement)
+    }
+
+    private static func adjacentMmPosition(
+        candidate d: PeerDisplayDescriptor,
+        anchorDesc a: PeerDisplayDescriptor,
+        anchorPlacement aPl: UnifiedDisplayPlacement
+    ) -> (xMm: Double, yMm: Double)? {
+        let gapTol = 8.0
+        let vOverlap = min(a.boundsY + a.boundsH, d.boundsY + d.boundsH) - max(a.boundsY, d.boundsY)
+        let hOverlap = min(a.boundsX + a.boundsW, d.boundsX + d.boundsW) - max(a.boundsX, d.boundsX)
+
+        // Right of A
+        if abs(d.boundsX - (a.boundsX + a.boundsW)) <= gapTol && vOverlap >= -gapTol {
+            let xMm = aPl.xMm + aPl.widthMm
+            let yMm = aPl.yMm + ((d.boundsY - a.boundsY) / max(a.boundsH, 1.0)) * aPl.heightMm
+            return (xMm, yMm)
+        }
+        // Left of A
+        if abs((d.boundsX + d.boundsW) - a.boundsX) <= gapTol && vOverlap >= -gapTol {
+            let xMm = aPl.xMm - d.orientedWidthMm
+            let yMm = aPl.yMm + ((d.boundsY - a.boundsY) / max(a.boundsH, 1.0)) * aPl.heightMm
+            return (xMm, yMm)
+        }
+        // Bottom of A
+        if abs(d.boundsY - (a.boundsY + a.boundsH)) <= gapTol && hOverlap >= -gapTol {
+            let yMm = aPl.yMm + aPl.heightMm
+            let xMm = aPl.xMm + ((d.boundsX - a.boundsX) / max(a.boundsW, 1.0)) * aPl.widthMm
+            return (xMm, yMm)
+        }
+        // Top of A
+        if abs((d.boundsY + d.boundsH) - a.boundsY) <= gapTol && hOverlap >= -gapTol {
+            let yMm = aPl.yMm - d.orientedHeightMm
+            let xMm = aPl.xMm + ((d.boundsX - a.boundsX) / max(a.boundsW, 1.0)) * aPl.widthMm
+            return (xMm, yMm)
+        }
+        return nil
+    }
+
+    // MARK: - 6.2 合成 / 增量合并统一多屏布局 + OS 变更实时同步（Contract Section 3.1–3.3）
+
+    /// 当双机建立连接或初次初始化时，将本机与对端活跃显示拓扑融合为单一 `UnifiedWorkspaceLayout`：
+    /// - 保留已有布局中仍活跃屏幕的 `(xMm, yMm)` 并刷新其尺寸/方向/名称元数据；
+    /// - 自动剔除已下线或切离的屏幕（共享双输入显示器仅保留当前活跃 OS 侧条目）；
+    /// - 若某一主机尚无已有排布，将其 OS 集群整体放置在现有外接包围盒右侧并物理毫米垂直居中。
+    static func reconcileUnifiedLayout(
+        existingLayout: UnifiedWorkspaceLayout?,
+        localTopology: PeerHostTopology,
+        peerTopology: PeerHostTopology?,
+        updatedByHostId: String,
+        updatedAtMs: Int64
+    ) -> UnifiedWorkspaceLayout {
+        let existingDisplays = existingLayout?.displays ?? []
+
+        // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则按 OS 排布生成）
+        let localActive = localTopology.displays.filter(\.isActive)
+        let existingLocalByKey = Dictionary(
+            existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var localPlacements: [UnifiedDisplayPlacement] = []
+        if !localActive.isEmpty {
+            let allLocalsExisted = localActive.allSatisfy { existingLocalByKey[$0.displayKey] != nil }
+            if allLocalsExisted {
+                localPlacements = localActive.map { desc in
+                    let prev = existingLocalByKey[desc.displayKey]!
+                    return updatedPlacement(from: prev, descriptor: desc, topology: localTopology)
+                }
+            } else {
+                // 保留主屏原锚点，按 OS 排布重构缺失或新接入屏幕
+                let primaryKey = localActive.first(where: \.isPrimary)?.displayKey ?? localActive[0].displayKey
+                let anchorPt = existingLocalByKey[primaryKey].map { CGPoint(x: $0.xMm, y: $0.yMm) } ?? .zero
+                let generated = convertHostTopologyToMmPlacements(topology: localTopology, anchorOriginMm: anchorPt)
+                localPlacements = generated.map { gen in
+                    if let prev = existingLocalByKey[gen.displayKey] {
+                        return UnifiedDisplayPlacement(
+                            hostId: gen.hostId, hostOs: gen.hostOs, hostName: gen.hostName,
+                            displayKey: gen.displayKey, pnpId: gen.pnpId, serialNumber: gen.serialNumber,
+                            name: gen.name, isBuiltin: gen.isBuiltin, isPrimary: gen.isPrimary,
+                            rotationDegrees: gen.rotationDegrees, widthMm: gen.widthMm, heightMm: gen.heightMm,
+                            logicalW: gen.logicalW, logicalH: gen.logicalH,
+                            xMm: prev.xMm, yMm: prev.yMm
+                        )
+                    }
+                    return gen
+                }
+                localPlacements = resolveInternalOverlaps(localPlacements)
+            }
+        }
+
+        // 2. 构建对端活跃屏幕集合
+        var peerPlacements: [UnifiedDisplayPlacement] = []
+        if let peerTopo = peerTopology {
+            let peerActive = peerTopo.displays.filter(\.isActive)
+            let existingPeerByKey = Dictionary(
+                existingDisplays.filter { $0.hostId == peerTopo.hostId }.map { ($0.displayKey, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            if !peerActive.isEmpty {
+                let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
+                if anyPeerExisted {
+                    let existingPeerPlaced = peerActive.compactMap { desc -> UnifiedDisplayPlacement? in
+                        guard let prev = existingPeerByKey[desc.displayKey] else { return nil }
+                        return updatedPlacement(from: prev, descriptor: desc, topology: peerTopo)
+                    }
+                    let missingPeers = peerActive.filter { existingPeerByKey[$0.displayKey] == nil }
+                    peerPlacements = existingPeerPlaced
+                    if !missingPeers.isEmpty {
+                        let baseBox = boundingBoxMm(of: localPlacements + peerPlacements)
+                        var cursorX = baseBox?.maxX ?? 0.0
+                        let midY = baseBox?.midY ?? 0.0
+                        for desc in missingPeers {
+                            let h = round1(max(desc.orientedHeightMm, 10.0))
+                            let w = round1(max(desc.orientedWidthMm, 10.0))
+                            peerPlacements.append(UnifiedDisplayPlacement(
+                                hostId: peerTopo.hostId, hostOs: peerTopo.os, hostName: peerTopo.hostName,
+                                displayKey: desc.displayKey, pnpId: desc.pnpId, serialNumber: desc.serialNumber,
+                                name: desc.name, isBuiltin: desc.isBuiltin, isPrimary: desc.isPrimary,
+                                rotationDegrees: desc.rotationDegrees, widthMm: w, heightMm: h,
+                                logicalW: max(desc.boundsW, 1.0), logicalH: max(desc.boundsH, 1.0),
+                                xMm: round1(cursorX), yMm: round1(midY - h * 0.5)
+                            ))
+                            cursorX += w
+                        }
+                    }
+                } else {
+                    // 对端集群尚未出现在布局中 -> 整体放在本机集群右侧并物理毫米垂直居中
+                    let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
+                    peerPlacements = placeClusterToRight(cluster: peerCluster, existing: localPlacements)
+                }
+            }
+        } else {
+            // 对端暂离线：保留旧布局中的对端条目，避免在断线重连瞬间丢失用户排布
+            peerPlacements = existingDisplays.filter { $0.hostId != localTopology.hostId }
+        }
+
+        // 3. 共享双输入显示器去重：只保留已知活跃方（本地活跃已精确来自 localTopology；若对端离线且旧记录有同 PnP+Serial，剔除旧记录）
+        let deduplicatedPeers = deduplicateSharedPeerDisplays(
+            localPlacements: localPlacements,
+            peerPlacements: peerPlacements,
+            peerTopologyKnown: peerTopology != nil
+        )
+        let shiftedPeers = pushOverlappingDisplaysOutward(
+            moving: deduplicatedPeers,
+            fixed: localPlacements
+        )
+
+        return UnifiedWorkspaceLayout(
+            v: PeerWireConstants.protocolVersion,
+            updatedAtMs: updatedAtMs,
+            updatedByHostId: updatedByHostId,
+            applyToSystem: false,
+            displays: localPlacements + shiftedPeers
+        )
+    }
+
+    /// 响应用户在本机系统设置中修改屏幕排列（Section 3.3）：
+    /// 锚定本机主屏当前 `(xMm, yMm)`，按 OS 边界 BFS 重建本机集群，保留对端屏幕（若重叠 > 1mm 则向外推离）。
+    static func updateLocalClusterFromOsChange(
+        existingLayout: UnifiedWorkspaceLayout?,
+        localTopology: PeerHostTopology,
+        updatedAtMs: Int64
+    ) -> UnifiedWorkspaceLayout {
+        let existingDisplays = existingLayout?.displays ?? []
+        let localActive = localTopology.displays.filter(\.isActive)
+        let primaryKey = localActive.first(where: \.isPrimary)?.displayKey ?? localActive.first?.displayKey
+
+        let anchorOrigin: CGPoint
+        if let primaryKey,
+           let prevPrimary = existingDisplays.first(where: { $0.hostId == localTopology.hostId && $0.displayKey == primaryKey }) {
+            anchorOrigin = CGPoint(x: prevPrimary.xMm, y: prevPrimary.yMm)
+        } else if let prevAnyLocal = existingDisplays.first(where: { $0.hostId == localTopology.hostId }) {
+            anchorOrigin = CGPoint(x: prevAnyLocal.xMm, y: prevAnyLocal.yMm)
+        } else {
+            anchorOrigin = .zero
+        }
+
+        let updatedLocals = convertHostTopologyToMmPlacements(topology: localTopology, anchorOriginMm: anchorOrigin)
+        let existingPeers = existingDisplays.filter { $0.hostId != localTopology.hostId }
+        let dedupPeers = deduplicateSharedPeerDisplays(
+            localPlacements: updatedLocals,
+            peerPlacements: existingPeers,
+            peerTopologyKnown: false
+        )
+        let adjustedPeers = pushOverlappingDisplaysOutward(moving: dedupPeers, fixed: updatedLocals)
+
+        return UnifiedWorkspaceLayout(
+            v: PeerWireConstants.protocolVersion,
+            updatedAtMs: updatedAtMs,
+            updatedByHostId: localTopology.hostId,
+            applyToSystem: false,
+            displays: updatedLocals + adjustedPeers
+        )
+    }
+
+    private static func updatedPlacement(
+        from prev: UnifiedDisplayPlacement,
+        descriptor desc: PeerDisplayDescriptor,
+        topology: PeerHostTopology
+    ) -> UnifiedDisplayPlacement {
+        UnifiedDisplayPlacement(
+            hostId: topology.hostId,
+            hostOs: topology.os,
+            hostName: topology.hostName,
+            displayKey: desc.displayKey,
+            pnpId: desc.pnpId,
+            serialNumber: desc.serialNumber,
+            name: desc.name,
+            isBuiltin: desc.isBuiltin,
+            isPrimary: desc.isPrimary,
+            rotationDegrees: desc.rotationDegrees,
+            widthMm: round1(max(desc.orientedWidthMm, 10.0)),
+            heightMm: round1(max(desc.orientedHeightMm, 10.0)),
+            logicalW: max(desc.boundsW, 1.0),
+            logicalH: max(desc.boundsH, 1.0),
+            xMm: prev.xMm,
+            yMm: prev.yMm
+        )
+    }
+
+    private static func placeClusterToRight(
+        cluster: [UnifiedDisplayPlacement],
+        existing: [UnifiedDisplayPlacement]
+    ) -> [UnifiedDisplayPlacement] {
+        guard !cluster.isEmpty,
+              let clusterBox = boundingBoxMm(of: cluster),
+              let existingBox = boundingBoxMm(of: existing) else {
+            return cluster
+        }
+        let dx = existingBox.maxX - clusterBox.minX
+        let dy = existingBox.midY - clusterBox.midY
+        return cluster.map { item in
+            var copy = item
+            copy.xMm = round1(item.xMm + dx)
+            copy.yMm = round1(item.yMm + dy)
+            return copy
+        }
+    }
+
+    private static func deduplicateSharedPeerDisplays(
+        localPlacements: [UnifiedDisplayPlacement],
+        peerPlacements: [UnifiedDisplayPlacement],
+        peerTopologyKnown: Bool
+    ) -> [UnifiedDisplayPlacement] {
+        // 如果对端拓扑未知（或旧缓存残留），本地已激活的共享物理屏（同非空 PnP + 非零 Serial）直接归本地占有
+        guard !peerTopologyKnown else { return peerPlacements }
+        let localHardwareKeys = Set(localPlacements.compactMap { disp -> String? in
+            let pnp = disp.pnpId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !pnp.isEmpty, disp.serialNumber != 0 else { return nil }
+            return "\(pnp)#\(disp.serialNumber)"
+        })
+        guard !localHardwareKeys.isEmpty else { return peerPlacements }
+        return peerPlacements.filter { disp in
+            let pnp = disp.pnpId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !pnp.isEmpty, disp.serialNumber != 0 else { return true }
+            return !localHardwareKeys.contains("\(pnp)#\(disp.serialNumber)")
+        }
+    }
+
+    private static func resolveInternalOverlaps(_ items: [UnifiedDisplayPlacement]) -> [UnifiedDisplayPlacement] {
+        guard items.count >= 2 else { return items }
+        var fixed: [UnifiedDisplayPlacement] = [items[0]]
+        for item in items.dropFirst() {
+            let pushed = pushSingleDisplayOutward(item, fixed: fixed)
+            fixed.append(pushed)
+        }
+        return fixed
+    }
+
+    static func pushOverlappingDisplaysOutward(
+        moving: [UnifiedDisplayPlacement],
+        fixed: [UnifiedDisplayPlacement]
+    ) -> [UnifiedDisplayPlacement] {
+        guard !fixed.isEmpty else { return moving }
+        var placed = fixed
+        var out: [UnifiedDisplayPlacement] = []
+        out.reserveCapacity(moving.count)
+        for item in moving {
+            let adjusted = pushSingleDisplayOutward(item, fixed: placed)
+            out.append(adjusted)
+            placed.append(adjusted)
+        }
+        return out
+    }
+
+    private static func pushSingleDisplayOutward(
+        _ item: UnifiedDisplayPlacement,
+        fixed: [UnifiedDisplayPlacement]
+    ) -> UnifiedDisplayPlacement {
+        var current = item
+        for _ in 0..<(fixed.count * 3 + 4) {
+            guard let blocker = fixed.first(where: { overlapAreaExceeds1Mm(current, $0) }) else {
+                break
+            }
+            let candidates: [(x: Double, y: Double, dist: Double)] = [
+                (blocker.maxXMm, current.yMm, abs(blocker.maxXMm - current.xMm)),
+                (blocker.xMm - current.widthMm, current.yMm, abs((blocker.xMm - current.widthMm) - current.xMm)),
+                (current.xMm, blocker.maxYMm, abs(blocker.maxYMm - current.yMm)),
+                (current.xMm, blocker.yMm - current.heightMm, abs((blocker.yMm - current.heightMm) - current.yMm)),
+            ]
+            if let best = candidates.min(by: { $0.dist < $1.dist }) {
+                current.xMm = round1(best.x)
+                current.yMm = round1(best.y)
+            } else {
+                break
+            }
+        }
+        return current
+    }
+
+    private static func overlapAreaExceeds1Mm(_ a: UnifiedDisplayPlacement, _ b: UnifiedDisplayPlacement) -> Bool {
+        let ox = min(a.maxXMm, b.maxXMm) - max(a.xMm, b.xMm)
+        let oy = min(a.maxYMm, b.maxYMm) - max(a.yMm, b.yMm)
+        return ox > 1.0 && oy > 1.0
+    }
+
+    static func boundingBoxMm(of displays: [UnifiedDisplayPlacement]) -> CGRect? {
+        guard let first = displays.first else { return nil }
+        var minX = first.xMm
+        var minY = first.yMm
+        var maxX = first.maxXMm
+        var maxY = first.maxYMm
+        for d in displays.dropFirst() {
+            minX = min(minX, d.xMm)
+            minY = min(minY, d.yMm)
+            maxX = max(maxX, d.maxXMm)
+            maxY = max(maxY, d.maxYMm)
+        }
+        return CGRect(x: minX, y: minY, width: max(maxX - minX, 1.0), height: max(maxY - minY, 1.0))
+    }
+
+    // MARK: - 6.3 按主机 OS 过滤的多屏无间隙系统坐标投影算法（Contract Section 3.4，纯函数可单测）
+
+    /// 将全局 `UnifiedWorkspaceLayout` 严格过滤为仅属于 `hostId` 的活跃屏幕（完全忽略对端 OS 屏幕），
+    /// 闭合因移除跨机屏幕造成的夹心缝隙，保留相对方位与比例对齐，输出可直接写入 macOS `CGConfigureDisplayOrigin` 的整数坐标。
+    static func projectHostDisplaysToOsOrigins(
+        layout: UnifiedWorkspaceLayout,
+        hostId: String,
+        localDisplaySizes: [String: CGSize],
+        primaryDisplayKey: String? = nil
+    ) -> [ProjectedOsDisplayOrigin] {
+        // Step 1: Filter strictly by hostId and currently active local display keys
+        let filtered: [(entry: UnifiedDisplayPlacement, osW: Int, osH: Int)] = layout.displays.compactMap { entry in
+            guard entry.hostId == hostId, let size = localDisplaySizes[entry.displayKey] else {
+                return nil
+            }
+            let w = max(1, Int(size.width.rounded()))
+            let h = max(1, Int(size.height.rounded()))
+            return (entry, w, h)
+        }
+
+        // Step 2: Single or zero display
+        guard let firstItem = filtered.first else { return [] }
+        if filtered.count == 1 {
+            return [ProjectedOsDisplayOrigin(
+                displayKey: firstItem.entry.displayKey,
+                osX: 0,
+                osY: 0,
+                osW: firstItem.osW,
+                osH: firstItem.osH
+            )]
+        }
+
+        // Step 3: Multi-Display Gap-Closing Contiguous Projection
+        let primaryIndex: Int = {
+            if let key = primaryDisplayKey,
+               let idx = filtered.firstIndex(where: { $0.entry.displayKey == key }) {
+                return idx
+            }
+            if let idx = filtered.firstIndex(where: { $0.entry.isPrimary }) {
+                return idx
+            }
+            return 0
+        }()
+
+        var remaining = filtered
+        let primaryItem = remaining.remove(at: primaryIndex)
+        let primaryOrigin = ProjectedOsDisplayOrigin(
+            displayKey: primaryItem.entry.displayKey,
+            osX: 0,
+            osY: 0,
+            osW: primaryItem.osW,
+            osH: primaryItem.osH
+        )
+        var placed: [(entry: UnifiedDisplayPlacement, origin: ProjectedOsDisplayOrigin)] = [
+            (primaryItem.entry, primaryOrigin)
+        ]
+
+        enum CardinalDir {
+            case right, left, bottom, top
+        }
+
+        while !remaining.isEmpty {
+            // Pick (D in remaining, A in placed) minimizing Euclidean rect-to-rect mm distance
+            var bestRemIdx = 0
+            var bestAnchorIdx = 0
+            var bestRectDist = Double.greatestFiniteMagnitude
+            var bestCenterDist = Double.greatestFiniteMagnitude
+
+            for (rIdx, rem) in remaining.enumerated() {
+                let d = rem.entry
+                for (aIdx, anc) in placed.enumerated() {
+                    let a = anc.entry
+                    let dxGap = max(0.0, max(d.xMm - a.maxXMm, a.xMm - d.maxXMm))
+                    let dyGap = max(0.0, max(d.yMm - a.maxYMm, a.yMm - d.maxYMm))
+                    let rectDist = hypot(dxGap, dyGap)
+                    let centerDist = hypot(d.midXMm - a.midXMm, d.midYMm - a.midYMm)
+
+                    let isBetter: Bool
+                    if abs(rectDist - bestRectDist) > 1e-6 {
+                        isBetter = rectDist < bestRectDist
+                    } else if abs(centerDist - bestCenterDist) > 1e-6 {
+                        isBetter = centerDist < bestCenterDist
+                    } else {
+                        isBetter = d.displayKey < remaining[bestRemIdx].entry.displayKey
+                    }
+
+                    if isBetter {
+                        bestRectDist = rectDist
+                        bestCenterDist = centerDist
+                        bestRemIdx = rIdx
+                        bestAnchorIdx = aIdx
+                    }
+                }
+            }
+
+            let chosen = remaining.remove(at: bestRemIdx)
+            let d = chosen.entry
+            let dW = chosen.osW
+            let dH = chosen.osH
+            let a = placed[bestAnchorIdx].entry
+            let aOrg = placed[bestAnchorIdx].origin
+
+            let dxNorm = (d.midXMm - a.midXMm) / max((a.widthMm + d.widthMm) * 0.5, 1.0)
+            let dyNorm = (d.midYMm - a.midYMm) / max((a.heightMm + d.heightMm) * 0.5, 1.0)
+
+            var osX: Int
+            var osY: Int
+            let dir: CardinalDir
+
+            if abs(dxNorm) >= abs(dyNorm) {
+                if dxNorm >= 0 {
+                    dir = .right
+                    osX = aOrg.osX + aOrg.osW
+                } else {
+                    dir = .left
+                    osX = aOrg.osX - dW
+                }
+                let rawY = Int((Double(aOrg.osY) + ((d.yMm - a.yMm) / max(a.heightMm, 1.0)) * Double(aOrg.osH)).rounded())
+                let minOverlapY = min(64, min(aOrg.osH, dH) / 2)
+                let minY = aOrg.osY - dH + minOverlapY
+                let maxY = aOrg.osY + aOrg.osH - minOverlapY
+                osY = min(max(rawY, minY), maxY)
+            } else {
+                if dyNorm >= 0 {
+                    dir = .bottom
+                    osY = aOrg.osY + aOrg.osH
+                } else {
+                    dir = .top
+                    osY = aOrg.osY - dH
+                }
+                let rawX = Int((Double(aOrg.osX) + ((d.xMm - a.xMm) / max(a.widthMm, 1.0)) * Double(aOrg.osW)).rounded())
+                let minOverlapX = min(64, min(aOrg.osW, dW) / 2)
+                let minX = aOrg.osX - dW + minOverlapX
+                let maxX = aOrg.osX + aOrg.osW - minOverlapX
+                osX = min(max(rawX, minX), maxX)
+            }
+
+            // Collision Push
+            for _ in 0..<(placed.count * 4 + 8) {
+                guard let blocker = placed.first(where: { item in
+                    let b = item.origin
+                    return osX < b.osX + b.osW
+                        && osX + dW > b.osX
+                        && osY < b.osY + b.osH
+                        && osY + dH > b.osY
+                })?.origin else {
+                    break
+                }
+                switch dir {
+                case .right:
+                    osX = blocker.osX + blocker.osW
+                case .left:
+                    osX = blocker.osX - dW
+                case .bottom:
+                    osY = blocker.osY + blocker.osH
+                case .top:
+                    osY = blocker.osY - dH
+                }
+            }
+
+            placed.append((d, ProjectedOsDisplayOrigin(
+                displayKey: d.displayKey,
+                osX: osX,
+                osY: osY,
+                osW: dW,
+                osH: dH
+            )))
+        }
+
+        return placed.map(\.origin)
+    }
+
+    // MARK: - 6.4 物理毫米边缘映射与重叠接缝计算
+
+    /// Anchor 屏幕边缘穿越到 Peer 屏幕入口的物理毫米坐标映射
     static func mapAnchorToPeer(
         cursorPoint: CGPoint,
         anchor: PeerDisplayDescriptor,
@@ -705,10 +1687,8 @@ enum PeerLayoutEngine {
             let yPeer = clamp(peer.boundsY + u * peer.boundsH, min: peer.boundsY, max: maxPeerY)
             let xPeer: Double
             if edgeOnAnchor == .right {
-                // 穿过 anchor 右边 -> 进入 peer 左边内侧 1 pt/px
                 xPeer = min(peer.boundsX + 1.0, peer.boundsX + max(peer.boundsW - 1.0, 0.0))
             } else {
-                // 穿过 anchor 左边 -> 进入 peer 右边内侧 1 pt/px
                 xPeer = peer.boundsX + max(peer.boundsW - 1.0, 0.0)
             }
             return CGPoint(x: xPeer, y: yPeer)
@@ -725,10 +1705,8 @@ enum PeerLayoutEngine {
             let xPeer = clamp(peer.boundsX + u * peer.boundsW, min: peer.boundsX, max: maxPeerX)
             let yPeer: Double
             if edgeOnAnchor == .bottom {
-                // 穿过 anchor 下边 -> 进入 peer 上边内侧 1 pt/px
                 yPeer = min(peer.boundsY + 1.0, peer.boundsY + max(peer.boundsH - 1.0, 0.0))
             } else {
-                // 穿过 anchor 上边 -> 进入 peer 下边内侧 1 pt/px
                 yPeer = peer.boundsY + max(peer.boundsH - 1.0, 0.0)
             }
             return CGPoint(x: xPeer, y: yPeer)
@@ -844,6 +1822,10 @@ enum PeerLayoutEngine {
         Swift.min(Swift.max(value, lower), upper)
     }
 
+    static func round1(_ value: Double) -> Double {
+        (value * 10.0).rounded() / 10.0
+    }
+
     static func currentEpochMs() -> Int64 {
         Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
     }
@@ -896,9 +1878,6 @@ enum PeerDdcMatcher {
         return (pnpId: pnp, serialNumber: serial)
     }
 
-    /// 按 Wire Contract Section 3.3 规则匹配本机 DDC 显示器（含在线与已记忆的离线记录）与对端显示器：
-    /// - 规则 1：同 7 字符大写 `pnpId` 且双方 `serialNumber != 0` 且相等；
-    /// - 规则 2：同非空 7 字符 `pnpId`，且该 `pnpId` 在双方未匹配集合中唯一（或一方 `serialNumber == 0` 且唯一）。
     static func matchMonitors(
         localMonitors: [LocalDdcMonitorIdentity],
         peerTopology: PeerHostTopology
@@ -929,7 +1908,7 @@ enum PeerDdcMatcher {
             }
         }
 
-        // Rule 2: unique pnpId fallback (when only 1 unmatched monitor of that pnpId exists on each side)
+        // Rule 2: unique pnpId fallback
         let remainingLocal = localMonitors.filter { !usedLocalKeys.contains($0.displayKey) && $0.pnpId.count == 7 }
         let remainingPeer = peerCandidates.filter { !usedPeerKeys.contains($0.displayKey) && $0.pnpId.count == 7 }
 
@@ -944,7 +1923,6 @@ enum PeerDdcMatcher {
                   let peer = peers.first else {
                 continue
             }
-            // 若双方都有非零序列号且明确不同，则绝不误配对为同一台物理显示器
             if local.serialNumber != 0 && peer.serialNumber != 0 && local.serialNumber != peer.serialNumber {
                 continue
             }
@@ -960,7 +1938,6 @@ enum PeerDdcMatcher {
         return matches
     }
 
-    /// 收到对端 `DdcRelayRequest` 时，在本机活跃 DDC 显示器中定位唯一目标显示器。
     static func matchIncomingRelayTarget(
         request: DdcRelayRequest,
         localActiveMonitors: [LocalDdcMonitorIdentity]

@@ -2203,6 +2203,37 @@ final class SystemDisplayManager {
         return allActivated
     }
 
+    /// 原子提交 macOS 多屏系统排列原点（仅作用于本机活跃显示器，写入永久系统配置）。
+    @discardableResult
+    func applyDisplayOrigins(_ origins: [(displayId: CGDirectDisplayID, x: Int32, y: Int32)]) -> Bool {
+        guard origins.count >= 2 else { return true }
+        var configRef: CGDisplayConfigRef?
+        let beginStatus = CGBeginDisplayConfiguration(&configRef)
+        guard beginStatus == .success, let config = configRef else {
+            AppLogger.shared.warning("applyDisplayOrigins CGBeginDisplayConfiguration 失败: \(beginStatus.rawValue)", category: .peer)
+            return false
+        }
+        for item in origins {
+            let rc = CGConfigureDisplayOrigin(config, item.displayId, item.x, item.y)
+            if rc != .success {
+                CGCancelDisplayConfiguration(config)
+                AppLogger.shared.warning(
+                    "applyDisplayOrigins CGConfigureDisplayOrigin(id=\(item.displayId), x=\(item.x), y=\(item.y)) 失败: \(rc.rawValue)",
+                    category: .peer
+                )
+                return false
+            }
+        }
+        let commitStatus = CGCompleteDisplayConfiguration(config, .permanently)
+        if commitStatus == .success {
+            let desc = origins.map { "id=\($0.displayId)->(\($0.x),\($0.y))" }.joined(separator: ", ")
+            AppLogger.shared.info("applyDisplayOrigins 已写入 macOS 显示排列: [\(desc)]", category: .peer)
+            return true
+        }
+        AppLogger.shared.warning("applyDisplayOrigins CGCompleteDisplayConfiguration 失败: \(commitStatus.rawValue)", category: .peer)
+        return false
+    }
+
     private func resolveName(
         for id: CGDirectDisplayID,
         isBuiltin: Bool,

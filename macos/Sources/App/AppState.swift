@@ -283,7 +283,7 @@ final class AppState: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.refreshSystemDisplays()
+                self?.refreshSystemDisplays(fromOsDisplayChange: true)
             }
         }
         registerDisplayReconfigurationCallback()
@@ -729,7 +729,7 @@ final class AppState: ObservableObject {
         systemDisplays.contains { !$0.isActive && displayManager.isTrackedDisabled($0.id) }
     }
 
-    func refreshSystemDisplays() {
+    func refreshSystemDisplays(fromOsDisplayChange: Bool = false) {
         reloadSystemDisplaysSnapshot()
         evaluateHeadlessDisplayRecovery()
         syncLinkedDisplayIdentities()
@@ -738,7 +738,7 @@ final class AppState: ObservableObject {
             controller.reconcilePortHost()
         }
         evaluateOffHostDisconnect()
-        syncPeerLinkTopology()
+        syncPeerLinkTopology(fromOsDisplayChange: fromOsDisplayChange)
     }
 
     // MARK: - 双机 Peer Link 拓扑同步与双向 DDC 切源中继
@@ -768,12 +768,17 @@ final class AppState: ObservableObject {
             }
             return self.handleIncomingDdcRelayRequest(request)
         }
+        peerLink.onApplyLocalDisplayOrigins = { [weak self] origins in
+            guard let self else { return false }
+            return self.displayManager.applyDisplayOrigins(origins)
+        }
     }
 
-    func syncPeerLinkTopology() {
+    func syncPeerLinkTopology(fromOsDisplayChange: Bool = false) {
         peerLink.updateLocalTopology(
             systemDisplays: systemDisplays,
-            externalControllers: externalControllers
+            externalControllers: externalControllers,
+            fromOsDisplayChange: fromOsDisplayChange
         )
     }
 
@@ -1496,7 +1501,7 @@ final class AppState: ObservableObject {
                     AppLogger.shared.debug(message, category: .displayPower)
                 }
                 guard let state = AppState.current else { return }
-                state.refreshSystemDisplays()
+                state.refreshSystemDisplays(fromOsDisplayChange: true)
                 if isDisconnectOrDisable {
                     state.scheduleDelayedDisconnectRecheck()
                 }

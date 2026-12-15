@@ -3,39 +3,46 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
-/// macOS 端 MiDisplay Peer Link 主控器：
-/// - 统筹 `PeerIdentityStore`、`PeerDiscoveryService`（UDP 49527）与 `PeerConnectionEngine`（Control 49528 + Bulk 49529）；
-/// - 维护配对码倒计时、已发现主机、自动重连与网线直连/局域网 RTT 迟滞切路；
-/// - 自动同步本机与对端物理 `mm` 显示拓扑（`TopologyHello` `0x10`）及双机布局（`SharedLayoutSync` `0x11`）；
-/// - 协调跨机共享 DDC 显示器端口自学习与双向切源接力（`DdcRelayRequest` `0x12` / `DdcRelayAck` `0x13`）；
+/// macOS 端 MiDisplay Peer Synergy v2 主控器：
+/// - 统筹 `PeerIdentityStore`、`PeerDiscoveryService`（UDP 49527 + `/24` TCP 49528 主动扫描）与 `PeerConnectionEngine`（Control 49528 + Bulk 49529）；
+/// - 无 6 位配对码一键直连、双向互拨自动信任、首次入站审批浮窗、干净解绑（`0x03`）；
+/// - 规范时钟校准（`PeerClockCalibrator`）与严格 Latest-`updatedAtMs`-Wins 多屏物理毫米统一布局（`UnifiedWorkspaceLayout`）；
+/// - 监听本机 macOS 屏幕排列变更实时同步，以及按 OS 过滤的 `CGConfigureDisplayOrigin` 写回（含 2500ms 防回环窗口）；
+/// - 协调跨机共享 DDC 显示器端口自学习与双向切源接力（`0x12` / `0x13`）；
 /// - 保留 `connection` 属性以便 Wave 3（剪贴板/文件流）与 Wave 4（软 KVM）直接挂载处理器。
 @MainActor
 final class PeerLinkController: ObservableObject {
     @Published private(set) var linkStatus: PeerLinkStatus = .unpaired
     @Published private(set) var pairedPeer: TrustedPeerRecord?
     @Published private(set) var discoveredHosts: [PeerDiscoveredHost] = []
-    @Published private(set) var activePairingCode: String?
-    @Published private(set) var pairingRemainingSeconds: Int = 0
-    @Published private(set) var isPairingInProgress = false
-    @Published private(set) var pairingError: String?
+    @Published private(set) var isScanning = false
+    @Published private(set) var isConnecting = false
+    @Published private(set) var connectionError: String?
+    @Published private(set) var pendingTrustRequest: PendingTrustRequest?
     @Published private(set) var lastRelayNotice: String?
     @Published private(set) var lastRelayNoticeIsError = false
 
     @Published private(set) var localTopology: PeerHostTopology?
     @Published private(set) var peerTopology: PeerHostTopology?
-    @Published private(set) var sharedLayout: SharedPeerLayout?
+    @Published private(set) var unifiedLayout: UnifiedWorkspaceLayout?
     @Published private(set) var matchedDdcMonitors: [PeerMatchedDdcMonitor] = []
 
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
+    /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
+    var onApplyLocalDisplayOrigins: (([(displayId: CGDirectDisplayID, x: Int32, y: Int32)]) -> Bool)?
 
     let identityStore: PeerIdentityStore
-    let pairingCodeManager: PeerPairingCodeManager
     let connection: PeerConnectionEngine
     private let discovery: PeerDiscoveryService
+    private let trustPromptPanel = IncomingTrustPromptPanelController()
 
-    private var pairingCountdownTimer: Timer?
+    private var clockCalibrator: PeerClockCalibrator
+    private var suppressOsLayoutCallbackUntilMs: Int64 = 0
+    private var lastLocalOsBoundsSignature: String = ""
+
     private var autoReconnectTimer: Timer?
+    private var startupScanWorkItem: DispatchWorkItem?
     private var relayNoticeClearWorkItem: DispatchWorkItem?
     private var lastAutoDialAttemptAt: Date = .distantPast
     private var isStarted = false
@@ -45,7 +52,8 @@ final class PeerLinkController: ObservableObject {
 
     init(identityStore: PeerIdentityStore = PeerIdentityStore()) {
         self.identityStore = identityStore
-        self.pairingCodeManager = PeerPairingCodeManager()
+        self.clockCalibrator = PeerClockCalibrator(initialBiasMs: identityStore.lastClockBiasMs)
+
         let hostNameProvider: () -> String = {
             let localized = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let localized, !localized.isEmpty {
@@ -56,31 +64,26 @@ final class PeerLinkController: ObservableObject {
 
         self.connection = PeerConnectionEngine(
             identityStore: identityStore,
-            pairingCodeManager: pairingCodeManager,
             localHostNameProvider: hostNameProvider,
             controlPort: PeerWireConstants.controlPort,
             bulkPort: PeerWireConstants.bulkPort
         )
         let connRef = self.connection
-        let codeMgrRef = self.pairingCodeManager
         self.discovery = PeerDiscoveryService(
             localHostId: identityStore.hostId,
             localHostNameProvider: hostNameProvider,
-            localIdFingerprint: identityStore.idFingerprint,
             ctrlPortProvider: { connRef.boundCtrlPort > 0 ? connRef.boundCtrlPort : PeerWireConstants.controlPort },
-            bulkPortProvider: { connRef.boundBulkPort > 0 ? connRef.boundBulkPort : PeerWireConstants.bulkPort },
-            pairingOpenProvider: { codeMgrRef.activeCodeIfValid() != nil }
+            bulkPortProvider: { connRef.boundBulkPort > 0 ? connRef.boundBulkPort : PeerWireConstants.bulkPort }
         )
 
         self.pairedPeer = identityStore.pairedPeer
-        self.sharedLayout = identityStore.sharedLayout
+        self.unifiedLayout = identityStore.unifiedLayout
         self.linkStatus = identityStore.pairedPeer == nil ? .unpaired : .disconnected
 
         wireCallbacks()
     }
 
     var localHostId: String { identityStore.hostId }
-    var localFingerprint: String { identityStore.idFingerprint }
     var localHostName: String {
         let localized = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let localized, !localized.isEmpty { return localized }
@@ -102,47 +105,19 @@ final class PeerLinkController: ObservableObject {
         return discoveredHosts.first(where: { $0.hostId == peer.peerHostId })
     }
 
-    var isDirectCableActive: Bool {
-        guard case .connected(_, let ip, _) = linkStatus else { return false }
-        if let ipVal = LanScanner.parseIPv4(ip), PeerNetworkInterfaces.isLinkLocalIPv4(ipVal) {
-            return true
-        }
-        return pairedDiscoveredHost?.isDirectLinkLocal ?? false
-    }
-
     var connectionStatusText: String {
         switch linkStatus {
         case .unpaired:
-            return "未配对"
+            return "未连接"
         case .disconnected:
-            return pairedPeer == nil ? "未配对" : "已配对 · 等待对端在线"
+            return pairedPeer == nil ? "未连接" : "等待上线"
         case .connecting:
-            return "正在连接…"
-        case .connected(_, let ip, _):
-            let isLinkLocal = LanScanner.parseIPv4(ip).map(PeerNetworkInterfaces.isLinkLocalIPv4) ?? false
-            let discovered = pairedDiscoveredHost
-            let rttMs = discovered?.rttMs
-            let rttSuffix: String
-            if let rttMs {
-                if rttMs < 1.0 {
-                    rttSuffix = String(format: " %.1fms", max(0.1, rttMs))
-                } else {
-                    rttSuffix = String(format: " %.0fms", rttMs.rounded())
-                }
-            } else {
-                rttSuffix = ""
-            }
-            if isLinkLocal || (discovered?.isDirectLinkLocal == true) {
-                return "在线 · 网线直连\(rttSuffix)"
-            }
-            if discovered?.isWired == true {
-                return "在线 · 有线局域网\(rttSuffix)"
-            }
-            return "在线 · 局域网\(rttSuffix)"
+            return "连接中…"
+        case .connected:
+            return "已连接"
         }
     }
 
-    /// 处于对端活跃、本机切离/离线且已知本机锚定端口的共享 DDC 显示器（可一键「切回本机」）
     var pullBackCandidates: [PeerMatchedDdcMonitor] {
         guard isConnected else { return [] }
         return matchedDdcMonitors.filter(\.canPullBackViaPeerRelay)
@@ -150,6 +125,13 @@ final class PeerLinkController: ObservableObject {
 
     func peerMatch(forDisplayKey displayKey: String) -> PeerMatchedDdcMonitor? {
         matchedDdcMonitors.first(where: { $0.local.displayKey == displayKey })
+    }
+
+    func canonicalNowMs() -> Int64 {
+        clockCalibrator.canonicalNowMs(
+            localEpochMs: PeerLayoutEngine.currentEpochMs(),
+            currentLayoutUpdatedAtMs: unifiedLayout?.updatedAtMs
+        )
     }
 
     // MARK: - 生命周期
@@ -164,17 +146,26 @@ final class PeerLinkController: ObservableObject {
         }
         discovery.start()
         startAutoReconnectTimer()
+
+        // 启动 500ms 后自动触发一次主动子网扫描与 UDP discover 查询
+        startupScanWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.scanNow()
+        }
+        startupScanWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     func stop() {
         guard isStarted else { return }
         isStarted = false
-        pairingCountdownTimer?.invalidate()
-        pairingCountdownTimer = nil
+        startupScanWorkItem?.cancel()
+        startupScanWorkItem = nil
         autoReconnectTimer?.invalidate()
         autoReconnectTimer = nil
         relayNoticeClearWorkItem?.cancel()
         relayNoticeClearWorkItem = nil
+        trustPromptPanel.dismiss()
         discovery.stop()
         connection.stop()
     }
@@ -183,100 +174,116 @@ final class PeerLinkController: ObservableObject {
         discovery.broadcastBeaconNow()
     }
 
-    // MARK: - 配对与连接控制
-
-    func openSixDigitPairingCode() {
-        pairingError = nil
-        let state = pairingCodeManager.generate()
-        activePairingCode = state.code
-        pairingRemainingSeconds = state.remainingSeconds()
-        startPairingCountdownTimer()
-        discovery.broadcastBeaconNow()
-        AppLogger.shared.info("PeerLink 已开启 6 位一次性配对码（5 分钟有效）", category: .peer)
+    func scanNow() {
+        discovery.scanNow()
     }
 
-    func closePairingCode() {
-        pairingCodeManager.invalidate()
-        activePairingCode = nil
-        pairingRemainingSeconds = 0
-        pairingCountdownTimer?.invalidate()
-        pairingCountdownTimer = nil
-        discovery.broadcastBeaconNow()
-    }
+    // MARK: - 无码一键连接、手动 IP 连接与入站审批
 
-    func pairWithHost(_ host: PeerDiscoveredHost, code: String) {
-        pairWithAddress(
+    func connect(to host: PeerDiscoveredHost) {
+        connectionError = nil
+        isConnecting = true
+        connection.connect(
             ip: host.activeEndpoint.ip,
             ctrlPort: host.activeEndpoint.ctrlPort,
             bulkPort: host.activeEndpoint.bulkPort,
-            code: code
-        )
-    }
-
-    func pairWithAddress(
-        ip: String,
-        ctrlPort: UInt16 = PeerWireConstants.controlPort,
-        bulkPort: UInt16 = PeerWireConstants.bulkPort,
-        code: String
-    ) {
-        let trimmedIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard LanScanner.parseIPv4(trimmedIP) != nil else {
-            pairingError = "请输入有效的对端 IPv4 地址"
-            return
-        }
-        let digits = code.filter(\.isNumber)
-        guard digits.count == 6 else {
-            pairingError = "请输入完整的 6 位数字配对码"
-            return
-        }
-        pairingError = nil
-        isPairingInProgress = true
-
-        connection.connectPair(
-            ip: trimmedIP,
-            ctrlPort: ctrlPort,
-            bulkPort: bulkPort,
-            sixDigitCode: digits
+            expectedHostId: host.hostId
         ) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.isPairingInProgress = false
+                self.isConnecting = false
                 switch result {
                 case .success(let record):
                     self.pairedPeer = record
-                    self.pairingError = nil
-                    self.closePairingCode()
+                    self.connectionError = nil
                     self.onSessionAuthenticated()
                 case .failure(let error):
-                    self.pairingError = Self.localizedHandshakeError(error)
+                    self.connectionError = Self.localizedConnectionError(error)
                 }
             }
         }
     }
 
+    func connectToManualIP(_ rawIP: String) {
+        let trimmedIP = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard LanScanner.parseIPv4(trimmedIP) != nil else {
+            connectionError = "请输入有效的 IPv4 地址"
+            return
+        }
+        connectionError = nil
+        isConnecting = true
+        connection.connect(
+            ip: trimmedIP,
+            ctrlPort: PeerWireConstants.controlPort,
+            bulkPort: PeerWireConstants.bulkPort,
+            expectedHostId: nil
+        ) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isConnecting = false
+                switch result {
+                case .success(let record):
+                    self.pairedPeer = record
+                    self.connectionError = nil
+                    self.onSessionAuthenticated()
+                case .failure(let error):
+                    self.connectionError = Self.localizedConnectionError(error)
+                }
+            }
+        }
+    }
+
+    func approvePendingTrustRequest() {
+        trustPromptPanel.dismiss()
+        connection.approvePendingTrustRequest()
+    }
+
+    func rejectPendingTrustRequest() {
+        trustPromptPanel.dismiss()
+        connection.rejectPendingTrustRequest()
+    }
+
     func reconnectNow() {
         guard let host = pairedDiscoveredHost else { return }
-        dialResume(to: host.activeEndpoint)
+        dialKnownPeer(to: host.activeEndpoint, hostId: host.hostId)
     }
 
     func unpair() {
-        closePairingCode()
-        connection.disconnectActiveSessions()
-        identityStore.clearPairedPeer()
-        pairedPeer = nil
-        peerTopology = nil
-        sharedLayout = nil
-        matchedDdcMonitors = []
-        pairingError = nil
-        linkStatus = .unpaired
-        AppLogger.shared.info("PeerLink 已解除对端配对并清除信任凭据与共享布局", category: .peer)
+        trustPromptPanel.dismiss()
+        connection.sendUnpairNotifyAndDisconnect()
+        clearLocalPairedState()
+        AppLogger.shared.info("PeerLink 已断开并解除对端信任", category: .peer)
     }
 
-    // MARK: - 拓扑构建、布局同步与跨机 DDC 匹配
+    private func clearLocalPairedState() {
+        identityStore.clearPairedPeer()
+        clockCalibrator = PeerClockCalibrator(initialBiasMs: 0)
+        pairedPeer = nil
+        peerTopology = nil
+        matchedDdcMonitors = []
+        connectionError = nil
+        pendingTrustRequest = nil
+        linkStatus = .unpaired
+        if let localTopo = localTopology {
+            let localOnly = PeerLayoutEngine.convertHostTopologyToMmPlacements(topology: localTopo, anchorOriginMm: .zero)
+            unifiedLayout = UnifiedWorkspaceLayout(
+                v: PeerWireConstants.protocolVersion,
+                updatedAtMs: canonicalNowMs(),
+                updatedByHostId: identityStore.hostId,
+                applyToSystem: false,
+                displays: localOnly
+            )
+        } else {
+            unifiedLayout = nil
+        }
+    }
+
+    // MARK: - 拓扑构建、多屏统一布局同步与 macOS 系统排列写回
 
     func updateLocalTopology(
         systemDisplays: [SystemDisplayInfo],
-        externalControllers: [ExternalDisplayController]
+        externalControllers: [ExternalDisplayController],
+        fromOsDisplayChange: Bool = false
     ) {
         lastSystemDisplaysSnapshot = systemDisplays
         lastExternalControllersSnapshot = externalControllers
@@ -313,6 +320,8 @@ final class PeerLinkController: ObservableObject {
                 orientedWidthMm: display.orientedWidthMm,
                 orientedHeightMm: display.orientedHeightMm,
                 isActive: display.isActive,
+                isBuiltin: display.isBuiltin,
+                isPrimary: display.isMain,
                 isSmartMonitor: display.isSmartMonitor,
                 supportsDdcInput: supportsDdc,
                 anchoredVcp60: anchoredCode
@@ -330,77 +339,106 @@ final class PeerLinkController: ObservableObject {
         let topologyChanged = (topology != localTopology)
         localTopology = topology
         rebuildLocalDdcIdentitiesAndMatch()
-        ensureDefaultLayoutIfNeeded(broadcastIfCreated: false)
 
-        if topologyChanged && isConnected {
-            _ = connection.sendControlJSON(msgType: .topologyHello, value: topology)
+        let boundsSignature = Self.activeBoundsSignature(for: descriptors)
+        let nowMs = PeerLayoutEngine.currentEpochMs()
+        let isSuppressed = nowMs <= suppressOsLayoutCallbackUntilMs
+        let boundsActuallyChanged = !lastLocalOsBoundsSignature.isEmpty && boundsSignature != lastLocalOsBoundsSignature
+        lastLocalOsBoundsSignature = boundsSignature
+
+        if fromOsDisplayChange && !isSuppressed && boundsActuallyChanged {
+            // 用户在 macOS 系统设置中调整了屏幕排列或热插拔屏幕 -> 实时重建本机集群、盖新时间戳并立即推送
+            let updated = PeerLayoutEngine.updateLocalClusterFromOsChange(
+                existingLayout: unifiedLayout,
+                localTopology: topology,
+                updatedAtMs: canonicalNowMs()
+            )
+            unifiedLayout = updated
+            identityStore.saveUnifiedLayout(updated)
+            if isConnected {
+                _ = connection.sendControlJSON(msgType: .topologyHello, value: topology)
+                _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: updated)
+            }
+        } else {
+            // 防回环窗口内或常规刷新：仅刷新元数据与补齐缺失屏幕，不覆盖用户布局坐标也不虚抬时间戳
+            let existingStamp = unifiedLayout?.updatedAtMs ?? canonicalNowMs()
+            let existingBy = unifiedLayout?.updatedByHostId ?? identityStore.hostId
+            let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: unifiedLayout,
+                localTopology: topology,
+                peerTopology: peerTopology,
+                updatedByHostId: existingBy,
+                updatedAtMs: existingStamp
+            )
+            if reconciled != unifiedLayout {
+                unifiedLayout = reconciled
+                if pairedPeer != nil {
+                    identityStore.saveUnifiedLayout(reconciled)
+                }
+            }
+            if topologyChanged && isConnected {
+                _ = connection.sendControlJSON(msgType: .topologyHello, value: topology)
+            }
         }
     }
 
-    func updateSharedAdjacency(
-        anchorDisplayKey: String,
-        peerDisplayKey: String,
-        edgeOnAnchor: PeerScreenEdge,
-        offsetMm: Double
-    ) {
-        guard let peerId = pairedPeer?.peerHostId ?? peerTopology?.hostId else { return }
-        let roundedOffset = (offsetMm * 10.0).rounded() / 10.0
-        let adjacency = PeerScreenAdjacency(
-            anchorHostId: identityStore.hostId,
-            anchorDisplayKey: anchorDisplayKey,
-            peerHostId: peerId,
-            peerDisplayKey: peerDisplayKey,
-            edgeOnAnchor: edgeOnAnchor,
-            offsetMm: roundedOffset
-        )
-        let nextRev = PeerLayoutEngine.nextRevision(local: sharedLayout)
-        let layout = SharedPeerLayout(
-            revision: nextRev,
+    /// 用户在 MiDisplay 画布中拖动任意屏幕并点击「应用」时调用：
+    /// 盖规范时间戳、`applyToSystem = true`、持久化、推送至对端，并在本机执行按 OS 过滤的 `CGConfigureDisplayOrigin` 写回。
+    func applyUnifiedLayout(_ displays: [UnifiedDisplayPlacement]) {
+        let stamped = UnifiedWorkspaceLayout(
+            v: PeerWireConstants.protocolVersion,
+            updatedAtMs: canonicalNowMs(),
             updatedByHostId: identityStore.hostId,
-            updatedAtMs: PeerLayoutEngine.currentEpochMs(),
-            adjacency: adjacency
+            applyToSystem: true,
+            displays: displays
         )
-        sharedLayout = layout
-        identityStore.saveSharedLayout(layout)
+        unifiedLayout = stamped
+        identityStore.saveUnifiedLayout(stamped)
         if isConnected {
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: stamped)
         }
+        applyUnifiedLayoutToLocalSystem(stamped)
     }
 
-    func resetLayoutToDefault() {
-        guard let anchorDisp = preferredLocalAnchorDisplay(),
-              let peerTopo = peerTopology,
-              let peerDisp = preferredPeerDisplay(in: peerTopo) else {
-            return
+    /// 将多屏布局严格过滤为仅本机 macOS 活跃屏幕，闭合跨机夹心缝隙并写入系统排列（含 2500ms 防回环守卫）。
+    func applyUnifiedLayoutToLocalSystem(_ layout: UnifiedWorkspaceLayout) {
+        let activePhysical = lastSystemDisplaysSnapshot.filter { $0.isPhysical && $0.isActive }
+        guard activePhysical.count >= 2 else { return }
+
+        var localDisplaySizes: [String: CGSize] = [:]
+        var displayByKey: [String: SystemDisplayInfo] = [:]
+        for disp in activePhysical {
+            let w = disp.bounds.width > 0 ? disp.bounds.width : CGFloat(max(disp.width, 1))
+            let h = disp.bounds.height > 0 ? disp.bounds.height : CGFloat(max(disp.height, 1))
+            localDisplaySizes[disp.stableSettingsKey] = CGSize(width: w, height: h)
+            displayByKey[disp.stableSettingsKey] = disp
         }
-        let def = PeerLayoutEngine.defaultAdjacency(
-            anchorHostId: identityStore.hostId,
-            anchorDisplay: anchorDisp,
-            peerHostId: peerTopo.hostId,
-            peerDisplay: peerDisp
+
+        let primaryKey = activePhysical.first(where: \.isMain)?.stableSettingsKey
+        let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: layout,
+            hostId: identityStore.hostId,
+            localDisplaySizes: localDisplaySizes,
+            primaryDisplayKey: primaryKey
         )
-        updateSharedAdjacency(
-            anchorDisplayKey: def.anchorDisplayKey,
-            peerDisplayKey: def.peerDisplayKey,
-            edgeOnAnchor: def.edgeOnAnchor,
-            offsetMm: def.offsetMm
-        )
-    }
+        guard projected.count >= 2 else { return }
 
-    func preferredLocalAnchorDisplay() -> PeerDisplayDescriptor? {
-        guard let topo = localTopology else { return nil }
-        let active = topo.displays.filter(\.isActive)
-        if let ext = active.first(where: { $0.pnpId != "" && $0.boundsX == 0 && $0.boundsY == 0 }) {
-            return ext
+        var originsToApply: [(displayId: CGDirectDisplayID, x: Int32, y: Int32)] = []
+        var anyDiffers = false
+        for item in projected {
+            guard let disp = displayByKey[item.displayKey] else { continue }
+            let curX = Int(disp.bounds.origin.x.rounded())
+            let curY = Int(disp.bounds.origin.y.rounded())
+            if abs(curX - item.osX) > 1 || abs(curY - item.osY) > 1 {
+                anyDiffers = true
+            }
+            originsToApply.append((displayId: disp.id, x: Int32(item.osX), y: Int32(item.osY)))
         }
-        return active.first ?? topo.displays.first
-    }
 
-    func preferredPeerDisplay(in peerTopo: PeerHostTopology) -> PeerDisplayDescriptor? {
-        let active = peerTopo.displays.filter(\.isActive)
-        return active.first(where: { $0.boundsX == 0 && $0.boundsY == 0 })
-            ?? active.first
-            ?? peerTopo.displays.first
+        guard anyDiffers, originsToApply.count >= 2 else { return }
+
+        suppressOsLayoutCallbackUntilMs = PeerLayoutEngine.currentEpochMs() + 2500
+        _ = onApplyLocalDisplayOrigins?(originsToApply)
     }
 
     // MARK: - 双向 DDC 接力请求
@@ -414,7 +452,7 @@ final class PeerLinkController: ObservableObject {
         displayLabel: String
     ) -> Bool {
         guard isConnected else {
-            showRelayNotice("对端未连接，无法发起 DDC 接力切源", isError: true)
+            showRelayNotice("对端未连接", isError: true)
             return false
         }
         let req = DdcRelayRequest(
@@ -432,9 +470,9 @@ final class PeerLinkController: ObservableObject {
                 "PeerLink 已向 \(peerName) 发送 DDC 切源接力: \(displayLabel) (\(pnpId)) -> 0x\(String(format: "%02X", targetInputCode))",
                 category: .peer
             )
-            showRelayNotice("已请求 \(peerName) 切换「\(displayLabel)」信号源…", isError: false)
+            showRelayNotice("已请求 \(peerName) 切换「\(displayLabel)」…", isError: false)
         } else {
-            showRelayNotice("发送 DDC 接力指令失败", isError: true)
+            showRelayNotice("发送切换指令失败", isError: true)
         }
         return sent
     }
@@ -442,7 +480,7 @@ final class PeerLinkController: ObservableObject {
     @discardableResult
     func pullBackMonitorToLocal(_ match: PeerMatchedDdcMonitor) -> Bool {
         guard let localCode = match.local.anchoredLocalVcp60, localCode != 0 else {
-            showRelayNotice("未记录「\(match.local.displayName)」的本机输入口，请先在接回本机时探测一次", isError: true)
+            showRelayNotice("未记录「\(match.local.displayName)」的本机输入口", isError: true)
             return false
         }
         return requestPeerDdcSwitch(
@@ -469,6 +507,51 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
+        discovery.onScanningChanged = { [weak self] scanning in
+            Task { @MainActor [weak self] in
+                self?.isScanning = scanning
+            }
+        }
+
+        connection.onProbeReceived = { [weak self] probe, remoteIP in
+            self?.discovery.recordDiscoveredHost(
+                hostId: probe.hostId,
+                hostName: probe.hostName,
+                os: probe.os,
+                ip: remoteIP,
+                ctrlPort: probe.ctrlPort,
+                bulkPort: probe.bulkPort
+            )
+        }
+
+        connection.onPendingTrustRequestChanged = { [weak self] request in
+            Task { @MainActor [weak self] in
+                self?.handlePendingTrustRequestChanged(request)
+            }
+        }
+
+        connection.onClockSample = { [weak self] t1, t2, t3, peerHostId in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let bias = self.clockCalibrator.recordSample(
+                    localSendTsMs: t1,
+                    peerTsMs: t2,
+                    localRecvTsMs: t3,
+                    localHostId: self.identityStore.hostId,
+                    peerHostId: peerHostId
+                )
+                self.identityStore.saveClockBiasMs(bias)
+            }
+        }
+
+        connection.onPeerUnpaired = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                AppLogger.shared.info("PeerLink 收到对端解除连接通知 (0x03)，已清除本机信任记录", category: .peer)
+                self.clearLocalPairedState()
+            }
+        }
+
         connection.onStatusChanged = { [weak self] status in
             Task { @MainActor [weak self] in
                 self?.handleConnectionStatusChanged(status)
@@ -479,7 +562,7 @@ final class PeerLinkController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.pairedPeer = record
-                self.closePairingCode()
+                self.connectionError = nil
                 self.onSessionAuthenticated()
             }
         }
@@ -502,9 +585,9 @@ final class PeerLinkController: ObservableObject {
         }
 
         connection.registerControlHandler(for: .sharedLayoutSync) { [weak self] _, payload in
-            guard let layout = try? JSONDecoder().decode(SharedPeerLayout.self, from: payload) else { return }
+            guard let layout = try? JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: payload) else { return }
             Task { @MainActor [weak self] in
-                self?.handleIncomingSharedLayout(layout)
+                self?.handleIncomingUnifiedLayout(layout)
             }
         }
 
@@ -523,12 +606,34 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
+    private func handlePendingTrustRequestChanged(_ request: PendingTrustRequest?) {
+        pendingTrustRequest = request
+        guard let request else {
+            trustPromptPanel.dismiss()
+            return
+        }
+        // 若设置窗口未处于前置可见状态，弹出极简非阻塞置顶审批浮窗，避免用户错过请求
+        let synergySettingsFrontmost = NSApp.isActive && NSApp.windows.contains { win in
+            win.isVisible && win.isKeyWindow && win.title == SettingsPane.synergy.windowTitle
+        }
+        if !synergySettingsFrontmost {
+            trustPromptPanel.show(
+                request: request,
+                onApprove: { [weak self] in self?.approvePendingTrustRequest() },
+                onReject: { [weak self] in self?.rejectPendingTrustRequest() }
+            )
+        }
+    }
+
     private func handleConnectionStatusChanged(_ status: PeerLinkStatus) {
         let wasConnected = isConnected
         linkStatus = status
         pairedPeer = identityStore.pairedPeer
 
         if isConnected && !wasConnected {
+            if let peerId = pairedPeer?.peerHostId {
+                clockCalibrator.updateBias(localHostId: identityStore.hostId, peerHostId: peerId)
+            }
             onSessionAuthenticated()
         }
     }
@@ -537,8 +642,10 @@ final class PeerLinkController: ObservableObject {
         if let topo = localTopology {
             _ = connection.sendControlJSON(msgType: .topologyHello, value: topo)
         }
-        if let layout = sharedLayout {
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
+        if let layout = unifiedLayout, !layout.displays.isEmpty {
+            var syncCopy = layout
+            syncCopy.applyToSystem = false
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: syncCopy)
         }
     }
 
@@ -549,10 +656,9 @@ final class PeerLinkController: ObservableObject {
 
     private func handleEndpointSwitched(hostId: String, endpoint: PeerEndpointCandidate) {
         guard let peer = pairedPeer, peer.peerHostId == hostId else { return }
-        // 若当前已连接但活动 IP 落后于新胜出端点（例如刚插上网线切换至 169.254.x.x），平滑重拨升级链路
         if let activeIP = connection.activeControlRemoteIP, activeIP != endpoint.ip {
             AppLogger.shared.info("PeerLink 检测到更优链路 \(endpoint.ip)（原 \(activeIP)），执行平滑切换", category: .peer)
-            dialResume(to: endpoint)
+            dialKnownPeer(to: endpoint, hostId: hostId)
         } else if !isConnected {
             maybeAutoConnectPairedPeer()
         }
@@ -560,7 +666,7 @@ final class PeerLinkController: ObservableObject {
 
     private func maybeAutoConnectPairedPeer() {
         guard isStarted,
-              !isPairingInProgress,
+              !isConnecting,
               !isConnected,
               let peer = pairedPeer,
               let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }) else {
@@ -578,15 +684,18 @@ final class PeerLinkController: ObservableObject {
         ) else {
             return
         }
-        dialResume(to: host.activeEndpoint)
+        dialKnownPeer(to: host.activeEndpoint, hostId: peer.peerHostId)
     }
 
-    private func dialResume(to endpoint: PeerEndpointCandidate) {
+    private func dialKnownPeer(to endpoint: PeerEndpointCandidate, hostId: String) {
         lastAutoDialAttemptAt = Date()
-        connection.connectResume(
+        connection.connect(
             ip: endpoint.ip,
             ctrlPort: endpoint.ctrlPort,
-            bulkPort: endpoint.bulkPort
+            bulkPort: endpoint.bulkPort,
+            expectedHostId: hostId,
+            connectTimeoutMs: 3000,
+            handshakeTimeoutMs: 5000
         ) { [weak self] result in
             if case .failure(let error) = result {
                 AppLogger.shared.debug("PeerLink 自动重连 \(endpoint.ip) 失败: \(error)", category: .peer)
@@ -601,20 +710,50 @@ final class PeerLinkController: ObservableObject {
 
     private func handleIncomingTopology(_ topo: PeerHostTopology) {
         peerTopology = topo
-        if var peer = pairedPeer, peer.peerHostId == topo.hostId, peer.peerHostName != topo.hostName {
+        if var peer = pairedPeer, peer.peerHostId == topo.hostId,
+           (peer.peerHostName != topo.hostName || peer.peerOs != topo.os.lowercased()) {
             peer.peerHostName = topo.hostName
+            peer.peerOs = topo.os.lowercased()
             identityStore.savePairedPeer(peer)
             pairedPeer = peer
         }
         rebuildLocalDdcIdentitiesAndMatch()
-        ensureDefaultLayoutIfNeeded(broadcastIfCreated: true)
+
+        if let localTopo = localTopology {
+            let hadPeerDisplays = unifiedLayout?.displays.contains(where: { $0.hostId == topo.hostId }) ?? false
+            let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: unifiedLayout,
+                localTopology: localTopo,
+                peerTopology: topo,
+                updatedByHostId: unifiedLayout?.updatedByHostId ?? identityStore.hostId,
+                updatedAtMs: hadPeerDisplays ? (unifiedLayout?.updatedAtMs ?? canonicalNowMs()) : canonicalNowMs()
+            )
+            if reconciled != unifiedLayout {
+                unifiedLayout = reconciled
+                identityStore.saveUnifiedLayout(reconciled)
+                if !hadPeerDisplays && isConnected {
+                    _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: reconciled)
+                }
+            }
+        }
     }
 
-    private func handleIncomingSharedLayout(_ remote: SharedPeerLayout) {
-        let resolved = PeerLayoutEngine.resolveConflict(local: sharedLayout, remote: remote)
-        if resolved != sharedLayout {
-            sharedLayout = resolved
-            identityStore.saveSharedLayout(resolved)
+    private func handleIncomingUnifiedLayout(_ remote: UnifiedWorkspaceLayout) {
+        let localBefore = unifiedLayout
+        let resolved = PeerLayoutEngine.resolveConflict(local: localBefore, remote: remote)
+        if resolved == remote {
+            var stored = remote
+            // 若对端布局缺少本机或对端元数据，先保留对端坐标并更新状态
+            unifiedLayout = stored
+            identityStore.saveUnifiedLayout(stored)
+            if remote.applyToSystem {
+                applyUnifiedLayoutToLocalSystem(remote)
+            }
+        } else if let local = localBefore, local.updatedAtMs > remote.updatedAtMs, isConnected {
+            // 本机拥有更新时间戳 -> 回推本机布局覆盖对端陈旧副本
+            var pushCopy = local
+            pushCopy.applyToSystem = false
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: pushCopy)
         }
     }
 
@@ -630,9 +769,9 @@ final class PeerLinkController: ObservableObject {
 
     private func handleIncomingDdcRelayAck(_ ack: DdcRelayAck) {
         if ack.ok {
-            showRelayNotice("已通过双机接力完成信号源切换", isError: false)
+            showRelayNotice("已完成信号源切换", isError: false)
         } else {
-            showRelayNotice("对端 DDC 切源接力失败：\(ack.error ?? "未找到匹配显示器")", isError: true)
+            showRelayNotice("切换失败：\(ack.error ?? "未找到匹配显示器")", isError: true)
         }
     }
 
@@ -641,7 +780,6 @@ final class PeerLinkController: ObservableObject {
         var seenDisplayKeys = Set<String>()
         var seenPnpSerial = Set<String>()
 
-        // 1. 当前活跃/在线的非智能外接屏控制器
         for ext in lastExternalControllersSnapshot {
             let pnp = ext.display.pnpHardwareId
             let serial = ext.display.serialNumber
@@ -660,7 +798,6 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
-        // 2. DdcSettingsStore 中已记忆但当前切离/离线的历史 DDC 显示器（用于「切回本机（经对端接力）」）
         for saved in DdcSettingsStore.shared.allSettings() {
             guard !seenDisplayKeys.contains(saved.displayKey),
                   let parsed = PeerDdcMatcher.parseEdidDisplayKey(saved.edidDisplayKey) else {
@@ -692,43 +829,6 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
-    private func ensureDefaultLayoutIfNeeded(broadcastIfCreated: Bool) {
-        guard sharedLayout == nil,
-              let localAnchor = preferredLocalAnchorDisplay(),
-              let peerTopo = peerTopology,
-              let peerPrimary = preferredPeerDisplay(in: peerTopo) else {
-            return
-        }
-        let initial = PeerLayoutEngine.defaultLayout(
-            anchorHostId: identityStore.hostId,
-            anchorDisplay: localAnchor,
-            peerHostId: peerTopo.hostId,
-            peerDisplay: peerPrimary
-        )
-        sharedLayout = initial
-        identityStore.saveSharedLayout(initial)
-        if broadcastIfCreated && isConnected {
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: initial)
-        }
-    }
-
-    private func startPairingCountdownTimer() {
-        pairingCountdownTimer?.invalidate()
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let state = self.pairingCodeManager.activeState {
-                    self.activePairingCode = state.code
-                    self.pairingRemainingSeconds = state.remainingSeconds()
-                } else {
-                    self.closePairingCode()
-                }
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        pairingCountdownTimer = timer
-    }
-
     private func startAutoReconnectTimer() {
         autoReconnectTimer?.invalidate()
         let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
@@ -751,33 +851,146 @@ final class PeerLinkController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
     }
 
-    private static func localizedHandshakeError(_ error: Error) -> String {
+    private static func activeBoundsSignature(for descriptors: [PeerDisplayDescriptor]) -> String {
+        descriptors
+            .filter(\.isActive)
+            .sorted { $0.displayKey < $1.displayKey }
+            .map {
+                "\($0.displayKey):\(Int($0.boundsX.rounded())),\(Int($0.boundsY.rounded())),\(Int($0.boundsW.rounded()))x\(Int($0.boundsH.rounded()))@\($0.rotationDegrees)"
+            }
+            .joined(separator: "|")
+    }
+
+    private static func localizedConnectionError(_ error: Error) -> String {
         if let cryptoErr = error as? PeerCryptoError {
             switch cryptoErr {
-            case .invalidPairingCode:
-                return "请输入 6 位数字配对码"
-            case .authenticationFailed:
-                return "配对码不匹配，请核对对端显示的 6 位数字"
-            case .pairingClosedOrUnpaired:
-                return "对端未开启配对码或配对码已过期"
-            case .handshakeRejected(let msg) where msg.contains("unpaired_or_closed"):
-                return "对端未开启配对码，请先在对端点击「展示 6 位配对码」"
-            case .untrustedPeerIdentity, .signatureVerificationFailed:
-                return "对端身份签名校验未通过"
+            case .handshakeRejected(let msg) where msg.contains("rejected"):
+                return "对方拒绝了连接请求"
             default:
-                return "握手校验失败：\(cryptoErr.description)"
+                return "连接被拒绝"
             }
         }
         if let sockErr = error as? PeerSocketError {
             switch sockErr {
             case .connectTimedOut(let ip, _):
-                return "连接 \(ip) 超时，请确认两台设备在同一局域网或网线直连已就绪"
+                return "连接 \(ip) 超时"
             case .connectFailed(let ip, _, _):
-                return "无法连接到 \(ip)，请确认对端 MiDisplay 已运行且防火墙未拦截 49528 端口"
+                return "无法连接到 \(ip)"
             default:
-                return "网络连接失败：\(sockErr.description)"
+                return "网络连接失败"
             }
         }
-        return "配对失败：\(error.localizedDescription)"
+        return "连接失败"
+    }
+}
+
+// MARK: - 非阻塞置顶首次入站连接审批浮窗（设置窗口未置顶时立即呈现，严格遵循 DESIGN.md 单色 Liquid Glass）
+
+@MainActor
+private final class IncomingTrustPromptPanelController {
+    private var panel: NSPanel?
+
+    func show(
+        request: PendingTrustRequest,
+        onApprove: @escaping () -> Void,
+        onReject: @escaping () -> Void
+    ) {
+        dismiss()
+
+        let contentView = IncomingTrustPromptCardView(
+            request: request,
+            onApprove: { [weak self] in
+                self?.dismiss()
+                onApprove()
+            },
+            onReject: { [weak self] in
+                self?.dismiss()
+                onReject()
+            }
+        )
+        let hosting = NSHostingView(rootView: contentView)
+        let size = NSSize(width: 368, height: 112)
+        hosting.frame = NSRect(origin: .zero, size: size)
+
+        let p = NSPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .floating
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.contentView = hosting
+
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let vf = screen.visibleFrame
+            let x = vf.maxX - size.width - 20
+            let y = vf.maxY - size.height - 20
+            p.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            p.center()
+        }
+
+        p.orderFrontRegardless()
+        self.panel = p
+    }
+
+    func dismiss() {
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
+private struct IncomingTrustPromptCardView: View {
+    let request: PendingTrustRequest
+    let onApprove: () -> Void
+    let onReject: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                AirIconWell(
+                    systemImage: request.os == "windows" ? "desktopcomputer" : "laptopcomputer",
+                    size: 34,
+                    iconSize: 15,
+                    radius: 10
+                )
+                Text("\(request.hostName) (\(request.osDisplayLabel)) 请求连接")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("拒绝", action: onReject)
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+                Button("允许", action: onApprove)
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 30))
+            }
+        }
+        .padding(16)
+        .frame(width: 368, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(p.surface)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: [p.rimTop, p.rimBottom], startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.75
+                )
+        }
     }
 }

@@ -305,8 +305,7 @@ final class CursorPortalOverlayController {
     private var haloPanel: ClickThroughPortalPanel?
     private var haloView: CursorPortalHaloView?
 
-    private var seamPanel: ClickThroughPortalPanel?
-    private var seamView: EdgePortalSeamView?
+    private var seamPanels: [(panel: ClickThroughPortalPanel, view: EdgePortalSeamView)] = []
 
     private(set) var currentMode: SoftKvmOverlayMode = .hidden
 
@@ -317,30 +316,30 @@ final class CursorPortalOverlayController {
         case .hidden:
             hideAll()
 
-        case .armedLocal(let seam, let peerHostName):
+        case .armedLocal(let seams, let peerHostName):
             ensureHaloPanel()
-            haloView?.style = .armed(edge: seam.localEdge, subtitle: peerHostName)
+            haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
             resizeHaloPanel()
             if let pt = cursorCGPoint ?? currentCursorCGPoint() {
                 positionHalo(atCursorCGPoint: pt)
             }
             haloPanel?.orderFrontRegardless()
 
-            showEdgeSeam(for: seam)
+            showEdgeSeams(for: seams)
 
-        case .armedRemoteReturn(let seam, let peerHostName):
+        case .armedRemoteReturn(let seams, let peerHostName):
             ensureHaloPanel()
-            haloView?.style = .armed(edge: seam.localEdge, subtitle: peerHostName)
+            haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
             resizeHaloPanel()
             if let pt = cursorCGPoint ?? currentCursorCGPoint() {
                 positionHalo(atCursorCGPoint: pt)
             }
             haloPanel?.orderFrontRegardless()
 
-            showEdgeSeam(for: seam)
+            showEdgeSeams(for: seams)
 
         case .blockedNoPeerDisplay(let reasonText):
-            hideSeam()
+            hideSeams()
             ensureHaloPanel()
             haloView?.style = .blocked(reason: reasonText)
             resizeHaloPanel()
@@ -360,7 +359,7 @@ final class CursorPortalOverlayController {
     func hideAll() {
         currentMode = .hidden
         haloPanel?.orderOut(nil)
-        seamPanel?.orderOut(nil)
+        hideSeams()
     }
 
     // MARK: - 内部布局与坐标转换（CG 左上角 <-> Cocoa 左下角）
@@ -408,64 +407,73 @@ final class CursorPortalOverlayController {
         panel.setFrameOrigin(NSPoint(x: originX.rounded(), y: originY.rounded()))
     }
 
-    private func showEdgeSeam(for seam: SoftKvmResolvedSeam) {
-        if seamPanel == nil {
+    private func showEdgeSeams(for seams: [SoftKvmResolvedSeam]) {
+        while seamPanels.count < seams.count {
             let view = EdgePortalSeamView(frame: NSRect(x: 0, y: 0, width: 8, height: 100))
             let panel = ClickThroughPortalPanel(contentRect: view.frame)
             panel.contentView = view
-            seamPanel = panel
-            seamView = view
+            seamPanels.append((panel: panel, view: view))
         }
-        guard let panel = seamPanel, let view = seamView else { return }
 
         let panelThickness: CGFloat = 8.0
-        let disp = seam.localDisplay
-        let startPt = min(seam.localSeamStartPt, seam.localSeamEndPt)
-        let endPt = max(seam.localSeamStartPt, seam.localSeamEndPt)
-        let span = max(8.0, endPt - startPt)
+        for (idx, seam) in seams.enumerated() {
+            let entry = seamPanels[idx]
+            let disp = seam.localDisplay
+            let startPt = min(seam.localSeamStartPt, seam.localSeamEndPt)
+            let endPt = max(seam.localSeamStartPt, seam.localSeamEndPt)
+            let span = max(8.0, endPt - startPt)
 
-        let cgRect: CGRect
-        switch seam.localEdge {
-        case .right:
-            cgRect = CGRect(
-                x: disp.boundsX + disp.boundsW - Double(panelThickness),
-                y: startPt,
-                width: Double(panelThickness),
-                height: span
-            )
-        case .left:
-            cgRect = CGRect(
-                x: disp.boundsX,
-                y: startPt,
-                width: Double(panelThickness),
-                height: span
-            )
-        case .top:
-            cgRect = CGRect(
-                x: startPt,
-                y: disp.boundsY,
-                width: span,
-                height: Double(panelThickness)
-            )
-        case .bottom:
-            cgRect = CGRect(
-                x: startPt,
-                y: disp.boundsY + disp.boundsH - Double(panelThickness),
-                width: span,
-                height: Double(panelThickness)
-            )
+            let cgRect: CGRect
+            switch seam.localEdge {
+            case .right:
+                cgRect = CGRect(
+                    x: disp.boundsX + disp.boundsW - Double(panelThickness),
+                    y: startPt,
+                    width: Double(panelThickness),
+                    height: span
+                )
+            case .left:
+                cgRect = CGRect(
+                    x: disp.boundsX,
+                    y: startPt,
+                    width: Double(panelThickness),
+                    height: span
+                )
+            case .top:
+                cgRect = CGRect(
+                    x: startPt,
+                    y: disp.boundsY,
+                    width: span,
+                    height: Double(panelThickness)
+                )
+            case .bottom:
+                cgRect = CGRect(
+                    x: startPt,
+                    y: disp.boundsY + disp.boundsH - Double(panelThickness),
+                    width: span,
+                    height: Double(panelThickness)
+                )
+            }
+
+            let cocoaRect = cgRectToCocoa(cgRect)
+            entry.view.edge = seam.localEdge
+            entry.panel.setFrame(cocoaRect, display: true)
+            entry.view.frame = NSRect(origin: .zero, size: cocoaRect.size)
+            entry.view.needsDisplay = true
+            entry.panel.orderFrontRegardless()
         }
 
-        let cocoaRect = cgRectToCocoa(cgRect)
-        view.edge = seam.localEdge
-        panel.setFrame(cocoaRect, display: true)
-        view.frame = NSRect(origin: .zero, size: cocoaRect.size)
-        view.needsDisplay = true
-        panel.orderFrontRegardless()
+        if seamPanels.count > seams.count {
+            for idx in seams.count..<seamPanels.count {
+                seamPanels[idx].panel.orderOut(nil)
+            }
+        }
     }
 
-    private func hideSeam() {
-        seamPanel?.orderOut(nil)
+    private func hideSeams() {
+        for entry in seamPanels {
+            entry.panel.orderOut(nil)
+        }
     }
 
     private func mainDisplayHeightCG() -> CGFloat {

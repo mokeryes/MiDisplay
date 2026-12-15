@@ -1096,7 +1096,8 @@ final class SoftKvmController: ObservableObject {
             peerHostName: peerName,
             localTopology: localTopo,
             peerTopology: peerTopo,
-            sharedLayout: peerLink.sharedLayout,
+            sharedLayout: nil,
+            unifiedLayout: peerLink.unifiedLayout,
             swapCmdCtrl: swapCmdCtrl,
             portHostAllSharedDisplaysOnLocal: portHostEval.allSharedOnLocal,
             peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount
