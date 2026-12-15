@@ -6427,7 +6427,7 @@ void SettingsWindow::RebuildSynergyPane()
     m_synergyCanvas.Children().Append(m_synergySeamBar);
 
     // 指针拖拽吸附交互（按物理毫米实时计算 edge + offsetMm + Jade 重叠边缝）
-    m_synergyPeerBox.PointerPressed([this](IInspectable const&, PointerRoutedEventArgs const& e) {
+    m_synergyPeerBox.PointerPressed([this](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
         if (!m_synergyCanvas || !m_synergyPeerBox) return;
         auto pt = e.GetCurrentPoint(m_synergyCanvas).Position();
         m_canvasDragging = true;
@@ -6439,7 +6439,7 @@ void SettingsWindow::RebuildSynergyPane()
         e.Handled(true);
     });
 
-    m_synergyPeerBox.PointerMoved([this](IInspectable const&, PointerRoutedEventArgs const& e) {
+    m_synergyPeerBox.PointerMoved([this](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
         if (!m_canvasDragging || !m_synergyCanvas) return;
         auto pt = e.GetCurrentPoint(m_synergyCanvas).Position();
         double peerW = m_canvasPeerWMm * m_canvasScaleDipPerMm;
@@ -6473,7 +6473,7 @@ void SettingsWindow::RebuildSynergyPane()
         e.Handled(true);
     });
 
-    auto finishDrag = [this](IInspectable const&, PointerRoutedEventArgs const& e) {
+    auto finishDrag = [this](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
         if (!m_canvasDragging) return;
         m_canvasDragging = false;
         if (m_synergyPeerBox) m_synergyPeerBox.ReleasePointerCapture(e.Pointer());
