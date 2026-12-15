@@ -1455,6 +1455,7 @@ runWave1MediaKeysTests()
 runOffHostDisconnectTests()
 runDdcTests()
 runPeerTests()
+runClipboardAndFileSyncTests()
 
 print("")
 if failedTests == 0 {

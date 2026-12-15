@@ -85,6 +85,12 @@ struct PanelContent: View {
         VStack(alignment: .leading, spacing: 12) {
             topHeaderBar
 
+            if let transfer = state.clipboardSync.activeTransfer {
+                synergyTransferCard(transfer)
+            } else if state.peerLink.isConnected, let armed = state.clipboardSync.armedRemoteFileIndex {
+                armedRemoteFileStrip(armed)
+            }
+
             if panelSelections.count >= 2 {
                 monitorSwitcher(selections: panelSelections)
             }
@@ -499,6 +505,232 @@ struct PanelContent: View {
                     .font(.system(size: 12))
                     .foregroundStyle(p.ember)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 跨机剪贴板文件待粘贴条与实时传输进度卡（Layer 2 常驻）
+
+    private func armedRemoteFileStrip(_ index: RemoteFileIndexPayload) -> some View {
+        let p = palette
+        let subtitle: String = {
+            if index.hasDirectories {
+                return "\(index.itemCount) 个项目（含文件夹）· 按 ⌘V 立即粘贴"
+            }
+            return "\(index.itemCount) 个文件 · \(TransferProgressSnapshot.formatByteCount(index.knownBytes)) · 按 ⌘V 粘贴"
+        }()
+
+        return AirCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 9) {
+                    AirIconWell(
+                        systemImage: index.hasDirectories ? "folder" : "doc.on.clipboard",
+                        size: 30,
+                        iconSize: 13.5,
+                        radius: 9
+                    )
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("待粘贴跨机文件")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(p.titanium)
+                        Text(index.primaryDisplayTitle)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        state.clipboardSync.clearArmedRemoteFiles()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(p.titanium)
+                            .frame(width: 22, height: 22)
+                            .background(p.tile, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("清除待粘贴文件索引")
+                }
+
+                HStack(alignment: .center, spacing: 8) {
+                    Text(subtitle)
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    Button("粘贴至默认目录") {
+                        state.clipboardSync.pasteArmedFilesToDefaultDirectory()
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                }
+            }
+        }
+    }
+
+    private func synergyTransferCard(_ snap: TransferProgressSnapshot) -> some View {
+        let p = palette
+        return AirCard(padding: 12) {
+            switch snap.phase {
+            case .preparing, .active:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 9) {
+                        AirIconWell(
+                            systemImage: snap.direction == .receiving ? "arrow.down.doc" : "arrow.up.doc",
+                            size: 30,
+                            iconSize: 13.5,
+                            radius: 9
+                        )
+
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 6) {
+                                Text(snap.displayTitleWithCount)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if snap.manifestFinal {
+                                    Text("\(snap.percentageInt)%")
+                                        .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(p.jade)
+                                }
+                            }
+
+                            HStack(spacing: 6) {
+                                Text(snap.sizeSummaryText)
+                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(p.titanium)
+                                    .lineLimit(1)
+                                if let speed = snap.speedText {
+                                    Text("· \(speed)")
+                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(p.titanium)
+                                }
+                                if let eta = snap.etaText {
+                                    Text("· \(eta)")
+                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(p.titanium)
+                                }
+                            }
+                            .lineLimit(1)
+                        }
+                    }
+
+                    GeometryReader { geo in
+                        let fillWidth = max(6, geo.size.width * CGFloat(snap.fraction))
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(p.tile)
+                            Capsule()
+                                .fill(p.jade)
+                                .frame(width: snap.manifestFinal ? fillWidth : max(28, fillWidth))
+                        }
+                    }
+                    .frame(height: 5)
+
+                    HStack(spacing: 8) {
+                        Text(snap.direction.verbText)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                        Spacer()
+                        if state.clipboardSync.isCapsuleCollapsedToMenuBar {
+                            Button("悬浮显示") {
+                                state.clipboardSync.expandTransferCapsuleFromMenuBar()
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        }
+                        Button("取消") {
+                            state.clipboardSync.cancelActiveTransfer()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                    }
+                }
+
+            case .completed:
+                HStack(alignment: .center, spacing: 9) {
+                    ZStack {
+                        Circle()
+                            .fill(p.jadeWash)
+                            .frame(width: 30, height: 30)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(p.jade)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(snap.direction == .receiving ? "跨机文件接收完成" : "跨机文件发送完成")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.jade)
+                        Text("\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if snap.direction == .receiving && !snap.finalizedURLs.isEmpty {
+                        Button("在访达中显示") {
+                            state.clipboardSync.revealCompletedFilesInFinder()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                    }
+
+                    Button {
+                        state.clipboardSync.dismissFinishedTransfer()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(p.titanium)
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+            case .failed(let reason):
+                HStack(alignment: .center, spacing: 9) {
+                    ZStack {
+                        Circle()
+                            .fill(p.emberWash)
+                            .frame(width: 30, height: 30)
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(p.ember)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(snap.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                        Text(reason)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.ember)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        state.clipboardSync.dismissFinishedTransfer()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(p.titanium)
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+            case .cancelled:
+                EmptyView()
             }
         }
     }

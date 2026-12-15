@@ -41,6 +41,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     private struct IconRenderKey: Equatable {
         let state: MenuBarVisualState
+        let transferBucket: Int?
     }
 
     init(state: AppState) {
@@ -105,10 +106,20 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     private func updateIcon(force: Bool) {
-        let key = IconRenderKey(state: state.menuBarVisualState)
+        let transferProgress: Double? = state.clipboardSync.isMenuBarTransferIndicatorActive
+            ? (state.clipboardSync.menuBarTransferProgress ?? 0.1)
+            : nil
+        let bucket = transferProgress.map { Int(($0 * 10.0).rounded()) }
+        let key = IconRenderKey(state: state.menuBarVisualState, transferBucket: bucket)
         guard force || key != lastRenderedIconKey else { return }
         lastRenderedIconKey = key
-        statusItem.button?.image = MenuBarIcon.image(for: key.state)
+        statusItem.button?.image = MenuBarIcon.image(for: key.state, transferProgress: transferProgress)
+        if let active = state.clipboardSync.activeTransfer, state.clipboardSync.isMenuBarTransferIndicatorActive {
+            let pct = active.manifestFinal ? " \(active.percentageInt)%" : ""
+            statusItem.button?.toolTip = "MiDisplay · \(active.direction.verbText) \(active.title)\(pct)"
+        } else {
+            statusItem.button?.toolTip = "MiDisplay（左键打开控制面板，右键开关面板模块）"
+        }
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
