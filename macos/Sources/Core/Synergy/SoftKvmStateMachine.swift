@@ -887,9 +887,9 @@ enum SoftKvmState: Equatable, Sendable {
 
 enum SoftKvmOverlayMode: Equatable, Sendable {
     case hidden
-    case armedLocal(seam: SoftKvmResolvedSeam, peerHostName: String)
+    case armedLocal(seams: [SoftKvmResolvedSeam], peerHostName: String)
     case blockedNoPeerDisplay(reasonText: String)
-    case armedRemoteReturn(seam: SoftKvmResolvedSeam, peerHostName: String)
+    case armedRemoteReturn(seams: [SoftKvmResolvedSeam], peerHostName: String)
 }
 
 struct SoftKvmContext: Equatable, Sendable {
@@ -900,6 +900,7 @@ struct SoftKvmContext: Equatable, Sendable {
     let localTopology: PeerHostTopology?
     let peerTopology: PeerHostTopology?
     let sharedLayout: SharedPeerLayout?
+    let unifiedLayout: UnifiedWorkspaceLayout?
     let swapCmdCtrl: Bool
     /// `PortHostSync` 判定全部共享屏幕归本机所有（对端无独立活跃屏）
     let portHostAllSharedDisplaysOnLocal: Bool
@@ -912,7 +913,8 @@ struct SoftKvmContext: Equatable, Sendable {
         peerHostName: String = "对端设备",
         localTopology: PeerHostTopology?,
         peerTopology: PeerHostTopology?,
-        sharedLayout: SharedPeerLayout?,
+        sharedLayout: SharedPeerLayout? = nil,
+        unifiedLayout: UnifiedWorkspaceLayout? = nil,
         swapCmdCtrl: Bool = true,
         portHostAllSharedDisplaysOnLocal: Bool = false,
         peerIndependentActiveDisplayCount: Int? = nil
@@ -924,6 +926,7 @@ struct SoftKvmContext: Equatable, Sendable {
         self.localTopology = localTopology
         self.peerTopology = peerTopology
         self.sharedLayout = sharedLayout
+        self.unifiedLayout = unifiedLayout
         self.swapCmdCtrl = swapCmdCtrl
         self.portHostAllSharedDisplaysOnLocal = portHostAllSharedDisplaysOnLocal
         self.peerIndependentActiveDisplayCount = peerIndependentActiveDisplayCount
@@ -954,16 +957,95 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var tripleEscape = TripleEscapeDetector()
     private(set) var controlledSweepTracker = KeyUpSweepTracker()
 
-    /// 解析当前本机与对端之间可用于跨屏的物理重叠接缝（自动兼容双端谁作为 `anchorHostId`）。
-    static func resolveActiveSeam(context: SoftKvmContext) -> SoftKvmResolvedSeam? {
+    /// 解析当前本机与对端所有活跃屏幕之间的跨机接触接缝（Contract Section 3.5：`gap <= 15mm`, `overlap >= 20mm`）。
+    static func resolveActiveSeams(context: SoftKvmContext) -> [SoftKvmResolvedSeam] {
         guard let localTopo = context.localTopology,
               let peerTopo = context.peerTopology else {
-            return nil
+            return []
         }
         let activeLocals = localTopo.displays.filter(\.isActive)
         let activePeers = peerTopo.displays.filter(\.isActive)
         guard !activeLocals.isEmpty, !activePeers.isEmpty else {
-            return nil
+            return []
+        }
+
+        if let unified = context.unifiedLayout {
+            let localEntries = unified.displays.filter { $0.hostId == context.localHostId }
+            let peerEntries = unified.displays.filter { $0.hostId == peerTopo.hostId }
+            if !localEntries.isEmpty && !peerEntries.isEmpty {
+                let activeLocalsByKey = Dictionary(uniqueKeysWithValues: activeLocals.map { ($0.displayKey, $0) })
+                let activePeersByKey = Dictionary(uniqueKeysWithValues: activePeers.map { ($0.displayKey, $0) })
+                var seams: [SoftKvmResolvedSeam] = []
+                let maxGapMm = 15.0
+                let minOverlapMm = 20.0
+
+                for lEntry in localEntries {
+                    guard let localDesc = activeLocalsByKey[lEntry.displayKey] else { continue }
+                    for rEntry in peerEntries {
+                        guard let peerDesc = activePeersByKey[rEntry.displayKey] else { continue }
+
+                        let vOverlap = min(lEntry.maxYMm, rEntry.maxYMm) - max(lEntry.yMm, rEntry.yMm)
+                        let hOverlap = min(lEntry.maxXMm, rEntry.maxXMm) - max(lEntry.xMm, rEntry.xMm)
+
+                        // Right edge of L touching Left edge of R
+                        if abs(rEntry.xMm - lEntry.maxXMm) <= maxGapMm && vOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.yMm - lEntry.yMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .right, offsetMm: offsetMm
+                            ) {
+                                seams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .right, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .right, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+
+                        // Left edge of L touching Right edge of R
+                        if abs(rEntry.maxXMm - lEntry.xMm) <= maxGapMm && vOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.yMm - lEntry.yMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .left, offsetMm: offsetMm
+                            ) {
+                                seams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .left, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .left, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+
+                        // Bottom edge of L touching Top edge of R
+                        if abs(rEntry.yMm - lEntry.maxYMm) <= maxGapMm && hOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.xMm - lEntry.xMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .bottom, offsetMm: offsetMm
+                            ) {
+                                seams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .bottom, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .bottom, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+
+                        // Top edge of L touching Bottom edge of R
+                        if abs(rEntry.maxYMm - lEntry.yMm) <= maxGapMm && hOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.xMm - lEntry.xMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .top, offsetMm: offsetMm
+                            ) {
+                                seams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .top, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .top, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+                    }
+                }
+                return seams
+            }
         }
 
         if let layout = context.sharedLayout {
@@ -977,7 +1059,7 @@ struct SoftKvmStateMachine: Sendable {
                     edgeOnAnchor: adj.edgeOnAnchor,
                     offsetMm: adj.offsetMm
                 ) {
-                    return SoftKvmResolvedSeam(
+                    return [SoftKvmResolvedSeam(
                         localDisplay: localDisp,
                         peerDisplay: peerDisp,
                         localEdge: adj.edgeOnAnchor,
@@ -987,7 +1069,7 @@ struct SoftKvmStateMachine: Sendable {
                         edgeOnAnchor: adj.edgeOnAnchor,
                         offsetMm: adj.offsetMm,
                         overlapLengthMm: seam.overlapLengthMm
-                    )
+                    )]
                 }
             } else if adj.peerHostId == context.localHostId || adj.anchorHostId == peerTopo.hostId {
                 let localDisp = activeLocals.first(where: { $0.displayKey == adj.peerDisplayKey }) ?? activeLocals[0]
@@ -998,7 +1080,7 @@ struct SoftKvmStateMachine: Sendable {
                     edgeOnAnchor: adj.edgeOnAnchor,
                     offsetMm: adj.offsetMm
                 ) {
-                    return SoftKvmResolvedSeam(
+                    return [SoftKvmResolvedSeam(
                         localDisplay: localDisp,
                         peerDisplay: peerDisp,
                         localEdge: adj.edgeOnAnchor.opposite,
@@ -1008,7 +1090,7 @@ struct SoftKvmStateMachine: Sendable {
                         edgeOnAnchor: adj.edgeOnAnchor,
                         offsetMm: adj.offsetMm,
                         overlapLengthMm: seam.overlapLengthMm
-                    )
+                    )]
                 }
             }
         }
@@ -1028,9 +1110,9 @@ struct SoftKvmStateMachine: Sendable {
             edgeOnAnchor: defAdj.edgeOnAnchor,
             offsetMm: defAdj.offsetMm
         ) else {
-            return nil
+            return []
         }
-        return SoftKvmResolvedSeam(
+        return [SoftKvmResolvedSeam(
             localDisplay: localDisp,
             peerDisplay: peerDisp,
             localEdge: defAdj.edgeOnAnchor,
@@ -1040,7 +1122,11 @@ struct SoftKvmStateMachine: Sendable {
             edgeOnAnchor: defAdj.edgeOnAnchor,
             offsetMm: defAdj.offsetMm,
             overlapLengthMm: seam.overlapLengthMm
-        )
+        )]
+    }
+
+    static func resolveActiveSeam(context: SoftKvmContext) -> SoftKvmResolvedSeam? {
+        resolveActiveSeams(context: context).first
     }
 
     // MARK: - 1. 本地按住/松开 Hold-to-Cross 触发键
@@ -1084,7 +1170,8 @@ struct SoftKvmStateMachine: Sendable {
                 return shouldEmit ? [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))] : []
             }
 
-            guard let seam = Self.resolveActiveSeam(context: context) else {
+            let seams = Self.resolveActiveSeams(context: context)
+            guard !seams.isEmpty else {
                 let shouldEmit = (state != .blockedNoPeerDisplay) || changed
                 state = .blockedNoPeerDisplay
                 return shouldEmit ? [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))] : []
@@ -1094,7 +1181,7 @@ struct SoftKvmStateMachine: Sendable {
             state = .armedLocal
             var effects: [SoftKvmEffect] = []
             if shouldEmit {
-                effects.append(.updateOverlay(.armedLocal(seam: seam, peerHostName: context.peerHostName)))
+                effects.append(.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)))
             }
             // 若按住触发键时指针已正停留在接缝边缘，等待下一次向边界推挤即可，不突兀瞬移
             _ = cursor
@@ -1140,11 +1227,12 @@ struct SoftKvmStateMachine: Sendable {
                 state = .blockedNoPeerDisplay
                 return [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))]
             }
-            guard let seam = Self.resolveActiveSeam(context: context) else {
+            let seams = Self.resolveActiveSeams(context: context)
+            guard !seams.isEmpty else {
                 state = .blockedNoPeerDisplay
                 return [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))]
             }
-            guard seam.isPointAtCrossingEdge(cursor, delta: delta) else {
+            guard let seam = seams.first(where: { $0.isPointAtCrossingEdge(cursor, delta: delta) }) else {
                 return []
             }
 
@@ -1279,8 +1367,9 @@ struct SoftKvmStateMachine: Sendable {
 
         if newArmed != isCrossingArmedOnRemote {
             isCrossingArmedOnRemote = newArmed
-            if newArmed, let seam = Self.resolveActiveSeam(context: context) {
-                effects.append(.updateOverlay(.armedRemoteReturn(seam: seam, peerHostName: context.peerHostName)))
+            let seams = Self.resolveActiveSeams(context: context)
+            if newArmed, !seams.isEmpty {
+                effects.append(.updateOverlay(.armedRemoteReturn(seams: seams, peerHostName: context.peerHostName)))
             } else {
                 effects.append(.updateOverlay(.hidden))
             }
@@ -1323,8 +1412,7 @@ struct SoftKvmStateMachine: Sendable {
         _ = nowMs
         guard case .controlledByPeer(let sessionId) = state,
               isCrossingArmedOnRemote,
-              let seam = Self.resolveActiveSeam(context: context),
-              seam.isPointAtCrossingEdge(cursor, delta: delta) else {
+              let seam = Self.resolveActiveSeams(context: context).first(where: { $0.isPointAtCrossingEdge(cursor, delta: delta) }) else {
             return []
         }
 

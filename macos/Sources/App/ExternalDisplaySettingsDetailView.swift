@@ -70,7 +70,7 @@ struct ExternalDisplaySettingsDetailView: View {
                                 .lineLimit(1)
                             backendModeBadge(p, isDdc: isDdc)
                         }
-                        Text("\(controller.display.subtitle) · EDID \(controller.edidDisplayKey)")
+                        Text(controller.display.subtitle)
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(p.titanium)
                             .lineLimit(1)
@@ -155,15 +155,9 @@ struct ExternalDisplaySettingsDetailView: View {
                 // 手动回退软件 Gamma 调光开关
                 HStack(alignment: .center, spacing: 12) {
                     AirIconWell(systemImage: "sun.min")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("强制使用软件调光模式")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(p.ink)
-                        Text("当 HDR 锁定硬件背光或转接线不支持 DDC/CI 时，通过平滑 RGB Gamma 曲线调节亮度并在退出时无损恢复")
-                            .font(.system(size: 12))
-                            .foregroundStyle(p.titanium)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("软件调光模式")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(p.ink)
                     Spacer(minLength: 10)
                     InkToggle(
                         isOn: Binding(
@@ -223,31 +217,19 @@ struct ExternalDisplaySettingsDetailView: View {
     private func keyboardAudioCard(_ p: DS.Palette) -> some View {
         let supportsHardwareAudio = controller.backendKind == .ddc && controller.capabilities.supportsVolume
         return AirCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    AirIconWell(systemImage: "speaker.wave.2")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("接管键盘音量键")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(p.ink)
-                        Text(
-                            supportsHardwareAudio
-                                ? "开启后，鼠标在此屏幕时按 F10/F11/F12 将通过 DDC 控制显示器扬声器；外接独立音箱或耳机时可关闭以保留 macOS 原生音量"
-                                : "当前模式或该显示器未探测到 DDC/CI 音频通道（VCP 0x62），键盘音量键自动放行给 macOS 原生音量"
-                        )
-                        .font(.system(size: 12))
-                        .foregroundStyle(p.titanium)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 10)
-                    InkToggle(
-                        isOn: Binding(
-                            get: { controller.settings.captureVolumeKeys },
-                            set: { controller.setCaptureVolumeKeys($0) }
-                        ),
-                        isDisabled: !supportsHardwareAudio
-                    )
-                }
+            HStack(alignment: .center, spacing: 12) {
+                AirIconWell(systemImage: "speaker.wave.2")
+                Text("接管键盘音量键")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(p.ink)
+                Spacer(minLength: 10)
+                InkToggle(
+                    isOn: Binding(
+                        get: { controller.settings.captureVolumeKeys },
+                        set: { controller.setCaptureVolumeKeys($0) }
+                    ),
+                    isDisabled: !supportsHardwareAudio
+                )
             }
         }
     }
@@ -262,27 +244,9 @@ struct ExternalDisplaySettingsDetailView: View {
         return AirCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("信号源端口列表（VCP 0x60）")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(p.ink)
-                        if let anchored = controller.anchoredLocalInputCode {
-                            let label = controller.anchoredInputLabel ?? DdcInputPresetCatalog.defaultLabel(for: anchored, vendorId: controller.display.vendorId)
-                            if peerConnected, let match = peerMatch {
-                                Text("本机已自动锚定：\(label) (\(String(format: "0x%02X", anchored))) · 已与 \(match.peerHostName) 建立双向 DDC 接力")
-                                    .font(.system(size: 12).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                            } else {
-                                Text("本机已自动锚定端口：\(label) (\(String(format: "0x%02X", anchored))) · 切离后为单向切换")
-                                    .font(.system(size: 12).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                            }
-                        } else {
-                            Text("优先来自显示器 MCCS Capabilities 探测，缺省使用 EDID 品牌预设；支持按需自定义端口码与名称")
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.titanium)
-                        }
-                    }
+                    Text("信号源")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.ink)
 
                     Spacer(minLength: 6)
 

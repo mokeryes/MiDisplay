@@ -2,8 +2,8 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// 「双机协同」设置面板（严格遵循 DESIGN.md 单色 Liquid Glass 规范：
-/// 墨黑 `#111114` / 钛灰 `#63636A` / 浅气背景 `#F3F4F6` / 仅状态点与重叠接缝使用翡翠绿 `#1A9E6F` ≤ 2% / 零蓝色 / 零 Emoji / 零品牌商标）。
+/// 「双机协同」设置面板（Apple 极简风 + 严格遵循 DESIGN.md 单色 Liquid Glass 规范：
+/// 墨黑 `#111114` / 钛灰 `#63636A` / 浅气背景 `#F3F4F6` / 翡翠绿 `#1A9E6F` ≤ 2% / 零蓝色 / 零 Emoji）。
 struct PeerSettingsView: View {
     @ObservedObject var state: AppState
     @ObservedObject var peerLink: PeerLinkController
@@ -11,32 +11,25 @@ struct PeerSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
-    @State private var selectedHostId: String?
     @State private var manualIpText: String = ""
-    @State private var enteredCodeText: String = ""
     @State private var showManualIpField = false
-    @State private var confirmUnpair = false
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-    }
-
-    private var selectedDiscoveredHost: PeerDiscoveredHost? {
-        if let selectedHostId,
-           let match = peerLink.discoveredHosts.first(where: { $0.hostId == selectedHostId }) {
-            return match
-        }
-        return peerLink.discoveredHosts.first(where: \.pairingOpen) ?? peerLink.discoveredHosts.first
     }
 
     var body: some View {
         let p = palette
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
-                connectionAndPairingCard(p)
-                SoftKvmSettingsSection(softKvm: state.softKvm)
-                clipboardSyncSettingsCard(p)
-                PeerLayoutCanvasCard(peerLink: peerLink)
+                if let pending = peerLink.pendingTrustRequest {
+                    incomingTrustBanner(p, request: pending)
+                }
+
+                connectionCard(p)
+                UnifiedArrangementCanvasCard(peerLink: peerLink)
+                SynergyControlsCard(softKvm: state.softKvm, clipboardSync: state.clipboardSync)
+
                 if peerLink.pairedPeer != nil && !peerLink.matchedDdcMonitors.isEmpty {
                     sharedDdcMonitorsCard(p)
                 }
@@ -46,474 +39,275 @@ struct PeerSettingsView: View {
         }
         .softTopScrollEdge()
         .onAppear {
-            peerLink.broadcastBeaconNow()
             state.syncPeerLinkTopology()
             state.softKvm.refreshAccessibilityStatus()
+            peerLink.scanNow()
         }
     }
 
-    // MARK: - 1. 连接状态与 6 位配对卡片
+    // MARK: - 0. 顶部入站连接请求审批横幅
 
-    private func connectionAndPairingCard(_ p: DS.Palette) -> some View {
+    private func incomingTrustBanner(_ p: DS.Palette, request: PendingTrustRequest) -> some View {
         AirCard {
-            VStack(alignment: .leading, spacing: 14) {
-                // 顶部：本机名 + 指纹 + 在线状态胶囊（仅在线态点亮 Jade 点）
-                HStack(alignment: .center, spacing: 12) {
-                    AirIconWell(systemImage: "laptopcomputer", size: 38, iconSize: 17, radius: 11)
+            HStack(alignment: .center, spacing: 12) {
+                AirIconWell(
+                    systemImage: request.os == "windows" ? "desktopcomputer" : "laptopcomputer",
+                    size: 36,
+                    iconSize: 16,
+                    radius: 10
+                )
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(peerLink.localHostName)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(p.ink)
-                            .lineLimit(1)
-                        Text("本机指纹 \(peerLink.localFingerprint.uppercased()) · 支持局域网与 169.254 网线直连")
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(p.titanium)
-                            .lineLimit(1)
-                    }
+                Text("\(request.hostName) (\(request.osDisplayLabel)) 请求连接")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
 
-                    Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-                    StatusPill(
-                        text: peerLink.connectionStatusText,
-                        isOnline: peerLink.isConnected
-                    )
+                Button("拒绝") {
+                    peerLink.rejectPendingTrustRequest()
+                }
+                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+
+                Button("允许") {
+                    peerLink.approvePendingTrustRequest()
+                }
+                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 30))
+            }
+        }
+    }
+
+    // MARK: - 1. 极简连接卡片（已连接 / 附近设备一键直连）
+
+    private func connectionCard(_ p: DS.Palette) -> some View {
+        AirCard {
+            VStack(alignment: .leading, spacing: 12) {
+                if let paired = peerLink.pairedPeer {
+                    connectedPeerSection(p, peer: paired)
+                } else {
+                    unpairedDiscoverySection(p)
                 }
 
-                Rectangle()
-                    .fill(p.hairline)
-                    .frame(height: 0.5)
-
-                if let paired = peerLink.pairedPeer {
-                    pairedPeerSection(p, peer: paired)
-                } else {
-                    unpairedPairingSection(p)
+                if let err = peerLink.connectionError, !err.isEmpty {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.ember)
                 }
 
                 if let notice = peerLink.lastRelayNotice, !notice.isEmpty {
-                    Label(notice, systemImage: peerLink.lastRelayNoticeIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(peerLink.lastRelayNoticeIsError ? p.ember : p.jade)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Label(
+                        notice,
+                        systemImage: peerLink.lastRelayNoticeIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(peerLink.lastRelayNoticeIsError ? p.ember : p.jade)
                 }
             }
         }
     }
 
-    private func pairedPeerSection(_ p: DS.Palette, peer: TrustedPeerRecord) -> some View {
-        let discovered = peerLink.pairedDiscoveredHost
+    private func connectedPeerSection(_ p: DS.Palette, peer: TrustedPeerRecord) -> some View {
         let osLabel = peer.peerOs.lowercased() == "windows" ? "Windows" : "macOS"
-        return VStack(alignment: .leading, spacing: 10) {
-            AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    AirIconWell(
-                        systemImage: peer.peerOs.lowercased() == "windows" ? "desktopcomputer" : "laptopcomputer",
-                        size: 36,
-                        iconSize: 16,
-                        radius: 10
-                    )
+        let discovered = peerLink.pairedDiscoveredHost
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            Text(peer.peerHostName)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(p.ink)
-                                .lineLimit(1)
-                            Text(osLabel)
+        return HStack(alignment: .center, spacing: 12) {
+            AirIconWell(
+                systemImage: peer.peerOs.lowercased() == "windows" ? "desktopcomputer" : "laptopcomputer",
+                size: 38,
+                iconSize: 17,
+                radius: 11
+            )
+
+            HStack(spacing: 8) {
+                Text(peer.peerHostName)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+
+                osCapsuleTag(p, title: osLabel)
+            }
+
+            Spacer(minLength: 8)
+
+            StatusPill(
+                text: peerLink.connectionStatusText,
+                isOnline: peerLink.isConnected
+            )
+
+            if !peerLink.isConnected && discovered != nil {
+                Button("重连") {
+                    peerLink.reconnectNow()
+                }
+                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 30))
+            }
+
+            Button("断开") {
+                peerLink.unpair()
+            }
+            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+        }
+    }
+
+    private func unpairedDiscoverySection(_ p: DS.Palette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("附近设备")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(p.ink)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    peerLink.scanNow()
+                } label: {
+                    HStack(spacing: 5) {
+                        if peerLink.isScanning {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(p.titanium)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(p.surface, in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
-                                }
                         }
-
-                        HStack(spacing: 8) {
-                            if let ep = discovered?.activeEndpoint {
-                                Text(ep.ip)
-                                    .font(.system(size: 12).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                            }
-                            Text("加密信道 \(peerLink.isConnected ? "AES-256-GCM" : "待命")")
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.titanium)
-                            if peerLink.isBulkConnected {
-                                Text("· 高速数据通道就绪")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                            }
-                        }
-                        .lineLimit(1)
+                        Text("扫描")
                     }
+                }
+                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                .disabled(peerLink.isScanning)
+            }
 
-                    Spacer(minLength: 8)
+            if peerLink.discoveredHosts.isEmpty {
+                AirInnerTile(radius: DS.innerTileRadius, padding: 14) {
+                    HStack(spacing: 8) {
+                        if peerLink.isScanning {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                            Text("正在扫描…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.titanium)
+                        } else {
+                            Text("未发现设备")
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.titanium)
+                        }
+                        Spacer()
+                    }
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(peerLink.discoveredHosts) { host in
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                            HStack(alignment: .center, spacing: 10) {
+                                AirIconWell(
+                                    systemImage: host.os == "windows" ? "desktopcomputer" : "laptopcomputer",
+                                    size: 32,
+                                    iconSize: 14.5,
+                                    radius: 9
+                                )
 
-                    if !peerLink.isConnected && discovered != nil {
-                        Button("立即重连") {
-                            peerLink.reconnectNow()
+                                Text(host.hostName)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                    .lineLimit(1)
+
+                                osCapsuleTag(p, title: host.osDisplayLabel)
+
+                                Spacer(minLength: 8)
+
+                                Button("连接") {
+                                    peerLink.connect(to: host)
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                                .disabled(peerLink.isConnecting)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 低调可展开的手动 IP 回退
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showManualIpField.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("手动输入 IP")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                        Image(systemName: showManualIpField ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(p.titanium2)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showManualIpField {
+                    HStack(spacing: 8) {
+                        TextField("192.168.1.100", text: $manualIpText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13).monospacedDigit())
+                            .foregroundStyle(p.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(p.tile, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(p.hairline, lineWidth: 0.75)
+                            }
+                            .onSubmit {
+                                peerLink.connectToManualIP(manualIpText)
+                            }
+
+                        Button("连接") {
+                            peerLink.connectToManualIP(manualIpText)
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 30))
-                    }
-
-                    if confirmUnpair {
-                        HStack(spacing: 6) {
-                            Button("取消") {
-                                confirmUnpair = false
-                            }
-                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-
-                            Button {
-                                confirmUnpair = false
-                                peerLink.unpair()
-                            } label: {
-                                Text("确认解除")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(Color.white)
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 28)
-                                    .background(p.ember, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else {
-                        Button("解除配对") {
-                            confirmUnpair = true
-                        }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 30))
+                        .disabled(peerLink.isConnecting || LanScanner.parseIPv4(manualIpText) == nil)
                     }
                 }
             }
         }
     }
 
-    private func unpairedPairingSection(_ p: DS.Palette) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                // 左栏：本机展示 6 位配对码
-                AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("在本机展示配对码")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(p.ink)
-                            Spacer()
-                            if peerLink.activePairingCode != nil {
-                                Text(formattedCountdown(peerLink.pairingRemainingSeconds))
-                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                            }
-                        }
-
-                        if let code = peerLink.activePairingCode {
-                            let formatted = "\(code.prefix(3)) \(code.suffix(3))"
-                            Text(formatted)
-                                .font(.system(size: 30, weight: .bold, design: .monospaced))
-                                .tracking(2)
-                                .foregroundStyle(p.ink)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 8)
-                                .background(p.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(p.hairline, lineWidth: 0.75)
-                                }
-
-                            HStack {
-                                Text("请在对端输入此 6 位数字")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(p.titanium)
-                                Spacer()
-                                Button("关闭配对码") {
-                                    peerLink.closePairingCode()
-                                }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
-                            }
-                        } else {
-                            Text("生成 5 分钟有效的一次性 6 位数字配对码，供对端 MiDisplay 发起端到端加密配对。")
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.titanium)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Button {
-                                peerLink.openSixDigitPairingCode()
-                            } label: {
-                                Label("展示 6 位配对码", systemImage: "lock.shield")
-                            }
-                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 32))
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                // 右栏：选择附近设备或手动 IP + 输入对端 6 位配对码
-                AirInnerTile(radius: DS.innerTileRadius, padding: 12) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("输入对端配对码")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(p.ink)
-                            Spacer()
-                            Button(showManualIpField ? "选择附近设备" : "手动填 IP") {
-                                showManualIpField.toggle()
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(p.titanium)
-                        }
-
-                        if showManualIpField {
-                            TextField("对端 IP（如 169.254.10.2 或 192.168.3.20）", text: $manualIpText)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12.5).monospacedDigit())
-                                .foregroundStyle(p.ink)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(p.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(p.hairline, lineWidth: 0.75)
-                                }
-                        } else if peerLink.discoveredHosts.isEmpty {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .scaleEffect(0.75)
-                                Text("正在搜索同局域网或网线直连的 MiDisplay 设备…")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.vertical, 4)
-                        } else {
-                            VStack(spacing: 6) {
-                                ForEach(peerLink.discoveredHosts) { host in
-                                    let isSelected = selectedDiscoveredHost?.hostId == host.hostId
-                                    Button {
-                                        selectedHostId = host.hostId
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: host.os.lowercased() == "windows" ? "desktopcomputer" : "laptopcomputer")
-                                                .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(host.hostName)
-                                                    .font(.system(size: 12.5, weight: .semibold))
-                                                    .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
-                                                    .lineLimit(1)
-                                                Text("\(host.formattedLinkBadge) · \(host.activeEndpoint.ip)")
-                                                    .font(.system(size: 11).monospacedDigit())
-                                                    .foregroundStyle(isSelected ? p.inkCapsuleText.opacity(0.78) : p.titanium)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer(minLength: 4)
-                                            if host.pairingOpen {
-                                                Text("可配对")
-                                                    .font(.system(size: 10.5, weight: .semibold))
-                                                    .foregroundStyle(isSelected ? p.inkCapsuleText : p.jade)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(
-                                                        isSelected ? Color.white.opacity(0.18) : p.jadeWash,
-                                                        in: Capsule()
-                                                    )
-                                            }
-                                        }
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            isSelected ? p.inkCapsuleFill : p.surface,
-                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        )
-                                        .overlay {
-                                            if !isSelected {
-                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                    .strokeBorder(p.hairline, lineWidth: 0.5)
-                                            }
-                                        }
-                                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            TextField("输入 6 位配对码", text: $enteredCodeText)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(p.ink)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(p.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(p.hairline, lineWidth: 0.75)
-                                }
-                                .onChange(of: enteredCodeText) { updated in
-                                    let digits = String(updated.filter(\.isNumber).prefix(6))
-                                    if digits != updated {
-                                        enteredCodeText = digits
-                                    }
-                                }
-                                .onSubmit {
-                                    submitPairing()
-                                }
-
-                            Button {
-                                submitPairing()
-                            } label: {
-                                if peerLink.isPairingInProgress {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .scaleEffect(0.75)
-                                } else {
-                                    Text("连接配对")
-                                }
-                            }
-                            .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 32))
-                            .disabled(peerLink.isPairingInProgress || !canSubmitPairing)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
+    private func osCapsuleTag(_ p: DS.Palette, title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(p.titanium)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(p.surface, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
             }
-
-            if let err = peerLink.pairingError, !err.isEmpty {
-                Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(p.ember)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
     }
 
-    private var canSubmitPairing: Bool {
-        let codeOk = enteredCodeText.filter(\.isNumber).count == 6
-        guard codeOk else { return false }
-        if showManualIpField {
-            return LanScanner.parseIPv4(manualIpText) != nil
-        }
-        return selectedDiscoveredHost != nil
-    }
-
-    private func submitPairing() {
-        let code = enteredCodeText.filter(\.isNumber)
-        guard code.count == 6 else { return }
-        if showManualIpField {
-            peerLink.pairWithAddress(ip: manualIpText, code: code)
-        } else if let host = selectedDiscoveredHost {
-            peerLink.pairWithHost(host, code: code)
-        }
-    }
-
-    private func formattedCountdown(_ totalSeconds: Int) -> String {
-        let mins = max(0, totalSeconds) / 60
-        let secs = max(0, totalSeconds) % 60
-        return String(format: "%02d:%02d", mins, secs)
-    }
-
-    // MARK: - 1.5 剪贴板与跨机文件粘贴协同设置卡片
-
-    private func clipboardSyncSettingsCard(_ p: DS.Palette) -> some View {
-        let syncEnabledBinding = Binding<Bool>(
-            get: { state.clipboardSync.isEnabled },
-            set: { state.clipboardSync.isEnabled = $0 }
-        )
-
-        return AirCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    AirIconWell(systemImage: "doc.on.clipboard", size: 34, iconSize: 15, radius: 10)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("剪贴板与跨机文件粘贴同步")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(p.ink)
-                        Text("自动同步文本与图片；文件与文件夹仅发轻量索引，在访达或聊天窗按 ⌘V 时直连流式传输。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(p.titanium)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    Spacer(minLength: 10)
-
-                    InkToggle(isOn: syncEnabledBinding, useJadeWhenOn: true)
-                }
-
-                Rectangle()
-                    .fill(p.hairline)
-                    .frame(height: 0.5)
-
-                AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("默认粘贴接收目录")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(p.ink)
-                            Text(state.clipboardSync.displayDefaultPasteDirectoryPath)
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(p.titanium)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        Button("选择目录…") {
-                            state.clipboardSync.chooseDefaultPasteDirectory()
-                        }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-
-                        Button("打开") {
-                            state.clipboardSync.openDefaultPasteDirectory()
-                        }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 3. 跨机共享 DDC 物理显示器与双向切源接力卡
+    // MARK: - 4. 共享物理显示器快速切换（极简单行）
 
     private func sharedDdcMonitorsCard(_ p: DS.Palette) -> some View {
         AirCard {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("共享物理显示器（双向 DDC 接力）")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(p.ink)
-                    Spacer()
-                    Text("\(peerLink.matchedDdcMonitors.count) 台已自动匹配")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(p.titanium)
-                }
+                Text("共享显示器")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(p.ink)
 
                 VStack(spacing: 8) {
                     ForEach(peerLink.matchedDdcMonitors) { match in
                         AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
                             HStack(spacing: 10) {
-                                AirIconWell(systemImage: "display", size: 32, iconSize: 15, radius: 9)
+                                AirIconWell(systemImage: "display", size: 30, iconSize: 14, radius: 9)
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(match.local.displayName)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(p.ink)
-                                        .lineLimit(1)
-                                    let localCodeStr = match.local.anchoredLocalVcp60.map { String(format: "本机 0x%02X", $0) } ?? "本机口待探测"
-                                    let peerCodeStr = match.peerAnchoredVcp60.map { String(format: "%@ 0x%02X", match.peerHostName, $0) } ?? "\(match.peerHostName) 口待探测"
-                                    Text("\(match.local.pnpId) · \(localCodeStr) · \(peerCodeStr)")
-                                        .font(.system(size: 11.5).monospacedDigit())
-                                        .foregroundStyle(p.titanium)
-                                        .lineLimit(1)
-                                }
+                                Text(match.local.displayName)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                    .lineLimit(1)
 
-                                Spacer(minLength: 6)
+                                Spacer(minLength: 8)
 
                                 if match.canPullBackViaPeerRelay {
-                                    Button("切回本机 (经 \(match.peerHostName) 接力)") {
+                                    Button("切回本机") {
                                         state.pullBackDdcMonitorFromPeer(match)
                                     }
                                     .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
@@ -525,7 +319,7 @@ struct PeerSettingsView: View {
                                     }
                                     .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                                 } else {
-                                    Text(match.local.isCurrentlyActiveLocally ? "当前在本机" : "对端离线")
+                                    Text(match.local.isCurrentlyActiveLocally ? "本机活跃" : "离线")
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(p.titanium)
                                 }
@@ -538,48 +332,23 @@ struct PeerSettingsView: View {
     }
 }
 
-// MARK: - 2. 交互式双机物理尺寸布局画布卡片（严格按 orientedWidthMm × orientedHeightMm 等比绘制）
+// MARK: - 2. 全屏全局多机排列画布卡片（笔记本/外接显示器剪影 + 纯单色矢量 Apple / Windows Logo）
 
-struct PeerLayoutCanvasCard: View {
+struct UnifiedArrangementCanvasCard: View {
     @ObservedObject var peerLink: PeerLinkController
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
+    @State private var draftDisplays: [UnifiedDisplayPlacement]?
+    @State private var hasUnappliedEdits = false
+
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
     }
 
-    private var anchorDisplay: PeerDisplayDescriptor? {
-        guard let topo = peerLink.localTopology else { return nil }
-        if let adj = peerLink.sharedLayout?.adjacency,
-           let matched = topo.displays.first(where: { $0.displayKey == adj.anchorDisplayKey }) {
-            return matched
-        }
-        return peerLink.preferredLocalAnchorDisplay()
-    }
-
-    private var peerDisplay: PeerDisplayDescriptor? {
-        guard let peerTopo = peerLink.peerTopology else { return nil }
-        if let adj = peerLink.sharedLayout?.adjacency,
-           let matched = peerTopo.displays.first(where: { $0.displayKey == adj.peerDisplayKey }) {
-            return matched
-        }
-        return peerLink.preferredPeerDisplay(in: peerTopo)
-    }
-
-    private var currentEdge: PeerScreenEdge {
-        peerLink.sharedLayout?.adjacency.edgeOnAnchor ?? .right
-    }
-
-    private var currentOffsetMm: Double {
-        if let adj = peerLink.sharedLayout?.adjacency {
-            return adj.offsetMm
-        }
-        if let a = anchorDisplay, let b = peerDisplay {
-            return (a.orientedHeightMm - b.orientedHeightMm) / 2.0
-        }
-        return 0
+    private var displayedItems: [UnifiedDisplayPlacement] {
+        draftDisplays ?? peerLink.unifiedLayout?.displays ?? []
     }
 
     var body: some View {
@@ -587,178 +356,155 @@ struct PeerLayoutCanvasCard: View {
         AirCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("双机物理布局画布")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(p.ink)
-                        Text("按真实物理毫米尺寸比例绘制，拖动对端屏幕吸附至四边并沿边界微调对齐位置")
-                            .font(.system(size: 12))
-                            .foregroundStyle(p.titanium)
-                    }
-                    Spacer(minLength: 6)
+                    Text("排列")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(p.ink)
 
-                    if anchorDisplay != nil && peerDisplay != nil {
-                        Button("居中重置") {
-                            peerLink.resetLayoutToDefault()
+                    Spacer(minLength: 8)
+
+                    if hasUnappliedEdits {
+                        Button("重置") {
+                            draftDisplays = nil
+                            hasUnappliedEdits = false
                         }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
                     }
+
+                    Button("应用") {
+                        let toCommit = displayedItems
+                        guard !toCommit.isEmpty else { return }
+                        peerLink.applyUnifiedLayout(toCommit)
+                        draftDisplays = nil
+                        hasUnappliedEdits = false
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: hasUnappliedEdits, height: 28))
+                    .disabled(displayedItems.isEmpty)
                 }
 
-                if let anchor = anchorDisplay, let peer = peerDisplay {
-                    PeerLayoutCanvasView(
-                        anchorDisplay: anchor,
-                        anchorHostName: peerLink.localHostName,
-                        peerDisplay: peer,
-                        peerHostName: peerLink.peerTopology?.hostName ?? peerLink.pairedPeer?.peerHostName ?? "对端设备",
-                        edgeOnAnchor: currentEdge,
-                        offsetMm: currentOffsetMm
-                    ) { newEdge, newOffsetMm in
-                        peerLink.updateSharedAdjacency(
-                            anchorDisplayKey: anchor.displayKey,
-                            peerDisplayKey: peer.displayKey,
-                            edgeOnAnchor: newEdge,
-                            offsetMm: newOffsetMm
-                        )
-                    }
-
-                    // 快捷四边吸附胶囊 + 实时物理参数摘要
-                    HStack(alignment: .center, spacing: 8) {
-                        HStack(spacing: 4) {
-                            ForEach(PeerScreenEdge.allCases, id: \.self) { edge in
-                                let selected = edge == currentEdge
-                                Button(edge.localizedTitle) {
-                                    let centeredOffset: Double
-                                    if edge.isVerticalBoundary {
-                                        centeredOffset = (anchor.orientedHeightMm - peer.orientedHeightMm) / 2.0
-                                    } else {
-                                        centeredOffset = (anchor.orientedWidthMm - peer.orientedWidthMm) / 2.0
-                                    }
-                                    peerLink.updateSharedAdjacency(
-                                        anchorDisplayKey: anchor.displayKey,
-                                        peerDisplayKey: peer.displayKey,
-                                        edgeOnAnchor: edge,
-                                        offsetMm: centeredOffset
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? p.inkCapsuleText : p.titanium)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(selected ? p.inkCapsuleFill : p.tile, in: Capsule())
-                                .overlay {
-                                    if !selected {
-                                        Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
-                                    }
-                                }
-                            }
+                if displayedItems.isEmpty {
+                    AirInnerTile(radius: DS.innerTileRadius, padding: 18) {
+                        VStack(spacing: 8) {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 22, weight: .light))
+                                .foregroundStyle(p.titanium2)
+                            Text("暂无活跃显示器")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(p.titanium)
                         }
-
-                        Spacer(minLength: 6)
-
-                        let seam = PeerLayoutEngine.computeOverlapSeam(
-                            anchor: anchor,
-                            peer: peer,
-                            edgeOnAnchor: currentEdge,
-                            offsetMm: currentOffsetMm
-                        )
-                        let seamText = seam.map { String(format: "重叠 %.0f mm", $0.overlapLengthMm) } ?? "无重叠"
-                        let rev = peerLink.sharedLayout?.revision ?? 0
-                        Text("\(currentEdge.localizedTitle) · 偏移 \(String(format: "%.1f", currentOffsetMm)) mm · \(seamText) · v\(rev)")
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(p.titanium)
-                            .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 170)
                     }
                 } else {
-                    emptyCanvasPlaceholder(p)
+                    UnifiedArrangementCanvasView(
+                        displays: displayedItems,
+                        onUpdateDraft: { updated in
+                            draftDisplays = updated
+                            hasUnappliedEdits = (updated != (peerLink.unifiedLayout?.displays ?? []))
+                        }
+                    )
                 }
             }
         }
-    }
-
-    private func emptyCanvasPlaceholder(_ p: DS.Palette) -> some View {
-        AirInnerTile(radius: DS.innerTileRadius, padding: 18) {
-            VStack(spacing: 8) {
-                Image(systemName: "rectangle.split.2x1")
-                    .font(.system(size: 24, weight: .light))
-                    .foregroundStyle(p.titanium2)
-                Text(peerLink.pairedPeer == nil ? "配对对端设备后将在此呈现双机真实物理尺寸布局" : "等待对端上线并同步物理显示器尺寸信息…")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(p.titanium)
-                    .multilineTextAlignment(.center)
-                if let local = anchorDisplay {
-                    Text("本机主屏参考尺寸：\(Int(local.orientedWidthMm.rounded())) × \(Int(local.orientedHeightMm.rounded())) mm")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(p.titanium2)
-                }
+        .onChange(of: peerLink.unifiedLayout) { _ in
+            if !hasUnappliedEdits {
+                draftDisplays = nil
             }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 150)
         }
     }
 }
 
-/// 可拖拽物理比例双机屏幕画布：
-/// - 严格按 `orientedWidthMm × orientedHeightMm` 渲染本机与对端屏幕块；
-/// - 拖拽对端屏幕自动吸附至本机屏幕 `left / right / top / bottom` 边缘并实时滑动 `offsetMm`；
-/// - 使用唯一语义色 Jade (`#1A9E6F`) 绘制共享边界上的有效物理重叠接缝段。
-struct PeerLayoutCanvasView: View {
-    let anchorDisplay: PeerDisplayDescriptor
-    let anchorHostName: String
-    let peerDisplay: PeerDisplayDescriptor
-    let peerHostName: String
-    let edgeOnAnchor: PeerScreenEdge
-    let offsetMm: Double
-    let onCommit: (PeerScreenEdge, Double) -> Void
+/// 纯单色矢量 Apple 轮廓 + 叶片（严禁使用 U+F8FF 字体字符）
+struct AppleVectorLogoShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        // 设计坐标系：20 × 24，按等比居中缩放至 rect
+        let scale = min(rect.width / 20.0, rect.height / 24.0)
+        let ox = rect.midX - 10.0 * scale
+        let oy = rect.midY - 12.0 * scale
+
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * scale, y: oy + y * scale)
+        }
+
+        var path = Path()
+
+        // 顶部倾斜叶片
+        path.move(to: pt(10.4, 5.1))
+        path.addCurve(to: pt(14.3, 0.8), control1: pt(10.6, 2.7), control2: pt(12.2, 1.1))
+        path.addCurve(to: pt(10.4, 5.1), control1: pt(14.4, 3.2), control2: pt(12.6, 4.9))
+        path.closeSubpath()
+
+        // 苹果主体轮廓（含右侧经典咬口）
+        path.move(to: pt(15.6, 13.0))
+        path.addCurve(to: pt(18.6, 8.8), control1: pt(15.6, 10.7), control2: pt(16.8, 9.4))
+        path.addCurve(to: pt(14.4, 6.2), control1: pt(17.7, 7.2), control2: pt(16.1, 6.2))
+        path.addCurve(to: pt(10.4, 7.3), control1: pt(12.8, 6.2), control2: pt(11.6, 7.3))
+        path.addCurve(to: pt(6.5, 6.2), control1: pt(9.2, 7.3), control2: pt(8.0, 6.2))
+        path.addCurve(to: pt(1.5, 13.4), control1: pt(3.7, 6.2), control2: pt(1.5, 9.2))
+        path.addCurve(to: pt(5.3, 22.8), control1: pt(1.5, 18.0), control2: pt(3.4, 22.8))
+        path.addCurve(to: pt(10.4, 21.6), control1: pt(6.9, 22.8), control2: pt(8.1, 21.6))
+        path.addCurve(to: pt(15.2, 22.8), control1: pt(12.7, 21.6), control2: pt(13.6, 22.8))
+        path.addCurve(to: pt(18.9, 16.5), control1: pt(17.1, 22.8), control2: pt(18.3, 19.6))
+        path.addCurve(to: pt(15.6, 13.0), control1: pt(16.9, 15.6), control2: pt(15.6, 14.5))
+        path.closeSubpath()
+
+        return path
+    }
+}
+
+/// 纯单色矢量 4 格 Windows 图标（2×2 均等方格 + 2pt 十字缝隙）
+struct WindowsVectorLogoShape: Shape {
+    var gapPt: CGFloat = 2.0
+
+    func path(in rect: CGRect) -> Path {
+        let side = min(rect.width, rect.height)
+        let gap = min(gapPt, side * 0.16)
+        let pane = max(1.0, (side - gap) / 2.0)
+        let ox = rect.midX - side / 2.0
+        let oy = rect.midY - side / 2.0
+        var path = Path()
+        for row in 0..<2 {
+            for col in 0..<2 {
+                let r = CGRect(
+                    x: ox + CGFloat(col) * (pane + gap),
+                    y: oy + CGFloat(row) * (pane + gap),
+                    width: pane,
+                    height: pane
+                )
+                path.addRoundedRect(in: r, cornerSize: CGSize(width: 1.0, height: 1.0))
+            }
+        }
+        return path
+    }
+}
+
+/// 全局俯视多屏等比排列画布（+X 右，+Y 下；全屏可独立磁吸拖动，渲染笔记本/显示器轮廓与 Mac/Windows 矢量标识）
+private struct UnifiedArrangementCanvasView: View {
+    let displays: [UnifiedDisplayPlacement]
+    let onUpdateDraft: ([UnifiedDisplayPlacement]) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
-    @State private var dragEdge: PeerScreenEdge?
-    @State private var dragOffsetMm: Double?
-    @State private var dragStartPeerCenter: CGPoint?
-    @State private var isDragging = false
+    @State private var draggingId: String?
+    @State private var dragStartOriginMm: CGPoint?
+    @State private var frozenLayoutScale: CGFloat?
+    @State private var frozenWorldOrigin: CGPoint?
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-    }
-
-    private var effectiveEdge: PeerScreenEdge {
-        dragEdge ?? edgeOnAnchor
-    }
-
-    private var effectiveOffsetMm: Double {
-        dragOffsetMm ?? offsetMm
     }
 
     var body: some View {
         let p = palette
         GeometryReader { geo in
             let canvasSize = geo.size
-            let scale = computeMmToPointScale(canvasSize: canvasSize)
-            let anchorW = CGFloat(anchorDisplay.orientedWidthMm) * scale
-            let anchorH = CGFloat(anchorDisplay.orientedHeightMm) * scale
-            let peerW = CGFloat(peerDisplay.orientedWidthMm) * scale
-            let peerH = CGFloat(peerDisplay.orientedHeightMm) * scale
+            let transform = computeTransform(canvasSize: canvasSize)
+            let activeScale = frozenLayoutScale ?? transform.scale
+            let activeOffset = frozenWorldOrigin ?? transform.offset
 
-            let rects = computeDisplayRects(
-                canvasSize: canvasSize,
-                anchorSize: CGSize(width: anchorW, height: anchorH),
-                peerSize: CGSize(width: peerW, height: peerH),
-                edge: effectiveEdge,
-                offsetMm: effectiveOffsetMm,
-                scale: scale
-            )
-
-            let seamSegment = computeSeamLinePoints(
-                anchorRect: rects.anchor,
-                peerRect: rects.peer,
-                edge: effectiveEdge
-            )
+            let crossHostSeams = computeCrossHostSeams(scale: activeScale, offset: activeOffset)
 
             ZStack(alignment: .topLeading) {
-                // 静谧精密网格底衬（tile 底 + 极淡 hairline 参考点）
                 RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
                     .fill(p.tile)
                     .overlay {
@@ -766,236 +512,333 @@ struct PeerLayoutCanvasView: View {
                             .strokeBorder(p.hairline, lineWidth: 0.75)
                     }
 
-                // 本机（Anchor）屏幕块（固定锚点）
-                displayBlockView(
-                    p: p,
-                    hostLabel: anchorHostName,
-                    display: anchorDisplay,
-                    isPeer: false,
-                    isDragging: false
-                )
-                .frame(width: rects.anchor.width, height: rects.anchor.height)
-                .position(x: rects.anchor.midX, y: rects.anchor.midY)
+                ForEach(displays) { disp in
+                    let screenRect = rectInCanvas(for: disp, scale: activeScale, offset: activeOffset)
+                    let isDragging = (draggingId == disp.id)
+                    let hardwareFootExtra: CGFloat = disp.isBuiltin ? 6.5 : 10.0
+                    let lipWidth = disp.isBuiltin ? screenRect.width * 1.14 : screenRect.width
+                    let totalFrameW = max(screenRect.width, lipWidth)
+                    let totalFrameH = screenRect.height + hardwareFootExtra
 
-                // 对端（Peer）屏幕块（可拖拽吸附四边与沿边滑动）
-                displayBlockView(
-                    p: p,
-                    hostLabel: peerHostName,
-                    display: peerDisplay,
-                    isPeer: true,
-                    isDragging: isDragging
-                )
-                .frame(width: rects.peer.width, height: rects.peer.height)
-                .position(x: rects.peer.midX, y: rects.peer.midY)
-                .gesture(
-                    DragGesture(minimumDistance: 2, coordinateSpace: .named("peerLayoutCanvas"))
-                        .onChanged { value in
-                            if !isDragging {
-                                isDragging = true
-                                dragStartPeerCenter = CGPoint(x: rects.peer.midX, y: rects.peer.midY)
-                            }
-                            let baseCenter = dragStartPeerCenter ?? CGPoint(x: rects.peer.midX, y: rects.peer.midY)
-                            let proposedCenter = CGPoint(
-                                x: baseCenter.x + value.translation.width,
-                                y: baseCenter.y + value.translation.height
-                            )
-                            let snapped = snapPeerBlock(
-                                proposedCenter: proposedCenter,
-                                anchorRect: rects.anchor,
-                                peerSize: CGSize(width: peerW, height: peerH),
-                                scale: scale
-                            )
-                            dragEdge = snapped.edge
-                            dragOffsetMm = snapped.offsetMm
-                        }
-                        .onEnded { _ in
-                            let finalEdge = dragEdge ?? edgeOnAnchor
-                            let finalOffset = dragOffsetMm ?? offsetMm
-                            isDragging = false
-                            dragStartPeerCenter = nil
-                            dragEdge = nil
-                            dragOffsetMm = nil
-                            onCommit(finalEdge, finalOffset)
-                        }
-                )
-
-                // 物理重叠接缝高亮导轨（Jade #1A9E6F，≤ 2% 面积唯一积极信号色）
-                if let seam = seamSegment {
-                    Path { path in
-                        path.move(to: seam.start)
-                        path.addLine(to: seam.end)
-                    }
-                    .stroke(p.jade.opacity(0.24), style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                    .allowsHitTesting(false)
-
-                    Path { path in
-                        path.move(to: seam.start)
-                        path.addLine(to: seam.end)
-                    }
-                    .stroke(p.jade, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                    .allowsHitTesting(false)
-                }
-            }
-            .coordinateSpace(name: "peerLayoutCanvas")
-        }
-        .frame(height: 244)
-    }
-
-    private func displayBlockView(
-        p: DS.Palette,
-        hostLabel: String,
-        display: PeerDisplayDescriptor,
-        isPeer: Bool,
-        isDragging: Bool
-    ) -> some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(isPeer ? (isDragging ? p.inkCapsuleFill : p.surface) : p.surface)
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isPeer
-                            ? (isDragging ? p.ink : p.ink.opacity(0.55))
-                            : p.hairline,
-                        lineWidth: isPeer ? (isDragging ? 1.5 : 1.0) : 0.75
+                    DisplaySilhouetteTile(
+                        display: disp,
+                        screenSize: screenRect.size,
+                        isDragging: isDragging,
+                        palette: p,
+                        isDark: colorScheme == .dark
                     )
-            }
-            .shadow(color: p.cardShadow.opacity(isDragging ? 1.6 : 0.7), radius: isDragging ? 10 : 4, x: 0, y: 2)
-            .overlay {
-                VStack(spacing: 3) {
-                    Text(hostLabel)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isDragging ? p.inkCapsuleText : p.ink)
-                        .lineLimit(1)
-                    Text(display.name)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isDragging ? p.inkCapsuleText.opacity(0.82) : p.titanium)
-                        .lineLimit(1)
-                    Text("\(Int(display.orientedWidthMm.rounded()))×\(Int(display.orientedHeightMm.rounded()))mm")
-                        .font(.system(size: 9.5).monospacedDigit())
-                        .foregroundStyle(isDragging ? p.inkCapsuleText.opacity(0.75) : p.titanium2)
-                        .lineLimit(1)
-                    if isPeer {
-                        Text(isDragging ? "释放以同步" : "可拖动对齐")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(isDragging ? p.inkCapsuleText.opacity(0.75) : p.titanium2)
-                            .lineLimit(1)
-                    }
+                    .frame(width: totalFrameW, height: totalFrameH, alignment: .top)
+                    .position(
+                        x: screenRect.midX,
+                        y: screenRect.minY + totalFrameH / 2.0
+                    )
+                    .zIndex(isDragging ? 10 : 1)
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("unifiedArrangeCanvas"))
+                            .onChanged { value in
+                                if draggingId != disp.id {
+                                    draggingId = disp.id
+                                    dragStartOriginMm = CGPoint(x: disp.xMm, y: disp.yMm)
+                                    frozenLayoutScale = transform.scale
+                                    frozenWorldOrigin = transform.offset
+                                }
+                                let startMm = dragStartOriginMm ?? CGPoint(x: disp.xMm, y: disp.yMm)
+                                let safeScale = max(Double(activeScale), 0.01)
+                                let rawXMm = Double(startMm.x) + Double(value.translation.width) / safeScale
+                                let rawYMm = Double(startMm.y) + Double(value.translation.height) / safeScale
+                                let snapped = snapDisplay(
+                                    moving: disp,
+                                    proposedXMm: rawXMm,
+                                    proposedYMm: rawYMm,
+                                    others: displays.filter { $0.id != disp.id },
+                                    snapThresholdMm: 10.0 / safeScale
+                                )
+                                var next = displays
+                                if let idx = next.firstIndex(where: { $0.id == disp.id }) {
+                                    next[idx].xMm = PeerLayoutEngine.round1(snapped.x)
+                                    next[idx].yMm = PeerLayoutEngine.round1(snapped.y)
+                                    onUpdateDraft(next)
+                                }
+                            }
+                            .onEnded { _ in
+                                if let idx = displays.firstIndex(where: { $0.id == disp.id }) {
+                                    let others = displays.filter { $0.id != disp.id }
+                                    let resolved = resolveFinalNonOverlap(
+                                        moving: displays[idx],
+                                        others: others
+                                    )
+                                    var next = displays
+                                    next[idx] = resolved
+                                    onUpdateDraft(next)
+                                }
+                                draggingId = nil
+                                dragStartOriginMm = nil
+                                frozenLayoutScale = nil
+                                frozenWorldOrigin = nil
+                            }
+                    )
                 }
-                .padding(6)
+
+                // 跨 OS 接触接缝高亮（2pt Jade #1A9E6F）
+                ForEach(Array(crossHostSeams.enumerated()), id: \.offset) { _, seg in
+                    Path { path in
+                        path.move(to: seg.start)
+                        path.addLine(to: seg.end)
+                    }
+                    .stroke(p.jade.opacity(0.24), style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .allowsHitTesting(false)
+
+                    Path { path in
+                        path.move(to: seg.start)
+                        path.addLine(to: seg.end)
+                    }
+                    .stroke(p.jade, style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    .allowsHitTesting(false)
+                }
             }
-    }
-
-    private func computeMmToPointScale(canvasSize: CGSize) -> CGFloat {
-        let totalHorizontalMm = max(100.0, anchorDisplay.orientedWidthMm + peerDisplay.orientedWidthMm)
-        let totalVerticalMm = max(100.0, anchorDisplay.orientedHeightMm + peerDisplay.orientedHeightMm)
-        let maxW = max(120.0, Double(canvasSize.width) - 56.0)
-        let maxH = max(120.0, Double(canvasSize.height) - 44.0)
-        // 为上下/左右两种排布都预留足够空间，同时限制单屏不会过大
-        let scaleForHorizontal = min(maxW / totalHorizontalMm, maxH / max(anchorDisplay.orientedHeightMm, peerDisplay.orientedHeightMm))
-        let scaleForVertical = min(maxW / max(anchorDisplay.orientedWidthMm, peerDisplay.orientedWidthMm), maxH / totalVerticalMm)
-        return CGFloat(min(scaleForHorizontal, scaleForVertical) * 0.92)
-    }
-
-    private func computeDisplayRects(
-        canvasSize: CGSize,
-        anchorSize: CGSize,
-        peerSize: CGSize,
-        edge: PeerScreenEdge,
-        offsetMm: Double,
-        scale: CGFloat
-    ) -> (anchor: CGRect, peer: CGRect) {
-        let offsetPt = CGFloat(offsetMm) * scale
-        let rawAnchor = CGRect(origin: .zero, size: anchorSize)
-        let rawPeer: CGRect
-        switch edge {
-        case .right:
-            rawPeer = CGRect(x: rawAnchor.maxX, y: rawAnchor.minY + offsetPt, width: peerSize.width, height: peerSize.height)
-        case .left:
-            rawPeer = CGRect(x: rawAnchor.minX - peerSize.width, y: rawAnchor.minY + offsetPt, width: peerSize.width, height: peerSize.height)
-        case .bottom:
-            rawPeer = CGRect(x: rawAnchor.minX + offsetPt, y: rawAnchor.maxY, width: peerSize.width, height: peerSize.height)
-        case .top:
-            rawPeer = CGRect(x: rawAnchor.minX + offsetPt, y: rawAnchor.minY - peerSize.height, width: peerSize.width, height: peerSize.height)
+            .coordinateSpace(name: "unifiedArrangeCanvas")
         }
+        .frame(height: 268)
+    }
 
-        let union = rawAnchor.union(rawPeer)
-        let dx = (canvasSize.width - union.width) / 2.0 - union.minX
-        let dy = (canvasSize.height - union.height) / 2.0 - union.minY
-        return (
-            anchor: rawAnchor.offsetBy(dx: dx, dy: dy),
-            peer: rawPeer.offsetBy(dx: dx, dy: dy)
+    private func computeTransform(canvasSize: CGSize) -> (scale: CGFloat, offset: CGPoint) {
+        guard let box = PeerLayoutEngine.boundingBoxMm(of: displays) else {
+            return (0.15, CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2))
+        }
+        let padX: CGFloat = 46
+        let padY: CGFloat = 38
+        let availW = max(120, canvasSize.width - padX * 2)
+        let availH = max(100, canvasSize.height - padY * 2)
+        let fitScale = min(availW / max(box.width, 100), availH / max(box.height, 100))
+        let clampedScale = min(max(fitScale, 0.05), 0.28)
+        let scaledW = box.width * clampedScale
+        let scaledH = box.height * clampedScale
+        let offsetX = (canvasSize.width - scaledW) / 2.0 - box.minX * clampedScale
+        let offsetY = (canvasSize.height - scaledH) / 2.0 - box.minY * clampedScale - 3.0
+        return (clampedScale, CGPoint(x: offsetX, y: offsetY))
+    }
+
+    private func rectInCanvas(for disp: UnifiedDisplayPlacement, scale: CGFloat, offset: CGPoint) -> CGRect {
+        CGRect(
+            x: CGFloat(disp.xMm) * scale + offset.x,
+            y: CGFloat(disp.yMm) * scale + offset.y,
+            width: max(28, CGFloat(disp.widthMm) * scale),
+            height: max(22, CGFloat(disp.heightMm) * scale)
         )
     }
 
-    private func snapPeerBlock(
-        proposedCenter: CGPoint,
-        anchorRect: CGRect,
-        peerSize: CGSize,
-        scale: CGFloat
-    ) -> (edge: PeerScreenEdge, offsetMm: Double) {
-        let dx = proposedCenter.x - anchorRect.midX
-        let dy = proposedCenter.y - anchorRect.midY
-        let normX = dx / max(anchorRect.width / 2.0 + peerSize.width / 2.0, 1.0)
-        let normY = dy / max(anchorRect.height / 2.0 + peerSize.height / 2.0, 1.0)
+    private func snapDisplay(
+        moving: UnifiedDisplayPlacement,
+        proposedXMm: Double,
+        proposedYMm: Double,
+        others: [UnifiedDisplayPlacement],
+        snapThresholdMm: Double
+    ) -> (x: Double, y: Double) {
+        var bestX = proposedXMm
+        var bestDx = snapThresholdMm
+        var bestY = proposedYMm
+        var bestDy = snapThresholdMm
 
-        let edge: PeerScreenEdge
-        if abs(normX) >= abs(normY) {
-            edge = dx >= 0 ? .right : .left
-        } else {
-            edge = dy >= 0 ? .bottom : .top
-        }
+        for other in others {
+            // 水平边缘吸附 + 对齐参考线（左右贴边、左/中/右对齐）
+            let xCandidates: [Double] = [
+                other.maxXMm,
+                other.xMm - moving.widthMm,
+                other.xMm,
+                other.maxXMm - moving.widthMm,
+                other.midXMm - moving.widthMm * 0.5,
+            ]
+            for cx in xCandidates {
+                let d = abs(proposedXMm - cx)
+                if d < bestDx {
+                    bestDx = d
+                    bestX = cx
+                }
+            }
 
-        let safeScale = max(Double(scale), 0.01)
-        let minOverlapMm = 30.0
-        if edge.isVerticalBoundary {
-            let proposedTop = proposedCenter.y - peerSize.height / 2.0
-            let rawOffsetMm = Double(proposedTop - anchorRect.minY) / safeScale
-            let minOff = -(peerDisplay.orientedHeightMm - min(minOverlapMm, peerDisplay.orientedHeightMm * 0.5))
-            let maxOff = anchorDisplay.orientedHeightMm - min(minOverlapMm, anchorDisplay.orientedHeightMm * 0.5)
-            return (edge, PeerLayoutEngine.clamp(rawOffsetMm, min: minOff, max: maxOff))
-        } else {
-            let proposedLeft = proposedCenter.x - peerSize.width / 2.0
-            let rawOffsetMm = Double(proposedLeft - anchorRect.minX) / safeScale
-            let minOff = -(peerDisplay.orientedWidthMm - min(minOverlapMm, peerDisplay.orientedWidthMm * 0.5))
-            let maxOff = anchorDisplay.orientedWidthMm - min(minOverlapMm, anchorDisplay.orientedWidthMm * 0.5)
-            return (edge, PeerLayoutEngine.clamp(rawOffsetMm, min: minOff, max: maxOff))
+            // 垂直边缘吸附 + 对齐参考线（上下贴边、顶/中/底对齐）
+            let yCandidates: [Double] = [
+                other.maxYMm,
+                other.yMm - moving.heightMm,
+                other.yMm,
+                other.maxYMm - moving.heightMm,
+                other.midYMm - moving.heightMm * 0.5,
+            ]
+            for cy in yCandidates {
+                let d = abs(proposedYMm - cy)
+                if d < bestDy {
+                    bestDy = d
+                    bestY = cy
+                }
+            }
         }
+        return (bestX, bestY)
     }
 
-    private func computeSeamLinePoints(
-        anchorRect: CGRect,
-        peerRect: CGRect,
-        edge: PeerScreenEdge
-    ) -> (start: CGPoint, end: CGPoint)? {
-        switch edge {
-        case .right:
-            let y0 = max(anchorRect.minY, peerRect.minY)
-            let y1 = min(anchorRect.maxY, peerRect.maxY)
-            guard y1 - y0 > 2 else { return nil }
-            return (CGPoint(x: anchorRect.maxX, y: y0), CGPoint(x: anchorRect.maxX, y: y1))
-        case .left:
-            let y0 = max(anchorRect.minY, peerRect.minY)
-            let y1 = min(anchorRect.maxY, peerRect.maxY)
-            guard y1 - y0 > 2 else { return nil }
-            return (CGPoint(x: anchorRect.minX, y: y0), CGPoint(x: anchorRect.minX, y: y1))
-        case .bottom:
-            let x0 = max(anchorRect.minX, peerRect.minX)
-            let x1 = min(anchorRect.maxX, peerRect.maxX)
-            guard x1 - x0 > 2 else { return nil }
-            return (CGPoint(x: x0, y: anchorRect.maxY), CGPoint(x: x1, y: anchorRect.maxY))
-        case .top:
-            let x0 = max(anchorRect.minX, peerRect.minX)
-            let x1 = min(anchorRect.maxX, peerRect.maxX)
-            guard x1 - x0 > 2 else { return nil }
-            return (CGPoint(x: x0, y: anchorRect.minY), CGPoint(x: x1, y: anchorRect.minY))
+    private func resolveFinalNonOverlap(
+        moving: UnifiedDisplayPlacement,
+        others: [UnifiedDisplayPlacement]
+    ) -> UnifiedDisplayPlacement {
+        let pushed = PeerLayoutEngine.pushOverlappingDisplaysOutward(moving: [moving], fixed: others)
+        return pushed.first ?? moving
+    }
+
+    private func computeCrossHostSeams(scale: CGFloat, offset: CGPoint) -> [(start: CGPoint, end: CGPoint)] {
+        var segments: [(start: CGPoint, end: CGPoint)] = []
+        let maxGapMm = 15.0
+        let minOverlapMm = 20.0
+
+        for i in 0..<displays.count {
+            for j in (i + 1)..<displays.count {
+                let a = displays[i]
+                let b = displays[j]
+                guard a.hostOs != b.hostOs else { continue }
+
+                let vStart = max(a.yMm, b.yMm)
+                let vEnd = min(a.maxYMm, b.maxYMm)
+                if vEnd - vStart >= minOverlapMm {
+                    if abs(b.xMm - a.maxXMm) <= maxGapMm {
+                        let xMm = (a.maxXMm + b.xMm) * 0.5
+                        segments.append((
+                            CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vStart) * scale + offset.y),
+                            CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vEnd) * scale + offset.y)
+                        ))
+                    } else if abs(a.xMm - b.maxXMm) <= maxGapMm {
+                        let xMm = (b.maxXMm + a.xMm) * 0.5
+                        segments.append((
+                            CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vStart) * scale + offset.y),
+                            CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vEnd) * scale + offset.y)
+                        ))
+                    }
+                }
+
+                let hStart = max(a.xMm, b.xMm)
+                let hEnd = min(a.maxXMm, b.maxXMm)
+                if hEnd - hStart >= minOverlapMm {
+                    if abs(b.yMm - a.maxYMm) <= maxGapMm {
+                        let yMm = (a.maxYMm + b.yMm) * 0.5
+                        segments.append((
+                            CGPoint(x: CGFloat(hStart) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y),
+                            CGPoint(x: CGFloat(hEnd) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y)
+                        ))
+                    } else if abs(a.yMm - b.maxYMm) <= maxGapMm {
+                        let yMm = (b.maxYMm + a.yMm) * 0.5
+                        segments.append((
+                            CGPoint(x: CGFloat(hStart) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y),
+                            CGPoint(x: CGFloat(hEnd) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y)
+                        ))
+                    }
+                }
+            }
+        }
+        return segments
+    }
+}
+
+/// 单个屏幕硬件轮廓块（内置屏 = 笔记本剪影 + 键盘底座；外接屏 = 显示器边框 + 支架颈 + 扁平底座；中心单色矢量 Apple / Windows Logo）
+private struct DisplaySilhouetteTile: View {
+    let display: UnifiedDisplayPlacement
+    let screenSize: CGSize
+    let isDragging: Bool
+    let palette: DS.Palette
+    let isDark: Bool
+
+    var body: some View {
+        let logoTint: Color = {
+            if isDragging {
+                return palette.inkCapsuleText.opacity(0.92)
+            }
+            return isDark
+                ? Color(hex: 0xF5F5F7).opacity(0.88)
+                : Color(hex: 0x111114).opacity(0.84)
+        }()
+        let bezelColor = isDragging ? palette.ink : palette.ink.opacity(isDark ? 0.52 : 0.42)
+        let standColor = isDragging ? palette.ink.opacity(0.85) : palette.titanium.opacity(0.75)
+
+        VStack(spacing: 0) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isDragging ? palette.inkCapsuleFill : palette.surface)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(bezelColor, lineWidth: 1.5)
+                    }
+                    .shadow(
+                        color: palette.cardShadow.opacity(isDragging ? 1.8 : 0.7),
+                        radius: isDragging ? 10 : 3,
+                        x: 0,
+                        y: isDragging ? 4 : 1.5
+                    )
+
+                VStack(spacing: 3) {
+                    let logoSide = min(22.0, min(screenSize.width, screenSize.height) * 0.42)
+                    if display.hostOs.lowercased() == "windows" {
+                        WindowsVectorLogoShape(gapPt: max(1.4, logoSide * 0.1))
+                            .fill(logoTint)
+                            .frame(width: logoSide, height: logoSide)
+                    } else {
+                        AppleVectorLogoShape()
+                            .fill(logoTint)
+                            .frame(width: logoSide * (20.0 / 24.0), height: logoSide)
+                    }
+
+                    if screenSize.height >= 58 {
+                        Text(display.name)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.78) : palette.titanium)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 6)
+                    }
+                }
+            }
+            .frame(width: screenSize.width, height: screenSize.height)
+
+            // 硬件形态底座：内置屏 -> 笔记本键盘唇；外接屏 -> 显示器支架颈 + 底座
+            if display.isBuiltin {
+                LaptopBaseLipShape()
+                    .fill(standColor)
+                    .frame(width: screenSize.width * 1.14, height: 4.5)
+                    .padding(.top, 1.0)
+            } else {
+                Rectangle()
+                    .fill(standColor)
+                    .frame(width: 7, height: 5)
+                Capsule()
+                    .fill(standColor)
+                    .frame(width: min(max(screenSize.width * 0.36, 18), 34), height: 3)
+            }
         }
     }
 }
 
-// MARK: - 4. 跨屏键鼠共享 (Soft KVM) 设置卡片与自定义快捷键录制器
+/// 笔记本底座键盘唇（平顶圆底，兼容 macOS 13+）
+private struct LaptopBaseLipShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let r = min(3.5, min(rect.height, rect.width / 2.0))
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - r, y: rect.maxY),
+            control: CGPoint(x: rect.maxX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX, y: rect.maxY - r),
+            control: CGPoint(x: rect.minX, y: rect.maxY)
+        )
+        path.closeSubpath()
+        return path
+    }
+}
 
-struct SoftKvmSettingsSection: View {
+// MARK: - 3. 极简 Apple 风格控制行卡片（跨屏键鼠 + 剪贴板与文件共享，零冗长段落说明）
+
+private struct SynergyControlsCard: View {
     @ObservedObject var softKvm: SoftKvmController
+    @ObservedObject var clipboardSync: ClipboardSyncController
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -1009,210 +852,122 @@ struct SoftKvmSettingsSection: View {
     }
 
     private static let presetOptions: [(preset: HoldToCrossTriggerPreset, label: String)] = [
-        (.controlOption, "⌃ + ⌥ (Control + Option)"),
-        (.rightOption, "右侧 ⌥ Option"),
+        (.controlOption, "⌃ + ⌥"),
+        (.rightOption, "右侧 ⌥"),
         (.controlCommand, "⌃ + ⌘"),
-        (.mouseSide4, "鼠标侧键 4"),
-        (.mouseSide5, "鼠标侧键 5"),
+        (.mouseSide4, "侧键 4"),
+        (.mouseSide5, "侧键 5"),
     ]
 
     var body: some View {
         let p = palette
-        VStack(alignment: .leading, spacing: 8) {
-            AirSectionHeader(
-                title: "跨屏键鼠共享",
-                subtitle: "Soft KVM · 按住解锁跨屏",
-                size: 16
-            )
-            .padding(.horizontal, 4)
+        let clipEnabledBinding = Binding<Bool>(
+            get: { clipboardSync.isEnabled },
+            set: { clipboardSync.isEnabled = $0 }
+        )
 
-            AirCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    // 1. 总开关
-                    HStack(alignment: .center, spacing: 12) {
-                        AirIconWell(systemImage: "keyboard", size: 34, iconSize: 15, radius: 10)
+        AirCard {
+            VStack(alignment: .leading, spacing: 0) {
+                // Row 1: 跨屏键鼠
+                controlRow(p, icon: "keyboard", title: "跨屏键鼠") {
+                    InkToggle(isOn: $softKvm.isEnabled, useJadeWhenOn: true)
+                }
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("启用一套键鼠跨屏操作")
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(p.ink)
-                            Text("按住跨屏快捷键时屏幕边缘浮现门户光环与 2pt 翡翠接缝，滑过即可无缝操控对端。")
-                                .font(.system(size: 12))
+                if softKvm.isEnabled && !softKvm.isAccessibilityTrusted {
+                    rowDivider(p)
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(p.ember)
+                        Text("需要「设备控制和数据访问」权限")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(p.ink)
+                        Spacer(minLength: 8)
+                        Button("前往授权") {
+                            softKvm.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
+                    }
+                    .padding(.vertical, 10)
+                }
+
+                rowDivider(p)
+
+                // Row 2: 穿越快捷键
+                controlRow(p, icon: "command", title: "穿越快捷键") {
+                    HStack(spacing: 6) {
+                        Menu {
+                            ForEach(Self.presetOptions, id: \.preset) { item in
+                                Button(item.label) {
+                                    stopCustomRecording()
+                                    softKvm.triggerConfig = HoldToCrossTriggerConfig(preset: item.preset)
+                                }
+                            }
+                            Divider()
+                            Button("自定义…") {
+                                startCustomRecording()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(isRecordingCustom ? "请按键 (Esc 取消)" : softKvm.triggerConfig.displayLabel)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(isRecordingCustom ? p.jade : p.ink)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(p.titanium)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(isRecordingCustom ? p.jadeWash : p.tile, in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(
+                                    isRecordingCustom ? p.jade.opacity(0.6) : p.hairline,
+                                    lineWidth: 0.75
+                                )
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+
+                rowDivider(p)
+
+                // Row 3: 修饰键互换 (⌘ ↔ Ctrl)
+                controlRow(p, icon: "arrow.left.arrow.right", title: "修饰键互换 (⌘ ↔ Ctrl)") {
+                    InkToggle(isOn: $softKvm.swapCmdCtrl, useJadeWhenOn: true)
+                }
+
+                rowDivider(p)
+
+                // Row 4: 剪贴板与文件共享
+                controlRow(p, icon: "doc.on.clipboard", title: "剪贴板与文件共享") {
+                    InkToggle(isOn: clipEnabledBinding, useJadeWhenOn: true)
+                }
+
+                rowDivider(p)
+
+                // Row 5: 接收文件夹
+                controlRow(p, icon: "folder", title: "接收文件夹") {
+                    let folderName = URL(fileURLWithPath: clipboardSync.defaultPasteDirectoryPath).lastPathComponent
+                    HStack(spacing: 6) {
+                        Button(folderName.isEmpty ? "下载" : folderName) {
+                            clipboardSync.chooseDefaultPasteDirectory()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Button {
+                            clipboardSync.openDefaultPasteDirectory()
+                        } label: {
+                            Image(systemName: "arrow.up.forward.square")
+                                .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(p.titanium)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: 28, height: 28)
+                                .background(p.tile, in: Circle())
                         }
-
-                        Spacer(minLength: 10)
-
-                        InkToggle(isOn: $softKvm.isEnabled, useJadeWhenOn: true)
+                        .buttonStyle(.plain)
+                        .help("在访达中打开")
                     }
-
-                    // 辅助功能权限状态提示（复用已有辅助功能权限，不新增任何 TCC 弹窗）
-                    if softKvm.isEnabled && !softKvm.isAccessibilityTrusted {
-                        AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
-                            HStack(alignment: .center, spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(p.ember)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("需要授予「辅助功能 / 设备控制和数据访问」权限")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(p.ink)
-                                    Text("复用键盘音量/亮度键同一系统权限，授权后跨屏键鼠将自动激活。")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(p.titanium)
-                                }
-                                Spacer(minLength: 8)
-                                Button("前往授权") {
-                                    softKvm.requestAccessibilityPermission()
-                                }
-                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
-                            }
-                        }
-                    }
-
-                    Rectangle()
-                        .fill(p.hairline)
-                        .frame(height: 0.5)
-
-                    // 2. 按住解锁跨屏快捷键选择器（预设胶囊 + 自定义录制）
-                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .center, spacing: 8) {
-                                Text("按住解锁跨屏快捷键")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(p.ink)
-                                Spacer()
-                                Text("当前：\(softKvm.triggerConfig.displayLabel)")
-                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(p.titanium)
-                            }
-
-                            // 预设胶囊行
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 112), spacing: 6)],
-                                alignment: .leading,
-                                spacing: 6
-                            ) {
-                                ForEach(Self.presetOptions, id: \.preset) { item in
-                                    let selected = !isRecordingCustom && softKvm.triggerConfig.preset == item.preset
-                                    Button {
-                                        stopCustomRecording()
-                                        softKvm.triggerConfig = HoldToCrossTriggerConfig(preset: item.preset)
-                                    } label: {
-                                        Text(item.label)
-                                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                            .foregroundStyle(selected ? p.inkCapsuleText : p.ink)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.85)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(selected ? p.inkCapsuleFill : p.surface, in: Capsule())
-                                            .overlay {
-                                                if !selected {
-                                                    Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
-                                                }
-                                            }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-
-                                // 自定义快捷键录制按钮
-                                let isCustomSelected = softKvm.triggerConfig.preset == .custom
-                                Button {
-                                    if isRecordingCustom {
-                                        stopCustomRecording()
-                                    } else {
-                                        startCustomRecording()
-                                    }
-                                } label: {
-                                    let title: String = {
-                                        if isRecordingCustom {
-                                            return "请按组合键 (Esc 取消)"
-                                        }
-                                        if isCustomSelected {
-                                            return "自定义：\(softKvm.triggerConfig.displayLabel)"
-                                        }
-                                        return "录制自定义…"
-                                    }()
-                                    Text(title)
-                                        .font(.system(size: 11.5, weight: (isRecordingCustom || isCustomSelected) ? .semibold : .medium))
-                                        .foregroundStyle(
-                                            isRecordingCustom
-                                                ? p.jade
-                                                : (isCustomSelected ? p.inkCapsuleText : p.titanium)
-                                        )
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            isRecordingCustom
-                                                ? p.jadeWash
-                                                : (isCustomSelected ? p.inkCapsuleFill : p.surface),
-                                            in: Capsule()
-                                        )
-                                        .overlay {
-                                            Capsule().strokeBorder(
-                                                isRecordingCustom ? p.jade.opacity(0.65) : p.hairline,
-                                                lineWidth: isRecordingCustom ? 1.0 : 0.5
-                                            )
-                                        }
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            if isRecordingCustom {
-                                Text("按下任意修饰键组合（如 ⌃ + ⇧）松手确认，或按修饰键 + 主键立即保存，按 Esc 取消。")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-
-                    // 3. 互换 Command 与 Ctrl 开关（默认开启）
-                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
-                        HStack(alignment: .center, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Mac 控 Windows 时互换 ⌘ Command 与 Ctrl")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(p.ink)
-                                Text("操控对端 Windows 时沿用 ⌘C / ⌘V / ⌘W 等习惯手势，松手后不残留修饰键。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 10)
-                            InkToggle(isOn: $softKvm.swapCmdCtrl, useJadeWhenOn: true)
-                        }
-                    }
-
-                    // 4. 切源时自动跟随移交键鼠焦点（默认关闭，可选）
-                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
-                        HStack(alignment: .center, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("切源时自动跟随移交键鼠焦点")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(p.ink)
-                                Text("主动将显示器信号源切往对端主机时，自动将键鼠焦点移交至该屏幕。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(p.titanium)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 10)
-                            InkToggle(isOn: $softKvm.switchFocusFollow, useJadeWhenOn: true)
-                        }
-                    }
-
-                    // 5. 极简单色底注
-                    Text("未按住跨屏键时屏幕边缘默认锁死防误触 · 连按 3 次 Esc 随时强制收回本机键鼠")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(p.titanium)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 2)
                 }
             }
         }
@@ -1221,7 +976,29 @@ struct SoftKvmSettingsSection: View {
         }
     }
 
-    // MARK: - 自定义跨屏快捷键录制（支持纯修饰键组合或修饰键+主键）
+    private func controlRow<Trailing: View>(
+        _ p: DS.Palette,
+        icon: String,
+        title: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            AirIconWell(systemImage: icon, size: 30, iconSize: 13.5, radius: 9)
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(p.ink)
+            Spacer(minLength: 10)
+            trailing()
+        }
+        .padding(.vertical, 9)
+    }
+
+    private func rowDivider(_ p: DS.Palette) -> some View {
+        Rectangle()
+            .fill(p.hairline)
+            .frame(height: 0.5)
+            .padding(.leading, 42)
+    }
 
     private func startCustomRecording() {
         stopCustomRecording()
@@ -1250,10 +1027,8 @@ struct SoftKvmSettingsSection: View {
                 let cgFlags = Self.cgModifierFlags(from: event.modifierFlags)
                 let currentRaw = cgFlags.rawValue
                 if currentRaw != 0 {
-                    // 记录按下过程中的并集修饰键（如 ⌃ + ⇧）
                     recordedModifiersRaw |= currentRaw
                 } else if recordedModifiersRaw != 0 {
-                    // 修饰键全部松开，保存为纯修饰键按住触发组合
                     softKvm.triggerConfig = HoldToCrossTriggerConfig(
                         preset: .custom,
                         customModifierFlagsRaw: recordedModifiersRaw,

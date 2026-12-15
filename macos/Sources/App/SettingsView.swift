@@ -290,11 +290,12 @@ struct SettingsView: View {
                 } else if activePane == .synergy {
                     GlassCircleButton(
                         systemImage: "arrow.clockwise",
-                        label: "刷新附近双机协同设备",
-                        size: 36
+                        label: "扫描附近设备",
+                        size: 36,
+                        isActive: state.peerLink.isScanning
                     ) {
                         state.refreshSystemDisplays()
-                        state.peerLink.broadcastBeaconNow()
+                        state.peerLink.scanNow()
                     }
                 } else {
                     GlassCircleButton(

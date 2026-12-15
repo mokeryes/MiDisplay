@@ -285,7 +285,8 @@ func runSoftKvmTests() {
         // Hold trigger -> armedLocal with Option 1 overlay seam
         let armEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 1200, y: 720), context: macCtx, nowMs: 1050)
         try kvmExpectEqual(macSM.state, .armedLocal)
-        guard case .updateOverlay(.armedLocal(let seam, _)) = armEffects.first else {
+        guard case .updateOverlay(.armedLocal(let seams, _)) = armEffects.first,
+              let seam = seams.first else {
             throw SoftKvmTestError(description: "expected armedLocal overlay")
         }
         try kvmExpectNear(seam.overlapLengthMm, 336.0, tolerance: 0.5)
@@ -585,6 +586,61 @@ func runSoftKvmTests() {
         try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), false)
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
         try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), customCfg)
+    }
+
+    // 10. Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution across built-in & external displays
+    test("多屏 UnifiedWorkspaceLayout Soft KVM 全屏跨机接缝解析（内置屏 + 外接屏双接缝穿越）") {
+        // Mac Builtin (-302, 140, 302x196) + Mac External (0, 0, 597x336)
+        // Win Portrait (597, -130.5, 336x597) touches Mac External right edge
+        // Win Laptop (-302, 336, 302x196) touches Mac Builtin bottom edge
+        let macBuiltin = makeDisplay(key: "mac-builtin", name: "Built-in", boundsX: -1512, boundsY: 458, boundsW: 1512, boundsH: 982, widthMm: 302, heightMm: 196)
+        let macExt = makeDisplay(key: "mac-ext", name: "DELL 27\"", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winPortrait = makeDisplay(key: "win-portrait", name: "Xiaomi 27", boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597)
+        let winLaptop = makeDisplay(key: "win-laptop", name: "Win Laptop", boundsX: -1920, boundsY: 0, boundsW: 1920, boundsH: 1080, widthMm: 302, heightMm: 196)
+
+        let macTopo = PeerHostTopology(hostId: "MAC-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2, displays: [macBuiltin, macExt])
+        let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Windows PC", os: "windows", activeDisplayCount: 2, displays: [winPortrait, winLaptop])
+
+        let unified = UnifiedWorkspaceLayout(
+            updatedAtMs: 5000,
+            updatedByHostId: "MAC-1",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin", name: "Built-in", isBuiltin: true, isPrimary: false, widthMm: 302, heightMm: 196, logicalW: 1512, logicalH: 982, xMm: -302, yMm: 140),
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext", name: "DELL 27\"", isBuiltin: false, isPrimary: true, widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 0, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "WIN-1", hostOs: "windows", hostName: "Windows PC", displayKey: "win-portrait", name: "Xiaomi 27", isBuiltin: false, isPrimary: true, rotationDegrees: 90, widthMm: 336, heightMm: 597, logicalW: 1440, logicalH: 2560, xMm: 597, yMm: -130.5),
+                UnifiedDisplayPlacement(hostId: "WIN-1", hostOs: "windows", hostName: "Windows PC", displayKey: "win-laptop", name: "Win Laptop", isBuiltin: true, isPrimary: false, widthMm: 302, heightMm: 196, logicalW: 1920, logicalH: 1080, xMm: -302, yMm: 336),
+            ]
+        )
+
+        let ctx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "MAC-1",
+            peerHostName: "Windows PC",
+            localTopology: macTopo,
+            peerTopology: winTopo,
+            unifiedLayout: unified
+        )
+
+        let seams = SoftKvmStateMachine.resolveActiveSeams(context: ctx)
+        try kvmExpectEqual(seams.count, 2, "must resolve both Mac External->Win Portrait and Mac Builtin->Win Laptop seams")
+
+        // 从 Mac 内置屏底边中点穿越 -> 精准落到 Win Laptop 顶边中点!
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -756, y: 1439.5), context: ctx, nowMs: 100)
+        let crossEffects = sm.handleLocalCursorMove(
+            to: CGPoint(x: -756, y: 1439.5),
+            delta: CGVector(dx: 0, dy: 5),
+            context: ctx,
+            nowMs: 120
+        )
+        var sentEnter: KvmCrossEnterPayload?
+        for e in crossEffects {
+            if case .sendCrossEnter(let p) = e { sentEnter = p }
+        }
+        try kvmExpectEqual(sentEnter?.targetDisplayKey, "win-laptop")
+        try kvmExpectNear(sentEnter?.entryX ?? 0, -960.0, tolerance: 2.0, "centered X on win-laptop")
+        try kvmExpectNear(sentEnter?.entryY ?? 0, 2.0, tolerance: 0.5, "2pt inside top edge of win-laptop")
     }
 
     if failed > 0 {

@@ -75,7 +75,7 @@ enum PeerSocketHelpers {
             Darwin.close(fd)
             throw PeerSocketError.bindFailed(port, err)
         }
-        guard Darwin.listen(fd, 8) == 0 else {
+        guard Darwin.listen(fd, 16) == 0 else {
             let err = errno
             Darwin.close(fd)
             throw PeerSocketError.listenFailed(err)
@@ -134,7 +134,7 @@ enum PeerSocketHelpers {
                 throw PeerSocketError.connectFailed(ip, port, err)
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let pollRc = Darwin.poll(&pfd, 1, Int32(max(100, timeoutMs)))
+            let pollRc = Darwin.poll(&pfd, 1, Int32(max(50, timeoutMs)))
             if pollRc == 0 {
                 Darwin.close(fd)
                 throw PeerSocketError.connectTimedOut(ip, port)
@@ -152,7 +152,6 @@ enum PeerSocketHelpers {
             }
         }
 
-        // 恢复阻塞模式用于简化精确同步握手与发送（读循环仍配合 poll 超时）
         _ = Darwin.fcntl(fd, F_SETFL, origFlags)
         return fd
     }
@@ -176,13 +175,13 @@ enum PeerSocketHelpers {
         }
     }
 
-    /// 同步读取单帧 `"MDH1"` 握手 JSON（带超时），支持粘包残留移交。
+    /// 同步读取单帧 `"MDH2"` 握手 JSON（带超时），支持粘包残留移交。
     static func readHandshakeFrame(
         fd: Int32,
         decoder: inout PeerHandshakeFrameDecoder,
         timeoutMs: Int = 5000
     ) throws -> Data {
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(100, timeoutMs)) * 1_000_000
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(50, timeoutMs)) * 1_000_000
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let frames = try decoder.append(Data())
@@ -193,7 +192,7 @@ enum PeerSocketHelpers {
             guard nowNs < deadlineNs else {
                 throw PeerSocketError.ioFailed("handshake read timed out")
             }
-            let remainMs = Int32(min(500, max(1, (deadlineNs - nowNs) / 1_000_000)))
+            let remainMs = Int32(min(250, max(1, (deadlineNs - nowNs) / 1_000_000)))
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let prc = Darwin.poll(&pfd, 1, remainMs)
             if prc == 0 { continue }
@@ -218,7 +217,7 @@ enum PeerSocketHelpers {
     }
 }
 
-// MARK: - 2. 认证后的加密信道会话（Control / Bulk 复用）
+// MARK: - 2. 握手后 12B 明文二进制帧信道会话（Control / Bulk 复用，兼容 Wave 3 & Wave 4）
 
 final class PeerChannelSession {
     let channel: PeerChannelKind
@@ -226,10 +225,10 @@ final class PeerChannelSession {
     let peerRecord: TrustedPeerRecord
 
     private let fd: Int32
-    private let cipher: PeerFrameCipher
     private let initialTrailingBytes: Data
     private let sendLock = NSLock()
     private let stateLock = NSLock()
+    private var sendSeq: UInt32 = 1
     private var _isClosed = false
     private var _hasStartedReading = false
     private var readThread: Thread?
@@ -241,14 +240,13 @@ final class PeerChannelSession {
         channel: PeerChannelKind,
         remoteIP: String,
         fd: Int32,
-        handshakeResult: PeerHandshakeResult,
+        peerRecord: TrustedPeerRecord,
         initialTrailingBytes: Data = Data()
     ) {
         self.channel = channel
         self.remoteIP = remoteIP
-        self.peerRecord = handshakeResult.peerRecord
+        self.peerRecord = peerRecord
         self.fd = fd
-        self.cipher = handshakeResult.cipher
         self.initialTrailingBytes = initialTrailingBytes
     }
 
@@ -295,7 +293,15 @@ final class PeerChannelSession {
         sendLock.lock()
         defer { sendLock.unlock() }
         guard !isClosed else { return false }
-        guard let wire = try? cipher.seal(msgType: rawMsgType, flags: flags, streamId: streamId, payload: payload) else {
+        let seq = sendSeq
+        sendSeq = (sendSeq == UInt32.max) ? 1 : (sendSeq &+ 1)
+        guard let wire = try? PeerPlaintextFrameCodec.encode(
+            msgType: rawMsgType,
+            flags: flags,
+            streamId: streamId,
+            seqLow32: seq,
+            payload: payload
+        ) else {
             return false
         }
         let ok = PeerSocketHelpers.sendAll(fd: fd, data: wire)
@@ -343,16 +349,15 @@ final class PeerChannelSession {
     }
 
     private func runReadLoop(initialBytes: Data) {
-        var streamDecoder = PeerEncryptedFrameStreamDecoder()
+        var streamDecoder = PeerPlaintextFrameStreamDecoder()
         if !initialBytes.isEmpty {
             do {
                 let frames = try streamDecoder.append(initialBytes)
                 for frame in frames {
-                    let plaintext = try cipher.open(frame)
-                    onFrame?(frame.header, plaintext)
+                    onFrame?(frame.header, frame.payload)
                 }
             } catch {
-                close(notifyReason: "initial_decrypt_failed: \(error)")
+                close(notifyReason: "initial_frame_decode_failed: \(error)")
                 return
             }
         }
@@ -380,11 +385,10 @@ final class PeerChannelSession {
                 do {
                     let frames = try streamDecoder.append(Data(buffer[0..<n]))
                     for frame in frames {
-                        let plaintext = try cipher.open(frame)
-                        onFrame?(frame.header, plaintext)
+                        onFrame?(frame.header, frame.payload)
                     }
                 } catch {
-                    close(notifyReason: "frame_decrypt_failed: \(error)")
+                    close(notifyReason: "frame_decode_failed: \(error)")
                     return
                 }
             } else if n == 0 {
@@ -400,7 +404,35 @@ final class PeerChannelSession {
     }
 }
 
-// MARK: - 3. 双信道 Peer Link 引擎（Control 49528 + Bulk 49529 + 握手 + 心跳 + Wave 3/4 扩展钩子）
+// MARK: - 3. 入站首次连接审批请求与双信道 Peer Connection 引擎 v2
+
+struct PendingTrustRequest: Equatable, Identifiable, Sendable {
+    let id: String
+    let hostId: String
+    let hostName: String
+    let os: String
+    let ip: String
+    let receivedAtMs: Int64
+
+    init(
+        hostId: String,
+        hostName: String,
+        os: String,
+        ip: String,
+        receivedAtMs: Int64 = PeerLayoutEngine.currentEpochMs()
+    ) {
+        self.id = hostId
+        self.hostId = hostId
+        self.hostName = hostName
+        self.os = os.lowercased()
+        self.ip = ip
+        self.receivedAtMs = receivedAtMs
+    }
+
+    var osDisplayLabel: String {
+        os.lowercased() == "windows" ? "Windows" : "macOS"
+    }
+}
 
 enum PeerLinkStatus: Equatable, Sendable {
     case unpaired
@@ -410,13 +442,43 @@ enum PeerLinkStatus: Equatable, Sendable {
 }
 
 final class PeerConnectionEngine {
+    static let pendingTrustHoldTimeoutSeconds: TimeInterval = 30.0
+
+    private final class PendingTrustGate {
+        let request: PendingTrustRequest
+        let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var _decision: Bool?
+
+        init(request: PendingTrustRequest) {
+            self.request = request
+        }
+
+        var decision: Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            return _decision
+        }
+
+        func resolve(approved: Bool) {
+            lock.lock()
+            guard _decision == nil else {
+                lock.unlock()
+                return
+            }
+            _decision = approved
+            lock.unlock()
+            semaphore.signal()
+        }
+    }
+
     let identityStore: PeerIdentityStore
-    let pairingCodeManager: PeerPairingCodeManager
 
     private let localHostNameProvider: () -> String
     private let requestedCtrlPort: UInt16
     private let requestedBulkPort: UInt16
     private let bindAddress: String?
+    private let trustHoldTimeoutSeconds: TimeInterval
 
     private let stateLock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.midisplay.peer.connection", qos: .userInitiated, attributes: .concurrent)
@@ -434,7 +496,12 @@ final class PeerConnectionEngine {
     private var heartbeatTimer: DispatchSourceTimer?
     private let heartbeatQueue = DispatchQueue(label: "com.midisplay.peer.heartbeat", qos: .utility)
 
-    /// 供 Wave 2 / Wave 3 (剪贴板 & 文件流) / Wave 4 (软 KVM) 挂载的消息处理器，无需修改底层引擎
+    /// 正在主动发起的外拨记录（用于双方同时点“连接”时的双向互拨自动信任）
+    private var activeOutboundDialHostIds = Set<String>()
+    private var activeOutboundDialIPs = Set<String>()
+    private var activePendingGate: PendingTrustGate?
+
+    /// 供 Wave 2 / Wave 3 (剪贴板 & 文件流) / Wave 4 (软 KVM) 挂载的消息处理器，签名 100% 保持兼容
     private var controlHandlers: [UInt8: [(PeerFrameHeader, Data) -> Void]] = [:]
     private var bulkHandlers: [UInt8: [(PeerFrameHeader, Data) -> Void]] = [:]
 
@@ -443,22 +510,26 @@ final class PeerConnectionEngine {
     var onStatusChanged: ((PeerLinkStatus) -> Void)?
     var onPaired: ((TrustedPeerRecord) -> Void)?
     var onControlDisconnected: ((String, String?) -> Void)? // (remoteIp, reason)
-    var onBulkDisconnected: ((String, String?) -> Void)? // (remoteIp, reason)
+    var onBulkDisconnected: ((String, String?) -> Void)?    // (remoteIp, reason)
+    var onProbeReceived: ((PeerProbeHello, String) -> Void)? // (probe, remoteIp)
+    var onPendingTrustRequestChanged: ((PendingTrustRequest?) -> Void)?
+    var onPeerUnpaired: (() -> Void)?
+    var onClockSample: ((Int64, Int64, Int64, String) -> Void)? // (t1, t2, t3, peerHostId)
 
     init(
         identityStore: PeerIdentityStore,
-        pairingCodeManager: PeerPairingCodeManager = PeerPairingCodeManager(),
         localHostNameProvider: @escaping () -> String,
         controlPort: UInt16 = PeerWireConstants.controlPort,
         bulkPort: UInt16 = PeerWireConstants.bulkPort,
-        bindAddress: String? = nil
+        bindAddress: String? = nil,
+        trustHoldTimeoutSeconds: TimeInterval = PeerConnectionEngine.pendingTrustHoldTimeoutSeconds
     ) {
         self.identityStore = identityStore
-        self.pairingCodeManager = pairingCodeManager
         self.localHostNameProvider = localHostNameProvider
         self.requestedCtrlPort = controlPort
         self.requestedBulkPort = bulkPort
         self.bindAddress = bindAddress
+        self.trustHoldTimeoutSeconds = trustHoldTimeoutSeconds
     }
 
     deinit {
@@ -483,6 +554,12 @@ final class PeerConnectionEngine {
         return controlSession?.remoteIP
     }
 
+    var currentPendingTrustRequest: PendingTrustRequest? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activePendingGate?.request
+    }
+
     var currentStatus: PeerLinkStatus {
         stateLock.lock()
         let ctrl = controlSession
@@ -499,7 +576,7 @@ final class PeerConnectionEngine {
         return identityStore.pairedPeer == nil ? .unpaired : .disconnected
     }
 
-    // MARK: - 生命周期（监听 Control & Bulk 双端口）
+    // MARK: - 生命周期（监听 Control 49528 & Bulk 49529）
 
     func startListeners() throws {
         stateLock.lock()
@@ -541,7 +618,7 @@ final class PeerConnectionEngine {
         startHeartbeatTimer()
 
         AppLogger.shared.info(
-            "PeerConnectionEngine 监听就绪: control=:\(ctrl.boundPort) bulk=:\(bulk.boundPort)",
+            "PeerConnectionEngine v2 监听就绪: control=:\(ctrl.boundPort) bulk=:\(bulk.boundPort)",
             category: .peer
         )
     }
@@ -557,7 +634,11 @@ final class PeerConnectionEngine {
         let bulk = bulkSession
         controlSession = nil
         bulkSession = nil
+        let pending = activePendingGate
+        activePendingGate = nil
         stateLock.unlock()
+
+        pending?.resolve(approved: false)
 
         heartbeatQueue.sync {
             heartbeatTimer?.cancel()
@@ -589,7 +670,32 @@ final class PeerConnectionEngine {
         notifyStatusChanged()
     }
 
-    // MARK: - 扩展消息处理器注册（Wave 2 / 3 / 4）
+    /// 主动解除配对：若控制信道在线则先发送 `0x03 PeerUnpairNotify` 通知对端同步清除信任记录，再关闭双信道。
+    func sendUnpairNotifyAndDisconnect() {
+        _ = sendControlJSON(
+            msgType: .peerUnpairNotify,
+            value: PeerUnpairNotifyPacket(hostId: identityStore.hostId)
+        )
+        disconnectActiveSessions()
+    }
+
+    // MARK: - 入站首次连接审批操作（允许 / 拒绝）
+
+    func approvePendingTrustRequest() {
+        stateLock.lock()
+        let gate = activePendingGate
+        stateLock.unlock()
+        gate?.resolve(approved: true)
+    }
+
+    func rejectPendingTrustRequest() {
+        stateLock.lock()
+        let gate = activePendingGate
+        stateLock.unlock()
+        gate?.resolve(approved: false)
+    }
+
+    // MARK: - 扩展消息处理器注册（Wave 2 / 3 / 4，签名保持 100% 不变）
 
     func registerControlHandler(for msgType: PeerMessageType, handler: @escaping (PeerFrameHeader, Data) -> Void) {
         stateLock.lock()
@@ -603,7 +709,7 @@ final class PeerConnectionEngine {
         stateLock.unlock()
     }
 
-    // MARK: - 发送 API
+    // MARK: - 发送 API（签名保持 100% 不变）
 
     @discardableResult
     func sendControl(
@@ -661,80 +767,46 @@ final class PeerConnectionEngine {
         return session.sendJSON(msgType: msgType, flags: flags, streamId: streamId, value: value)
     }
 
-    // MARK: - 主动拨号握手（Pair / Resume）
+    // MARK: - 无码一键连接 / 自动重连（"MDH2" `client_hello` -> `server_hello`）
 
-    func connectPair(
+    func connect(
         ip: String,
         ctrlPort: UInt16 = PeerWireConstants.controlPort,
         bulkPort: UInt16 = PeerWireConstants.bulkPort,
-        sixDigitCode: String,
-        timeoutMs: Int = 4000,
-        completion: @escaping (Result<TrustedPeerRecord, Error>) -> Void
-    ) {
-        let cleanedCode = sixDigitCode.filter(\.isNumber)
-        guard cleanedCode.count == 6 else {
-            completion(.failure(PeerCryptoError.invalidPairingCode))
-            return
-        }
-        onStatusChanged?(.connecting(ip: ip))
-
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                let (session, result) = try self.performClientHandshake(
-                    ip: ip,
-                    port: ctrlPort,
-                    mode: .pair,
-                    channel: .control,
-                    pairingCode: cleanedCode,
-                    expectedPeerIdPubHex: nil,
-                    timeoutMs: timeoutMs
-                )
-                self.identityStore.savePairedPeer(result.peerRecord)
-                self.pairingCodeManager.invalidate()
-                self.installSession(session, remoteBulkPort: bulkPort)
-                self.onPaired?(result.peerRecord)
-                self.dialBulkChannelAsync(ip: ip, bulkPort: bulkPort, peerIdPubHex: result.peerRecord.peerIdPubHex)
-                completion(.success(result.peerRecord))
-            } catch {
-                self.notifyStatusChanged()
-                completion(.failure(error))
-            }
-        }
-    }
-
-    func connectResume(
-        ip: String,
-        ctrlPort: UInt16 = PeerWireConstants.controlPort,
-        bulkPort: UInt16 = PeerWireConstants.bulkPort,
-        timeoutMs: Int = 3500,
+        expectedHostId: String? = nil,
+        connectTimeoutMs: Int = 3000,
+        handshakeTimeoutMs: Int = 32_000,
         completion: ((Result<TrustedPeerRecord, Error>) -> Void)? = nil
     ) {
-        guard let trusted = identityStore.pairedPeer else {
-            completion?(.failure(PeerCryptoError.pairingClosedOrUnpaired))
-            return
-        }
         onStatusChanged?(.connecting(ip: ip))
 
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.markOutboundDial(hostId: expectedHostId, ip: ip, active: true)
+            defer {
+                self.markOutboundDial(hostId: expectedHostId, ip: ip, active: false)
+            }
+
             do {
-                let (session, result) = try self.performClientHandshake(
+                let (session, record) = try self.performClientHandshake(
                     ip: ip,
                     port: ctrlPort,
-                    mode: .resume,
                     channel: .control,
-                    pairingCode: nil,
-                    expectedPeerIdPubHex: trusted.peerIdPubHex,
-                    timeoutMs: timeoutMs
+                    connectTimeoutMs: connectTimeoutMs,
+                    handshakeTimeoutMs: handshakeTimeoutMs
                 )
-                // 更新对端最新主机名
-                if result.peerRecord.peerHostName != trusted.peerHostName {
-                    self.identityStore.savePairedPeer(result.peerRecord)
+                let wasAlreadyTrusted = (self.identityStore.pairedPeer?.peerHostId == record.peerHostId)
+                if !wasAlreadyTrusted
+                    || self.identityStore.pairedPeer?.peerHostName != record.peerHostName
+                    || self.identityStore.pairedPeer?.peerOs != record.peerOs {
+                    self.identityStore.savePairedPeer(record)
                 }
                 self.installSession(session, remoteBulkPort: bulkPort)
-                self.dialBulkChannelAsync(ip: ip, bulkPort: bulkPort, peerIdPubHex: trusted.peerIdPubHex)
-                completion?(.success(result.peerRecord))
+                if !wasAlreadyTrusted {
+                    self.onPaired?(record)
+                }
+                self.dialBulkChannelAsync(ip: ip, bulkPort: bulkPort)
+                completion?(.success(record))
             } catch {
                 self.notifyStatusChanged()
                 completion?(.failure(error))
@@ -742,7 +814,7 @@ final class PeerConnectionEngine {
         }
     }
 
-    private func dialBulkChannelAsync(ip: String, bulkPort: UInt16, peerIdPubHex: String) {
+    private func dialBulkChannelAsync(ip: String, bulkPort: UInt16) {
         guard bulkPort > 0 else { return }
         ioQueue.async { [weak self] in
             guard let self else { return }
@@ -750,11 +822,9 @@ final class PeerConnectionEngine {
                 let (session, _) = try self.performClientHandshake(
                     ip: ip,
                     port: bulkPort,
-                    mode: .resume,
                     channel: .bulk,
-                    pairingCode: nil,
-                    expectedPeerIdPubHex: peerIdPubHex,
-                    timeoutMs: 3500
+                    connectTimeoutMs: 3000,
+                    handshakeTimeoutMs: 5000
                 )
                 self.installSession(session, remoteBulkPort: bulkPort)
             } catch {
@@ -766,65 +836,76 @@ final class PeerConnectionEngine {
     private func performClientHandshake(
         ip: String,
         port: UInt16,
-        mode: PeerHandshakeMode,
         channel: PeerChannelKind,
-        pairingCode: String?,
-        expectedPeerIdPubHex: String?,
-        timeoutMs: Int
-    ) throws -> (PeerChannelSession, PeerHandshakeResult) {
+        connectTimeoutMs: Int,
+        handshakeTimeoutMs: Int
+    ) throws -> (PeerChannelSession, TrustedPeerRecord) {
         let fd = try PeerSocketHelpers.connectTcp(
             ip: ip,
             port: port,
-            timeoutMs: timeoutMs,
+            timeoutMs: connectTimeoutMs,
             noDelay: channel == .control,
             bufferSize: channel == .bulk ? PeerSocketHelpers.bulkSocketBufferBytes : nil
         )
         do {
-            let initiator = PeerHandshakeInitiator(
-                mode: mode,
+            let t1 = PeerLayoutEngine.currentEpochMs()
+            let hello = PeerClientHello(
                 channel: channel,
-                localHostId: identityStore.hostId,
-                localHostName: localHostNameProvider(),
-                localSigningKey: identityStore.signingPrivateKey,
-                pairingCode: pairingCode,
-                expectedPeerIdPubHex: expectedPeerIdPubHex
+                hostId: identityStore.hostId,
+                hostName: localHostNameProvider(),
+                os: "macos",
+                clientTsMs: t1
             )
-
-            let helloBytes = try PeerHandshakeFraming.encode(initiator.makeClientHello())
+            let helloBytes = try PeerHandshakeFraming.encode(hello)
             guard PeerSocketHelpers.sendAll(fd: fd, data: helloBytes) else {
                 throw PeerSocketError.ioFailed("send client_hello failed")
             }
 
             var decoder = PeerHandshakeFrameDecoder()
-            let serverHelloData = try PeerSocketHelpers.readHandshakeFrame(fd: fd, decoder: &decoder, timeoutMs: timeoutMs)
+            let serverHelloData = try PeerSocketHelpers.readHandshakeFrame(
+                fd: fd,
+                decoder: &decoder,
+                timeoutMs: handshakeTimeoutMs
+            )
+            let t3 = PeerLayoutEngine.currentEpochMs()
             let serverHello = try JSONDecoder().decode(PeerServerHello.self, from: serverHelloData)
-            let clientAuth = try initiator.processServerHello(serverHello)
-
-            let authBytes = try PeerHandshakeFraming.encode(clientAuth)
-            guard PeerSocketHelpers.sendAll(fd: fd, data: authBytes) else {
-                throw PeerSocketError.ioFailed("send client_auth failed")
+            guard serverHello.type == "server_hello" else {
+                throw PeerCryptoError.invalidHandshakeMessage("expected server_hello")
+            }
+            guard serverHello.ok else {
+                throw PeerCryptoError.handshakeRejected(serverHello.error ?? "rejected")
+            }
+            guard let serverHostId = serverHello.hostId, !serverHostId.isEmpty else {
+                throw PeerCryptoError.invalidHandshakeMessage("missing hostId in server_hello")
             }
 
-            let ackData = try PeerSocketHelpers.readHandshakeFrame(fd: fd, decoder: &decoder, timeoutMs: timeoutMs)
-            let ack = try JSONDecoder().decode(PeerServerAck.self, from: ackData)
-            let result = try initiator.processServerAck(ack)
-            let trailing = decoder.drainRemainingBytes()
+            if channel == .control, let serverTs = serverHello.serverTsMs {
+                let echoTs = serverHello.clientTsEchoMs ?? t1
+                onClockSample?(echoTs, serverTs, t3, serverHostId)
+            }
 
+            let record = TrustedPeerRecord(
+                peerHostId: serverHostId,
+                peerHostName: serverHello.hostName ?? ip,
+                peerOs: serverHello.os ?? "windows",
+                pairedAtMs: t3
+            )
+            let trailing = decoder.drainRemainingBytes()
             let session = PeerChannelSession(
                 channel: channel,
                 remoteIP: ip,
                 fd: fd,
-                handshakeResult: result,
+                peerRecord: record,
                 initialTrailingBytes: trailing
             )
-            return (session, result)
+            return (session, record)
         } catch {
             Darwin.close(fd)
             throw error
         }
     }
 
-    // MARK: - 服务端接入循环与握手
+    // MARK: - 服务端接入循环与 "MDH2" 探测/无码握手审批
 
     private func startAcceptLoop(listenFd: Int32, channel: PeerChannelKind) {
         let thread = Thread { [weak self] in
@@ -881,72 +962,199 @@ final class PeerConnectionEngine {
     private func handleIncomingSocket(fd: Int32, remoteIP: String, channel: PeerChannelKind) {
         do {
             var decoder = PeerHandshakeFrameDecoder()
-            let helloData = try PeerSocketHelpers.readHandshakeFrame(fd: fd, decoder: &decoder, timeoutMs: 5000)
-            let clientHello = try JSONDecoder().decode(PeerClientHello.self, from: helloData)
+            let firstData = try PeerSocketHelpers.readHandshakeFrame(fd: fd, decoder: &decoder, timeoutMs: 5000)
+            let probeType = try JSONDecoder().decode(PeerHandshakeTypeProbe.self, from: firstData)
 
-            let responder = PeerHandshakeResponder(
-                expectedChannel: channel,
-                localHostId: identityStore.hostId,
-                localHostName: localHostNameProvider(),
-                localSigningKey: identityStore.signingPrivateKey,
-                activePairingCodeProvider: { [weak self] in self?.pairingCodeManager.activeCodeIfValid() },
-                trustedPeerProvider: { [weak self] in self?.identityStore.pairedPeer }
+            // 1. 主动子网扫描 probe_hello -> 双向发现并回复 probe_ack
+            if probeType.type == "probe_hello" && channel == .control {
+                let probe = try JSONDecoder().decode(PeerProbeHello.self, from: firstData)
+                if probe.v == PeerWireConstants.protocolVersion,
+                   !probe.hostId.isEmpty,
+                   probe.hostId != identityStore.hostId {
+                    onProbeReceived?(probe, remoteIP)
+                    let ack = PeerProbeAck(
+                        ok: true,
+                        hostId: identityStore.hostId,
+                        hostName: localHostNameProvider(),
+                        os: "macos",
+                        ctrlPort: boundCtrlPort > 0 ? boundCtrlPort : PeerWireConstants.controlPort,
+                        bulkPort: boundBulkPort > 0 ? boundBulkPort : PeerWireConstants.bulkPort,
+                        tsMs: PeerLayoutEngine.currentEpochMs()
+                    )
+                    if let ackBytes = try? PeerHandshakeFraming.encode(ack) {
+                        _ = PeerSocketHelpers.sendAll(fd: fd, data: ackBytes)
+                    }
+                }
+                Darwin.close(fd)
+                return
+            }
+
+            // 2. 会话连接 client_hello（control / bulk）
+            guard probeType.type == "client_hello" else {
+                sendRejectedServerHello(fd: fd, error: "invalid_hello")
+                Darwin.close(fd)
+                return
+            }
+
+            let hello = try JSONDecoder().decode(PeerClientHello.self, from: firstData)
+            guard hello.v == PeerWireConstants.protocolVersion,
+                  hello.channel == channel.rawValue,
+                  !hello.hostId.isEmpty,
+                  hello.hostId != identityStore.hostId else {
+                sendRejectedServerHello(fd: fd, error: "invalid_hello")
+                Darwin.close(fd)
+                return
+            }
+
+            let existingTrusted = identityStore.pairedPeer
+            let isAlreadyTrusted = (existingTrusted?.peerHostId == hello.hostId)
+            let isMutualDial = isCurrentlyDialing(hostId: hello.hostId, ip: remoteIP)
+            var newlyPaired = false
+
+            if isAlreadyTrusted {
+                // 已信任主机直接放行
+            } else if isMutualDial && channel == .control {
+                // 双方同时点击「连接」自动信任
+                newlyPaired = true
+            } else if channel == .control {
+                // 首次入站连接：弹审批并保活控制 socket 最多 30s 等待用户点击「允许/拒绝」
+                let approved = waitForUserTrustApproval(hello: hello, remoteIP: remoteIP, fd: fd)
+                guard approved else {
+                    sendRejectedServerHello(fd: fd, error: "rejected")
+                    Darwin.close(fd)
+                    return
+                }
+                newlyPaired = true
+            } else {
+                // 未信任主机不允许直连 bulk
+                sendRejectedServerHello(fd: fd, error: "untrusted")
+                Darwin.close(fd)
+                return
+            }
+
+            let nowMs = PeerLayoutEngine.currentEpochMs()
+            let record = TrustedPeerRecord(
+                peerHostId: hello.hostId,
+                peerHostName: hello.hostName,
+                peerOs: hello.os,
+                pairedAtMs: existingTrusted?.pairedAtMs ?? nowMs
             )
 
-            let serverHello = responder.processClientHello(clientHello)
+            if newlyPaired
+                || existingTrusted?.peerHostName != record.peerHostName
+                || existingTrusted?.peerOs != record.peerOs {
+                identityStore.savePairedPeer(record)
+            }
+
+            let serverHello = PeerServerHello.accepted(
+                hostId: identityStore.hostId,
+                hostName: localHostNameProvider(),
+                os: "macos",
+                clientTsEchoMs: hello.clientTsMs,
+                serverTsMs: PeerLayoutEngine.currentEpochMs()
+            )
             let serverHelloBytes = try PeerHandshakeFraming.encode(serverHello)
             guard PeerSocketHelpers.sendAll(fd: fd, data: serverHelloBytes) else {
                 Darwin.close(fd)
                 return
             }
-            guard serverHello.ok else {
-                Darwin.close(fd)
-                return
-            }
 
-            let clientAuthData = try PeerSocketHelpers.readHandshakeFrame(fd: fd, decoder: &decoder, timeoutMs: 5000)
-            let clientAuth = try JSONDecoder().decode(PeerClientAuth.self, from: clientAuthData)
-
-            switch responder.processClientAuth(clientAuth) {
-            case .failure(let err):
-                let rejectAck = PeerServerAck(ok: false, error: err.description)
-                if let rejectBytes = try? PeerHandshakeFraming.encode(rejectAck) {
-                    _ = PeerSocketHelpers.sendAll(fd: fd, data: rejectBytes)
-                }
-                Darwin.close(fd)
-                return
-
-            case .success(let (ack, result)):
-                let ackBytes = try PeerHandshakeFraming.encode(ack)
-                guard PeerSocketHelpers.sendAll(fd: fd, data: ackBytes) else {
-                    Darwin.close(fd)
-                    return
-                }
-                if result.mode == .pair {
-                    identityStore.savePairedPeer(result.peerRecord)
-                    pairingCodeManager.invalidate()
-                } else if let existing = identityStore.pairedPeer,
-                          existing.peerHostName != result.peerRecord.peerHostName {
-                    identityStore.savePairedPeer(result.peerRecord)
-                }
-
-                let trailing = decoder.drainRemainingBytes()
-                let session = PeerChannelSession(
-                    channel: channel,
-                    remoteIP: remoteIP,
-                    fd: fd,
-                    handshakeResult: result,
-                    initialTrailingBytes: trailing
-                )
-                installSession(session, remoteBulkPort: activeRemoteBulkPort)
-                if result.mode == .pair {
-                    onPaired?(result.peerRecord)
-                }
+            let trailing = decoder.drainRemainingBytes()
+            let session = PeerChannelSession(
+                channel: channel,
+                remoteIP: remoteIP,
+                fd: fd,
+                peerRecord: record,
+                initialTrailingBytes: trailing
+            )
+            installSession(session, remoteBulkPort: activeRemoteBulkPort)
+            if newlyPaired {
+                onPaired?(record)
             }
         } catch {
             AppLogger.shared.warning("Peer 入站 \(channel.rawValue) 握手失败 (\(remoteIP)): \(error)", category: .peer)
             Darwin.close(fd)
         }
+    }
+
+    private func waitForUserTrustApproval(hello: PeerClientHello, remoteIP: String, fd: Int32) -> Bool {
+        let request = PendingTrustRequest(
+            hostId: hello.hostId,
+            hostName: hello.hostName,
+            os: hello.os,
+            ip: remoteIP
+        )
+        let gate = PendingTrustGate(request: request)
+
+        stateLock.lock()
+        let previous = activePendingGate
+        activePendingGate = gate
+        stateLock.unlock()
+
+        previous?.resolve(approved: false)
+        onPendingTrustRequestChanged?(request)
+
+        let deadline = Date().addingTimeInterval(trustHoldTimeoutSeconds)
+        var approved = false
+        while Date() < deadline {
+            if gate.semaphore.wait(timeout: .now() + 0.25) == .success {
+                approved = (gate.decision == true)
+                break
+            }
+            // 若对端提前主动断开 TCP，立即释放审批状态
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            let prc = Darwin.poll(&pfd, 1, 0)
+            if prc > 0 && (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                break
+            }
+            if prc > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                var peekByte: UInt8 = 0
+                let peekRc = Darwin.recv(fd, &peekByte, 1, MSG_PEEK)
+                if peekRc == 0 {
+                    break
+                }
+            }
+        }
+
+        stateLock.lock()
+        if activePendingGate === gate {
+            activePendingGate = nil
+            stateLock.unlock()
+            onPendingTrustRequestChanged?(nil)
+        } else {
+            stateLock.unlock()
+        }
+
+        return approved
+    }
+
+    private func sendRejectedServerHello(fd: Int32, error: String) {
+        let reject = PeerServerHello.rejected(error: error)
+        if let bytes = try? PeerHandshakeFraming.encode(reject) {
+            _ = PeerSocketHelpers.sendAll(fd: fd, data: bytes)
+        }
+    }
+
+    private func markOutboundDial(hostId: String?, ip: String, active: Bool) {
+        stateLock.lock()
+        if active {
+            if let hostId, !hostId.isEmpty {
+                activeOutboundDialHostIds.insert(hostId)
+            }
+            activeOutboundDialIPs.insert(ip)
+        } else {
+            if let hostId, !hostId.isEmpty {
+                activeOutboundDialHostIds.remove(hostId)
+            }
+            activeOutboundDialIPs.remove(ip)
+        }
+        stateLock.unlock()
+    }
+
+    private func isCurrentlyDialing(hostId: String, ip: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeOutboundDialHostIds.contains(hostId) || activeOutboundDialIPs.contains(ip)
     }
 
     // MARK: - 会话安装、帧分发与心跳监测
@@ -956,7 +1164,12 @@ final class PeerConnectionEngine {
         let nowMs = PeerLayoutEngine.currentEpochMs()
 
         session.onFrame = { [weak self] header, payload in
-            self?.dispatchIncomingFrame(channel: session.channel, header: header, payload: payload)
+            self?.dispatchIncomingFrame(
+                channel: session.channel,
+                peerHostId: session.peerRecord.peerHostId,
+                header: header,
+                payload: payload
+            )
         }
         session.onDisconnected = { [weak self] reason in
             self?.handleSessionDisconnected(session: session, reason: reason)
@@ -1015,18 +1228,42 @@ final class PeerConnectionEngine {
         }
     }
 
-    private func dispatchIncomingFrame(channel: PeerChannelKind, header: PeerFrameHeader, payload: Data) {
+    private func dispatchIncomingFrame(
+        channel: PeerChannelKind,
+        peerHostId: String,
+        header: PeerFrameHeader,
+        payload: Data
+    ) {
         if channel == .control {
+            let nowMs = PeerLayoutEngine.currentEpochMs()
             stateLock.lock()
-            lastControlActivityMs = PeerLayoutEngine.currentEpochMs()
+            lastControlActivityMs = nowMs
             let handlers = controlHandlers[header.msgType] ?? []
             stateLock.unlock()
 
             if header.msgType == PeerMessageType.heartbeatPing.rawValue {
                 if let ping = try? JSONDecoder().decode(PeerHeartbeatPacket.self, from: payload) {
-                    _ = sendControlJSON(msgType: .heartbeatPong, value: PeerHeartbeatPacket(tsMs: ping.tsMs))
+                    _ = sendControlJSON(
+                        msgType: .heartbeatPong,
+                        value: PeerHeartbeatPacket(tsMs: PeerLayoutEngine.currentEpochMs(), echoTsMs: ping.tsMs)
+                    )
                 } else {
-                    _ = sendControlJSON(msgType: .heartbeatPong, value: PeerHeartbeatPacket(tsMs: PeerLayoutEngine.currentEpochMs()))
+                    _ = sendControlJSON(
+                        msgType: .heartbeatPong,
+                        value: PeerHeartbeatPacket(tsMs: PeerLayoutEngine.currentEpochMs())
+                    )
+                }
+            } else if header.msgType == PeerMessageType.heartbeatPong.rawValue {
+                if let pong = try? JSONDecoder().decode(PeerHeartbeatPacket.self, from: payload),
+                   let echoTs = pong.echoTsMs {
+                    onClockSample?(echoTs, pong.tsMs, nowMs, peerHostId)
+                }
+            } else if header.msgType == PeerMessageType.peerUnpairNotify.rawValue {
+                if let notify = try? JSONDecoder().decode(PeerUnpairNotifyPacket.self, from: payload),
+                   notify.hostId == peerHostId || notify.hostId.isEmpty {
+                    onPeerUnpaired?()
+                    disconnectActiveSessions()
+                    return
                 }
             }
 
