@@ -10,6 +10,7 @@
 #include <utility>
 
 #ifdef _WIN32
+#include "AppLogger.h"
 #include "Startup.h"
 #include "Util.h"
 #include <windows.h>
@@ -33,6 +34,20 @@ namespace SoftKvm
         constexpr UINT_PTR kTimerWatchdog = 3;
 
         std::atomic<bool> g_cursorClippedByKvm{ false };
+        std::atomic<uint64_t> g_lastSendInputFailWarnMs{ 0 };
+
+        std::string FormatKvmStateLabel(KvmState state, uint32_t sessionId)
+        {
+            switch (state)
+            {
+            case KvmState::Locked: return "locked";
+            case KvmState::ArmedLocal: return "armedLocal";
+            case KvmState::BlockedNoPeerDisplay: return "blockedNoPeerDisplay";
+            case KvmState::CrossedToPeer: return "crossedToPeer(#" + std::to_string(sessionId) + ")";
+            case KvmState::ControlledByPeer: return "controlledByPeer(#" + std::to_string(sessionId) + ")";
+            }
+            return "unknown";
+        }
 
         uint64_t MonotonicNowUs() noexcept
         {
@@ -92,6 +107,24 @@ namespace SoftKvm
             return exitCode == 0;
         }
 
+        void NoteSendInputResult(UINT sent, char const* kind) noexcept
+        {
+            if (sent != 0) return;
+            uint64_t nowMs = MonotonicNowMs();
+            uint64_t prevMs = g_lastSendInputFailWarnMs.load(std::memory_order_relaxed);
+            if (nowMs >= prevMs && (nowMs - prevMs) >= 5000)
+            {
+                if (g_lastSendInputFailWarnMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_relaxed))
+                {
+                    DWORD err = GetLastError();
+                    MiDisplay::AppLogger::Shared().Warn(
+                        std::string("Soft KVM SendInput(") + kind + ") 返回 0 (GetLastError=" + std::to_string(err)
+                        + ")：若当前前台为管理员权限窗口，请在设置中开启「以管理员权限运行」",
+                        MiDisplay::LogCategory::Input);
+                }
+            }
+        }
+
         void InjectKeyHid(uint16_t hidUsage, bool down) noexcept
         {
             auto spec = HidToWin32(hidUsage);
@@ -104,7 +137,7 @@ namespace SoftKvm
                 | (spec->extended ? KEYEVENTF_EXTENDEDKEY : 0u)
                 | (down ? 0u : KEYEVENTF_KEYUP);
             in.ki.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-            SendInput(1, &in, sizeof(INPUT));
+            NoteSendInputResult(SendInput(1, &in, sizeof(INPUT)), "key");
         }
 
         void InjectMouseButton(MouseButtonCode button, bool down) noexcept
@@ -134,7 +167,7 @@ namespace SoftKvm
             default:
                 return;
             }
-            SendInput(1, &in, sizeof(INPUT));
+            NoteSendInputResult(SendInput(1, &in, sizeof(INPUT)), "mouseButton");
         }
 
         void InjectMouseMoveRelative(int32_t dx, int32_t dy) noexcept
@@ -146,7 +179,16 @@ namespace SoftKvm
             in.mi.dy = dy;
             in.mi.dwFlags = MOUSEEVENTF_MOVE;
             in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-            SendInput(1, &in, sizeof(INPUT));
+            UINT sent = SendInput(1, &in, sizeof(INPUT));
+            if (sent == 0)
+            {
+                POINT pt{};
+                if (GetCursorPos(&pt) != FALSE)
+                {
+                    SetCursorPos(pt.x + dx, pt.y + dy);
+                }
+                NoteSendInputResult(0, "mouseMove");
+            }
         }
 
         void InjectMouseWarpAbsolute(double x, double y) noexcept
@@ -284,8 +326,10 @@ namespace SoftKvm
         bool localCursorLocked{ false };
         POINT lockAnchorPt{ 0, 0 };
         uint64_t lastSentBatchMs{ 0 };
+        uint32_t lastLoggedSessionId{ 0 };
         std::vector<KvmInputRecord> outboundQueue;
         std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> pendingControlJsonQueue;
+        std::vector<std::pair<MiDisplay::LogLevel, std::string>> pendingLogQueue;
         bool flushMessagePosted{ false };
         bool pendingForceKeepalive{ false };
 
@@ -308,7 +352,14 @@ namespace SoftKvm
         {
             std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> jsonMessages;
             std::vector<std::vector<uint8_t>> binaryBatches;
+            std::vector<std::pair<MiDisplay::LogLevel, std::string>> logMessages;
         };
+
+        void QueueAsyncLogLocked(MiDisplay::LogLevel level, std::string msg)
+        {
+            pendingLogQueue.emplace_back(level, std::move(msg));
+            ScheduleAsyncFlushLocked(false);
+        }
 
         bool HeldInputsHasAny() const noexcept
         {
@@ -394,7 +445,18 @@ namespace SoftKvm
 
         void OnSessionTransitionLocked(KvmState prev, KvmState cur)
         {
-            if (prev == cur) return;
+            if (prev == cur)
+            {
+                lastLoggedSessionId = sm.ActiveSessionId();
+                return;
+            }
+            uint32_t prevSid = lastLoggedSessionId;
+            uint32_t curSid = sm.ActiveSessionId();
+            lastLoggedSessionId = curSid;
+            QueueAsyncLogLocked(
+                MiDisplay::LogLevel::Info,
+                "Soft KVM 状态切换: " + FormatKvmStateLabel(prev, prevSid) + " -> " + FormatKvmStateLabel(cur, curSid));
+
             controlledLocalMoveAccumPx = 0.0;
             if (cur == KvmState::CrossedToPeer)
             {
@@ -470,6 +532,8 @@ namespace SoftKvm
             {
                 emitJson(PeerProtocol::PeerMessageType::KvmCrossEnter, SerializeKvmCrossEnter(*fx.sendCrossEnter));
                 lastSentBatchMs = MonotonicNowMs();
+                // 跨入瞬间立即异步补发首帧 0x32 keepalive，刷新对端看门狗基准
+                ScheduleAsyncFlushLocked(/*forceKeepalive=*/true);
             }
             if (fx.sendCrossLeave)
             {
@@ -511,6 +575,7 @@ namespace SoftKvm
         {
             OutboundNetworkBatch out{};
             out.jsonMessages.swap(pendingControlJsonQueue);
+            out.logMessages.swap(pendingLogQueue);
 
             bool wantKeepalive = forceKeepalive || pendingForceKeepalive;
             pendingForceKeepalive = false;
@@ -562,6 +627,10 @@ namespace SoftKvm
 
         void DispatchOutboundPayloadsUnlocked(OutboundNetworkBatch const& out) const
         {
+            for (auto const& [level, line] : out.logMessages)
+            {
+                MiDisplay::AppLogger::Shared().Log(level, MiDisplay::LogCategory::Input, line);
+            }
             if (callbacks.sendControlJson)
             {
                 for (auto const& [msgType, json] : out.jsonMessages)
@@ -1267,6 +1336,7 @@ namespace SoftKvm
                             }
                         }
                         if (!self->pendingControlJsonQueue.empty()
+                            || !self->pendingLogQueue.empty()
                             || self->pendingForceKeepalive
                             || !self->outboundQueue.empty())
                         {
@@ -1278,15 +1348,23 @@ namespace SoftKvm
                         KvmState prev = self->sm.State();
                         if (prev == KvmState::ControlledByPeer)
                         {
+                            uint32_t expiredSid = self->sm.ActiveSessionId();
                             auto fx = self->sm.TickWatchdog(MonotonicNowMs());
                             self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                            if (prev != self->sm.State())
+                            {
+                                self->QueueAsyncLogLocked(
+                                    MiDisplay::LogLevel::Warn,
+                                    "Soft KVM 受控态看门狗超时 (#" + std::to_string(expiredSid)
+                                    + " > " + std::to_string(kWatchdogTimeoutMs) + "ms)，已释放粘键并回发 emergency_reclaim 解锁对端");
+                            }
                             self->OnSessionTransitionLocked(prev, self->sm.State());
                             if (prev != self->sm.State())
                             {
                                 stateChanged = true;
                                 nextState = self->sm.State();
                             }
-                            if (!self->pendingControlJsonQueue.empty())
+                            if (!self->pendingControlJsonQueue.empty() || !self->pendingLogQueue.empty())
                             {
                                 out = self->CollectOutboundPayloadsLocked(false);
                             }

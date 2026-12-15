@@ -34,6 +34,7 @@ final class SoftKvmController: ObservableObject {
         didSet {
             guard swapCmdCtrl != oldValue else { return }
             Config.softKvmSwapCmdCtrl = swapCmdCtrl
+            syncOutboundKeepaliveBox()
         }
     }
 
@@ -66,10 +67,39 @@ final class SoftKvmController: ObservableObject {
     private var mouseCoalescer = KvmMouseDeltaCoalescer(windowMs: SoftKvmWireConstants.mouseCoalesceWindowMs)
     private var wheelAccumulator = KvmScrollWheelAccumulator()
 
+    private final class OutboundKeepalivePumpBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var connection: PeerConnectionEngine?
+        private var encodedKeepalive: Data?
+
+        init(connection: PeerConnectionEngine) {
+            self.connection = connection
+        }
+
+        func update(encodedKeepalive: Data?) {
+            lock.lock()
+            self.encodedKeepalive = encodedKeepalive
+            lock.unlock()
+        }
+
+        func pumpIfActive() {
+            lock.lock()
+            let payload = encodedKeepalive
+            let conn = connection
+            lock.unlock()
+            guard let payload, let conn else { return }
+            _ = conn.sendControl(msgType: .kvmInputBatch, payload: payload)
+        }
+    }
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var coalesceTimer: DispatchSourceTimer?
-    private var heartbeatTimer: Timer?
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var backgroundKeepaliveTimer: DispatchSourceTimer?
+    private let keepalivePumpQueue = DispatchQueue(label: "com.midisplay.softkvm.keepalive", qos: .userInteractive)
+    private let keepalivePumpBox: OutboundKeepalivePumpBox
+    private var sessionActivityToken: NSObjectProtocol?
     private var permissionPollTimer: Timer?
     private var peerLinkCancellable: AnyCancellable?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -112,6 +142,7 @@ final class SoftKvmController: ObservableObject {
 
     init(peerLink: PeerLinkController) {
         self.peerLink = peerLink
+        self.keepalivePumpBox = OutboundKeepalivePumpBox(connection: peerLink.connection)
         self.isEnabled = Config.softKvmEnabled
         self.triggerConfig = Config.softKvmTriggerConfig
         self.swapCmdCtrl = Config.softKvmSwapCmdCtrl
@@ -796,7 +827,21 @@ final class SoftKvmController: ObservableObject {
     // MARK: - 远端入站处理与本机 CGEvent 注入（ControlledByPeer）
 
     private func handleIncomingCrossEnter(_ payload: KvmCrossEnterPayload) {
-        guard isEnabled, AXIsProcessTrusted() else { return }
+        guard isEnabled, AXIsProcessTrusted() else {
+            AppLogger.shared.warning(
+                "Soft KVM 拒收远端跨入 (#\(payload.sessionId)): enabled=\(isEnabled), axTrusted=\(AXIsProcessTrusted())，已回发 emergency_reclaim 解锁对端",
+                category: .peer
+            )
+            _ = peerLink.connection.sendControlJSON(
+                msgType: .kvmControlSync,
+                value: KvmControlSyncPayload(
+                    sessionId: payload.sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )
+            )
+            return
+        }
         wheelAccumulator.reset()
         heldRemoteHidModifiers.removeAll()
         heldRemoteMouseButtons.removeAll()
@@ -1143,6 +1188,7 @@ final class SoftKvmController: ObservableObject {
             }
         }
 
+        syncOutboundKeepaliveBox()
         reconcileActiveSessionTimers()
     }
 
@@ -1191,17 +1237,43 @@ final class SoftKvmController: ObservableObject {
         restoreLocalCursorSafely(warpTo: nil)
     }
 
-    // MARK: - 活跃会话定时器（非 Locked 态运行 50ms 心跳与硬件修饰键对账，Locked 态 0% CPU 占用）
+    // MARK: - 活跃会话定时器（独立高优先级严格 GCD 保活泵 + 防 App Nap 低延迟令牌，Locked 态 0% CPU 占用）
+
+    private func syncOutboundKeepaliveBox() {
+        guard case .crossedToPeer(let sessionId) = stateMachine.state else {
+            keepalivePumpBox.update(encodedKeepalive: nil)
+            return
+        }
+        var flags: KvmBatchFlags = [.keepalive]
+        if swapCmdCtrl {
+            flags.insert(.swapCmdCtrl)
+        }
+        if stateMachine.isEffectiveCrossingArmedOnRemote {
+            flags.insert(.crossingArmedOnRemote)
+        }
+        let batch = KvmInputBatch(sessionId: sessionId, flags: flags, events: [])
+        keepalivePumpBox.update(encodedKeepalive: try? KvmInputBatchCodec.encode(batch))
+    }
 
     private func reconcileActiveSessionTimers() {
         let needsCoalesce = stateMachine.state.isCrossedToPeer
         let needsHeartbeat = (stateMachine.state != .locked)
 
+        if needsHeartbeat && sessionActivityToken == nil {
+            sessionActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .latencyCritical],
+                reason: "MiDisplay Soft KVM Active Session"
+            )
+        } else if !needsHeartbeat, let token = sessionActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            sessionActivityToken = nil
+        }
+
         if needsCoalesce && coalesceTimer == nil {
-            let timer = DispatchSource.makeTimerSource(queue: .main)
-            timer.schedule(deadline: .now() + .microseconds(2500), repeating: .microseconds(2500), leeway: .microseconds(500))
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            timer.schedule(deadline: .now() + .microseconds(2500), repeating: .microseconds(2500), leeway: .microseconds(400))
             timer.setEventHandler { [weak self] in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.flushMouseCoalescerIfDue()
                 }
             }
@@ -1212,23 +1284,49 @@ final class SoftKvmController: ObservableObject {
             coalesceTimer = nil
         }
 
+        if needsCoalesce && backgroundKeepaliveTimer == nil {
+            let pumpBox = keepalivePumpBox
+            let intervalMs = Int(SoftKvmWireConstants.keepaliveIntervalMs)
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: keepalivePumpQueue)
+            timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(5))
+            timer.setEventHandler {
+                pumpBox.pumpIfActive()
+            }
+            timer.resume()
+            backgroundKeepaliveTimer = timer
+        } else if !needsCoalesce, let timer = backgroundKeepaliveTimer {
+            timer.cancel()
+            backgroundKeepaliveTimer = nil
+        }
+
         if needsHeartbeat && heartbeatTimer == nil {
-            heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(5))
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
                     self?.handleSessionHeartbeatTick()
                 }
             }
+            timer.resume()
+            heartbeatTimer = timer
         } else if !needsHeartbeat, let timer = heartbeatTimer {
-            timer.invalidate()
+            timer.cancel()
             heartbeatTimer = nil
         }
     }
 
     private func stopActiveSessionTimers() {
+        keepalivePumpBox.update(encodedKeepalive: nil)
         coalesceTimer?.cancel()
         coalesceTimer = nil
-        heartbeatTimer?.invalidate()
+        backgroundKeepaliveTimer?.cancel()
+        backgroundKeepaliveTimer = nil
+        heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        if let token = sessionActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            sessionActivityToken = nil
+        }
     }
 
     private func flushMouseCoalescerIfDue() {

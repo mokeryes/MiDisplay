@@ -9,9 +9,11 @@ enum SoftKvmWireConstants {
     static let selfInjectedMagicTag: Int64 = 0x4D494453
 
     /// Crossed 态心跳保活间隔（ms）
-    static let keepaliveIntervalMs: Int64 = 150
-    /// 受控端防粘键看门狗超时（ms）
-    static let watchdogTimeoutMs: Int64 = 450
+    static let keepaliveIntervalMs: Int64 = 100
+    /// 受控端防粘键看门狗超时（ms，15x 保活间隔以容忍 Wi-Fi 抖动与系统瞬时调度）
+    static let watchdogTimeoutMs: Int64 = 1500
+    /// 受控态正常退出后忽略在途旧 0x32 尾包的静默宽限窗口（ms）；超出后若仍收到孤儿 0x32 帧则回发 emergency_reclaim 自愈解锁对端
+    static let orphanReclaimGraceMs: Int64 = 300
     /// 高回报率鼠标相对位移合并窗口（ms）
     static let mouseCoalesceWindowMs: Double = 2.5
     /// 滚轮线协议标准刻度（120 = 1 标准格；+120 向上，-120 向下）
@@ -1130,6 +1132,8 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var lastControlledReturnReadyAtMs: Int64 = 0
     /// 受控态下最近一次收到远端实质输入事件（非空 keepalive）的时间戳，用于双套键鼠闲置自动接管
     private(set) var lastControlledRealInputMs: Int64 = 0
+    /// 最近一次主动结束受控会话（发出 CrossLeave / emergency_reclaim）或发送孤儿自愈帧的时间戳（防在途尾包抖动）
+    private(set) var lastOutboundSessionEndMs: Int64?
     private(set) var tripleEscape = TripleEscapeDetector()
     private(set) var controlledSweepTracker = KeyUpSweepTracker()
 
@@ -1462,6 +1466,7 @@ struct SoftKvmStateMachine: Sendable {
             isCrossingArmedOnRemote = false
             requireTriggerReleaseAfterCross = false
             lastControlledRealInputMs = 0
+            lastOutboundSessionEndMs = nowMs
             tripleEscape.reset()
 
             if let blockReason = SoftKvmTopologyGate.evaluate(
@@ -1504,7 +1509,7 @@ struct SoftKvmStateMachine: Sendable {
               nowMs - lastControlledRealInputMs >= SoftKvmWireConstants.controlledIdlePreemptThresholdMs else {
             return []
         }
-        return performEmergencyReclaim()
+        return performEmergencyReclaim(nowMs: nowMs)
     }
 
     // MARK: - 2. 本地鼠标移动（仅 `.armedLocal` 且命中重叠边界时穿越；`.locked` 100% 零穿越）
@@ -1577,10 +1582,10 @@ struct SoftKvmStateMachine: Sendable {
         guard tripleEscape.recordEscapeDown(atMs: nowMs, isRepeat: isRepeat) else {
             return []
         }
-        return performEmergencyReclaim()
+        return performEmergencyReclaim(nowMs: nowMs)
     }
 
-    mutating func performEmergencyReclaim() -> [SoftKvmEffect] {
+    mutating func performEmergencyReclaim(nowMs: Int64? = nil) -> [SoftKvmEffect] {
         let previousSession = state.activeSessionId ?? 0
         let wasCrossed = state.isCrossedToPeer
         let wasControlled = state.isControlledByPeer
@@ -1591,6 +1596,9 @@ struct SoftKvmStateMachine: Sendable {
         requireTriggerReleaseAfterCross = false
         requireTriggerReleaseAfterReturn = false
         prevCursorPoint = nil
+        if let nowMs {
+            lastOutboundSessionEndMs = nowMs
+        }
         tripleEscape.reset()
 
         var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
@@ -1627,7 +1635,16 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> [SoftKvmEffect] {
-        guard context.isEnabled else { return [] }
+        guard context.isEnabled else {
+            lastOutboundSessionEndMs = nowMs
+            return [
+                .sendControlSync(KvmControlSyncPayload(
+                    sessionId: payload.sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )),
+            ]
+        }
         var effects: [SoftKvmEffect] = []
 
         // 若此前本机处于 Crossed，先解除本机捕获
@@ -1687,8 +1704,22 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> (eventsToInject: [KvmInputEvent], effects: [SoftKvmEffect]) {
-        guard case .controlledByPeer(let currentSession) = state,
-              batch.sessionId == currentSession else {
+        guard case .controlledByPeer(let currentSession) = state else {
+            // 双端状态失步自愈：若本机当前既未处于受控态也未处于主控跨出态（例如此前看门狗超时退回 Locked），
+            // 且距上次正常发出 CrossLeave/emergency_reclaim 已超过在途尾包宽限期，立即回发 emergency_reclaim 解锁主控端隐藏的光标。
+            if !state.isCrossedToPeer && canEmitOrphanReclaim(nowMs: nowMs) {
+                lastOutboundSessionEndMs = nowMs
+                return ([], [
+                    .sendControlSync(KvmControlSyncPayload(
+                        sessionId: batch.sessionId,
+                        action: KvmControlSyncPayload.actionEmergencyReclaim,
+                        targetDisplayKey: ""
+                    )),
+                ])
+            }
+            return ([], [])
+        }
+        guard batch.sessionId == currentSession else {
             return ([], [])
         }
 
@@ -1776,6 +1807,7 @@ struct SoftKvmStateMachine: Sendable {
         requireTriggerReleaseAfterCross = false
         requireTriggerReleaseAfterReturn = false
         prevCursorPoint = nil
+        lastOutboundSessionEndMs = nowMs
 
         var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
         if !swept.keys.isEmpty || !swept.buttons.isEmpty {
@@ -1848,7 +1880,7 @@ struct SoftKvmStateMachine: Sendable {
             }
             return []
 
-        case .controlledByPeer:
+        case .controlledByPeer(let sessionId):
             if !context.isPeerConnected || !context.isEnabled {
                 return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
             }
@@ -1859,10 +1891,17 @@ struct SoftKvmStateMachine: Sendable {
                 requireTriggerReleaseAfterCross = false
                 requireTriggerReleaseAfterReturn = false
                 prevCursorPoint = nil
+                lastOutboundSessionEndMs = nowMs
                 var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
                 if !swept.keys.isEmpty || !swept.buttons.isEmpty {
                     effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
                 }
+                // 看门狗超时切回 Locked 时主动通知主控端解除 CrossedToPeer 光标隐藏锁定，杜绝单边静默死锁
+                effects.append(.sendControlSync(KvmControlSyncPayload(
+                    sessionId: sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )))
                 return effects
             }
             return []
@@ -2018,11 +2057,23 @@ struct SoftKvmStateMachine: Sendable {
             swapCmdCtrl: context.swapCmdCtrl,
             tsMs: nowMs
         )
+        let initialKeepalive = makeBatch(
+            sessionId: sessionId,
+            events: [],
+            keepalive: true,
+            swapCmdCtrl: context.swapCmdCtrl
+        )
         return [
             .updateOverlay(.hidden),
             .captureLocalInput(anchorCenter: localAnchorCenter),
             .sendCrossEnter(enterPayload),
+            .sendInputBatch(initialKeepalive),
         ]
+    }
+
+    private func canEmitOrphanReclaim(nowMs: Int64) -> Bool {
+        guard let lastEnd = lastOutboundSessionEndMs else { return true }
+        return (nowMs - lastEnd) >= SoftKvmWireConstants.orphanReclaimGraceMs
     }
 
     private func makeBatch(

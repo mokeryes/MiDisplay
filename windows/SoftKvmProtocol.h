@@ -36,8 +36,9 @@ namespace SoftKvm
     inline constexpr size_t kBatchRecordBytes = 12;
     inline constexpr uint16_t kMaxBatchEvents = 128;
 
-    inline constexpr uint64_t kKeepaliveIntervalMs = 150;
-    inline constexpr uint64_t kWatchdogTimeoutMs = 450;
+    inline constexpr uint64_t kKeepaliveIntervalMs = 100;
+    inline constexpr uint64_t kWatchdogTimeoutMs = 1500;
+    inline constexpr uint64_t kOrphanReclaimGraceMs = 300;
     inline constexpr uint64_t kCoalesceWindowUs = 2500; // 2.5ms
     inline constexpr uint64_t kEmergencyEscWindowMs = 800;
     inline constexpr size_t kEmergencyEscPressCount = 3;
@@ -1271,7 +1272,7 @@ namespace SoftKvm
         PortalVisualState const& LastVisual() const noexcept { return m_lastVisual; }
 
         // 本机跨屏触发键按下/松开状态变化
-        StateMachineEffects OnLocalTriggerHeldChanged(bool triggerHeld, uint64_t /*nowMs*/)
+        StateMachineEffects OnLocalTriggerHeldChanged(bool triggerHeld, uint64_t nowMs)
         {
             StateMachineEffects fx{};
             m_localTriggerHeld = triggerHeld;
@@ -1304,6 +1305,7 @@ namespace SoftKvm
                     return fx;
                 }
                 uint32_t oldSession = m_activeSessionId;
+                RecordOutboundSessionEnd(nowMs);
                 m_activeSessionId = 0;
                 m_crossingArmedOnRemote = false;
                 m_requireTriggerReleaseAfterCross = false;
@@ -1449,11 +1451,13 @@ namespace SoftKvm
                     leave.returnY = returnY;
                     leave.reason = "edge_return";
 
+                    RecordOutboundSessionEnd(m_lastRemoteActivityMs);
                     m_state = KvmState::Locked;
                     m_activeSessionId = 0;
                     m_crossingArmedOnRemote = false;
                     m_requireTriggerReleaseAfterCross = false;
                     m_lastRemoteActivityMs = 0;
+                    m_lastRemoteRealInputMs = 0;
                     ResetLastCursor();
 
                     fx.runLocalKeyUpSweep = true;
@@ -1478,6 +1482,9 @@ namespace SoftKvm
             StateMachineEffects fx{};
             if (!m_config.enabled)
             {
+                // 若本机未开启 Soft KVM，立即回发 emergency_reclaim 解锁对端光标，杜绝单边黑洞死锁
+                RecordOutboundSessionEnd(nowMs);
+                fx.sendControlSync = KvmControlSyncMessage{ msg.sessionId, "emergency_reclaim", "" };
                 return fx;
             }
             if (m_state == KvmState::CrossedToPeer)
@@ -1541,6 +1548,13 @@ namespace SoftKvm
             StateMachineEffects fx{};
             if (m_state != KvmState::ControlledByPeer)
             {
+                // 双端状态失步自愈：若本机既未处于受控态也未处于主控跨出态（例如此前看门狗超时已切回 Locked），
+                // 且距上次正常发出 CrossLeave / emergency_reclaim 已超过在途尾包宽限期，立即回发 emergency_reclaim 解锁对端隐藏的光标
+                if (m_state != KvmState::CrossedToPeer && CanEmitOrphanReclaim(nowMs))
+                {
+                    RecordOutboundSessionEnd(nowMs);
+                    fx.sendControlSync = KvmControlSyncMessage{ batch.sessionId, "emergency_reclaim", "" };
+                }
                 return fx;
             }
             if (batch.sessionId != 0 && m_activeSessionId != 0 && batch.sessionId != m_activeSessionId)
@@ -1638,6 +1652,7 @@ namespace SoftKvm
                 && nowMs >= m_lastRemoteRealInputMs
                 && (nowMs - m_lastRemoteRealInputMs) >= kControlledIdlePreemptThresholdMs)
             {
+                RecordOutboundSessionEnd(nowMs);
                 return OnEmergencyReclaim();
             }
             return StateMachineEffects{};
@@ -1695,20 +1710,24 @@ namespace SoftKvm
             return fx;
         }
 
-        // 450ms 看门狗检查（受控端周期调用）
+        // 1500ms 看门狗检查（受控端周期调用；超时除本地释放粘键外，主动回发 emergency_reclaim 通知主控端解锁光标）
         StateMachineEffects TickWatchdog(uint64_t nowMs)
         {
             StateMachineEffects fx{};
             if (m_state == KvmState::ControlledByPeer && m_lastRemoteActivityMs > 0
                 && nowMs >= m_lastRemoteActivityMs && (nowMs - m_lastRemoteActivityMs) > kWatchdogTimeoutMs)
             {
+                uint32_t expiredSession = m_activeSessionId;
+                RecordOutboundSessionEnd(nowMs);
                 m_state = KvmState::Locked;
                 m_activeSessionId = 0;
                 m_crossingArmedOnRemote = false;
                 m_requireTriggerReleaseAfterCross = false;
                 m_lastRemoteActivityMs = 0;
+                m_lastRemoteRealInputMs = 0;
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
+                fx.sendControlSync = KvmControlSyncMessage{ expiredSession, "emergency_reclaim", "" };
                 SetVisual(fx, MakeHiddenVisual());
             }
             return fx;
@@ -1744,6 +1763,19 @@ namespace SoftKvm
         }
 
     private:
+        void RecordOutboundSessionEnd(uint64_t nowMs) noexcept
+        {
+            m_lastOutboundSessionEndMs = nowMs;
+            m_hasOutboundSessionEnd = true;
+        }
+
+        bool CanEmitOrphanReclaim(uint64_t nowMs) const noexcept
+        {
+            if (!m_hasOutboundSessionEnd) return true;
+            if (nowMs < m_lastOutboundSessionEndMs) return true;
+            return (nowMs - m_lastOutboundSessionEndMs) >= kOrphanReclaimGraceMs;
+        }
+
         void ResetLastCursor() noexcept
         {
             m_hasLastCursor = false;
@@ -1820,6 +1852,8 @@ namespace SoftKvm
         bool m_remoteSwapCmdCtrl{ true };
         uint64_t m_lastRemoteActivityMs{ 0 };
         uint64_t m_lastRemoteRealInputMs{ 0 };
+        uint64_t m_lastOutboundSessionEndMs{ 0 };
+        bool m_hasOutboundSessionEnd{ false };
         bool m_hasLastCursor{ false };
         double m_lastCursorX{ 0.0 };
         double m_lastCursorY{ 0.0 };

@@ -339,15 +339,18 @@ namespace
         EXPECT_NEAR(retFx.sendCrossLeave->returnX, 2557.0, 0.5);
         EXPECT_NEAR(retFx.sendCrossLeave->returnY, 720.0, 1.5);
 
-        // (e) 受控端 450ms 看门狗超时自动退出 + Key-Up Sweep
+        // (e) 受控端 1500ms 看门狗超时自动退出 + Key-Up Sweep + 回发 0x34 emergency_reclaim 解锁主控端
         winSm.OnRemoteCrossEnter(fromMac, 4000);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ControlledByPeer);
-        auto wdOk = winSm.TickWatchdog(4450);
+        auto wdOk = winSm.TickWatchdog(5500);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ControlledByPeer);
         EXPECT_TRUE(!wdOk.runLocalKeyUpSweep);
-        auto wdExpired = winSm.TickWatchdog(4451);
+        auto wdExpired = winSm.TickWatchdog(5501);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
         EXPECT_TRUE(wdExpired.runLocalKeyUpSweep);
+        EXPECT_TRUE(wdExpired.sendControlSync.has_value());
+        EXPECT_EQ(wdExpired.sendControlSync->sessionId, 77u);
+        EXPECT_EQ(wdExpired.sendControlSync->action, "emergency_reclaim");
 
         // (f) 跨出态 3× Esc 紧急收回：解锁本地光标 + 发 0x33 Sweep + 发 0x34 emergency_reclaim
         winSm.OnLocalTriggerHeldChanged(true, 5000);
@@ -442,13 +445,13 @@ namespace
         EXPECT_EQ(fineAcc.Accumulate(0, 1, 210).vertical, 0);
         EXPECT_EQ(fineAcc.Accumulate(0, 1, 220).vertical, 1);
 
-        // KeyUpSweepTracker + 450ms 看门狗
+        // KeyUpSweepTracker + 1500ms 看门狗
         SoftKvm::KeyUpSweepTracker tracker;
         tracker.OnKeyEvent(0x0004, true, 5000);
         tracker.OnKeyEvent(0x00E0, true, 5020);
         tracker.OnMouseButtonEvent(SoftKvm::MouseButtonCode::Left, true, 5030);
-        EXPECT_TRUE(!tracker.IsWatchdogExpired(5480, true));
-        EXPECT_TRUE(tracker.IsWatchdogExpired(5481, true));
+        EXPECT_TRUE(!tracker.IsWatchdogExpired(6530, true));
+        EXPECT_TRUE(tracker.IsWatchdogExpired(6531, true));
         auto drained = tracker.DrainAll();
         EXPECT_EQ(drained.hidKeys.size(), 2u);
         EXPECT_EQ(drained.mouseButtons.size(), 1u);
@@ -855,6 +858,34 @@ namespace
         EXPECT_TRUE(idleFx.sendControlSync.has_value());
         EXPECT_EQ(idleFx.sendControlSync->action, "emergency_reclaim");
     }
+
+    // 11. 双端状态失步强自愈：关闭态拒收 CrossEnter 与 Locked 态收到孤儿 0x32 自动回发 emergency_reclaim
+    void TestDesyncSelfHealingOrphanBatchAndDisabledReject()
+    {
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = false;
+        winSm.Configure(cfg, "win-host");
+
+        // (a) 受控端未开启时收到 0x30 CrossEnter -> 立即回发 emergency_reclaim 解锁对端
+        SoftKvm::KvmCrossEnterMessage enter{ 91, "mac-host", "win-1", 2.0, 720.0, true, 100 };
+        auto rejectFx = winSm.OnRemoteCrossEnter(enter, 100);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(rejectFx.sendControlSync.has_value());
+        EXPECT_EQ(rejectFx.sendControlSync->sessionId, 91u);
+        EXPECT_EQ(rejectFx.sendControlSync->action, "emergency_reclaim");
+
+        // (b) 300ms 宽限期内在途尾包静默忽略，超出 300ms 后若仍收到孤儿 0x32 包则自动回发 emergency_reclaim
+        cfg.enabled = true;
+        winSm.Configure(cfg, "win-host");
+        auto graceFx = winSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 91, SoftKvm::kBatchFlagKeepalive, {} }, 250);
+        EXPECT_TRUE(!graceFx.sendControlSync.has_value());
+
+        auto orphanFx = winSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 92, SoftKvm::kBatchFlagKeepalive, {} }, 450);
+        EXPECT_TRUE(orphanFx.sendControlSync.has_value());
+        EXPECT_EQ(orphanFx.sendControlSync->sessionId, 92u);
+        EXPECT_EQ(orphanFx.sendControlSync->action, "emergency_reclaim");
+    }
 } // namespace
 
 int main()
@@ -864,12 +895,13 @@ int main()
     RunTest("HidKeyMap full bidirectional round-trip & swapCmdCtrl", TestHidKeyMapFullBidirectionalRoundTrip);
     RunTest("KvmInputBatch 8B+12B big-endian & JSON codecs", TestBinaryBatchAndJsonCodecs);
     RunTest("Hold-to-Cross state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
-    RunTest("3x Esc, triggers, 2.5ms coalescer, wheel accumulator, 450ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
+    RunTest("3x Esc, triggers, 2.5ms coalescer, wheel accumulator, 1500ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
     RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);
     RunTest("Edge-latch on cross and return (require trigger release)", TestEdgeLatchOnCrossAndReturn);
     RunTest("Line-segment traversal across internal multi-monitor seam", TestLineSegmentInternalSeamTraversal);
     RunTest("Dual XMI27B3 (isSmartMonitor=true, serialNumber=0) crossing allowed", TestDualSmartMonitorXMI27B3TopologyCrossingAllowed);
     RunTest("ControlledByPeer preemption (0ms trigger + 1.2s idle) & full-edge sandwich", TestControlledByPeerPreemptionAndFullEdgeSandwich);
+    RunTest("Desync self-healing (disabled CrossEnter reject & orphan 0x32 reclaim)", TestDesyncSelfHealingOrphanBatchAndDisabledReject);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

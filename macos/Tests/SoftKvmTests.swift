@@ -518,27 +518,31 @@ func runSoftKvmTests() {
         try kvmExpectEqual(totalWireY, 6)
     }
 
-    // 8. KeyUpSweepTracker 450ms watchdog + disconnect + keepalive 150ms
-    test("KeyUpSweepTracker 450ms 看门狗超时、150ms 保活与断连自动释放全部按住键") {
+    // 8. KeyUpSweepTracker 1500ms watchdog + disconnect + keepalive 100ms + watchdog emergency_reclaim
+    test("KeyUpSweepTracker 1500ms 看门狗超时、100ms 保活、看门狗回发 emergency_reclaim 与断连自动释放全部按住键") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
         let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
         let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo, sharedLayout: nil)
 
-        // Master 150ms keepalive
+        // Master 100ms keepalive + immediate initial keepalive on CrossEnter
         var masterSM = SoftKvmStateMachine()
         _ = masterSM.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 1000)
-        _ = masterSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 1000)
-        try kvmExpect(masterSM.tick(nowMs: 1140, context: ctx).isEmpty)
-        let kaEffects = masterSM.tick(nowMs: 1150, context: ctx)
+        let crossEffects = masterSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 1000)
+        try kvmExpect(crossEffects.contains {
+            if case .sendInputBatch(let b) = $0 { return b.flags.contains(.keepalive) && b.events.isEmpty }
+            return false
+        }, "entering crossedToPeer must immediately emit initial keepalive batch")
+        try kvmExpect(masterSM.tick(nowMs: 1090, context: ctx).isEmpty)
+        let kaEffects = masterSM.tick(nowMs: 1100, context: ctx)
         guard case .sendInputBatch(let kaBatch) = kaEffects.first else {
-            throw SoftKvmTestError(description: "expected 150ms keepalive batch")
+            throw SoftKvmTestError(description: "expected 100ms keepalive batch")
         }
         try kvmExpect(kaBatch.flags.contains(.keepalive))
         try kvmExpect(kaBatch.events.isEmpty)
 
-        // Controlled host > 450ms watchdog triggers Key-Up Sweep and exits controlled state
+        // Controlled host > 1500ms watchdog triggers Key-Up Sweep, sends emergency_reclaim, and exits controlled state
         var slaveSM = SoftKvmStateMachine()
         let enter = KvmCrossEnterPayload(sessionId: 7, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 100, entryY: 100, swapCmdCtrl: false, tsMs: 2000)
         _ = slaveSM.handleIncomingCrossEnter(enter, context: ctx, nowMs: 2000)
@@ -552,17 +556,22 @@ func runSoftKvmTests() {
             ]
         )
         _ = slaveSM.handleIncomingInputBatch(batch, context: ctx, nowMs: 2050)
-        // 2499 - 2050 = 449ms (not expired yet)
-        try kvmExpect(slaveSM.tick(nowMs: 2499, context: ctx).isEmpty)
+        // 3550 - 2050 = 1500ms (not expired yet)
+        try kvmExpect(slaveSM.tick(nowMs: 3550, context: ctx).isEmpty)
         try kvmExpectEqual(slaveSM.state, .controlledByPeer(sessionId: 7))
 
-        // 2501 - 2050 = 451ms (> 450ms -> watchdog triggers sweep: non-modifier 'A' first, then LeftShift, plus Right mouse button!)
-        let wdEffects = slaveSM.tick(nowMs: 2501, context: ctx)
+        // 3551 - 2050 = 1501ms (> 1500ms -> watchdog triggers sweep + emergency_reclaim to rescue peer cursor!)
+        let wdEffects = slaveSM.tick(nowMs: 3551, context: ctx)
         try kvmExpectEqual(slaveSM.state, .locked)
         try kvmExpect(wdEffects.contains(.executeLocalKeyUpSweep(
             keys: [0x04, HidKeyMap.Usage.leftShift],
             buttons: [KvmMouseButton.right.rawValue]
         )))
+        try kvmExpect(wdEffects.contains(.sendControlSync(KvmControlSyncPayload(
+            sessionId: 7,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: ""
+        ))), "watchdog expiry must emit emergency_reclaim so master unlocks hidden cursor")
 
         // HoldToCrossTriggerConfig preset & custom evaluation
         let ctrlOpt = HoldToCrossTriggerConfig.default
@@ -916,13 +925,14 @@ func runSoftKvmTests() {
         )
         try kvmExpectEqual(shiftA.map { String(utf16CodeUnits: $0, count: $0.count) }, "A")
 
-        // 3) Shift + 1 -> "!"
+        // 3) Shift + 1 -> "!"（英文键盘布局）或 "！"（当前系统激活中文全角标点键盘布局时）
         let shift1 = HidKeyMap.translatePrintableUnicode(
             for: CGKeyCode(kVK_ANSI_1),
             heldHidModifiers: [HidKeyMap.Usage.leftShift],
             capsLockOn: false
         )
-        try kvmExpectEqual(shift1.map { String(utf16CodeUnits: $0, count: $0.count) }, "!")
+        let shift1Str = shift1.map { String(utf16CodeUnits: $0, count: $0.count) }
+        try kvmExpect(shift1Str == "!" || shift1Str == "！", "Shift+1 expected ! or ！, got \(String(describing: shift1Str))")
 
         // 4) CapsLock + A -> "A"
         let capsA = HidKeyMap.translatePrintableUnicode(
@@ -1085,6 +1095,63 @@ func runSoftKvmTests() {
         try kvmExpectEqual(enterPayload?.targetDisplayKey, "WIN-XMI27B3")
         try kvmExpectNear(enterPayload?.entryX ?? -1, 2.0, tolerance: 0.5)
         try kvmExpectNear(enterPayload?.entryY ?? -1, 2159.0, tolerance: 1.0, "overhanging bottom maps smoothly to bottom edge of Windows monitor")
+    }
+
+    // 17. Bidirectional desync self-healing: disabled CrossEnter & orphaned 0x32 KvmInputBatch auto-rescue master via emergency_reclaim
+    test("Fix 8: 双端状态失步强自愈（未开启拒收 CrossEnter 与 Locked 态收到孤儿 0x32 包自动回发 emergency_reclaim 解锁主控光标）") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let disabledCtx = SoftKvmContext(isEnabled: false, isPeerConnected: true, localHostId: "WIN", localTopology: winTopo, peerTopology: macTopo)
+        let enabledCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "WIN", localTopology: winTopo, peerTopology: macTopo)
+
+        // (a) 受控端被关闭时收到 0x30 CrossEnter -> 必须回发 emergency_reclaim，绝不把主控端困在隐藏光标态
+        var winSM = SoftKvmStateMachine()
+        let enter = KvmCrossEnterPayload(sessionId: 88, fromHostId: "MAC", targetDisplayKey: "win-1", entryX: 2, entryY: 720, swapCmdCtrl: true, tsMs: 100)
+        let rejectFx = winSM.handleIncomingCrossEnter(enter, context: disabledCtx, nowMs: 100)
+        try kvmExpectEqual(winSM.state, .locked)
+        try kvmExpect(rejectFx.contains(.sendControlSync(KvmControlSyncPayload(
+            sessionId: 88,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: ""
+        ))))
+
+        // (b) 300ms 宽限期内的在途尾包静默丢弃不重发，超出 300ms 后若主控端仍卡在 crossedToPeer 发 0x32 -> 自动回发 emergency_reclaim 解救主控端！
+        let (_, withinGraceFx) = winSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 88, flags: [], events: [.mouseMove(dx: 5, dy: 0)]),
+            context: enabledCtx,
+            nowMs: 250
+        )
+        try kvmExpect(withinGraceFx.isEmpty, "in-flight tail packet within 300ms grace window should not spam duplicate reclaim")
+
+        var macMaster = SoftKvmStateMachine()
+        _ = macMaster.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), nowMs: 400)
+        _ = macMaster.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 6, dy: 0), context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), nowMs: 410)
+        try kvmExpect(macMaster.state.isCrossedToPeer)
+
+        // 假设对端处于 Locked 且超出 300ms 宽限期（t = 500ms）收到 Mac 发来的孤儿 0x32 包：
+        let (_, orphanFx) = winSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 1, flags: [], events: [.mouseMove(dx: 10, dy: 2)]),
+            context: enabledCtx,
+            nowMs: 500
+        )
+        var rescuePayload: KvmControlSyncPayload?
+        for e in orphanFx {
+            if case .sendControlSync(let p) = e { rescuePayload = p }
+        }
+        try kvmExpectEqual(rescuePayload?.action, KvmControlSyncPayload.actionEmergencyReclaim)
+
+        // Mac 收到该自愈帧后立即恢复本地光标显示并回到 .locked！
+        if let rescuePayload {
+            let macRescueFx = macMaster.handleIncomingControlSync(
+                rescuePayload,
+                context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo),
+                nowMs: 505
+            )
+            try kvmExpectEqual(macMaster.state, .locked)
+            try kvmExpect(macRescueFx.contains(.releaseLocalInput(warpTo: nil)))
+        }
     }
 
     if failed > 0 {
