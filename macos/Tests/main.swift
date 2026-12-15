@@ -1456,6 +1456,7 @@ runOffHostDisconnectTests()
 runDdcTests()
 runPeerTests()
 runClipboardAndFileSyncTests()
+runSoftKvmTests()
 
 print("")
 if failedTests == 0 {
