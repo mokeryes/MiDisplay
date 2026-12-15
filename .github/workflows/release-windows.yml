@@ -2,7 +2,7 @@ name: Windows build and release
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ['v*', 'windows-v*']
     paths:
       - 'windows/**'
