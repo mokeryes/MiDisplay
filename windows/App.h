@@ -10,6 +10,7 @@
 #include "ContextMenuWindow.h"
 #include "MainWindow.h"
 #include "SettingsWindow.h"
+#include "TransferCapsuleHud.h"
 #include "TrayProtocol.h"
 #include "VolumeHud.h"
 
@@ -35,6 +36,7 @@ private:
     void PrewarmResidentViews();
     void Show(TrayProtocol::View view);
     void ShowHud();
+    void SyncTransferCapsule();
 
     HWND m_tray{};
     HWND m_endpoint{};
@@ -45,4 +47,5 @@ private:
     std::unique_ptr<ContextMenuWindow> m_contextMenu;
     std::unique_ptr<SettingsWindow> m_settings;
     std::unique_ptr<VolumeHud> m_hud;
+    std::unique_ptr<TransferHud::TransferCapsuleHud> m_transferCapsule;
 };

@@ -105,6 +105,7 @@ private:
 
     void RebuildHeaderButtons();
     void RebuildEmptyCardAction();
+    void RebuildTransferBannerIfNeeded(bool force = false);
     void RebuildBleBannerIfNeeded(bool force = false);
     void RebuildDisplayListIfNeeded(bool force = false);
     void UpdateStatusPillIfNeeded(bool force = false);
@@ -174,6 +175,8 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_emptyTitleText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_emptyDescText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_emptyActionHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_transferBannerHost{ nullptr };
+    std::wstring m_lastTransferBannerSig;
     winrt::Microsoft::UI::Xaml::Controls::Border m_bleBannerHost{ nullptr };
     std::wstring m_lastBleBannerSig;
 

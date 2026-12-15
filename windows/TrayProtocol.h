@@ -63,6 +63,12 @@ namespace TrayProtocol
         PeerUnpair,             // 解除已配对主机
         PeerSyncLayout,         // 设置页更新物理毫米布局后通知托盘同步 SharedLayoutSync (0x11)
         PeerDdcRelayBack,       // value: 显示器索引或 -1（经由对端中继 VCP 0x60 切回本机）
+        SetClipboardSyncEnabled,    // value: 0/1（剪贴板与跨机文件粘贴同步总开关）
+        ReloadClipboardSyncPrefs,   // 设置页修改默认粘贴接收目录后重载
+        PasteRemoteFilesToDefault,  // 主面板点击「粘贴至默认目录」触发跨机拉取
+        DismissRemoteFileIndex,     // 主面板点击 × 忽略当前待粘贴跨机文件索引
+        CancelFileTransfer,         // 悬浮胶囊或主面板点击 × 取消当前发送/接收传输
+        CollapseTransferCapsule,    // 收起右下角传输进度悬浮胶囊
         Exit
     };
 
@@ -281,6 +287,30 @@ namespace TrayProtocol
         bool canRelayPullBackToLocal{ false };
         wchar_t relayPullBackMonitorName[48]{};
         wchar_t relayStatusMessage[96]{};
+
+        // —— 剪贴板与跨机文件粘贴同步 / 双层进度投影（严格 POD）——
+        bool clipboardSyncEnabled{ true };
+        bool remoteFileArmed{ false };
+        int remoteFileItemCount{ 0 };
+        bool remoteFileHasDirs{ false };
+        uint64_t remoteFileKnownBytes{ 0 };
+        wchar_t remoteFileName[96]{};
+
+        int transferDirection{ 0 };     // 0=None, 1=Sending, 2=Receiving
+        int transferPhase{ 0 };         // 0=Idle, 1=Running, 2=Completed, 3=Failed, 4=Cancelled
+        bool transferManifestFinal{ false };
+        int transferFilesDone{ 0 };
+        int transferTotalFiles{ 0 };
+        uint64_t transferBytesDone{ 0 };
+        uint64_t transferTotalBytes{ 0 };
+        int transferPercent{ 0 };
+        double transferBytesPerSec{ 0.0 };
+        int transferEtaSeconds{ -1 };
+        bool transferCapsuleVisible{ false };
+        wchar_t transferHeadline[96]{};
+        wchar_t transferError[96]{};
+        wchar_t transferFirstPath[260]{};
+        wchar_t transferDestDir[260]{};
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);

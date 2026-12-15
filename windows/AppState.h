@@ -12,6 +12,7 @@
 #include "BleClient.h"
 #include "BleProtocol.h"
 #include "BrightnessScreenOff.h"
+#include "ClipboardAndFileSync.h"
 #include "Config.h"
 #include "DdcMonitor.h"
 #include "DdcProtocol.h"
@@ -76,6 +77,8 @@ public:
     std::function<void()> OnVolumeKeyFeedback;
     // 异机软断开防抖 / HPD 重试 / 15s 离线逃生阀精准单次唤醒定时器调度回调（nullopt 表示取消定时器）
     std::function<void(std::optional<uint32_t>)> OnScheduleOffHostTimer;
+    // 跨机文件传输进度胶囊 / 3s 完成态清理定时节拍按需启停回调
+    std::function<void(bool)> OnTransferTimerNeeded;
 
     // —— 物理屏幕拓扑 ——
     // 重新枚举物理屏幕并与显示器配置做一对一智能匹配（显示器热插拔 / WM_DISPLAYCHANGE 时调用）
@@ -134,6 +137,18 @@ public:
     void UnpairPeer();
     void ReloadAndSyncPeerLayout();
     void RelayDdcBackToLocal(int monitorIndex = -1);
+
+    // —— 统一剪贴板与无限大小跨机文件/文件夹流式传输 ——
+    void StartClipboardAndFileSync(HWND listenerHwnd);
+    void HandleClipboardUpdate();
+    bool HandleClipboardHotkey(int hotkeyId);
+    void TickClipboardTransfer();
+    void SetClipboardSyncEnabled(bool enabled);
+    void ReloadClipboardSyncPrefs();
+    void PasteRemoteFilesToDefault();
+    void DismissRemoteFileIndex();
+    void CancelFileTransfer();
+    void CollapseTransferCapsule();
 
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
@@ -397,6 +412,7 @@ private:
     std::unique_ptr<BleManager> m_bleManager;
     std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
     std::unique_ptr<PeerLink::Manager> m_peerLink;
+    std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
     PeerProtocol::PeerLinkConfig m_peerConfig{};
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;

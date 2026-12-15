@@ -24,6 +24,7 @@ namespace
     constexpr UINT_PTR CursorGateTimer = 5;
     constexpr UINT_PTR DisplayChangeTimer = 6;
     constexpr UINT_PTR OffHostDisconnectTimer = 7;
+    constexpr UINT_PTR TransferTickTimer = 8;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
 
     // 崩溃紧急拓扑与 Gamma 恢复（仅托盘主进程注册：零堆内存分配、零互斥锁）
@@ -106,6 +107,23 @@ namespace
                     KillTimer(tray.Window(), OffHostDisconnectTimer);
                 }
             };
+            state->OnTransferTimerNeeded = [this](bool active) {
+                if (!tray.Window()) return;
+                if (active)
+                {
+                    if (!transferTimerActive)
+                    {
+                        SetTimer(tray.Window(), TransferTickTimer, 150, nullptr);
+                        transferTimerActive = true;
+                    }
+                }
+                else if (transferTimerActive)
+                {
+                    KillTimer(tray.Window(), TransferTickTimer);
+                    transferTimerActive = false;
+                }
+            };
+            state->StartClipboardAndFileSync(tray.Window());
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
             // 全新安装默认接管音量键；老用户显式关闭（写过 0）则尊重
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
@@ -229,6 +247,29 @@ namespace
                 }
                 return 0;
             }
+            if (msg == WM_TIMER && w == TransferTickTimer)
+            {
+                if (host.state)
+                {
+                    host.state->TickClipboardTransfer();
+                }
+                return 0;
+            }
+            if (msg == WM_CLIPBOARDUPDATE)
+            {
+                if (host.state)
+                {
+                    host.state->HandleClipboardUpdate();
+                }
+                return 0;
+            }
+            if (msg == WM_HOTKEY)
+            {
+                if (host.state && host.state->HandleClipboardHotkey(static_cast<int>(w)))
+                {
+                    return 0;
+                }
+            }
             if (msg == WM_TIMER && w == CursorGateTimer)
             {
                 host.keys.SetCapture(host.capture && host.state->CanCaptureVolumeKeysForTarget());
@@ -344,6 +385,12 @@ namespace
             case Command::PeerUnpair: state->UnpairPeer(); break;
             case Command::PeerSyncLayout: state->ReloadAndSyncPeerLayout(); break;
             case Command::PeerDdcRelayBack: state->RelayDdcBackToLocal(value); break;
+            case Command::SetClipboardSyncEnabled: state->SetClipboardSyncEnabled(value != 0); break;
+            case Command::ReloadClipboardSyncPrefs: state->ReloadClipboardSyncPrefs(); break;
+            case Command::PasteRemoteFilesToDefault: state->PasteRemoteFilesToDefault(); break;
+            case Command::DismissRemoteFileIndex: state->DismissRemoteFileIndex(); break;
+            case Command::CancelFileTransfer: state->CancelFileTransfer(); break;
+            case Command::CollapseTransferCapsule: state->CollapseTransferCapsule(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -516,6 +563,7 @@ namespace
         GlobalHotkeys hotkeys;
         bool capture{};
         bool cursorGateActive{};
+        bool transferTimerActive{};
         bool childReady{};
         winrt::handle child;
         HWND endpoint{};

@@ -305,6 +305,8 @@ private:
     std::wstring m_lastSynergySig;
     int m_selectedDiscoveredPeerIndex{ 0 };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerCodeInputField{ nullptr };
+    LiquidGlass::InkToggle m_clipboardSyncToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_defaultPasteDirText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Canvas m_synergyCanvas{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_synergyAnchorBox{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_synergyPeerBox{ nullptr };

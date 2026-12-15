@@ -119,6 +119,12 @@ namespace Config
     bool SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout);
     std::string LocalComputerNameUtf8();
 
+    // 剪贴板与跨机文件粘贴同步偏好（默认开启，默认目录 %USERPROFILE%\Downloads\MiDisplay）
+    bool ClipboardSyncEnabled();
+    bool SetClipboardSyncEnabled(bool enabled);
+    std::wstring DefaultPasteDirectory();
+    bool SetDefaultPasteDirectory(std::wstring const& directory);
+
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
 }
