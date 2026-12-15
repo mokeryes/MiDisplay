@@ -1174,6 +1174,35 @@ func runSoftKvmTests() {
         }
     }
 
+    // 18. 250Hz (4ms) mouse coalescing + concurrent move/wheel same-frame batch packing
+    test("250Hz 鼠标移动合并（4ms）与并发移动+滚轮同帧合并打包") {
+        try kvmExpectEqual(SoftKvmWireConstants.mouseCoalesceWindowMs, 4.0)
+        try kvmExpectEqual(SoftKvmWireConstants.wheelCoalesceWindowMs, 16.0)
+
+        var mouseCoal = KvmMouseDeltaCoalescer()
+        var wheelCoal = KvmWheelDeltaCoalescer()
+
+        // t=0..3ms 内持续 1000Hz 移动不抢发，t=4.0ms 吐出合并位移
+        try kvmExpect(mouseCoal.push(dx: 2, dy: -1, atMs: 100.0) == nil)
+        try kvmExpect(wheelCoal.push(wireX: 0, wireY: 120, isContinuous: false, atMs: 101.0) == nil)
+        try kvmExpect(mouseCoal.push(dx: 3, dy: 2, atMs: 102.0) == nil)
+        try kvmExpect(mouseCoal.push(dx: 4, dy: 0, atMs: 103.5) == nil)
+        let move1 = mouseCoal.push(dx: 1, dy: 1, atMs: 104.2)
+        try kvmExpectEqual(move1?.dx, 10)
+        try kvmExpectEqual(move1?.dy, 2)
+        // t=104.2ms 滚轮尚未到期（16ms 窗口），不拆包提前抢发
+        try kvmExpect(wheelCoal.flushIfDue(atMs: 104.2) == nil)
+
+        // t=117.5ms 鼠标 4ms 窗口到期时，滚轮 16ms 窗口也已到期 -> 可在同一帧 0x32 中打包发出
+        try kvmExpect(mouseCoal.push(dx: 5, dy: -3, atMs: 113.0) == nil)
+        let move2 = mouseCoal.push(dx: 6, dy: -2, atMs: 117.5)
+        let wheel2 = wheelCoal.flushIfDue(atMs: 117.5)
+        try kvmExpectEqual(move2?.dx, 11)
+        try kvmExpectEqual(move2?.dy, -5)
+        try kvmExpectEqual(wheel2?.wireY, 120)
+        try kvmExpectEqual(wheel2?.isContinuous, false)
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

@@ -622,91 +622,101 @@ namespace PeerLink
         void ChannelReadLoop(bool isBulk, std::shared_ptr<ActiveChannel> ch)
         {
             SetSocketTimeouts(ch->sock, 500, 2000);
-            while (running.load(std::memory_order_acquire))
+            std::vector<uint8_t> readBuf(isBulk ? 65536u : 8192u);
+            PeerProtocol::PlainFrameStreamDecoder decoder;
+            std::vector<PeerProtocol::PlainFrame> frames;
+            frames.reserve(16);
+
+            bool shouldStop = false;
+            while (running.load(std::memory_order_acquire) && !shouldStop)
             {
-                std::array<uint8_t, PeerProtocol::kFrameHeaderBytes> hdrBytes{};
-                size_t got = 0;
-                bool fatal = false;
-                while (got < hdrBytes.size() && running.load(std::memory_order_acquire))
+                int n = ::recv(
+                    ch->sock,
+                    reinterpret_cast<char*>(readBuf.data()),
+                    static_cast<int>(readBuf.size()),
+                    0);
+                if (n == SOCKET_ERROR)
                 {
-                    int n = ::recv(
-                        ch->sock,
-                        reinterpret_cast<char*>(hdrBytes.data() + got),
-                        static_cast<int>(hdrBytes.size() - got),
-                        0);
-                    if (n > 0)
+                    if (::WSAGetLastError() == WSAETIMEDOUT)
                     {
-                        got += static_cast<size_t>(n);
+                        // 空闲等待继续循环，由 supervisor 检测心跳超时
                         continue;
                     }
-                    if (n == SOCKET_ERROR && ::WSAGetLastError() == WSAETIMEDOUT)
-                    {
-                        if (got == 0) continue; // 空闲超时继续等待，由 supervisor 检测心跳超时
-                    }
-                    fatal = true;
                     break;
                 }
-                if (fatal || !running.load(std::memory_order_acquire)) break;
-
-                auto hdrOpt = PeerProtocol::DecodeFrameHeader(hdrBytes);
-                if (!hdrOpt) break;
-
-                std::vector<uint8_t> payload(hdrOpt->payloadLen);
-                if (hdrOpt->payloadLen > 0 && !RecvExact(ch->sock, payload.data(), payload.size()))
+                if (n <= 0)
                 {
                     break;
+                }
+
+                frames.clear();
+                if (!decoder.Feed(readBuf.data(), static_cast<size_t>(n), frames))
+                {
+                    break;
+                }
+                if (frames.empty())
+                {
+                    continue;
                 }
 
                 ch->lastActivityMs = SteadyNowMs();
-
-                if (!isBulk && hdrOpt->msgType == PeerProtocol::PeerMessageType::HeartbeatPing)
-                {
-                    std::string pingJson(reinterpret_cast<char const*>(payload.data()), payload.size());
-                    auto t1 = PeerProtocol::ParseHeartbeatTsMs(pingJson).value_or(0);
-                    std::string reply = PeerProtocol::SerializeHeartbeatPong(EpochNowMs(), t1);
-                    SendFrameOnChannel(
-                        ch,
-                        PeerProtocol::PeerMessageType::HeartbeatPong,
-                        reinterpret_cast<uint8_t const*>(reply.data()),
-                        reply.size(),
-                        0);
-                    continue;
-                }
-                if (!isBulk && hdrOpt->msgType == PeerProtocol::PeerMessageType::HeartbeatPong)
-                {
-                    std::string pongJson(reinterpret_cast<char const*>(payload.data()), payload.size());
-                    if (auto pong = PeerProtocol::ParseHeartbeatPong(pongJson))
-                    {
-                        if (pong->echoTsMs > 0 && pong->tsMs > 0)
-                        {
-                            int64_t t3 = EpochNowMs();
-                            std::lock_guard<std::mutex> lock(mutex);
-                            canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
-                        }
-                    }
-                    continue;
-                }
-                if (!isBulk && hdrOpt->msgType == PeerProtocol::PeerMessageType::PeerUnpairNotify)
-                {
-                    std::function<void()> unpairCb;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        config.trustedPeer.reset();
-                        lastError.clear();
-                        unpairCb = callbacks.onRemoteUnpaired;
-                    }
-                    if (unpairCb) unpairCb();
-                    break;
-                }
 
                 std::function<void(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&)> cb;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     cb = isBulk ? callbacks.onBulkMessage : callbacks.onControlMessage;
                 }
-                if (cb)
+
+                for (auto const& frame : frames)
                 {
-                    cb(hdrOpt->msgType, hdrOpt->streamId, payload);
+                    auto const& hdr = frame.header;
+                    auto const& payload = frame.payload;
+
+                    if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::HeartbeatPing)
+                    {
+                        std::string pingJson(reinterpret_cast<char const*>(payload.data()), payload.size());
+                        auto t1 = PeerProtocol::ParseHeartbeatTsMs(pingJson).value_or(0);
+                        std::string reply = PeerProtocol::SerializeHeartbeatPong(EpochNowMs(), t1);
+                        SendFrameOnChannel(
+                            ch,
+                            PeerProtocol::PeerMessageType::HeartbeatPong,
+                            reinterpret_cast<uint8_t const*>(reply.data()),
+                            reply.size(),
+                            0);
+                        continue;
+                    }
+                    if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::HeartbeatPong)
+                    {
+                        std::string pongJson(reinterpret_cast<char const*>(payload.data()), payload.size());
+                        if (auto pong = PeerProtocol::ParseHeartbeatPong(pongJson))
+                        {
+                            if (pong->echoTsMs > 0 && pong->tsMs > 0)
+                            {
+                                int64_t t3 = EpochNowMs();
+                                std::lock_guard<std::mutex> lock(mutex);
+                                canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
+                            }
+                        }
+                        continue;
+                    }
+                    if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::PeerUnpairNotify)
+                    {
+                        std::function<void()> unpairCb;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            config.trustedPeer.reset();
+                            lastError.clear();
+                            unpairCb = callbacks.onRemoteUnpaired;
+                        }
+                        if (unpairCb) unpairCb();
+                        shouldStop = true;
+                        break;
+                    }
+
+                    if (cb)
+                    {
+                        cb(hdr.msgType, hdr.streamId, payload);
+                    }
                 }
             }
 

@@ -14,8 +14,8 @@ enum SoftKvmWireConstants {
     static let watchdogTimeoutMs: Int64 = 1500
     /// 受控态正常退出后忽略在途旧 0x32 尾包的静默宽限窗口（ms）；超出后若仍收到孤儿 0x32 帧则回发 emergency_reclaim 自愈解锁对端
     static let orphanReclaimGraceMs: Int64 = 300
-    /// 高回报率鼠标相对位移合并窗口（ms）
-    static let mouseCoalesceWindowMs: Double = 2.5
+    /// 高回报率鼠标相对位移合并窗口（ms；4.0ms = 250Hz，完美覆盖 120/160Hz 显示器并降低并发滚轮时的 TCP 小包冲击）
+    static let mouseCoalesceWindowMs: Double = 4.0
     /// 高频平滑滚轮/触控板滚动合并窗口（ms，约 60Hz 帧率，防止高频微包冲刷对端应用平滑滚动队列）
     static let wheelCoalesceWindowMs: Double = 16.0
     /// 离散物理滚轮单帧最大等效刻度上限（抑制 macOS IOHID 连续快速拨轮时的指数加速暴增导致对端积压慢滑）

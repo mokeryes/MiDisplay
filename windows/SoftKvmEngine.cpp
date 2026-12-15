@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -36,6 +37,7 @@ namespace SoftKvm
 
         std::atomic<bool> g_cursorClippedByKvm{ false };
         std::atomic<uint64_t> g_lastSendInputFailWarnMs{ 0 };
+        std::atomic<uint64_t> g_lastSlowInjectWarnMs{ 0 };
 
         std::string FormatKvmStateLabel(KvmState state, uint32_t sessionId)
         {
@@ -126,6 +128,56 @@ namespace SoftKvm
             }
         }
 
+        void NoteSlowInjectBatchIfNeeded(uint64_t elapsedUs, size_t opCount, size_t sendInputBatches) noexcept
+        {
+            if (elapsedUs < 20000 && opCount < 16) return;
+            uint64_t nowMs = MonotonicNowMs();
+            uint64_t prevMs = g_lastSlowInjectWarnMs.load(std::memory_order_relaxed);
+            if (nowMs >= prevMs && (nowMs - prevMs) >= 2000)
+            {
+                if (g_lastSlowInjectWarnMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_relaxed))
+                {
+                    double ms = static_cast<double>(elapsedUs) / 1000.0;
+                    char buf[160]{};
+                    std::snprintf(
+                        buf,
+                        sizeof(buf),
+                        "Soft KVM Windows 注入慢帧/积压: %.1fms (ops=%zu, sendBatches=%zu)",
+                        ms,
+                        opCount,
+                        sendInputBatches);
+                    MiDisplay::AppLogger::Shared().Warn(buf, MiDisplay::LogCategory::Input);
+                }
+            }
+        }
+
+        void FlushMouseInputBatch(
+            std::array<INPUT, 8>& batch,
+            UINT& count,
+            int32_t& batchedMoveDx,
+            int32_t& batchedMoveDy,
+            size_t& sendCallCount) noexcept
+        {
+            if (count == 0) return;
+            UINT sent = SendInput(count, batch.data(), sizeof(INPUT));
+            ++sendCallCount;
+            if (sent == 0)
+            {
+                if (batchedMoveDx != 0 || batchedMoveDy != 0)
+                {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) != FALSE)
+                    {
+                        SetCursorPos(pt.x + batchedMoveDx, pt.y + batchedMoveDy);
+                    }
+                }
+                NoteSendInputResult(0, "mouseBatch");
+            }
+            count = 0;
+            batchedMoveDx = 0;
+            batchedMoveDy = 0;
+        }
+
         void InjectKeyHid(uint16_t hidUsage, bool down) noexcept
         {
             auto spec = HidToWin32(hidUsage);
@@ -171,27 +223,6 @@ namespace SoftKvm
             NoteSendInputResult(SendInput(1, &in, sizeof(INPUT)), "mouseButton");
         }
 
-        void InjectMouseMoveRelative(int32_t dx, int32_t dy) noexcept
-        {
-            if (dx == 0 && dy == 0) return;
-            INPUT in{};
-            in.type = INPUT_MOUSE;
-            in.mi.dx = dx;
-            in.mi.dy = dy;
-            in.mi.dwFlags = MOUSEEVENTF_MOVE;
-            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-            UINT sent = SendInput(1, &in, sizeof(INPUT));
-            if (sent == 0)
-            {
-                POINT pt{};
-                if (GetCursorPos(&pt) != FALSE)
-                {
-                    SetCursorPos(pt.x + dx, pt.y + dy);
-                }
-                NoteSendInputResult(0, "mouseMove");
-            }
-        }
-
         void InjectMouseWarpAbsolute(double x, double y) noexcept
         {
             int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -209,28 +240,6 @@ namespace SoftKvm
             in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
             in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
             SendInput(1, &in, sizeof(INPUT));
-        }
-
-        void InjectMouseWheel(int32_t hDelta, int32_t vDelta) noexcept
-        {
-            if (vDelta != 0)
-            {
-                INPUT in{};
-                in.type = INPUT_MOUSE;
-                in.mi.dwFlags = MOUSEEVENTF_WHEEL;
-                in.mi.mouseData = static_cast<DWORD>(vDelta);
-                in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-                SendInput(1, &in, sizeof(INPUT));
-            }
-            if (hDelta != 0)
-            {
-                INPUT in{};
-                in.type = INPUT_MOUSE;
-                in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-                in.mi.mouseData = static_cast<DWORD>(hDelta);
-                in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-                SendInput(1, &in, sizeof(INPUT));
-            }
         }
     } // namespace
 
@@ -628,9 +637,15 @@ namespace SoftKvm
 
         // 仅在 workerThread（WH_MOUSE_LL / WH_KEYBOARD_LL 所属线程）且不持有 stateMutex 的状态下调用！
         // 同线程 SendInput 由 win32k 同栈直调钩子（dwExtraInfo == "MIDS" 立即放行），零跨线程等待、零锁竞争死锁。
+        // 同批次内的 MouseMoveRelative 与 MouseWheel 合并为单次原子 SendInput 调用，减少穿越低级钩子链的次数并限制单轮排空配额避免饿死消息泵。
         void ProcessPendingRemoteInjectionsOnWorkerThread()
         {
-            for (;;)
+            constexpr int kMaxDrainPassesPerMessage = 4;
+            uint64_t const startUs = MonotonicNowUs();
+            size_t totalOpsProcessed = 0;
+            size_t totalSendBatches = 0;
+
+            for (int pass = 0; pass < kMaxDrainPassesPerMessage; ++pass)
             {
                 std::vector<PendingInjectOp> ops;
                 uint32_t activeControlledSid = 0;
@@ -649,10 +664,20 @@ namespace SoftKvm
                 {
                     break;
                 }
+                totalOpsProcessed += ops.size();
 
                 OutboundNetworkBatch out{};
                 bool stateChanged = false;
                 KvmState nextState = KvmState::Locked;
+
+                std::array<INPUT, 8> mouseBatch{};
+                UINT mouseBatchCount = 0;
+                int32_t batchedMoveDx = 0;
+                int32_t batchedMoveDy = 0;
+
+                auto flushMouseBatch = [&]() noexcept {
+                    FlushMouseInputBatch(mouseBatch, mouseBatchCount, batchedMoveDx, batchedMoveDy, totalSendBatches);
+                };
 
                 for (auto const& op : ops)
                 {
@@ -669,6 +694,7 @@ namespace SoftKvm
                     {
                     case PendingInjectKind::WarpAbsolute:
                     {
+                        flushMouseBatch();
                         InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y));
                         SetCursorPos(op.x, op.y);
                         if (overlay.IsVisible())
@@ -679,9 +705,25 @@ namespace SoftKvm
                     }
                     case PendingInjectKind::MouseMoveRelative:
                     {
-                        InjectMouseMoveRelative(op.x, op.y);
+                        if (op.x != 0 || op.y != 0)
+                        {
+                            if (mouseBatchCount >= mouseBatch.size())
+                            {
+                                flushMouseBatch();
+                            }
+                            INPUT in{};
+                            in.type = INPUT_MOUSE;
+                            in.mi.dx = op.x;
+                            in.mi.dy = op.y;
+                            in.mi.dwFlags = MOUSEEVENTF_MOVE;
+                            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                            mouseBatch[mouseBatchCount++] = in;
+                            batchedMoveDx += op.x;
+                            batchedMoveDy += op.y;
+                        }
                         if (op.checkReturnSeam || armedOnRemote)
                         {
+                            flushMouseBatch();
                             POINT cur{};
                             if (GetCursorPos(&cur) != FALSE)
                             {
@@ -720,16 +762,43 @@ namespace SoftKvm
                     }
                     case PendingInjectKind::MouseButton:
                     {
+                        flushMouseBatch();
                         InjectMouseButton(static_cast<MouseButtonCode>(op.code), op.down);
                         break;
                     }
                     case PendingInjectKind::MouseWheel:
                     {
-                        InjectMouseWheel(op.x, op.y);
+                        if (op.y != 0)
+                        {
+                            if (mouseBatchCount >= mouseBatch.size())
+                            {
+                                flushMouseBatch();
+                            }
+                            INPUT in{};
+                            in.type = INPUT_MOUSE;
+                            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                            in.mi.mouseData = static_cast<DWORD>(op.y);
+                            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                            mouseBatch[mouseBatchCount++] = in;
+                        }
+                        if (op.x != 0)
+                        {
+                            if (mouseBatchCount >= mouseBatch.size())
+                            {
+                                flushMouseBatch();
+                            }
+                            INPUT in{};
+                            in.type = INPUT_MOUSE;
+                            in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+                            in.mi.mouseData = static_cast<DWORD>(op.x);
+                            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                            mouseBatch[mouseBatchCount++] = in;
+                        }
                         break;
                     }
                     case PendingInjectKind::KeyHid:
                     {
+                        flushMouseBatch();
                         InjectKeyHid(op.code, op.down);
                         break;
                     }
@@ -737,22 +806,34 @@ namespace SoftKvm
 
                     if (!out.jsonMessages.empty() || !out.binaryBatches.empty() || !out.logMessages.empty())
                     {
+                        flushMouseBatch();
                         DispatchOutboundPayloadsUnlocked(out);
                         out = {};
                     }
                 }
+
+                flushMouseBatch();
 
                 if (stateChanged && callbacks.onStateChanged)
                 {
                     callbacks.onStateChanged(nextState);
                 }
 
-                // 若在返回穿越中又入队了 sessionId == 0 的 KeyUpSweep 释放操作，继续立即冲刷干净
+                // 若还有新入队的受控输入或 sessionId == 0 粘键释放，在配额内继续立即排空；超配额则交回消息泵防止饿死钩子与定时器
                 std::lock_guard lock(stateMutex);
                 if (pendingRemoteInjectQueue.Empty())
                 {
                     break;
                 }
+                if (pass + 1 >= kMaxDrainPassesPerMessage)
+                {
+                    ScheduleRemoteInjectLocked();
+                }
+            }
+
+            if (totalOpsProcessed > 0)
+            {
+                NoteSlowInjectBatchIfNeeded(MonotonicNowUs() - startUs, totalOpsProcessed, totalSendBatches);
             }
         }
 

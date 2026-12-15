@@ -18,33 +18,137 @@ struct PasteTargetResolution: Equatable, Sendable {
 
 enum PasteTargetResolver {
     private static let finderBundleId = "com.apple.finder"
-
-    @MainActor
-    private static var cachedFinderScript: NSAppleScript? = {
-        let source = """
-        tell application "Finder"
-            if (count of Finder windows) > 0 then
-                try
-                    return POSIX path of (target of front Finder window as alias)
-                end try
-            end if
+    private static let appleScriptQueue = DispatchQueue(
+        label: "com.midisplay.paste.applescript",
+        qos: .userInitiated
+    )
+    private static let finderTargetAppleScriptSource = """
+    tell application "Finder"
+        if (count of Finder windows) > 0 then
             try
-                return POSIX path of (insertion location as alias)
+                return POSIX path of (target of front Finder window as alias)
             end try
-        end tell
-        return ""
-        """
-        let script = NSAppleScript(source: source)
-        _ = script?.compileAndReturnError(nil)
-        return script
-    }()
+        end if
+        try
+            return POSIX path of (insertion location as alias)
+        end try
+    end tell
+    return ""
+    """
 
-    /// 实时检测前台应用并解析最终接收目录：
-    /// - 前台为访达（`com.apple.finder`）：
-    ///   1) 若桌面本身聚焦（`AXDesktopWindow`），直接返回 `~/Desktop`（`.desktop`）；
-    ///   2) 优先通过无障碍 `AXUIElement` 多属性（`AXDocument` / `AXURL` / `AXProxy` / 非侧边栏内容区文件项父目录）在 `< 1ms` 解析；
-    ///   3) 当遇到 macOS 默认关闭标题栏代理图标 + 关闭路径栏 + 纯空文件夹时，自动兜底读取访达 `target of front Finder window` / `insertion location`；
-    /// - 前台为任意其他应用（微信、飞书、Slack、浏览器、IDE 等）：返回用户配置的默认接收目录（默认 `~/Downloads/MiDisplay`，自动建目录）。
+    /// 仅在 `appleScriptQueue` 串行线程上创建与执行的预编译脚本容器，杜绝跨线程访问 `NSAppleScript` 及阻塞 `@MainActor`
+    private final class AppleScriptRunner: @unchecked Sendable {
+        static let shared = AppleScriptRunner()
+        private var compiledScript: NSAppleScript?
+
+        func queryFinderFolderPathOnSerialQueue() -> String? {
+            if compiledScript == nil {
+                let script = NSAppleScript(source: PasteTargetResolver.finderTargetAppleScriptSource)
+                _ = script?.compileAndReturnError(nil)
+                compiledScript = script
+            }
+            guard let script = compiledScript else { return nil }
+            var errInfo: NSDictionary?
+            let output = script.executeAndReturnError(&errInfo)
+            guard errInfo == nil, let rawPath = output.stringValue, !rawPath.isEmpty else {
+                return nil
+            }
+            return rawPath
+        }
+    }
+
+    private final class OnceCompletionFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completed = false
+
+        func tryClaim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !completed else { return false }
+            completed = true
+            return true
+        }
+    }
+
+    /// 异步解析最终接收目录（绝不阻塞 `@MainActor` 与 `CGEventTap`）：
+    /// - 前台非访达：同步 `<0.1ms` 返回用户配置的默认接收目录；
+    /// - 前台为访达：先在 `<1ms` 内走多层 AXUIElement 零弹窗解析；仅当遇到默认隐藏代理图标 + 隐藏路径栏的纯空文件夹时，
+    ///   异步派发至后台串行队列执行 Finder AppleScript（带 `500ms` 超时保护，超时回退 `~/Desktop`）。
+    @MainActor
+    static func resolveAsync(
+        defaultDirectory: URL,
+        appleScriptTimeoutSeconds: TimeInterval = 0.5,
+        completion: @escaping @MainActor (PasteTargetResolution) -> Void
+    ) {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let bundleId = frontApp?.bundleIdentifier
+
+        guard bundleId == finderBundleId, let pid = frontApp?.processIdentifier else {
+            let targetDir = defaultDirectory.standardizedFileURL
+            try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            completion(PasteTargetResolution(
+                directoryURL: targetDir,
+                kind: .otherApp,
+                frontmostBundleId: bundleId
+            ))
+            return
+        }
+
+        let desktopURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop", isDirectory: true)
+            .standardizedFileURL
+
+        switch resolveActiveFinderTargetAXOnly(pid: pid) {
+        case .finderFolder(let folderURL):
+            let kind: PasteTargetKind = (folderURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
+            completion(PasteTargetResolution(
+                directoryURL: folderURL,
+                kind: kind,
+                frontmostBundleId: bundleId
+            ))
+            return
+
+        case .desktopFocused:
+            completion(PasteTargetResolution(
+                directoryURL: desktopURL,
+                kind: .desktop,
+                frontmostBundleId: bundleId
+            ))
+            return
+
+        case .needsAppleScriptFallback:
+            break
+        }
+
+        let once = OnceCompletionFlag()
+        let deliver: @Sendable (URL) -> Void = { resolvedURL in
+            guard once.tryClaim() else { return }
+            Task { @MainActor in
+                let kind: PasteTargetKind = (resolvedURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
+                completion(PasteTargetResolution(
+                    directoryURL: resolvedURL,
+                    kind: kind,
+                    frontmostBundleId: bundleId
+                ))
+            }
+        }
+
+        let timeoutSeconds = max(0.05, appleScriptTimeoutSeconds)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
+            deliver(desktopURL)
+        }
+
+        appleScriptQueue.async {
+            if let rawPath = AppleScriptRunner.shared.queryFinderFolderPathOnSerialQueue(),
+               let folderURL = validatedExistingDirectory(path: rawPath) {
+                deliver(folderURL)
+            } else {
+                deliver(desktopURL)
+            }
+        }
+    }
+
+    /// 实时同步解析接口（仅保留给非热键场景兼容；内部仅走 `<1ms` AX 快速路径，不阻塞主线程执行 AppleEvent）。
     @MainActor
     static func resolve(defaultDirectory: URL) -> PasteTargetResolution {
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -55,7 +159,7 @@ enum PasteTargetResolver {
                 .appendingPathComponent("Desktop", isDirectory: true)
                 .standardizedFileURL
 
-            switch resolveActiveFinderTarget(pid: pid, desktopURL: desktopURL) {
+            switch resolveActiveFinderTargetAXOnly(pid: pid) {
             case .finderFolder(let folderURL):
                 let kind: PasteTargetKind = (folderURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
                 return PasteTargetResolution(
@@ -63,7 +167,7 @@ enum PasteTargetResolver {
                     kind: kind,
                     frontmostBundleId: bundleId
                 )
-            case .desktopFocused:
+            case .desktopFocused, .needsAppleScriptFallback:
                 return PasteTargetResolution(
                     directoryURL: desktopURL,
                     kind: .desktop,
@@ -81,13 +185,14 @@ enum PasteTargetResolver {
         )
     }
 
-    private enum FinderTargetOutcome {
+    private enum FinderAXOutcome {
         case finderFolder(URL)
         case desktopFocused
+        case needsAppleScriptFallback
     }
 
     @MainActor
-    private static func resolveActiveFinderTarget(pid: pid_t, desktopURL: URL) -> FinderTargetOutcome {
+    private static func resolveActiveFinderTargetAXOnly(pid: pid_t) -> FinderAXOutcome {
         if AXIsProcessTrusted() {
             let appElement = AXUIElementCreateApplication(pid)
 
@@ -111,12 +216,8 @@ enum PasteTargetResolver {
             }
         }
 
-        // 3. 权威兜底：针对默认隐藏标题栏代理图标 + 隐藏路径栏的空文件夹，通过预编译 AppleScript 获取当前访达标签页路径
-        if let appleScriptFolder = queryFinderFolderViaAppleScript() {
-            return .finderFolder(appleScriptFolder)
-        }
-
-        return .desktopFocused
+        // 3. 针对默认隐藏标题栏代理图标 + 隐藏路径栏的纯空文件夹，交由后台串行队列执行 AppleScript 兜底
+        return .needsAppleScriptFallback
     }
 
     private static func candidateFinderWindows(appElement: AXUIElement) -> [AXUIElement] {
@@ -300,17 +401,6 @@ enum PasteTargetResolver {
             }
         }
         return urls
-    }
-
-    @MainActor
-    private static func queryFinderFolderViaAppleScript() -> URL? {
-        guard let script = cachedFinderScript else { return nil }
-        var errInfo: NSDictionary?
-        let output = script.executeAndReturnError(&errInfo)
-        guard errInfo == nil, let rawPath = output.stringValue, !rawPath.isEmpty else {
-            return nil
-        }
-        return validatedExistingDirectory(path: rawPath)
     }
 
     private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {

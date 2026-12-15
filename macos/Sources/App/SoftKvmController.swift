@@ -77,6 +77,7 @@ final class SoftKvmController: ObservableObject {
         private let lock = NSLock()
         private weak var connection: PeerConnectionEngine?
         private var encodedKeepalive: Data?
+        private var lastSlowSendWarnUptime: TimeInterval = 0
 
         init(connection: PeerConnectionEngine) {
             self.connection = connection
@@ -94,21 +95,44 @@ final class SoftKvmController: ObservableObject {
             let conn = connection
             lock.unlock()
             guard let payload, let conn else { return }
-            _ = conn.sendControl(msgType: .kvmInputBatch, payload: payload)
+            sendWithStallGuard(conn: conn, msgType: .kvmInputBatch, payload: payload)
         }
 
         func sendBinary(msgType: PeerMessageType, payload: Data) {
             lock.lock()
             let conn = connection
             lock.unlock()
-            _ = conn?.sendControl(msgType: msgType, payload: payload)
+            guard let conn else { return }
+            sendWithStallGuard(conn: conn, msgType: msgType, payload: payload)
         }
 
         func sendRawJSON(msgType: PeerMessageType, jsonData: Data) {
             lock.lock()
             let conn = connection
             lock.unlock()
-            _ = conn?.sendControl(msgType: msgType, payload: jsonData)
+            guard let conn else { return }
+            sendWithStallGuard(conn: conn, msgType: msgType, payload: jsonData)
+        }
+
+        private func sendWithStallGuard(conn: PeerConnectionEngine, msgType: PeerMessageType, payload: Data) {
+            let t0 = ProcessInfo.processInfo.systemUptime
+            _ = conn.sendControl(msgType: msgType, payload: payload)
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+            if elapsedMs >= 25.0 {
+                let now = ProcessInfo.processInfo.systemUptime
+                lock.lock()
+                let shouldWarn = (now - lastSlowSendWarnUptime) >= 2.0
+                if shouldWarn {
+                    lastSlowSendWarnUptime = now
+                }
+                lock.unlock()
+                if shouldWarn {
+                    AppLogger.shared.warning(
+                        String(format: "Soft KVM Control TCP 发送慢帧: %.1fms (type=0x%02X, bytes=%d)", elapsedMs, msgType.rawValue, payload.count),
+                        category: .peer
+                    )
+                }
+            }
         }
     }
 
@@ -148,6 +172,7 @@ final class SoftKvmController: ObservableObject {
     private var isMouseDissociated: Bool = false
     private var cursorHideBalanceCount: Int = 0
     private var capturedAnchorCenter: CGPoint = CGPoint(x: 640, y: 360)
+    private var lastSlowTapWarnUptime: TimeInterval = 0
 
     // 受控态（ControlledByPeer）注入状态与零抑制 Warp 事件源
     private let injectedEventSource: CGEventSource? = CGEventSource(stateID: .privateState)
@@ -401,14 +426,28 @@ final class SoftKvmController: ObservableObject {
             }
         }
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        let userInfoPtr = Unmanaged.passUnretained(self).toOpaque()
+        var tapLocationLabel = "HID"
+        var createdTap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
             callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
+            userInfo: userInfoPtr
+        )
+        if createdTap == nil {
+            tapLocationLabel = "Session"
+            createdTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: userInfoPtr
+            )
+        }
+        guard let tap = createdTap else {
             isTapActive = false
             AppLogger.shared.warning("Soft KVM CGEventTap 创建失败（返回 nil）", category: .peer)
             return
@@ -420,7 +459,7 @@ final class SoftKvmController: ObservableObject {
         eventTap = tap
         runLoopSource = source
         isTapActive = true
-        AppLogger.shared.info("Soft KVM CGEventTap 已启动", category: .peer)
+        AppLogger.shared.info("Soft KVM CGEventTap 已启动（层级: \(tapLocationLabel)）", category: .peer)
     }
 
     private func stopEventTap() {
@@ -450,6 +489,17 @@ final class SoftKvmController: ObservableObject {
     // MARK: - CGEventTap 核心事件路由（主线程 RunLoop 回调，零跳线程延迟）
 
     private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let tapStartUptime = ProcessInfo.processInfo.systemUptime
+        defer {
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - tapStartUptime) * 1000.0
+            if elapsedMs >= 25.0 && (tapStartUptime - lastSlowTapWarnUptime) >= 2.0 {
+                lastSlowTapWarnUptime = tapStartUptime
+                AppLogger.shared.warning(
+                    String(format: "Soft KVM CGEventTap 回调慢帧: %.1fms (type=%u, state=%@)", elapsedMs, type.rawValue, stateMachine.state.logLabel),
+                    category: .peer
+                )
+            }
+        }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -720,11 +770,19 @@ final class SoftKvmController: ObservableObject {
             let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
             if dx != 0 || dy != 0 {
                 if let coalesced = mouseCoalescer.push(dx: dx, dy: dy, atMs: nowMsDouble) {
-                    transmitInputEvents([.mouseMove(dx: coalesced.dx, dy: coalesced.dy)], nowMs: nowMs)
+                    var outEvents: [KvmInputEvent] = [.mouseMove(dx: coalesced.dx, dy: coalesced.dy)]
+                    if let coalescedWheel = wheelCoalescer.flushIfDue(atMs: nowMsDouble) {
+                        outEvents.append(.mouseWheel(
+                            dx: coalescedWheel.wireX,
+                            dy: coalescedWheel.wireY,
+                            isContinuous: coalescedWheel.isContinuous
+                        ))
+                    }
+                    transmitInputEvents(outEvents, nowMs: nowMs)
                 }
             }
-            // 已通过 SetsCursorInBackground + CGAssociateMouseAndMouseCursorPosition(0) + CGDisplayHideCursor 在 WindowServer
-            // 真正冻结并隐藏硬件光标，严禁在每帧回调中调用 CGWarpMouseCursorPosition（否则会触发 WindowServer 250ms 全局硬件输入抑制导致滚轮卡顿）。
+            // 已通过 .cghidEventTap + SetsCursorInBackground + CGAssociateMouseAndMouseCursorPosition(0) + CGDisplayHideCursor
+            // 冻结并隐藏硬件光标，严禁在每帧回调中调用 CGWarpMouseCursorPosition（否则会触发 WindowServer 250ms 全局硬件输入抑制导致滚轮卡顿）。
             return nil
 
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
@@ -1267,10 +1325,14 @@ final class SoftKvmController: ObservableObject {
         suppressedTriggerKeyCodes = currentlyHeldTriggerKeyCodes()
         forwardedRemoteKeyCodes.removeAll()
 
+        // 隐藏态停泊点远离双屏接缝（防止即便系统回退到 Session tap 时隐藏指针也贴着 x=0 频繁跨屏切换显示刷新率），
+        // 同时保留 `capturedAnchorCenter` 作为精确退出边缘坐标，供紧急收回时原位复原。
+        let hiddenParkingPoint = centerOfDisplayContaining(safeAnchor)
+
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
-        CGWarpMouseCursorPosition(safeAnchor)
+        CGWarpMouseCursorPosition(hiddenParkingPoint)
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
         if cursorHideBalanceCount == 0 {
@@ -1288,11 +1350,13 @@ final class SoftKvmController: ObservableObject {
         suppressedTriggerKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
 
+        let wasDissociated = isMouseDissociated
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
         CGAssociateMouseAndMouseCursorPosition(1)
         isMouseDissociated = false
-        if let warpTo {
-            let clamped = clampToActiveLocalDisplays(warpTo)
+        let restorePoint = warpTo ?? (wasDissociated ? capturedAnchorCenter : nil)
+        if let restorePoint {
+            let clamped = clampToActiveLocalDisplays(restorePoint)
             CGWarpMouseCursorPosition(clamped)
             lastLocalCursorPoint = clamped
         }
@@ -1342,7 +1406,7 @@ final class SoftKvmController: ObservableObject {
 
         if needsCoalesce && coalesceTimer == nil {
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-            timer.schedule(deadline: .now() + .microseconds(2500), repeating: .microseconds(2500), leeway: .microseconds(400))
+            timer.schedule(deadline: .now() + .microseconds(4000), repeating: .microseconds(4000), leeway: .microseconds(500))
             timer.setEventHandler { [weak self] in
                 MainActor.assumeIsolated {
                     self?.flushMouseCoalescerIfDue()
@@ -1613,6 +1677,22 @@ final class SoftKvmController: ObservableObject {
             }
         }
         return bestPoint
+    }
+
+    private func centerOfDisplayContaining(_ point: CGPoint) -> CGPoint {
+        var displayCount: UInt32 = 0
+        var activeIds = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &activeIds, &displayCount) == .success, displayCount > 0 else {
+            return point
+        }
+        let rects = (0..<Int(displayCount)).map { CGDisplayBounds(activeIds[$0]) }
+        if let matched = rects.first(where: { $0.contains(point) }) {
+            return CGPoint(x: matched.midX.rounded(), y: matched.midY.rounded())
+        }
+        if let first = rects.first {
+            return CGPoint(x: first.midX.rounded(), y: first.midY.rounded())
+        }
+        return point
     }
 
     private func currentCursorCGPoint() -> CGPoint {
