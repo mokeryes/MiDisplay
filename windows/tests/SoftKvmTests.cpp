@@ -775,6 +775,86 @@ namespace
         EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
         EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "mac-xmi27b3");
     }
+
+    // 10. 受控态持续 150ms 保活时本地按穿越快捷键 0ms 即时抢占武装 + 1.2s 闲置物理键鼠接管 + 三明治高矮屏全边覆盖
+    void TestControlledByPeerPreemptionAndFullEdgeSandwich()
+    {
+        PeerProtocol::PeerDisplayDescriptor macVert{};
+        macVert.displayKey = "mac-vert";
+        macVert.isActive = true;
+        macVert.boundsX = -1440.0; macVert.boundsY = -1013.0;
+        macVert.boundsW = 1440.0; macVert.boundsH = 2560.0;
+        macVert.orientedWidthMm = 340.2; macVert.orientedHeightMm = 599.3;
+
+        PeerProtocol::PeerDisplayDescriptor macBuilt{};
+        macBuilt.displayKey = "mac-built";
+        macBuilt.isActive = true; macBuilt.isBuiltin = true; macBuilt.isPrimary = true;
+        macBuilt.boundsX = 0.0; macBuilt.boundsY = 0.0;
+        macBuilt.boundsW = 1512.0; macBuilt.boundsH = 982.0;
+        macBuilt.orientedWidthMm = 301.2; macBuilt.orientedHeightMm = 195.6;
+
+        PeerProtocol::PeerDisplayDescriptor winHoriz{};
+        winHoriz.displayKey = "win-horiz";
+        winHoriz.isActive = true; winHoriz.isPrimary = true;
+        winHoriz.boundsX = 0.0; winHoriz.boundsY = 0.0;
+        winHoriz.boundsW = 3840.0; winHoriz.boundsH = 2160.0;
+        winHoriz.orientedWidthMm = 597.0; winHoriz.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.os = "macos"; macTopo.activeDisplayCount = 2;
+        macTopo.displays = { macBuilt, macVert };
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1;
+        winTopo.displays = { winHoriz };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2;
+        unified.updatedAtMs = 9000;
+        unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "mac-host", "macos", "Mac", "mac-built", "APPA04E", 1, "Built-in", true, true, 0, 301.2, 195.6, 1512.0, 982.0, 597.0, 0.0 },
+            { "mac-host", "macos", "Mac", "mac-vert", "XMI27B3", 0, "Mi Vert", false, false, 90, 340.2, 599.3, 1440.0, 2560.0, -340.2, -201.8 },
+            { "win-host", "windows", "Win", "win-horiz", "XMI27B3", 0, "Mi Horiz", false, true, 0, 597.0, 336.0, 3840.0, 2160.0, 0.0, -140.4 },
+        };
+
+        SoftKvm::SoftKvmStateMachine macSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        macSm.Configure(cfg, "mac-host");
+        macSm.UpdateUnifiedContext(true, macTopo, winTopo, unified);
+
+        // 对端跨入本机并持续发空 keepalive
+        SoftKvm::KvmCrossEnterMessage enter{ 51, "win-host", "mac-vert", -200.0, 300.0, true, 1000 };
+        macSm.OnRemoteCrossEnter(enter, 1000);
+        macSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 51, SoftKvm::kBatchFlagKeepalive, {} }, 1150);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+
+        // 本机按下穿越快捷键 -> 0ms 即时抢占进入 ArmedLocal，发 0x34 emergency_reclaim 并点亮门户
+        auto preemptFx = macSm.OnLocalTriggerHeldChanged(true, 1160);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(preemptFx.runLocalKeyUpSweep);
+        EXPECT_TRUE(preemptFx.sendControlSync.has_value());
+        EXPECT_EQ(preemptFx.sendControlSync->action, "emergency_reclaim");
+        EXPECT_TRUE(preemptFx.updatePortalVisual.has_value());
+        EXPECT_EQ(preemptFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+
+        // 在竖屏下半悬垂区 Y = 850 从 -15 单帧跨过 x = 0 到 +12 -> 精准进入 win-horiz，不漏穿到 mac-built
+        macSm.OnLocalCursorAt(-15.0, 850.0, 5, 0, 1170);
+        auto crossFx = macSm.OnLocalCursorAt(12.0, 850.0, 27, 0, 1180);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "win-horiz");
+
+        // 验证 >= 1200ms 远端仅空 keepalive 时，本机物理点击/按键自动接管
+        macSm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 66, "win-host", "mac-vert", -100.0, 200.0, true, 2000 }, 2000);
+        EXPECT_TRUE(!macSm.OnLocalPhysicalActivityWhileControlled(2500, false).sendControlSync.has_value());
+        macSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 66, SoftKvm::kBatchFlagKeepalive, {} }, 3250);
+        auto idleFx = macSm.OnLocalPhysicalActivityWhileControlled(3300, false);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(idleFx.sendControlSync.has_value());
+        EXPECT_EQ(idleFx.sendControlSync->action, "emergency_reclaim");
+    }
 } // namespace
 
 int main()
@@ -789,6 +869,7 @@ int main()
     RunTest("Edge-latch on cross and return (require trigger release)", TestEdgeLatchOnCrossAndReturn);
     RunTest("Line-segment traversal across internal multi-monitor seam", TestLineSegmentInternalSeamTraversal);
     RunTest("Dual XMI27B3 (isSmartMonitor=true, serialNumber=0) crossing allowed", TestDualSmartMonitorXMI27B3TopologyCrossingAllowed);
+    RunTest("ControlledByPeer preemption (0ms trigger + 1.2s idle) & full-edge sandwich", TestControlledByPeerPreemptionAndFullEdgeSandwich);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

@@ -279,6 +279,7 @@ namespace SoftKvm
         bool mouseX1ConsumedInRemote{ false };
         bool mouseX2ConsumedInRemote{ false };
         uint64_t lastReturnToLockedMs{ 0 };
+        double controlledLocalMoveAccumPx{ 0.0 };
 
         bool localCursorLocked{ false };
         POINT lockAnchorPt{ 0, 0 };
@@ -394,6 +395,7 @@ namespace SoftKvm
         void OnSessionTransitionLocked(KvmState prev, KvmState cur)
         {
             if (prev == cur) return;
+            controlledLocalMoveAccumPx = 0.0;
             if (cur == KvmState::CrossedToPeer)
             {
                 vkForwardedToRemote.fill(false);
@@ -899,6 +901,15 @@ namespace SoftKvm
                                         self->vkConsumedDownInRemote[vk] = false;
                                     }
                                 }
+                                if (isDown && self->sm.State() == KvmState::ControlledByPeer)
+                                {
+                                    KvmState prev = self->sm.State();
+                                    auto idleFx = self->sm.OnLocalPhysicalActivityWhileControlled(
+                                        nowMs,
+                                        self->sweepTracker.HasPressedInputs());
+                                    self->ExecuteEffectsLocked(idleFx, /*deferNetworkSend=*/true);
+                                    self->OnSessionTransitionLocked(prev, self->sm.State());
+                                }
                             }
                         }
 
@@ -1096,6 +1107,41 @@ namespace SoftKvm
                         }
                         default:
                             break;
+                        }
+                    }
+                    // 4. ControlledByPeer 状态下：若远端已闲置 >= 1.2s（仅空保活包），本机真实物理键鼠操作自动收回控制权
+                    else if (curState == KvmState::ControlledByPeer)
+                    {
+                        bool triggerIdleCheck = false;
+                        if (wParam == WM_LBUTTONDOWN
+                            || wParam == WM_RBUTTONDOWN
+                            || wParam == WM_MBUTTONDOWN
+                            || wParam == WM_XBUTTONDOWN)
+                        {
+                            triggerIdleCheck = true;
+                        }
+                        else if (wParam == WM_MOUSEMOVE)
+                        {
+                            POINT curPt{};
+                            if (GetCursorPos(&curPt) != FALSE)
+                            {
+                                double dx = static_cast<double>(ms.pt.x - curPt.x);
+                                double dy = static_cast<double>(ms.pt.y - curPt.y);
+                                self->controlledLocalMoveAccumPx += std::hypot(dx, dy);
+                                if (self->controlledLocalMoveAccumPx >= 36.0)
+                                {
+                                    self->controlledLocalMoveAccumPx = 0.0;
+                                    triggerIdleCheck = true;
+                                }
+                            }
+                        }
+                        if (triggerIdleCheck)
+                        {
+                            auto idleFx = self->sm.OnLocalPhysicalActivityWhileControlled(
+                                nowMs,
+                                self->sweepTracker.HasPressedInputs());
+                            self->ExecuteEffectsLocked(idleFx, /*deferNetworkSend=*/true);
+                            self->OnSessionTransitionLocked(curState, self->sm.State());
                         }
                     }
 
@@ -1401,6 +1447,7 @@ namespace SoftKvm
             m_impl->mouseX1ConsumedInRemote = false;
             m_impl->mouseX2ConsumedInRemote = false;
             m_impl->lastReturnToLockedMs = 0;
+            m_impl->controlledLocalMoveAccumPx = 0.0;
             m_impl->outboundQueue.clear();
             m_impl->pendingControlJsonQueue.clear();
             m_impl->flushMessagePosted = false;

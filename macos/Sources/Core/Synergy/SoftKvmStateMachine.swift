@@ -26,6 +26,8 @@ enum SoftKvmWireConstants {
     static let edgeEntryInsetPt: Double = 2.0
     /// 触发跨屏边缘判定的容差（pt）
     static let edgeHitTolerancePt: Double = 3.0
+    /// 受控态下远端无实质输入（仅保活空包）超过此阈值后，本地物理键鼠操作可自动收回控制权（ms）
+    static let controlledIdlePreemptThresholdMs: Int64 = 1200
 }
 
 // MARK: - 0x30 KvmCrossEnter (Control JSON)
@@ -1039,6 +1041,16 @@ enum SoftKvmState: Equatable, Sendable {
             return nil
         }
     }
+
+    var logLabel: String {
+        switch self {
+        case .locked: return "locked"
+        case .armedLocal: return "armedLocal"
+        case .blockedNoPeerDisplay: return "blockedNoPeerDisplay"
+        case .crossedToPeer(let id): return "crossedToPeer(#\(id))"
+        case .controlledByPeer(let id): return "controlledByPeer(#\(id))"
+        }
+    }
 }
 
 enum SoftKvmOverlayMode: Equatable, Sendable {
@@ -1116,6 +1128,8 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var nextSessionId: UInt32 = 1
     private(set) var lastKeepaliveSentMs: Int64 = 0
     private(set) var lastControlledReturnReadyAtMs: Int64 = 0
+    /// 受控态下最近一次收到远端实质输入事件（非空 keepalive）的时间戳，用于双套键鼠闲置自动接管
+    private(set) var lastControlledRealInputMs: Int64 = 0
     private(set) var tripleEscape = TripleEscapeDetector()
     private(set) var controlledSweepTracker = KeyUpSweepTracker()
 
@@ -1140,9 +1154,15 @@ struct SoftKvmStateMachine: Sendable {
             let localEntries = unified.displays.filter { $0.hostId == context.localHostId }
             let peerEntries = unified.displays.filter { $0.hostId == peerTopo.hostId }
             if !localEntries.isEmpty && !peerEntries.isEmpty {
-                let activeLocalsByKey = Dictionary(uniqueKeysWithValues: activeLocals.map { ($0.displayKey, $0) })
-                let activePeersByKey = Dictionary(uniqueKeysWithValues: activePeers.map { ($0.displayKey, $0) })
-                var seams: [SoftKvmResolvedSeam] = []
+                let activeLocalsByKey = Dictionary(
+                    activeLocals.map { ($0.displayKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let activePeersByKey = Dictionary(
+                    activePeers.map { ($0.displayKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                var rawSeams: [SoftKvmResolvedSeam] = []
                 let maxGapMm = 15.0
                 let minOverlapMm = 20.0
 
@@ -1160,7 +1180,7 @@ struct SoftKvmStateMachine: Sendable {
                             if let seam = PeerLayoutEngine.computeOverlapSeam(
                                 anchor: localDesc, peer: peerDesc, edgeOnAnchor: .right, offsetMm: offsetMm
                             ) {
-                                seams.append(SoftKvmResolvedSeam(
+                                rawSeams.append(SoftKvmResolvedSeam(
                                     localDisplay: localDesc, peerDisplay: peerDesc,
                                     localEdge: .right, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
                                     localIsAnchor: true, edgeOnAnchor: .right, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
@@ -1174,7 +1194,7 @@ struct SoftKvmStateMachine: Sendable {
                             if let seam = PeerLayoutEngine.computeOverlapSeam(
                                 anchor: localDesc, peer: peerDesc, edgeOnAnchor: .left, offsetMm: offsetMm
                             ) {
-                                seams.append(SoftKvmResolvedSeam(
+                                rawSeams.append(SoftKvmResolvedSeam(
                                     localDisplay: localDesc, peerDisplay: peerDesc,
                                     localEdge: .left, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
                                     localIsAnchor: true, edgeOnAnchor: .left, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
@@ -1188,7 +1208,7 @@ struct SoftKvmStateMachine: Sendable {
                             if let seam = PeerLayoutEngine.computeOverlapSeam(
                                 anchor: localDesc, peer: peerDesc, edgeOnAnchor: .bottom, offsetMm: offsetMm
                             ) {
-                                seams.append(SoftKvmResolvedSeam(
+                                rawSeams.append(SoftKvmResolvedSeam(
                                     localDisplay: localDesc, peerDisplay: peerDesc,
                                     localEdge: .bottom, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
                                     localIsAnchor: true, edgeOnAnchor: .bottom, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
@@ -1202,7 +1222,7 @@ struct SoftKvmStateMachine: Sendable {
                             if let seam = PeerLayoutEngine.computeOverlapSeam(
                                 anchor: localDesc, peer: peerDesc, edgeOnAnchor: .top, offsetMm: offsetMm
                             ) {
-                                seams.append(SoftKvmResolvedSeam(
+                                rawSeams.append(SoftKvmResolvedSeam(
                                     localDisplay: localDesc, peerDisplay: peerDesc,
                                     localEdge: .top, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
                                     localIsAnchor: true, edgeOnAnchor: .top, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
@@ -1210,6 +1230,39 @@ struct SoftKvmStateMachine: Sendable {
                             }
                         }
                     }
+                }
+
+                // 当本机某屏幕的某一侧仅与唯一一块对端屏幕相邻时（如 27" 竖屏相邻 27" 横屏），
+                // 将该侧跨屏捕获段扩展至整条边（入口落点仍按物理毫米等比映射并平滑钳位），消除高矮屏差导致的夹心越界死区。
+                var edgeCounts: [String: Int] = [:]
+                for s in rawSeams {
+                    edgeCounts["\(s.localDisplay.displayKey)|\(s.localEdge.rawValue)", default: 0] += 1
+                }
+                let seams = rawSeams.map { s -> SoftKvmResolvedSeam in
+                    guard edgeCounts["\(s.localDisplay.displayKey)|\(s.localEdge.rawValue)"] == 1 else {
+                        return s
+                    }
+                    let fullStart: Double
+                    let fullEnd: Double
+                    switch s.localEdge {
+                    case .left, .right:
+                        fullStart = s.localDisplay.boundsY
+                        fullEnd = s.localDisplay.boundsY + s.localDisplay.boundsH
+                    case .top, .bottom:
+                        fullStart = s.localDisplay.boundsX
+                        fullEnd = s.localDisplay.boundsX + s.localDisplay.boundsW
+                    }
+                    return SoftKvmResolvedSeam(
+                        localDisplay: s.localDisplay,
+                        peerDisplay: s.peerDisplay,
+                        localEdge: s.localEdge,
+                        localSeamStartPt: fullStart,
+                        localSeamEndPt: fullEnd,
+                        localIsAnchor: s.localIsAnchor,
+                        edgeOnAnchor: s.edgeOnAnchor,
+                        offsetMm: s.offsetMm,
+                        overlapLengthMm: s.overlapLengthMm
+                    )
                 }
                 return seams
             }
@@ -1386,9 +1439,72 @@ struct SoftKvmStateMachine: Sendable {
             let batch = makeBatch(sessionId: sessionId, events: [], keepalive: true, swapCmdCtrl: context.swapCmdCtrl)
             return [.sendInputBatch(batch)]
 
-        case .controlledByPeer:
+        case .controlledByPeer(let sessionId):
+            // 本机正处于受控态时，若用户在本机物理键盘/鼠标上按下穿越快捷键，
+            // 立即抢占收回控制权（通知对端解除 CrossedToPeer 光标锁定）并直接点亮本机跨屏门户！
+            guard held, context.isEnabled, !requireTriggerReleaseAfterReturn else {
+                if !held {
+                    requireTriggerReleaseAfterReturn = false
+                }
+                return []
+            }
+            var preemptEffects: [SoftKvmEffect] = []
+            let swept = controlledSweepTracker.drainSweep()
+            if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                preemptEffects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            }
+            preemptEffects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: sessionId,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )))
+
+            isCrossingArmedOnRemote = false
+            requireTriggerReleaseAfterCross = false
+            lastControlledRealInputMs = 0
+            tripleEscape.reset()
+
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                state = .blockedNoPeerDisplay
+                prevCursorPoint = nil
+                preemptEffects.append(.updateOverlay(.blockedNoPeerDisplay(reasonText: text)))
+                return preemptEffects
+            }
+
+            let seams = Self.resolveActiveSeams(context: context)
+            guard !seams.isEmpty else {
+                state = .blockedNoPeerDisplay
+                prevCursorPoint = nil
+                preemptEffects.append(.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边")))
+                return preemptEffects
+            }
+
+            state = .armedLocal
+            prevCursorPoint = cursor
+            preemptEffects.append(.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)))
+            return preemptEffects
+        }
+    }
+
+    /// 受控态下检测到本机真实物理硬件键鼠操作（非自注入）：
+    /// 当对端已闲置（>= 1200ms 仅发空保活包、无实质输入且无按住键）时，自动收回本机控制权并解锁对端鼠标。
+    mutating func handleLocalPhysicalActivityWhileControlled(
+        isSignificant: Bool,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard isSignificant,
+              case .controlledByPeer = state,
+              !controlledSweepTracker.hasPressedInputs,
+              nowMs - lastControlledRealInputMs >= SoftKvmWireConstants.controlledIdlePreemptThresholdMs else {
             return []
         }
+        return performEmergencyReclaim()
     }
 
     // MARK: - 2. 本地鼠标移动（仅 `.armedLocal` 且命中重叠边界时穿越；`.locked` 100% 零穿越）
@@ -1532,6 +1648,7 @@ struct SoftKvmStateMachine: Sendable {
         prevCursorPoint = CGPoint(x: payload.entryX, y: payload.entryY)
         controlledSweepTracker.touch(atMs: nowMs)
         lastControlledReturnReadyAtMs = nowMs
+        lastControlledRealInputMs = nowMs
 
         effects.append(.updateOverlay(.hidden))
         effects.append(.warpLocalCursor(to: CGPoint(x: payload.entryX, y: payload.entryY)))
@@ -1576,6 +1693,9 @@ struct SoftKvmStateMachine: Sendable {
         }
 
         controlledSweepTracker.touch(atMs: nowMs)
+        if !batch.events.isEmpty {
+            lastControlledRealInputMs = nowMs
+        }
         remoteSwapCmdCtrl = batch.flags.contains(.swapCmdCtrl)
         let newArmed = batch.flags.contains(.crossingArmedOnRemote)
         var effects: [SoftKvmEffect] = []

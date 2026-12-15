@@ -44,6 +44,7 @@ namespace SoftKvm
     inline constexpr int32_t kWheelDeltaUnit = 120;
     inline constexpr double kEntryEdgeInsetLogical = 2.0;
     inline constexpr double kEdgeHitThresholdLogical = 3.0;
+    inline constexpr uint64_t kControlledIdlePreemptThresholdMs = 1200;
 
     // 0x32 KvmInputBatch batchFlags 位定义
     inline constexpr uint16_t kBatchFlagKeepalive = 0x0001u;
@@ -920,6 +921,35 @@ namespace SoftKvm
             g.seam = overlapSeam;
             out.push_back(std::move(g));
         }
+
+        // 当本机某屏幕的某一侧仅与唯一一块对端屏幕相邻时（如竖屏相邻横屏），
+        // 将该侧跨屏捕获段扩展至整条边（入口落点仍按物理毫米等比映射并平滑夹紧），消除高矮屏差导致的三明治死区。
+        for (size_t i = 0; i < out.size(); ++i)
+        {
+            size_t sameEdgeCount = 0;
+            for (size_t j = 0; j < out.size(); ++j)
+            {
+                if (out[j].localDisplay.displayKey == out[i].localDisplay.displayKey
+                    && out[j].localExitEdge == out[i].localExitEdge)
+                {
+                    ++sameEdgeCount;
+                }
+            }
+            if (sameEdgeCount == 1)
+            {
+                if (out[i].localExitEdge == PeerLayout::AdjacencyEdge::Left
+                    || out[i].localExitEdge == PeerLayout::AdjacencyEdge::Right)
+                {
+                    out[i].seam.anchorStartLogical = out[i].localDisplay.boundsY;
+                    out[i].seam.anchorEndLogical = out[i].localDisplay.boundsY + out[i].localDisplay.boundsH;
+                }
+                else
+                {
+                    out[i].seam.anchorStartLogical = out[i].localDisplay.boundsX;
+                    out[i].seam.anchorEndLogical = out[i].localDisplay.boundsX + out[i].localDisplay.boundsW;
+                }
+            }
+        }
         return out;
     }
 
@@ -1262,7 +1292,28 @@ namespace SoftKvm
             }
             if (m_state == KvmState::ControlledByPeer)
             {
-                return fx;
+                // 本机受控态下，若用户在本机物理键盘/鼠标按下穿越快捷键，
+                // 立即抢占收回控制权（发 0x34 emergency_reclaim 解锁对端光标）并直接进入 ArmedLocal 点亮门户！
+                if (!triggerHeld)
+                {
+                    m_requireTriggerReleaseAfterReturn = false;
+                    return fx;
+                }
+                if (!m_config.enabled || m_requireTriggerReleaseAfterReturn)
+                {
+                    return fx;
+                }
+                uint32_t oldSession = m_activeSessionId;
+                m_activeSessionId = 0;
+                m_crossingArmedOnRemote = false;
+                m_requireTriggerReleaseAfterCross = false;
+                m_lastRemoteActivityMs = 0;
+                m_lastRemoteRealInputMs = 0;
+                ResetLastCursor();
+                fx.runLocalKeyUpSweep = true;
+                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "" };
+                m_state = KvmState::Locked;
+                // 继续向下评估 ArmedLocal / BlockedNoPeerDisplay，一气呵成亮起本机跨屏门户
             }
 
             if (!triggerHeld)
@@ -1441,6 +1492,7 @@ namespace SoftKvm
             m_requireTriggerReleaseAfterCross = false;
             m_requireTriggerReleaseAfterReturn = false;
             m_lastRemoteActivityMs = nowMs;
+            m_lastRemoteRealInputMs = nowMs;
             ResetLastCursor();
             fx.warpLocalCursor = std::make_pair(msg.entryX, msg.entryY);
             SetVisual(fx, MakeHiddenVisual());
@@ -1475,6 +1527,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_requireTriggerReleaseAfterCross = false;
                 m_lastRemoteActivityMs = 0;
+                m_lastRemoteRealInputMs = 0;
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
                 SetVisual(fx, MakeHiddenVisual());
@@ -1495,6 +1548,10 @@ namespace SoftKvm
                 return fx;
             }
             m_lastRemoteActivityMs = nowMs;
+            if (!batch.events.empty())
+            {
+                m_lastRemoteRealInputMs = nowMs;
+            }
             m_remoteSwapCmdCtrl = batch.SwapCmdCtrl();
             bool armed = batch.CrossingArmedOnRemote();
             if (armed != m_crossingArmedOnRemote)
@@ -1571,6 +1628,19 @@ namespace SoftKvm
                 }
             }
             return fx;
+        }
+
+        // 受控态下检测到本机真实物理键鼠输入：若对端已闲置 >= 1200ms（仅空 keepalive 且无按住键），自动收回本机控制权并解锁对端鼠标
+        StateMachineEffects OnLocalPhysicalActivityWhileControlled(uint64_t nowMs, bool hasPressedRemoteInputs)
+        {
+            if (m_state == KvmState::ControlledByPeer
+                && !hasPressedRemoteInputs
+                && nowMs >= m_lastRemoteRealInputMs
+                && (nowMs - m_lastRemoteRealInputMs) >= kControlledIdlePreemptThresholdMs)
+            {
+                return OnEmergencyReclaim();
+            }
+            return StateMachineEffects{};
         }
 
         // 本地触发 3× Esc (800ms) 紧急强制收回
@@ -1749,6 +1819,7 @@ namespace SoftKvm
         bool m_requireTriggerReleaseAfterReturn{ false };
         bool m_remoteSwapCmdCtrl{ true };
         uint64_t m_lastRemoteActivityMs{ 0 };
+        uint64_t m_lastRemoteRealInputMs{ 0 };
         bool m_hasLastCursor{ false };
         double m_lastCursorX{ 0.0 };
         double m_lastCursorY{ 0.0 };

@@ -969,6 +969,124 @@ func runSoftKvmTests() {
         )
     }
 
+    // 15. ControlledByPeer preemption: local crossing shortcut (0ms instant) & >=1200ms remote-idle hardware takeover
+    test("Fix 6: 受控态（ControlledByPeer）持续收到 150ms 保活时，本地按穿越快捷键 0ms 抢占武装 + 1.2s 闲置物理键鼠自动接管") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 3840, boundsH: 2160, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+
+        var macSM = SoftKvmStateMachine()
+        // 1) Windows 跨入 Mac，且持续发送空 keepalive + 按住 Shift 键
+        let enter = KvmCrossEnterPayload(sessionId: 51, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 400, entryY: 500, swapCmdCtrl: true, tsMs: 1000)
+        _ = macSM.handleIncomingCrossEnter(enter, context: ctx, nowMs: 1000)
+        _ = macSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 51, flags: [.swapCmdCtrl], events: [.key(hidUsage: HidKeyMap.Usage.leftShift, isDown: true)]),
+            context: ctx,
+            nowMs: 1050
+        )
+        _ = macSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 51, flags: [.keepalive, .swapCmdCtrl], events: []),
+            context: ctx,
+            nowMs: 1200
+        )
+        try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
+
+        // 2) 用户在 Mac 物理键盘上按下穿越快捷键（0ms 即时抢占，不等 1200ms）：
+        //    必须立即释放远端按住的 Shift、向 Windows 发送 0x34 emergency_reclaim 解锁 Windows 光标，并直接进入 .armedLocal 点亮门户！
+        let preemptEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2555, y: 720), context: ctx, nowMs: 1210)
+        try kvmExpectEqual(macSM.state, .armedLocal, "pressing local trigger while controlledByPeer must immediately preempt into armedLocal")
+        try kvmExpect(preemptEffects.contains(.executeLocalKeyUpSweep(keys: [HidKeyMap.Usage.leftShift], buttons: [])))
+        try kvmExpect(preemptEffects.contains(.sendControlSync(KvmControlSyncPayload(
+            sessionId: 51,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: ""
+        ))))
+        try kvmExpect(preemptEffects.contains {
+            if case .updateOverlay(.armedLocal) = $0 { return true }
+            return false
+        }, "preemption must immediately light up Mac portal halo & seam")
+
+        // 抢占后一气呵成向右推过边界即可直接跨入 Windows！
+        let crossToWinEffects = macSM.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 8, dy: 0),
+            context: ctx,
+            nowMs: 1225
+        )
+        try kvmExpect(macSM.state.isCrossedToPeer, "Mac must immediately cross to Windows after preempting controlledByPeer")
+        try kvmExpect(crossToWinEffects.contains {
+            if case .sendCrossEnter(let p) = $0 { return p.targetDisplayKey == "win-1" }
+            return false
+        })
+
+        // 3) 验证 >= 1200ms 远端仅发空 keepalive 无实质输入时，本地物理点击/按键自动接管回 .locked
+        var idleSM = SoftKvmStateMachine()
+        _ = idleSM.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 66, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 300, entryY: 300, swapCmdCtrl: true, tsMs: 2000),
+            context: ctx,
+            nowMs: 2000
+        )
+        // t = 2500ms (< 1200ms)：远端刚活动不久，本地轻微触碰不误抢
+        try kvmExpect(idleSM.handleLocalPhysicalActivityWhileControlled(isSignificant: true, nowMs: 2500).isEmpty)
+        try kvmExpectEqual(idleSM.state, .controlledByPeer(sessionId: 66))
+
+        // 远端持续发空 keepalive 到 t = 3300ms（距上次实质输入 1300ms >= 1200ms），但看门狗未超时
+        _ = idleSM.handleIncomingInputBatch(KvmInputBatch(sessionId: 66, flags: [.keepalive], events: []), context: ctx, nowMs: 3250)
+        try kvmExpectEqual(idleSM.state, .controlledByPeer(sessionId: 66))
+
+        // 此时用户在 Mac 物理鼠标/键盘点击操作 -> 自动收回控制权并通知对端释放 ClipCursor！
+        let idleReclaim = idleSM.handleLocalPhysicalActivityWhileControlled(isSignificant: true, nowMs: 3300)
+        try kvmExpectEqual(idleSM.state, .locked)
+        try kvmExpect(idleReclaim.contains(.sendControlSync(KvmControlSyncPayload(
+            sessionId: 66,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: ""
+        ))))
+    }
+
+    // 16. Real user 3-screen sandwich overhang test: Mac Vertical 27" lower zone (Y=850 & Y=1300) -> Windows Horizontal 27"
+    test("Fix 7: 实机三屏夹心高矮差布局（Mac 27\" 竖屏下半区 Y=850/1300 -> Windows 27\" 横屏）无死区穿越不跳内置屏") {
+        let macBuiltin = makeDisplay(
+            key: "37D8832A-2D66-02CA-B9F7-8F30A301B230", name: "内置显示器", pnpId: "APPA04E", serialNumber: 4251086178,
+            boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, widthMm: 301.2, heightMm: 195.6
+        )
+        let macVert = makeDisplay(
+            key: "060B4AFF-EA60-4873-B495-971A88301CEA", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: -1013, boundsW: 1440, boundsH: 2560, widthMm: 340.2, heightMm: 599.3, isSmartMonitor: true
+        )
+        let winHoriz = makeDisplay(
+            key: "WIN-XMI27B3", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 3840, boundsH: 2160, widthMm: 597.0, heightMm: 336.0, isSmartMonitor: true
+        )
+        let macTopo = PeerHostTopology(hostId: "MAC-REAL", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2, displays: [macBuiltin, macVert])
+        let winTopo = PeerHostTopology(hostId: "WIN-REAL", hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winHoriz])
+        let unified = UnifiedWorkspaceLayout(
+            updatedAtMs: 9000,
+            updatedByHostId: "WIN-REAL",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "MAC-REAL", hostOs: "macos", hostName: "MacBook Pro", displayKey: macBuiltin.displayKey, pnpId: "APPA04E", serialNumber: 4251086178, name: "内置显示器", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982, xMm: 597.0, yMm: 0.0),
+                UnifiedDisplayPlacement(hostId: "MAC-REAL", hostOs: "macos", hostName: "MacBook Pro", displayKey: macVert.displayKey, pnpId: "XMI27B3", serialNumber: 0, name: "Mi Monitor", isBuiltin: false, isPrimary: false, rotationDegrees: 90, widthMm: 340.2, heightMm: 599.3, logicalW: 1440, logicalH: 2560, xMm: -340.2, yMm: -201.8),
+                UnifiedDisplayPlacement(hostId: "WIN-REAL", hostOs: "windows", hostName: "mpc", displayKey: winHoriz.displayKey, pnpId: "XMI27B3", serialNumber: 0, name: "Mi Monitor", isBuiltin: false, isPrimary: true, rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160, xMm: 0.0, yMm: -140.4),
+            ]
+        )
+        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-REAL", peerHostName: "mpc", localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified)
+
+        var sm = SoftKvmStateMachine()
+        // 在 Mac 竖屏下半区 Y = 850（原本 > 684.6 会漏穿到 Mac 内置屏！）按住快捷键向右跨越 x = 0：
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -15, y: 850), context: ctx, nowMs: 100)
+        let fx = sm.handleLocalCursorMove(to: CGPoint(x: 12, y: 850), delta: CGVector(dx: 27, dy: 0), context: ctx, nowMs: 112)
+        try kvmExpect(sm.state.isCrossedToPeer, "lower overhanging region Y=850 of tall Mac vertical screen must enter Windows instead of jumping to Mac Built-in")
+        var enterPayload: KvmCrossEnterPayload?
+        for e in fx {
+            if case .sendCrossEnter(let p) = e { enterPayload = p }
+        }
+        try kvmExpectEqual(enterPayload?.targetDisplayKey, "WIN-XMI27B3")
+        try kvmExpectNear(enterPayload?.entryX ?? -1, 2.0, tolerance: 0.5)
+        try kvmExpectNear(enterPayload?.entryY ?? -1, 2159.0, tolerance: 1.0, "overhanging bottom maps smoothly to bottom edge of Windows monitor")
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
