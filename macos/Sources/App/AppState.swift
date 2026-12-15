@@ -7,7 +7,19 @@ import UniformTypeIdentifiers
 final class AppState: ObservableObject {
     static weak var current: AppState?
 
+    enum PanelMonitorSelection: Hashable {
+        case smart(UUID)
+        case external(CGDirectDisplayID)
+    }
+
+    enum MediaKeyTargetController {
+        case smart(MonitorController, displayId: CGDirectDisplayID?)
+        case external(ExternalDisplayController, displayId: CGDirectDisplayID)
+    }
+
     @Published var controllers: [MonitorController] = []
+    @Published var externalControllers: [ExternalDisplayController] = []
+    @Published var selectedPanelMonitor: PanelMonitorSelection?
     @Published var selectedMonitorId: UUID? {
         didSet {
             Config.selectedMonitorId = selectedMonitorId
@@ -279,6 +291,7 @@ final class AppState: ObservableObject {
         } else {
             selectedMonitorId = controllers.first?.id
         }
+        reconcilePanelSelection()
 
         for controller in controllers {
             controller.start()
@@ -293,8 +306,8 @@ final class AppState: ObservableObject {
         updatePermissionPollingState()
         applyDockPolicy()
 
-        // 首次安装未配置显示器时：权限未全满弹出权限引导；三项权限已全就绪或已跳过引导则直接打开显示器设置
-        if controllers.isEmpty && !Config.onboardingCompleted {
+        // 首次安装未配置显示器（且无外接非智能屏可即插即控）时：权限未全满弹出权限引导；三项权限已全就绪或已跳过引导则直接打开显示器设置
+        if controllers.isEmpty && externalControllers.isEmpty && !Config.onboardingCompleted {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self else { return }
                 self.refreshSystemPermissions(reprobeLocalNetwork: false)
@@ -316,6 +329,100 @@ final class AppState: ObservableObject {
         return controllers.first
     }
 
+    var allPanelSelections: [PanelMonitorSelection] {
+        controllers.map { .smart($0.id) } + externalControllers.map { .external($0.displayId) }
+    }
+
+    var activePanelSelection: PanelMonitorSelection? {
+        if let selectedPanelMonitor {
+            switch selectedPanelMonitor {
+            case .smart(let id) where controllers.contains(where: { $0.id == id }):
+                return .smart(id)
+            case .external(let displayId) where externalControllers.contains(where: { $0.displayId == displayId }):
+                return .external(displayId)
+            default:
+                break
+            }
+        }
+        if let smart = selectedController {
+            return .smart(smart.id)
+        }
+        if let ext = externalControllers.first {
+            return .external(ext.displayId)
+        }
+        return nil
+    }
+
+    var selectedExternalController: ExternalDisplayController? {
+        if case .external(let displayId) = activePanelSelection {
+            return externalController(forDisplayId: displayId)
+        }
+        return nil
+    }
+
+    func externalController(forDisplayId displayId: CGDirectDisplayID) -> ExternalDisplayController? {
+        externalControllers.first(where: { $0.displayId == displayId })
+    }
+
+    func externalController(forId id: UUID) -> ExternalDisplayController? {
+        externalControllers.first(where: { $0.id == id })
+    }
+
+    func selectPanelMonitor(_ selection: PanelMonitorSelection) {
+        selectedPanelMonitor = selection
+        if case .smart(let id) = selection {
+            selectedMonitorId = id
+        }
+        objectWillChange.send()
+    }
+
+    private func reconcilePanelSelection() {
+        selectedPanelMonitor = activePanelSelection
+    }
+
+    private func syncExternalDisplayControllers() {
+        let externalDisplays = systemDisplays.filter {
+            $0.isPhysicalExternal && !$0.isSmartMonitor && ($0.isActive || $0.isOnline)
+        }
+        var existingByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
+        var existingByKey = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayKey, $0) })
+        var nextControllers: [ExternalDisplayController] = []
+        var retainedIds = Set<UUID>()
+
+        for display in externalDisplays {
+            if let existing = existingByDisplayId.removeValue(forKey: display.id) {
+                existingByKey.removeValue(forKey: existing.displayKey)
+                existing.updateDisplay(display)
+                nextControllers.append(existing)
+                retainedIds.insert(existing.id)
+            } else if let byKey = existingByKey.removeValue(forKey: display.stableSettingsKey) {
+                existingByDisplayId.removeValue(forKey: byKey.displayId)
+                byKey.updateDisplay(display)
+                nextControllers.append(byKey)
+                retainedIds.insert(byKey.id)
+            } else {
+                let created = ExternalDisplayController(display: display)
+                created.onStateChange = { [weak self] in
+                    self?.objectWillChange.send()
+                }
+                created.startProbe(force: false)
+                nextControllers.append(created)
+                retainedIds.insert(created.id)
+            }
+        }
+
+        for stale in externalControllers where !retainedIds.contains(stale.id) {
+            stale.stop()
+        }
+
+        let idsChanged = externalControllers.map(\.id) != nextControllers.map(\.id)
+            || externalControllers.map(\.displayId) != nextControllers.map(\.displayId)
+        if idsChanged || externalControllers.count != nextControllers.count {
+            externalControllers = nextControllers
+        }
+        reconcilePanelSelection()
+    }
+
     private var fallbackOnlineController: MonitorController? {
         if let selected = selectedController, selected.online {
             return selected
@@ -324,11 +431,25 @@ final class AppState: ObservableObject {
     }
 
     private func resolveMediaKeyTarget(for policy: VolumeKeyTarget) -> MonitorController? {
+        if case .smart(let controller, _) = resolveUnifiedMediaKeyTarget(for: policy, isVolumeKey: false) {
+            return controller
+        }
+        return nil
+    }
+
+    func resolveUnifiedMediaKeyTarget(for policy: VolumeKeyTarget, isVolumeKey: Bool) -> MediaKeyTargetController? {
         switch policy {
         case .cursor:
             guard let displayId = displayIdUnderMouse() else {
                 let hasActiveBuiltin = systemDisplays.contains(where: { $0.isBuiltin && $0.isActive })
-                return hasActiveBuiltin ? nil : fallbackOnlineController
+                if hasActiveBuiltin { return nil }
+                if let smart = fallbackOnlineController {
+                    return .smart(smart, displayId: hudDisplayId(for: smart, policy: policy))
+                }
+                if let ext = externalControllers.first(where: { isVolumeKey ? $0.canHandleVolumeKey : $0.canHandleBrightnessKey }) {
+                    return .external(ext, displayId: ext.displayId)
+                }
+                return nil
             }
             let bindings = controllers.map {
                 DisplayCursorResolver.MonitorBinding(
@@ -348,24 +469,67 @@ final class AppState: ObservableObject {
             case .builtin:
                 return nil
             case .smartMonitor(let id):
-                return controllers.first(where: { $0.id == id && $0.online })
-            case .ordinaryExternal, .offlineOrUnboundSmartMonitor:
-                return fallbackOnlineController
+                guard let smart = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
+                if isVolumeKey && !smart.canHandleVolumeKey { return nil }
+                return .smart(smart, displayId: displayId)
+            case .ordinaryExternal:
+                if let ext = externalController(forDisplayId: displayId) {
+                    if isVolumeKey {
+                        return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
+                    }
+                    return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
+                }
+                if isVolumeKey { return nil }
+                guard let fallback = fallbackOnlineController else { return nil }
+                return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
+            case .offlineOrUnboundSmartMonitor:
+                guard let fallback = fallbackOnlineController else { return nil }
+                if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
+                return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
             case .unknown:
                 if CGDisplayIsBuiltin(displayId) != 0 {
                     return nil
                 }
-                return fallbackOnlineController
+                if let ext = externalController(forDisplayId: displayId) {
+                    if isVolumeKey {
+                        return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
+                    }
+                    return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
+                }
+                guard let fallback = fallbackOnlineController else { return nil }
+                if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
+                return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
             }
         case .selected:
-            guard let controller = selectedController, controller.online else { return nil }
-            return controller
+            switch activePanelSelection {
+            case .smart(let id):
+                guard let controller = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
+                if isVolumeKey && !controller.canHandleVolumeKey { return nil }
+                return .smart(controller, displayId: hudDisplayId(for: controller, policy: policy))
+            case .external(let displayId):
+                guard let ext = externalController(forDisplayId: displayId) else { return nil }
+                if isVolumeKey {
+                    return ext.canHandleVolumeKey ? .external(ext, displayId: ext.displayId) : nil
+                }
+                return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
+            case nil:
+                return nil
+            }
         case .monitor(let id):
             if let bound = controllers.first(where: { $0.id == id }) {
-                return bound.online ? bound : nil
+                guard bound.online else { return nil }
+                if isVolumeKey && !bound.canHandleVolumeKey { return nil }
+                return .smart(bound, displayId: hudDisplayId(for: bound, policy: policy))
+            }
+            if let ext = externalController(forId: id) {
+                if isVolumeKey {
+                    return ext.canHandleVolumeKey ? .external(ext, displayId: ext.displayId) : nil
+                }
+                return ext.canHandleBrightnessKey ? .external(ext, displayId: ext.displayId) : nil
             }
             guard let selected = selectedController, selected.online else { return nil }
-            return selected
+            if isVolumeKey && !selected.canHandleVolumeKey { return nil }
+            return .smart(selected, displayId: hudDisplayId(for: selected, policy: policy))
         }
     }
 
@@ -408,14 +572,16 @@ final class AppState: ObservableObject {
     }
 
     var menuBarVisualState: MenuBarVisualState {
-        if controllers.isEmpty || !controllers.contains(where: { $0.profile.hasAnyTransport }) {
-            return .unconfigured
+        let hasSmart = !controllers.isEmpty && controllers.contains(where: { $0.profile.hasAnyTransport })
+        let hasExternal = externalControllers.contains(where: \.online)
+        if !hasSmart {
+            return hasExternal ? .online : .unconfigured
         }
         let onlineCount = controllers.filter(\.online).count
         if onlineCount == controllers.count {
             return .online
         }
-        if onlineCount > 0 {
+        if onlineCount > 0 || hasExternal {
             return .partial
         }
         if controllers.allSatisfy({ $0.profile.hasAdb && !$0.profile.hasBluetooth && $0.adbMissing }) {
@@ -429,6 +595,7 @@ final class AppState: ObservableObject {
     func selectMonitor(_ id: UUID) {
         guard controllers.contains(where: { $0.id == id }) else { return }
         selectedMonitorId = id
+        selectedPanelMonitor = .smart(id)
         objectWillChange.send()
     }
 
@@ -437,6 +604,7 @@ final class AppState: ObservableObject {
         let controller = makeController(for: profile)
         controllers.append(controller)
         selectedMonitorId = profile.id
+        selectedPanelMonitor = .smart(profile.id)
         Config.onboardingCompleted = true
         persistMonitors()
         controller.start()
@@ -487,6 +655,7 @@ final class AppState: ObservableObject {
         if selectedMonitorId == id {
             selectedMonitorId = controllers.first?.id
         }
+        reconcilePanelSelection()
         if case .monitor(let boundId) = volumeKeyTarget, boundId == id {
             volumeKeyTarget = .cursor
         }
@@ -506,6 +675,9 @@ final class AppState: ObservableObject {
         for controller in controllers {
             controller.refresh()
         }
+        for ext in externalControllers {
+            ext.refresh()
+        }
     }
 
     /// 菜单栏面板打开时：立即打破 BLE 退避并对离线控制器发起非阻塞状态探测
@@ -520,6 +692,9 @@ final class AppState: ObservableObject {
     func onPanelClosed() {
         for controller in controllers {
             controller.cancelActiveDrags()
+        }
+        for ext in externalControllers {
+            ext.cancelActiveDrags()
         }
     }
 
@@ -542,6 +717,7 @@ final class AppState: ObservableObject {
         reloadSystemDisplaysSnapshot()
         evaluateHeadlessDisplayRecovery()
         syncLinkedDisplayIdentities()
+        syncExternalDisplayControllers()
         for controller in controllers {
             controller.reconcilePortHost()
         }
@@ -927,6 +1103,10 @@ final class AppState: ObservableObject {
         for controller in controllers {
             controller.autoSoftDisconnectPin = nil
         }
+        for ext in externalControllers {
+            ext.stop()
+        }
+        SoftwareGammaDimmer.shared.restoreAll()
         DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: true)
         releasePortHostsBeforeExit()
@@ -1587,7 +1767,7 @@ final class AppState: ObservableObject {
 
     func openMainWindowOrOnboarding() {
         MenuBarController.shared?.closePanel()
-        if controllers.isEmpty {
+        if controllers.isEmpty && externalControllers.isEmpty {
             if Config.onboardingCompleted || permissionSnapshot.allGranted {
                 Config.onboardingCompleted = true
                 openSettings(pane: .monitors)
@@ -2406,16 +2586,16 @@ final class AppState: ObservableObject {
     private func wireVolumeKeyInterceptor() {
         volumeKeyInterceptor.shouldCapture = { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.captureVolumeKeys, let controller = self.resolvedVolumeKeyTarget() else {
+                guard let self, self.captureVolumeKeys else {
                     return false
                 }
-                return controller.canHandleVolumeKey
+                return self.resolveUnifiedMediaKeyTarget(for: self.volumeKeyTarget, isVolumeKey: true) != nil
             }
         }
         volumeKeyInterceptor.shouldCaptureBrightness = { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.captureBrightnessKeys else { return false }
-                return self.resolvedBrightnessKeyTarget() != nil
+                return self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) != nil
             }
         }
         volumeKeyInterceptor.onAction = { [weak self] action in
@@ -2423,33 +2603,69 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 switch action {
                 case .volumeUp, .volumeDown, .mute:
-                    if let controller = self.resolvedVolumeKeyTarget() {
-                        let hudDisplay = self.hudDisplayId(for: controller, policy: self.volumeKeyTarget)
+                    switch self.resolveUnifiedMediaKeyTarget(for: self.volumeKeyTarget, isVolumeKey: true) {
+                    case .smart(let controller, let hudDisplay):
                         controller.handleVolumeKeyAction(action, displayId: hudDisplay)
+                    case .external(let ext, let hudDisplay):
+                        ext.handleVolumeKeyAction(action, displayId: hudDisplay)
+                    case nil:
+                        break
                     }
                 case .brightnessUp(let isRepeat):
-                    if let controller = self.resolvedBrightnessKeyTarget() {
+                    switch self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) {
+                    case .smart(let controller, let hudDisplay):
                         for other in self.controllers where other.id != controller.id {
                             other.cancelBrightnessHoldCountdownIfNeeded()
                         }
-                        let hudDisplay = self.hudDisplayId(for: controller, policy: self.brightnessKeyTarget)
+                        for ext in self.externalControllers {
+                            ext.cancelBrightnessHoldCountdownIfNeeded()
+                        }
                         controller.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: hudDisplay)
+                    case .external(let ext, let hudDisplay):
+                        for controller in self.controllers {
+                            controller.cancelBrightnessHoldCountdownIfNeeded()
+                        }
+                        for other in self.externalControllers where other.id != ext.id {
+                            other.cancelBrightnessHoldCountdownIfNeeded()
+                        }
+                        ext.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: hudDisplay)
+                    case nil:
+                        break
                     }
                 case .brightnessDown(let isRepeat):
-                    if let controller = self.resolvedBrightnessKeyTarget() {
+                    switch self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) {
+                    case .smart(let controller, let hudDisplay):
                         for other in self.controllers where other.id != controller.id {
                             other.cancelBrightnessHoldCountdownIfNeeded()
                         }
-                        let hudDisplay = self.hudDisplayId(for: controller, policy: self.brightnessKeyTarget)
+                        for ext in self.externalControllers {
+                            ext.cancelBrightnessHoldCountdownIfNeeded()
+                        }
                         controller.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: hudDisplay)
+                    case .external(let ext, let hudDisplay):
+                        for controller in self.controllers {
+                            controller.cancelBrightnessHoldCountdownIfNeeded()
+                        }
+                        for other in self.externalControllers where other.id != ext.id {
+                            other.cancelBrightnessHoldCountdownIfNeeded()
+                        }
+                        ext.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: hudDisplay)
+                    case nil:
+                        break
                     }
                 case .brightnessUpReleased:
                     for controller in self.controllers {
                         controller.handleBrightnessKeyReleased(direction: 1)
                     }
+                    for ext in self.externalControllers {
+                        ext.handleBrightnessKeyReleased(direction: 1)
+                    }
                 case .brightnessDownReleased:
                     for controller in self.controllers {
                         controller.handleBrightnessKeyReleased(direction: -1)
+                    }
+                    for ext in self.externalControllers {
+                        ext.handleBrightnessKeyReleased(direction: -1)
                     }
                 }
             }
@@ -2561,6 +2777,10 @@ final class AppState: ObservableObject {
             volumeTapActive = false
             updatePermissionPollingState()
             controllers.forEach {
+                $0.cancelBrightnessHoldCountdownIfNeeded()
+                $0.resetVolumeAccelerator()
+            }
+            externalControllers.forEach {
                 $0.cancelBrightnessHoldCountdownIfNeeded()
                 $0.resetVolumeAccelerator()
             }

@@ -104,7 +104,7 @@ struct DdcBlindWriteState: Equatable, Sendable {
 
 // MARK: - 单屏串行合并 DDC/CI 调度队列（最新值覆盖 + ≥50ms 强制限频 + 120ms 读超时 + 盲写降级）
 
-final class DdcSyncQueue {
+final class DdcSyncQueue: @unchecked Sendable {
     private struct PendingWrite {
         let vcpCode: UInt8
         let rawValue: UInt16

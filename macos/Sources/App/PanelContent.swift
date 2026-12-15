@@ -80,34 +80,49 @@ struct PanelContent: View {
 
     var body: some View {
         let visibility = state.panelVisibility
+        let panelSelections = state.allPanelSelections
 
         VStack(alignment: .leading, spacing: 12) {
             topHeaderBar
 
-            if state.controllers.count >= 2 {
-                monitorSwitcher
+            if panelSelections.count >= 2 {
+                monitorSwitcher(selections: panelSelections)
             }
 
-            if let controller = state.selectedController {
-                MonitorPanelBody(
-                    controller: controller,
-                    showMultiMonitorSync: state.controllers.count >= 2,
-                    hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
-                    showPictureControls: visibility.showPictureControls,
-                    syncInputSwitch: $state.syncInputSwitchInPanel,
-                    canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
-                    bleRepairState: state.bleRepairStates[controller.id],
-                    onSwitchInput: { source in
-                        state.setInputFromPanel(source, for: controller)
-                    },
-                    onOpenLocalNetwork: { state.openLocalNetworkSettings() },
-                    onRestartAdb: { state.restartAdbServerAndRefresh() },
-                    onRepairBleViaAdb: {
-                        state.repairBluetoothAuthViaAdb(for: controller)
-                    }
-                )
-                .id(controller.id)
-            } else {
+            switch state.activePanelSelection {
+            case .smart(let smartId):
+                if let controller = state.controllers.first(where: { $0.id == smartId }) {
+                    MonitorPanelBody(
+                        controller: controller,
+                        showMultiMonitorSync: state.controllers.count >= 2,
+                        hasAnyOnlineMonitor: state.controllers.contains(where: \.online),
+                        showPictureControls: visibility.showPictureControls,
+                        syncInputSwitch: $state.syncInputSwitchInPanel,
+                        canRepairBleViaAdb: state.canRepairBluetoothAuthViaAdb(for: controller),
+                        bleRepairState: state.bleRepairStates[controller.id],
+                        onSwitchInput: { source in
+                            state.setInputFromPanel(source, for: controller)
+                        },
+                        onOpenLocalNetwork: { state.openLocalNetworkSettings() },
+                        onRestartAdb: { state.restartAdbServerAndRefresh() },
+                        onRepairBleViaAdb: {
+                            state.repairBluetoothAuthViaAdb(for: controller)
+                        }
+                    )
+                    .id(controller.id)
+                } else {
+                    emptyStateCard
+                }
+
+            case .external(let displayId):
+                if let ext = state.externalController(forDisplayId: displayId) {
+                    ExternalDisplayPanelBody(controller: ext)
+                        .id(ext.id)
+                } else {
+                    emptyStateCard
+                }
+
+            case nil:
                 emptyStateCard
             }
 
@@ -138,7 +153,7 @@ struct PanelContent: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(p.titanium)
                     .lineLimit(1)
-                Text(state.selectedController.map { state.resolvedMonitorName(for: $0) } ?? "MiDisplay")
+                Text(headerTitle)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
@@ -150,9 +165,20 @@ struct PanelContent: View {
             GlassControlGroup(spacing: 8) {
                 GlassCircleButton(systemImage: "arrow.clockwise", label: "刷新状态并测速（⌘R）") {
                     state.refreshSystemDisplays()
-                    if let current = state.selectedController {
-                        current.refresh()
-                    } else {
+                    switch state.activePanelSelection {
+                    case .smart(let id):
+                        if let current = state.controllers.first(where: { $0.id == id }) {
+                            current.refresh()
+                        } else {
+                            state.refreshAll()
+                        }
+                    case .external(let displayId):
+                        if let ext = state.externalController(forDisplayId: displayId) {
+                            ext.refresh()
+                        } else {
+                            state.refreshAll()
+                        }
+                    case nil:
                         state.refreshAll()
                     }
                 }
@@ -164,39 +190,75 @@ struct PanelContent: View {
         .padding(.horizontal, 2)
     }
 
+    private var headerTitle: String {
+        switch state.activePanelSelection {
+        case .smart(let id):
+            if let controller = state.controllers.first(where: { $0.id == id }) {
+                return state.resolvedMonitorName(for: controller)
+            }
+        case .external(let displayId):
+            if let ext = state.externalController(forDisplayId: displayId) {
+                return ext.displayName
+            }
+        case nil:
+            break
+        }
+        return "MiDisplay"
+    }
+
     private var headerEyebrow: String {
-        if let controller = state.selectedController {
-            let prefix = state.controllers.count >= 2 ? "\(state.controllers.count) 台显示器 · " : ""
-            return prefix + controller.statusSummary
+        let totalCount = state.allPanelSelections.count
+        let prefix = totalCount >= 2 ? "\(totalCount) 台显示器 · " : ""
+        switch state.activePanelSelection {
+        case .smart(let id):
+            if let controller = state.controllers.first(where: { $0.id == id }) {
+                return prefix + controller.statusSummary
+            }
+        case .external(let displayId):
+            if let ext = state.externalController(forDisplayId: displayId) {
+                return prefix + ext.statusSummary
+            }
+        case nil:
+            break
         }
         return "多显示器硬件控制"
     }
 
     // MARK: - 多显示器玻璃分段胶囊（一条 regular glass 轨道 + 实心墨黑选中胶囊，绝非蓝色）
 
-    private var monitorSelection: Binding<UUID> {
+    private func monitorSelectionBinding(fallback: AppState.PanelMonitorSelection) -> Binding<AppState.PanelMonitorSelection> {
         Binding(
-            get: { state.selectedController?.id ?? state.controllers.first?.id ?? UUID() },
-            set: { state.selectMonitor($0) }
+            get: { state.activePanelSelection ?? fallback },
+            set: { state.selectPanelMonitor($0) }
         )
     }
 
-    private var monitorSwitcher: some View {
-        let controllers = state.controllers
-        let onlineById = Dictionary(uniqueKeysWithValues: controllers.map { ($0.id, $0.online) })
-        let titleById = Dictionary(uniqueKeysWithValues: controllers.map { ($0.id, state.resolvedMonitorName(for: $0)) })
+    private func monitorSwitcher(selections: [AppState.PanelMonitorSelection]) -> some View {
         let p = palette
+        let fallback = selections.first ?? .smart(UUID())
 
         return GlassSegmentedCapsule(
-            selection: monitorSelection,
-            options: controllers.map(\.id),
+            selection: monitorSelectionBinding(fallback: fallback),
+            options: selections,
             height: 38
-        ) { id in
-            HStack(spacing: 5) {
-                Image(systemName: (onlineById[id] ?? false) ? "circle.fill" : "circle.dashed")
+        ) { item in
+            let isOnline: Bool
+            let title: String
+            switch item {
+            case .smart(let id):
+                let c = state.controllers.first(where: { $0.id == id })
+                isOnline = c?.online ?? false
+                title = c.map { state.resolvedMonitorName(for: $0) } ?? ""
+            case .external(let displayId):
+                let ext = state.externalController(forDisplayId: displayId)
+                isOnline = ext?.online ?? false
+                title = ext?.displayName ?? ""
+            }
+            return HStack(spacing: 5) {
+                Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
                     .font(.system(size: 6, weight: .bold))
-                    .foregroundStyle((onlineById[id] ?? false) ? p.jade : p.titanium2)
-                Text(titleById[id] ?? "")
+                    .foregroundStyle(isOnline ? p.jade : p.titanium2)
+                Text(title)
                     .truncationMode(.middle)
             }
         }
@@ -1226,5 +1288,332 @@ private struct PictureCapsuleOptionButton: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .accessibilityLabel("\(accessibilityGroup) \(title)")
         .accessibilityValue(selected ? "已选中" : "")
+    }
+}
+
+// MARK: - DDC/CI 硬件控制与软件调光外接屏控制卡片组
+
+private struct ExternalDisplayPanelBody: View {
+    @ObservedObject var controller: ExternalDisplayController
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var brightnessSlider: Double = 100
+    @State private var brightnessDragging = false
+    @State private var volumeSlider: Double = 50
+    @State private var volumeDragging = false
+
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    private var displayedBrightness: Int {
+        if controller.isScreenOff && !brightnessDragging {
+            return 0
+        }
+        return Int(brightnessSlider.rounded())
+    }
+
+    private struct InputRow: Identifiable {
+        let id: Int
+        let items: [DdcInputSourceOption]
+    }
+
+    private var inputRows: [InputRow] {
+        let items = controller.inputOptions
+        if items.count == 3 {
+            return [InputRow(id: 0, items: items)]
+        }
+        return stride(from: 0, to: items.count, by: 2).map { start in
+            InputRow(id: start, items: Array(items[start..<min(start + 2, items.count)]))
+        }
+    }
+
+    private var volumeIcon: String {
+        if controller.isMuted || volumeSlider <= 0 { return "speaker.slash.fill" }
+        if volumeSlider < 40 { return "speaker.wave.1.fill" }
+        return "speaker.wave.2.fill"
+    }
+
+    var body: some View {
+        let p = palette
+        VStack(alignment: .leading, spacing: 12) {
+            if let error = controller.lastError, !error.isEmpty {
+                AirCard(padding: 12) {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.ember)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // DDC 模式且支持 VCP 0x60 切源时展示单向信号源切换卡片（软件调光模式下自动隐藏）
+            if controller.backendKind == .ddc,
+               controller.capabilities.supportsInputSwitch,
+               !controller.inputOptions.isEmpty {
+                inputSourceCard(p)
+            }
+
+            // 亮度（与可选 DDC 音量）卡片
+            AirCard {
+                VStack(spacing: 12) {
+                    brightnessBlock(p)
+
+                    if controller.backendKind == .ddc && controller.capabilities.supportsVolume {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
+
+                        volumeBlock(p)
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            brightnessDragging = false
+            volumeDragging = false
+            controller.cancelActiveDrags()
+        }
+    }
+
+    private func inputSourceCard(_ p: DS.Palette) -> some View {
+        let rows = inputRows
+        return AirCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("信号源")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        if let anchored = controller.anchoredInputLabel {
+                            Text("当前 · \(anchored)")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    PanelStatusPill(text: controller.shortBadgeText, isOnline: controller.online)
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(rows) { row in
+                        HStack(spacing: 8) {
+                            ForEach(row.items) { option in
+                                DdcInputTileButton(
+                                    option: option,
+                                    isSelected: controller.currentInputCode == option.code,
+                                    compact: row.items.count >= 3
+                                ) {
+                                    controller.switchInputSource(to: option.code)
+                                }
+                            }
+                            if rows.count > 1 && row.items.count < 2 {
+                                Color.clear.frame(maxWidth: .infinity, maxHeight: 0)
+                            }
+                        }
+                    }
+                }
+
+                Text("切离本机为单向切换；配对对端设备后可双向切回")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.titanium)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func brightnessBlock(_ p: DS.Palette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("亮度")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.titanium)
+
+                if controller.backendKind == .softwareGamma {
+                    Text("软件调光")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(p.tile, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
+                } else if !controller.capabilities.supportsInputSwitch {
+                    PanelStatusPill(text: controller.shortBadgeText, isOnline: controller.online)
+                }
+
+                Spacer()
+
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text("\(displayedBrightness)")
+                        .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(p.ink)
+                    Text("%")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.titanium)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "sun.min.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.titanium2)
+                    .frame(width: 22)
+
+                PrecisionSlider(
+                    value: $brightnessSlider,
+                    range: 1...100,
+                    isEnabled: controller.display.isActive,
+                    onPreview: { val in
+                        controller.previewBrightness(Int(val.rounded()))
+                    }
+                ) { editing in
+                    brightnessDragging = editing
+                    if editing {
+                        controller.beginBrightnessDrag()
+                    } else {
+                        controller.setBrightness(Int(brightnessSlider.rounded()))
+                    }
+                }
+                .accessibilityLabel("亮度")
+                .accessibilityValue("\(displayedBrightness)%")
+                .onAppear {
+                    if !brightnessDragging { brightnessSlider = max(1, controller.brightness) }
+                }
+                .onChange(of: controller.brightness) { updated in
+                    if !brightnessDragging { brightnessSlider = max(1, updated) }
+                }
+
+                Image(systemName: "sun.max.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(controller.display.isActive ? p.ink : p.titanium2)
+                    .frame(width: 22)
+            }
+        }
+    }
+
+    private func volumeBlock(_ p: DS.Palette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("音量")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.titanium)
+                Spacer()
+                if controller.isMuted {
+                    Text("静音")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(p.titanium)
+                } else {
+                    Text("\(Int(volumeSlider.rounded()))")
+                        .font(.system(size: 26, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(p.ink)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    controller.toggleMute()
+                } label: {
+                    Image(systemName: volumeIcon)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(controller.isMuted ? p.titanium2 : p.ink)
+                        .frame(width: 28, height: 28)
+                        .background(p.tile, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
+                .help(controller.isMuted ? "取消静音" : "静音")
+
+                PrecisionSlider(
+                    value: $volumeSlider,
+                    range: 0...100,
+                    isEnabled: controller.display.isActive,
+                    onPreview: { val in
+                        controller.previewVolume(Int(val.rounded()))
+                    }
+                ) { editing in
+                    volumeDragging = editing
+                    if editing {
+                        controller.beginVolumeDrag()
+                    } else {
+                        controller.setVolume(Int(volumeSlider.rounded()))
+                    }
+                }
+                .accessibilityLabel("音量")
+                .accessibilityValue("\(Int(volumeSlider.rounded()))")
+                .onAppear {
+                    if !volumeDragging { volumeSlider = max(0, controller.volume) }
+                }
+                .onChange(of: controller.volume) { updated in
+                    if !volumeDragging { volumeSlider = max(0, updated) }
+                }
+
+                Image(systemName: "speaker.wave.3.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(!controller.isMuted ? p.ink : p.titanium2)
+                    .frame(width: 22)
+            }
+        }
+    }
+}
+
+private struct DdcInputTileButton: View {
+    let option: DdcInputSourceOption
+    let isSelected: Bool
+    var compact: Bool = false
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: action) {
+            HStack(spacing: compact ? 5 : 7) {
+                if !compact {
+                    Image(systemName: option.label.uppercased().contains("USB") ? "cable.connector" : "display")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(width: 16)
+                }
+                Text(option.label)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+                if option.isAnchoredLocal {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+            }
+            .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
+            .padding(.horizontal, compact ? 10 : 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: 38)
+            .background {
+                RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                    .fill(isSelected ? p.inkCapsuleFill : (hovering ? p.tileHover : p.tile))
+            }
+            .overlay {
+                if !isSelected {
+                    RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                        .strokeBorder(p.hairline, lineWidth: 0.5)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isSelected)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel("信号源 \(option.label)（\(option.hexCodeString)）")
+        .accessibilityValue(option.isAnchoredLocal ? "本机当前输入口" : "")
+        .help("切换至 \(option.label)（VCP 0x60 = \(option.hexCodeString)）")
     }
 }

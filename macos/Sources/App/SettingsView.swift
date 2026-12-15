@@ -72,6 +72,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
 
 private enum ScreenSidebarSelection: Equatable {
     case display(CGDirectDisplayID)
+    case ddcDisplay(CGDirectDisplayID)
     case offlineMonitor(UUID)
 }
 
@@ -159,9 +160,14 @@ struct SettingsView: View {
         )
     }
 
-    /// 仅白名单智能显示器可配置（创建 IP 槽位 / 参与 IP 绑定与默认选中）；普通外接屏只读展示
+    /// 白名单智能显示器（创建 IP 槽位 / 参与 IP 绑定与无线 ADB/BLE 配置）
     private var configurableExternalDisplays: [SystemDisplayInfo] {
         state.systemDisplays.filter { !$0.isBuiltin && $0.isSmartMonitor }
+    }
+
+    /// 非智能物理外接显示器（支持 DDC/CI 硬件控制与软件调光模式配置）
+    private var ddcConfigurableExternalDisplays: [SystemDisplayInfo] {
+        state.systemDisplays.filter { $0.isPhysicalExternal && !$0.isSmartMonitor }
     }
 
     /// 已保存配置的 ADB 地址：这些 IP 不得再泄漏进「待分配 IP」
@@ -172,6 +178,13 @@ struct SettingsView: View {
     private var selectedExternalDisplay: SystemDisplayInfo? {
         if case .display(let id) = selection {
             return configurableExternalDisplays.first(where: { $0.id == id })
+        }
+        return nil
+    }
+
+    private var selectedDdcExternalController: ExternalDisplayController? {
+        if case .ddcDisplay(let id) = selection {
+            return state.externalController(forDisplayId: id)
         }
         return nil
     }
@@ -311,6 +324,9 @@ struct SettingsView: View {
                 Group {
                     if let display = selectedExternalDisplay {
                         detailStack(for: display)
+                    } else if let ddcController = selectedDdcExternalController {
+                        ExternalDisplaySettingsDetailView(controller: ddcController)
+                            .id(ddcController.id)
                     } else if let offline = selectedOfflineController {
                         offlineMonitorDetailStack(for: offline)
                     } else {
@@ -330,7 +346,7 @@ struct SettingsView: View {
     private var screenSidebarCard: some View {
         let p = palette
         let offlineMonitors = state.offlineControllers
-        let externalCount = configurableExternalDisplays.count
+        let externalCount = configurableExternalDisplays.count + ddcConfigurableExternalDisplays.count
         return AirCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
@@ -364,10 +380,10 @@ struct SettingsView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(state.systemDisplays) { display in
-                            if display.isBuiltin {
-                                builtinScreenRow(display: display, p: p)
-                            } else if !display.isSmartMonitor {
+                            if display.isBuiltin || !display.isPhysical {
                                 readOnlyScreenRow(display: display, p: p)
+                            } else if !display.isSmartMonitor {
+                                ddcExternalScreenRow(display: display, p: p)
                             } else {
                                 externalScreenRow(display: display, p: p)
                             }
@@ -473,6 +489,84 @@ struct SettingsView: View {
         .opacity(0.65)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(display.name)，不可设置")
+    }
+
+    /// 非智能物理外接屏行（Tier 2 DDC/CI 或 Tier 3 软件调光）：可选中进入专属设置，不参与智能屏 IP 拖放
+    private func ddcExternalScreenRow(display: SystemDisplayInfo, p: DS.Palette) -> some View {
+        let isSelected = selection == .ddcDisplay(display.id)
+        let ext = state.externalController(forDisplayId: display.id)
+        let title = ext?.displayName ?? display.name
+        let badgeText = ext?.shortBadgeText ?? "软件调光"
+        let isDdc = ext?.backendKind == .ddc
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                        .fill(isSelected ? p.inkCapsuleFill : p.surface)
+                        .overlay {
+                            if !isSelected {
+                                RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
+                                    .strokeBorder(p.hairline, lineWidth: 0.75)
+                            }
+                        }
+                    MonitorOrientationIcon(
+                        isBuiltin: false,
+                        isPortrait: display.isPortrait,
+                        rotationDegrees: display.rotationDegrees,
+                        isActive: display.isActive,
+                        size: 17
+                    )
+                    .foregroundStyle(isSelected ? p.inkCapsuleText : p.ink)
+                }
+                .frame(width: 32, height: 32)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if display.isMain {
+                            mainDisplayBadge(p)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Image(systemName: isDdc ? "circle.fill" : "circle.dashed")
+                            .font(.system(size: 5.5, weight: .bold))
+                            .foregroundStyle(isDdc ? p.jade : p.titanium2)
+                        Text(badgeText)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(isDdc ? p.jade : p.titanium)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background {
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                .fill(isSelected ? p.tileHover : p.tile)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
+                .strokeBorder(
+                    isSelected ? p.ink.opacity(0.32) : p.hairline,
+                    lineWidth: isSelected ? 1 : 0.65
+                )
+        }
+        .contentShape(RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+        .onTapGesture {
+            selection = .ddcDisplay(display.id)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)，\(badgeText)")
     }
 
     private func externalScreenRow(display: SystemDisplayInfo, p: DS.Palette) -> some View {
@@ -1629,15 +1723,20 @@ struct SettingsView: View {
             reconcileDiscoveredIpsIntoDrafts()
         }
 
-        // 维护选中项：默认自动选中第一块外接屏
+        // 维护选中项：默认自动选中第一块外接屏（优先智能屏，其次普通 DDC/软件调光外接屏）
+        let activeDdcIds = Set(ddcConfigurableExternalDisplays.map(\.id))
         switch selection {
         case .display(let id) where activeExternalIds.contains(id):
+            break
+        case .ddcDisplay(let id) where activeDdcIds.contains(id):
             break
         case .offlineMonitor(let id) where state.offlineControllers.contains(where: { $0.id == id }):
             break
         default:
             if let firstExternal = externals.first {
                 selection = .display(firstExternal.id)
+            } else if let firstDdc = ddcConfigurableExternalDisplays.first {
+                selection = .ddcDisplay(firstDdc.id)
             } else if let firstOffline = state.offlineControllers.first {
                 selection = .offlineMonitor(firstOffline.id)
             } else {
@@ -2269,7 +2368,7 @@ struct SettingsView: View {
                                     Text("接管键盘亮度键（F1 / F2）")
                                         .font(.system(size: 14, weight: .medium))
                                         .foregroundStyle(p.ink)
-                                    Text("按鼠标指针所在屏幕自动调对应红米显示器背光；在 MacBook 内置屏或按住 ⌥ Option 时放行原生亮度")
+                                    Text("按鼠标指针所在屏幕自动调对应外接显示器亮度；在 MacBook 内置屏或按住 ⌥ Option 时放行原生亮度")
                                         .font(.system(size: 12))
                                         .foregroundStyle(p.titanium)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -2278,7 +2377,7 @@ struct SettingsView: View {
                                 InkToggle(isOn: $state.captureBrightnessKeys)
                             }
 
-                            if !state.controllers.isEmpty {
+                            if !state.controllers.isEmpty || !state.externalControllers.isEmpty {
                                 HStack(spacing: 12) {
                                     Text("亮度键控制目标")
                                         .font(.system(size: 13.5, weight: .medium))
@@ -2290,6 +2389,9 @@ struct SettingsView: View {
                                         Text("跟随面板当前选中").tag("selected")
                                         ForEach(state.controllers) { controller in
                                             Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
+                                        }
+                                        ForEach(state.externalControllers) { ext in
+                                            Text("固定：\(ext.displayName)").tag("monitor:\(ext.id.uuidString)")
                                         }
                                     }
                                     .labelsHidden()
@@ -2317,7 +2419,7 @@ struct SettingsView: View {
                                 InkToggle(isOn: $state.captureVolumeKeys)
                             }
 
-                            if !state.controllers.isEmpty {
+                            if !state.controllers.isEmpty || !state.externalControllers.isEmpty {
                                 HStack(spacing: 12) {
                                     Text("音量键控制目标")
                                         .font(.system(size: 13.5, weight: .medium))
@@ -2329,6 +2431,9 @@ struct SettingsView: View {
                                         Text("跟随面板当前选中").tag("selected")
                                         ForEach(state.controllers) { controller in
                                             Text("固定：\(state.resolvedMonitorName(for: controller))").tag("monitor:\(controller.id.uuidString)")
+                                        }
+                                        ForEach(state.externalControllers) { ext in
+                                            Text("固定：\(ext.displayName)").tag("monitor:\(ext.id.uuidString)")
                                         }
                                     }
                                     .labelsHidden()
