@@ -616,6 +616,39 @@ namespace SystemDisplay
             std::vector<DisplayInfo>* out{ nullptr };
         };
 
+        EdidPhysicalInfo ReadEdidPhysicalInfoFromRegistry(std::wstring_view stableKey)
+        {
+            auto parts = ExtractDisplayRegistryPathParts(stableKey);
+            if (!parts.has_value())
+            {
+                return {};
+            }
+
+            std::wstring subKey = L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\"
+                + parts->first + L"\\" + parts->second + L"\\Device Parameters";
+
+            HKEY hKey = nullptr;
+            if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+            {
+                return {};
+            }
+
+            DWORD type = 0;
+            DWORD size = 0;
+            LSTATUS status = ::RegQueryValueExW(hKey, L"EDID", nullptr, &type, nullptr, &size);
+            EdidPhysicalInfo parsed{};
+            if (status == ERROR_SUCCESS && type == REG_BINARY && size >= 72 && size <= 4096)
+            {
+                std::vector<uint8_t> edid(size);
+                if (::RegQueryValueExW(hKey, L"EDID", nullptr, &type, edid.data(), &size) == ERROR_SUCCESS)
+                {
+                    parsed = ParseEdidPhysicalInfo(edid.data(), size);
+                }
+            }
+            ::RegCloseKey(hKey);
+            return parsed;
+        }
+
         BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM lParam)
         {
             auto* ctx = reinterpret_cast<EnumContext*>(lParam);
@@ -690,6 +723,39 @@ namespace SystemDisplay
                     ? std::wstring(L"\u5185\u7F6E\u663E\u793A\u5668") // 内置显示器
                     : info.gdiDeviceName;
             }
+
+            // 读取物理尺寸（mm）与 EDID 32-bit 序列号：EDID 注册表优先 -> GDI HORZSIZE/VERTSIZE -> 96 DPI 兜底
+            auto edidMeta = ReadEdidPhysicalInfoFromRegistry(info.stableKey);
+            info.edidSerialNumber = edidMeta.serialNumber;
+            double rawW = edidMeta.widthMm;
+            double rawH = edidMeta.heightMm;
+            if (!(rawW > 0.0 && rawH > 0.0))
+            {
+                if (HDC dc = ::CreateDCW(L"DISPLAY", info.gdiDeviceName.c_str(), nullptr, nullptr))
+                {
+                    int hMm = ::GetDeviceCaps(dc, HORZSIZE);
+                    int vMm = ::GetDeviceCaps(dc, VERTSIZE);
+                    ::DeleteDC(dc);
+                    if (hMm >= 50 && vMm >= 50 && hMm <= 5000 && vMm <= 5000)
+                    {
+                        rawW = static_cast<double>(hMm);
+                        rawH = static_cast<double>(vMm);
+                    }
+                }
+            }
+            if (!(rawW > 0.0 && rawH > 0.0))
+            {
+                int bw = info.bounds.Width() > 0 ? info.bounds.Width() : 1920;
+                int bh = info.bounds.Height() > 0 ? info.bounds.Height() : 1080;
+                rawW = static_cast<double>(bw) / 96.0 * 25.4;
+                rawH = static_cast<double>(bh) / 96.0 * 25.4;
+            }
+            info.widthMm = rawW;
+            info.heightMm = rawH;
+            auto [ow, oh] = NormalizeOrientedSizeMm(
+                rawW, rawH, info.bounds.Width(), info.bounds.Height(), info.rotationDegrees);
+            info.orientedWidthMm = ow;
+            info.orientedHeightMm = oh;
 
             ctx->out->push_back(std::move(info));
             return TRUE;

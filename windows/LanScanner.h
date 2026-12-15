@@ -20,6 +20,8 @@ struct InterfaceAddress {
     std::string ipv4;
     std::string netmask;
     bool preferredPhysical{ false };
+    bool isWiredHint{ false };
+    bool isLinkLocal{ false };
 };
 
 namespace Detail {
@@ -292,12 +294,62 @@ inline bool IsPrivateIPv4(uint32_t hostOrder) noexcept {
     return false;
 }
 
+// IPv4 Link-Local (RFC 3927): 169.254.1.0 - 169.254.254.255（零配置网线直连 Mac <-> Windows）
+inline bool IsLinkLocalIPv4(uint32_t hostOrder) noexcept {
+    return hostOrder >= 0xA9FE0100u && hostOrder <= 0xA9FEFEFFu;
+}
+
+inline bool IsPeerEligibleIPv4(uint32_t hostOrder) noexcept {
+    return IsPrivateIPv4(hostOrder) || IsLinkLocalIPv4(hostOrder);
+}
+
 inline bool IsValidNetmask(uint32_t hostOrder) noexcept {
     if (hostOrder == 0u) {
         return false;
     }
     uint32_t inv = ~hostOrder;
     return (inv & (inv + 1u)) == 0u;
+}
+
+inline std::optional<std::string> DirectedBroadcastIPv4(std::string_view ipv4, std::string_view netmask) {
+    auto ipOpt = ParseIPv4(ipv4);
+    auto maskOpt = ParseIPv4(netmask);
+    if (!ipOpt || !maskOpt || !IsValidNetmask(*maskOpt)) {
+        return std::nullopt;
+    }
+    uint32_t broadcast = (*ipOpt & *maskOpt) | ~(*maskOpt);
+    return FormatIPv4(broadcast);
+}
+
+// 过滤可用于 Peer Link 发现与直连的物理网卡（同时放行 RFC 1918 私有网段与 169.254.0.0/16 Link-Local）
+inline std::vector<InterfaceAddress> FilterPeerInterfaces(std::vector<InterfaceAddress> const& interfaces) {
+    std::vector<InterfaceAddress> out;
+    out.reserve(interfaces.size());
+    std::unordered_set<uint32_t> seenIps;
+    for (auto const& iface : interfaces) {
+        if (IsVirtualOrTunnelAdapterName(iface.name)) {
+            continue;
+        }
+        auto ipOpt = ParseIPv4(iface.ipv4);
+        auto maskOpt = ParseIPv4(iface.netmask);
+        if (!ipOpt || !maskOpt || !IsPeerEligibleIPv4(*ipOpt) || !IsValidNetmask(*maskOpt)) {
+            continue;
+        }
+        if (!seenIps.insert(*ipOpt).second) {
+            continue;
+        }
+        InterfaceAddress item = iface;
+        item.isLinkLocal = IsLinkLocalIPv4(*ipOpt);
+        out.push_back(std::move(item));
+    }
+    std::stable_sort(out.begin(), out.end(), [](InterfaceAddress const& a, InterfaceAddress const& b) {
+        int rankA = (a.isLinkLocal && a.isWiredHint) ? 0 : (a.isWiredHint ? 1 : (a.isLinkLocal ? 2 : 3));
+        int rankB = (b.isLinkLocal && b.isWiredHint) ? 0 : (b.isWiredHint ? 1 : (b.isLinkLocal ? 2 : 3));
+        if (rankA != rankB) return rankA < rankB;
+        if (a.preferredPhysical != b.preferredPhysical) return a.preferredPhysical;
+        return a.name < b.name;
+    });
+    return out;
 }
 
 inline std::vector<std::string> CandidateHosts(std::string_view ipv4, std::string_view netmask) {
@@ -408,6 +460,7 @@ inline std::vector<std::string> CollectScanTargets(
 }
 
 std::vector<InterfaceAddress> ActivePrivateInterfaces();
+std::vector<InterfaceAddress> ActivePeerInterfaces();
 
 std::vector<std::wstring> ProbeHosts(
     std::vector<std::string> const& hosts,

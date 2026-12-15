@@ -1,0 +1,1846 @@
+#pragma once
+
+// MiDisplay Peer Link Wire Contract v1 — 跨平台纯 C++20 协议层（零 Win32 依赖）。
+// 包含：
+// - UDP 发现 ("MDP1", 49527) / 握手前帧 ("MDH1", 49528/49529) / 12B 大端加密帧头与 GCM Nonce 构造
+// - 统一消息类型枚举（Phase 2 + Phase 3/4 预留）
+// - 自包含 SHA-256 / HMAC-SHA256 / RFC 5869 HKDF-SHA256 (96B OKM)
+// - Windows BCrypt ECC Blob <-> 65B ANSI X9.63 编解码 & BCRYPT_KDF_RAW_SECRET 32B 端序翻转工具
+// - RFC 8259 轻量化 JSON 编解码与全量线缆数据结构序列化/解析
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace PeerProtocol
+{
+    // —— 网络端口与协议常量 ——
+    inline constexpr uint16_t kUdpDiscoveryPort = 49527;
+    inline constexpr uint16_t kTcpControlPort = 49528;
+    inline constexpr uint16_t kTcpBulkPort = 49529;
+    inline constexpr int kProtocolVersion = 1;
+
+    inline constexpr std::array<uint8_t, 4> kUdpMagic = { 'M', 'D', 'P', '1' };       // 0x4D 0x44 0x50 0x31
+    inline constexpr std::array<uint8_t, 4> kHandshakeMagic = { 'M', 'D', 'H', '1' }; // 0x4D 0x44 0x48 0x31
+
+    inline constexpr size_t kMaxUdpJsonBytes = 512;
+    inline constexpr size_t kMaxUdpPacketBytes = 4 + kMaxUdpJsonBytes;
+    inline constexpr uint32_t kMaxHandshakeJsonBytes = 16384;
+    inline constexpr uint32_t kMaxFramePayloadBytes = 1048576; // 1 MiB
+    inline constexpr size_t kFrameHeaderBytes = 12;
+    inline constexpr size_t kGcmNonceBytes = 12;
+    inline constexpr size_t kGcmTagBytes = 16;
+    inline constexpr size_t kX963PublicKeyBytes = 65;
+    inline constexpr size_t kRawSignatureBytes = 64;
+    inline constexpr size_t kEccBlobHeaderBytes = 8;
+    inline constexpr size_t kEccPublicBlobBytes = kEccBlobHeaderBytes + 64;  // 72B
+    inline constexpr size_t kEccPrivateBlobBytes = kEccBlobHeaderBytes + 96; // 104B
+
+    // Windows BCrypt P-256 公私钥 Blob Magic 常量（跨平台可单测）
+    inline constexpr uint32_t kBcryptEcdhPublicP256Magic = 0x314B4345u;   // 'ECK1'
+    inline constexpr uint32_t kBcryptEcdhPrivateP256Magic = 0x324B4345u;  // 'ECK2'
+    inline constexpr uint32_t kBcryptEcdsaPublicP256Magic = 0x31534345u;  // 'ECS1'
+    inline constexpr uint32_t kBcryptEcdsaPrivateP256Magic = 0x32534345u; // 'ECS2'
+
+    inline constexpr uint64_t kBeaconIntervalMs = 2000;
+    inline constexpr uint64_t kHeartbeatIntervalMs = 2000;
+    inline constexpr uint64_t kHeartbeatTimeoutMs = 2500;
+    inline constexpr uint64_t kResumeFallbackDialMs = 2500;
+    inline constexpr uint64_t kPairingCodeTtlMs = 120000;
+    inline constexpr int kBulkSocketBufferBytes = 256 * 1024;
+
+    // —— 统一消息类型注册表（Phase 2 + Phase 3/4 预留）——
+    enum class PeerMessageType : uint8_t
+    {
+        // Phase 2: 心跳、拓扑、物理布局同步、双向 DDC 中继
+        HeartbeatPing = 0x01,
+        HeartbeatPong = 0x02,
+        TopologyHello = 0x10,
+        SharedLayoutSync = 0x11,
+        DdcRelayRequest = 0x12,
+        DdcRelayAck = 0x13,
+
+        // Phase 3 预留：剪贴板与大文件高速传输（Control / Bulk）
+        ClipboardAnnounce = 0x20,
+        ClipboardRequest = 0x21,
+        ClipboardData = 0x22,
+        ClipboardAck = 0x23,
+        FileOffer = 0x24,
+        FileAccept = 0x25,
+        FileReject = 0x26,
+        FileChunk = 0x27,
+        FileComplete = 0x28,
+        FileCancel = 0x29,
+        FileResume = 0x2A,
+
+        // Phase 4 预留：Soft KVM 键鼠与焦点跨屏
+        KvmEdgeEnter = 0x30,
+        KvmEdgeLeave = 0x31,
+        KvmPointerEvent = 0x32,
+        KvmKeyEvent = 0x33,
+        KvmFocusSync = 0x34,
+    };
+
+    enum class FrameDirection : uint8_t
+    {
+        ClientToServer = 0,
+        ServerToClient = 1,
+    };
+
+    // =========================================================================
+    // 1. 字节序、十六进制、常量时间比较与 BCrypt Blob 转换工具
+    // =========================================================================
+
+    inline constexpr uint16_t ReadBe16(uint8_t const* p) noexcept
+    {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+    }
+
+    inline constexpr uint32_t ReadBe32(uint8_t const* p) noexcept
+    {
+        return (static_cast<uint32_t>(p[0]) << 24)
+            | (static_cast<uint32_t>(p[1]) << 16)
+            | (static_cast<uint32_t>(p[2]) << 8)
+            | static_cast<uint32_t>(p[3]);
+    }
+
+    inline constexpr uint32_t ReadLe32(uint8_t const* p) noexcept
+    {
+        return static_cast<uint32_t>(p[0])
+            | (static_cast<uint32_t>(p[1]) << 8)
+            | (static_cast<uint32_t>(p[2]) << 16)
+            | (static_cast<uint32_t>(p[3]) << 24);
+    }
+
+    inline constexpr void WriteBe16(uint8_t* p, uint16_t v) noexcept
+    {
+        p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[1] = static_cast<uint8_t>(v & 0xFFu);
+    }
+
+    inline constexpr void WriteBe32(uint8_t* p, uint32_t v) noexcept
+    {
+        p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[3] = static_cast<uint8_t>(v & 0xFFu);
+    }
+
+    inline constexpr void WriteBe64(uint8_t* p, uint64_t v) noexcept
+    {
+        for (int i = 0; i < 8; ++i)
+        {
+            p[i] = static_cast<uint8_t>((v >> (56 - i * 8)) & 0xFFu);
+        }
+    }
+
+    inline constexpr void WriteLe32(uint8_t* p, uint32_t v) noexcept
+    {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    }
+
+    inline bool ConstantTimeEqual(uint8_t const* a, uint8_t const* b, size_t len) noexcept
+    {
+        uint8_t diff = 0;
+        for (size_t i = 0; i < len; ++i)
+        {
+            diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+        }
+        return diff == 0;
+    }
+
+    inline std::string BytesToHex(uint8_t const* data, size_t len)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(len * 2);
+        for (size_t i = 0; i < len; ++i)
+        {
+            out.push_back(kHex[(data[i] >> 4) & 0x0Fu]);
+            out.push_back(kHex[data[i] & 0x0Fu]);
+        }
+        return out;
+    }
+
+    template <size_t N>
+    inline std::string BytesToHex(std::array<uint8_t, N> const& data)
+    {
+        return BytesToHex(data.data(), N);
+    }
+
+    inline std::optional<std::vector<uint8_t>> HexToBytes(std::string_view hex)
+    {
+        if ((hex.size() & 1u) != 0)
+        {
+            return std::nullopt;
+        }
+        auto nibble = [](char ch) noexcept -> int {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+            if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+            return -1;
+        };
+        std::vector<uint8_t> out;
+        out.reserve(hex.size() / 2);
+        for (size_t i = 0; i < hex.size(); i += 2)
+        {
+            int hi = nibble(hex[i]);
+            int lo = nibble(hex[i + 1]);
+            if (hi < 0 || lo < 0)
+            {
+                return std::nullopt;
+            }
+            out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+        }
+        return out;
+    }
+
+    template <size_t N>
+    inline std::optional<std::array<uint8_t, N>> HexToFixedBytes(std::string_view hex)
+    {
+        if (hex.size() != N * 2)
+        {
+            return std::nullopt;
+        }
+        auto parsed = HexToBytes(hex);
+        if (!parsed || parsed->size() != N)
+        {
+            return std::nullopt;
+        }
+        std::array<uint8_t, N> out{};
+        std::memcpy(out.data(), parsed->data(), N);
+        return out;
+    }
+
+    // CRITICAL Windows BCrypt 规则：
+    // BCryptDeriveKey(hSecret, BCRYPT_KDF_RAW_SECRET, ...) 输出 32B 小端（逆序）X 坐标，
+    // 必须整体翻转 32 字节才能得到标准大端 shared_x_be32（与 macOS CryptoKit 一致）。
+    inline std::array<uint8_t, 32> Reverse32Bytes(std::array<uint8_t, 32> const& input) noexcept
+    {
+        std::array<uint8_t, 32> out{};
+        for (size_t i = 0; i < 32; ++i)
+        {
+            out[i] = input[31 - i];
+        }
+        return out;
+    }
+
+    // BCRYPT_ECCKEY_BLOB ([4B Magic][4B cbKey=32][X_be 32B][Y_be 32B]) -> 65B ANSI X9.63 (0x04 || X || Y)
+    inline std::optional<std::array<uint8_t, kX963PublicKeyBytes>> EccPublicBlobToX963(
+        uint8_t const* blob,
+        size_t len) noexcept
+    {
+        if (!blob || len < kEccPublicBlobBytes)
+        {
+            return std::nullopt;
+        }
+        uint32_t cbKey = ReadLe32(blob + 4);
+        if (cbKey != 32u)
+        {
+            return std::nullopt;
+        }
+        std::array<uint8_t, kX963PublicKeyBytes> out{};
+        out[0] = 0x04;
+        std::memcpy(out.data() + 1, blob + kEccBlobHeaderBytes, 64);
+        return out;
+    }
+
+    // 65B ANSI X9.63 (0x04 || X || Y) -> 72B BCRYPT_ECCKEY_BLOB
+    inline std::optional<std::array<uint8_t, kEccPublicBlobBytes>> X963ToEccPublicBlob(
+        std::array<uint8_t, kX963PublicKeyBytes> const& x963,
+        uint32_t bcryptMagic) noexcept
+    {
+        if (x963[0] != 0x04)
+        {
+            return std::nullopt;
+        }
+        std::array<uint8_t, kEccPublicBlobBytes> blob{};
+        WriteLe32(blob.data() + 0, bcryptMagic);
+        WriteLe32(blob.data() + 4, 32u);
+        std::memcpy(blob.data() + kEccBlobHeaderBytes, x963.data() + 1, 64);
+        return blob;
+    }
+
+    // 65B ANSI X9.63 公钥 + 32B 大端私钥 d -> 104B BCRYPT_ECCPRIVATE_BLOB
+    inline std::optional<std::array<uint8_t, kEccPrivateBlobBytes>> RawP256ToEccPrivateBlob(
+        std::array<uint8_t, kX963PublicKeyBytes> const& x963Pub,
+        std::array<uint8_t, 32> const& privD,
+        uint32_t bcryptMagic) noexcept
+    {
+        if (x963Pub[0] != 0x04)
+        {
+            return std::nullopt;
+        }
+        std::array<uint8_t, kEccPrivateBlobBytes> blob{};
+        WriteLe32(blob.data() + 0, bcryptMagic);
+        WriteLe32(blob.data() + 4, 32u);
+        std::memcpy(blob.data() + kEccBlobHeaderBytes, x963Pub.data() + 1, 64);
+        std::memcpy(blob.data() + kEccBlobHeaderBytes + 64, privD.data(), 32);
+        return blob;
+    }
+
+    // =========================================================================
+    // 2. 自包含便携式 SHA-256 / HMAC-SHA256 / RFC 5869 HKDF-SHA256
+    // =========================================================================
+
+    namespace CryptoDetail
+    {
+        inline constexpr uint32_t Rotr32(uint32_t x, uint32_t n) noexcept
+        {
+            return (x >> n) | (x << (32u - n));
+        }
+
+        class Sha256Context
+        {
+        public:
+            Sha256Context() noexcept { Reset(); }
+
+            void Reset() noexcept
+            {
+                m_state = {
+                    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+                };
+                m_bitLen = 0;
+                m_bufLen = 0;
+            }
+
+            void Update(uint8_t const* data, size_t len) noexcept
+            {
+                if (!data || len == 0) return;
+                size_t i = 0;
+                if (m_bufLen > 0)
+                {
+                    while (i < len && m_bufLen < 64)
+                    {
+                        m_buf[m_bufLen++] = data[i++];
+                    }
+                    if (m_bufLen == 64)
+                    {
+                        Compress(m_buf.data());
+                        m_bitLen += 512;
+                        m_bufLen = 0;
+                    }
+                }
+                while (i + 64 <= len)
+                {
+                    Compress(data + i);
+                    m_bitLen += 512;
+                    i += 64;
+                }
+                while (i < len)
+                {
+                    m_buf[m_bufLen++] = data[i++];
+                }
+            }
+
+            void Update(std::string_view text) noexcept
+            {
+                Update(reinterpret_cast<uint8_t const*>(text.data()), text.size());
+            }
+
+            std::array<uint8_t, 32> Finalize() noexcept
+            {
+                uint64_t totalBits = m_bitLen + static_cast<uint64_t>(m_bufLen) * 8u;
+                m_buf[m_bufLen++] = 0x80u;
+                if (m_bufLen > 56)
+                {
+                    while (m_bufLen < 64) m_buf[m_bufLen++] = 0;
+                    Compress(m_buf.data());
+                    m_bufLen = 0;
+                }
+                while (m_bufLen < 56) m_buf[m_bufLen++] = 0;
+                WriteBe64(m_buf.data() + 56, totalBits);
+                Compress(m_buf.data());
+
+                std::array<uint8_t, 32> digest{};
+                for (size_t i = 0; i < 8; ++i)
+                {
+                    WriteBe32(digest.data() + i * 4, m_state[i]);
+                }
+                return digest;
+            }
+
+        private:
+            void Compress(uint8_t const block[64]) noexcept
+            {
+                static constexpr std::array<uint32_t, 64> k = {
+                    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+                    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+                    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+                    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+                    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+                    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+                    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+                    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+                };
+
+                uint32_t w[64]{};
+                for (size_t i = 0; i < 16; ++i)
+                {
+                    w[i] = ReadBe32(block + i * 4);
+                }
+                for (size_t i = 16; i < 64; ++i)
+                {
+                    uint32_t s0 = Rotr32(w[i - 15], 7) ^ Rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                    uint32_t s1 = Rotr32(w[i - 2], 17) ^ Rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                }
+
+                uint32_t a = m_state[0], b = m_state[1], c = m_state[2], d = m_state[3];
+                uint32_t e = m_state[4], f = m_state[5], g = m_state[6], h = m_state[7];
+
+                for (size_t i = 0; i < 64; ++i)
+                {
+                    uint32_t S1 = Rotr32(e, 6) ^ Rotr32(e, 11) ^ Rotr32(e, 25);
+                    uint32_t ch = (e & f) ^ ((~e) & g);
+                    uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+                    uint32_t S0 = Rotr32(a, 2) ^ Rotr32(a, 13) ^ Rotr32(a, 22);
+                    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                    uint32_t temp2 = S0 + maj;
+
+                    h = g; g = f; f = e; e = d + temp1;
+                    d = c; c = b; b = a; a = temp1 + temp2;
+                }
+
+                m_state[0] += a; m_state[1] += b; m_state[2] += c; m_state[3] += d;
+                m_state[4] += e; m_state[5] += f; m_state[6] += g; m_state[7] += h;
+            }
+
+            std::array<uint32_t, 8> m_state{};
+            uint64_t m_bitLen{ 0 };
+            std::array<uint8_t, 64> m_buf{};
+            size_t m_bufLen{ 0 };
+        };
+    } // namespace CryptoDetail
+
+    inline std::array<uint8_t, 32> Sha256(uint8_t const* data, size_t len) noexcept
+    {
+        CryptoDetail::Sha256Context ctx;
+        ctx.Update(data, len);
+        return ctx.Finalize();
+    }
+
+    inline std::array<uint8_t, 32> Sha256(std::string_view text) noexcept
+    {
+        return Sha256(reinterpret_cast<uint8_t const*>(text.data()), text.size());
+    }
+
+    inline std::array<uint8_t, 32> HmacSha256(
+        uint8_t const* key,
+        size_t keyLen,
+        uint8_t const* msg,
+        size_t msgLen) noexcept
+    {
+        std::array<uint8_t, 64> keyBlock{};
+        if (keyLen > 64)
+        {
+            auto hashedKey = Sha256(key, keyLen);
+            std::memcpy(keyBlock.data(), hashedKey.data(), 32);
+        }
+        else if (key && keyLen > 0)
+        {
+            std::memcpy(keyBlock.data(), key, keyLen);
+        }
+
+        std::array<uint8_t, 64> oPad{};
+        std::array<uint8_t, 64> iPad{};
+        for (size_t i = 0; i < 64; ++i)
+        {
+            oPad[i] = static_cast<uint8_t>(keyBlock[i] ^ 0x5Cu);
+            iPad[i] = static_cast<uint8_t>(keyBlock[i] ^ 0x36u);
+        }
+
+        CryptoDetail::Sha256Context inner;
+        inner.Update(iPad.data(), 64);
+        inner.Update(msg, msgLen);
+        auto innerDigest = inner.Finalize();
+
+        CryptoDetail::Sha256Context outer;
+        outer.Update(oPad.data(), 64);
+        outer.Update(innerDigest.data(), 32);
+        return outer.Finalize();
+    }
+
+    struct SessionKeys
+    {
+        std::array<uint8_t, 32> clientToServerKey{};
+        std::array<uint8_t, 32> serverToClientKey{};
+        std::array<uint8_t, 32> handshakeAuthKey{};
+
+        std::array<uint8_t, 96> RawOkm96() const noexcept
+        {
+            std::array<uint8_t, 96> okm{};
+            std::memcpy(okm.data() + 0, clientToServerKey.data(), 32);
+            std::memcpy(okm.data() + 32, serverToClientKey.data(), 32);
+            std::memcpy(okm.data() + 64, handshakeAuthKey.data(), 32);
+            return okm;
+        }
+    };
+
+    // RFC 5869 HKDF-SHA256 派生 96 字节 OKM（32B C2S Key + 32B S2C Key + 32B HandshakeAuthKey）
+    inline SessionKeys DeriveSessionKeysHkdf(
+        std::array<uint8_t, 32> const& salt,
+        std::array<uint8_t, 32> const& sharedSecretBe32,
+        std::string_view info)
+    {
+        auto prk = HmacSha256(salt.data(), salt.size(), sharedSecretBe32.data(), sharedSecretBe32.size());
+
+        std::vector<uint8_t> buf;
+        buf.reserve(32 + info.size() + 1);
+
+        // T(1) = HMAC(PRK, info || 0x01)
+        buf.assign(info.begin(), info.end());
+        buf.push_back(0x01u);
+        auto t1 = HmacSha256(prk.data(), prk.size(), buf.data(), buf.size());
+
+        // T(2) = HMAC(PRK, T(1) || info || 0x02)
+        buf.clear();
+        buf.insert(buf.end(), t1.begin(), t1.end());
+        buf.insert(buf.end(), info.begin(), info.end());
+        buf.push_back(0x02u);
+        auto t2 = HmacSha256(prk.data(), prk.size(), buf.data(), buf.size());
+
+        // T(3) = HMAC(PRK, T(2) || info || 0x03)
+        buf.clear();
+        buf.insert(buf.end(), t2.begin(), t2.end());
+        buf.insert(buf.end(), info.begin(), info.end());
+        buf.push_back(0x03u);
+        auto t3 = HmacSha256(prk.data(), prk.size(), buf.data(), buf.size());
+
+        SessionKeys keys{};
+        keys.clientToServerKey = t1;
+        keys.serverToClientKey = t2;
+        keys.handshakeAuthKey = t3;
+        return keys;
+    }
+
+    inline std::array<uint8_t, 32> ComputePairSalt(std::string_view sixDigitCode)
+    {
+        std::string material = "MiDisplay-Pair-v1:";
+        material.append(sixDigitCode);
+        return Sha256(material);
+    }
+
+    inline std::string SessionInfoString(std::string_view channel)
+    {
+        std::string out = "MiDisplay-Session-v1:";
+        out.append(channel);
+        return out;
+    }
+
+    inline std::array<uint8_t, 32> ComputeTranscriptHash(
+        std::array<uint8_t, kX963PublicKeyBytes> const& clientEphPub,
+        std::array<uint8_t, kX963PublicKeyBytes> const& serverEphPub,
+        std::array<uint8_t, kX963PublicKeyBytes> const& clientIdPub,
+        std::array<uint8_t, kX963PublicKeyBytes> const& serverIdPub,
+        std::array<uint8_t, 16> const& clientNonce,
+        std::array<uint8_t, 16> const& serverNonce) noexcept
+    {
+        CryptoDetail::Sha256Context ctx;
+        ctx.Update(clientEphPub.data(), clientEphPub.size());
+        ctx.Update(serverEphPub.data(), serverEphPub.size());
+        ctx.Update(clientIdPub.data(), clientIdPub.size());
+        ctx.Update(serverIdPub.data(), serverIdPub.size());
+        ctx.Update(clientNonce.data(), clientNonce.size());
+        ctx.Update(serverNonce.data(), serverNonce.size());
+        return ctx.Finalize();
+    }
+
+    inline std::array<uint8_t, 32> ComputeAuthTag(
+        std::array<uint8_t, 32> const& handshakeAuthKey,
+        std::string_view prefix,
+        std::array<uint8_t, 32> const& transcriptHash)
+    {
+        std::vector<uint8_t> msg;
+        msg.reserve(prefix.size() + 32);
+        msg.insert(msg.end(), prefix.begin(), prefix.end());
+        msg.insert(msg.end(), transcriptHash.begin(), transcriptHash.end());
+        return HmacSha256(handshakeAuthKey.data(), handshakeAuthKey.size(), msg.data(), msg.size());
+    }
+
+    inline std::array<uint8_t, 32> ComputeServerAuthTag(
+        std::array<uint8_t, 32> const& handshakeAuthKey,
+        std::array<uint8_t, 32> const& transcriptHash)
+    {
+        return ComputeAuthTag(handshakeAuthKey, "server:", transcriptHash);
+    }
+
+    inline std::array<uint8_t, 32> ComputeClientAuthTag(
+        std::array<uint8_t, 32> const& handshakeAuthKey,
+        std::array<uint8_t, 32> const& transcriptHash)
+    {
+        return ComputeAuthTag(handshakeAuthKey, "client:", transcriptHash);
+    }
+
+    inline std::vector<uint8_t> BuildServerIdSignPayload(std::array<uint8_t, 32> const& transcriptHash)
+    {
+        static constexpr std::string_view kPrefix = "server-id:";
+        std::vector<uint8_t> out;
+        out.reserve(kPrefix.size() + 32);
+        out.insert(out.end(), kPrefix.begin(), kPrefix.end());
+        out.insert(out.end(), transcriptHash.begin(), transcriptHash.end());
+        return out;
+    }
+
+    inline std::vector<uint8_t> BuildClientIdSignPayload(std::array<uint8_t, 32> const& transcriptHash)
+    {
+        static constexpr std::string_view kPrefix = "client-id:";
+        std::vector<uint8_t> out;
+        out.reserve(kPrefix.size() + 32);
+        out.insert(out.end(), kPrefix.begin(), kPrefix.end());
+        out.insert(out.end(), transcriptHash.begin(), transcriptHash.end());
+        return out;
+    }
+
+    inline std::string ComputeIdentityFingerprint(std::array<uint8_t, kX963PublicKeyBytes> const& idPubX963)
+    {
+        auto digest = Sha256(idPubX963.data(), idPubX963.size());
+        return BytesToHex(digest.data(), 8); // 16 位小写十六进制字符
+    }
+
+    // =========================================================================
+    // 3. 握手前帧 ("MDH1") & 握手后 12B 大端加密帧头 / GCM Nonce
+    // =========================================================================
+
+    inline std::optional<std::vector<uint8_t>> EncodeHandshakeFrame(std::string_view jsonUtf8)
+    {
+        if (jsonUtf8.empty() || jsonUtf8.size() > kMaxHandshakeJsonBytes)
+        {
+            return std::nullopt;
+        }
+        std::vector<uint8_t> frame(8 + jsonUtf8.size());
+        std::memcpy(frame.data(), kHandshakeMagic.data(), 4);
+        WriteBe32(frame.data() + 4, static_cast<uint32_t>(jsonUtf8.size()));
+        std::memcpy(frame.data() + 8, jsonUtf8.data(), jsonUtf8.size());
+        return frame;
+    }
+
+    inline std::optional<uint32_t> DecodeHandshakeFrameLength(uint8_t const* header8, size_t len) noexcept
+    {
+        if (!header8 || len < 8)
+        {
+            return std::nullopt;
+        }
+        if (std::memcmp(header8, kHandshakeMagic.data(), 4) != 0)
+        {
+            return std::nullopt;
+        }
+        uint32_t payloadLen = ReadBe32(header8 + 4);
+        if (payloadLen == 0 || payloadLen > kMaxHandshakeJsonBytes)
+        {
+            return std::nullopt;
+        }
+        return payloadLen;
+    }
+
+    inline std::optional<std::string> DecodeHandshakeFrame(
+        uint8_t const* data,
+        size_t len,
+        size_t* outConsumed = nullptr)
+    {
+        auto jsonLen = DecodeHandshakeFrameLength(data, len);
+        if (!jsonLen || len < 8u + static_cast<size_t>(*jsonLen))
+        {
+            return std::nullopt;
+        }
+        if (outConsumed)
+        {
+            *outConsumed = 8u + static_cast<size_t>(*jsonLen);
+        }
+        return std::string(reinterpret_cast<char const*>(data + 8), *jsonLen);
+    }
+
+    struct FrameHeader
+    {
+        uint32_t payloadLen{ 0 };
+        PeerMessageType msgType{ PeerMessageType::HeartbeatPing };
+        uint8_t flags{ 0 };
+        uint16_t streamId{ 0 };
+        uint32_t seqLow32{ 0 };
+
+        bool operator==(FrameHeader const&) const = default;
+    };
+
+    inline std::array<uint8_t, kFrameHeaderBytes> EncodeFrameHeader(FrameHeader const& hdr) noexcept
+    {
+        std::array<uint8_t, kFrameHeaderBytes> raw{};
+        WriteBe32(raw.data() + 0, hdr.payloadLen);
+        raw[4] = static_cast<uint8_t>(hdr.msgType);
+        raw[5] = hdr.flags;
+        WriteBe16(raw.data() + 6, hdr.streamId);
+        WriteBe32(raw.data() + 8, hdr.seqLow32);
+        return raw;
+    }
+
+    inline std::optional<FrameHeader> DecodeFrameHeader(std::array<uint8_t, kFrameHeaderBytes> const& raw) noexcept
+    {
+        FrameHeader hdr{};
+        hdr.payloadLen = ReadBe32(raw.data() + 0);
+        if (hdr.payloadLen > kMaxFramePayloadBytes)
+        {
+            return std::nullopt;
+        }
+        hdr.msgType = static_cast<PeerMessageType>(raw[4]);
+        hdr.flags = raw[5];
+        hdr.streamId = ReadBe16(raw.data() + 6);
+        hdr.seqLow32 = ReadBe32(raw.data() + 8);
+        return hdr;
+    }
+
+    inline std::array<uint8_t, kGcmNonceBytes> BuildGcmNonce(
+        FrameDirection dir,
+        uint64_t frameCounter) noexcept
+    {
+        std::array<uint8_t, kGcmNonceBytes> nonce{};
+        if (dir == FrameDirection::ClientToServer)
+        {
+            nonce[0] = 'C'; nonce[1] = '2'; nonce[2] = 'S'; nonce[3] = '\0';
+        }
+        else
+        {
+            nonce[0] = 'S'; nonce[1] = '2'; nonce[2] = 'C'; nonce[3] = '\0';
+        }
+        WriteBe64(nonce.data() + 4, frameCounter);
+        return nonce;
+    }
+
+    // 确定性发起者规则：hostId 字典序更小的一方主动拨号，超时 >= 2500ms 允许兜底拨号
+    inline bool ShouldInitiateResume(
+        std::string_view localHostId,
+        std::string_view peerHostId,
+        uint64_t elapsedSinceDiscoveredMs) noexcept
+    {
+        if (localHostId.empty() || peerHostId.empty() || localHostId == peerHostId)
+        {
+            return false;
+        }
+        if (localHostId < peerHostId)
+        {
+            return true;
+        }
+        return elapsedSinceDiscoveredMs >= kResumeFallbackDialMs;
+    }
+
+    // =========================================================================
+    // 4. 轻量级 RFC 8259 JSON 编解码器（支持嵌套对象、数组、浮点、64位整数、UTF-8 转义）
+    // =========================================================================
+
+    namespace Json
+    {
+        struct Value;
+        using Object = std::map<std::string, Value>;
+        using Array = std::vector<Value>;
+
+        struct Value
+        {
+            std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object> data{ nullptr };
+
+            Value() = default;
+            Value(std::nullptr_t) : data(nullptr) {}
+            Value(bool v) : data(v) {}
+            Value(int v) : data(static_cast<int64_t>(v)) {}
+            Value(int64_t v) : data(v) {}
+            Value(uint64_t v) : data(static_cast<int64_t>(v)) {}
+            Value(double v) : data(v) {}
+            Value(char const* v) : data(std::string(v ? v : "")) {}
+            Value(std::string v) : data(std::move(v)) {}
+            Value(Array v) : data(std::move(v)) {}
+            Value(Object v) : data(std::move(v)) {}
+
+            bool IsNull() const noexcept { return std::holds_alternative<std::nullptr_t>(data); }
+            bool IsBool() const noexcept { return std::holds_alternative<bool>(data); }
+            bool IsInt() const noexcept { return std::holds_alternative<int64_t>(data); }
+            bool IsDouble() const noexcept { return std::holds_alternative<double>(data); }
+            bool IsNumber() const noexcept { return IsInt() || IsDouble(); }
+            bool IsString() const noexcept { return std::holds_alternative<std::string>(data); }
+            bool IsArray() const noexcept { return std::holds_alternative<Array>(data); }
+            bool IsObject() const noexcept { return std::holds_alternative<Object>(data); }
+
+            bool AsBool(bool fallback = false) const noexcept
+            {
+                return IsBool() ? std::get<bool>(data) : fallback;
+            }
+
+            int64_t AsInt64(int64_t fallback = 0) const noexcept
+            {
+                if (IsInt()) return std::get<int64_t>(data);
+                if (IsDouble()) return static_cast<int64_t>(std::llround(std::get<double>(data)));
+                return fallback;
+            }
+
+            double AsDouble(double fallback = 0.0) const noexcept
+            {
+                if (IsDouble()) return std::get<double>(data);
+                if (IsInt()) return static_cast<double>(std::get<int64_t>(data));
+                return fallback;
+            }
+
+            std::string AsString(std::string_view fallback = {}) const
+            {
+                return IsString() ? std::get<std::string>(data) : std::string(fallback);
+            }
+
+            Array const* AsArray() const noexcept { return IsArray() ? &std::get<Array>(data) : nullptr; }
+            Object const* AsObject() const noexcept { return IsObject() ? &std::get<Object>(data) : nullptr; }
+
+            Value const* Get(std::string const& key) const noexcept
+            {
+                auto const* obj = AsObject();
+                if (!obj) return nullptr;
+                auto it = obj->find(key);
+                return (it != obj->end()) ? &it->second : nullptr;
+            }
+        };
+
+        inline void EscapeString(std::string_view s, std::string& out)
+        {
+            out.push_back('"');
+            for (unsigned char ch : s)
+            {
+                switch (ch)
+                {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (ch < 0x20u)
+                    {
+                        char buf[8]{};
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                        out += buf;
+                    }
+                    else
+                    {
+                        out.push_back(static_cast<char>(ch));
+                    }
+                    break;
+                }
+            }
+            out.push_back('"');
+        }
+
+        inline void StringifyImpl(Value const& v, std::string& out)
+        {
+            if (v.IsNull())
+            {
+                out += "null";
+            }
+            else if (v.IsBool())
+            {
+                out += v.AsBool() ? "true" : "false";
+            }
+            else if (v.IsInt())
+            {
+                out += std::to_string(std::get<int64_t>(v.data));
+            }
+            else if (v.IsDouble())
+            {
+                double d = std::get<double>(v.data);
+                if (!std::isfinite(d))
+                {
+                    out += "0";
+                }
+                else
+                {
+                    char buf[64]{};
+                    std::snprintf(buf, sizeof(buf), "%.6g", d);
+                    out += buf;
+                }
+            }
+            else if (v.IsString())
+            {
+                EscapeString(std::get<std::string>(v.data), out);
+            }
+            else if (auto const* arr = v.AsArray())
+            {
+                out.push_back('[');
+                for (size_t i = 0; i < arr->size(); ++i)
+                {
+                    if (i > 0) out.push_back(',');
+                    StringifyImpl((*arr)[i], out);
+                }
+                out.push_back(']');
+            }
+            else if (auto const* obj = v.AsObject())
+            {
+                out.push_back('{');
+                bool first = true;
+                for (auto const& [k, val] : *obj)
+                {
+                    if (!first) out.push_back(',');
+                    first = false;
+                    EscapeString(k, out);
+                    out.push_back(':');
+                    StringifyImpl(val, out);
+                }
+                out.push_back('}');
+            }
+        }
+
+        inline std::string Stringify(Value const& v)
+        {
+            std::string out;
+            out.reserve(128);
+            StringifyImpl(v, out);
+            return out;
+        }
+
+        class Parser
+        {
+        public:
+            explicit Parser(std::string_view src) noexcept : m_src(src) {}
+
+            std::optional<Value> Parse()
+            {
+                SkipWs();
+                auto v = ParseValue(0);
+                if (!v) return std::nullopt;
+                SkipWs();
+                if (m_pos != m_src.size()) return std::nullopt;
+                return v;
+            }
+
+        private:
+            static constexpr int kMaxDepth = 32;
+
+            void SkipWs() noexcept
+            {
+                while (m_pos < m_src.size())
+                {
+                    char c = m_src[m_pos];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++m_pos;
+                    else break;
+                }
+            }
+
+            std::optional<Value> ParseValue(int depth)
+            {
+                if (depth > kMaxDepth) return std::nullopt;
+                SkipWs();
+                if (m_pos >= m_src.size()) return std::nullopt;
+                char c = m_src[m_pos];
+                if (c == '{') return ParseObject(depth + 1);
+                if (c == '[') return ParseArray(depth + 1);
+                if (c == '"')
+                {
+                    auto s = ParseString();
+                    if (!s) return std::nullopt;
+                    return Value(std::move(*s));
+                }
+                if (c == 't')
+                {
+                    if (m_src.substr(m_pos, 4) == "true") { m_pos += 4; return Value(true); }
+                    return std::nullopt;
+                }
+                if (c == 'f')
+                {
+                    if (m_src.substr(m_pos, 5) == "false") { m_pos += 5; return Value(false); }
+                    return std::nullopt;
+                }
+                if (c == 'n')
+                {
+                    if (m_src.substr(m_pos, 4) == "null") { m_pos += 4; return Value(nullptr); }
+                    return std::nullopt;
+                }
+                if (c == '-' || (c >= '0' && c <= '9'))
+                {
+                    return ParseNumber();
+                }
+                return std::nullopt;
+            }
+
+            std::optional<std::string> ParseString()
+            {
+                if (m_pos >= m_src.size() || m_src[m_pos] != '"') return std::nullopt;
+                ++m_pos;
+                std::string out;
+                while (m_pos < m_src.size())
+                {
+                    char c = m_src[m_pos++];
+                    if (c == '"') return out;
+                    if (c == '\\')
+                    {
+                        if (m_pos >= m_src.size()) return std::nullopt;
+                        char esc = m_src[m_pos++];
+                        switch (esc)
+                        {
+                        case '"': out.push_back('"'); break;
+                        case '\\': out.push_back('\\'); break;
+                        case '/': out.push_back('/'); break;
+                        case 'b': out.push_back('\b'); break;
+                        case 'f': out.push_back('\f'); break;
+                        case 'n': out.push_back('\n'); break;
+                        case 'r': out.push_back('\r'); break;
+                        case 't': out.push_back('\t'); break;
+                        case 'u':
+                        {
+                            if (m_pos + 4 > m_src.size()) return std::nullopt;
+                            uint32_t cp = 0;
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                char h = m_src[m_pos++];
+                                int v = (h >= '0' && h <= '9') ? (h - '0')
+                                    : (h >= 'a' && h <= 'f') ? (10 + h - 'a')
+                                    : (h >= 'A' && h <= 'F') ? (10 + h - 'A') : -1;
+                                if (v < 0) return std::nullopt;
+                                cp = (cp << 4) | static_cast<uint32_t>(v);
+                            }
+                            // 处理 UTF-16 代理对
+                            if (cp >= 0xD800u && cp <= 0xDBFFu && m_pos + 6 <= m_src.size()
+                                && m_src[m_pos] == '\\' && m_src[m_pos + 1] == 'u')
+                            {
+                                uint32_t lo = 0;
+                                bool ok = true;
+                                for (int i = 0; i < 4; ++i)
+                                {
+                                    char h = m_src[m_pos + 2 + i];
+                                    int v = (h >= '0' && h <= '9') ? (h - '0')
+                                        : (h >= 'a' && h <= 'f') ? (10 + h - 'a')
+                                        : (h >= 'A' && h <= 'F') ? (10 + h - 'A') : -1;
+                                    if (v < 0) { ok = false; break; }
+                                    lo = (lo << 4) | static_cast<uint32_t>(v);
+                                }
+                                if (ok && lo >= 0xDC00u && lo <= 0xDFFFu)
+                                {
+                                    m_pos += 6;
+                                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                }
+                            }
+                            AppendUtf8(out, cp);
+                            break;
+                        }
+                        default:
+                            return std::nullopt;
+                        }
+                    }
+                    else
+                    {
+                        out.push_back(c);
+                    }
+                }
+                return std::nullopt;
+            }
+
+            static void AppendUtf8(std::string& out, uint32_t cp)
+            {
+                if (cp < 0x80u)
+                {
+                    out.push_back(static_cast<char>(cp));
+                }
+                else if (cp < 0x800u)
+                {
+                    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+                else if (cp < 0x10000u)
+                {
+                    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+            }
+
+            std::optional<Value> ParseNumber()
+            {
+                size_t start = m_pos;
+                bool isFloat = false;
+                if (m_pos < m_src.size() && m_src[m_pos] == '-') ++m_pos;
+                if (m_pos >= m_src.size() || m_src[m_pos] < '0' || m_src[m_pos] > '9') return std::nullopt;
+                while (m_pos < m_src.size() && m_src[m_pos] >= '0' && m_src[m_pos] <= '9') ++m_pos;
+                if (m_pos < m_src.size() && m_src[m_pos] == '.')
+                {
+                    isFloat = true;
+                    ++m_pos;
+                    if (m_pos >= m_src.size() || m_src[m_pos] < '0' || m_src[m_pos] > '9') return std::nullopt;
+                    while (m_pos < m_src.size() && m_src[m_pos] >= '0' && m_src[m_pos] <= '9') ++m_pos;
+                }
+                if (m_pos < m_src.size() && (m_src[m_pos] == 'e' || m_src[m_pos] == 'E'))
+                {
+                    isFloat = true;
+                    ++m_pos;
+                    if (m_pos < m_src.size() && (m_src[m_pos] == '+' || m_src[m_pos] == '-')) ++m_pos;
+                    if (m_pos >= m_src.size() || m_src[m_pos] < '0' || m_src[m_pos] > '9') return std::nullopt;
+                    while (m_pos < m_src.size() && m_src[m_pos] >= '0' && m_src[m_pos] <= '9') ++m_pos;
+                }
+                std::string token(m_src.substr(start, m_pos - start));
+                if (!isFloat)
+                {
+                    char* endPtr = nullptr;
+                    long long val = std::strtoll(token.c_str(), &endPtr, 10);
+                    if (endPtr == token.c_str() + token.size())
+                    {
+                        return Value(static_cast<int64_t>(val));
+                    }
+                }
+                char* endPtr = nullptr;
+                double d = std::strtod(token.c_str(), &endPtr);
+                if (endPtr != token.c_str() + token.size() || !std::isfinite(d))
+                {
+                    return std::nullopt;
+                }
+                return Value(d);
+            }
+
+            std::optional<Value> ParseArray(int depth)
+            {
+                ++m_pos; // '['
+                Array arr;
+                SkipWs();
+                if (m_pos < m_src.size() && m_src[m_pos] == ']')
+                {
+                    ++m_pos;
+                    return Value(std::move(arr));
+                }
+                while (true)
+                {
+                    auto elem = ParseValue(depth);
+                    if (!elem) return std::nullopt;
+                    arr.push_back(std::move(*elem));
+                    SkipWs();
+                    if (m_pos >= m_src.size()) return std::nullopt;
+                    if (m_src[m_pos] == ']') { ++m_pos; return Value(std::move(arr)); }
+                    if (m_src[m_pos] != ',') return std::nullopt;
+                    ++m_pos;
+                }
+            }
+
+            std::optional<Value> ParseObject(int depth)
+            {
+                ++m_pos; // '{'
+                Object obj;
+                SkipWs();
+                if (m_pos < m_src.size() && m_src[m_pos] == '}')
+                {
+                    ++m_pos;
+                    return Value(std::move(obj));
+                }
+                while (true)
+                {
+                    SkipWs();
+                    auto key = ParseString();
+                    if (!key) return std::nullopt;
+                    SkipWs();
+                    if (m_pos >= m_src.size() || m_src[m_pos] != ':') return std::nullopt;
+                    ++m_pos;
+                    auto val = ParseValue(depth);
+                    if (!val) return std::nullopt;
+                    obj[std::move(*key)] = std::move(*val);
+                    SkipWs();
+                    if (m_pos >= m_src.size()) return std::nullopt;
+                    if (m_src[m_pos] == '}') { ++m_pos; return Value(std::move(obj)); }
+                    if (m_src[m_pos] != ',') return std::nullopt;
+                    ++m_pos;
+                }
+            }
+
+            std::string_view m_src;
+            size_t m_pos{ 0 };
+        };
+
+        inline std::optional<Value> Parse(std::string_view src)
+        {
+            return Parser(src).Parse();
+        }
+    } // namespace Json
+
+    // =========================================================================
+    // 5. 线缆数据结构与 JSON 编解码（100% 匹配 peer_wire_contract_v1.md）
+    // =========================================================================
+
+    struct PeerBeaconPacket
+    {
+        int v{ kProtocolVersion };
+        std::string kind{ "beacon" };
+        std::string hostId;
+        std::string hostName;
+        std::string os{ "windows" };
+        uint16_t ctrlPort{ kTcpControlPort };
+        uint16_t bulkPort{ kTcpBulkPort };
+        bool isLinkLocal{ false };
+        bool isWiredHint{ false };
+        bool pairingOpen{ false };
+        std::string idFingerprint;
+        int64_t tsMs{ 0 };
+
+        bool operator==(PeerBeaconPacket const&) const = default;
+    };
+
+    struct PeerRttProbePacket
+    {
+        int v{ kProtocolVersion };
+        std::string kind{ "ping" }; // "ping" or "pong"
+        std::string hostId;
+        uint64_t seq{ 0 };
+        int64_t sentUs{ 0 };
+
+        bool operator==(PeerRttProbePacket const&) const = default;
+    };
+
+    inline std::vector<uint8_t> EncodeUdpBeaconPacket(PeerBeaconPacket const& pkt)
+    {
+        Json::Object obj;
+        obj["v"] = pkt.v;
+        obj["kind"] = pkt.kind;
+        obj["hostId"] = pkt.hostId;
+        obj["hostName"] = pkt.hostName;
+        obj["os"] = pkt.os;
+        obj["ctrlPort"] = static_cast<int64_t>(pkt.ctrlPort);
+        obj["bulkPort"] = static_cast<int64_t>(pkt.bulkPort);
+        obj["isLinkLocal"] = pkt.isLinkLocal;
+        obj["isWiredHint"] = pkt.isWiredHint;
+        obj["pairingOpen"] = pkt.pairingOpen;
+        obj["idFingerprint"] = pkt.idFingerprint;
+        obj["tsMs"] = pkt.tsMs;
+        std::string json = Json::Stringify(Json::Value(std::move(obj)));
+        std::vector<uint8_t> raw(4 + json.size());
+        std::memcpy(raw.data(), kUdpMagic.data(), 4);
+        std::memcpy(raw.data() + 4, json.data(), json.size());
+        return raw;
+    }
+
+    inline std::vector<uint8_t> EncodeUdpRttProbePacket(PeerRttProbePacket const& pkt)
+    {
+        Json::Object obj;
+        obj["v"] = pkt.v;
+        obj["kind"] = pkt.kind;
+        obj["hostId"] = pkt.hostId;
+        obj["seq"] = static_cast<int64_t>(pkt.seq);
+        obj["sentUs"] = pkt.sentUs;
+        std::string json = Json::Stringify(Json::Value(std::move(obj)));
+        std::vector<uint8_t> raw(4 + json.size());
+        std::memcpy(raw.data(), kUdpMagic.data(), 4);
+        std::memcpy(raw.data() + 4, json.data(), json.size());
+        return raw;
+    }
+
+    inline std::optional<Json::Value> DecodeUdpMagicJson(uint8_t const* data, size_t len)
+    {
+        if (!data || len <= 4 || len > kMaxUdpPacketBytes)
+        {
+            return std::nullopt;
+        }
+        if (std::memcmp(data, kUdpMagic.data(), 4) != 0)
+        {
+            return std::nullopt;
+        }
+        return Json::Parse(std::string_view(reinterpret_cast<char const*>(data + 4), len - 4));
+    }
+
+    inline std::optional<PeerBeaconPacket> ParseUdpBeaconPacket(Json::Value const& val)
+    {
+        if (!val.IsObject()) return std::nullopt;
+        auto const* kindVal = val.Get("kind");
+        if (!kindVal || kindVal->AsString() != "beacon") return std::nullopt;
+        PeerBeaconPacket out{};
+        if (auto const* p = val.Get("v")) out.v = static_cast<int>(p->AsInt64(1));
+        out.kind = "beacon";
+        if (auto const* p = val.Get("hostId")) out.hostId = p->AsString();
+        if (auto const* p = val.Get("hostName")) out.hostName = p->AsString();
+        if (auto const* p = val.Get("os")) out.os = p->AsString();
+        if (auto const* p = val.Get("ctrlPort")) out.ctrlPort = static_cast<uint16_t>(p->AsInt64(kTcpControlPort));
+        if (auto const* p = val.Get("bulkPort")) out.bulkPort = static_cast<uint16_t>(p->AsInt64(kTcpBulkPort));
+        if (auto const* p = val.Get("isLinkLocal")) out.isLinkLocal = p->AsBool();
+        if (auto const* p = val.Get("isWiredHint")) out.isWiredHint = p->AsBool();
+        if (auto const* p = val.Get("pairingOpen")) out.pairingOpen = p->AsBool();
+        if (auto const* p = val.Get("idFingerprint")) out.idFingerprint = p->AsString();
+        if (auto const* p = val.Get("tsMs")) out.tsMs = p->AsInt64();
+        if (out.hostId.empty()) return std::nullopt;
+        return out;
+    }
+
+    inline std::optional<PeerRttProbePacket> ParseUdpRttProbePacket(Json::Value const& val)
+    {
+        if (!val.IsObject()) return std::nullopt;
+        auto const* kindVal = val.Get("kind");
+        if (!kindVal) return std::nullopt;
+        std::string kind = kindVal->AsString();
+        if (kind != "ping" && kind != "pong") return std::nullopt;
+        PeerRttProbePacket out{};
+        if (auto const* p = val.Get("v")) out.v = static_cast<int>(p->AsInt64(1));
+        out.kind = std::move(kind);
+        if (auto const* p = val.Get("hostId")) out.hostId = p->AsString();
+        if (auto const* p = val.Get("seq")) out.seq = static_cast<uint64_t>(p->AsInt64());
+        if (auto const* p = val.Get("sentUs")) out.sentUs = p->AsInt64();
+        if (out.hostId.empty()) return std::nullopt;
+        return out;
+    }
+
+    // —— 握手 JSON 消息（Section 2.3）——
+
+    struct ClientHelloPacket
+    {
+        std::string type{ "client_hello" };
+        int v{ kProtocolVersion };
+        std::string mode{ "resume" };     // "pair" | "resume"
+        std::string channel{ "control" }; // "control" | "bulk"
+        std::string hostId;
+        std::string hostName;
+        std::string os{ "windows" };
+        std::string ephPubHex;
+        std::string idPubHex;
+        std::string nonceHex;
+    };
+
+    struct ServerHelloPacket
+    {
+        std::string type{ "server_hello" };
+        bool ok{ false };
+        std::string error;
+        std::string hostId;
+        std::string hostName;
+        std::string os{ "windows" };
+        std::string ephPubHex;
+        std::string idPubHex;
+        std::string nonceHex;
+        std::string authTagHex;
+        std::string idSigHex;
+    };
+
+    struct ClientAuthPacket
+    {
+        std::string type{ "client_auth" };
+        std::string authTagHex;
+        std::string idSigHex;
+    };
+
+    struct ServerAckPacket
+    {
+        std::string type{ "server_ack" };
+        bool ok{ false };
+        std::string error;
+    };
+
+    inline std::string SerializeClientHello(ClientHelloPacket const& pkt)
+    {
+        Json::Object obj;
+        obj["type"] = "client_hello";
+        obj["v"] = pkt.v;
+        obj["mode"] = pkt.mode;
+        obj["channel"] = pkt.channel;
+        obj["hostId"] = pkt.hostId;
+        obj["hostName"] = pkt.hostName;
+        obj["os"] = pkt.os;
+        obj["ephPubHex"] = pkt.ephPubHex;
+        obj["idPubHex"] = pkt.idPubHex;
+        obj["nonceHex"] = pkt.nonceHex;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<ClientHelloPacket> ParseClientHello(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* t = root->Get("type"); !t || t->AsString() != "client_hello") return std::nullopt;
+        ClientHelloPacket out{};
+        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(1));
+        if (auto const* p = root->Get("mode")) out.mode = p->AsString();
+        if (auto const* p = root->Get("channel")) out.channel = p->AsString();
+        if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
+        if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
+        if (auto const* p = root->Get("os")) out.os = p->AsString();
+        if (auto const* p = root->Get("ephPubHex")) out.ephPubHex = p->AsString();
+        if (auto const* p = root->Get("idPubHex")) out.idPubHex = p->AsString();
+        if (auto const* p = root->Get("nonceHex")) out.nonceHex = p->AsString();
+        if (out.hostId.empty() || out.ephPubHex.size() != 130 || out.idPubHex.size() != 130 || out.nonceHex.size() != 32)
+        {
+            return std::nullopt;
+        }
+        return out;
+    }
+
+    inline std::string SerializeServerHello(ServerHelloPacket const& pkt)
+    {
+        Json::Object obj;
+        obj["type"] = "server_hello";
+        obj["ok"] = pkt.ok;
+        if (!pkt.ok)
+        {
+            obj["error"] = pkt.error.empty() ? std::string("unpaired_or_closed") : pkt.error;
+        }
+        else
+        {
+            obj["hostId"] = pkt.hostId;
+            obj["hostName"] = pkt.hostName;
+            obj["os"] = pkt.os;
+            obj["ephPubHex"] = pkt.ephPubHex;
+            obj["idPubHex"] = pkt.idPubHex;
+            obj["nonceHex"] = pkt.nonceHex;
+            obj["authTagHex"] = pkt.authTagHex;
+            obj["idSigHex"] = pkt.idSigHex;
+        }
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<ServerHelloPacket> ParseServerHello(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* t = root->Get("type"); !t || t->AsString() != "server_hello") return std::nullopt;
+        ServerHelloPacket out{};
+        if (auto const* p = root->Get("ok")) out.ok = p->AsBool();
+        if (auto const* p = root->Get("error")) out.error = p->AsString();
+        if (out.ok)
+        {
+            if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
+            if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
+            if (auto const* p = root->Get("os")) out.os = p->AsString();
+            if (auto const* p = root->Get("ephPubHex")) out.ephPubHex = p->AsString();
+            if (auto const* p = root->Get("idPubHex")) out.idPubHex = p->AsString();
+            if (auto const* p = root->Get("nonceHex")) out.nonceHex = p->AsString();
+            if (auto const* p = root->Get("authTagHex")) out.authTagHex = p->AsString();
+            if (auto const* p = root->Get("idSigHex")) out.idSigHex = p->AsString();
+            if (out.ephPubHex.size() != 130 || out.idPubHex.size() != 130
+                || out.nonceHex.size() != 32 || out.authTagHex.size() != 64 || out.idSigHex.size() != 128)
+            {
+                return std::nullopt;
+            }
+        }
+        return out;
+    }
+
+    inline std::string SerializeClientAuth(ClientAuthPacket const& pkt)
+    {
+        Json::Object obj;
+        obj["type"] = "client_auth";
+        obj["authTagHex"] = pkt.authTagHex;
+        obj["idSigHex"] = pkt.idSigHex;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<ClientAuthPacket> ParseClientAuth(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* t = root->Get("type"); !t || t->AsString() != "client_auth") return std::nullopt;
+        ClientAuthPacket out{};
+        if (auto const* p = root->Get("authTagHex")) out.authTagHex = p->AsString();
+        if (auto const* p = root->Get("idSigHex")) out.idSigHex = p->AsString();
+        if (out.authTagHex.size() != 64 || out.idSigHex.size() != 128) return std::nullopt;
+        return out;
+    }
+
+    inline std::string SerializeServerAck(ServerAckPacket const& pkt)
+    {
+        Json::Object obj;
+        obj["type"] = "server_ack";
+        obj["ok"] = pkt.ok;
+        if (!pkt.error.empty())
+        {
+            obj["error"] = pkt.error;
+        }
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<ServerAckPacket> ParseServerAck(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* t = root->Get("type"); !t || t->AsString() != "server_ack") return std::nullopt;
+        ServerAckPacket out{};
+        if (auto const* p = root->Get("ok")) out.ok = p->AsBool();
+        if (auto const* p = root->Get("error")) out.error = p->AsString();
+        return out;
+    }
+
+    // —— Section 3.1: TopologyHello (0x10) ——
+
+    struct PeerDisplayDescriptor
+    {
+        std::string displayKey;
+        std::string name;
+        std::string pnpId;
+        uint32_t serialNumber{ 0 };
+        double boundsX{ 0.0 };
+        double boundsY{ 0.0 };
+        double boundsW{ 0.0 };
+        double boundsH{ 0.0 };
+        int pixelWidth{ 0 };
+        int pixelHeight{ 0 };
+        double scaleFactor{ 1.0 };
+        int rotationDegrees{ 0 };
+        double orientedWidthMm{ 0.0 };
+        double orientedHeightMm{ 0.0 };
+        bool isActive{ true };
+        bool isSmartMonitor{ false };
+        bool supportsDdcInput{ false };
+        int anchoredVcp60{ 0 }; // 0 表示未锚定
+
+        bool operator==(PeerDisplayDescriptor const&) const = default;
+    };
+
+    struct PeerHostTopology
+    {
+        std::string hostId;
+        std::string hostName;
+        std::string os{ "windows" };
+        int activeDisplayCount{ 0 };
+        std::vector<PeerDisplayDescriptor> displays;
+
+        bool operator==(PeerHostTopology const&) const = default;
+    };
+
+    inline Json::Value ToJson(PeerDisplayDescriptor const& d)
+    {
+        Json::Object obj;
+        obj["displayKey"] = d.displayKey;
+        obj["name"] = d.name;
+        obj["pnpId"] = d.pnpId;
+        obj["serialNumber"] = static_cast<int64_t>(d.serialNumber);
+        obj["boundsX"] = d.boundsX;
+        obj["boundsY"] = d.boundsY;
+        obj["boundsW"] = d.boundsW;
+        obj["boundsH"] = d.boundsH;
+        obj["pixelWidth"] = d.pixelWidth;
+        obj["pixelHeight"] = d.pixelHeight;
+        obj["scaleFactor"] = d.scaleFactor;
+        obj["rotationDegrees"] = d.rotationDegrees;
+        obj["orientedWidthMm"] = d.orientedWidthMm;
+        obj["orientedHeightMm"] = d.orientedHeightMm;
+        obj["isActive"] = d.isActive;
+        obj["isSmartMonitor"] = d.isSmartMonitor;
+        obj["supportsDdcInput"] = d.supportsDdcInput;
+        obj["anchoredVcp60"] = d.anchoredVcp60;
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PeerDisplayDescriptor> ParsePeerDisplayDescriptor(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        PeerDisplayDescriptor d{};
+        if (auto const* p = v.Get("displayKey")) d.displayKey = p->AsString();
+        if (auto const* p = v.Get("name")) d.name = p->AsString();
+        if (auto const* p = v.Get("pnpId")) d.pnpId = p->AsString();
+        if (auto const* p = v.Get("serialNumber")) d.serialNumber = static_cast<uint32_t>(p->AsInt64());
+        if (auto const* p = v.Get("boundsX")) d.boundsX = p->AsDouble();
+        if (auto const* p = v.Get("boundsY")) d.boundsY = p->AsDouble();
+        if (auto const* p = v.Get("boundsW")) d.boundsW = p->AsDouble();
+        if (auto const* p = v.Get("boundsH")) d.boundsH = p->AsDouble();
+        if (auto const* p = v.Get("pixelWidth")) d.pixelWidth = static_cast<int>(p->AsInt64());
+        if (auto const* p = v.Get("pixelHeight")) d.pixelHeight = static_cast<int>(p->AsInt64());
+        if (auto const* p = v.Get("scaleFactor")) d.scaleFactor = p->AsDouble(1.0);
+        if (auto const* p = v.Get("rotationDegrees")) d.rotationDegrees = static_cast<int>(p->AsInt64());
+        if (auto const* p = v.Get("orientedWidthMm")) d.orientedWidthMm = p->AsDouble();
+        if (auto const* p = v.Get("orientedHeightMm")) d.orientedHeightMm = p->AsDouble();
+        if (auto const* p = v.Get("isActive")) d.isActive = p->AsBool(true);
+        if (auto const* p = v.Get("isSmartMonitor")) d.isSmartMonitor = p->AsBool();
+        if (auto const* p = v.Get("supportsDdcInput")) d.supportsDdcInput = p->AsBool();
+        if (auto const* p = v.Get("anchoredVcp60")) d.anchoredVcp60 = static_cast<int>(p->AsInt64());
+        return d;
+    }
+
+    inline std::string SerializePeerHostTopology(PeerHostTopology const& topo)
+    {
+        Json::Object obj;
+        obj["hostId"] = topo.hostId;
+        obj["hostName"] = topo.hostName;
+        obj["os"] = topo.os;
+        obj["activeDisplayCount"] = topo.activeDisplayCount;
+        Json::Array arr;
+        arr.reserve(topo.displays.size());
+        for (auto const& d : topo.displays)
+        {
+            arr.push_back(ToJson(d));
+        }
+        obj["displays"] = std::move(arr);
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<PeerHostTopology> ParsePeerHostTopology(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        PeerHostTopology topo{};
+        if (auto const* p = root->Get("hostId")) topo.hostId = p->AsString();
+        if (auto const* p = root->Get("hostName")) topo.hostName = p->AsString();
+        if (auto const* p = root->Get("os")) topo.os = p->AsString();
+        if (auto const* p = root->Get("activeDisplayCount")) topo.activeDisplayCount = static_cast<int>(p->AsInt64());
+        if (auto const* p = root->Get("displays"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (auto parsed = ParsePeerDisplayDescriptor(item))
+                {
+                    topo.displays.push_back(std::move(*parsed));
+                }
+            }
+        }
+        if (topo.hostId.empty()) return std::nullopt;
+        return topo;
+    }
+
+    // —— Section 3.2: SharedLayoutSync (0x11) ——
+
+    struct PeerScreenAdjacency
+    {
+        std::string anchorHostId;
+        std::string anchorDisplayKey;
+        std::string peerHostId;
+        std::string peerDisplayKey;
+        std::string edgeOnAnchor{ "right" }; // "right" | "left" | "top" | "bottom"
+        double offsetMm{ 0.0 };
+
+        bool operator==(PeerScreenAdjacency const&) const = default;
+    };
+
+    struct SharedPeerLayout
+    {
+        int64_t revision{ 0 };
+        std::string updatedByHostId;
+        int64_t updatedAtMs{ 0 };
+        PeerScreenAdjacency adjacency{};
+
+        bool operator==(SharedPeerLayout const&) const = default;
+    };
+
+    inline Json::Value ToJson(SharedPeerLayout const& layout)
+    {
+        Json::Object adj;
+        adj["anchorHostId"] = layout.adjacency.anchorHostId;
+        adj["anchorDisplayKey"] = layout.adjacency.anchorDisplayKey;
+        adj["peerHostId"] = layout.adjacency.peerHostId;
+        adj["peerDisplayKey"] = layout.adjacency.peerDisplayKey;
+        adj["edgeOnAnchor"] = layout.adjacency.edgeOnAnchor;
+        adj["offsetMm"] = layout.adjacency.offsetMm;
+
+        Json::Object obj;
+        obj["revision"] = layout.revision;
+        obj["updatedByHostId"] = layout.updatedByHostId;
+        obj["updatedAtMs"] = layout.updatedAtMs;
+        obj["adjacency"] = std::move(adj);
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::string SerializeSharedPeerLayout(SharedPeerLayout const& layout)
+    {
+        return Json::Stringify(ToJson(layout));
+    }
+
+    inline std::optional<SharedPeerLayout> ParseSharedPeerLayoutValue(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        SharedPeerLayout out{};
+        if (auto const* p = v.Get("revision")) out.revision = p->AsInt64();
+        if (auto const* p = v.Get("updatedByHostId")) out.updatedByHostId = p->AsString();
+        if (auto const* p = v.Get("updatedAtMs")) out.updatedAtMs = p->AsInt64();
+        if (auto const* adj = v.Get("adjacency"); adj && adj->IsObject())
+        {
+            if (auto const* p = adj->Get("anchorHostId")) out.adjacency.anchorHostId = p->AsString();
+            if (auto const* p = adj->Get("anchorDisplayKey")) out.adjacency.anchorDisplayKey = p->AsString();
+            if (auto const* p = adj->Get("peerHostId")) out.adjacency.peerHostId = p->AsString();
+            if (auto const* p = adj->Get("peerDisplayKey")) out.adjacency.peerDisplayKey = p->AsString();
+            if (auto const* p = adj->Get("edgeOnAnchor")) out.adjacency.edgeOnAnchor = p->AsString("right");
+            if (auto const* p = adj->Get("offsetMm")) out.adjacency.offsetMm = p->AsDouble(0.0);
+        }
+        return out;
+    }
+
+    inline std::optional<SharedPeerLayout> ParseSharedPeerLayout(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root) return std::nullopt;
+        return ParseSharedPeerLayoutValue(*root);
+    }
+
+    // —— Section 3.3: Bidirectional DDC Relay (0x12 / 0x13) ——
+
+    struct DdcRelayRequest
+    {
+        std::string requestId;
+        std::string pnpId;
+        uint32_t serialNumber{ 0 };
+        std::string targetDisplayKey;
+        uint8_t vcpCode{ 0x60 };
+        uint8_t targetInputCode{ 0 };
+
+        bool operator==(DdcRelayRequest const&) const = default;
+    };
+
+    struct DdcRelayAck
+    {
+        std::string requestId;
+        bool ok{ false };
+        std::string error;
+        std::string matchedDisplayKey;
+
+        bool operator==(DdcRelayAck const&) const = default;
+    };
+
+    inline std::string SerializeDdcRelayRequest(DdcRelayRequest const& req)
+    {
+        Json::Object obj;
+        obj["requestId"] = req.requestId;
+        obj["pnpId"] = req.pnpId;
+        obj["serialNumber"] = static_cast<int64_t>(req.serialNumber);
+        obj["targetDisplayKey"] = req.targetDisplayKey;
+        obj["vcpCode"] = static_cast<int>(req.vcpCode);
+        obj["targetInputCode"] = static_cast<int>(req.targetInputCode);
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<DdcRelayRequest> ParseDdcRelayRequest(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        DdcRelayRequest req{};
+        if (auto const* p = root->Get("requestId")) req.requestId = p->AsString();
+        if (auto const* p = root->Get("pnpId")) req.pnpId = p->AsString();
+        if (auto const* p = root->Get("serialNumber")) req.serialNumber = static_cast<uint32_t>(p->AsInt64());
+        if (auto const* p = root->Get("targetDisplayKey")) req.targetDisplayKey = p->AsString();
+        if (auto const* p = root->Get("vcpCode")) req.vcpCode = static_cast<uint8_t>(p->AsInt64(0x60));
+        if (auto const* p = root->Get("targetInputCode")) req.targetInputCode = static_cast<uint8_t>(p->AsInt64());
+        if (req.targetInputCode == 0) return std::nullopt;
+        return req;
+    }
+
+    inline std::string SerializeDdcRelayAck(DdcRelayAck const& ack)
+    {
+        Json::Object obj;
+        obj["requestId"] = ack.requestId;
+        obj["ok"] = ack.ok;
+        obj["error"] = ack.error;
+        obj["matchedDisplayKey"] = ack.matchedDisplayKey;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<DdcRelayAck> ParseDdcRelayAck(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        DdcRelayAck ack{};
+        if (auto const* p = root->Get("requestId")) ack.requestId = p->AsString();
+        if (auto const* p = root->Get("ok")) ack.ok = p->AsBool();
+        if (auto const* p = root->Get("error")) ack.error = p->AsString();
+        if (auto const* p = root->Get("matchedDisplayKey")) ack.matchedDisplayKey = p->AsString();
+        return ack;
+    }
+
+    // —— 心跳包 JSON ——
+
+    inline std::string SerializeHeartbeat(int64_t tsMs)
+    {
+        Json::Object obj;
+        obj["tsMs"] = tsMs;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<int64_t> ParseHeartbeatTsMs(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* p = root->Get("tsMs")) return p->AsInt64();
+        return std::nullopt;
+    }
+
+    // —— 本地持久化配置结构（Config.h/.cpp 读写）——
+
+    struct TrustedPeerRecord
+    {
+        std::string peerHostId;
+        std::string peerHostName;
+        std::string peerOs;
+        std::string peerIdPubHex; // 130 lowercase hex chars (65B X9.63)
+
+        bool IsValid() const noexcept
+        {
+            return !peerHostId.empty() && peerIdPubHex.size() == 130;
+        }
+
+        bool operator==(TrustedPeerRecord const&) const = default;
+    };
+
+    struct PeerLinkConfig
+    {
+        std::string localHostId;
+        std::string localIdPubHex;   // 130 hex (65B X9.63)
+        std::string localIdPrivHex;  // 64 hex (32B raw d_be)
+        std::optional<TrustedPeerRecord> trustedPeer;
+        SharedPeerLayout sharedLayout{};
+
+        bool HasLocalIdentity() const noexcept
+        {
+            return !localHostId.empty() && localIdPubHex.size() == 130 && localIdPrivHex.size() == 64;
+        }
+
+        bool IsPaired() const noexcept
+        {
+            return trustedPeer.has_value() && trustedPeer->IsValid();
+        }
+
+        bool operator==(PeerLinkConfig const&) const = default;
+    };
+
+    inline std::string SerializePeerLinkConfig(PeerLinkConfig const& cfg)
+    {
+        Json::Object obj;
+        obj["localHostId"] = cfg.localHostId;
+        obj["localIdPubHex"] = cfg.localIdPubHex;
+        obj["localIdPrivHex"] = cfg.localIdPrivHex;
+        if (cfg.trustedPeer && cfg.trustedPeer->IsValid())
+        {
+            Json::Object peer;
+            peer["peerHostId"] = cfg.trustedPeer->peerHostId;
+            peer["peerHostName"] = cfg.trustedPeer->peerHostName;
+            peer["peerOs"] = cfg.trustedPeer->peerOs;
+            peer["peerIdPubHex"] = cfg.trustedPeer->peerIdPubHex;
+            obj["trustedPeer"] = std::move(peer);
+        }
+        obj["sharedLayout"] = ToJson(cfg.sharedLayout);
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<PeerLinkConfig> ParsePeerLinkConfig(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        PeerLinkConfig cfg{};
+        if (auto const* p = root->Get("localHostId")) cfg.localHostId = p->AsString();
+        if (auto const* p = root->Get("localIdPubHex")) cfg.localIdPubHex = p->AsString();
+        if (auto const* p = root->Get("localIdPrivHex")) cfg.localIdPrivHex = p->AsString();
+        if (auto const* tp = root->Get("trustedPeer"); tp && tp->IsObject())
+        {
+            TrustedPeerRecord rec{};
+            if (auto const* p = tp->Get("peerHostId")) rec.peerHostId = p->AsString();
+            if (auto const* p = tp->Get("peerHostName")) rec.peerHostName = p->AsString();
+            if (auto const* p = tp->Get("peerOs")) rec.peerOs = p->AsString();
+            if (auto const* p = tp->Get("peerIdPubHex")) rec.peerIdPubHex = p->AsString();
+            if (rec.IsValid())
+            {
+                cfg.trustedPeer = std::move(rec);
+            }
+        }
+        if (auto const* sl = root->Get("sharedLayout"))
+        {
+            if (auto parsed = ParseSharedPeerLayoutValue(*sl))
+            {
+                cfg.sharedLayout = std::move(*parsed);
+            }
+        }
+        return cfg;
+    }
+} // namespace PeerProtocol
