@@ -492,6 +492,9 @@ enum Config {
     static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
     static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
     static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
+    static let softKvmRoleKey = "MiDisplay.synergy.softKvmRole"
+    static let softKvmControllerHostIdKey = "MiDisplay.synergy.softKvmControllerHostId"
+    static let softKvmRoleUpdatedAtMsKey = "MiDisplay.synergy.softKvmRoleUpdatedAtMs"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -903,6 +906,52 @@ enum Config {
     static var softKvmSwitchFocusFollow: Bool {
         get { softKvmSwitchFocusFollow() }
         set { setSoftKvmSwitchFocusFollow(newValue) }
+    }
+
+    static func softKvmRole(in defaults: UserDefaults = .standard) -> SoftKvmRole {
+        guard let raw = defaults.string(forKey: softKvmRoleKey),
+              let role = SoftKvmRole(rawValue: raw) else {
+            return .controller
+        }
+        return role
+    }
+
+    static func setSoftKvmRole(_ role: SoftKvmRole, in defaults: UserDefaults = .standard) {
+        defaults.set(role.rawValue, forKey: softKvmRoleKey)
+    }
+
+    static var softKvmRole: SoftKvmRole {
+        get { softKvmRole() }
+        set { setSoftKvmRole(newValue) }
+    }
+
+    static func softKvmControllerHostId(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: softKvmControllerHostIdKey) ?? ""
+    }
+
+    static func setSoftKvmControllerHostId(_ hostId: String, in defaults: UserDefaults = .standard) {
+        defaults.set(hostId, forKey: softKvmControllerHostIdKey)
+    }
+
+    static var softKvmControllerHostId: String {
+        get { softKvmControllerHostId() }
+        set { setSoftKvmControllerHostId(newValue) }
+    }
+
+    static func softKvmRoleUpdatedAtMs(in defaults: UserDefaults = .standard) -> Int64 {
+        guard let num = defaults.object(forKey: softKvmRoleUpdatedAtMsKey) as? NSNumber else {
+            return 0
+        }
+        return num.int64Value
+    }
+
+    static func setSoftKvmRoleUpdatedAtMs(_ updatedAtMs: Int64, in defaults: UserDefaults = .standard) {
+        defaults.set(NSNumber(value: updatedAtMs), forKey: softKvmRoleUpdatedAtMsKey)
+    }
+
+    static var softKvmRoleUpdatedAtMs: Int64 {
+        get { softKvmRoleUpdatedAtMs() }
+        set { setSoftKvmRoleUpdatedAtMs(newValue) }
     }
 
     /// 允许输入裸 IP，自动补 :5555
