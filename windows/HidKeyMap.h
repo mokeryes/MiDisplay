@@ -200,21 +200,30 @@ namespace SoftKvm
         return hidUsage >= HidUsage::kLeftControl && hidUsage <= HidUsage::kRightGui;
     }
 
-    // swapCmdCtrl 映射器：互换 0xE3 (Left GUI/Cmd) <-> 0xE0 (Left Ctrl) 与 0xE7 (Right GUI/Cmd) <-> 0xE4 (Right Ctrl)
+    // 固定跨平台物理修饰键位对称映射（Mac ⇄ Windows）：
+    // - Mac Option (0xE2/0xE6) ↔ Windows Win (0xE3/0xE7)
+    // - Mac Command (0xE3/0xE7) ↔ Windows Alt (0xE2/0xE6)
+    // - Ctrl (0xE0/0xE4) 与 Shift (0xE1/0xE5) 保持原键不变
+    inline constexpr uint16_t ApplyCrossOsModifierMap(uint16_t hidUsage) noexcept
+    {
+        switch (hidUsage)
+        {
+        case HidUsage::kLeftAlt:  return HidUsage::kLeftGui;
+        case HidUsage::kLeftGui:  return HidUsage::kLeftAlt;
+        case HidUsage::kRightAlt: return HidUsage::kRightGui;
+        case HidUsage::kRightGui: return HidUsage::kRightAlt;
+        default:                  return hidUsage;
+        }
+    }
+
+    // 兼容旧调用签名：统一执行 Option ↔ Win、Cmd ↔ Alt 映射
     inline constexpr uint16_t ApplySwapCmdCtrl(uint16_t hidUsage, bool swapCmdCtrl) noexcept
     {
         if (!swapCmdCtrl)
         {
             return hidUsage;
         }
-        switch (hidUsage)
-        {
-        case HidUsage::kLeftGui:      return HidUsage::kLeftControl;
-        case HidUsage::kLeftControl:  return HidUsage::kLeftGui;
-        case HidUsage::kRightGui:     return HidUsage::kRightControl;
-        case HidUsage::kRightControl: return HidUsage::kRightGui;
-        default:                      return hidUsage;
-        }
+        return ApplyCrossOsModifierMap(hidUsage);
     }
 
     // USB HID Page 0x07 Usage ID -> Win32 硬件扫描码 + Extended + VK

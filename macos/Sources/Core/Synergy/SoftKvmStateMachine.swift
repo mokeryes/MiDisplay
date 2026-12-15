@@ -16,6 +16,8 @@ enum SoftKvmWireConstants {
     static let orphanReclaimGraceMs: Int64 = 300
     /// 高回报率鼠标相对位移合并窗口（ms）
     static let mouseCoalesceWindowMs: Double = 2.5
+    /// 高频平滑滚轮/触控板滚动合并窗口（ms，约 120Hz 帧率，防止单次拨轮产生数百个微包卡死对端 UI）
+    static let wheelCoalesceWindowMs: Double = 8.0
     /// 滚轮线协议标准刻度（120 = 1 标准格；+120 向上，-120 向下）
     static let wheelUnitsPerNotch: Int32 = 120
     /// 连续像素滚轮转换比例（1 像素约合 4 线协议单位；120 / 4 = 30px/格）
@@ -319,8 +321,8 @@ struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
     var customKeyCode: UInt16?
 
     static let `default` = HoldToCrossTriggerConfig(
-        preset: .controlOption,
-        customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue,
+        preset: .controlCommand,
+        customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskCommand.rawValue,
         customKeyCode: nil
     )
 
@@ -337,7 +339,7 @@ struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
         | CGEventFlags.maskCommand.rawValue
 
     init(
-        preset: HoldToCrossTriggerPreset = .controlOption,
+        preset: HoldToCrossTriggerPreset = .controlCommand,
         customModifierFlagsRaw: UInt64 = 0,
         customKeyCode: UInt16? = nil
     ) {
@@ -513,6 +515,79 @@ struct KvmMouseDeltaCoalescer: Equatable, Sendable {
     mutating func reset() {
         pendingDx = 0
         pendingDy = 0
+        windowStartMs = nil
+    }
+
+    private func saturatingAdd(_ a: Int32, _ b: Int32) -> Int32 {
+        let sum = Int64(a) + Int64(b)
+        if sum > Int64(Int32.max) { return Int32.max }
+        if sum < Int64(Int32.min) { return Int32.min }
+        return Int32(sum)
+    }
+}
+
+// MARK: - 高频滚轮增量合并器（~120Hz 8ms 窗口合并，消除单次拨轮数百包冲击对端平滑滚动动画）
+
+struct KvmWheelDeltaCoalescer: Equatable, Sendable {
+    let windowMs: Double
+    private(set) var pendingWireX: Int32 = 0
+    private(set) var pendingWireY: Int32 = 0
+    private(set) var pendingIsContinuous: Bool = false
+    private(set) var windowStartMs: Double?
+
+    init(windowMs: Double = SoftKvmWireConstants.wheelCoalesceWindowMs) {
+        self.windowMs = max(0.0, windowMs)
+    }
+
+    var hasPending: Bool {
+        pendingWireX != 0 || pendingWireY != 0
+    }
+
+    mutating func push(wireX: Int32, wireY: Int32, isContinuous: Bool, atMs nowMs: Double) -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
+        guard wireX != 0 || wireY != 0 else { return nil }
+        if hasPending && pendingIsContinuous != isContinuous {
+            let prev = flush()
+            windowStartMs = nowMs
+            pendingWireX = wireX
+            pendingWireY = wireY
+            pendingIsContinuous = isContinuous
+            return prev
+        }
+        if windowStartMs == nil {
+            windowStartMs = nowMs
+            pendingIsContinuous = isContinuous
+        }
+        pendingWireX = saturatingAdd(pendingWireX, wireX)
+        pendingWireY = saturatingAdd(pendingWireY, wireY)
+        if let start = windowStartMs, nowMs - start >= windowMs {
+            return flush()
+        }
+        return nil
+    }
+
+    mutating func flushIfDue(atMs nowMs: Double) -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
+        guard hasPending, let start = windowStartMs, nowMs - start >= windowMs else {
+            return nil
+        }
+        return flush()
+    }
+
+    mutating func flush() -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
+        guard hasPending else {
+            windowStartMs = nil
+            return nil
+        }
+        let out = (wireX: pendingWireX, wireY: pendingWireY, isContinuous: pendingIsContinuous)
+        pendingWireX = 0
+        pendingWireY = 0
+        windowStartMs = nil
+        return out
+    }
+
+    mutating func reset() {
+        pendingWireX = 0
+        pendingWireY = 0
+        pendingIsContinuous = false
         windowStartMs = nil
     }
 
@@ -1747,7 +1822,7 @@ struct SoftKvmStateMachine: Sendable {
         for ev in batch.events {
             switch ev.kind {
             case .keyEvent:
-                let mappedHid = HidKeyMap.applySwapCmdCtrl(ev.code, swap: remoteSwapCmdCtrl)
+                let mappedHid = HidKeyMap.applyCrossOsModifierMap(ev.code)
                 controlledSweepTracker.recordKey(hidUsage: mappedHid, isDown: ev.isKeyDown, atMs: nowMs)
                 transformedEvents.append(KvmInputEvent(
                     kind: .keyEvent,

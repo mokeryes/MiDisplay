@@ -893,18 +893,25 @@ bool Config::SetDefaultPasteDirectory(std::wstring const& directory)
 SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
 {
     EnsureLegacyRegistryMigrated();
+    SoftKvm::SoftKvmConfig cfg{};
     if (auto raw = ReadRegistryString(kSoftKvmJsonValue))
     {
         if (auto parsed = SoftKvm::ParseSoftKvmConfigJson(Util::WideToUtf8(*raw)))
         {
-            return *parsed;
+            cfg = *parsed;
         }
     }
-    return SoftKvm::SoftKvmConfig{};
+    // Windows 端穿越快捷键固定为 Ctrl + Alt，修饰键映射固定为 Option ↔ Win、Cmd ↔ Alt
+    cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+    cfg.swapCmdCtrl = true;
+    return cfg;
 }
 
 bool Config::SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config)
 {
-    auto encoded = SoftKvm::SerializeSoftKvmConfigJson(config);
+    SoftKvm::SoftKvmConfig normalized = config;
+    normalized.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+    normalized.swapCmdCtrl = true;
+    auto encoded = SoftKvm::SerializeSoftKvmConfigJson(normalized);
     return WriteRegistryString(kSoftKvmJsonValue, Util::Utf8ToWide(encoded));
 }

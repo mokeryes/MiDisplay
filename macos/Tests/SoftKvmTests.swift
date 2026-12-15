@@ -168,11 +168,16 @@ func runSoftKvmTests() {
         try kvmExpectEqual(HidKeyMap.hidUsage(for: CGKeyCode(kVK_RightOption)), 0xE6)
         try kvmExpectEqual(HidKeyMap.hidUsage(for: CGKeyCode(kVK_RightCommand)), 0xE7)
 
-        // swapCmdCtrl transformation
-        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE3, swap: true), 0xE0)
-        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE0, swap: true), 0xE3)
-        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE7, swap: true), 0xE4)
-        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE4, swap: true), 0xE7)
+        // Cross-OS modifier mapping: Option (0xE2/0xE6) <-> Win (0xE3/0xE7), Cmd (0xE3/0xE7) <-> Alt (0xE2/0xE6), Ctrl (0xE0/0xE4) unchanged
+        try kvmExpectEqual(HidKeyMap.applyCrossOsModifierMap(0xE2), 0xE3) // Option -> Win
+        try kvmExpectEqual(HidKeyMap.applyCrossOsModifierMap(0xE3), 0xE2) // Cmd -> Alt
+        try kvmExpectEqual(HidKeyMap.applyCrossOsModifierMap(0xE6), 0xE7) // RightOption -> RightWin
+        try kvmExpectEqual(HidKeyMap.applyCrossOsModifierMap(0xE7), 0xE6) // RightCmd -> RightAlt
+        try kvmExpectEqual(HidKeyMap.applyCrossOsModifierMap(0xE0), 0xE0) // LeftCtrl unchanged
+        try kvmExpectEqual(HidKeyMap.applyCrossOsModifierMap(0xE4), 0xE4) // RightCtrl unchanged
+        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE3, swap: true), 0xE2)
+        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE2, swap: true), 0xE3)
+        try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE0, swap: true), 0xE0)
         try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE1, swap: true), 0xE1)
         try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0x04, swap: true), 0x04)
         try kvmExpectEqual(HidKeyMap.applySwapCmdCtrl(0xE3, swap: false), 0xE3)
@@ -361,8 +366,8 @@ func runSoftKvmTests() {
         )
         let (injected, batchEffects) = winSM.handleIncomingInputBatch(keyBatch, context: winCtx, nowMs: 1220)
         try kvmExpectEqual(injected.count, 2)
-        // swapCmdCtrl converted LeftGui (0xE3) -> LeftControl (0xE0)
-        try kvmExpectEqual(injected[0].code, HidKeyMap.Usage.leftControl)
+        // Cross-OS modifier map converted LeftGui (Cmd 0xE3) -> LeftAlt (0xE2)
+        try kvmExpectEqual(injected[0].code, HidKeyMap.Usage.leftAlt)
         try kvmExpect(batchEffects.contains {
             if case .updateOverlay(.armedRemoteReturn) = $0 { return true }
             return false
@@ -380,7 +385,7 @@ func runSoftKvmTests() {
         var sentLeave: KvmCrossLeavePayload?
         for e in returnEffects {
             if case .executeLocalKeyUpSweep(let keys, let buttons) = e {
-                sweptOnReturn = (keys == [HidKeyMap.Usage.leftControl] && buttons == [KvmMouseButton.left.rawValue])
+                sweptOnReturn = (keys == [HidKeyMap.Usage.leftAlt] && buttons == [KvmMouseButton.left.rawValue])
             }
             if case .sendCrossLeave(let l) = e { sentLeave = l }
         }
@@ -573,19 +578,23 @@ func runSoftKvmTests() {
             targetDisplayKey: ""
         ))), "watchdog expiry must emit emergency_reclaim so master unlocks hidden cursor")
 
-        // HoldToCrossTriggerConfig preset & custom evaluation
-        let ctrlOpt = HoldToCrossTriggerConfig.default
-        try kvmExpectEqual(ctrlOpt.isTriggered(modifierFlags: [.maskControl, .maskAlternate], heldKeyCodes: [], heldMouseButtons: []), true)
-        try kvmExpectEqual(ctrlOpt.isTriggered(modifierFlags: [.maskControl], heldKeyCodes: [], heldMouseButtons: []), false)
-        let side4 = HoldToCrossTriggerConfig.mouseSide4Preset
-        try kvmExpectEqual(side4.isTriggered(modifierFlags: [], heldKeyCodes: [], heldMouseButtons: [.back]), true)
-        let custom = HoldToCrossTriggerConfig(preset: .custom, customModifierFlagsRaw: CGEventFlags.maskControl.rawValue, customKeyCode: UInt16(kVK_Space))
-        try kvmExpectEqual(custom.isTriggered(modifierFlags: [.maskControl], heldKeyCodes: [UInt16(kVK_Space)], heldMouseButtons: []), true)
-        try kvmExpectEqual(custom.isTriggered(modifierFlags: [.maskControl], heldKeyCodes: [], heldMouseButtons: []), false)
+        // HoldToCrossTriggerConfig fixed Mac default (Control + Command) & KvmWheelDeltaCoalescer 8ms coalescing
+        let ctrlCmd = HoldToCrossTriggerConfig.default
+        try kvmExpectEqual(ctrlCmd.preset, .controlCommand)
+        try kvmExpectEqual(ctrlCmd.isTriggered(modifierFlags: [.maskControl, .maskCommand], heldKeyCodes: [], heldMouseButtons: []), true)
+        try kvmExpectEqual(ctrlCmd.isTriggered(modifierFlags: [.maskControl, .maskAlternate], heldKeyCodes: [], heldMouseButtons: []), false)
+        try kvmExpectEqual(ctrlCmd.isTriggered(modifierFlags: [.maskControl], heldKeyCodes: [], heldMouseButtons: []), false)
+
+        var wheelCoal = KvmWheelDeltaCoalescer(windowMs: 8.0)
+        try kvmExpect(wheelCoal.push(wireX: 0, wireY: 12, isContinuous: true, atMs: 100.0) == nil)
+        try kvmExpect(wheelCoal.push(wireX: 0, wireY: 18, isContinuous: true, atMs: 104.0) == nil)
+        let flushedWheel = wheelCoal.push(wireX: 0, wireY: 30, isContinuous: true, atMs: 108.5)
+        try kvmExpectEqual(flushedWheel?.wireY, 60)
+        try kvmExpectEqual(flushedWheel?.isContinuous, true)
     }
 
-    // 9. Config Soft KVM persistence defaults & round-trip
-    test("Config Soft KVM 默认偏好与 UserDefaults 持久化往返") {
+    // 9. Config Soft KVM fixed shortcut (⌃ + ⌘) & fixed modifier map enforcement
+    test("Config Soft KVM 默认偏好与固定快捷键 (⌃ + ⌘) 强制生效") {
         let suite = "MiDisplayTests.softKvm.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else {
             throw SoftKvmTestError(description: "无法创建测试用 UserDefaults")
@@ -593,24 +602,25 @@ func runSoftKvmTests() {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         try kvmExpectEqual(Config.softKvmEnabled(in: defaults), true)
-        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), .default)
+        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), .controlCommandPreset)
         try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), true)
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), false)
 
         Config.setSoftKvmEnabled(false, in: defaults)
         Config.setSoftKvmSwapCmdCtrl(false, in: defaults)
         Config.setSoftKvmSwitchFocusFollow(true, in: defaults)
-        let customCfg = HoldToCrossTriggerConfig(
+        let legacyCustomCfg = HoldToCrossTriggerConfig(
             preset: .custom,
             customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue,
             customKeyCode: UInt16(kVK_ANSI_K)
         )
-        Config.setSoftKvmTriggerConfig(customCfg, in: defaults)
+        Config.setSoftKvmTriggerConfig(legacyCustomCfg, in: defaults)
 
         try kvmExpectEqual(Config.softKvmEnabled(in: defaults), false)
-        try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), false)
+        // 即使写入旧配置，Mac 端快捷键与键位映射也始终固定为 Control + Command 与 Option↔Win / Cmd↔Alt
+        try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), true)
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
-        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), customCfg)
+        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), .controlCommandPreset)
     }
 
     // 10. Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution across built-in & external displays
@@ -895,12 +905,12 @@ func runSoftKvmTests() {
         try kvmExpect(!staleKeys.contains(UInt16(kVK_RightOption)))
         try kvmExpect(staleKeys.contains(UInt16(kVK_ANSI_A)), "non-modifier keys remain untouched by modifier flag reconciliation")
 
-        // 验证 triggerMemberKeyCodes 包含触发组合的全部左右修饰键
-        let ctrlOptMembers = HoldToCrossTriggerConfig.default.triggerMemberKeyCodes()
-        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_Control)))
-        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_RightControl)))
-        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_Option)))
-        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_RightOption)))
+        // 验证默认 triggerMemberKeyCodes 包含 Mac 固定触发组合 (⌃ + ⌘) 的全部左右修饰键
+        let ctrlCmdMembers = HoldToCrossTriggerConfig.default.triggerMemberKeyCodes()
+        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_Control)))
+        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_RightControl)))
+        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_Command)))
+        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_RightCommand)))
     }
 
     // 14. Fix 4: Accurate macOS keyboard injection (preserve non-mod CGEventFlags + UCKeyTranslate Shift+A / Shift+1)

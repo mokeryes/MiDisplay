@@ -6492,81 +6492,47 @@ void SettingsWindow::RebuildSynergyPane()
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 
-    // 穿越快捷键行
-    {
-        Grid trigRow;
-        trigRow.ColumnSpacing(12.0);
-        ColumnDefinition tc0; tc0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition tc1; tc1.Width(GridLength{ 0.0, GridUnitType::Auto });
-        trigRow.ColumnDefinitions().Append(tc0);
-        trigRow.ColumnDefinitions().Append(tc1);
+    // 穿越快捷键与按键映射（固定极简只读徽标：Windows 穿越快捷键 Ctrl + Alt，修饰键 Option → Win · Cmd → Alt）
+    auto makeStaticSpecRow = [&](wchar_t const* rowTitle, wchar_t const* specText) {
+        Grid row;
+        row.ColumnSpacing(12.0);
+        ColumnDefinition rc0; rc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition rc1; rc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(rc0);
+        row.ColumnDefinitions().Append(rc1);
 
-        TextBlock trigLabel;
-        trigLabel.Text(L"穿越快捷键");
-        trigLabel.FontSize(13.5);
-        trigLabel.FontWeight(FontWeights::Medium());
-        trigLabel.Foreground(Ui::Brush(m_palette.Ink));
-        trigLabel.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(trigLabel, 0);
-        trigRow.Children().Append(trigLabel);
+        TextBlock titleLbl;
+        titleLbl.Text(rowTitle);
+        titleLbl.FontSize(13.5);
+        titleLbl.FontWeight(FontWeights::Medium());
+        titleLbl.Foreground(Ui::Brush(m_palette.Ink));
+        titleLbl.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(titleLbl, 0);
+        row.Children().Append(titleLbl);
 
-        StackPanel triggerPills;
-        triggerPills.Orientation(Orientation::Horizontal);
-        triggerPills.Spacing(6.0);
-        auto addPreset = [&](std::wstring const& label, SoftKvm::TriggerPreset preset) {
-            bool selected = (!m_recordingKvmTrigger && kvmCfg.triggerPreset == preset);
-            triggerPills.Children().Append(LiquidGlass::CreateInkCapsuleButton(
-                label,
-                m_palette,
-                [this, preset] {
-                    CancelKvmTriggerRecording();
-                    auto cfg = Config::LoadSoftKvmConfig();
-                    cfg.triggerPreset = preset;
-                    Config::SaveSoftKvmConfig(cfg);
-                    if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
-                    RebuildSynergyPane();
-                },
-                /*prominent=*/selected,
-                28.0));
-        };
-        addPreset(L"Ctrl + Alt", SoftKvm::TriggerPreset::CtrlAlt);
-        addPreset(L"右 Alt", SoftKvm::TriggerPreset::RightAlt);
-        addPreset(L"Ctrl + Win", SoftKvm::TriggerPreset::CtrlWin);
-        addPreset(L"鼠标侧键", SoftKvm::TriggerPreset::MouseSideButton);
+        Border badge;
+        badge.Background(Ui::Brush(m_palette.Tile));
+        badge.BorderBrush(Ui::Brush(m_palette.Hairline));
+        badge.BorderThickness(ThicknessHelper::FromUniformLength(1.0));
+        badge.CornerRadius(CornerRadiusHelper::FromUniformRadius(13.0));
+        badge.Padding(Thickness{ 11.0, 4.0, 11.0, 4.0 });
+        badge.VerticalAlignment(VerticalAlignment::Center);
 
-        std::wstring customLabel = m_recordingKvmTrigger
-            ? L"请按键…"
-            : (kvmCfg.triggerPreset == SoftKvm::TriggerPreset::Custom
-                ? Util::Utf8ToWide(SoftKvm::FormatTriggerSummaryUtf8(kvmCfg))
-                : L"自定义");
-        triggerPills.Children().Append(LiquidGlass::CreateInkCapsuleButton(
-            customLabel,
-            m_palette,
-            [this] {
-                if (m_recordingKvmTrigger) CancelKvmTriggerRecording();
-                else StartKvmTriggerRecording();
-            },
-            /*prominent=*/(m_recordingKvmTrigger || kvmCfg.triggerPreset == SoftKvm::TriggerPreset::Custom),
-            28.0));
-        Grid::SetColumn(triggerPills, 1);
-        trigRow.Children().Append(triggerPills);
-        ctrlCardBody.Children().Append(trigRow);
-    }
+        TextBlock specLbl;
+        specLbl.Text(specText);
+        specLbl.FontSize(12.5);
+        specLbl.FontWeight(FontWeights::Medium());
+        specLbl.Foreground(Ui::Brush(m_palette.Titanium));
+        badge.Child(specLbl);
 
+        Grid::SetColumn(badge, 1);
+        row.Children().Append(badge);
+        return row;
+    };
+
+    ctrlCardBody.Children().Append(makeStaticSpecRow(L"穿越快捷键", L"Ctrl + Alt"));
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
-
-    // 修饰键互换 (⌘ ↔ Ctrl)
-    ctrlCardBody.Children().Append(makeSimpleToggleRow(
-        L"修饰键互换 (⌘ ↔ Ctrl)",
-        m_kvmSwapCmdCtrlToggle,
-        kvmCfg.swapCmdCtrl,
-        [this](bool on) {
-            auto cfg = Config::LoadSoftKvmConfig();
-            cfg.swapCmdCtrl = on;
-            Config::SaveSoftKvmConfig(cfg);
-            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
-            m_lastSynergySig = BuildSynergySignature();
-        }));
+    ctrlCardBody.Children().Append(makeStaticSpecRow(L"按键映射", L"Option → Win · Cmd → Alt"));
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
 

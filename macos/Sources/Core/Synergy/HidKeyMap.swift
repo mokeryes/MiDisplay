@@ -306,16 +306,24 @@ enum HidKeyMap {
         hidToCgTable[hidUsage]
     }
 
-    /// 当 `swap == true` 时互换左/右 Command (`0xE3`/`0xE7`) 与左/右 Control (`0xE0`/`0xE4`)
-    static func applySwapCmdCtrl(_ hidUsage: UInt16, swap: Bool) -> UInt16 {
-        guard swap else { return hidUsage }
+    /// 固定跨平台物理修饰键位对称映射（Mac ⇄ Windows）：
+    /// - Mac `Option (⌥, 0xE2/0xE6)` ↔ Windows `Win (0xE3/0xE7)`
+    /// - Mac `Command (⌘, 0xE3/0xE7)` ↔ Windows `Alt (0xE2/0xE6)`
+    /// - `Control (0xE0/0xE4)` 与 `Shift (0xE1/0xE5)` 保持原键不变。
+    static func applyCrossOsModifierMap(_ hidUsage: UInt16) -> UInt16 {
         switch hidUsage {
-        case Usage.leftGui: return Usage.leftControl
-        case Usage.leftControl: return Usage.leftGui
-        case Usage.rightGui: return Usage.rightControl
-        case Usage.rightControl: return Usage.rightGui
+        case Usage.leftAlt: return Usage.leftGui
+        case Usage.leftGui: return Usage.leftAlt
+        case Usage.rightAlt: return Usage.rightGui
+        case Usage.rightGui: return Usage.rightAlt
         default: return hidUsage
         }
+    }
+
+    /// 兼容旧调用签名：统一执行 `Option ↔ Win`、`Cmd ↔ Alt` 映射
+    static func applySwapCmdCtrl(_ hidUsage: UInt16, swap: Bool) -> UInt16 {
+        guard swap else { return hidUsage }
+        return applyCrossOsModifierMap(hidUsage)
     }
 
     static func isModifier(_ hidUsage: UInt16) -> Bool {

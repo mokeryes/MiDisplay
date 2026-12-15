@@ -21,19 +21,24 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    @Published var triggerConfig: HoldToCrossTriggerConfig {
+    @Published var triggerConfig: HoldToCrossTriggerConfig = .controlCommandPreset {
         didSet {
-            guard triggerConfig != oldValue else { return }
-            Config.softKvmTriggerConfig = triggerConfig
-            // 变更触发键时确保清除残留按住态
+            if triggerConfig != .controlCommandPreset {
+                triggerConfig = .controlCommandPreset
+                return
+            }
+            Config.softKvmTriggerConfig = .controlCommandPreset
             syncTriggerHeldState(cursor: currentCursorCGPoint())
         }
     }
 
-    @Published var swapCmdCtrl: Bool {
+    @Published var swapCmdCtrl: Bool = true {
         didSet {
-            guard swapCmdCtrl != oldValue else { return }
-            Config.softKvmSwapCmdCtrl = swapCmdCtrl
+            if !swapCmdCtrl {
+                swapCmdCtrl = true
+                return
+            }
+            Config.softKvmSwapCmdCtrl = true
             syncOutboundKeepaliveBox()
         }
     }
@@ -63,8 +68,10 @@ final class SoftKvmController: ObservableObject {
 
     private unowned let peerLink: PeerLinkController
     private let overlay = CursorPortalOverlayController()
+    private let cursorShield = CursorAnchorShieldController()
     private var stateMachine = SoftKvmStateMachine()
     private var mouseCoalescer = KvmMouseDeltaCoalescer(windowMs: SoftKvmWireConstants.mouseCoalesceWindowMs)
+    private var wheelCoalescer = KvmWheelDeltaCoalescer(windowMs: SoftKvmWireConstants.wheelCoalesceWindowMs)
     private var wheelAccumulator = KvmScrollWheelAccumulator()
 
     private final class OutboundKeepalivePumpBox: @unchecked Sendable {
@@ -89,6 +96,20 @@ final class SoftKvmController: ObservableObject {
             lock.unlock()
             guard let payload, let conn else { return }
             _ = conn.sendControl(msgType: .kvmInputBatch, payload: payload)
+        }
+
+        func sendBinary(msgType: PeerMessageType, payload: Data) {
+            lock.lock()
+            let conn = connection
+            lock.unlock()
+            _ = conn?.sendControl(msgType: msgType, payload: payload)
+        }
+
+        func sendRawJSON(msgType: PeerMessageType, jsonData: Data) {
+            lock.lock()
+            let conn = connection
+            lock.unlock()
+            _ = conn?.sendControl(msgType: msgType, payload: jsonData)
         }
     }
 
@@ -129,8 +150,13 @@ final class SoftKvmController: ObservableObject {
     private var hiddenCursorDisplayIds: [CGDirectDisplayID] = []
     private var capturedAnchorCenter: CGPoint = CGPoint(x: 640, y: 360)
 
-    // 受控态（ControlledByPeer）注入状态
+    // 受控态（ControlledByPeer）注入状态与零抑制 Warp 事件源
     private let injectedEventSource: CGEventSource? = CGEventSource(stateID: .privateState)
+    private let combinedSessionEventSource: CGEventSource? = CGEventSource(stateID: .combinedSessionState)
+    private let hidSystemEventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+    private var cachedNaturalScrolling: Bool = SoftKvmController.queryNaturalScrollingSetting()
+    private var lastNaturalScrollingRefreshMs: Int64 = 0
+    private var defaultsObserver: NSObjectProtocol?
     private var injectedCursorPos: CGPoint = CGPoint(x: 640, y: 360)
     private var heldRemoteHidModifiers: Set<UInt16> = []
     private var heldRemoteMouseButtons: Set<KvmMouseButton> = []
@@ -144,12 +170,23 @@ final class SoftKvmController: ObservableObject {
         self.peerLink = peerLink
         self.keepalivePumpBox = OutboundKeepalivePumpBox(connection: peerLink.connection)
         self.isEnabled = Config.softKvmEnabled
-        self.triggerConfig = Config.softKvmTriggerConfig
-        self.swapCmdCtrl = Config.softKvmSwapCmdCtrl
+        self.triggerConfig = .controlCommandPreset
+        self.swapCmdCtrl = true
         self.switchFocusFollow = Config.softKvmSwitchFocusFollow
         self.isAccessibilityTrusted = AXIsProcessTrusted()
 
         injectedEventSource?.localEventsSuppressionInterval = 0
+        combinedSessionEventSource?.localEventsSuppressionInterval = 0
+        hidSystemEventSource?.localEventsSuppressionInterval = 0
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedNaturalScrolling = Self.queryNaturalScrollingSetting()
+            }
+        }
         wirePeerControlHandlers()
         wirePeerLinkObservers()
         wireSystemLifecycleObservers()
@@ -158,6 +195,9 @@ final class SoftKvmController: ObservableObject {
     }
 
     deinit {
+        if let obs = defaultsObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         // 绝对防御：析构时确保本机鼠标绝不处于解耦或隐藏状态
         CGAssociateMouseAndMouseCursorPosition(1)
         for displayId in hiddenCursorDisplayIds {
@@ -677,9 +717,18 @@ final class SoftKvmController: ObservableObject {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let dx = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
             let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
-            if let coalesced = mouseCoalescer.push(dx: dx, dy: dy, atMs: nowMsDouble) {
-                transmitInputEvents([.mouseMove(dx: coalesced.dx, dy: coalesced.dy)], nowMs: nowMs)
+            if dx != 0 || dy != 0 {
+                if let coalesced = mouseCoalescer.push(dx: dx, dy: dy, atMs: nowMsDouble) {
+                    transmitInputEvents([.mouseMove(dx: coalesced.dx, dy: coalesced.dy)], nowMs: nowMs)
+                }
             }
+            // CRITICAL: 后台 LSUIElement 进程下 WindowServer 会忽略/重置 CGAssociateMouseAndMouseCursorPosition(0)，
+            // 因此每帧读取真实硬件增量后立即将光标拉回 24×24 全透明非激活光标罩中心，彻底消除 Mac 屏幕残留移动指针。
+            let loc = event.location
+            if dx != 0 || dy != 0 || abs(loc.x - capturedAnchorCenter.x) > 0.5 || abs(loc.y - capturedAnchorCenter.y) > 0.5 {
+                CGWarpMouseCursorPosition(capturedAnchorCenter)
+            }
+            cursorShield.refreshBlankCursor()
             return nil
 
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
@@ -701,7 +750,11 @@ final class SoftKvmController: ObservableObject {
 
         case .scrollWheel:
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
-            let isNatural = Self.isSystemNaturalScrollingEnabled()
+            if nowMs - lastNaturalScrollingRefreshMs >= 3000 {
+                lastNaturalScrollingRefreshMs = nowMs
+                cachedNaturalScrolling = Self.queryNaturalScrollingSetting()
+            }
+            let isNatural = cachedNaturalScrolling
             let deltaY: Double
             let deltaX: Double
             if isContinuous {
@@ -717,10 +770,23 @@ final class SoftKvmController: ObservableObject {
                 isContinuous: isContinuous,
                 isNaturalScrolling: isNatural
             ) {
-                flushPendingMouseDeltaAndTransmit(
-                    additional: [.mouseWheel(dx: wire.wireX, dy: wire.wireY, isContinuous: isContinuous)],
-                    nowMs: nowMs
-                )
+                if let coalescedWheel = wheelCoalescer.push(
+                    wireX: wire.wireX,
+                    wireY: wire.wireY,
+                    isContinuous: isContinuous,
+                    atMs: nowMsDouble
+                ) {
+                    var outEvents: [KvmInputEvent] = []
+                    if let pendingMove = mouseCoalescer.flush() {
+                        outEvents.append(.mouseMove(dx: pendingMove.dx, dy: pendingMove.dy))
+                    }
+                    outEvents.append(.mouseWheel(
+                        dx: coalescedWheel.wireX,
+                        dy: coalescedWheel.wireY,
+                        isContinuous: coalescedWheel.isContinuous
+                    ))
+                    transmitInputEvents(outEvents, nowMs: nowMs)
+                }
             }
             return nil
 
@@ -1168,21 +1234,21 @@ final class SoftKvmController: ObservableObject {
                 CGWarpMouseCursorPosition(clamped)
 
             case .sendCrossEnter(let payload):
-                _ = peerLink.connection.sendControlJSON(msgType: .kvmCrossEnter, value: payload)
+                enqueueOutboundControlJSON(msgType: .kvmCrossEnter, value: payload)
 
             case .sendCrossLeave(let payload):
-                _ = peerLink.connection.sendControlJSON(msgType: .kvmCrossLeave, value: payload)
+                enqueueOutboundControlJSON(msgType: .kvmCrossLeave, value: payload)
 
             case .sendInputBatch(let batch):
                 if let encoded = try? KvmInputBatchCodec.encode(batch) {
-                    _ = peerLink.connection.sendControl(msgType: .kvmInputBatch, payload: encoded)
+                    enqueueOutboundControlBinary(msgType: .kvmInputBatch, payload: encoded)
                 }
 
             case .sendKeyUpSweep(let payload):
-                _ = peerLink.connection.sendControlJSON(msgType: .kvmKeyUpSweep, value: payload)
+                enqueueOutboundControlJSON(msgType: .kvmKeyUpSweep, value: payload)
 
             case .sendControlSync(let payload):
-                _ = peerLink.connection.sendControlJSON(msgType: .kvmControlSync, value: payload)
+                enqueueOutboundControlJSON(msgType: .kvmControlSync, value: payload)
 
             case .executeLocalKeyUpSweep(let keys, let buttons):
                 executeLocalKeyUpSweep(keys: keys, buttons: buttons)
@@ -1198,12 +1264,15 @@ final class SoftKvmController: ObservableObject {
         capturedAnchorCenter = safeAnchor
         lastLocalCursorPoint = safeAnchor
         mouseCoalescer.reset()
+        wheelCoalescer.reset()
         wheelAccumulator.reset()
         // 记录跨入瞬间当前按住的触发快捷键成员，防止其释放或连发泄漏给对端
         suppressedTriggerKeyCodes = currentlyHeldTriggerKeyCodes()
         forwardedRemoteKeyCodes.removeAll()
 
-        // 先 Warp 锚定再调用 CGAssociateMouseAndMouseCursorPosition(0)，避免 Warp 触发 0.25s 硬件事件抑制或破坏解耦
+        combinedSessionEventSource?.localEventsSuppressionInterval = 0
+        hidSystemEventSource?.localEventsSuppressionInterval = 0
+        cursorShield.show(atCGPoint: safeAnchor)
         CGWarpMouseCursorPosition(safeAnchor)
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
@@ -1222,15 +1291,18 @@ final class SoftKvmController: ObservableObject {
                 hiddenCursorDisplayIds = [mainId]
             }
         }
+        cursorShield.refreshBlankCursor()
     }
 
     /// CRITICAL CURSOR SAFETY：无论任何原因离开跨屏态，无条件恢复鼠标与光标位置绑定并解除隐藏。
     private func restoreLocalCursorSafely(warpTo: CGPoint?) {
         mouseCoalescer.reset()
+        wheelCoalescer.reset()
         wheelAccumulator.reset()
         suppressedTriggerKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
 
+        cursorShield.hide()
         if let warpTo {
             let clamped = clampToActiveLocalDisplays(warpTo)
             CGWarpMouseCursorPosition(clamped)
@@ -1344,8 +1416,20 @@ final class SoftKvmController: ObservableObject {
 
     private func flushMouseCoalescerIfDue() {
         guard stateMachine.state.isCrossedToPeer else { return }
-        if let coalesced = mouseCoalescer.flushIfDue(atMs: currentUptimeMsDouble()) {
-            transmitInputEvents([.mouseMove(dx: coalesced.dx, dy: coalesced.dy)], nowMs: currentUptimeMs())
+        let nowDouble = currentUptimeMsDouble()
+        var outEvents: [KvmInputEvent] = []
+        if let coalescedMove = mouseCoalescer.flushIfDue(atMs: nowDouble) {
+            outEvents.append(.mouseMove(dx: coalescedMove.dx, dy: coalescedMove.dy))
+        }
+        if let coalescedWheel = wheelCoalescer.flushIfDue(atMs: nowDouble) {
+            outEvents.append(.mouseWheel(
+                dx: coalescedWheel.wireX,
+                dy: coalescedWheel.wireY,
+                isContinuous: coalescedWheel.isContinuous
+            ))
+        }
+        if !outEvents.isEmpty {
+            transmitInputEvents(outEvents, nowMs: currentUptimeMs())
         }
     }
 
@@ -1432,8 +1516,15 @@ final class SoftKvmController: ObservableObject {
 
     private func flushPendingMouseDeltaAndTransmit(additional: [KvmInputEvent], nowMs: Int64) {
         var events: [KvmInputEvent] = []
-        if let pending = mouseCoalescer.flush() {
-            events.append(.mouseMove(dx: pending.dx, dy: pending.dy))
+        if let pendingMove = mouseCoalescer.flush() {
+            events.append(.mouseMove(dx: pendingMove.dx, dy: pendingMove.dy))
+        }
+        if let pendingWheel = wheelCoalescer.flush() {
+            events.append(.mouseWheel(
+                dx: pendingWheel.wireX,
+                dy: pendingWheel.wireY,
+                isContinuous: pendingWheel.isContinuous
+            ))
         }
         events.append(contentsOf: additional)
         transmitInputEvents(events, nowMs: nowMs)
@@ -1448,7 +1539,22 @@ final class SoftKvmController: ObservableObject {
             return
         }
         if let encoded = try? KvmInputBatchCodec.encode(batch) {
-            _ = peerLink.connection.sendControl(msgType: .kvmInputBatch, payload: encoded)
+            enqueueOutboundControlBinary(msgType: .kvmInputBatch, payload: encoded)
+        }
+    }
+
+    private func enqueueOutboundControlBinary(msgType: PeerMessageType, payload: Data) {
+        let pumpBox = keepalivePumpBox
+        keepalivePumpQueue.async {
+            pumpBox.sendBinary(msgType: msgType, payload: payload)
+        }
+    }
+
+    private func enqueueOutboundControlJSON<T: Encodable>(msgType: PeerMessageType, value: T) {
+        guard let jsonData = try? JSONEncoder().encode(value) else { return }
+        let pumpBox = keepalivePumpBox
+        keepalivePumpQueue.async {
+            pumpBox.sendRawJSON(msgType: msgType, jsonData: jsonData)
         }
     }
 
@@ -1535,10 +1641,138 @@ final class SoftKvmController: ObservableObject {
         ProcessInfo.processInfo.systemUptime * 1000.0
     }
 
-    private static func isSystemNaturalScrollingEnabled() -> Bool {
-        if let val = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.swipescrolldirection"] as? Bool {
+    private static func queryNaturalScrollingSetting() -> Bool {
+        if let val = UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool {
             return val
         }
         return true
+    }
+}
+
+// MARK: - 后台 LSUIElement 全透明非激活光标锚定罩（确保后台进程跨屏期间 WindowServer 100% 渲染全透明 NSCursor 且零焦点抢占）
+
+@MainActor
+private final class CursorAnchorShieldController {
+    private static let shieldSize: CGFloat = 240.0
+    private var lastBlankRefreshUptimeMs: Int64 = 0
+
+    private static let blankCursor: NSCursor = {
+        let size = NSSize(width: 16, height: 16)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor.clear.setFill()
+        NSRect(origin: .zero, size: size).fill(using: .copy)
+        image.unlockFocus()
+        return NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+    }()
+
+    private final class BlankCursorTrapView: NSView {
+        private var trackingAreaRef: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let old = trackingAreaRef {
+                removeTrackingArea(old)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingAreaRef = area
+        }
+
+        override func resetCursorRects() {
+            discardCursorRects()
+            addCursorRect(bounds, cursor: CursorAnchorShieldController.blankCursor)
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            CursorAnchorShieldController.blankCursor.set()
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            CursorAnchorShieldController.blankCursor.set()
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            CursorAnchorShieldController.blankCursor.set()
+        }
+    }
+
+    private var panel: NSPanel?
+    private var trapView: BlankCursorTrapView?
+
+    func show(atCGPoint cgPoint: CGPoint) {
+        let p = ensurePanel()
+        let frame = Self.computeClampedAppKitFrame(aroundCGPoint: cgPoint)
+        p.setFrame(frame, display: true)
+        p.orderFrontRegardless()
+        if let view = trapView {
+            p.invalidateCursorRects(for: view)
+        }
+        lastBlankRefreshUptimeMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        Self.blankCursor.set()
+    }
+
+    func refreshBlankCursor() {
+        guard let p = panel, p.isVisible else { return }
+        let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        if nowMs - lastBlankRefreshUptimeMs >= 100 {
+            lastBlankRefreshUptimeMs = nowMs
+            Self.blankCursor.set()
+        }
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let existing = panel {
+            return existing
+        }
+        let rect = NSRect(x: 0, y: 0, width: Self.shieldSize, height: Self.shieldSize)
+        let p = NSPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.hidesOnDeactivate = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = false
+        p.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        let v = BlankCursorTrapView(frame: rect)
+        v.autoresizingMask = [.width, .height]
+        p.contentView = v
+        panel = p
+        trapView = v
+        return p
+    }
+
+    private static func computeClampedAppKitFrame(aroundCGPoint cgPoint: CGPoint) -> NSRect {
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let appKitPoint = NSPoint(x: cgPoint.x, y: mainHeight - cgPoint.y)
+        let half = shieldSize * 0.5
+        var rect = NSRect(x: appKitPoint.x - half, y: appKitPoint.y - half, width: shieldSize, height: shieldSize)
+        if let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(appKitPoint) }) {
+            let sf = screen.frame
+            if sf.width >= shieldSize {
+                rect.origin.x = min(max(rect.origin.x, sf.minX), sf.maxX - shieldSize)
+            }
+            if sf.height >= shieldSize {
+                rect.origin.y = min(max(rect.origin.y, sf.minY), sf.maxY - shieldSize)
+            }
+        }
+        return rect
     }
 }

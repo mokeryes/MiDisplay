@@ -843,21 +843,9 @@ private struct SynergyControlsCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
-    @State private var isRecordingCustom = false
-    @State private var recordedModifiersRaw: UInt64 = 0
-    @State private var eventMonitor: Any?
-
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
     }
-
-    private static let presetOptions: [(preset: HoldToCrossTriggerPreset, label: String)] = [
-        (.controlOption, "⌃ + ⌥"),
-        (.rightOption, "右侧 ⌥"),
-        (.controlCommand, "⌃ + ⌘"),
-        (.mouseSide4, "侧键 4"),
-        (.mouseSide5, "侧键 5"),
-    ]
 
     var body: some View {
         let p = palette
@@ -893,49 +881,16 @@ private struct SynergyControlsCard: View {
 
                 rowDivider(p)
 
-                // Row 2: 穿越快捷键
+                // Row 2: 穿越快捷键（固定 Control + Command）
                 controlRow(p, icon: "command", title: "穿越快捷键") {
-                    HStack(spacing: 6) {
-                        Menu {
-                            ForEach(Self.presetOptions, id: \.preset) { item in
-                                Button(item.label) {
-                                    stopCustomRecording()
-                                    softKvm.triggerConfig = HoldToCrossTriggerConfig(preset: item.preset)
-                                }
-                            }
-                            Divider()
-                            Button("自定义…") {
-                                startCustomRecording()
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(isRecordingCustom ? "请按键 (Esc 取消)" : softKvm.triggerConfig.displayLabel)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(isRecordingCustom ? p.jade : p.ink)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(p.titanium)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(isRecordingCustom ? p.jadeWash : p.tile, in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(
-                                    isRecordingCustom ? p.jade.opacity(0.6) : p.hairline,
-                                    lineWidth: 0.75
-                                )
-                            }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                    }
+                    staticSpecBadge(p, text: "⌃ + ⌘")
                 }
 
                 rowDivider(p)
 
-                // Row 3: 修饰键互换 (⌘ ↔ Ctrl)
-                controlRow(p, icon: "arrow.left.arrow.right", title: "修饰键互换 (⌘ ↔ Ctrl)") {
-                    InkToggle(isOn: $softKvm.swapCmdCtrl, useJadeWhenOn: true)
+                // Row 3: 修饰键映射（固定 Option → Win，Cmd → Alt）
+                controlRow(p, icon: "arrow.left.arrow.right", title: "按键映射") {
+                    staticSpecBadge(p, text: "⌥ → Win · ⌘ → Alt")
                 }
 
                 rowDivider(p)
@@ -971,9 +926,18 @@ private struct SynergyControlsCard: View {
                 }
             }
         }
-        .onDisappear {
-            stopCustomRecording()
-        }
+    }
+
+    private func staticSpecBadge(_ p: DS.Palette, text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(p.titanium)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(p.tile, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+            }
     }
 
     private func controlRow<Trailing: View>(
@@ -998,66 +962,5 @@ private struct SynergyControlsCard: View {
             .fill(p.hairline)
             .frame(height: 0.5)
             .padding(.leading, 42)
-    }
-
-    private func startCustomRecording() {
-        stopCustomRecording()
-        isRecordingCustom = true
-        recordedModifiersRaw = 0
-        softKvm.isRecordingCustomTrigger = true
-
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
-            if event.type == .keyDown {
-                let code = event.keyCode
-                if code == UInt16(kVK_Escape) {
-                    stopCustomRecording()
-                    return nil
-                }
-                let cgFlags = Self.cgModifierFlags(from: event.modifierFlags)
-                softKvm.triggerConfig = HoldToCrossTriggerConfig(
-                    preset: .custom,
-                    customModifierFlagsRaw: cgFlags.rawValue,
-                    customKeyCode: code
-                )
-                stopCustomRecording()
-                return nil
-            }
-
-            if event.type == .flagsChanged {
-                let cgFlags = Self.cgModifierFlags(from: event.modifierFlags)
-                let currentRaw = cgFlags.rawValue
-                if currentRaw != 0 {
-                    recordedModifiersRaw |= currentRaw
-                } else if recordedModifiersRaw != 0 {
-                    softKvm.triggerConfig = HoldToCrossTriggerConfig(
-                        preset: .custom,
-                        customModifierFlagsRaw: recordedModifiersRaw,
-                        customKeyCode: nil
-                    )
-                    stopCustomRecording()
-                }
-                return nil
-            }
-            return event
-        }
-    }
-
-    private func stopCustomRecording() {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
-        recordedModifiersRaw = 0
-        isRecordingCustom = false
-        softKvm.isRecordingCustomTrigger = false
-    }
-
-    private static func cgModifierFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
-        var out: CGEventFlags = []
-        if flags.contains(.control) { out.insert(.maskControl) }
-        if flags.contains(.option) { out.insert(.maskAlternate) }
-        if flags.contains(.shift) { out.insert(.maskShift) }
-        if flags.contains(.command) { out.insert(.maskCommand) }
-        return out
     }
 }

@@ -860,33 +860,31 @@ enum Config {
     }
 
     static func softKvmTriggerConfig(in defaults: UserDefaults = .standard) -> HoldToCrossTriggerConfig {
-        guard let data = defaults.data(forKey: softKvmTriggerConfigKey),
-              let decoded = try? JSONDecoder().decode(HoldToCrossTriggerConfig.self, from: data) else {
-            return .default
-        }
-        return decoded
+        _ = defaults
+        // Mac 端穿越快捷键固定为 Control + Command (⌃ + ⌘)
+        return .controlCommandPreset
     }
 
     static func setSoftKvmTriggerConfig(_ config: HoldToCrossTriggerConfig, in defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(config) {
+        _ = config
+        if let data = try? JSONEncoder().encode(HoldToCrossTriggerConfig.controlCommandPreset) {
             defaults.set(data, forKey: softKvmTriggerConfigKey)
         }
     }
 
     static var softKvmTriggerConfig: HoldToCrossTriggerConfig {
-        get { softKvmTriggerConfig() }
+        get { .controlCommandPreset }
         set { setSoftKvmTriggerConfig(newValue) }
     }
 
     static func softKvmSwapCmdCtrl(in defaults: UserDefaults = .standard) -> Bool {
-        if defaults.object(forKey: softKvmSwapCmdCtrlKey) == nil {
-            return true
-        }
-        return defaults.bool(forKey: softKvmSwapCmdCtrlKey)
+        _ = defaults
+        return true
     }
 
     static func setSoftKvmSwapCmdCtrl(_ swap: Bool, in defaults: UserDefaults = .standard) {
-        defaults.set(swap, forKey: softKvmSwapCmdCtrlKey)
+        _ = swap
+        defaults.set(true, forKey: softKvmSwapCmdCtrlKey)
     }
 
     static var softKvmSwapCmdCtrl: Bool {

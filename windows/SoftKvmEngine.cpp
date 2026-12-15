@@ -304,7 +304,7 @@ namespace SoftKvm
         std::string localHostId;
         SoftKvmStateMachine sm;
         MouseDeltaCoalescer coalescer;
-        WheelAccumulator wheelAcc{ 1, 1.0 }; // Windows 支持高精亚格 WHEEL_DELTA 平滑滚动
+        WheelAccumulator wheelAcc{ 15, 1.0 }; // 1/8 格 (15/120) 高精度步进，既丝滑又避免 1-unit 微包冲垮目标窗口滚动队列
         EmergencyEscDetector escDetector;
         KeyUpSweepTracker sweepTracker;
         EngineCallbacks callbacks{};
@@ -1353,7 +1353,16 @@ namespace SoftKvm
                             {
                                 self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                             }
-                            self->outboundQueue.push_back(KvmInputRecord::MakeMouseWheel(hUnits, vUnits, false));
+                            if (!self->outboundQueue.empty()
+                                && self->outboundQueue.back().eventKind == InputEventKind::MouseWheel)
+                            {
+                                self->outboundQueue.back().valX += hUnits;
+                                self->outboundQueue.back().valY += vUnits;
+                            }
+                            else
+                            {
+                                self->outboundQueue.push_back(KvmInputRecord::MakeMouseWheel(hUnits, vUnits, false));
+                            }
                             self->ScheduleAsyncFlushLocked(false);
                             break;
                         }
@@ -1720,6 +1729,8 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             m_impl->config = config;
+            m_impl->config.triggerPreset = TriggerPreset::CtrlAlt;
+            m_impl->config.swapCmdCtrl = true;
             m_impl->localHostId = std::move(localHostId);
             m_impl->callbacks = std::move(callbacks);
             m_impl->heldInputs = {};
@@ -1790,7 +1801,9 @@ namespace SoftKvm
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
         m_impl->config = config;
-        m_impl->sm.Configure(config, m_impl->localHostId);
+        m_impl->config.triggerPreset = TriggerPreset::CtrlAlt;
+        m_impl->config.swapCmdCtrl = true;
+        m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
         if (!config.enabled)
         {
             KvmState prev = m_impl->sm.State();
@@ -1956,7 +1969,7 @@ namespace SoftKvm
                     case InputEventKind::KeyEvent:
                     {
                         bool down = (rec.argU8 & kKeyArgDownBit) != 0;
-                        uint16_t mappedHid = ApplySwapCmdCtrl(rec.code, batch.SwapCmdCtrl());
+                        uint16_t mappedHid = ApplyCrossOsModifierMap(rec.code);
                         m_impl->sweepTracker.OnKeyEvent(mappedHid, down, nowMs);
                         PendingInjectOp op{};
                         op.kind = PendingInjectKind::KeyHid;

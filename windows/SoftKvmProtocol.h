@@ -786,10 +786,11 @@ namespace SoftKvm
     public:
         void Enqueue(PendingInjectOp const& op)
         {
-            if (op.kind == PendingInjectKind::MouseMoveRelative && !m_ops.empty())
+            if ((op.kind == PendingInjectKind::MouseMoveRelative || op.kind == PendingInjectKind::MouseWheel)
+                && !m_ops.empty())
             {
                 auto& back = m_ops.back();
-                if (back.kind == PendingInjectKind::MouseMoveRelative && back.sessionId == op.sessionId)
+                if (back.kind == op.kind && back.sessionId == op.sessionId)
                 {
                     int64_t sumX = static_cast<int64_t>(back.x) + static_cast<int64_t>(op.x);
                     int64_t sumY = static_cast<int64_t>(back.y) + static_cast<int64_t>(op.y);

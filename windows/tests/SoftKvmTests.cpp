@@ -100,11 +100,16 @@ namespace
         // RightShift 带 LLKHF_EXTENDED 时也应稳定映射到 0xE5
         EXPECT_EQ(*SoftKvm::Win32ToHid(0x36, true, 0xA1), 0x00E5u);
 
-        // swapCmdCtrl 双向对称转换
-        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE3, true), 0x00E0u);
-        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE0, true), 0x00E3u);
-        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE7, true), 0x00E4u);
-        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE4, true), 0x00E7u);
+        // Option <-> Win (0xE2/0xE6 <-> 0xE3/0xE7) & Cmd <-> Alt 固定对称转换，Ctrl (0xE0/0xE4) 保持不变
+        EXPECT_EQ(SoftKvm::ApplyCrossOsModifierMap(0xE2), 0x00E3u); // Option -> Win
+        EXPECT_EQ(SoftKvm::ApplyCrossOsModifierMap(0xE3), 0x00E2u); // Cmd -> Alt
+        EXPECT_EQ(SoftKvm::ApplyCrossOsModifierMap(0xE6), 0x00E7u); // ROption -> RWin
+        EXPECT_EQ(SoftKvm::ApplyCrossOsModifierMap(0xE7), 0x00E6u); // RCmd -> RAlt
+        EXPECT_EQ(SoftKvm::ApplyCrossOsModifierMap(0xE0), 0x00E0u); // LCtrl unchanged
+        EXPECT_EQ(SoftKvm::ApplyCrossOsModifierMap(0xE4), 0x00E4u); // RCtrl unchanged
+        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE3, true), 0x00E2u);
+        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE2, true), 0x00E3u);
+        EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE0, true), 0x00E0u);
         EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE1, true), 0x00E1u);
         EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0xE3, false), 0x00E3u);
         EXPECT_EQ(SoftKvm::ApplySwapCmdCtrl(0x04, true), 0x0004u);
@@ -919,6 +924,16 @@ namespace
 
         EXPECT_EQ(ops[3].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
         EXPECT_EQ(ops[3].x, 8);
+
+        // 1b) 连续多条高频滚轮事件自动合并为 1 次 SendInput(MOUSEEVENTF_WHEEL)，防止微包冲垮目标窗口 UI 队列
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, 15 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, 30 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, 75 });
+        EXPECT_EQ(q.Size(), 1u);
+        auto wheelOps = q.DrainAll();
+        EXPECT_EQ(wheelOps.size(), 1u);
+        EXPECT_EQ(wheelOps[0].kind, SoftKvm::PendingInjectKind::MouseWheel);
+        EXPECT_EQ(wheelOps[0].y, 120);
 
         // 2) 当会话 #7 退出时：所有排队未执行的旧会话按键（如连按 8 次 Win 键）必须瞬间清空，但 sessionId == 0 的粘键释放必须保留！
         for (int i = 0; i < 8; ++i)
