@@ -79,6 +79,12 @@ final class SoftKvmController: ObservableObject {
     private var localModifierFlags: CGEventFlags = []
     private var localHeldKeyCodes: Set<UInt16> = []
     private var localHeldMouseButtons: Set<KvmMouseButton> = []
+    /// 在本地态未消费（已放行给 macOS 内核）的按键集合；跨屏后收到其抬起事件时必须放行，防止 macOS 粘键
+    private var keysPassedToLocalOs: Set<UInt16> = []
+    /// 属于触发跨屏/返回快捷键组合且被抑制的键码集合；绝不向对端转发其按下/连发/抬起事件
+    private var suppressedTriggerKeyCodes: Set<UInt16> = []
+    /// 当前 `CrossedToPeer` 会话内实际已向对端发送过 `keyDown` 的键码集合（用于精确补发 `keyUp` 防粘键）
+    private var forwardedRemoteKeyCodes: Set<UInt16> = []
     private var lastLocalCursorPoint: CGPoint = .zero
 
     // 本机光标捕获安全状态（退出/断连/休眠/锁屏/3×Esc 时无条件恢复）
@@ -142,6 +148,7 @@ final class SoftKvmController: ObservableObject {
         guard isEnabled, switchFocusFollow, peerLink.isConnected, !isRecordingCustomTrigger else { return }
         let effects = stateMachine.triggerSwitchFocusHandoff(
             targetDisplayKey: targetDisplayKey,
+            localCursor: currentCursorCGPoint(),
             context: buildContext(),
             nowMs: currentUptimeMs()
         )
@@ -351,6 +358,9 @@ final class SoftKvmController: ObservableObject {
         localModifierFlags = []
         localHeldKeyCodes.removeAll()
         localHeldMouseButtons.removeAll()
+        keysPassedToLocalOs.removeAll()
+        suppressedTriggerKeyCodes.removeAll()
+        forwardedRemoteKeyCodes.removeAll()
         if wasRunning {
             AppLogger.shared.info("Soft KVM CGEventTap 已停止", category: .peer)
         }
@@ -417,30 +427,34 @@ final class SoftKvmController: ObservableObject {
             if let isDown = HidKeyMap.modifierIsPressed(for: keyCode, flags: event.flags) {
                 if isDown {
                     localHeldKeyCodes.insert(keyCode)
+                    keysPassedToLocalOs.insert(keyCode)
                 } else {
                     localHeldKeyCodes.remove(keyCode)
+                    keysPassedToLocalOs.remove(keyCode)
                 }
             }
-            syncTriggerHeldState(cursor: event.location)
+            syncTriggerHeldState(cursor: currentCursorCGPoint())
             return Unmanaged.passUnretained(event)
 
         case .keyDown:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             localModifierFlags = event.flags
             localHeldKeyCodes.insert(keyCode)
-            syncTriggerHeldState(cursor: event.location)
+            syncTriggerHeldState(cursor: currentCursorCGPoint())
             if stateMachine.state == .armedLocal,
                triggerConfig.preset == .custom,
                triggerConfig.customKeyCode == keyCode {
                 return nil
             }
+            keysPassedToLocalOs.insert(keyCode)
             return Unmanaged.passUnretained(event)
 
         case .keyUp:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             localModifierFlags = event.flags
             localHeldKeyCodes.remove(keyCode)
-            syncTriggerHeldState(cursor: event.location)
+            keysPassedToLocalOs.remove(keyCode)
+            syncTriggerHeldState(cursor: currentCursorCGPoint())
             return Unmanaged.passUnretained(event)
 
         case .otherMouseDown:
@@ -468,6 +482,10 @@ final class SoftKvmController: ObservableObject {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let loc = event.location
             lastLocalCursorPoint = loc
+            if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
+                // 每次鼠标移动前对照 `.hidSystemState` 硬件修饰标志清洗，避免丢失 `flagsChanged` 导致门户光环残留
+                reconcileHardwareModifierState(cursor: loc)
+            }
             if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
                 // 同步更新 120/160Hz 光标门户光环位置
                 overlay.updateCursorPosition(cgPoint: loc)
@@ -503,6 +521,7 @@ final class SoftKvmController: ObservableObject {
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            reconcileHardwareModifierState(cursor: capturedAnchorCenter)
             let dx = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
             let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
             if let coalesced = mouseCoalescer.push(dx: dx, dy: dy, atMs: nowMsDouble) {
@@ -572,18 +591,40 @@ final class SoftKvmController: ObservableObject {
                 }
             }
 
+            let wasRemoteArmedBefore = stateMachine.isEffectiveCrossingArmedOnRemote
             syncTriggerHeldState(cursor: capturedAnchorCenter)
-            if triggerConfig.preset == .custom && triggerConfig.customKeyCode == keyCode {
-                return nil
-            }
+            suppressAndReleaseLeakedTriggerKeysIfArmed(wasArmedBefore: wasRemoteArmedBefore, nowMs: nowMs)
 
-            if let hidUsage = HidKeyMap.hidUsage(for: keyCode) {
-                flushPendingMouseDeltaAndTransmit(
-                    additional: [.key(hidUsage: hidUsage, isDown: isDown, isRepeat: isRepeat)],
-                    nowMs: nowMs
-                )
+            let isCustomTriggerKey = (triggerConfig.preset == .custom && triggerConfig.customKeyCode == keyCode)
+            if isDown {
+                if suppressedTriggerKeyCodes.contains(keyCode) || isCustomTriggerKey {
+                    return nil
+                }
+                if isRepeat && keysPassedToLocalOs.contains(keyCode) && !forwardedRemoteKeyCodes.contains(keyCode) {
+                    return nil
+                }
+                if let hidUsage = HidKeyMap.hidUsage(for: keyCode) {
+                    forwardedRemoteKeyCodes.insert(keyCode)
+                    flushPendingMouseDeltaAndTransmit(
+                        additional: [.key(hidUsage: hidUsage, isDown: true, isRepeat: isRepeat)],
+                        nowMs: nowMs
+                    )
+                }
+                return nil
+            } else {
+                let wasSuppressed = suppressedTriggerKeyCodes.remove(keyCode) != nil
+                let wasPassedToLocal = keysPassedToLocalOs.remove(keyCode) != nil
+                let wasForwardedToPeer = forwardedRemoteKeyCodes.remove(keyCode) != nil
+                if !wasSuppressed && !isCustomTriggerKey && wasForwardedToPeer,
+                   let hidUsage = HidKeyMap.hidUsage(for: keyCode) {
+                    flushPendingMouseDeltaAndTransmit(
+                        additional: [.key(hidUsage: hidUsage, isDown: false, isRepeat: false)],
+                        nowMs: nowMs
+                    )
+                }
+                // 本机按下未被消费的键，在跨屏后抬起时必须放行给 macOS 内核，彻底杜绝粘键
+                return wasPassedToLocal ? Unmanaged.passUnretained(event) : nil
             }
-            return nil
 
         case .flagsChanged:
             let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
@@ -594,15 +635,37 @@ final class SoftKvmController: ObservableObject {
             } else {
                 localHeldKeyCodes.remove(keyCode)
             }
-            syncTriggerHeldState(cursor: capturedAnchorCenter)
 
-            if let hidUsage = HidKeyMap.hidUsage(for: keyCode) {
-                flushPendingMouseDeltaAndTransmit(
-                    additional: [.key(hidUsage: hidUsage, isDown: isDown, isRepeat: false)],
-                    nowMs: nowMs
-                )
+            let wasRemoteArmedBefore = stateMachine.isEffectiveCrossingArmedOnRemote
+            syncTriggerHeldState(cursor: capturedAnchorCenter)
+            suppressAndReleaseLeakedTriggerKeysIfArmed(wasArmedBefore: wasRemoteArmedBefore, nowMs: nowMs)
+
+            if isDown {
+                if suppressedTriggerKeyCodes.contains(keyCode) {
+                    return nil
+                }
+                if let hidUsage = HidKeyMap.hidUsage(for: keyCode) {
+                    forwardedRemoteKeyCodes.insert(keyCode)
+                    flushPendingMouseDeltaAndTransmit(
+                        additional: [.key(hidUsage: hidUsage, isDown: true, isRepeat: false)],
+                        nowMs: nowMs
+                    )
+                }
+                return nil
+            } else {
+                let wasSuppressed = suppressedTriggerKeyCodes.remove(keyCode) != nil
+                let wasPassedToLocal = keysPassedToLocalOs.remove(keyCode) != nil
+                let wasForwardedToPeer = forwardedRemoteKeyCodes.remove(keyCode) != nil
+                if !wasSuppressed && wasForwardedToPeer,
+                   let hidUsage = HidKeyMap.hidUsage(for: keyCode) {
+                    flushPendingMouseDeltaAndTransmit(
+                        additional: [.key(hidUsage: hidUsage, isDown: false, isRepeat: false)],
+                        nowMs: nowMs
+                    )
+                }
+                // 本机按下未被消费的修饰键，在跨屏后抬起时必须放行给 macOS 内核，彻底杜绝粘键
+                return wasPassedToLocal ? Unmanaged.passUnretained(event) : nil
             }
-            return nil
 
         default:
             return nil
@@ -673,6 +736,7 @@ final class SoftKvmController: ObservableObject {
     private func injectRemoteEvent(_ event: KvmInputEvent, nowMs: Int64) {
         switch event.kind {
         case .mouseMoveRelative:
+            let prevPos = injectedCursorPos
             let nextPos = clampToActiveLocalDisplays(CGPoint(
                 x: injectedCursorPos.x + CGFloat(event.valX),
                 y: injectedCursorPos.y + CGFloat(event.valY)
@@ -711,18 +775,19 @@ final class SoftKvmController: ObservableObject {
                 cg.post(tap: .cghidEventTap)
             }
 
-            // 同步更新受控端返回门户光环（当主控端按住解锁键准备返回时）
+            // 同步更新受控端返回门户光环与上一帧位置，支持单帧跨夹心内接缝返回
             if stateMachine.isCrossingArmedOnRemote {
                 overlay.updateCursorPosition(cgPoint: nextPos)
-                let returnEffects = stateMachine.handleControlledCursorAt(
-                    nextPos,
-                    delta: CGVector(dx: Double(event.valX), dy: Double(event.valY)),
-                    context: buildContext(),
-                    nowMs: nowMs
-                )
-                if !returnEffects.isEmpty {
-                    applyEffects(returnEffects)
-                }
+            }
+            let returnEffects = stateMachine.handleControlledCursorAt(
+                nextPos,
+                from: prevPos,
+                delta: CGVector(dx: Double(event.valX), dy: Double(event.valY)),
+                context: buildContext(),
+                nowMs: nowMs
+            )
+            if !returnEffects.isEmpty {
+                applyEffects(returnEffects)
             }
 
         case .mouseButton:
@@ -806,7 +871,8 @@ final class SoftKvmController: ObservableObject {
                 }
                 if let cg = CGEvent(keyboardEventSource: injectedEventSource, virtualKey: keyCode, keyDown: isDown) {
                     cg.type = .flagsChanged
-                    cg.flags = HidKeyMap.synthesizeEventFlags(
+                    cg.flags = HidKeyMap.applyingSynthesizedFlags(
+                        to: cg.flags,
                         heldHidModifiers: heldRemoteHidModifiers,
                         capsLockOn: remoteCapsLockOn,
                         forKeyCode: keyCode
@@ -822,11 +888,20 @@ final class SoftKvmController: ObservableObject {
             }
 
             if let cg = CGEvent(keyboardEventSource: injectedEventSource, virtualKey: keyCode, keyDown: isDown) {
-                cg.flags = HidKeyMap.synthesizeEventFlags(
+                cg.flags = HidKeyMap.applyingSynthesizedFlags(
+                    to: cg.flags,
                     heldHidModifiers: heldRemoteHidModifiers,
                     capsLockOn: remoteCapsLockOn,
                     forKeyCode: keyCode
                 )
+                if isDown,
+                   let chars = HidKeyMap.translatePrintableUnicode(
+                       for: keyCode,
+                       heldHidModifiers: heldRemoteHidModifiers,
+                       capsLockOn: remoteCapsLockOn
+                   ) {
+                    cg.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
+                }
                 if isRepeat {
                     cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
                 }
@@ -870,7 +945,8 @@ final class SoftKvmController: ObservableObject {
                 if isMod {
                     cg.type = .flagsChanged
                 }
-                cg.flags = HidKeyMap.synthesizeEventFlags(
+                cg.flags = HidKeyMap.applyingSynthesizedFlags(
+                    to: cg.flags,
                     heldHidModifiers: heldRemoteHidModifiers,
                     capsLockOn: remoteCapsLockOn,
                     forKeyCode: keyCode
@@ -941,8 +1017,12 @@ final class SoftKvmController: ObservableObject {
     private func captureLocalCursor(anchorCenter: CGPoint) {
         let safeAnchor = clampToActiveLocalDisplays(anchorCenter)
         capturedAnchorCenter = safeAnchor
+        lastLocalCursorPoint = safeAnchor
         mouseCoalescer.reset()
         wheelAccumulator.reset()
+        // 记录跨入瞬间当前按住的触发快捷键成员，防止其释放或连发泄漏给对端
+        suppressedTriggerKeyCodes = currentlyHeldTriggerKeyCodes()
+        forwardedRemoteKeyCodes.removeAll()
 
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
@@ -957,6 +1037,8 @@ final class SoftKvmController: ObservableObject {
     private func restoreLocalCursorSafely(warpTo: CGPoint?) {
         mouseCoalescer.reset()
         wheelAccumulator.reset()
+        suppressedTriggerKeyCodes.removeAll()
+        forwardedRemoteKeyCodes.removeAll()
 
         if let warpTo {
             let clamped = clampToActiveLocalDisplays(warpTo)
@@ -977,11 +1059,11 @@ final class SoftKvmController: ObservableObject {
         restoreLocalCursorSafely(warpTo: nil)
     }
 
-    // MARK: - 活跃会话定时器（仅在 Crossed / Controlled 时运行，Locked 态 0% CPU 占用）
+    // MARK: - 活跃会话定时器（非 Locked 态运行 50ms 心跳与硬件修饰键对账，Locked 态 0% CPU 占用）
 
     private func reconcileActiveSessionTimers() {
         let needsCoalesce = stateMachine.state.isCrossedToPeer
-        let needsHeartbeat = stateMachine.state.isCrossedToPeer || stateMachine.state.isControlledByPeer
+        let needsHeartbeat = (stateMachine.state != .locked)
 
         if needsCoalesce && coalesceTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -1025,9 +1107,15 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleSessionHeartbeatTick() {
-        if stateMachine.state.isCrossedToPeer && IsSecureEventInputEnabled() {
+        if (stateMachine.state.isCrossedToPeer || stateMachine.state == .armedLocal) && IsSecureEventInputEnabled() {
             emergencyReleaseAndReset(reason: "secure_input")
             return
+        }
+        if stateMachine.state == .armedLocal
+            || stateMachine.state == .blockedNoPeerDisplay
+            || stateMachine.state.isCrossedToPeer {
+            let cursor = stateMachine.state.isCrossedToPeer ? capturedAnchorCenter : currentCursorCGPoint()
+            reconcileHardwareModifierState(cursor: cursor)
         }
         let effects = stateMachine.tick(nowMs: currentUptimeMs(), context: buildContext())
         if !effects.isEmpty {
@@ -1036,6 +1124,88 @@ final class SoftKvmController: ObservableObject {
     }
 
     // MARK: - 内部工具方法
+
+    private func currentlyHeldTriggerKeyCodes() -> Set<UInt16> {
+        let memberCodes = triggerConfig.triggerMemberKeyCodes()
+        var held = localHeldKeyCodes.intersection(memberCodes)
+        for code in memberCodes {
+            if HidKeyMap.modifierIsPressed(for: code, flags: localModifierFlags) == true {
+                held.insert(code)
+            }
+        }
+        return held
+    }
+
+    /// 当在 `CrossedToPeer` 中新完成返回触发组合（如先按 `Control` 后按 `Option`）时：
+    /// 立刻对已提前转发给对端的部分修饰键补发合成 `keyUp`，并将所有触发键加入抑制集，确保对端零粘键。
+    private func suppressAndReleaseLeakedTriggerKeysIfArmed(wasArmedBefore: Bool, nowMs: Int64) {
+        guard !wasArmedBefore, stateMachine.isEffectiveCrossingArmedOnRemote else { return }
+        let activeTrigger = currentlyHeldTriggerKeyCodes()
+        let leaked = activeTrigger.intersection(forwardedRemoteKeyCodes)
+        if !leaked.isEmpty {
+            var syntheticUps: [KvmInputEvent] = []
+            for code in leaked.sorted() {
+                forwardedRemoteKeyCodes.remove(code)
+                if let hidUsage = HidKeyMap.hidUsage(for: code) {
+                    syntheticUps.append(.key(hidUsage: hidUsage, isDown: false, isRepeat: false))
+                }
+            }
+            if !syntheticUps.isEmpty {
+                flushPendingMouseDeltaAndTransmit(additional: syntheticUps, nowMs: nowMs)
+            }
+        }
+        suppressedTriggerKeyCodes.formUnion(activeTrigger)
+    }
+
+    /// 对照 `CGEventSource.flagsState(.hidSystemState)` 硬件实时修饰键状态清洗本地残留状态，
+    /// 彻底解决系统窗口/菜单/权限弹窗吞掉 `flagsChanged` 导致门户光环常亮或粘连问题。
+    private func reconcileHardwareModifierState(cursor: CGPoint) {
+        let hwFlags = CGEventSource.flagsState(.hidSystemState)
+        let prevFlags = localModifierFlags
+        let prevHeld = localHeldKeyCodes
+
+        localModifierFlags = HidKeyMap.reconcileModifierFlags(
+            currentFlags: localModifierFlags,
+            hardwareFlags: hwFlags,
+            heldKeyCodes: &localHeldKeyCodes
+        )
+
+        if triggerConfig.preset == .custom,
+           let customKey = triggerConfig.customKeyCode,
+           localHeldKeyCodes.contains(customKey),
+           !CGEventSource.keyState(.hidSystemState, key: customKey) {
+            localHeldKeyCodes.remove(customKey)
+        }
+        if localHeldKeyCodes.contains(UInt16(kVK_RightOption)),
+           !CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_RightOption)) {
+            localHeldKeyCodes.remove(UInt16(kVK_RightOption))
+        }
+
+        let releasedCodes = prevHeld.subtracting(localHeldKeyCodes)
+        if !releasedCodes.isEmpty {
+            keysPassedToLocalOs.subtract(releasedCodes)
+            suppressedTriggerKeyCodes.subtract(releasedCodes)
+            if stateMachine.state.isCrossedToPeer {
+                let staleForwarded = releasedCodes.intersection(forwardedRemoteKeyCodes)
+                if !staleForwarded.isEmpty {
+                    var syntheticUps: [KvmInputEvent] = []
+                    for code in staleForwarded.sorted() {
+                        forwardedRemoteKeyCodes.remove(code)
+                        if let hidUsage = HidKeyMap.hidUsage(for: code) {
+                            syntheticUps.append(.key(hidUsage: hidUsage, isDown: false, isRepeat: false))
+                        }
+                    }
+                    if !syntheticUps.isEmpty {
+                        flushPendingMouseDeltaAndTransmit(additional: syntheticUps, nowMs: currentUptimeMs())
+                    }
+                }
+            }
+        }
+
+        if localModifierFlags != prevFlags || localHeldKeyCodes != prevHeld {
+            syncTriggerHeldState(cursor: cursor)
+        }
+    }
 
     private func syncTriggerHeldState(cursor: CGPoint) {
         let held = triggerConfig.isTriggered(
@@ -1085,7 +1255,8 @@ final class SoftKvmController: ObservableObject {
             localHostId: Config.hostId,
             smartMonitorPortLeases: leases,
             localActiveDisplayKeys: localActiveKeys,
-            peerTopology: peerTopo
+            peerTopology: peerTopo,
+            localTopology: localTopo
         )
         let peerName = peerTopo?.hostName ?? peerLink.pairedPeer?.peerHostName ?? "对端设备"
 

@@ -33,6 +33,8 @@ private func kvmExpectNear(_ actual: Double, _ expected: Double, tolerance: Doub
 private func makeDisplay(
     key: String,
     name: String,
+    pnpId: String = "XMI2701",
+    serialNumber: UInt32 = 12345,
     boundsX: Double = 0,
     boundsY: Double = 0,
     boundsW: Double,
@@ -45,8 +47,8 @@ private func makeDisplay(
     PeerDisplayDescriptor(
         displayKey: key,
         name: name,
-        pnpId: "XMI2701",
-        serialNumber: 12345,
+        pnpId: pnpId,
+        serialNumber: serialNumber,
         boundsX: boundsX,
         boundsY: boundsY,
         boundsW: boundsW,
@@ -309,7 +311,12 @@ func runSoftKvmTests() {
             if case .sendCrossEnter(let p) = e { sentEnter = p }
             if case .captureLocalInput(let center) = e { capturedAnchor = center }
         }
-        try kvmExpect(capturedAnchor != nil, "should capture local input")
+        // Verify exit anchor stays 1pt inside Mac right edge at y=720 (NEVER jumps to center 1280,720!)
+        guard let anchor = capturedAnchor else {
+            throw SoftKvmTestError(description: "should capture local input")
+        }
+        try kvmExpectNear(Double(anchor.x), 2559.0, tolerance: 0.1, "exit anchor X must stay 1pt inside right edge")
+        try kvmExpectNear(Double(anchor.y), 720.0, tolerance: 0.5, "exit anchor Y must match exit height")
         guard let enter = sentEnter else {
             throw SoftKvmTestError(description: "expected sendCrossEnter effect")
         }
@@ -412,24 +419,33 @@ func runSoftKvmTests() {
         try kvmExpect(moveEffects.isEmpty)
         try kvmExpectEqual(sm.state, .blockedNoPeerDisplay)
 
-        // PortHostSync helper: all smart monitors leased to Mac and peer has no non-smart displays
-        let winSmartOnlyDisp = makeDisplay(key: "win-smart", name: "Redmi", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336, isActive: true, isSmartMonitor: true)
-        let winSmartTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winSmartOnlyDisp])
+        // Inactive shared monitor with identical non-empty pnpId & non-zero serialNumber -> blocked
+        let macSharedDisp = makeDisplay(
+            key: "mac-shared", name: "Redmi Shared", pnpId: "XMI27B3", serialNumber: 987654,
+            boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336, isActive: true, isSmartMonitor: true
+        )
+        let winInactiveShared = makeDisplay(
+            key: "win-shared", name: "Redmi Shared", pnpId: "XMI27B3", serialNumber: 987654,
+            boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336, isActive: false, isSmartMonitor: true
+        )
+        let macSharedTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macSharedDisp])
+        let winInactiveSharedTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [winInactiveShared])
         let macOnlyLeases = [[PortHostLease(port: 29, os: .mac, hostId: "AABBCCDD", uptimeSec: 100)]]
-        let gateEval = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
+        let blockedEval = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
             localHostId: "AABBCCDD",
             smartMonitorPortLeases: macOnlyLeases,
-            localActiveDisplayKeys: ["mac-1"],
-            peerTopology: winSmartTopo
+            localActiveDisplayKeys: ["mac-shared"],
+            peerTopology: winInactiveSharedTopo,
+            localTopology: macSharedTopo
         )
-        try kvmExpectEqual(gateEval.allSharedOnLocal, true)
-        try kvmExpectEqual(gateEval.peerIndependentActiveCount, 0)
+        try kvmExpectEqual(blockedEval.allSharedOnLocal, true)
+        try kvmExpectEqual(blockedEval.peerIndependentActiveCount, 0)
         try kvmExpectEqual(
             SoftKvmTopologyGate.evaluate(
                 isPeerConnected: true,
-                peerTopology: winSmartTopo,
-                portHostAllSharedDisplaysOnLocal: gateEval.allSharedOnLocal,
-                peerIndependentActiveDisplayCount: gateEval.peerIndependentActiveCount
+                peerTopology: winInactiveSharedTopo,
+                portHostAllSharedDisplaysOnLocal: blockedEval.allSharedOnLocal,
+                peerIndependentActiveDisplayCount: blockedEval.peerIndependentActiveCount
             ),
             .noPeerActiveDisplay
         )
@@ -641,6 +657,316 @@ func runSoftKvmTests() {
         try kvmExpectEqual(sentEnter?.targetDisplayKey, "win-laptop")
         try kvmExpectNear(sentEnter?.entryX ?? 0, -960.0, tolerance: 2.0, "centered X on win-laptop")
         try kvmExpectNear(sentEnter?.entryY ?? 0, 2.0, tolerance: 0.5, "2pt inside top edge of win-laptop")
+    }
+
+    // 11. Fix 1: Dual independent Smart Monitor (XMI27B3, serialNumber: 0) must NOT falsely block crossing
+    test("Fix 1: 双独立智能屏 XMI27B3（Mac 内置+竖屏 XMI27B3 <-> Windows 横屏 XMI27B3, serial=0）正常武装并跨屏") {
+        let macBuiltin = makeDisplay(
+            key: "mac-builtin", name: "Built-in", pnpId: "APP0001", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, widthMm: 302, heightMm: 196, isActive: true, isSmartMonitor: false
+        )
+        let macSmartVert = makeDisplay(
+            key: "mac-xmi-vert", name: "XMI27B3", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: -600, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597, isActive: true, isSmartMonitor: true
+        )
+        let winSmartHoriz = makeDisplay(
+            key: "win-xmi-horiz", name: "XMI27B3", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336, isActive: true, isSmartMonitor: true
+        )
+        let macTopo = PeerHostTopology(hostId: "MAC-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2, displays: [macBuiltin, macSmartVert])
+        let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Windows PC", os: "windows", activeDisplayCount: 1, displays: [winSmartHoriz])
+
+        // 即使 Mac 侧智能屏租约仅含 Mac 条目，Windows 侧仍有独立活跃的 XMI27B3，绝不能误判为“无活跃屏”
+        let macOnlyLeases = [[PortHostLease(port: 29, os: .mac, hostId: "MAC-1", uptimeSec: 120)]]
+        let gateEval = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
+            localHostId: "MAC-1",
+            smartMonitorPortLeases: macOnlyLeases,
+            localActiveDisplayKeys: ["mac-builtin", "mac-xmi-vert"],
+            peerTopology: winTopo,
+            localTopology: macTopo
+        )
+        try kvmExpectEqual(gateEval.allSharedOnLocal, false, "second independent XMI27B3 on Windows must not be marked owned by local")
+        try kvmExpectEqual(gateEval.peerIndependentActiveCount, 1, "peer has 1 active XMI27B3")
+        try kvmExpectEqual(
+            SoftKvmTopologyGate.evaluate(
+                isPeerConnected: true,
+                peerTopology: winTopo,
+                portHostAllSharedDisplaysOnLocal: gateEval.allSharedOnLocal,
+                peerIndependentActiveDisplayCount: gateEval.peerIndependentActiveCount
+            ),
+            nil
+        )
+
+        let unified = UnifiedWorkspaceLayout(
+            updatedAtMs: 6000,
+            updatedByHostId: "MAC-1",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-xmi-vert", name: "XMI27B3", isBuiltin: false, isPrimary: false, rotationDegrees: 90, widthMm: 336, heightMm: 597, logicalW: 1440, logicalH: 2560, xMm: -336, yMm: -130.5),
+                UnifiedDisplayPlacement(hostId: "WIN-1", hostOs: "windows", hostName: "Windows PC", displayKey: "win-xmi-horiz", name: "XMI27B3", isBuiltin: false, isPrimary: true, rotationDegrees: 0, widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 0, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin", name: "Built-in", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 302, heightMm: 196, logicalW: 1512, logicalH: 982, xMm: 597, yMm: 140),
+            ]
+        )
+        let ctx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "MAC-1",
+            peerHostName: "Windows PC",
+            localTopology: macTopo,
+            peerTopology: winTopo,
+            unifiedLayout: unified,
+            portHostAllSharedDisplaysOnLocal: gateEval.allSharedOnLocal,
+            peerIndependentActiveDisplayCount: gateEval.peerIndependentActiveCount
+        )
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -10, y: 680), context: ctx, nowMs: 100)
+        try kvmExpectEqual(sm.state, .armedLocal, "dual XMI27B3 setup must enter armedLocal")
+        let effects = sm.handleLocalCursorMove(to: CGPoint(x: 15, y: 680), delta: CGVector(dx: 25, dy: 0), context: ctx, nowMs: 110)
+        try kvmExpect(sm.state.isCrossedToPeer, "dual XMI27B3 setup must cross cleanly")
+        try kvmExpect(effects.contains {
+            if case .sendCrossEnter(let enter) = $0 { return enter.targetDisplayKey == "win-xmi-horiz" }
+            return false
+        })
+    }
+
+    // 12. Fix 2 & Fix 5: Sandwich multi-display internal seam segment crossing (-12 -> +18) & exit-edge resting anchor
+    test("Fix 2 & Fix 5: 夹心多屏单帧跨内接缝线段穿越（-12 -> +18）与精确退出点锚定（不跳回屏幕中心）") {
+        // 物理排列：[Mac 竖屏 (-1440..0)] | [Windows (0..2560)] | [Mac 内置 (0..1512)]
+        // macOS 系统空间自动闭合夹心缝隙，因此 Mac 竖屏与 Mac 内置在 x=0 处无系统阻挡墙
+        let macVert = makeDisplay(
+            key: "mac-vert", name: "Mac Vertical", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: 0, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597, isSmartMonitor: true
+        )
+        let macBuiltin = makeDisplay(
+            key: "mac-builtin", name: "Built-in", pnpId: "APP0001", serialNumber: 0,
+            boundsX: 0, boundsY: 800, boundsW: 1512, boundsH: 982, widthMm: 302, heightMm: 196
+        )
+        let winCenter = makeDisplay(
+            key: "win-center", name: "Win Horizontal", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336, isSmartMonitor: true
+        )
+        let macTopo = PeerHostTopology(hostId: "MAC-1", hostName: "Mac", os: "macos", activeDisplayCount: 2, displays: [macVert, macBuiltin])
+        let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winCenter])
+
+        // 物理坐标：Mac Vertical x=[-336..0], y=[0..597]; Win Center x=[0..597], y=[130.5..466.5]; Mac Builtin x=[597..899], y=[270.5..466.5]
+        let unified = UnifiedWorkspaceLayout(
+            updatedAtMs: 7000,
+            updatedByHostId: "MAC-1",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-vert", name: "Mac Vertical", isBuiltin: false, isPrimary: false, rotationDegrees: 90, widthMm: 336, heightMm: 597, logicalW: 1440, logicalH: 2560, xMm: -336, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "WIN-1", hostOs: "windows", hostName: "Win", displayKey: "win-center", name: "Win Horizontal", isBuiltin: false, isPrimary: true, rotationDegrees: 0, widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 0, yMm: 130.5),
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-builtin", name: "Built-in", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 302, heightMm: 196, logicalW: 1512, logicalH: 982, xMm: 597, yMm: 270.5),
+            ]
+        )
+        let macCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, localHostId: "MAC-1", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified
+        )
+
+        var sm = SoftKvmStateMachine()
+        // 按住触发键时指针停在 Mac Vertical 内侧 (-12, 1270)
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -12, y: 1270), context: macCtx, nowMs: 100)
+        try kvmExpectEqual(sm.state, .armedLocal)
+
+        // 单帧高速越过内部无缝边界 x=0：(-12, 1270) -> (+18, 1295), delta=(+30, +25)
+        // t = (0 - (-12)) / (18 - (-12)) = 12/30 = 0.4 => crossY = 1270 + 0.4 * 25 = 1280.0（精确对应 Win 垂直中点 y=720!）
+        let crossEffects = sm.handleLocalCursorMove(
+            to: CGPoint(x: 18, y: 1295),
+            delta: CGVector(dx: 30, dy: 25),
+            context: macCtx,
+            nowMs: 116
+        )
+        try kvmExpect(sm.state.isCrossedToPeer, "single-frame internal seam jump -12 -> +18 must cross")
+        var sentEnter: KvmCrossEnterPayload?
+        var anchorPoint: CGPoint?
+        for e in crossEffects {
+            if case .sendCrossEnter(let p) = e { sentEnter = p }
+            if case .captureLocalInput(let pt) = e { anchorPoint = pt }
+        }
+        try kvmExpectEqual(sentEnter?.targetDisplayKey, "win-center")
+        try kvmExpectNear(sentEnter?.entryX ?? -1, 2.0, tolerance: 0.1, "entryX 2pt inside Win left edge")
+        try kvmExpectNear(sentEnter?.entryY ?? -1, 720.0, tolerance: 1.5, "linearly interpolated crossY=1280 maps to Win vertical center y=720")
+
+        // Fix 5: 本机锚定停放点必须是 (-1.0, 1280.0)，1pt 位于 Mac Vertical 内侧，绝不跳到中心 (-720, 1280) 或越界到 Mac Builtin (+18)
+        guard let anchor = anchorPoint else {
+            throw SoftKvmTestError(description: "expected captureLocalInput anchor")
+        }
+        try kvmExpectNear(Double(anchor.x), -1.0, tolerance: 0.1, "exit anchor must stay 1pt inside Mac Vertical, not jump to Built-in or center")
+        try kvmExpectNear(Double(anchor.y), 1280.0, tolerance: 0.5, "exit anchor Y must match interpolated crossY")
+
+        // 同样验证受控态（ControlledByPeer）单帧越过夹心内接缝 (-12 -> +18) 也能精准返回
+        var controlledSM = SoftKvmStateMachine()
+        let incoming = KvmCrossEnterPayload(sessionId: 88, fromHostId: "WIN-1", targetDisplayKey: "mac-vert", entryX: -20, entryY: 1270, swapCmdCtrl: true, tsMs: 200)
+        _ = controlledSM.handleIncomingCrossEnter(incoming, context: macCtx, nowMs: 200)
+        _ = controlledSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 88, flags: [.crossingArmedOnRemote], events: []),
+            context: macCtx,
+            nowMs: 210
+        )
+        _ = controlledSM.handleControlledCursorAt(CGPoint(x: -12, y: 1270), delta: CGVector(dx: 8, dy: 0), context: macCtx, nowMs: 215)
+        try kvmExpectEqual(controlledSM.state, .controlledByPeer(sessionId: 88))
+        let returnEffects = controlledSM.handleControlledCursorAt(CGPoint(x: 18, y: 1295), delta: CGVector(dx: 30, dy: 25), context: macCtx, nowMs: 220)
+        try kvmExpectEqual(controlledSM.state, .locked, "controlled single-frame internal seam jump must return cleanly")
+        try kvmExpect(returnEffects.contains {
+            if case .sendCrossLeave(let leave) = $0 {
+                return leave.returnDisplayKey == "win-center" && abs(leave.returnY - 720.0) <= 1.5
+            }
+            return false
+        })
+    }
+
+    // 13. Fix 3: Edge-Latch (requireTriggerReleaseAfterCross & requireTriggerReleaseAfterReturn) + Hardware Modifier Reconciliation
+    test("Fix 3: 跨屏与返回触发键沿锁存（Edge-Latch）及 .hidSystemState 硬件修饰键残留清洗") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo)
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: ctx, nowMs: 100)
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 110)
+        guard case .crossedToPeer(let sid) = sm.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+
+        // 刚跨入时仍按住触发键 -> requireTriggerReleaseAfterCross == true -> 绝不向对端亮起返回门户！
+        try kvmExpectEqual(sm.requireTriggerReleaseAfterCross, true)
+        try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, false)
+        let moveBatchWhileStillHolding = sm.buildOutgoingBatch(events: [.mouseMove(dx: 10, dy: 0)], swapCmdCtrl: true, nowMs: 120)
+        try kvmExpectEqual(moveBatchWhileStillHolding?.flags.contains(.crossingArmedOnRemote), false, "must stay unarmed until trigger released once")
+        let keepaliveStillHolding = sm.tick(nowMs: 300, context: ctx)
+        if case .sendInputBatch(let kaBatch) = keepaliveStillHolding.first {
+            try kvmExpectEqual(kaBatch.flags.contains(.crossingArmedOnRemote), false, "keepalive must keep crossingArmedOnRemote=false before first release")
+        } else {
+            throw SoftKvmTestError(description: "expected keepalive batch")
+        }
+
+        // 松开触发键一次 -> 解除跨入锁存
+        _ = sm.setTriggerHeld(false, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 350)
+        try kvmExpectEqual(sm.requireTriggerReleaseAfterCross, false)
+        try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, false)
+
+        // 再次按下触发键 -> 立刻点亮对端返回门户！
+        let rearmEffects = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 400)
+        try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, true)
+        guard case .sendInputBatch(let rearmBatch) = rearmEffects.first else {
+            throw SoftKvmTestError(description: "expected immediate batch on re-arm")
+        }
+        try kvmExpect(rearmBatch.flags.contains(.crossingArmedOnRemote), "subsequent press after release must arm remote return")
+
+        // 返回本机时用户仍按住触发键 -> 进入 .locked 且 requireTriggerReleaseAfterReturn == true，绝不立刻重新进入 .armedLocal！
+        let leave = KvmCrossLeavePayload(sessionId: sid, returnDisplayKey: "mac-1", returnX: 2558, returnY: 720, reason: "edge_return")
+        let backEffects = sm.handleIncomingCrossLeave(leave, context: ctx, nowMs: 450)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.requireTriggerReleaseAfterReturn, true)
+        try kvmExpect(backEffects.contains(.updateOverlay(.hidden)))
+
+        // 未松手前再次收到 triggerHeld=true 必须保持 .locked（防落地反弹）
+        let bounceEffects = sm.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: ctx, nowMs: 460)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpect(bounceEffects.isEmpty, "holding trigger after return must not re-arm before release")
+
+        // 松手一次 -> 解除返回锁存；再次按下 -> 正常进入 .armedLocal
+        _ = sm.setTriggerHeld(false, cursor: CGPoint(x: 2558, y: 720), context: ctx, nowMs: 500)
+        try kvmExpectEqual(sm.requireTriggerReleaseAfterReturn, false)
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: ctx, nowMs: 550)
+        try kvmExpectEqual(sm.state, .armedLocal)
+
+        // 验证 .hidSystemState 硬件修饰键对账清洗残留修饰位与键码
+        var staleKeys: Set<UInt16> = [UInt16(kVK_Control), UInt16(kVK_Option), UInt16(kVK_RightOption), UInt16(kVK_ANSI_A)]
+        let reconciled = HidKeyMap.reconcileModifierFlags(
+            currentFlags: [.maskControl, .maskAlternate],
+            hardwareFlags: [],
+            heldKeyCodes: &staleKeys
+        )
+        try kvmExpect(!reconciled.contains(.maskControl), "stale Control flag must be cleared")
+        try kvmExpect(!reconciled.contains(.maskAlternate), "stale Option flag must be cleared")
+        try kvmExpect(!staleKeys.contains(UInt16(kVK_Control)))
+        try kvmExpect(!staleKeys.contains(UInt16(kVK_Option)))
+        try kvmExpect(!staleKeys.contains(UInt16(kVK_RightOption)))
+        try kvmExpect(staleKeys.contains(UInt16(kVK_ANSI_A)), "non-modifier keys remain untouched by modifier flag reconciliation")
+
+        // 验证 triggerMemberKeyCodes 包含触发组合的全部左右修饰键
+        let ctrlOptMembers = HoldToCrossTriggerConfig.default.triggerMemberKeyCodes()
+        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_Control)))
+        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_RightControl)))
+        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_Option)))
+        try kvmExpect(ctrlOptMembers.contains(UInt16(kVK_RightOption)))
+    }
+
+    // 14. Fix 4: Accurate macOS keyboard injection (preserve non-mod CGEventFlags + UCKeyTranslate Shift+A / Shift+1)
+    test("Fix 4: 键盘注入保留内部 CGEventFlags 并通过 UCKeyTranslate 精确翻译 Shift+A / Shift+1") {
+        // 1) 保留 CGEvent 自身内部非修饰标志位（0x20000000 与 0x100），仅替换修饰位
+        let baseFlags = CGEventFlags(rawValue: 0x2000_0100 | CGEventFlags.maskCommand.rawValue)
+        let merged = HidKeyMap.applyingSynthesizedFlags(
+            to: baseFlags,
+            heldHidModifiers: [HidKeyMap.Usage.leftShift],
+            capsLockOn: false,
+            forKeyCode: CGKeyCode(kVK_ANSI_A)
+        )
+        try kvmExpect((merged.rawValue & 0x2000_0100) == 0x2000_0100, "internal non-modifier CGEventFlags bits must be preserved")
+        try kvmExpect(merged.contains(.maskShift), "Shift bit must be applied")
+        try kvmExpect(!merged.contains(.maskCommand), "stale Command bit must be cleared")
+
+        // 2) Shift + A -> "A"
+        let shiftA = HidKeyMap.translatePrintableUnicode(
+            for: CGKeyCode(kVK_ANSI_A),
+            heldHidModifiers: [HidKeyMap.Usage.leftShift],
+            capsLockOn: false
+        )
+        try kvmExpectEqual(shiftA.map { String(utf16CodeUnits: $0, count: $0.count) }, "A")
+
+        // 3) Shift + 1 -> "!"
+        let shift1 = HidKeyMap.translatePrintableUnicode(
+            for: CGKeyCode(kVK_ANSI_1),
+            heldHidModifiers: [HidKeyMap.Usage.leftShift],
+            capsLockOn: false
+        )
+        try kvmExpectEqual(shift1.map { String(utf16CodeUnits: $0, count: $0.count) }, "!")
+
+        // 4) CapsLock + A -> "A"
+        let capsA = HidKeyMap.translatePrintableUnicode(
+            for: CGKeyCode(kVK_ANSI_A),
+            heldHidModifiers: [],
+            capsLockOn: true
+        )
+        try kvmExpectEqual(capsA.map { String(utf16CodeUnits: $0, count: $0.count) }, "A")
+
+        // 5) 普通无修饰按键返回 nil，不干扰 macOS 原生拼音输入法
+        let plainA = HidKeyMap.translatePrintableUnicode(
+            for: CGKeyCode(kVK_ANSI_A),
+            heldHidModifiers: [],
+            capsLockOn: false
+        )
+        try kvmExpectEqual(plainA, nil)
+
+        // 6) Command / Control 快捷键组合返回 nil，保证 ⌘⇧A / ⌃⇧C 快捷键正常触发
+        let cmdShiftA = HidKeyMap.translatePrintableUnicode(
+            for: CGKeyCode(kVK_ANSI_A),
+            heldHidModifiers: [HidKeyMap.Usage.leftGui, HidKeyMap.Usage.leftShift],
+            capsLockOn: false
+        )
+        try kvmExpectEqual(cmdShiftA, nil)
+        let ctrlShiftA = HidKeyMap.translatePrintableUnicode(
+            for: CGKeyCode(kVK_ANSI_A),
+            heldHidModifiers: [HidKeyMap.Usage.leftControl, HidKeyMap.Usage.leftShift],
+            capsLockOn: false
+        )
+        try kvmExpectEqual(ctrlShiftA, nil)
+
+        // 7) 非可打印导航/控制键返回 nil，保证 Shift+Tab / Shift+Arrow / Option+Backspace 行为正常
+        try kvmExpectEqual(
+            HidKeyMap.translatePrintableUnicode(for: CGKeyCode(kVK_Tab), heldHidModifiers: [HidKeyMap.Usage.leftShift], capsLockOn: false),
+            nil
+        )
+        try kvmExpectEqual(
+            HidKeyMap.translatePrintableUnicode(for: CGKeyCode(kVK_LeftArrow), heldHidModifiers: [HidKeyMap.Usage.leftShift], capsLockOn: false),
+            nil
+        )
+        try kvmExpectEqual(
+            HidKeyMap.translatePrintableUnicode(for: CGKeyCode(kVK_Delete), heldHidModifiers: [HidKeyMap.Usage.leftAlt], capsLockOn: false),
+            nil
+        )
     }
 
     if failed > 0 {
