@@ -71,18 +71,18 @@ namespace PeerProtocol
         DdcRelayRequest = 0x12,
         DdcRelayAck = 0x13,
 
-        // Phase 3 预留：剪贴板与大文件高速传输（Control / Bulk）
-        ClipboardAnnounce = 0x20,
-        ClipboardRequest = 0x21,
-        ClipboardData = 0x22,
-        ClipboardAck = 0x23,
-        FileOffer = 0x24,
-        FileAccept = 0x25,
-        FileReject = 0x26,
-        FileChunk = 0x27,
-        FileComplete = 0x28,
-        FileCancel = 0x29,
-        FileResume = 0x2A,
+        // Phase 3: 剪贴板与无限大小索引式文件/文件夹流式传输（Control / Bulk）
+        ClipboardText = 0x20,
+        ClipboardBlobStart = 0x21,
+        ClipboardBlobChunk = 0x22,
+        ClipboardBlobEnd = 0x23,
+        RemoteFileIndex = 0x24,
+        FilePullRequest = 0x25,
+        FileStreamManifest = 0x26,
+        FileTreeEntry = 0x27,
+        FileChunkData = 0x28,
+        FileStreamEnd = 0x29,
+        FileTransferControl = 0x2A,
 
         // Phase 4 预留：Soft KVM 键鼠与焦点跨屏
         KvmEdgeEnter = 0x30,
