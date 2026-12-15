@@ -135,6 +135,7 @@ public:
     void TickOffHostDisconnect();
 
     // —— Peer Link 双机协同与双向 DDC 中继 ——
+    void StartPeerLink();
     void SetPeerPairingOpen(bool open);
     void SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt);
     void UnpairPeer();
@@ -394,7 +395,6 @@ private:
     void SendBleMute(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, bool showOsd);
 
     // Peer Link 双机协同内部协调
-    void StartPeerLink();
     PeerProtocol::PeerHostTopology BuildLocalPeerTopology() const;
     void SendPeerTopologyIfConnected();
     void SendPeerLayoutIfConnected();

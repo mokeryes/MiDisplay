@@ -964,6 +964,10 @@ void SettingsWindow::Show()
         }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
+        if (m_activePane == Pane::Synergy && BuildSynergySignature() != m_lastSynergySig)
+        {
+            RebuildSynergyPane();
+        }
         ConfigureWindowSize(true);
     }
     else
@@ -971,6 +975,10 @@ void SettingsWindow::Show()
         if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
         {
             RebuildGeneralPane();
+        }
+        if (m_activePane == Pane::Synergy && BuildSynergySignature() != m_lastSynergySig)
+        {
+            RebuildSynergyPane();
         }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
@@ -1128,7 +1136,7 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         }
         RefreshLiveIndicatorsFromSnapshot();
     }
-    else if (IsVisible() && m_activePane == Pane::Synergy && !m_canvasDragging)
+    else if (m_activePane == Pane::Synergy && !m_canvasDragging)
     {
         bool codeFocused = (m_peerCodeInputField && m_peerCodeInputField.FocusState() != FocusState::Unfocused);
         if (!codeFocused)
@@ -6095,7 +6103,9 @@ void SettingsWindow::RebuildSynergyPane()
             m_snapshot.peerPairingCodeActive ? L"关闭配对码" : L"展示 6 位配对码",
             m_palette,
             [this, active = m_snapshot.peerPairingCodeActive] {
-                if (OnCommand) OnCommand(TrayProtocol::Command::PeerOpenPairing, active ? 0 : 1);
+                int nextVal = active ? 0 : 1;
+                if (OnSyncCommand) OnSyncCommand(TrayProtocol::Command::PeerOpenPairing, nextVal);
+                else if (OnCommand) OnCommand(TrayProtocol::Command::PeerOpenPairing, nextVal);
             },
             /*prominent=*/!m_snapshot.peerPairingCodeActive,
             34.0);

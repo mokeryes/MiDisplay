@@ -128,7 +128,6 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
     m_displays = EnumerateSortedDisplays();
     ReloadProfiles();
-    StartPeerLink();
 }
 
 AppState::~AppState()
@@ -5065,6 +5064,10 @@ void AppState::PrepareForShutdown()
 
 void AppState::StartPeerLink()
 {
+    if (m_peerLink)
+    {
+        return;
+    }
     m_peerConfig = Config::LoadPeerLinkConfig();
     bool needSave = false;
     if (!m_peerConfig.HasLocalIdentity())
@@ -5511,6 +5514,8 @@ void AppState::SetPeerPairingOpen(bool open)
     if (!m_peerLink) return;
     if (open) m_peerLink->OpenPairingCode();
     else m_peerLink->ClosePairingCode();
+    m_peerState = m_peerLink->GetStateSnapshot();
+    Notify();
 }
 
 void AppState::SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt)
@@ -5529,6 +5534,11 @@ void AppState::SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt)
     else if (!m_peerState.discoveredHosts.empty())
     {
         m_peerLink->PairWithHost(m_peerState.discoveredHosts.front().hostId, codeStr);
+    }
+    else
+    {
+        m_peerState.lastError = "尚未发现对端主机，请确认双机处于同一局域网或网线直连，且系统防火墙已放行 MiDisplay";
+        Notify();
     }
 }
 

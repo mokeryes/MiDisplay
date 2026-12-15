@@ -125,6 +125,7 @@ namespace
                     transferTimerActive = false;
                 }
             };
+            state->StartPeerLink();
             state->StartClipboardAndFileSync(tray.Window());
             state->StartSoftKvm();
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
