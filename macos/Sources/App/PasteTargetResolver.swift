@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-// MARK: - <1ms 智能粘贴目标解析器（纯 Accessibility AXUIElement，零 AppleScript / Automation 弹窗）
+// MARK: - 智能粘贴目标解析器（多层 AXUIElement 零弹窗优先 + Finder AppleEvent 权威兜底，适配 macOS 13..27 默认隐藏代理图标与空文件夹）
 
 enum PasteTargetKind: Equatable, Sendable {
     case finderWindow
@@ -19,9 +19,31 @@ struct PasteTargetResolution: Equatable, Sendable {
 enum PasteTargetResolver {
     private static let finderBundleId = "com.apple.finder"
 
-    /// 实时检测前台应用并解析最终接收目录（耗时 `< 1ms`）：
-    /// - 前台为访达（`com.apple.finder`）：通过本应用已有的辅助功能权限读取当前聚焦窗口的 `kAXDocumentAttribute`；
-    ///   若为有效本地文件夹路径则返回 `.finderWindow`，否则（桌面聚焦或无打开窗口）返回 `~/Desktop`（`.desktop`）。
+    @MainActor
+    private static var cachedFinderScript: NSAppleScript? = {
+        let source = """
+        tell application "Finder"
+            if (count of Finder windows) > 0 then
+                try
+                    return POSIX path of (target of front Finder window as alias)
+                end try
+            end if
+            try
+                return POSIX path of (insertion location as alias)
+            end try
+        end tell
+        return ""
+        """
+        let script = NSAppleScript(source: source)
+        _ = script?.compileAndReturnError(nil)
+        return script
+    }()
+
+    /// 实时检测前台应用并解析最终接收目录：
+    /// - 前台为访达（`com.apple.finder`）：
+    ///   1) 若桌面本身聚焦（`AXDesktopWindow`），直接返回 `~/Desktop`（`.desktop`）；
+    ///   2) 优先通过无障碍 `AXUIElement` 多属性（`AXDocument` / `AXURL` / `AXProxy` / 非侧边栏内容区文件项父目录）在 `< 1ms` 解析；
+    ///   3) 当遇到 macOS 默认关闭标题栏代理图标 + 关闭路径栏 + 纯空文件夹时，自动兜底读取访达 `target of front Finder window` / `insertion location`；
     /// - 前台为任意其他应用（微信、飞书、Slack、浏览器、IDE 等）：返回用户配置的默认接收目录（默认 `~/Downloads/MiDisplay`，自动建目录）。
     @MainActor
     static func resolve(defaultDirectory: URL) -> PasteTargetResolution {
@@ -29,20 +51,25 @@ enum PasteTargetResolver {
         let bundleId = frontApp?.bundleIdentifier
 
         if bundleId == finderBundleId, let pid = frontApp?.processIdentifier {
-            if let finderFolder = activeFinderFolderURL(pid: pid) {
+            let desktopURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Desktop", isDirectory: true)
+                .standardizedFileURL
+
+            switch resolveActiveFinderTarget(pid: pid, desktopURL: desktopURL) {
+            case .finderFolder(let folderURL):
+                let kind: PasteTargetKind = (folderURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
                 return PasteTargetResolution(
-                    directoryURL: finderFolder,
-                    kind: .finderWindow,
+                    directoryURL: folderURL,
+                    kind: kind,
+                    frontmostBundleId: bundleId
+                )
+            case .desktopFocused:
+                return PasteTargetResolution(
+                    directoryURL: desktopURL,
+                    kind: .desktop,
                     frontmostBundleId: bundleId
                 )
             }
-            let desktopURL = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Desktop", isDirectory: true)
-            return PasteTargetResolution(
-                directoryURL: desktopURL,
-                kind: .desktop,
-                frontmostBundleId: bundleId
-            )
         }
 
         let targetDir = defaultDirectory.standardizedFileURL
@@ -54,55 +81,280 @@ enum PasteTargetResolver {
         )
     }
 
-    /// 仅借助 `ApplicationServices` 的 `AXUIElement` 读取 Finder 当前聚焦标准窗口的 `kAXDocumentAttribute`。
-    /// 绝不调用 `NSAppleScript` / `ScriptingBridge` / `osascript`，零新增 Automation TCC 弹窗。
-    private static func activeFinderFolderURL(pid: pid_t) -> URL? {
-        guard AXIsProcessTrusted() else { return nil }
+    private enum FinderTargetOutcome {
+        case finderFolder(URL)
+        case desktopFocused
+    }
 
-        let appElement = AXUIElementCreateApplication(pid)
-        var focusedWindowRef: CFTypeRef?
-        let winStatus = AXUIElementCopyAttributeValue(
-            appElement,
+    @MainActor
+    private static func resolveActiveFinderTarget(pid: pid_t, desktopURL: URL) -> FinderTargetOutcome {
+        if AXIsProcessTrusted() {
+            let appElement = AXUIElementCreateApplication(pid)
+
+            // 1. 若当前聚焦窗口明确是桌面（即使后台还开着访达窗口），直接落桌面
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+               let focusedObj = focusedRef,
+               CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
+                let focusedWin = focusedObj as! AXUIElement
+                if stringAttribute(kAXSubroleAttribute as CFString, of: focusedWin) == "AXDesktopWindow" {
+                    return .desktopFocused
+                }
+            }
+
+            // 2. 收集候选标准访达窗口（跳过 macOS 27 Liquid Glass 非激活附属层与桌面层）
+            let windows = candidateFinderWindows(appElement: appElement)
+            for win in windows {
+                if let dir = extractFolderURLFromFinderWindowAX(win) {
+                    return .finderFolder(dir)
+                }
+            }
+        }
+
+        // 3. 权威兜底：针对默认隐藏标题栏代理图标 + 隐藏路径栏的空文件夹，通过预编译 AppleScript 获取当前访达标签页路径
+        if let appleScriptFolder = queryFinderFolderViaAppleScript() {
+            return .finderFolder(appleScriptFolder)
+        }
+
+        return .desktopFocused
+    }
+
+    private static func candidateFinderWindows(appElement: AXUIElement) -> [AXUIElement] {
+        var result: [AXUIElement] = []
+        let singleAttrs: [CFString] = [
             kAXFocusedWindowAttribute as CFString,
-            &focusedWindowRef
-        )
-        guard winStatus == .success, let windowObj = focusedWindowRef else {
-            return nil
+            kAXMainWindowAttribute as CFString,
+        ]
+        for attr in singleAttrs {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, attr, &ref) == .success,
+               let obj = ref,
+               CFGetTypeID(obj) == AXUIElementGetTypeID() {
+                let el = obj as! AXUIElement
+                if isStandardFinderFolderWindow(el) {
+                    result.append(el)
+                }
+            }
         }
-        guard CFGetTypeID(windowObj) == AXUIElementGetTypeID() else {
-            return nil
-        }
-        let windowElement = windowObj as! AXUIElement
 
-        // 确认是标准访达窗口（排除桌面底层窗口等无路径视图）
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(windowElement, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String,
+        var listRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef) == .success,
+           let arr = listRef as? [AXUIElement] {
+            for el in arr where isStandardFinderFolderWindow(el) {
+                if !result.contains(where: { CFEqual($0, el) }) {
+                    result.append(el)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func isStandardFinderFolderWindow(_ windowElement: AXUIElement) -> Bool {
+        if let role = stringAttribute(kAXRoleAttribute as CFString, of: windowElement),
            role != (kAXWindowRole as String) {
+            return false
+        }
+        if let subrole = stringAttribute(kAXSubroleAttribute as CFString, of: windowElement) {
+            if subrole == "AXDesktopWindow" || subrole == (kAXDialogSubrole as String) || subrole == (kAXSystemDialogSubrole as String) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func extractFolderURLFromFinderWindowAX(_ windowElement: AXUIElement) -> URL? {
+        // 2a. 窗口级 AXDocument / AXURL / AXProxy
+        if let dir = existingDirectoryURL(fromAXElement: windowElement, attribute: kAXDocumentAttribute as CFString) {
+            return dir
+        }
+        if let dir = existingDirectoryURL(fromAXElement: windowElement, attribute: kAXURLAttribute as CFString) {
+            return dir
+        }
+        var proxyRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(windowElement, kAXProxyAttribute as CFString, &proxyRef) == .success,
+           let proxyObj = proxyRef,
+           CFGetTypeID(proxyObj) == AXUIElementGetTypeID() {
+            let proxyEl = proxyObj as! AXUIElement
+            if let dir = existingDirectoryURL(fromAXElement: proxyEl, attribute: kAXURLAttribute as CFString) {
+                return dir
+            }
+            if let filename = stringAttribute(kAXFilenameAttribute as CFString, of: proxyEl),
+               let dir = validatedExistingDirectory(path: filename) {
+                return dir
+            }
+        }
+
+        // 2b. 有界 BFS 扫描非侧边栏内容区：
+        // - 若开启了路径栏（AXPathControl），直接取末端目录 URL；
+        // - 若当前目录已有任意文件/子目录（如刚导出的日志），内容视图（AXOutline / AXList / AXGroup）子项携带的 AXURL 父目录即当前目录！
+        var queue: [(element: AXUIElement, depth: Int)] = [(windowElement, 0)]
+        var visited = 0
+        let maxVisited = 200
+        let maxDepth = 7
+        var index = 0
+
+        while index < queue.count && visited < maxVisited {
+            let (current, depth) = queue[index]
+            index += 1
+            visited += 1
+
+            let role = stringAttribute(kAXRoleAttribute as CFString, of: current) ?? ""
+            let identifier = (stringAttribute(kAXIdentifierAttribute as CFString, of: current) ?? "").lowercased()
+            let desc = (stringAttribute(kAXDescriptionAttribute as CFString, of: current) ?? "").lowercased()
+
+            // 严格跳过访达左侧边栏（避免把「个人收藏」中的桌面/下载链接误识别为当前目录）
+            if identifier.contains("sidebar") || desc.contains("sidebar") || desc.contains("边栏") {
+                continue
+            }
+
+            if role == "AXPathControl" {
+                if let pathDir = extractDeepestPathBarDirectory(from: current) {
+                    return pathDir
+                }
+                continue
+            }
+
+            if role == (kAXOutlineRole as String) || role == (kAXListRole as String) || role == "AXBrowser" {
+                if let parentDir = inferParentDirectoryFromContentContainer(current) {
+                    return parentDir
+                }
+            }
+
+            guard depth < maxDepth else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                // 在 AXSplitGroup 中将右侧主内容区排在前面优先扫描，天然规避左侧边栏
+                let ordered: [AXUIElement]
+                if role == (kAXSplitGroupRole as String), children.count >= 2 {
+                    ordered = Array(children.reversed())
+                } else {
+                    ordered = children
+                }
+                for child in ordered {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func extractDeepestPathBarDirectory(from pathControl: AXUIElement) -> URL? {
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(pathControl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return existingDirectoryURL(fromAXElement: pathControl, attribute: kAXURLAttribute as CFString)
+        }
+        for child in children.reversed() {
+            if let dir = existingDirectoryURL(fromAXElement: child, attribute: kAXURLAttribute as CFString) {
+                return dir
+            }
+        }
+        return nil
+    }
+
+    private static func inferParentDirectoryFromContentContainer(_ container: AXUIElement) -> URL? {
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(container, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement], !children.isEmpty else {
             return nil
         }
 
-        var subroleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(windowElement, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-           let subrole = subroleRef as? String,
-           subrole == "AXDesktopWindow" {
-            return nil
+        var inferredParent: URL?
+        var checkedItems = 0
+        for child in children.prefix(24) {
+            for itemURL in collectFileURLs(in: child, maxDepth: 2) {
+                let parent = itemURL.standardizedFileURL.deletingLastPathComponent()
+                guard let validParent = validatedExistingDirectory(url: parent) else { continue }
+                if let existing = inferredParent {
+                    if existing != validParent {
+                        // 不同行父目录不一致（例如侧边栏或「最近项目」聚合视图），放弃推断改走 AppleScript 权威查询
+                        return nil
+                    }
+                } else {
+                    inferredParent = validParent
+                }
+                checkedItems += 1
+                if checkedItems >= 3 {
+                    return inferredParent
+                }
+            }
         }
+        return inferredParent
+    }
 
-        var docRef: CFTypeRef?
-        let docStatus = AXUIElementCopyAttributeValue(
-            windowElement,
-            kAXDocumentAttribute as CFString,
-            &docRef
-        )
-        guard docStatus == .success, let docString = docRef as? String, !docString.isEmpty else {
-            return nil
+    private static func collectFileURLs(in element: AXUIElement, maxDepth: Int) -> [URL] {
+        var urls: [URL] = []
+        if let u = rawFileURL(fromAXElement: element, attribute: kAXURLAttribute as CFString) {
+            urls.append(u)
+            return urls
         }
+        guard maxDepth > 0 else { return urls }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(8) {
+                urls.append(contentsOf: collectFileURLs(in: child, maxDepth: maxDepth - 1))
+                if !urls.isEmpty { break }
+            }
+        }
+        return urls
+    }
 
-        guard let parsedURL = URL(string: docString), parsedURL.isFileURL else {
+    @MainActor
+    private static func queryFinderFolderViaAppleScript() -> URL? {
+        guard let script = cachedFinderScript else { return nil }
+        var errInfo: NSDictionary?
+        let output = script.executeAndReturnError(&errInfo)
+        guard errInfo == nil, let rawPath = output.stringValue, !rawPath.isEmpty else {
             return nil
         }
-        let standardized = parsedURL.standardizedFileURL
+        return validatedExistingDirectory(path: rawPath)
+    }
+
+    private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success,
+              let str = ref as? String else {
+            return nil
+        }
+        return str
+    }
+
+    private static func rawFileURL(fromAXElement element: AXUIElement, attribute: CFString) -> URL? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success,
+              let val = ref else {
+            return nil
+        }
+        if let url = val as? URL, url.isFileURL {
+            return url
+        }
+        if let str = val as? String, !str.isEmpty {
+            if let url = URL(string: str), url.isFileURL {
+                return url
+            }
+            if str.hasPrefix("/") {
+                return URL(fileURLWithPath: str)
+            }
+        }
+        return nil
+    }
+
+    private static func existingDirectoryURL(fromAXElement element: AXUIElement, attribute: CFString) -> URL? {
+        guard let url = rawFileURL(fromAXElement: element, attribute: attribute) else {
+            return nil
+        }
+        return validatedExistingDirectory(url: url)
+    }
+
+    private static func validatedExistingDirectory(path: String) -> URL? {
+        validatedExistingDirectory(url: URL(fileURLWithPath: path))
+    }
+
+    private static func validatedExistingDirectory(url: URL) -> URL? {
+        let standardized = url.standardizedFileURL
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue else {
             return nil

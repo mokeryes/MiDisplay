@@ -114,6 +114,7 @@ final class FileStreamEngine {
         var stagedRootsByName: [String: StagedRootRecord] = [:]
         var stagedRootOrder: [String] = []
         var openFiles: [UInt32: OpenIncomingFile] = [:]
+        var onTerminal: ((TransferProgressSnapshot) -> Void)?
 
         init(
             transferId: String,
@@ -124,7 +125,8 @@ final class FileStreamEngine {
             totalFiles: Int,
             totalBytes: UInt64,
             manifestFinal: Bool,
-            startedAt: TimeInterval
+            startedAt: TimeInterval,
+            onTerminal: ((TransferProgressSnapshot) -> Void)? = nil
         ) {
             self.transferId = transferId
             self.streamId = streamId
@@ -135,6 +137,7 @@ final class FileStreamEngine {
             self.totalBytes = totalBytes
             self.manifestFinal = manifestFinal
             self.startedAt = startedAt
+            self.onTerminal = onTerminal
         }
     }
 
@@ -184,7 +187,8 @@ final class FileStreamEngine {
     func startPull(
         index: RemoteFileIndexPayload,
         destinationDir: URL,
-        targetOs: String = "macos"
+        targetOs: String = "macos",
+        onTerminal: ((TransferProgressSnapshot) -> Void)? = nil
     ) -> String? {
         guard !index.cleared, !index.token.isEmpty, !index.items.isEmpty else { return nil }
         guard transport.isControlConnected else { return nil }
@@ -208,7 +212,8 @@ final class FileStreamEngine {
             totalFiles: index.hasDirectories ? index.itemCount : index.items.count,
             totalBytes: index.knownBytes,
             manifestFinal: !index.hasDirectories,
-            startedAt: now
+            startedAt: now,
+            onTerminal: onTerminal
         )
         activeReceive = rx
         stateLock.unlock()
@@ -959,6 +964,8 @@ final class FileStreamEngine {
                 eta: 0,
                 finalizedURLs: finalizedURLs
             )
+            let terminalCb = rx.onTerminal
+            rx.onTerminal = nil
             if activeReceive === rx { activeReceive = nil }
             stateLock.unlock()
 
@@ -974,6 +981,7 @@ final class FileStreamEngine {
                 )
             )
             emitSnapshot(snap)
+            terminalCb?(snap)
         }
     }
 
@@ -1009,6 +1017,8 @@ final class FileStreamEngine {
             return
         }
         rx.isTerminated = true
+        let terminalCb = rx.onTerminal
+        rx.onTerminal = nil
         if activeReceive === rx { activeReceive = nil }
         stateLock.unlock()
 
@@ -1028,7 +1038,9 @@ final class FileStreamEngine {
             )
         }
 
-        emitSnapshot(makeReceiveSnapshot(rx, phase: .cancelled, speed: 0, eta: nil, finalizedURLs: []))
+        let snap = makeReceiveSnapshot(rx, phase: .cancelled, speed: 0, eta: nil, finalizedURLs: [])
+        emitSnapshot(snap)
+        terminalCb?(snap)
     }
 
     private func failReceive(transferId: String, reason: String, sendCancel: Bool) {
@@ -1038,6 +1050,8 @@ final class FileStreamEngine {
             return
         }
         rx.isTerminated = true
+        let terminalCb = rx.onTerminal
+        rx.onTerminal = nil
         if activeReceive === rx { activeReceive = nil }
         stateLock.unlock()
 
@@ -1058,7 +1072,9 @@ final class FileStreamEngine {
         }
 
         let message = Self.localizedErrorReason(reason)
-        emitSnapshot(makeReceiveSnapshot(rx, phase: .failed(message), speed: 0, eta: nil, finalizedURLs: []))
+        let snap = makeReceiveSnapshot(rx, phase: .failed(message), speed: 0, eta: nil, finalizedURLs: [])
+        emitSnapshot(snap)
+        terminalCb?(snap)
     }
 
     // MARK: - Snapshot 构造与错误本地化

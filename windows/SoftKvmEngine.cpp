@@ -304,7 +304,8 @@ namespace SoftKvm
         std::string localHostId;
         SoftKvmStateMachine sm;
         MouseDeltaCoalescer coalescer;
-        WheelAccumulator wheelAcc{ 15, 1.0 }; // 1/8 格 (15/120) 高精度步进，既丝滑又避免 1-unit 微包冲垮目标窗口滚动队列
+        WheelAccumulator wheelAcc{ 30, 1.0 };         // 连续触控板滚动：1/4 格 (30/120) 步进，兼顾平滑与低队列开销
+        WheelAccumulator discreteWheelAcc{ 120, 1.0 }; // 离散物理鼠标滚轮：严格按 Windows 原生 WHEEL_DELTA(120) 标准刻度注入
         EmergencyEscDetector escDetector;
         KeyUpSweepTracker sweepTracker;
         EngineCallbacks callbacks{};
@@ -602,6 +603,7 @@ namespace SoftKvm
         {
             auto drained = sweepTracker.DrainAll();
             wheelAcc.Reset();
+            discreteWheelAcc.Reset();
             // CRITICAL: 绝不在持有 stateMutex 时直接调用 SendInput！
             // 统一排入 workerThread (sessionId = 0 无条件释放)，由钩子所属线程无锁同栈执行，彻底杜绝跨线程钩子死锁。
             for (auto btn : drained.mouseButtons)
@@ -1954,7 +1956,10 @@ namespace SoftKvm
                     }
                     case InputEventKind::MouseWheel:
                     {
-                        auto emitted = m_impl->wheelAcc.Accumulate(rec.valX, rec.valY, nowMs);
+                        bool const isContinuous = (rec.argU8 & 0x01u) != 0;
+                        auto emitted = isContinuous
+                            ? m_impl->wheelAcc.Accumulate(rec.valX, rec.valY, nowMs)
+                            : m_impl->discreteWheelAcc.Accumulate(rec.valX, rec.valY, nowMs);
                         if (emitted.horizontal != 0 || emitted.vertical != 0)
                         {
                             PendingInjectOp op{};

@@ -77,6 +77,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key><string>通过蓝牙连接 Redmi G Pro 27U 并控制显示器。</string>
     <key>NSLocalNetworkUsageDescription</key><string>通过局域网无线 ADB 连接并控制 Redmi G Pro 27U 显示器。</string>
+    <key>NSAppleEventsUsageDescription</key><string>读取当前激活的访达窗口目录，以便将跨设备复制的文件直接粘贴到当前文件夹。</string>
 </dict>
 </plist>
 PLIST

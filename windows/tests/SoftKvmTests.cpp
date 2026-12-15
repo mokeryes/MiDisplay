@@ -935,6 +935,25 @@ namespace
         EXPECT_EQ(wheelOps[0].kind, SoftKvm::PendingInjectKind::MouseWheel);
         EXPECT_EQ(wheelOps[0].y, 120);
 
+        // 1c) 连续拨动物理滚轮伴随鼠标 ±1px 微抖动产生 Move->Wheel->Move->Wheel 交错时，必须在未跨点击/按键栅栏前分别合并为 1 条 Move + 1 条 Wheel
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 7, 1, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, -120 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, true, 0, 7, -2, 1 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, -240 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseButton, true, false, 1, 7, 0, 0 }); // 点击顺序栅栏
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, -120 });
+        auto interleaved = q.DrainAll();
+        EXPECT_EQ(interleaved.size(), 4u);
+        EXPECT_EQ(interleaved[0].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
+        EXPECT_EQ(interleaved[0].x, -1);
+        EXPECT_EQ(interleaved[0].y, 1);
+        EXPECT_TRUE(interleaved[0].checkReturnSeam);
+        EXPECT_EQ(interleaved[1].kind, SoftKvm::PendingInjectKind::MouseWheel);
+        EXPECT_EQ(interleaved[1].y, -360);
+        EXPECT_EQ(interleaved[2].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_EQ(interleaved[3].kind, SoftKvm::PendingInjectKind::MouseWheel);
+        EXPECT_EQ(interleaved[3].y, -120);
+
         // 2) 当会话 #7 退出时：所有排队未执行的旧会话按键（如连按 8 次 Win 键）必须瞬间清空，但 sessionId == 0 的粘键释放必须保留！
         for (int i = 0; i < 8; ++i)
         {

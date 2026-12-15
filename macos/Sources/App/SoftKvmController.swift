@@ -68,7 +68,6 @@ final class SoftKvmController: ObservableObject {
 
     private unowned let peerLink: PeerLinkController
     private let overlay = CursorPortalOverlayController()
-    private let cursorShield = CursorAnchorShieldController()
     private var stateMachine = SoftKvmStateMachine()
     private var mouseCoalescer = KvmMouseDeltaCoalescer(windowMs: SoftKvmWireConstants.mouseCoalesceWindowMs)
     private var wheelCoalescer = KvmWheelDeltaCoalescer(windowMs: SoftKvmWireConstants.wheelCoalesceWindowMs)
@@ -147,7 +146,7 @@ final class SoftKvmController: ObservableObject {
 
     // 本机光标捕获安全状态（退出/断连/休眠/锁屏/3×Esc 时无条件恢复）
     private var isMouseDissociated: Bool = false
-    private var hiddenCursorDisplayIds: [CGDirectDisplayID] = []
+    private var cursorHideBalanceCount: Int = 0
     private var capturedAnchorCenter: CGPoint = CGPoint(x: 640, y: 360)
 
     // 受控态（ControlledByPeer）注入状态与零抑制 Warp 事件源
@@ -178,6 +177,7 @@ final class SoftKvmController: ObservableObject {
         injectedEventSource?.localEventsSuppressionInterval = 0
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
+        MacBackgroundCursorBridge.enableBackgroundCursorControl()
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil,
@@ -200,8 +200,9 @@ final class SoftKvmController: ObservableObject {
         }
         // 绝对防御：析构时确保本机鼠标绝不处于解耦或隐藏状态
         CGAssociateMouseAndMouseCursorPosition(1)
-        for displayId in hiddenCursorDisplayIds {
-            CGDisplayShowCursor(displayId)
+        while cursorHideBalanceCount > 0 {
+            CGDisplayShowCursor(CGMainDisplayID())
+            cursorHideBalanceCount -= 1
         }
     }
 
@@ -722,13 +723,8 @@ final class SoftKvmController: ObservableObject {
                     transmitInputEvents([.mouseMove(dx: coalesced.dx, dy: coalesced.dy)], nowMs: nowMs)
                 }
             }
-            // CRITICAL: 后台 LSUIElement 进程下 WindowServer 会忽略/重置 CGAssociateMouseAndMouseCursorPosition(0)，
-            // 因此每帧读取真实硬件增量后立即将光标拉回 24×24 全透明非激活光标罩中心，彻底消除 Mac 屏幕残留移动指针。
-            let loc = event.location
-            if dx != 0 || dy != 0 || abs(loc.x - capturedAnchorCenter.x) > 0.5 || abs(loc.y - capturedAnchorCenter.y) > 0.5 {
-                CGWarpMouseCursorPosition(capturedAnchorCenter)
-            }
-            cursorShield.refreshBlankCursor()
+            // 已通过 SetsCursorInBackground + CGAssociateMouseAndMouseCursorPosition(0) + CGDisplayHideCursor 在 WindowServer
+            // 真正冻结并隐藏硬件光标，严禁在每帧回调中调用 CGWarpMouseCursorPosition（否则会触发 WindowServer 250ms 全局硬件输入抑制导致滚轮卡顿）。
             return nil
 
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
@@ -1231,6 +1227,7 @@ final class SoftKvmController: ObservableObject {
             case .warpLocalCursor(let target):
                 let clamped = clampToActiveLocalDisplays(target)
                 injectedCursorPos = clamped
+                MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
                 CGWarpMouseCursorPosition(clamped)
 
             case .sendCrossEnter(let payload):
@@ -1272,26 +1269,15 @@ final class SoftKvmController: ObservableObject {
 
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
-        cursorShield.show(atCGPoint: safeAnchor)
+        MacBackgroundCursorBridge.enableBackgroundCursorControl()
         CGWarpMouseCursorPosition(safeAnchor)
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
-        if hiddenCursorDisplayIds.isEmpty {
-            var displayCount: UInt32 = 0
-            var activeIds = [CGDirectDisplayID](repeating: 0, count: 16)
-            if CGGetActiveDisplayList(16, &activeIds, &displayCount) == .success, displayCount > 0 {
-                let ids = Array(activeIds.prefix(Int(displayCount)))
-                for id in ids {
-                    CGDisplayHideCursor(id)
-                }
-                hiddenCursorDisplayIds = ids
-            } else {
-                let mainId = CGMainDisplayID()
-                CGDisplayHideCursor(mainId)
-                hiddenCursorDisplayIds = [mainId]
+        if cursorHideBalanceCount == 0 {
+            if CGDisplayHideCursor(CGMainDisplayID()) == .success {
+                cursorHideBalanceCount = 1
             }
         }
-        cursorShield.refreshBlankCursor()
     }
 
     /// CRITICAL CURSOR SAFETY：无论任何原因离开跨屏态，无条件恢复鼠标与光标位置绑定并解除隐藏。
@@ -1302,18 +1288,18 @@ final class SoftKvmController: ObservableObject {
         suppressedTriggerKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
 
-        cursorShield.hide()
+        MacBackgroundCursorBridge.enableBackgroundCursorControl()
+        CGAssociateMouseAndMouseCursorPosition(1)
+        isMouseDissociated = false
         if let warpTo {
             let clamped = clampToActiveLocalDisplays(warpTo)
             CGWarpMouseCursorPosition(clamped)
             lastLocalCursorPoint = clamped
         }
-        CGAssociateMouseAndMouseCursorPosition(1)
-        isMouseDissociated = false
-        for displayId in hiddenCursorDisplayIds {
-            CGDisplayShowCursor(displayId)
+        while cursorHideBalanceCount > 0 {
+            CGDisplayShowCursor(CGMainDisplayID())
+            cursorHideBalanceCount -= 1
         }
-        hiddenCursorDisplayIds.removeAll()
     }
 
     private func emergencyReleaseAndReset(reason: String) {
@@ -1649,130 +1635,58 @@ final class SoftKvmController: ObservableObject {
     }
 }
 
-// MARK: - 后台 LSUIElement 全透明非激活光标锚定罩（确保后台进程跨屏期间 WindowServer 100% 渲染全透明 NSCursor 且零焦点抢占）
+// MARK: - SkyLight / CGS 后台光标控制桥接（允许 LSUIElement 后台进程无焦点隐藏并解耦硬件光标，且清零 Warp 250ms 输入抑制窗口）
 
-@MainActor
-private final class CursorAnchorShieldController {
-    private static let shieldSize: CGFloat = 240.0
-    private var lastBlankRefreshUptimeMs: Int64 = 0
+private enum MacBackgroundCursorBridge {
+    private typealias DefaultConnectionFn = @convention(c) () -> UInt32
+    private typealias SetConnectionPropertyFn = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
+    private typealias SetSuppressionIntervalFn = @convention(c) (Double) -> Int32
 
-    private static let blankCursor: NSCursor = {
-        let size = NSSize(width: 16, height: 16)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        NSColor.clear.setFill()
-        NSRect(origin: .zero, size: size).fill(using: .copy)
-        image.unlockFocus()
-        return NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+    private struct ResolvedSymbols: @unchecked Sendable {
+        let defaultConnection: DefaultConnectionFn?
+        let setConnectionProperty: SetConnectionPropertyFn?
+        let setSuppressionInterval: SetSuppressionIntervalFn?
+    }
+
+    private static let symbols: ResolvedSymbols = {
+        let paths = [
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+        ]
+        var handle: UnsafeMutableRawPointer?
+        for path in paths {
+            if let opened = dlopen(path, RTLD_LAZY) {
+                handle = opened
+                break
+            }
+        }
+        guard let handle else {
+            return ResolvedSymbols(defaultConnection: nil, setConnectionProperty: nil, setSuppressionInterval: nil)
+        }
+        let connPtr = dlsym(handle, "_CGSDefaultConnection") ?? dlsym(handle, "CGSMainConnectionID")
+        let setPtr = dlsym(handle, "CGSSetConnectionProperty") ?? dlsym(handle, "SLSSetConnectionProperty")
+        let suppPtr = dlsym(handle, "CGSetLocalEventsSuppressionInterval")
+        return ResolvedSymbols(
+            defaultConnection: connPtr.map { unsafeBitCast($0, to: DefaultConnectionFn.self) },
+            setConnectionProperty: setPtr.map { unsafeBitCast($0, to: SetConnectionPropertyFn.self) },
+            setSuppressionInterval: suppPtr.map { unsafeBitCast($0, to: SetSuppressionIntervalFn.self) }
+        )
     }()
 
-    private final class BlankCursorTrapView: NSView {
-        private var trackingAreaRef: NSTrackingArea?
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let old = trackingAreaRef {
-                removeTrackingArea(old)
-            }
-            let area = NSTrackingArea(
-                rect: bounds,
-                options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            trackingAreaRef = area
-        }
-
-        override func resetCursorRects() {
-            discardCursorRects()
-            addCursorRect(bounds, cursor: CursorAnchorShieldController.blankCursor)
-        }
-
-        override func cursorUpdate(with event: NSEvent) {
-            CursorAnchorShieldController.blankCursor.set()
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            CursorAnchorShieldController.blankCursor.set()
-        }
-
-        override func mouseMoved(with event: NSEvent) {
-            CursorAnchorShieldController.blankCursor.set()
-        }
-    }
-
-    private var panel: NSPanel?
-    private var trapView: BlankCursorTrapView?
-
-    func show(atCGPoint cgPoint: CGPoint) {
-        let p = ensurePanel()
-        let frame = Self.computeClampedAppKitFrame(aroundCGPoint: cgPoint)
-        p.setFrame(frame, display: true)
-        p.orderFrontRegardless()
-        if let view = trapView {
-            p.invalidateCursorRects(for: view)
-        }
-        lastBlankRefreshUptimeMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
-        Self.blankCursor.set()
-    }
-
-    func refreshBlankCursor() {
-        guard let p = panel, p.isVisible else { return }
-        let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
-        if nowMs - lastBlankRefreshUptimeMs >= 100 {
-            lastBlankRefreshUptimeMs = nowMs
-            Self.blankCursor.set()
-        }
-    }
-
-    func hide() {
-        panel?.orderOut(nil)
-    }
-
-    private func ensurePanel() -> NSPanel {
-        if let existing = panel {
-            return existing
-        }
-        let rect = NSRect(x: 0, y: 0, width: Self.shieldSize, height: Self.shieldSize)
-        let p = NSPanel(
-            contentRect: rect,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        p.isFloatingPanel = true
-        p.becomesKeyOnlyIfNeeded = true
-        p.hidesOnDeactivate = false
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = false
-        p.ignoresMouseEvents = false
-        p.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-
-        let v = BlankCursorTrapView(frame: rect)
-        v.autoresizingMask = [.width, .height]
-        p.contentView = v
-        panel = p
-        trapView = v
-        return p
-    }
-
-    private static func computeClampedAppKitFrame(aroundCGPoint cgPoint: CGPoint) -> NSRect {
-        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
-        let appKitPoint = NSPoint(x: cgPoint.x, y: mainHeight - cgPoint.y)
-        let half = shieldSize * 0.5
-        var rect = NSRect(x: appKitPoint.x - half, y: appKitPoint.y - half, width: shieldSize, height: shieldSize)
-        if let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(appKitPoint) }) {
-            let sf = screen.frame
-            if sf.width >= shieldSize {
-                rect.origin.x = min(max(rect.origin.x, sf.minX), sf.maxX - shieldSize)
-            }
-            if sf.height >= shieldSize {
-                rect.origin.y = min(max(rect.origin.y, sf.minY), sf.maxY - shieldSize)
+    static func enableBackgroundCursorControl() {
+        if let connFn = symbols.defaultConnection,
+           let setFn = symbols.setConnectionProperty {
+            let cid = connFn()
+            if cid != 0 {
+                _ = setFn(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
             }
         }
-        return rect
+        clearLocalEventSuppressionInterval()
+    }
+
+    static func clearLocalEventSuppressionInterval() {
+        if let suppFn = symbols.setSuppressionInterval {
+            _ = suppFn(0.0)
+        }
     }
 }

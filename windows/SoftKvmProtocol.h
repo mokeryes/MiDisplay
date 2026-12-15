@@ -789,15 +789,30 @@ namespace SoftKvm
             if ((op.kind == PendingInjectKind::MouseMoveRelative || op.kind == PendingInjectKind::MouseWheel)
                 && !m_ops.empty())
             {
-                auto& back = m_ops.back();
-                if (back.kind == op.kind && back.sessionId == op.sessionId)
+                // MouseMoveRelative 与 MouseWheel 在未跨越 WarpAbsolute / MouseButton / KeyHid 栅栏时可交换合并：
+                // 即使连续拨动物理滚轮时伴随 ±1px 鼠标传感器微抖动产生 Move->Wheel->Move->Wheel 交错序列，
+                // 也能在单次 workerThread 排空中坍缩为至多 1 次 Move + 1 次 Wheel，彻底消除队列堆积卡顿。
+                for (size_t idx = m_ops.size(); idx > 0; --idx)
                 {
-                    int64_t sumX = static_cast<int64_t>(back.x) + static_cast<int64_t>(op.x);
-                    int64_t sumY = static_cast<int64_t>(back.y) + static_cast<int64_t>(op.y);
-                    back.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
-                    back.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
-                    back.checkReturnSeam = back.checkReturnSeam || op.checkReturnSeam;
-                    return;
+                    auto& prev = m_ops[idx - 1];
+                    if (prev.sessionId != op.sessionId)
+                    {
+                        break;
+                    }
+                    if (prev.kind != PendingInjectKind::MouseMoveRelative
+                        && prev.kind != PendingInjectKind::MouseWheel)
+                    {
+                        break; // 遇到按键/点击/Warp 顺序栅栏，停止向前合并
+                    }
+                    if (prev.kind == op.kind)
+                    {
+                        int64_t sumX = static_cast<int64_t>(prev.x) + static_cast<int64_t>(op.x);
+                        int64_t sumY = static_cast<int64_t>(prev.y) + static_cast<int64_t>(op.y);
+                        prev.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
+                        prev.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
+                        prev.checkReturnSeam = prev.checkReturnSeam || op.checkReturnSeam;
+                        return;
+                    }
                 }
             }
             m_ops.push_back(op);

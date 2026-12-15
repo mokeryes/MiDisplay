@@ -513,6 +513,16 @@ func runSoftKvmTests() {
         let outNotch = wheel.encodeOutgoing(deltaX: 0, deltaY: -1.0, isContinuous: false, isNaturalScrolling: true)
         try kvmExpectEqual(outNotch?.wireY, 120)
 
+        // Discrete wheel exponential acceleration damping: a burst of -24 notches is damped to <= 3 notches (+360)
+        let dampedBurst = wheel.encodeOutgoing(deltaX: 0, deltaY: -24.0, isContinuous: false, isNaturalScrolling: true)
+        try kvmExpectEqual(dampedBurst?.wireY, 360)
+
+        // Incoming Windows discrete wheel (-120) decodes as pixel units (-30px, isContinuous=1) so Mos never double-inverts direction
+        wheel.reset()
+        let winNotch = wheel.decodeIncoming(wireX: 0, wireY: -120, isContinuous: false)
+        try kvmExpectEqual(winNotch?.usePixelUnits, true)
+        try kvmExpectEqual(winNotch?.deltaY, -30)
+
         // Small continuous fractional pixels (0.3 * 4 = 1.2 wire units each, 5 steps = 6 wire units exact)
         var totalWireY: Int32 = 0
         for _ in 0..<5 {

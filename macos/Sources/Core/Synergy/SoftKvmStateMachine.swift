@@ -16,8 +16,10 @@ enum SoftKvmWireConstants {
     static let orphanReclaimGraceMs: Int64 = 300
     /// 高回报率鼠标相对位移合并窗口（ms）
     static let mouseCoalesceWindowMs: Double = 2.5
-    /// 高频平滑滚轮/触控板滚动合并窗口（ms，约 120Hz 帧率，防止单次拨轮产生数百个微包卡死对端 UI）
-    static let wheelCoalesceWindowMs: Double = 8.0
+    /// 高频平滑滚轮/触控板滚动合并窗口（ms，约 60Hz 帧率，防止高频微包冲刷对端应用平滑滚动队列）
+    static let wheelCoalesceWindowMs: Double = 16.0
+    /// 离散物理滚轮单帧最大等效刻度上限（抑制 macOS IOHID 连续快速拨轮时的指数加速暴增导致对端积压慢滑）
+    static let maxDiscreteWheelNotchesPerTick: Double = 3.0
     /// 滚轮线协议标准刻度（120 = 1 标准格；+120 向上，-120 向下）
     static let wheelUnitsPerNotch: Int32 = 120
     /// 连续像素滚轮转换比例（1 像素约合 4 线协议单位；120 / 4 = 30px/格）
@@ -627,51 +629,50 @@ struct KvmScrollWheelAccumulator: Equatable, Sendable {
         isNaturalScrolling: Bool
     ) -> (wireX: Int32, wireY: Int32)? {
         let sign: Double = isNaturalScrolling ? -1.0 : 1.0
+        let effX: Double
+        let effY: Double
+        if isContinuous {
+            effX = deltaX
+            effY = deltaY
+        } else {
+            // macOS IOHID 对连续拨动物理滚轮会施加激进的指数加速（单格跳至 ±15..30），
+            // 发往 Windows 会排入数十格平滑滚动导致 1~2s 慢滑滞后；此处对 >1 格突增做对数阻尼限幅。
+            effX = Self.dampenDiscreteNotches(deltaX)
+            effY = Self.dampenDiscreteNotches(deltaY)
+        }
         let scale: Double = isContinuous
             ? SoftKvmWireConstants.wheelWireUnitsPerPixel
             : Double(SoftKvmWireConstants.wheelUnitsPerNotch)
-        let (intX, remX) = Self.extractIntAndRemainder(deltaX * sign * scale + outRemX)
-        let (intY, remY) = Self.extractIntAndRemainder(deltaY * sign * scale + outRemY)
+        let (intX, remX) = Self.extractIntAndRemainder(effX * sign * scale + outRemX)
+        let (intY, remY) = Self.extractIntAndRemainder(effY * sign * scale + outRemY)
         outRemX = remX
         outRemY = remY
         guard intX != 0 || intY != 0 else { return nil }
         return (wireX: intX, wireY: intY)
     }
 
-    /// 接收端（Wire -> macOS）：将线协议 `120`-刻度单位通过小数余数累加转换为 macOS 像素/行注入值，
-    /// 确保小幅度增量（如 `±4..±30`）永不被截断丢弃。
+    /// 接收端（Wire -> macOS）：统一转换为 `.pixel`（`isContinuous = 1`）像素级平滑注入（120 线单位 = 30px）：
+    /// 1. 小幅度增量（如 `±4..±30`）通过小数余数累加永不吞零；
+    /// 2. 注入事件自带 `scrollWheelEventIsContinuous = 1`，使本机安装 `Mos`（开启「反转滚轮方向」）与未安装 `Mos` 的 Mac 方向 100% 一致，杜绝被 `Mos` 二次反转。
     mutating func decodeIncoming(
         wireX: Int32,
         wireY: Int32,
         isContinuous: Bool
     ) -> (deltaX: Int32, deltaY: Int32, usePixelUnits: Bool)? {
-        if isContinuous {
-            let (intX, remX) = Self.extractIntAndRemainder(Double(wireX) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemX)
-            let (intY, remY) = Self.extractIntAndRemainder(Double(wireY) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemY)
-            inRemX = remX
-            inRemY = remY
-            guard intX != 0 || intY != 0 else { return nil }
-            return (deltaX: intX, deltaY: intY, usePixelUnits: true)
-        } else {
-            // 机械滚轮也支持亚格高精度（如 Windows 精密触控板发来 30 单位 = 1/4 格）：
-            // 若满整格按 line 注入（每格 3 行体感接近原生）；若亚格按 pixel 注入并通过余数保真
-            if abs(wireX) >= SoftKvmWireConstants.wheelUnitsPerNotch || abs(wireY) >= SoftKvmWireConstants.wheelUnitsPerNotch {
-                let lineScale = 3.0 / Double(SoftKvmWireConstants.wheelUnitsPerNotch)
-                let (intX, remX) = Self.extractIntAndRemainder(Double(wireX) * lineScale + inRemX)
-                let (intY, remY) = Self.extractIntAndRemainder(Double(wireY) * lineScale + inRemY)
-                inRemX = remX
-                inRemY = remY
-                guard intX != 0 || intY != 0 else { return nil }
-                return (deltaX: intX, deltaY: intY, usePixelUnits: false)
-            } else {
-                let (intX, remX) = Self.extractIntAndRemainder(Double(wireX) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemX)
-                let (intY, remY) = Self.extractIntAndRemainder(Double(wireY) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemY)
-                inRemX = remX
-                inRemY = remY
-                guard intX != 0 || intY != 0 else { return nil }
-                return (deltaX: intX, deltaY: intY, usePixelUnits: true)
-            }
-        }
+        _ = isContinuous
+        let (intX, remX) = Self.extractIntAndRemainder(Double(wireX) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemX)
+        let (intY, remY) = Self.extractIntAndRemainder(Double(wireY) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemY)
+        inRemX = remX
+        inRemY = remY
+        guard intX != 0 || intY != 0 else { return nil }
+        return (deltaX: intX, deltaY: intY, usePixelUnits: true)
+    }
+
+    private static func dampenDiscreteNotches(_ rawNotches: Double) -> Double {
+        let mag = abs(rawNotches)
+        guard mag > 1.0 else { return rawNotches }
+        let damped = min(SoftKvmWireConstants.maxDiscreteWheelNotchesPerTick, 1.0 + log2(mag))
+        return rawNotches >= 0 ? damped : -damped
     }
 
     private static func extractIntAndRemainder(_ value: Double) -> (Int32, Double) {
