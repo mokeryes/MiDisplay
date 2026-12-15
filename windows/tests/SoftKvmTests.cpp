@@ -190,7 +190,7 @@ namespace
         auto sweepDec = SoftKvm::ParseKvmKeyUpSweep(SoftKvm::SerializeKvmKeyUpSweep(sweep));
         EXPECT_TRUE(sweepDec.has_value() && *sweepDec == sweep);
 
-        SoftKvm::KvmControlSyncMessage sync{ 42, "emergency_reclaim", "" };
+        SoftKvm::KvmControlSyncMessage sync{ 42, "emergency_reclaim", "", "", 0 };
         auto syncDec = SoftKvm::ParseKvmControlSync(SoftKvm::SerializeKvmControlSync(sync));
         EXPECT_TRUE(syncDec.has_value() && *syncDec == sync);
     }
@@ -239,6 +239,7 @@ namespace
         SoftKvm::SoftKvmConfig cfg{};
         cfg.enabled = true;
         cfg.swapCmdCtrl = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
         winSm.Configure(cfg, "win-host");
         winSm.UpdateContext(true, winTopo, macTopo, layout);
 
@@ -315,6 +316,9 @@ namespace
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
 
         // (d) Windows 受控端 (ControlledByPeer) 场景：Mac 控 Win，按住跨屏键推回左边缘返回 Mac
+        winSm.OnAbortOrDisconnect("role_changed");
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        winSm.Configure(cfg, "win-host");
         winSm.UpdateContext(true, winTopo, macTopo, layout);
         SoftKvm::KvmCrossEnterMessage fromMac{ 77, "mac-host", "win-disp-1", 2.0, 1920.0, true, 3000 };
         auto recvEnter = winSm.OnRemoteCrossEnter(fromMac, 3000);
@@ -357,7 +361,9 @@ namespace
         EXPECT_EQ(wdExpired.sendControlSync->sessionId, 77u);
         EXPECT_EQ(wdExpired.sendControlSync->action, "emergency_reclaim");
 
-        // (f) 跨出态 3× Esc 紧急收回：解锁本地光标 + 发 0x33 Sweep + 发 0x34 emergency_reclaim
+        // (f) 跨出态 3× Esc 紧急收回：解锁本地光标 + 发 0x33 Sweep + 发 0x34 emergency_reclaim（切回主控角色）
+        cfg.role = SoftKvm::KvmRole::Controller;
+        winSm.Configure(cfg, "win-host");
         winSm.OnLocalTriggerHeldChanged(true, 5000);
         winSm.OnLocalCursorAt(0.0, 1920.0, -4, 0, 5010);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
@@ -530,6 +536,7 @@ namespace
         SoftKvm::SoftKvmStateMachine sm;
         SoftKvm::SoftKvmConfig cfg{};
         cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
         sm.Configure(cfg, "win-1");
         sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
         // 至少解析出 2 条跨主机边缝：win-builtin 上缘 <-> mac-builtin 下缘，以及 win-portrait 右缘 <-> mac-landscape 左缘
@@ -578,6 +585,7 @@ namespace
         SoftKvm::SoftKvmStateMachine sm;
         SoftKvm::SoftKvmConfig cfg{};
         cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
         sm.Configure(cfg, "win-host");
         sm.UpdateContext(true, winTopo, macTopo, layout);
 
@@ -679,6 +687,7 @@ namespace
         SoftKvm::SoftKvmStateMachine sm;
         SoftKvm::SoftKvmConfig cfg{};
         cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
         sm.Configure(cfg, "win-host");
         sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
         EXPECT_EQ(sm.Geometries().size(), 2u);
@@ -770,6 +779,7 @@ namespace
         SoftKvm::SoftKvmStateMachine sm;
         SoftKvm::SoftKvmConfig cfg{};
         cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
         sm.Configure(cfg, "win-host");
         sm.UpdateContext(true, winTopo, macTopo, layout);
 
@@ -829,6 +839,7 @@ namespace
         SoftKvm::SoftKvmStateMachine macSm;
         SoftKvm::SoftKvmConfig cfg{};
         cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controlled;
         macSm.Configure(cfg, "mac-host");
         macSm.UpdateUnifiedContext(true, macTopo, winTopo, unified);
 
@@ -838,12 +849,21 @@ namespace
         macSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 51, SoftKvm::kBatchFlagKeepalive, {} }, 1150);
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ControlledByPeer);
 
-        // 本机按下穿越快捷键 -> 0ms 即时抢占进入 ArmedLocal，发 0x34 emergency_reclaim 并点亮门户
-        auto preemptFx = macSm.OnLocalTriggerHeldChanged(true, 1160);
+        // 被控端严格单向：本机按下穿越快捷键被直接忽略，仍保持 ControlledByPeer，不发 emergency_reclaim
+        auto ignoredFx = macSm.OnLocalTriggerHeldChanged(true, 1160);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!ignoredFx.sendControlSync.has_value());
+        EXPECT_TRUE(!ignoredFx.updatePortalVisual.has_value());
+        macSm.OnLocalTriggerHeldChanged(false, 1165);
+
+        // 角色切换为主控：先 OnAbortOrDisconnect("role_changed") 清理，再重载为 Controller
+        auto abortFx = macSm.OnAbortOrDisconnect("role_changed");
+        EXPECT_TRUE(abortFx.runLocalKeyUpSweep);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
+        cfg.role = SoftKvm::KvmRole::Controller;
+        macSm.Configure(cfg, "mac-host");
+        auto preemptFx = macSm.OnLocalTriggerHeldChanged(true, 1170);
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ArmedLocal);
-        EXPECT_TRUE(preemptFx.runLocalKeyUpSweep);
-        EXPECT_TRUE(preemptFx.sendControlSync.has_value());
-        EXPECT_EQ(preemptFx.sendControlSync->action, "emergency_reclaim");
         EXPECT_TRUE(preemptFx.updatePortalVisual.has_value());
         EXPECT_EQ(preemptFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
 
@@ -854,7 +874,10 @@ namespace
         EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
         EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "win-horiz");
 
-        // 验证 >= 1200ms 远端仅空 keepalive 时，本机物理点击/按键自动接管
+        // 验证 >= 1200ms 远端仅空 keepalive 时，本机物理点击/按键自动接管（切回被控端角色）
+        macSm.OnAbortOrDisconnect("role_changed");
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        macSm.Configure(cfg, "mac-host");
         macSm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 66, "win-host", "mac-vert", -100.0, 200.0, true, 2000 }, 2000);
         EXPECT_TRUE(!macSm.OnLocalPhysicalActivityWhileControlled(2500, false).sendControlSync.has_value());
         macSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 66, SoftKvm::kBatchFlagKeepalive, {} }, 3250);
@@ -968,6 +991,200 @@ namespace
         EXPECT_EQ(remaining[0].sessionId, 0u);
         EXPECT_TRUE(!remaining[0].down);
     }
+
+    // 13. SoftKvmConfig role 持久化往返与旧版 JSON 向后兼容（默认 Controlled / "" / 0）
+    void TestRoleConfigJsonRoundTripAndBackwardCompat()
+    {
+        SoftKvm::SoftKvmConfig defaults{};
+        EXPECT_EQ(defaults.role, SoftKvm::KvmRole::Controlled);
+        EXPECT_TRUE(defaults.controllerHostId.empty());
+        EXPECT_EQ(defaults.roleUpdatedAtMs, 0);
+
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.role = SoftKvm::KvmRole::Controller;
+        cfg.controllerHostId = "win-host";
+        cfg.roleUpdatedAtMs = 1765757002123LL;
+        std::string json = SoftKvm::SerializeSoftKvmConfigJson(cfg);
+        EXPECT_TRUE(json.find("\"controller\"") != std::string::npos);
+        auto parsed = SoftKvm::ParseSoftKvmConfigJson(json);
+        EXPECT_TRUE(parsed.has_value() && *parsed == cfg);
+
+        // 旧版 SoftKvmJson（无 role 字段）安全回退为 Controlled / "" / 0
+        auto legacy = SoftKvm::ParseSoftKvmConfigJson("{\"enabled\":true,\"triggerPreset\":0,\"swapCmdCtrl\":true}");
+        EXPECT_TRUE(legacy.has_value());
+        EXPECT_EQ(legacy->role, SoftKvm::KvmRole::Controlled);
+        EXPECT_TRUE(legacy->controllerHostId.empty());
+        EXPECT_EQ(legacy->roleUpdatedAtMs, 0);
+
+        // 非法 role 字符串回退默认
+        auto bad = SoftKvm::ParseSoftKvmConfigJson("{\"role\":\"banana\"}");
+        EXPECT_TRUE(bad.has_value());
+        EXPECT_EQ(bad->role, SoftKvm::KvmRole::Controlled);
+        EXPECT_EQ(std::string(SoftKvm::KvmRoleToString(SoftKvm::KvmRole::Controlled)), "controlled");
+        EXPECT_EQ(std::string(SoftKvm::KvmRoleToString(SoftKvm::KvmRole::Controller)), "controller");
+    }
+
+    // 14. 0x34 role_sync 编解码向后兼容：可选字段仅在非空/非 0 或 role_sync 时写入
+    void TestRoleSyncControlSyncCodec()
+    {
+        SoftKvm::KvmControlSyncMessage legacy{ 42, "emergency_reclaim", "", "", 0 };
+        std::string legacyJson = SoftKvm::SerializeKvmControlSync(legacy);
+        EXPECT_TRUE(legacyJson.find("controllerHostId") == std::string::npos);
+        EXPECT_TRUE(legacyJson.find("roleUpdatedAtMs") == std::string::npos);
+
+        // 旧版对端 JSON（无可选字段）解析安全取默认值
+        auto old = SoftKvm::ParseKvmControlSync("{\"sessionId\":7,\"action\":\"switch_focus_handoff\",\"targetDisplayKey\":\"d1\"}");
+        EXPECT_TRUE(old.has_value());
+        EXPECT_TRUE(old->controllerHostId.empty());
+        EXPECT_EQ(old->roleUpdatedAtMs, 0);
+
+        SoftKvm::KvmControlSyncMessage sync{ 0, "role_sync", "", "mac-host", 1765757002999LL };
+        auto dec = SoftKvm::ParseKvmControlSync(SoftKvm::SerializeKvmControlSync(sync));
+        EXPECT_TRUE(dec.has_value() && *dec == sync);
+
+        // role_sync 即使字段为空 / 0 也必须显式写出（对端离线点被控 + 从未选过）
+        SoftKvm::KvmControlSyncMessage empty{ 0, "role_sync", "", "", 0 };
+        std::string emptyJson = SoftKvm::SerializeKvmControlSync(empty);
+        EXPECT_TRUE(emptyJson.find("controllerHostId") != std::string::npos);
+        EXPECT_TRUE(emptyJson.find("roleUpdatedAtMs") != std::string::npos);
+        auto emptyDec = SoftKvm::ParseKvmControlSync(emptyJson);
+        EXPECT_TRUE(emptyDec.has_value() && *emptyDec == empty);
+    }
+
+    // 15. 确定性 LWW 角色裁决：两端对同一输入必得一致结论
+    void TestResolveKvmRoleSyncLww()
+    {
+        using SoftKvm::KvmRole;
+        using SoftKvm::ResolveKvmRoleSync;
+
+        // (1) 远端较新且指定远端为主控 -> 本机（Windows）被控，不回发
+        auto r1 = ResolveKvmRoleSync("win", "windows", KvmRole::Controller, "win", 100, "mac", "macos", "mac", 200);
+        EXPECT_EQ(r1.winner, "mac");
+        EXPECT_EQ(r1.nextLocalRole, KvmRole::Controlled);
+        EXPECT_EQ(r1.nextControllerHostId, "mac");
+        EXPECT_EQ(r1.nextUpdatedAtMs, 200);
+        EXPECT_TRUE(!r1.shouldEchoRoleSync);
+
+        // (1b) 远端较新且 controllerHostId 为空（对端离线时手动点被控）-> 本机成为主控
+        auto r1b = ResolveKvmRoleSync("win", "windows", KvmRole::Controlled, "mac", 100, "mac", "macos", "", 300);
+        EXPECT_EQ(r1b.winner, "win");
+        EXPECT_EQ(r1b.nextLocalRole, KvmRole::Controller);
+        EXPECT_EQ(r1b.nextUpdatedAtMs, 300);
+        EXPECT_TRUE(!r1b.shouldEchoRoleSync);
+
+        // (2) 本机较新 -> 维持本地并回发；Controlled 且 controllerHostId 为空时补齐为 peerHostId
+        auto r2 = ResolveKvmRoleSync("win", "windows", KvmRole::Controlled, "", 500, "mac", "macos", "win", 100);
+        EXPECT_EQ(r2.winner, "mac");
+        EXPECT_EQ(r2.nextLocalRole, KvmRole::Controlled);
+        EXPECT_EQ(r2.nextControllerHostId, "mac");
+        EXPECT_EQ(r2.nextUpdatedAtMs, 500);
+        EXPECT_TRUE(r2.shouldEchoRoleSync);
+        auto r2b = ResolveKvmRoleSync("win", "windows", KvmRole::Controller, "win", 500, "mac", "macos", "mac", 100);
+        EXPECT_EQ(r2b.winner, "win");
+        EXPECT_EQ(r2b.nextLocalRole, KvmRole::Controller);
+        EXPECT_TRUE(r2b.shouldEchoRoleSync);
+
+        // (3a) 时间戳相同且均 > 0、主控分歧 -> 字典序较小者为主控；两端视角一致
+        auto w3 = ResolveKvmRoleSync("win", "windows", KvmRole::Controller, "win", 700, "mac", "macos", "mac", 700);
+        auto m3 = ResolveKvmRoleSync("mac", "macos", KvmRole::Controller, "mac", 700, "win", "windows", "win", 700);
+        EXPECT_EQ(w3.winner, "mac");
+        EXPECT_EQ(m3.winner, "mac");
+        EXPECT_EQ(w3.nextLocalRole, KvmRole::Controlled);
+        EXPECT_EQ(m3.nextLocalRole, KvmRole::Controller);
+        EXPECT_TRUE(!w3.shouldEchoRoleSync && !m3.shouldEchoRoleSync);
+
+        // (3b) 均从未手动选过：macOS 为主控、Windows 为被控，updatedAtMs 保持 0
+        auto w0 = ResolveKvmRoleSync("win", "windows", KvmRole::Controlled, "", 0, "mac", "macos", "", 0);
+        auto m0 = ResolveKvmRoleSync("mac", "macos", KvmRole::Controlled, "", 0, "win", "windows", "", 0);
+        EXPECT_EQ(w0.winner, "mac");
+        EXPECT_EQ(m0.winner, "mac");
+        EXPECT_EQ(w0.nextLocalRole, KvmRole::Controlled);
+        EXPECT_EQ(m0.nextLocalRole, KvmRole::Controller);
+        EXPECT_EQ(w0.nextUpdatedAtMs, 0);
+        EXPECT_EQ(m0.nextUpdatedAtMs, 0);
+
+        // (3c) 同 OS 取字典序较小 hostId
+        auto s1 = ResolveKvmRoleSync("win-b", "windows", KvmRole::Controlled, "", 0, "win-a", "windows", "", 0);
+        auto s2 = ResolveKvmRoleSync("win-a", "windows", KvmRole::Controlled, "", 0, "win-b", "windows", "", 0);
+        EXPECT_EQ(s1.winner, "win-a");
+        EXPECT_EQ(s2.winner, "win-a");
+        EXPECT_EQ(s1.nextLocalRole, KvmRole::Controlled);
+        EXPECT_EQ(s2.nextLocalRole, KvmRole::Controller);
+    }
+
+    // 16. 状态机角色硬门控：被控端不跨出但保留返回边缝；主控端拒收 CrossEnter / 注入批次
+    void TestRoleGatingStateMachine()
+    {
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-disp-1";
+        winDisp.isActive = true;
+        winDisp.boundsX = 0; winDisp.boundsY = 0; winDisp.boundsW = 1920; winDisp.boundsH = 1080;
+        winDisp.orientedWidthMm = 531.0; winDisp.orientedHeightMm = 299.0;
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-disp-1";
+        macDisp.isActive = true;
+        macDisp.boundsX = 0; macDisp.boundsY = 0; macDisp.boundsW = 1920; macDisp.boundsH = 1080;
+        macDisp.orientedWidthMm = 531.0; macDisp.orientedHeightMm = 299.0;
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+        PeerProtocol::SharedPeerLayout layout = PeerLayout::MakeDefaultLayout("mac-host", macDisp, "win-host", winDisp, 1000);
+
+        // (a) 被控端：触发键 / 切源跟随被忽略，Locked 下贴边也不跨出
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.followFocusOnInputSwitch = true;
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        winSm.Configure(cfg, "win-host");
+        winSm.UpdateContext(true, winTopo, macTopo, layout);
+        auto trig = winSm.OnLocalTriggerHeldChanged(true, 10);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!trig.updatePortalVisual.has_value());
+        auto edge = winSm.OnLocalCursorAt(0.0, 540.0, -5, 0, 20);
+        EXPECT_TRUE(!edge.sendCrossEnter.has_value());
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        auto handoff = winSm.OnLocalSwitchedDisplayToPeer(30);
+        EXPECT_TRUE(!handoff.sendCrossEnter.has_value());
+        auto handoffSync = winSm.OnRemoteControlSync(SoftKvm::KvmControlSyncMessage{ 0, "switch_focus_handoff", "", "", 0 }, 40);
+        EXPECT_TRUE(!handoffSync.sendCrossEnter.has_value());
+        winSm.OnLocalTriggerHeldChanged(false, 50);
+
+        // (b) 被控端 ControlledByPeer + 对端武装返回边缝：OnLocalCursorAt 必须照常检测并发 CrossLeave
+        auto entered = winSm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 9, "mac-host", "win-disp-1", 1500.0, 540.0, true, 100 }, 100);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(entered.warpLocalCursor.has_value());
+        winSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 9, SoftKvm::kBatchFlagCrossingArmedOnRemote, {} }, 110);
+        EXPECT_TRUE(winSm.CrossingArmedOnRemote());
+        winSm.OnLocalCursorAt(40.0, 540.0, -10, 0, 120);
+        auto back = winSm.OnLocalCursorAt(0.0, 540.0, -40, 0, 130);
+        EXPECT_TRUE(back.sendCrossLeave.has_value());
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+
+        // (c) 主控端：拒绝 CrossEnter -> emergency_reclaim + role_sync 自愈，不进入 ControlledByPeer；忽略 0x32 注入
+        SoftKvm::SoftKvmStateMachine macSm;
+        SoftKvm::SoftKvmConfig mcfg{};
+        mcfg.enabled = true;
+        mcfg.role = SoftKvm::KvmRole::Controller;
+        mcfg.controllerHostId = "mac-host";
+        mcfg.roleUpdatedAtMs = 4242;
+        macSm.Configure(mcfg, "mac-host");
+        macSm.UpdateContext(true, macTopo, winTopo, layout);
+        auto rejected = macSm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 77, "win-host", "mac-disp-1", 10.0, 10.0, true, 200 }, 200);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(rejected.sendControlSync.has_value());
+        EXPECT_EQ(rejected.sendControlSync->action, "emergency_reclaim");
+        EXPECT_EQ(rejected.sendControlSync->sessionId, 77u);
+        EXPECT_TRUE(!rejected.warpLocalCursor.has_value());
+        EXPECT_TRUE(rejected.sendRoleSync.has_value());
+        EXPECT_EQ(rejected.sendRoleSync->action, "role_sync");
+        EXPECT_EQ(rejected.sendRoleSync->controllerHostId, "mac-host");
+        EXPECT_EQ(rejected.sendRoleSync->roleUpdatedAtMs, 4242);
+        auto ignoredBatch = macSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 77, 0, {} }, 600);
+        EXPECT_TRUE(!ignoredBatch.sendControlSync.has_value());
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
+    }
 } // namespace
 
 int main()
@@ -985,6 +1202,10 @@ int main()
     RunTest("ControlledByPeer preemption (0ms trigger + 1.2s idle) & full-edge sandwich", TestControlledByPeerPreemptionAndFullEdgeSandwich);
     RunTest("Desync self-healing (disabled CrossEnter reject & orphan 0x32 reclaim)", TestDesyncSelfHealingOrphanBatchAndDisabledReject);
     RunTest("RemoteInjectQueue move coalescing, FIFO order & session fencing", TestRemoteInjectQueueCoalescingAndSessionFencing);
+    RunTest("Role config JSON round-trip & legacy backward compat", TestRoleConfigJsonRoundTripAndBackwardCompat);
+    RunTest("0x34 role_sync codec optional fields", TestRoleSyncControlSyncCodec);
+    RunTest("ResolveKvmRoleSync deterministic LWW", TestResolveKvmRoleSyncLww);
+    RunTest("Role gating state machine (Controlled no-cross / Controller reject)", TestRoleGatingStateMachine);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

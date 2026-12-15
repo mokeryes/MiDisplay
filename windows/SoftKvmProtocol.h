@@ -257,11 +257,15 @@ namespace SoftKvm
         bool operator==(KvmKeyUpSweepMessage const&) const = default;
     };
 
+    inline constexpr std::string_view kControlActionRoleSync = "role_sync";
+
     struct KvmControlSyncMessage
     {
         uint32_t sessionId{ 0 };
-        std::string action; // "emergency_reclaim" | "switch_focus_handoff"
+        std::string action; // "emergency_reclaim" | "switch_focus_handoff" | "role_sync"
         std::string targetDisplayKey;
+        std::string controllerHostId; // 可选；role_sync 时携带当前主控端 hostId（空 = 对端离线时手动点了被控）
+        int64_t roleUpdatedAtMs{ 0 }; // 可选；role_sync 时携带 LWW UTC 毫秒时间戳（0 = 从未手动选过）
 
         bool operator==(KvmControlSyncMessage const&) const = default;
     };
@@ -343,6 +347,15 @@ namespace SoftKvm
         obj["sessionId"] = static_cast<int64_t>(msg.sessionId);
         obj["action"] = msg.action;
         obj["targetDisplayKey"] = msg.targetDisplayKey;
+        // 可选字段：仅当非空/非 0（或 role_sync）时写入，保持对旧版对端的向后兼容
+        if (!msg.controllerHostId.empty() || msg.action == kControlActionRoleSync)
+        {
+            obj["controllerHostId"] = msg.controllerHostId;
+        }
+        if (msg.roleUpdatedAtMs != 0 || msg.action == kControlActionRoleSync)
+        {
+            obj["roleUpdatedAtMs"] = msg.roleUpdatedAtMs;
+        }
         return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
     }
 
@@ -354,6 +367,8 @@ namespace SoftKvm
         if (auto const* p = root->Get("sessionId")) msg.sessionId = static_cast<uint32_t>(p->AsInt64());
         if (auto const* p = root->Get("action")) msg.action = p->AsString();
         if (auto const* p = root->Get("targetDisplayKey")) msg.targetDisplayKey = p->AsString();
+        if (auto const* p = root->Get("controllerHostId")) msg.controllerHostId = p->AsString();
+        if (auto const* p = root->Get("roleUpdatedAtMs")) msg.roleUpdatedAtMs = p->AsInt64(0);
         if (msg.action.empty()) return std::nullopt;
         return msg;
     }
@@ -376,6 +391,25 @@ namespace SoftKvm
     inline constexpr uint32_t kTriggerModShift = 0x04u;
     inline constexpr uint32_t kTriggerModWin = 0x08u;
 
+    // 跨端统一「主控 / 被控」严格单向角色（与 macOS 端 wire contract 字节级一致）
+    enum class KvmRole : int
+    {
+        Controller = 0, // 主控端：键鼠物理来源，挂载低级钩子并可跨出
+        Controlled = 1, // 被控端：仅接收注入，零鼠标钩子（Windows 默认）
+    };
+
+    inline constexpr std::string_view KvmRoleToString(KvmRole role) noexcept
+    {
+        return role == KvmRole::Controller ? std::string_view{ "controller" } : std::string_view{ "controlled" };
+    }
+
+    inline KvmRole ParseKvmRole(std::string_view text, KvmRole fallback) noexcept
+    {
+        if (text == "controller") return KvmRole::Controller;
+        if (text == "controlled") return KvmRole::Controlled;
+        return fallback;
+    }
+
     struct SoftKvmConfig
     {
         bool enabled{ true };
@@ -384,6 +418,9 @@ namespace SoftKvm
         uint32_t customVk{ 0 }; // 0 = 仅按住修饰键组合；非 0 = 额外按住该主键
         bool swapCmdCtrl{ true };
         bool followFocusOnInputSwitch{ false };
+        KvmRole role{ KvmRole::Controlled }; // Windows 新装 / 旧配置无该字段时默认被控
+        std::string controllerHostId;        // 当前主控端 hostId；空 = 未知（对端离线时手动点了被控）
+        int64_t roleUpdatedAtMs{ 0 };        // LWW UTC 毫秒时间戳；0 = 从未手动选过
 
         bool operator==(SoftKvmConfig const&) const = default;
     };
@@ -499,6 +536,9 @@ namespace SoftKvm
         obj["customVk"] = static_cast<int64_t>(cfg.customVk);
         obj["swapCmdCtrl"] = cfg.swapCmdCtrl;
         obj["followFocusOnInputSwitch"] = cfg.followFocusOnInputSwitch;
+        obj["role"] = std::string(KvmRoleToString(cfg.role));
+        obj["controllerHostId"] = cfg.controllerHostId;
+        obj["roleUpdatedAtMs"] = cfg.roleUpdatedAtMs;
         return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
     }
 
@@ -520,7 +560,107 @@ namespace SoftKvm
         if (auto const* p = root->Get("customVk")) cfg.customVk = static_cast<uint32_t>(p->AsInt64(0));
         if (auto const* p = root->Get("swapCmdCtrl")) cfg.swapCmdCtrl = p->AsBool(true);
         if (auto const* p = root->Get("followFocusOnInputSwitch")) cfg.followFocusOnInputSwitch = p->AsBool(false);
+        if (auto const* p = root->Get("role")) cfg.role = ParseKvmRole(p->AsString(), KvmRole::Controlled);
+        if (auto const* p = root->Get("controllerHostId")) cfg.controllerHostId = p->AsString();
+        if (auto const* p = root->Get("roleUpdatedAtMs")) cfg.roleUpdatedAtMs = p->AsInt64(0);
         return cfg;
+    }
+
+    // =========================================================================
+    // 4b. 确定性 LWW 角色裁决纯函数（macOS / Windows 两端对同一输入必得一致结论）
+    // =========================================================================
+
+    struct KvmRoleSyncResolution
+    {
+        std::string winner;                      // 裁决后的主控端 hostId
+        KvmRole nextLocalRole{ KvmRole::Controlled };
+        std::string nextControllerHostId;        // 本机应持久化的 controllerHostId
+        int64_t nextUpdatedAtMs{ 0 };            // 本机应持久化的 roleUpdatedAtMs
+        bool adoptedRemote{ false };             // 采用了对端较新的角色设置
+        bool shouldEchoRoleSync{ false };        // 本机较新：需回发 role_sync 对齐对端
+
+        bool operator==(KvmRoleSyncResolution const&) const = default;
+    };
+
+    inline KvmRoleSyncResolution ResolveKvmRoleSync(
+        std::string_view localHostId,
+        std::string_view localOs,
+        KvmRole localRole,
+        std::string_view localControllerHostId,
+        int64_t localUpdatedAtMs,
+        std::string_view peerHostId,
+        std::string_view peerOs,
+        std::string_view remoteControllerHostId,
+        int64_t remoteUpdatedAtMs)
+    {
+        KvmRoleSyncResolution out{};
+
+        // 本机视角的有效主控：Controller → 自己；Controlled → 已记录的主控，缺省补齐为已配对对端
+        std::string localWinner;
+        if (localRole == KvmRole::Controller)
+        {
+            localWinner = std::string(localHostId);
+        }
+        else if (!localControllerHostId.empty())
+        {
+            localWinner = std::string(localControllerHostId);
+        }
+        else
+        {
+            localWinner = std::string(peerHostId);
+        }
+        // 对端视角的有效主控：空 = 对端离线时手动点了被控 → 主控是本机
+        std::string remoteWinner = remoteControllerHostId.empty()
+            ? std::string(localHostId)
+            : std::string(remoteControllerHostId);
+
+        if (remoteUpdatedAtMs > localUpdatedAtMs)
+        {
+            out.winner = remoteWinner;
+            out.nextUpdatedAtMs = remoteUpdatedAtMs;
+            out.adoptedRemote = true;
+        }
+        else if (localUpdatedAtMs > remoteUpdatedAtMs)
+        {
+            out.winner = localWinner;
+            out.nextUpdatedAtMs = localUpdatedAtMs;
+            out.shouldEchoRoleSync = true;
+        }
+        else if (localUpdatedAtMs > 0)
+        {
+            // 时间戳相同且均手动选过：两方认定不同时取字典序较小者为主控
+            out.winner = localWinner.empty() ? remoteWinner : (std::min)(localWinner, remoteWinner);
+            out.nextUpdatedAtMs = localUpdatedAtMs;
+        }
+        else
+        {
+            // 均从未手动选过：确定性默认 macOS 主控 / Windows 被控；同 OS 取字典序较小 hostId
+            out.nextUpdatedAtMs = 0;
+            if (localOs == peerOs)
+            {
+                out.winner = std::string((std::min)(localHostId, peerHostId));
+            }
+            else if (localOs == "macos")
+            {
+                out.winner = std::string(localHostId);
+            }
+            else if (peerOs == "macos")
+            {
+                out.winner = std::string(peerHostId);
+            }
+            else if (localOs == "windows")
+            {
+                out.winner = std::string(peerHostId);
+            }
+            else
+            {
+                out.winner = std::string((std::min)(localHostId, peerHostId));
+            }
+        }
+
+        out.nextLocalRole = (out.winner == localHostId) ? KvmRole::Controller : KvmRole::Controlled;
+        out.nextControllerHostId = out.winner;
+        return out;
     }
 
     // =========================================================================
@@ -1291,6 +1431,7 @@ namespace SoftKvm
         std::optional<KvmCrossLeaveMessage> sendCrossLeave;
         std::optional<KvmKeyUpSweepMessage> sendKeyUpSweep;
         std::optional<KvmControlSyncMessage> sendControlSync;
+        std::optional<KvmControlSyncMessage> sendRoleSync; // 主控端拒绝 CrossEnter 时附带的 role_sync 自愈包
         std::optional<bool> setLocalCursorLocked;
         std::optional<std::pair<double, double>> warpLocalCursor;
         std::optional<PortalVisualState> updatePortalVisual;
@@ -1348,6 +1489,18 @@ namespace SoftKvm
         }
 
         KvmState State() const noexcept { return m_state; }
+        KvmRole Role() const noexcept { return m_config.role; }
+
+        // 以本机当前 role / controllerHostId / roleUpdatedAtMs 构造 role_sync 自愈包
+        KvmControlSyncMessage BuildRoleSyncMessage() const
+        {
+            KvmControlSyncMessage msg{};
+            msg.sessionId = 0;
+            msg.action = std::string(kControlActionRoleSync);
+            msg.controllerHostId = (m_config.role == KvmRole::Controller) ? m_localHostId : m_config.controllerHostId;
+            msg.roleUpdatedAtMs = m_config.roleUpdatedAtMs;
+            return msg;
+        }
         uint32_t ActiveSessionId() const noexcept { return m_activeSessionId; }
         bool CrossingArmedOnRemote() const noexcept { return m_crossingArmedOnRemote; }
         bool RequireTriggerReleaseAfterCross() const noexcept { return m_requireTriggerReleaseAfterCross; }
@@ -1362,6 +1515,12 @@ namespace SoftKvm
         {
             StateMachineEffects fx{};
             m_localTriggerHeld = triggerHeld;
+
+            if (m_config.role == KvmRole::Controlled)
+            {
+                // 被控端严格单向：触发键永不进入 ArmedLocal / BlockedNoPeerDisplay / CrossedToPeer
+                return fx;
+            }
 
             if (m_state == KvmState::CrossedToPeer)
             {
@@ -1399,7 +1558,7 @@ namespace SoftKvm
                 m_lastRemoteRealInputMs = 0;
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
-                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "" };
+                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "", "", 0 };
                 m_state = KvmState::Locked;
                 // 继续向下评估 ArmedLocal / BlockedNoPeerDisplay，一气呵成亮起本机跨屏门户
             }
@@ -1457,6 +1616,12 @@ namespace SoftKvm
             if (m_hasLastCursor)
             {
                 prevPt = std::make_pair(m_lastCursorX, m_lastCursorY);
+            }
+
+            if (m_config.role == KvmRole::Controlled && m_state != KvmState::ControlledByPeer)
+            {
+                // 被控端 Locked / ArmedLocal 下绝不主动跨出；仅 ControlledByPeer 期间保留返回边缝检测
+                return fx;
             }
 
             if (m_state == KvmState::ArmedLocal)
@@ -1566,11 +1731,19 @@ namespace SoftKvm
         StateMachineEffects OnRemoteCrossEnter(KvmCrossEnterMessage const& msg, uint64_t nowMs)
         {
             StateMachineEffects fx{};
+            if (m_config.role == KvmRole::Controller)
+            {
+                // 严格单向：主控端绝不进入 ControlledByPeer，拒绝并回发 emergency_reclaim + role_sync 自愈对端
+                RecordOutboundSessionEnd(nowMs);
+                fx.sendControlSync = KvmControlSyncMessage{ msg.sessionId, "emergency_reclaim", "", "", 0 };
+                fx.sendRoleSync = BuildRoleSyncMessage();
+                return fx;
+            }
             if (!m_config.enabled)
             {
                 // 若本机未开启 Soft KVM，立即回发 emergency_reclaim 解锁对端光标，杜绝单边黑洞死锁
                 RecordOutboundSessionEnd(nowMs);
-                fx.sendControlSync = KvmControlSyncMessage{ msg.sessionId, "emergency_reclaim", "" };
+                fx.sendControlSync = KvmControlSyncMessage{ msg.sessionId, "emergency_reclaim", "", "", 0 };
                 return fx;
             }
             if (m_state == KvmState::CrossedToPeer)
@@ -1632,6 +1805,11 @@ namespace SoftKvm
         StateMachineEffects OnRemoteInputBatch(KvmInputBatch const& batch, uint64_t nowMs)
         {
             StateMachineEffects fx{};
+            if (m_config.role == KvmRole::Controller)
+            {
+                // 主控端永不接受注入：直接忽略（对端若仍认为自己被控，由 CrossEnter 拒绝 / role_sync 自愈）
+                return fx;
+            }
             if (m_state != KvmState::ControlledByPeer)
             {
                 // 双端状态失步自愈：若本机既未处于受控态也未处于主控跨出态（例如此前看门狗超时已切回 Locked），
@@ -1639,7 +1817,7 @@ namespace SoftKvm
                 if (m_state != KvmState::CrossedToPeer && CanEmitOrphanReclaim(nowMs))
                 {
                     RecordOutboundSessionEnd(nowMs);
-                    fx.sendControlSync = KvmControlSyncMessage{ batch.sessionId, "emergency_reclaim", "" };
+                    fx.sendControlSync = KvmControlSyncMessage{ batch.sessionId, "emergency_reclaim", "", "", 0 };
                 }
                 return fx;
             }
@@ -1702,7 +1880,8 @@ namespace SoftKvm
                 SetVisual(fx, MakeHiddenVisual());
                 return fx;
             }
-            if (msg.action == "switch_focus_handoff" && m_config.enabled && m_config.followFocusOnInputSwitch)
+            if (msg.action == "switch_focus_handoff" && m_config.enabled && m_config.followFocusOnInputSwitch
+                && m_config.role == KvmRole::Controller)
             {
                 // 对端把某台显示器切给了对端自己，若本机允许切源跟随则主动把键鼠移交给对端
                 if (m_state == KvmState::Locked && m_peerConnected && m_geometry.valid)
@@ -1753,12 +1932,12 @@ namespace SoftKvm
             {
                 fx.setLocalCursorLocked = false;
                 fx.sendKeyUpSweep = KvmKeyUpSweepMessage{ oldSession, "emergency_reclaim" };
-                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "" };
+                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "", "", 0 };
             }
             else if (m_state == KvmState::ControlledByPeer)
             {
                 fx.runLocalKeyUpSweep = true;
-                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "" };
+                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "", "", 0 };
             }
             m_state = KvmState::Locked;
             m_activeSessionId = 0;
@@ -1813,7 +1992,7 @@ namespace SoftKvm
                 m_lastRemoteRealInputMs = 0;
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
-                fx.sendControlSync = KvmControlSyncMessage{ expiredSession, "emergency_reclaim", "" };
+                fx.sendControlSync = KvmControlSyncMessage{ expiredSession, "emergency_reclaim", "", "", 0 };
                 SetVisual(fx, MakeHiddenVisual());
             }
             return fx;
@@ -1824,6 +2003,7 @@ namespace SoftKvm
         {
             StateMachineEffects fx{};
             if (!m_config.enabled || !m_config.followFocusOnInputSwitch) return fx;
+            if (m_config.role == KvmRole::Controlled) return fx; // 被控端严格单向：忽略切源跟随主动移交
             if (m_state != KvmState::Locked || !m_peerConnected || !m_geometry.valid) return fx;
 
             auto const& target = m_geometry.peerDisplay;

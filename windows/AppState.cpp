@@ -5410,6 +5410,11 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         {
             SendPeerLayoutIfConnected(false);
         }
+        // 连接建立：互发一次 0x34 role_sync 对账（确定性 LWW 裁决，双端同输入同结论）
+        if (m_softKvm)
+        {
+            m_softKvm->SendRoleSyncToPeer();
+        }
     }
     else if (justDisconnected)
     {
@@ -5484,6 +5489,11 @@ void AppState::HandlePeerControlMessage(
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
             }
             SyncSoftKvmContext();
+            // 对端拓扑（含 hostId / os）已知后再发一次 role_sync，确保对端裁决时本机身份已就绪
+            if (m_softKvm && m_peerState.controlConnected)
+            {
+                m_softKvm->SendRoleSyncToPeer();
+            }
             Notify();
         }
         break;
@@ -5944,6 +5954,18 @@ void AppState::StartSoftKvm()
             });
         }
     };
+    // 对端 0x34 role_sync 经 LWW 裁决改变本机角色：回到 UI 线程持久化并刷新快照（设置页 BuildSynergySignature 随之刷新）
+    cbs.onRoleSynced = [weakSelf, dispatch](SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, role, controllerHostId, roleUpdatedAtMs]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleSoftKvmRoleSynced(role, controllerHostId, roleUpdatedAtMs);
+                }
+            });
+        }
+    };
 
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
     SyncSoftKvmContext();
@@ -5963,11 +5985,33 @@ void AppState::SyncSoftKvmContext()
 
 void AppState::ReloadSoftKvmConfig()
 {
+    SoftKvm::SoftKvmConfig const prevConfig = m_softKvmConfig;
     m_softKvmConfig = Config::LoadSoftKvmConfig();
     if (m_softKvm)
     {
         m_softKvm->UpdateConfig(m_softKvmConfig);
+        // 用户在设置页手动切换 [主控 | 被控]：LWW 时间戳 / 角色变化后立即向对端发送 0x34 role_sync
+        if (m_softKvmConfig.role != prevConfig.role
+            || m_softKvmConfig.roleUpdatedAtMs != prevConfig.roleUpdatedAtMs)
+        {
+            m_softKvm->SendRoleSyncToPeer();
+        }
     }
+    Notify();
+}
+
+void AppState::HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs)
+{
+    // 引擎已就地应用新角色并重载钩子；这里仅持久化并刷新快照，不再回灌 UpdateConfig
+    auto cfg = Config::LoadSoftKvmConfig();
+    cfg.role = role;
+    cfg.controllerHostId = controllerHostId;
+    cfg.roleUpdatedAtMs = roleUpdatedAtMs;
+    Config::SaveSoftKvmConfig(cfg);
+    m_softKvmConfig = cfg;
+    MiDisplay::AppLogger::Shared().Info(
+        std::string("Soft KVM 角色已由对端 role_sync 同步为: ") + std::string(SoftKvm::KvmRoleToString(role)),
+        MiDisplay::LogCategory::Input);
     Notify();
 }
 
