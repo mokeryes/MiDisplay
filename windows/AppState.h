@@ -17,6 +17,9 @@
 #include "DdcProtocol.h"
 #include "HotkeyConfig.h"
 #include "OffHostDisconnect.h"
+#include "PeerLayout.h"
+#include "PeerLink.h"
+#include "PeerProtocol.h"
 #include "PortHostSync.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
@@ -124,6 +127,13 @@ public:
     // —— 异机分屏自动软断开拓扑 ——
     void ReloadOffHostAutoDisconnectSetting();
     void TickOffHostDisconnect();
+
+    // —— Peer Link 双机协同与双向 DDC 中继 ——
+    void SetPeerPairingOpen(bool open);
+    void SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt);
+    void UnpairPeer();
+    void ReloadAndSyncPeerLayout();
+    void RelayDdcBackToLocal(int monitorIndex = -1);
 
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
@@ -360,11 +370,40 @@ private:
     void SendBleVolume(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, int target, bool showOsd);
     void SendBleMute(std::shared_ptr<MonitorEntry> const& entry, uint64_t generation, bool showOsd);
 
+    // Peer Link 双机协同内部协调
+    void StartPeerLink();
+    PeerProtocol::PeerHostTopology BuildLocalPeerTopology() const;
+    void SendPeerTopologyIfConnected();
+    void SendPeerLayoutIfConnected();
+    void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
+    void HandlePeerControlMessage(PeerProtocol::PeerMessageType msgType, uint16_t streamId, std::vector<uint8_t> const& payload);
+    void HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const& peer);
+    void HandlePeerPairingFailed(std::string const& error);
+    void ReconcilePeerDdcMatches();
+    bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
+    struct RelayPullBackCandidate
+    {
+        std::wstring monitorName;
+        std::string pnpId;
+        uint32_t serialNumber{ 0 };
+        std::string peerDisplayKey;
+        uint8_t localAnchoredCode{ 0 };
+    };
+    std::optional<RelayPullBackCandidate> FindRelayPullBackCandidate(int monitorIndex = -1) const;
+
     Dispatch m_dispatch;
     std::vector<std::function<void()>> m_handlers;
 
     std::unique_ptr<BleManager> m_bleManager;
     std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
+    std::unique_ptr<PeerLink::Manager> m_peerLink;
+    PeerProtocol::PeerLinkConfig m_peerConfig{};
+    PeerLink::StateSnapshot m_peerState{};
+    std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
+    std::unordered_map<std::wstring, uint8_t> m_peerLearnedInputByDisplayKey;
+    std::wstring m_peerRelayStatus;
+    uint64_t m_ddcRelayReqSeq{ 0 };
+    bool m_wasPeerControlConnected{ false };
     std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };

@@ -1546,13 +1546,30 @@ void MainWindow::ApplyState()
         {
             m_sourceGrid.Visibility(isSmart ? Visibility::Visible : Visibility::Collapsed);
         }
+        bool showDdcArea = (isDdc && m_state.selectedSupportsInput) || (!isSmart && m_state.canRelayPullBackToLocal);
+        if (m_sourceCard && !isSmart)
+        {
+            m_sourceCard.Visibility(showDdcArea ? Visibility::Visible : Visibility::Collapsed);
+        }
         if (m_ddcSourceGrid)
         {
-            m_ddcSourceGrid.Visibility((isDdc && m_state.selectedSupportsInput) ? Visibility::Visible : Visibility::Collapsed);
+            m_ddcSourceGrid.Visibility(showDdcArea ? Visibility::Visible : Visibility::Collapsed);
         }
         if (m_ddcSourceHintText)
         {
-            m_ddcSourceHintText.Visibility((isDdc && m_state.selectedSupportsInput) ? Visibility::Visible : Visibility::Collapsed);
+            m_ddcSourceHintText.Visibility(showDdcArea ? Visibility::Visible : Visibility::Collapsed);
+            if (m_state.relayStatusMessage[0] != L'\0')
+            {
+                m_ddcSourceHintText.Text(hstring(m_state.relayStatusMessage));
+            }
+            else if (m_state.canRelayPullBackToLocal && m_state.peerHostName[0] != L'\0')
+            {
+                m_ddcSourceHintText.Text(hstring(std::wstring(L"协同中继就绪 · 可经由 ") + m_state.peerHostName + L" 双向切换"));
+            }
+            else
+            {
+                m_ddcSourceHintText.Text(L"单向发送 DDC/CI VCP 0x60 切换输入源");
+            }
         }
         UpdateSyncToggleVisual();
         UpdateStatusPillIfNeeded(false);
@@ -1560,7 +1577,7 @@ void MainWindow::ApplyState()
         {
             UpdateSourceTiles();
         }
-        else if (isDdc)
+        else if (showDdcArea)
         {
             RebuildDdcSourceTilesIfNeeded(false);
         }
@@ -2103,12 +2120,18 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
 {
     if (!m_ddcSourceGrid) return;
     int count = std::clamp(m_state.ddcInputCount, 0, TrayProtocol::MaxDdcInputs);
-    std::wstring sig = std::to_wstring(count) + L"|" + (m_state.online ? L"1" : L"0");
+    bool showRelayBack = m_state.canRelayPullBackToLocal;
+    std::wstring peerName = m_state.peerHostName[0] != L'\0' ? std::wstring(m_state.peerHostName) : L"协同主机";
+    std::wstring sig = std::to_wstring(count) + L"|" + (m_state.online ? L"1" : L"0")
+        + L"|" + (showRelayBack ? L"R1" : L"R0")
+        + L"|" + peerName
+        + L"|" + std::wstring(m_state.relayPullBackMonitorName);
     for (int i = 0; i < count; ++i)
     {
         auto const& item = m_state.ddcInputs[i];
         sig += L"|" + std::to_wstring(item.code) + L":" + std::wstring(item.label)
             + (item.isLocalAnchored ? L"*A" : L"")
+            + (item.isPeerAnchored ? L"*P" : L"")
             + (item.isCustom ? L"*C" : L"");
     }
 
@@ -2123,10 +2146,10 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
     m_ddcSourceGrid.ColumnDefinitions().Clear();
     m_ddcSourceGrid.RowDefinitions().Clear();
 
-    if (count == 0) return;
+    if (count == 0 && !showRelayBack) return;
 
-    int cols = (count == 1) ? 1 : (count == 3 ? 3 : 2);
-    int rows = (count + cols - 1) / cols;
+    int cols = (count <= 1) ? 1 : (count == 3 ? 3 : 2);
+    int rows = (count > 0 ? (count + cols - 1) / cols : 0) + (showRelayBack ? 1 : 0);
     for (int c = 0; c < cols; ++c) AddColumn(m_ddcSourceGrid, GridUnitType::Star, 1.0);
     for (int r = 0; r < rows; ++r) AddRow(m_ddcSourceGrid, GridUnitType::Auto, 0.0);
 
@@ -2136,14 +2159,18 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
         auto const& item = m_state.ddcInputs[i];
         uint8_t portCode = item.code;
         std::wstring labelStr = item.label[0] != L'\0' ? std::wstring(item.label) : L"输入";
+        if (item.isPeerAnchored)
+        {
+            labelStr = L"切换至 " + peerName;
+        }
 
         Border tile;
         tile.Height(40.0);
         tile.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
         tile.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
         tile.BorderThickness(LiquidGlass::UniformThickness(1.0));
-        tile.Background(Ui::Brush(m_palette.Tile));
-        tile.BorderBrush(Ui::Brush(m_palette.Hairline));
+        tile.Background(Ui::Brush(item.isPeerAnchored ? m_palette.InkCapsuleFill : m_palette.Tile));
+        tile.BorderBrush(Ui::Brush(item.isPeerAnchored ? m_palette.InkCapsuleFill : m_palette.Hairline));
         tile.HorizontalAlignment(HorizontalAlignment::Stretch);
         tile.Opacity(enabled ? 1.0 : 0.6);
 
@@ -2158,7 +2185,10 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
         txt.Text(hstring(labelStr));
         txt.FontSize(13.0);
         txt.FontWeight(FontWeights::SemiBold());
-        txt.Foreground(Ui::Brush(enabled ? m_palette.Ink : m_palette.Titanium2));
+        txt.Foreground(Ui::Brush(
+            item.isPeerAnchored
+                ? m_palette.InkCapsuleText
+                : (enabled ? m_palette.Ink : m_palette.Titanium2)));
         txt.MaxLines(1);
         txt.TextTrimming(TextTrimming::CharacterEllipsis);
         txt.VerticalAlignment(VerticalAlignment::Center);
@@ -2176,19 +2206,38 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
             Grid::SetColumn(anchorTag, 1);
             row.Children().Append(anchorTag);
         }
+        else if (item.isPeerAnchored && item.label[0] != L'\0')
+        {
+            TextBlock peerPortTag;
+            peerPortTag.Text(hstring(item.label));
+            peerPortTag.FontSize(10.5);
+            peerPortTag.FontWeight(FontWeights::Medium());
+            peerPortTag.Foreground(Ui::Brush(Ui::WithAlpha(m_palette.InkCapsuleText, 0.72)));
+            peerPortTag.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(peerPortTag, 1);
+            row.Children().Append(peerPortTag);
+        }
 
         tile.Child(row);
         Automation::AutomationProperties::SetName(tile, hstring(L"DDC 切源 " + labelStr));
         ToolTipService::SetToolTip(tile, box_value(L"发送单向 VCP 0x60 切换至 " + labelStr));
 
         auto tileCopy = tile;
+        bool isPeerTile = item.isPeerAnchored;
         BindInteractiveBorder(
             tile,
             m_alive,
             [enabled] { return enabled; },
-            [this, tileCopy, enabled](bool hovered, bool pressed) {
-                tileCopy.Background(Ui::Brush((hovered && enabled) ? m_palette.TileHover : m_palette.Tile));
-                tileCopy.Opacity(enabled ? (pressed ? 0.82 : 1.0) : 0.6);
+            [this, tileCopy, enabled, isPeerTile](bool hovered, bool pressed) {
+                if (isPeerTile)
+                {
+                    tileCopy.Opacity(enabled ? (pressed ? 0.78 : (hovered ? 0.90 : 1.0)) : 0.6);
+                }
+                else
+                {
+                    tileCopy.Background(Ui::Brush((hovered && enabled) ? m_palette.TileHover : m_palette.Tile));
+                    tileCopy.Opacity(enabled ? (pressed ? 0.82 : 1.0) : 0.6);
+                }
             },
             [this, portCode] {
                 m_send(TrayProtocol::Command::SwitchDdcInput, static_cast<int>(portCode));
@@ -2197,6 +2246,73 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
         Grid::SetRow(tile, i / cols);
         Grid::SetColumn(tile, i % cols);
         m_ddcSourceGrid.Children().Append(tile);
+    }
+
+    if (showRelayBack)
+    {
+        int relayRow = rows - 1;
+        std::wstring relayTitle = L"切回本机";
+        if (m_state.relayPullBackMonitorName[0] != L'\0')
+        {
+            relayTitle += L" · " + std::wstring(m_state.relayPullBackMonitorName);
+        }
+
+        Border relayTile;
+        relayTile.Height(38.0);
+        relayTile.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+        relayTile.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+        relayTile.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        relayTile.Background(Ui::Brush(m_palette.JadeWash));
+        relayTile.BorderBrush(Ui::Brush(Ui::WithAlpha(m_palette.Jade, 0.35)));
+        relayTile.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+        Grid rRow;
+        rRow.ColumnSpacing(6.0);
+        rRow.VerticalAlignment(VerticalAlignment::Center);
+        rRow.IsHitTestVisible(false);
+        AddColumn(rRow, GridUnitType::Star, 1.0);
+        AddColumn(rRow, GridUnitType::Auto, 0.0);
+
+        TextBlock rTxt;
+        rTxt.Text(hstring(relayTitle));
+        rTxt.FontSize(12.5);
+        rTxt.FontWeight(FontWeights::SemiBold());
+        rTxt.Foreground(Ui::Brush(m_palette.Jade));
+        rTxt.MaxLines(1);
+        rTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        rTxt.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(rTxt, 0);
+        rRow.Children().Append(rTxt);
+
+        TextBlock rTag;
+        rTag.Text(L"协同中继");
+        rTag.FontSize(10.5);
+        rTag.FontWeight(FontWeights::Medium());
+        rTag.Foreground(Ui::Brush(m_palette.Titanium));
+        rTag.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(rTag, 1);
+        rRow.Children().Append(rTag);
+
+        relayTile.Child(rRow);
+        Automation::AutomationProperties::SetName(relayTile, hstring(relayTitle));
+        ToolTipService::SetToolTip(relayTile, box_value(L"通过双机协同通道请求对端执行 VCP 0x60 将显示器切回本机"));
+
+        auto relayTileCopy = relayTile;
+        BindInteractiveBorder(
+            relayTile,
+            m_alive,
+            [] { return true; },
+            [this, relayTileCopy](bool hovered, bool pressed) {
+                relayTileCopy.Opacity(pressed ? 0.76 : (hovered ? 0.90 : 1.0));
+            },
+            [this] {
+                m_send(TrayProtocol::Command::PeerDdcRelayBack, -1);
+            });
+
+        Grid::SetRow(relayTile, relayRow);
+        Grid::SetColumn(relayTile, 0);
+        Grid::SetColumnSpan(relayTile, cols);
+        m_ddcSourceGrid.Children().Append(relayTile);
     }
 }
 
