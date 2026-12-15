@@ -51,12 +51,12 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case fileStreamEnd = 0x29
     case fileTransferControl = 0x2A
 
-    // Phase 4: Soft KVM Input & Focus (reserved)
-    case kvmEnter = 0x30
-    case kvmLeave = 0x31
-    case kvmMouseMove = 0x32
-    case kvmMouseButtonWheel = 0x33
-    case kvmKeyEvent = 0x34
+    // Phase 4: Hold-to-Cross Soft KVM & USB HID Input Transport (0x30..0x34)
+    case kvmCrossEnter = 0x30
+    case kvmCrossLeave = 0x31
+    case kvmInputBatch = 0x32
+    case kvmKeyUpSweep = 0x33
+    case kvmControlSync = 0x34
 }
 
 enum PeerWireError: Error, Equatable, CustomStringConvertible {

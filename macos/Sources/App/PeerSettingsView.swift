@@ -1,3 +1,5 @@
+import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 /// 「双机协同」设置面板（严格遵循 DESIGN.md 单色 Liquid Glass 规范：
@@ -32,6 +34,7 @@ struct PeerSettingsView: View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 connectionAndPairingCard(p)
+                SoftKvmSettingsSection(softKvm: state.softKvm)
                 clipboardSyncSettingsCard(p)
                 PeerLayoutCanvasCard(peerLink: peerLink)
                 if peerLink.pairedPeer != nil && !peerLink.matchedDdcMonitors.isEmpty {
@@ -45,6 +48,7 @@ struct PeerSettingsView: View {
         .onAppear {
             peerLink.broadcastBeaconNow()
             state.syncPeerLinkTopology()
+            state.softKvm.refreshAccessibilityStatus()
         }
     }
 
@@ -985,5 +989,300 @@ struct PeerLayoutCanvasView: View {
             guard x1 - x0 > 2 else { return nil }
             return (CGPoint(x: x0, y: anchorRect.minY), CGPoint(x: x1, y: anchorRect.minY))
         }
+    }
+}
+
+// MARK: - 4. 跨屏键鼠共享 (Soft KVM) 设置卡片与自定义快捷键录制器
+
+struct SoftKvmSettingsSection: View {
+    @ObservedObject var softKvm: SoftKvmController
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    @State private var isRecordingCustom = false
+    @State private var recordedModifiersRaw: UInt64 = 0
+    @State private var eventMonitor: Any?
+
+    private var palette: DS.Palette {
+        DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+    }
+
+    private static let presetOptions: [(preset: HoldToCrossTriggerPreset, label: String)] = [
+        (.controlOption, "⌃ + ⌥ (Control + Option)"),
+        (.rightOption, "右侧 ⌥ Option"),
+        (.controlCommand, "⌃ + ⌘"),
+        (.mouseSide4, "鼠标侧键 4"),
+        (.mouseSide5, "鼠标侧键 5"),
+    ]
+
+    var body: some View {
+        let p = palette
+        VStack(alignment: .leading, spacing: 8) {
+            AirSectionHeader(
+                title: "跨屏键鼠共享",
+                subtitle: "Soft KVM · 按住解锁跨屏",
+                size: 16
+            )
+            .padding(.horizontal, 4)
+
+            AirCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    // 1. 总开关
+                    HStack(alignment: .center, spacing: 12) {
+                        AirIconWell(systemImage: "keyboard", size: 34, iconSize: 15, radius: 10)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("启用一套键鼠跨屏操作")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(p.ink)
+                            Text("按住跨屏快捷键时屏幕边缘浮现门户光环与 2pt 翡翠接缝，滑过即可无缝操控对端。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.titanium)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Spacer(minLength: 10)
+
+                        InkToggle(isOn: $softKvm.isEnabled, useJadeWhenOn: true)
+                    }
+
+                    // 辅助功能权限状态提示（复用已有辅助功能权限，不新增任何 TCC 弹窗）
+                    if softKvm.isEnabled && !softKvm.isAccessibilityTrusted {
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.ember)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("需要授予「辅助功能 / 设备控制和数据访问」权限")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                    Text("复用键盘音量/亮度键同一系统权限，授权后跨屏键鼠将自动激活。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(p.titanium)
+                                }
+                                Spacer(minLength: 8)
+                                Button("前往授权") {
+                                    softKvm.requestAccessibilityPermission()
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                            }
+                        }
+                    }
+
+                    Rectangle()
+                        .fill(p.hairline)
+                        .frame(height: 0.5)
+
+                    // 2. 按住解锁跨屏快捷键选择器（预设胶囊 + 自定义录制）
+                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .center, spacing: 8) {
+                                Text("按住解锁跨屏快捷键")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                Spacer()
+                                Text("当前：\(softKvm.triggerConfig.displayLabel)")
+                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(p.titanium)
+                            }
+
+                            // 预设胶囊行
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 112), spacing: 6)],
+                                alignment: .leading,
+                                spacing: 6
+                            ) {
+                                ForEach(Self.presetOptions, id: \.preset) { item in
+                                    let selected = !isRecordingCustom && softKvm.triggerConfig.preset == item.preset
+                                    Button {
+                                        stopCustomRecording()
+                                        softKvm.triggerConfig = HoldToCrossTriggerConfig(preset: item.preset)
+                                    } label: {
+                                        Text(item.label)
+                                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? p.inkCapsuleText : p.ink)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(selected ? p.inkCapsuleFill : p.surface, in: Capsule())
+                                            .overlay {
+                                                if !selected {
+                                                    Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
+                                                }
+                                            }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                // 自定义快捷键录制按钮
+                                let isCustomSelected = softKvm.triggerConfig.preset == .custom
+                                Button {
+                                    if isRecordingCustom {
+                                        stopCustomRecording()
+                                    } else {
+                                        startCustomRecording()
+                                    }
+                                } label: {
+                                    let title: String = {
+                                        if isRecordingCustom {
+                                            return "请按组合键 (Esc 取消)"
+                                        }
+                                        if isCustomSelected {
+                                            return "自定义：\(softKvm.triggerConfig.displayLabel)"
+                                        }
+                                        return "录制自定义…"
+                                    }()
+                                    Text(title)
+                                        .font(.system(size: 11.5, weight: (isRecordingCustom || isCustomSelected) ? .semibold : .medium))
+                                        .foregroundStyle(
+                                            isRecordingCustom
+                                                ? p.jade
+                                                : (isCustomSelected ? p.inkCapsuleText : p.titanium)
+                                        )
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            isRecordingCustom
+                                                ? p.jadeWash
+                                                : (isCustomSelected ? p.inkCapsuleFill : p.surface),
+                                            in: Capsule()
+                                        )
+                                        .overlay {
+                                            Capsule().strokeBorder(
+                                                isRecordingCustom ? p.jade.opacity(0.65) : p.hairline,
+                                                lineWidth: isRecordingCustom ? 1.0 : 0.5
+                                            )
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            if isRecordingCustom {
+                                Text("按下任意修饰键组合（如 ⌃ + ⇧）松手确认，或按修饰键 + 主键立即保存，按 Esc 取消。")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
+                    // 3. 互换 Command 与 Ctrl 开关（默认开启）
+                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Mac 控 Windows 时互换 ⌘ Command 与 Ctrl")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                Text("操控对端 Windows 时沿用 ⌘C / ⌘V / ⌘W 等习惯手势，松手后不残留修饰键。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 10)
+                            InkToggle(isOn: $softKvm.swapCmdCtrl, useJadeWhenOn: true)
+                        }
+                    }
+
+                    // 4. 切源时自动跟随移交键鼠焦点（默认关闭，可选）
+                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("切源时自动跟随移交键鼠焦点")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                Text("主动将显示器信号源切往对端主机时，自动将键鼠焦点移交至该屏幕。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(p.titanium)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 10)
+                            InkToggle(isOn: $softKvm.switchFocusFollow, useJadeWhenOn: true)
+                        }
+                    }
+
+                    // 5. 极简单色底注
+                    Text("未按住跨屏键时屏幕边缘默认锁死防误触 · 连按 3 次 Esc 随时强制收回本机键鼠")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.titanium)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .onDisappear {
+            stopCustomRecording()
+        }
+    }
+
+    // MARK: - 自定义跨屏快捷键录制（支持纯修饰键组合或修饰键+主键）
+
+    private func startCustomRecording() {
+        stopCustomRecording()
+        isRecordingCustom = true
+        recordedModifiersRaw = 0
+        softKvm.isRecordingCustomTrigger = true
+
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+            if event.type == .keyDown {
+                let code = event.keyCode
+                if code == UInt16(kVK_Escape) {
+                    stopCustomRecording()
+                    return nil
+                }
+                let cgFlags = Self.cgModifierFlags(from: event.modifierFlags)
+                softKvm.triggerConfig = HoldToCrossTriggerConfig(
+                    preset: .custom,
+                    customModifierFlagsRaw: cgFlags.rawValue,
+                    customKeyCode: code
+                )
+                stopCustomRecording()
+                return nil
+            }
+
+            if event.type == .flagsChanged {
+                let cgFlags = Self.cgModifierFlags(from: event.modifierFlags)
+                let currentRaw = cgFlags.rawValue
+                if currentRaw != 0 {
+                    // 记录按下过程中的并集修饰键（如 ⌃ + ⇧）
+                    recordedModifiersRaw |= currentRaw
+                } else if recordedModifiersRaw != 0 {
+                    // 修饰键全部松开，保存为纯修饰键按住触发组合
+                    softKvm.triggerConfig = HoldToCrossTriggerConfig(
+                        preset: .custom,
+                        customModifierFlagsRaw: recordedModifiersRaw,
+                        customKeyCode: nil
+                    )
+                    stopCustomRecording()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopCustomRecording() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+        recordedModifiersRaw = 0
+        isRecordingCustom = false
+        softKvm.isRecordingCustomTrigger = false
+    }
+
+    private static func cgModifierFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
+        var out: CGEventFlags = []
+        if flags.contains(.control) { out.insert(.maskControl) }
+        if flags.contains(.option) { out.insert(.maskAlternate) }
+        if flags.contains(.shift) { out.insert(.maskShift) }
+        if flags.contains(.command) { out.insert(.maskCommand) }
+        return out
     }
 }

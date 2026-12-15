@@ -488,6 +488,10 @@ enum Config {
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
     static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
     static let defaultPasteDirectoryKey = "MiDisplay.synergy.defaultPasteDirectory"
+    static let softKvmEnabledKey = "MiDisplay.synergy.softKvmEnabled"
+    static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
+    static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
+    static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -835,6 +839,72 @@ enum Config {
 
     static var defaultPasteDirectoryURL: URL {
         URL(fileURLWithPath: defaultPasteDirectoryPath, isDirectory: true)
+    }
+
+    // MARK: - 双机协同：跨屏键鼠共享（Soft KVM）配置
+
+    static func softKvmEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: softKvmEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: softKvmEnabledKey)
+    }
+
+    static func setSoftKvmEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: softKvmEnabledKey)
+    }
+
+    static var softKvmEnabled: Bool {
+        get { softKvmEnabled() }
+        set { setSoftKvmEnabled(newValue) }
+    }
+
+    static func softKvmTriggerConfig(in defaults: UserDefaults = .standard) -> HoldToCrossTriggerConfig {
+        guard let data = defaults.data(forKey: softKvmTriggerConfigKey),
+              let decoded = try? JSONDecoder().decode(HoldToCrossTriggerConfig.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+
+    static func setSoftKvmTriggerConfig(_ config: HoldToCrossTriggerConfig, in defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(config) {
+            defaults.set(data, forKey: softKvmTriggerConfigKey)
+        }
+    }
+
+    static var softKvmTriggerConfig: HoldToCrossTriggerConfig {
+        get { softKvmTriggerConfig() }
+        set { setSoftKvmTriggerConfig(newValue) }
+    }
+
+    static func softKvmSwapCmdCtrl(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: softKvmSwapCmdCtrlKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: softKvmSwapCmdCtrlKey)
+    }
+
+    static func setSoftKvmSwapCmdCtrl(_ swap: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(swap, forKey: softKvmSwapCmdCtrlKey)
+    }
+
+    static var softKvmSwapCmdCtrl: Bool {
+        get { softKvmSwapCmdCtrl() }
+        set { setSoftKvmSwapCmdCtrl(newValue) }
+    }
+
+    static func softKvmSwitchFocusFollow(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: softKvmSwitchFocusFollowKey)
+    }
+
+    static func setSoftKvmSwitchFocusFollow(_ follow: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(follow, forKey: softKvmSwitchFocusFollowKey)
+    }
+
+    static var softKvmSwitchFocusFollow: Bool {
+        get { softKvmSwitchFocusFollow() }
+        set { setSoftKvmSwitchFocusFollow(newValue) }
     }
 
     /// 允许输入裸 IP，自动补 :5555
