@@ -11,8 +11,10 @@
 #include <winrt/Windows.System.h>
 
 #include "BleProtocol.h"
+#include "ClipboardAndFileSync.h"
 #include "Device.h"
 #include "Log.h"
+#include "TransferCapsuleHud.h"
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI;
@@ -330,7 +332,11 @@ void MainWindow::BuildUi()
     });
     m_contentStack.Children().Append(m_monitorSwitcher.Root());
 
-    // 3. 未配置空态引导卡 & 蓝牙修复/告警横幅
+    // 3. 跨机文件粘贴 / 实时传输常驻卡、未配置空态引导卡 & 蓝牙修复/告警横幅
+    m_transferBannerHost = Border();
+    m_transferBannerHost.Visibility(Visibility::Collapsed);
+    m_contentStack.Children().Append(m_transferBannerHost);
+
     m_contentStack.Children().Append(BuildEmptyStateCard());
 
     m_bleBannerHost = Border();
@@ -1407,7 +1413,8 @@ void MainWindow::ApplyPalette()
     if (m_emptyDescText) m_emptyDescText.Foreground(Ui::Brush(m_palette.Titanium));
     RebuildEmptyCardAction();
 
-    // 蓝牙修复横幅
+    // 跨机文件待粘贴/传输常驻卡 & 蓝牙修复横幅
+    RebuildTransferBannerIfNeeded(true);
     RebuildBleBannerIfNeeded(true);
 
     // 信号源卡
@@ -1517,6 +1524,7 @@ void MainWindow::ApplyState()
         m_volumeBlock.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
     }
 
+    RebuildTransferBannerIfNeeded(false);
     RebuildBleBannerIfNeeded(false);
 
     if (configured)
@@ -1733,6 +1741,265 @@ void MainWindow::UpdateMonitorSwitcher(bool force)
     {
         m_monitorSwitcher.SetSelectedIndex(selectedIdx, false);
     }
+}
+
+void MainWindow::RebuildTransferBannerIfNeeded(bool force)
+{
+    if (!m_transferBannerHost) return;
+
+    bool showTransfer = (m_state.transferPhase == 1 || m_state.transferPhase == 2 || m_state.transferPhase == 3);
+    bool showPending = (!showTransfer && m_state.remoteFileArmed);
+
+    if (!showTransfer && !showPending)
+    {
+        m_transferBannerHost.Visibility(Visibility::Collapsed);
+        if (!m_lastTransferBannerSig.empty())
+        {
+            m_lastTransferBannerSig.clear();
+            m_transferBannerHost.Child(nullptr);
+        }
+        return;
+    }
+
+    std::wstring sig = std::to_wstring(static_cast<int>(m_dark))
+        + L"|" + (showTransfer ? L"T" : L"P")
+        + L"|" + std::to_wstring(m_state.transferDirection)
+        + L"|" + std::to_wstring(m_state.transferPhase)
+        + L"|" + (m_state.transferManifestFinal ? L"1" : L"0")
+        + L"|" + std::to_wstring(m_state.transferFilesDone) + L"/" + std::to_wstring(m_state.transferTotalFiles)
+        + L"|" + std::to_wstring(m_state.transferBytesDone) + L"/" + std::to_wstring(m_state.transferTotalBytes)
+        + L"|" + std::to_wstring(m_state.transferPercent)
+        + L"|" + std::to_wstring(static_cast<int>(std::lround(m_state.transferBytesPerSec / 1024.0)))
+        + L"|" + std::to_wstring(m_state.transferEtaSeconds)
+        + L"|" + std::wstring(m_state.transferHeadline)
+        + L"|" + std::wstring(m_state.transferError)
+        + L"|" + std::to_wstring(m_state.remoteFileItemCount)
+        + L"|" + std::to_wstring(m_state.remoteFileKnownBytes)
+        + L"|" + std::wstring(m_state.remoteFileName);
+
+    m_transferBannerHost.Visibility(Visibility::Visible);
+    if (!force && sig == m_lastTransferBannerSig)
+    {
+        return;
+    }
+    m_lastTransferBannerSig = sig;
+
+    auto alive = m_alive;
+    StackPanel body;
+    body.Spacing(8.0);
+
+    if (showPending)
+    {
+        Grid topRow;
+        topRow.ColumnSpacing(8.0);
+        AddColumn(topRow, GridUnitType::Star, 1.0);
+        AddColumn(topRow, GridUnitType::Auto, 0.0);
+
+        StackPanel info;
+        info.Spacing(2.0);
+        TextBlock badge;
+        badge.Text(L"待粘贴跨机文件");
+        badge.FontSize(11.5);
+        badge.FontWeight(FontWeights::SemiBold());
+        badge.Foreground(Ui::Brush(m_palette.Titanium));
+        info.Children().Append(badge);
+
+        std::wstring fileName = m_state.remoteFileName[0] != L'\0'
+            ? std::wstring(m_state.remoteFileName)
+            : (std::to_wstring(m_state.remoteFileItemCount) + L" 项文件");
+        TextBlock nameTxt;
+        nameTxt.Text(hstring(fileName));
+        nameTxt.FontSize(13.5);
+        nameTxt.FontWeight(FontWeights::SemiBold());
+        nameTxt.Foreground(Ui::Brush(m_palette.Ink));
+        nameTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        info.Children().Append(nameTxt);
+
+        std::wstring meta = L"按 Ctrl+V 直接粘贴到当前窗口";
+        if (m_state.remoteFileKnownBytes > 0)
+        {
+            meta = TransferHud::FormatByteSizeW(m_state.remoteFileKnownBytes)
+                + (m_state.remoteFileHasDirs ? L"+ · " : L" · ") + meta;
+        }
+        TextBlock metaTxt;
+        metaTxt.Text(hstring(meta));
+        metaTxt.FontSize(11.5);
+        metaTxt.Foreground(Ui::Brush(m_palette.Titanium));
+        info.Children().Append(metaTxt);
+
+        Grid::SetColumn(info, 0);
+        topRow.Children().Append(info);
+
+        auto dismissBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"×",
+            m_palette,
+            [this, alive] {
+                if (!*alive) return;
+                m_send(TrayProtocol::Command::DismissRemoteFileIndex, 0);
+            },
+            /*prominent=*/false,
+            26.0);
+        dismissBtn.VerticalAlignment(VerticalAlignment::Top);
+        Grid::SetColumn(dismissBtn, 1);
+        topRow.Children().Append(dismissBtn);
+        body.Children().Append(topRow);
+
+        auto pasteBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"粘贴至默认目录",
+            m_palette,
+            [this, alive] {
+                if (!*alive) return;
+                m_send(TrayProtocol::Command::PasteRemoteFilesToDefault, 0);
+            },
+            /*prominent=*/true,
+            30.0);
+        pasteBtn.HorizontalAlignment(HorizontalAlignment::Left);
+        body.Children().Append(pasteBtn);
+    }
+    else
+    {
+        bool const isRunning = (m_state.transferPhase == 1);
+        bool const isCompleted = (m_state.transferPhase == 2);
+        bool const isFailed = (m_state.transferPhase == 3);
+        bool const isSending = (m_state.transferDirection == 1);
+
+        Grid topRow;
+        topRow.ColumnSpacing(8.0);
+        AddColumn(topRow, GridUnitType::Star, 1.0);
+        AddColumn(topRow, GridUnitType::Auto, 0.0);
+
+        StackPanel titleCol;
+        titleCol.Spacing(2.0);
+        TextBlock phaseLabel;
+        if (isCompleted) phaseLabel.Text(isSending ? L"已发送至对端" : L"跨机接收完成");
+        else if (isFailed) phaseLabel.Text(L"跨机传输失败");
+        else phaseLabel.Text(isSending ? L"正在发送至对端" : L"正在接收跨机文件");
+        phaseLabel.FontSize(11.5);
+        phaseLabel.FontWeight(FontWeights::SemiBold());
+        phaseLabel.Foreground(Ui::Brush(isCompleted ? m_palette.Jade : (isFailed ? m_palette.Ember : m_palette.Titanium)));
+        titleCol.Children().Append(phaseLabel);
+
+        std::wstring title = m_state.transferHeadline[0] != L'\0' ? std::wstring(m_state.transferHeadline) : L"跨机文件";
+        if (m_state.transferTotalFiles > 1)
+        {
+            title += L" (" + std::to_wstring(m_state.transferFilesDone) + L"/" + std::to_wstring(m_state.transferTotalFiles) + L")";
+        }
+        TextBlock headlineTxt;
+        headlineTxt.Text(hstring(title));
+        headlineTxt.FontSize(13.5);
+        headlineTxt.FontWeight(FontWeights::SemiBold());
+        headlineTxt.Foreground(Ui::Brush(m_palette.Ink));
+        headlineTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        titleCol.Children().Append(headlineTxt);
+        Grid::SetColumn(titleCol, 0);
+        topRow.Children().Append(titleCol);
+
+        StackPanel rightCol;
+        rightCol.Orientation(Orientation::Horizontal);
+        rightCol.Spacing(6.0);
+        rightCol.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock pctTxt;
+        if (isCompleted) pctTxt.Text(L"100%");
+        else if (isFailed) pctTxt.Text(L"失败");
+        else if (!m_state.transferManifestFinal) pctTxt.Text(L"…");
+        else pctTxt.Text(hstring(std::to_wstring(std::clamp(m_state.transferPercent, 0, 100)) + L"%"));
+        pctTxt.FontFamily(FontFamily(L"Consolas"));
+        pctTxt.FontSize(13.0);
+        pctTxt.FontWeight(FontWeights::SemiBold());
+        pctTxt.Foreground(Ui::Brush(isCompleted ? m_palette.Jade : (isFailed ? m_palette.Ember : m_palette.Ink)));
+        pctTxt.VerticalAlignment(VerticalAlignment::Center);
+        rightCol.Children().Append(pctTxt);
+
+        if (isRunning)
+        {
+            auto cancelBtn = LiquidGlass::CreateInkCapsuleButton(
+                L"×",
+                m_palette,
+                [this, alive] {
+                    if (!*alive) return;
+                    m_send(TrayProtocol::Command::CancelFileTransfer, 0);
+                },
+                /*prominent=*/false,
+                26.0);
+            rightCol.Children().Append(cancelBtn);
+        }
+        Grid::SetColumn(rightCol, 1);
+        topRow.Children().Append(rightCol);
+        body.Children().Append(topRow);
+
+        // 次级状态行（大小 / EWMA 速度 / ETA / 计算中 / 错误）
+        std::wstring detail;
+        if (isFailed)
+        {
+            detail = m_state.transferError[0] != L'\0' ? std::wstring(m_state.transferError) : L"传输中断";
+        }
+        else if (isCompleted)
+        {
+            detail = TransferHud::FormatByteSizeW(m_state.transferBytesDone)
+                + (isSending ? L" · 对端已落盘校验" : L" · 已通过 SHA-256 校验");
+        }
+        else if (!m_state.transferManifestFinal)
+        {
+            detail = L"正在计算大小…";
+            if (m_state.transferBytesDone > 0) detail += L" · " + TransferHud::FormatByteSizeW(m_state.transferBytesDone);
+        }
+        else
+        {
+            detail = TransferHud::FormatByteSizeW(m_state.transferBytesDone) + L" / " + TransferHud::FormatByteSizeW(m_state.transferTotalBytes);
+            auto spd = TransferHud::FormatSpeedW(m_state.transferBytesPerSec);
+            if (!spd.empty()) detail += L" · " + spd;
+            auto eta = TransferHud::FormatEtaW(m_state.transferEtaSeconds);
+            if (!eta.empty()) detail += L" · " + eta;
+        }
+        TextBlock detailTxt;
+        detailTxt.Text(hstring(detail));
+        detailTxt.FontSize(11.5);
+        detailTxt.Foreground(Ui::Brush(isFailed ? m_palette.Ember : m_palette.Titanium));
+        detailTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        body.Children().Append(detailTxt);
+
+        // 4 DIP 进度条（Jade #1A9E6F / Ember #D9480F）
+        Grid barHost;
+        barHost.Height(4.0);
+        Border track;
+        track.Height(4.0);
+        track.CornerRadius(CornerRadius{ 2.0, 2.0, 2.0, 2.0 });
+        track.Background(Ui::Brush(m_palette.Tile));
+        barHost.Children().Append(track);
+
+        double ratio = 0.0;
+        if (isCompleted || isFailed) ratio = 1.0;
+        else if (!m_state.transferManifestFinal) ratio = 0.25;
+        else ratio = std::clamp(static_cast<double>(m_state.transferPercent) / 100.0, 0.02, 1.0);
+
+        Border fill;
+        fill.Height(4.0);
+        fill.CornerRadius(CornerRadius{ 2.0, 2.0, 2.0, 2.0 });
+        fill.HorizontalAlignment(HorizontalAlignment::Left);
+        fill.Width(std::max(8.0, (m_panelWidthDip - 60.0) * ratio));
+        fill.Background(Ui::Brush(isFailed ? m_palette.Ember : m_palette.Jade));
+        barHost.Children().Append(fill);
+        body.Children().Append(barHost);
+
+        if (isCompleted && !isSending)
+        {
+            std::wstring firstPath(m_state.transferFirstPath);
+            std::wstring destDir(m_state.transferDestDir);
+            auto openBtn = LiquidGlass::CreateInkCapsuleButton(
+                L"打开所在文件夹",
+                m_palette,
+                [firstPath, destDir] {
+                    ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
+                },
+                /*prominent=*/true,
+                30.0);
+            openBtn.HorizontalAlignment(HorizontalAlignment::Left);
+            body.Children().Append(openBtn);
+        }
+    }
+
+    m_transferBannerHost.Child(LiquidGlass::CreateAirCard(body, m_palette));
 }
 
 void MainWindow::RebuildBleBannerIfNeeded(bool force)

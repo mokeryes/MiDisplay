@@ -16,6 +16,7 @@
 #include "Adb.h"
 #include "AppLogger.h"
 #include "BleProtocol.h"
+#include "ClipboardAndFileSync.h"
 #include "LanScanner.h"
 #include "Log.h"
 #include "Startup.h"
@@ -5860,7 +5861,9 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         + L":" + std::to_wstring(static_cast<int>(m_snapshot.peerLayoutEdge))
         + L":" + std::to_wstring(static_cast<int>(std::lround(m_snapshot.peerLayoutOffsetMm)))
         + L"|RL:" + (m_snapshot.canRelayPullBackToLocal ? L"1:" : L"0:")
-        + std::wstring(m_snapshot.relayStatusMessage);
+        + std::wstring(m_snapshot.relayStatusMessage)
+        + L"|CB:" + (Config::ClipboardSyncEnabled() ? L"1:" : L"0:")
+        + Config::DefaultPasteDirectory();
     return sig;
 }
 
@@ -5875,6 +5878,7 @@ void SettingsWindow::RebuildSynergyPane()
     m_synergyPeerBox = nullptr;
     m_synergySeamBar = nullptr;
     m_synergyOffsetReadout = nullptr;
+    m_defaultPasteDirText = nullptr;
 
     // ------------------------------------------------------------------------
     // 卡片 1：双机配对与链路状态
@@ -6433,6 +6437,117 @@ void SettingsWindow::RebuildSynergyPane()
 
     UpdateSynergyCanvasVisuals();
     m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(layoutCardBody, m_palette));
+
+    // ------------------------------------------------------------------------
+    // 卡片 3：剪贴板与跨机文件粘贴同步
+    // ------------------------------------------------------------------------
+    StackPanel clipCardBody;
+    clipCardBody.Spacing(12.0);
+
+    Grid clipToggleRow;
+    clipToggleRow.ColumnSpacing(12.0);
+    ColumnDefinition cc0; cc0.Width(GridLength{ 1.0, GridUnitType::Star });
+    ColumnDefinition cc1; cc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+    clipToggleRow.ColumnDefinitions().Append(cc0);
+    clipToggleRow.ColumnDefinitions().Append(cc1);
+
+    StackPanel clipTitleCol;
+    clipTitleCol.Spacing(2.0);
+    TextBlock clipTitle;
+    clipTitle.Text(L"剪贴板与跨机文件粘贴同步");
+    clipTitle.FontSize(14.5);
+    clipTitle.FontWeight(FontWeights::SemiBold());
+    clipTitle.Foreground(Ui::Brush(m_palette.Ink));
+    clipTitleCol.Children().Append(clipTitle);
+
+    TextBlock clipDesc;
+    clipDesc.Text(L"实时同步文本与无损图片；复制任意大小文件或文件夹后，在对端桌面、资源管理器或聊天窗口按 Ctrl+V 即自动直连流式粘贴");
+    clipDesc.FontSize(12.0);
+    clipDesc.Foreground(Ui::Brush(m_palette.Titanium));
+    clipDesc.TextWrapping(TextWrapping::Wrap);
+    clipTitleCol.Children().Append(clipDesc);
+    Grid::SetColumn(clipTitleCol, 0);
+    clipToggleRow.Children().Append(clipTitleCol);
+
+    m_clipboardSyncToggle = LiquidGlass::InkToggle(m_palette, Config::ClipboardSyncEnabled(), false);
+    m_clipboardSyncToggle.SetAccessibleName(L"剪贴板与跨机文件粘贴同步");
+    m_clipboardSyncToggle.OnToggled([this](bool on) {
+        Config::SetClipboardSyncEnabled(on);
+        if (OnCommand) OnCommand(TrayProtocol::Command::SetClipboardSyncEnabled, on ? 1 : 0);
+    });
+    auto toggleRoot = m_clipboardSyncToggle.Root();
+    Grid::SetColumn(toggleRoot, 1);
+    clipToggleRow.Children().Append(toggleRoot);
+    clipCardBody.Children().Append(clipToggleRow);
+
+    clipCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    TextBlock dirLabel;
+    dirLabel.Text(L"默认粘贴接收目录");
+    dirLabel.FontSize(13.0);
+    dirLabel.FontWeight(FontWeights::SemiBold());
+    dirLabel.Foreground(Ui::Brush(m_palette.Ink));
+    clipCardBody.Children().Append(dirLabel);
+
+    TextBlock dirSub;
+    dirSub.Text(L"当前台窗口不是桌面或文件资源管理器（如微信、飞书、浏览器、IDE）时，接收文件将保存至该目录；耗时小于 250ms 的小文件将自动一步直贴到聊天窗口");
+    dirSub.FontSize(11.5);
+    dirSub.Foreground(Ui::Brush(m_palette.Titanium));
+    dirSub.TextWrapping(TextWrapping::Wrap);
+    clipCardBody.Children().Append(dirSub);
+
+    Grid dirRow;
+    dirRow.ColumnSpacing(8.0);
+    ColumnDefinition dc0; dc0.Width(GridLength{ 1.0, GridUnitType::Star });
+    ColumnDefinition dc1; dc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+    ColumnDefinition dc2; dc2.Width(GridLength{ 0.0, GridUnitType::Auto });
+    dirRow.ColumnDefinitions().Append(dc0);
+    dirRow.ColumnDefinitions().Append(dc1);
+    dirRow.ColumnDefinitions().Append(dc2);
+
+    std::wstring currentDir = Config::DefaultPasteDirectory();
+    m_defaultPasteDirText = TextBlock();
+    m_defaultPasteDirText.Text(hstring(currentDir));
+    m_defaultPasteDirText.FontFamily(MonospaceFontFamily());
+    m_defaultPasteDirText.FontSize(12.0);
+    m_defaultPasteDirText.Foreground(Ui::Brush(m_palette.Ink));
+    m_defaultPasteDirText.TextTrimming(TextTrimming::CharacterEllipsis);
+    m_defaultPasteDirText.VerticalAlignment(VerticalAlignment::Center);
+    auto dirTile = LiquidGlass::CreateAirInnerTile(m_defaultPasteDirText, m_palette, Ui::kInnerTileRadius, 8.0, false, false);
+    Grid::SetColumn(dirTile, 0);
+    dirRow.Children().Append(dirTile);
+
+    auto pickDirBtn = LiquidGlass::CreateInkCapsuleButton(
+        L"更改目录",
+        m_palette,
+        [this] {
+            std::wstring cur = Config::DefaultPasteDirectory();
+            if (auto chosen = ClipboardAndFileSync::PickFolderDialog(m_hwnd, cur))
+            {
+                Config::SetDefaultPasteDirectory(*chosen);
+                if (m_defaultPasteDirText) m_defaultPasteDirText.Text(hstring(*chosen));
+                m_lastSynergySig = BuildSynergySignature();
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReloadClipboardSyncPrefs, 0);
+            }
+        },
+        /*prominent=*/false,
+        32.0);
+    Grid::SetColumn(pickDirBtn, 1);
+    dirRow.Children().Append(pickDirBtn);
+
+    auto openDirBtn = LiquidGlass::CreateInkCapsuleButton(
+        L"打开目录",
+        m_palette,
+        [] {
+            ClipboardAndFileSync::OpenFolderAndSelectPath(L"", Config::DefaultPasteDirectory());
+        },
+        /*prominent=*/false,
+        32.0);
+    Grid::SetColumn(openDirBtn, 2);
+    dirRow.Children().Append(openDirBtn);
+
+    clipCardBody.Children().Append(dirRow);
+    m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(clipCardBody, m_palette));
 }
 
 void SettingsWindow::UpdateSynergyCanvasVisuals()

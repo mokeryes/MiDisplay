@@ -149,6 +149,10 @@ AppState::~AppState()
     {
         m_ddcManager->Shutdown();
     }
+    if (m_clipSync)
+    {
+        m_clipSync->Stop();
+    }
     if (m_peerLink)
     {
         m_peerLink->Stop();
@@ -311,6 +315,22 @@ std::wstring AppState::CurrentSourceName() const
 
 std::wstring AppState::TrayTooltip() const
 {
+    if (m_clipSync)
+    {
+        auto clipSnap = m_clipSync->GetUiSnapshot();
+        if (clipSnap.transfer.phase == ClipboardSync::TransferPhase::Running)
+        {
+            std::wstring verb = (clipSnap.transfer.direction == ClipboardSync::TransferDirection::Sending)
+                ? L"正在发送 "
+                : L"正在接收 ";
+            std::wstring headline = Util::Utf8ToWide(clipSnap.transfer.headline);
+            if (clipSnap.transfer.manifestFinal)
+            {
+                return L"MiDisplay · " + verb + headline + L" (" + std::to_wstring(clipSnap.transfer.percent) + L"%)";
+            }
+            return L"MiDisplay · " + verb + headline + L" (正在计算大小…)";
+        }
+    }
     auto const* entry = ActiveEntry();
     if (!entry || !IsEntryConfigured(*entry))
     {
@@ -705,6 +725,38 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             pullCandidate->monitorName);
     }
     CopyWideTruncated(snap.relayStatusMessage, std::size(snap.relayStatusMessage), m_peerRelayStatus);
+
+    // —— 填充剪贴板与跨机文件粘贴/传输双层进度 POD 快照 ——
+    if (m_clipSync)
+    {
+        auto clip = m_clipSync->GetUiSnapshot();
+        snap.clipboardSyncEnabled = clip.enabled;
+        snap.remoteFileArmed = clip.pendingRemote.armed;
+        snap.remoteFileItemCount = clip.pendingRemote.itemCount;
+        snap.remoteFileHasDirs = clip.pendingRemote.hasDirectories;
+        snap.remoteFileKnownBytes = clip.pendingRemote.knownBytes;
+        CopyWideTruncated(snap.remoteFileName, std::size(snap.remoteFileName), clip.pendingRemote.displayName);
+
+        snap.transferDirection = static_cast<int>(clip.transfer.direction);
+        snap.transferPhase = static_cast<int>(clip.transfer.phase);
+        snap.transferManifestFinal = clip.transfer.manifestFinal;
+        snap.transferFilesDone = clip.transfer.filesDone;
+        snap.transferTotalFiles = clip.transfer.totalFiles;
+        snap.transferBytesDone = clip.transfer.bytesDone;
+        snap.transferTotalBytes = clip.transfer.totalBytes;
+        snap.transferPercent = clip.transfer.percent;
+        snap.transferBytesPerSec = clip.transfer.ewmaBytesPerSec;
+        snap.transferEtaSeconds = clip.transfer.etaSeconds;
+        snap.transferCapsuleVisible = clip.transfer.capsuleVisible;
+        CopyWideTruncated(snap.transferHeadline, std::size(snap.transferHeadline), Util::Utf8ToWide(clip.transfer.headline));
+        CopyWideTruncated(snap.transferError, std::size(snap.transferError), Util::Utf8ToWide(clip.transfer.errorMessage));
+        CopyWideTruncated(snap.transferFirstPath, std::size(snap.transferFirstPath), Util::Utf8ToWide(clip.transfer.firstFinalizedPathUtf8));
+        CopyWideTruncated(snap.transferDestDir, std::size(snap.transferDestDir), Util::Utf8ToWide(clip.transfer.destDirUtf8));
+    }
+    else
+    {
+        snap.clipboardSyncEnabled = Config::ClipboardSyncEnabled();
+    }
 
     return snap;
 }
@@ -4816,6 +4868,10 @@ void AppState::PrepareForShutdown()
     if (m_shutdownPrepared) return;
     m_shutdownPrepared = true;
 
+    if (m_clipSync)
+    {
+        m_clipSync->Stop();
+    }
     if (m_peerLink)
     {
         m_peerLink->Stop();
@@ -5024,6 +5080,19 @@ void AppState::StartPeerLink()
             }
         });
     };
+    cbs.onBulkMessage = [weakSelf](
+        PeerProtocol::PeerMessageType msgType,
+        uint16_t streamId,
+        std::vector<uint8_t> const& payload) {
+        // Bulk 大文件/大图片直接由 ClipboardAndFileSync 线程安全处理，避免阻塞托盘 UI 消息队列
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_clipSync)
+            {
+                self->m_clipSync->HandleBulkMessage(msgType, streamId, payload);
+            }
+        }
+    };
     cbs.onPairingSucceeded = [weakSelf, dispatch](PeerProtocol::TrustedPeerRecord const& peer) {
         dispatch([weakSelf, peer]() {
             if (auto self = weakSelf.lock())
@@ -5148,6 +5217,10 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         m_peerTopology.reset();
         m_peerLearnedInputByDisplayKey.clear();
     }
+    if (m_clipSync)
+    {
+        m_clipSync->SetPeerConnectionState(snap.controlConnected, snap.bulkConnected, snap.peerOs);
+    }
     Notify();
 }
 
@@ -5172,7 +5245,7 @@ void AppState::HandlePeerPairingFailed(std::string const& error)
 
 void AppState::HandlePeerControlMessage(
     PeerProtocol::PeerMessageType msgType,
-    uint16_t /*streamId*/,
+    uint16_t streamId,
     std::vector<uint8_t> const& payload)
 {
     std::string json(reinterpret_cast<char const*>(payload.data()), payload.size());
@@ -5278,6 +5351,17 @@ void AppState::HandlePeerControlMessage(
                 ? L"已由协同主机中继切回本机信号源"
                 : (L"协同中继失败：" + Util::Utf8ToWide(ack->error));
             Notify();
+        }
+        break;
+    }
+    case PeerProtocol::PeerMessageType::ClipboardText:
+    case PeerProtocol::PeerMessageType::RemoteFileIndex:
+    case PeerProtocol::PeerMessageType::FilePullRequest:
+    case PeerProtocol::PeerMessageType::FileTransferControl:
+    {
+        if (m_clipSync)
+        {
+            m_clipSync->HandleControlMessage(msgType, streamId, payload);
         }
         break;
     }
@@ -5443,4 +5527,109 @@ void AppState::RelayDdcBackToLocal(int monitorIndex)
         ? (L"正在请求 " + Util::Utf8ToWide(m_peerState.peerHostName) + L" 切回本机...")
         : L"协同通道未连接，无法发送中继请求";
     Notify();
+}
+
+void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
+{
+    if (!m_clipSync)
+    {
+        m_clipSync = std::make_unique<ClipboardAndFileSync::Manager>();
+    }
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+
+    ClipboardAndFileSync::Callbacks cbs{};
+    cbs.dispatchToTray = [dispatch](std::function<void()> fn) {
+        if (dispatch) dispatch(std::move(fn));
+    };
+    cbs.sendControlJson = [weakSelf](PeerProtocol::PeerMessageType type, std::string_view json, uint16_t streamId) -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->SendControlJson(type, json, streamId);
+        }
+        return false;
+    };
+    cbs.sendBulkMessage = [weakSelf](PeerProtocol::PeerMessageType type, uint8_t const* data, size_t len, uint16_t streamId) -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->SendBulkMessage(type, data, len, streamId);
+        }
+        return false;
+    };
+    cbs.onStateChanged = [weakSelf]() {
+        if (auto self = weakSelf.lock())
+        {
+            self->Notify();
+        }
+    };
+    cbs.onTransferTimerNeeded = [weakSelf](bool active) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->OnTransferTimerNeeded)
+            {
+                self->OnTransferTimerNeeded(active);
+            }
+        }
+    };
+
+    m_clipSync->Start(
+        listenerHwnd,
+        m_peerConfig.localHostId,
+        Config::ClipboardSyncEnabled(),
+        Config::DefaultPasteDirectory(),
+        std::move(cbs));
+    m_clipSync->SetPeerConnectionState(m_peerState.controlConnected, m_peerState.bulkConnected, m_peerState.peerOs);
+    Notify();
+}
+
+void AppState::HandleClipboardUpdate()
+{
+    if (m_clipSync) m_clipSync->HandleClipboardUpdate();
+}
+
+bool AppState::HandleClipboardHotkey(int hotkeyId)
+{
+    return m_clipSync && m_clipSync->HandleHotkey(hotkeyId);
+}
+
+void AppState::TickClipboardTransfer()
+{
+    if (m_clipSync) m_clipSync->Tick();
+}
+
+void AppState::SetClipboardSyncEnabled(bool enabled)
+{
+    Config::SetClipboardSyncEnabled(enabled);
+    if (m_clipSync) m_clipSync->SetEnabled(enabled);
+    else Notify();
+}
+
+void AppState::ReloadClipboardSyncPrefs()
+{
+    if (m_clipSync)
+    {
+        m_clipSync->SetEnabled(Config::ClipboardSyncEnabled());
+        m_clipSync->SetDefaultPasteDirectory(Config::DefaultPasteDirectory());
+    }
+    Notify();
+}
+
+void AppState::PasteRemoteFilesToDefault()
+{
+    if (m_clipSync) m_clipSync->TriggerPasteToDefaultFolder();
+}
+
+void AppState::DismissRemoteFileIndex()
+{
+    if (m_clipSync) m_clipSync->DismissPendingRemoteIndex();
+}
+
+void AppState::CancelFileTransfer()
+{
+    if (m_clipSync) m_clipSync->CancelActiveTransfer();
+}
+
+void AppState::CollapseTransferCapsule()
+{
+    if (m_clipSync) m_clipSync->CollapseTransferCapsule();
 }

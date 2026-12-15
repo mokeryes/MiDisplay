@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "App.h"
+#include "ClipboardAndFileSync.h"
 #include "Log.h"
 #include "TrayIcon.h"
 
@@ -117,6 +118,7 @@ void App::RequestExit()
     if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
     if (m_settings) m_settings->Hide();
     if (m_hud) m_hud->HideImmediately();
+    if (m_transferCapsule) m_transferCapsule->HideImmediately();
 
     // 2. 双重投递退出指令：既投递异步队列消息（不受 SMTO_ABORTIFHUNG 丢包影响，且 WM_CLOSE 不依赖 endpoint 匹配），
     //    又尽力执行一次短超时同步通知，确保托盘宿主 100% 收到退出信号。
@@ -204,11 +206,54 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             if (self->m_panel) self->m_panel->ApplyState();
             if (self->m_contextMenu) self->m_contextMenu->ApplyState();
             if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
+            self->SyncTransferCapsule();
             return 0;
         }
     }
     catch (hresult_error const& error) { Log::Line(L"WinUI window error: " + std::wstring(error.message())); }
     return DefWindowProcW(hwnd, message, w, l);
+}
+
+void App::SyncTransferCapsule()
+{
+    bool wantVisible = m_state.transferCapsuleVisible
+        && (m_state.transferPhase == 1 || m_state.transferPhase == 2 || m_state.transferPhase == 3);
+    if (!wantVisible)
+    {
+        if (m_transferCapsule && m_transferCapsule->IsVisible())
+        {
+            m_transferCapsule->HideImmediately();
+        }
+        return;
+    }
+
+    if (!m_transferCapsule)
+    {
+        m_transferCapsule = std::make_unique<TransferHud::TransferCapsuleHud>();
+        m_transferCapsule->OnCancel = [this] { PostCommand(Command::CancelFileTransfer, 0); };
+        m_transferCapsule->OnCollapse = [this] { PostCommand(Command::CollapseTransferCapsule, 0); };
+        m_transferCapsule->OnOpenFolder = [](std::wstring const& firstPath, std::wstring const& destDir) {
+            ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
+        };
+    }
+
+    TransferHud::CapsuleModel model{};
+    model.visible = true;
+    model.direction = static_cast<TransferHud::Direction>(m_state.transferDirection);
+    model.phase = static_cast<TransferHud::Phase>(m_state.transferPhase);
+    model.manifestFinal = m_state.transferManifestFinal;
+    model.filesDone = m_state.transferFilesDone;
+    model.totalFiles = m_state.transferTotalFiles;
+    model.bytesDone = m_state.transferBytesDone;
+    model.totalBytes = m_state.transferTotalBytes;
+    model.percent = m_state.transferPercent;
+    model.ewmaBytesPerSec = m_state.transferBytesPerSec;
+    model.etaSeconds = m_state.transferEtaSeconds;
+    model.headline = m_state.transferHeadline;
+    model.errorMessage = m_state.transferError;
+    model.firstPath = m_state.transferFirstPath;
+    model.destDir = m_state.transferDestDir;
+    m_transferCapsule->Update(model);
 }
 
 void App::ShowHud()

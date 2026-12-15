@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <knownfolders.h>
+
 #include "AppLogger.h"
 #include "Config.h"
 #include "Util.h"
@@ -26,6 +28,8 @@ namespace
     constexpr wchar_t kHostIdValue[] = L"HostId";
     constexpr wchar_t kExternalDisplaysJsonValue[] = L"ExternalDisplaysJson";
     constexpr wchar_t kPeerLinkJsonValue[] = L"PeerLinkJson";
+    constexpr wchar_t kClipboardSyncEnabledValue[] = L"ClipboardSyncEnabled";
+    constexpr wchar_t kDefaultPasteDirectoryValue[] = L"DefaultPasteDirectory";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -827,4 +831,53 @@ std::string Config::LocalComputerNameUtf8()
         return Util::WideToUtf8(std::wstring(buf, len));
     }
     return "Windows-PC";
+}
+
+bool Config::ClipboardSyncEnabled()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kClipboardSyncEnabledValue).value_or(1) != 0;
+}
+
+bool Config::SetClipboardSyncEnabled(bool enabled)
+{
+    return WriteRegistryDword(kClipboardSyncEnabledValue, enabled ? 1 : 0);
+}
+
+std::wstring Config::DefaultPasteDirectory()
+{
+    EnsureLegacyRegistryMigrated();
+    if (auto stored = ReadRegistryString(kDefaultPasteDirectoryValue))
+    {
+        auto trimmed = Util::Trim(*stored);
+        if (!trimmed.empty())
+        {
+            return trimmed;
+        }
+    }
+    // 默认回退到 %USERPROFILE%\Downloads\MiDisplay
+    PWSTR rawDownloads = nullptr;
+    std::wstring downloads;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &rawDownloads)) && rawDownloads)
+    {
+        downloads = rawDownloads;
+        CoTaskMemFree(rawDownloads);
+    }
+    if (downloads.empty())
+    {
+        std::wstring profile = Util::EnvironmentPath(L"USERPROFILE");
+        if (!profile.empty()) downloads = Util::JoinPath(profile, L"Downloads");
+    }
+    if (downloads.empty()) downloads = L".";
+    return Util::JoinPath(downloads, L"MiDisplay");
+}
+
+bool Config::SetDefaultPasteDirectory(std::wstring const& directory)
+{
+    auto trimmed = Util::Trim(directory);
+    if (trimmed.empty())
+    {
+        return WriteRegistryString(kDefaultPasteDirectoryValue, std::nullopt);
+    }
+    return WriteRegistryString(kDefaultPasteDirectoryValue, trimmed);
 }

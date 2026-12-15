@@ -82,7 +82,7 @@
       <SubSystem>Windows</SubSystem>
       <DelayLoadDLLs>dbghelp.dll;d2d1.dll;dwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>app.manifest</AdditionalManifestFiles>
@@ -130,6 +130,8 @@
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
     <ClInclude Include="BrightnessScreenOff.h" />
+    <ClInclude Include="ClipboardAndFileSync.h" />
+    <ClInclude Include="ClipboardSyncProtocol.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="DdcMonitor.h" />
@@ -147,6 +149,7 @@
     <ClInclude Include="PortHostSync.h" />
     <ClInclude Include="ScreenIpBinding.h" />
     <ClInclude Include="SystemDisplay.h" />
+    <ClInclude Include="TransferCapsuleHud.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="TrayProtocol.h" />
     <ClInclude Include="UiTheme.h" />
@@ -180,6 +183,9 @@
     </ClCompile>
     <ClCompile Include="AppState.cpp" />
     <ClCompile Include="BleClient.cpp" />
+    <ClCompile Include="ClipboardAndFileSync.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Crash.cpp" />
     <ClCompile Include="DdcMonitor.cpp">
@@ -196,6 +202,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="SystemDisplay.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="TransferCapsuleHud.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="TrayIcon.cpp" />
