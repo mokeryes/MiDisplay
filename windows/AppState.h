@@ -162,6 +162,7 @@ public:
     // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
+    void HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs);
     void SetElevatedStartupTaskEnabled(bool enabled);
 
 private:

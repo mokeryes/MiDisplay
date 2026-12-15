@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -29,7 +30,6 @@ namespace SoftKvm
         constexpr UINT kMsgRefreshHooks = WM_APP + 213;
         constexpr UINT kMsgMoveHalo = WM_APP + 214;
         constexpr UINT kMsgFlushOutbound = WM_APP + 215;
-        constexpr UINT kMsgInjectRemote = WM_APP + 216;
 
         constexpr UINT_PTR kTimerFlushCoalescer = 1;
         constexpr UINT_PTR kTimerKeepalive = 2;
@@ -128,24 +128,56 @@ namespace SoftKvm
             }
         }
 
-        void NoteSlowInjectBatchIfNeeded(uint64_t elapsedUs, size_t opCount, size_t sendInputBatches) noexcept
+        // injectThread 单次排空的细粒度统计：用于一眼区分慢帧来自本进程还是第三方 Windows 进程钩子阻塞 SendInput
+        struct InjectStats
         {
-            if (elapsedUs < 20000 && opCount < 16) return;
+            uint64_t maxSendUs{ 0 };
+            size_t sendBatches{ 0 };
+            size_t moveOps{ 0 };
+            size_t wheelOps{ 0 };
+            size_t buttonOps{ 0 };
+            size_t keyOps{ 0 };
+            size_t warpOps{ 0 };
+        };
+
+        UINT TimedSendInput(UINT count, INPUT* inputs, InjectStats& stats) noexcept
+        {
+            uint64_t const t0 = MonotonicNowUs();
+            UINT const sent = SendInput(count, inputs, sizeof(INPUT));
+            uint64_t const dt = MonotonicNowUs() - t0;
+            if (dt > stats.maxSendUs)
+            {
+                stats.maxSendUs = dt;
+            }
+            ++stats.sendBatches;
+            return sent;
+        }
+
+        void NoteSlowInjectBatchIfNeeded(uint64_t elapsedUs, size_t opCount, InjectStats const& stats) noexcept
+        {
+            if (elapsedUs < 20000 && stats.maxSendUs < 20000 && opCount < 16) return;
             uint64_t nowMs = MonotonicNowMs();
             uint64_t prevMs = g_lastSlowInjectWarnMs.load(std::memory_order_relaxed);
             if (nowMs >= prevMs && (nowMs - prevMs) >= 2000)
             {
                 if (g_lastSlowInjectWarnMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_relaxed))
                 {
-                    double ms = static_cast<double>(elapsedUs) / 1000.0;
-                    char buf[160]{};
+                    char buf[384]{};
                     std::snprintf(
                         buf,
                         sizeof(buf),
-                        "Soft KVM Windows 注入慢帧/积压: %.1fms (ops=%zu, sendBatches=%zu)",
-                        ms,
+                        "[WARN] Soft KVM Windows 注入慢帧/积压: elapsed=%.1fms, maxSend=%.1fms, sendBatches=%zu, ops=%zu "
+                        "(move=%zu, wheel=%zu, btn=%zu, key=%zu, warp=%zu)%s",
+                        static_cast<double>(elapsedUs) / 1000.0,
+                        static_cast<double>(stats.maxSendUs) / 1000.0,
+                        stats.sendBatches,
                         opCount,
-                        sendInputBatches);
+                        stats.moveOps,
+                        stats.wheelOps,
+                        stats.buttonOps,
+                        stats.keyOps,
+                        stats.warpOps,
+                        stats.maxSendUs >= 20000 ? " — 单次 SendInput 阻塞，疑似第三方进程低级钩子超时" : "");
                     MiDisplay::AppLogger::Shared().Warn(buf, MiDisplay::LogCategory::Input);
                 }
             }
@@ -156,11 +188,10 @@ namespace SoftKvm
             UINT& count,
             int32_t& batchedMoveDx,
             int32_t& batchedMoveDy,
-            size_t& sendCallCount) noexcept
+            InjectStats& stats) noexcept
         {
             if (count == 0) return;
-            UINT sent = SendInput(count, batch.data(), sizeof(INPUT));
-            ++sendCallCount;
+            UINT sent = TimedSendInput(count, batch.data(), stats);
             if (sent == 0)
             {
                 if (batchedMoveDx != 0 || batchedMoveDy != 0)
@@ -178,7 +209,7 @@ namespace SoftKvm
             batchedMoveDy = 0;
         }
 
-        void InjectKeyHid(uint16_t hidUsage, bool down) noexcept
+        void InjectKeyHid(uint16_t hidUsage, bool down, InjectStats& stats) noexcept
         {
             auto spec = HidToWin32(hidUsage);
             if (!spec) return;
@@ -190,10 +221,10 @@ namespace SoftKvm
                 | (spec->extended ? KEYEVENTF_EXTENDEDKEY : 0u)
                 | (down ? 0u : KEYEVENTF_KEYUP);
             in.ki.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-            NoteSendInputResult(SendInput(1, &in, sizeof(INPUT)), "key");
+            NoteSendInputResult(TimedSendInput(1, &in, stats), "key");
         }
 
-        void InjectMouseButton(MouseButtonCode button, bool down) noexcept
+        void InjectMouseButton(MouseButtonCode button, bool down, InjectStats& stats) noexcept
         {
             INPUT in{};
             in.type = INPUT_MOUSE;
@@ -220,10 +251,10 @@ namespace SoftKvm
             default:
                 return;
             }
-            NoteSendInputResult(SendInput(1, &in, sizeof(INPUT)), "mouseButton");
+            NoteSendInputResult(TimedSendInput(1, &in, stats), "mouseButton");
         }
 
-        void InjectMouseWarpAbsolute(double x, double y) noexcept
+        void InjectMouseWarpAbsolute(double x, double y, InjectStats& stats) noexcept
         {
             int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -239,7 +270,7 @@ namespace SoftKvm
             in.mi.dy = static_cast<LONG>(std::lround(std::clamp(normY, 0.0, 65535.0)));
             in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
             in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-            SendInput(1, &in, sizeof(INPUT));
+            TimedSendInput(1, &in, stats);
         }
     } // namespace
 
@@ -341,9 +372,8 @@ namespace SoftKvm
         std::vector<KvmInputRecord> outboundQueue;
         std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> pendingControlJsonQueue;
         std::vector<std::pair<MiDisplay::LogLevel, std::string>> pendingLogQueue;
-        RemoteInjectQueue pendingRemoteInjectQueue;
+        RemoteInjectQueue pendingRemoteInjectQueue; // 受 injectMutex 保护（叶子锁），由 injectThread 专职消费
         bool flushMessagePosted{ false };
-        bool injectMessagePosted{ false };
         bool pendingForceKeepalive{ false };
 
         // 跨线程同步给 Overlay 的最新视觉状态
@@ -353,7 +383,19 @@ namespace SoftKvm
         std::atomic<int> atomicState{ static_cast<int>(KvmState::Locked) };
         std::atomic<bool> running{ false };
         std::atomic<bool> hooksInstalled{ false };
+        std::atomic<int> atomicRole{ static_cast<int>(KvmRole::Controlled) }; // 钩子回调零锁读取当前角色
+        std::atomic<bool> haloVisibleHint{ false };                           // injectThread 零锁判断是否需要通知 hookThread 移动光环
+        std::atomic<HWND> postTargetHwnd{ nullptr };                          // injectThread 向 hookThread 投递消息的目标窗口
+        std::string peerHostId;                                               // 最近一次已知的对端 hostId / os（role_sync 裁决用）
+        std::string peerOs;
 
+        // Thread 2：独立 injectThread —— 不装任何钩子、不跑消息泵，仅消费 RemoteInjectQueue 并在释放所有锁后批量 SendInput
+        std::mutex injectMutex;
+        std::condition_variable injectCv;
+        std::atomic<bool> injectStop{ false };
+        std::thread injectThread;
+
+        // Thread 3：纯净 hookThread（原 workerThread）—— 绝不调用 SendInput
         std::thread workerThread;
         DWORD workerThreadId{ 0 };
         HWND workerHwnd{ nullptr };
@@ -399,21 +441,30 @@ namespace SoftKvm
             }
         }
 
-        void ScheduleRemoteInjectLocked() noexcept
+        // 叶子锁 injectMutex：仅保护 pendingRemoteInjectQueue，临界区内绝不调用任何外部函数；
+        // 允许在持有 stateMutex 时获取（stateMutex -> injectMutex 单向），injectThread 绝不在持 injectMutex 时再取 stateMutex。
+        void EnqueueRemoteInject(PendingInjectOp const& op)
         {
-            if (workerHwnd && !injectMessagePosted && !pendingRemoteInjectQueue.Empty())
             {
-                if (PostMessageW(workerHwnd, kMsgInjectRemote, 0, 0) != FALSE)
-                {
-                    injectMessagePosted = true;
-                }
+                std::lock_guard<std::mutex> lk(injectMutex);
+                pendingRemoteInjectQueue.Enqueue(op);
             }
+            injectCv.notify_one();
         }
 
-        void EnqueueRemoteInjectLocked(PendingInjectOp const& op)
+        void PurgeStaleInjectOps(uint32_t activeControlledSessionId)
         {
-            pendingRemoteInjectQueue.Enqueue(op);
-            ScheduleRemoteInjectLocked();
+            std::lock_guard<std::mutex> lk(injectMutex);
+            pendingRemoteInjectQueue.PurgeStaleSessionOps(activeControlledSessionId);
+        }
+
+        void PostHaloMoveToHookThread(int x, int y) noexcept
+        {
+            HWND target = postTargetHwnd.load(std::memory_order_acquire);
+            if (target != nullptr && haloVisibleHint.load(std::memory_order_acquire))
+            {
+                PostMessageW(target, kMsgMoveHalo, static_cast<WPARAM>(static_cast<intptr_t>(x)), static_cast<LPARAM>(y));
+            }
         }
 
         void MarkHeldTriggerKeysSuppressedLocked(bool emitSyntheticUp)
@@ -490,14 +541,21 @@ namespace SoftKvm
                 "Soft KVM 状态切换: " + FormatKvmStateLabel(prev, prevSid) + " -> " + FormatKvmStateLabel(cur, curSid));
 
             controlledLocalMoveAccumPx = 0.0;
+            if (config.role == KvmRole::Controlled
+                && ((prev == KvmState::ControlledByPeer) != (cur == KvmState::ControlledByPeer))
+                && workerHwnd)
+            {
+                // 被控端零钩子策略：仅 ControlledByPeer 期间按需挂载极轻量 WH_KEYBOARD_LL 兜底 3×Esc，退出后立即卸载
+                PostMessageW(workerHwnd, kMsgRefreshHooks, 0, 0);
+            }
             if (cur != KvmState::ControlledByPeer)
             {
                 // 退出受控态瞬间立即清理所有尚未注入的旧会话排队位移/按键，仅保留 sessionId == 0 的粘键释放
-                pendingRemoteInjectQueue.PurgeStaleSessionOps(0);
+                PurgeStaleInjectOps(0);
             }
             else
             {
-                pendingRemoteInjectQueue.PurgeStaleSessionOps(curSid);
+                PurgeStaleInjectOps(curSid);
             }
             if (cur == KvmState::CrossedToPeer)
             {
@@ -549,7 +607,7 @@ namespace SoftKvm
                     warpOp.sessionId = sm.ActiveSessionId();
                     warpOp.x = static_cast<int32_t>(pendingWarpPt.x);
                     warpOp.y = static_cast<int32_t>(pendingWarpPt.y);
-                    EnqueueRemoteInjectLocked(warpOp);
+                    EnqueueRemoteInject(warpOp);
                 }
                 else if (workerHwnd)
                 {
@@ -598,6 +656,10 @@ namespace SoftKvm
             {
                 emitJson(PeerProtocol::PeerMessageType::KvmControlSync, SerializeKvmControlSync(*fx.sendControlSync));
             }
+            if (fx.sendRoleSync)
+            {
+                emitJson(PeerProtocol::PeerMessageType::KvmControlSync, SerializeKvmControlSync(*fx.sendRoleSync));
+            }
         }
 
         void NotifyStateChangedIfNeeded(KvmState prev, KvmState cur)
@@ -614,7 +676,7 @@ namespace SoftKvm
             wheelAcc.Reset();
             discreteWheelAcc.Reset();
             // CRITICAL: 绝不在持有 stateMutex 时直接调用 SendInput！
-            // 统一排入 workerThread (sessionId = 0 无条件释放)，由钩子所属线程无锁同栈执行，彻底杜绝跨线程钩子死锁。
+            // 统一排入 injectThread (sessionId = 0 无条件释放)，由独立注入线程在释放所有锁后执行，彻底杜绝 hookThread <-> DIT 死锁。
             for (auto btn : drained.mouseButtons)
             {
                 PendingInjectOp op{};
@@ -622,7 +684,7 @@ namespace SoftKvm
                 op.down = false;
                 op.code = static_cast<uint16_t>(btn);
                 op.sessionId = 0;
-                EnqueueRemoteInjectLocked(op);
+                EnqueueRemoteInject(op);
             }
             for (uint16_t hid : drained.hidKeys)
             {
@@ -631,210 +693,204 @@ namespace SoftKvm
                 op.down = false;
                 op.code = hid;
                 op.sessionId = 0;
-                EnqueueRemoteInjectLocked(op);
+                EnqueueRemoteInject(op);
             }
         }
 
-        // 仅在 workerThread（WH_MOUSE_LL / WH_KEYBOARD_LL 所属线程）且不持有 stateMutex 的状态下调用！
-        // 同线程 SendInput 由 win32k 同栈直调钩子（dwExtraInfo == "MIDS" 立即放行），零跨线程等待、零锁竞争死锁。
-        // 同批次内的 MouseMoveRelative 与 MouseWheel 合并为单次原子 SendInput 调用，减少穿越低级钩子链的次数并限制单轮排空配额避免饿死消息泵。
-        void ProcessPendingRemoteInjectionsOnWorkerThread()
+        // injectThread 主循环：独立线程、无钩子、无消息泵；通过 injectMutex + injectCv 专职消费 RemoteInjectQueue。
+        void InjectLoop()
         {
-            constexpr int kMaxDrainPassesPerMessage = 4;
-            uint64_t const startUs = MonotonicNowUs();
-            size_t totalOpsProcessed = 0;
-            size_t totalSendBatches = 0;
-
-            for (int pass = 0; pass < kMaxDrainPassesPerMessage; ++pass)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            for (;;)
             {
-                std::vector<PendingInjectOp> ops;
-                uint32_t activeControlledSid = 0;
-                bool armedOnRemote = false;
                 {
-                    std::lock_guard lock(stateMutex);
-                    injectMessagePosted = false;
-                    ops = pendingRemoteInjectQueue.DrainAll();
-                    if (sm.State() == KvmState::ControlledByPeer)
+                    std::unique_lock<std::mutex> lk(injectMutex);
+                    injectCv.wait(lk, [this] {
+                        return injectStop.load(std::memory_order_acquire) || !pendingRemoteInjectQueue.Empty();
+                    });
+                    if (pendingRemoteInjectQueue.Empty() && injectStop.load(std::memory_order_acquire))
                     {
-                        activeControlledSid = sm.ActiveSessionId();
-                        armedOnRemote = sm.CrossingArmedOnRemote();
-                    }
-                }
-                if (ops.empty())
-                {
-                    break;
-                }
-                totalOpsProcessed += ops.size();
-
-                OutboundNetworkBatch out{};
-                bool stateChanged = false;
-                KvmState nextState = KvmState::Locked;
-
-                std::array<INPUT, 8> mouseBatch{};
-                UINT mouseBatchCount = 0;
-                int32_t batchedMoveDx = 0;
-                int32_t batchedMoveDy = 0;
-
-                auto flushMouseBatch = [&]() noexcept {
-                    FlushMouseInputBatch(mouseBatch, mouseBatchCount, batchedMoveDx, batchedMoveDy, totalSendBatches);
-                };
-
-                for (auto const& op : ops)
-                {
-                    if (op.sessionId != 0)
-                    {
-                        if (atomicState.load(std::memory_order_acquire) != static_cast<int>(KvmState::ControlledByPeer)
-                            || op.sessionId != activeControlledSid)
-                        {
-                            continue;
-                        }
-                    }
-
-                    switch (op.kind)
-                    {
-                    case PendingInjectKind::WarpAbsolute:
-                    {
-                        flushMouseBatch();
-                        InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y));
-                        SetCursorPos(op.x, op.y);
-                        if (overlay.IsVisible())
-                        {
-                            overlay.MoveHaloToCursor(op.x, op.y);
-                        }
                         break;
                     }
-                    case PendingInjectKind::MouseMoveRelative:
+                }
+                ProcessPendingRemoteInjectionsOnInjectThread();
+            }
+            // 退出前最后一次冲刷残留的 sessionId == 0 粘键释放（此时 hookThread 已卸载钩子，绝无阻塞）
+            ProcessPendingRemoteInjectionsOnInjectThread();
+        }
+
+        // 仅在 injectThread 上调用：先在叶子锁内一次性取走队列，再在 stateMutex 内只读取会话快照，
+        // 随后在【不持有任何锁】的状态下批量执行 SendInput()。
+        // 同批次内的 MouseMoveRelative 与 MouseWheel 合并为单次原子 SendInput 调用，减少穿越低级钩子链的次数。
+        // 光环（CursorPortalOverlay / Direct2D HWND）只允许 hookThread 操作，这里一律 PostMessage(kMsgMoveHalo) 通知。
+        void ProcessPendingRemoteInjectionsOnInjectThread()
+        {
+            uint64_t const startUs = MonotonicNowUs();
+            std::vector<PendingInjectOp> ops;
+            {
+                std::lock_guard<std::mutex> lk(injectMutex);
+                ops = pendingRemoteInjectQueue.DrainAll();
+            }
+            if (ops.empty())
+            {
+                return;
+            }
+
+            uint32_t activeControlledSid = 0;
+            bool armedOnRemote = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                if (sm.State() == KvmState::ControlledByPeer)
+                {
+                    activeControlledSid = sm.ActiveSessionId();
+                    armedOnRemote = sm.CrossingArmedOnRemote();
+                }
+            }
+
+            InjectStats stats{};
+            bool stateChanged = false;
+            KvmState nextState = KvmState::Locked;
+
+            std::array<INPUT, 8> mouseBatch{};
+            UINT mouseBatchCount = 0;
+            int32_t batchedMoveDx = 0;
+            int32_t batchedMoveDy = 0;
+
+            auto flushMouseBatch = [&]() noexcept {
+                FlushMouseInputBatch(mouseBatch, mouseBatchCount, batchedMoveDx, batchedMoveDy, stats);
+            };
+
+            for (auto const& op : ops)
+            {
+                if (op.sessionId != 0)
+                {
+                    if (atomicState.load(std::memory_order_acquire) != static_cast<int>(KvmState::ControlledByPeer)
+                        || op.sessionId != activeControlledSid)
                     {
-                        if (op.x != 0 || op.y != 0)
-                        {
-                            if (mouseBatchCount >= mouseBatch.size())
-                            {
-                                flushMouseBatch();
-                            }
-                            INPUT in{};
-                            in.type = INPUT_MOUSE;
-                            in.mi.dx = op.x;
-                            in.mi.dy = op.y;
-                            in.mi.dwFlags = MOUSEEVENTF_MOVE;
-                            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-                            mouseBatch[mouseBatchCount++] = in;
-                            batchedMoveDx += op.x;
-                            batchedMoveDy += op.y;
-                        }
-                        if (op.checkReturnSeam || armedOnRemote)
+                        continue;
+                    }
+                }
+
+                switch (op.kind)
+                {
+                case PendingInjectKind::WarpAbsolute:
+                {
+                    flushMouseBatch();
+                    ++stats.warpOps;
+                    InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
+                    SetCursorPos(op.x, op.y);
+                    PostHaloMoveToHookThread(op.x, op.y);
+                    break;
+                }
+                case PendingInjectKind::MouseMoveRelative:
+                {
+                    ++stats.moveOps;
+                    if (op.x != 0 || op.y != 0)
+                    {
+                        if (mouseBatchCount >= mouseBatch.size())
                         {
                             flushMouseBatch();
-                            POINT cur{};
-                            if (GetCursorPos(&cur) != FALSE)
-                            {
-                                if (overlay.IsVisible())
-                                {
-                                    overlay.MoveHaloToCursor(cur.x, cur.y);
-                                }
-                                std::lock_guard lock(stateMutex);
-                                if (sm.State() == KvmState::ControlledByPeer
-                                    && sm.ActiveSessionId() == op.sessionId
-                                    && sm.CrossingArmedOnRemote())
-                                {
-                                    KvmState prev = sm.State();
-                                    auto retFx = sm.OnLocalCursorAt(
-                                        static_cast<double>(cur.x),
-                                        static_cast<double>(cur.y),
-                                        op.x,
-                                        op.y,
-                                        WallClockNowMs());
-                                    ExecuteEffectsLocked(retFx, /*deferNetworkSend=*/true);
-                                    OnSessionTransitionLocked(prev, sm.State());
-                                    if (prev != sm.State())
-                                    {
-                                        stateChanged = true;
-                                        nextState = sm.State();
-                                        activeControlledSid = (nextState == KvmState::ControlledByPeer) ? sm.ActiveSessionId() : 0;
-                                    }
-                                    if (!pendingControlJsonQueue.empty() || !pendingLogQueue.empty())
-                                    {
-                                        out = CollectOutboundPayloadsLocked(false);
-                                    }
-                                }
-                            }
                         }
-                        break;
+                        INPUT in{};
+                        in.type = INPUT_MOUSE;
+                        in.mi.dx = op.x;
+                        in.mi.dy = op.y;
+                        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+                        in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                        mouseBatch[mouseBatchCount++] = in;
+                        batchedMoveDx += op.x;
+                        batchedMoveDy += op.y;
                     }
-                    case PendingInjectKind::MouseButton:
+                    if (op.checkReturnSeam || armedOnRemote)
                     {
                         flushMouseBatch();
-                        InjectMouseButton(static_cast<MouseButtonCode>(op.code), op.down);
-                        break;
-                    }
-                    case PendingInjectKind::MouseWheel:
-                    {
-                        if (op.y != 0)
+                        POINT cur{};
+                        if (GetCursorPos(&cur) != FALSE)
                         {
-                            if (mouseBatchCount >= mouseBatch.size())
+                            PostHaloMoveToHookThread(cur.x, cur.y);
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            if (sm.State() == KvmState::ControlledByPeer
+                                && sm.ActiveSessionId() == op.sessionId
+                                && sm.CrossingArmedOnRemote())
                             {
-                                flushMouseBatch();
+                                KvmState prev = sm.State();
+                                auto retFx = sm.OnLocalCursorAt(
+                                    static_cast<double>(cur.x),
+                                    static_cast<double>(cur.y),
+                                    op.x,
+                                    op.y,
+                                    WallClockNowMs());
+                                // 网络发送一律 deferNetworkSend：由 hookThread 的 kMsgFlushOutbound 在无锁状态下发出，injectThread 不碰网络
+                                ExecuteEffectsLocked(retFx, /*deferNetworkSend=*/true);
+                                OnSessionTransitionLocked(prev, sm.State());
+                                if (prev != sm.State())
+                                {
+                                    stateChanged = true;
+                                    nextState = sm.State();
+                                    activeControlledSid = (nextState == KvmState::ControlledByPeer) ? sm.ActiveSessionId() : 0;
+                                    armedOnRemote = sm.CrossingArmedOnRemote();
+                                }
                             }
-                            INPUT in{};
-                            in.type = INPUT_MOUSE;
-                            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
-                            in.mi.mouseData = static_cast<DWORD>(op.y);
-                            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-                            mouseBatch[mouseBatchCount++] = in;
                         }
-                        if (op.x != 0)
-                        {
-                            if (mouseBatchCount >= mouseBatch.size())
-                            {
-                                flushMouseBatch();
-                            }
-                            INPUT in{};
-                            in.type = INPUT_MOUSE;
-                            in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-                            in.mi.mouseData = static_cast<DWORD>(op.x);
-                            in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-                            mouseBatch[mouseBatchCount++] = in;
-                        }
-                        break;
                     }
-                    case PendingInjectKind::KeyHid:
-                    {
-                        flushMouseBatch();
-                        InjectKeyHid(op.code, op.down);
-                        break;
-                    }
-                    }
-
-                    if (!out.jsonMessages.empty() || !out.binaryBatches.empty() || !out.logMessages.empty())
-                    {
-                        flushMouseBatch();
-                        DispatchOutboundPayloadsUnlocked(out);
-                        out = {};
-                    }
-                }
-
-                flushMouseBatch();
-
-                if (stateChanged && callbacks.onStateChanged)
-                {
-                    callbacks.onStateChanged(nextState);
-                }
-
-                // 若还有新入队的受控输入或 sessionId == 0 粘键释放，在配额内继续立即排空；超配额则交回消息泵防止饿死钩子与定时器
-                std::lock_guard lock(stateMutex);
-                if (pendingRemoteInjectQueue.Empty())
-                {
                     break;
                 }
-                if (pass + 1 >= kMaxDrainPassesPerMessage)
+                case PendingInjectKind::MouseButton:
                 {
-                    ScheduleRemoteInjectLocked();
+                    flushMouseBatch();
+                    ++stats.buttonOps;
+                    InjectMouseButton(static_cast<MouseButtonCode>(op.code), op.down, stats);
+                    break;
+                }
+                case PendingInjectKind::MouseWheel:
+                {
+                    ++stats.wheelOps;
+                    if (op.y != 0)
+                    {
+                        if (mouseBatchCount >= mouseBatch.size())
+                        {
+                            flushMouseBatch();
+                        }
+                        INPUT in{};
+                        in.type = INPUT_MOUSE;
+                        in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                        in.mi.mouseData = static_cast<DWORD>(op.y);
+                        in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                        mouseBatch[mouseBatchCount++] = in;
+                    }
+                    if (op.x != 0)
+                    {
+                        if (mouseBatchCount >= mouseBatch.size())
+                        {
+                            flushMouseBatch();
+                        }
+                        INPUT in{};
+                        in.type = INPUT_MOUSE;
+                        in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+                        in.mi.mouseData = static_cast<DWORD>(op.x);
+                        in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                        mouseBatch[mouseBatchCount++] = in;
+                    }
+                    break;
+                }
+                case PendingInjectKind::KeyHid:
+                {
+                    flushMouseBatch();
+                    ++stats.keyOps;
+                    InjectKeyHid(op.code, op.down, stats);
+                    break;
+                }
                 }
             }
 
-            if (totalOpsProcessed > 0)
+            flushMouseBatch();
+
+            if (stateChanged && callbacks.onStateChanged)
             {
-                NoteSlowInjectBatchIfNeeded(MonotonicNowUs() - startUs, totalOpsProcessed, totalSendBatches);
+                callbacks.onStateChanged(nextState);
             }
+
+            NoteSlowInjectBatchIfNeeded(MonotonicNowUs() - startUs, ops.size(), stats);
         }
 
         OutboundNetworkBatch CollectOutboundPayloadsLocked(bool forceKeepalive)
@@ -1074,6 +1130,18 @@ namespace SoftKvm
                 {
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
+                // 受控会话期间所有 injected 事件（含第三方注入）零锁放行，避免与 DIT 形成 AB-BA 等待
+                if ((kb.flags & LLKHF_INJECTED) != 0
+                    && self->atomicState.load(std::memory_order_acquire) == static_cast<int>(KvmState::ControlledByPeer))
+                {
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+                // 被控端极轻量键盘钩子：仅兜底 3×Esc 紧急收回，其余按键零锁立即放行
+                if (self->atomicRole.load(std::memory_order_acquire) == static_cast<int>(KvmRole::Controlled)
+                    && kb.vkCode != VK_ESCAPE)
+                {
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
 
                 bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
                 bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
@@ -1274,6 +1342,12 @@ namespace SoftKvm
                 auto const& ms = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lParam);
                 // CRITICAL: 忽略自注入事件
                 if (static_cast<uint64_t>(ms.dwExtraInfo) == kSelfInjectedExtraInfo)
+                {
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+                // 受控会话期间所有 injected 事件零锁放行
+                if ((ms.flags & LLMHF_INJECTED) != 0
+                    && self->atomicState.load(std::memory_order_acquire) == static_cast<int>(KvmState::ControlledByPeer))
                 {
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
@@ -1526,6 +1600,7 @@ namespace SoftKvm
                     std::lock_guard lock(self->stateMutex);
                     vis = self->pendingVisual;
                 }
+                self->haloVisibleHint.store(vis.mode != PortalVisualMode::Hidden, std::memory_order_release);
                 POINT cur{};
                 GetCursorPos(&cur);
                 self->overlay.UpdateVisual(vis, cur.x, cur.y);
@@ -1544,12 +1619,18 @@ namespace SoftKvm
             {
                 int tx = static_cast<int>(static_cast<intptr_t>(wParam));
                 int ty = static_cast<int>(static_cast<intptr_t>(lParam));
-                InjectMouseWarpAbsolute(static_cast<double>(tx), static_cast<double>(ty));
+                // hookThread 零 SendInput：仅 SetCursorPos 立即落点，绝对坐标 SendInput 交给 injectThread（sessionId == 0 无条件执行）
                 SetCursorPos(tx, ty);
                 if (self->overlay.IsVisible())
                 {
                     self->overlay.MoveHaloToCursor(tx, ty);
                 }
+                PendingInjectOp warpOp{};
+                warpOp.kind = PendingInjectKind::WarpAbsolute;
+                warpOp.sessionId = 0;
+                warpOp.x = static_cast<int32_t>(tx);
+                warpOp.y = static_cast<int32_t>(ty);
+                self->EnqueueRemoteInject(warpOp);
                 return 0;
             }
             case kMsgRefreshHooks:
@@ -1573,11 +1654,6 @@ namespace SoftKvm
                     out = self->CollectOutboundPayloadsLocked(false);
                 }
                 self->DispatchOutboundPayloadsUnlocked(out);
-                return 0;
-            }
-            case kMsgInjectRemote:
-            {
-                self->ProcessPendingRemoteInjectionsOnWorkerThread();
                 return 0;
             }
             case WM_TIMER:
@@ -1701,25 +1777,104 @@ namespace SoftKvm
             }
         }
 
+        void NotePeerTopologyLocked(std::optional<PeerProtocol::PeerHostTopology> const& peerTopology)
+        {
+            if (peerTopology && !peerTopology->hostId.empty())
+            {
+                peerHostId = peerTopology->hostId;
+                peerOs = peerTopology->os;
+            }
+        }
+
+        // 应用新配置（持有 stateMutex）。返回角色是否发生变化。
+        // 角色切换时：若当前非 Locked，先安全执行 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。
+        bool ApplyConfigLocked(SoftKvmConfig const& next)
+        {
+            bool const roleChanged = (next.role != config.role);
+            if (roleChanged && sm.State() != KvmState::Locked)
+            {
+                KvmState prev = sm.State();
+                auto fx = sm.OnAbortOrDisconnect("role_changed");
+                ExecuteEffectsLocked(fx);
+                OnSessionTransitionLocked(prev, sm.State());
+                NotifyStateChangedIfNeeded(prev, sm.State());
+            }
+
+            config = next;
+            config.triggerPreset = TriggerPreset::CtrlAlt;
+            config.swapCmdCtrl = true;
+            if (roleChanged)
+            {
+                heldInputs = {};
+                vkPassedToLocalOs.fill(false);
+                vkSuppressedAsTrigger.fill(false);
+                vkForwardedToRemote.fill(false);
+                vkForwardedHid.fill(0);
+                vkConsumedDownInRemote.fill(false);
+                escKeyHeld = false;
+                mouseX1PassedToLocalOs = false;
+                mouseX2PassedToLocalOs = false;
+                mouseX1ConsumedInRemote = false;
+                mouseX2ConsumedInRemote = false;
+            }
+            atomicRole.store(static_cast<int>(config.role), std::memory_order_release);
+            sm.Configure(config, localHostId);
+            if (!config.enabled)
+            {
+                KvmState prev = sm.State();
+                auto fx = sm.OnAbortOrDisconnect("disabled");
+                ExecuteEffectsLocked(fx);
+                OnSessionTransitionLocked(prev, sm.State());
+                NotifyStateChangedIfNeeded(prev, sm.State());
+            }
+            if (workerHwnd)
+            {
+                PostMessageW(workerHwnd, kMsgRefreshHooks, 0, 0);
+            }
+            return roleChanged;
+        }
+
+        // 角色驱动的最小钩子策略（仅在 hookThread 上调用）：
+        //   Controlled：永不安装 WH_MOUSE_LL；WH_KEYBOARD_LL 仅在 ControlledByPeer 会话期间按需挂载（兜底 3×Esc），空闲态 0 钩子
+        //   Controller：config.enabled 时挂载 WH_MOUSE_LL + WH_KEYBOARD_LL
         void SyncHookInstallation()
         {
-            bool wantHooks = false;
+            bool enabled = false;
+            bool wantMouse = false;
+            bool wantKeyboard = false;
             {
-                std::lock_guard lock(stateMutex);
-                wantHooks = config.enabled;
+                std::lock_guard<std::mutex> lock(stateMutex);
+                enabled = config.enabled;
+                bool const isController = (config.role == KvmRole::Controller);
+                wantMouse = enabled && isController;
+                wantKeyboard = enabled && (isController || sm.State() == KvmState::ControlledByPeer);
             }
-            if (wantHooks && !hooksInstalled.load())
+
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            if (wantKeyboard && kbHook == nullptr)
             {
-                HINSTANCE inst = GetModuleHandleW(nullptr);
                 kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, &Impl::KeyboardHookProc, inst, 0);
-                mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::MouseHookProc, inst, 0);
-                hooksInstalled.store(kbHook != nullptr || mouseHook != nullptr);
             }
-            else if (!wantHooks && hooksInstalled.load())
+            else if (!wantKeyboard && kbHook != nullptr)
             {
-                if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
-                if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
-                hooksInstalled.store(false);
+                UnhookWindowsHookEx(kbHook);
+                kbHook = nullptr;
+            }
+
+            if (wantMouse && mouseHook == nullptr)
+            {
+                mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::MouseHookProc, inst, 0);
+            }
+            else if (!wantMouse && mouseHook != nullptr)
+            {
+                UnhookWindowsHookEx(mouseHook);
+                mouseHook = nullptr;
+                ApplyCursorLockOnWorkerThread(false);
+            }
+
+            hooksInstalled.store(kbHook != nullptr || mouseHook != nullptr);
+            if (!enabled)
+            {
                 ApplyCursorLockOnWorkerThread(false);
                 overlay.HideImmediately();
             }
@@ -1729,6 +1884,8 @@ namespace SoftKvm
         {
             workerThreadId = GetCurrentThreadId();
             s_threadSelf = this;
+            // hookThread 绝不调用 SendInput，只做轻量钩子回调：提升优先级确保低级钩子在 LowLevelHooksTimeout 内返回
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
             HINSTANCE inst = GetModuleHandleW(nullptr);
             WNDCLASSEXW wc{};
@@ -1748,6 +1905,7 @@ namespace SoftKvm
                 nullptr,
                 inst,
                 this);
+            postTargetHwnd.store(workerHwnd, std::memory_order_release);
 
             bool wtsRegistered = false;
             if (workerHwnd)
@@ -1757,10 +1915,6 @@ namespace SoftKvm
                 SetTimer(workerHwnd, kTimerKeepalive, 50, nullptr);
                 SetTimer(workerHwnd, kTimerWatchdog, 100, nullptr);
                 std::lock_guard lock(stateMutex);
-                if (!pendingRemoteInjectQueue.Empty())
-                {
-                    ScheduleRemoteInjectLocked();
-                }
                 if (!pendingControlJsonQueue.empty() || !pendingLogQueue.empty() || pendingForceKeepalive || !outboundQueue.empty())
                 {
                     ScheduleAsyncFlushLocked(false);
@@ -1779,16 +1933,21 @@ namespace SoftKvm
             if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
             if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
             hooksInstalled.store(false);
-            // 退出钩子线程前冲刷所有剩余的 sessionId == 0 粘键释放操作（此时钩子已卸载，绝无阻塞）
-            ProcessPendingRemoteInjectionsOnWorkerThread();
+            // 钩子已卸载：残留的 sessionId == 0 粘键释放由 Engine::Stop 在 hookThread 退出后通知 injectThread 冲刷
             ApplyCursorLockOnWorkerThread(false);
             overlay.HideImmediately();
 
-            if (workerHwnd)
+            postTargetHwnd.store(nullptr, std::memory_order_release);
+            HWND hwndToDestroy = nullptr;
             {
-                if (wtsRegistered) WTSUnRegisterSessionNotification(workerHwnd);
-                DestroyWindow(workerHwnd);
+                std::lock_guard lock(stateMutex);
+                hwndToDestroy = workerHwnd;
                 workerHwnd = nullptr;
+            }
+            if (hwndToDestroy)
+            {
+                if (wtsRegistered) WTSUnRegisterSessionNotification(hwndToDestroy);
+                DestroyWindow(hwndToDestroy);
             }
             s_threadSelf = nullptr;
         }
@@ -1832,19 +1991,35 @@ namespace SoftKvm
             m_impl->outboundQueue.clear();
             m_impl->pendingControlJsonQueue.clear();
             m_impl->pendingLogQueue.clear();
-            m_impl->pendingRemoteInjectQueue.Clear();
+            {
+                std::lock_guard<std::mutex> injectLock(m_impl->injectMutex);
+                m_impl->pendingRemoteInjectQueue.Clear();
+            }
             m_impl->flushMessagePosted = false;
-            m_impl->injectMessagePosted = false;
             m_impl->pendingForceKeepalive = false;
-            m_impl->sm.Configure(config, m_impl->localHostId);
+            m_impl->atomicRole.store(static_cast<int>(m_impl->config.role), std::memory_order_release);
+            m_impl->haloVisibleHint.store(false, std::memory_order_release);
+            m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
         }
         m_impl->running.store(true);
+        m_impl->injectStop.store(false, std::memory_order_release);
         try
         {
+            // Thread 2：独立 injectThread（不装钩子、不跑消息泵）；Thread 3：纯净 hookThread
+            m_impl->injectThread = std::thread([this] { m_impl->InjectLoop(); });
             m_impl->workerThread = std::thread([this] { m_impl->WorkerLoop(); });
         }
         catch (...)
         {
+            {
+                std::lock_guard<std::mutex> injectLock(m_impl->injectMutex);
+                m_impl->injectStop.store(true, std::memory_order_release);
+            }
+            m_impl->injectCv.notify_all();
+            if (m_impl->injectThread.joinable())
+            {
+                m_impl->injectThread.join();
+            }
             m_impl->running.store(false);
             return false;
         }
@@ -1876,6 +2051,19 @@ namespace SoftKvm
             m_impl->workerThread.join();
         }
         m_impl->workerThreadId = 0;
+
+        // 安全退出顺序：hookThread 已先卸钩子（上方 join）→ 再停 injectThread（设停止标志 + notify_all + join，
+        // 退出前冲刷 sessionId == 0 粘键释放）→ 最后原子解锁光标。
+        if (m_impl->injectThread.joinable())
+        {
+            {
+                std::lock_guard<std::mutex> injectLock(m_impl->injectMutex);
+                m_impl->injectStop.store(true, std::memory_order_release);
+            }
+            m_impl->injectCv.notify_all();
+            m_impl->injectThread.join();
+        }
+        EmergencyUnlockCursorAtomic();
         m_impl->running.store(false);
     }
 
@@ -1883,21 +2071,33 @@ namespace SoftKvm
     {
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
-        m_impl->config = config;
-        m_impl->config.triggerPreset = TriggerPreset::CtrlAlt;
-        m_impl->config.swapCmdCtrl = true;
-        m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
-        if (!config.enabled)
+        m_impl->ApplyConfigLocked(config);
+    }
+
+    void Engine::SetLocalRole(KvmRole role, std::string controllerHostId, int64_t roleUpdatedAtMs)
+    {
+        if (!m_impl) return;
+        std::lock_guard lock(m_impl->stateMutex);
+        SoftKvmConfig next = m_impl->config;
+        next.role = role;
+        next.controllerHostId = std::move(controllerHostId);
+        next.roleUpdatedAtMs = roleUpdatedAtMs;
+        m_impl->ApplyConfigLocked(next);
+    }
+
+    void Engine::SendRoleSyncToPeer()
+    {
+        if (!m_impl) return;
+        std::function<bool(PeerProtocol::PeerMessageType, std::string_view)> sender;
+        std::string json;
         {
-            KvmState prev = m_impl->sm.State();
-            auto fx = m_impl->sm.OnAbortOrDisconnect("disabled");
-            m_impl->ExecuteEffectsLocked(fx);
-            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
-            m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
+            std::lock_guard lock(m_impl->stateMutex);
+            sender = m_impl->callbacks.sendControlJson;
+            json = SerializeKvmControlSync(m_impl->sm.BuildRoleSyncMessage());
         }
-        if (m_impl->workerHwnd)
+        if (sender)
         {
-            PostMessageW(m_impl->workerHwnd, kMsgRefreshHooks, 0, 0);
+            sender(PeerProtocol::PeerMessageType::KvmControlSync, json);
         }
     }
 
@@ -1910,6 +2110,7 @@ namespace SoftKvm
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
         KvmState prev = m_impl->sm.State();
+        m_impl->NotePeerTopologyLocked(peerTopology);
         if (!localTopology.hostId.empty())
         {
             m_impl->localHostId = localTopology.hostId;
@@ -1934,6 +2135,7 @@ namespace SoftKvm
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
         KvmState prev = m_impl->sm.State();
+        m_impl->NotePeerTopologyLocked(peerTopology);
         if (!localTopology.hostId.empty())
         {
             m_impl->localHostId = localTopology.hostId;
@@ -1959,6 +2161,10 @@ namespace SoftKvm
         Impl::OutboundNetworkBatch out{};
         KvmState prev = KvmState::Locked;
         KvmState cur = KvmState::Locked;
+        bool notifyRoleSynced = false;
+        KvmRole syncedRole = KvmRole::Controlled;
+        std::string syncedControllerHostId;
+        int64_t syncedUpdatedAtMs = 0;
         {
             std::lock_guard lock(m_impl->stateMutex);
             prev = m_impl->sm.State();
@@ -1970,7 +2176,7 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmCrossEnter(json))
                 {
-                    m_impl->pendingRemoteInjectQueue.PurgeStaleSessionOps(0);
+                    m_impl->PurgeStaleInjectOps(0);
                     auto fx = m_impl->sm.OnRemoteCrossEnter(*msg, nowMs);
                     m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                 }
@@ -2003,7 +2209,7 @@ namespace SoftKvm
                 bool armedRemote = m_impl->sm.CrossingArmedOnRemote();
 
                 // CRITICAL: 网络读线程仅在极短锁内解码与入队（<2us），绝不在 stateMutex 内调用 SendInput！
-                // 所有注入由 workerThread（WH_MOUSE_LL / WH_KEYBOARD_LL 所属线程）无锁同栈批量执行，彻底消除跨线程钩子死锁。
+                // 所有注入由独立 injectThread（不装钩子、不跑消息泵）在释放所有锁后批量执行，彻底消除 hookThread <-> DIT 的 1000ms AB-BA 死锁。
                 for (auto const& rec : batch.events)
                 {
                     switch (rec.eventKind)
@@ -2018,7 +2224,7 @@ namespace SoftKvm
                             op.sessionId = activeSid;
                             op.x = rec.valX;
                             op.y = rec.valY;
-                            m_impl->EnqueueRemoteInjectLocked(op);
+                            m_impl->EnqueueRemoteInject(op);
                         }
                         break;
                     }
@@ -2032,7 +2238,7 @@ namespace SoftKvm
                         op.down = down;
                         op.code = static_cast<uint16_t>(btn);
                         op.sessionId = activeSid;
-                        m_impl->EnqueueRemoteInjectLocked(op);
+                        m_impl->EnqueueRemoteInject(op);
                         break;
                     }
                     case InputEventKind::MouseWheel:
@@ -2048,7 +2254,7 @@ namespace SoftKvm
                             op.sessionId = activeSid;
                             op.x = emitted.horizontal;
                             op.y = emitted.vertical;
-                            m_impl->EnqueueRemoteInjectLocked(op);
+                            m_impl->EnqueueRemoteInject(op);
                         }
                         break;
                     }
@@ -2062,7 +2268,7 @@ namespace SoftKvm
                         op.down = down;
                         op.code = mappedHid;
                         op.sessionId = activeSid;
-                        m_impl->EnqueueRemoteInjectLocked(op);
+                        m_impl->EnqueueRemoteInject(op);
                         break;
                     }
                     }
@@ -2084,8 +2290,48 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmControlSync(json))
                 {
-                    auto fx = m_impl->sm.OnRemoteControlSync(*msg, nowMs);
-                    m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                    if (msg->action == kControlActionRoleSync)
+                    {
+                        // 0x34 role_sync：确定性 LWW 裁决（与 macOS 端同输入同结论）
+                        auto const& cfg = m_impl->config;
+                        auto res = ResolveKvmRoleSync(
+                            m_impl->localHostId,
+                            "windows",
+                            cfg.role,
+                            cfg.controllerHostId,
+                            cfg.roleUpdatedAtMs,
+                            m_impl->peerHostId,
+                            m_impl->peerOs,
+                            msg->controllerHostId,
+                            msg->roleUpdatedAtMs);
+                        bool const changed = (res.nextLocalRole != cfg.role)
+                            || (res.nextControllerHostId != cfg.controllerHostId)
+                            || (res.nextUpdatedAtMs != cfg.roleUpdatedAtMs);
+                        if (changed)
+                        {
+                            SoftKvmConfig next = cfg;
+                            next.role = res.nextLocalRole;
+                            next.controllerHostId = res.nextControllerHostId;
+                            next.roleUpdatedAtMs = res.nextUpdatedAtMs;
+                            m_impl->ApplyConfigLocked(next);
+                            notifyRoleSynced = true;
+                            syncedRole = m_impl->config.role;
+                            syncedControllerHostId = m_impl->config.controllerHostId;
+                            syncedUpdatedAtMs = m_impl->config.roleUpdatedAtMs;
+                        }
+                        if (res.shouldEchoRoleSync)
+                        {
+                            // 本机时间戳更新：回发 role_sync 对齐对端（随本函数末尾统一在无锁状态下发出）
+                            m_impl->pendingControlJsonQueue.emplace_back(
+                                PeerProtocol::PeerMessageType::KvmControlSync,
+                                SerializeKvmControlSync(m_impl->sm.BuildRoleSyncMessage()));
+                        }
+                    }
+                    else
+                    {
+                        auto fx = m_impl->sm.OnRemoteControlSync(*msg, nowMs);
+                        m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                    }
                 }
                 break;
             }
@@ -2106,6 +2352,10 @@ namespace SoftKvm
             m_impl->DispatchOutboundPayloadsUnlocked(out);
         }
         m_impl->NotifyStateChangedIfNeeded(prev, cur);
+        if (notifyRoleSynced && m_impl->callbacks.onRoleSynced)
+        {
+            m_impl->callbacks.onRoleSynced(syncedRole, syncedControllerHostId, syncedUpdatedAtMs);
+        }
     }
 
     void Engine::HandleSystemSuspendOrLock()
@@ -2157,6 +2407,8 @@ namespace SoftKvm
     bool Engine::Start(SoftKvmConfig const&, std::string, EngineCallbacks) { return true; }
     void Engine::Stop() {}
     void Engine::UpdateConfig(SoftKvmConfig const&) {}
+    void Engine::SetLocalRole(KvmRole, std::string, int64_t) {}
+    void Engine::SendRoleSyncToPeer() {}
     void Engine::UpdateTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::SharedPeerLayout const&) {}
     void Engine::UpdateUnifiedTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     void Engine::HandleControlMessage(PeerProtocol::PeerMessageType, std::vector<uint8_t> const&) {}

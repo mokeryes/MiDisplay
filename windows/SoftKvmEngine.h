@@ -35,6 +35,8 @@ namespace SoftKvm
         std::function<bool(PeerProtocol::PeerMessageType, uint8_t const*, size_t)> sendControlBinary;
         std::function<bool(PeerProtocol::PeerMessageType, std::string_view)> sendControlJson;
         std::function<void(KvmState)> onStateChanged;
+        // 对端 0x34 role_sync 经 LWW 裁决改变本机角色后回调（无锁上下文）：AppState 据此持久化配置并刷新设置页
+        std::function<void(KvmRole, std::string const&, int64_t)> onRoleSynced;
     };
 
     class Engine
@@ -56,6 +58,13 @@ namespace SoftKvm
         void Stop();
 
         void UpdateConfig(SoftKvmConfig const& config);
+
+        // 本机角色切换（用户在设置页点击 [主控 | 被控] 或本机裁决后调用）：
+        // 非 Locked 时先 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。
+        void SetLocalRole(KvmRole role, std::string controllerHostId, int64_t roleUpdatedAtMs);
+
+        // 立即向对端发送一次 0x34 role_sync（连接建立对账 / 用户手动切换角色后调用）
+        void SendRoleSyncToPeer();
         void UpdateTopologyContext(
             bool peerConnected,
             PeerProtocol::PeerHostTopology const& localTopology,
