@@ -283,10 +283,15 @@ namespace
         SoftKvm::KvmCrossLeaveMessage backMsg{ entered.sendCrossEnter->sessionId, "win-disp-1", 2.0, 1920.0, "edge_return" };
         auto left = winSm.OnRemoteCrossLeave(backMsg);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(winSm.RequireTriggerReleaseAfterReturn());
         EXPECT_TRUE(left.setLocalCursorLocked.has_value() && !(*left.setLocalCursorLocked));
         EXPECT_TRUE(left.warpLocalCursor.has_value());
         EXPECT_NEAR(left.warpLocalCursor->first, 2.0, 0.1);
         EXPECT_NEAR(left.warpLocalCursor->second, 1920.0, 0.1);
+
+        // 返回后松开触发键，解除返回边沿锁存
+        winSm.OnLocalTriggerHeldChanged(false, 1100);
+        EXPECT_TRUE(!winSm.RequireTriggerReleaseAfterReturn());
 
         // (c) 对端无活跃屏（peerTopology.activeDisplayCount == 0）-> BlockedNoPeerDisplay，禁止滑入黑屏！
         PeerProtocol::PeerHostTopology darkMacTopo = macTopo;
@@ -532,6 +537,244 @@ namespace
         EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
         EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "mac-landscape");
     }
+
+    // 7. Wave 6 Fix 2: 跨出与跨回双边沿锁存（Edge-Latch）回归测试
+    void TestEdgeLatchOnCrossAndReturn()
+    {
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-1";
+        winDisp.isActive = true;
+        winDisp.boundsX = 0.0; winDisp.boundsY = 0.0;
+        winDisp.boundsW = 1920.0; winDisp.boundsH = 1080.0;
+        winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-1";
+        macDisp.isActive = true;
+        macDisp.boundsX = 0.0; macDisp.boundsY = 0.0;
+        macDisp.boundsW = 2560.0; macDisp.boundsH = 1440.0;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.activeDisplayCount = 1;
+        winTopo.displays = { winDisp };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macDisp };
+
+        auto layout = PeerLayout::MakeDefaultLayout("win-host", winDisp, "mac-host", macDisp, 1000);
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateContext(true, winTopo, macTopo, layout);
+
+        // 按住触发键并跨出至 Mac
+        sm.OnLocalTriggerHeldChanged(true, 100);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        auto crossFx = sm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 110);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_TRUE(sm.RequireTriggerReleaseAfterCross());
+        EXPECT_TRUE(!sm.CrossingArmedOnRemote());
+
+        // 跨屏后仍按住触发键（含连发）时，CrossingArmedOnRemote 必须保持 false
+        sm.OnLocalTriggerHeldChanged(true, 120);
+        sm.OnLocalTriggerHeldChanged(true, 150);
+        EXPECT_TRUE(!sm.CrossingArmedOnRemote());
+        EXPECT_TRUE(sm.RequireTriggerReleaseAfterCross());
+
+        // 松开触发键一次 -> 解除跨出锁存，保持 CrossedToPeer
+        sm.OnLocalTriggerHeldChanged(false, 200);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterCross());
+        EXPECT_TRUE(!sm.CrossingArmedOnRemote());
+
+        // 再次按住触发键 -> CrossingArmedOnRemote 立刻变为 true
+        sm.OnLocalTriggerHeldChanged(true, 250);
+        EXPECT_TRUE(sm.CrossingArmedOnRemote());
+
+        // 保持触发键按下期间收到对端 0x31 KvmCrossLeave -> 回到 Locked + Hidden 且锁存返回键
+        SoftKvm::KvmCrossLeaveMessage leaveMsg{ crossFx.sendCrossEnter->sessionId, "win-1", 1917.0, 540.0, "edge_return" };
+        auto leaveFx = sm.OnRemoteCrossLeave(leaveMsg);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(sm.RequireTriggerReleaseAfterReturn());
+        EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::Hidden);
+        EXPECT_TRUE(leaveFx.setLocalCursorLocked.has_value() && !(*leaveFx.setLocalCursorLocked));
+
+        // 未松开触发键前持续收到 triggerHeld=true，必须保持 Locked + Hidden（绝不立刻弹回 ArmedLocal）
+        auto stillHeldFx = sm.OnLocalTriggerHeldChanged(true, 300);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::Hidden);
+        EXPECT_TRUE(!stillHeldFx.updatePortalVisual.has_value());
+
+        // 松开触发键 -> 解除返回锁存，保持 Locked
+        sm.OnLocalTriggerHeldChanged(false, 350);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterReturn());
+
+        // 再次按下触发键 -> 正常进入 ArmedLocal 并亮起 Jade 光环
+        auto rearmFx = sm.OnLocalTriggerHeldChanged(true, 400);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(rearmFx.updatePortalVisual.has_value());
+        EXPECT_EQ(rearmFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+    }
+
+    // 8. Wave 6 Fix 5: 三明治多屏布局内部同系统边缝单帧线段穿越（x = 1910 -> x = 1935 跨越 1920）
+    void TestLineSegmentInternalSeamTraversal()
+    {
+        // [Win Screen 1: 0..1920, 0..1080] | [Mac: 0..2560, 0..1440] | [Win Screen 2: 1920..3840, 0..1080]
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-left";
+        w1.isActive = true; w1.isPrimary = true;
+        w1.boundsX = 0.0; w1.boundsY = 0.0; w1.boundsW = 1920.0; w1.boundsH = 1080.0;
+        w1.orientedWidthMm = 597.0; w1.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-right";
+        w2.isActive = true;
+        w2.boundsX = 1920.0; w2.boundsY = 0.0; w2.boundsW = 1920.0; w2.boundsH = 1080.0;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2;
+        winTopo.displays = { w1, w2 };
+
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-mid";
+        macDisp.isActive = true; macDisp.isPrimary = true;
+        macDisp.boundsX = 0.0; macDisp.boundsY = 0.0; macDisp.boundsW = 2560.0; macDisp.boundsH = 1440.0;
+        macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macDisp };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2;
+        unified.updatedAtMs = 1765757005000;
+        unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-left",  "", 0, "Win Left",  false, true,  0, 597.0, 336.0, 1920.0, 1080.0,    0.0, 0.0 },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,  0, 597.0, 336.0, 2560.0, 1440.0,  597.0, 0.0 },
+            { "win-host", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 597.0, 336.0, 1920.0, 1080.0, 1194.0, 0.0 },
+        };
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        EXPECT_EQ(sm.Geometries().size(), 2u);
+
+        // (a) 从 Win Screen 1 (x=1910, y=500) 单帧跳过 1920 到达 (x=1935, y=525) -> 线性插值交点 y = 500 + (10/25)*25 = 510 -> Mac y = 510 * (1440/1080) = 680
+        sm.OnLocalTriggerHeldChanged(true, 100);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+
+        auto preMove = sm.OnLocalCursorAt(1910.0, 500.0, 5, 0, 110);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!preMove.sendCrossEnter.has_value());
+
+        auto crossRight = sm.OnLocalCursorAt(1935.0, 525.0, 25, 25, 120);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(crossRight.sendCrossEnter.has_value());
+        EXPECT_EQ(crossRight.sendCrossEnter->targetDisplayKey, "mac-mid");
+        EXPECT_NEAR(crossRight.sendCrossEnter->entryX, 2.0, 0.5);
+        EXPECT_NEAR(crossRight.sendCrossEnter->entryY, 680.0, 2.0);
+
+        // 重置回 Locked 后测试反向穿越与防误触
+        sm.OnAbortOrDisconnect("reset");
+        sm.OnLocalTriggerHeldChanged(false, 200);
+        sm.OnLocalTriggerHeldChanged(true, 210);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+
+        // (b) 位于 Win Screen 2 左缘 (x=1920) 向右远离边缝 (1920 -> 1925) 绝不可误触发 Win Screen 1 的右缘！
+        auto away1 = sm.OnLocalCursorAt(1920.0, 500.0, 0, 0, 220);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!away1.sendCrossEnter.has_value());
+        auto away2 = sm.OnLocalCursorAt(1925.0, 500.0, 5, 0, 230);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!away2.sendCrossEnter.has_value());
+
+        // (c) 从 Win Screen 2 (x=1930, y=500) 单帧向左跳过 1920 到达 (x=1905, y=525) -> 线性插值 y = 510 -> 从右缘进入 Mac (entryX = 2557)
+        auto preLeft = sm.OnLocalCursorAt(1930.0, 500.0, 5, 0, 240);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!preLeft.sendCrossEnter.has_value());
+
+        auto crossLeft = sm.OnLocalCursorAt(1905.0, 525.0, -25, 25, 250);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(crossLeft.sendCrossEnter.has_value());
+        EXPECT_EQ(crossLeft.sendCrossEnter->targetDisplayKey, "mac-mid");
+        EXPECT_NEAR(crossLeft.sendCrossEnter->entryX, 2557.0, 0.5);
+        EXPECT_NEAR(crossLeft.sendCrossEnter->entryY, 680.0, 2.0);
+    }
+
+    // 9. Wave 6 Fix 1 (Contract Section 1): 双台独立 XMI27B3 (isSmartMonitor = true, serialNumber = 0) 拓扑放行跨屏
+    void TestDualSmartMonitorXMI27B3TopologyCrossingAllowed()
+    {
+        PeerProtocol::PeerDisplayDescriptor winMi{};
+        winMi.displayKey = "win-xmi27b3";
+        winMi.name = "XMI27B3";
+        winMi.pnpId = "XMI27B3";
+        winMi.serialNumber = 0;
+        winMi.isSmartMonitor = true;
+        winMi.isActive = true;
+        winMi.isPrimary = true;
+        winMi.boundsX = 0.0; winMi.boundsY = 0.0;
+        winMi.boundsW = 2560.0; winMi.boundsH = 1440.0;
+        winMi.orientedWidthMm = 597.0; winMi.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor macMi{};
+        macMi.displayKey = "mac-xmi27b3";
+        macMi.name = "XMI27B3";
+        macMi.pnpId = "XMI27B3";
+        macMi.serialNumber = 0;
+        macMi.isSmartMonitor = true;
+        macMi.isActive = true;
+        macMi.isPrimary = true;
+        macMi.boundsX = 0.0; macMi.boundsY = 0.0;
+        macMi.boundsW = 1440.0; macMi.boundsH = 2560.0;
+        macMi.orientedWidthMm = 336.0; macMi.orientedHeightMm = 597.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 1;
+        winTopo.displays = { winMi };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macMi };
+
+        EXPECT_TRUE(SoftKvm::HasActivePeerDisplay(&macTopo));
+
+        auto layout = PeerLayout::MakeDefaultLayout("mac-host", macMi, "win-host", winMi, 1000);
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateContext(true, winTopo, macTopo, layout);
+
+        auto armFx = sm.OnLocalTriggerHeldChanged(true, 100);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(armFx.updatePortalVisual.has_value());
+        EXPECT_EQ(armFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+
+        auto crossFx = sm.OnLocalCursorAt(0.0, 720.0, -5, 0, 120);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "mac-xmi27b3");
+    }
 } // namespace
 
 int main()
@@ -543,6 +786,9 @@ int main()
     RunTest("Hold-to-Cross state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
     RunTest("3x Esc, triggers, 2.5ms coalescer, wheel accumulator, 450ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
     RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);
+    RunTest("Edge-latch on cross and return (require trigger release)", TestEdgeLatchOnCrossAndReturn);
+    RunTest("Line-segment traversal across internal multi-monitor seam", TestLineSegmentInternalSeamTraversal);
+    RunTest("Dual XMI27B3 (isSmartMonitor=true, serialNumber=0) crossing allowed", TestDualSmartMonitorXMI27B3TopologyCrossingAllowed);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
