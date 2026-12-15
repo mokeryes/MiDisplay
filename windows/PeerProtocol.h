@@ -84,12 +84,12 @@ namespace PeerProtocol
         FileStreamEnd = 0x29,
         FileTransferControl = 0x2A,
 
-        // Phase 4 预留：Soft KVM 键鼠与焦点跨屏
-        KvmEdgeEnter = 0x30,
-        KvmEdgeLeave = 0x31,
-        KvmPointerEvent = 0x32,
-        KvmKeyEvent = 0x33,
-        KvmFocusSync = 0x34,
+        // Phase 4: Soft KVM Hold-to-Cross 键鼠跨屏与 USB HID 输入传输（Wire Contract v1）
+        KvmCrossEnter = 0x30,
+        KvmCrossLeave = 0x31,
+        KvmInputBatch = 0x32,
+        KvmKeyUpSweep = 0x33,
+        KvmControlSync = 0x34,
     };
 
     enum class FrameDirection : uint8_t
