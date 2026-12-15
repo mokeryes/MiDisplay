@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import IOKit
 import UniformTypeIdentifiers
 
@@ -182,6 +183,8 @@ final class AppState: ObservableObject {
     let bleManager = BleManager()
     let displayManager = SystemDisplayManager()
     let permissionManager = PermissionManager()
+    @Published var peerLink = PeerLinkController()
+    private var peerLinkCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
     private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
@@ -250,6 +253,7 @@ final class AppState: ObservableObject {
         wirePermissionManager()
         wireVolumeKeyInterceptor()
         wireGlobalHotkeys()
+        wirePeerLink()
 
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -296,6 +300,8 @@ final class AppState: ObservableObject {
         for controller in controllers {
             controller.start()
         }
+        peerLink.start()
+        syncPeerLinkTopology()
 
         // 启动时一次性统一预热三项所需权限（本地网络、蓝牙、首次辅助功能引导）
         permissionManager.prewarmAll(bleManager: bleManager)
@@ -404,6 +410,7 @@ final class AppState: ObservableObject {
                 let created = ExternalDisplayController(display: display)
                 created.onStateChange = { [weak self] in
                     self?.objectWillChange.send()
+                    self?.syncPeerLinkTopology()
                 }
                 created.startProbe(force: false)
                 nextControllers.append(created)
@@ -722,6 +729,80 @@ final class AppState: ObservableObject {
             controller.reconcilePortHost()
         }
         evaluateOffHostDisconnect()
+        syncPeerLinkTopology()
+    }
+
+    // MARK: - 双机 Peer Link 拓扑同步与双向 DDC 切源中继
+
+    private func wirePeerLink() {
+        peerLinkCancellable = peerLink.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        peerLink.onIncomingDdcRelayRequest = { [weak self] request in
+            guard let self else {
+                return DdcRelayAck(requestId: request.requestId, ok: false, error: "app_state_unavailable")
+            }
+            return self.handleIncomingDdcRelayRequest(request)
+        }
+    }
+
+    func syncPeerLinkTopology() {
+        peerLink.updateLocalTopology(
+            systemDisplays: systemDisplays,
+            externalControllers: externalControllers
+        )
+    }
+
+    private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) -> DdcRelayAck {
+        guard request.vcpCode == DdcVcpCode.inputSource else {
+            return DdcRelayAck(requestId: request.requestId, ok: false, error: "unsupported_vcp")
+        }
+        let localActive: [LocalDdcMonitorIdentity] = externalControllers.map { ext in
+            LocalDdcMonitorIdentity(
+                displayKey: ext.displayKey,
+                displayName: ext.displayName,
+                pnpId: ext.display.pnpHardwareId,
+                serialNumber: ext.display.serialNumber,
+                isCurrentlyActiveLocally: ext.display.isActive,
+                anchoredLocalVcp60: ext.anchoredLocalInputCode ?? ext.settings.lastAnchoredLocalInputCode
+            )
+        }
+        guard let matched = PeerDdcMatcher.matchIncomingRelayTarget(
+            request: request,
+            localActiveMonitors: localActive
+        ),
+        let controller = externalControllers.first(where: { $0.displayKey == matched.displayKey }) else {
+            return DdcRelayAck(requestId: request.requestId, ok: false, error: "display_not_found")
+        }
+        let ok = controller.executeRelayInputSwitch(to: request.targetInputCode)
+        return DdcRelayAck(
+            requestId: request.requestId,
+            ok: ok,
+            error: ok ? nil : "ddc_write_unavailable",
+            matchedDisplayKey: controller.displayKey,
+            appliedInputCode: ok ? request.targetInputCode : nil
+        )
+    }
+
+    /// 切换非智能外接屏输入源：本机活跃 DDC 优先直写；若本机切离/休眠且对端在线匹配该屏，自动通过 Peer Link Control 接力切源。
+    func switchExternalDisplayInput(_ controller: ExternalDisplayController, to code: UInt16) {
+        let peerMatch = peerLink.peerMatch(forDisplayKey: controller.displayKey)
+        if controller.display.isActive, controller.switchInputSource(to: code) {
+            return
+        }
+        if peerLink.isConnected, let peerMatch, peerMatch.peerDisplay.isActive {
+            peerLink.requestPeerDdcSwitch(
+                pnpId: controller.display.pnpHardwareId,
+                serialNumber: controller.display.serialNumber,
+                targetDisplayKey: peerMatch.peerDisplay.displayKey,
+                targetInputCode: code,
+                displayLabel: controller.displayName
+            )
+        }
+    }
+
+    func pullBackDdcMonitorFromPeer(_ match: PeerMatchedDdcMonitor) {
+        peerLink.pullBackMonitorToLocal(match)
     }
 
     /// 凡是已映射到带 UUID 的智能物理屏的配置，立即固化 `linkedDisplayUUID / linkedVendorId / linkedModelId / linkedDisplayId`。
@@ -1106,6 +1187,7 @@ final class AppState: ObservableObject {
         for ext in externalControllers {
             ext.stop()
         }
+        peerLink.stop()
         SoftwareGammaDimmer.shared.restoreAll()
         DisplayBlankingTransfer.restoreAll()
         displayManager.restoreTrackedDisabled(allowUntrackedHeadlessBuiltinFallback: true)

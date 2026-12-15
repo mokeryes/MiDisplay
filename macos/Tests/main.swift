@@ -1454,6 +1454,7 @@ runWave1CoreProtocolTests()
 runWave1MediaKeysTests()
 runOffHostDisconnectTests()
 runDdcTests()
+runPeerTests()
 
 print("")
 if failedTests == 0 {

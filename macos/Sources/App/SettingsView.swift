@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 enum SettingsPane: String, CaseIterable, Identifiable {
     case monitors
+    case synergy
     case general
 
     var id: String { rawValue }
@@ -11,6 +12,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .monitors: return "显示器"
+        case .synergy: return "双机协同"
         case .general: return "通用与快捷键"
         }
     }
@@ -18,6 +20,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var windowTitle: String {
         switch self {
         case .monitors: return "MiDisplay — 显示器设置"
+        case .synergy: return "MiDisplay — 双机协同"
         case .general: return "MiDisplay — 通用与快捷键"
         }
     }
@@ -204,6 +207,8 @@ struct SettingsView: View {
                 switch activePane {
                 case .monitors:
                     monitorsPaneView
+                case .synergy:
+                    PeerSettingsView(state: state, peerLink: state.peerLink)
                 case .general:
                     generalPaneView
                 }
@@ -245,8 +250,15 @@ struct SettingsView: View {
 
     private var topHeaderBar: some View {
         let p = palette
+        let headerTitle: String = {
+            switch activePane {
+            case .monitors: return "显示器设置"
+            case .synergy: return "双机协同"
+            case .general: return "通用与快捷键"
+            }
+        }()
         return HStack(alignment: .center, spacing: 12) {
-            Text(activePane == .monitors ? "显示器设置" : "通用与快捷键")
+            Text(headerTitle)
                 .font(.system(size: 22, weight: .bold))
                 .foregroundStyle(p.ink)
 
@@ -259,7 +271,7 @@ struct SettingsView: View {
             ) { pane in
                 pane.title
             }
-            .frame(width: 244)
+            .frame(width: 316)
 
             GlassControlGroup(spacing: 8) {
                 if activePane == .monitors {
@@ -274,6 +286,15 @@ struct SettingsView: View {
                         state.refreshSystemDisplays()
                         state.refreshAdbDevices()
                         state.scanLanForAdbMonitors()
+                    }
+                } else if activePane == .synergy {
+                    GlassCircleButton(
+                        systemImage: "arrow.clockwise",
+                        label: "刷新附近双机协同设备",
+                        size: 36
+                    ) {
+                        state.refreshSystemDisplays()
+                        state.peerLink.broadcastBeaconNow()
                     }
                 } else {
                     GlassCircleButton(
@@ -325,8 +346,18 @@ struct SettingsView: View {
                     if let display = selectedExternalDisplay {
                         detailStack(for: display)
                     } else if let ddcController = selectedDdcExternalController {
-                        ExternalDisplaySettingsDetailView(controller: ddcController)
-                            .id(ddcController.id)
+                        ExternalDisplaySettingsDetailView(
+                            controller: ddcController,
+                            peerMatch: state.peerLink.peerMatch(forDisplayKey: ddcController.displayKey),
+                            peerConnected: state.peerLink.isConnected,
+                            onSwitchInput: { code in
+                                state.switchExternalDisplayInput(ddcController, to: code)
+                            },
+                            onPullBackViaPeer: { match in
+                                state.pullBackDdcMonitorFromPeer(match)
+                            }
+                        )
+                        .id(ddcController.id)
                     } else if let offline = selectedOfflineController {
                         offlineMonitorDetailStack(for: offline)
                     } else {

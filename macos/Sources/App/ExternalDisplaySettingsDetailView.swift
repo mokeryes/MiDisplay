@@ -4,6 +4,10 @@ import SwiftUI
 /// 严格遵循 DESIGN.md 单色 Liquid Glass 规范（墨黑 / 钛灰 / 唯一翡翠绿状态点 / 零系统蓝 / 零 Emoji）。
 struct ExternalDisplaySettingsDetailView: View {
     @ObservedObject var controller: ExternalDisplayController
+    var peerMatch: PeerMatchedDdcMonitor? = nil
+    var peerConnected: Bool = false
+    var onSwitchInput: ((UInt16) -> Void)? = nil
+    var onPullBackViaPeer: ((PeerMatchedDdcMonitor) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -264,9 +268,15 @@ struct ExternalDisplaySettingsDetailView: View {
                             .foregroundStyle(p.ink)
                         if let anchored = controller.anchoredLocalInputCode {
                             let label = controller.anchoredInputLabel ?? DdcInputPresetCatalog.defaultLabel(for: anchored, vendorId: controller.display.vendorId)
-                            Text("本机已自动锚定端口：\(label) (\(String(format: "0x%02X", anchored))) · 切离后为单向切换")
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(p.titanium)
+                            if peerConnected, let match = peerMatch {
+                                Text("本机已自动锚定：\(label) (\(String(format: "0x%02X", anchored))) · 已与 \(match.peerHostName) 建立双向 DDC 接力")
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(p.titanium)
+                            } else {
+                                Text("本机已自动锚定端口：\(label) (\(String(format: "0x%02X", anchored))) · 切离后为单向切换")
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(p.titanium)
+                            }
                         } else {
                             Text("优先来自显示器 MCCS Capabilities 探测，缺省使用 EDID 品牌预设；支持按需自定义端口码与名称")
                                 .font(.system(size: 12))
@@ -315,6 +325,18 @@ struct ExternalDisplaySettingsDetailView: View {
                                         .background(p.jadeWash, in: Capsule())
                                 }
 
+                                if let match = peerMatch, match.peerAnchoredVcp60 == option.code {
+                                    Text("切换至 \(match.peerHostName)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2)
+                                        .background(p.surface, in: Capsule())
+                                        .overlay {
+                                            Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
+                                        }
+                                }
+
                                 if option.isCustom {
                                     Text("自定义")
                                         .font(.system(size: 11, weight: .medium))
@@ -327,7 +349,11 @@ struct ExternalDisplaySettingsDetailView: View {
                                 Spacer(minLength: 4)
 
                                 Button {
-                                    controller.switchInputSource(to: option.code)
+                                    if let onSwitchInput {
+                                        onSwitchInput(option.code)
+                                    } else {
+                                        controller.switchInputSource(to: option.code)
+                                    }
                                 } label: {
                                     Text("测试切换")
                                         .font(.system(size: 11.5, weight: .medium))
@@ -356,6 +382,19 @@ struct ExternalDisplaySettingsDetailView: View {
                                 .help("从面板列表中移除该端口")
                             }
                         }
+                    }
+                }
+
+                if peerConnected, let match = peerMatch, match.canPullBackViaPeerRelay {
+                    HStack {
+                        Text("检测到该屏当前在对端 \(match.peerHostName) 活跃")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.titanium)
+                        Spacer()
+                        Button("切回本机 (经 \(match.peerHostName) 接力)") {
+                            onPullBackViaPeer?(match)
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
                     }
                 }
 
