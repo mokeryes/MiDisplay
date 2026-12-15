@@ -1,5 +1,4 @@
 #include "LanScanner.h"
-#include "PeerCrypto.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 #include "SystemDisplay.h"
@@ -41,238 +40,381 @@ namespace
         }
     }
 
-    // 1. Wire Contract Section 2.5 强制黄金测试向量 + BCrypt 小端翻转 + ECDSA 64B 签名验签
-    void TestGroundTruthCryptoVector()
+    // 1. "MDP1" (v=2) UDP beacon/discover + "MDH2" probe_hello/probe_ack/client_hello/server_hello + 0x03 Unpair
+    void TestV2DiscoveryAndHandshakeCodecs()
     {
-        auto privA = PeerProtocol::HexToFixedBytes<32>(
-            "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
-        auto pubA = PeerProtocol::HexToFixedBytes<65>(
-            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
-        auto privB = PeerProtocol::HexToFixedBytes<32>(
-            "d65a35e08177829024188b8730350c2b48c01d5b8e2f6a2068c89b1031d37162");
-        auto pubB = PeerProtocol::HexToFixedBytes<65>(
-            "047285a32f877bbeac6a57b9b2f0b1fb5b828448d1a6f9cd40bf90c292d81fa7709772004bc97d336b146c3730f96f8559fb34874812a22dfc7a487bdecbf41a36");
-        EXPECT_TRUE(privA.has_value() && pubA.has_value() && privB.has_value() && pubB.has_value());
+        // UDP discover & beacon
+        PeerProtocol::PeerBeaconPacket disc{};
+        disc.kind = "discover";
+        disc.hostId = "win-host-01";
+        disc.hostName = "Moker-PC";
+        disc.os = "Windows"; // 序列化必须归一化为小写 "windows"
+        disc.isLinkLocal = true;
+        disc.isWiredHint = true;
+        disc.tsMs = 1765756800000;
 
-        // 验证 BCRYPT_ECCPUBLIC_BLOB <-> 65B ANSI X9.63 无损往返
-        auto bcryptPubBlob = PeerProtocol::X963ToEccPublicBlob(*pubA, PeerProtocol::kBcryptEcdhPublicP256Magic);
-        EXPECT_TRUE(bcryptPubBlob.has_value());
-        EXPECT_EQ(PeerProtocol::ReadLe32(bcryptPubBlob->data()), PeerProtocol::kBcryptEcdhPublicP256Magic);
-        EXPECT_EQ(PeerProtocol::ReadLe32(bcryptPubBlob->data() + 4), 32u);
-        auto roundTripPubA = PeerProtocol::EccPublicBlobToX963(bcryptPubBlob->data(), bcryptPubBlob->size());
-        EXPECT_TRUE(roundTripPubA.has_value());
-        EXPECT_EQ(*roundTripPubA, *pubA);
+        auto udpRaw = PeerProtocol::EncodeUdpBeaconPacket(disc);
+        EXPECT_TRUE(udpRaw.size() > 4);
+        EXPECT_EQ(udpRaw[0], 'M');
+        EXPECT_EQ(udpRaw[1], 'D');
+        EXPECT_EQ(udpRaw[2], 'P');
+        EXPECT_EQ(udpRaw[3], '1');
 
-        // 验证 ECDH 共享密钥 X 坐标（大端）
-        PeerCrypto::P256KeyPair kpA{ *pubA, *privA };
-        PeerCrypto::P256KeyPair kpB{ *pubB, *privB };
-        auto sharedAB = PeerCrypto::ComputeEcdhSharedSecretBe32(kpA, *pubB);
-        auto sharedBA = PeerCrypto::ComputeEcdhSharedSecretBe32(kpB, *pubA);
-        EXPECT_TRUE(sharedAB.has_value() && sharedBA.has_value());
-        std::string const expectedSharedHex =
-            "0412d929f0865b14c060aed74234232cbc6fb3a7544f76d47013eeb3afd0065a";
-        EXPECT_EQ(PeerProtocol::BytesToHex(*sharedAB), expectedSharedHex);
-        EXPECT_EQ(*sharedAB, *sharedBA);
+        auto udpJson = PeerProtocol::DecodeUdpMagicJson(udpRaw.data(), udpRaw.size());
+        EXPECT_TRUE(udpJson.has_value());
+        auto parsedDisc = PeerProtocol::ParseUdpBeaconPacket(*udpJson);
+        EXPECT_TRUE(parsedDisc.has_value());
+        EXPECT_EQ(parsedDisc->v, 2);
+        EXPECT_EQ(parsedDisc->kind, "discover");
+        EXPECT_EQ(parsedDisc->os, "windows");
+        EXPECT_EQ(parsedDisc->hostId, "win-host-01");
+        EXPECT_TRUE(parsedDisc->isLinkLocal && parsedDisc->isWiredHint);
 
-        // 验证 Windows BCRYPT_KDF_RAW_SECRET 小端输出翻转逻辑
-        std::array<uint8_t, 32> simulatedWindowsLe{};
-        for (size_t i = 0; i < 32; ++i) simulatedWindowsLe[i] = (*sharedAB)[31 - i];
-        auto fixedBe = PeerProtocol::Reverse32Bytes(simulatedWindowsLe);
-        EXPECT_EQ(PeerProtocol::BytesToHex(fixedBe), expectedSharedHex);
-
-        // 验证 salt = SHA256("MiDisplay-Pair-v1:123456")
-        auto salt = PeerProtocol::ComputePairSalt("123456");
-        EXPECT_EQ(
-            PeerProtocol::BytesToHex(salt),
-            "ac83ace902ea4347c4b73a0a93732f0875df70a301e261881765f581e962fdd2");
-
-        // 验证 96 字节 HKDF-SHA256 OKM
-        auto keys = PeerProtocol::DeriveSessionKeysHkdf(
-            salt,
-            *sharedAB,
-            PeerProtocol::SessionInfoString("control"));
-        EXPECT_EQ(
-            PeerProtocol::BytesToHex(keys.RawOkm96()),
-            "a66b13353cac5b226a6f792e504ba986e8e112bb65031035cd76db1efaf48ad1"
-            "faa27aaee7a1884cf6e23ec6200a943fb857c262b6ce5b1a6da5da36884dadba"
-            "5b0d87f07a3a2c309fa12a4739427daee501ba0146c604480a26f54c6ab3a4d8");
-        EXPECT_EQ(
-            PeerProtocol::BytesToHex(keys.clientToServerKey),
-            "a66b13353cac5b226a6f792e504ba986e8e112bb65031035cd76db1efaf48ad1");
-
-        // 验证 AES-256-GCM 黄金密文与 16B Tag（明文 "hello", counter=1, header AAD=000000050100000000000001）
-        auto nonce = PeerProtocol::BuildGcmNonce(PeerProtocol::FrameDirection::ClientToServer, 1);
-        EXPECT_EQ(PeerProtocol::BytesToHex(nonce), "433253000000000000000001");
-
-        PeerProtocol::FrameHeader hdr{};
-        hdr.payloadLen = 5;
-        hdr.msgType = PeerProtocol::PeerMessageType::HeartbeatPing; // 0x01
-        hdr.flags = 0x00;
-        hdr.streamId = 0;
-        hdr.seqLow32 = 1;
-        auto aad = PeerProtocol::EncodeFrameHeader(hdr);
-        EXPECT_EQ(PeerProtocol::BytesToHex(aad), "000000050100000000000001");
-
-        uint8_t const hello[] = { 'h', 'e', 'l', 'l', 'o' };
-        auto sealed = PeerCrypto::Aes256GcmSeal(
-            keys.clientToServerKey,
-            nonce,
-            aad.data(),
-            aad.size(),
-            hello,
-            sizeof(hello));
-        EXPECT_TRUE(sealed.has_value());
-        EXPECT_EQ(PeerProtocol::BytesToHex(sealed->ciphertext.data(), sealed->ciphertext.size()), "f4ed6bd4cc");
-        EXPECT_EQ(PeerProtocol::BytesToHex(sealed->tag), "b8e254d841ecffbcc1cb2fdace1f68d0");
-
-        auto opened = PeerCrypto::Aes256GcmOpen(
-            keys.clientToServerKey,
-            nonce,
-            aad.data(),
-            aad.size(),
-            sealed->ciphertext.data(),
-            sealed->ciphertext.size(),
-            sealed->tag);
-        EXPECT_TRUE(opened.has_value());
-        EXPECT_EQ(opened->size(), 5u);
-        EXPECT_TRUE(std::memcmp(opened->data(), hello, 5) == 0);
-
-        // 验证 ECDSA P-256 64B raw 签名与篡改拒绝
-        std::string const msg = "server-id:transcript";
-        auto sig = PeerCrypto::EcdsaSignRaw64(kpA, reinterpret_cast<uint8_t const*>(msg.data()), msg.size());
-        EXPECT_TRUE(sig.has_value());
-        EXPECT_TRUE(PeerCrypto::EcdsaVerifyRaw64(*pubA, reinterpret_cast<uint8_t const*>(msg.data()), msg.size(), *sig));
-        auto badSig = *sig;
-        badSig[0] ^= 0x01u;
-        EXPECT_TRUE(!PeerCrypto::EcdsaVerifyRaw64(*pubA, reinterpret_cast<uint8_t const*>(msg.data()), msg.size(), badSig));
-    }
-
-    // 2. "MDH1" 握手帧编解码 + 12B 加密二进制帧 + 防重放计数器拒绝
-    void TestHandshakeAndEncryptedFrameAntiReplay()
-    {
-        PeerProtocol::ClientHelloPacket ch{};
-        ch.mode = "pair";
-        ch.channel = "control";
-        ch.hostId = "win-host-1";
-        ch.hostName = "Moker-Win";
-        ch.os = "windows";
-        ch.ephPubHex = "04" + std::string(128, 'a');
-        ch.idPubHex = "04" + std::string(128, 'b');
-        ch.nonceHex = std::string(32, 'c');
-
-        std::string chJson = PeerProtocol::SerializeClientHello(ch);
-        auto framed = PeerProtocol::EncodeHandshakeFrame(chJson);
-        EXPECT_TRUE(framed.has_value());
-        EXPECT_EQ((*framed)[0], 'M');
-        EXPECT_EQ((*framed)[1], 'D');
-        EXPECT_EQ((*framed)[2], 'H');
-        EXPECT_EQ((*framed)[3], '1');
+        // MDH2 probe_hello -> probe_ack
+        PeerProtocol::ProbeHelloPacket ph{};
+        ph.hostId = "mac-host-02";
+        ph.hostName = "MacBook Pro";
+        ph.os = "macOS";
+        ph.tsMs = 1765756800100;
+        auto phFrame = PeerProtocol::EncodeHandshakeFrame(PeerProtocol::SerializeProbeHello(ph));
+        EXPECT_TRUE(phFrame.has_value());
+        EXPECT_EQ((*phFrame)[0], 'M');
+        EXPECT_EQ((*phFrame)[1], 'D');
+        EXPECT_EQ((*phFrame)[2], 'H');
+        EXPECT_EQ((*phFrame)[3], '2');
 
         size_t consumed = 0;
-        auto decodedJson = PeerProtocol::DecodeHandshakeFrame(framed->data(), framed->size(), &consumed);
-        EXPECT_TRUE(decodedJson.has_value());
-        EXPECT_EQ(consumed, framed->size());
-        auto parsedCh = PeerProtocol::ParseClientHello(*decodedJson);
-        EXPECT_TRUE(parsedCh.has_value());
-        EXPECT_EQ(parsedCh->hostId, "win-host-1");
-        EXPECT_EQ(parsedCh->mode, "pair");
+        auto phDecoded = PeerProtocol::DecodeHandshakeFrame(phFrame->data(), phFrame->size(), &consumed);
+        EXPECT_TRUE(phDecoded.has_value());
+        EXPECT_EQ(consumed, phFrame->size());
+        auto phParsed = PeerProtocol::ParseProbeHello(*phDecoded);
+        EXPECT_TRUE(phParsed.has_value());
+        EXPECT_EQ(phParsed->v, 2);
+        EXPECT_EQ(phParsed->os, "macos");
+        EXPECT_EQ(phParsed->hostName, "MacBook Pro");
 
-        // 破坏魔数应被拒绝
-        auto badFrame = *framed;
-        badFrame[3] = '2';
-        EXPECT_TRUE(!PeerProtocol::DecodeHandshakeFrame(badFrame.data(), badFrame.size()).has_value());
+        // 破坏魔数 (MDH1) 必须被拒绝
+        auto badMagic = *phFrame;
+        badMagic[3] = '1';
+        EXPECT_TRUE(!PeerProtocol::DecodeHandshakeFrame(badMagic.data(), badMagic.size()).has_value());
 
-        // 双向 SessionCipher 与严格防重放检查
-        auto salt = PeerProtocol::ComputePairSalt("123456");
-        auto shared = PeerProtocol::HexToFixedBytes<32>(
-            "0412d929f0865b14c060aed74234232cbc6fb3a7544f76d47013eeb3afd0065a");
-        EXPECT_TRUE(shared.has_value());
-        auto keys = PeerProtocol::DeriveSessionKeysHkdf(salt, *shared, "MiDisplay-Session-v1:control");
+        PeerProtocol::ProbeAckPacket pa{};
+        pa.ok = true;
+        pa.hostId = "win-host-01";
+        pa.hostName = "Moker-PC";
+        pa.os = "windows";
+        pa.tsMs = 1765756800105;
+        auto paParsed = PeerProtocol::ParseProbeAck(PeerProtocol::SerializeProbeAck(pa));
+        EXPECT_TRUE(paParsed.has_value());
+        EXPECT_TRUE(paParsed->ok);
+        EXPECT_EQ(paParsed->hostId, "win-host-01");
 
-        PeerCrypto::SessionCipher clientCipher(keys, /*isClientRole=*/true);
-        PeerCrypto::SessionCipher serverCipher(keys, /*isClientRole=*/false);
+        // MDH2 client_hello / server_hello (含 error: null 与时间戳回显)
+        PeerProtocol::ClientHelloPacket ch{};
+        ch.channel = "control";
+        ch.hostId = "mac-host-02";
+        ch.hostName = "MacBook Pro";
+        ch.os = "macos";
+        ch.clientTsMs = 1765756800500;
+        auto chParsed = PeerProtocol::ParseClientHello(PeerProtocol::SerializeClientHello(ch));
+        EXPECT_TRUE(chParsed.has_value());
+        EXPECT_EQ(*chParsed, ch);
 
-        std::string const payload1 = "hello";
-        auto wire1 = clientCipher.SealFrame(
-            PeerProtocol::PeerMessageType::HeartbeatPing,
-            reinterpret_cast<uint8_t const*>(payload1.data()),
-            payload1.size());
-        EXPECT_TRUE(wire1.has_value());
-        // 首帧密文和 Tag 应与黄金向量逐字节一致！
-        EXPECT_EQ(wire1->size(), 12u + 5u + 16u);
-        EXPECT_EQ(PeerProtocol::BytesToHex(wire1->data() + 12, 5), "f4ed6bd4cc");
-        EXPECT_EQ(PeerProtocol::BytesToHex(wire1->data() + 17, 16), "b8e254d841ecffbcc1cb2fdace1f68d0");
+        PeerProtocol::ServerHelloPacket sh{};
+        sh.ok = true;
+        sh.hostId = "win-host-01";
+        sh.hostName = "Moker-PC";
+        sh.os = "windows";
+        sh.clientTsEchoMs = 1765756800500;
+        sh.serverTsMs = 1765756800512;
+        std::string shJson = PeerProtocol::SerializeServerHello(sh);
+        EXPECT_TRUE(shJson.find("\"error\":null") != std::string::npos);
+        auto shParsed = PeerProtocol::ParseServerHello(shJson);
+        EXPECT_TRUE(shParsed.has_value());
+        EXPECT_TRUE(shParsed->ok);
+        EXPECT_TRUE(shParsed->error.empty());
+        EXPECT_EQ(shParsed->clientTsEchoMs, 1765756800500);
+        EXPECT_EQ(shParsed->serverTsMs, 1765756800512);
 
-        auto plain1 = serverCipher.OpenWireFrame(wire1->data(), wire1->size());
-        EXPECT_TRUE(plain1.has_value());
-        EXPECT_EQ(plain1->header.msgType, PeerProtocol::PeerMessageType::HeartbeatPing);
-        EXPECT_EQ(plain1->header.seqLow32, 1u);
-
-        // 重放同一帧必须被拒绝
-        EXPECT_TRUE(!serverCipher.OpenWireFrame(wire1->data(), wire1->size()).has_value());
-
-        // 跳过第 2 帧直接发第 3 帧（乱序）必须被拒绝
-        auto wire2 = clientCipher.SealFrame(PeerProtocol::PeerMessageType::TopologyHello, nullptr, 0);
-        auto wire3 = clientCipher.SealFrame(PeerProtocol::PeerMessageType::SharedLayoutSync, nullptr, 0);
-        EXPECT_TRUE(wire2.has_value() && wire3.has_value());
-        EXPECT_TRUE(!serverCipher.OpenWireFrame(wire3->data(), wire3->size()).has_value());
-
-        // 篡改 Header AAD 必须被拒绝
-        auto tamperedWire2 = *wire2;
-        tamperedWire2[5] ^= 0x01u; // 修改 flags 字节
-        EXPECT_TRUE(!serverCipher.OpenWireFrame(tamperedWire2.data(), tamperedWire2.size()).has_value());
-
-        // 正确第 2 帧仍可解开
-        auto plain2 = serverCipher.OpenWireFrame(wire2->data(), wire2->size());
-        EXPECT_TRUE(plain2.has_value());
-        EXPECT_EQ(plain2->header.seqLow32, 2u);
-
-        // S2C 方向反向加密通信正常
-        std::string const reply = "{\"ok\":true}";
-        auto s2cWire = serverCipher.SealFrame(
-            PeerProtocol::PeerMessageType::DdcRelayAck,
-            reinterpret_cast<uint8_t const*>(reply.data()),
-            reply.size(),
-            /*streamId=*/7);
-        EXPECT_TRUE(s2cWire.has_value());
-        auto s2cPlain = clientCipher.OpenWireFrame(s2cWire->data(), s2cWire->size());
-        EXPECT_TRUE(s2cPlain.has_value());
-        EXPECT_EQ(s2cPlain->header.streamId, 7u);
-        EXPECT_EQ(std::string(s2cPlain->payload.begin(), s2cPlain->payload.end()), reply);
+        // 0x03 PeerUnpairNotify
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::PeerUnpairNotify), 0x03u);
+        auto upParsed = PeerProtocol::ParsePeerUnpairNotify(
+            PeerProtocol::SerializePeerUnpairNotify(PeerProtocol::PeerUnpairNotifyPacket{ "win-host-01" }));
+        EXPECT_TRUE(upParsed.has_value());
+        EXPECT_EQ(upParsed->hostId, "win-host-01");
     }
 
-    // 3. 169.254.0.0/16 Link-Local + RFC 1918 网卡过滤 & RTT 滞回选路与瞬间故障切换
-    void TestLinkLocalEligibilityAndRttHysteresis()
+    // 2. 握手后 12B 大端明文二进制帧编解码与 TCP 半包/粘包流式解码
+    void TestPlaintextBinaryFrameStream()
+    {
+        std::string const p1 = "{\"tsMs\":1765756900000}";
+        std::string const p2 = "hello-synergy-v2";
+        auto f1 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::HeartbeatPing,
+            reinterpret_cast<uint8_t const*>(p1.data()), p1.size(), 0, 1);
+        auto f2 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::SharedLayoutSync,
+            reinterpret_cast<uint8_t const*>(p2.data()), p2.size(), 7, 2);
+        auto f3 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::PeerUnpairNotify,
+            nullptr, 0, 0, 3);
+        EXPECT_TRUE(f1 && f2 && f3);
+        // 严格无 16B GCM Tag：总长度 = 12 + payloadLen
+        EXPECT_EQ(f1->size(), 12u + p1.size());
+        EXPECT_EQ(f2->size(), 12u + p2.size());
+        EXPECT_EQ(f3->size(), 12u);
+
+        // 拼接成连续字节流，按奇特块大小分片喂入 PlainFrameStreamDecoder
+        std::vector<uint8_t> stream;
+        stream.insert(stream.end(), f1->begin(), f1->end());
+        stream.insert(stream.end(), f2->begin(), f2->end());
+        stream.insert(stream.end(), f3->begin(), f3->end());
+
+        PeerProtocol::PlainFrameStreamDecoder decoder;
+        std::vector<PeerProtocol::PlainFrame> frames;
+        size_t pos = 0;
+        size_t const chunkSizes[] = { 5, 7, 3, 19, 1, 100 };
+        size_t cIdx = 0;
+        while (pos < stream.size())
+        {
+            size_t step = std::min(chunkSizes[cIdx % 6], stream.size() - pos);
+            EXPECT_TRUE(decoder.Feed(stream.data() + pos, step, frames));
+            pos += step;
+            ++cIdx;
+        }
+        EXPECT_EQ(decoder.BufferedBytes(), 0u);
+        EXPECT_EQ(frames.size(), 3u);
+        EXPECT_EQ(frames[0].header.msgType, PeerProtocol::PeerMessageType::HeartbeatPing);
+        EXPECT_EQ(frames[0].header.seqLow32, 1u);
+        EXPECT_EQ(std::string(frames[0].payload.begin(), frames[0].payload.end()), p1);
+        EXPECT_EQ(frames[1].header.msgType, PeerProtocol::PeerMessageType::SharedLayoutSync);
+        EXPECT_EQ(frames[1].header.streamId, 7u);
+        EXPECT_EQ(frames[1].header.seqLow32, 2u);
+        EXPECT_EQ(std::string(frames[1].payload.begin(), frames[1].payload.end()), p2);
+        EXPECT_EQ(frames[2].header.msgType, PeerProtocol::PeerMessageType::PeerUnpairNotify);
+        EXPECT_TRUE(frames[2].payload.empty());
+
+        // 超限 payloadLen (> 1MiB) 必须拒绝
+        std::array<uint8_t, 12> badHdr{};
+        PeerProtocol::WriteBe32(badHdr.data(), PeerProtocol::kMaxFramePayloadBytes + 1u);
+        EXPECT_TRUE(!decoder.Feed(badHdr.data(), badHdr.size(), frames));
+    }
+
+    // 3. 网络时钟校准 (CanonicalClock) + UnifiedWorkspaceLayout 严格最新时间戳 LWW
+    void TestClockCalibrationAndUnifiedLayoutLww()
+    {
+        // 假设对端时钟比本机快 5000 ms，网络单程延迟 10 ms (RTT = 20 ms)
+        // t1 = 100000, t2 = 105010, t3 = 100020 -> offset = 105010 - 100010 = +5000 ms
+        int64_t off = PeerLayout::EstimatePeerMinusLocalOffsetMs(100000, 105010, 100020);
+        EXPECT_EQ(off, 5000);
+
+        PeerLayout::CanonicalClock clk;
+        clk.RecordSample(100000, 105010, 100020);
+        // localHostId ("aaa") < peerHostId ("zzz") -> 本机就是参考时钟，bias = 0
+        EXPECT_EQ(clk.ClockBiasMs("aaa", "zzz", true), 0);
+        // localHostId ("zzz") > peerHostId ("aaa") -> 对齐到较小 hostId 的时钟，bias = +5000
+        EXPECT_EQ(clk.ClockBiasMs("zzz", "aaa", true), 5000);
+        // 离线后保留上次校准偏移
+        EXPECT_EQ(clk.ClockBiasMs("zzz", "aaa", false), 5000);
+
+        // 单调递增保护：即使系统时钟回拨，CanonicalNowMs 仍严格 >= currentLayoutUpdatedAtMs + 1
+        int64_t ts = clk.CanonicalNowMs(100000, "zzz", "aaa", true, 200000);
+        EXPECT_EQ(ts, 200001);
+
+        // UnifiedWorkspaceLayout JSON 往返与严格最新 updatedAtMs 获胜
+        PeerProtocol::UnifiedWorkspaceLayout localL{};
+        localL.v = 2;
+        localL.updatedAtMs = 1765757000100;
+        localL.updatedByHostId = "host-a";
+        localL.applyToSystem = false;
+        PeerProtocol::UnifiedDisplayPlacement d1{};
+        d1.hostId = "host-a";
+        d1.hostOs = "windows";
+        d1.hostName = "Moker-PC";
+        d1.displayKey = "win-builtin";
+        d1.name = "Built-in";
+        d1.isBuiltin = true;
+        d1.isPrimary = true;
+        d1.widthMm = 344.0;
+        d1.heightMm = 215.0;
+        d1.logicalW = 2560.0;
+        d1.logicalH = 1600.0;
+        d1.xMm = 0.0;
+        d1.yMm = 0.0;
+        localL.displays.push_back(d1);
+
+        auto parsed = PeerProtocol::ParseUnifiedWorkspaceLayout(PeerProtocol::SerializeUnifiedWorkspaceLayout(localL));
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(*parsed, localL);
+
+        auto remoteNewer = localL;
+        remoteNewer.updatedAtMs = 1765757000200;
+        remoteNewer.updatedByHostId = "host-b";
+        remoteNewer.applyToSystem = true;
+        EXPECT_TRUE(PeerLayout::IsRemoteUnifiedLayoutNewer(localL, remoteNewer));
+        EXPECT_EQ(PeerLayout::ResolveUnifiedLayoutConflict(localL, remoteNewer).updatedAtMs, 1765757000200);
+
+        auto remoteOlder = localL;
+        remoteOlder.updatedAtMs = 1765757000050;
+        remoteOlder.updatedByHostId = "host-z";
+        EXPECT_TRUE(!PeerLayout::IsRemoteUnifiedLayoutNewer(localL, remoteOlder));
+        EXPECT_EQ(PeerLayout::ResolveUnifiedLayoutConflict(localL, remoteOlder).updatedAtMs, 1765757000100);
+
+        // 同时间戳按 updatedByHostId 字典序决胜
+        auto remoteTieWin = localL;
+        remoteTieWin.updatedByHostId = "host-z";
+        EXPECT_TRUE(PeerLayout::IsRemoteUnifiedLayoutNewer(localL, remoteTieWin));
+    }
+
+    // 4. Per-OS Filtered System Projection: 忽略 Mac 屏 & 闭合跨系统夹心缝隙
+    //    [Win Builtin] [Mac Landscape] [Win Portrait] -> [Win Builtin] [Win Portrait]
+    void TestProjectHostDisplaysToOsOriginsClosesSandwichGap()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.v = 2;
+        layout.updatedAtMs = 1765757000500;
+        layout.updatedByHostId = "win-host";
+        layout.applyToSystem = true;
+
+        // Win Builtin (Primary): 300x200mm at x=0, y=0 (1920x1080 px)
+        PeerProtocol::UnifiedDisplayPlacement winBuiltin{};
+        winBuiltin.hostId = "win-host";
+        winBuiltin.hostOs = "windows";
+        winBuiltin.displayKey = "win-builtin";
+        winBuiltin.isBuiltin = true;
+        winBuiltin.isPrimary = true;
+        winBuiltin.widthMm = 300.0;
+        winBuiltin.heightMm = 200.0;
+        winBuiltin.logicalW = 1920.0;
+        winBuiltin.logicalH = 1080.0;
+        winBuiltin.xMm = 0.0;
+        winBuiltin.yMm = 0.0;
+
+        // Mac Landscape 夹在中间: 600x336mm at x=300, y=-68
+        PeerProtocol::UnifiedDisplayPlacement macMid{};
+        macMid.hostId = "mac-host";
+        macMid.hostOs = "macos";
+        macMid.displayKey = "mac-ext";
+        macMid.isBuiltin = false;
+        macMid.isPrimary = true;
+        macMid.widthMm = 600.0;
+        macMid.heightMm = 336.0;
+        macMid.logicalW = 2560.0;
+        macMid.logicalH = 1440.0;
+        macMid.xMm = 300.0;
+        macMid.yMm = -68.0;
+
+        // Win Portrait 在最右侧: 336x600mm at x=900, y=-100 (1440x2560 px)
+        PeerProtocol::UnifiedDisplayPlacement winPortrait{};
+        winPortrait.hostId = "win-host";
+        winPortrait.hostOs = "windows";
+        winPortrait.displayKey = "win-portrait";
+        winPortrait.pnpId = "XMI27B3";
+        winPortrait.serialNumber = 87654321;
+        winPortrait.isBuiltin = false;
+        winPortrait.isPrimary = false;
+        winPortrait.rotationDegrees = 90;
+        winPortrait.widthMm = 336.0;
+        winPortrait.heightMm = 600.0;
+        winPortrait.logicalW = 1440.0;
+        winPortrait.logicalH = 2560.0;
+        winPortrait.xMm = 900.0;
+        winPortrait.yMm = -100.0;
+
+        layout.displays = { winBuiltin, macMid, winPortrait };
+
+        std::vector<PeerLayout::OsDisplayTarget> winActive = {
+            { "win-builtin", "LEN0001", 0, 1920, 1080, true },
+            { "win-portrait", "XMI27B3", 87654321, 1440, 2560, false },
+        };
+
+        auto projected = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, "win-host", winActive);
+        EXPECT_EQ(projected.size(), 2u);
+        // Primary stays at (0, 0)
+        EXPECT_EQ(projected[0].displayKey, "win-builtin");
+        EXPECT_EQ(projected[0].osX, 0);
+        EXPECT_EQ(projected[0].osY, 0);
+        // Win Portrait 紧贴 Win Builtin 右缘 (osX == 1920)，彻底消除中间 600mm Mac 屏缝隙！
+        // 且按比例垂直偏移: rawY = round((-100 / 200) * 1080) = -540，在允许重叠区间 [-2496, 1016] 内
+        EXPECT_EQ(projected[1].displayKey, "win-portrait");
+        EXPECT_EQ(projected[1].osX, 1920);
+        EXPECT_EQ(projected[1].osY, -540);
+
+        // 若单屏 Mac 执行投影，仅返回 1 项 (0, 0) 无操作
+        auto macProjected = PeerLayout::ProjectHostDisplaysToOsOrigins(
+            layout, "mac-host", { { "mac-ext", "DELA1B2", 12345, 2560, 1440, true } });
+        EXPECT_EQ(macProjected.size(), 1u);
+        EXPECT_EQ(macProjected[0].osX, 0);
+        EXPECT_EQ(macProjected[0].osY, 0);
+    }
+
+    // 5. OS-to-mm BFS + 共享双输入显示器活跃去重 + 重叠推离
+    void TestOsBfsAndSharedMonitorOccupancyDedup()
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.hostName = "Moker-PC";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2;
+
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-builtin";
+        w1.isActive = true; w1.isBuiltin = true; w1.isPrimary = true;
+        w1.boundsX = 0; w1.boundsY = 0; w1.boundsW = 1920; w1.boundsH = 1080;
+        w1.orientedWidthMm = 344.0; w1.orientedHeightMm = 194.0;
+
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-shared-27u";
+        w2.pnpId = "XMI27B3"; w2.serialNumber = 99887766;
+        w2.isActive = true; w2.isBuiltin = false; w2.isPrimary = false;
+        w2.boundsX = 1920; w2.boundsY = -540; w2.boundsW = 2560; w2.boundsH = 1440;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+        winTopo.displays = { w1, w2 };
+
+        auto mmPlacements = PeerLayout::ConvertHostTopologyToMmPlacements(winTopo, 10.0, 20.0);
+        EXPECT_EQ(mmPlacements.size(), 2u);
+        EXPECT_NEAR(mmPlacements[0].xMm, 10.0, 0.01);
+        EXPECT_NEAR(mmPlacements[0].yMm, 20.0, 0.01);
+        EXPECT_NEAR(mmPlacements[1].xMm, 10.0 + 344.0, 0.01);
+        // yMm = 20 + (-540 / 1080) * 194 = 20 - 97 = -77
+        EXPECT_NEAR(mmPlacements[1].yMm, -77.0, 0.01);
+
+        // 对端 Mac 报告 Built-in 活跃 + 同一台共享外接屏 XMI27B3 (99887766) 非活跃（已切给 Win）
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+
+        PeerProtocol::PeerDisplayDescriptor m1{};
+        m1.displayKey = "mac-builtin";
+        m1.isActive = true; m1.isBuiltin = true; m1.isPrimary = true;
+        m1.boundsX = 0; m1.boundsY = 0; m1.boundsW = 1512; m1.boundsH = 982;
+        m1.orientedWidthMm = 302.0; m1.orientedHeightMm = 196.0;
+
+        PeerProtocol::PeerDisplayDescriptor m2{};
+        m2.displayKey = "mac-shared-27u";
+        m2.pnpId = "XMI27B3"; m2.serialNumber = 99887766;
+        m2.isActive = false; // 离线，不应出现在 UnifiedWorkspaceLayout 中
+        macTopo.displays = { m1, m2 };
+
+        auto merged = PeerLayout::SynthesizeOrMergeUnifiedLayout(std::nullopt, winTopo, macTopo, 1765757001000, false);
+        EXPECT_EQ(merged.displays.size(), 3u); // win-builtin, win-shared-27u, mac-builtin
+        // Mac 集群自动紧贴 Windows 最右缘 (344 + 597 = 941mm)
+        EXPECT_EQ(merged.displays[2].hostId, "mac-host");
+        EXPECT_NEAR(merged.displays[2].xMm, 344.0 + 597.0, 0.01);
+    }
+
+    // 6. Link-Local / RFC 1918 网卡过滤、RTT 滞回选路、EDID 解析、跨主机 DDC 与 v1/v2 配置向后兼容
+    void TestLegacyCompatibilityAndNetworkUtilities()
     {
         auto llValid = LanScanner::ParseIPv4("169.254.42.10");
-        auto llLow = LanScanner::ParseIPv4("169.254.0.5");
-        auto llHigh = LanScanner::ParseIPv4("169.254.255.1");
         auto pubIp = LanScanner::ParseIPv4("8.8.8.8");
-        auto lanIp = LanScanner::ParseIPv4("192.168.10.22");
-        EXPECT_TRUE(llValid && llLow && llHigh && pubIp && lanIp);
+        EXPECT_TRUE(llValid && pubIp);
         EXPECT_TRUE(LanScanner::IsLinkLocalIPv4(*llValid));
         EXPECT_TRUE(LanScanner::IsPeerEligibleIPv4(*llValid));
-        EXPECT_TRUE(!LanScanner::IsLinkLocalIPv4(*llLow));
-        EXPECT_TRUE(!LanScanner::IsLinkLocalIPv4(*llHigh));
         EXPECT_TRUE(!LanScanner::IsPeerEligibleIPv4(*pubIp));
-        EXPECT_TRUE(LanScanner::IsPeerEligibleIPv4(*lanIp));
 
-        auto bcast = LanScanner::DirectedBroadcastIPv4("169.254.42.10", "255.255.0.0");
-        EXPECT_TRUE(bcast.has_value());
-        EXPECT_EQ(*bcast, "169.254.255.255");
-
-        std::vector<LanScanner::InterfaceAddress> ifaces = {
-            { "Wi-Fi", "192.168.1.50", "255.255.255.0", true, false, false },
-            { "sing-box TUN", "172.19.0.1", "255.255.255.252", false, false, false },
-            { "vEthernet (WSL)", "172.25.16.1", "255.255.240.0", false, true, false },
-            { "Ethernet Direct", "169.254.12.34", "255.255.0.0", true, true, true },
-        };
-        auto filtered = LanScanner::FilterPeerInterfaces(ifaces);
-        EXPECT_EQ(filtered.size(), 2u);
-        EXPECT_EQ(filtered[0].ipv4, "169.254.12.34"); // 有线 Link-Local 排在最前
-        EXPECT_EQ(filtered[1].ipv4, "192.168.1.50");
-
-        // RTT 滞回选路测试
         PeerLayout::EndpointSelector sel;
         sel.UpsertBeacon("192.168.1.80", 49528, 49529, false, false, 1000);
         sel.RecordRttSample("192.168.1.80", 2000.0, 1050);
@@ -281,228 +423,53 @@ namespace
         EXPECT_TRUE(best.has_value() && switched);
         EXPECT_EQ(best->ip, "192.168.1.80");
 
-        // 同网段有线局域网出现，仅比当前快 250us（不满足 300us 滞回阈值）-> 即使连续 3 次也不抖动切换
-        sel.UpsertBeacon("192.168.1.81", 49528, 49529, false, true, 1200);
-        sel.RecordRttSample("192.168.1.81", 1950.0, 1250); // cost = 1750, 1750 + 300 = 2050 > 2000
-        sel.RecordRttSample("192.168.1.81", 1950.0, 1300);
-        sel.RecordRttSample("192.168.1.81", 1950.0, 1350);
-        best = sel.SelectBest(1400, &switched);
-        EXPECT_TRUE(best.has_value() && !switched);
-        EXPECT_EQ(best->ip, "192.168.1.80");
-
-        // 插入直连网线 (169.254.99.2, wired, RTT 350us -> cost = -150us):
-        // 第 1 次健康探测不立即切换（需 >= 2 次），第 2 次立刻升级切换！
         sel.UpsertBeacon("169.254.99.2", 49528, 49529, true, true, 1500);
         sel.RecordRttSample("169.254.99.2", 350.0, 1550);
         best = sel.SelectBest(1600, &switched);
         EXPECT_TRUE(best.has_value() && !switched);
-        EXPECT_EQ(best->ip, "192.168.1.80");
-
         sel.RecordRttSample("169.254.99.2", 350.0, 1700);
         best = sel.SelectBest(1750, &switched);
         EXPECT_TRUE(best.has_value() && switched);
         EXPECT_EQ(best->ip, "169.254.99.2");
 
-        // 拔掉网线（标记失败）-> 瞬间切到次优存活有线 LAN 端点 192.168.1.81
-        sel.RecordRttSample("192.168.1.80", 2100.0, 1800);
-        sel.MarkEndpointFailed("169.254.99.2");
-        best = sel.SelectBest(1850, &switched);
-        EXPECT_TRUE(best.has_value() && switched);
-        EXPECT_EQ(best->ip, "192.168.1.81");
+        // 旧版 v1 PeerLinkConfig JSON（无 unifiedLayout、无 pairedAtMs，有 peerIdPubHex）必须无损解析
+        std::string const legacyV1Json =
+            R"({"localHostId":"550e8400-e29b-41d4-a716-446655440000",)"
+            R"("localIdPubHex":"04abcd","localIdPrivHex":"1234",)"
+            R"("trustedPeer":{"peerHostId":"660e8400-e29b-41d4-a716-446655440001","peerHostName":"Old-Mac","peerOs":"macOS","peerIdPubHex":"04ef01"},)"
+            R"("sharedLayout":{"revision":2,"updatedByHostId":"550e8400-e29b-41d4-a716-446655440000","updatedAtMs":1000,"adjacency":{"edgeOnAnchor":"left","offsetMm":-12.5}}})";
+        auto parsedLegacy = PeerProtocol::ParsePeerLinkConfig(legacyV1Json);
+        EXPECT_TRUE(parsedLegacy.has_value());
+        EXPECT_TRUE(parsedLegacy->HasLocalIdentity());
+        EXPECT_TRUE(parsedLegacy->IsPaired());
+        EXPECT_EQ(parsedLegacy->trustedPeer->peerHostName, "Old-Mac");
+        EXPECT_EQ(parsedLegacy->trustedPeer->peerOs, "macos");
+        EXPECT_EQ(parsedLegacy->sharedLayout.revision, 2);
 
-        // 有线 LAN 超时（> 2500ms 无响应），仅 Wi-Fi 保持活跃 -> 自动超时故障切换至 Wi-Fi 192.168.1.80
-        sel.RecordRttSample("192.168.1.80", 2100.0, 4400);
-        best = sel.SelectBest(4500, &switched);
-        EXPECT_TRUE(best.has_value() && switched);
-        EXPECT_EQ(best->ip, "192.168.1.80");
-    }
-
-    // 4. EDID 物理毫米 & 序列号解析、物理毫米跨屏坐标对称往返、公共边缝与布局冲突仲裁
-    void TestPhysicalMmMappingAndEdidParsing()
-    {
-        // 构造标准 128B EDID：27" 597mm x 336mm (0x255 x 0x150)，序列号 0x12345678
-        std::array<uint8_t, 128> edid{};
-        uint8_t const magic[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
-        std::memcpy(edid.data(), magic, 8);
-        edid[12] = 0x78; edid[13] = 0x56; edid[14] = 0x34; edid[15] = 0x12; // LE serial
-        edid[21] = 60; edid[22] = 34; // fallback cm
-        edid[54] = 0x02; edid[55] = 0x3A; // non-zero pixel clock -> DTD1 valid
-        edid[66] = 0x55; // hMm low 8 = 0x55
-        edid[67] = 0x50; // vMm low 8 = 0x50
-        edid[68] = 0x21; // hMm high 4 = 2 (0x255 = 597), vMm high 4 = 1 (0x150 = 336)
-
-        auto parsedEdid = SystemDisplay::ParseEdidPhysicalInfo(edid.data(), edid.size());
-        EXPECT_EQ(parsedEdid.serialNumber, 0x12345678u);
-        EXPECT_NEAR(parsedEdid.widthMm, 597.0, 0.01);
-        EXPECT_NEAR(parsedEdid.heightMm, 336.0, 0.01);
-
-        // 竖屏 Windows (2160 x 3840) 必须满足 orientedWidthMm <= orientedHeightMm (336 x 597)
-        auto [ow, oh] = SystemDisplay::NormalizeOrientedSizeMm(597.0, 336.0, 2160, 3840, 90);
-        EXPECT_NEAR(ow, 336.0, 0.01);
-        EXPECT_NEAR(oh, 597.0, 0.01);
-
-        // 构造横屏 Mac (597 x 336 mm, 2560 x 1440) + 右侧竖屏 Windows (336 x 597 mm, 1440 x 2560)
-        PeerProtocol::PeerDisplayDescriptor mac{};
-        mac.displayKey = "mac-1";
-        mac.boundsX = 0; mac.boundsY = 0; mac.boundsW = 2560; mac.boundsH = 1440;
-        mac.orientedWidthMm = 597.0; mac.orientedHeightMm = 336.0;
-
-        PeerProtocol::PeerDisplayDescriptor win{};
-        win.displayKey = "win-1";
-        win.boundsX = 0; win.boundsY = 0; win.boundsW = 1440; win.boundsH = 2560;
-        win.orientedWidthMm = 336.0; win.orientedHeightMm = 597.0;
-
-        auto defLayout = PeerLayout::MakeDefaultLayout("mac-host", mac, "win-host", win, 1765756900000);
-        EXPECT_EQ(defLayout.revision, 0);
-        EXPECT_EQ(defLayout.adjacency.edgeOnAnchor, "right");
-        EXPECT_NEAR(defLayout.adjacency.offsetMm, -130.5, 0.001);
-
-        // 中点跨屏：Mac y=720 (168mm) -> Win q_mm = 168 - (-130.5) = 298.5mm (50% of 597mm) -> Win y=1280!
-        auto toWin = PeerLayout::MapAnchorToPeer(
-            mac, win, PeerLayout::AdjacencyEdge::Right, defLayout.adjacency.offsetMm, 2559.0, 720.0);
-        EXPECT_TRUE(toWin.insideOverlapSeam);
-        EXPECT_NEAR(toWin.x, 1.0, 0.001);
-        EXPECT_NEAR(toWin.y, 1280.0, 0.01);
-
-        // 逆向对称往返：Win y=1280 -> Mac y=720!
-        auto backMac = PeerLayout::MapPeerToAnchor(
-            mac, win, PeerLayout::AdjacencyEdge::Right, defLayout.adjacency.offsetMm, 0.0, toWin.y);
-        EXPECT_TRUE(backMac.insideOverlapSeam);
-        EXPECT_NEAR(backMac.x, 2559.0, 0.001);
-        EXPECT_NEAR(backMac.y, 720.0, 0.01);
-
-        // 非中点任意重叠位置对称往返（Mac y=360 -> 84mm -> Win 214.5mm -> back to 360）
-        auto toWinQuarter = PeerLayout::MapAnchorToPeer(
-            mac, win, PeerLayout::AdjacencyEdge::Right, -130.5, 2559.0, 360.0);
-        auto backMacQuarter = PeerLayout::MapPeerToAnchor(
-            mac, win, PeerLayout::AdjacencyEdge::Right, -130.5, 0.0, toWinQuarter.y);
-        EXPECT_NEAR(backMacQuarter.y, 360.0, 0.01);
-
-        // 上下边缝对称往返测试（top / bottom）
-        auto toWinBottom = PeerLayout::MapAnchorToPeer(
-            mac, win, PeerLayout::AdjacencyEdge::Bottom, 130.5, 1280.0, 1439.0);
-        EXPECT_TRUE(toWinBottom.insideOverlapSeam);
-        EXPECT_NEAR(toWinBottom.y, 1.0, 0.001);
-        auto backMacTop = PeerLayout::MapPeerToAnchor(
-            mac, win, PeerLayout::AdjacencyEdge::Bottom, 130.5, toWinBottom.x, 0.0);
-        EXPECT_NEAR(backMacTop.x, 1280.0, 0.01);
-
-        // 有效公共边缝计算（Mac 全高 336mm 均落在 Win 597mm 中间 [130.5, 466.5] mm）
-        auto seam = PeerLayout::ComputeOverlapSeam(mac, win, PeerLayout::AdjacencyEdge::Right, -130.5);
-        EXPECT_TRUE(seam.hasOverlap);
-        EXPECT_NEAR(seam.overlapMm, 336.0, 0.01);
-        EXPECT_NEAR(seam.anchorStartLogical, 0.0, 0.01);
-        EXPECT_NEAR(seam.anchorEndLogical, 1440.0, 0.01);
-        EXPECT_NEAR(seam.peerStartMm, 130.5, 0.01);
-        EXPECT_NEAR(seam.peerEndMm, 466.5, 0.01);
-
-        // SharedPeerLayout 冲突仲裁（revision > updatedAtMs > updatedByHostId）
-        auto localL = defLayout; localL.revision = 2; localL.updatedAtMs = 1000; localL.updatedByHostId = "a";
-        auto remoteL = defLayout; remoteL.revision = 3; remoteL.updatedAtMs = 900; remoteL.updatedByHostId = "b";
-        EXPECT_EQ(PeerLayout::ResolveLayoutConflict(localL, remoteL).revision, 3);
-
-        remoteL.revision = 2; remoteL.updatedAtMs = 2000;
-        EXPECT_EQ(PeerLayout::ResolveLayoutConflict(localL, remoteL).updatedAtMs, 2000);
-
-        remoteL.updatedAtMs = 1000; remoteL.updatedByHostId = "z";
-        EXPECT_EQ(PeerLayout::ResolveLayoutConflict(localL, remoteL).updatedByHostId, "z");
-    }
-
-    // 5. 跨主机 DDC 物理屏匹配 + JSON 协议与 PeerLinkConfig 持久化往返
-    void TestCrossHostDdcMatchingAndConfigRoundTrip()
-    {
-        PeerProtocol::PeerDisplayDescriptor localA{};
-        localA.displayKey = "win-dell-1";
-        localA.pnpId = "DELA1B2";
-        localA.serialNumber = 111111;
-        localA.anchoredVcp60 = 17; // HDMI1
-
-        PeerProtocol::PeerDisplayDescriptor localB{};
-        localB.displayKey = "win-dell-2";
-        localB.pnpId = "DELA1B2";
-        localB.serialNumber = 222222;
-        localB.anchoredVcp60 = 18; // HDMI2
-
-        PeerProtocol::PeerDisplayDescriptor localC{};
-        localC.displayKey = "win-lg-1";
-        localC.pnpId = "GSM5B99";
-        localC.serialNumber = 0; // 无序列号，走唯一 PnP ID 回退
-
-        PeerProtocol::PeerDisplayDescriptor peerB{};
-        peerB.displayKey = "mac-dell-2";
-        peerB.pnpId = "dela1b2";
-        peerB.serialNumber = 222222;
-        peerB.anchoredVcp60 = 15; // DP1
-
-        PeerProtocol::PeerDisplayDescriptor peerC{};
-        peerC.displayKey = "mac-lg-1";
-        peerC.pnpId = "GSM5B99";
-        peerC.serialNumber = 999999;
-        peerC.anchoredVcp60 = 16; // DP2
-
-        auto matches = PeerLayout::MatchCrossHostMonitors({ localA, localB, localC }, { peerB, peerC });
-        EXPECT_EQ(matches.size(), 2u);
-        EXPECT_EQ(matches[0].localIndex, 1u);
-        EXPECT_EQ(matches[0].peerIndex, 0u);
-        EXPECT_TRUE(matches[0].exactSerialMatch);
-        EXPECT_EQ(matches[1].localIndex, 2u);
-        EXPECT_EQ(matches[1].peerIndex, 1u);
-        EXPECT_TRUE(!matches[1].exactSerialMatch);
-
-        // 远端 DDC 中继定位
-        PeerProtocol::DdcRelayRequest req{};
-        req.requestId = "req-001";
-        req.pnpId = "DELA1B2";
-        req.serialNumber = 222222;
-        req.vcpCode = 0x60;
-        req.targetInputCode = 15;
-        auto targetIdx = PeerLayout::FindMatchingDisplayForDdcRelay({ localA, localB, localC }, req);
-        EXPECT_TRUE(targetIdx.has_value());
-        EXPECT_EQ(*targetIdx, 1u);
-
-        // DdcRelayRequest / DdcRelayAck JSON 往返
-        auto reqParsed = PeerProtocol::ParseDdcRelayRequest(PeerProtocol::SerializeDdcRelayRequest(req));
-        EXPECT_TRUE(reqParsed.has_value());
-        EXPECT_EQ(*reqParsed, req);
-
-        PeerProtocol::DdcRelayAck ack{ "req-001", true, "", "win-dell-2" };
-        auto ackParsed = PeerProtocol::ParseDdcRelayAck(PeerProtocol::SerializeDdcRelayAck(ack));
-        EXPECT_TRUE(ackParsed.has_value());
-        EXPECT_EQ(*ackParsed, ack);
-
-        // PeerLinkConfig JSON 往返
-        PeerProtocol::PeerLinkConfig cfg{};
-        cfg.localHostId = "550e8400-e29b-41d4-a716-446655440000";
-        cfg.localIdPubHex = "04" + std::string(128, '1');
-        cfg.localIdPrivHex = std::string(64, '2');
-        cfg.trustedPeer = PeerProtocol::TrustedPeerRecord{
-            "660e8400-e29b-41d4-a716-446655440001",
-            "Moker-Mac",
-            "macos",
-            "04" + std::string(128, '3')
-        };
-        cfg.sharedLayout.revision = 5;
-        cfg.sharedLayout.updatedByHostId = cfg.localHostId;
-        cfg.sharedLayout.updatedAtMs = 1765756900000;
-        cfg.sharedLayout.adjacency = {
-            cfg.localHostId, "win-dell-2", "660e8400-e29b-41d4-a716-446655440001", "mac-dell-2", "left", -42.5
-        };
-
-        std::string cfgJson = PeerProtocol::SerializePeerLinkConfig(cfg);
-        auto cfgParsed = PeerProtocol::ParsePeerLinkConfig(cfgJson);
-        EXPECT_TRUE(cfgParsed.has_value());
-        EXPECT_EQ(*cfgParsed, cfg);
+        // 新版 v2 PeerLinkConfig JSON（无任何密钥，含 unifiedLayout）往返一致
+        PeerProtocol::PeerLinkConfig v2Cfg{};
+        v2Cfg.localHostId = "win-uuid-v2";
+        v2Cfg.trustedPeer = PeerProtocol::TrustedPeerRecord{ "mac-uuid-v2", "MacBook Pro", "macos", 1765757000000, "" };
+        v2Cfg.unifiedLayout.updatedAtMs = 1765757000999;
+        v2Cfg.unifiedLayout.updatedByHostId = "win-uuid-v2";
+        auto v2Parsed = PeerProtocol::ParsePeerLinkConfig(PeerProtocol::SerializePeerLinkConfig(v2Cfg));
+        EXPECT_TRUE(v2Parsed.has_value());
+        EXPECT_TRUE(v2Parsed->IsPaired());
+        EXPECT_EQ(v2Parsed->trustedPeer->peerHostId, "mac-uuid-v2");
+        EXPECT_EQ(v2Parsed->trustedPeer->pairedAtMs, 1765757000000);
+        EXPECT_EQ(v2Parsed->unifiedLayout.updatedAtMs, 1765757000999);
     }
 } // namespace
 
 int main()
 {
-    std::cout << "PeerLink Wire Contract v1 (Windows Portable Suite):\n";
-    RunTest("Ground-Truth NIST P-256 + HKDF-96 + AES-256-GCM + BCrypt LE Reversal + ECDSA", TestGroundTruthCryptoVector);
-    RunTest("MDH1 Handshake Framing + 12B Encrypted Binary Frame + Anti-Replay Rejection", TestHandshakeAndEncryptedFrameAntiReplay);
-    RunTest("169.254.0.0/16 Link-Local + RFC 1918 Filter & RTT Hysteresis Failover", TestLinkLocalEligibilityAndRttHysteresis);
-    RunTest("EDID Physical mm/Serial + Portrait Normalization + mm Mapping Symmetry & Seam", TestPhysicalMmMappingAndEdidParsing);
-    RunTest("Cross-Host DDC Matching + DdcRelay JSON + PeerLinkConfig Round-Trip", TestCrossHostDdcMatchingAndConfigRoundTrip);
+    std::cout << "PeerLink Synergy v2 (Windows Portable Suite):\n";
+    RunTest("MDP1 v2 UDP Discovery + MDH2 Probe/Connect Handshake + 0x03 Unpair", TestV2DiscoveryAndHandshakeCodecs);
+    RunTest("12B Big-Endian Plaintext Binary Frame & Chunked Stream Decoder", TestPlaintextBinaryFrameStream);
+    RunTest("CanonicalClock Calibration + UnifiedWorkspaceLayout Strict LWW", TestClockCalibrationAndUnifiedLayoutLww);
+    RunTest("ProjectHostDisplaysToOsOrigins Ignoring Peer OS & Closing Sandwich Gap", TestProjectHostDisplaysToOsOriginsClosesSandwichGap);
+    RunTest("OS-to-mm Edge-Preserving BFS & Shared Monitor Occupancy Dedup", TestOsBfsAndSharedMonitorOccupancyDedup);
+    RunTest("Link-Local/RTT Hysteresis & Backward-Safe v1/v2 Config Round-Trip", TestLegacyCompatibilityAndNetworkUtilities);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

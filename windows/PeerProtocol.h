@@ -1,12 +1,13 @@
 #pragma once
 
-// MiDisplay Peer Link Wire Contract v1 — 跨平台纯 C++20 协议层（零 Win32 依赖）。
+// MiDisplay Peer Link Wire Contract v2 — 跨平台纯 C++20 协议层（零 Win32 依赖）。
 // 包含：
-// - UDP 发现 ("MDP1", 49527) / 握手前帧 ("MDH1", 49528/49529) / 12B 大端加密帧头与 GCM Nonce 构造
-// - 统一消息类型枚举（Phase 2 + Phase 3/4 预留）
-// - 自包含 SHA-256 / HMAC-SHA256 / RFC 5869 HKDF-SHA256 (96B OKM)
-// - Windows BCrypt ECC Blob <-> 65B ANSI X9.63 编解码 & BCRYPT_KDF_RAW_SECRET 32B 端序翻转工具
-// - RFC 8259 轻量化 JSON 编解码与全量线缆数据结构序列化/解析
+// - UDP 发现 ("MDP1", v=2, 49527: beacon / discover / ping / pong)
+// - TCP 握手前帧 ("MDH2", 49528/49529: probe_hello / probe_ack / client_hello / server_hello)
+// - 握手后 12B 大端明文二进制帧头 + 原始载荷（无加密、无 GCM Tag）流式编解码
+// - 统一消息类型枚举（含 0x03 PeerUnpairNotify 与 Phase 2/3/4 全量协议）
+// - UnifiedWorkspaceLayout (0x11) 全局物理毫米多屏布局 & 向后兼容的 PeerLinkConfig 持久化
+// - 自包含 SHA-256 / HMAC-SHA256 / RFC 8259 轻量化 JSON 编解码器
 
 #include <algorithm>
 #include <array>
@@ -29,10 +30,10 @@ namespace PeerProtocol
     inline constexpr uint16_t kUdpDiscoveryPort = 49527;
     inline constexpr uint16_t kTcpControlPort = 49528;
     inline constexpr uint16_t kTcpBulkPort = 49529;
-    inline constexpr int kProtocolVersion = 1;
+    inline constexpr int kProtocolVersion = 2;
 
     inline constexpr std::array<uint8_t, 4> kUdpMagic = { 'M', 'D', 'P', '1' };       // 0x4D 0x44 0x50 0x31
-    inline constexpr std::array<uint8_t, 4> kHandshakeMagic = { 'M', 'D', 'H', '1' }; // 0x4D 0x44 0x48 0x31
+    inline constexpr std::array<uint8_t, 4> kHandshakeMagic = { 'M', 'D', 'H', '2' }; // 0x4D 0x44 0x48 0x32
 
     inline constexpr size_t kMaxUdpJsonBytes = 512;
     inline constexpr size_t kMaxUdpPacketBytes = 4 + kMaxUdpJsonBytes;
@@ -58,14 +59,18 @@ namespace PeerProtocol
     inline constexpr uint64_t kHeartbeatTimeoutMs = 2500;
     inline constexpr uint64_t kResumeFallbackDialMs = 2500;
     inline constexpr uint64_t kPairingCodeTtlMs = 120000;
+    inline constexpr uint64_t kDiscoveredHostTtlMs = 30000;
+    inline constexpr uint64_t kPendingTrustTimeoutMs = 30000;
+    inline constexpr uint64_t kOsLayoutSuppressionMs = 2500;
     inline constexpr int kBulkSocketBufferBytes = 256 * 1024;
 
-    // —— 统一消息类型注册表（Phase 2 + Phase 3/4 预留）——
+    // —— 统一消息类型注册表（Phase 2 + Phase 3/4 + Synergy v2）——
     enum class PeerMessageType : uint8_t
     {
-        // Phase 2: 心跳、拓扑、物理布局同步、双向 DDC 中继
+        // Phase 2 / Synergy v2: 心跳、解绑通知、拓扑、全局物理布局同步、双向 DDC 中继
         HeartbeatPing = 0x01,
         HeartbeatPong = 0x02,
+        PeerUnpairNotify = 0x03,
         TopologyHello = 0x10,
         SharedLayoutSync = 0x11,
         DdcRelayRequest = 0x12,
@@ -614,7 +619,7 @@ namespace PeerProtocol
     }
 
     // =========================================================================
-    // 3. 握手前帧 ("MDH1") & 握手后 12B 大端加密帧头 / GCM Nonce
+    // 3. 握手前帧 ("MDH2") & 握手后 12B 大端明文二进制帧编解码
     // =========================================================================
 
     inline std::optional<std::vector<uint8_t>> EncodeHandshakeFrame(std::string_view jsonUtf8)
@@ -701,6 +706,128 @@ namespace PeerProtocol
         hdr.seqLow32 = ReadBe32(raw.data() + 8);
         return hdr;
     }
+
+    // Synergy v2 握手后 12B 大端帧头 + 原始明文载荷编码（无密文、无 16B GCM Tag）
+    struct PlainFrame
+    {
+        FrameHeader header{};
+        std::vector<uint8_t> payload;
+
+        bool operator==(PlainFrame const&) const = default;
+    };
+
+    inline std::optional<std::vector<uint8_t>> EncodePlainFrame(
+        PeerMessageType msgType,
+        uint8_t const* payload,
+        size_t payloadLen,
+        uint16_t streamId = 0,
+        uint32_t seqLow32 = 1,
+        uint8_t flags = 0)
+    {
+        if (payloadLen > kMaxFramePayloadBytes || (payloadLen > 0 && !payload))
+        {
+            return std::nullopt;
+        }
+        FrameHeader hdr{};
+        hdr.payloadLen = static_cast<uint32_t>(payloadLen);
+        hdr.msgType = msgType;
+        hdr.flags = flags;
+        hdr.streamId = streamId;
+        hdr.seqLow32 = seqLow32;
+        auto hdrBytes = EncodeFrameHeader(hdr);
+
+        std::vector<uint8_t> wire(kFrameHeaderBytes + payloadLen);
+        std::memcpy(wire.data(), hdrBytes.data(), kFrameHeaderBytes);
+        if (payloadLen > 0)
+        {
+            std::memcpy(wire.data() + kFrameHeaderBytes, payload, payloadLen);
+        }
+        return wire;
+    }
+
+    inline std::optional<PlainFrame> DecodePlainFrame(
+        uint8_t const* data,
+        size_t len,
+        size_t* outConsumed = nullptr)
+    {
+        if (!data || len < kFrameHeaderBytes)
+        {
+            return std::nullopt;
+        }
+        std::array<uint8_t, kFrameHeaderBytes> hdrBytes{};
+        std::memcpy(hdrBytes.data(), data, kFrameHeaderBytes);
+        auto hdrOpt = DecodeFrameHeader(hdrBytes);
+        if (!hdrOpt)
+        {
+            return std::nullopt;
+        }
+        size_t total = kFrameHeaderBytes + static_cast<size_t>(hdrOpt->payloadLen);
+        if (len < total)
+        {
+            return std::nullopt;
+        }
+        PlainFrame frame{};
+        frame.header = *hdrOpt;
+        if (hdrOpt->payloadLen > 0)
+        {
+            frame.payload.assign(data + kFrameHeaderBytes, data + total);
+        }
+        if (outConsumed)
+        {
+            *outConsumed = total;
+        }
+        return frame;
+    }
+
+    // 增量流式明文二进制帧解码器（处理 TCP 粘包 / 半包）
+    class PlainFrameStreamDecoder
+    {
+    public:
+        // 喂入字节流并解析尽可能多的完整帧；返回 false 表示协议帧头非法（如 payloadLen > 1MiB）
+        bool Feed(uint8_t const* data, size_t len, std::vector<PlainFrame>& outFrames)
+        {
+            if (data && len > 0)
+            {
+                m_buf.insert(m_buf.end(), data, data + len);
+            }
+            size_t offset = 0;
+            while (m_buf.size() - offset >= kFrameHeaderBytes)
+            {
+                std::array<uint8_t, kFrameHeaderBytes> hdrBytes{};
+                std::memcpy(hdrBytes.data(), m_buf.data() + offset, kFrameHeaderBytes);
+                auto hdrOpt = DecodeFrameHeader(hdrBytes);
+                if (!hdrOpt)
+                {
+                    m_buf.clear();
+                    return false;
+                }
+                size_t total = kFrameHeaderBytes + static_cast<size_t>(hdrOpt->payloadLen);
+                if (m_buf.size() - offset < total)
+                {
+                    break;
+                }
+                PlainFrame f{};
+                f.header = *hdrOpt;
+                if (hdrOpt->payloadLen > 0)
+                {
+                    f.payload.assign(m_buf.data() + offset + kFrameHeaderBytes, m_buf.data() + offset + total);
+                }
+                outFrames.push_back(std::move(f));
+                offset += total;
+            }
+            if (offset > 0)
+            {
+                m_buf.erase(m_buf.begin(), m_buf.begin() + static_cast<ptrdiff_t>(offset));
+            }
+            return true;
+        }
+
+        size_t BufferedBytes() const noexcept { return m_buf.size(); }
+        void Clear() { m_buf.clear(); }
+
+    private:
+        std::vector<uint8_t> m_buf;
+    };
 
     inline std::array<uint8_t, kGcmNonceBytes> BuildGcmNonce(
         FrameDirection dir,
@@ -1170,13 +1297,27 @@ namespace PeerProtocol
     } // namespace Json
 
     // =========================================================================
-    // 5. 线缆数据结构与 JSON 编解码（100% 匹配 peer_wire_contract_v1.md）
+    // 5. 线缆数据结构与 JSON 编解码（100% 匹配 peer_synergy_v2_contract.md）
     // =========================================================================
+
+    inline std::string NormalizeOsTag(std::string_view raw)
+    {
+        std::string lower;
+        lower.reserve(raw.size());
+        for (char c : raw)
+        {
+            if (c >= 'A' && c <= 'Z') lower.push_back(static_cast<char>(c - 'A' + 'a'));
+            else lower.push_back(c);
+        }
+        if (lower == "macos" || lower == "mac" || lower == "darwin") return "macos";
+        if (lower == "windows" || lower == "win" || lower == "win32") return "windows";
+        return lower;
+    }
 
     struct PeerBeaconPacket
     {
         int v{ kProtocolVersion };
-        std::string kind{ "beacon" };
+        std::string kind{ "beacon" }; // "beacon" | "discover"
         std::string hostId;
         std::string hostName;
         std::string os{ "windows" };
@@ -1184,8 +1325,6 @@ namespace PeerProtocol
         uint16_t bulkPort{ kTcpBulkPort };
         bool isLinkLocal{ false };
         bool isWiredHint{ false };
-        bool pairingOpen{ false };
-        std::string idFingerprint;
         int64_t tsMs{ 0 };
 
         bool operator==(PeerBeaconPacket const&) const = default;
@@ -1206,16 +1345,14 @@ namespace PeerProtocol
     {
         Json::Object obj;
         obj["v"] = pkt.v;
-        obj["kind"] = pkt.kind;
+        obj["kind"] = (pkt.kind == "discover") ? std::string("discover") : std::string("beacon");
         obj["hostId"] = pkt.hostId;
         obj["hostName"] = pkt.hostName;
-        obj["os"] = pkt.os;
+        obj["os"] = NormalizeOsTag(pkt.os);
         obj["ctrlPort"] = static_cast<int64_t>(pkt.ctrlPort);
         obj["bulkPort"] = static_cast<int64_t>(pkt.bulkPort);
         obj["isLinkLocal"] = pkt.isLinkLocal;
         obj["isWiredHint"] = pkt.isWiredHint;
-        obj["pairingOpen"] = pkt.pairingOpen;
-        obj["idFingerprint"] = pkt.idFingerprint;
         obj["tsMs"] = pkt.tsMs;
         std::string json = Json::Stringify(Json::Value(std::move(obj)));
         std::vector<uint8_t> raw(4 + json.size());
@@ -1256,19 +1393,19 @@ namespace PeerProtocol
     {
         if (!val.IsObject()) return std::nullopt;
         auto const* kindVal = val.Get("kind");
-        if (!kindVal || kindVal->AsString() != "beacon") return std::nullopt;
+        if (!kindVal) return std::nullopt;
+        std::string kind = kindVal->AsString();
+        if (kind != "beacon" && kind != "discover") return std::nullopt;
         PeerBeaconPacket out{};
-        if (auto const* p = val.Get("v")) out.v = static_cast<int>(p->AsInt64(1));
-        out.kind = "beacon";
+        if (auto const* p = val.Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
+        out.kind = std::move(kind);
         if (auto const* p = val.Get("hostId")) out.hostId = p->AsString();
         if (auto const* p = val.Get("hostName")) out.hostName = p->AsString();
-        if (auto const* p = val.Get("os")) out.os = p->AsString();
+        if (auto const* p = val.Get("os")) out.os = NormalizeOsTag(p->AsString());
         if (auto const* p = val.Get("ctrlPort")) out.ctrlPort = static_cast<uint16_t>(p->AsInt64(kTcpControlPort));
         if (auto const* p = val.Get("bulkPort")) out.bulkPort = static_cast<uint16_t>(p->AsInt64(kTcpBulkPort));
         if (auto const* p = val.Get("isLinkLocal")) out.isLinkLocal = p->AsBool();
         if (auto const* p = val.Get("isWiredHint")) out.isWiredHint = p->AsBool();
-        if (auto const* p = val.Get("pairingOpen")) out.pairingOpen = p->AsBool();
-        if (auto const* p = val.Get("idFingerprint")) out.idFingerprint = p->AsString();
         if (auto const* p = val.Get("tsMs")) out.tsMs = p->AsInt64();
         if (out.hostId.empty()) return std::nullopt;
         return out;
@@ -1282,7 +1419,7 @@ namespace PeerProtocol
         std::string kind = kindVal->AsString();
         if (kind != "ping" && kind != "pong") return std::nullopt;
         PeerRttProbePacket out{};
-        if (auto const* p = val.Get("v")) out.v = static_cast<int>(p->AsInt64(1));
+        if (auto const* p = val.Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
         out.kind = std::move(kind);
         if (auto const* p = val.Get("hostId")) out.hostId = p->AsString();
         if (auto const* p = val.Get("seq")) out.seq = static_cast<uint64_t>(p->AsInt64());
@@ -1291,64 +1428,146 @@ namespace PeerProtocol
         return out;
     }
 
-    // —— 握手 JSON 消息（Section 2.3）——
+    // —— TCP "MDH2" 主动探测与零配对码握手消息（Section 1.2 & 2.2）——
+
+    struct ProbeHelloPacket
+    {
+        std::string type{ "probe_hello" };
+        int v{ kProtocolVersion };
+        std::string hostId;
+        std::string hostName;
+        std::string os{ "windows" };
+        uint16_t ctrlPort{ kTcpControlPort };
+        uint16_t bulkPort{ kTcpBulkPort };
+        int64_t tsMs{ 0 };
+
+        bool operator==(ProbeHelloPacket const&) const = default;
+    };
+
+    struct ProbeAckPacket
+    {
+        std::string type{ "probe_ack" };
+        int v{ kProtocolVersion };
+        bool ok{ true };
+        std::string hostId;
+        std::string hostName;
+        std::string os{ "windows" };
+        uint16_t ctrlPort{ kTcpControlPort };
+        uint16_t bulkPort{ kTcpBulkPort };
+        int64_t tsMs{ 0 };
+
+        bool operator==(ProbeAckPacket const&) const = default;
+    };
 
     struct ClientHelloPacket
     {
         std::string type{ "client_hello" };
         int v{ kProtocolVersion };
-        std::string mode{ "resume" };     // "pair" | "resume"
         std::string channel{ "control" }; // "control" | "bulk"
         std::string hostId;
         std::string hostName;
         std::string os{ "windows" };
-        std::string ephPubHex;
-        std::string idPubHex;
-        std::string nonceHex;
+        int64_t clientTsMs{ 0 };
+
+        bool operator==(ClientHelloPacket const&) const = default;
     };
 
     struct ServerHelloPacket
     {
         std::string type{ "server_hello" };
+        int v{ kProtocolVersion };
         bool ok{ false };
         std::string error;
         std::string hostId;
         std::string hostName;
         std::string os{ "windows" };
-        std::string ephPubHex;
-        std::string idPubHex;
-        std::string nonceHex;
-        std::string authTagHex;
-        std::string idSigHex;
+        int64_t clientTsEchoMs{ 0 };
+        int64_t serverTsMs{ 0 };
+
+        bool operator==(ServerHelloPacket const&) const = default;
     };
 
-    struct ClientAuthPacket
+    struct PeerUnpairNotifyPacket
     {
-        std::string type{ "client_auth" };
-        std::string authTagHex;
-        std::string idSigHex;
+        std::string hostId;
+
+        bool operator==(PeerUnpairNotifyPacket const&) const = default;
     };
 
-    struct ServerAckPacket
+    inline std::string SerializeProbeHello(ProbeHelloPacket const& pkt)
     {
-        std::string type{ "server_ack" };
-        bool ok{ false };
-        std::string error;
-    };
+        Json::Object obj;
+        obj["type"] = "probe_hello";
+        obj["v"] = pkt.v;
+        obj["hostId"] = pkt.hostId;
+        obj["hostName"] = pkt.hostName;
+        obj["os"] = NormalizeOsTag(pkt.os);
+        obj["ctrlPort"] = static_cast<int64_t>(pkt.ctrlPort);
+        obj["bulkPort"] = static_cast<int64_t>(pkt.bulkPort);
+        obj["tsMs"] = pkt.tsMs;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<ProbeHelloPacket> ParseProbeHello(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* t = root->Get("type"); !t || t->AsString() != "probe_hello") return std::nullopt;
+        ProbeHelloPacket out{};
+        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
+        if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
+        if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
+        if (auto const* p = root->Get("os")) out.os = NormalizeOsTag(p->AsString());
+        if (auto const* p = root->Get("ctrlPort")) out.ctrlPort = static_cast<uint16_t>(p->AsInt64(kTcpControlPort));
+        if (auto const* p = root->Get("bulkPort")) out.bulkPort = static_cast<uint16_t>(p->AsInt64(kTcpBulkPort));
+        if (auto const* p = root->Get("tsMs")) out.tsMs = p->AsInt64();
+        if (out.hostId.empty()) return std::nullopt;
+        return out;
+    }
+
+    inline std::string SerializeProbeAck(ProbeAckPacket const& pkt)
+    {
+        Json::Object obj;
+        obj["type"] = "probe_ack";
+        obj["v"] = pkt.v;
+        obj["ok"] = pkt.ok;
+        obj["hostId"] = pkt.hostId;
+        obj["hostName"] = pkt.hostName;
+        obj["os"] = NormalizeOsTag(pkt.os);
+        obj["ctrlPort"] = static_cast<int64_t>(pkt.ctrlPort);
+        obj["bulkPort"] = static_cast<int64_t>(pkt.bulkPort);
+        obj["tsMs"] = pkt.tsMs;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<ProbeAckPacket> ParseProbeAck(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        if (auto const* t = root->Get("type"); !t || t->AsString() != "probe_ack") return std::nullopt;
+        ProbeAckPacket out{};
+        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
+        if (auto const* p = root->Get("ok")) out.ok = p->AsBool(false);
+        if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
+        if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
+        if (auto const* p = root->Get("os")) out.os = NormalizeOsTag(p->AsString());
+        if (auto const* p = root->Get("ctrlPort")) out.ctrlPort = static_cast<uint16_t>(p->AsInt64(kTcpControlPort));
+        if (auto const* p = root->Get("bulkPort")) out.bulkPort = static_cast<uint16_t>(p->AsInt64(kTcpBulkPort));
+        if (auto const* p = root->Get("tsMs")) out.tsMs = p->AsInt64();
+        if (out.hostId.empty()) return std::nullopt;
+        return out;
+    }
 
     inline std::string SerializeClientHello(ClientHelloPacket const& pkt)
     {
         Json::Object obj;
         obj["type"] = "client_hello";
         obj["v"] = pkt.v;
-        obj["mode"] = pkt.mode;
         obj["channel"] = pkt.channel;
         obj["hostId"] = pkt.hostId;
         obj["hostName"] = pkt.hostName;
-        obj["os"] = pkt.os;
-        obj["ephPubHex"] = pkt.ephPubHex;
-        obj["idPubHex"] = pkt.idPubHex;
-        obj["nonceHex"] = pkt.nonceHex;
+        obj["os"] = NormalizeOsTag(pkt.os);
+        obj["clientTsMs"] = pkt.clientTsMs;
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -1358,19 +1577,14 @@ namespace PeerProtocol
         if (!root || !root->IsObject()) return std::nullopt;
         if (auto const* t = root->Get("type"); !t || t->AsString() != "client_hello") return std::nullopt;
         ClientHelloPacket out{};
-        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(1));
-        if (auto const* p = root->Get("mode")) out.mode = p->AsString();
-        if (auto const* p = root->Get("channel")) out.channel = p->AsString();
+        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
+        if (auto const* p = root->Get("channel")) out.channel = p->AsString("control");
         if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
         if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
-        if (auto const* p = root->Get("os")) out.os = p->AsString();
-        if (auto const* p = root->Get("ephPubHex")) out.ephPubHex = p->AsString();
-        if (auto const* p = root->Get("idPubHex")) out.idPubHex = p->AsString();
-        if (auto const* p = root->Get("nonceHex")) out.nonceHex = p->AsString();
-        if (out.hostId.empty() || out.ephPubHex.size() != 130 || out.idPubHex.size() != 130 || out.nonceHex.size() != 32)
-        {
-            return std::nullopt;
-        }
+        if (auto const* p = root->Get("os")) out.os = NormalizeOsTag(p->AsString());
+        if (auto const* p = root->Get("clientTsMs")) out.clientTsMs = p->AsInt64();
+        if (out.hostId.empty()) return std::nullopt;
+        if (out.channel != "control" && out.channel != "bulk") return std::nullopt;
         return out;
     }
 
@@ -1378,22 +1592,21 @@ namespace PeerProtocol
     {
         Json::Object obj;
         obj["type"] = "server_hello";
+        obj["v"] = pkt.v;
         obj["ok"] = pkt.ok;
-        if (!pkt.ok)
+        if (pkt.ok)
         {
-            obj["error"] = pkt.error.empty() ? std::string("unpaired_or_closed") : pkt.error;
+            obj["error"] = nullptr;
         }
         else
         {
-            obj["hostId"] = pkt.hostId;
-            obj["hostName"] = pkt.hostName;
-            obj["os"] = pkt.os;
-            obj["ephPubHex"] = pkt.ephPubHex;
-            obj["idPubHex"] = pkt.idPubHex;
-            obj["nonceHex"] = pkt.nonceHex;
-            obj["authTagHex"] = pkt.authTagHex;
-            obj["idSigHex"] = pkt.idSigHex;
+            obj["error"] = pkt.error.empty() ? std::string("rejected") : pkt.error;
         }
+        obj["hostId"] = pkt.hostId;
+        obj["hostName"] = pkt.hostName;
+        obj["os"] = NormalizeOsTag(pkt.os);
+        obj["clientTsEchoMs"] = pkt.clientTsEchoMs;
+        obj["serverTsMs"] = pkt.serverTsMs;
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -1403,68 +1616,31 @@ namespace PeerProtocol
         if (!root || !root->IsObject()) return std::nullopt;
         if (auto const* t = root->Get("type"); !t || t->AsString() != "server_hello") return std::nullopt;
         ServerHelloPacket out{};
+        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
         if (auto const* p = root->Get("ok")) out.ok = p->AsBool();
-        if (auto const* p = root->Get("error")) out.error = p->AsString();
-        if (out.ok)
-        {
-            if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
-            if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
-            if (auto const* p = root->Get("os")) out.os = p->AsString();
-            if (auto const* p = root->Get("ephPubHex")) out.ephPubHex = p->AsString();
-            if (auto const* p = root->Get("idPubHex")) out.idPubHex = p->AsString();
-            if (auto const* p = root->Get("nonceHex")) out.nonceHex = p->AsString();
-            if (auto const* p = root->Get("authTagHex")) out.authTagHex = p->AsString();
-            if (auto const* p = root->Get("idSigHex")) out.idSigHex = p->AsString();
-            if (out.ephPubHex.size() != 130 || out.idPubHex.size() != 130
-                || out.nonceHex.size() != 32 || out.authTagHex.size() != 64 || out.idSigHex.size() != 128)
-            {
-                return std::nullopt;
-            }
-        }
+        if (auto const* p = root->Get("error"); p && !p->IsNull()) out.error = p->AsString();
+        if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
+        if (auto const* p = root->Get("hostName")) out.hostName = p->AsString();
+        if (auto const* p = root->Get("os")) out.os = NormalizeOsTag(p->AsString());
+        if (auto const* p = root->Get("clientTsEchoMs")) out.clientTsEchoMs = p->AsInt64();
+        if (auto const* p = root->Get("serverTsMs")) out.serverTsMs = p->AsInt64();
+        if (out.ok && out.hostId.empty()) return std::nullopt;
         return out;
     }
 
-    inline std::string SerializeClientAuth(ClientAuthPacket const& pkt)
+    inline std::string SerializePeerUnpairNotify(PeerUnpairNotifyPacket const& pkt)
     {
         Json::Object obj;
-        obj["type"] = "client_auth";
-        obj["authTagHex"] = pkt.authTagHex;
-        obj["idSigHex"] = pkt.idSigHex;
+        obj["hostId"] = pkt.hostId;
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
-    inline std::optional<ClientAuthPacket> ParseClientAuth(std::string_view json)
+    inline std::optional<PeerUnpairNotifyPacket> ParsePeerUnpairNotify(std::string_view json)
     {
         auto root = Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
-        if (auto const* t = root->Get("type"); !t || t->AsString() != "client_auth") return std::nullopt;
-        ClientAuthPacket out{};
-        if (auto const* p = root->Get("authTagHex")) out.authTagHex = p->AsString();
-        if (auto const* p = root->Get("idSigHex")) out.idSigHex = p->AsString();
-        if (out.authTagHex.size() != 64 || out.idSigHex.size() != 128) return std::nullopt;
-        return out;
-    }
-
-    inline std::string SerializeServerAck(ServerAckPacket const& pkt)
-    {
-        Json::Object obj;
-        obj["type"] = "server_ack";
-        obj["ok"] = pkt.ok;
-        if (!pkt.error.empty())
-        {
-            obj["error"] = pkt.error;
-        }
-        return Json::Stringify(Json::Value(std::move(obj)));
-    }
-
-    inline std::optional<ServerAckPacket> ParseServerAck(std::string_view json)
-    {
-        auto root = Json::Parse(json);
-        if (!root || !root->IsObject()) return std::nullopt;
-        if (auto const* t = root->Get("type"); !t || t->AsString() != "server_ack") return std::nullopt;
-        ServerAckPacket out{};
-        if (auto const* p = root->Get("ok")) out.ok = p->AsBool();
-        if (auto const* p = root->Get("error")) out.error = p->AsString();
+        PeerUnpairNotifyPacket out{};
+        if (auto const* p = root->Get("hostId")) out.hostId = p->AsString();
         return out;
     }
 
@@ -1487,6 +1663,8 @@ namespace PeerProtocol
         double orientedWidthMm{ 0.0 };
         double orientedHeightMm{ 0.0 };
         bool isActive{ true };
+        bool isBuiltin{ false };
+        bool isPrimary{ false };
         bool isSmartMonitor{ false };
         bool supportsDdcInput{ false };
         int anchoredVcp60{ 0 }; // 0 表示未锚定
@@ -1523,6 +1701,8 @@ namespace PeerProtocol
         obj["orientedWidthMm"] = d.orientedWidthMm;
         obj["orientedHeightMm"] = d.orientedHeightMm;
         obj["isActive"] = d.isActive;
+        obj["isBuiltin"] = d.isBuiltin;
+        obj["isPrimary"] = d.isPrimary;
         obj["isSmartMonitor"] = d.isSmartMonitor;
         obj["supportsDdcInput"] = d.supportsDdcInput;
         obj["anchoredVcp60"] = d.anchoredVcp60;
@@ -1548,6 +1728,8 @@ namespace PeerProtocol
         if (auto const* p = v.Get("orientedWidthMm")) d.orientedWidthMm = p->AsDouble();
         if (auto const* p = v.Get("orientedHeightMm")) d.orientedHeightMm = p->AsDouble();
         if (auto const* p = v.Get("isActive")) d.isActive = p->AsBool(true);
+        if (auto const* p = v.Get("isBuiltin")) d.isBuiltin = p->AsBool(false);
+        if (auto const* p = v.Get("isPrimary")) d.isPrimary = p->AsBool(false);
         if (auto const* p = v.Get("isSmartMonitor")) d.isSmartMonitor = p->AsBool();
         if (auto const* p = v.Get("supportsDdcInput")) d.supportsDdcInput = p->AsBool();
         if (auto const* p = v.Get("anchoredVcp60")) d.anchoredVcp60 = static_cast<int>(p->AsInt64());
@@ -1559,7 +1741,7 @@ namespace PeerProtocol
         Json::Object obj;
         obj["hostId"] = topo.hostId;
         obj["hostName"] = topo.hostName;
-        obj["os"] = topo.os;
+        obj["os"] = NormalizeOsTag(topo.os);
         obj["activeDisplayCount"] = topo.activeDisplayCount;
         Json::Array arr;
         arr.reserve(topo.displays.size());
@@ -1578,7 +1760,7 @@ namespace PeerProtocol
         PeerHostTopology topo{};
         if (auto const* p = root->Get("hostId")) topo.hostId = p->AsString();
         if (auto const* p = root->Get("hostName")) topo.hostName = p->AsString();
-        if (auto const* p = root->Get("os")) topo.os = p->AsString();
+        if (auto const* p = root->Get("os")) topo.os = NormalizeOsTag(p->AsString());
         if (auto const* p = root->Get("activeDisplayCount")) topo.activeDisplayCount = static_cast<int>(p->AsInt64());
         if (auto const* p = root->Get("displays"); p && p->AsArray())
         {
@@ -1592,6 +1774,143 @@ namespace PeerProtocol
         }
         if (topo.hostId.empty()) return std::nullopt;
         return topo;
+    }
+
+    // —— Section 3.1: UnifiedWorkspaceLayout (0x11 SharedLayoutSync v2) ——
+
+    struct UnifiedDisplayPlacement
+    {
+        std::string hostId;
+        std::string hostOs{ "windows" }; // "macos" | "windows"
+        std::string hostName;
+        std::string displayKey;
+        std::string pnpId;
+        uint32_t serialNumber{ 0 };
+        std::string name;
+        bool isBuiltin{ false };
+        bool isPrimary{ false };
+        int rotationDegrees{ 0 };
+        double widthMm{ 597.0 };
+        double heightMm{ 336.0 };
+        double logicalW{ 1920.0 };
+        double logicalH{ 1080.0 };
+        double xMm{ 0.0 };
+        double yMm{ 0.0 };
+
+        double RightMm() const noexcept { return xMm + widthMm; }
+        double BottomMm() const noexcept { return yMm + heightMm; }
+        double MidXMm() const noexcept { return xMm + widthMm * 0.5; }
+        double MidYMm() const noexcept { return yMm + heightMm * 0.5; }
+
+        bool operator==(UnifiedDisplayPlacement const&) const = default;
+    };
+
+    struct UnifiedWorkspaceLayout
+    {
+        int v{ kProtocolVersion };
+        int64_t updatedAtMs{ 0 };
+        std::string updatedByHostId;
+        bool applyToSystem{ false };
+        std::vector<UnifiedDisplayPlacement> displays;
+
+        bool IsEmpty() const noexcept { return displays.empty(); }
+
+        bool operator==(UnifiedWorkspaceLayout const&) const = default;
+    };
+
+    inline Json::Value ToJson(UnifiedDisplayPlacement const& d)
+    {
+        Json::Object obj;
+        obj["hostId"] = d.hostId;
+        obj["hostOs"] = NormalizeOsTag(d.hostOs);
+        obj["hostName"] = d.hostName;
+        obj["displayKey"] = d.displayKey;
+        obj["pnpId"] = d.pnpId;
+        obj["serialNumber"] = static_cast<int64_t>(d.serialNumber);
+        obj["name"] = d.name;
+        obj["isBuiltin"] = d.isBuiltin;
+        obj["isPrimary"] = d.isPrimary;
+        obj["rotationDegrees"] = d.rotationDegrees;
+        obj["widthMm"] = d.widthMm;
+        obj["heightMm"] = d.heightMm;
+        obj["logicalW"] = d.logicalW;
+        obj["logicalH"] = d.logicalH;
+        obj["xMm"] = d.xMm;
+        obj["yMm"] = d.yMm;
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<UnifiedDisplayPlacement> ParseUnifiedDisplayPlacement(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        UnifiedDisplayPlacement d{};
+        if (auto const* p = v.Get("hostId")) d.hostId = p->AsString();
+        if (auto const* p = v.Get("hostOs")) d.hostOs = NormalizeOsTag(p->AsString());
+        if (auto const* p = v.Get("hostName")) d.hostName = p->AsString();
+        if (auto const* p = v.Get("displayKey")) d.displayKey = p->AsString();
+        if (auto const* p = v.Get("pnpId")) d.pnpId = p->AsString();
+        if (auto const* p = v.Get("serialNumber")) d.serialNumber = static_cast<uint32_t>(p->AsInt64());
+        if (auto const* p = v.Get("name")) d.name = p->AsString();
+        if (auto const* p = v.Get("isBuiltin")) d.isBuiltin = p->AsBool(false);
+        if (auto const* p = v.Get("isPrimary")) d.isPrimary = p->AsBool(false);
+        if (auto const* p = v.Get("rotationDegrees")) d.rotationDegrees = static_cast<int>(p->AsInt64());
+        if (auto const* p = v.Get("widthMm")) d.widthMm = p->AsDouble(597.0);
+        if (auto const* p = v.Get("heightMm")) d.heightMm = p->AsDouble(336.0);
+        if (auto const* p = v.Get("logicalW")) d.logicalW = p->AsDouble(1920.0);
+        if (auto const* p = v.Get("logicalH")) d.logicalH = p->AsDouble(1080.0);
+        if (auto const* p = v.Get("xMm")) d.xMm = p->AsDouble(0.0);
+        if (auto const* p = v.Get("yMm")) d.yMm = p->AsDouble(0.0);
+        if (d.hostId.empty() || d.displayKey.empty()) return std::nullopt;
+        return d;
+    }
+
+    inline Json::Value ToJson(UnifiedWorkspaceLayout const& layout)
+    {
+        Json::Object obj;
+        obj["v"] = layout.v;
+        obj["updatedAtMs"] = layout.updatedAtMs;
+        obj["updatedByHostId"] = layout.updatedByHostId;
+        obj["applyToSystem"] = layout.applyToSystem;
+        Json::Array arr;
+        arr.reserve(layout.displays.size());
+        for (auto const& d : layout.displays)
+        {
+            arr.push_back(ToJson(d));
+        }
+        obj["displays"] = std::move(arr);
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::string SerializeUnifiedWorkspaceLayout(UnifiedWorkspaceLayout const& layout)
+    {
+        return Json::Stringify(ToJson(layout));
+    }
+
+    inline std::optional<UnifiedWorkspaceLayout> ParseUnifiedWorkspaceLayoutValue(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        auto const* displaysVal = v.Get("displays");
+        if (!displaysVal || !displaysVal->AsArray()) return std::nullopt;
+        UnifiedWorkspaceLayout out{};
+        if (auto const* p = v.Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
+        if (auto const* p = v.Get("updatedAtMs")) out.updatedAtMs = p->AsInt64();
+        if (auto const* p = v.Get("updatedByHostId")) out.updatedByHostId = p->AsString();
+        if (auto const* p = v.Get("applyToSystem")) out.applyToSystem = p->AsBool(false);
+        for (auto const& item : *displaysVal->AsArray())
+        {
+            if (auto parsed = ParseUnifiedDisplayPlacement(item))
+            {
+                out.displays.push_back(std::move(*parsed));
+            }
+        }
+        return out;
+    }
+
+    inline std::optional<UnifiedWorkspaceLayout> ParseUnifiedWorkspaceLayout(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root) return std::nullopt;
+        return ParseUnifiedWorkspaceLayoutValue(*root);
     }
 
     // —— Section 3.2: SharedLayoutSync (0x11) ——
@@ -1740,12 +2059,28 @@ namespace PeerProtocol
         return ack;
     }
 
-    // —— 心跳包 JSON ——
+    // —— 心跳包 JSON（含时钟校准 echoTsMs）——
+
+    struct HeartbeatPongPacket
+    {
+        int64_t tsMs{ 0 };
+        int64_t echoTsMs{ 0 };
+
+        bool operator==(HeartbeatPongPacket const&) const = default;
+    };
 
     inline std::string SerializeHeartbeat(int64_t tsMs)
     {
         Json::Object obj;
         obj["tsMs"] = tsMs;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::string SerializeHeartbeatPong(int64_t tsMs, int64_t echoTsMs)
+    {
+        Json::Object obj;
+        obj["tsMs"] = tsMs;
+        obj["echoTsMs"] = echoTsMs;
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -1757,18 +2092,31 @@ namespace PeerProtocol
         return std::nullopt;
     }
 
-    // —— 本地持久化配置结构（Config.h/.cpp 读写）——
+    inline std::optional<HeartbeatPongPacket> ParseHeartbeatPong(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        auto const* ts = root->Get("tsMs");
+        if (!ts) return std::nullopt;
+        HeartbeatPongPacket out{};
+        out.tsMs = ts->AsInt64();
+        if (auto const* echo = root->Get("echoTsMs")) out.echoTsMs = echo->AsInt64();
+        return out;
+    }
+
+    // —— 本地持久化配置结构（Config.h/.cpp 读写，兼容 v1/v2 JSON）——
 
     struct TrustedPeerRecord
     {
         std::string peerHostId;
         std::string peerHostName;
         std::string peerOs;
-        std::string peerIdPubHex; // 130 lowercase hex chars (65B X9.63)
+        int64_t pairedAtMs{ 0 };
+        std::string peerIdPubHex; // 可选兼容旧版字段（v2 默认 ""）
 
         bool IsValid() const noexcept
         {
-            return !peerHostId.empty() && peerIdPubHex.size() == 130;
+            return !peerHostId.empty();
         }
 
         bool operator==(TrustedPeerRecord const&) const = default;
@@ -1777,14 +2125,15 @@ namespace PeerProtocol
     struct PeerLinkConfig
     {
         std::string localHostId;
-        std::string localIdPubHex;   // 130 hex (65B X9.63)
-        std::string localIdPrivHex;  // 64 hex (32B raw d_be)
+        std::string localIdPubHex;   // 可选兼容旧版字段
+        std::string localIdPrivHex;  // 可选兼容旧版字段
         std::optional<TrustedPeerRecord> trustedPeer;
-        SharedPeerLayout sharedLayout{};
+        UnifiedWorkspaceLayout unifiedLayout{};
+        SharedPeerLayout sharedLayout{}; // 可选兼容旧版字段
 
         bool HasLocalIdentity() const noexcept
         {
-            return !localHostId.empty() && localIdPubHex.size() == 130 && localIdPrivHex.size() == 64;
+            return !localHostId.empty();
         }
 
         bool IsPaired() const noexcept
@@ -1798,18 +2147,21 @@ namespace PeerProtocol
     inline std::string SerializePeerLinkConfig(PeerLinkConfig const& cfg)
     {
         Json::Object obj;
+        obj["v"] = kProtocolVersion;
         obj["localHostId"] = cfg.localHostId;
-        obj["localIdPubHex"] = cfg.localIdPubHex;
-        obj["localIdPrivHex"] = cfg.localIdPrivHex;
+        if (!cfg.localIdPubHex.empty()) obj["localIdPubHex"] = cfg.localIdPubHex;
+        if (!cfg.localIdPrivHex.empty()) obj["localIdPrivHex"] = cfg.localIdPrivHex;
         if (cfg.trustedPeer && cfg.trustedPeer->IsValid())
         {
             Json::Object peer;
             peer["peerHostId"] = cfg.trustedPeer->peerHostId;
             peer["peerHostName"] = cfg.trustedPeer->peerHostName;
-            peer["peerOs"] = cfg.trustedPeer->peerOs;
+            peer["peerOs"] = NormalizeOsTag(cfg.trustedPeer->peerOs);
+            peer["pairedAtMs"] = cfg.trustedPeer->pairedAtMs;
             peer["peerIdPubHex"] = cfg.trustedPeer->peerIdPubHex;
             obj["trustedPeer"] = std::move(peer);
         }
+        obj["unifiedLayout"] = ToJson(cfg.unifiedLayout);
         obj["sharedLayout"] = ToJson(cfg.sharedLayout);
         return Json::Stringify(Json::Value(std::move(obj)));
     }
@@ -1827,11 +2179,19 @@ namespace PeerProtocol
             TrustedPeerRecord rec{};
             if (auto const* p = tp->Get("peerHostId")) rec.peerHostId = p->AsString();
             if (auto const* p = tp->Get("peerHostName")) rec.peerHostName = p->AsString();
-            if (auto const* p = tp->Get("peerOs")) rec.peerOs = p->AsString();
+            if (auto const* p = tp->Get("peerOs")) rec.peerOs = NormalizeOsTag(p->AsString());
+            if (auto const* p = tp->Get("pairedAtMs")) rec.pairedAtMs = p->AsInt64();
             if (auto const* p = tp->Get("peerIdPubHex")) rec.peerIdPubHex = p->AsString();
             if (rec.IsValid())
             {
                 cfg.trustedPeer = std::move(rec);
+            }
+        }
+        if (auto const* ul = root->Get("unifiedLayout"))
+        {
+            if (auto parsed = ParseUnifiedWorkspaceLayoutValue(*ul))
+            {
+                cfg.unifiedLayout = std::move(*parsed);
             }
         }
         if (auto const* sl = root->Get("sharedLayout"))

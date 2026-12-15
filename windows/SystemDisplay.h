@@ -1146,6 +1146,16 @@ namespace SystemDisplay
     std::optional<DisplayInfo> DisplayAtPoint(int screenX, int screenY);
     std::optional<DisplayInfo> DisplayAtCursor();
 
+    struct DisplayOriginUpdate
+    {
+        std::wstring gdiDeviceName;
+        int osX{ 0 };
+        int osY{ 0 };
+    };
+
+    // 使用 Win32 ChangeDisplaySettingsExW (CDS_UPDATEREGISTRY | CDS_NORESET + 最终原子提交) 批量写入本机多屏坐标
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates);
+
     // Gamma 纯黑消隐、连续 SoftwareGamma 调光（0..100）与可靠基线还原器
     class GammaBlanker
     {

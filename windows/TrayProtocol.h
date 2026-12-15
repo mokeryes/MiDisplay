@@ -1,6 +1,17 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdint>
+#ifndef WM_APP
+#define WM_APP 0x8000u
+#endif
+using UINT = unsigned int;
+using ULONG_PTR = uintptr_t;
+struct RECT { long left; long top; long right; long bottom; };
+#endif
+
 #include <cstdint>
 #include <type_traits>
 
@@ -13,12 +24,15 @@ namespace TrayProtocol
     constexpr UINT Present = WM_APP + 112;
     constexpr UINT StateChanged = WM_APP + 113;
     constexpr ULONG_PTR SnapshotId = 1;
+    constexpr ULONG_PTR PeerConnectIpId = 2;
+    constexpr ULONG_PTR PeerApplyLayoutId = 3;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
     constexpr int MaxPeerRemoteDisplays = 4;
+    constexpr int MaxUnifiedDisplays = 8;
 
-    enum class View { TogglePanel, Panel, ContextMenu, Settings, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };
 
     // HUD 多模态载荷类型（音量 / 亮度 / 3 秒长按软熄屏倒计时 / 热键切源 / 屏幕识别）
     enum class HudMode : int
@@ -58,10 +72,11 @@ namespace TrayProtocol
         SwitchDdcInput,         // value: VCP 0x60 单向输入源码 (1..254)
         ReprobeDdc,             // value: 显示器索引或 -1（重新探测全部外接屏 DDC/CI 能力）
         ReloadExternalDisplayPrefs, // 设置页更新非智能外接屏偏好（音量键接管 / 软件调光 / 自定义端口）后重载
-        PeerOpenPairing,        // value: 1=生成并展示 6 位配对码, 0=关闭配对窗口
-        PeerSubmitPairCode,     // value: (discoveredIndex << 20) | (sixDigitCode & 0xFFFFF)
-        PeerUnpair,             // 解除已配对主机
-        PeerSyncLayout,         // 设置页更新物理毫米布局后通知托盘同步 SharedLayoutSync (0x11)
+        PeerScanNow,            // 触发 PeerLink 主动子网 TCP 49528 + UDP discover 扫描
+        PeerConnectDiscovered,  // value: 发现列表索引 (0..MaxPeerDiscoveredHosts-1) 一键直连
+        PeerRespondTrust,       // value: 1=允许首次来连, 0=拒绝
+        PeerUnpair,             // 解除已配对主机并发送 0x03 PeerUnpairNotify
+        PeerSyncLayout,         // 设置页更新布局后通知托盘重载同步
         PeerDdcRelayBack,       // value: 显示器索引或 -1（经由对端中继 VCP 0x60 切回本机）
         SetClipboardSyncEnabled,    // value: 0/1（剪贴板与跨机文件粘贴同步总开关）
         ReloadClipboardSyncPrefs,   // 设置页修改默认粘贴接收目录后重载
@@ -125,8 +140,43 @@ namespace TrayProtocol
         uint16_t ctrlPort{ 49528 };
         bool isLinkLocal{ false };
         bool isWiredHint{ false };
-        bool pairingOpen{ false };
         int rttMs{ -1 };
+    };
+
+    struct UnifiedDisplayItem
+    {
+        char hostId[48]{};
+        char hostOs[16]{};
+        wchar_t hostName[48]{};
+        char displayKey[96]{};
+        char pnpId[16]{};
+        uint32_t serialNumber{ 0 };
+        wchar_t title[48]{};
+        bool isBuiltin{ false };
+        bool isPrimary{ false };
+        bool isLocal{ false };
+        int rotationDegrees{ 0 };
+        double widthMm{ 597.0 };
+        double heightMm{ 336.0 };
+        double logicalW{ 1920.0 };
+        double logicalH{ 1080.0 };
+        double xMm{ 0.0 };
+        double yMm{ 0.0 };
+    };
+
+    // UI -> Tray WM_COPYDATA 载荷：手动输入 IP 直连 (dwData = PeerConnectIpId)
+    struct PeerConnectIpPayload
+    {
+        char ip[64]{};
+        uint16_t ctrlPort{ 49528 };
+    };
+
+    // UI -> Tray WM_COPYDATA 载荷：提交画布多屏物理毫米布局并应用至系统 (dwData = PeerApplyLayoutId)
+    struct PeerApplyLayoutPayload
+    {
+        bool applyToSystem{ true };
+        int displayCount{ 0 };
+        UnifiedDisplayItem displays[MaxUnifiedDisplays]{};
     };
 
     struct PeerDisplayItem
@@ -254,13 +304,14 @@ namespace TrayProtocol
         wchar_t hudSubtitle[64]{};
         wchar_t hudBadge[48]{};
 
-        // —— Peer Link 双机协同与跨机布局快照（严格 POD）——
+        // —— Peer Link 双机协同与全局多屏布局快照（Synergy v2，严格 POD）——
         PeerLinkStatus peerStatus{ PeerLinkStatus::Unpaired };
         bool peerPaired{ false };
         bool peerControlConnected{ false };
         bool peerBulkConnected{ false };
         bool peerIsLinkLocal{ false };
         bool peerIsWired{ false };
+        bool peerIsScanning{ false };
         int peerRttMs{ -1 };
         wchar_t peerLocalHostName[48]{};
         char peerLocalHostId[48]{};
@@ -268,14 +319,25 @@ namespace TrayProtocol
         char peerHostId[48]{};
         char peerOs[16]{};
         char peerActiveIp[24]{};
-        bool peerPairingCodeActive{ false };
-        char peerPairingCode[8]{};
         wchar_t peerErrorMessage[96]{};
         int peerDiscoveredCount{ 0 };
         PeerDiscoveredHostItem peerDiscovered[MaxPeerDiscoveredHosts]{};
 
+        // 首次来连信任请求（false -> true 触发自动置顶 SettingsWindow -> Pane::Synergy）
+        bool hasPendingTrust{ false };
+        char pendingTrustHostId[48]{};
+        wchar_t pendingTrustHostName[48]{};
+        char pendingTrustOs[16]{};
+        char pendingTrustIp[24]{};
+
         int peerRemoteDisplayCount{ 0 };
         PeerDisplayItem peerRemoteDisplays[MaxPeerRemoteDisplays]{};
+
+        // UnifiedWorkspaceLayout 全屏列表（含本机内置/外接与对端内置/外接）
+        int64_t unifiedLayoutUpdatedAtMs{ 0 };
+        int unifiedDisplayCount{ 0 };
+        UnifiedDisplayItem unifiedDisplays[MaxUnifiedDisplays]{};
+
         int64_t peerLayoutRevision{ 0 };
         PeerLayoutEdge peerLayoutEdge{ PeerLayoutEdge::Right };
         double peerLayoutOffsetMm{ 0.0 };
@@ -322,4 +384,6 @@ namespace TrayProtocol
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);
+    static_assert(std::is_trivially_copyable_v<PeerConnectIpPayload>);
+    static_assert(std::is_trivially_copyable_v<PeerApplyLayoutPayload>);
 }

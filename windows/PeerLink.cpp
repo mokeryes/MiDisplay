@@ -16,10 +16,13 @@
 #pragma comment(lib, "ws2_32.lib")
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <unordered_map>
 
@@ -47,6 +50,32 @@ namespace PeerLink
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
+        }
+
+        std::string GenerateUuidV4Fallback()
+        {
+            std::random_device rd;
+            std::array<uint8_t, 16> bytes{};
+            for (size_t i = 0; i < bytes.size(); i += 4)
+            {
+                uint32_t w = rd();
+                bytes[i + 0] = static_cast<uint8_t>(w & 0xFFu);
+                bytes[i + 1] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+                bytes[i + 2] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+                bytes[i + 3] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+            }
+            bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0Fu) | 0x40u);
+            bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3Fu) | 0x80u);
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string out;
+            out.reserve(36);
+            for (size_t i = 0; i < bytes.size(); ++i)
+            {
+                if (i == 4 || i == 6 || i == 8 || i == 10) out.push_back('-');
+                out.push_back(kHex[(bytes[i] >> 4) & 0x0Fu]);
+                out.push_back(kHex[bytes[i] & 0x0Fu]);
+            }
+            return out;
         }
 
         void CloseSocketSafe(SOCKET& s) noexcept
@@ -166,13 +195,16 @@ namespace PeerLink
                     return INVALID_SOCKET;
                 }
                 fd_set writeSet{};
+                fd_set exceptSet{};
                 FD_ZERO(&writeSet);
+                FD_ZERO(&exceptSet);
                 FD_SET(s, &writeSet);
+                FD_SET(s, &exceptSet);
                 timeval tv{};
                 tv.tv_sec = timeoutMs / 1000;
                 tv.tv_usec = (timeoutMs % 1000) * 1000;
-                int sel = ::select(0, nullptr, &writeSet, nullptr, &tv);
-                if (sel <= 0 || !FD_ISSET(s, &writeSet))
+                int sel = ::select(0, nullptr, &writeSet, &exceptSet, &tv);
+                if (sel <= 0 || !FD_ISSET(s, &writeSet) || FD_ISSET(s, &exceptSet))
                 {
                     ::closesocket(s);
                     return INVALID_SOCKET;
@@ -208,7 +240,7 @@ namespace PeerLink
                 ::closesocket(s);
                 return INVALID_SOCKET;
             }
-            if (::listen(s, 8) != 0)
+            if (::listen(s, 16) != 0)
             {
                 ::closesocket(s);
                 return INVALID_SOCKET;
@@ -234,8 +266,6 @@ namespace PeerLink
             std::string hostId;
             std::string hostName;
             std::string os;
-            std::string idFingerprint;
-            bool pairingOpen{ false };
             uint64_t firstSeenMs{ 0 };
             uint64_t lastSeenMs{ 0 };
             PeerLayout::EndpointSelector selector;
@@ -244,36 +274,49 @@ namespace PeerLink
         struct ActiveChannel
         {
             SOCKET sock{ INVALID_SOCKET };
-            std::shared_ptr<PeerCrypto::SessionCipher> cipher;
             std::string peerIp;
             bool isLinkLocal{ false };
             bool isWired{ false };
             uint64_t connectedAtMs{ 0 };
             uint64_t lastActivityMs{ 0 };
             uint64_t generation{ 0 };
+            std::atomic<uint32_t> sendSeq{ 0 };
             std::mutex sendLock;
+        };
+
+        struct PendingTrustSlot
+        {
+            PendingTrustRequest request{};
+            uint64_t id{ 0 };
+            bool decided{ false };
+            bool allowed{ false };
+            std::condition_variable cv;
         };
 
         bool wsaReady{ false };
         std::atomic<bool> running{ false };
+        std::atomic<bool> scanning{ false };
         mutable std::mutex mutex;
 
         PeerProtocol::PeerLinkConfig config{};
-        PeerCrypto::P256KeyPair identity{};
         std::string localHostName{ "Windows-PC" };
         Callbacks callbacks{};
 
-        // 6 位一次性配对码状态
-        bool pairingOpen{ false };
-        std::string pairingCode;
-        uint64_t pairingExpiresAtMs{ 0 };
-
-        // 发现与选路表
+        // 发现与选路表（30s TTL）
         std::unordered_map<std::string, HostRecord> discovered;
         uint64_t rttSeq{ 0 };
         std::string lastError;
         bool connecting{ false };
+        std::string dialingHostId;
+        std::string dialingIp;
         uint64_t lastDialAttemptMs{ 0 };
+
+        // 首次来连信任确认槽位（最多持留 30s）
+        std::shared_ptr<PendingTrustSlot> pendingTrust;
+        uint64_t nextTrustId{ 1 };
+
+        // 权威网络时钟校准器
+        mutable PeerLayout::CanonicalClock canonicalClock;
 
         // 监听套接字
         SOCKET udpSock{ INVALID_SOCKET };
@@ -293,26 +336,61 @@ namespace PeerLink
         std::thread ctrlReadThread;
         std::thread bulkReadThread;
 
-        bool EnsureIdentityLoaded()
+        void EnsureLocalHostIdLocked()
         {
-            auto pubOpt = PeerProtocol::HexToFixedBytes<PeerProtocol::kX963PublicKeyBytes>(config.localIdPubHex);
-            auto privOpt = PeerProtocol::HexToFixedBytes<32>(config.localIdPrivHex);
-            if (pubOpt && privOpt && (*pubOpt)[0] == 0x04)
-            {
-                identity.publicKeyX963 = *pubOpt;
-                identity.privateKeyRaw = *privOpt;
-                return true;
-            }
-            auto generated = PeerCrypto::GenerateP256KeyPair();
-            if (!generated) return false;
-            identity = *generated;
-            config.localIdPubHex = identity.PublicKeyHex();
-            config.localIdPrivHex = identity.PrivateKeyHex();
             if (config.localHostId.empty())
             {
-                config.localHostId = PeerCrypto::GenerateUuidV4();
+                config.localHostId = GenerateUuidV4Fallback();
             }
-            return true;
+        }
+
+        // 将发现的主机（来自 UDP beacon/discover 或 TCP probe_hello/probe_ack）合并进 discovered 表
+        bool UpsertDiscoveredLocked(
+            std::string const& hostId,
+            std::string const& hostName,
+            std::string const& os,
+            std::string const& ip,
+            uint16_t ctrlPort,
+            uint16_t bulkPort,
+            bool isLinkLocalHint,
+            bool isWiredHint,
+            uint64_t nowMs)
+        {
+            if (hostId.empty() || hostId == config.localHostId || ip.empty())
+            {
+                return false;
+            }
+            bool senderLinkLocal = isLinkLocalHint;
+            if (auto ipOpt = LanScanner::ParseIPv4(ip))
+            {
+                senderLinkLocal = LanScanner::IsLinkLocalIPv4(*ipOpt);
+            }
+            std::string normOs = PeerProtocol::NormalizeOsTag(os);
+            bool changed = false;
+            auto& rec = discovered[hostId];
+            if (rec.hostId.empty())
+            {
+                rec.hostId = hostId;
+                rec.firstSeenMs = nowMs;
+                changed = true;
+            }
+            if (rec.hostName != hostName || rec.os != normOs)
+            {
+                changed = true;
+            }
+            rec.hostName = hostName.empty() ? ip : hostName;
+            rec.os = normOs;
+            rec.lastSeenMs = nowMs;
+            rec.selector.UpsertBeacon(
+                ip,
+                ctrlPort > 0 ? ctrlPort : PeerProtocol::kTcpControlPort,
+                bulkPort > 0 ? bulkPort : PeerProtocol::kTcpBulkPort,
+                senderLinkLocal,
+                isWiredHint || senderLinkLocal,
+                nowMs);
+            bool switched = false;
+            rec.selector.SelectBest(nowMs, &switched);
+            return changed || switched;
         }
 
         StateSnapshot BuildSnapshotUnlocked() const
@@ -320,13 +398,13 @@ namespace PeerLink
             StateSnapshot snap{};
             snap.localHostId = config.localHostId;
             snap.localHostName = localHostName;
-            snap.localFingerprint = identity.Fingerprint();
             snap.paired = config.IsPaired();
+            snap.isScanning = scanning.load(std::memory_order_acquire);
             if (snap.paired)
             {
                 snap.peerHostId = config.trustedPeer->peerHostId;
                 snap.peerHostName = config.trustedPeer->peerHostName;
-                snap.peerOs = config.trustedPeer->peerOs;
+                snap.peerOs = PeerProtocol::NormalizeOsTag(config.trustedPeer->peerOs);
             }
             snap.controlConnected = (controlChannel != nullptr && controlChannel->sock != INVALID_SOCKET);
             snap.bulkConnected = (bulkChannel != nullptr && bulkChannel->sock != INVALID_SOCKET);
@@ -346,17 +424,16 @@ namespace PeerLink
                 snap.state = connecting ? ConnectionState::Connecting : ConnectionState::Disconnected;
             }
 
-            uint64_t nowMs = SteadyNowMs();
-            snap.pairingCodeActive = pairingOpen && !pairingCode.empty() && nowMs < pairingExpiresAtMs;
-            if (snap.pairingCodeActive)
+            if (pendingTrust && !pendingTrust->decided)
             {
-                snap.pairingCode = pairingCode;
+                snap.pendingTrust = pendingTrust->request;
             }
             snap.lastError = lastError;
 
+            uint64_t nowMs = SteadyNowMs();
             for (auto const& [hid, rec] : discovered)
             {
-                if (nowMs > rec.lastSeenMs && (nowMs - rec.lastSeenMs) > 12000)
+                if (nowMs > rec.lastSeenMs && (nowMs - rec.lastSeenMs) > PeerProtocol::kDiscoveredHostTtlMs)
                 {
                     continue;
                 }
@@ -377,8 +454,6 @@ namespace PeerLink
                 dh.bulkPort = activeEp->bulkPort;
                 dh.isLinkLocal = activeEp->isLinkLocal;
                 dh.isWiredHint = activeEp->isWiredHint;
-                dh.pairingOpen = rec.pairingOpen;
-                dh.idFingerprint = rec.idFingerprint;
                 dh.rttMs = activeEp->hasRttSample
                     ? std::max(0, static_cast<int>(std::lround(activeEp->ewmaRttUs / 1000.0)))
                     : -1;
@@ -404,8 +479,8 @@ namespace PeerLink
             }
             std::sort(snap.discoveredHosts.begin(), snap.discoveredHosts.end(),
                 [](DiscoveredHost const& a, DiscoveredHost const& b) {
-                    if (a.pairingOpen != b.pairingOpen) return a.pairingOpen;
                     if (a.isLinkLocal != b.isLinkLocal) return a.isLinkLocal;
+                    if (a.isWiredHint != b.isWiredHint) return a.isWiredHint;
                     return a.hostName < b.hostName;
                 });
             return snap;
@@ -463,15 +538,10 @@ namespace PeerLink
             NotifyStateChanged();
         }
 
-        void InstallChannel(
-            bool isBulk,
-            SOCKET sock,
-            std::shared_ptr<PeerCrypto::SessionCipher> cipher,
-            std::string peerIp)
+        void InstallChannel(bool isBulk, SOCKET sock, std::string peerIp)
         {
             auto ch = std::make_shared<ActiveChannel>();
             ch->sock = sock;
-            ch->cipher = std::move(cipher);
             ch->peerIp = peerIp;
             if (auto ipOpt = LanScanner::ParseIPv4(peerIp))
             {
@@ -508,6 +578,8 @@ namespace PeerLink
                 if (!isBulk)
                 {
                     connecting = false;
+                    dialingHostId.clear();
+                    dialingIp.clear();
                     lastError.clear();
                 }
                 auto& thr = isBulk ? bulkReadThread : ctrlReadThread;
@@ -530,6 +602,7 @@ namespace PeerLink
             NotifyStateChanged();
         }
 
+        // Synergy v2 握手后 12B 大端明文二进制帧发送（无密文、无 GCM Tag）
         bool SendFrameOnChannel(
             std::shared_ptr<ActiveChannel> const& ch,
             PeerProtocol::PeerMessageType msgType,
@@ -537,11 +610,12 @@ namespace PeerLink
             size_t payloadLen,
             uint16_t streamId)
         {
-            if (!ch || !ch->cipher) return false;
-            auto wire = ch->cipher->SealFrame(msgType, payload, payloadLen, streamId, 0);
-            if (!wire) return false;
+            if (!ch) return false;
             std::lock_guard<std::mutex> lock(ch->sendLock);
             if (ch->sock == INVALID_SOCKET) return false;
+            uint32_t seq = ch->sendSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+            auto wire = PeerProtocol::EncodePlainFrame(msgType, payload, payloadLen, streamId, seq, 0);
+            if (!wire) return false;
             return SendAll(ch->sock, wire->data(), wire->size());
         }
 
@@ -567,7 +641,7 @@ namespace PeerLink
                     }
                     if (n == SOCKET_ERROR && ::WSAGetLastError() == WSAETIMEDOUT)
                     {
-                        if (got == 0) continue; // 空闲读超时继续等待，由 supervisor 检测心跳超时
+                        if (got == 0) continue; // 空闲超时继续等待，由 supervisor 检测心跳超时
                     }
                     fatal = true;
                     break;
@@ -577,30 +651,19 @@ namespace PeerLink
                 auto hdrOpt = PeerProtocol::DecodeFrameHeader(hdrBytes);
                 if (!hdrOpt) break;
 
-                std::vector<uint8_t> cipher(hdrOpt->payloadLen);
-                if (hdrOpt->payloadLen > 0 && !RecvExact(ch->sock, cipher.data(), cipher.size()))
+                std::vector<uint8_t> payload(hdrOpt->payloadLen);
+                if (hdrOpt->payloadLen > 0 && !RecvExact(ch->sock, payload.data(), payload.size()))
                 {
                     break;
-                }
-                std::array<uint8_t, PeerProtocol::kGcmTagBytes> tag{};
-                if (!RecvExact(ch->sock, tag.data(), tag.size()))
-                {
-                    break;
-                }
-
-                auto plain = ch->cipher->OpenFrame(hdrBytes, cipher.data(), cipher.size(), tag);
-                if (!plain)
-                {
-                    break; // 认证失败或重放攻击：立即断开通道
                 }
 
                 ch->lastActivityMs = SteadyNowMs();
 
-                if (!isBulk && plain->header.msgType == PeerProtocol::PeerMessageType::HeartbeatPing)
+                if (!isBulk && hdrOpt->msgType == PeerProtocol::PeerMessageType::HeartbeatPing)
                 {
-                    std::string pongJson(reinterpret_cast<char const*>(plain->payload.data()), plain->payload.size());
-                    auto tsOpt = PeerProtocol::ParseHeartbeatTsMs(pongJson);
-                    std::string reply = PeerProtocol::SerializeHeartbeat(tsOpt.value_or(EpochNowMs()));
+                    std::string pingJson(reinterpret_cast<char const*>(payload.data()), payload.size());
+                    auto t1 = PeerProtocol::ParseHeartbeatTsMs(pingJson).value_or(0);
+                    std::string reply = PeerProtocol::SerializeHeartbeatPong(EpochNowMs(), t1);
                     SendFrameOnChannel(
                         ch,
                         PeerProtocol::PeerMessageType::HeartbeatPong,
@@ -609,9 +672,31 @@ namespace PeerLink
                         0);
                     continue;
                 }
-                if (!isBulk && plain->header.msgType == PeerProtocol::PeerMessageType::HeartbeatPong)
+                if (!isBulk && hdrOpt->msgType == PeerProtocol::PeerMessageType::HeartbeatPong)
                 {
+                    std::string pongJson(reinterpret_cast<char const*>(payload.data()), payload.size());
+                    if (auto pong = PeerProtocol::ParseHeartbeatPong(pongJson))
+                    {
+                        if (pong->echoTsMs > 0 && pong->tsMs > 0)
+                        {
+                            int64_t t3 = EpochNowMs();
+                            std::lock_guard<std::mutex> lock(mutex);
+                            canonicalClock.RecordSample(pong->echoTsMs, pong->tsMs, t3);
+                        }
+                    }
                     continue;
+                }
+                if (!isBulk && hdrOpt->msgType == PeerProtocol::PeerMessageType::PeerUnpairNotify)
+                {
+                    std::function<void()> unpairCb;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        config.trustedPeer.reset();
+                        lastError.clear();
+                        unpairCb = callbacks.onRemoteUnpaired;
+                    }
+                    if (unpairCb) unpairCb();
+                    break;
                 }
 
                 std::function<void(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&)> cb;
@@ -621,7 +706,7 @@ namespace PeerLink
                 }
                 if (cb)
                 {
-                    cb(plain->header.msgType, plain->header.streamId, plain->payload);
+                    cb(hdrOpt->msgType, hdrOpt->streamId, payload);
                 }
             }
 
@@ -629,7 +714,7 @@ namespace PeerLink
         }
 
         // =====================================================================
-        // 服务端握手流程（接收 ClientHello -> ServerHello -> ClientAuth -> ServerAck）
+        // 服务端接入：处理 "MDH2" probe_hello 或 client_hello (零配对码 + 30s 信任确认)
         // =====================================================================
         void HandleIncomingTcpConnection(SOCKET clientSock, std::string peerIp, bool isBulkListener)
         {
@@ -637,13 +722,55 @@ namespace PeerLink
             else ConfigureControlSocket(clientSock);
             SetSocketTimeouts(clientSock, 5000, 5000);
 
-            auto rawHello = RecvHandshakeJson(clientSock);
-            if (!rawHello)
+            auto rawMsg = RecvHandshakeJson(clientSock);
+            if (!rawMsg)
             {
                 CloseSocketSafe(clientSock);
                 return;
             }
-            auto chOpt = PeerProtocol::ParseClientHello(*rawHello);
+
+            // 1. 主动子网扫描探测包 (probe_hello -> 双向记录 + probe_ack)
+            if (!isBulkListener)
+            {
+                if (auto probe = PeerProtocol::ParseProbeHello(*rawMsg))
+                {
+                    std::string localId;
+                    std::string localName;
+                    bool discoveredChanged = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        localId = config.localHostId;
+                        localName = localHostName;
+                        discoveredChanged = UpsertDiscoveredLocked(
+                            probe->hostId,
+                            probe->hostName,
+                            probe->os,
+                            peerIp,
+                            probe->ctrlPort,
+                            probe->bulkPort,
+                            false,
+                            false,
+                            SteadyNowMs());
+                    }
+
+                    PeerProtocol::ProbeAckPacket ack{};
+                    ack.v = PeerProtocol::kProtocolVersion;
+                    ack.ok = true;
+                    ack.hostId = localId;
+                    ack.hostName = localName;
+                    ack.os = "windows";
+                    ack.ctrlPort = PeerProtocol::kTcpControlPort;
+                    ack.bulkPort = PeerProtocol::kTcpBulkPort;
+                    ack.tsMs = EpochNowMs();
+                    SendHandshakeJson(clientSock, PeerProtocol::SerializeProbeAck(ack));
+                    CloseSocketSafe(clientSock);
+                    if (discoveredChanged) NotifyStateChanged();
+                    return;
+                }
+            }
+
+            // 2. 会话握手 client_hello
+            auto chOpt = PeerProtocol::ParseClientHello(*rawMsg);
             if (!chOpt)
             {
                 CloseSocketSafe(clientSock);
@@ -661,209 +788,161 @@ namespace PeerLink
                 return;
             }
 
-            auto clientEphPub = PeerProtocol::HexToFixedBytes<PeerProtocol::kX963PublicKeyBytes>(ch.ephPubHex);
-            auto clientIdPub = PeerProtocol::HexToFixedBytes<PeerProtocol::kX963PublicKeyBytes>(ch.idPubHex);
-            auto clientNonce = PeerProtocol::HexToFixedBytes<16>(ch.nonceHex);
-            if (!clientEphPub || !clientIdPub || !clientNonce)
-            {
-                CloseSocketSafe(clientSock);
-                return;
-            }
-
-            bool isPairMode = (ch.mode == "pair");
-            std::string activePairCode;
-            PeerCrypto::P256KeyPair localIdCopy{};
             std::string localIdStr;
             std::string localNameStr;
+            bool alreadyTrusted = false;
+            bool mutualDial = false;
+            std::shared_ptr<PendingTrustSlot> waitSlot;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                uint64_t nowMs = SteadyNowMs();
-                if (isPairMode)
+                localIdStr = config.localHostId;
+                localNameStr = localHostName;
+                if (ch.hostId == localIdStr)
                 {
-                    if (isBulkListener || !pairingOpen || pairingCode.empty() || nowMs >= pairingExpiresAtMs)
-                    {
-                        PeerProtocol::ServerHelloPacket rej{};
-                        rej.ok = false;
-                        rej.error = "unpaired_or_closed";
-                        SendHandshakeJson(clientSock, PeerProtocol::SerializeServerHello(rej));
-                        CloseSocketSafe(clientSock);
-                        return;
-                    }
-                    activePairCode = pairingCode;
-                }
-                else if (ch.mode == "resume")
-                {
-                    if (!config.IsPaired() || config.trustedPeer->peerIdPubHex != ch.idPubHex)
-                    {
-                        PeerProtocol::ServerHelloPacket rej{};
-                        rej.ok = false;
-                        rej.error = "unpaired_or_closed";
-                        SendHandshakeJson(clientSock, PeerProtocol::SerializeServerHello(rej));
-                        CloseSocketSafe(clientSock);
-                        return;
-                    }
-                }
-                else
-                {
-                    PeerProtocol::ServerHelloPacket rej{};
-                    rej.ok = false;
-                    rej.error = "invalid_mode";
-                    SendHandshakeJson(clientSock, PeerProtocol::SerializeServerHello(rej));
                     CloseSocketSafe(clientSock);
                     return;
                 }
-                localIdCopy = identity;
-                localIdStr = config.localHostId;
-                localNameStr = localHostName;
+
+                // 同步将对端记入发现表
+                UpsertDiscoveredLocked(
+                    ch.hostId, ch.hostName, ch.os, peerIp,
+                    PeerProtocol::kTcpControlPort, PeerProtocol::kTcpBulkPort,
+                    false, false, SteadyNowMs());
+
+                alreadyTrusted = (config.IsPaired() && config.trustedPeer->peerHostId == ch.hostId);
+                if (!alreadyTrusted && !isBulkListener)
+                {
+                    mutualDial = (!dialingHostId.empty() && dialingHostId == ch.hostId)
+                        || (!dialingIp.empty() && dialingIp == peerIp);
+                }
+
+                if (!alreadyTrusted && !mutualDial)
+                {
+                    if (isBulkListener)
+                    {
+                        PeerProtocol::ServerHelloPacket rej{};
+                        rej.ok = false;
+                        rej.error = "untrusted";
+                        rej.hostId = localIdStr;
+                        rej.hostName = localNameStr;
+                        rej.os = "windows";
+                        SendHandshakeJson(clientSock, PeerProtocol::SerializeServerHello(rej));
+                        CloseSocketSafe(clientSock);
+                        return;
+                    }
+
+                    // 若已有旧的待确认槽位，先拒绝旧的避免挂死
+                    if (pendingTrust && !pendingTrust->decided)
+                    {
+                        pendingTrust->decided = true;
+                        pendingTrust->allowed = false;
+                        pendingTrust->cv.notify_all();
+                    }
+
+                    waitSlot = std::make_shared<PendingTrustSlot>();
+                    waitSlot->id = nextTrustId++;
+                    waitSlot->request.hostId = ch.hostId;
+                    waitSlot->request.hostName = ch.hostName.empty() ? peerIp : ch.hostName;
+                    waitSlot->request.os = PeerProtocol::NormalizeOsTag(ch.os);
+                    waitSlot->request.ip = peerIp;
+                    pendingTrust = waitSlot;
+                }
             }
 
-            auto serverEph = PeerCrypto::GenerateP256KeyPair();
-            if (!serverEph)
+            bool newlyTrusted = mutualDial;
+            if (waitSlot)
             {
-                CloseSocketSafe(clientSock);
-                return;
+                // 通知 UI 自动弹起信任确认横幅，并在后台持留套接字最多 30s
+                NotifyStateChanged();
+                std::unique_lock<std::mutex> ul(mutex);
+                waitSlot->cv.wait_for(
+                    ul,
+                    std::chrono::milliseconds(PeerProtocol::kPendingTrustTimeoutMs),
+                    [&] { return waitSlot->decided || !running.load(std::memory_order_acquire); });
+
+                bool allowed = waitSlot->decided && waitSlot->allowed && running.load(std::memory_order_acquire);
+                if (pendingTrust && pendingTrust->id == waitSlot->id)
+                {
+                    pendingTrust.reset();
+                }
+                ul.unlock();
+
+                if (!allowed)
+                {
+                    PeerProtocol::ServerHelloPacket rej{};
+                    rej.ok = false;
+                    rej.error = "rejected";
+                    rej.hostId = localIdStr;
+                    rej.hostName = localNameStr;
+                    rej.os = "windows";
+                    rej.clientTsEchoMs = ch.clientTsMs;
+                    rej.serverTsMs = EpochNowMs();
+                    SendHandshakeJson(clientSock, PeerProtocol::SerializeServerHello(rej));
+                    CloseSocketSafe(clientSock);
+                    NotifyStateChanged();
+                    return;
+                }
+                newlyTrusted = true;
             }
-            auto sharedBe32 = PeerCrypto::ComputeEcdhSharedSecretBe32(*serverEph, *clientEphPub);
-            if (!sharedBe32)
+
+            // 持久化互信记录（首次允许 / 双向同时拨号 / 更新已信主机名）
+            if (newlyTrusted || alreadyTrusted)
             {
-                CloseSocketSafe(clientSock);
-                return;
-            }
+                PeerProtocol::TrustedPeerRecord rec{};
+                rec.peerHostId = ch.hostId;
+                rec.peerHostName = ch.hostName.empty() ? peerIp : ch.hostName;
+                rec.peerOs = PeerProtocol::NormalizeOsTag(ch.os);
+                rec.pairedAtMs = EpochNowMs();
 
-            auto serverNonce = PeerCrypto::GenerateNonce16();
-            auto transcriptHash = PeerProtocol::ComputeTranscriptHash(
-                *clientEphPub,
-                serverEph->publicKeyX963,
-                *clientIdPub,
-                localIdCopy.publicKeyX963,
-                *clientNonce,
-                serverNonce);
-
-            auto salt = isPairMode
-                ? PeerProtocol::ComputePairSalt(activePairCode)
-                : transcriptHash;
-            auto sessionKeys = PeerProtocol::DeriveSessionKeysHkdf(
-                salt,
-                *sharedBe32,
-                PeerProtocol::SessionInfoString(ch.channel));
-
-            auto serverAuthTag = PeerProtocol::ComputeServerAuthTag(sessionKeys.handshakeAuthKey, transcriptHash);
-            auto serverSignPayload = PeerProtocol::BuildServerIdSignPayload(transcriptHash);
-            auto serverIdSig = PeerCrypto::EcdsaSignRaw64(localIdCopy, serverSignPayload.data(), serverSignPayload.size());
-            if (!serverIdSig)
-            {
-                CloseSocketSafe(clientSock);
-                return;
+                std::function<void(PeerProtocol::TrustedPeerRecord const&)> pairCb;
+                bool shouldNotifyPaired = newlyTrusted;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (alreadyTrusted && config.trustedPeer)
+                    {
+                        rec.pairedAtMs = config.trustedPeer->pairedAtMs > 0 ? config.trustedPeer->pairedAtMs : rec.pairedAtMs;
+                        rec.peerIdPubHex = config.trustedPeer->peerIdPubHex;
+                        if (config.trustedPeer->peerHostName != rec.peerHostName || config.trustedPeer->peerOs != rec.peerOs)
+                        {
+                            config.trustedPeer = rec;
+                            shouldNotifyPaired = true;
+                        }
+                    }
+                    else
+                    {
+                        config.trustedPeer = rec;
+                    }
+                    lastError.clear();
+                    pairCb = callbacks.onPairingSucceeded;
+                }
+                if (shouldNotifyPaired && pairCb) pairCb(rec);
             }
 
             PeerProtocol::ServerHelloPacket sh{};
+            sh.v = PeerProtocol::kProtocolVersion;
             sh.ok = true;
             sh.hostId = localIdStr;
             sh.hostName = localNameStr;
             sh.os = "windows";
-            sh.ephPubHex = serverEph->PublicKeyHex();
-            sh.idPubHex = localIdCopy.PublicKeyHex();
-            sh.nonceHex = PeerProtocol::BytesToHex(serverNonce);
-            sh.authTagHex = PeerProtocol::BytesToHex(serverAuthTag);
-            sh.idSigHex = PeerProtocol::BytesToHex(*serverIdSig);
+            sh.clientTsEchoMs = ch.clientTsMs;
+            sh.serverTsMs = EpochNowMs();
             if (!SendHandshakeJson(clientSock, PeerProtocol::SerializeServerHello(sh)))
             {
                 CloseSocketSafe(clientSock);
                 return;
             }
 
-            auto rawAuth = RecvHandshakeJson(clientSock);
-            if (!rawAuth)
-            {
-                CloseSocketSafe(clientSock);
-                return;
-            }
-            auto caOpt = PeerProtocol::ParseClientAuth(*rawAuth);
-            if (!caOpt)
-            {
-                CloseSocketSafe(clientSock);
-                return;
-            }
-            auto clientTagBytes = PeerProtocol::HexToFixedBytes<32>(caOpt->authTagHex);
-            auto clientSigBytes = PeerProtocol::HexToFixedBytes<PeerProtocol::kRawSignatureBytes>(caOpt->idSigHex);
-            if (!clientTagBytes || !clientSigBytes)
-            {
-                CloseSocketSafe(clientSock);
-                return;
-            }
-
-            auto expectedClientTag = PeerProtocol::ComputeClientAuthTag(sessionKeys.handshakeAuthKey, transcriptHash);
-            auto clientSignPayload = PeerProtocol::BuildClientIdSignPayload(transcriptHash);
-            bool tagOk = PeerProtocol::ConstantTimeEqual(clientTagBytes->data(), expectedClientTag.data(), 32);
-            bool sigOk = PeerCrypto::EcdsaVerifyRaw64(
-                *clientIdPub,
-                clientSignPayload.data(),
-                clientSignPayload.size(),
-                *clientSigBytes);
-
-            if (!tagOk || !sigOk)
-            {
-                PeerProtocol::ServerAckPacket ack{};
-                ack.ok = false;
-                ack.error = "auth_failed";
-                SendHandshakeJson(clientSock, PeerProtocol::SerializeServerAck(ack));
-                CloseSocketSafe(clientSock);
-                if (isPairMode)
-                {
-                    std::function<void(std::string const&)> failCb;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        lastError = "配对码校验失败";
-                        failCb = callbacks.onPairingFailed;
-                    }
-                    if (failCb) failCb("auth_failed");
-                    NotifyStateChanged();
-                }
-                return;
-            }
-
-            PeerProtocol::ServerAckPacket ack{};
-            ack.ok = true;
-            if (!SendHandshakeJson(clientSock, PeerProtocol::SerializeServerAck(ack)))
-            {
-                CloseSocketSafe(clientSock);
-                return;
-            }
-
-            if (isPairMode)
-            {
-                PeerProtocol::TrustedPeerRecord rec{};
-                rec.peerHostId = ch.hostId;
-                rec.peerHostName = ch.hostName;
-                rec.peerOs = ch.os;
-                rec.peerIdPubHex = ch.idPubHex;
-
-                std::function<void(PeerProtocol::TrustedPeerRecord const&)> pairCb;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    config.trustedPeer = rec;
-                    pairingOpen = false;
-                    pairingCode.clear();
-                    pairingExpiresAtMs = 0;
-                    lastError.clear();
-                    pairCb = callbacks.onPairingSucceeded;
-                }
-                if (pairCb) pairCb(rec);
-            }
-
-            auto cipher = std::make_shared<PeerCrypto::SessionCipher>(sessionKeys, /*isClientRole=*/false);
-            InstallChannel(isBulkListener, clientSock, std::move(cipher), peerIp);
+            InstallChannel(isBulkListener, clientSock, peerIp);
         }
 
         // =====================================================================
-        // 客户端握手流程（发起 ClientHello -> 验证 ServerHello -> ClientAuth -> ServerAck）
+        // 客户端握手：发起 "MDH2" client_hello -> 等待 server_hello (首次允许最多 32s)
         // =====================================================================
         bool PerformClientHandshake(
             std::string const& ip,
             uint16_t port,
-            std::string const& mode,
             std::string const& channel,
-            std::string const& sixDigitCode,
+            bool interactiveFirstConnect,
             std::string* outError = nullptr)
         {
             SOCKET sock = ConnectTcpWithTimeout(ip, port, 2500);
@@ -875,38 +954,26 @@ namespace PeerLink
             bool isBulk = (channel == "bulk");
             if (isBulk) ConfigureBulkSocket(sock);
             else ConfigureControlSocket(sock);
-            SetSocketTimeouts(sock, 5000, 5000);
+            // 首次人工点击连接时对端需要最多 30s 弹出确认框，留足 32s 读超时
+            DWORD recvTimeoutMs = (!isBulk && interactiveFirstConnect) ? 32000u : 5000u;
+            SetSocketTimeouts(sock, recvTimeoutMs, 5000);
 
-            PeerCrypto::P256KeyPair localIdCopy{};
             std::string localIdStr;
             std::string localNameStr;
-            std::optional<PeerProtocol::TrustedPeerRecord> trustedCopy;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                localIdCopy = identity;
                 localIdStr = config.localHostId;
                 localNameStr = localHostName;
-                trustedCopy = config.trustedPeer;
             }
 
-            auto clientEph = PeerCrypto::GenerateP256KeyPair();
-            if (!clientEph)
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = "keygen_failed";
-                return false;
-            }
-            auto clientNonce = PeerCrypto::GenerateNonce16();
-
+            int64_t t1 = EpochNowMs();
             PeerProtocol::ClientHelloPacket ch{};
-            ch.mode = mode;
+            ch.v = PeerProtocol::kProtocolVersion;
             ch.channel = channel;
             ch.hostId = localIdStr;
             ch.hostName = localNameStr;
             ch.os = "windows";
-            ch.ephPubHex = clientEph->PublicKeyHex();
-            ch.idPubHex = localIdCopy.PublicKeyHex();
-            ch.nonceHex = PeerProtocol::BytesToHex(clientNonce);
+            ch.clientTsMs = t1;
 
             if (!SendHandshakeJson(sock, PeerProtocol::SerializeClientHello(ch)))
             {
@@ -916,136 +983,67 @@ namespace PeerLink
             }
 
             auto rawServerHello = RecvHandshakeJson(sock);
+            int64_t t3 = EpochNowMs();
             if (!rawServerHello)
             {
                 CloseSocketSafe(sock);
-                if (outError) *outError = "recv_server_hello_failed";
+                if (outError) *outError = "timeout_or_closed";
                 return false;
             }
             auto shOpt = PeerProtocol::ParseServerHello(*rawServerHello);
             if (!shOpt || !shOpt->ok)
             {
                 CloseSocketSafe(sock);
-                if (outError) *outError = (shOpt && !shOpt->error.empty()) ? shOpt->error : "server_rejected";
+                if (outError) *outError = (shOpt && !shOpt->error.empty()) ? shOpt->error : "rejected";
                 return false;
             }
             auto const& sh = *shOpt;
 
-            if (mode == "resume")
+            // 记录时钟校准样本
+            if (sh.serverTsMs > 0)
             {
-                if (!trustedCopy || trustedCopy->peerIdPubHex != sh.idPubHex)
-                {
-                    CloseSocketSafe(sock);
-                    if (outError) *outError = "untrusted_peer_identity";
-                    return false;
-                }
+                int64_t echoT1 = sh.clientTsEchoMs > 0 ? sh.clientTsEchoMs : t1;
+                std::lock_guard<std::mutex> lock(mutex);
+                canonicalClock.RecordSample(echoT1, sh.serverTsMs, t3);
             }
 
-            auto serverEphPub = PeerProtocol::HexToFixedBytes<PeerProtocol::kX963PublicKeyBytes>(sh.ephPubHex);
-            auto serverIdPub = PeerProtocol::HexToFixedBytes<PeerProtocol::kX963PublicKeyBytes>(sh.idPubHex);
-            auto serverNonce = PeerProtocol::HexToFixedBytes<16>(sh.nonceHex);
-            auto serverTag = PeerProtocol::HexToFixedBytes<32>(sh.authTagHex);
-            auto serverSig = PeerProtocol::HexToFixedBytes<PeerProtocol::kRawSignatureBytes>(sh.idSigHex);
-            if (!serverEphPub || !serverIdPub || !serverNonce || !serverTag || !serverSig)
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = "malformed_server_hello";
-                return false;
-            }
-
-            auto sharedBe32 = PeerCrypto::ComputeEcdhSharedSecretBe32(*clientEph, *serverEphPub);
-            if (!sharedBe32)
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = "ecdh_failed";
-                return false;
-            }
-
-            auto transcriptHash = PeerProtocol::ComputeTranscriptHash(
-                clientEph->publicKeyX963,
-                *serverEphPub,
-                localIdCopy.publicKeyX963,
-                *serverIdPub,
-                clientNonce,
-                *serverNonce);
-
-            auto salt = (mode == "pair")
-                ? PeerProtocol::ComputePairSalt(sixDigitCode)
-                : transcriptHash;
-            auto sessionKeys = PeerProtocol::DeriveSessionKeysHkdf(
-                salt,
-                *sharedBe32,
-                PeerProtocol::SessionInfoString(channel));
-
-            auto expectedServerTag = PeerProtocol::ComputeServerAuthTag(sessionKeys.handshakeAuthKey, transcriptHash);
-            auto serverSignPayload = PeerProtocol::BuildServerIdSignPayload(transcriptHash);
-            if (!PeerProtocol::ConstantTimeEqual(serverTag->data(), expectedServerTag.data(), 32)
-                || !PeerCrypto::EcdsaVerifyRaw64(*serverIdPub, serverSignPayload.data(), serverSignPayload.size(), *serverSig))
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = "code_or_signature_mismatch";
-                return false;
-            }
-
-            auto clientAuthTag = PeerProtocol::ComputeClientAuthTag(sessionKeys.handshakeAuthKey, transcriptHash);
-            auto clientSignPayload = PeerProtocol::BuildClientIdSignPayload(transcriptHash);
-            auto clientIdSig = PeerCrypto::EcdsaSignRaw64(localIdCopy, clientSignPayload.data(), clientSignPayload.size());
-            if (!clientIdSig)
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = "sign_failed";
-                return false;
-            }
-
-            PeerProtocol::ClientAuthPacket ca{};
-            ca.authTagHex = PeerProtocol::BytesToHex(clientAuthTag);
-            ca.idSigHex = PeerProtocol::BytesToHex(*clientIdSig);
-            if (!SendHandshakeJson(sock, PeerProtocol::SerializeClientAuth(ca)))
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = "send_auth_failed";
-                return false;
-            }
-
-            auto rawAck = RecvHandshakeJson(sock);
-            auto ackOpt = rawAck ? PeerProtocol::ParseServerAck(*rawAck) : std::nullopt;
-            if (!ackOpt || !ackOpt->ok)
-            {
-                CloseSocketSafe(sock);
-                if (outError) *outError = (ackOpt && !ackOpt->error.empty()) ? ackOpt->error : "ack_rejected";
-                return false;
-            }
-
-            if (mode == "pair")
+            if (!isBulk)
             {
                 PeerProtocol::TrustedPeerRecord rec{};
                 rec.peerHostId = sh.hostId;
-                rec.peerHostName = sh.hostName;
-                rec.peerOs = sh.os;
-                rec.peerIdPubHex = sh.idPubHex;
+                rec.peerHostName = sh.hostName.empty() ? ip : sh.hostName;
+                rec.peerOs = PeerProtocol::NormalizeOsTag(sh.os);
+                rec.pairedAtMs = t3;
 
                 std::function<void(PeerProtocol::TrustedPeerRecord const&)> pairCb;
+                bool shouldPersist = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    config.trustedPeer = rec;
-                    pairingOpen = false;
-                    pairingCode.clear();
-                    pairingExpiresAtMs = 0;
+                    UpsertDiscoveredLocked(
+                        sh.hostId, rec.peerHostName, rec.peerOs, ip,
+                        port, PeerProtocol::kTcpBulkPort, false, false, SteadyNowMs());
+                    if (!config.IsPaired()
+                        || config.trustedPeer->peerHostId != rec.peerHostId
+                        || config.trustedPeer->peerHostName != rec.peerHostName
+                        || config.trustedPeer->peerOs != rec.peerOs)
+                    {
+                        config.trustedPeer = rec;
+                        shouldPersist = true;
+                    }
                     lastError.clear();
                     pairCb = callbacks.onPairingSucceeded;
                 }
-                if (pairCb) pairCb(rec);
+                if (shouldPersist && pairCb) pairCb(rec);
             }
 
-            auto cipher = std::make_shared<PeerCrypto::SessionCipher>(sessionKeys, /*isClientRole=*/true);
-            InstallChannel(isBulk, sock, std::move(cipher), ip);
+            InstallChannel(isBulk, sock, ip);
             return true;
         }
 
         // =====================================================================
-        // UDP 49527 发现与 RTT 探针线程
+        // UDP 49527 发现（beacon / discover / ping / pong）
         // =====================================================================
-        void SendUdpBeaconsAndProbes()
+        void SendUdpBroadcasts(std::string_view kind, bool sendRttPings)
         {
             if (udpSock == INVALID_SOCKET) return;
 
@@ -1056,28 +1054,26 @@ namespace PeerLink
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 uint64_t nowMs = SteadyNowMs();
-                if (pairingOpen && nowMs >= pairingExpiresAtMs)
-                {
-                    pairingOpen = false;
-                    pairingCode.clear();
-                }
+                baseBeacon.v = PeerProtocol::kProtocolVersion;
+                baseBeacon.kind = std::string(kind);
                 baseBeacon.hostId = config.localHostId;
                 baseBeacon.hostName = localHostName;
                 baseBeacon.os = "windows";
                 baseBeacon.ctrlPort = PeerProtocol::kTcpControlPort;
                 baseBeacon.bulkPort = PeerProtocol::kTcpBulkPort;
-                baseBeacon.pairingOpen = pairingOpen && !pairingCode.empty();
-                baseBeacon.idFingerprint = identity.Fingerprint();
                 baseBeacon.tsMs = EpochNowMs();
 
-                seq = ++rttSeq;
-                for (auto const& [_, rec] : discovered)
+                if (sendRttPings)
                 {
-                    for (auto const& ep : rec.selector.AllEndpoints())
+                    seq = ++rttSeq;
+                    for (auto const& [_, rec] : discovered)
                     {
-                        if (nowMs <= rec.lastSeenMs + 15000)
+                        for (auto const& ep : rec.selector.AllEndpoints())
                         {
-                            probeTargets.push_back(ep.ip);
+                            if (nowMs <= rec.lastSeenMs + PeerProtocol::kDiscoveredHostTtlMs)
+                            {
+                                probeTargets.push_back(ep.ip);
+                            }
                         }
                     }
                 }
@@ -1101,6 +1097,7 @@ namespace PeerLink
 
             bool anyWired = false;
             bool anyLinkLocal = false;
+            bool sentLinkLocalBcast = false;
             for (auto const& iface : ifaces)
             {
                 PeerProtocol::PeerBeaconPacket pkt = baseBeacon;
@@ -1111,26 +1108,206 @@ namespace PeerLink
                 auto bytes = PeerProtocol::EncodeUdpBeaconPacket(pkt);
                 if (auto bcast = LanScanner::DirectedBroadcastIPv4(iface.ipv4, iface.netmask))
                 {
+                    if (*bcast == "169.254.255.255") sentLinkLocalBcast = true;
                     sendToIp(*bcast, bytes);
                 }
             }
 
-            // 同步发送全局受限广播 255.255.255.255（符合 Wire Contract Section 1.2）
             baseBeacon.isLinkLocal = anyLinkLocal;
             baseBeacon.isWiredHint = anyWired;
-            sendToIp("255.255.255.255", PeerProtocol::EncodeUdpBeaconPacket(baseBeacon));
-
-            // 单播 RTT Ping 探测所有已发现对端候选 IP
-            PeerProtocol::PeerRttProbePacket ping{};
-            ping.kind = "ping";
-            ping.hostId = baseBeacon.hostId;
-            ping.seq = seq;
-            ping.sentUs = SteadyNowUs();
-            auto pingBytes = PeerProtocol::EncodeUdpRttProbePacket(ping);
-            for (auto const& ip : probeTargets)
+            auto globalBytes = PeerProtocol::EncodeUdpBeaconPacket(baseBeacon);
+            sendToIp("255.255.255.255", globalBytes);
+            if (kind == "discover" && !sentLinkLocalBcast)
             {
-                sendToIp(ip, pingBytes);
+                PeerProtocol::PeerBeaconPacket llPkt = baseBeacon;
+                llPkt.isLinkLocal = true;
+                llPkt.isWiredHint = true;
+                sendToIp("169.254.255.255", PeerProtocol::EncodeUdpBeaconPacket(llPkt));
             }
+
+            if (sendRttPings && !probeTargets.empty())
+            {
+                PeerProtocol::PeerRttProbePacket ping{};
+                ping.v = PeerProtocol::kProtocolVersion;
+                ping.kind = "ping";
+                ping.hostId = baseBeacon.hostId;
+                ping.seq = seq;
+                ping.sentUs = SteadyNowUs();
+                auto pingBytes = PeerProtocol::EncodeUdpRttProbePacket(ping);
+                for (auto const& ip : probeTargets)
+                {
+                    sendToIp(ip, pingBytes);
+                }
+            }
+        }
+
+        // 主动 /24 子网 32 并发非阻塞 TCP 49528 probe_hello 扫描（Section 1.2.2）
+        void RunActiveSubnetScan()
+        {
+            if (scanning.exchange(true, std::memory_order_acq_rel))
+            {
+                return;
+            }
+            NotifyStateChanged();
+
+            // 1. 立即发送 UDP "discover" 广播（含 169.254.255.255:49527）
+            SendUdpBroadcasts("discover", false);
+
+            // 2. 枚举全部符合条件的 RFC 1918 接口局部 /24 网段目标 IP
+            auto allIfaces = LanScanner::ActivePeerInterfaces();
+            auto targets = LanScanner::CollectScanTargets(allIfaces, 4);
+
+            PeerProtocol::ProbeHelloPacket helloPkt{};
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                helloPkt.v = PeerProtocol::kProtocolVersion;
+                helloPkt.hostId = config.localHostId;
+                helloPkt.hostName = localHostName;
+                helloPkt.os = "windows";
+                helloPkt.ctrlPort = PeerProtocol::kTcpControlPort;
+                helloPkt.bulkPort = PeerProtocol::kTcpBulkPort;
+                helloPkt.tsMs = EpochNowMs();
+            }
+            auto helloFrame = PeerProtocol::EncodeHandshakeFrame(PeerProtocol::SerializeProbeHello(helloPkt));
+
+            constexpr size_t kBatchConcurrency = 32;
+            constexpr uint64_t kProbeTimeoutMs = 250;
+
+            if (helloFrame && !targets.empty())
+            {
+                for (size_t base = 0; base < targets.size() && running.load(std::memory_order_acquire); base += kBatchConcurrency)
+                {
+                    size_t batchCount = std::min(kBatchConcurrency, targets.size() - base);
+                    struct PendingProbe
+                    {
+                        SOCKET sock{ INVALID_SOCKET };
+                        std::string ip;
+                        bool done{ false };
+                        bool connected{ false };
+                    };
+                    std::vector<PendingProbe> batch;
+                    batch.reserve(batchCount);
+
+                    for (size_t i = 0; i < batchCount; ++i)
+                    {
+                        std::string const& ip = targets[base + i];
+                        SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                        if (s == INVALID_SOCKET) continue;
+                        u_long nb = 1;
+                        ::ioctlsocket(s, FIONBIO, &nb);
+                        sockaddr_in addr{};
+                        addr.sin_family = AF_INET;
+                        addr.sin_port = ::htons(PeerProtocol::kTcpControlPort);
+                        if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
+                        {
+                            ::closesocket(s);
+                            continue;
+                        }
+                        int rc = ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+                        if (rc == 0)
+                        {
+                            batch.push_back(PendingProbe{ s, ip, true, true });
+                        }
+                        else
+                        {
+                            int err = ::WSAGetLastError();
+                            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS)
+                            {
+                                batch.push_back(PendingProbe{ s, ip, false, false });
+                            }
+                            else
+                            {
+                                ::closesocket(s);
+                            }
+                        }
+                    }
+
+                    uint64_t deadlineMs = SteadyNowMs() + kProbeTimeoutMs;
+                    while (running.load(std::memory_order_acquire))
+                    {
+                        fd_set writeSet{};
+                        fd_set exceptSet{};
+                        FD_ZERO(&writeSet);
+                        FD_ZERO(&exceptSet);
+                        int pending = 0;
+                        for (auto const& p : batch)
+                        {
+                            if (!p.done && p.sock != INVALID_SOCKET)
+                            {
+                                FD_SET(p.sock, &writeSet);
+                                FD_SET(p.sock, &exceptSet);
+                                ++pending;
+                            }
+                        }
+                        if (pending == 0) break;
+                        uint64_t nowMs = SteadyNowMs();
+                        if (nowMs >= deadlineMs) break;
+                        uint64_t remMs = deadlineMs - nowMs;
+                        timeval tv{};
+                        tv.tv_sec = static_cast<long>(remMs / 1000);
+                        tv.tv_usec = static_cast<long>((remMs % 1000) * 1000);
+                        int sel = ::select(0, nullptr, &writeSet, &exceptSet, &tv);
+                        if (sel <= 0) break;
+                        for (auto& p : batch)
+                        {
+                            if (p.done || p.sock == INVALID_SOCKET) continue;
+                            if (FD_ISSET(p.sock, &exceptSet))
+                            {
+                                p.done = true;
+                                p.connected = false;
+                            }
+                            else if (FD_ISSET(p.sock, &writeSet))
+                            {
+                                int soErr = 0;
+                                int soLen = sizeof(soErr);
+                                bool ok = (::getsockopt(p.sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 && soErr == 0);
+                                p.done = true;
+                                p.connected = ok;
+                            }
+                        }
+                    }
+
+                    bool anyFound = false;
+                    for (auto& p : batch)
+                    {
+                        if (p.connected && p.sock != INVALID_SOCKET && running.load(std::memory_order_acquire))
+                        {
+                            u_long blocking = 0;
+                            ::ioctlsocket(p.sock, FIONBIO, &blocking);
+                            ConfigureControlSocket(p.sock);
+                            SetSocketTimeouts(p.sock, static_cast<DWORD>(kProbeTimeoutMs), static_cast<DWORD>(kProbeTimeoutMs));
+                            if (SendAll(p.sock, helloFrame->data(), helloFrame->size()))
+                            {
+                                if (auto ackJson = RecvHandshakeJson(p.sock))
+                                {
+                                    if (auto ack = PeerProtocol::ParseProbeAck(*ackJson); ack && ack->ok)
+                                    {
+                                        std::lock_guard<std::mutex> lock(mutex);
+                                        if (UpsertDiscoveredLocked(
+                                                ack->hostId,
+                                                ack->hostName,
+                                                ack->os,
+                                                p.ip,
+                                                ack->ctrlPort,
+                                                ack->bulkPort,
+                                                false,
+                                                false,
+                                                SteadyNowMs()))
+                                        {
+                                            anyFound = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CloseSocketSafe(p.sock);
+                    }
+                    if (anyFound) NotifyStateChanged();
+                }
+            }
+
+            scanning.store(false, std::memory_order_release);
+            NotifyStateChanged();
         }
 
         void UdpLoop()
@@ -1143,7 +1320,7 @@ namespace PeerLink
                 if (lastBeaconMs == 0 || (nowMs - lastBeaconMs) >= PeerProtocol::kBeaconIntervalMs)
                 {
                     lastBeaconMs = nowMs;
-                    SendUdpBeaconsAndProbes();
+                    SendUdpBroadcasts("beacon", true);
                 }
 
                 fd_set readSet{};
@@ -1174,39 +1351,51 @@ namespace PeerLink
                 if (auto beacon = PeerProtocol::ParseUdpBeaconPacket(*jsonOpt))
                 {
                     bool changed = false;
+                    bool shouldUnicastReply = false;
+                    PeerProtocol::PeerBeaconPacket replyPkt{};
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         if (beacon->hostId == config.localHostId) continue;
-
-                        bool senderLinkLocal = beacon->isLinkLocal;
-                        if (auto ipOpt = LanScanner::ParseIPv4(senderIp))
-                        {
-                            senderLinkLocal = LanScanner::IsLinkLocalIPv4(*ipOpt);
-                        }
-                        auto& rec = discovered[beacon->hostId];
-                        if (rec.hostId.empty())
-                        {
-                            rec.hostId = beacon->hostId;
-                            rec.firstSeenMs = rxNowMs;
-                            changed = true;
-                        }
-                        if (rec.hostName != beacon->hostName || rec.pairingOpen != beacon->pairingOpen)
-                        {
-                            changed = true;
-                        }
-                        rec.hostName = beacon->hostName;
-                        rec.os = beacon->os;
-                        rec.idFingerprint = beacon->idFingerprint;
-                        rec.pairingOpen = beacon->pairingOpen;
-                        rec.lastSeenMs = rxNowMs;
-                        rec.selector.UpsertBeacon(
+                        changed = UpsertDiscoveredLocked(
+                            beacon->hostId,
+                            beacon->hostName,
+                            beacon->os,
                             senderIp,
                             beacon->ctrlPort,
                             beacon->bulkPort,
-                            senderLinkLocal,
-                            beacon->isWiredHint || senderLinkLocal,
+                            beacon->isLinkLocal,
+                            beacon->isWiredHint,
                             rxNowMs);
-                        rec.selector.SelectBest(rxNowMs);
+
+                        if (beacon->kind == "discover")
+                        {
+                            shouldUnicastReply = true;
+                            replyPkt.v = PeerProtocol::kProtocolVersion;
+                            replyPkt.kind = "beacon";
+                            replyPkt.hostId = config.localHostId;
+                            replyPkt.hostName = localHostName;
+                            replyPkt.os = "windows";
+                            replyPkt.ctrlPort = PeerProtocol::kTcpControlPort;
+                            replyPkt.bulkPort = PeerProtocol::kTcpBulkPort;
+                            if (auto ipOpt = LanScanner::ParseIPv4(senderIp))
+                            {
+                                replyPkt.isLinkLocal = LanScanner::IsLinkLocalIPv4(*ipOpt);
+                                replyPkt.isWiredHint = replyPkt.isLinkLocal;
+                            }
+                            replyPkt.tsMs = EpochNowMs();
+                        }
+                    }
+
+                    if (shouldUnicastReply)
+                    {
+                        auto bytes = PeerProtocol::EncodeUdpBeaconPacket(replyPkt);
+                        ::sendto(
+                            udpSock,
+                            reinterpret_cast<char const*>(bytes.data()),
+                            static_cast<int>(bytes.size()),
+                            0,
+                            reinterpret_cast<sockaddr*>(&from),
+                            fromLen);
                     }
                     if (changed) NotifyStateChanged();
                     continue;
@@ -1224,6 +1413,7 @@ namespace PeerLink
                         if (probe->hostId == localId) continue;
 
                         PeerProtocol::PeerRttProbePacket pong = *probe;
+                        pong.v = PeerProtocol::kProtocolVersion;
                         pong.kind = "pong";
                         pong.hostId = localId;
                         auto bytes = PeerProtocol::EncodeUdpRttProbePacket(pong);
@@ -1278,17 +1468,26 @@ namespace PeerLink
         }
 
         // =====================================================================
-        // 连接监督线程：心跳发送 / 心跳超时故障切换 / 滞回升轨 / 自动 resume & bulk 拨号
+        // 连接监督线程：启动 500ms 自动扫描 / 心跳 / 故障切换 / 滞回升轨 / 自动重连
         // =====================================================================
         void SupervisorLoop()
         {
+            uint64_t startedAtMs = SteadyNowMs();
+            bool initialScanTriggered = false;
             uint64_t lastHeartbeatSentMs = 0;
+
             while (running.load(std::memory_order_acquire))
             {
-                ::Sleep(400);
+                ::Sleep(250);
                 if (!running.load(std::memory_order_acquire)) break;
 
                 uint64_t nowMs = SteadyNowMs();
+                if (!initialScanTriggered && (nowMs - startedAtMs) >= 500)
+                {
+                    initialScanTriggered = true;
+                    std::thread([this] { RunActiveSubnetScan(); }).detach();
+                }
+
                 std::shared_ptr<ActiveChannel> ctrlCopy;
                 std::shared_ptr<ActiveChannel> bulkCopy;
                 std::optional<PeerLayout::CandidateEndpoint> desiredEp;
@@ -1334,7 +1533,6 @@ namespace PeerLink
                                 else if (ctrlCopy && switched && ctrlCopy->peerIp != desiredEp->ip
                                     && canInitiate && (nowMs - lastDialAttemptMs) >= 2000)
                                 {
-                                    // 滞回选路判定出现更优直连网线端点：无缝切换升级！
                                     shouldUpgradeEndpoint = true;
                                     lastDialAttemptMs = nowMs;
                                 }
@@ -1372,10 +1570,9 @@ namespace PeerLink
 
                 if ((shouldDialControl || shouldUpgradeEndpoint) && desiredEp)
                 {
-                    if (PerformClientHandshake(desiredEp->ip, desiredEp->ctrlPort, "resume", "control", ""))
+                    if (PerformClientHandshake(desiredEp->ip, desiredEp->ctrlPort, "control", false))
                     {
-                        // Control 通道就绪后立即拉起 Bulk 通道供 Phase 3 大文件传输复用
-                        PerformClientHandshake(desiredEp->ip, desiredEp->bulkPort, "resume", "bulk", "");
+                        PerformClientHandshake(desiredEp->ip, desiredEp->bulkPort, "bulk", false);
                     }
                     else
                     {
@@ -1393,7 +1590,7 @@ namespace PeerLink
                 }
                 else if (shouldDialBulk && desiredEp)
                 {
-                    PerformClientHandshake(desiredEp->ip, desiredEp->bulkPort, "resume", "bulk", "");
+                    PerformClientHandshake(desiredEp->ip, desiredEp->bulkPort, "bulk", false);
                 }
             }
         }
@@ -1428,13 +1625,10 @@ namespace PeerLink
                 m_impl->localHostName = std::move(localHostName);
             }
             m_impl->callbacks = std::move(callbacks);
-            if (!m_impl->EnsureIdentityLoaded())
-            {
-                return false;
-            }
+            m_impl->EnsureLocalHostIdLocked();
         }
 
-        // 1. 创建 UDP 49527 发现与 RTT 探针套接字
+        // 1. UDP 49527 发现与 RTT 探针套接字
         m_impl->udpSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (m_impl->udpSock != INVALID_SOCKET)
         {
@@ -1452,7 +1646,7 @@ namespace PeerLink
             }
         }
 
-        // 2. 创建 TCP Control (49528) 与 Bulk (49529) 监听套接字
+        // 2. TCP Control (49528) 与 Bulk (49529) 监听套接字
         m_impl->ctrlListenSock = CreateTcpListener(PeerProtocol::kTcpControlPort);
         m_impl->bulkListenSock = CreateTcpListener(PeerProtocol::kTcpBulkPort);
 
@@ -1478,6 +1672,17 @@ namespace PeerLink
     {
         if (!m_impl) return;
         m_impl->running.store(false, std::memory_order_release);
+
+        {
+            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            if (m_impl->pendingTrust)
+            {
+                m_impl->pendingTrust->decided = true;
+                m_impl->pendingTrust->allowed = false;
+                m_impl->pendingTrust->cv.notify_all();
+                m_impl->pendingTrust.reset();
+            }
+        }
 
         CloseSocketSafe(m_impl->udpSock);
         CloseSocketSafe(m_impl->ctrlListenSock);
@@ -1506,38 +1711,20 @@ namespace PeerLink
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
         m_impl->config = config;
-        m_impl->EnsureIdentityLoaded();
+        m_impl->EnsureLocalHostIdLocked();
     }
 
-    std::string Manager::OpenPairingCode()
+    void Manager::ScanNow()
     {
-        std::string code = PeerCrypto::GenerateSixDigitPairingCode();
-        {
-            std::lock_guard<std::mutex> lock(m_impl->mutex);
-            m_impl->pairingCode = code;
-            m_impl->pairingOpen = true;
-            m_impl->pairingExpiresAtMs = SteadyNowMs() + PeerProtocol::kPairingCodeTtlMs;
-            m_impl->lastError.clear();
-        }
-        m_impl->NotifyStateChanged();
-        return code;
+        if (!m_impl || !m_impl->running.load(std::memory_order_acquire)) return;
+        std::thread([this] { m_impl->RunActiveSubnetScan(); }).detach();
     }
 
-    void Manager::ClosePairingCode()
-    {
-        {
-            std::lock_guard<std::mutex> lock(m_impl->mutex);
-            m_impl->pairingOpen = false;
-            m_impl->pairingCode.clear();
-            m_impl->pairingExpiresAtMs = 0;
-        }
-        m_impl->NotifyStateChanged();
-    }
-
-    bool Manager::PairWithHost(std::string const& targetHostId, std::string const& sixDigitCode)
+    bool Manager::ConnectToHost(std::string const& targetHostId)
     {
         std::string ip;
-        uint16_t port = PeerProtocol::kTcpControlPort;
+        uint16_t ctrlPort = PeerProtocol::kTcpControlPort;
+        uint16_t bulkPort = PeerProtocol::kTcpBulkPort;
         {
             std::lock_guard<std::mutex> lock(m_impl->mutex);
             auto it = m_impl->discovered.find(targetHostId);
@@ -1550,31 +1737,31 @@ namespace PeerLink
             }
             if (!ep) return false;
             ip = ep->ip;
-            port = ep->ctrlPort;
-        }
-        return PairWithEndpoint(ip, port, sixDigitCode);
-    }
-
-    bool Manager::PairWithEndpoint(std::string const& ip, uint16_t ctrlPort, std::string const& sixDigitCode)
-    {
-        if (ip.empty() || sixDigitCode.size() != 6) return false;
-        {
-            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            ctrlPort = ep->ctrlPort;
+            bulkPort = ep->bulkPort;
             m_impl->connecting = true;
+            m_impl->dialingHostId = targetHostId;
+            m_impl->dialingIp = ip;
             m_impl->lastError.clear();
         }
         m_impl->NotifyStateChanged();
 
-        std::thread([this, ip, ctrlPort, sixDigitCode] {
+        std::thread([this, ip, ctrlPort, bulkPort] {
             std::string err;
-            bool ok = m_impl->PerformClientHandshake(ip, ctrlPort, "pair", "control", sixDigitCode, &err);
-            if (!ok)
+            bool ok = m_impl->PerformClientHandshake(ip, ctrlPort, "control", true, &err);
+            if (ok)
+            {
+                m_impl->PerformClientHandshake(ip, bulkPort, "bulk", false);
+            }
+            else
             {
                 std::function<void(std::string const&)> failCb;
                 {
                     std::lock_guard<std::mutex> lock(m_impl->mutex);
                     m_impl->connecting = false;
-                    m_impl->lastError = err.empty() ? "配对失败" : err;
+                    m_impl->dialingHostId.clear();
+                    m_impl->dialingIp.clear();
+                    m_impl->lastError = (err == "rejected") ? "对方已拒绝连接" : "连接失败";
                     failCb = m_impl->callbacks.onPairingFailed;
                 }
                 if (failCb) failCb(err);
@@ -1584,18 +1771,100 @@ namespace PeerLink
         return true;
     }
 
-    void Manager::Unpair()
+    bool Manager::ConnectToIp(std::string const& ip, uint16_t ctrlPort)
     {
+        if (ip.empty()) return false;
+        uint16_t bulkPort = PeerProtocol::kTcpBulkPort;
         {
             std::lock_guard<std::mutex> lock(m_impl->mutex);
-            m_impl->config.trustedPeer.reset();
-            m_impl->pairingOpen = false;
-            m_impl->pairingCode.clear();
+            m_impl->connecting = true;
+            m_impl->dialingHostId.clear();
+            m_impl->dialingIp = ip;
             m_impl->lastError.clear();
+        }
+        m_impl->NotifyStateChanged();
+
+        std::thread([this, ip, ctrlPort, bulkPort] {
+            std::string err;
+            bool ok = m_impl->PerformClientHandshake(ip, ctrlPort, "control", true, &err);
+            if (ok)
+            {
+                m_impl->PerformClientHandshake(ip, bulkPort, "bulk", false);
+            }
+            else
+            {
+                std::function<void(std::string const&)> failCb;
+                {
+                    std::lock_guard<std::mutex> lock(m_impl->mutex);
+                    m_impl->connecting = false;
+                    m_impl->dialingHostId.clear();
+                    m_impl->dialingIp.clear();
+                    m_impl->lastError = (err == "rejected") ? "对方已拒绝连接" : "无法连接到该 IP";
+                    failCb = m_impl->callbacks.onPairingFailed;
+                }
+                if (failCb) failCb(err);
+                m_impl->NotifyStateChanged();
+            }
+        }).detach();
+        return true;
+    }
+
+    void Manager::ApprovePendingTrust(bool allow)
+    {
+        if (!m_impl) return;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            if (m_impl->pendingTrust)
+            {
+                m_impl->pendingTrust->decided = true;
+                m_impl->pendingTrust->allowed = allow;
+                m_impl->pendingTrust->cv.notify_all();
+            }
+        }
+        m_impl->NotifyStateChanged();
+    }
+
+    void Manager::Unpair()
+    {
+        std::shared_ptr<Impl::ActiveChannel> ctrl;
+        std::string localId;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            ctrl = m_impl->controlChannel;
+            localId = m_impl->config.localHostId;
+            m_impl->config.trustedPeer.reset();
+            m_impl->dialingHostId.clear();
+            m_impl->dialingIp.clear();
+            m_impl->connecting = false;
+            m_impl->lastError.clear();
+        }
+        if (ctrl)
+        {
+            PeerProtocol::PeerUnpairNotifyPacket pkt{ localId };
+            std::string json = PeerProtocol::SerializePeerUnpairNotify(pkt);
+            m_impl->SendFrameOnChannel(
+                ctrl,
+                PeerProtocol::PeerMessageType::PeerUnpairNotify,
+                reinterpret_cast<uint8_t const*>(json.data()),
+                json.size(),
+                0);
         }
         m_impl->DropChannel(false, 0);
         m_impl->DropChannel(true, 0);
         m_impl->NotifyStateChanged();
+    }
+
+    int64_t Manager::CanonicalNowMs(int64_t currentLayoutUpdatedAtMs) const
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        bool connected = (m_impl->controlChannel != nullptr && m_impl->controlChannel->sock != INVALID_SOCKET);
+        std::string peerId = m_impl->config.IsPaired() ? m_impl->config.trustedPeer->peerHostId : std::string{};
+        return m_impl->canonicalClock.CanonicalNowMs(
+            EpochNowMs(),
+            m_impl->config.localHostId,
+            peerId,
+            connected,
+            currentLayoutUpdatedAtMs);
     }
 
     bool Manager::SendControlMessage(
@@ -1647,11 +1916,14 @@ namespace PeerLink
 
 #else // Non-Windows host stub
 
+#include <chrono>
+
 namespace PeerLink
 {
     struct Manager::Impl
     {
         StateSnapshot snapshot{};
+        mutable PeerLayout::CanonicalClock clock;
     };
 
     Manager::Manager() : m_impl(std::make_unique<Impl>()) {}
@@ -1667,11 +1939,17 @@ namespace PeerLink
 
     void Manager::Stop() {}
     void Manager::UpdateConfig(PeerProtocol::PeerLinkConfig const& config) { m_impl->snapshot.paired = config.IsPaired(); }
-    std::string Manager::OpenPairingCode() { return "123456"; }
-    void Manager::ClosePairingCode() {}
-    bool Manager::PairWithHost(std::string const&, std::string const&) { return false; }
-    bool Manager::PairWithEndpoint(std::string const&, uint16_t, std::string const&) { return false; }
+    void Manager::ScanNow() {}
+    bool Manager::ConnectToHost(std::string const&) { return false; }
+    bool Manager::ConnectToIp(std::string const&, uint16_t) { return false; }
+    void Manager::ApprovePendingTrust(bool) {}
     void Manager::Unpair() { m_impl->snapshot.paired = false; }
+    int64_t Manager::CanonicalNowMs(int64_t currentLayoutUpdatedAtMs) const
+    {
+        int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return m_impl->clock.CanonicalNowMs(nowMs, m_impl->snapshot.localHostId, m_impl->snapshot.peerHostId, false, currentLayoutUpdatedAtMs);
+    }
     bool Manager::SendControlMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::SendControlJson(PeerProtocol::PeerMessageType, std::string_view, uint16_t) { return false; }
     bool Manager::SendBulkMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }

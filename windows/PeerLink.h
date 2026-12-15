@@ -1,13 +1,12 @@
 #pragma once
 
-// MiDisplay Peer Link 网络引擎（Winsock2 + LanScanner + PeerCrypto）：
-// - UDP 49527 周期发现广播 ("MDP1", 2s, 覆盖 RFC 1918 + 169.254.0.0/16 网线直连) 与单播 RTT 探测
-// - 基于 PeerLayout::EndpointSelector 的 RTT 滞回选路与断线瞬间故障切换
-// - 双通道 TCP（Control 49528 TCP_NODELAY + Bulk 49529 256KB 缓冲）
-// - 完整 "MDH1" pair / resume P-256 ECDH + ECDSA 双向认证握手与 AES-256-GCM 加密二进制帧收发
-// - 干净回调钩子，支持 Phase 2 (拓扑/布局/双向 DDC 中继)、Phase 3 (剪贴板/大文件) 与 Phase 4 (Soft KVM)
+// MiDisplay Peer Synergy v2 网络引擎（Winsock2 + LanScanner，无配对码、无会话加密）：
+// - UDP 49527 周期发现广播 ("MDP1", v=2, 2s) + "discover" 立即单播回包 + "ping"/"pong" RTT 滞回选路
+// - 主动 /24 子网 TCP 49528 并发探测扫描（32 并发非阻塞 select，250ms 超时，"MDH2" probe_hello <-> probe_ack 双向发现）
+// - 零配对码一键直连（"MDH2" client_hello <-> server_hello），支持双向同时拨号自动互信与首次来连 30s 弹窗确认
+// - 握手后 12B 大端明文二进制帧收发（无密文、无 GCM Tag），100% 兼容 Wave 3 剪贴板/大文件与 Wave 4 Soft KVM
+// - 握手 + 心跳双向时间戳校准 CanonicalClock，保障跨机 LWW 布局同步不受系统时钟偏差影响
 
-#include "PeerCrypto.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 
@@ -39,10 +38,18 @@ namespace PeerLink
         uint16_t bulkPort{ PeerProtocol::kTcpBulkPort };
         bool isLinkLocal{ false };
         bool isWiredHint{ false };
-        bool pairingOpen{ false };
-        std::string idFingerprint;
         int rttMs{ -1 };
         uint64_t lastSeenMs{ 0 };
+    };
+
+    struct PendingTrustRequest
+    {
+        std::string hostId;
+        std::string hostName;
+        std::string os;
+        std::string ip;
+
+        bool operator==(PendingTrustRequest const&) const = default;
     };
 
     struct StateSnapshot
@@ -53,16 +60,15 @@ namespace PeerLink
         bool bulkConnected{ false };
         bool activeIsLinkLocal{ false };
         bool activeIsWired{ false };
+        bool isScanning{ false };
         int activeRttMs{ -1 };
         std::string activePeerIp;
         std::string localHostId;
         std::string localHostName;
-        std::string localFingerprint;
         std::string peerHostId;
         std::string peerHostName;
         std::string peerOs;
-        bool pairingCodeActive{ false };
-        std::string pairingCode;
+        std::optional<PendingTrustRequest> pendingTrust;
         std::string lastError;
         std::vector<DiscoveredHost> discoveredHosts;
     };
@@ -74,6 +80,7 @@ namespace PeerLink
         std::function<void(PeerProtocol::PeerMessageType, uint16_t /*streamId*/, std::vector<uint8_t> const&)> onBulkMessage;
         std::function<void(PeerProtocol::TrustedPeerRecord const&)> onPairingSucceeded;
         std::function<void(std::string const& /*error*/)> onPairingFailed;
+        std::function<void()> onRemoteUnpaired;
     };
 
     class Manager
@@ -94,18 +101,23 @@ namespace PeerLink
 
         void UpdateConfig(PeerProtocol::PeerLinkConfig const& config);
 
-        // 生成 6 位一次性配对码并开启 120s 配对窗口（返回 6 位码）
-        std::string OpenPairingCode();
-        void ClosePairingCode();
+        // 触发主动发现：UDP "discover" 广播（含 169.254.255.255）+ /24 子网 32 并发 TCP 49528 probe_hello
+        void ScanNow();
 
-        // 主动向发现列表中的对端发起 6 位配对码握手（Client 角色）
-        bool PairWithHost(std::string const& targetHostId, std::string const& sixDigitCode);
-        bool PairWithEndpoint(std::string const& ip, uint16_t ctrlPort, std::string const& sixDigitCode);
+        // 零配对码一键直连（按发现列表 hostId 或手动 IP）
+        bool ConnectToHost(std::string const& targetHostId);
+        bool ConnectToIp(std::string const& ip, uint16_t ctrlPort = PeerProtocol::kTcpControlPort);
 
-        // 解除配对并断开当前 Control / Bulk 通道
+        // 响应首次来连信任确认（allow = true 允许并持久化互信；false 拒绝并关闭）
+        void ApprovePendingTrust(bool allow);
+
+        // 发送 0x03 PeerUnpairNotify 并解除配对、断开当前 Control / Bulk 通道
         void Unpair();
 
-        // 加密发送 Control / Bulk 帧（线程安全）
+        // 返回经握手/心跳校准后的权威网络时间戳（单调递增 >= currentLayoutUpdatedAtMs + 1）
+        int64_t CanonicalNowMs(int64_t currentLayoutUpdatedAtMs = 0) const;
+
+        // 明文 12B 帧头发送 Control / Bulk 帧（线程安全，签名与 Wave 3/4 100% 保持一致）
         bool SendControlMessage(
             PeerProtocol::PeerMessageType msgType,
             uint8_t const* payload,

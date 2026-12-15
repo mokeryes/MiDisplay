@@ -871,6 +871,58 @@ namespace SoftKvm
         return out;
     }
 
+    inline PeerProtocol::PeerDisplayDescriptor const* FindExactActiveDisplayByKey(
+        PeerProtocol::PeerHostTopology const& topo,
+        std::string_view displayKey) noexcept
+    {
+        if (displayKey.empty()) return nullptr;
+        for (auto const& d : topo.displays)
+        {
+            if (d.isActive && d.displayKey == displayKey)
+            {
+                return &d;
+            }
+        }
+        return nullptr;
+    }
+
+    // Section 3.5: 从 UnifiedWorkspaceLayout 解析全部跨主机相切屏幕边缝（支持内置屏与多台外接屏）
+    inline std::vector<ResolvedCrossingGeometry> ResolveUnifiedCrossingGeometries(
+        std::string_view localHostId,
+        PeerProtocol::PeerHostTopology const& localTopology,
+        PeerProtocol::PeerHostTopology const* peerTopology,
+        PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout)
+    {
+        std::vector<ResolvedCrossingGeometry> out;
+        if (!HasActivePeerDisplay(peerTopology) || CountActiveDisplays(localTopology) == 0)
+        {
+            return out;
+        }
+        auto seams = PeerLayout::ResolveUnifiedCrossHostSeams(unifiedLayout, localHostId);
+        out.reserve(seams.size());
+        for (auto const& s : seams)
+        {
+            auto const* localDisp = FindExactActiveDisplayByKey(localTopology, s.localDisplayKey);
+            auto const* peerDisp = FindExactActiveDisplayByKey(*peerTopology, s.peerDisplayKey);
+            if (!localDisp || !peerDisp) continue;
+
+            auto overlapSeam = PeerLayout::ComputeOverlapSeam(*localDisp, *peerDisp, s.localExitEdge, s.offsetMm);
+            if (!overlapSeam.hasOverlap) continue;
+
+            ResolvedCrossingGeometry g{};
+            g.valid = true;
+            g.localIsAnchor = true;
+            g.edgeOnAnchor = s.localExitEdge;
+            g.localExitEdge = s.localExitEdge;
+            g.offsetMm = s.offsetMm;
+            g.localDisplay = *localDisp;
+            g.peerDisplay = *peerDisp;
+            g.seam = overlapSeam;
+            out.push_back(std::move(g));
+        }
+        return out;
+    }
+
     inline double ClampInsetInsideEdge(double origin, double span, bool nearStartEdge) noexcept
     {
         double safeSpan = std::max(1.0, span);
@@ -1042,6 +1094,28 @@ namespace SoftKvm
                 m_localTopology,
                 m_peerTopology ? &(*m_peerTopology) : nullptr,
                 m_sharedLayout);
+            m_geometries.clear();
+            if (m_geometry.valid)
+            {
+                m_geometries.push_back(m_geometry);
+            }
+        }
+
+        void UpdateUnifiedContext(
+            bool peerConnected,
+            PeerProtocol::PeerHostTopology const& localTopology,
+            std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+            PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout)
+        {
+            m_peerConnected = peerConnected;
+            m_localTopology = localTopology;
+            m_peerTopology = peerTopology;
+            m_geometries = ResolveUnifiedCrossingGeometries(
+                m_localHostId,
+                m_localTopology,
+                m_peerTopology ? &(*m_peerTopology) : nullptr,
+                unifiedLayout);
+            m_geometry = m_geometries.empty() ? ResolvedCrossingGeometry{} : m_geometries.front();
         }
 
         KvmState State() const noexcept { return m_state; }
@@ -1049,6 +1123,7 @@ namespace SoftKvm
         bool CrossingArmedOnRemote() const noexcept { return m_crossingArmedOnRemote; }
         bool RemoteSwapCmdCtrl() const noexcept { return m_remoteSwapCmdCtrl; }
         ResolvedCrossingGeometry const& Geometry() const noexcept { return m_geometry; }
+        std::vector<ResolvedCrossingGeometry> const& Geometries() const noexcept { return m_geometries; }
         PortalVisualState const& LastVisual() const noexcept { return m_lastVisual; }
 
         // 本机跨屏触发键按下/松开状态变化
@@ -1100,7 +1175,7 @@ namespace SoftKvm
             return fx;
         }
 
-        // 本机光标移动（供 Locked / ArmedLocal 检测跨出，以及 ControlledByPeer 检测跨回）
+        // 本机光标移动（供 Locked / ArmedLocal 检测跨出，以及 ControlledByPeer 检测跨回，支持多屏边缝）
         StateMachineEffects OnLocalCursorAt(
             double cursorX,
             double cursorY,
@@ -1111,7 +1186,7 @@ namespace SoftKvm
             StateMachineEffects fx{};
             if (m_state == KvmState::ArmedLocal)
             {
-                if (!m_config.enabled || !m_peerConnected || !m_geometry.valid)
+                if (!m_config.enabled || !m_peerConnected || m_geometries.empty())
                 {
                     m_state = KvmState::BlockedNoPeerDisplay;
                     PortalVisualState blocked{};
@@ -1119,18 +1194,26 @@ namespace SoftKvm
                     SetVisual(fx, blocked);
                     return fx;
                 }
-                if (IsCursorAtLocalExitSeam(m_geometry, cursorX, cursorY, pushDx, pushDy))
+                // 若存在多条边缝，跟随光标所在本地屏实时切换 Jade 引导边缝高亮
+                if (auto const* activeSeam = FindGeometryForCursorScreen(cursorX, cursorY))
                 {
-                    auto [entryX, entryY] = MapLocalCrossingToPeerEntry(m_geometry, cursorX, cursorY);
+                    SetVisual(fx, MakeArmedSeamVisual(*activeSeam));
+                }
+                for (auto const& geom : m_geometries)
+                {
+                    if (!IsCursorAtLocalExitSeam(geom, cursorX, cursorY, pushDx, pushDy))
+                    {
+                        continue;
+                    }
+                    auto [entryX, entryY] = MapLocalCrossingToPeerEntry(geom, cursorX, cursorY);
                     m_activeSessionId = NextSessionId();
                     m_state = KvmState::CrossedToPeer;
-                    // 刚跨入时要求用户先松开再按（或继续按住也同步 armed），此处默认进入后按住状态同步为 false，直到重新按住，避免立即秒弹回！
                     m_crossingArmedOnRemote = false;
 
                     KvmCrossEnterMessage enter{};
                     enter.sessionId = m_activeSessionId;
                     enter.fromHostId = m_localHostId;
-                    enter.targetDisplayKey = m_geometry.peerDisplay.displayKey;
+                    enter.targetDisplayKey = geom.peerDisplay.displayKey;
                     enter.entryX = entryX;
                     enter.entryY = entryY;
                     enter.swapCmdCtrl = m_config.swapCmdCtrl;
@@ -1139,18 +1222,27 @@ namespace SoftKvm
                     fx.sendCrossEnter = std::move(enter);
                     fx.setLocalCursorLocked = true;
                     SetVisual(fx, MakeHiddenVisual());
+                    break;
                 }
                 return fx;
             }
 
-            if (m_state == KvmState::ControlledByPeer && m_crossingArmedOnRemote && m_geometry.valid)
+            if (m_state == KvmState::ControlledByPeer && m_crossingArmedOnRemote && !m_geometries.empty())
             {
-                if (IsCursorAtLocalExitSeam(m_geometry, cursorX, cursorY, pushDx, pushDy))
+                if (auto const* activeSeam = FindGeometryForCursorScreen(cursorX, cursorY))
                 {
-                    auto [returnX, returnY] = MapLocalCrossingToPeerEntry(m_geometry, cursorX, cursorY);
+                    SetVisual(fx, MakeArmedSeamVisual(*activeSeam));
+                }
+                for (auto const& geom : m_geometries)
+                {
+                    if (!IsCursorAtLocalExitSeam(geom, cursorX, cursorY, pushDx, pushDy))
+                    {
+                        continue;
+                    }
+                    auto [returnX, returnY] = MapLocalCrossingToPeerEntry(geom, cursorX, cursorY);
                     KvmCrossLeaveMessage leave{};
                     leave.sessionId = m_activeSessionId;
-                    leave.returnDisplayKey = m_geometry.peerDisplay.displayKey;
+                    leave.returnDisplayKey = geom.peerDisplay.displayKey;
                     leave.returnX = returnX;
                     leave.returnY = returnY;
                     leave.reason = "edge_return";
@@ -1163,6 +1255,7 @@ namespace SoftKvm
                     fx.runLocalKeyUpSweep = true;
                     fx.sendCrossLeave = std::move(leave);
                     SetVisual(fx, MakeHiddenVisual());
+                    break;
                 }
             }
             return fx;
@@ -1431,6 +1524,21 @@ namespace SoftKvm
             }
         }
 
+        ResolvedCrossingGeometry const* FindGeometryForCursorScreen(double cursorX, double cursorY) const noexcept
+        {
+            if (m_geometries.empty()) return nullptr;
+            for (auto const& g : m_geometries)
+            {
+                auto const& d = g.localDisplay;
+                if (cursorX >= d.boundsX - 2.0 && cursorX <= d.boundsX + d.boundsW + 2.0
+                    && cursorY >= d.boundsY - 2.0 && cursorY <= d.boundsY + d.boundsH + 2.0)
+                {
+                    return &g;
+                }
+            }
+            return &m_geometries.front();
+        }
+
         SoftKvmConfig m_config{};
         std::string m_localHostId;
         bool m_peerConnected{ false };
@@ -1438,6 +1546,7 @@ namespace SoftKvm
         std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
         PeerProtocol::SharedPeerLayout m_sharedLayout{};
         ResolvedCrossingGeometry m_geometry{};
+        std::vector<ResolvedCrossingGeometry> m_geometries;
 
         KvmState m_state{ KvmState::Locked };
         uint32_t m_sessionCounter{ 0 };

@@ -61,6 +61,11 @@ namespace SoftKvm
             PeerProtocol::PeerHostTopology const& localTopology,
             std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
             PeerProtocol::SharedPeerLayout const& sharedLayout);
+        void UpdateUnifiedTopologyContext(
+            bool peerConnected,
+            PeerProtocol::PeerHostTopology const& localTopology,
+            std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+            PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout);
 
         // 线程安全：可直接从 PeerLink Control 读线程调用（0x32 毫秒级直通零队列抖动）
         void HandleControlMessage(

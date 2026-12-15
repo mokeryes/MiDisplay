@@ -1005,6 +1005,29 @@ namespace SoftKvm
         m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
     }
 
+    void Engine::UpdateUnifiedTopologyContext(
+        bool peerConnected,
+        PeerProtocol::PeerHostTopology const& localTopology,
+        std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+        PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout)
+    {
+        if (!m_impl) return;
+        std::lock_guard lock(m_impl->stateMutex);
+        KvmState prev = m_impl->sm.State();
+        if (!localTopology.hostId.empty())
+        {
+            m_impl->localHostId = localTopology.hostId;
+            m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+        }
+        m_impl->sm.UpdateUnifiedContext(peerConnected, localTopology, peerTopology, unifiedLayout);
+        if (!peerConnected && (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal))
+        {
+            auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
+            m_impl->ExecuteEffectsLocked(fx);
+        }
+        m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
+    }
+
     void Engine::HandleControlMessage(
         PeerProtocol::PeerMessageType msgType,
         std::vector<uint8_t> const& payload)
@@ -1185,6 +1208,7 @@ namespace SoftKvm
     void Engine::Stop() {}
     void Engine::UpdateConfig(SoftKvmConfig const&) {}
     void Engine::UpdateTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::SharedPeerLayout const&) {}
+    void Engine::UpdateUnifiedTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     void Engine::HandleControlMessage(PeerProtocol::PeerMessageType, std::vector<uint8_t> const&) {}
     void Engine::HandleSystemSuspendOrLock() {}
     void Engine::NotifyLocalSwitchedDisplayToPeer() {}

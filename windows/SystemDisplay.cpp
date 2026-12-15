@@ -1479,6 +1479,45 @@ namespace SystemDisplay
             g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
         }
     }
+
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates)
+    {
+        if (updates.size() <= 1)
+        {
+            return true;
+        }
+        bool anyStaged = false;
+        for (auto const& u : updates)
+        {
+            if (u.gdiDeviceName.empty()) continue;
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (!::EnumDisplaySettingsExW(u.gdiDeviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0))
+            {
+                return false;
+            }
+            dm.dmFields = DM_POSITION;
+            dm.dmPosition.x = static_cast<LONG>(u.osX);
+            dm.dmPosition.y = static_cast<LONG>(u.osY);
+            LONG rc = ::ChangeDisplaySettingsExW(
+                u.gdiDeviceName.c_str(),
+                &dm,
+                nullptr,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                nullptr);
+            if (rc != DISP_CHANGE_SUCCESSFUL)
+            {
+                return false;
+            }
+            anyStaged = true;
+        }
+        if (!anyStaged)
+        {
+            return false;
+        }
+        LONG commit = ::ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+        return commit == DISP_CHANGE_SUCCESSFUL;
+    }
 } // namespace SystemDisplay
 
 #else
@@ -1498,6 +1537,11 @@ namespace SystemDisplay
     std::optional<DisplayInfo> DisplayAtCursor()
     {
         return std::nullopt;
+    }
+
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& /*updates*/)
+    {
+        return false;
     }
 
     GammaBlanker& GammaBlanker::Instance() noexcept
