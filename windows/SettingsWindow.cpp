@@ -5995,7 +5995,7 @@ std::wstring SettingsWindow::BuildSynergySignature() const
             + L"x" + std::to_wstring(static_cast<int>(std::lround(u.heightMm))) + L";";
     }
     auto kvmCfg = Config::LoadSoftKvmConfig();
-    sig += L"|RL:" + (m_snapshot.canRelayPullBackToLocal ? L"1" : L"0")
+    sig += std::wstring(L"|RL:") + (m_snapshot.canRelayPullBackToLocal ? L"1" : L"0")
         + L"|CB:" + (Config::ClipboardSyncEnabled() ? L"1:" : L"0:")
         + Config::DefaultPasteDirectory()
         + L"|KVM:" + (kvmCfg.enabled ? L"1:" : L"0:")
