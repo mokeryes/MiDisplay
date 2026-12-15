@@ -688,6 +688,8 @@ int main()
         Expect(!SystemDisplay::GammaBlanker::Instance().Blank(L"\\\\.\\DISPLAY1"), "非 Win32 GammaBlanker::Blank 应返回 false");
         Expect(!SystemDisplay::GammaBlanker::Instance().Restore(L"\\\\.\\DISPLAY1"), "非 Win32 GammaBlanker::Restore 应返回 false");
         SystemDisplay::GammaBlanker::Instance().RestoreAll();
+        Expect(!SystemDisplay::ApplyDisplayOrigins({ { L"\\\\.\\DISPLAY1", 0, 0 }, { L"\\\\.\\DISPLAY2", 1920, 0 } }),
+            "非 Win32 ApplyDisplayOrigins 应返回 false");
 #endif
     });
 

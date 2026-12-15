@@ -461,6 +461,77 @@ namespace
         EXPECT_TRUE(!SoftKvm::BuildCreateElevatedTaskArgsUtf8("C:\\a.exe|whoami").has_value());
         EXPECT_TRUE(!SoftKvm::BuildCreateElevatedTaskArgsUtf8("").has_value());
     }
+
+    // 6. Synergy v2 多屏 UnifiedWorkspaceLayout 跨主机多边缝 Soft KVM 测试
+    void TestMultiScreenUnifiedWorkspaceSeams()
+    {
+        // 本地 Windows 有两块屏：内置屏 (0,0,1920x1080, 300x200mm) + 外接竖屏 (1920,0,1440x2560, 336x597mm)
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2;
+
+        PeerProtocol::PeerDisplayDescriptor wBuilt{};
+        wBuilt.displayKey = "win-builtin";
+        wBuilt.isActive = true; wBuilt.isBuiltin = true; wBuilt.isPrimary = true;
+        wBuilt.boundsX = 0; wBuilt.boundsY = 0; wBuilt.boundsW = 1920; wBuilt.boundsH = 1080;
+        wBuilt.orientedWidthMm = 300.0; wBuilt.orientedHeightMm = 200.0;
+
+        PeerProtocol::PeerDisplayDescriptor wExt{};
+        wExt.displayKey = "win-portrait";
+        wExt.isActive = true; wExt.isBuiltin = false;
+        wExt.boundsX = 1920; wExt.boundsY = 0; wExt.boundsW = 1440; wExt.boundsH = 2560;
+        wExt.orientedWidthMm = 336.0; wExt.orientedHeightMm = 597.0;
+        winTopo.displays = { wBuilt, wExt };
+
+        // 对端 Mac 有两块屏：内置屏 (位于 Win 内置屏上方) + 外接横屏 (位于 Win 竖屏右侧)
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 2;
+
+        PeerProtocol::PeerDisplayDescriptor mBuilt{};
+        mBuilt.displayKey = "mac-builtin";
+        mBuilt.isActive = true; mBuilt.isBuiltin = true;
+        mBuilt.boundsX = 0; mBuilt.boundsY = 0; mBuilt.boundsW = 1512; mBuilt.boundsH = 982;
+        mBuilt.orientedWidthMm = 300.0; mBuilt.orientedHeightMm = 200.0;
+
+        PeerProtocol::PeerDisplayDescriptor mExt{};
+        mExt.displayKey = "mac-landscape";
+        mExt.isActive = true; mExt.isPrimary = true;
+        mExt.boundsX = 1512; mExt.boundsY = 0; mExt.boundsW = 2560; mExt.boundsH = 1440;
+        mExt.orientedWidthMm = 597.0; mExt.orientedHeightMm = 336.0;
+        macTopo.displays = { mBuilt, mExt };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2;
+        unified.updatedAtMs = 1765757002000;
+        unified.updatedByHostId = "win-1";
+        unified.displays = {
+            { "win-1", "windows", "Win", "win-builtin", "", 0, "Win Builtin", true, true, 0, 300.0, 200.0, 1920.0, 1080.0, 0.0, 0.0 },
+            { "win-1", "windows", "Win", "win-portrait", "", 0, "Win Portrait", false, false, 90, 336.0, 597.0, 1440.0, 2560.0, 300.0, -200.0 },
+            { "mac-1", "macos", "Mac", "mac-builtin", "", 0, "Mac Builtin", true, false, 0, 300.0, 200.0, 1512.0, 982.0, 0.0, -200.0 },
+            { "mac-1", "macos", "Mac", "mac-landscape", "", 0, "Mac Landscape", false, true, 0, 597.0, 336.0, 2560.0, 1440.0, 636.0, -70.0 },
+        };
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-1");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        // 至少解析出 2 条跨主机边缝：win-builtin 上缘 <-> mac-builtin 下缘，以及 win-portrait 右缘 <-> mac-landscape 左缘
+        EXPECT_TRUE(sm.Geometries().size() >= 2u);
+
+        // 按住触发键并在 Win 竖屏右缘 (x = 1920 + 1440 - 1 = 3359, y = 1280) 向右推进 -> 精确跨入 mac-landscape！
+        auto armFx = sm.OnLocalTriggerHeldChanged(true, 100);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        (void)armFx;
+
+        auto crossFx = sm.OnLocalCursorAt(3359.0, 1280.0, 5, 0, 2000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "mac-landscape");
+    }
 } // namespace
 
 int main()
@@ -471,6 +542,7 @@ int main()
     RunTest("KvmInputBatch 8B+12B big-endian & JSON codecs", TestBinaryBatchAndJsonCodecs);
     RunTest("Hold-to-Cross state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
     RunTest("3x Esc, triggers, 2.5ms coalescer, wheel accumulator, 450ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
+    RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

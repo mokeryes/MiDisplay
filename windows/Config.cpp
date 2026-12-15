@@ -818,6 +818,13 @@ bool Config::SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout)
     return SavePeerLinkConfig(cfg);
 }
 
+bool Config::SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& layout)
+{
+    auto cfg = LoadPeerLinkConfig();
+    cfg.unifiedLayout = layout;
+    return SavePeerLinkConfig(cfg);
+}
+
 std::string Config::LocalComputerNameUtf8()
 {
     wchar_t buf[128]{};

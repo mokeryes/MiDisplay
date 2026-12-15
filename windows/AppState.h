@@ -134,13 +134,21 @@ public:
     void ReloadOffHostAutoDisconnectSetting();
     void TickOffHostDisconnect();
 
-    // —— Peer Link 双机协同与双向 DDC 中继 ——
+    // —— Peer Link 双机协同与双向 DDC 中继 (Synergy v2) ——
     void StartPeerLink();
-    void SetPeerPairingOpen(bool open);
-    void SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt);
+    void ScanPeersNow();
+    void ConnectPeerByDiscoveredIndex(int discoveredIndex);
+    void ConnectPeerByIp(std::string const& ip);
+    void RespondPendingPeerTrust(bool allow);
     void UnpairPeer();
+    void ApplyCanvasUnifiedLayout(
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> const& editedDisplays,
+        bool applyToSystem);
     void ReloadAndSyncPeerLayout();
     void RelayDdcBackToLocal(int monitorIndex = -1);
+    // 兼容过渡桩（Milestone B 移除）
+    void SetPeerPairingOpen(bool open);
+    void SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt);
 
     // —— 统一剪贴板与无限大小跨机文件/文件夹流式传输 ——
     void StartClipboardAndFileSync(HWND listenerHwnd);
@@ -396,13 +404,17 @@ private:
 
     // Peer Link 双机协同内部协调
     PeerProtocol::PeerHostTopology BuildLocalPeerTopology() const;
+    int64_t CanonicalNowMs() const;
     void SendPeerTopologyIfConnected();
-    void SendPeerLayoutIfConnected();
+    void SendPeerLayoutIfConnected(bool applyToSystem = false);
+    void SyncLocalOsLayoutChangeToUnified();
+    void ApplyUnifiedLayoutToLocalSystem(PeerProtocol::UnifiedWorkspaceLayout const& layout);
     void SyncSoftKvmContext();
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
     void HandlePeerControlMessage(PeerProtocol::PeerMessageType msgType, uint16_t streamId, std::vector<uint8_t> const& payload);
     void HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const& peer);
     void HandlePeerPairingFailed(std::string const& error);
+    void HandlePeerRemoteUnpaired();
     void ReconcilePeerDdcMatches();
     bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
     struct RelayPullBackCandidate
@@ -433,6 +445,7 @@ private:
     std::wstring m_peerRelayStatus;
     uint64_t m_ddcRelayReqSeq{ 0 };
     bool m_wasPeerControlConnected{ false };
+    uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };

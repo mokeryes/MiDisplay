@@ -114,10 +114,11 @@ namespace Config
         std::wstring const& edidHardwareId = {});
     bool UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& pref);
 
-    // Peer Link 双机协同持久化配置（本机 hostId / P-256 身份密钥 / 配对对端 / 物理毫米布局）
+    // Peer Link 双机协同持久化配置（本机 hostId / 已信主机 / 全局多屏物理毫米布局）
     PeerProtocol::PeerLinkConfig LoadPeerLinkConfig();
     bool SavePeerLinkConfig(PeerProtocol::PeerLinkConfig const& config);
     bool SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout);
+    bool SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& layout);
     std::string LocalComputerNameUtf8();
 
     // 剪贴板与跨机文件粘贴同步偏好（默认开启，默认目录 %USERPROFILE%\Downloads\MiDisplay）

@@ -660,4 +660,845 @@ namespace PeerLayout
         }
         return std::nullopt;
     }
+
+    // =========================================================================
+    // 4. Synergy v2: 网络时钟校准、UnifiedWorkspaceLayout LWW、OS 投影与多屏边缝
+    // =========================================================================
+
+    inline constexpr double kSeamTouchGapMaxMm = 15.0;
+    inline constexpr double kSeamMinOverlapMm = 20.0;
+    inline constexpr double kOsAdjacentGapPx = 8.0;
+
+    // Section 2.4: peerMinusLocalOffsetMs = t2 - (t1 + t3) / 2
+    inline int64_t EstimatePeerMinusLocalOffsetMs(
+        int64_t t1LocalSentMs,
+        int64_t t2PeerRecvMs,
+        int64_t t3LocalRecvMs) noexcept
+    {
+        double midLocal = (static_cast<double>(t1LocalSentMs) + static_cast<double>(t3LocalRecvMs)) * 0.5;
+        return static_cast<int64_t>(std::llround(static_cast<double>(t2PeerRecvMs) - midLocal));
+    }
+
+    inline int64_t ComputeCanonicalTimestampMs(
+        int64_t localEpochMs,
+        int64_t clockBiasMs,
+        int64_t currentLayoutUpdatedAtMs) noexcept
+    {
+        return std::max(localEpochMs + clockBiasMs, currentLayoutUpdatedAtMs + 1);
+    }
+
+    class CanonicalClock
+    {
+    public:
+        void RecordSample(int64_t t1LocalSentMs, int64_t t2PeerRecvMs, int64_t t3LocalRecvMs) noexcept
+        {
+            if (t1LocalSentMs <= 0 || t2PeerRecvMs <= 0 || t3LocalRecvMs < t1LocalSentMs)
+            {
+                return;
+            }
+            int64_t sample = EstimatePeerMinusLocalOffsetMs(t1LocalSentMs, t2PeerRecvMs, t3LocalRecvMs);
+            if (!m_hasSample)
+            {
+                m_peerMinusLocalOffsetMs = sample;
+                m_hasSample = true;
+            }
+            else
+            {
+                m_peerMinusLocalOffsetMs = static_cast<int64_t>(
+                    std::llround(0.5 * static_cast<double>(m_peerMinusLocalOffsetMs)
+                        + 0.5 * static_cast<double>(sample)));
+            }
+        }
+
+        int64_t PeerMinusLocalOffsetMs() const noexcept { return m_peerMinusLocalOffsetMs; }
+        bool HasSample() const noexcept { return m_hasSample; }
+
+        int64_t ClockBiasMs(
+            std::string_view localHostId,
+            std::string_view peerHostId,
+            bool connected) noexcept
+        {
+            if (connected && !localHostId.empty() && !peerHostId.empty() && localHostId != peerHostId)
+            {
+                if (localHostId < peerHostId)
+                {
+                    m_lastBiasMs = 0;
+                }
+                else
+                {
+                    m_lastBiasMs = m_hasSample ? m_peerMinusLocalOffsetMs : m_lastBiasMs;
+                }
+            }
+            return m_lastBiasMs;
+        }
+
+        int64_t CanonicalNowMs(
+            int64_t localEpochMs,
+            std::string_view localHostId,
+            std::string_view peerHostId,
+            bool connected,
+            int64_t currentLayoutUpdatedAtMs) noexcept
+        {
+            int64_t bias = ClockBiasMs(localHostId, peerHostId, connected);
+            return ComputeCanonicalTimestampMs(localEpochMs, bias, currentLayoutUpdatedAtMs);
+        }
+
+        void ResetSample() noexcept
+        {
+            m_hasSample = false;
+            m_peerMinusLocalOffsetMs = 0;
+        }
+
+    private:
+        bool m_hasSample{ false };
+        int64_t m_peerMinusLocalOffsetMs{ 0 };
+        int64_t m_lastBiasMs{ 0 };
+    };
+
+    // Section 3.2: 严格最新时间戳获胜 (Strict Latest-updatedAtMs-Wins)
+    inline bool IsRemoteUnifiedLayoutNewer(
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& local,
+        PeerProtocol::UnifiedWorkspaceLayout const& remote) noexcept
+    {
+        if (!local.has_value() || local->displays.empty())
+        {
+            return true;
+        }
+        if (remote.updatedAtMs != local->updatedAtMs)
+        {
+            return remote.updatedAtMs > local->updatedAtMs;
+        }
+        return remote.updatedByHostId >= local->updatedByHostId;
+    }
+
+    inline PeerProtocol::UnifiedWorkspaceLayout ResolveUnifiedLayoutConflict(
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& local,
+        PeerProtocol::UnifiedWorkspaceLayout const& remote)
+    {
+        return IsRemoteUnifiedLayoutNewer(local, remote) ? remote : *local;
+    }
+
+    namespace UnifiedDetail
+    {
+        inline bool SamePhysicalMonitor(
+            std::string_view pnpA,
+            uint32_t serialA,
+            std::string_view pnpB,
+            uint32_t serialB)
+        {
+            if (serialA == 0 || serialB == 0 || serialA != serialB) return false;
+            std::string na = NormalizePnpId(pnpA);
+            std::string nb = NormalizePnpId(pnpB);
+            return !na.empty() && na == nb;
+        }
+
+        inline PeerProtocol::UnifiedDisplayPlacement MakePlacementFromDescriptor(
+            PeerProtocol::PeerHostTopology const& topo,
+            PeerProtocol::PeerDisplayDescriptor const& d,
+            double xMm,
+            double yMm)
+        {
+            PeerProtocol::UnifiedDisplayPlacement p{};
+            p.hostId = topo.hostId;
+            p.hostOs = PeerProtocol::NormalizeOsTag(topo.os);
+            p.hostName = topo.hostName;
+            p.displayKey = d.displayKey;
+            p.pnpId = d.pnpId;
+            p.serialNumber = d.serialNumber;
+            p.name = d.name;
+            p.isBuiltin = d.isBuiltin;
+            p.isPrimary = d.isPrimary;
+            p.rotationDegrees = d.rotationDegrees;
+            double logicalW = d.boundsW > 0.0 ? d.boundsW : static_cast<double>(std::max(1, d.pixelWidth));
+            double logicalH = d.boundsH > 0.0 ? d.boundsH : static_cast<double>(std::max(1, d.pixelHeight));
+            p.logicalW = logicalW;
+            p.logicalH = logicalH;
+            p.widthMm = SafeMmExtent(d.orientedWidthMm, logicalW);
+            p.heightMm = SafeMmExtent(d.orientedHeightMm, logicalH);
+            p.xMm = xMm;
+            p.yMm = yMm;
+            return p;
+        }
+
+        inline bool RectsOverlapByMoreThan(
+            PeerProtocol::UnifiedDisplayPlacement const& a,
+            PeerProtocol::UnifiedDisplayPlacement const& b,
+            double marginMm) noexcept
+        {
+            double ox = std::min(a.RightMm(), b.RightMm()) - std::max(a.xMm, b.xMm);
+            double oy = std::min(a.BottomMm(), b.BottomMm()) - std::max(a.yMm, b.yMm);
+            return ox > marginMm && oy > marginMm;
+        }
+
+        inline void PushPeerOutOfLocalOverlap(
+            PeerProtocol::UnifiedDisplayPlacement& peerRect,
+            PeerProtocol::UnifiedDisplayPlacement const& localRect) noexcept
+        {
+            // 计算向四个方向推离 localRect 的最小平移距离
+            double pushRight = localRect.RightMm() - peerRect.xMm;
+            double pushLeft = (localRect.xMm - peerRect.widthMm) - peerRect.xMm;
+            double pushBottom = localRect.BottomMm() - peerRect.yMm;
+            double pushTop = (localRect.yMm - peerRect.heightMm) - peerRect.yMm;
+
+            double bestAbs = std::fabs(pushRight);
+            int dir = 0;
+            if (std::fabs(pushLeft) < bestAbs) { bestAbs = std::fabs(pushLeft); dir = 1; }
+            if (std::fabs(pushBottom) < bestAbs) { bestAbs = std::fabs(pushBottom); dir = 2; }
+            if (std::fabs(pushTop) < bestAbs) { bestAbs = std::fabs(pushTop); dir = 3; }
+
+            if (dir == 0) peerRect.xMm += pushRight;
+            else if (dir == 1) peerRect.xMm += pushLeft;
+            else if (dir == 2) peerRect.yMm += pushBottom;
+            else peerRect.yMm += pushTop;
+        }
+    } // namespace UnifiedDetail
+
+    // Section 3.3: 将单个主机的所有活跃屏幕通过边缝保真 BFS 转换为物理毫米 (mm) 坐标
+    inline std::vector<PeerProtocol::UnifiedDisplayPlacement> ConvertHostTopologyToMmPlacements(
+        PeerProtocol::PeerHostTopology const& topo,
+        double anchorPrimaryXMm = 0.0,
+        double anchorPrimaryYMm = 0.0)
+    {
+        std::vector<PeerProtocol::PeerDisplayDescriptor const*> active;
+        for (auto const& d : topo.displays)
+        {
+            if (d.isActive && !d.displayKey.empty())
+            {
+                active.push_back(&d);
+            }
+        }
+        if (active.empty()) return {};
+
+        // 选取主屏索引
+        size_t primaryIdx = 0;
+        bool foundPrimary = false;
+        for (size_t i = 0; i < active.size(); ++i)
+        {
+            if (active[i]->isPrimary)
+            {
+                primaryIdx = i;
+                foundPrimary = true;
+                break;
+            }
+        }
+        if (!foundPrimary)
+        {
+            for (size_t i = 0; i < active.size(); ++i)
+            {
+                if (std::fabs(active[i]->boundsX) < 1.0 && std::fabs(active[i]->boundsY) < 1.0)
+                {
+                    primaryIdx = i;
+                    break;
+                }
+            }
+        }
+
+        std::vector<bool> placedFlag(active.size(), false);
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> placed;
+        std::vector<PeerProtocol::PeerDisplayDescriptor const*> placedDesc;
+        placed.reserve(active.size());
+        placedDesc.reserve(active.size());
+
+        placedFlag[primaryIdx] = true;
+        placed.push_back(UnifiedDetail::MakePlacementFromDescriptor(
+            topo, *active[primaryIdx], anchorPrimaryXMm, anchorPrimaryYMm));
+        placedDesc.push_back(active[primaryIdx]);
+
+        // BFS 优先按 OS bounds 相邻边 (gap <= 8 px/pt) 展开
+        bool progress = true;
+        while (progress && placed.size() < active.size())
+        {
+            progress = false;
+            for (size_t i = 0; i < active.size(); ++i)
+            {
+                if (placedFlag[i]) continue;
+                auto const& D = *active[i];
+                double dW = D.boundsW > 0.0 ? D.boundsW : static_cast<double>(std::max(1, D.pixelWidth));
+                double dH = D.boundsH > 0.0 ? D.boundsH : static_cast<double>(std::max(1, D.pixelHeight));
+                double dWidthMm = SafeMmExtent(D.orientedWidthMm, dW);
+                double dHeightMm = SafeMmExtent(D.orientedHeightMm, dH);
+
+                for (size_t pi = 0; pi < placed.size(); ++pi)
+                {
+                    auto const& A = *placedDesc[pi];
+                    auto const& Ap = placed[pi];
+                    double aW = std::max(1.0, A.boundsW > 0.0 ? A.boundsW : static_cast<double>(std::max(1, A.pixelWidth)));
+                    double aH = std::max(1.0, A.boundsH > 0.0 ? A.boundsH : static_cast<double>(std::max(1, A.pixelHeight)));
+
+                    double vOverlap = std::min(A.boundsY + aH, D.boundsY + dH) - std::max(A.boundsY, D.boundsY);
+                    double hOverlap = std::min(A.boundsX + aW, D.boundsX + dW) - std::max(A.boundsX, D.boundsX);
+
+                    bool matched = false;
+                    double xMm = 0.0;
+                    double yMm = 0.0;
+
+                    if (std::fabs(D.boundsX - (A.boundsX + aW)) <= kOsAdjacentGapPx && vOverlap > -kOsAdjacentGapPx)
+                    {
+                        // Right of A
+                        xMm = Ap.xMm + Ap.widthMm;
+                        yMm = Ap.yMm + ((D.boundsY - A.boundsY) / aH) * Ap.heightMm;
+                        matched = true;
+                    }
+                    else if (std::fabs((D.boundsX + dW) - A.boundsX) <= kOsAdjacentGapPx && vOverlap > -kOsAdjacentGapPx)
+                    {
+                        // Left of A
+                        xMm = Ap.xMm - dWidthMm;
+                        yMm = Ap.yMm + ((D.boundsY - A.boundsY) / aH) * Ap.heightMm;
+                        matched = true;
+                    }
+                    else if (std::fabs(D.boundsY - (A.boundsY + aH)) <= kOsAdjacentGapPx && hOverlap > -kOsAdjacentGapPx)
+                    {
+                        // Bottom of A
+                        yMm = Ap.yMm + Ap.heightMm;
+                        xMm = Ap.xMm + ((D.boundsX - A.boundsX) / aW) * Ap.widthMm;
+                        matched = true;
+                    }
+                    else if (std::fabs((D.boundsY + dH) - A.boundsY) <= kOsAdjacentGapPx && hOverlap > -kOsAdjacentGapPx)
+                    {
+                        // Top of A
+                        yMm = Ap.yMm - dHeightMm;
+                        xMm = Ap.xMm + ((D.boundsX - A.boundsX) / aW) * Ap.widthMm;
+                        matched = true;
+                    }
+
+                    if (matched)
+                    {
+                        placedFlag[i] = true;
+                        placed.push_back(UnifiedDetail::MakePlacementFromDescriptor(topo, D, xMm, yMm));
+                        placedDesc.push_back(&D);
+                        progress = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 回退：非紧贴孤立屏按主屏 mm/px 比例换算偏移
+        auto const& Pdesc = *placedDesc[0];
+        auto const& P = placed[0];
+        double pW = std::max(1.0, Pdesc.boundsW > 0.0 ? Pdesc.boundsW : static_cast<double>(std::max(1, Pdesc.pixelWidth)));
+        double mmPerUnit = P.widthMm / pW;
+        for (size_t i = 0; i < active.size(); ++i)
+        {
+            if (placedFlag[i]) continue;
+            auto const& D = *active[i];
+            double xMm = P.xMm + (D.boundsX - Pdesc.boundsX) * mmPerUnit;
+            double yMm = P.yMm + (D.boundsY - Pdesc.boundsY) * mmPerUnit;
+            placed.push_back(UnifiedDetail::MakePlacementFromDescriptor(topo, D, xMm, yMm));
+        }
+
+        return placed;
+    }
+
+    // Section 3.2 & 3.3: 合成或合并多主机 UnifiedWorkspaceLayout
+    // - refreshLocalPositionsFromOs == true: 本地 OS 显示设置变更，用 BFS 重新生成本地屏幕坐标，保留对端屏幕并在重叠时推离
+    // - refreshLocalPositionsFromOs == false: 连接/重连时保留已有坐标，仅补全缺失主机/屏幕并按活跃占用去重共享外接屏
+    inline PeerProtocol::UnifiedWorkspaceLayout SynthesizeOrMergeUnifiedLayout(
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& existing,
+        PeerProtocol::PeerHostTopology const& localTopo,
+        std::optional<PeerProtocol::PeerHostTopology> const& peerTopo,
+        int64_t canonicalNowMs,
+        bool refreshLocalPositionsFromOs)
+    {
+        PeerProtocol::UnifiedWorkspaceLayout out{};
+        out.v = PeerProtocol::kProtocolVersion;
+        out.updatedAtMs = canonicalNowMs;
+        out.updatedByHostId = localTopo.hostId;
+        out.applyToSystem = false;
+
+        auto findExisting = [&](std::string const& hostId, std::string const& displayKey)
+            -> PeerProtocol::UnifiedDisplayPlacement const* {
+            if (!existing) return nullptr;
+            for (auto const& d : existing->displays)
+            {
+                if (d.hostId == hostId && d.displayKey == displayKey)
+                {
+                    return &d;
+                }
+            }
+            return nullptr;
+        };
+
+        // 1. 构造本地活跃屏幕集合
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> localPlacements;
+        double anchorX = 0.0;
+        double anchorY = 0.0;
+        if (existing)
+        {
+            for (auto const& d : localTopo.displays)
+            {
+                if (!d.isActive) continue;
+                if (d.isPrimary)
+                {
+                    if (auto const* prev = findExisting(localTopo.hostId, d.displayKey))
+                    {
+                        anchorX = prev->xMm;
+                        anchorY = prev->yMm;
+                    }
+                    break;
+                }
+            }
+        }
+
+        auto osLocalPlacements = ConvertHostTopologyToMmPlacements(localTopo, anchorX, anchorY);
+        if (refreshLocalPositionsFromOs || !existing || existing->displays.empty())
+        {
+            localPlacements = std::move(osLocalPlacements);
+        }
+        else
+        {
+            bool anyLocalExisted = false;
+            for (auto const& p : osLocalPlacements)
+            {
+                if (findExisting(p.hostId, p.displayKey))
+                {
+                    anyLocalExisted = true;
+                    break;
+                }
+            }
+            if (!anyLocalExisted)
+            {
+                localPlacements = std::move(osLocalPlacements);
+            }
+            else
+            {
+                // 保留已有本地屏幕位置；若有新插拔的本地屏则放到当前 OS 相对位置
+                for (auto p : osLocalPlacements)
+                {
+                    if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                    {
+                        p.xMm = prev->xMm;
+                        p.yMm = prev->yMm;
+                    }
+                    localPlacements.push_back(std::move(p));
+                }
+            }
+        }
+
+        // 2. 构造对端活跃屏幕集合（含双输入共享显示器去重）
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> peerPlacements;
+        auto isDuplicateOfLocal = [&](PeerProtocol::UnifiedDisplayPlacement const& cand) {
+            for (auto const& lp : localPlacements)
+            {
+                if (UnifiedDetail::SamePhysicalMonitor(lp.pnpId, lp.serialNumber, cand.pnpId, cand.serialNumber))
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (peerTopo.has_value())
+        {
+            auto osPeerPlacements = ConvertHostTopologyToMmPlacements(*peerTopo, 0.0, 0.0);
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> preservedPeer;
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> missingPeer;
+
+            for (auto p : osPeerPlacements)
+            {
+                if (isDuplicateOfLocal(p)) continue;
+                if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                {
+                    p.xMm = prev->xMm;
+                    p.yMm = prev->yMm;
+                    preservedPeer.push_back(std::move(p));
+                }
+                else
+                {
+                    missingPeer.push_back(std::move(p));
+                }
+            }
+
+            peerPlacements = std::move(preservedPeer);
+
+            if (!missingPeer.empty())
+            {
+                // 将缺失的对端集群紧贴现有包围盒右侧并按物理毫米垂直居中
+                double existRight = 0.0;
+                double existMinY = 0.0;
+                double existMaxY = 0.0;
+                bool hasExist = false;
+                auto includeBox = [&](PeerProtocol::UnifiedDisplayPlacement const& r) {
+                    if (!hasExist)
+                    {
+                        existRight = r.RightMm();
+                        existMinY = r.yMm;
+                        existMaxY = r.BottomMm();
+                        hasExist = true;
+                    }
+                    else
+                    {
+                        existRight = std::max(existRight, r.RightMm());
+                        existMinY = std::min(existMinY, r.yMm);
+                        existMaxY = std::max(existMaxY, r.BottomMm());
+                    }
+                };
+                for (auto const& r : localPlacements) includeBox(r);
+                for (auto const& r : peerPlacements) includeBox(r);
+
+                double missMinX = missingPeer.front().xMm;
+                double missMinY = missingPeer.front().yMm;
+                double missMaxY = missingPeer.front().BottomMm();
+                for (auto const& r : missingPeer)
+                {
+                    missMinX = std::min(missMinX, r.xMm);
+                    missMinY = std::min(missMinY, r.yMm);
+                    missMaxY = std::max(missMaxY, r.BottomMm());
+                }
+
+                double shiftX = hasExist ? (existRight - missMinX) : 0.0;
+                double shiftY = hasExist
+                    ? (((existMinY + existMaxY) * 0.5) - ((missMinY + missMaxY) * 0.5))
+                    : 0.0;
+
+                for (auto& r : missingPeer)
+                {
+                    r.xMm += shiftX;
+                    r.yMm += shiftY;
+                    peerPlacements.push_back(std::move(r));
+                }
+            }
+        }
+        else if (existing)
+        {
+            // 对端当前离线：保留已有对端屏幕记录（过滤与当前本地活跃屏同 PnP+Serial 的共享屏）
+            for (auto const& d : existing->displays)
+            {
+                if (d.hostId == localTopo.hostId) continue;
+                if (isDuplicateOfLocal(d)) continue;
+                peerPlacements.push_back(d);
+            }
+        }
+
+        // 3. 若因本地 OS 显示设置变化导致对端屏幕与本地屏幕重叠 (> 1 mm)，向外推离对端屏幕
+        if (refreshLocalPositionsFromOs)
+        {
+            for (auto& pr : peerPlacements)
+            {
+                for (int iter = 0; iter < 16; ++iter)
+                {
+                    bool overlapped = false;
+                    for (auto const& lr : localPlacements)
+                    {
+                        if (UnifiedDetail::RectsOverlapByMoreThan(pr, lr, 1.0))
+                        {
+                            UnifiedDetail::PushPeerOutOfLocalOverlap(pr, lr);
+                            overlapped = true;
+                            break;
+                        }
+                    }
+                    if (!overlapped) break;
+                }
+            }
+        }
+
+        out.displays.reserve(localPlacements.size() + peerPlacements.size());
+        for (auto& p : localPlacements) out.displays.push_back(std::move(p));
+        for (auto& p : peerPlacements) out.displays.push_back(std::move(p));
+        return out;
+    }
+
+    // Section 3.4: Per-OS Filtered Gap-Closing Contiguous Projection
+    struct OsDisplayTarget
+    {
+        std::string displayKey;
+        std::string pnpId;
+        uint32_t serialNumber{ 0 };
+        int osW{ 0 };
+        int osH{ 0 };
+        bool isPrimary{ false };
+    };
+
+    struct ProjectedOsOrigin
+    {
+        std::string displayKey;
+        int osX{ 0 };
+        int osY{ 0 };
+        int osW{ 0 };
+        int osH{ 0 };
+
+        bool operator==(ProjectedOsOrigin const&) const = default;
+    };
+
+    inline std::vector<ProjectedOsOrigin> ProjectHostDisplaysToOsOrigins(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        std::string_view localHostId,
+        std::vector<OsDisplayTarget> const& activeLocalDisplays)
+    {
+        struct MatchedNode
+        {
+            OsDisplayTarget target;
+            PeerProtocol::UnifiedDisplayPlacement mm;
+            int osX{ 0 };
+            int osY{ 0 };
+        };
+
+        // Step 1: 严格过滤仅保留 hostId == localHostId 且匹配本机活跃显示器的条目（彻底忽略对端 OS 屏幕）
+        std::vector<MatchedNode> matched;
+        std::vector<bool> usedLayout(layout.displays.size(), false);
+
+        for (auto const& local : activeLocalDisplays)
+        {
+            if (local.displayKey.empty() || local.osW <= 0 || local.osH <= 0) continue;
+            std::optional<size_t> foundIdx;
+            // 优先 displayKey 精确匹配
+            for (size_t i = 0; i < layout.displays.size(); ++i)
+            {
+                if (usedLayout[i]) continue;
+                auto const& e = layout.displays[i];
+                if (e.hostId != localHostId) continue;
+                if (e.displayKey == local.displayKey)
+                {
+                    foundIdx = i;
+                    break;
+                }
+            }
+            // 回退 pnpId + 非零 serialNumber 匹配
+            if (!foundIdx && !local.pnpId.empty() && local.serialNumber != 0)
+            {
+                for (size_t i = 0; i < layout.displays.size(); ++i)
+                {
+                    if (usedLayout[i]) continue;
+                    auto const& e = layout.displays[i];
+                    if (e.hostId != localHostId) continue;
+                    if (UnifiedDetail::SamePhysicalMonitor(local.pnpId, local.serialNumber, e.pnpId, e.serialNumber))
+                    {
+                        foundIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (foundIdx)
+            {
+                usedLayout[*foundIdx] = true;
+                matched.push_back(MatchedNode{ local, layout.displays[*foundIdx], 0, 0 });
+            }
+        }
+
+        // Step 2: <= 1 块本机屏无需重排
+        if (matched.empty()) return {};
+        if (matched.size() == 1)
+        {
+            return { ProjectedOsOrigin{ matched[0].target.displayKey, 0, 0, matched[0].target.osW, matched[0].target.osH } };
+        }
+
+        // Step 3: 多屏闭隙连续投影（自动消除夹在中间的跨系统屏幕缝隙）
+        size_t primaryIdx = 0;
+        for (size_t i = 0; i < matched.size(); ++i)
+        {
+            if (matched[i].target.isPrimary || matched[i].mm.isPrimary)
+            {
+                primaryIdx = i;
+                break;
+            }
+        }
+
+        std::vector<MatchedNode> placed;
+        std::vector<MatchedNode> remaining;
+        placed.reserve(matched.size());
+        remaining.reserve(matched.size() - 1);
+
+        matched[primaryIdx].osX = 0;
+        matched[primaryIdx].osY = 0;
+        placed.push_back(matched[primaryIdx]);
+        for (size_t i = 0; i < matched.size(); ++i)
+        {
+            if (i != primaryIdx) remaining.push_back(matched[i]);
+        }
+
+        auto rectDistanceMm = [](
+            PeerProtocol::UnifiedDisplayPlacement const& a,
+            PeerProtocol::UnifiedDisplayPlacement const& b) noexcept -> std::pair<double, double> {
+            double gx = std::max({ 0.0, b.xMm - a.RightMm(), a.xMm - b.RightMm() });
+            double gy = std::max({ 0.0, b.yMm - a.BottomMm(), a.yMm - b.BottomMm() });
+            double rectDist = std::hypot(gx, gy);
+            double centerDist = std::hypot(b.MidXMm() - a.MidXMm(), b.MidYMm() - a.MidYMm());
+            return { rectDist, centerDist };
+        };
+
+        auto intersectsAny = [&](int x, int y, int w, int h) -> MatchedNode const* {
+            for (auto const& b : placed)
+            {
+                if (x < b.osX + b.target.osW && x + w > b.osX
+                    && y < b.osY + b.target.osH && y + h > b.osY)
+                {
+                    return &b;
+                }
+            }
+            return nullptr;
+        };
+
+        while (!remaining.empty())
+        {
+            size_t bestRem = 0;
+            size_t bestPl = 0;
+            auto bestPair = rectDistanceMm(placed[0].mm, remaining[0].mm);
+            for (size_t ri = 0; ri < remaining.size(); ++ri)
+            {
+                for (size_t pi = 0; pi < placed.size(); ++pi)
+                {
+                    auto d = rectDistanceMm(placed[pi].mm, remaining[ri].mm);
+                    if (d.first + 1e-6 < bestPair.first
+                        || (std::fabs(d.first - bestPair.first) <= 1e-6 && d.second < bestPair.second))
+                    {
+                        bestPair = d;
+                        bestRem = ri;
+                        bestPl = pi;
+                    }
+                }
+            }
+
+            MatchedNode D = remaining[bestRem];
+            MatchedNode const& A = placed[bestPl];
+
+            double dxNorm = (D.mm.MidXMm() - A.mm.MidXMm()) / std::max(1.0, (A.mm.widthMm + D.mm.widthMm) * 0.5);
+            double dyNorm = (D.mm.MidYMm() - A.mm.MidYMm()) / std::max(1.0, (A.mm.heightMm + D.mm.heightMm) * 0.5);
+
+            AdjacencyEdge dir = AdjacencyEdge::Right;
+            int osX = 0;
+            int osY = 0;
+
+            if (std::fabs(dxNorm) >= std::fabs(dyNorm))
+            {
+                if (dxNorm >= 0.0)
+                {
+                    dir = AdjacencyEdge::Right;
+                    osX = A.osX + A.target.osW;
+                }
+                else
+                {
+                    dir = AdjacencyEdge::Left;
+                    osX = A.osX - D.target.osW;
+                }
+                int rawY = static_cast<int>(std::lround(
+                    static_cast<double>(A.osY)
+                    + ((D.mm.yMm - A.mm.yMm) / std::max(A.mm.heightMm, 1.0)) * static_cast<double>(A.target.osH)));
+                int minOverlapY = std::min(64, std::min(A.target.osH, D.target.osH) / 2);
+                int loY = A.osY - D.target.osH + minOverlapY;
+                int hiY = A.osY + A.target.osH - minOverlapY;
+                osY = (loY <= hiY) ? std::clamp(rawY, loY, hiY) : rawY;
+            }
+            else
+            {
+                if (dyNorm >= 0.0)
+                {
+                    dir = AdjacencyEdge::Bottom;
+                    osY = A.osY + A.target.osH;
+                }
+                else
+                {
+                    dir = AdjacencyEdge::Top;
+                    osY = A.osY - D.target.osH;
+                }
+                int rawX = static_cast<int>(std::lround(
+                    static_cast<double>(A.osX)
+                    + ((D.mm.xMm - A.mm.xMm) / std::max(A.mm.widthMm, 1.0)) * static_cast<double>(A.target.osW)));
+                int minOverlapX = std::min(64, std::min(A.target.osW, D.target.osW) / 2);
+                int loX = A.osX - D.target.osW + minOverlapX;
+                int hiX = A.osX + A.target.osW - minOverlapX;
+                osX = (loX <= hiX) ? std::clamp(rawX, loX, hiX) : rawX;
+            }
+
+            // Collision Push: 若与已放置同系统屏严格相交，沿主方向推至其外缘
+            for (size_t guard = 0; guard < placed.size() * 2 + 4; ++guard)
+            {
+                MatchedNode const* hit = intersectsAny(osX, osY, D.target.osW, D.target.osH);
+                if (!hit) break;
+                switch (dir)
+                {
+                case AdjacencyEdge::Right:  osX = hit->osX + hit->target.osW; break;
+                case AdjacencyEdge::Left:   osX = hit->osX - D.target.osW; break;
+                case AdjacencyEdge::Bottom: osY = hit->osY + hit->target.osH; break;
+                case AdjacencyEdge::Top:    osY = hit->osY - D.target.osH; break;
+                }
+            }
+
+            D.osX = osX;
+            D.osY = osY;
+            placed.push_back(std::move(D));
+            remaining.erase(remaining.begin() + static_cast<ptrdiff_t>(bestRem));
+        }
+
+        std::vector<ProjectedOsOrigin> result;
+        result.reserve(placed.size());
+        for (auto const& n : placed)
+        {
+            result.push_back(ProjectedOsOrigin{ n.target.displayKey, n.osX, n.osY, n.target.osW, n.target.osH });
+        }
+        return result;
+    }
+
+    // Section 3.5: 解析 UnifiedWorkspaceLayout 中全部跨主机相切边缝（gap <= 15mm, overlap >= 20mm）
+    struct UnifiedCrossHostSeam
+    {
+        std::string localDisplayKey;
+        std::string peerDisplayKey;
+        AdjacencyEdge localExitEdge{ AdjacencyEdge::Right };
+        double offsetMm{ 0.0 };
+        double overlapMm{ 0.0 };
+        double gapMm{ 0.0 };
+        PeerProtocol::UnifiedDisplayPlacement localPlacement{};
+        PeerProtocol::UnifiedDisplayPlacement peerPlacement{};
+    };
+
+    inline std::vector<UnifiedCrossHostSeam> ResolveUnifiedCrossHostSeams(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        std::string_view localHostId)
+    {
+        std::vector<UnifiedCrossHostSeam> seams;
+        if (localHostId.empty() || layout.displays.size() < 2) return seams;
+
+        for (auto const& L : layout.displays)
+        {
+            if (L.hostId != localHostId) continue;
+            for (auto const& R : layout.displays)
+            {
+                if (R.hostId == localHostId || R.hostId.empty()) continue;
+
+                double vOverlap = std::min(L.BottomMm(), R.BottomMm()) - std::max(L.yMm, R.yMm);
+                double hOverlap = std::min(L.RightMm(), R.RightMm()) - std::max(L.xMm, R.xMm);
+
+                // Right edge of L touching Left edge of R
+                double gapRight = std::fabs(R.xMm - L.RightMm());
+                if (gapRight <= kSeamTouchGapMaxMm && vOverlap >= kSeamMinOverlapMm)
+                {
+                    seams.push_back(UnifiedCrossHostSeam{
+                        L.displayKey, R.displayKey, AdjacencyEdge::Right,
+                        R.yMm - L.yMm, vOverlap, gapRight, L, R
+                    });
+                }
+
+                // Left edge of L touching Right edge of R
+                double gapLeft = std::fabs(R.RightMm() - L.xMm);
+                if (gapLeft <= kSeamTouchGapMaxMm && vOverlap >= kSeamMinOverlapMm)
+                {
+                    seams.push_back(UnifiedCrossHostSeam{
+                        L.displayKey, R.displayKey, AdjacencyEdge::Left,
+                        R.yMm - L.yMm, vOverlap, gapLeft, L, R
+                    });
+                }
+
+                // Bottom edge of L touching Top edge of R
+                double gapBottom = std::fabs(R.yMm - L.BottomMm());
+                if (gapBottom <= kSeamTouchGapMaxMm && hOverlap >= kSeamMinOverlapMm)
+                {
+                    seams.push_back(UnifiedCrossHostSeam{
+                        L.displayKey, R.displayKey, AdjacencyEdge::Bottom,
+                        R.xMm - L.xMm, hOverlap, gapBottom, L, R
+                    });
+                }
+
+                // Top edge of L touching Bottom edge of R
+                double gapTop = std::fabs(R.BottomMm() - L.yMm);
+                if (gapTop <= kSeamTouchGapMaxMm && hOverlap >= kSeamMinOverlapMm)
+                {
+                    seams.push_back(UnifiedCrossHostSeam{
+                        L.displayKey, R.displayKey, AdjacencyEdge::Top,
+                        R.xMm - L.xMm, hOverlap, gapTop, L, R
+                    });
+                }
+            }
+        }
+        return seams;
+    }
 } // namespace PeerLayout
