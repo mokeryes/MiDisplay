@@ -443,6 +443,7 @@ final class PeerConnectionEngine {
     var onStatusChanged: ((PeerLinkStatus) -> Void)?
     var onPaired: ((TrustedPeerRecord) -> Void)?
     var onControlDisconnected: ((String, String?) -> Void)? // (remoteIp, reason)
+    var onBulkDisconnected: ((String, String?) -> Void)? // (remoteIp, reason)
 
     init(
         identityStore: PeerIdentityStore,
@@ -644,6 +645,20 @@ final class PeerConnectionEngine {
         stateLock.unlock()
         guard let session else { return false }
         return session.send(msgType: msgType, flags: flags, streamId: streamId, payload: payload)
+    }
+
+    @discardableResult
+    func sendBulkJSON<T: Encodable>(
+        msgType: PeerMessageType,
+        flags: UInt8 = 0,
+        streamId: UInt16 = 0,
+        value: T
+    ) -> Bool {
+        stateLock.lock()
+        let session = bulkSession
+        stateLock.unlock()
+        guard let session else { return false }
+        return session.sendJSON(msgType: msgType, flags: flags, streamId: streamId, value: value)
     }
 
     // MARK: - 主动拨号握手（Pair / Resume）
@@ -968,6 +983,7 @@ final class PeerConnectionEngine {
 
     private func handleSessionDisconnected(session: PeerChannelSession, reason: String?) {
         var wasActiveControl = false
+        var wasActiveBulk = false
         var bulkToClose: PeerChannelSession?
 
         stateLock.lock()
@@ -982,6 +998,7 @@ final class PeerConnectionEngine {
         case .bulk:
             if bulkSession === session {
                 bulkSession = nil
+                wasActiveBulk = true
             }
         }
         stateLock.unlock()
@@ -992,6 +1009,9 @@ final class PeerConnectionEngine {
 
         if wasActiveControl {
             onControlDisconnected?(session.remoteIP, reason)
+        }
+        if wasActiveBulk || bulkToClose != nil {
+            onBulkDisconnected?(session.remoteIP, reason)
         }
     }
 

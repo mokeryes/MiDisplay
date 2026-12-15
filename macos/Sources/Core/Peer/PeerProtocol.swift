@@ -38,18 +38,18 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case ddcRelayRequest = 0x12
     case ddcRelayAck = 0x13
 
-    // Phase 3: Clipboard & File Streaming (reserved)
-    case clipboardOffer = 0x20
-    case clipboardRequest = 0x21
-    case clipboardChunk = 0x22
-    case clipboardEnd = 0x23
-    case fileOffer = 0x24
-    case fileAccept = 0x25
-    case fileReject = 0x26
-    case fileChunk = 0x27
-    case fileEnd = 0x28
-    case fileAck = 0x29
-    case fileCancel = 0x2A
+    // Phase 3: Unified Clipboard & Index-Based File/Folder Streaming (0x20..0x2A)
+    case clipboardText = 0x20
+    case clipboardBlobStart = 0x21
+    case clipboardBlobChunk = 0x22
+    case clipboardBlobEnd = 0x23
+    case remoteFileIndex = 0x24
+    case filePullRequest = 0x25
+    case fileStreamManifest = 0x26
+    case fileTreeEntry = 0x27
+    case fileChunkData = 0x28
+    case fileStreamEnd = 0x29
+    case fileTransferControl = 0x2A
 
     // Phase 4: Soft KVM Input & Focus (reserved)
     case kvmEnter = 0x30

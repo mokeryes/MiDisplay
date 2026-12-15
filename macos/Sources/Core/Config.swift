@@ -486,6 +486,8 @@ enum Config {
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
     static let offHostAutoDisconnectEnabledKey = "MiDisplay.offHostAutoDisconnect.enabled"
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
+    static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
+    static let defaultPasteDirectoryKey = "MiDisplay.synergy.defaultPasteDirectory"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -784,6 +786,55 @@ enum Config {
     static var debugLoggingEnabled: Bool {
         get { debugLoggingEnabled() }
         set { setDebugLoggingEnabled(newValue) }
+    }
+
+    static func clipboardSyncEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: clipboardSyncEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: clipboardSyncEnabledKey)
+    }
+
+    static func setClipboardSyncEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: clipboardSyncEnabledKey)
+    }
+
+    /// 双机协同：剪贴板与跨机文件粘贴同步开关（已配对时默认开启）
+    static var clipboardSyncEnabled: Bool {
+        get { clipboardSyncEnabled() }
+        set { setClipboardSyncEnabled(newValue) }
+    }
+
+    static var fallbackDefaultPasteDirectoryURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads", isDirectory: true)
+            .appendingPathComponent("MiDisplay", isDirectory: true)
+    }
+
+    static func defaultPasteDirectoryPath(in defaults: UserDefaults = .standard) -> String {
+        if let saved = defaults.string(forKey: defaultPasteDirectoryKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return (saved as NSString).expandingTildeInPath
+        }
+        return fallbackDefaultPasteDirectoryURL.path
+    }
+
+    static func setDefaultPasteDirectoryPath(_ path: String, in defaults: UserDefaults = .standard) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: defaultPasteDirectoryKey)
+        } else {
+            defaults.set((trimmed as NSString).expandingTildeInPath, forKey: defaultPasteDirectoryKey)
+        }
+    }
+
+    static var defaultPasteDirectoryPath: String {
+        get { defaultPasteDirectoryPath() }
+        set { setDefaultPasteDirectoryPath(newValue) }
+    }
+
+    static var defaultPasteDirectoryURL: URL {
+        URL(fileURLWithPath: defaultPasteDirectoryPath, isDirectory: true)
     }
 
     /// 允许输入裸 IP，自动补 :5555

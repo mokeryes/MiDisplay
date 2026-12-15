@@ -236,12 +236,12 @@ func runPeerTests() {
 
         let bulkRecvSem = DispatchSemaphore(value: 0)
         var receivedBulkPayload = Data()
-        engineB.registerBulkHandler(for: .fileChunk) { _, payload in
+        engineB.registerBulkHandler(for: .fileChunkData) { _, payload in
             receivedBulkPayload = payload
             bulkRecvSem.signal()
         }
         let sampleChunk = Data(repeating: 0x5A, count: 65_536)
-        try peerExpect(engineA.sendBulk(msgType: .fileChunk, streamId: 7, payload: sampleChunk), "sendBulk should succeed")
+        try peerExpect(engineA.sendBulk(msgType: .fileChunkData, streamId: 7, payload: sampleChunk), "sendBulk should succeed")
         try peerExpect(bulkRecvSem.wait(timeout: .now() + 2.0) == .success, "server should receive 64KB bulk frame")
         try peerExpectEqual(receivedBulkPayload, sampleChunk)
 
@@ -295,9 +295,9 @@ func runPeerTests() {
         )
         let sender = PeerFrameCipher(role: .client, keys: keys)
         let receiver = PeerFrameCipher(role: .server, keys: keys)
-        let f1 = try sender.seal(msgType: .fileOffer, streamId: 1, payload: Data("meta".utf8))
-        let f2 = try sender.seal(msgType: .fileChunk, streamId: 1, payload: Data(repeating: 0xCD, count: 4096))
-        let f3 = try sender.seal(msgType: .fileEnd, streamId: 1, payload: Data())
+        let f1 = try sender.seal(msgType: .remoteFileIndex, streamId: 1, payload: Data("meta".utf8))
+        let f2 = try sender.seal(msgType: .fileChunkData, streamId: 1, payload: Data(repeating: 0xCD, count: 4096))
+        let f3 = try sender.seal(msgType: .fileStreamEnd, streamId: 1, payload: Data())
         let stream = f1 + f2 + f3
 
         var frameDecoder = PeerEncryptedFrameStreamDecoder()
@@ -313,11 +313,11 @@ func runPeerTests() {
             }
         }
         try peerExpectEqual(recovered.count, 3)
-        try peerExpectEqual(recovered[0].0, .fileOffer)
+        try peerExpectEqual(recovered[0].0, .remoteFileIndex)
         try peerExpectEqual(recovered[0].1, Data("meta".utf8))
-        try peerExpectEqual(recovered[1].0, .fileChunk)
+        try peerExpectEqual(recovered[1].0, .fileChunkData)
         try peerExpectEqual(recovered[1].1.count, 4096)
-        try peerExpectEqual(recovered[2].0, .fileEnd)
+        try peerExpectEqual(recovered[2].0, .fileStreamEnd)
         try peerExpectEqual(recovered[2].1.count, 0)
 
         // MDP1 UDP 编解码
