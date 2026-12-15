@@ -31,6 +31,8 @@ fi
 
 # 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
 ARCHS=(${=ARCHS:-arm64 x86_64})
+CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
+APP_SOURCES=("${(@f)$(find macos/Sources/App -name '*.swift' | sort)}")
 SLICE_DIR="$(mktemp -d build/slices.XXXXXX)"
 trap 'rm -rf "$SLICE_DIR"' EXIT
 SLICES=()
@@ -38,8 +40,8 @@ for arch in "${ARCHS[@]}"; do
   swiftc -O -swift-version 5 -parse-as-library \
     "${SDK_ARGS[@]}" \
     -target "${arch}-apple-macos13.0" \
-    macos/Sources/Core/*.swift \
-    macos/Sources/App/*.swift \
+    "${CORE_SOURCES[@]}" \
+    "${APP_SOURCES[@]}" \
     -o "$SLICE_DIR/MiDisplay-$arch"
   SLICES+=("$SLICE_DIR/MiDisplay-$arch")
 done

@@ -6,10 +6,11 @@ cd "$(dirname "$0")"
 mkdir -p build
 ARCH="${TEST_ARCH:-$(uname -m)}"
 TEST_BIN="build/MiDisplayTests"
+CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 
 swiftc -Onone -swift-version 5 \
   -target "${ARCH}-apple-macos13.0" \
-  macos/Sources/Core/*.swift \
+  "${CORE_SOURCES[@]}" \
   macos/Tests/*.swift \
   -o "$TEST_BIN"
 
@@ -23,7 +24,7 @@ BUNDLED_ADB_TEST_BIN="build/BundledAdbTests"
 
 swiftc -Onone -swift-version 5 \
   -target "${ARCH}-apple-macos13.0" \
-  macos/Sources/Core/*.swift \
+  "${CORE_SOURCES[@]}" \
   macos/Tests/BundledAdbTests.swift \
   "$RUNNER_DIR/main.swift" \
   -o "$BUNDLED_ADB_TEST_BIN"

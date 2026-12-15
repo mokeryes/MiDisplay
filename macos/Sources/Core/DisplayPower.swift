@@ -78,6 +78,7 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let isAirPlay: Bool
     let vendorId: UInt32
     let modelId: UInt32
+    let serialNumber: UInt32
     /// 规范化（大写）的 CoreGraphics 显示器 UUID，跨插拔 / 重启稳定
     let displayUUID: String?
     /// 视频链路族（HDMI / DP），无法判定时为 nil
@@ -101,6 +102,7 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         isAirPlay: Bool = false,
         vendorId: UInt32 = 0,
         modelId: UInt32 = 0,
+        serialNumber: UInt32 = 0,
         displayUUID: String? = nil,
         transportFamily: DisplayTransportFamily? = nil,
         isConfirmedDpDownstream: Bool = false
@@ -124,10 +126,24 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.isAirPlay = isAirPlay
         self.vendorId = vendorId
         self.modelId = modelId
+        self.serialNumber = serialNumber
         let trimmedUUID = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
         self.transportFamily = transportFamily
         self.isConfirmedDpDownstream = isConfirmedDpDownstream
+    }
+
+    /// 规范化 EDID 跨端显示器标识键（`vendorId:productId:serial`，供 DDC 端口锚定与 Phase 2 Peer Link 中继共享）
+    var edidDisplayKey: String {
+        String(format: "%04X:%04X:%08X", vendorId & 0xFFFF, modelId & 0xFFFF, serialNumber)
+    }
+
+    /// 持久化设置稳定键：优先 CoreGraphics UUID，缺失时回退 EDID 键
+    var stableSettingsKey: String {
+        if let displayUUID, !displayUUID.isEmpty {
+            return displayUUID
+        }
+        return edidDisplayKey
     }
 
     /// 是否为真实物理显示器（内置屏始终视为物理屏；外接屏需排除虚拟占位屏与 AirPlay/Sidecar 无线投屏）
@@ -1160,6 +1176,7 @@ final class SystemDisplayManager {
     private var cachedConfirmedDpDownstream: [CGDirectDisplayID: Bool] = [:]
     private var cachedVendorIds: [CGDirectDisplayID: UInt32] = [:]
     private var cachedModelIds: [CGDirectDisplayID: UInt32] = [:]
+    private var cachedSerialNumbers: [CGDirectDisplayID: UInt32] = [:]
     /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
     private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
         didSet {
@@ -1322,6 +1339,22 @@ final class SystemDisplayManager {
             )
             let vendorId = resolvedEdid.vendorId
             let modelId = resolvedEdid.modelId
+            let rawSerial = (rawBuiltin < 0 || rawActive < 0) ? 0 : CGDisplaySerialNumber(id)
+            let sanitizedSerial: UInt32 = rawSerial == 0xffff_ffff ? 0 : rawSerial
+            let serialNumber: UInt32
+            if sanitizedSerial != 0 {
+                serialNumber = sanitizedSerial
+                if !isBuiltin {
+                    cachedSerialNumbers[id] = sanitizedSerial
+                }
+            } else if !isBuiltin && isTrackedDisabled, let cachedSerial = cachedSerialNumbers[id] {
+                serialNumber = cachedSerial
+            } else {
+                serialNumber = 0
+                if isActive && !isTrackedDisabled {
+                    cachedSerialNumbers.removeValue(forKey: id)
+                }
+            }
             if let nextVendor = resolvedEdid.updatedCachedVendorId,
                let nextModel = resolvedEdid.updatedCachedModelId {
                 cachedVendorIds[id] = nextVendor
@@ -1413,6 +1446,7 @@ final class SystemDisplayManager {
                     isAirPlay: flags.isAirPlay,
                     vendorId: vendorId,
                     modelId: modelId,
+                    serialNumber: serialNumber,
                     displayUUID: displayUUID,
                     transportFamily: transportFamily,
                     isConfirmedDpDownstream: isConfirmedDpDownstream
@@ -1432,6 +1466,7 @@ final class SystemDisplayManager {
         cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }
         cachedVendorIds = cachedVendorIds.filter { retainedIds.contains($0.key) }
         cachedModelIds = cachedModelIds.filter { retainedIds.contains($0.key) }
+        cachedSerialNumbers = cachedSerialNumbers.filter { retainedIds.contains($0.key) }
 
         return DisplayPowerPolicy.sorted(results)
     }
@@ -2128,6 +2163,30 @@ final class SystemDisplayManager {
         return unmanaged.takeRetainedValue() as? [String: Any]
     }
 
+    /// 公开静态 IODisplayLocation 查询，供 DDC/CI 驱动复用精准 IORegistry 路径匹配
+    static func ioDisplayLocation(for displayId: CGDirectDisplayID) -> String? {
+        guard let dict = sharedCoreDisplayInfoDictionary(for: displayId) else { return nil }
+        return dict["IODisplayLocation"] as? String
+    }
+
+    private static let sharedCoreDisplayInfoFn: CoreDisplayInfoFn? = {
+        let coreDisplay = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let sym = coreDisplay.flatMap({ dlsym($0, "CoreDisplay_DisplayCreateInfoDictionary") })
+            ?? dlsym(rtldDefault, "CoreDisplay_DisplayCreateInfoDictionary") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CoreDisplayInfoFn.self)
+    }()
+
+    static func sharedCoreDisplayInfoDictionary(for id: CGDirectDisplayID) -> [String: Any]? {
+        guard let fn = sharedCoreDisplayInfoFn,
+              let unmanaged = fn(id) else {
+            return nil
+        }
+        return unmanaged.takeRetainedValue() as? [String: Any]
+    }
+
     private static func normalizedUUID(from dict: [String: Any]?) -> String? {
         DisplayIdentityMapper.normalizeUUID(dict?["kCGDisplayUUID"] as? String)
     }
@@ -2348,13 +2407,15 @@ final class DisplayBlankingTransfer {
         }
     }
 
-    /// 恢复全部屏幕色彩曲线（应用退出 / 切换信号源时调用）
+    /// 恢复全部屏幕色彩曲线（应用退出 / 切换信号源时调用，同步清理软件 Gamma 调光表）
     func restoreAll() {
         lock.lock()
         let hadAny = !blankedDisplayIds.isEmpty || !savedTables.isEmpty
         blankedDisplayIds.removeAll()
         savedTables.removeAll()
         lock.unlock()
+
+        SoftwareGammaDimmer.shared.restoreAll()
 
         if hadAny {
             CGDisplayRestoreColorSyncSettings()
