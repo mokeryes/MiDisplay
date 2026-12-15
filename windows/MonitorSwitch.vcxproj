@@ -134,10 +134,12 @@
     <ClInclude Include="ClipboardSyncProtocol.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
+    <ClInclude Include="CursorPortalOverlay.h" />
     <ClInclude Include="DdcMonitor.h" />
     <ClInclude Include="DdcProtocol.h" />
     <ClInclude Include="Device.h" />
     <ClInclude Include="GlobalHotkeys.h" />
+    <ClInclude Include="HidKeyMap.h" />
     <ClInclude Include="HotkeyConfig.h" />
     <ClInclude Include="LanScanner.h" />
     <ClInclude Include="Log.h" />
@@ -148,6 +150,8 @@
     <ClInclude Include="PeerProtocol.h" />
     <ClInclude Include="PortHostSync.h" />
     <ClInclude Include="ScreenIpBinding.h" />
+    <ClInclude Include="SoftKvmEngine.h" />
+    <ClInclude Include="SoftKvmProtocol.h" />
     <ClInclude Include="SystemDisplay.h" />
     <ClInclude Include="TransferCapsuleHud.h" />
     <ClInclude Include="TrayIcon.h" />
@@ -188,6 +192,9 @@
     </ClCompile>
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Crash.cpp" />
+    <ClCompile Include="CursorPortalOverlay.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="DdcMonitor.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -199,6 +206,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="PeerLink.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="SoftKvmEngine.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="SystemDisplay.cpp">

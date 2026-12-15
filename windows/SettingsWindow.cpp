@@ -5124,38 +5124,104 @@ void SettingsWindow::UninstallRecordingKeyboardHook()
 
 LRESULT CALLBACK SettingsWindow::RecordingKeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
-    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN || wParam == WM_KEYUP || wParam == WM_SYSKEYUP))
     {
         auto* self = g_activeHotkeyRecorder.load(std::memory_order_acquire);
-        if (self != nullptr && self->m_recordingAction.has_value() && self->m_hwnd != nullptr)
+        if (self != nullptr && self->m_hwnd != nullptr)
         {
             HWND fg = GetForegroundWindow();
             if (fg == self->m_hwnd || (fg != nullptr && IsChild(self->m_hwnd, fg)))
             {
                 auto const* kb = reinterpret_cast<KBDLLHOOKSTRUCT const*>(lParam);
                 uint32_t vk = kb->vkCode;
+                bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+                bool isModifier = (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
+                    || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL
+                    || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
+                    || vk == VK_LWIN || vk == VK_RWIN);
+
+                // 分支 A：Soft KVM 自定义按住跨屏触发键录制（支持纯修饰键组合或修饰键+主键）
+                if (self->m_recordingKvmTrigger)
+                {
+                    auto isKeyDown = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+                    uint32_t kvmMods = 0;
+                    if (isKeyDown(VK_CONTROL) || isKeyDown(VK_LCONTROL) || isKeyDown(VK_RCONTROL)
+                        || (isDown && (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModCtrl;
+                    }
+                    if ((kb->flags & LLKHF_ALTDOWN) != 0 || isKeyDown(VK_MENU) || isKeyDown(VK_LMENU) || isKeyDown(VK_RMENU)
+                        || (isDown && (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModAlt;
+                    }
+                    if (isKeyDown(VK_SHIFT) || isKeyDown(VK_LSHIFT) || isKeyDown(VK_RSHIFT)
+                        || (isDown && (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModShift;
+                    }
+                    if (isKeyDown(VK_LWIN) || isKeyDown(VK_RWIN)
+                        || (isDown && (vk == VK_LWIN || vk == VK_RWIN)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModWin;
+                    }
+
+                    if (isDown)
+                    {
+                        if (vk == VK_ESCAPE)
+                        {
+                            auto alive = self->m_alive;
+                            self->m_dispatcher.TryEnqueue([self, alive] {
+                                if (alive->load()) self->CancelKvmTriggerRecording();
+                            });
+                            return 1;
+                        }
+                        self->m_kvmRecordingSeenMods |= kvmMods;
+                        if (isModifier)
+                        {
+                            return CallNextHookEx(nullptr, code, wParam, lParam);
+                        }
+                        uint32_t commitMods = self->m_kvmRecordingSeenMods;
+                        auto alive = self->m_alive;
+                        self->m_dispatcher.TryEnqueue([self, alive, commitMods, vk] {
+                            if (alive->load()) self->CommitKvmCustomTrigger(commitMods, vk);
+                        });
+                        return 1;
+                    }
+                    else if (isModifier && self->m_kvmRecordingSeenMods != 0)
+                    {
+                        uint32_t commitMods = self->m_kvmRecordingSeenMods;
+                        self->m_kvmRecordingSeenMods = 0;
+                        auto alive = self->m_alive;
+                        self->m_dispatcher.TryEnqueue([self, alive, commitMods] {
+                            if (alive->load()) self->CommitKvmCustomTrigger(commitMods, 0);
+                        });
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+
+                // 分支 B：常规全局快捷键录制（仅响应 KeyDown）
+                if (!isDown || !self->m_recordingAction.has_value())
+                {
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
 
                 // 纯修饰键按下时放行给系统更新状态，等待主键按下
-                switch (vk)
+                if (isModifier)
                 {
-                case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
-                case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
-                case VK_MENU: case VK_LMENU: case VK_RMENU:
-                case VK_LWIN: case VK_RWIN:
                     return CallNextHookEx(nullptr, code, wParam, lParam);
-                default:
-                    break;
                 }
 
                 uint32_t mods = 0;
-                auto isDown = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
-                if (isDown(VK_CONTROL) || isDown(VK_LCONTROL) || isDown(VK_RCONTROL)) mods |= Hotkeys::kModControl;
-                if ((kb->flags & LLKHF_ALTDOWN) != 0 || isDown(VK_MENU) || isDown(VK_LMENU) || isDown(VK_RMENU))
+                auto isDownKey = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+                if (isDownKey(VK_CONTROL) || isDownKey(VK_LCONTROL) || isDownKey(VK_RCONTROL)) mods |= Hotkeys::kModControl;
+                if ((kb->flags & LLKHF_ALTDOWN) != 0 || isDownKey(VK_MENU) || isDownKey(VK_LMENU) || isDownKey(VK_RMENU))
                 {
                     mods |= Hotkeys::kModAlt;
                 }
-                if (isDown(VK_SHIFT) || isDown(VK_LSHIFT) || isDown(VK_RSHIFT)) mods |= Hotkeys::kModShift;
-                if (isDown(VK_LWIN) || isDown(VK_RWIN)) mods |= Hotkeys::kModWin;
+                if (isDownKey(VK_SHIFT) || isDownKey(VK_LSHIFT) || isDownKey(VK_RSHIFT)) mods |= Hotkeys::kModShift;
+                if (isDownKey(VK_LWIN) || isDownKey(VK_RWIN)) mods |= Hotkeys::kModWin;
 
                 auto alive = self->m_alive;
                 auto dispatcher = self->m_dispatcher;
@@ -5198,6 +5264,8 @@ void SettingsWindow::StartHotkeyRecording(Hotkeys::HotkeyAction action)
 
 void SettingsWindow::CancelHotkeyRecording()
 {
+    m_recordingKvmTrigger = false;
+    m_kvmRecordingSeenMods = 0;
     UninstallRecordingKeyboardHook();
     if (!m_recordingAction.has_value())
     {
@@ -5857,13 +5925,23 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         sig += std::wstring(rd.name) + L":" + std::to_wstring(static_cast<int>(std::lround(rd.orientedWidthMm)))
             + L"x" + std::to_wstring(static_cast<int>(std::lround(rd.orientedHeightMm))) + L";";
     }
+    auto kvmCfg = Config::LoadSoftKvmConfig();
     sig += L"|LY:" + std::to_wstring(m_snapshot.peerLayoutRevision)
         + L":" + std::to_wstring(static_cast<int>(m_snapshot.peerLayoutEdge))
         + L":" + std::to_wstring(static_cast<int>(std::lround(m_snapshot.peerLayoutOffsetMm)))
         + L"|RL:" + (m_snapshot.canRelayPullBackToLocal ? L"1:" : L"0:")
         + std::wstring(m_snapshot.relayStatusMessage)
         + L"|CB:" + (Config::ClipboardSyncEnabled() ? L"1:" : L"0:")
-        + Config::DefaultPasteDirectory();
+        + Config::DefaultPasteDirectory()
+        + L"|KVM:" + (kvmCfg.enabled ? L"1:" : L"0:")
+        + std::to_wstring(static_cast<int>(kvmCfg.triggerPreset)) + L":"
+        + std::to_wstring(kvmCfg.customModMask) + L":"
+        + std::to_wstring(kvmCfg.customVk) + L":"
+        + (kvmCfg.swapCmdCtrl ? L"1:" : L"0:")
+        + (kvmCfg.followFocusOnInputSwitch ? L"1:" : L"0:")
+        + (m_recordingKvmTrigger ? L"R1:" : L"R0:")
+        + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
+        + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0");
     return sig;
 }
 
@@ -6548,6 +6626,276 @@ void SettingsWindow::RebuildSynergyPane()
 
     clipCardBody.Children().Append(dirRow);
     m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(clipCardBody, m_palette));
+
+    // ------------------------------------------------------------------------
+    // 卡片 4：跨屏键鼠共享 (Soft KVM Hold-to-Cross)
+    // ------------------------------------------------------------------------
+    auto kvmCfg = Config::LoadSoftKvmConfig();
+    StackPanel kvmCardBody;
+    kvmCardBody.Spacing(12.0);
+
+    auto makeToggleRow = [&](std::wstring const& title, std::wstring const& subtitle,
+                             LiquidGlass::InkToggle& toggleSlot, bool initialOn,
+                             std::function<void(bool)> onChanged) {
+        Grid row;
+        row.ColumnSpacing(12.0);
+        ColumnDefinition c0; c0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition c1; c1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(c0);
+        row.ColumnDefinitions().Append(c1);
+
+        StackPanel textCol;
+        textCol.Spacing(2.0);
+        TextBlock t;
+        t.Text(hstring(title));
+        t.FontSize(13.5);
+        t.FontWeight(FontWeights::SemiBold());
+        t.Foreground(Ui::Brush(m_palette.Ink));
+        textCol.Children().Append(t);
+
+        if (!subtitle.empty())
+        {
+            TextBlock s;
+            s.Text(hstring(subtitle));
+            s.FontSize(11.5);
+            s.Foreground(Ui::Brush(m_palette.Titanium));
+            s.TextWrapping(TextWrapping::Wrap);
+            textCol.Children().Append(s);
+        }
+        Grid::SetColumn(textCol, 0);
+        row.Children().Append(textCol);
+
+        toggleSlot = LiquidGlass::InkToggle(m_palette, initialOn, false);
+        toggleSlot.SetAccessibleName(title);
+        toggleSlot.OnToggled(std::move(onChanged));
+        auto root = toggleSlot.Root();
+        Grid::SetColumn(root, 1);
+        row.Children().Append(root);
+        return row;
+    };
+
+    // 标题 + 主开关
+    {
+        Grid kvmHeaderRow;
+        kvmHeaderRow.ColumnSpacing(12.0);
+        ColumnDefinition kc0; kc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition kc1; kc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        kvmHeaderRow.ColumnDefinitions().Append(kc0);
+        kvmHeaderRow.ColumnDefinitions().Append(kc1);
+
+        StackPanel kvmTitleCol;
+        kvmTitleCol.Spacing(2.0);
+        TextBlock kvmTitle;
+        kvmTitle.Text(L"跨屏键鼠共享 (Soft KVM)");
+        kvmTitle.FontSize(14.5);
+        kvmTitle.FontWeight(FontWeights::SemiBold());
+        kvmTitle.Foreground(Ui::Brush(m_palette.Ink));
+        kvmTitleCol.Children().Append(kvmTitle);
+
+        TextBlock kvmDesc;
+        kvmDesc.Text(L"启用一套键鼠跨屏操作 · 按住跨屏键点亮光标光环与 2pt 绿玉引导边缝后滑入对端主机");
+        kvmDesc.FontSize(12.0);
+        kvmDesc.Foreground(Ui::Brush(m_palette.Titanium));
+        kvmDesc.TextWrapping(TextWrapping::Wrap);
+        kvmTitleCol.Children().Append(kvmDesc);
+        Grid::SetColumn(kvmTitleCol, 0);
+        kvmHeaderRow.Children().Append(kvmTitleCol);
+
+        m_kvmEnabledToggle = LiquidGlass::InkToggle(m_palette, kvmCfg.enabled, false);
+        m_kvmEnabledToggle.SetAccessibleName(L"启用一套键鼠跨屏操作");
+        m_kvmEnabledToggle.OnToggled([this](bool on) {
+            auto cfg = Config::LoadSoftKvmConfig();
+            cfg.enabled = on;
+            Config::SaveSoftKvmConfig(cfg);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+            m_lastSynergySig = BuildSynergySignature();
+        });
+        auto root = m_kvmEnabledToggle.Root();
+        Grid::SetColumn(root, 1);
+        kvmHeaderRow.Children().Append(root);
+        kvmCardBody.Children().Append(kvmHeaderRow);
+    }
+
+    kvmCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 按住解锁跨屏快捷键预设胶囊 + 自定义录制
+    TextBlock triggerLabel;
+    triggerLabel.Text(L"按住解锁跨屏快捷键");
+    triggerLabel.FontSize(13.0);
+    triggerLabel.FontWeight(FontWeights::SemiBold());
+    triggerLabel.Foreground(Ui::Brush(m_palette.Ink));
+    kvmCardBody.Children().Append(triggerLabel);
+
+    StackPanel triggerPillsRow;
+    triggerPillsRow.Orientation(Orientation::Horizontal);
+    triggerPillsRow.Spacing(8.0);
+
+    auto addPresetPill = [&](std::wstring const& label, SoftKvm::TriggerPreset preset) {
+        bool selected = (!m_recordingKvmTrigger && kvmCfg.triggerPreset == preset);
+        auto btn = LiquidGlass::CreateInkCapsuleButton(
+            label,
+            m_palette,
+            [this, preset] {
+                CancelKvmTriggerRecording();
+                auto cfg = Config::LoadSoftKvmConfig();
+                cfg.triggerPreset = preset;
+                Config::SaveSoftKvmConfig(cfg);
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+                RebuildSynergyPane();
+            },
+            /*prominent=*/selected,
+            30.0);
+        triggerPillsRow.Children().Append(btn);
+    };
+
+    addPresetPill(L"Ctrl + Alt", SoftKvm::TriggerPreset::CtrlAlt);
+    addPresetPill(L"右侧 Alt", SoftKvm::TriggerPreset::RightAlt);
+    addPresetPill(L"Ctrl + Win", SoftKvm::TriggerPreset::CtrlWin);
+    addPresetPill(L"鼠标侧键", SoftKvm::TriggerPreset::MouseSideButton);
+
+    std::wstring customLabel = m_recordingKvmTrigger
+        ? L"按下修饰组合键（Esc 取消）…"
+        : (kvmCfg.triggerPreset == SoftKvm::TriggerPreset::Custom
+            ? (L"自定义：" + Util::Utf8ToWide(SoftKvm::FormatTriggerSummaryUtf8(kvmCfg)))
+            : L"自定义");
+    auto customBtn = LiquidGlass::CreateInkCapsuleButton(
+        customLabel,
+        m_palette,
+        [this] {
+            if (m_recordingKvmTrigger) CancelKvmTriggerRecording();
+            else StartKvmTriggerRecording();
+        },
+        /*prominent=*/(m_recordingKvmTrigger || kvmCfg.triggerPreset == SoftKvm::TriggerPreset::Custom),
+        30.0);
+    triggerPillsRow.Children().Append(customBtn);
+    kvmCardBody.Children().Append(triggerPillsRow);
+
+    kvmCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 互换 Command 与 Ctrl 开关（默认开）
+    kvmCardBody.Children().Append(makeToggleRow(
+        L"Mac 控 Windows 时互换 ⌘ Command 与 Ctrl",
+        L"统一复制粘贴、撤回、搜索等高频快捷习惯（默认开启）",
+        m_kvmSwapCmdCtrlToggle,
+        kvmCfg.swapCmdCtrl,
+        [this](bool on) {
+            auto cfg = Config::LoadSoftKvmConfig();
+            cfg.swapCmdCtrl = on;
+            Config::SaveSoftKvmConfig(cfg);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+            m_lastSynergySig = BuildSynergySignature();
+        }));
+
+    // 切源自动跟随移交焦点开关（默认关）
+    kvmCardBody.Children().Append(makeToggleRow(
+        L"切源时自动跟随移交键鼠焦点",
+        L"当显示器信号源切换至协同主机时，自动将键鼠控制权移交至对端屏幕（默认关闭）",
+        m_kvmFollowSwitchToggle,
+        kvmCfg.followFocusOnInputSwitch,
+        [this](bool on) {
+            auto cfg = Config::LoadSoftKvmConfig();
+            cfg.followFocusOnInputSwitch = on;
+            Config::SaveSoftKvmConfig(cfg);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+            m_lastSynergySig = BuildSynergySignature();
+        }));
+
+    kvmCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 管理员窗口操控增强（免 UAC 计划任务自启）+ 权限徽章
+    {
+        Grid elevRow;
+        elevRow.ColumnSpacing(12.0);
+        ColumnDefinition ec0; ec0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition ec1; ec1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition ec2; ec2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        elevRow.ColumnDefinitions().Append(ec0);
+        elevRow.ColumnDefinitions().Append(ec1);
+        elevRow.ColumnDefinitions().Append(ec2);
+
+        StackPanel elevCol;
+        elevCol.Spacing(2.0);
+        TextBlock elevTitle;
+        elevTitle.Text(L"管理员窗口操控增强（免 UAC 计划任务自启）");
+        elevTitle.FontSize(13.5);
+        elevTitle.FontWeight(FontWeights::SemiBold());
+        elevTitle.Foreground(Ui::Brush(m_palette.Ink));
+        elevCol.Children().Append(elevTitle);
+
+        TextBlock elevDesc;
+        elevDesc.Text(L"以 HighestAvailable 计划任务登录自启，使跨屏键鼠可正常操作任务管理器与管理员终端窗口");
+        elevDesc.FontSize(11.5);
+        elevDesc.Foreground(Ui::Brush(m_palette.Titanium));
+        elevDesc.TextWrapping(TextWrapping::Wrap);
+        elevCol.Children().Append(elevDesc);
+        Grid::SetColumn(elevCol, 0);
+        elevRow.Children().Append(elevCol);
+
+        bool isElevated = m_snapshot.kvmProcessElevated || SoftKvm::IsCurrentProcessElevated();
+        auto elevBadge = LiquidGlass::CreateStatusPill(
+            isElevated ? L"已提权" : L"标准权限",
+            isElevated,
+            m_palette,
+            false);
+        elevBadge.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(elevBadge, 1);
+        elevRow.Children().Append(elevBadge);
+
+        m_kvmElevatedTaskToggle = LiquidGlass::InkToggle(m_palette, m_snapshot.kvmElevatedTaskInstalled, false);
+        m_kvmElevatedTaskToggle.SetAccessibleName(L"管理员窗口操控增强（免 UAC 计划任务自启）");
+        m_kvmElevatedTaskToggle.OnToggled([this](bool on) {
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetElevatedStartupTask, on ? 1 : 0);
+        });
+        auto elevToggleRoot = m_kvmElevatedTaskToggle.Root();
+        Grid::SetColumn(elevToggleRoot, 2);
+        elevRow.Children().Append(elevToggleRoot);
+        kvmCardBody.Children().Append(elevRow);
+    }
+
+    // 单色底部说明
+    TextBlock kvmHint;
+    kvmHint.Text(L"未按住跨屏键时屏幕边缘默认锁死防误触 · 连按 3 次 Esc 随时强制收回本机键鼠");
+    kvmHint.FontSize(11.5);
+    kvmHint.Foreground(Ui::Brush(m_palette.Titanium));
+    kvmHint.TextWrapping(TextWrapping::Wrap);
+    kvmCardBody.Children().Append(kvmHint);
+
+    m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(kvmCardBody, m_palette));
+}
+
+void SettingsWindow::StartKvmTriggerRecording()
+{
+    CancelHotkeyRecording();
+    m_recordingKvmTrigger = true;
+    m_kvmRecordingSeenMods = 0;
+    InstallRecordingKeyboardHook();
+    RebuildSynergyPane();
+}
+
+void SettingsWindow::CancelKvmTriggerRecording()
+{
+    if (!m_recordingKvmTrigger) return;
+    m_recordingKvmTrigger = false;
+    m_kvmRecordingSeenMods = 0;
+    UninstallRecordingKeyboardHook();
+    RebuildSynergyPane();
+}
+
+void SettingsWindow::CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk)
+{
+    m_recordingKvmTrigger = false;
+    m_kvmRecordingSeenMods = 0;
+    UninstallRecordingKeyboardHook();
+    if (modMask != 0 || vk != 0)
+    {
+        auto cfg = Config::LoadSoftKvmConfig();
+        cfg.triggerPreset = SoftKvm::TriggerPreset::Custom;
+        cfg.customModMask = modMask;
+        cfg.customVk = vk;
+        Config::SaveSoftKvmConfig(cfg);
+        if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+    }
+    RebuildSynergyPane();
 }
 
 void SettingsWindow::UpdateSynergyCanvasVisuals()

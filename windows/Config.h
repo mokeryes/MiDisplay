@@ -8,6 +8,7 @@
 #include "DdcProtocol.h"
 #include "HotkeyConfig.h"
 #include "PeerProtocol.h"
+#include "SoftKvmProtocol.h"
 
 // 多显示器配置与旧版注册表无损迁移。
 // 存储在 HKCU\Software\Wuhan\MiDisplay（Monitors JSON + SelectedMonitorId），
@@ -124,6 +125,10 @@ namespace Config
     bool SetClipboardSyncEnabled(bool enabled);
     std::wstring DefaultPasteDirectory();
     bool SetDefaultPasteDirectory(std::wstring const& directory);
+
+    // 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 偏好（注册表 SoftKvmJson）
+    SoftKvm::SoftKvmConfig LoadSoftKvmConfig();
+    bool SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config);
 
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);

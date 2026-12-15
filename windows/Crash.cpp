@@ -25,6 +25,7 @@ namespace
     {
         if (InterlockedExchange(&g_emergencyRan, 1) == 0)
         {
+            ::ClipCursor(nullptr);
             SystemDisplay::GammaBlanker::EmergencyRestoreAllAtomic();
             if (auto fn = g_emergencyCleanup.load(std::memory_order_acquire))
             {

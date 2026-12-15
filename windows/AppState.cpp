@@ -153,6 +153,11 @@ AppState::~AppState()
     {
         m_clipSync->Stop();
     }
+    if (m_softKvm)
+    {
+        m_softKvm->Stop();
+    }
+    SoftKvm::Engine::EmergencyUnlockCursorAtomic();
     if (m_peerLink)
     {
         m_peerLink->Stop();
@@ -757,6 +762,12 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     {
         snap.clipboardSyncEnabled = Config::ClipboardSyncEnabled();
     }
+
+    // —— 填充 Soft KVM 跨屏键鼠与管理员计划任务提权 POD 快照 ——
+    snap.kvmEnabled = m_softKvmConfig.enabled;
+    snap.kvmState = m_softKvm ? static_cast<int>(m_softKvm->CurrentState()) : 0;
+    snap.kvmProcessElevated = m_processElevated;
+    snap.kvmElevatedTaskInstalled = m_elevatedTaskInstalled;
 
     return snap;
 }
@@ -1944,6 +1955,19 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                             entry->pendingLocalSwitchExpiresAt = {};
                             self->SchedulePostSwitchPortHostReconcile(entry);
                             self->ReconcileOffHostDisconnect();
+                            if (self->m_softKvm && self->m_softKvmConfig.followFocusOnInputSwitch)
+                            {
+                                bool switchingAway = (entry->lockedLocalPort.has_value() && *entry->lockedLocalPort != sourceId);
+                                auto itHost = entry->portHosts.find(sourceId);
+                                if (itHost != entry->portHosts.end() && itHost->second == BleProtocol::ConnectedHostOS::Mac)
+                                {
+                                    switchingAway = true;
+                                }
+                                if (switchingAway)
+                                {
+                                    self->m_softKvm->NotifyLocalSwitchedDisplayToPeer();
+                                }
+                            }
                         }
                         else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
                         {
@@ -4872,6 +4896,11 @@ void AppState::PrepareForShutdown()
     {
         m_clipSync->Stop();
     }
+    if (m_softKvm)
+    {
+        m_softKvm->Stop();
+    }
+    SoftKvm::Engine::EmergencyUnlockCursorAtomic();
     if (m_peerLink)
     {
         m_peerLink->Stop();
@@ -5073,6 +5102,22 @@ void AppState::StartPeerLink()
         PeerProtocol::PeerMessageType msgType,
         uint16_t streamId,
         std::vector<uint8_t> const& payload) {
+        // Phase 4 Soft KVM (0x30..0x34) 直接进入低延迟输入引擎，避免 0x32 高频鼠标/键盘帧经托盘 UI 队列排队抖动
+        if (msgType == PeerProtocol::PeerMessageType::KvmCrossEnter
+            || msgType == PeerProtocol::PeerMessageType::KvmCrossLeave
+            || msgType == PeerProtocol::PeerMessageType::KvmInputBatch
+            || msgType == PeerProtocol::PeerMessageType::KvmKeyUpSweep
+            || msgType == PeerProtocol::PeerMessageType::KvmControlSync)
+        {
+            if (auto self = weakSelf.lock())
+            {
+                if (self->m_softKvm)
+                {
+                    self->m_softKvm->HandleControlMessage(msgType, payload);
+                }
+            }
+            return;
+        }
         dispatch([weakSelf, msgType, streamId, payload]() {
             if (auto self = weakSelf.lock())
             {
@@ -5181,6 +5226,7 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
 
 void AppState::SendPeerTopologyIfConnected()
 {
+    SyncSoftKvmContext();
     if (!m_peerLink || !m_peerState.controlConnected) return;
     auto topo = BuildLocalPeerTopology();
     std::string json = PeerProtocol::SerializePeerHostTopology(topo);
@@ -5189,6 +5235,7 @@ void AppState::SendPeerTopologyIfConnected()
 
 void AppState::SendPeerLayoutIfConnected()
 {
+    SyncSoftKvmContext();
     if (!m_peerLink || !m_peerState.controlConnected) return;
     std::string json = PeerProtocol::SerializeSharedPeerLayout(m_peerConfig.sharedLayout);
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::SharedLayoutSync, json);
@@ -5221,6 +5268,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     {
         m_clipSync->SetPeerConnectionState(snap.controlConnected, snap.bulkConnected, snap.peerOs);
     }
+    SyncSoftKvmContext();
     Notify();
 }
 
@@ -5280,6 +5328,7 @@ void AppState::HandlePeerControlMessage(
                     m_peerTopology->hostId, *peerPrimary, nowMs);
                 Config::SavePeerSharedLayout(m_peerConfig.sharedLayout);
             }
+            SyncSoftKvmContext();
             Notify();
         }
         break;
@@ -5293,6 +5342,7 @@ void AppState::HandlePeerControlMessage(
             {
                 m_peerConfig.sharedLayout = std::move(resolved);
                 Config::SavePeerSharedLayout(m_peerConfig.sharedLayout);
+                SyncSoftKvmContext();
                 Notify();
             }
         }
@@ -5494,6 +5544,7 @@ void AppState::UnpairPeer()
     m_peerLearnedInputByDisplayKey.clear();
     m_peerRelayStatus.clear();
     Config::SavePeerLinkConfig(m_peerConfig);
+    SyncSoftKvmContext();
     Notify();
 }
 
@@ -5632,4 +5683,86 @@ void AppState::CancelFileTransfer()
 void AppState::CollapseTransferCapsule()
 {
     if (m_clipSync) m_clipSync->CollapseTransferCapsule();
+}
+
+void AppState::HandleSystemSuspend()
+{
+    if (m_softKvm)
+    {
+        m_softKvm->HandleSystemSuspendOrLock();
+    }
+}
+
+void AppState::StartSoftKvm()
+{
+    m_softKvmConfig = Config::LoadSoftKvmConfig();
+    m_processElevated = SoftKvm::IsCurrentProcessElevated();
+    m_elevatedTaskInstalled = SoftKvm::IsElevatedStartupTaskInstalled();
+
+    if (!m_softKvm)
+    {
+        m_softKvm = std::make_unique<SoftKvm::Engine>();
+    }
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    SoftKvm::EngineCallbacks cbs{};
+    cbs.sendControlBinary = [weakSelf](PeerProtocol::PeerMessageType type, uint8_t const* data, size_t len) -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->SendControlMessage(type, data, len, 0);
+        }
+        return false;
+    };
+    cbs.sendControlJson = [weakSelf](PeerProtocol::PeerMessageType type, std::string_view json) -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->SendControlJson(type, json, 0);
+        }
+        return false;
+    };
+    cbs.onStateChanged = [weakSelf, dispatch](SoftKvm::KvmState) {
+        if (dispatch)
+        {
+            dispatch([weakSelf]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->Notify();
+                }
+            });
+        }
+    };
+
+    m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
+    SyncSoftKvmContext();
+    Notify();
+}
+
+void AppState::SyncSoftKvmContext()
+{
+    if (!m_softKvm) return;
+    auto localTopo = BuildLocalPeerTopology();
+    m_softKvm->UpdateTopologyContext(
+        m_peerState.controlConnected,
+        localTopo,
+        m_peerTopology,
+        m_peerConfig.sharedLayout);
+}
+
+void AppState::ReloadSoftKvmConfig()
+{
+    m_softKvmConfig = Config::LoadSoftKvmConfig();
+    if (m_softKvm)
+    {
+        m_softKvm->UpdateConfig(m_softKvmConfig);
+    }
+    Notify();
+}
+
+void AppState::SetElevatedStartupTaskEnabled(bool enabled)
+{
+    SoftKvm::SetElevatedStartupTaskEnabled(enabled);
+    m_processElevated = SoftKvm::IsCurrentProcessElevated();
+    m_elevatedTaskInstalled = SoftKvm::IsElevatedStartupTaskInstalled();
+    Notify();
 }
