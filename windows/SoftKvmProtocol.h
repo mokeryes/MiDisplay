@@ -43,7 +43,7 @@ namespace SoftKvm
     inline constexpr size_t kEmergencyEscPressCount = 3;
     inline constexpr int32_t kWheelDeltaUnit = 120;
     inline constexpr double kEntryEdgeInsetLogical = 2.0;
-    inline constexpr double kEdgeHitThresholdLogical = 1.5;
+    inline constexpr double kEdgeHitThresholdLogical = 3.0;
 
     // 0x32 KvmInputBatch batchFlags 位定义
     inline constexpr uint16_t kBatchFlagKeepalive = 0x0001u;
@@ -970,6 +970,159 @@ namespace SoftKvm
         return { pt.x, pt.y };
     }
 
+    struct SeamCrossHit
+    {
+        double crossX{ 0.0 };
+        double crossY{ 0.0 };
+    };
+
+    inline std::optional<SeamCrossHit> CheckSeamCrossing(
+        ResolvedCrossingGeometry const& geom,
+        std::optional<std::pair<double, double>> prevPt,
+        double cursorX,
+        double cursorY,
+        int32_t pushDx = 0,
+        int32_t pushDy = 0) noexcept
+    {
+        if (!geom.valid) return std::nullopt;
+        auto const& d = geom.localDisplay;
+        double w = std::max(1.0, d.boundsW);
+        double h = std::max(1.0, d.boundsH);
+        double leftEdge = d.boundsX;
+        double rightBoundary = d.boundsX + w;
+        double rightEdge = rightBoundary - 1.0;
+        double topEdge = d.boundsY;
+        double bottomBoundary = d.boundsY + h;
+        double bottomEdge = bottomBoundary - 1.0;
+
+        double seamStart = geom.LocalSeamStart();
+        double seamEnd = geom.LocalSeamEnd();
+        constexpr double kWallThreshold = 3.0;
+        constexpr double kSeamTolerance = 2.0;
+        constexpr double kDisplayPad = 2.0;
+
+        std::optional<std::pair<double, double>> effectivePrev = prevPt;
+        if (!effectivePrev.has_value() && (pushDx != 0 || pushDy != 0))
+        {
+            effectivePrev = std::make_pair(
+                cursorX - static_cast<double>(pushDx),
+                cursorY - static_cast<double>(pushDy));
+        }
+
+        switch (geom.localExitEdge)
+        {
+        case PeerLayout::AdjacencyEdge::Right:
+        {
+            bool prevOnSide = !effectivePrev.has_value() || effectivePrev->first < rightBoundary;
+            bool atEdge = (cursorX >= rightEdge - kWallThreshold) && (cursorX <= rightBoundary + kWallThreshold);
+            bool inSeam = (cursorY >= seamStart - kSeamTolerance) && (cursorY <= seamEnd + kSeamTolerance);
+            if (prevOnSide && atEdge && inSeam && pushDx > 0)
+            {
+                return SeamCrossHit{ rightEdge, std::clamp(cursorY, seamStart, seamEnd) };
+            }
+            if (effectivePrev.has_value())
+            {
+                double px = effectivePrev->first;
+                double py = effectivePrev->second;
+                bool prevInDisplay = (px >= leftEdge - kDisplayPad) && (px < rightBoundary)
+                    && (py >= topEdge - kDisplayPad) && (py <= bottomBoundary + kDisplayPad);
+                if (prevInDisplay && cursorX >= rightBoundary && cursorX > px)
+                {
+                    double t = std::clamp((rightBoundary - px) / (cursorX - px), 0.0, 1.0);
+                    double crossY = py + t * (cursorY - py);
+                    if (crossY >= seamStart - kSeamTolerance && crossY <= seamEnd + kSeamTolerance)
+                    {
+                        return SeamCrossHit{ rightEdge, std::clamp(crossY, seamStart, seamEnd) };
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        case PeerLayout::AdjacencyEdge::Left:
+        {
+            bool prevOnSide = !effectivePrev.has_value() || effectivePrev->first >= leftEdge;
+            bool atEdge = (cursorX <= leftEdge + kWallThreshold) && (cursorX >= leftEdge - kWallThreshold);
+            bool inSeam = (cursorY >= seamStart - kSeamTolerance) && (cursorY <= seamEnd + kSeamTolerance);
+            if (prevOnSide && atEdge && inSeam && pushDx < 0)
+            {
+                return SeamCrossHit{ leftEdge, std::clamp(cursorY, seamStart, seamEnd) };
+            }
+            if (effectivePrev.has_value())
+            {
+                double px = effectivePrev->first;
+                double py = effectivePrev->second;
+                bool prevInDisplay = (px >= leftEdge) && (px <= rightBoundary + kDisplayPad)
+                    && (py >= topEdge - kDisplayPad) && (py <= bottomBoundary + kDisplayPad);
+                if (prevInDisplay && cursorX < leftEdge && cursorX < px)
+                {
+                    double t = std::clamp((leftEdge - px) / (cursorX - px), 0.0, 1.0);
+                    double crossY = py + t * (cursorY - py);
+                    if (crossY >= seamStart - kSeamTolerance && crossY <= seamEnd + kSeamTolerance)
+                    {
+                        return SeamCrossHit{ leftEdge, std::clamp(crossY, seamStart, seamEnd) };
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        case PeerLayout::AdjacencyEdge::Bottom:
+        {
+            bool prevOnSide = !effectivePrev.has_value() || effectivePrev->second < bottomBoundary;
+            bool atEdge = (cursorY >= bottomEdge - kWallThreshold) && (cursorY <= bottomBoundary + kWallThreshold);
+            bool inSeam = (cursorX >= seamStart - kSeamTolerance) && (cursorX <= seamEnd + kSeamTolerance);
+            if (prevOnSide && atEdge && inSeam && pushDy > 0)
+            {
+                return SeamCrossHit{ std::clamp(cursorX, seamStart, seamEnd), bottomEdge };
+            }
+            if (effectivePrev.has_value())
+            {
+                double px = effectivePrev->first;
+                double py = effectivePrev->second;
+                bool prevInDisplay = (px >= leftEdge - kDisplayPad) && (px <= rightBoundary + kDisplayPad)
+                    && (py >= topEdge - kDisplayPad) && (py < bottomBoundary);
+                if (prevInDisplay && cursorY >= bottomBoundary && cursorY > py)
+                {
+                    double t = std::clamp((bottomBoundary - py) / (cursorY - py), 0.0, 1.0);
+                    double crossX = px + t * (cursorX - px);
+                    if (crossX >= seamStart - kSeamTolerance && crossX <= seamEnd + kSeamTolerance)
+                    {
+                        return SeamCrossHit{ std::clamp(crossX, seamStart, seamEnd), bottomEdge };
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        case PeerLayout::AdjacencyEdge::Top:
+        {
+            bool prevOnSide = !effectivePrev.has_value() || effectivePrev->second >= topEdge;
+            bool atEdge = (cursorY <= topEdge + kWallThreshold) && (cursorY >= topEdge - kWallThreshold);
+            bool inSeam = (cursorX >= seamStart - kSeamTolerance) && (cursorX <= seamEnd + kSeamTolerance);
+            if (prevOnSide && atEdge && inSeam && pushDy < 0)
+            {
+                return SeamCrossHit{ std::clamp(cursorX, seamStart, seamEnd), topEdge };
+            }
+            if (effectivePrev.has_value())
+            {
+                double px = effectivePrev->first;
+                double py = effectivePrev->second;
+                bool prevInDisplay = (px >= leftEdge - kDisplayPad) && (px <= rightBoundary + kDisplayPad)
+                    && (py >= topEdge) && (py <= bottomBoundary + kDisplayPad);
+                if (prevInDisplay && cursorY < topEdge && cursorY < py)
+                {
+                    double t = std::clamp((topEdge - py) / (cursorY - py), 0.0, 1.0);
+                    double crossX = px + t * (cursorX - px);
+                    if (crossX >= seamStart - kSeamTolerance && crossX <= seamEnd + kSeamTolerance)
+                    {
+                        return SeamCrossHit{ std::clamp(crossX, seamStart, seamEnd), topEdge };
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        }
+        return std::nullopt;
+    }
+
     inline bool IsCursorAtLocalExitSeam(
         ResolvedCrossingGeometry const& geom,
         double cursorX,
@@ -977,48 +1130,7 @@ namespace SoftKvm
         int32_t pushDx = 0,
         int32_t pushDy = 0) noexcept
     {
-        if (!geom.valid) return false;
-        auto const& d = geom.localDisplay;
-        double seamStart = geom.LocalSeamStart();
-        double seamEnd = geom.LocalSeamEnd();
-        constexpr double kSeamTolerance = 1.0;
-
-        switch (geom.localExitEdge)
-        {
-        case PeerLayout::AdjacencyEdge::Right:
-        {
-            double rightEdge = d.boundsX + std::max(1.0, d.boundsW) - 1.0;
-            bool atEdge = (cursorX >= rightEdge - kEdgeHitThresholdLogical) && (cursorX <= rightEdge + 4.0);
-            bool inSeam = (cursorY >= seamStart - kSeamTolerance) && (cursorY <= seamEnd + kSeamTolerance);
-            bool pushing = (pushDx >= 0);
-            return atEdge && inSeam && pushing;
-        }
-        case PeerLayout::AdjacencyEdge::Left:
-        {
-            double leftEdge = d.boundsX;
-            bool atEdge = (cursorX <= leftEdge + kEdgeHitThresholdLogical) && (cursorX >= leftEdge - 4.0);
-            bool inSeam = (cursorY >= seamStart - kSeamTolerance) && (cursorY <= seamEnd + kSeamTolerance);
-            bool pushing = (pushDx <= 0);
-            return atEdge && inSeam && pushing;
-        }
-        case PeerLayout::AdjacencyEdge::Bottom:
-        {
-            double bottomEdge = d.boundsY + std::max(1.0, d.boundsH) - 1.0;
-            bool atEdge = (cursorY >= bottomEdge - kEdgeHitThresholdLogical) && (cursorY <= bottomEdge + 4.0);
-            bool inSeam = (cursorX >= seamStart - kSeamTolerance) && (cursorX <= seamEnd + kSeamTolerance);
-            bool pushing = (pushDy >= 0);
-            return atEdge && inSeam && pushing;
-        }
-        case PeerLayout::AdjacencyEdge::Top:
-        {
-            double topEdge = d.boundsY;
-            bool atEdge = (cursorY <= topEdge + kEdgeHitThresholdLogical) && (cursorY >= topEdge - 4.0);
-            bool inSeam = (cursorX >= seamStart - kSeamTolerance) && (cursorX <= seamEnd + kSeamTolerance);
-            bool pushing = (pushDy <= 0);
-            return atEdge && inSeam && pushing;
-        }
-        }
-        return false;
+        return CheckSeamCrossing(geom, std::nullopt, cursorX, cursorY, pushDx, pushDy).has_value();
     }
 
     // =========================================================================
@@ -1121,6 +1233,8 @@ namespace SoftKvm
         KvmState State() const noexcept { return m_state; }
         uint32_t ActiveSessionId() const noexcept { return m_activeSessionId; }
         bool CrossingArmedOnRemote() const noexcept { return m_crossingArmedOnRemote; }
+        bool RequireTriggerReleaseAfterCross() const noexcept { return m_requireTriggerReleaseAfterCross; }
+        bool RequireTriggerReleaseAfterReturn() const noexcept { return m_requireTriggerReleaseAfterReturn; }
         bool RemoteSwapCmdCtrl() const noexcept { return m_remoteSwapCmdCtrl; }
         ResolvedCrossingGeometry const& Geometry() const noexcept { return m_geometry; }
         std::vector<ResolvedCrossingGeometry> const& Geometries() const noexcept { return m_geometries; }
@@ -1134,8 +1248,16 @@ namespace SoftKvm
 
             if (m_state == KvmState::CrossedToPeer)
             {
-                // 跨屏中松开触发键保持留在对端；再次按住触发键通知对端亮起返回光环与 2pt 边缝
-                m_crossingArmedOnRemote = triggerHeld;
+                // Edge-latch: 跨屏后必须先松开触发键，再次按住才点亮对端返回光环
+                if (!triggerHeld)
+                {
+                    m_requireTriggerReleaseAfterCross = false;
+                    m_crossingArmedOnRemote = false;
+                }
+                else
+                {
+                    m_crossingArmedOnRemote = !m_requireTriggerReleaseAfterCross;
+                }
                 return fx;
             }
             if (m_state == KvmState::ControlledByPeer)
@@ -1143,11 +1265,17 @@ namespace SoftKvm
                 return fx;
             }
 
-            if (!m_config.enabled || !triggerHeld)
+            if (!triggerHeld)
+            {
+                m_requireTriggerReleaseAfterReturn = false;
+            }
+
+            if (!m_config.enabled || !triggerHeld || m_requireTriggerReleaseAfterReturn)
             {
                 if (m_state != KvmState::Locked)
                 {
                     m_state = KvmState::Locked;
+                    ResetLastCursor();
                     SetVisual(fx, MakeHiddenVisual());
                 }
                 return fx;
@@ -1159,6 +1287,7 @@ namespace SoftKvm
                 if (m_state != KvmState::BlockedNoPeerDisplay)
                 {
                     m_state = KvmState::BlockedNoPeerDisplay;
+                    ResetLastCursor();
                     PortalVisualState blocked{};
                     blocked.mode = PortalVisualMode::BlockedEmber;
                     blocked.showEdgeSeam = false;
@@ -1170,12 +1299,13 @@ namespace SoftKvm
             if (m_state != KvmState::ArmedLocal)
             {
                 m_state = KvmState::ArmedLocal;
+                ResetLastCursor();
                 SetVisual(fx, MakeArmedSeamVisual(m_geometry));
             }
             return fx;
         }
 
-        // 本机光标移动（供 Locked / ArmedLocal 检测跨出，以及 ControlledByPeer 检测跨回，支持多屏边缝）
+        // 本机光标移动（供 Locked / ArmedLocal 检测跨出，以及 ControlledByPeer 检测跨回，支持多屏与内部边缝线段穿越）
         StateMachineEffects OnLocalCursorAt(
             double cursorX,
             double cursorY,
@@ -1184,11 +1314,18 @@ namespace SoftKvm
             int64_t wallClockMs)
         {
             StateMachineEffects fx{};
+            std::optional<std::pair<double, double>> prevPt;
+            if (m_hasLastCursor)
+            {
+                prevPt = std::make_pair(m_lastCursorX, m_lastCursorY);
+            }
+
             if (m_state == KvmState::ArmedLocal)
             {
                 if (!m_config.enabled || !m_peerConnected || m_geometries.empty())
                 {
                     m_state = KvmState::BlockedNoPeerDisplay;
+                    ResetLastCursor();
                     PortalVisualState blocked{};
                     blocked.mode = PortalVisualMode::BlockedEmber;
                     SetVisual(fx, blocked);
@@ -1199,16 +1336,21 @@ namespace SoftKvm
                 {
                     SetVisual(fx, MakeArmedSeamVisual(*activeSeam));
                 }
+                bool crossed = false;
                 for (auto const& geom : m_geometries)
                 {
-                    if (!IsCursorAtLocalExitSeam(geom, cursorX, cursorY, pushDx, pushDy))
+                    auto hit = CheckSeamCrossing(geom, prevPt, cursorX, cursorY, pushDx, pushDy);
+                    if (!hit.has_value())
                     {
                         continue;
                     }
-                    auto [entryX, entryY] = MapLocalCrossingToPeerEntry(geom, cursorX, cursorY);
+                    auto [entryX, entryY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
                     m_activeSessionId = NextSessionId();
                     m_state = KvmState::CrossedToPeer;
                     m_crossingArmedOnRemote = false;
+                    m_requireTriggerReleaseAfterCross = true;
+                    m_requireTriggerReleaseAfterReturn = false;
+                    ResetLastCursor();
 
                     KvmCrossEnterMessage enter{};
                     enter.sessionId = m_activeSessionId;
@@ -1222,7 +1364,14 @@ namespace SoftKvm
                     fx.sendCrossEnter = std::move(enter);
                     fx.setLocalCursorLocked = true;
                     SetVisual(fx, MakeHiddenVisual());
+                    crossed = true;
                     break;
+                }
+                if (!crossed)
+                {
+                    m_hasLastCursor = true;
+                    m_lastCursorX = cursorX;
+                    m_lastCursorY = cursorY;
                 }
                 return fx;
             }
@@ -1233,13 +1382,15 @@ namespace SoftKvm
                 {
                     SetVisual(fx, MakeArmedSeamVisual(*activeSeam));
                 }
+                bool returned = false;
                 for (auto const& geom : m_geometries)
                 {
-                    if (!IsCursorAtLocalExitSeam(geom, cursorX, cursorY, pushDx, pushDy))
+                    auto hit = CheckSeamCrossing(geom, prevPt, cursorX, cursorY, pushDx, pushDy);
+                    if (!hit.has_value())
                     {
                         continue;
                     }
-                    auto [returnX, returnY] = MapLocalCrossingToPeerEntry(geom, cursorX, cursorY);
+                    auto [returnX, returnY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
                     KvmCrossLeaveMessage leave{};
                     leave.sessionId = m_activeSessionId;
                     leave.returnDisplayKey = geom.peerDisplay.displayKey;
@@ -1250,12 +1401,21 @@ namespace SoftKvm
                     m_state = KvmState::Locked;
                     m_activeSessionId = 0;
                     m_crossingArmedOnRemote = false;
+                    m_requireTriggerReleaseAfterCross = false;
                     m_lastRemoteActivityMs = 0;
+                    ResetLastCursor();
 
                     fx.runLocalKeyUpSweep = true;
                     fx.sendCrossLeave = std::move(leave);
                     SetVisual(fx, MakeHiddenVisual());
+                    returned = true;
                     break;
+                }
+                if (!returned)
+                {
+                    m_hasLastCursor = true;
+                    m_lastCursorX = cursorX;
+                    m_lastCursorY = cursorY;
                 }
             }
             return fx;
@@ -1278,7 +1438,10 @@ namespace SoftKvm
             m_activeSessionId = msg.sessionId;
             m_remoteSwapCmdCtrl = msg.swapCmdCtrl;
             m_crossingArmedOnRemote = false;
+            m_requireTriggerReleaseAfterCross = false;
+            m_requireTriggerReleaseAfterReturn = false;
             m_lastRemoteActivityMs = nowMs;
+            ResetLastCursor();
             fx.warpLocalCursor = std::make_pair(msg.entryX, msg.entryY);
             SetVisual(fx, MakeHiddenVisual());
             return fx;
@@ -1297,6 +1460,9 @@ namespace SoftKvm
                 m_state = KvmState::Locked;
                 m_activeSessionId = 0;
                 m_crossingArmedOnRemote = false;
+                m_requireTriggerReleaseAfterCross = false;
+                m_requireTriggerReleaseAfterReturn = m_localTriggerHeld;
+                ResetLastCursor();
                 fx.setLocalCursorLocked = false;
                 fx.warpLocalCursor = std::make_pair(msg.returnX, msg.returnY);
                 SetVisual(fx, MakeHiddenVisual());
@@ -1307,7 +1473,9 @@ namespace SoftKvm
                 m_state = KvmState::Locked;
                 m_activeSessionId = 0;
                 m_crossingArmedOnRemote = false;
+                m_requireTriggerReleaseAfterCross = false;
                 m_lastRemoteActivityMs = 0;
+                ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
                 SetVisual(fx, MakeHiddenVisual());
             }
@@ -1332,6 +1500,7 @@ namespace SoftKvm
             if (armed != m_crossingArmedOnRemote)
             {
                 m_crossingArmedOnRemote = armed;
+                ResetLastCursor();
                 if (armed && m_geometry.valid)
                 {
                     SetVisual(fx, MakeArmedSeamVisual(m_geometry));
@@ -1369,7 +1538,10 @@ namespace SoftKvm
                 m_state = KvmState::Locked;
                 m_activeSessionId = 0;
                 m_crossingArmedOnRemote = false;
+                m_requireTriggerReleaseAfterCross = false;
+                m_requireTriggerReleaseAfterReturn = m_localTriggerHeld;
                 m_lastRemoteActivityMs = 0;
+                ResetLastCursor();
                 SetVisual(fx, MakeHiddenVisual());
                 return fx;
             }
@@ -1382,6 +1554,9 @@ namespace SoftKvm
                     m_activeSessionId = NextSessionId();
                     m_state = KvmState::CrossedToPeer;
                     m_crossingArmedOnRemote = false;
+                    m_requireTriggerReleaseAfterCross = m_localTriggerHeld;
+                    m_requireTriggerReleaseAfterReturn = false;
+                    ResetLastCursor();
                     KvmCrossEnterMessage enter{};
                     enter.sessionId = m_activeSessionId;
                     enter.fromHostId = m_localHostId;
@@ -1417,7 +1592,10 @@ namespace SoftKvm
             m_state = KvmState::Locked;
             m_activeSessionId = 0;
             m_crossingArmedOnRemote = false;
+            m_requireTriggerReleaseAfterCross = false;
+            m_requireTriggerReleaseAfterReturn = m_localTriggerHeld;
             m_lastRemoteActivityMs = 0;
+            ResetLastCursor();
             SetVisual(fx, MakeHiddenVisual());
             return fx;
         }
@@ -1439,7 +1617,10 @@ namespace SoftKvm
             m_state = KvmState::Locked;
             m_activeSessionId = 0;
             m_crossingArmedOnRemote = false;
+            m_requireTriggerReleaseAfterCross = false;
+            m_requireTriggerReleaseAfterReturn = false;
             m_lastRemoteActivityMs = 0;
+            ResetLastCursor();
             SetVisual(fx, MakeHiddenVisual());
             return fx;
         }
@@ -1454,7 +1635,9 @@ namespace SoftKvm
                 m_state = KvmState::Locked;
                 m_activeSessionId = 0;
                 m_crossingArmedOnRemote = false;
+                m_requireTriggerReleaseAfterCross = false;
                 m_lastRemoteActivityMs = 0;
+                ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
                 SetVisual(fx, MakeHiddenVisual());
             }
@@ -1472,6 +1655,9 @@ namespace SoftKvm
             m_activeSessionId = NextSessionId();
             m_state = KvmState::CrossedToPeer;
             m_crossingArmedOnRemote = false;
+            m_requireTriggerReleaseAfterCross = m_localTriggerHeld;
+            m_requireTriggerReleaseAfterReturn = false;
+            ResetLastCursor();
 
             KvmCrossEnterMessage enter{};
             enter.sessionId = m_activeSessionId;
@@ -1488,6 +1674,12 @@ namespace SoftKvm
         }
 
     private:
+        void ResetLastCursor() noexcept
+        {
+            m_hasLastCursor = false;
+            m_lastCursorX = 0.0;
+            m_lastCursorY = 0.0;
+        }
         uint32_t NextSessionId() noexcept
         {
             ++m_sessionCounter;
@@ -1553,8 +1745,13 @@ namespace SoftKvm
         uint32_t m_activeSessionId{ 0 };
         bool m_localTriggerHeld{ false };
         bool m_crossingArmedOnRemote{ false };
+        bool m_requireTriggerReleaseAfterCross{ false };
+        bool m_requireTriggerReleaseAfterReturn{ false };
         bool m_remoteSwapCmdCtrl{ true };
         uint64_t m_lastRemoteActivityMs{ 0 };
+        bool m_hasLastCursor{ false };
+        double m_lastCursorX{ 0.0 };
+        double m_lastCursorY{ 0.0 };
         PortalVisualState m_lastVisual{};
     };
 

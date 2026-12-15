@@ -1,11 +1,13 @@
 #include "SoftKvmEngine.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #include "Startup.h"
@@ -24,6 +26,7 @@ namespace SoftKvm
         constexpr UINT kMsgWarpCursor = WM_APP + 212;
         constexpr UINT kMsgRefreshHooks = WM_APP + 213;
         constexpr UINT kMsgMoveHalo = WM_APP + 214;
+        constexpr UINT kMsgFlushOutbound = WM_APP + 215;
 
         constexpr UINT_PTR kTimerFlushCoalescer = 1;
         constexpr UINT_PTR kTimerKeepalive = 2;
@@ -265,10 +268,25 @@ namespace SoftKvm
 
         // 钩子线程直接维护的物理按键状态
         HeldTriggerInputs heldInputs{};
+        std::array<bool, 256> vkPassedToLocalOs{};
+        std::array<bool, 256> vkSuppressedAsTrigger{};
+        std::array<bool, 256> vkForwardedToRemote{};
+        std::array<uint16_t, 256> vkForwardedHid{};
+        std::array<bool, 256> vkConsumedDownInRemote{};
+        bool escKeyHeld{ false };
+        bool mouseX1PassedToLocalOs{ false };
+        bool mouseX2PassedToLocalOs{ false };
+        bool mouseX1ConsumedInRemote{ false };
+        bool mouseX2ConsumedInRemote{ false };
+        uint64_t lastReturnToLockedMs{ 0 };
+
         bool localCursorLocked{ false };
         POINT lockAnchorPt{ 0, 0 };
         uint64_t lastSentBatchMs{ 0 };
         std::vector<KvmInputRecord> outboundQueue;
+        std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> pendingControlJsonQueue;
+        bool flushMessagePosted{ false };
+        bool pendingForceKeepalive{ false };
 
         // 跨线程同步给 Overlay 的最新视觉状态
         PortalVisualState pendingVisual{};
@@ -285,7 +303,120 @@ namespace SoftKvm
         HHOOK mouseHook{ nullptr };
         CursorPortalOverlay overlay;
 
-        void ExecuteEffectsLocked(StateMachineEffects const& fx)
+        struct OutboundNetworkBatch
+        {
+            std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> jsonMessages;
+            std::vector<std::vector<uint8_t>> binaryBatches;
+        };
+
+        bool HeldInputsHasAny() const noexcept
+        {
+            return heldInputs.leftCtrl || heldInputs.rightCtrl
+                || heldInputs.leftAlt || heldInputs.rightAlt
+                || heldInputs.leftShift || heldInputs.rightShift
+                || heldInputs.leftWin || heldInputs.rightWin
+                || heldInputs.mouseX1 || heldInputs.mouseX2
+                || heldInputs.extraHeldVk != 0;
+        }
+
+        void ScheduleAsyncFlushLocked(bool forceKeepalive) noexcept
+        {
+            if (forceKeepalive)
+            {
+                pendingForceKeepalive = true;
+            }
+            if (workerHwnd && !flushMessagePosted)
+            {
+                flushMessagePosted = true;
+                PostMessageW(workerHwnd, kMsgFlushOutbound, 0, 0);
+            }
+        }
+
+        void MarkHeldTriggerKeysSuppressedLocked(bool emitSyntheticUp)
+        {
+            std::array<uint16_t, 10> vks{};
+            size_t count = 0;
+            auto add = [&](uint16_t vk) noexcept {
+                if (vk > 0 && vk < 256 && count < vks.size())
+                {
+                    vks[count++] = vk;
+                }
+            };
+            if (heldInputs.leftCtrl) add(VK_LCONTROL);
+            if (heldInputs.rightCtrl) add(VK_RCONTROL);
+            if (heldInputs.leftAlt) add(VK_LMENU);
+            if (heldInputs.rightAlt) add(VK_RMENU);
+            if (heldInputs.leftShift) add(VK_LSHIFT);
+            if (heldInputs.rightShift) add(VK_RSHIFT);
+            if (heldInputs.leftWin) add(VK_LWIN);
+            if (heldInputs.rightWin) add(VK_RWIN);
+            if (config.triggerPreset == TriggerPreset::Custom
+                && config.customVk > 0 && config.customVk < 256
+                && heldInputs.extraHeldVk == config.customVk)
+            {
+                add(static_cast<uint16_t>(config.customVk));
+            }
+
+            bool emittedAny = false;
+            for (size_t i = 0; i < count; ++i)
+            {
+                uint16_t vk = vks[i];
+                vkSuppressedAsTrigger[vk] = true;
+                if (emitSyntheticUp && vkForwardedToRemote[vk])
+                {
+                    uint16_t hid = vkForwardedHid[vk];
+                    if (hid == 0)
+                    {
+                        if (auto mapped = Win32ToHid(0, false, vk))
+                        {
+                            hid = *mapped;
+                        }
+                    }
+                    if (hid != 0)
+                    {
+                        if (auto delta = coalescer.Flush())
+                        {
+                            outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
+                        }
+                        outboundQueue.push_back(KvmInputRecord::MakeKeyEvent(hid, false, false));
+                        emittedAny = true;
+                    }
+                    vkForwardedToRemote[vk] = false;
+                    vkForwardedHid[vk] = 0;
+                }
+            }
+            if (emittedAny)
+            {
+                ScheduleAsyncFlushLocked(false);
+            }
+        }
+
+        void OnSessionTransitionLocked(KvmState prev, KvmState cur)
+        {
+            if (prev == cur) return;
+            if (cur == KvmState::CrossedToPeer)
+            {
+                vkForwardedToRemote.fill(false);
+                vkForwardedHid.fill(0);
+                vkSuppressedAsTrigger.fill(false);
+                MarkHeldTriggerKeysSuppressedLocked(/*emitSyntheticUp=*/false);
+            }
+            else if (prev == KvmState::CrossedToPeer)
+            {
+                vkForwardedToRemote.fill(false);
+                vkForwardedHid.fill(0);
+                vkSuppressedAsTrigger.fill(false);
+                coalescer.Reset();
+                outboundQueue.clear();
+                pendingForceKeepalive = false;
+                if (cur == KvmState::Locked)
+                {
+                    lastReturnToLockedMs = MonotonicNowMs();
+                }
+            }
+        }
+
+        void ExecuteEffectsLocked(StateMachineEffects const& fx, bool deferNetworkSend = false)
         {
             atomicState.store(static_cast<int>(sm.State()), std::memory_order_release);
 
@@ -320,26 +451,35 @@ namespace SoftKvm
                     PostMessageW(workerHwnd, kMsgApplyVisual, 0, 0);
                 }
             }
-            if (fx.sendCrossEnter && callbacks.sendControlJson)
+
+            auto emitJson = [&](PeerProtocol::PeerMessageType type, std::string json) {
+                if (deferNetworkSend && workerHwnd)
+                {
+                    pendingControlJsonQueue.emplace_back(type, std::move(json));
+                    ScheduleAsyncFlushLocked(false);
+                }
+                else if (callbacks.sendControlJson)
+                {
+                    callbacks.sendControlJson(type, json);
+                }
+            };
+
+            if (fx.sendCrossEnter)
             {
-                std::string json = SerializeKvmCrossEnter(*fx.sendCrossEnter);
-                callbacks.sendControlJson(PeerProtocol::PeerMessageType::KvmCrossEnter, json);
+                emitJson(PeerProtocol::PeerMessageType::KvmCrossEnter, SerializeKvmCrossEnter(*fx.sendCrossEnter));
                 lastSentBatchMs = MonotonicNowMs();
             }
-            if (fx.sendCrossLeave && callbacks.sendControlJson)
+            if (fx.sendCrossLeave)
             {
-                std::string json = SerializeKvmCrossLeave(*fx.sendCrossLeave);
-                callbacks.sendControlJson(PeerProtocol::PeerMessageType::KvmCrossLeave, json);
+                emitJson(PeerProtocol::PeerMessageType::KvmCrossLeave, SerializeKvmCrossLeave(*fx.sendCrossLeave));
             }
-            if (fx.sendKeyUpSweep && callbacks.sendControlJson)
+            if (fx.sendKeyUpSweep)
             {
-                std::string json = SerializeKvmKeyUpSweep(*fx.sendKeyUpSweep);
-                callbacks.sendControlJson(PeerProtocol::PeerMessageType::KvmKeyUpSweep, json);
+                emitJson(PeerProtocol::PeerMessageType::KvmKeyUpSweep, SerializeKvmKeyUpSweep(*fx.sendKeyUpSweep));
             }
-            if (fx.sendControlSync && callbacks.sendControlJson)
+            if (fx.sendControlSync)
             {
-                std::string json = SerializeKvmControlSync(*fx.sendControlSync);
-                callbacks.sendControlJson(PeerProtocol::PeerMessageType::KvmControlSync, json);
+                emitJson(PeerProtocol::PeerMessageType::KvmControlSync, SerializeKvmControlSync(*fx.sendControlSync));
             }
         }
 
@@ -365,25 +505,31 @@ namespace SoftKvm
             }
         }
 
-        void SendOutboundBatchLocked(bool forceKeepalive)
+        OutboundNetworkBatch CollectOutboundPayloadsLocked(bool forceKeepalive)
         {
+            OutboundNetworkBatch out{};
+            out.jsonMessages.swap(pendingControlJsonQueue);
+
+            bool wantKeepalive = forceKeepalive || pendingForceKeepalive;
+            pendingForceKeepalive = false;
+
             if (sm.State() != KvmState::CrossedToPeer)
             {
                 coalescer.Reset();
                 outboundQueue.clear();
-                return;
+                return out;
             }
             if (auto delta = coalescer.Flush())
             {
                 outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
             }
-            if (outboundQueue.empty() && !forceKeepalive)
+            if (outboundQueue.empty() && !wantKeepalive)
             {
-                return;
+                return out;
             }
 
             uint16_t flags = 0;
-            if (outboundQueue.empty() && forceKeepalive) flags |= kBatchFlagKeepalive;
+            if (outboundQueue.empty() && wantKeepalive) flags |= kBatchFlagKeepalive;
             if (config.swapCmdCtrl) flags |= kBatchFlagSwapCmdCtrl;
             if (sm.CrossingArmedOnRemote()) flags |= kBatchFlagCrossingArmedOnRemote;
 
@@ -402,42 +548,72 @@ namespace SoftKvm
                 }
                 if (auto bytes = EncodeKvmInputBatch(batch))
                 {
-                    if (callbacks.sendControlBinary)
-                    {
-                        callbacks.sendControlBinary(
-                            PeerProtocol::PeerMessageType::KvmInputBatch,
-                            bytes->data(),
-                            bytes->size());
-                    }
+                    out.binaryBatches.push_back(std::move(*bytes));
                 }
                 offset += chunk;
             } while (offset < outboundQueue.size());
 
             outboundQueue.clear();
             lastSentBatchMs = MonotonicNowMs();
+            return out;
+        }
+
+        void DispatchOutboundPayloadsUnlocked(OutboundNetworkBatch const& out) const
+        {
+            if (callbacks.sendControlJson)
+            {
+                for (auto const& [msgType, json] : out.jsonMessages)
+                {
+                    callbacks.sendControlJson(msgType, json);
+                }
+            }
+            if (callbacks.sendControlBinary)
+            {
+                for (auto const& bytes : out.binaryBatches)
+                {
+                    callbacks.sendControlBinary(
+                        PeerProtocol::PeerMessageType::KvmInputBatch,
+                        bytes.data(),
+                        bytes.size());
+                }
+            }
         }
 
         void ApplyCursorLockOnWorkerThread(bool lock) noexcept
         {
             if (lock)
             {
-                // 停靠到当前屏幕中心，配合 WH_MOUSE_LL return 1 拦截与 2×2 ClipCursor 兜底，
-                // 保证高频相对鼠标移动永不撞墙，且崩溃时 EmergencyUnlockCursorAtomic 必释放。
+                // 若 MouseHookProc 已即时加锁，后续到达的 kMsgApplyCursorLock 绝不覆盖 lockAnchorPt 或移动光标
+                if (localCursorLocked)
+                {
+                    RECT clipRect{ lockAnchorPt.x, lockAnchorPt.y, lockAnchorPt.x + 1, lockAnchorPt.y + 1 };
+                    ClipCursor(&clipRect);
+                    g_cursorClippedByKvm.store(true, std::memory_order_release);
+                    return;
+                }
+
+                // 严格停靠在跨出前的精确最后停留像素（绝不跳到屏幕中心！），
+                // 仅当光标越出当前显示器矩形时才夹紧 1px 回到显示器内。
                 POINT cur{};
                 GetCursorPos(&cur);
+                POINT exitAnchorPt = cur;
                 HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
                 MONITORINFO mi{};
                 mi.cbSize = sizeof(mi);
                 if (mon && GetMonitorInfoW(mon, &mi) != FALSE)
                 {
-                    lockAnchorPt.x = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
-                    lockAnchorPt.y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+                    LONG minX = mi.rcMonitor.left;
+                    LONG maxX = (std::max)(mi.rcMonitor.left, mi.rcMonitor.right - 1);
+                    LONG minY = mi.rcMonitor.top;
+                    LONG maxY = (std::max)(mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
+                    exitAnchorPt.x = std::clamp(cur.x, minX, maxX);
+                    exitAnchorPt.y = std::clamp(cur.y, minY, maxY);
+                    if (exitAnchorPt.x != cur.x || exitAnchorPt.y != cur.y)
+                    {
+                        SetCursorPos(exitAnchorPt.x, exitAnchorPt.y);
+                    }
                 }
-                else
-                {
-                    lockAnchorPt = cur;
-                }
-                SetCursorPos(lockAnchorPt.x, lockAnchorPt.y);
+                lockAnchorPt = exitAnchorPt;
                 RECT clipRect{ lockAnchorPt.x, lockAnchorPt.y, lockAnchorPt.x + 1, lockAnchorPt.y + 1 };
                 ClipCursor(&clipRect);
                 g_cursorClippedByKvm.store(true, std::memory_order_release);
@@ -451,19 +627,103 @@ namespace SoftKvm
             }
         }
 
-        void UpdateTriggerStateLocked(uint64_t nowMs)
+        void UpdateTriggerStateLocked(uint64_t nowMs, bool deferNetworkSend)
         {
             bool held = IsTriggerHeld(config, heldInputs);
             KvmState prev = sm.State();
             bool prevArmedRemote = sm.CrossingArmedOnRemote();
             auto fx = sm.OnLocalTriggerHeldChanged(held, nowMs);
-            ExecuteEffectsLocked(fx);
+            ExecuteEffectsLocked(fx, deferNetworkSend);
+            OnSessionTransitionLocked(prev, sm.State());
             if (sm.State() == KvmState::CrossedToPeer && sm.CrossingArmedOnRemote() != prevArmedRemote)
             {
-                // 立即向受控端推送 crossingArmedOnRemote 标志变化（0ms 点亮/熄灭对端光环与 2pt 边缝）
-                SendOutboundBatchLocked(true);
+                // 立即异步向受控端推送 crossingArmedOnRemote 标志变化（<5ms 点亮/熄灭对端返回光环与 2pt 边缝）
+                ScheduleAsyncFlushLocked(/*forceKeepalive=*/true);
             }
-            NotifyStateChangedIfNeeded(prev, sm.State());
+        }
+
+        void ReconcilePhysicalHeldInputsLocked(uint64_t nowMs, bool deferNetworkSend)
+        {
+            KvmState curState = sm.State();
+            bool changed = false;
+
+            auto canReconcileVk = [&](uint16_t vk) noexcept -> bool {
+                if (vk >= 256) return true;
+                if (vkPassedToLocalOs[vk]) return true;
+                if (!vkConsumedDownInRemote[vk]) return true;
+                if (curState == KvmState::CrossedToPeer)
+                {
+                    // 该键在 CrossedToPeer 期间按下并被 WH_KEYBOARD_LL 消费（return 1），
+                    // win32k 的 gafAsyncKeyState 不会将其置为按下态，跨回期间不得误清。
+                    return false;
+                }
+                return (lastReturnToLockedMs == 0)
+                    || (nowMs >= lastReturnToLockedMs && (nowMs - lastReturnToLockedMs) >= 600);
+            };
+
+            auto reconcileVk = [&](bool& field, uint16_t vk) noexcept {
+                if (!field) return;
+                if (!canReconcileVk(vk)) return;
+                if ((GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) == 0)
+                {
+                    field = false;
+                    if (vk < 256)
+                    {
+                        vkPassedToLocalOs[vk] = false;
+                        vkSuppressedAsTrigger[vk] = false;
+                        vkConsumedDownInRemote[vk] = false;
+                    }
+                    changed = true;
+                }
+            };
+
+            reconcileVk(heldInputs.leftCtrl, VK_LCONTROL);
+            reconcileVk(heldInputs.rightCtrl, VK_RCONTROL);
+            reconcileVk(heldInputs.leftAlt, VK_LMENU);
+            reconcileVk(heldInputs.rightAlt, VK_RMENU);
+            reconcileVk(heldInputs.leftShift, VK_LSHIFT);
+            reconcileVk(heldInputs.rightShift, VK_RSHIFT);
+            reconcileVk(heldInputs.leftWin, VK_LWIN);
+            reconcileVk(heldInputs.rightWin, VK_RWIN);
+
+            auto reconcileMouseBtn = [&](bool& field, bool& passedToOs, bool& consumedRemote, int vk) noexcept {
+                if (!field) return;
+                bool canCheck = passedToOs || !consumedRemote
+                    || (curState != KvmState::CrossedToPeer
+                        && (lastReturnToLockedMs == 0 || (nowMs >= lastReturnToLockedMs && (nowMs - lastReturnToLockedMs) >= 600)));
+                if (!canCheck) return;
+                if ((GetAsyncKeyState(vk) & 0x8000) == 0)
+                {
+                    field = false;
+                    passedToOs = false;
+                    consumedRemote = false;
+                    changed = true;
+                }
+            };
+
+            reconcileMouseBtn(heldInputs.mouseX1, mouseX1PassedToLocalOs, mouseX1ConsumedInRemote, VK_XBUTTON1);
+            reconcileMouseBtn(heldInputs.mouseX2, mouseX2PassedToLocalOs, mouseX2ConsumedInRemote, VK_XBUTTON2);
+
+            if (heldInputs.extraHeldVk != 0)
+            {
+                uint32_t cvk = heldInputs.extraHeldVk;
+                if (cvk < 256 && canReconcileVk(static_cast<uint16_t>(cvk)))
+                {
+                    if ((GetAsyncKeyState(static_cast<int>(cvk)) & 0x8000) == 0)
+                    {
+                        heldInputs.extraHeldVk = 0;
+                        vkPassedToLocalOs[cvk] = false;
+                        vkSuppressedAsTrigger[cvk] = false;
+                        vkConsumedDownInRemote[cvk] = false;
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed)
+            {
+                UpdateTriggerStateLocked(nowMs, deferNetworkSend);
+            }
         }
 
         static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
@@ -483,13 +743,19 @@ namespace SoftKvm
                 if (isDown || isUp)
                 {
                     bool consume = false;
+                    bool stateChanged = false;
+                    KvmState nextState = KvmState::Locked;
                     uint64_t nowMs = MonotonicNowMs();
                     bool extended = (kb.flags & LLKHF_EXTENDED) != 0;
+                    UINT vk = kb.vkCode;
 
                     {
                         std::lock_guard lock(self->stateMutex);
+                        KvmState initialState = self->sm.State();
+                        bool prevTriggerHeld = IsTriggerHeld(self->config, self->heldInputs);
+
                         // 1. 更新触发热键物理状态
-                        switch (kb.vkCode)
+                        switch (vk)
                         {
                         case VK_LCONTROL: self->heldInputs.leftCtrl = isDown; break;
                         case VK_RCONTROL: self->heldInputs.rightCtrl = isDown; break;
@@ -502,47 +768,147 @@ namespace SoftKvm
                         default:
                             if (self->config.triggerPreset == TriggerPreset::Custom
                                 && self->config.customVk != 0
-                                && kb.vkCode == self->config.customVk)
+                                && vk == self->config.customVk)
                             {
-                                self->heldInputs.extraHeldVk = isDown ? kb.vkCode : 0;
+                                self->heldInputs.extraHeldVk = isDown ? vk : 0;
                             }
                             break;
                         }
 
-                        // 2. 检测 3× Esc (800ms) 紧急强制收回（在 CrossedToPeer / ControlledByPeer 下均生效）
-                        if (isDown && kb.vkCode == VK_ESCAPE)
+                        // 2. 检测 3× Esc (800ms) 紧急强制收回（忽略按住自动连发 repeat，在 CrossedToPeer / ControlledByPeer 下均生效）
+                        bool isEscRepeat = (vk == VK_ESCAPE && isDown && self->escKeyHeld);
+                        if (vk == VK_ESCAPE)
                         {
-                            if (self->escDetector.RecordEscPress(nowMs, false))
+                            self->escKeyHeld = isDown;
+                        }
+                        bool reclaimed = false;
+                        if (isDown && vk == VK_ESCAPE)
+                        {
+                            if (self->escDetector.RecordEscPress(nowMs, isEscRepeat))
                             {
                                 KvmState prev = self->sm.State();
                                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer)
                                 {
                                     auto fx = self->sm.OnEmergencyReclaim();
-                                    self->ExecuteEffectsLocked(fx);
-                                    self->NotifyStateChangedIfNeeded(prev, self->sm.State());
-                                    return 1;
+                                    self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                                    self->OnSessionTransitionLocked(prev, self->sm.State());
+                                    if (prev == KvmState::CrossedToPeer)
+                                    {
+                                        self->ApplyCursorLockOnWorkerThread(false);
+                                    }
+                                    reclaimed = true;
+                                    consume = true;
                                 }
                             }
                         }
 
-                        // 3. 更新 Hold-to-Cross 触发态
-                        self->UpdateTriggerStateLocked(nowMs);
-
-                        // 4. 若当前处于 CrossedToPeer，拦截所有键盘事件并转发至对端
-                        if (self->sm.State() == KvmState::CrossedToPeer)
+                        if (!reclaimed)
                         {
-                            consume = true;
-                            if (auto hid = Win32ToHid(static_cast<uint16_t>(kb.scanCode), extended, static_cast<uint16_t>(kb.vkCode)))
+                            // 3. CrossedToPeer 内重新按下触发热键组合：抑制触发 VK 并立即向对端补发已漏出先导键的 keyUp
+                            bool curTriggerHeld = IsTriggerHeld(self->config, self->heldInputs);
+                            if (self->sm.State() == KvmState::CrossedToPeer && !prevTriggerHeld && curTriggerHeld)
                             {
-                                // 键盘事件到来前先冲刷未发出的鼠标增量，保证时序一致
-                                if (auto delta = self->coalescer.Flush())
+                                self->MarkHeldTriggerKeysSuppressedLocked(/*emitSyntheticUp=*/true);
+                            }
+
+                            // 4. 更新 Hold-to-Cross 触发态（纯异步出站，绝不阻塞钩子）
+                            self->UpdateTriggerStateLocked(nowMs, /*deferNetworkSend=*/true);
+
+                            // 5. 根据当前状态决定本地放行与远端转发
+                            if (self->sm.State() == KvmState::CrossedToPeer)
+                            {
+                                consume = true;
+
+                                // 5a. 凡是跨屏前已下发给本地 Windows 的 KEYDOWN，其配对 KEYUP 必须无条件放行给本地 OS
+                                if (isUp && vk < 256)
                                 {
-                                    self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
+                                    if (self->vkPassedToLocalOs[vk])
+                                    {
+                                        self->vkPassedToLocalOs[vk] = false;
+                                        consume = false;
+                                    }
+                                    self->vkConsumedDownInRemote[vk] = false;
                                 }
-                                self->outboundQueue.push_back(KvmInputRecord::MakeKeyEvent(*hid, isDown, false));
-                                self->SendOutboundBatchLocked(false);
+                                else if (isDown && vk < 256)
+                                {
+                                    if (!self->vkPassedToLocalOs[vk])
+                                    {
+                                        self->vkConsumedDownInRemote[vk] = true;
+                                    }
+                                }
+
+                                // 5b. 触发键抑制：严禁将触发键的 KEYDOWN（含连发）或 KEYUP 转发给对端
+                                if (vk < 256 && self->vkSuppressedAsTrigger[vk])
+                                {
+                                    if (isUp)
+                                    {
+                                        self->vkSuppressedAsTrigger[vk] = false;
+                                    }
+                                }
+                                else if (auto hid = Win32ToHid(static_cast<uint16_t>(kb.scanCode), extended, static_cast<uint16_t>(vk)))
+                                {
+                                    if (isDown)
+                                    {
+                                        bool isRepeat = (vk < 256) ? self->vkForwardedToRemote[vk] : false;
+                                        if (vk < 256)
+                                        {
+                                            self->vkForwardedToRemote[vk] = true;
+                                            self->vkForwardedHid[vk] = *hid;
+                                        }
+                                        if (auto delta = self->coalescer.Flush())
+                                        {
+                                            self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
+                                        }
+                                        self->outboundQueue.push_back(KvmInputRecord::MakeKeyEvent(*hid, true, isRepeat));
+                                        self->ScheduleAsyncFlushLocked(false);
+                                    }
+                                    else
+                                    {
+                                        bool shouldForwardUp = (vk >= 256) || self->vkForwardedToRemote[vk];
+                                        if (vk < 256)
+                                        {
+                                            self->vkForwardedToRemote[vk] = false;
+                                            self->vkForwardedHid[vk] = 0;
+                                        }
+                                        if (shouldForwardUp)
+                                        {
+                                            if (auto delta = self->coalescer.Flush())
+                                            {
+                                                self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
+                                            }
+                                            self->outboundQueue.push_back(KvmInputRecord::MakeKeyEvent(*hid, false, false));
+                                            self->ScheduleAsyncFlushLocked(false);
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                consume = false;
+                                if (vk < 256)
+                                {
+                                    if (isDown)
+                                    {
+                                        self->vkPassedToLocalOs[vk] = true;
+                                        self->vkConsumedDownInRemote[vk] = false;
+                                    }
+                                    else if (isUp)
+                                    {
+                                        self->vkPassedToLocalOs[vk] = false;
+                                        self->vkSuppressedAsTrigger[vk] = false;
+                                        self->vkConsumedDownInRemote[vk] = false;
+                                    }
+                                }
                             }
                         }
+
+                        stateChanged = (initialState != self->sm.State());
+                        nextState = self->sm.State();
+                    }
+
+                    if (stateChanged && self->callbacks.onStateChanged)
+                    {
+                        self->callbacks.onStateChanged(nextState);
                     }
 
                     if (consume)
@@ -567,25 +933,58 @@ namespace SoftKvm
                 }
 
                 bool consume = false;
+                bool stateChanged = false;
+                KvmState nextState = KvmState::Locked;
                 uint64_t nowMs = MonotonicNowMs();
                 uint64_t nowUs = MonotonicNowUs();
 
                 {
                     std::lock_guard lock(self->stateMutex);
+                    KvmState initialState = self->sm.State();
+
+                    // 0. 每次鼠标移动先对账物理按键状态（防止 UIPI / 系统热键漏掉 KEYUP 导致光环粘滞）
+                    if (wParam == WM_MOUSEMOVE && (self->sm.State() != KvmState::Locked || self->HeldInputsHasAny()))
+                    {
+                        self->ReconcilePhysicalHeldInputsLocked(nowMs, /*deferNetworkSend=*/true);
+                    }
 
                     // 1. 追踪鼠标侧键触发器
+                    bool xButtonPassedUpToLocal = false;
+                    bool xButtonIsTrigger = false;
                     if (wParam == WM_XBUTTONDOWN || wParam == WM_XBUTTONUP)
                     {
                         WORD xbtn = HIWORD(ms.mouseData);
                         bool down = (wParam == WM_XBUTTONDOWN);
                         if (xbtn == XBUTTON1) self->heldInputs.mouseX1 = down;
                         if (xbtn == XBUTTON2) self->heldInputs.mouseX2 = down;
-                        self->UpdateTriggerStateLocked(nowMs);
+                        self->UpdateTriggerStateLocked(nowMs, /*deferNetworkSend=*/true);
+
+                        bool& passedFlag = (xbtn == XBUTTON2) ? self->mouseX2PassedToLocalOs : self->mouseX1PassedToLocalOs;
+                        bool& consumedFlag = (xbtn == XBUTTON2) ? self->mouseX2ConsumedInRemote : self->mouseX1ConsumedInRemote;
+                        if (self->sm.State() != KvmState::CrossedToPeer)
+                        {
+                            passedFlag = down;
+                            consumedFlag = false;
+                        }
+                        else
+                        {
+                            if (!down && passedFlag)
+                            {
+                                passedFlag = false;
+                                consumedFlag = false;
+                                xButtonPassedUpToLocal = true;
+                            }
+                            else if (self->config.triggerPreset == TriggerPreset::MouseSideButton)
+                            {
+                                xButtonIsTrigger = true;
+                                consumedFlag = down;
+                            }
+                        }
                     }
 
                     KvmState curState = self->sm.State();
 
-                    // 2. ArmedLocal 状态下：120/160Hz 移动光标光环，并检测是否推过重叠边缝
+                    // 2. ArmedLocal 状态下：120/160Hz 移动光标光环，并检测是否推过或线段穿越重叠边缝
                     if (curState == KvmState::ArmedLocal || curState == KvmState::BlockedNoPeerDisplay)
                     {
                         if (wParam == WM_MOUSEMOVE)
@@ -603,21 +1002,25 @@ namespace SoftKvm
                                     dx,
                                     dy,
                                     WallClockNowMs());
-                                self->ExecuteEffectsLocked(fx);
-                                self->NotifyStateChangedIfNeeded(curState, self->sm.State());
+                                self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                                self->OnSessionTransitionLocked(curState, self->sm.State());
                                 if (self->sm.State() == KvmState::CrossedToPeer)
                                 {
-                                    // 立即就地加锁光标避免滑出
+                                    // 立即就地锚定光标在最后停留像素，避免滑出且绝不跳中心
                                     self->ApplyCursorLockOnWorkerThread(true);
                                     consume = true;
                                 }
                             }
                         }
                     }
-                    // 3. CrossedToPeer 状态下：吞掉所有本地鼠标输入并经 2.5ms 合并发送至对端
+                    // 3. CrossedToPeer 状态下：吞掉本地鼠标输入并经 2.5ms 合并异步发送至对端
                     else if (curState == KvmState::CrossedToPeer)
                     {
-                        consume = true;
+                        if (!self->localCursorLocked)
+                        {
+                            self->ApplyCursorLockOnWorkerThread(true);
+                        }
+                        consume = !xButtonPassedUpToLocal;
                         switch (wParam)
                         {
                         case WM_MOUSEMOVE:
@@ -629,7 +1032,7 @@ namespace SoftKvm
                                 self->coalescer.AddDelta(dx, dy, nowUs);
                                 if (self->coalescer.ShouldFlush(nowUs))
                                 {
-                                    self->SendOutboundBatchLocked(false);
+                                    self->ScheduleAsyncFlushLocked(false);
                                 }
                             }
                             break;
@@ -643,6 +1046,10 @@ namespace SoftKvm
                         case WM_XBUTTONDOWN:
                         case WM_XBUTTONUP:
                         {
+                            if (xButtonPassedUpToLocal || xButtonIsTrigger)
+                            {
+                                break;
+                            }
                             MouseButtonCode btn = MouseButtonCode::Left;
                             bool down = false;
                             if (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP)
@@ -670,7 +1077,7 @@ namespace SoftKvm
                                 self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                             }
                             self->outboundQueue.push_back(KvmInputRecord::MakeMouseButton(btn, down));
-                            self->SendOutboundBatchLocked(false);
+                            self->ScheduleAsyncFlushLocked(false);
                             break;
                         }
                         case WM_MOUSEWHEEL:
@@ -684,13 +1091,21 @@ namespace SoftKvm
                                 self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                             }
                             self->outboundQueue.push_back(KvmInputRecord::MakeMouseWheel(hUnits, vUnits, false));
-                            self->SendOutboundBatchLocked(false);
+                            self->ScheduleAsyncFlushLocked(false);
                             break;
                         }
                         default:
                             break;
                         }
                     }
+
+                    stateChanged = (initialState != self->sm.State());
+                    nextState = self->sm.State();
+                }
+
+                if (stateChanged && self->callbacks.onStateChanged)
+                {
+                    self->callbacks.onStateChanged(nextState);
                 }
 
                 if (consume)
@@ -728,7 +1143,11 @@ namespace SoftKvm
             }
             case kMsgApplyCursorLock:
             {
-                self->ApplyCursorLockOnWorkerThread(wParam != 0);
+                std::lock_guard lock(self->stateMutex);
+                bool wantLock = (wParam != 0)
+                    && self->pendingLockState.load(std::memory_order_acquire)
+                    && (self->sm.State() == KvmState::CrossedToPeer);
+                self->ApplyCursorLockOnWorkerThread(wantLock);
                 return 0;
             }
             case kMsgWarpCursor:
@@ -755,37 +1174,83 @@ namespace SoftKvm
                 self->overlay.MoveHaloToCursor(cx, cy);
                 return 0;
             }
+            case kMsgFlushOutbound:
+            {
+                OutboundNetworkBatch out{};
+                {
+                    std::lock_guard lock(self->stateMutex);
+                    self->flushMessagePosted = false;
+                    out = self->CollectOutboundPayloadsLocked(false);
+                }
+                self->DispatchOutboundPayloadsUnlocked(out);
+                return 0;
+            }
             case WM_TIMER:
             {
-                std::lock_guard lock(self->stateMutex);
-                if (wParam == kTimerFlushCoalescer)
+                OutboundNetworkBatch out{};
+                bool stateChanged = false;
+                KvmState nextState = KvmState::Locked;
                 {
-                    if (self->sm.State() == KvmState::CrossedToPeer
-                        && self->coalescer.ShouldFlush(MonotonicNowUs()))
+                    std::lock_guard lock(self->stateMutex);
+                    if (wParam == kTimerFlushCoalescer)
                     {
-                        self->SendOutboundBatchLocked(false);
+                        if (self->sm.State() == KvmState::CrossedToPeer
+                            && self->coalescer.ShouldFlush(MonotonicNowUs()))
+                        {
+                            out = self->CollectOutboundPayloadsLocked(false);
+                        }
                     }
-                }
-                else if (wParam == kTimerKeepalive)
-                {
-                    if (self->sm.State() == KvmState::CrossedToPeer)
+                    else if (wParam == kTimerKeepalive)
                     {
                         uint64_t nowMs = MonotonicNowMs();
-                        if (nowMs >= self->lastSentBatchMs && (nowMs - self->lastSentBatchMs) >= kKeepaliveIntervalMs)
+                        KvmState prev = self->sm.State();
+                        if (prev != KvmState::Locked || self->HeldInputsHasAny())
                         {
-                            self->SendOutboundBatchLocked(true);
+                            self->ReconcilePhysicalHeldInputsLocked(nowMs, /*deferNetworkSend=*/true);
+                            if (prev != self->sm.State())
+                            {
+                                stateChanged = true;
+                                nextState = self->sm.State();
+                            }
+                        }
+                        if (self->sm.State() == KvmState::CrossedToPeer)
+                        {
+                            if (nowMs >= self->lastSentBatchMs && (nowMs - self->lastSentBatchMs) >= kKeepaliveIntervalMs)
+                            {
+                                self->pendingForceKeepalive = true;
+                            }
+                        }
+                        if (!self->pendingControlJsonQueue.empty()
+                            || self->pendingForceKeepalive
+                            || !self->outboundQueue.empty())
+                        {
+                            out = self->CollectOutboundPayloadsLocked(false);
+                        }
+                    }
+                    else if (wParam == kTimerWatchdog)
+                    {
+                        KvmState prev = self->sm.State();
+                        if (prev == KvmState::ControlledByPeer)
+                        {
+                            auto fx = self->sm.TickWatchdog(MonotonicNowMs());
+                            self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                            self->OnSessionTransitionLocked(prev, self->sm.State());
+                            if (prev != self->sm.State())
+                            {
+                                stateChanged = true;
+                                nextState = self->sm.State();
+                            }
+                            if (!self->pendingControlJsonQueue.empty())
+                            {
+                                out = self->CollectOutboundPayloadsLocked(false);
+                            }
                         }
                     }
                 }
-                else if (wParam == kTimerWatchdog)
+                self->DispatchOutboundPayloadsUnlocked(out);
+                if (stateChanged && self->callbacks.onStateChanged)
                 {
-                    KvmState prev = self->sm.State();
-                    if (prev == KvmState::ControlledByPeer)
-                    {
-                        auto fx = self->sm.TickWatchdog(MonotonicNowMs());
-                        self->ExecuteEffectsLocked(fx);
-                        self->NotifyStateChangedIfNeeded(prev, self->sm.State());
-                    }
+                    self->callbacks.onStateChanged(nextState);
                 }
                 return 0;
             }
@@ -797,6 +1262,7 @@ namespace SoftKvm
                     KvmState prev = self->sm.State();
                     auto fx = self->sm.OnAbortOrDisconnect("session_lock");
                     self->ExecuteEffectsLocked(fx);
+                    self->OnSessionTransitionLocked(prev, self->sm.State());
                     self->ApplyCursorLockOnWorkerThread(false);
                     self->NotifyStateChangedIfNeeded(prev, self->sm.State());
                 }
@@ -810,6 +1276,7 @@ namespace SoftKvm
                     KvmState prev = self->sm.State();
                     auto fx = self->sm.OnAbortOrDisconnect("power_suspend");
                     self->ExecuteEffectsLocked(fx);
+                    self->OnSessionTransitionLocked(prev, self->sm.State());
                     self->ApplyCursorLockOnWorkerThread(false);
                     self->NotifyStateChangedIfNeeded(prev, self->sm.State());
                 }
@@ -922,6 +1389,22 @@ namespace SoftKvm
             m_impl->config = config;
             m_impl->localHostId = std::move(localHostId);
             m_impl->callbacks = std::move(callbacks);
+            m_impl->heldInputs = {};
+            m_impl->vkPassedToLocalOs.fill(false);
+            m_impl->vkSuppressedAsTrigger.fill(false);
+            m_impl->vkForwardedToRemote.fill(false);
+            m_impl->vkForwardedHid.fill(0);
+            m_impl->vkConsumedDownInRemote.fill(false);
+            m_impl->escKeyHeld = false;
+            m_impl->mouseX1PassedToLocalOs = false;
+            m_impl->mouseX2PassedToLocalOs = false;
+            m_impl->mouseX1ConsumedInRemote = false;
+            m_impl->mouseX2ConsumedInRemote = false;
+            m_impl->lastReturnToLockedMs = 0;
+            m_impl->outboundQueue.clear();
+            m_impl->pendingControlJsonQueue.clear();
+            m_impl->flushMessagePosted = false;
+            m_impl->pendingForceKeepalive = false;
             m_impl->sm.Configure(config, m_impl->localHostId);
         }
         m_impl->running.store(true);
@@ -942,8 +1425,10 @@ namespace SoftKvm
         if (!m_impl) return;
         {
             std::lock_guard lock(m_impl->stateMutex);
+            KvmState prev = m_impl->sm.State();
             auto fx = m_impl->sm.OnAbortOrDisconnect("shutdown");
             m_impl->ExecuteEffectsLocked(fx);
+            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
         }
         EmergencyUnlockCursorAtomic();
         if (m_impl->workerThread.joinable())
@@ -974,6 +1459,7 @@ namespace SoftKvm
             KvmState prev = m_impl->sm.State();
             auto fx = m_impl->sm.OnAbortOrDisconnect("disabled");
             m_impl->ExecuteEffectsLocked(fx);
+            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
             m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
         }
         if (m_impl->workerHwnd)
@@ -1001,6 +1487,7 @@ namespace SoftKvm
         {
             auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
             m_impl->ExecuteEffectsLocked(fx);
+            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
         }
         m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
     }
@@ -1024,6 +1511,7 @@ namespace SoftKvm
         {
             auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
             m_impl->ExecuteEffectsLocked(fx);
+            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
         }
         m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
     }
@@ -1157,6 +1645,7 @@ namespace SoftKvm
             break;
         }
 
+        m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
         m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
     }
 
@@ -1167,6 +1656,7 @@ namespace SoftKvm
         KvmState prev = m_impl->sm.State();
         auto fx = m_impl->sm.OnAbortOrDisconnect("system_suspend");
         m_impl->ExecuteEffectsLocked(fx);
+        m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
         EmergencyUnlockCursorAtomic();
         m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
     }
@@ -1178,6 +1668,7 @@ namespace SoftKvm
         KvmState prev = m_impl->sm.State();
         auto fx = m_impl->sm.OnLocalSwitchedDisplayToPeer(WallClockNowMs());
         m_impl->ExecuteEffectsLocked(fx);
+        m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
         m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
     }
 
