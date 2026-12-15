@@ -1860,7 +1860,7 @@ namespace SoftKvm
         if (!m_impl) return;
         uint64_t nowMs = MonotonicNowMs();
 
-        OutboundNetworkBatch out{};
+        Impl::OutboundNetworkBatch out{};
         KvmState prev = KvmState::Locked;
         KvmState cur = KvmState::Locked;
         {
