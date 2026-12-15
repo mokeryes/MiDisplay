@@ -886,6 +886,54 @@ namespace
         EXPECT_EQ(orphanFx.sendControlSync->sessionId, 92u);
         EXPECT_EQ(orphanFx.sendControlSync->action, "emergency_reclaim");
     }
+
+    // 12. 受控端无锁钩子线程注入队列：因果保序（Warp -> 连续位移合并 -> 按键）与退出会话瞬时清理（杜绝积压按键延迟慢放）
+    void TestRemoteInjectQueueCoalescingAndSessionFencing()
+    {
+        SoftKvm::RemoteInjectQueue q;
+
+        // 1) CrossEnter 绝对落点 Warp 严格排在后续相对位移前，且连续 3 条相对位移自动合并为 1 次 SendInput
+        q.Enqueue({ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 7, 2, 1080 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 7, 15, -4 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, true,  0, 7, 25, 10 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 7, -5, 2 });
+        // 中间夹杂按键时断开合并，严格保持「移动到位 -> 按下 Win 键 -> 再移动」顺序
+        q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, true, false, 0x00E3, 7, 0, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 7, 8, 1 });
+
+        EXPECT_EQ(q.Size(), 4u);
+        auto ops = q.DrainAll();
+        EXPECT_TRUE(q.Empty());
+        EXPECT_EQ(ops[0].kind, SoftKvm::PendingInjectKind::WarpAbsolute);
+        EXPECT_EQ(ops[0].x, 2);
+        EXPECT_EQ(ops[0].y, 1080);
+
+        EXPECT_EQ(ops[1].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
+        EXPECT_EQ(ops[1].x, 35);
+        EXPECT_EQ(ops[1].y, 8);
+        EXPECT_TRUE(ops[1].checkReturnSeam);
+
+        EXPECT_EQ(ops[2].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(ops[2].code, 0x00E3u);
+        EXPECT_TRUE(ops[2].down);
+
+        EXPECT_EQ(ops[3].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
+        EXPECT_EQ(ops[3].x, 8);
+
+        // 2) 当会话 #7 退出时：所有排队未执行的旧会话按键（如连按 8 次 Win 键）必须瞬间清空，但 sessionId == 0 的粘键释放必须保留！
+        for (int i = 0; i < 8; ++i)
+        {
+            q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, true, false, 0x00E3, 7, 0, 0 });
+            q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, false, false, 0x00E3, 7, 0, 0 });
+        }
+        q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, false, false, 0x00E3, 0, 0, 0 }); // Sweep release
+        q.PurgeStaleSessionOps(0);
+
+        auto remaining = q.DrainAll();
+        EXPECT_EQ(remaining.size(), 1u);
+        EXPECT_EQ(remaining[0].sessionId, 0u);
+        EXPECT_TRUE(!remaining[0].down);
+    }
 } // namespace
 
 int main()
@@ -902,6 +950,7 @@ int main()
     RunTest("Dual XMI27B3 (isSmartMonitor=true, serialNumber=0) crossing allowed", TestDualSmartMonitorXMI27B3TopologyCrossingAllowed);
     RunTest("ControlledByPeer preemption (0ms trigger + 1.2s idle) & full-edge sandwich", TestControlledByPeerPreemptionAndFullEdgeSandwich);
     RunTest("Desync self-healing (disabled CrossEnter reject & orphan 0x32 reclaim)", TestDesyncSelfHealingOrphanBatchAndDisabledReject);
+    RunTest("RemoteInjectQueue move coalescing, FIFO order & session fencing", TestRemoteInjectQueueCoalescingAndSessionFencing);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

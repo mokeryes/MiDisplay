@@ -126,7 +126,7 @@ final class SoftKvmController: ObservableObject {
 
     // 本机光标捕获安全状态（退出/断连/休眠/锁屏/3×Esc 时无条件恢复）
     private var isMouseDissociated: Bool = false
-    private var isCursorHidden: Bool = false
+    private var hiddenCursorDisplayIds: [CGDirectDisplayID] = []
     private var capturedAnchorCenter: CGPoint = CGPoint(x: 640, y: 360)
 
     // 受控态（ControlledByPeer）注入状态
@@ -149,6 +149,7 @@ final class SoftKvmController: ObservableObject {
         self.switchFocusFollow = Config.softKvmSwitchFocusFollow
         self.isAccessibilityTrusted = AXIsProcessTrusted()
 
+        injectedEventSource?.localEventsSuppressionInterval = 0
         wirePeerControlHandlers()
         wirePeerLinkObservers()
         wireSystemLifecycleObservers()
@@ -159,8 +160,8 @@ final class SoftKvmController: ObservableObject {
     deinit {
         // 绝对防御：析构时确保本机鼠标绝不处于解耦或隐藏状态
         CGAssociateMouseAndMouseCursorPosition(1)
-        if isCursorHidden {
-            CGDisplayShowCursor(CGMainDisplayID())
+        for displayId in hiddenCursorDisplayIds {
+            CGDisplayShowCursor(displayId)
         }
     }
 
@@ -1202,12 +1203,24 @@ final class SoftKvmController: ObservableObject {
         suppressedTriggerKeyCodes = currentlyHeldTriggerKeyCodes()
         forwardedRemoteKeyCodes.removeAll()
 
+        // 先 Warp 锚定再调用 CGAssociateMouseAndMouseCursorPosition(0)，避免 Warp 触发 0.25s 硬件事件抑制或破坏解耦
+        CGWarpMouseCursorPosition(safeAnchor)
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
-        CGWarpMouseCursorPosition(safeAnchor)
-        if !isCursorHidden {
-            CGDisplayHideCursor(CGMainDisplayID())
-            isCursorHidden = true
+        if hiddenCursorDisplayIds.isEmpty {
+            var displayCount: UInt32 = 0
+            var activeIds = [CGDirectDisplayID](repeating: 0, count: 16)
+            if CGGetActiveDisplayList(16, &activeIds, &displayCount) == .success, displayCount > 0 {
+                let ids = Array(activeIds.prefix(Int(displayCount)))
+                for id in ids {
+                    CGDisplayHideCursor(id)
+                }
+                hiddenCursorDisplayIds = ids
+            } else {
+                let mainId = CGMainDisplayID()
+                CGDisplayHideCursor(mainId)
+                hiddenCursorDisplayIds = [mainId]
+            }
         }
     }
 
@@ -1225,10 +1238,10 @@ final class SoftKvmController: ObservableObject {
         }
         CGAssociateMouseAndMouseCursorPosition(1)
         isMouseDissociated = false
-        if isCursorHidden {
-            CGDisplayShowCursor(CGMainDisplayID())
-            isCursorHidden = false
+        for displayId in hiddenCursorDisplayIds {
+            CGDisplayShowCursor(displayId)
         }
+        hiddenCursorDisplayIds.removeAll()
     }
 
     private func emergencyReleaseAndReset(reason: String) {

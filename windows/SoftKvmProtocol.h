@@ -757,6 +757,76 @@ namespace SoftKvm
         uint64_t m_lastActivityMs{ 0 };
     };
 
+    // 受控态入站注入队列：解耦网络读线程与 Win32 低级钩子线程，杜绝跨线程 SendInput + stateMutex 死锁，
+    // 自动合并连续相对位移，并通过 sessionId 栅栏在退出受控态瞬间丢弃过期排队包（保留 sessionId == 0 的粘键释放）。
+    enum class PendingInjectKind : uint8_t
+    {
+        WarpAbsolute = 1,
+        MouseMoveRelative = 2,
+        MouseButton = 3,
+        MouseWheel = 4,
+        KeyHid = 5,
+    };
+
+    struct PendingInjectOp
+    {
+        PendingInjectKind kind{ PendingInjectKind::MouseMoveRelative };
+        bool down{ false };
+        bool checkReturnSeam{ false };
+        uint16_t code{ 0 };
+        uint32_t sessionId{ 0 }; // 0 = 无条件执行（如 KeyUpSweep 粘键释放）；>0 = 仅当当前受控会话匹配时注入
+        int32_t x{ 0 };
+        int32_t y{ 0 };
+
+        bool operator==(PendingInjectOp const&) const = default;
+    };
+
+    class RemoteInjectQueue
+    {
+    public:
+        void Enqueue(PendingInjectOp const& op)
+        {
+            if (op.kind == PendingInjectKind::MouseMoveRelative && !m_ops.empty())
+            {
+                auto& back = m_ops.back();
+                if (back.kind == PendingInjectKind::MouseMoveRelative && back.sessionId == op.sessionId)
+                {
+                    int64_t sumX = static_cast<int64_t>(back.x) + static_cast<int64_t>(op.x);
+                    int64_t sumY = static_cast<int64_t>(back.y) + static_cast<int64_t>(op.y);
+                    back.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
+                    back.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
+                    back.checkReturnSeam = back.checkReturnSeam || op.checkReturnSeam;
+                    return;
+                }
+            }
+            m_ops.push_back(op);
+        }
+
+        // 退出或切换受控会话时调用：立即清除旧会话残留移动/按键包，仅保留无条件粘键释放（sessionId == 0）
+        void PurgeStaleSessionOps(uint32_t activeControlledSessionId)
+        {
+            auto it = std::remove_if(m_ops.begin(), m_ops.end(), [activeControlledSessionId](PendingInjectOp const& op) {
+                return op.sessionId != 0 && op.sessionId != activeControlledSessionId;
+            });
+            m_ops.erase(it, m_ops.end());
+        }
+
+        std::vector<PendingInjectOp> DrainAll() noexcept
+        {
+            std::vector<PendingInjectOp> out;
+            out.swap(m_ops);
+            return out;
+        }
+
+        bool Empty() const noexcept { return m_ops.empty(); }
+        size_t Size() const noexcept { return m_ops.size(); }
+
+        void Clear() noexcept { m_ops.clear(); }
+
+    private:
+        std::vector<PendingInjectOp> m_ops;
+    };
+
     // =========================================================================
     // 6. PortHostSync 活跃对端显示器门控 & 双向物理毫米边缝几何解析
     // =========================================================================
