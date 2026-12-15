@@ -632,7 +632,7 @@ namespace ClipboardAndFileSync
                 {
                     MiDisplay::AppLogger::Shared().Warn(
                         "RegisterHotKey(Ctrl+V) failed err=" + std::to_string(GetLastError()),
-                        MiDisplay::LogCategory::General);
+                        MiDisplay::LogCategory::App);
                 }
             }
             else
@@ -987,7 +987,7 @@ namespace ClipboardAndFileSync
             {
                 MiDisplay::AppLogger::Shared().Warn(
                     "AddClipboardFormatListener failed err=" + std::to_string(GetLastError()),
-                    MiDisplay::LogCategory::General);
+                    MiDisplay::LogCategory::App);
             }
         }
         m_impl->SyncPasteHotkey();
