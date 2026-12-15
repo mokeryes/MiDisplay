@@ -40,6 +40,7 @@ enum AppLogCategory: String, CaseIterable, Sendable {
     case hotkey = "Hotkey"
     case updater = "Updater"
     case ddc = "DDC"
+    case peer = "Peer"
 }
 
 final class AppLogger: @unchecked Sendable {

@@ -85,6 +85,16 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let transportFamily: DisplayTransportFamily?
     /// 是否由 `IOMobileFramebuffer` `Transport.Downstream` 明确确认为原生 DP 下游链路
     let isConfirmedDpDownstream: Bool
+    /// 原始物理宽度（毫米，来自 `CGDisplayScreenSize`；不可用时为 0）
+    let widthMm: Double
+    /// 原始物理高度（毫米，来自 `CGDisplayScreenSize`；不可用时为 0）
+    let heightMm: Double
+    /// 方向归一化后的桌面物理宽度（毫米；竖屏时保证 `orientedWidthMm <= orientedHeightMm`，硬件报 0 时按 `bounds / 96 * 25.4` 兜底）
+    let orientedWidthMm: Double
+    /// 方向归一化后的桌面物理高度（毫米；竖屏时保证 `orientedWidthMm <= orientedHeightMm`，硬件报 0 时按 `bounds / 96 * 25.4` 兜底）
+    let orientedHeightMm: Double
+    /// 7 字符大写 EISA PnP 硬件标识（如 `"DELA1B2"`；无法解码厂商 3 字母码时为空串）
+    let pnpHardwareId: String
 
     init(
         id: CGDirectDisplayID,
@@ -105,7 +115,9 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         serialNumber: UInt32 = 0,
         displayUUID: String? = nil,
         transportFamily: DisplayTransportFamily? = nil,
-        isConfirmedDpDownstream: Bool = false
+        isConfirmedDpDownstream: Bool = false,
+        widthMm: Double = 0,
+        heightMm: Double = 0
     ) {
         self.id = id
         self.name = name
@@ -115,7 +127,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.isMain = isMain
         self.width = width
         self.height = height
-        self.rotationDegrees = Self.normalizeRotation(rotationDegrees)
+        let normalizedRotation = Self.normalizeRotation(rotationDegrees)
+        self.rotationDegrees = normalizedRotation
         if let hz = refreshRateHz, hz > 0 {
             self.refreshRateHz = hz
         } else {
@@ -131,6 +144,79 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
         self.transportFamily = transportFamily
         self.isConfirmedDpDownstream = isConfirmedDpDownstream
+        let cleanWidthMm = (widthMm.isFinite && widthMm > 0) ? widthMm : 0
+        let cleanHeightMm = (heightMm.isFinite && heightMm > 0) ? heightMm : 0
+        self.widthMm = cleanWidthMm
+        self.heightMm = cleanHeightMm
+        let oriented = Self.computeOrientedDimensionsMm(
+            rawWidthMm: cleanWidthMm,
+            rawHeightMm: cleanHeightMm,
+            bounds: bounds,
+            pixelWidth: width,
+            pixelHeight: height,
+            rotationDegrees: normalizedRotation
+        )
+        self.orientedWidthMm = oriented.widthMm
+        self.orientedHeightMm = oriented.heightMm
+        self.pnpHardwareId = Self.computePnpHardwareId(vendorId: vendorId, modelId: modelId)
+    }
+
+    /// 组合 3 字母 EISA 厂商码与 4 位大写十六进制产品码，生成 7 字符大写 PnP ID（如 `"DELA1B2"`）。
+    static func computePnpHardwareId(vendorId: UInt32, modelId: UInt32) -> String {
+        guard let vendorCode = DdcEdidVendor.decodePnpCode(vendorId: vendorId) else {
+            return ""
+        }
+        return vendorCode + String(format: "%04X", modelId & 0xFFFF)
+    }
+
+    /// 计算与当前桌面方向一致的物理毫米尺寸（纯函数，可单元测试）：
+    /// - 硬件返回 `<= 0` 或非有限值时按 `bounds / 96.0 * 25.4`（`bounds` 为空时按像素尺寸）兜底；
+    /// - 竖屏桌面（`bounds.width < bounds.height`）始终保证 `orientedWidthMm <= orientedHeightMm`，横屏保证 `orientedWidthMm >= orientedHeightMm`。
+    static func computeOrientedDimensionsMm(
+        rawWidthMm: Double,
+        rawHeightMm: Double,
+        bounds: CGRect,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        rotationDegrees: Int
+    ) -> (widthMm: Double, heightMm: Double) {
+        let refW: Double
+        let refH: Double
+        if bounds.width > 0 && bounds.height > 0 {
+            refW = Double(bounds.width)
+            refH = Double(bounds.height)
+        } else if pixelWidth > 0 && pixelHeight > 0 {
+            refW = Double(pixelWidth)
+            refH = Double(pixelHeight)
+        } else {
+            refW = 1920.0
+            refH = 1080.0
+        }
+
+        var w = (rawWidthMm.isFinite && rawWidthMm > 0) ? rawWidthMm : (refW / 96.0 * 25.4)
+        var h = (rawHeightMm.isFinite && rawHeightMm > 0) ? rawHeightMm : (refH / 96.0 * 25.4)
+
+        let normRot = normalizeRotation(rotationDegrees)
+        let desktopIsPortrait: Bool?
+        if bounds.width > 0 && bounds.height > 0 && bounds.width != bounds.height {
+            desktopIsPortrait = bounds.width < bounds.height
+        } else if pixelWidth > 0 && pixelHeight > 0 && pixelWidth != pixelHeight {
+            desktopIsPortrait = pixelWidth < pixelHeight
+        } else if normRot == 90 || normRot == 270 {
+            desktopIsPortrait = true
+        } else {
+            desktopIsPortrait = false
+        }
+
+        if let portrait = desktopIsPortrait {
+            if portrait && w > h {
+                swap(&w, &h)
+            } else if !portrait && w < h {
+                swap(&w, &h)
+            }
+        }
+
+        return (widthMm: w, heightMm: h)
     }
 
     /// 规范化 EDID 跨端显示器标识键（`vendorId:productId:serial`，供 DDC 端口锚定与 Phase 2 Peer Link 中继共享）
@@ -1170,6 +1256,7 @@ final class SystemDisplayManager {
     private var cachedRotations: [CGDirectDisplayID: Int] = [:]
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
+    private var cachedScreenSizesMm: [CGDirectDisplayID: CGSize] = [:]
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
@@ -1428,6 +1515,20 @@ final class SystemDisplayManager {
                 isConfirmedDpDownstream = cachedConfirmedDpDownstream[id] ?? false
             }
 
+            let screenSizeMm: CGSize
+            if isActive || isOnline {
+                let liveSizeMm = CGDisplayScreenSize(id)
+                if liveSizeMm.width.isFinite, liveSizeMm.height.isFinite,
+                   liveSizeMm.width > 0, liveSizeMm.height > 0 {
+                    cachedScreenSizesMm[id] = liveSizeMm
+                    screenSizeMm = liveSizeMm
+                } else {
+                    screenSizeMm = cachedScreenSizesMm[id] ?? .zero
+                }
+            } else {
+                screenSizeMm = cachedScreenSizesMm[id] ?? .zero
+            }
+
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames, infoDict: infoDict)
             results.append(
                 SystemDisplayInfo(
@@ -1449,7 +1550,9 @@ final class SystemDisplayManager {
                     serialNumber: serialNumber,
                     displayUUID: displayUUID,
                     transportFamily: transportFamily,
-                    isConfirmedDpDownstream: isConfirmedDpDownstream
+                    isConfirmedDpDownstream: isConfirmedDpDownstream,
+                    widthMm: Double(screenSizeMm.width),
+                    heightMm: Double(screenSizeMm.height)
                 )
             )
         }
@@ -1461,6 +1564,7 @@ final class SystemDisplayManager {
         cachedRotations = cachedRotations.filter { retainedIds.contains($0.key) }
         cachedRefreshRates = cachedRefreshRates.filter { retainedIds.contains($0.key) }
         cachedBounds = cachedBounds.filter { retainedIds.contains($0.key) }
+        cachedScreenSizesMm = cachedScreenSizesMm.filter { retainedIds.contains($0.key) }
         cachedUUIDs = cachedUUIDs.filter { retainedIds.contains($0.key) }
         cachedTransports = cachedTransports.filter { retainedIds.contains($0.key) }
         cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }
