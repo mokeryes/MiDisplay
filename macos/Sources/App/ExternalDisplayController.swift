@@ -725,18 +725,35 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         ddcQueue?.enqueueSetNormalized(code: DdcVcpCode.audioVolume, percent: clamped)
     }
 
-    // MARK: - 单向信号源切换（VCP 0x60）
+    // MARK: - 信号源切换（VCP 0x60，支持本机直写与对端接力）
 
-    func switchInputSource(to code: UInt16) {
-        guard backendKind == .ddc else { return }
+    @discardableResult
+    func switchInputSource(to code: UInt16) -> Bool {
+        guard backendKind == .ddc, let ddcQueue else { return false }
         lastSwitchedInputCode = code
         currentInputCode = code
         AppLogger.shared.info(
-            "[\(displayName)] DDC/CI 单向切源 VCP 0x60 -> \(String(format: "0x%02X", code)) (anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"))",
+            "[\(displayName)] DDC/CI 切源 VCP 0x60 -> \(String(format: "0x%02X", code)) (anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"))",
             category: .ddc
         )
-        ddcQueue?.enqueueSetVcp(code: DdcVcpCode.inputSource, rawValue: code)
+        ddcQueue.enqueueSetVcp(code: DdcVcpCode.inputSource, rawValue: code)
         onStateChange?()
+        return true
+    }
+
+    /// 供 Peer Link `DdcRelayRequest` 调用：只要本机持有活跃 I2C 队列即可执行 VCP 0x60 切源。
+    @discardableResult
+    func executeRelayInputSwitch(to code: UInt16) -> Bool {
+        guard display.isActive, let ddcQueue else { return false }
+        lastSwitchedInputCode = code
+        currentInputCode = code
+        AppLogger.shared.info(
+            "[\(displayName)] 执行对端 DDC 切源接力 VCP 0x60 -> \(String(format: "0x%02X", code))",
+            category: .peer
+        )
+        ddcQueue.enqueueSetVcp(code: DdcVcpCode.inputSource, rawValue: code)
+        onStateChange?()
+        return true
     }
 
     // MARK: - 确定性 UUID（按稳定 displayKey 派生）

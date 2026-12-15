@@ -116,14 +116,37 @@ struct PanelContent: View {
 
             case .external(let displayId):
                 if let ext = state.externalController(forDisplayId: displayId) {
-                    ExternalDisplayPanelBody(controller: ext)
-                        .id(ext.id)
+                    ExternalDisplayPanelBody(
+                        controller: ext,
+                        peerMatch: state.peerLink.peerMatch(forDisplayKey: ext.displayKey),
+                        peerConnected: state.peerLink.isConnected,
+                        onSwitchInput: { code in
+                            state.switchExternalDisplayInput(ext, to: code)
+                        }
+                    )
+                    .id(ext.id)
                 } else {
                     emptyStateCard
                 }
 
             case nil:
                 emptyStateCard
+            }
+
+            if state.peerLink.isConnected && !state.peerLink.pullBackCandidates.isEmpty {
+                peerDdcPullBackCard
+            }
+
+            if let relayNotice = state.peerLink.lastRelayNotice, !relayNotice.isEmpty {
+                AirCard(padding: 10) {
+                    Label(
+                        relayNotice,
+                        systemImage: state.peerLink.lastRelayNoticeIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(state.peerLink.lastRelayNoticeIsError ? palette.ember : palette.jade)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if visibility.showDisplayPowerSection {
@@ -481,6 +504,45 @@ struct PanelContent: View {
     }
 
     // MARK: - 极简克制的底部退出行
+
+    private var peerDdcPullBackCard: some View {
+        let p = palette
+        return AirCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("双机接力切回")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                    PanelStatusPill(text: state.peerLink.connectionStatusText, isOnline: true)
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(state.peerLink.pullBackCandidates) { match in
+                        AirInnerTile(radius: DS.innerTileRadius, padding: 8) {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(match.local.displayName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                        .lineLimit(1)
+                                    Text("当前位于 \(match.peerHostName)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(p.titanium)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                Button("切回本机 (经 \(match.peerHostName) 接力)") {
+                                    state.pullBackDdcMonitorFromPeer(match)
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private var quietFooter: some View {
         let p = palette
@@ -1295,6 +1357,9 @@ private struct PictureCapsuleOptionButton: View {
 
 private struct ExternalDisplayPanelBody: View {
     @ObservedObject var controller: ExternalDisplayController
+    var peerMatch: PeerMatchedDdcMonitor? = nil
+    var peerConnected: Bool = false
+    var onSwitchInput: ((UInt16) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -1398,16 +1463,52 @@ private struct ExternalDisplayPanelBody: View {
                     PanelStatusPill(text: controller.shortBadgeText, isOnline: controller.online)
                 }
 
+                if peerConnected, let match = peerMatch, let peerPort = match.peerAnchoredVcp60 {
+                    Button {
+                        if let onSwitchInput {
+                            onSwitchInput(peerPort)
+                        } else {
+                            controller.switchInputSource(to: peerPort)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("切换至 \(match.peerHostName)")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Text(String(format: "0x%02X", peerPort))
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .opacity(0.75)
+                        }
+                        .foregroundStyle(p.inkCapsuleText)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(p.inkCapsuleFill, in: RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("自动已识别对端端口 0x\(String(format: "%02X", peerPort))，点击一键切换至 \(match.peerHostName)")
+                }
+
                 VStack(spacing: 8) {
                     ForEach(rows) { row in
                         HStack(spacing: 8) {
                             ForEach(row.items) { option in
+                                let peerTag: String? = (peerConnected && peerMatch?.peerAnchoredVcp60 == option.code)
+                                    ? peerMatch?.peerHostName
+                                    : nil
                                 DdcInputTileButton(
                                     option: option,
                                     isSelected: controller.currentInputCode == option.code,
-                                    compact: row.items.count >= 3
+                                    compact: row.items.count >= 3,
+                                    peerHostLabel: peerTag
                                 ) {
-                                    controller.switchInputSource(to: option.code)
+                                    if let onSwitchInput {
+                                        onSwitchInput(option.code)
+                                    } else {
+                                        controller.switchInputSource(to: option.code)
+                                    }
                                 }
                             }
                             if rows.count > 1 && row.items.count < 2 {
@@ -1417,10 +1518,17 @@ private struct ExternalDisplayPanelBody: View {
                     }
                 }
 
-                Text("切离本机为单向切换；配对对端设备后可双向切回")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(p.titanium)
-                    .fixedSize(horizontal: false, vertical: true)
+                if peerConnected, let match = peerMatch {
+                    Text("已连接 \(match.peerHostName) · 支持双向 DDC 接力切回")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.titanium)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("切离本机为单向切换；配对对端设备后可双向切回")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.titanium)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -1566,6 +1674,7 @@ private struct DdcInputTileButton: View {
     let option: DdcInputSourceOption
     let isSelected: Bool
     var compact: Bool = false
+    var peerHostLabel: String? = nil
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1582,10 +1691,10 @@ private struct DdcInputTileButton: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .frame(width: 16)
                 }
-                Text(option.label)
+                Text(peerHostLabel != nil && !compact ? "\(option.label) · \(peerHostLabel!)" : option.label)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.82)
                 Spacer(minLength: 0)
                 if option.isAnchoredLocal {
                     Image(systemName: "checkmark")
