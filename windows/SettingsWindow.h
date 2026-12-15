@@ -17,6 +17,8 @@
 #include "Config.h"
 #include "HotkeyConfig.h"
 #include "LiquidGlass.h"
+#include "PeerLayout.h"
+#include "PeerProtocol.h"
 #include "ScreenIpBinding.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
@@ -51,7 +53,8 @@ private:
     enum class Pane
     {
         Monitors = 0,
-        General = 1,
+        Synergy = 1,
+        General = 2,
     };
 
     enum class SidebarSelectionKind
@@ -154,7 +157,13 @@ private:
     void RenderDiscoveredBleDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
     void SaveManualBleConfigForCurrent();
 
-    // 页签 2：通用与快捷键
+    // 页签 2：双机协同（配对状态卡 + 物理毫米多主机显示布局画布）
+    void RebuildSynergyPane();
+    void UpdateSynergyCanvasVisuals();
+    void CommitSynergyLayoutEdit(PeerLayout::AdjacencyEdge edge, double offsetMm);
+    std::wstring BuildSynergySignature() const;
+
+    // 页签 3：通用与快捷键
     void RebuildGeneralPane();
     void SyncGeneralControlsFromConfig();
     void RefreshHotkeyRecorderVisuals();
@@ -193,6 +202,8 @@ private:
     LiquidGlass::SegmentedCapsule m_paneSegment{};
     winrt::Microsoft::UI::Xaml::Controls::Grid m_contextActionHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_synergyPaneHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyStack{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_generalPaneHost{ nullptr };
     Pane m_activePane{ Pane::Monitors };
     bool m_rebuildingUi{ false };
@@ -289,4 +300,28 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logSizeText{ nullptr };
     LiquidGlass::InkToggle m_debugLogToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logNoticeText{ nullptr };
+
+    // 双机协同控件与画布交互状态
+    std::wstring m_lastSynergySig;
+    int m_selectedDiscoveredPeerIndex{ 0 };
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerCodeInputField{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Canvas m_synergyCanvas{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_synergyAnchorBox{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_synergyPeerBox{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_synergySeamBar{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_synergyOffsetReadout{ nullptr };
+    PeerLayout::AdjacencyEdge m_canvasEdge{ PeerLayout::AdjacencyEdge::Right };
+    double m_canvasOffsetMm{ 0.0 };
+    double m_canvasLocalWMm{ 597.0 };
+    double m_canvasLocalHMm{ 336.0 };
+    double m_canvasPeerWMm{ 597.0 };
+    double m_canvasPeerHMm{ 336.0 };
+    double m_canvasScaleDipPerMm{ 0.24 };
+    double m_canvasAnchorLeft{ 0.0 };
+    double m_canvasAnchorTop{ 0.0 };
+    bool m_canvasDragging{ false };
+    double m_canvasDragStartX{ 0.0 };
+    double m_canvasDragStartY{ 0.0 };
+    double m_canvasPeerStartLeft{ 0.0 };
+    double m_canvasPeerStartTop{ 0.0 };
 };

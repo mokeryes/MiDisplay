@@ -25,6 +25,7 @@ namespace
     constexpr wchar_t kOffHostAutoDisconnectValue[] = L"OffHostAutoDisconnectEnabled";
     constexpr wchar_t kHostIdValue[] = L"HostId";
     constexpr wchar_t kExternalDisplaysJsonValue[] = L"ExternalDisplaysJson";
+    constexpr wchar_t kPeerLinkJsonValue[] = L"PeerLinkJson";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -785,4 +786,45 @@ bool Config::UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& p
         all.push_back(pref);
     }
     return SaveExternalDisplayPrefs(all);
+}
+
+PeerProtocol::PeerLinkConfig Config::LoadPeerLinkConfig()
+{
+    if (auto raw = ReadRegistryString(kPeerLinkJsonValue))
+    {
+        if (auto parsed = PeerProtocol::ParsePeerLinkConfig(Util::WideToUtf8(*raw)))
+        {
+            return *parsed;
+        }
+    }
+    return PeerProtocol::PeerLinkConfig{};
+}
+
+bool Config::SavePeerLinkConfig(PeerProtocol::PeerLinkConfig const& config)
+{
+    auto encoded = PeerProtocol::SerializePeerLinkConfig(config);
+    return WriteRegistryString(kPeerLinkJsonValue, Util::Utf8ToWide(encoded));
+}
+
+bool Config::SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout)
+{
+    auto cfg = LoadPeerLinkConfig();
+    cfg.sharedLayout = layout;
+    return SavePeerLinkConfig(cfg);
+}
+
+std::string Config::LocalComputerNameUtf8()
+{
+    wchar_t buf[128]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (GetComputerNameExW(ComputerNameDnsHostname, buf, &len) && len > 0)
+    {
+        return Util::WideToUtf8(std::wstring(buf, len));
+    }
+    len = static_cast<DWORD>(std::size(buf));
+    if (GetComputerNameW(buf, &len) && len > 0)
+    {
+        return Util::WideToUtf8(std::wstring(buf, len));
+    }
+    return "Windows-PC";
 }

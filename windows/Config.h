@@ -7,6 +7,7 @@
 #include "BleProtocol.h"
 #include "DdcProtocol.h"
 #include "HotkeyConfig.h"
+#include "PeerProtocol.h"
 
 // 多显示器配置与旧版注册表无损迁移。
 // 存储在 HKCU\Software\Wuhan\MiDisplay（Monitors JSON + SelectedMonitorId），
@@ -111,6 +112,12 @@ namespace Config
         std::wstring const& displayKey,
         std::wstring const& edidHardwareId = {});
     bool UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& pref);
+
+    // Peer Link 双机协同持久化配置（本机 hostId / P-256 身份密钥 / 配对对端 / 物理毫米布局）
+    PeerProtocol::PeerLinkConfig LoadPeerLinkConfig();
+    bool SavePeerLinkConfig(PeerProtocol::PeerLinkConfig const& config);
+    bool SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout);
+    std::string LocalComputerNameUtf8();
 
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);

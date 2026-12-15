@@ -205,6 +205,150 @@ namespace SystemDisplay
         }
     };
 
+    struct EdidPhysicalInfo
+    {
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
+        uint32_t serialNumber{ 0 };
+    };
+
+    // 解析标准 128B+ EDID 二进制块，提取 32-bit 小端序列号（bytes[12..15]）与物理尺寸（mm）。
+    // 优先读取 DTD1 12-bit 精确毫米尺寸（bytes[66..68]），若无效回退基本参数厘米值（bytes[21..22] * 10）。
+    inline EdidPhysicalInfo ParseEdidPhysicalInfo(uint8_t const* edid, size_t len) noexcept
+    {
+        EdidPhysicalInfo out{};
+        if (!edid || len < 72)
+        {
+            return out;
+        }
+        // 标准 EDID 8 字节魔数头：00 FF FF FF FF FF FF 00
+        static constexpr std::array<uint8_t, 8> kEdidMagic = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+        bool headerOk = true;
+        for (size_t i = 0; i < 8; ++i)
+        {
+            if (edid[i] != kEdidMagic[i])
+            {
+                headerOk = false;
+                break;
+            }
+        }
+        if (!headerOk)
+        {
+            return out;
+        }
+
+        out.serialNumber =
+            static_cast<uint32_t>(edid[12])
+            | (static_cast<uint32_t>(edid[13]) << 8)
+            | (static_cast<uint32_t>(edid[14]) << 16)
+            | (static_cast<uint32_t>(edid[15]) << 24);
+
+        // DTD #1 (bytes 54..71): pixel clock != 0 表示有效详细时序描述符
+        uint16_t pixelClock = static_cast<uint16_t>(edid[54]) | (static_cast<uint16_t>(edid[55]) << 8);
+        if (pixelClock != 0)
+        {
+            uint32_t hMm = (static_cast<uint32_t>(edid[68] & 0xF0u) << 4) | static_cast<uint32_t>(edid[66]);
+            uint32_t vMm = (static_cast<uint32_t>(edid[68] & 0x0Fu) << 8) | static_cast<uint32_t>(edid[67]);
+            if (hMm >= 50u && vMm >= 50u && hMm <= 5000u && vMm <= 5000u)
+            {
+                out.widthMm = static_cast<double>(hMm);
+                out.heightMm = static_cast<double>(vMm);
+                return out;
+            }
+        }
+
+        // 回退基本显示参数（cm -> mm）
+        if (edid[21] > 0 && edid[22] > 0)
+        {
+            out.widthMm = static_cast<double>(edid[21]) * 10.0;
+            out.heightMm = static_cast<double>(edid[22]) * 10.0;
+        }
+        return out;
+    }
+
+    // 规范化旋转后的物理尺寸（mm）：
+    // - 若硬件尺寸无效（<= 0），回退到 bounds / 96.0 * 25.4；
+    // - 根据当前桌面逻辑边界（或旋转角度）确保竖屏满足 orientedW <= orientedH，横屏满足 orientedW >= orientedH。
+    inline std::pair<double, double> NormalizeOrientedSizeMm(
+        double rawWidthMm,
+        double rawHeightMm,
+        int boundsW,
+        int boundsH,
+        int rotationDegrees) noexcept
+    {
+        double w = rawWidthMm;
+        double h = rawHeightMm;
+        if (!(w > 0.0 && h > 0.0 && std::isfinite(w) && std::isfinite(h)))
+        {
+            double effW = (boundsW > 0) ? static_cast<double>(boundsW) : 1920.0;
+            double effH = (boundsH > 0) ? static_cast<double>(boundsH) : 1080.0;
+            w = effW / 96.0 * 25.4;
+            h = effH / 96.0 * 25.4;
+        }
+
+        bool isPortrait = false;
+        if (boundsW > 0 && boundsH > 0 && boundsW != boundsH)
+        {
+            isPortrait = (boundsH > boundsW);
+        }
+        else
+        {
+            int rot = NormalizeRotation(rotationDegrees);
+            isPortrait = (rot == 90 || rot == 270);
+        }
+
+        if (isPortrait)
+        {
+            return { std::min(w, h), std::max(w, h) };
+        }
+        return { std::max(w, h), std::min(w, h) };
+    }
+
+    // 从 Windows PnP monitorDevicePath 提取注册表 Enum\DISPLAY\<HardwareId>\<InstanceId> 两段键名。
+    // 例：L"\\\\?\\DISPLAY#DELA1B2#5&1a2b3c&0&UID4352#{e6f07b5f-...}" -> { L"DELA1B2", L"5&1a2b3c&0&UID4352" }
+    inline std::optional<std::pair<std::wstring, std::wstring>> ExtractDisplayRegistryPathParts(
+        std::wstring_view stableKey)
+    {
+        static constexpr std::wstring_view kDisplay = L"DISPLAY";
+        size_t const n = stableKey.size();
+        for (size_t i = 0; i + kDisplay.size() + 2 < n; ++i)
+        {
+            if (i > 0)
+            {
+                wchar_t prev = stableKey[i - 1];
+                if (prev != L'\\' && prev != L'/' && prev != L'?' && prev != L'#') continue;
+            }
+            bool matched = true;
+            for (size_t k = 0; k < kDisplay.size(); ++k)
+            {
+                if (Detail::ToAsciiUpper(stableKey[i + k]) != kDisplay[k])
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if (!matched) continue;
+
+            wchar_t sep1 = stableKey[i + kDisplay.size()];
+            if (sep1 != L'#' && sep1 != L'\\') continue;
+
+            size_t hwStart = i + kDisplay.size() + 1;
+            size_t hwEnd = hwStart;
+            while (hwEnd < n && stableKey[hwEnd] != L'#' && stableKey[hwEnd] != L'\\') ++hwEnd;
+            if (hwEnd <= hwStart || hwEnd + 1 >= n) continue;
+
+            size_t instStart = hwEnd + 1;
+            size_t instEnd = instStart;
+            while (instEnd < n && stableKey[instEnd] != L'#' && stableKey[instEnd] != L'\\') ++instEnd;
+            if (instEnd <= instStart) continue;
+
+            return std::make_pair(
+                std::wstring(stableKey.substr(hwStart, hwEnd - hwStart)),
+                std::wstring(stableKey.substr(instStart, instEnd - instStart)));
+        }
+        return std::nullopt;
+    }
+
     struct DisplayInfo
     {
         std::wstring stableKey;      // EDID monitorDevicePath 或 GDI deviceName 兜底
@@ -221,6 +365,22 @@ namespace SystemDisplay
         Rect bounds{};
         Rect workArea{};
         std::wstring spatialTag;     // L"左屏" / L"右屏" / L"上屏" / L"下屏" / L"中屏" / L""
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
+        double orientedWidthMm{ 0.0 };
+        double orientedHeightMm{ 0.0 };
+        uint32_t edidSerialNumber{ 0 };
+
+        std::pair<double, double> EffectiveOrientedSizeMm() const noexcept
+        {
+            if (orientedWidthMm > 0.0 && orientedHeightMm > 0.0)
+            {
+                return NormalizeOrientedSizeMm(
+                    orientedWidthMm, orientedHeightMm, bounds.Width(), bounds.Height(), rotationDegrees);
+            }
+            return NormalizeOrientedSizeMm(
+                widthMm, heightMm, bounds.Width(), bounds.Height(), rotationDegrees);
+        }
 
         bool IsConfigurableSmartMonitor() const noexcept
         {

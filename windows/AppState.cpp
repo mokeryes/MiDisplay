@@ -128,6 +128,7 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
     m_displays = EnumerateSortedDisplays();
     ReloadProfiles();
+    StartPeerLink();
 }
 
 AppState::~AppState()
@@ -147,6 +148,10 @@ AppState::~AppState()
     if (m_ddcManager)
     {
         m_ddcManager->Shutdown();
+    }
+    if (m_peerLink)
+    {
+        m_peerLink->Stop();
     }
 }
 
@@ -461,6 +466,9 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         slot.isPrimary = display.isPrimary;
         slot.isPortrait = display.IsPortrait();
         slot.isSmartMonitor = display.isSmartMonitor;
+        auto [owMm, ohMm] = display.EffectiveOrientedSizeMm();
+        slot.orientedWidthMm = owMm;
+        slot.orientedHeightMm = ohMm;
         if (display.IsConfigurableSmartMonitor())
         {
             slot.backend = TrayProtocol::DisplayBackend::Smart;
@@ -548,6 +556,11 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         {
             snap.activeChannel = TrayProtocol::TransportChannel::Ddc;
             snap.standbyChannel = TrayProtocol::TransportChannel::None;
+            auto peerIt = m_peerLearnedInputByDisplayKey.find(entry->physicalDisplayKey);
+            uint8_t peerAnchoredCode = (peerIt != m_peerLearnedInputByDisplayKey.end()) ? peerIt->second : 0;
+            snap.selectedHasPeerDdcMatch = (peerAnchoredCode != 0);
+            snap.selectedPeerAnchoredInputCode = peerAnchoredCode;
+
             int ddcCount = std::min(static_cast<int>(entry->ddcResolvedInputs.size()), TrayProtocol::MaxDdcInputs);
             snap.ddcInputCount = ddcCount;
             for (int k = 0; k < ddcCount; ++k)
@@ -556,6 +569,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
                 snap.ddcInputs[k].code = port.code;
                 snap.ddcInputs[k].isCustom = port.isCustom;
                 snap.ddcInputs[k].isLocalAnchored = port.isLocalAnchored;
+                snap.ddcInputs[k].isPeerAnchored = (peerAnchoredCode != 0 && port.code == peerAnchoredCode);
                 CopyWideTruncated(snap.ddcInputs[k].label, std::size(snap.ddcInputs[k].label), port.label);
             }
         }
@@ -614,6 +628,83 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         CopyWideTruncated(snap.selectedName, std::size(snap.selectedName), L"Redmi G Pro 27U");
         CopyWideTruncated(snap.statusSummary, std::size(snap.statusSummary), L"未配置设备地址");
     }
+
+    // —— 填充 Peer Link 双机协同与双向 DDC 中继 POD 快照 ——
+    snap.peerStatus = static_cast<TrayProtocol::PeerLinkStatus>(static_cast<int>(m_peerState.state));
+    snap.peerPaired = m_peerState.paired;
+    snap.peerControlConnected = m_peerState.controlConnected;
+    snap.peerBulkConnected = m_peerState.bulkConnected;
+    snap.peerIsLinkLocal = m_peerState.activeIsLinkLocal;
+    snap.peerIsWired = m_peerState.activeIsWired;
+    snap.peerRttMs = m_peerState.activeRttMs;
+    CopyWideTruncated(snap.peerLocalHostName, std::size(snap.peerLocalHostName), Util::Utf8ToWide(m_peerState.localHostName));
+    CopyAsciiTruncated(snap.peerLocalHostId, std::size(snap.peerLocalHostId), m_peerState.localHostId);
+    CopyWideTruncated(snap.peerHostName, std::size(snap.peerHostName), Util::Utf8ToWide(m_peerState.peerHostName));
+    CopyAsciiTruncated(snap.peerHostId, std::size(snap.peerHostId), m_peerState.peerHostId);
+    CopyAsciiTruncated(snap.peerOs, std::size(snap.peerOs), m_peerState.peerOs);
+    CopyAsciiTruncated(snap.peerActiveIp, std::size(snap.peerActiveIp), m_peerState.activePeerIp);
+    snap.peerPairingCodeActive = m_peerState.pairingCodeActive;
+    CopyAsciiTruncated(snap.peerPairingCode, std::size(snap.peerPairingCode), m_peerState.pairingCode);
+    CopyWideTruncated(snap.peerErrorMessage, std::size(snap.peerErrorMessage), Util::Utf8ToWide(m_peerState.lastError));
+
+    int discCount = std::min(static_cast<int>(m_peerState.discoveredHosts.size()), TrayProtocol::MaxPeerDiscoveredHosts);
+    snap.peerDiscoveredCount = discCount;
+    for (int i = 0; i < discCount; ++i)
+    {
+        auto const& src = m_peerState.discoveredHosts[static_cast<size_t>(i)];
+        auto& dst = snap.peerDiscovered[i];
+        CopyAsciiTruncated(dst.hostId, std::size(dst.hostId), src.hostId);
+        CopyWideTruncated(dst.hostName, std::size(dst.hostName), Util::Utf8ToWide(src.hostName));
+        CopyAsciiTruncated(dst.os, std::size(dst.os), src.os);
+        CopyAsciiTruncated(dst.ip, std::size(dst.ip), src.bestIp);
+        dst.ctrlPort = src.ctrlPort;
+        dst.isLinkLocal = src.isLinkLocal;
+        dst.isWiredHint = src.isWiredHint;
+        dst.pairingOpen = src.pairingOpen;
+        dst.rttMs = src.rttMs;
+    }
+
+    if (m_peerTopology.has_value())
+    {
+        int rCount = 0;
+        for (auto const& d : m_peerTopology->displays)
+        {
+            if (rCount >= TrayProtocol::MaxPeerRemoteDisplays) break;
+            if (!d.isActive) continue;
+            auto& dst = snap.peerRemoteDisplays[rCount++];
+            CopyWideTruncated(dst.name, std::size(dst.name), Util::Utf8ToWide(d.name));
+            CopyAsciiTruncated(dst.displayKey, std::size(dst.displayKey), d.displayKey);
+            CopyAsciiTruncated(dst.pnpId, std::size(dst.pnpId), d.pnpId);
+            dst.serialNumber = d.serialNumber;
+            dst.orientedWidthMm = d.orientedWidthMm > 0.0 ? d.orientedWidthMm : 597.0;
+            dst.orientedHeightMm = d.orientedHeightMm > 0.0 ? d.orientedHeightMm : 336.0;
+            dst.pixelWidth = d.pixelWidth;
+            dst.pixelHeight = d.pixelHeight;
+            dst.isActive = d.isActive;
+            dst.supportsDdcInput = d.supportsDdcInput;
+            dst.anchoredVcp60 = static_cast<uint8_t>(std::clamp(d.anchoredVcp60, 0, 255));
+        }
+        snap.peerRemoteDisplayCount = rCount;
+    }
+
+    snap.peerLayoutRevision = m_peerConfig.sharedLayout.revision;
+    snap.peerLayoutEdge = static_cast<TrayProtocol::PeerLayoutEdge>(
+        static_cast<int>(PeerLayout::ParseEdge(m_peerConfig.sharedLayout.adjacency.edgeOnAnchor)));
+    snap.peerLayoutOffsetMm = m_peerConfig.sharedLayout.adjacency.offsetMm;
+    CopyAsciiTruncated(snap.peerLayoutAnchorHostId, std::size(snap.peerLayoutAnchorHostId),
+        m_peerConfig.sharedLayout.adjacency.anchorHostId);
+    CopyAsciiTruncated(snap.peerLayoutAnchorDisplayKey, std::size(snap.peerLayoutAnchorDisplayKey),
+        m_peerConfig.sharedLayout.adjacency.anchorDisplayKey);
+    CopyAsciiTruncated(snap.peerLayoutPeerDisplayKey, std::size(snap.peerLayoutPeerDisplayKey),
+        m_peerConfig.sharedLayout.adjacency.peerDisplayKey);
+
+    if (auto pullCandidate = FindRelayPullBackCandidate(-1))
+    {
+        snap.canRelayPullBackToLocal = true;
+        CopyWideTruncated(snap.relayPullBackMonitorName, std::size(snap.relayPullBackMonitorName),
+            pullCandidate->monitorName);
+    }
+    CopyWideTruncated(snap.relayStatusMessage, std::size(snap.relayStatusMessage), m_peerRelayStatus);
 
     return snap;
 }
@@ -908,6 +999,7 @@ void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
                 {
                     Config::UpsertExternalDisplayPref(entry->extPref);
                 }
+                self->SendPeerTopologyIfConnected();
 
                 MiDisplay::AppLogger::Shared().Info(
                     "DDC probe finished for " + entry->extPref.edidHardwareId
@@ -1621,7 +1713,24 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
     EnsureDdcManager();
     std::wstring key = entry->physicalDisplayKey;
     std::wstring gdi = entry->gdiDeviceName;
-    m_ddcManager->SetInputSourceAsync(key, gdi, inputCode, {});
+    std::wstring edidWide = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(key);
+    std::string pnpId = Util::WideToUtf8(edidWide);
+    uint32_t serialNum = 0;
+    if (auto const* d = FindCachedDisplay(key)) serialNum = d->edidSerialNumber;
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    m_ddcManager->SetInputSourceAsync(key, gdi, inputCode,
+        [weakSelf, dispatch, pnpId, serialNum, inputCode](bool ok, uint8_t, uint32_t) {
+            if (ok) return;
+            dispatch([weakSelf, pnpId, serialNum, inputCode]() {
+                if (auto self = weakSelf.lock())
+                {
+                    // 本地 DXVA2 写入失败时，若对端协同通道在线则自动通过 DdcRelayRequest 中继切源
+                    self->SendDdcRelayToPeer(pnpId, serialNum, "", inputCode);
+                }
+            });
+        });
 
     std::wstring portLabel;
     for (auto const& port : entry->ddcResolvedInputs)
@@ -1712,6 +1821,7 @@ void AppState::ReloadExternalDisplayPrefs()
     }
     if (changed)
     {
+        SendPeerTopologyIfConnected();
         Notify();
     }
 }
@@ -3328,6 +3438,7 @@ void AppState::RefreshPhysicalDisplays()
         {
             ReconcileAllPortHosts(false);
             ReconcileOffHostDisconnect();
+            SendPeerTopologyIfConnected();
         }
         Notify();
     }
@@ -4705,6 +4816,11 @@ void AppState::PrepareForShutdown()
     if (m_shutdownPrepared) return;
     m_shutdownPrepared = true;
 
+    if (m_peerLink)
+    {
+        m_peerLink->Stop();
+    }
+
     // 1. 无条件还原所有 Gamma 消隐与本会话临时软断开的显示拓扑，绝不把黑屏或断开残留留给用户
     SystemDisplay::GammaBlanker::Instance().RestoreAll();
     SystemDisplay::CcdSoftDisconnectManager::Instance().RestoreAll();
@@ -4856,4 +4972,475 @@ void AppState::PrepareForShutdown()
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
+}
+
+// =============================================================================
+// Peer Link 双机协同、多机物理毫米拓扑同步与双向 DDC 中继
+// =============================================================================
+
+void AppState::StartPeerLink()
+{
+    m_peerConfig = Config::LoadPeerLinkConfig();
+    bool needSave = false;
+    if (!m_peerConfig.HasLocalIdentity())
+    {
+        if (m_peerConfig.localHostId.empty())
+        {
+            m_peerConfig.localHostId = PeerCrypto::GenerateUuidV4();
+        }
+        if (auto kp = PeerCrypto::GenerateP256KeyPair())
+        {
+            m_peerConfig.localIdPubHex = kp->PublicKeyHex();
+            m_peerConfig.localIdPrivHex = kp->PrivateKeyHex();
+            needSave = true;
+        }
+    }
+    if (needSave)
+    {
+        Config::SavePeerLinkConfig(m_peerConfig);
+    }
+
+    m_peerLink = std::make_unique<PeerLink::Manager>();
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+
+    PeerLink::Callbacks cbs{};
+    cbs.onStateChanged = [weakSelf, dispatch](PeerLink::StateSnapshot const& snap) {
+        dispatch([weakSelf, snap]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandlePeerStateChanged(snap);
+            }
+        });
+    };
+    cbs.onControlMessage = [weakSelf, dispatch](
+        PeerProtocol::PeerMessageType msgType,
+        uint16_t streamId,
+        std::vector<uint8_t> const& payload) {
+        dispatch([weakSelf, msgType, streamId, payload]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandlePeerControlMessage(msgType, streamId, payload);
+            }
+        });
+    };
+    cbs.onPairingSucceeded = [weakSelf, dispatch](PeerProtocol::TrustedPeerRecord const& peer) {
+        dispatch([weakSelf, peer]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandlePeerPairingSucceeded(peer);
+            }
+        });
+    };
+    cbs.onPairingFailed = [weakSelf, dispatch](std::string const& err) {
+        dispatch([weakSelf, err]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandlePeerPairingFailed(err);
+            }
+        });
+    };
+
+    std::string hostName = Config::LocalComputerNameUtf8();
+    m_peerLink->Start(m_peerConfig, hostName, std::move(cbs));
+    m_peerState = m_peerLink->GetStateSnapshot();
+}
+
+PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
+{
+    PeerProtocol::PeerHostTopology topo{};
+    topo.hostId = m_peerConfig.localHostId;
+    topo.hostName = m_peerState.localHostName.empty()
+        ? Config::LocalComputerNameUtf8()
+        : m_peerState.localHostName;
+    topo.os = "windows";
+    topo.activeDisplayCount = static_cast<int>(m_displays.size());
+
+    std::unordered_set<std::string> emittedKeys;
+    for (auto const& disp : m_displays)
+    {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = Util::WideToUtf8(disp.stableKey);
+        d.name = Util::WideToUtf8(disp.friendlyName.empty() ? disp.gdiDeviceName : disp.friendlyName);
+        d.pnpId = Util::WideToUtf8(disp.EdidHardwareId());
+        d.serialNumber = disp.edidSerialNumber;
+        d.boundsX = static_cast<double>(disp.bounds.left);
+        d.boundsY = static_cast<double>(disp.bounds.top);
+        d.boundsW = static_cast<double>(std::max(1, disp.bounds.Width()));
+        d.boundsH = static_cast<double>(std::max(1, disp.bounds.Height()));
+        d.pixelWidth = disp.pixelWidth > 0 ? disp.pixelWidth : std::max(1, disp.bounds.Width());
+        d.pixelHeight = disp.pixelHeight > 0 ? disp.pixelHeight : std::max(1, disp.bounds.Height());
+        d.scaleFactor = (d.boundsW > 0.0 && d.pixelWidth > 0)
+            ? std::max(1.0, static_cast<double>(d.pixelWidth) / d.boundsW)
+            : 1.0;
+        d.rotationDegrees = SystemDisplay::NormalizeRotation(disp.rotationDegrees);
+        auto [owMm, ohMm] = disp.EffectiveOrientedSizeMm();
+        d.orientedWidthMm = owMm;
+        d.orientedHeightMm = ohMm;
+        d.isActive = true;
+        d.isSmartMonitor = disp.isSmartMonitor;
+
+        for (auto const& mon : m_monitors)
+        {
+            if (mon->isSyntheticExternal && mon->physicalDisplayKey == disp.stableKey)
+            {
+                d.supportsDdcInput = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcInputSupported);
+                d.anchoredVcp60 = static_cast<int>(mon->extPref.anchoredLocalInputCode.value_or(0));
+                break;
+            }
+        }
+        emittedKeys.insert(d.displayKey);
+        topo.displays.push_back(std::move(d));
+    }
+
+    // 附带已记忆但当前切走（离线）的外接 DDC 显示器锚定端口，便于对端自动学习本机端口码
+    for (auto const& pref : Config::LoadExternalDisplayPrefs())
+    {
+        if (pref.displayKey.empty() || emittedKeys.count(pref.displayKey) > 0) continue;
+        if (!pref.anchoredLocalInputCode.has_value() || *pref.anchoredLocalInputCode == 0) continue;
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = pref.displayKey;
+        d.name = pref.edidHardwareId.empty() ? pref.displayKey : pref.edidHardwareId;
+        d.pnpId = pref.edidHardwareId;
+        d.isActive = false;
+        d.supportsDdcInput = true;
+        d.anchoredVcp60 = static_cast<int>(*pref.anchoredLocalInputCode);
+        topo.displays.push_back(std::move(d));
+    }
+    return topo;
+}
+
+void AppState::SendPeerTopologyIfConnected()
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    auto topo = BuildLocalPeerTopology();
+    std::string json = PeerProtocol::SerializePeerHostTopology(topo);
+    m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::TopologyHello, json);
+}
+
+void AppState::SendPeerLayoutIfConnected()
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    std::string json = PeerProtocol::SerializeSharedPeerLayout(m_peerConfig.sharedLayout);
+    m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::SharedLayoutSync, json);
+}
+
+void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
+{
+    bool justConnected = (!m_wasPeerControlConnected && snap.controlConnected);
+    bool justDisconnected = (m_wasPeerControlConnected && !snap.controlConnected);
+    m_wasPeerControlConnected = snap.controlConnected;
+    m_peerState = snap;
+
+    if (justConnected)
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "PeerLink connected to " + snap.peerHostName + " (" + snap.activePeerIp + ")",
+            MiDisplay::LogCategory::Topology);
+        SendPeerTopologyIfConnected();
+        if (m_peerConfig.sharedLayout.revision > 0)
+        {
+            SendPeerLayoutIfConnected();
+        }
+    }
+    else if (justDisconnected)
+    {
+        m_peerTopology.reset();
+        m_peerLearnedInputByDisplayKey.clear();
+    }
+    Notify();
+}
+
+void AppState::HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const& peer)
+{
+    m_peerConfig.trustedPeer = peer;
+    Config::SavePeerLinkConfig(m_peerConfig);
+    m_peerRelayStatus.clear();
+    MiDisplay::AppLogger::Shared().Info(
+        "PeerLink paired with " + peer.peerHostName + " (" + peer.peerOs + ")",
+        MiDisplay::LogCategory::Topology);
+    Notify();
+}
+
+void AppState::HandlePeerPairingFailed(std::string const& error)
+{
+    MiDisplay::AppLogger::Shared().Warn(
+        "PeerLink pairing failed: " + error,
+        MiDisplay::LogCategory::Topology);
+    Notify();
+}
+
+void AppState::HandlePeerControlMessage(
+    PeerProtocol::PeerMessageType msgType,
+    uint16_t /*streamId*/,
+    std::vector<uint8_t> const& payload)
+{
+    std::string json(reinterpret_cast<char const*>(payload.data()), payload.size());
+    switch (msgType)
+    {
+    case PeerProtocol::PeerMessageType::TopologyHello:
+    {
+        if (auto topo = PeerProtocol::ParsePeerHostTopology(json))
+        {
+            m_peerTopology = std::move(*topo);
+            ReconcilePeerDdcMatches();
+
+            // 若双方尚未建立过布局 (revision == 0)，自动初始化物理毫米居中右侧默认邻接
+            if (m_peerConfig.sharedLayout.revision == 0 && !m_displays.empty()
+                && m_peerTopology && !m_peerTopology->displays.empty())
+            {
+                auto localTopo = BuildLocalPeerTopology();
+                PeerProtocol::PeerDisplayDescriptor const* localPrimary = &localTopo.displays.front();
+                for (auto const& d : localTopo.displays)
+                {
+                    if (d.isActive) { localPrimary = &d; break; }
+                }
+                PeerProtocol::PeerDisplayDescriptor const* peerPrimary = &m_peerTopology->displays.front();
+                for (auto const& d : m_peerTopology->displays)
+                {
+                    if (d.isActive) { peerPrimary = &d; break; }
+                }
+                int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                m_peerConfig.sharedLayout = PeerLayout::MakeDefaultLayout(
+                    m_peerConfig.localHostId, *localPrimary,
+                    m_peerTopology->hostId, *peerPrimary, nowMs);
+                Config::SavePeerSharedLayout(m_peerConfig.sharedLayout);
+            }
+            Notify();
+        }
+        break;
+    }
+    case PeerProtocol::PeerMessageType::SharedLayoutSync:
+    {
+        if (auto remote = PeerProtocol::ParseSharedPeerLayout(json))
+        {
+            auto resolved = PeerLayout::ResolveLayoutConflict(m_peerConfig.sharedLayout, *remote);
+            if (!(resolved == m_peerConfig.sharedLayout))
+            {
+                m_peerConfig.sharedLayout = std::move(resolved);
+                Config::SavePeerSharedLayout(m_peerConfig.sharedLayout);
+                Notify();
+            }
+        }
+        break;
+    }
+    case PeerProtocol::PeerMessageType::DdcRelayRequest:
+    {
+        auto reqOpt = PeerProtocol::ParseDdcRelayRequest(json);
+        if (!reqOpt) break;
+        auto const& req = *reqOpt;
+        auto localTopo = BuildLocalPeerTopology();
+        auto matchIdx = PeerLayout::FindMatchingDisplayForDdcRelay(localTopo.displays, req);
+        if (!matchIdx || *matchIdx >= m_displays.size())
+        {
+            PeerProtocol::DdcRelayAck ack{ req.requestId, false, "display_not_found", "" };
+            if (m_peerLink)
+            {
+                m_peerLink->SendControlJson(
+                    PeerProtocol::PeerMessageType::DdcRelayAck,
+                    PeerProtocol::SerializeDdcRelayAck(ack));
+            }
+            break;
+        }
+
+        auto const& targetDisp = m_displays[*matchIdx];
+        EnsureDdcManager();
+        std::string matchedKey = Util::WideToUtf8(targetDisp.stableKey);
+        std::string reqId = req.requestId;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        m_ddcManager->SetInputSourceAsync(
+            targetDisp.stableKey,
+            targetDisp.gdiDeviceName,
+            req.targetInputCode,
+            [weakSelf, dispatch, reqId, matchedKey](bool ok, uint8_t, uint32_t) {
+                dispatch([weakSelf, reqId, matchedKey, ok]() {
+                    auto self = weakSelf.lock();
+                    if (!self || !self->m_peerLink) return;
+                    PeerProtocol::DdcRelayAck ack{};
+                    ack.requestId = reqId;
+                    ack.ok = ok;
+                    ack.error = ok ? "" : "ddc_write_failed";
+                    ack.matchedDisplayKey = matchedKey;
+                    self->m_peerLink->SendControlJson(
+                        PeerProtocol::PeerMessageType::DdcRelayAck,
+                        PeerProtocol::SerializeDdcRelayAck(ack));
+                });
+            });
+        break;
+    }
+    case PeerProtocol::PeerMessageType::DdcRelayAck:
+    {
+        if (auto ack = PeerProtocol::ParseDdcRelayAck(json))
+        {
+            m_peerRelayStatus = ack->ok
+                ? L"已由协同主机中继切回本机信号源"
+                : (L"协同中继失败：" + Util::Utf8ToWide(ack->error));
+            Notify();
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void AppState::ReconcilePeerDdcMatches()
+{
+    m_peerLearnedInputByDisplayKey.clear();
+    if (!m_peerTopology.has_value()) return;
+
+    auto localTopo = BuildLocalPeerTopology();
+    auto matches = PeerLayout::MatchCrossHostMonitors(localTopo.displays, m_peerTopology->displays);
+    for (auto const& m : matches)
+    {
+        auto const& ld = localTopo.displays[m.localIndex];
+        auto const& pd = m_peerTopology->displays[m.peerIndex];
+        if (pd.anchoredVcp60 > 0 && pd.anchoredVcp60 < 255)
+        {
+            std::wstring keyW = Util::Utf8ToWide(ld.displayKey);
+            m_peerLearnedInputByDisplayKey[keyW] = static_cast<uint8_t>(pd.anchoredVcp60);
+        }
+    }
+}
+
+bool AppState::SendDdcRelayToPeer(
+    std::string const& pnpId,
+    uint32_t serialNumber,
+    std::string const& targetDisplayKey,
+    uint8_t targetInputCode)
+{
+    if (!m_peerLink || !m_peerState.controlConnected || targetInputCode == 0)
+    {
+        return false;
+    }
+    PeerProtocol::DdcRelayRequest req{};
+    req.requestId = "win-req-" + std::to_string(++m_ddcRelayReqSeq);
+    req.pnpId = pnpId;
+    req.serialNumber = serialNumber;
+    req.targetDisplayKey = targetDisplayKey;
+    req.vcpCode = DdcProtocol::kVcpInputSource;
+    req.targetInputCode = targetInputCode;
+    return m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::DdcRelayRequest,
+        PeerProtocol::SerializeDdcRelayRequest(req));
+}
+
+std::optional<AppState::RelayPullBackCandidate> AppState::FindRelayPullBackCandidate(int monitorIndex) const
+{
+    if (!m_peerState.controlConnected || !m_peerTopology.has_value())
+    {
+        return std::nullopt;
+    }
+
+    auto localTopo = BuildLocalPeerTopology();
+    auto matches = PeerLayout::MatchCrossHostMonitors(localTopo.displays, m_peerTopology->displays);
+
+    // 优先查找：在 Peer 上活跃、但在本地已切走（离线）且记住本机锚定端口的共享 DDC 显示器；
+    // 若用户显式指定 monitorIndex，也允许直接触发中继。
+    std::optional<RelayPullBackCandidate> fallbackActive;
+    for (auto const& m : matches)
+    {
+        auto const& ld = localTopo.displays[m.localIndex];
+        auto const& pd = m_peerTopology->displays[m.peerIndex];
+        if (!pd.isActive || ld.anchoredVcp60 <= 0 || ld.anchoredVcp60 >= 255) continue;
+
+        RelayPullBackCandidate cand{};
+        cand.monitorName = Util::Utf8ToWide(pd.name.empty() ? ld.name : pd.name);
+        cand.pnpId = ld.pnpId.empty() ? pd.pnpId : ld.pnpId;
+        cand.serialNumber = ld.serialNumber != 0 ? ld.serialNumber : pd.serialNumber;
+        cand.peerDisplayKey = pd.displayKey;
+        cand.localAnchoredCode = static_cast<uint8_t>(ld.anchoredVcp60);
+
+        if (monitorIndex >= 0 && monitorIndex < static_cast<int>(m_monitors.size()))
+        {
+            if (Util::WideToUtf8(m_monitors[static_cast<size_t>(monitorIndex)]->physicalDisplayKey) == ld.displayKey)
+            {
+                return cand;
+            }
+        }
+        if (!ld.isActive)
+        {
+            return cand;
+        }
+        if (!fallbackActive.has_value())
+        {
+            fallbackActive = std::move(cand);
+        }
+    }
+    return fallbackActive;
+}
+
+void AppState::SetPeerPairingOpen(bool open)
+{
+    if (!m_peerLink) return;
+    if (open) m_peerLink->OpenPairingCode();
+    else m_peerLink->ClosePairingCode();
+}
+
+void AppState::SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt)
+{
+    if (!m_peerLink) return;
+    if (sixDigitCodeInt < 0 || sixDigitCodeInt > 999999) return;
+    char buf[8]{};
+    std::snprintf(buf, sizeof(buf), "%06d", sixDigitCodeInt);
+    std::string codeStr(buf);
+
+    if (discoveredIndex >= 0 && discoveredIndex < static_cast<int>(m_peerState.discoveredHosts.size()))
+    {
+        auto const& host = m_peerState.discoveredHosts[static_cast<size_t>(discoveredIndex)];
+        m_peerLink->PairWithHost(host.hostId, codeStr);
+    }
+    else if (!m_peerState.discoveredHosts.empty())
+    {
+        m_peerLink->PairWithHost(m_peerState.discoveredHosts.front().hostId, codeStr);
+    }
+}
+
+void AppState::UnpairPeer()
+{
+    if (m_peerLink)
+    {
+        m_peerLink->Unpair();
+    }
+    m_peerConfig.trustedPeer.reset();
+    m_peerConfig.sharedLayout = PeerProtocol::SharedPeerLayout{};
+    m_peerTopology.reset();
+    m_peerLearnedInputByDisplayKey.clear();
+    m_peerRelayStatus.clear();
+    Config::SavePeerLinkConfig(m_peerConfig);
+    Notify();
+}
+
+void AppState::ReloadAndSyncPeerLayout()
+{
+    auto fresh = Config::LoadPeerLinkConfig();
+    if (PeerLayout::IsRemoteLayoutNewer(m_peerConfig.sharedLayout, fresh.sharedLayout)
+        || fresh.sharedLayout.revision >= m_peerConfig.sharedLayout.revision)
+    {
+        m_peerConfig.sharedLayout = fresh.sharedLayout;
+    }
+    SendPeerLayoutIfConnected();
+    Notify();
+}
+
+void AppState::RelayDdcBackToLocal(int monitorIndex)
+{
+    auto cand = FindRelayPullBackCandidate(monitorIndex);
+    if (!cand)
+    {
+        m_peerRelayStatus = L"未找到可中继切回的共享显示器";
+        Notify();
+        return;
+    }
+    bool sent = SendDdcRelayToPeer(
+        cand->pnpId,
+        cand->serialNumber,
+        cand->peerDisplayKey,
+        cand->localAnchoredCode);
+    m_peerRelayStatus = sent
+        ? (L"正在请求 " + Util::Utf8ToWide(m_peerState.peerHostName) + L" 切回本机...")
+        : L"协同通道未连接，无法发送中继请求";
+    Notify();
 }

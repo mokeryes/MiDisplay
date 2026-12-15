@@ -15,6 +15,8 @@ namespace TrayProtocol
     constexpr ULONG_PTR SnapshotId = 1;
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
+    constexpr int MaxPeerDiscoveredHosts = 6;
+    constexpr int MaxPeerRemoteDisplays = 4;
 
     enum class View { TogglePanel, Panel, ContextMenu, Settings, Hud, PreviewHud };
 
@@ -56,6 +58,11 @@ namespace TrayProtocol
         SwitchDdcInput,         // value: VCP 0x60 单向输入源码 (1..254)
         ReprobeDdc,             // value: 显示器索引或 -1（重新探测全部外接屏 DDC/CI 能力）
         ReloadExternalDisplayPrefs, // 设置页更新非智能外接屏偏好（音量键接管 / 软件调光 / 自定义端口）后重载
+        PeerOpenPairing,        // value: 1=生成并展示 6 位配对码, 0=关闭配对窗口
+        PeerSubmitPairCode,     // value: (discoveredIndex << 20) | (sixDigitCode & 0xFFFFF)
+        PeerUnpair,             // 解除已配对主机
+        PeerSyncLayout,         // 设置页更新物理毫米布局后通知托盘同步 SharedLayoutSync (0x11)
+        PeerDdcRelayBack,       // value: 显示器索引或 -1（经由对端中继 VCP 0x60 切回本机）
         Exit
     };
 
@@ -81,7 +88,52 @@ namespace TrayProtocol
         uint8_t code{ 0 };
         bool isCustom{ false };
         bool isLocalAnchored{ false };
+        bool isPeerAnchored{ false };
         wchar_t label[24]{};
+    };
+
+    enum class PeerLinkStatus : int
+    {
+        Unpaired = 0,
+        Disconnected = 1,
+        Connecting = 2,
+        Connected = 3,
+    };
+
+    enum class PeerLayoutEdge : int
+    {
+        Right = 0,
+        Left = 1,
+        Top = 2,
+        Bottom = 3,
+    };
+
+    struct PeerDiscoveredHostItem
+    {
+        char hostId[48]{};
+        wchar_t hostName[48]{};
+        char os[16]{};
+        char ip[24]{};
+        uint16_t ctrlPort{ 49528 };
+        bool isLinkLocal{ false };
+        bool isWiredHint{ false };
+        bool pairingOpen{ false };
+        int rttMs{ -1 };
+    };
+
+    struct PeerDisplayItem
+    {
+        wchar_t name[48]{};
+        char displayKey[96]{};
+        char pnpId[16]{};
+        uint32_t serialNumber{ 0 };
+        double orientedWidthMm{ 597.0 };
+        double orientedHeightMm{ 336.0 };
+        int pixelWidth{ 1920 };
+        int pixelHeight{ 1080 };
+        bool isActive{ true };
+        bool supportsDdcInput{ false };
+        uint8_t anchoredVcp60{ 0 };
     };
 
     struct MonitorTabItem
@@ -119,6 +171,8 @@ namespace TrayProtocol
         bool ddcHardwareSupported{ false };
         bool ddcVolumeSupported{ false };
         uint8_t anchoredLocalInputCode{ 0 };
+        double orientedWidthMm{ 0.0 };
+        double orientedHeightMm{ 0.0 };
     };
 
     struct Snapshot
@@ -191,6 +245,42 @@ namespace TrayProtocol
         wchar_t hudHeadline[64]{};
         wchar_t hudSubtitle[64]{};
         wchar_t hudBadge[48]{};
+
+        // —— Peer Link 双机协同与跨机布局快照（严格 POD）——
+        PeerLinkStatus peerStatus{ PeerLinkStatus::Unpaired };
+        bool peerPaired{ false };
+        bool peerControlConnected{ false };
+        bool peerBulkConnected{ false };
+        bool peerIsLinkLocal{ false };
+        bool peerIsWired{ false };
+        int peerRttMs{ -1 };
+        wchar_t peerLocalHostName[48]{};
+        char peerLocalHostId[48]{};
+        wchar_t peerHostName[48]{};
+        char peerHostId[48]{};
+        char peerOs[16]{};
+        char peerActiveIp[24]{};
+        bool peerPairingCodeActive{ false };
+        char peerPairingCode[8]{};
+        wchar_t peerErrorMessage[96]{};
+        int peerDiscoveredCount{ 0 };
+        PeerDiscoveredHostItem peerDiscovered[MaxPeerDiscoveredHosts]{};
+
+        int peerRemoteDisplayCount{ 0 };
+        PeerDisplayItem peerRemoteDisplays[MaxPeerRemoteDisplays]{};
+        int64_t peerLayoutRevision{ 0 };
+        PeerLayoutEdge peerLayoutEdge{ PeerLayoutEdge::Right };
+        double peerLayoutOffsetMm{ 0.0 };
+        char peerLayoutAnchorHostId[48]{};
+        char peerLayoutAnchorDisplayKey[96]{};
+        char peerLayoutPeerDisplayKey[96]{};
+
+        // —— 双向 DDC 中继状态（POD）——
+        bool selectedHasPeerDdcMatch{ false };
+        uint8_t selectedPeerAnchoredInputCode{ 0 };
+        bool canRelayPullBackToLocal{ false };
+        wchar_t relayPullBackMonitorName[48]{};
+        wchar_t relayStatusMessage[96]{};
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);

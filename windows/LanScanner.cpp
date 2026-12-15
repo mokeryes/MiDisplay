@@ -200,11 +200,14 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
                 name = adapter->AdapterName;
             }
 
+            bool isWired = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD);
             result.push_back(InterfaceAddress{
                 std::move(name),
                 FormatIPv4(ipHost),
                 FormatIPv4(maskHost),
-                hasGateway
+                hasGateway,
+                isWired,
+                false
             });
             break; // 仅取该适配器的首个有效私有单播 IPv4
         }
@@ -218,6 +221,91 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
     });
 
     return result;
+}
+
+std::vector<InterfaceAddress> ActivePeerInterfaces() {
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG bufSize = 16 * 1024;
+    std::vector<BYTE> buffer;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+
+    for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(bufSize);
+        rc = ::GetAdaptersAddresses(
+            AF_INET,
+            flags,
+            nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+            &bufSize);
+    }
+    if (rc != NO_ERROR) {
+        return {};
+    }
+
+    std::vector<InterfaceAddress> raw;
+    for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        bool isWired = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD);
+        bool isWifi = (adapter->IfType == IF_TYPE_IEEE80211);
+        if ((!isWired && !isWifi) || adapter->PhysicalAddressLength != 6) {
+            continue;
+        }
+        if (IsVirtualAdapterWide(adapter->Description, adapter->FriendlyName)) {
+            continue;
+        }
+
+        bool hasGateway = false;
+        for (auto* gw = adapter->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+            if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+                auto const* gwSin = reinterpret_cast<sockaddr_in const*>(gw->Address.lpSockaddr);
+                if (gwSin->sin_addr.s_addr != 0) {
+                    hasGateway = true;
+                    break;
+                }
+            }
+        }
+
+        for (PIP_ADAPTER_UNICAST_ADDRESS ua = adapter->FirstUnicastAddress;
+             ua != nullptr;
+             ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            if (ua->OnLinkPrefixLength < 1 || ua->OnLinkPrefixLength > 30) {
+                continue;
+            }
+
+            auto const* sin = reinterpret_cast<sockaddr_in const*>(ua->Address.lpSockaddr);
+            uint32_t ipHost = ::ntohl(sin->sin_addr.s_addr);
+            uint32_t maskHost = (~0u << (32u - static_cast<uint32_t>(ua->OnLinkPrefixLength)));
+            if (!IsPeerEligibleIPv4(ipHost) || !IsValidNetmask(maskHost)) {
+                continue;
+            }
+
+            std::string name = WideToUtf8(adapter->FriendlyName);
+            if (name.empty()) {
+                name = WideToUtf8(adapter->Description);
+            }
+            if (name.empty() && adapter->AdapterName) {
+                name = adapter->AdapterName;
+            }
+
+            raw.push_back(InterfaceAddress{
+                std::move(name),
+                FormatIPv4(ipHost),
+                FormatIPv4(maskHost),
+                hasGateway || IsLinkLocalIPv4(ipHost),
+                isWired,
+                IsLinkLocalIPv4(ipHost)
+            });
+        }
+    }
+
+    return FilterPeerInterfaces(raw);
 }
 
 std::vector<std::wstring> ProbeHosts(
@@ -476,6 +564,10 @@ std::vector<std::wstring> ScanAdbMonitors(uint16_t port, int maxConcurrency, int
 namespace LanScanner {
 
 std::vector<InterfaceAddress> ActivePrivateInterfaces() {
+    return {};
+}
+
+std::vector<InterfaceAddress> ActivePeerInterfaces() {
     return {};
 }
 

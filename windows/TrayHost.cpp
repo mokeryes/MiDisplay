@@ -337,6 +337,13 @@ namespace
                 ConfigureCursorGate();
                 keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
                 break;
+            case Command::PeerOpenPairing: state->SetPeerPairingOpen(value != 0); break;
+            case Command::PeerSubmitPairCode:
+                state->SubmitPeerPairCode((value >> 20) & 0xFF, value & 0xFFFFF);
+                break;
+            case Command::PeerUnpair: state->UnpairPeer(); break;
+            case Command::PeerSyncLayout: state->ReloadAndSyncPeerLayout(); break;
+            case Command::PeerDdcRelayBack: state->RelayDdcBackToLocal(value); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
