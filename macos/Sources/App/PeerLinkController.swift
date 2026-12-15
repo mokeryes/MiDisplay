@@ -742,7 +742,7 @@ final class PeerLinkController: ObservableObject {
         let localBefore = unifiedLayout
         let resolved = PeerLayoutEngine.resolveConflict(local: localBefore, remote: remote)
         if resolved == remote {
-            var stored = remote
+            let stored = remote
             // 若对端布局缺少本机或对端元数据，先保留对端坐标并更新状态
             unifiedLayout = stored
             identityStore.saveUnifiedLayout(stored)
