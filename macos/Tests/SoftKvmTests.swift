@@ -339,6 +339,7 @@ func runSoftKvmTests() {
         let winCtx = SoftKvmContext(
             isEnabled: true,
             isPeerConnected: true,
+            role: .controlled,
             localHostId: "WIN-1",
             peerHostName: "MacBook Pro",
             localTopology: winTopo,
@@ -558,9 +559,10 @@ func runSoftKvmTests() {
         try kvmExpect(kaBatch.events.isEmpty)
 
         // Controlled host > 1500ms watchdog triggers Key-Up Sweep, sends emergency_reclaim, and exits controlled state
+        let slaveCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo, sharedLayout: nil)
         var slaveSM = SoftKvmStateMachine()
         let enter = KvmCrossEnterPayload(sessionId: 7, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 100, entryY: 100, swapCmdCtrl: false, tsMs: 2000)
-        _ = slaveSM.handleIncomingCrossEnter(enter, context: ctx, nowMs: 2000)
+        _ = slaveSM.handleIncomingCrossEnter(enter, context: slaveCtx, nowMs: 2000)
         let batch = KvmInputBatch(
             sessionId: 7,
             flags: [],
@@ -570,13 +572,13 @@ func runSoftKvmTests() {
                 .mouseButton(.right, isDown: true),
             ]
         )
-        _ = slaveSM.handleIncomingInputBatch(batch, context: ctx, nowMs: 2050)
+        _ = slaveSM.handleIncomingInputBatch(batch, context: slaveCtx, nowMs: 2050)
         // 3550 - 2050 = 1500ms (not expired yet)
-        try kvmExpect(slaveSM.tick(nowMs: 3550, context: ctx).isEmpty)
+        try kvmExpect(slaveSM.tick(nowMs: 3550, context: slaveCtx).isEmpty)
         try kvmExpectEqual(slaveSM.state, .controlledByPeer(sessionId: 7))
 
         // 3551 - 2050 = 1501ms (> 1500ms -> watchdog triggers sweep + emergency_reclaim to rescue peer cursor!)
-        let wdEffects = slaveSM.tick(nowMs: 3551, context: ctx)
+        let wdEffects = slaveSM.tick(nowMs: 3551, context: slaveCtx)
         try kvmExpectEqual(slaveSM.state, .locked)
         try kvmExpect(wdEffects.contains(.executeLocalKeyUpSweep(
             keys: [0x04, HidKeyMap.Usage.leftShift],
@@ -823,17 +825,21 @@ func runSoftKvmTests() {
         try kvmExpectNear(Double(anchor.y), 1280.0, tolerance: 0.5, "exit anchor Y must match interpolated crossY")
 
         // 同样验证受控态（ControlledByPeer）单帧越过夹心内接缝 (-12 -> +18) 也能精准返回
+        let controlledCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "MAC-1", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified
+        )
         var controlledSM = SoftKvmStateMachine()
         let incoming = KvmCrossEnterPayload(sessionId: 88, fromHostId: "WIN-1", targetDisplayKey: "mac-vert", entryX: -20, entryY: 1270, swapCmdCtrl: true, tsMs: 200)
-        _ = controlledSM.handleIncomingCrossEnter(incoming, context: macCtx, nowMs: 200)
+        _ = controlledSM.handleIncomingCrossEnter(incoming, context: controlledCtx, nowMs: 200)
         _ = controlledSM.handleIncomingInputBatch(
             KvmInputBatch(sessionId: 88, flags: [.crossingArmedOnRemote], events: []),
-            context: macCtx,
+            context: controlledCtx,
             nowMs: 210
         )
-        _ = controlledSM.handleControlledCursorAt(CGPoint(x: -12, y: 1270), delta: CGVector(dx: 8, dy: 0), context: macCtx, nowMs: 215)
+        _ = controlledSM.handleControlledCursorAt(CGPoint(x: -12, y: 1270), delta: CGVector(dx: 8, dy: 0), context: controlledCtx, nowMs: 215)
         try kvmExpectEqual(controlledSM.state, .controlledByPeer(sessionId: 88))
-        let returnEffects = controlledSM.handleControlledCursorAt(CGPoint(x: 18, y: 1295), delta: CGVector(dx: 30, dy: 25), context: macCtx, nowMs: 220)
+        let returnEffects = controlledSM.handleControlledCursorAt(CGPoint(x: 18, y: 1295), delta: CGVector(dx: 30, dy: 25), context: controlledCtx, nowMs: 220)
         try kvmExpectEqual(controlledSM.state, .locked, "controlled single-frame internal seam jump must return cleanly")
         try kvmExpect(returnEffects.contains {
             if case .sendCrossLeave(let leave) = $0 {
@@ -999,63 +1005,52 @@ func runSoftKvmTests() {
         )
     }
 
-    // 15. ControlledByPeer preemption: local crossing shortcut (0ms instant) & >=1200ms remote-idle hardware takeover
-    test("Fix 6: 受控态（ControlledByPeer）持续收到 150ms 保活时，本地按穿越快捷键 0ms 抢占武装 + 1.2s 闲置物理键鼠自动接管") {
+    // 15. ControlledByPeer strict role gating & >=1200ms remote-idle hardware takeover
+    test("Fix 6: 被控角色（Controlled）忽略本地穿越快捷键，且支持 1.2s 闲置接管与 3×Esc 紧急收回") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 3840, boundsH: 2160, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
         let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
-        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
+        let controlledCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
 
         var macSM = SoftKvmStateMachine()
-        // 1) Windows 跨入 Mac，且持续发送空 keepalive + 按住 Shift 键
+        // 1) Windows 跨入 Mac（Mac 角色为 .controlled），持续发送空 keepalive + 按住 Shift 键
         let enter = KvmCrossEnterPayload(sessionId: 51, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 400, entryY: 500, swapCmdCtrl: true, tsMs: 1000)
-        _ = macSM.handleIncomingCrossEnter(enter, context: ctx, nowMs: 1000)
+        _ = macSM.handleIncomingCrossEnter(enter, context: controlledCtx, nowMs: 1000)
         _ = macSM.handleIncomingInputBatch(
             KvmInputBatch(sessionId: 51, flags: [.swapCmdCtrl], events: [.key(hidUsage: HidKeyMap.Usage.leftShift, isDown: true)]),
-            context: ctx,
+            context: controlledCtx,
             nowMs: 1050
         )
         _ = macSM.handleIncomingInputBatch(
             KvmInputBatch(sessionId: 51, flags: [.keepalive, .swapCmdCtrl], events: []),
-            context: ctx,
+            context: controlledCtx,
             nowMs: 1200
         )
         try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
 
-        // 2) 用户在 Mac 物理键盘上按下穿越快捷键（0ms 即时抢占，不等 1200ms）：
-        //    必须立即释放远端按住的 Shift、向 Windows 发送 0x34 emergency_reclaim 解锁 Windows 光标，并直接进入 .armedLocal 点亮门户！
-        let preemptEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2555, y: 720), context: ctx, nowMs: 1210)
-        try kvmExpectEqual(macSM.state, .armedLocal, "pressing local trigger while controlledByPeer must immediately preempt into armedLocal")
-        try kvmExpect(preemptEffects.contains(.executeLocalKeyUpSweep(keys: [HidKeyMap.Usage.leftShift], buttons: [])))
-        try kvmExpect(preemptEffects.contains(.sendControlSync(KvmControlSyncPayload(
+        // 2) 被控角色下调用 setTriggerHeld 必须被严格忽略，绝不进入 armedLocal / crossedToPeer
+        let ignoredTriggerEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2555, y: 720), context: controlledCtx, nowMs: 1210)
+        try kvmExpect(ignoredTriggerEffects.isEmpty, "controlled role must ignore setTriggerHeld")
+        try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
+
+        // 3) 3×Esc 紧急收回在被控态仍必须立即生效并清理按住的远端修饰键
+        _ = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1220)
+        _ = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1320)
+        let escReclaim = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1420)
+        try kvmExpectEqual(macSM.state, .locked)
+        try kvmExpect(escReclaim.contains(.executeLocalKeyUpSweep(keys: [HidKeyMap.Usage.leftShift], buttons: [])))
+        try kvmExpect(escReclaim.contains(.sendControlSync(KvmControlSyncPayload(
             sessionId: 51,
             action: KvmControlSyncPayload.actionEmergencyReclaim,
             targetDisplayKey: ""
         ))))
-        try kvmExpect(preemptEffects.contains {
-            if case .updateOverlay(.armedLocal) = $0 { return true }
-            return false
-        }, "preemption must immediately light up Mac portal halo & seam")
 
-        // 抢占后一气呵成向右推过边界即可直接跨入 Windows！
-        let crossToWinEffects = macSM.handleLocalCursorMove(
-            to: CGPoint(x: 2559.5, y: 720),
-            delta: CGVector(dx: 8, dy: 0),
-            context: ctx,
-            nowMs: 1225
-        )
-        try kvmExpect(macSM.state.isCrossedToPeer, "Mac must immediately cross to Windows after preempting controlledByPeer")
-        try kvmExpect(crossToWinEffects.contains {
-            if case .sendCrossEnter(let p) = $0 { return p.targetDisplayKey == "win-1" }
-            return false
-        })
-
-        // 3) 验证 >= 1200ms 远端仅发空 keepalive 无实质输入时，本地物理点击/按键自动接管回 .locked
+        // 4) 验证 >= 1200ms 远端仅发空 keepalive 无实质输入时，本地物理操作自动接管回 .locked
         var idleSM = SoftKvmStateMachine()
         _ = idleSM.handleIncomingCrossEnter(
             KvmCrossEnterPayload(sessionId: 66, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 300, entryY: 300, swapCmdCtrl: true, tsMs: 2000),
-            context: ctx,
+            context: controlledCtx,
             nowMs: 2000
         )
         // t = 2500ms (< 1200ms)：远端刚活动不久，本地轻微触碰不误抢
@@ -1063,10 +1058,10 @@ func runSoftKvmTests() {
         try kvmExpectEqual(idleSM.state, .controlledByPeer(sessionId: 66))
 
         // 远端持续发空 keepalive 到 t = 3300ms（距上次实质输入 1300ms >= 1200ms），但看门狗未超时
-        _ = idleSM.handleIncomingInputBatch(KvmInputBatch(sessionId: 66, flags: [.keepalive], events: []), context: ctx, nowMs: 3250)
+        _ = idleSM.handleIncomingInputBatch(KvmInputBatch(sessionId: 66, flags: [.keepalive], events: []), context: controlledCtx, nowMs: 3250)
         try kvmExpectEqual(idleSM.state, .controlledByPeer(sessionId: 66))
 
-        // 此时用户在 Mac 物理鼠标/键盘点击操作 -> 自动收回控制权并通知对端释放 ClipCursor！
+        // 此时用户在 Mac 物理鼠标/键盘操作 -> 自动收回控制权并通知对端释放 ClipCursor！
         let idleReclaim = idleSM.handleLocalPhysicalActivityWhileControlled(isSignificant: true, nowMs: 3300)
         try kvmExpectEqual(idleSM.state, .locked)
         try kvmExpect(idleReclaim.contains(.sendControlSync(KvmControlSyncPayload(
@@ -1123,8 +1118,8 @@ func runSoftKvmTests() {
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
         let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
-        let disabledCtx = SoftKvmContext(isEnabled: false, isPeerConnected: true, localHostId: "WIN", localTopology: winTopo, peerTopology: macTopo)
-        let enabledCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "WIN", localTopology: winTopo, peerTopology: macTopo)
+        let disabledCtx = SoftKvmContext(isEnabled: false, isPeerConnected: true, role: .controlled, localHostId: "WIN", localTopology: winTopo, peerTopology: macTopo)
+        let enabledCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "WIN", localTopology: winTopo, peerTopology: macTopo)
 
         // (a) 受控端被关闭时收到 0x30 CrossEnter -> 必须回发 emergency_reclaim，绝不把主控端困在隐藏光标态
         var winSM = SoftKvmStateMachine()
@@ -1201,6 +1196,229 @@ func runSoftKvmTests() {
         try kvmExpectEqual(move2?.dy, -5)
         try kvmExpectEqual(wheel2?.wireY, 120)
         try kvmExpectEqual(wheel2?.isContinuous, false)
+    }
+
+    // 19. SoftKvmRole persistence, 0x34 role_sync backward-compatible codec, and deterministic LWW resolver
+    test("SoftKvmRole 配置持久化、0x34 role_sync 兼容编解码与确定性 LWW 角色裁决") {
+        let suite = "MiDisplayTests.softKvmRole.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw SoftKvmTestError(description: "无法创建测试用 UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 默认值：Mac 首次默认主控，controllerHostId=""，updatedAtMs=0
+        try kvmExpectEqual(Config.softKvmRole(in: defaults), .controller)
+        try kvmExpectEqual(Config.softKvmControllerHostId(in: defaults), "")
+        try kvmExpectEqual(Config.softKvmRoleUpdatedAtMs(in: defaults), 0)
+
+        Config.setSoftKvmRole(.controlled, in: defaults)
+        Config.setSoftKvmControllerHostId("WIN-HOST", in: defaults)
+        Config.setSoftKvmRoleUpdatedAtMs(1_765_800_000_123, in: defaults)
+        try kvmExpectEqual(Config.softKvmRole(in: defaults), .controlled)
+        try kvmExpectEqual(Config.softKvmControllerHostId(in: defaults), "WIN-HOST")
+        try kvmExpectEqual(Config.softKvmRoleUpdatedAtMs(in: defaults), 1_765_800_000_123)
+
+        // 旧版 0x34 JSON（无 controllerHostId / roleUpdatedAtMs 字段）必须向后兼容解码
+        let legacyJson = Data(#"{"sessionId":9,"action":"emergency_reclaim","targetDisplayKey":""}"#.utf8)
+        let legacyDecoded = try JSONDecoder().decode(KvmControlSyncPayload.self, from: legacyJson)
+        try kvmExpectEqual(legacyDecoded.sessionId, 9)
+        try kvmExpectEqual(legacyDecoded.action, KvmControlSyncPayload.actionEmergencyReclaim)
+        try kvmExpectEqual(legacyDecoded.controllerHostId, nil)
+        try kvmExpectEqual(legacyDecoded.roleUpdatedAtMs, nil)
+
+        // 新版 0x34 role_sync 往返编解码
+        let roleSync = KvmControlSyncPayload(
+            sessionId: 0,
+            action: KvmControlSyncPayload.actionRoleSync,
+            targetDisplayKey: "",
+            controllerHostId: "MAC-AAAA",
+            roleUpdatedAtMs: 1_765_800_000_555
+        )
+        let roleSyncData = try JSONEncoder().encode(roleSync)
+        let roleSyncDecoded = try JSONDecoder().decode(KvmControlSyncPayload.self, from: roleSyncData)
+        try kvmExpectEqual(roleSyncDecoded, roleSync)
+
+        // LWW Rule 1a: remoteUpdatedAtMs > localUpdatedAtMs（非空远端主控 ID）
+        let r1a = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "MAC-1", localOs: "macos", localRole: .controller,
+            localControllerHostId: "MAC-1", localUpdatedAtMs: 100,
+            peerHostId: "WIN-1", peerOs: "windows",
+            remoteControllerHostId: "WIN-1", remoteUpdatedAtMs: 200
+        )
+        try kvmExpectEqual(r1a, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controlled, nextControllerHostId: "WIN-1", nextUpdatedAtMs: 200, shouldEchoRoleSync: false
+        ))
+
+        // LWW Rule 1b: remoteUpdatedAtMs > localUpdatedAtMs 且 remoteControllerHostId 为空（对端离线时手动选了被控）-> 本机成为主控
+        let r1b = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "MAC-1", localOs: "macos", localRole: .controlled,
+            localControllerHostId: "WIN-1", localUpdatedAtMs: 100,
+            peerHostId: "WIN-1", peerOs: "windows",
+            remoteControllerHostId: "", remoteUpdatedAtMs: 250
+        )
+        try kvmExpectEqual(r1b, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controller, nextControllerHostId: "MAC-1", nextUpdatedAtMs: 250, shouldEchoRoleSync: false
+        ))
+
+        // LWW Rule 2a: localUpdatedAtMs > remoteUpdatedAtMs（本机为主控）-> 维持并回发
+        let r2a = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "MAC-1", localOs: "macos", localRole: .controller,
+            localControllerHostId: "", localUpdatedAtMs: 300,
+            peerHostId: "WIN-1", peerOs: "windows",
+            remoteControllerHostId: "WIN-1", remoteUpdatedAtMs: 200
+        )
+        try kvmExpectEqual(r2a, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controller, nextControllerHostId: "MAC-1", nextUpdatedAtMs: 300, shouldEchoRoleSync: true
+        ))
+
+        // LWW Rule 2b: localUpdatedAtMs > remoteUpdatedAtMs（本机离线选了被控、controllerHostId 为空）-> 补齐 peerHostId 并回发
+        let r2b = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "MAC-1", localOs: "macos", localRole: .controlled,
+            localControllerHostId: "", localUpdatedAtMs: 350,
+            peerHostId: "WIN-1", peerOs: "windows",
+            remoteControllerHostId: "MAC-1", remoteUpdatedAtMs: 200
+        )
+        try kvmExpectEqual(r2b, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controlled, nextControllerHostId: "WIN-1", nextUpdatedAtMs: 350, shouldEchoRoleSync: true
+        ))
+
+        // LWW Rule 3a: 同时间戳 (> 0) 且 controllerHostId 冲突 -> 字典序较小者胜出（两端裁决 100% 一致）
+        let r3aMac = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "MAC-B", localOs: "macos", localRole: .controller,
+            localControllerHostId: "MAC-B", localUpdatedAtMs: 500,
+            peerHostId: "WIN-A", peerOs: "windows",
+            remoteControllerHostId: "WIN-A", remoteUpdatedAtMs: 500
+        )
+        // "MAC-B" < "WIN-A" lexicographically -> MAC-B wins on both sides
+        try kvmExpectEqual(r3aMac, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controller, nextControllerHostId: "MAC-B", nextUpdatedAtMs: 500, shouldEchoRoleSync: false
+        ))
+        let r3aWin = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "WIN-A", localOs: "windows", localRole: .controller,
+            localControllerHostId: "WIN-A", localUpdatedAtMs: 500,
+            peerHostId: "MAC-B", peerOs: "macos",
+            remoteControllerHostId: "MAC-B", remoteUpdatedAtMs: 500
+        )
+        try kvmExpectEqual(r3aWin, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controlled, nextControllerHostId: "MAC-B", nextUpdatedAtMs: 500, shouldEchoRoleSync: false
+        ))
+
+        // LWW Rule 3b: 双方均为 0（从未手动选过）-> macOS 主控、Windows 被控；同 OS 按字典序较小 hostId 主控
+        let r3bMac = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "ZZZ-MAC", localOs: "macos", localRole: .controlled,
+            localControllerHostId: "", localUpdatedAtMs: 0,
+            peerHostId: "AAA-WIN", peerOs: "windows",
+            remoteControllerHostId: "AAA-WIN", remoteUpdatedAtMs: 0
+        )
+        try kvmExpectEqual(r3bMac, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controller, nextControllerHostId: "ZZZ-MAC", nextUpdatedAtMs: 0, shouldEchoRoleSync: false
+        ))
+        let r3bSameOs = SoftKvmRoleSyncResolver.resolve(
+            localHostId: "MAC-2", localOs: "macos", localRole: .controller,
+            localControllerHostId: "", localUpdatedAtMs: 0,
+            peerHostId: "MAC-1", peerOs: "macos",
+            remoteControllerHostId: "", remoteUpdatedAtMs: 0
+        )
+        try kvmExpectEqual(r3bSameOs, SoftKvmRoleSyncResolution(
+            nextLocalRole: .controlled, nextControllerHostId: "MAC-1", nextUpdatedAtMs: 0, shouldEchoRoleSync: false
+        ))
+    }
+
+    // 20. Strict role hard-gating in SoftKvmStateMachine (Controller vs Controlled)
+    test("SoftKvmStateMachine 按角色硬门控（主控拒收入站控制、被控禁主动跨出且保留返回边缝）") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-1", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+
+        let controllerCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC-1", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo
+        )
+        let controlledCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled,
+            localHostId: "MAC-1", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo
+        )
+
+        // (a) Controller role: rejects incoming CrossEnter with emergency_reclaim & ignores incoming InputBatch
+        var ctrlSM = SoftKvmStateMachine()
+        let incomingEnter = KvmCrossEnterPayload(
+            sessionId: 77, fromHostId: "WIN-1", targetDisplayKey: "mac-1",
+            entryX: 10, entryY: 720, swapCmdCtrl: true, tsMs: 1000
+        )
+        let rejectEffects = ctrlSM.handleIncomingCrossEnter(incomingEnter, context: controllerCtx, nowMs: 1000)
+        try kvmExpectEqual(ctrlSM.state, .locked, "controller must never enter controlledByPeer")
+        try kvmExpect(rejectEffects.contains(.sendControlSync(KvmControlSyncPayload(
+            sessionId: 77,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: ""
+        ))), "controller rejecting CrossEnter must emit emergency_reclaim")
+
+        let (ignoredEvents, ignoredBatchFx) = ctrlSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 77, flags: [], events: [.mouseMove(dx: 12, dy: 5), .key(hidUsage: 0x04, isDown: true)]),
+            context: controllerCtx,
+            nowMs: 1500
+        )
+        try kvmExpect(ignoredEvents.isEmpty, "controller must never inject incoming input batch")
+        try kvmExpect(ignoredBatchFx.isEmpty, "controller must ignore incoming input batch completely")
+
+        // (b) Controlled role: ignores setTriggerHeld, handleLocalCursorMove, and triggerSwitchFocusHandoff
+        var slaveSM = SoftKvmStateMachine()
+        try kvmExpect(slaveSM.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: controlledCtx, nowMs: 2000).isEmpty)
+        try kvmExpectEqual(slaveSM.state, .locked, "controlled role must never enter armedLocal or blockedNoPeerDisplay")
+        try kvmExpect(slaveSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 8, dy: 0), context: controlledCtx, nowMs: 2010).isEmpty)
+        try kvmExpectEqual(slaveSM.state, .locked)
+        try kvmExpect(slaveSM.triggerSwitchFocusHandoff(targetDisplayKey: "win-1", localCursor: CGPoint(x: 500, y: 500), context: controlledCtx, nowMs: 2020).isEmpty)
+        try kvmExpectEqual(slaveSM.state, .locked, "controlled role must ignore triggerSwitchFocusHandoff")
+
+        // (c) Controlled role STILL accepts CrossEnter + InputBatch + armedRemoteReturn seam crossing back to controller!
+        let enterFx = slaveSM.handleIncomingCrossEnter(incomingEnter, context: controlledCtx, nowMs: 2100)
+        try kvmExpectEqual(slaveSM.state, .controlledByPeer(sessionId: 77))
+        try kvmExpect(enterFx.contains(.warpLocalCursor(to: CGPoint(x: 10, y: 720))))
+        let (injected, armFx) = slaveSM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 77, flags: [.crossingArmedOnRemote], events: [.mouseMove(dx: 5, dy: 0)]),
+            context: controlledCtx,
+            nowMs: 2120
+        )
+        try kvmExpectEqual(injected.count, 1)
+        try kvmExpect(armFx.contains {
+            if case .updateOverlay(.armedRemoteReturn) = $0 { return true }
+            return false
+        }, "controlled role must still illuminate return portal when controller arms return")
+        let returnFx = slaveSM.handleControlledCursorAt(
+            CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 6, dy: 0),
+            context: controlledCtx,
+            nowMs: 2140
+        )
+        try kvmExpectEqual(slaveSM.state, .locked)
+        try kvmExpect(returnFx.contains {
+            if case .sendCrossLeave(let leave) = $0 { return leave.sessionId == 77 }
+            return false
+        }, "controlled role must return cleanly across seam to controller")
+    }
+
+    // 21. Control TCP Socket QoS options (SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_AV & IP_TOS = IPTOS_LOWDELAY)
+    test("PeerSocketHelpers Control 通道 TCP Socket 开启低延迟无线 QoS（NET_SERVICE_TYPE_AV + IPTOS_LOWDELAY）") {
+        let ctrl = try PeerSocketHelpers.createTcpListener(port: 0, bindAddress: "127.0.0.1", noDelay: true, bufferSize: nil)
+        defer { Darwin.close(ctrl.fd) }
+
+        var tcpNoDelay: Int32 = 0
+        var optLen = socklen_t(MemoryLayout<Int32>.size)
+        try kvmExpectEqual(Darwin.getsockopt(ctrl.fd, IPPROTO_TCP, TCP_NODELAY, &tcpNoDelay, &optLen), 0)
+        try kvmExpect(tcpNoDelay != 0, "control socket must enable TCP_NODELAY")
+
+        var serviceType: Int32 = -1
+        optLen = socklen_t(MemoryLayout<Int32>.size)
+        if Darwin.getsockopt(ctrl.fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, &optLen) == 0 {
+            try kvmExpectEqual(serviceType, NET_SERVICE_TYPE_AV, "control socket should set NET_SERVICE_TYPE_AV")
+        }
+
+        var tos: Int32 = 0
+        optLen = socklen_t(MemoryLayout<Int32>.size)
+        if Darwin.getsockopt(ctrl.fd, IPPROTO_IP, IP_TOS, &tos, &optLen) == 0 {
+            try kvmExpectEqual(tos & IPTOS_LOWDELAY, IPTOS_LOWDELAY, "control socket should set IPTOS_LOWDELAY")
+        }
     }
 
     if failed > 0 {

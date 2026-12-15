@@ -34,6 +34,11 @@ enum PeerSocketHelpers {
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
         if noDelay {
             _ = Darwin.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            // Control 通道开启交互低延迟无线 QoS（best-effort），缓解 awdl0 周期活跃时的 Wi-Fi BE 队列毛刺
+            var serviceType: Int32 = NET_SERVICE_TYPE_AV
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
+            var tos: Int32 = IPTOS_LOWDELAY
+            _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
         }
         if var bufSize = bufferSize {
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))

@@ -65,15 +65,187 @@ struct KvmKeyUpSweepPayload: Codable, Equatable, Sendable {
     let reason: String
 }
 
+// MARK: - Soft KVM 严格主控/被控角色与确定性 LWW 对账
+
+enum SoftKvmRole: String, Codable, Equatable, CaseIterable, Sendable {
+    case controller = "controller"
+    case controlled = "controlled"
+}
+
+struct SoftKvmRoleSyncResolution: Equatable, Sendable {
+    let nextLocalRole: SoftKvmRole
+    let nextControllerHostId: String
+    let nextUpdatedAtMs: Int64
+    let shouldEchoRoleSync: Bool
+}
+
+enum SoftKvmRoleSyncResolver {
+    /// 跨端确定性 LWW 角色裁决纯函数（与 Windows 端 100% 对齐）：
+    /// 1. `remoteUpdatedAtMs > localUpdatedAtMs`：采用远端；若 `remoteControllerHostId` 为空则 `winner = localHostId`；`shouldEchoRoleSync = false`。
+    /// 2. `localUpdatedAtMs > remoteUpdatedAtMs`：维持本地有效 `winner`（若本地 `.controlled` 且 `localControllerHostId` 为空则补齐为 `peerHostId`；若 `.controller` 则为 `localHostId`）；`shouldEchoRoleSync = true`。
+    /// 3. `remoteUpdatedAtMs == localUpdatedAtMs`：
+    ///    - 均 `> 0` 且两方有效 `controllerHostId` 非空且不同：取字典序较小者 `min(...)`；
+    ///    - 均 `== 0`（从未手动选过）：确定性默认 `"macos"` 为主控、`"windows"` 为被控；同 OS 取字典序较小 `hostId`，保持 `updatedAtMs = 0`。
+    static func resolve(
+        localHostId: String,
+        localOs: String,
+        localRole: SoftKvmRole,
+        localControllerHostId: String,
+        localUpdatedAtMs: Int64,
+        peerHostId: String,
+        peerOs: String,
+        remoteControllerHostId: String,
+        remoteUpdatedAtMs: Int64
+    ) -> SoftKvmRoleSyncResolution {
+        let localEffective: String = {
+            switch localRole {
+            case .controller:
+                return localHostId
+            case .controlled:
+                if !localControllerHostId.isEmpty && localControllerHostId != localHostId {
+                    return localControllerHostId
+                }
+                return peerHostId
+            }
+        }()
+
+        if remoteUpdatedAtMs > localUpdatedAtMs {
+            let winner = remoteControllerHostId.isEmpty ? localHostId : remoteControllerHostId
+            let nextRole: SoftKvmRole = (winner == localHostId) ? .controller : .controlled
+            return SoftKvmRoleSyncResolution(
+                nextLocalRole: nextRole,
+                nextControllerHostId: winner,
+                nextUpdatedAtMs: remoteUpdatedAtMs,
+                shouldEchoRoleSync: false
+            )
+        }
+
+        if localUpdatedAtMs > remoteUpdatedAtMs {
+            let nextRole: SoftKvmRole = (localRole == .controller) ? .controller : .controlled
+            return SoftKvmRoleSyncResolution(
+                nextLocalRole: nextRole,
+                nextControllerHostId: localEffective,
+                nextUpdatedAtMs: localUpdatedAtMs,
+                shouldEchoRoleSync: true
+            )
+        }
+
+        // remoteUpdatedAtMs == localUpdatedAtMs
+        if localUpdatedAtMs > 0 {
+            let remoteEffective = remoteControllerHostId.isEmpty ? localHostId : remoteControllerHostId
+            let winner: String
+            if !localEffective.isEmpty && !remoteEffective.isEmpty {
+                winner = (localEffective == remoteEffective) ? localEffective : min(localEffective, remoteEffective)
+            } else if !localEffective.isEmpty {
+                winner = localEffective
+            } else if !remoteEffective.isEmpty {
+                winner = remoteEffective
+            } else {
+                winner = defaultControllerHostId(
+                    localHostId: localHostId,
+                    localOs: localOs,
+                    peerHostId: peerHostId,
+                    peerOs: peerOs
+                )
+            }
+            let nextRole: SoftKvmRole = (winner == localHostId) ? .controller : .controlled
+            return SoftKvmRoleSyncResolution(
+                nextLocalRole: nextRole,
+                nextControllerHostId: winner,
+                nextUpdatedAtMs: localUpdatedAtMs,
+                shouldEchoRoleSync: false
+            )
+        }
+
+        // Both == 0（从未手动选择过）：确定性默认 macOS 为主控、Windows 为被控；同 OS 按字典序较小 hostId 为主控
+        let winner = defaultControllerHostId(
+            localHostId: localHostId,
+            localOs: localOs,
+            peerHostId: peerHostId,
+            peerOs: peerOs
+        )
+        let nextRole: SoftKvmRole = (winner == localHostId) ? .controller : .controlled
+        return SoftKvmRoleSyncResolution(
+            nextLocalRole: nextRole,
+            nextControllerHostId: winner,
+            nextUpdatedAtMs: 0,
+            shouldEchoRoleSync: false
+        )
+    }
+
+    private static func defaultControllerHostId(
+        localHostId: String,
+        localOs: String,
+        peerHostId: String,
+        peerOs: String
+    ) -> String {
+        let lOs = localOs.lowercased()
+        let pOs = peerOs.lowercased()
+        if lOs == "macos" && pOs != "macos" {
+            return localHostId
+        }
+        if pOs == "macos" && lOs != "macos" {
+            return peerHostId
+        }
+        if !localHostId.isEmpty && !peerHostId.isEmpty {
+            return min(localHostId, peerHostId)
+        }
+        return !localHostId.isEmpty ? localHostId : peerHostId
+    }
+}
+
 // MARK: - 0x34 KvmControlSync (Control JSON)
 
 struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let sessionId: UInt32
-    let action: String // "emergency_reclaim" | "switch_focus_handoff"
+    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync"
     let targetDisplayKey: String
+    let controllerHostId: String?
+    let roleUpdatedAtMs: Int64?
 
     static let actionEmergencyReclaim = "emergency_reclaim"
     static let actionSwitchFocusHandoff = "switch_focus_handoff"
+    static let actionRoleSync = "role_sync"
+
+    init(
+        sessionId: UInt32,
+        action: String,
+        targetDisplayKey: String,
+        controllerHostId: String? = nil,
+        roleUpdatedAtMs: Int64? = nil
+    ) {
+        self.sessionId = sessionId
+        self.action = action
+        self.targetDisplayKey = targetDisplayKey
+        self.controllerHostId = controllerHostId
+        self.roleUpdatedAtMs = roleUpdatedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId
+        case action
+        case targetDisplayKey
+        case controllerHostId
+        case roleUpdatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decodeIfPresent(UInt32.self, forKey: .sessionId) ?? 0
+        self.action = try c.decode(String.self, forKey: .action)
+        self.targetDisplayKey = try c.decodeIfPresent(String.self, forKey: .targetDisplayKey) ?? ""
+        self.controllerHostId = try c.decodeIfPresent(String.self, forKey: .controllerHostId)
+        self.roleUpdatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .roleUpdatedAtMs)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(action, forKey: .action)
+        try c.encode(targetDisplayKey, forKey: .targetDisplayKey)
+        try c.encodeIfPresent(controllerHostId, forKey: .controllerHostId)
+        try c.encodeIfPresent(roleUpdatedAtMs, forKey: .roleUpdatedAtMs)
+    }
 }
 
 // MARK: - 0x32 KvmInputBatch (Compact Big-Endian Binary: 8B Header + N * 12B Records)
@@ -1141,6 +1313,7 @@ enum SoftKvmOverlayMode: Equatable, Sendable {
 struct SoftKvmContext: Equatable, Sendable {
     let isEnabled: Bool
     let isPeerConnected: Bool
+    let role: SoftKvmRole
     let localHostId: String
     let peerHostName: String
     let localTopology: PeerHostTopology?
@@ -1155,6 +1328,7 @@ struct SoftKvmContext: Equatable, Sendable {
     init(
         isEnabled: Bool,
         isPeerConnected: Bool,
+        role: SoftKvmRole = .controller,
         localHostId: String,
         peerHostName: String = "对端设备",
         localTopology: PeerHostTopology?,
@@ -1167,6 +1341,7 @@ struct SoftKvmContext: Equatable, Sendable {
     ) {
         self.isEnabled = isEnabled
         self.isPeerConnected = isPeerConnected
+        self.role = role
         self.localHostId = localHostId
         self.peerHostName = peerHostName
         self.localTopology = localTopology
@@ -1437,6 +1612,16 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> [SoftKvmEffect] {
+        // 严格角色门控：被控端绝不响应本地触发快捷键，不进入 armedLocal / blockedNoPeerDisplay / crossedToPeer
+        guard context.role == .controller else {
+            isTriggerHeldLocally = false
+            if state == .armedLocal || state == .blockedNoPeerDisplay {
+                state = .locked
+                prevCursorPoint = nil
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+        }
         let changed = (isTriggerHeldLocally != held)
         isTriggerHeldLocally = held
 
@@ -1597,7 +1782,7 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> [SoftKvmEffect] {
-        guard context.isEnabled else { return [] }
+        guard context.isEnabled, context.role == .controller else { return [] }
 
         switch state {
         case .armedLocal:
@@ -1711,7 +1896,8 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> [SoftKvmEffect] {
-        guard context.isEnabled else {
+        // 严格角色门控：未开启或本机为主控端时绝不进入 controlledByPeer，直接拒收并回发 emergency_reclaim
+        guard context.isEnabled, context.role == .controlled else {
             lastOutboundSessionEndMs = nowMs
             return [
                 .sendControlSync(KvmControlSyncPayload(
@@ -1780,6 +1966,10 @@ struct SoftKvmStateMachine: Sendable {
         context: SoftKvmContext,
         nowMs: Int64
     ) -> (eventsToInject: [KvmInputEvent], effects: [SoftKvmEffect]) {
+        // 严格角色门控：主控端直接忽略一切入站 0x32 输入批，绝不进入注入流程
+        guard context.role == .controlled else {
+            return ([], [])
+        }
         guard case .controlledByPeer(let currentSession) = state else {
             // 双端状态失步自愈：若本机当前既未处于受控态也未处于主控跨出态（例如此前看门狗超时退回 Locked），
             // 且距上次正常发出 CrossLeave/emergency_reclaim 已超过在途尾包宽限期，立即回发 emergency_reclaim 解锁主控端隐藏的光标。
@@ -1946,7 +2136,7 @@ struct SoftKvmStateMachine: Sendable {
     mutating func tick(nowMs: Int64, context: SoftKvmContext) -> [SoftKvmEffect] {
         switch state {
         case .crossedToPeer(let sessionId):
-            if !context.isPeerConnected || !context.isEnabled {
+            if !context.isPeerConnected || !context.isEnabled || context.role != .controller {
                 return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
             }
             if nowMs - lastKeepaliveSentMs >= SoftKvmWireConstants.keepaliveIntervalMs {
@@ -1957,7 +2147,7 @@ struct SoftKvmStateMachine: Sendable {
             return []
 
         case .controlledByPeer(let sessionId):
-            if !context.isPeerConnected || !context.isEnabled {
+            if !context.isPeerConnected || !context.isEnabled || context.role != .controlled {
                 return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
             }
             if controlledSweepTracker.isWatchdogExpired(nowMs: nowMs) {
@@ -1983,7 +2173,7 @@ struct SoftKvmStateMachine: Sendable {
             return []
 
         case .armedLocal:
-            if !context.isPeerConnected || !context.isEnabled {
+            if !context.isPeerConnected || !context.isEnabled || context.role != .controller {
                 state = .locked
                 isTriggerHeldLocally = false
                 requireTriggerReleaseAfterReturn = false
@@ -2042,6 +2232,7 @@ struct SoftKvmStateMachine: Sendable {
         nowMs: Int64
     ) -> [SoftKvmEffect] {
         guard context.isEnabled,
+              context.role == .controller,
               SoftKvmTopologyGate.evaluate(
                   isPeerConnected: context.isPeerConnected,
                   peerTopology: context.peerTopology,
