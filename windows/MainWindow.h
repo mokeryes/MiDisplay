@@ -89,6 +89,7 @@ private:
         bool isBuiltin{ false };
         bool isPortrait{ false };
         bool isSmartMonitor{ true };
+        TrayProtocol::DisplayBackend backend{ TrayProtocol::DisplayBackend::Smart };
         bool operator==(DisplaySignatureItem const&) const = default;
     };
 
@@ -113,6 +114,7 @@ private:
     void UpdateMonitorSwitcher(bool force = false);
     void UpdateSyncToggleVisual();
     void UpdateSourceTiles();
+    void RebuildDdcSourceTilesIfNeeded(bool force = false);
     void UpdateSlidersFromState();
     void UpdateBacklightReadout();
     void UpdateVolumeReadout();
@@ -192,16 +194,23 @@ private:
     bool m_lastStatusPillDark{ false };
     bool m_statusPillInitialized{ false };
     std::vector<SourceTile> m_sourceTiles;
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_ddcSourceGrid{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_ddcSourceHintText{ nullptr };
+    std::wstring m_lastDdcInputSig;
+    bool m_lastDdcInputDark{ false };
 
     // 5. 背光与音量卡片
     winrt::Microsoft::UI::Xaml::Controls::Border m_slidersCard{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_backlightLabel{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_gammaModeBadge{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_gammaModeBadgeText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_backlightValueText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_backlightUnitText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_sunDimIcon{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_sunBrightIcon{ nullptr };
     LiquidGlass::PrecisionSlider m_backlightSlider;
     winrt::Microsoft::UI::Xaml::Controls::Border m_slidersDivider{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_volumeBlock{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeLabel{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeValueText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_muteButtonBorder{ nullptr };

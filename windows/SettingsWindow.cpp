@@ -1167,7 +1167,7 @@ void SettingsWindow::EnsureValidSelection()
     {
         for (auto const& d : m_physicalDisplays)
         {
-            if (d.IsConfigurableSmartMonitor() && d.stableKey == m_selectedDisplayKey)
+            if (d.IsExternalDisplay() && d.stableKey == m_selectedDisplayKey)
             {
                 return;
             }
@@ -1184,10 +1184,20 @@ void SettingsWindow::EnsureValidSelection()
         }
     }
 
-    // 默认选中第一块可配置的智能外接物理屏
+    // 默认优先选中第一块智能外接物理屏，其次选中第一块普通外接物理屏（DDC/CI 或软件调光）
     for (auto const& d : m_physicalDisplays)
     {
         if (d.IsConfigurableSmartMonitor())
+        {
+            m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
+            m_selectedDisplayKey = d.stableKey;
+            m_selectedOfflineProfileId.clear();
+            return;
+        }
+    }
+    for (auto const& d : m_physicalDisplays)
+    {
+        if (d.IsExternalDisplay())
         {
             m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
             m_selectedDisplayKey = d.stableKey;
@@ -1325,9 +1335,24 @@ SystemDisplay::DisplayInfo const* SettingsWindow::FindSelectedPhysicalDisplay() 
     }
     for (auto const& d : m_physicalDisplays)
     {
-        if (d.IsConfigurableSmartMonitor() && d.stableKey == m_selectedDisplayKey)
+        if (d.IsExternalDisplay() && d.stableKey == m_selectedDisplayKey)
         {
             return &d;
+        }
+    }
+    return nullptr;
+}
+
+TrayProtocol::PhysicalDisplaySlot const* SettingsWindow::FindSnapshotPhysicalSlot(std::wstring const& stableKey) const
+{
+    if (!m_hasSnapshot || stableKey.empty()) return nullptr;
+    int count = std::clamp(m_snapshot.physicalDisplayCount, 0, TrayProtocol::MaxMonitors);
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& slot = m_snapshot.physicalDisplays[i];
+        if (stableKey == slot.stableKey)
+        {
+            return &slot;
         }
     }
     return nullptr;
@@ -1679,6 +1704,16 @@ std::wstring SettingsWindow::BuildSidebarSignature() const
         sig += d.isBuiltin ? L"1" : L"0";
         sig += d.isSmartMonitor ? L"1" : L"0";
         sig += d.isPrimary ? L"1" : L"0";
+        if (!d.isBuiltin && !d.isSmartMonitor)
+        {
+            if (auto const* slot = FindSnapshotPhysicalSlot(d.stableKey))
+            {
+                sig += L"B" + std::to_wstring(static_cast<int>(slot->backend))
+                    + (slot->ddcProbed ? L"P1" : L"P0")
+                    + (slot->ddcVolumeSupported ? L"V1" : L"V0")
+                    + L"A" + std::to_wstring(slot->anchoredLocalInputCode);
+            }
+        }
         auto mapIt = mapping.monitorIdByDisplayKey.find(d.stableKey);
         if (mapIt != mapping.monitorIdByDisplayKey.end())
         {
@@ -1828,9 +1863,9 @@ void SettingsWindow::RebuildSidebar()
 
     for (auto const& d : m_physicalDisplays)
     {
-        if (d.isBuiltin || !d.isSmartMonitor)
+        if (d.isBuiltin)
         {
-            // 内置笔记本屏与普通非智能外接屏（如 XMI27B2）：统一渲染为虚线降权只读行（不可点选、不接收拖放）
+            // 内置笔记本屏：始终渲染为虚线降权只读行（绝不劫持、不可点选、不接收拖放）
             Grid readonlyWrap;
             readonlyWrap.Opacity(0.65);
 
@@ -1909,6 +1944,120 @@ void SettingsWindow::RebuildSidebar()
 
             readonlyWrap.Children().Append(row);
             listPanel.Children().Append(readonlyWrap);
+            continue;
+        }
+
+        if (!d.IsConfigurableSmartMonitor())
+        {
+            // 非智能外接显示器（Tier 2 DDC/CI 或 Tier 3 软件调光）：支持点选配置，但不接收智能屏 ADB IP 拖放
+            bool isSelected = (m_selectionKind == SidebarSelectionKind::PhysicalDisplay
+                && m_selectedDisplayKey == d.stableKey);
+            auto const* snapSlot = FindSnapshotPhysicalSlot(d.stableKey);
+            bool isDdc = snapSlot && (snapSlot->backend == TrayProtocol::DisplayBackend::Ddc);
+
+            Border extRow;
+            extRow.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+            extRow.Padding(Thickness{ 10.0, 10.0, 10.0, 10.0 });
+            extRow.BorderThickness(LiquidGlass::UniformThickness(isSelected ? 1.5 : 1.0));
+            extRow.Background(Ui::Brush(isSelected ? p.Surface : p.Tile));
+            extRow.BorderBrush(Ui::Brush(isSelected ? p.InkCapsuleFill : Ui::Rgba(0, 0, 0, 0)));
+
+            Grid topRow;
+            topRow.ColumnSpacing(10.0);
+            ColumnDefinition ec0; ec0.Width(GridLength{ 0.0, GridUnitType::Auto });
+            ColumnDefinition ec1; ec1.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition ec2; ec2.Width(GridLength{ 0.0, GridUnitType::Auto });
+            topRow.ColumnDefinitions().Append(ec0);
+            topRow.ColumnDefinitions().Append(ec1);
+            topRow.ColumnDefinitions().Append(ec2);
+
+            Border iconWell;
+            iconWell.Width(32.0);
+            iconWell.Height(32.0);
+            iconWell.CornerRadius(LiquidGlass::UniformRadius(Ui::kIconWellRadius));
+            if (isSelected)
+            {
+                iconWell.Background(Ui::Brush(p.InkCapsuleFill));
+                UiPalette inv = p;
+                inv.Ink = p.InkCapsuleText;
+                iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, d.IsPortrait(), true, inv, 22.0));
+            }
+            else
+            {
+                iconWell.Background(Ui::Brush(p.Surface));
+                iconWell.BorderThickness(LiquidGlass::UniformThickness(0.75));
+                iconWell.BorderBrush(Ui::Brush(p.Hairline));
+                iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, d.IsPortrait(), true, p, 22.0));
+            }
+            Grid::SetColumn(iconWell, 0);
+            topRow.Children().Append(iconWell);
+
+            StackPanel nameCol;
+            nameCol.Spacing(2.0);
+            nameCol.VerticalAlignment(VerticalAlignment::Center);
+
+            StackPanel nameAndBadge;
+            nameAndBadge.Orientation(Orientation::Horizontal);
+            nameAndBadge.Spacing(6.0);
+            TextBlock titleTxt;
+            titleTxt.Text(hstring(d.friendlyName.empty() ? d.gdiDeviceName : d.friendlyName));
+            titleTxt.FontSize(13.5);
+            titleTxt.FontWeight(FontWeights::SemiBold());
+            titleTxt.Foreground(Ui::Brush(p.Ink));
+            titleTxt.MaxLines(1);
+            titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            nameAndBadge.Children().Append(titleTxt);
+            if (d.isPrimary)
+            {
+                nameAndBadge.Children().Append(CreateMainDisplayBadge(p));
+            }
+            nameCol.Children().Append(nameAndBadge);
+
+            TextBlock subTxt;
+            subTxt.Text(hstring(d.Subtitle()));
+            subTxt.FontSize(11.0);
+            subTxt.Foreground(Ui::Brush(p.Titanium));
+            subTxt.MaxLines(1);
+            subTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            nameCol.Children().Append(subTxt);
+
+            Grid::SetColumn(nameCol, 1);
+            topRow.Children().Append(nameCol);
+
+            Border modePill;
+            modePill.CornerRadius(LiquidGlass::UniformRadius(9.0));
+            modePill.Padding(Thickness{ 7.0, 2.0, 7.0, 2.0 });
+            modePill.Background(Ui::Brush(isDdc ? p.JadeWash : p.Surface));
+            modePill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+            modePill.BorderBrush(Ui::Brush(isDdc ? Ui::WithAlpha(p.Jade, 0.35) : p.Hairline));
+            modePill.VerticalAlignment(VerticalAlignment::Center);
+
+            TextBlock modeTxt;
+            modeTxt.Text(isDdc ? L"DDC/CI" : L"软件调光");
+            modeTxt.FontSize(10.5);
+            modeTxt.FontWeight(FontWeights::SemiBold());
+            modeTxt.Foreground(Ui::Brush(isDdc ? p.Jade : p.Titanium));
+            modePill.Child(modeTxt);
+            Grid::SetColumn(modePill, 2);
+            topRow.Children().Append(modePill);
+
+            extRow.Child(topRow);
+
+            std::wstring keyCopy = d.stableKey;
+            extRow.Tapped([this, keyCopy](auto const&, TappedRoutedEventArgs const&) {
+                if (m_selectionKind == SidebarSelectionKind::PhysicalDisplay && m_selectedDisplayKey == keyCopy)
+                {
+                    return;
+                }
+                CommitPendingEdits();
+                StopBleDiscovery();
+                m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
+                m_selectedDisplayKey = keyCopy;
+                m_selectedOfflineProfileId.clear();
+                RebuildMonitorsPane();
+            });
+
+            listPanel.Children().Append(extRow);
             continue;
         }
 
@@ -2445,6 +2594,9 @@ void SettingsWindow::RebuildMonitorDetail()
     m_adbIpField = nullptr;
     m_bleDeviceIdField = nullptr;
     m_bleTokenField = nullptr;
+    m_ddcPortCodeField = nullptr;
+    m_ddcPortLabelField = nullptr;
+    m_ddcPortErrorText = nullptr;
     m_statusPillHost = nullptr;
     m_bleScanStatusText = nullptr;
     m_bleScanListPanel = nullptr;
@@ -2511,6 +2663,12 @@ void SettingsWindow::RebuildMonitorDetail()
     }
 
     auto const* physDisp = FindSelectedPhysicalDisplay();
+    if (physDisp && !physDisp->IsConfigurableSmartMonitor())
+    {
+        RebuildExternalMonitorDetail(*physDisp);
+        m_rebuildingUi = false;
+        return;
+    }
     auto const* profilePtr = FindSelectedProfile();
     std::wstring rtKey = CurrentSelectionRuntimeKey();
     ScreenRuntimeState rt = m_runtimeByKey[rtKey];
@@ -3201,9 +3359,457 @@ void SettingsWindow::RebuildMonitorDetail()
     m_rebuildingUi = false;
 }
 
+void SettingsWindow::RebuildExternalMonitorDetail(SystemDisplay::DisplayInfo const& disp)
+{
+    auto const& p = m_palette;
+    std::wstring const keyCopy = disp.stableKey;
+    std::wstring const edidHwId = disp.EdidHardwareId();
+    auto pref = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+    auto const* snapSlot = FindSnapshotPhysicalSlot(keyCopy);
+
+    bool const ddcHwSupported = snapSlot ? snapSlot->ddcHardwareSupported : false;
+    bool const ddcVolSupported = snapSlot ? snapSlot->ddcVolumeSupported : false;
+    bool const isDdcActive = snapSlot
+        ? (snapSlot->backend == TrayProtocol::DisplayBackend::Ddc)
+        : (!pref.forceSoftwareGamma && ddcHwSupported);
+    uint8_t const anchoredCode = (snapSlot && snapSlot->anchoredLocalInputCode != 0)
+        ? snapSlot->anchoredLocalInputCode
+        : pref.anchoredLocalInputCode.value_or(0);
+
+    // ========================================================================
+    // 卡片 1：外接显示器信息 + 后端探测与控制模式（DDC/CI 硬件控制 / 软件调光模式）
+    // ========================================================================
+    {
+        StackPanel card;
+        card.Spacing(14.0);
+
+        Grid topRow;
+        topRow.ColumnSpacing(10.0);
+        ColumnDefinition c0; c0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition c1; c1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition c2; c2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition c3; c3.Width(GridLength{ 0.0, GridUnitType::Auto });
+        topRow.ColumnDefinitions().Append(c0);
+        topRow.ColumnDefinitions().Append(c1);
+        topRow.ColumnDefinitions().Append(c2);
+        topRow.ColumnDefinitions().Append(c3);
+
+        auto iconWell = LiquidGlass::CreateAirIconWell(L"\uE7F4", p);
+        Grid::SetColumn(iconWell, 0);
+        topRow.Children().Append(iconWell);
+
+        StackPanel titleCol;
+        titleCol.Spacing(2.0);
+        titleCol.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock titleTxt;
+        titleTxt.Text(hstring(disp.friendlyName.empty() ? disp.gdiDeviceName : disp.friendlyName));
+        titleTxt.FontSize(15.0);
+        titleTxt.FontWeight(FontWeights::SemiBold());
+        titleTxt.Foreground(Ui::Brush(p.Ink));
+        titleTxt.MaxLines(1);
+        titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        titleCol.Children().Append(titleTxt);
+
+        std::wstring metaLine = disp.Subtitle();
+        if (!edidHwId.empty())
+        {
+            metaLine = metaLine.empty() ? (L"EDID " + edidHwId) : (metaLine + L" · EDID " + edidHwId);
+        }
+        TextBlock subTxt;
+        subTxt.Text(hstring(metaLine));
+        subTxt.FontSize(11.5);
+        subTxt.Foreground(Ui::Brush(p.Titanium));
+        titleCol.Children().Append(subTxt);
+
+        Grid::SetColumn(titleCol, 1);
+        topRow.Children().Append(titleCol);
+
+        std::wstring badgeText = isDdcActive ? L"DDC/CI 硬件控制" : L"软件调光模式";
+        m_lastStatusBadgeText = badgeText;
+        m_lastStatusBadgeOnline = isDdcActive;
+        m_lastStatusBadgeError = false;
+        m_statusBadgeInitialized = true;
+
+        m_statusPillHost = Grid();
+        m_statusPillHost.VerticalAlignment(VerticalAlignment::Center);
+        m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(badgeText, isDdcActive, p, false));
+        Grid::SetColumn(m_statusPillHost, 2);
+        topRow.Children().Append(m_statusPillHost);
+
+        auto identifyBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"识别",
+            p,
+            [this] { IdentifySelectedDisplay(); },
+            false,
+            28.0);
+        identifyBtn.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+        Grid::SetColumn(identifyBtn, 3);
+        topRow.Children().Append(identifyBtn);
+
+        card.Children().Append(topRow);
+        card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+        // 操作行：重新探测 DDC/CI
+        Grid probeRow;
+        probeRow.ColumnSpacing(12.0);
+        ColumnDefinition pc0; pc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition pc1; pc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        probeRow.ColumnDefinitions().Append(pc0);
+        probeRow.ColumnDefinitions().Append(pc1);
+
+        StackPanel probeTextCol;
+        probeTextCol.Spacing(2.0);
+        TextBlock probeTitle;
+        probeTitle.Text(L"控制通道探测");
+        probeTitle.FontSize(13.5);
+        probeTitle.FontWeight(FontWeights::SemiBold());
+        probeTitle.Foreground(Ui::Brush(p.Ink));
+        probeTextCol.Children().Append(probeTitle);
+
+        TextBlock probeDesc;
+        std::wstring probeSummary = isDdcActive
+            ? (ddcVolSupported ? L"已通过 DXVA2 硬件总线连接（支持亮度、音量与单向切源）。"
+                               : L"已通过 DXVA2 硬件总线连接（支持亮度与单向切源，未检测到内置扬声器）。")
+            : (pref.forceSoftwareGamma
+                ? L"当前已手动强制使用软件 Gamma 调光模式。"
+                : L"未检测到 DDC/CI 亮度支持，已自动降级为软件 Gamma 调光模式。");
+        probeDesc.Text(hstring(probeSummary));
+        probeDesc.FontSize(12.0);
+        probeDesc.Foreground(Ui::Brush(p.Titanium));
+        probeDesc.TextWrapping(TextWrapping::Wrap);
+        probeTextCol.Children().Append(probeDesc);
+        Grid::SetColumn(probeTextCol, 0);
+        probeRow.Children().Append(probeTextCol);
+
+        auto reprobeBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"重新探测",
+            p,
+            [this] {
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReprobeDdc, -1);
+            },
+            false,
+            30.0);
+        reprobeBtn.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(reprobeBtn, 1);
+        probeRow.Children().Append(reprobeBtn);
+        card.Children().Append(probeRow);
+
+        card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+        // 开关 1：强制软件调光模式
+        Grid gammaRow;
+        gammaRow.ColumnSpacing(12.0);
+        ColumnDefinition gc0; gc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition gc1; gc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        gammaRow.ColumnDefinitions().Append(gc0);
+        gammaRow.ColumnDefinitions().Append(gc1);
+
+        StackPanel gammaTextCol;
+        gammaTextCol.Spacing(2.0);
+        TextBlock gammaTitle;
+        gammaTitle.Text(L"强制软件调光模式");
+        gammaTitle.FontSize(13.5);
+        gammaTitle.FontWeight(FontWeights::SemiBold());
+        gammaTitle.Foreground(Ui::Brush(p.Ink));
+        gammaTextCol.Children().Append(gammaTitle);
+
+        TextBlock gammaDesc;
+        gammaDesc.Text(L"跳过 DDC/CI 硬件亮度，改用系统 Gamma 曲线调节 0–100% 亮度（退出时自动无损还原）。");
+        gammaDesc.FontSize(12.0);
+        gammaDesc.Foreground(Ui::Brush(p.Titanium));
+        gammaDesc.TextWrapping(TextWrapping::Wrap);
+        gammaTextCol.Children().Append(gammaDesc);
+        Grid::SetColumn(gammaTextCol, 0);
+        gammaRow.Children().Append(gammaTextCol);
+
+        m_extForceGammaToggle = LiquidGlass::InkToggle(p, pref.forceSoftwareGamma, false);
+        m_extForceGammaToggle.SetAccessibleName(L"强制软件调光模式");
+        m_extForceGammaToggle.OnToggled([this, keyCopy, edidHwId](bool on) {
+            auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+            updated.forceSoftwareGamma = on;
+            Config::UpsertExternalDisplayPref(updated);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+            RebuildMonitorsPane();
+        });
+        Grid::SetColumn(m_extForceGammaToggle.Root(), 1);
+        gammaRow.Children().Append(m_extForceGammaToggle.Root());
+        card.Children().Append(gammaRow);
+
+        card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+        // 开关 2：接管键盘音量键
+        Grid volRow;
+        volRow.ColumnSpacing(12.0);
+        ColumnDefinition vc0; vc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition vc1; vc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        volRow.ColumnDefinitions().Append(vc0);
+        volRow.ColumnDefinitions().Append(vc1);
+
+        StackPanel volTextCol;
+        volTextCol.Spacing(2.0);
+        TextBlock volTitle;
+        volTitle.Text(L"接管键盘音量键");
+        volTitle.FontSize(13.5);
+        volTitle.FontWeight(FontWeights::SemiBold());
+        volTitle.Foreground(Ui::Brush(p.Ink));
+        volTextCol.Children().Append(volTitle);
+
+        TextBlock volDesc;
+        volDesc.Text(ddcVolSupported
+            ? L"光标停在此屏幕时，键盘音量键将通过 DDC/CI（VCP 0x62/0x8D）控制显示器扬声器。"
+            : L"开启后若显示器支持 DDC/CI 音频控制，光标停在此屏幕时接管音量键；否则放行给系统。");
+        volDesc.FontSize(12.0);
+        volDesc.Foreground(Ui::Brush(p.Titanium));
+        volDesc.TextWrapping(TextWrapping::Wrap);
+        volTextCol.Children().Append(volDesc);
+        Grid::SetColumn(volTextCol, 0);
+        volRow.Children().Append(volTextCol);
+
+        m_extCaptureVolumeToggle = LiquidGlass::InkToggle(p, pref.captureVolumeKeys, false);
+        m_extCaptureVolumeToggle.SetAccessibleName(L"接管键盘音量键");
+        m_extCaptureVolumeToggle.OnToggled([this, keyCopy, edidHwId](bool on) {
+            auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+            updated.captureVolumeKeys = on;
+            Config::UpsertExternalDisplayPref(updated);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+        });
+        Grid::SetColumn(m_extCaptureVolumeToggle.Root(), 1);
+        volRow.Children().Append(m_extCaptureVolumeToggle.Root());
+        card.Children().Append(volRow);
+
+        m_detailStack.Children().Append(LiquidGlass::CreateAirCard(card, p, Ui::kCardRadius, Ui::kHeroCardPadding));
+    }
+
+    // ========================================================================
+    // 卡片 2：自定义 VCP 0x60 输入源端口编辑器（覆写名称 / 追加非标厂商码）
+    // ========================================================================
+    {
+        StackPanel portCard;
+        portCard.Spacing(12.0);
+
+        Grid headRow;
+        headRow.ColumnSpacing(10.0);
+        ColumnDefinition hc0; hc0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition hc1; hc1.Width(GridLength{ 1.0, GridUnitType::Star });
+        headRow.ColumnDefinitions().Append(hc0);
+        headRow.ColumnDefinitions().Append(hc1);
+
+        auto portIcon = LiquidGlass::CreateAirIconWell(L"\uE839", p);
+        Grid::SetColumn(portIcon, 0);
+        headRow.Children().Append(portIcon);
+
+        StackPanel headTextCol;
+        headTextCol.Spacing(2.0);
+        headTextCol.VerticalAlignment(VerticalAlignment::Center);
+        TextBlock portTitle;
+        portTitle.Text(L"自定义输入源端口（VCP 0x60）");
+        portTitle.FontSize(15.0);
+        portTitle.FontWeight(FontWeights::SemiBold());
+        portTitle.Foreground(Ui::Brush(p.Ink));
+        headTextCol.Children().Append(portTitle);
+
+        std::wstring anchorLine = L"未配对 Peer Link 时为单向切出；可自定义厂商非标端口码或覆盖端口名称。";
+        if (anchoredCode != 0)
+        {
+            anchorLine = L"本机当前锚定端口："
+                + DdcProtocol::StandardMccsInputLabel(anchoredCode, edidHwId)
+                + L" (" + DdcProtocol::Detail::FormatHexByteWide(anchoredCode) + L") · "
+                + anchorLine;
+        }
+        TextBlock portSub;
+        portSub.Text(hstring(anchorLine));
+        portSub.FontSize(11.5);
+        portSub.Foreground(Ui::Brush(p.Titanium));
+        portSub.TextWrapping(TextWrapping::Wrap);
+        headTextCol.Children().Append(portSub);
+
+        Grid::SetColumn(headTextCol, 1);
+        headRow.Children().Append(headTextCol);
+        portCard.Children().Append(headRow);
+
+        // 已配置的自定义端口列表
+        if (!pref.customInputPorts.empty())
+        {
+            StackPanel listBox;
+            listBox.Spacing(6.0);
+            for (auto const& cp : pref.customInputPorts)
+            {
+                Grid itemRow;
+                itemRow.ColumnSpacing(10.0);
+                ColumnDefinition ic0; ic0.Width(GridLength{ 0.0, GridUnitType::Auto });
+                ColumnDefinition ic1; ic1.Width(GridLength{ 1.0, GridUnitType::Star });
+                ColumnDefinition ic2; ic2.Width(GridLength{ 0.0, GridUnitType::Auto });
+                itemRow.ColumnDefinitions().Append(ic0);
+                itemRow.ColumnDefinitions().Append(ic1);
+                itemRow.ColumnDefinitions().Append(ic2);
+
+                Border codePill;
+                codePill.CornerRadius(LiquidGlass::UniformRadius(8.0));
+                codePill.Padding(Thickness{ 8.0, 3.0, 8.0, 3.0 });
+                codePill.Background(Ui::Brush(p.Surface));
+                codePill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+                codePill.BorderBrush(Ui::Brush(p.Hairline));
+                codePill.VerticalAlignment(VerticalAlignment::Center);
+                TextBlock codeTxt;
+                codeTxt.Text(hstring(DdcProtocol::Detail::FormatHexByteWide(cp.code)));
+                codeTxt.FontSize(12.0);
+                codeTxt.FontWeight(FontWeights::SemiBold());
+                codeTxt.Foreground(Ui::Brush(p.Ink));
+                LiquidGlass::SetTabularDigits(codeTxt);
+                codePill.Child(codeTxt);
+                Grid::SetColumn(codePill, 0);
+                itemRow.Children().Append(codePill);
+
+                TextBlock labelTxt;
+                labelTxt.Text(hstring(Util::Utf8ToWide(cp.labelUtf8)));
+                labelTxt.FontSize(13.0);
+                labelTxt.FontWeight(FontWeights::Medium());
+                labelTxt.Foreground(Ui::Brush(p.Ink));
+                labelTxt.VerticalAlignment(VerticalAlignment::Center);
+                Grid::SetColumn(labelTxt, 1);
+                itemRow.Children().Append(labelTxt);
+
+                uint8_t removeCode = cp.code;
+                auto removeBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"移除",
+                    p,
+                    [this, keyCopy, edidHwId, removeCode] {
+                        auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+                        auto& vec = updated.customInputPorts;
+                        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                            [removeCode](DdcProtocol::CustomInputPort const& item) {
+                                return item.code == removeCode;
+                            }), vec.end());
+                        Config::UpsertExternalDisplayPref(updated);
+                        if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+                        RebuildMonitorDetail();
+                    },
+                    false,
+                    26.0);
+                removeBtn.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+                Grid::SetColumn(removeBtn, 2);
+                itemRow.Children().Append(removeBtn);
+
+                listBox.Children().Append(LiquidGlass::CreateAirInnerTile(itemRow, p, Ui::kInnerTileRadius, 8.0, false, false));
+            }
+            portCard.Children().Append(listBox);
+        }
+
+        // 新增自定义端口行
+        Grid addRow;
+        addRow.ColumnSpacing(8.0);
+        ColumnDefinition ac0; ac0.Width(GridLength{ 96.0, GridUnitType::Pixel });
+        ColumnDefinition ac1; ac1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition ac2; ac2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        addRow.ColumnDefinitions().Append(ac0);
+        addRow.ColumnDefinitions().Append(ac1);
+        addRow.ColumnDefinitions().Append(ac2);
+
+        m_ddcPortCodeField = TextBox();
+        m_ddcPortCodeField.PlaceholderText(L"0x1B");
+        m_ddcPortCodeField.MaxLength(6);
+        m_ddcPortCodeField.IsSpellCheckEnabled(false);
+        StyleAirTextBox(m_ddcPortCodeField, p, true);
+        Grid::SetColumn(m_ddcPortCodeField, 0);
+        addRow.Children().Append(m_ddcPortCodeField);
+
+        m_ddcPortLabelField = TextBox();
+        m_ddcPortLabelField.PlaceholderText(L"端口名称（如 MacBook / USB-C）");
+        m_ddcPortLabelField.MaxLength(20);
+        m_ddcPortLabelField.IsSpellCheckEnabled(false);
+        StyleAirTextBox(m_ddcPortLabelField, p, false);
+        Grid::SetColumn(m_ddcPortLabelField, 1);
+        addRow.Children().Append(m_ddcPortLabelField);
+
+        auto addBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"添加端口",
+            p,
+            [this, keyCopy, edidHwId] {
+                if (!m_ddcPortCodeField || !m_ddcPortLabelField) return;
+                std::string rawCode = Util::WideToUtf8(std::wstring(m_ddcPortCodeField.Text()));
+                auto parsed = DdcProtocol::ParseInputCodeString(rawCode);
+                if (!parsed)
+                {
+                    if (m_ddcPortErrorText)
+                    {
+                        m_ddcPortErrorText.Text(L"请输入有效的十六进制 VCP 0x60 端口码（0x01–0xFE，如 0x1B）。");
+                        m_ddcPortErrorText.Visibility(Visibility::Visible);
+                    }
+                    return;
+                }
+                std::wstring trimmedLabel = Util::Trim(std::wstring(m_ddcPortLabelField.Text()));
+                if (trimmedLabel.empty())
+                {
+                    trimmedLabel = DdcProtocol::StandardMccsInputLabel(*parsed, edidHwId);
+                }
+                auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+                bool replaced = false;
+                for (auto& existing : updated.customInputPorts)
+                {
+                    if (existing.code == *parsed)
+                    {
+                        existing.labelUtf8 = Util::WideToUtf8(trimmedLabel);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced)
+                {
+                    updated.customInputPorts.push_back(DdcProtocol::CustomInputPort{
+                        *parsed,
+                        Util::WideToUtf8(trimmedLabel),
+                    });
+                }
+                Config::UpsertExternalDisplayPref(updated);
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+                RebuildMonitorDetail();
+            },
+            true,
+            34.0);
+        addBtn.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(addBtn, 2);
+        addRow.Children().Append(addBtn);
+        portCard.Children().Append(addRow);
+
+        m_ddcPortErrorText = TextBlock();
+        m_ddcPortErrorText.FontSize(11.5);
+        m_ddcPortErrorText.Foreground(Ui::Brush(p.Ember));
+        m_ddcPortErrorText.Visibility(Visibility::Collapsed);
+        portCard.Children().Append(m_ddcPortErrorText);
+
+        m_detailStack.Children().Append(LiquidGlass::CreateAirCard(portCard, p, Ui::kCardRadius, Ui::kHeroCardPadding));
+    }
+}
+
 void SettingsWindow::RefreshLiveIndicatorsFromSnapshot()
 {
     if (!m_statusPillHost) return;
+    if (auto const* physDisp = FindSelectedPhysicalDisplay(); physDisp && !physDisp->IsConfigurableSmartMonitor())
+    {
+        auto const* snapSlot = FindSnapshotPhysicalSlot(physDisp->stableKey);
+        bool isDdc = snapSlot && (snapSlot->backend == TrayProtocol::DisplayBackend::Ddc);
+        std::wstring text = isDdc ? L"DDC/CI 硬件控制" : L"软件调光模式";
+        if (!m_statusBadgeInitialized || text != m_lastStatusBadgeText || isDdc != m_lastStatusBadgeOnline)
+        {
+            m_lastStatusBadgeText = text;
+            m_lastStatusBadgeOnline = isDdc;
+            m_lastStatusBadgeError = false;
+            m_statusBadgeInitialized = true;
+            m_statusPillHost.Children().Clear();
+            m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(text, isDdc, m_palette, false));
+        }
+        if (m_draggingPayload.empty())
+        {
+            std::wstring sig = BuildSidebarSignature();
+            if (sig != m_lastSidebarSig)
+            {
+                RebuildSidebar();
+            }
+        }
+        return;
+    }
+
     auto const* profilePtr = FindSelectedProfile();
     std::wstring rtKey = CurrentSelectionRuntimeKey();
     ScreenRuntimeState const& rt = m_runtimeByKey[rtKey];

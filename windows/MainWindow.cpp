@@ -740,6 +740,21 @@ UIElement MainWindow::BuildSourceCard()
     }
 
     body.Children().Append(m_sourceGrid);
+
+    // DDC/CI 单向切源瓷片网格（非智能外接屏 VCP 0x60 候选端口 + 用户自定义端口）
+    m_ddcSourceGrid = Grid();
+    m_ddcSourceGrid.ColumnSpacing(8.0);
+    m_ddcSourceGrid.RowSpacing(8.0);
+    m_ddcSourceGrid.Visibility(Visibility::Collapsed);
+    body.Children().Append(m_ddcSourceGrid);
+
+    m_ddcSourceHintText = TextBlock();
+    m_ddcSourceHintText.Text(L"单向切出 · 未配对 Peer Link 时切走后需在对端设备切回");
+    m_ddcSourceHintText.FontSize(11.0);
+    m_ddcSourceHintText.TextWrapping(TextWrapping::Wrap);
+    m_ddcSourceHintText.Visibility(Visibility::Collapsed);
+    body.Children().Append(m_ddcSourceHintText);
+
     m_sourceCard = LiquidGlass::CreateAirCard(body, m_palette, Ui::kCardRadius, Ui::kCardPadding);
     return m_sourceCard;
 }
@@ -757,14 +772,35 @@ UIElement MainWindow::BuildSlidersCard()
     AddColumn(backlightHead, GridUnitType::Star, 1.0);
     AddColumn(backlightHead, GridUnitType::Auto, 0.0);
 
+    StackPanel backlightLeftHead;
+    backlightLeftHead.Orientation(Orientation::Horizontal);
+    backlightLeftHead.Spacing(6.0);
+    backlightLeftHead.VerticalAlignment(VerticalAlignment::Bottom);
+    backlightLeftHead.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
+
     m_backlightLabel = TextBlock();
     m_backlightLabel.Text(L"背光");
     m_backlightLabel.FontSize(13.0);
     m_backlightLabel.FontWeight(FontWeights::Medium());
-    m_backlightLabel.VerticalAlignment(VerticalAlignment::Bottom);
-    m_backlightLabel.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
-    Grid::SetColumn(m_backlightLabel, 0);
-    backlightHead.Children().Append(m_backlightLabel);
+    m_backlightLabel.VerticalAlignment(VerticalAlignment::Center);
+    backlightLeftHead.Children().Append(m_backlightLabel);
+
+    m_gammaModeBadge = Border();
+    m_gammaModeBadge.CornerRadius(LiquidGlass::UniformRadius(9.0));
+    m_gammaModeBadge.Padding(Thickness{ 7.0, 2.0, 7.0, 2.0 });
+    m_gammaModeBadge.BorderThickness(LiquidGlass::UniformThickness(1.0));
+    m_gammaModeBadge.VerticalAlignment(VerticalAlignment::Center);
+    m_gammaModeBadge.Visibility(Visibility::Collapsed);
+
+    m_gammaModeBadgeText = TextBlock();
+    m_gammaModeBadgeText.Text(L"软件调光模式");
+    m_gammaModeBadgeText.FontSize(10.5);
+    m_gammaModeBadgeText.FontWeight(FontWeights::Medium());
+    m_gammaModeBadge.Child(m_gammaModeBadgeText);
+    backlightLeftHead.Children().Append(m_gammaModeBadge);
+
+    Grid::SetColumn(backlightLeftHead, 0);
+    backlightHead.Children().Append(backlightLeftHead);
 
     StackPanel backlightNumRow;
     backlightNumRow.Orientation(Orientation::Horizontal);
@@ -814,7 +850,8 @@ UIElement MainWindow::BuildSlidersCard()
         UpdateBacklightReadout();
         if (m_backlightDragging)
         {
-            int target = std::clamp(static_cast<int>(std::lround(value)), 1, 100);
+            int minVal = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? 1 : 0;
+            int target = std::clamp(static_cast<int>(std::lround(value)), minVal, 100);
             ULONGLONG now = GetTickCount64();
             if (target != m_lastBacklightSentValue && (now - m_lastBacklightSendTick) >= 80ULL)
             {
@@ -834,7 +871,8 @@ UIElement MainWindow::BuildSlidersCard()
         }
         else
         {
-            int target = std::clamp(static_cast<int>(std::lround(m_backlightSlider.Value())), 1, 100);
+            int minVal = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? 1 : 0;
+            int target = std::clamp(static_cast<int>(std::lround(m_backlightSlider.Value())), minVal, 100);
             m_lastBacklightSendTick = GetTickCount64();
             m_lastBacklightSentValue = target;
             m_send(TrayProtocol::Command::SetBacklight, target);
@@ -862,8 +900,8 @@ UIElement MainWindow::BuildSlidersCard()
     body.Children().Append(m_slidersDivider);
 
     // —— 音量区块 ——
-    StackPanel volumeBlock;
-    volumeBlock.Spacing(8.0);
+    m_volumeBlock = StackPanel();
+    m_volumeBlock.Spacing(8.0);
 
     Grid volumeHead;
     AddColumn(volumeHead, GridUnitType::Star, 1.0);
@@ -887,7 +925,7 @@ UIElement MainWindow::BuildSlidersCard()
     LiquidGlass::SetTabularDigits(m_volumeValueText);
     Grid::SetColumn(m_volumeValueText, 1);
     volumeHead.Children().Append(m_volumeValueText);
-    volumeBlock.Children().Append(volumeHead);
+    m_volumeBlock.Children().Append(volumeHead);
 
     Grid volumeSliderRow;
     volumeSliderRow.ColumnSpacing(8.0);
@@ -978,8 +1016,8 @@ UIElement MainWindow::BuildSlidersCard()
     Grid::SetColumn(m_volumeMaxIcon, 2);
     volumeSliderRow.Children().Append(m_volumeMaxIcon);
 
-    volumeBlock.Children().Append(volumeSliderRow);
-    body.Children().Append(volumeBlock);
+    m_volumeBlock.Children().Append(volumeSliderRow);
+    body.Children().Append(m_volumeBlock);
 
     m_slidersCard = LiquidGlass::CreateAirCard(body, m_palette, Ui::kCardRadius, Ui::kCardPadding);
     return m_slidersCard;
@@ -1427,6 +1465,14 @@ void MainWindow::ApplyPalette()
     RebuildDisplayListIfNeeded(true);
 
     // 极简底栏
+    if (m_ddcSourceHintText) m_ddcSourceHintText.Foreground(Ui::Brush(m_palette.Titanium));
+    if (m_gammaModeBadge)
+    {
+        m_gammaModeBadge.Background(Ui::Brush(m_palette.Tile));
+        m_gammaModeBadge.BorderBrush(Ui::Brush(m_palette.Hairline));
+    }
+    if (m_gammaModeBadgeText) m_gammaModeBadgeText.Foreground(Ui::Brush(m_palette.Titanium));
+    RebuildDdcSourceTilesIfNeeded(true);
     if (m_footerBrandText) m_footerBrandText.Foreground(Ui::Brush(m_palette.Titanium2));
     UpdateExitButtonVisual();
 }
@@ -1434,6 +1480,9 @@ void MainWindow::ApplyPalette()
 void MainWindow::ApplyState()
 {
     bool configured = m_state.configured;
+    bool const isSmart = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart);
+    bool const isDdc = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Ddc);
+    bool const isGamma = (m_state.selectedBackend == TrayProtocol::DisplayBackend::SoftwareGamma);
 
     UpdateHeader();
     UpdateMonitorSwitcher(false);
@@ -1444,11 +1493,28 @@ void MainWindow::ApplyState()
     }
     if (m_sourceCard)
     {
-        m_sourceCard.Visibility(configured ? Visibility::Visible : Visibility::Collapsed);
+        bool showSourceCard = configured && (isSmart || (isDdc && m_state.selectedSupportsInput));
+        m_sourceCard.Visibility(showSourceCard ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_slidersCard)
     {
         m_slidersCard.Visibility(configured ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_backlightLabel)
+    {
+        m_backlightLabel.Text(isSmart ? L"背光" : L"亮度");
+    }
+    if (m_gammaModeBadge)
+    {
+        m_gammaModeBadge.Visibility(isGamma ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_slidersDivider)
+    {
+        m_slidersDivider.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_volumeBlock)
+    {
+        m_volumeBlock.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
     }
 
     RebuildBleBannerIfNeeded(false);
@@ -1457,9 +1523,14 @@ void MainWindow::ApplyState()
     {
         if (m_currentSourceText)
         {
-            if (m_state.online && m_state.source >= 0)
+            if (isSmart && m_state.online && m_state.source >= 0)
             {
                 m_currentSourceText.Text(hstring(SourceName(m_state.source)));
+                m_currentSourceText.Visibility(Visibility::Visible);
+            }
+            else if (isDdc)
+            {
+                m_currentSourceText.Text(L"单向切换");
                 m_currentSourceText.Visibility(Visibility::Visible);
             }
             else
@@ -1469,11 +1540,30 @@ void MainWindow::ApplyState()
         }
         if (m_syncToggleBorder)
         {
-            m_syncToggleBorder.Visibility(m_state.monitorCount >= 2 ? Visibility::Visible : Visibility::Collapsed);
+            m_syncToggleBorder.Visibility((isSmart && m_state.monitorCount >= 2) ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_sourceGrid)
+        {
+            m_sourceGrid.Visibility(isSmart ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_ddcSourceGrid)
+        {
+            m_ddcSourceGrid.Visibility((isDdc && m_state.selectedSupportsInput) ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_ddcSourceHintText)
+        {
+            m_ddcSourceHintText.Visibility((isDdc && m_state.selectedSupportsInput) ? Visibility::Visible : Visibility::Collapsed);
         }
         UpdateSyncToggleVisual();
         UpdateStatusPillIfNeeded(false);
-        UpdateSourceTiles();
+        if (isSmart)
+        {
+            UpdateSourceTiles();
+        }
+        else if (isDdc)
+        {
+            RebuildDdcSourceTilesIfNeeded(false);
+        }
         UpdateSlidersFromState();
         UpdateBacklightReadout();
         UpdateVolumeReadout();
@@ -1538,6 +1628,14 @@ std::wstring MainWindow::FormatShortChannelBadge() const
     if (!m_state.online || m_state.activeChannel == TrayProtocol::TransportChannel::None)
     {
         return L"离线";
+    }
+    if (m_state.activeChannel == TrayProtocol::TransportChannel::Ddc)
+    {
+        return L"DDC/CI";
+    }
+    if (m_state.activeChannel == TrayProtocol::TransportChannel::SoftwareGamma)
+    {
+        return L"软件调光";
     }
     std::wstring name = (m_state.activeChannel == TrayProtocol::TransportChannel::Bluetooth)
         ? L"蓝牙"
@@ -2001,18 +2099,121 @@ void MainWindow::UpdateSourceTiles()
     }
 }
 
+void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
+{
+    if (!m_ddcSourceGrid) return;
+    int count = std::clamp(m_state.ddcInputCount, 0, TrayProtocol::MaxDdcInputs);
+    std::wstring sig = std::to_wstring(count) + L"|" + (m_state.online ? L"1" : L"0");
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& item = m_state.ddcInputs[i];
+        sig += L"|" + std::to_wstring(item.code) + L":" + std::wstring(item.label)
+            + (item.isLocalAnchored ? L"*A" : L"")
+            + (item.isCustom ? L"*C" : L"");
+    }
+
+    if (!force && m_lastDdcInputDark == m_dark && sig == m_lastDdcInputSig)
+    {
+        return;
+    }
+    m_lastDdcInputSig = sig;
+    m_lastDdcInputDark = m_dark;
+
+    m_ddcSourceGrid.Children().Clear();
+    m_ddcSourceGrid.ColumnDefinitions().Clear();
+    m_ddcSourceGrid.RowDefinitions().Clear();
+
+    if (count == 0) return;
+
+    int cols = (count == 1) ? 1 : (count == 3 ? 3 : 2);
+    int rows = (count + cols - 1) / cols;
+    for (int c = 0; c < cols; ++c) AddColumn(m_ddcSourceGrid, GridUnitType::Star, 1.0);
+    for (int r = 0; r < rows; ++r) AddRow(m_ddcSourceGrid, GridUnitType::Auto, 0.0);
+
+    bool enabled = m_state.online;
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& item = m_state.ddcInputs[i];
+        uint8_t portCode = item.code;
+        std::wstring labelStr = item.label[0] != L'\0' ? std::wstring(item.label) : L"输入";
+
+        Border tile;
+        tile.Height(40.0);
+        tile.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+        tile.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+        tile.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        tile.Background(Ui::Brush(m_palette.Tile));
+        tile.BorderBrush(Ui::Brush(m_palette.Hairline));
+        tile.HorizontalAlignment(HorizontalAlignment::Stretch);
+        tile.Opacity(enabled ? 1.0 : 0.6);
+
+        Grid row;
+        row.ColumnSpacing(4.0);
+        row.VerticalAlignment(VerticalAlignment::Center);
+        row.IsHitTestVisible(false);
+        AddColumn(row, GridUnitType::Star, 1.0);
+        AddColumn(row, GridUnitType::Auto, 0.0);
+
+        TextBlock txt;
+        txt.Text(hstring(labelStr));
+        txt.FontSize(13.0);
+        txt.FontWeight(FontWeights::SemiBold());
+        txt.Foreground(Ui::Brush(enabled ? m_palette.Ink : m_palette.Titanium2));
+        txt.MaxLines(1);
+        txt.TextTrimming(TextTrimming::CharacterEllipsis);
+        txt.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(txt, 0);
+        row.Children().Append(txt);
+
+        if (item.isLocalAnchored)
+        {
+            TextBlock anchorTag;
+            anchorTag.Text(L"本机");
+            anchorTag.FontSize(10.5);
+            anchorTag.FontWeight(FontWeights::Medium());
+            anchorTag.Foreground(Ui::Brush(m_palette.Jade));
+            anchorTag.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(anchorTag, 1);
+            row.Children().Append(anchorTag);
+        }
+
+        tile.Child(row);
+        Automation::AutomationProperties::SetName(tile, hstring(L"DDC 切源 " + labelStr));
+        ToolTipService::SetToolTip(tile, box_value(L"发送单向 VCP 0x60 切换至 " + labelStr));
+
+        auto tileCopy = tile;
+        BindInteractiveBorder(
+            tile,
+            m_alive,
+            [enabled] { return enabled; },
+            [this, tileCopy, enabled](bool hovered, bool pressed) {
+                tileCopy.Background(Ui::Brush((hovered && enabled) ? m_palette.TileHover : m_palette.Tile));
+                tileCopy.Opacity(enabled ? (pressed ? 0.82 : 1.0) : 0.6);
+            },
+            [this, portCode] {
+                m_send(TrayProtocol::Command::SwitchDdcInput, static_cast<int>(portCode));
+            });
+
+        Grid::SetRow(tile, i / cols);
+        Grid::SetColumn(tile, i % cols);
+        m_ddcSourceGrid.Children().Append(tile);
+    }
+}
+
 void MainWindow::UpdateSlidersFromState()
 {
+    int minBacklight = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? 1 : 0;
+    m_backlightSlider.SetRange(static_cast<double>(minBacklight), 100.0);
     m_backlightSlider.SetEnabled(m_state.online);
     if (!m_backlightDragging)
     {
-        int clamped = std::clamp(m_state.backlight, 1, 100);
+        int clamped = std::clamp(m_state.backlight, minBacklight, 100);
         m_backlightSlider.SetValue(static_cast<double>(clamped));
     }
 
     int maxVol = std::max(1, m_state.maximum);
     m_volumeSlider.SetRange(0.0, static_cast<double>(maxVol));
-    m_volumeSlider.SetEnabled(m_state.online);
+    m_volumeSlider.SetEnabled(m_state.online && m_state.selectedSupportsVolume);
     if (!m_volumeDragging)
     {
         int clamped = std::clamp(m_state.volume, 0, maxVol);
@@ -2122,7 +2323,9 @@ void MainWindow::UpdatePictureCard()
         return;
     }
 
-    bool visible = m_state.configured && m_state.showPictureControls;
+    bool visible = m_state.configured
+        && m_state.showPictureControls
+        && m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart;
     m_pictureCard.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
     if (!visible)
     {
@@ -2233,7 +2436,8 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
             slot.boundMonitorName,
             slot.isBuiltin,
             slot.isPortrait,
-            slot.isSmartMonitor
+            slot.isSmartMonitor,
+            slot.backend
         });
     }
 
@@ -2295,8 +2499,15 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
         Grid::SetColumn(info, 1);
         row.Children().Append(info);
 
-        // 右侧已关联显示器名胶囊标签
-        if (!item.boundMonitorName.empty())
+        // 右侧已关联显示器名或非智能后端胶囊标签
+        std::wstring rightBadgeText = item.boundMonitorName;
+        if (!item.isBuiltin && !item.isSmartMonitor)
+        {
+            rightBadgeText = (item.backend == TrayProtocol::DisplayBackend::Ddc)
+                ? L"DDC/CI"
+                : L"软件调光";
+        }
+        if (!rightBadgeText.empty())
         {
             Border badge;
             badge.CornerRadius(LiquidGlass::UniformRadius(10.0));
@@ -2307,7 +2518,7 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
             badge.VerticalAlignment(VerticalAlignment::Center);
 
             TextBlock badgeText;
-            badgeText.Text(hstring(item.boundMonitorName));
+            badgeText.Text(hstring(rightBadgeText));
             badgeText.FontSize(11.5);
             badgeText.FontWeight(FontWeights::SemiBold());
             badgeText.Foreground(Ui::Brush(m_palette.Ink));

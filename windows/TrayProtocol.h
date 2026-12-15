@@ -14,6 +14,7 @@ namespace TrayProtocol
     constexpr UINT StateChanged = WM_APP + 113;
     constexpr ULONG_PTR SnapshotId = 1;
     constexpr int MaxMonitors = 8;
+    constexpr int MaxDdcInputs = 8;
 
     enum class View { TogglePanel, Panel, ContextMenu, Settings, Hud, PreviewHud };
 
@@ -52,6 +53,9 @@ namespace TrayProtocol
         ReloadHotkeys,          // 设置页保存热键 / 控制目标后通知托盘重新加载
         SetDebugLogging,        // value: 0/1
         ReloadOffHostAutoDisconnect, // 设置页切换「异机分屏自动软断开拓扑」后通知托盘立即对账/恢复
+        SwitchDdcInput,         // value: VCP 0x60 单向输入源码 (1..254)
+        ReprobeDdc,             // value: 显示器索引或 -1（重新探测全部外接屏 DDC/CI 能力）
+        ReloadExternalDisplayPrefs, // 设置页更新非智能外接屏偏好（音量键接管 / 软件调光 / 自定义端口）后重载
         Exit
     };
 
@@ -60,6 +64,24 @@ namespace TrayProtocol
         None = 0,
         Bluetooth = 1,
         Adb = 2,
+        Ddc = 3,
+        SoftwareGamma = 4,
+    };
+
+    // 三级显示器控制后端（与 SystemDisplay::DisplayBackendKind 对齐，POD 传输）
+    enum class DisplayBackend : int
+    {
+        Smart = 0,
+        Ddc = 1,
+        SoftwareGamma = 2,
+    };
+
+    struct DdcInputItem
+    {
+        uint8_t code{ 0 };
+        bool isCustom{ false };
+        bool isLocalAnchored{ false };
+        wchar_t label[24]{};
     };
 
     struct MonitorTabItem
@@ -72,6 +94,12 @@ namespace TrayProtocol
         bool adbOnline{};
         uint8_t supportedInputsMask{ 0x07 }; // bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)
         bool isAutoSoftDisconnected{ false };
+        // —— 三级控制后端元数据（POD）——
+        DisplayBackend backend{ DisplayBackend::Smart };
+        bool supportsDdcVolume{ false };
+        bool supportsDdcInput{ false };
+        bool captureVolumeKeys{ true };
+        wchar_t stableKey[96]{};
     };
 
     // 单块物理屏幕摘要（供主面板显示屏幕状态与「⇄ 互换对应」）
@@ -86,6 +114,11 @@ namespace TrayProtocol
         bool isPrimary{};
         bool isPortrait{};
         bool isSmartMonitor{ true };
+        DisplayBackend backend{ DisplayBackend::Smart };
+        bool ddcProbed{ false };
+        bool ddcHardwareSupported{ false };
+        bool ddcVolumeSupported{ false };
+        uint8_t anchoredLocalInputCode{ 0 };
     };
 
     struct Snapshot
@@ -134,6 +167,15 @@ namespace TrayProtocol
 
         // 当前选中显示器的有效输入源掩码（bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)）
         uint8_t supportedInputsMask{ 0x07 };
+
+        // —— 当前选中显示器的 3 级后端能力与 DDC 单向输入源列表（POD）——
+        DisplayBackend selectedBackend{ DisplayBackend::Smart };
+        bool selectedSupportsVolume{ true };
+        bool selectedSupportsInput{ true };
+        bool selectedDdcBlindWrite{ false };
+        uint8_t selectedAnchoredInputCode{ 0 };
+        int ddcInputCount{ 0 };
+        DdcInputItem ddcInputs[MaxDdcInputs]{};
 
         // —— 多模态 HUD 载荷（每次触发音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别时更新并请求 View::Hud）——
         HudMode hudMode{ HudMode::Volume };

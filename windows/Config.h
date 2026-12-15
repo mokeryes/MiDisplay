@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "BleProtocol.h"
+#include "DdcProtocol.h"
 #include "HotkeyConfig.h"
 
 // 多显示器配置与旧版注册表无损迁移。
@@ -102,6 +103,14 @@ namespace Config
     // 异机分屏自动软断开拓扑开关（注册表 OffHostAutoDisconnectEnabled REG_DWORD，缺省 true）
     bool OffHostAutoDisconnectEnabled();
     bool SetOffHostAutoDisconnectEnabled(bool enabled);
+
+    // 非智能外接显示器（DDC/CI 与 SoftwareGamma）持久化偏好（注册表 ExternalDisplaysJson）
+    std::vector<DdcProtocol::ExternalDisplayPref> LoadExternalDisplayPrefs();
+    bool SaveExternalDisplayPrefs(std::vector<DdcProtocol::ExternalDisplayPref> const& prefs);
+    DdcProtocol::ExternalDisplayPref LoadExternalDisplayPref(
+        std::wstring const& displayKey,
+        std::wstring const& edidHardwareId = {});
+    bool UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& pref);
 
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);

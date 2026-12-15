@@ -144,6 +144,66 @@ AppState::~AppState()
     {
         m_bleManager->StopAll();
     }
+    if (m_ddcManager)
+    {
+        m_ddcManager->Shutdown();
+    }
+}
+
+TrayProtocol::DisplayBackend AppState::ToProtocolBackend(SystemDisplay::DisplayBackendKind kind) noexcept
+{
+    switch (kind)
+    {
+    case SystemDisplay::DisplayBackendKind::Ddc:
+        return TrayProtocol::DisplayBackend::Ddc;
+    case SystemDisplay::DisplayBackendKind::SoftwareGamma:
+        return TrayProtocol::DisplayBackend::SoftwareGamma;
+    case SystemDisplay::DisplayBackendKind::Smart:
+    case SystemDisplay::DisplayBackendKind::None:
+    default:
+        return TrayProtocol::DisplayBackend::Smart;
+    }
+}
+
+bool AppState::IsEntryOnline(MonitorEntry const& entry) noexcept
+{
+    if (entry.isSyntheticExternal)
+    {
+        return entry.hasPhysicalDisplay;
+    }
+    return entry.selection.IsOnline();
+}
+
+bool AppState::IsEntryConfigured(MonitorEntry const& entry) noexcept
+{
+    if (entry.isSyntheticExternal)
+    {
+        return entry.hasPhysicalDisplay;
+    }
+    return entry.profile.HasAnyTransport();
+}
+
+bool AppState::CanEntryControlVolume(MonitorEntry const& entry) noexcept
+{
+    if (entry.backendKind == SystemDisplay::DisplayBackendKind::Smart)
+    {
+        return entry.selection.IsOnline() && entry.lastKnownVolume >= 0;
+    }
+    if (entry.backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+    {
+        return entry.hasPhysicalDisplay && entry.ddcVolume.supported;
+    }
+    return false;
+}
+
+bool AppState::CanEntryCaptureVolumeKeys(MonitorEntry const& entry) noexcept
+{
+    if (!CanEntryControlVolume(entry)) return false;
+    if (entry.backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+    {
+        return entry.extPref.captureVolumeKeys;
+    }
+    return entry.backendKind == SystemDisplay::DisplayBackendKind::Smart;
 }
 
 AppState::MonitorEntry* AppState::ActiveEntry()
@@ -175,7 +235,7 @@ AppState::MonitorEntry* AppState::FindEntry(std::string const& monitorId)
 bool AppState::Online() const
 {
     auto const* entry = ActiveEntry();
-    return entry && entry->selection.IsOnline();
+    return entry && IsEntryOnline(*entry);
 }
 
 bool AppState::IsMonitorOnline(std::string const& monitorId) const
@@ -184,7 +244,7 @@ bool AppState::IsMonitorOnline(std::string const& monitorId) const
     {
         if (item->profile.id == monitorId)
         {
-            return item->selection.IsOnline();
+            return IsEntryOnline(*item);
         }
     }
     return false;
@@ -193,14 +253,14 @@ bool AppState::IsMonitorOnline(std::string const& monitorId) const
 bool AppState::AdbMissing() const
 {
     auto const* entry = ActiveEntry();
-    if (!entry) return false;
+    if (!entry || entry->isSyntheticExternal) return false;
     return !entry->profile.HasValidBle() && entry->profile.HasValidAdb() && entry->adbMissing;
 }
 
 bool AppState::Configured() const
 {
     auto const* entry = ActiveEntry();
-    return entry && entry->profile.HasAnyTransport();
+    return entry && IsEntryConfigured(*entry);
 }
 
 std::optional<int> AppState::CurrentSource() const
@@ -236,7 +296,7 @@ bool AppState::Muted() const
 bool AppState::CanCaptureVolumeKeys() const
 {
     auto const* entry = ActiveEntry();
-    return entry && entry->selection.IsOnline() && entry->lastKnownVolume >= 0;
+    return entry && CanEntryCaptureVolumeKeys(*entry);
 }
 
 std::wstring AppState::CurrentSourceName() const
@@ -247,7 +307,7 @@ std::wstring AppState::CurrentSourceName() const
 std::wstring AppState::TrayTooltip() const
 {
     auto const* entry = ActiveEntry();
-    if (!entry || !entry->profile.HasAnyTransport())
+    if (!entry || !IsEntryConfigured(*entry))
     {
         return L"MiDisplay · 未配置连接通道";
     }
@@ -265,6 +325,21 @@ std::wstring AppState::TrayTooltip() const
 
 std::wstring AppState::FormatStatusSummary(MonitorEntry const& entry)
 {
+    if (entry.backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+    {
+        if (!entry.hasPhysicalDisplay) return L"外接屏已断开";
+        if (entry.ddcBrightness.writeOnlyBlindFallback)
+        {
+            return L"DDC/CI 硬件控制 · 盲写兼容";
+        }
+        return L"DDC/CI 硬件控制";
+    }
+    if (entry.backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+    {
+        if (!entry.hasPhysicalDisplay) return L"外接屏已断开";
+        return L"软件调光模式";
+    }
+
     if (auto primary = entry.selection.primary)
     {
         auto latencyFor = [&entry](BleProtocol::TransportKind kind) -> std::optional<int> {
@@ -386,6 +461,27 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         slot.isPrimary = display.isPrimary;
         slot.isPortrait = display.IsPortrait();
         slot.isSmartMonitor = display.isSmartMonitor;
+        if (display.IsConfigurableSmartMonitor())
+        {
+            slot.backend = TrayProtocol::DisplayBackend::Smart;
+        }
+        else if (display.IsExternalDisplay())
+        {
+            slot.backend = TrayProtocol::DisplayBackend::SoftwareGamma;
+            for (auto const& mon : m_monitors)
+            {
+                if (mon->isSyntheticExternal && mon->physicalDisplayKey == display.stableKey)
+                {
+                    slot.backend = ToProtocolBackend(mon->backendKind);
+                    slot.ddcProbed = mon->ddcProbed;
+                    slot.ddcHardwareSupported = mon->ddcHardwareSupported;
+                    slot.ddcVolumeSupported = mon->ddcVolume.supported;
+                    slot.anchoredLocalInputCode = mon->extPref.anchoredLocalInputCode.value_or(0);
+                    CopyWideTruncated(slot.boundMonitorName, std::size(slot.boundMonitorName), EntryName(*mon));
+                    break;
+                }
+            }
+        }
     }
 
     snap.hudMode = m_hud.mode;
@@ -413,11 +509,18 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             snap.monitors[i].name,
             std::size(snap.monitors[i].name),
             EntryName(*mon));
-        snap.monitors[i].online = mon->selection.IsOnline();
+        snap.monitors[i].online = IsEntryOnline(*mon);
         snap.monitors[i].bleOnline = mon->bleHealth.online;
         snap.monitors[i].adbOnline = mon->adbHealth.online;
         snap.monitors[i].supportedInputsMask = mon->supportedInputsMask;
         snap.monitors[i].isAutoSoftDisconnected = mon->isAutoSoftDisconnected;
+        snap.monitors[i].backend = ToProtocolBackend(mon->backendKind);
+        snap.monitors[i].supportsDdcVolume = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcVolume.supported);
+        snap.monitors[i].supportsDdcInput = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcInputSupported);
+        snap.monitors[i].captureVolumeKeys = (mon->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+            ? true
+            : mon->extPref.captureVolumeKeys;
+        CopyWideTruncated(snap.monitors[i].stableKey, std::size(snap.monitors[i].stableKey), mon->physicalDisplayKey);
     }
 
     if (auto const* entry = ActiveEntry())
@@ -426,15 +529,46 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.volume = static_cast<int>(std::lround(entry->volume));
         snap.maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
         snap.backlight = static_cast<int>(std::lround(entry->backlight));
-        snap.online = entry->selection.IsOnline();
+        snap.online = IsEntryOnline(*entry);
         snap.adbMissing = AdbMissing();
-        snap.configured = entry->profile.HasAnyTransport();
+        snap.configured = IsEntryConfigured(*entry);
         snap.muted = entry->muted;
         snap.isScreenOff = entry->isScreenOff;
         snap.selectedIsPortrait = entry->isPortrait;
         snap.supportedInputsMask = entry->supportedInputsMask;
-        snap.activeChannel = ToProtocolChannel(entry->selection.primary);
-        snap.standbyChannel = ToProtocolChannel(entry->selection.standbyOnline);
+        snap.selectedBackend = ToProtocolBackend(entry->backendKind);
+        snap.selectedSupportsVolume = CanEntryControlVolume(*entry);
+        snap.selectedSupportsInput = (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+            || (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc && entry->ddcInputSupported);
+        snap.selectedDdcBlindWrite = (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+            && entry->ddcBrightness.writeOnlyBlindFallback);
+        snap.selectedAnchoredInputCode = entry->extPref.anchoredLocalInputCode.value_or(0);
+
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+        {
+            snap.activeChannel = TrayProtocol::TransportChannel::Ddc;
+            snap.standbyChannel = TrayProtocol::TransportChannel::None;
+            int ddcCount = std::min(static_cast<int>(entry->ddcResolvedInputs.size()), TrayProtocol::MaxDdcInputs);
+            snap.ddcInputCount = ddcCount;
+            for (int k = 0; k < ddcCount; ++k)
+            {
+                auto const& port = entry->ddcResolvedInputs[static_cast<size_t>(k)];
+                snap.ddcInputs[k].code = port.code;
+                snap.ddcInputs[k].isCustom = port.isCustom;
+                snap.ddcInputs[k].isLocalAnchored = port.isLocalAnchored;
+                CopyWideTruncated(snap.ddcInputs[k].label, std::size(snap.ddcInputs[k].label), port.label);
+            }
+        }
+        else if (entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+        {
+            snap.activeChannel = TrayProtocol::TransportChannel::SoftwareGamma;
+            snap.standbyChannel = TrayProtocol::TransportChannel::None;
+        }
+        else
+        {
+            snap.activeChannel = ToProtocolChannel(entry->selection.primary);
+            snap.standbyChannel = ToProtocolChannel(entry->selection.standbyOnline);
+        }
 
         if (entry->selection.primary == BleProtocol::TransportKind::Bluetooth)
         {
@@ -620,13 +754,26 @@ void AppState::ReloadProfiles()
         }
     }
 
-    // 清理被删除的显示器会话
+    // 保留已有的非智能外接屏合成条目（由 ApplyDisplayMapping 统一对账与去留），仅停止已删除的智能显示器会话
+    std::vector<std::shared_ptr<MonitorEntry>> existingSynthetic;
     for (auto const& removed : m_monitors)
     {
-        StopEntry(removed);
+        if (removed->isSyntheticExternal)
+        {
+            existingSynthetic.push_back(removed);
+        }
+        else
+        {
+            StopEntry(removed);
+        }
+    }
+    for (auto& synth : existingSynthetic)
+    {
+        updated.push_back(std::move(synth));
     }
 
     m_monitors = std::move(updated);
+    bool const mappingChanged = ApplyDisplayMapping();
     m_selectedIndex = 0;
     if (selectedId)
     {
@@ -644,7 +791,6 @@ void AppState::ReloadProfiles()
     {
         Config::SetSelectedMonitorId(m_monitors[static_cast<size_t>(m_selectedIndex)]->profile.id);
     }
-    bool const mappingChanged = ApplyDisplayMapping();
     if (m_initialized)
     {
         if (mappingChanged)
@@ -655,8 +801,133 @@ void AppState::ReloadProfiles()
     }
 }
 
+void AppState::EnsureDdcManager()
+{
+    if (!m_ddcManager)
+    {
+        m_ddcManager = std::make_unique<DdcMonitor::Manager>();
+    }
+}
+
+void AppState::RefreshDdcResolvedInputs(MonitorEntry& entry) const
+{
+    std::wstring edidHwId = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(entry.physicalDisplayKey);
+    entry.ddcResolvedInputs = DdcProtocol::BuildResolvedInputPorts(
+        entry.ddcCapInputCodes,
+        edidHwId,
+        entry.extPref.customInputPorts,
+        entry.extPref.anchoredLocalInputCode);
+}
+
+void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
+{
+    if (!entry || !entry->isSyntheticExternal || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
+    {
+        return;
+    }
+    EnsureDdcManager();
+    entry->ddcProbing = true;
+    uint64_t generation = ++entry->connectionGeneration;
+    std::wstring key = entry->physicalDisplayKey;
+    std::wstring gdi = entry->gdiDeviceName;
+    int seedBrightness = entry->extPref.cachedBrightness;
+    int seedVolume = entry->extPref.cachedVolume;
+
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    m_ddcManager->ProbeDisplayAsync(key, gdi, seedBrightness, seedVolume,
+        [weakSelf, entry, generation, dispatch](DdcProtocol::DdcProbeResult res) {
+            dispatch([weakSelf, entry, generation, res = std::move(res)]() mutable {
+                auto self = weakSelf.lock();
+                if (!self || entry->connectionGeneration != generation || !entry->hasPhysicalDisplay)
+                {
+                    return;
+                }
+                entry->ddcProbing = false;
+                entry->ddcProbed = true;
+                entry->ddcHardwareSupported = res.ddcSupported;
+                entry->ddcBrightness = res.brightness;
+                entry->ddcVolume = res.volume;
+                entry->ddcMute.supportsVcpMute = res.supportsVcpMute;
+                entry->ddcMute.muted = res.muted;
+                entry->ddcMute.volumePercent = res.volume.cachedPercent;
+                entry->ddcMute.restoreVolumePercent = std::max(1, res.volume.cachedPercent);
+                entry->ddcCapInputCodes = std::move(res.capabilitiesInputCodes);
+                entry->ddcInputSupported = res.supportsInputSwitch;
+
+                bool prefDirty = false;
+                if (res.anchoredLocalInputCode.has_value()
+                    && entry->extPref.anchoredLocalInputCode != res.anchoredLocalInputCode)
+                {
+                    entry->extPref.anchoredLocalInputCode = res.anchoredLocalInputCode;
+                    prefDirty = true;
+                }
+
+                auto prevBackend = entry->backendKind;
+                if (auto const* disp = self->FindCachedDisplay(entry->physicalDisplayKey))
+                {
+                    entry->backendKind = SystemDisplay::ClassifyDisplayBackend(
+                        *disp, entry->ddcHardwareSupported, entry->extPref.forceSoftwareGamma);
+                }
+                else
+                {
+                    entry->backendKind = (!entry->extPref.forceSoftwareGamma && entry->ddcHardwareSupported)
+                        ? SystemDisplay::DisplayBackendKind::Ddc
+                        : SystemDisplay::DisplayBackendKind::SoftwareGamma;
+                }
+
+                if (prevBackend == SystemDisplay::DisplayBackendKind::SoftwareGamma
+                    && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+                    && !entry->isScreenOff && !entry->gdiDeviceName.empty())
+                {
+                    // 探测确认支持硬件 DDC 后，清理此前 SoftwareGamma 调光曲线
+                    SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+                }
+
+                if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+                {
+                    entry->backlight = entry->ddcBrightness.cachedPercent;
+                    entry->lastKnownBacklight = entry->ddcBrightness.cachedPercent;
+                    if (entry->ddcVolume.supported)
+                    {
+                        entry->volume = entry->ddcVolume.cachedPercent;
+                        entry->lastKnownVolume = entry->ddcVolume.cachedPercent;
+                        entry->volumeMax = 100.0;
+                        entry->muted = entry->ddcMute.muted;
+                    }
+                }
+                else
+                {
+                    int currentGamma = SystemDisplay::GammaBlanker::Instance().CurrentBrightness(entry->gdiDeviceName);
+                    entry->backlight = currentGamma;
+                    entry->lastKnownBacklight = currentGamma;
+                }
+
+                self->RefreshDdcResolvedInputs(*entry);
+                if (prefDirty)
+                {
+                    Config::UpsertExternalDisplayPref(entry->extPref);
+                }
+
+                MiDisplay::AppLogger::Shared().Info(
+                    "DDC probe finished for " + entry->extPref.edidHardwareId
+                        + ": backend=" + std::to_string(static_cast<int>(entry->backendKind))
+                        + " ddc=" + (entry->ddcHardwareSupported ? "1" : "0")
+                        + " vol=" + (entry->ddcVolume.supported ? "1" : "0")
+                        + " inputs=" + std::to_string(entry->ddcResolvedInputs.size()),
+                    MiDisplay::LogCategory::Topology);
+                self->Notify();
+            });
+        });
+}
+
 void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
+    if (entry->isSyntheticExternal)
+    {
+        ProbeDdcForEntry(entry);
+        return;
+    }
     ++entry->connectionGeneration;
     entry->sourceSwitchGeneration = 0;
     entry->pendingLocalSwitchTarget.reset();
@@ -1043,6 +1314,14 @@ void AppState::Refresh(bool fromTimer)
     auto now = std::chrono::steady_clock::now();
     for (auto const& entry : m_monitors)
     {
+        if (entry->isSyntheticExternal)
+        {
+            if (!fromTimer && entry->hasPhysicalDisplay)
+            {
+                ProbeDdcForEntry(entry);
+            }
+            continue;
+        }
         bool isActive = (entry.get() == ActiveEntry());
         bool volumeBusy = (isActive && m_draggingVolume) ||
                           (entry->adbVolumeQueue && entry->adbVolumeQueue->Busy()) ||
@@ -1315,14 +1594,126 @@ void AppState::HandleSystemWake()
 {
     if (!m_initialized) return;
 
-    // 睡眠唤醒：打破全部非 Ready BLE 会话的 15s 指数退避，立即重新扫描 / 直连
+    // 睡眠唤醒：打破全部非 Ready BLE 会话的 15s 指数退避，立即重新扫描 / 直连；同时失效旧 DDC 句柄
     if (m_bleManager)
     {
         m_bleManager->ReconnectAll();
     }
+    if (m_ddcManager)
+    {
+        m_ddcManager->InvalidateTopology();
+    }
     // 唤醒后显示器拓扑可能已变化（热插拔 / 分辨率 / 绑定），随后全量刷新各显示器通道与状态
     RefreshPhysicalDisplays();
     Refresh(false);
+}
+
+void AppState::SwitchDdcInput(uint8_t inputCode)
+{
+    auto entry = ActiveEntryShared();
+    if (!entry || entry->backendKind != SystemDisplay::DisplayBackendKind::Ddc
+        || !entry->hasPhysicalDisplay || entry->gdiDeviceName.empty())
+    {
+        return;
+    }
+
+    ClearScreenOffForExternalWake(*entry);
+    EnsureDdcManager();
+    std::wstring key = entry->physicalDisplayKey;
+    std::wstring gdi = entry->gdiDeviceName;
+    m_ddcManager->SetInputSourceAsync(key, gdi, inputCode, {});
+
+    std::wstring portLabel;
+    for (auto const& port : entry->ddcResolvedInputs)
+    {
+        if (port.code == inputCode)
+        {
+            portLabel = port.label;
+            break;
+        }
+    }
+    if (portLabel.empty())
+    {
+        std::wstring edid = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(key);
+        portLabel = DdcProtocol::StandardMccsInputLabel(inputCode, edid);
+    }
+
+    std::optional<SystemDisplay::DisplayInfo> dispOpt;
+    if (auto const* d = FindCachedDisplay(key)) dispOpt = *d;
+    PublishInputSwitchHud(entry, EntryName(*entry) + L" → " + portLabel, L"单向切换", dispOpt);
+}
+
+void AppState::ReprobeDdc(int monitorIndex)
+{
+    if (m_ddcManager)
+    {
+        m_ddcManager->InvalidateTopology();
+    }
+    if (monitorIndex >= 0 && monitorIndex < static_cast<int>(m_monitors.size()))
+    {
+        auto const& entry = m_monitors[static_cast<size_t>(monitorIndex)];
+        if (entry->isSyntheticExternal && entry->hasPhysicalDisplay)
+        {
+            ProbeDdcForEntry(entry);
+        }
+        return;
+    }
+    for (auto const& entry : m_monitors)
+    {
+        if (entry->isSyntheticExternal && entry->hasPhysicalDisplay)
+        {
+            ProbeDdcForEntry(entry);
+        }
+    }
+}
+
+void AppState::ReloadExternalDisplayPrefs()
+{
+    bool changed = false;
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry->isSyntheticExternal || entry->physicalDisplayKey.empty()) continue;
+        std::wstring edid = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(entry->physicalDisplayKey);
+        auto updatedPref = Config::LoadExternalDisplayPref(entry->physicalDisplayKey, edid);
+        entry->extPref = std::move(updatedPref);
+
+        auto prevBackend = entry->backendKind;
+        if (auto const* disp = FindCachedDisplay(entry->physicalDisplayKey))
+        {
+            entry->backendKind = SystemDisplay::ClassifyDisplayBackend(
+                *disp, entry->ddcHardwareSupported, entry->extPref.forceSoftwareGamma);
+        }
+        else
+        {
+            entry->backendKind = (!entry->extPref.forceSoftwareGamma && entry->ddcHardwareSupported)
+                ? SystemDisplay::DisplayBackendKind::Ddc
+                : SystemDisplay::DisplayBackendKind::SoftwareGamma;
+        }
+
+        if (prevBackend == SystemDisplay::DisplayBackendKind::SoftwareGamma
+            && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+            && !entry->isScreenOff && !entry->gdiDeviceName.empty())
+        {
+            SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+            entry->backlight = entry->ddcBrightness.cachedPercent;
+            entry->lastKnownBacklight = entry->ddcBrightness.cachedPercent;
+        }
+        else if (prevBackend == SystemDisplay::DisplayBackendKind::Ddc
+            && entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma
+            && !entry->isScreenOff && !entry->gdiDeviceName.empty())
+        {
+            int curGamma = SystemDisplay::GammaBlanker::Instance().CurrentBrightness(entry->gdiDeviceName);
+            entry->backlight = curGamma;
+            entry->lastKnownBacklight = curGamma;
+        }
+
+        RefreshDdcResolvedInputs(*entry);
+        changed = true;
+    }
+    if (changed)
+    {
+        Notify();
+    }
 }
 
 void AppState::SwitchSource(int sourceId)
@@ -1574,7 +1965,7 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
     std::vector<std::shared_ptr<MonitorEntry>> targets;
     for (auto const& candidate : route.entries)
     {
-        if (candidate->selection.IsOnline() && candidate->lastKnownVolume >= 0)
+        if (CanEntryCaptureVolumeKeys(*candidate))
         {
             targets.push_back(candidate);
         }
@@ -1594,9 +1985,19 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
         if (!step) return;
         for (auto const& target : targets)
         {
-            int current = (target->muted && target->selection.primary == BleProtocol::TransportKind::Adb)
-                ? target->restoreVolume
-                : target->lastKnownVolume;
+            int current = 0;
+            if (target->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+            {
+                current = (target->muted && !target->ddcMute.supportsVcpMute)
+                    ? target->ddcMute.restoreVolumePercent
+                    : target->lastKnownVolume;
+            }
+            else
+            {
+                current = (target->muted && target->selection.primary == BleProtocol::TransportKind::Adb)
+                    ? target->restoreVolume
+                    : target->lastKnownVolume;
+            }
             ApplyVolumeForEntry(target, current + direction * *step, std::chrono::milliseconds(350));
         }
     }
@@ -1613,6 +2014,38 @@ void AppState::ApplyVolume(int target, std::chrono::milliseconds debounce)
 
 void AppState::ApplyVolumeForEntry(std::shared_ptr<MonitorEntry> const& entry, int target, std::chrono::milliseconds debounce)
 {
+    if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+    {
+        if (!entry->hasPhysicalDisplay || !entry->ddcVolume.supported || entry->gdiDeviceName.empty()) return;
+        int predicted = std::clamp(target, 0, 100);
+        DdcProtocol::ApplyVolumePercentToMuteState(entry->ddcMute, predicted);
+        entry->muted = entry->ddcMute.muted;
+        entry->lastKnownVolume = predicted;
+        entry->volume = predicted;
+        entry->volumeMax = 100.0;
+        entry->ddcVolume.cachedPercent = predicted;
+        entry->extPref.cachedVolume = predicted;
+
+        EnsureDdcManager();
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        uint64_t generation = entry->connectionGeneration;
+        m_ddcManager->SetVolumeAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+            predicted, entry->ddcVolume.maxValue,
+            [weakSelf, entry, generation, predicted, dispatch](bool ok, uint8_t, uint32_t) {
+                dispatch([weakSelf, entry, generation, predicted, ok] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+                    if (ok) entry->ddcVolume.RecordWriteSuccess(predicted);
+                    else entry->ddcVolume.RecordWriteFailure();
+                });
+            });
+        Config::UpsertExternalDisplayPref(entry->extPref);
+        Notify();
+        return;
+    }
+
+    if (entry->backendKind != SystemDisplay::DisplayBackendKind::Smart) return;
     if (entry->lastKnownVolume < 0 || !entry->selection.primary) return;
 
     int maximum = std::max(1, static_cast<int>(std::lround(entry->volumeMax)));
@@ -1801,10 +2234,11 @@ void AppState::SetBacklight(int target)
 {
     m_draggingBacklight = false;
     auto entry = ActiveEntryShared();
-    if (!entry || !entry->selection.primary) return;
+    if (!entry || !IsEntryOnline(*entry)) return;
     // 拖动期间的高频 SetBacklight：SetBacklightForEntry 立即刷新 backlightHoldUntil 并以短防抖尾次合并（token 作废旧写入），
     // 旧轮询快照不会回弹覆盖；松手最终值同样走该路径落地最新目标
-    SetBacklightForEntry(entry, target, false, kSliderDragDebounce);
+    SetBacklightForEntry(entry, target, false,
+        entry->isSyntheticExternal ? std::chrono::milliseconds(0) : kSliderDragDebounce);
 }
 
 // force == true 用于全局热键 / 软熄屏路径：即便目标值与最近已知背光相同（例如熄屏态唤醒回同一数值）也必须落地硬件写入。
@@ -1814,6 +2248,78 @@ void AppState::SetBacklightForEntry(
     bool force,
     std::chrono::milliseconds debounce)
 {
+    if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+        || entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+    {
+        if (!entry->hasPhysicalDisplay || entry->gdiDeviceName.empty()) return;
+        int predicted = std::clamp(target, 0, 100);
+        if (!force && predicted == static_cast<int>(std::lround(entry->backlight)) && !entry->isScreenOff)
+        {
+            return;
+        }
+        if (predicted >= 1) entry->lastKnownBacklight = predicted;
+        entry->backlight = predicted;
+        if (!force)
+        {
+            bool wasHolding = entry->screenOff.IsHoldingForScreenOff();
+            entry->screenOff.HandleExternalBacklightChanged(predicted);
+            SyncScreenOffFlag(*entry);
+            if (wasHolding && !entry->screenOff.IsHoldingForScreenOff() && !entry->isScreenOff)
+            {
+                PublishHoldHud(entry, 0, 0.0, std::nullopt);
+            }
+        }
+
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+        {
+            if (!entry->isScreenOff)
+            {
+                SystemDisplay::GammaBlanker::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+            }
+            entry->extPref.cachedBrightness = predicted;
+            Notify();
+            return;
+        }
+
+        // Tier 2: DDC/CI 硬件亮度写入（由 per-monitor 50ms 写合并队列直接限速，绝不阻塞 UI / 钩子线程）
+        entry->ddcBrightness.cachedPercent = predicted;
+        entry->extPref.cachedBrightness = predicted;
+        EnsureDdcManager();
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        uint64_t generation = entry->connectionGeneration;
+        m_ddcManager->SetBrightnessAsync(entry->physicalDisplayKey, entry->gdiDeviceName,
+            predicted, entry->ddcBrightness.maxValue,
+            [weakSelf, entry, generation, predicted, dispatch](bool ok, uint8_t, uint32_t) {
+                dispatch([weakSelf, entry, generation, predicted, ok] {
+                    auto self = weakSelf.lock();
+                    if (!self || entry->connectionGeneration != generation) return;
+                    if (ok)
+                    {
+                        entry->ddcBrightness.RecordWriteSuccess(predicted);
+                    }
+                    else
+                    {
+                        entry->ddcBrightness.RecordWriteFailure();
+                        // 若盲写模式连续失败 3 次，自动无感降级为 SoftwareGamma，保证亮度控制永不失效
+                        if (entry->ddcBrightness.consecutiveWriteFailures >= 3
+                            && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+                        {
+                            entry->ddcHardwareSupported = false;
+                            entry->backendKind = SystemDisplay::DisplayBackendKind::SoftwareGamma;
+                            if (!entry->isScreenOff && !entry->gdiDeviceName.empty())
+                            {
+                                SystemDisplay::GammaBlanker::Instance().SetBrightness(entry->gdiDeviceName, predicted);
+                            }
+                            self->Notify();
+                        }
+                    }
+                });
+            });
+        Notify();
+        return;
+    }
+
     if (!entry->selection.primary) return;
 
     entry->backlightHoldUntil = std::chrono::steady_clock::now() + kBacklightHoldAfterSet;
@@ -1978,6 +2484,21 @@ void AppState::ToggleMute()
 
 void AppState::ToggleMuteForEntry(std::shared_ptr<MonitorEntry> const& entry)
 {
+    if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+    {
+        if (!entry->hasPhysicalDisplay || !entry->ddcVolume.supported || entry->gdiDeviceName.empty()) return;
+        m_volumeAccelerator.Reset();
+        auto cmd = DdcProtocol::ComputeToggleMute(entry->ddcMute, entry->ddcVolume.maxValue);
+        entry->muted = cmd.resultingMuted;
+        entry->volume = cmd.resultingVolumePercent;
+        entry->lastKnownVolume = cmd.resultingVolumePercent;
+        entry->ddcVolume.cachedPercent = cmd.resultingVolumePercent;
+        EnsureDdcManager();
+        m_ddcManager->WriteVcpAsync(entry->physicalDisplayKey, entry->gdiDeviceName, cmd.vcpCode, cmd.rawValue, {});
+        Notify();
+        return;
+    }
+
     if (!entry->selection.primary) return;
 
     m_volumeAccelerator.Reset();
@@ -2521,6 +3042,7 @@ std::vector<SystemDisplay::MonitorIdentityEntry> AppState::BuildIdentityEntries(
     identities.reserve(m_monitors.size());
     for (auto const& entry : m_monitors)
     {
+        if (entry->isSyntheticExternal) continue;
         SystemDisplay::MonitorIdentityEntry item;
         item.monitorId = entry->profile.id;
         item.name = entry->profile.name;
@@ -2570,6 +3092,7 @@ bool AppState::ApplyDisplayMapping()
 
     for (auto const& entry : m_monitors)
     {
+        if (entry->isSyntheticExternal) continue;
         std::wstring previousGdi = entry->gdiDeviceName;
         std::wstring previousKey = entry->physicalDisplayKey;
         auto previousTransport = entry->physicalTransportFamily;
@@ -2656,9 +3179,124 @@ bool AppState::ApplyDisplayMapping()
     {
         std::vector<Config::MonitorProfile> healedProfiles;
         healedProfiles.reserve(m_monitors.size());
-        for (auto const& e : m_monitors) healedProfiles.push_back(e->profile);
+        for (auto const& e : m_monitors)
+        {
+            if (!e->isSyntheticExternal) healedProfiles.push_back(e->profile);
+        }
         Config::SaveMonitors(healedProfiles);
         MiDisplay::AppLogger::Shared().Info("Self-healed cross-bound display orientation mapping", MiDisplay::LogCategory::Topology);
+    }
+
+    // 2. 对账非智能外接显示器（Tier 2 DDC/CI 与 Tier 3 SoftwareGamma）：
+    //    从系统物理屏幕拓扑自动合成独立控制条目，绝不写入 Smart Monitors 配置表，绝不污染 DisplayIdentityMapper。
+    std::unordered_set<std::wstring> activeNonSmartKeys;
+    for (auto const& display : m_displays)
+    {
+        if (display.IsExternalDisplay() && !display.IsConfigurableSmartMonitor())
+        {
+            activeNonSmartKeys.insert(display.stableKey);
+        }
+    }
+
+    // 移除已物理拔除的非智能外接屏合成条目（并安全还原其 Gamma 状态）
+    for (auto it = m_monitors.begin(); it != m_monitors.end();)
+    {
+        auto const& entry = *it;
+        if (entry->isSyntheticExternal && !activeNonSmartKeys.contains(entry->physicalDisplayKey))
+        {
+            if (!entry->gdiDeviceName.empty())
+            {
+                SystemDisplay::GammaBlanker::Instance().Restore(entry->gdiDeviceName);
+            }
+            it = m_monitors.erase(it);
+            mappingChanged = true;
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    // 新增或刷新当前在线的非智能外接屏
+    for (size_t i = 0; i < m_displays.size(); ++i)
+    {
+        auto const& display = m_displays[i];
+        if (!display.IsExternalDisplay() || display.IsConfigurableSmartMonitor()) continue;
+
+        std::shared_ptr<MonitorEntry> entry;
+        for (auto const& existing : m_monitors)
+        {
+            if (existing->isSyntheticExternal && existing->physicalDisplayKey == display.stableKey)
+            {
+                entry = existing;
+                break;
+            }
+        }
+
+        bool isNew = false;
+        std::wstring previousGdi;
+        if (!entry)
+        {
+            isNew = true;
+            entry = std::make_shared<MonitorEntry>();
+            entry->isSyntheticExternal = true;
+            entry->profile.id = "ext:" + Util::WideToUtf8(display.stableKey);
+            entry->profile.name = display.friendlyName.empty() ? display.gdiDeviceName : display.friendlyName;
+            entry->extPref = Config::LoadExternalDisplayPref(display.stableKey, display.EdidHardwareId());
+            entry->backendKind = SystemDisplay::ClassifyDisplayBackend(
+                display, false, entry->extPref.forceSoftwareGamma);
+            entry->volumeMax = 100.0;
+            int initGamma = SystemDisplay::GammaBlanker::Instance().CurrentBrightness(display.gdiDeviceName);
+            entry->backlight = (entry->backendKind == SystemDisplay::DisplayBackendKind::SoftwareGamma)
+                ? static_cast<double>(initGamma)
+                : static_cast<double>(entry->extPref.cachedBrightness);
+            entry->lastKnownBacklight = static_cast<int>(std::lround(entry->backlight));
+            entry->volume = static_cast<double>(entry->extPref.cachedVolume);
+            entry->lastKnownVolume = entry->extPref.cachedVolume;
+            entry->ddcMute.volumePercent = entry->extPref.cachedVolume;
+            entry->ddcMute.restoreVolumePercent = std::max(1, entry->extPref.cachedVolume);
+            m_monitors.push_back(entry);
+            mappingChanged = true;
+        }
+        else
+        {
+            previousGdi = entry->gdiDeviceName;
+            entry->profile.name = display.friendlyName.empty() ? display.gdiDeviceName : display.friendlyName;
+        }
+
+        entry->hasPhysicalDisplay = true;
+        entry->physicalDisplayKey = display.stableKey;
+        entry->gdiDeviceName = display.gdiDeviceName;
+        entry->systemName = display.friendlyName;
+        entry->physicalBounds = ToRect(display.bounds);
+        entry->isPortrait = display.IsPortrait();
+        entry->screenIndex = static_cast<int>(i) + 1;
+        entry->physicalTransportFamily = display.transportFamily;
+        RefreshDdcResolvedInputs(*entry);
+
+        if (entry->isScreenOff && !previousGdi.empty() && previousGdi != entry->gdiDeviceName)
+        {
+            SystemDisplay::GammaBlanker::Instance().Restore(previousGdi);
+            if (!entry->gdiDeviceName.empty())
+            {
+                SystemDisplay::GammaBlanker::Instance().Blank(entry->gdiDeviceName);
+            }
+        }
+
+        if ((isNew || (!entry->ddcProbed && !entry->ddcProbing) || (!previousGdi.empty() && previousGdi != entry->gdiDeviceName))
+            && m_initialized)
+        {
+            ProbeDdcForEntry(entry);
+        }
+    }
+
+    if (m_monitors.empty())
+    {
+        m_selectedIndex = 0;
+    }
+    else if (m_selectedIndex >= static_cast<int>(m_monitors.size()))
+    {
+        m_selectedIndex = static_cast<int>(m_monitors.size()) - 1;
     }
 
     return persistedProfilesChanged || mappingChanged;
@@ -2675,9 +3313,13 @@ void AppState::RefreshPhysicalDisplays()
 
     bool displaysChanged = !(displays == m_displays);
     auto previousMapping = m_displayMapping;
+    if (displaysChanged && m_ddcManager)
+    {
+        m_ddcManager->InvalidateTopology();
+    }
     m_displays = std::move(displays);
-    ApplyDisplayMapping();
-    if (displaysChanged || !(m_displayMapping == previousMapping))
+    bool const mappingChanged = ApplyDisplayMapping();
+    if (displaysChanged || mappingChanged || !(m_displayMapping == previousMapping))
     {
         MiDisplay::AppLogger::Shared().Info(
             "Display topology changed: " + std::to_string(m_displays.size()) + " active display(s)",
@@ -2729,6 +3371,7 @@ void AppState::SwapDisplayBindings()
     profiles.reserve(m_monitors.size());
     for (auto const& entry : m_monitors)
     {
+        if (entry->isSyntheticExternal) continue;
         auto it = swapped->find(entry->profile.id);
         if (it != swapped->end())
         {
@@ -2802,7 +3445,7 @@ AppState::RoutedTarget AppState::ResolveTargetMonitor(Hotkeys::ControlTargetConf
     case Hotkeys::ControlTargetMode::AllOnline:
         for (auto const& entry : m_monitors)
         {
-            if (entry->selection.primary) result.entries.push_back(entry);
+            if (IsEntryOnline(*entry)) result.entries.push_back(entry);
         }
         break;
 
@@ -2833,10 +3476,25 @@ AppState::RoutedTarget AppState::ResolveTargetMonitor(Hotkeys::ControlTargetConf
             break;
         }
         result.display = display;
+        if (display->isBuiltin)
+        {
+            // 鼠标停在笔记本内置屏：绝不劫持，放行给系统
+            result.passThrough = true;
+            break;
+        }
+
         if (!display->IsConfigurableSmartMonitor())
         {
-            // 鼠标停在笔记本内置屏或普通非智能外接屏（如 XMI27B2）：绝不误调，放行给系统
-            result.passThrough = true;
+            // 非智能外接屏（Tier 2 DDC/CI 或 Tier 3 SoftwareGamma）：路由至对应合成控制条目
+            for (auto const& entry : m_monitors)
+            {
+                if (entry->isSyntheticExternal && entry->physicalDisplayKey == display->stableKey)
+                {
+                    result.entries.push_back(entry);
+                    break;
+                }
+            }
+            if (result.entries.empty()) result.passThrough = true;
             break;
         }
 
@@ -2885,7 +3543,7 @@ bool AppState::CanCaptureVolumeKeysForTarget() const
     auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, false);
     for (auto const& entry : route.entries)
     {
-        if (entry->selection.IsOnline() && entry->lastKnownVolume >= 0) return true;
+        if (CanEntryCaptureVolumeKeys(*entry)) return true;
     }
     return false;
 }
@@ -3079,6 +3737,14 @@ void AppState::HandleInputHotkey(Hotkeys::HotkeyAction action)
     std::vector<std::shared_ptr<MonitorEntry>> targets;
     for (auto const& entry : route.entries)
     {
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+        {
+            if (entry->hasPhysicalDisplay && entry->ddcInputSupported)
+            {
+                targets.push_back(entry);
+            }
+            continue;
+        }
         if (!entry->selection.primary) continue;
         // 目标显示器不具备该输入端口（如无 USB-C 的机型收到 USB-C 热键）时跳过，避免切到幽灵端口黑屏
         if (!BleProtocol::IsSourceSupportedByMask(*sourceId, entry->supportedInputsMask)) continue;
@@ -3086,9 +3752,31 @@ void AppState::HandleInputHotkey(Hotkeys::HotkeyAction action)
     }
     if (targets.empty()) return;
 
+    auto mapSmartSourceToMccs = [](int srcId) -> std::optional<uint8_t> {
+        switch (srcId)
+        {
+        case 29: return uint8_t(0x0F); // DP 1
+        case 23: return uint8_t(0x11); // HDMI 1
+        case 24: return uint8_t(0x12); // HDMI 2
+        case 30: return uint8_t(0x1B); // USB-C
+        default: return std::nullopt;
+        }
+    };
+
     for (auto const& entry : targets)
     {
-        SwitchSourceForEntry(entry, *sourceId);
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc)
+        {
+            if (auto code = mapSmartSourceToMccs(*sourceId))
+            {
+                EnsureDdcManager();
+                m_ddcManager->SetInputSourceAsync(entry->physicalDisplayKey, entry->gdiDeviceName, *code, {});
+            }
+        }
+        else
+        {
+            SwitchSourceForEntry(entry, *sourceId);
+        }
     }
 
     std::wstring sourceName = SourceName(*sourceId);
@@ -3132,7 +3820,7 @@ void AppState::HandleBrightnessKeyDown(int direction, bool isRepeat)
 
     for (auto const& entry : route.entries)
     {
-        if (!entry->selection.primary || entry->lastKnownBacklight < 0) continue;
+        if (!IsEntryOnline(*entry) || entry->lastKnownBacklight < 0) continue;
 
         int current = entry->isScreenOff
             ? 0
@@ -3208,8 +3896,9 @@ void AppState::ApplyScreenOffAction(
     {
         SyncScreenOffFlag(*entry);
         SetBacklightForEntry(entry, 0, true, {});
-        // 使用实时 DisplayIdentityMapper::Resolve 解析目标 GDI 设备，防止未物理插线的无线显示器误熄屏普通外接屏
-        std::wstring liveGdi = ResolveLiveGdiDeviceName(*entry);
+        std::wstring liveGdi = entry->isSyntheticExternal
+            ? entry->gdiDeviceName
+            : ResolveLiveGdiDeviceName(*entry);
         if (!liveGdi.empty())
         {
             entry->gdiDeviceName = liveGdi;
@@ -3831,6 +4520,7 @@ void AppState::ReconcileOffHostDisconnect()
     inputs.reserve(m_monitors.size());
     for (auto const& entry : m_monitors)
     {
+        if (entry->isSyntheticExternal) continue;
         OffHostDisconnect::MonitorEvaluationInput in;
         in.monitorId = entry->profile.id;
         in.isOnline = entry->selection.IsOnline();
@@ -4065,6 +4755,11 @@ void AppState::PrepareForShutdown()
         entry->screenOff.Reset();
         entry->isScreenOff = false;
         entry->backlight = level;
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc && m_ddcManager && !entry->gdiDeviceName.empty())
+        {
+            m_ddcManager->SetBrightnessSyncForShutdown(entry->gdiDeviceName, level, entry->ddcBrightness.maxValue);
+            continue;
+        }
         if (!entry->selection.primary) continue;
 
         if (*entry->selection.primary == BleProtocol::TransportKind::Bluetooth && m_bleManager)
@@ -4076,6 +4771,11 @@ void AppState::PrepareForShutdown()
         {
             adbJobs.push_back({ *address, level });
         }
+    }
+
+    if (m_ddcManager)
+    {
+        m_ddcManager->Shutdown();
     }
 
     if (adbJobs.empty() && adbClearHosts.empty() && !bleSent) return;

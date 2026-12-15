@@ -24,6 +24,7 @@ namespace
     constexpr wchar_t kDebugLoggingValue[] = L"DebugLogging";
     constexpr wchar_t kOffHostAutoDisconnectValue[] = L"OffHostAutoDisconnectEnabled";
     constexpr wchar_t kHostIdValue[] = L"HostId";
+    constexpr wchar_t kExternalDisplaysJsonValue[] = L"ExternalDisplaysJson";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -720,4 +721,68 @@ bool Config::OffHostAutoDisconnectEnabled()
 bool Config::SetOffHostAutoDisconnectEnabled(bool enabled)
 {
     return WriteRegistryDword(kOffHostAutoDisconnectValue, enabled ? 1 : 0);
+}
+
+std::vector<DdcProtocol::ExternalDisplayPref> Config::LoadExternalDisplayPrefs()
+{
+    if (auto raw = ReadRegistryString(kExternalDisplaysJsonValue))
+    {
+        if (auto parsed = DdcProtocol::DeserializeExternalDisplayPrefsJson(Util::WideToUtf8(*raw)))
+        {
+            return *parsed;
+        }
+    }
+    return {};
+}
+
+bool Config::SaveExternalDisplayPrefs(std::vector<DdcProtocol::ExternalDisplayPref> const& prefs)
+{
+    auto encoded = DdcProtocol::SerializeExternalDisplayPrefsJson(prefs);
+    return WriteRegistryString(kExternalDisplaysJsonValue, Util::Utf8ToWide(encoded));
+}
+
+DdcProtocol::ExternalDisplayPref Config::LoadExternalDisplayPref(
+    std::wstring const& displayKey,
+    std::wstring const& edidHardwareId)
+{
+    std::string keyUtf8 = Util::WideToUtf8(Util::Trim(displayKey));
+    std::string edidUtf8 = Util::WideToUtf8(Util::Trim(edidHardwareId));
+    auto all = LoadExternalDisplayPrefs();
+    for (auto const& item : all)
+    {
+        if (!keyUtf8.empty() && item.displayKey == keyUtf8)
+        {
+            auto copy = item;
+            if (copy.edidHardwareId.empty() && !edidUtf8.empty())
+            {
+                copy.edidHardwareId = edidUtf8;
+            }
+            return copy;
+        }
+    }
+    DdcProtocol::ExternalDisplayPref fresh;
+    fresh.displayKey = keyUtf8;
+    fresh.edidHardwareId = edidUtf8;
+    return fresh;
+}
+
+bool Config::UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& pref)
+{
+    if (pref.displayKey.empty()) return false;
+    auto all = LoadExternalDisplayPrefs();
+    bool found = false;
+    for (auto& item : all)
+    {
+        if (item.displayKey == pref.displayKey)
+        {
+            item = pref;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+    {
+        all.push_back(pref);
+    }
+    return SaveExternalDisplayPrefs(all);
 }

@@ -132,6 +132,8 @@
     <ClInclude Include="BrightnessScreenOff.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
+    <ClInclude Include="DdcMonitor.h" />
+    <ClInclude Include="DdcProtocol.h" />
     <ClInclude Include="Device.h" />
     <ClInclude Include="GlobalHotkeys.h" />
     <ClInclude Include="HotkeyConfig.h" />
@@ -176,6 +178,9 @@
     <ClCompile Include="BleClient.cpp" />
     <ClCompile Include="Config.cpp" />
     <ClCompile Include="Crash.cpp" />
+    <ClCompile Include="DdcMonitor.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Device.cpp" />
     <ClCompile Include="GlobalHotkeys.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
