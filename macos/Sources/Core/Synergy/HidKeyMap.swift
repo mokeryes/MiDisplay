@@ -38,6 +38,52 @@ enum HidKeyMap {
     private static let nxDeviceROptionMask: UInt64 = 0x0000_0040
     private static let nxDeviceRControlMask: UInt64 = 0x0000_2000
 
+    /// 需要由 `synthesizeEventFlags` 覆盖的所有修饰键与设备左右键标志位掩码（保留 `CGEvent` 自身内部非修饰标志位如 `0x20000000` / `0x100`）
+    static let allModifierAndDeviceFlagsMask: UInt64 =
+        CGEventFlags.maskAlphaShift.rawValue
+        | CGEventFlags.maskShift.rawValue
+        | CGEventFlags.maskControl.rawValue
+        | CGEventFlags.maskAlternate.rawValue
+        | CGEventFlags.maskCommand.rawValue
+        | CGEventFlags.maskNumericPad.rawValue
+        | CGEventFlags.maskSecondaryFn.rawValue
+        | nxDeviceLControlMask
+        | nxDeviceRControlMask
+        | nxDeviceLShiftMask
+        | nxDeviceRShiftMask
+        | nxDeviceLOptionMask
+        | nxDeviceROptionMask
+        | nxDeviceLCommandMask
+        | nxDeviceRCommandMask
+
+    /// 不可打印的控制/导航/功能键码集合（禁止对其调用 `keyboardSetUnicodeString`，避免破坏 `Shift+Arrow`/`Shift+Tab`/`Option+Backspace` 等行为）
+    private static let nonPrintableKeyCodes: Set<CGKeyCode> = [
+        CGKeyCode(kVK_Return),
+        CGKeyCode(kVK_Tab),
+        CGKeyCode(kVK_Delete),
+        CGKeyCode(kVK_Escape),
+        CGKeyCode(kVK_ForwardDelete),
+        CGKeyCode(kVK_Help),
+        CGKeyCode(kVK_Home),
+        CGKeyCode(kVK_End),
+        CGKeyCode(kVK_PageUp),
+        CGKeyCode(kVK_PageDown),
+        CGKeyCode(kVK_LeftArrow),
+        CGKeyCode(kVK_RightArrow),
+        CGKeyCode(kVK_DownArrow),
+        CGKeyCode(kVK_UpArrow),
+        CGKeyCode(kVK_ANSI_KeypadClear),
+        CGKeyCode(kVK_ANSI_KeypadEnter),
+        CGKeyCode(kVK_F1), CGKeyCode(kVK_F2), CGKeyCode(kVK_F3), CGKeyCode(kVK_F4),
+        CGKeyCode(kVK_F5), CGKeyCode(kVK_F6), CGKeyCode(kVK_F7), CGKeyCode(kVK_F8),
+        CGKeyCode(kVK_F9), CGKeyCode(kVK_F10), CGKeyCode(kVK_F11), CGKeyCode(kVK_F12),
+        CGKeyCode(kVK_F13), CGKeyCode(kVK_F14), CGKeyCode(kVK_F15), CGKeyCode(kVK_F16),
+        CGKeyCode(kVK_F17), CGKeyCode(kVK_F18), CGKeyCode(kVK_F19), CGKeyCode(kVK_F20),
+        CGKeyCode(kVK_JIS_Kana),
+        CGKeyCode(kVK_JIS_Eisu),
+        contextMenuKeyCode,
+    ]
+
     /// macOS 非官方但标准的 ContextMenu / Application 键码
     static let contextMenuKeyCode: CGKeyCode = 0x6E
 
@@ -325,6 +371,129 @@ enum HidKeyMap {
             }
         }
         return CGEventFlags(rawValue: raw)
+    }
+
+    /// 在保留 `CGEvent` 自身非修饰内部标志位（如 `0x20000000` / `0x100`）的前提下写入合成修饰键标志位。
+    static func applyingSynthesizedFlags(
+        to existingFlags: CGEventFlags,
+        heldHidModifiers: Set<UInt16>,
+        capsLockOn: Bool = false,
+        forKeyCode keyCode: CGKeyCode? = nil
+    ) -> CGEventFlags {
+        let synthesized = synthesizeEventFlags(
+            heldHidModifiers: heldHidModifiers,
+            capsLockOn: capsLockOn,
+            forKeyCode: keyCode
+        )
+        let nonModBits = existingFlags.rawValue & ~allModifierAndDeviceFlagsMask
+        return CGEventFlags(rawValue: nonModBits | synthesized.rawValue)
+    }
+
+    /// 根据 `.hidSystemState` 硬件修饰标志清洗本地残留修饰标志与按键集合（防止系统窗口/焦点切换吞掉 `flagsChanged` 导致光环常亮）。
+    static func reconcileModifierFlags(
+        currentFlags: CGEventFlags,
+        hardwareFlags: CGEventFlags,
+        heldKeyCodes: inout Set<UInt16>
+    ) -> CGEventFlags {
+        var raw = currentFlags.rawValue
+        let groups: [(CGEventFlags, UInt64, Int, Int)] = [
+            (.maskControl, nxDeviceLControlMask | nxDeviceRControlMask, kVK_Control, kVK_RightControl),
+            (.maskAlternate, nxDeviceLOptionMask | nxDeviceROptionMask, kVK_Option, kVK_RightOption),
+            (.maskShift, nxDeviceLShiftMask | nxDeviceRShiftMask, kVK_Shift, kVK_RightShift),
+            (.maskCommand, nxDeviceLCommandMask | nxDeviceRCommandMask, kVK_Command, kVK_RightCommand),
+        ]
+        for (genericMask, devicePairMask, leftCode, rightCode) in groups {
+            if !hardwareFlags.contains(genericMask) {
+                raw &= ~(genericMask.rawValue | devicePairMask)
+                heldKeyCodes.remove(UInt16(leftCode))
+                heldKeyCodes.remove(UInt16(rightCode))
+            } else {
+                raw |= genericMask.rawValue
+                if (hardwareFlags.rawValue & devicePairMask) != 0 {
+                    raw = (raw & ~devicePairMask) | (hardwareFlags.rawValue & devicePairMask)
+                }
+            }
+        }
+        return CGEventFlags(rawValue: raw)
+    }
+
+    /// 当 `Shift` / `CapsLock` / `Option` 处于激活状态且未按住 `Command` / `Control` 时，
+    /// 使用当前系统键盘布局的 `UCKeyTranslate` (`kUCKeyTranslateNoDeadKeysBit`) 将 `(keyCode, modifiers)` 翻译为精确可打印 Unicode 字符，
+    /// 供注入 `CGEvent` 调用 `keyboardSetUnicodeString`（修复 `Shift+A -> "A"`、`Shift+1 -> "!"` 等符号注入）。
+    static func translatePrintableUnicode(
+        for keyCode: CGKeyCode,
+        heldHidModifiers: Set<UInt16>,
+        capsLockOn: Bool
+    ) -> [UniChar]? {
+        guard !isModifierKeyCode(keyCode), !nonPrintableKeyCodes.contains(keyCode) else {
+            return nil
+        }
+        let hasCommand = heldHidModifiers.contains(Usage.leftGui) || heldHidModifiers.contains(Usage.rightGui)
+        let hasControl = heldHidModifiers.contains(Usage.leftControl) || heldHidModifiers.contains(Usage.rightControl)
+        guard !hasCommand, !hasControl else {
+            return nil
+        }
+
+        let hasShift = heldHidModifiers.contains(Usage.leftShift) || heldHidModifiers.contains(Usage.rightShift)
+        let hasOption = heldHidModifiers.contains(Usage.leftAlt) || heldHidModifiers.contains(Usage.rightAlt)
+        guard hasShift || capsLockOn || hasOption else {
+            return nil
+        }
+
+        guard let layoutData = currentUnicodeKeyboardLayoutData() else {
+            return nil
+        }
+        guard let bytes = CFDataGetBytePtr(layoutData) else {
+            return nil
+        }
+        let layoutPtr = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+
+        var carbonModifiers: Int = 0
+        if hasShift { carbonModifiers |= shiftKey }
+        if capsLockOn { carbonModifiers |= alphaLock }
+        if hasOption { carbonModifiers |= optionKey }
+        let modifierKeyState = UInt32((carbonModifiers >> 8) & 0xFF)
+
+        var deadKeyState: UInt32 = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        var actualLength: Int = 0
+        let status = UCKeyTranslate(
+            layoutPtr,
+            keyCode,
+            UInt16(kUCKeyActionDown),
+            modifierKeyState,
+            UInt32(LMGetKbdType()),
+            OptionBits(kUCKeyTranslateNoDeadKeysBit),
+            &deadKeyState,
+            chars.count,
+            &actualLength,
+            &chars
+        )
+        guard status == noErr, actualLength > 0 else {
+            return nil
+        }
+
+        let result = Array(chars.prefix(actualLength))
+        guard result.allSatisfy({ $0 >= 0x20 && $0 != 0x7F && !($0 >= 0xF700 && $0 <= 0xF8FF) }) else {
+            return nil
+        }
+        return result
+    }
+
+    private static func currentUnicodeKeyboardLayoutData() -> CFData? {
+        if let unmanagedSource = TISCopyCurrentKeyboardLayoutInputSource() {
+            let source = unmanagedSource.takeRetainedValue()
+            if let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) {
+                return Unmanaged<CFData>.fromOpaque(rawPtr).takeUnretainedValue()
+            }
+        }
+        if let fallbackUnmanaged = TISCopyCurrentASCIICapableKeyboardLayoutInputSource() {
+            let source = fallbackUnmanaged.takeRetainedValue()
+            if let rawPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) {
+                return Unmanaged<CFData>.fromOpaque(rawPtr).takeUnretainedValue()
+            }
+        }
+        return nil
     }
 
     /// 针对 `CGEventType.flagsChanged` 事件，根据键码与标志位判断该物理修饰键当前是按下 (`true`) 还是抬起 (`false`)。
