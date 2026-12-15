@@ -653,13 +653,14 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         CopyWideTruncated(snap.statusSummary, std::size(snap.statusSummary), L"未配置设备地址");
     }
 
-    // —— 填充 Peer Link 双机协同与双向 DDC 中继 POD 快照 ——
+    // —— 填充 Peer Link 双机协同与全局多屏布局 POD 快照 ——
     snap.peerStatus = static_cast<TrayProtocol::PeerLinkStatus>(static_cast<int>(m_peerState.state));
     snap.peerPaired = m_peerState.paired;
     snap.peerControlConnected = m_peerState.controlConnected;
     snap.peerBulkConnected = m_peerState.bulkConnected;
     snap.peerIsLinkLocal = m_peerState.activeIsLinkLocal;
     snap.peerIsWired = m_peerState.activeIsWired;
+    snap.peerIsScanning = m_peerState.isScanning;
     snap.peerRttMs = m_peerState.activeRttMs;
     CopyWideTruncated(snap.peerLocalHostName, std::size(snap.peerLocalHostName), Util::Utf8ToWide(m_peerState.localHostName));
     CopyAsciiTruncated(snap.peerLocalHostId, std::size(snap.peerLocalHostId), m_peerState.localHostId);
@@ -668,6 +669,16 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     CopyAsciiTruncated(snap.peerOs, std::size(snap.peerOs), m_peerState.peerOs);
     CopyAsciiTruncated(snap.peerActiveIp, std::size(snap.peerActiveIp), m_peerState.activePeerIp);
     CopyWideTruncated(snap.peerErrorMessage, std::size(snap.peerErrorMessage), Util::Utf8ToWide(m_peerState.lastError));
+
+    if (m_peerState.pendingTrust.has_value())
+    {
+        snap.hasPendingTrust = true;
+        CopyAsciiTruncated(snap.pendingTrustHostId, std::size(snap.pendingTrustHostId), m_peerState.pendingTrust->hostId);
+        CopyWideTruncated(snap.pendingTrustHostName, std::size(snap.pendingTrustHostName),
+            Util::Utf8ToWide(m_peerState.pendingTrust->hostName));
+        CopyAsciiTruncated(snap.pendingTrustOs, std::size(snap.pendingTrustOs), m_peerState.pendingTrust->os);
+        CopyAsciiTruncated(snap.pendingTrustIp, std::size(snap.pendingTrustIp), m_peerState.pendingTrust->ip);
+    }
 
     int discCount = std::min(static_cast<int>(m_peerState.discoveredHosts.size()), TrayProtocol::MaxPeerDiscoveredHosts);
     snap.peerDiscoveredCount = discCount;
@@ -706,6 +717,40 @@ TrayProtocol::Snapshot AppState::Snapshot() const
             dst.anchoredVcp60 = static_cast<uint8_t>(std::clamp(d.anchoredVcp60, 0, 255));
         }
         snap.peerRemoteDisplayCount = rCount;
+    }
+
+    // 投影 UnifiedWorkspaceLayout 全量多屏（若尚未初始化，现场合成当前本机活跃屏）
+    PeerProtocol::UnifiedWorkspaceLayout effectiveUnified = m_peerConfig.unifiedLayout;
+    if (effectiveUnified.IsEmpty() && !m_displays.empty())
+    {
+        auto localTopo = BuildLocalPeerTopology();
+        effectiveUnified = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            std::nullopt, localTopo, m_peerTopology, 0, true);
+    }
+    snap.unifiedLayoutUpdatedAtMs = effectiveUnified.updatedAtMs;
+    int uCount = std::min(static_cast<int>(effectiveUnified.displays.size()), TrayProtocol::MaxUnifiedDisplays);
+    snap.unifiedDisplayCount = uCount;
+    for (int i = 0; i < uCount; ++i)
+    {
+        auto const& src = effectiveUnified.displays[static_cast<size_t>(i)];
+        auto& dst = snap.unifiedDisplays[i];
+        CopyAsciiTruncated(dst.hostId, std::size(dst.hostId), src.hostId);
+        CopyAsciiTruncated(dst.hostOs, std::size(dst.hostOs), PeerProtocol::NormalizeOsTag(src.hostOs));
+        CopyWideTruncated(dst.hostName, std::size(dst.hostName), Util::Utf8ToWide(src.hostName));
+        CopyAsciiTruncated(dst.displayKey, std::size(dst.displayKey), src.displayKey);
+        CopyAsciiTruncated(dst.pnpId, std::size(dst.pnpId), src.pnpId);
+        dst.serialNumber = src.serialNumber;
+        CopyWideTruncated(dst.title, std::size(dst.title), Util::Utf8ToWide(src.name));
+        dst.isBuiltin = src.isBuiltin;
+        dst.isPrimary = src.isPrimary;
+        dst.isLocal = (src.hostId == m_peerConfig.localHostId);
+        dst.rotationDegrees = src.rotationDegrees;
+        dst.widthMm = src.widthMm > 10.0 ? src.widthMm : 597.0;
+        dst.heightMm = src.heightMm > 10.0 ? src.heightMm : 336.0;
+        dst.logicalW = src.logicalW > 1.0 ? src.logicalW : 1920.0;
+        dst.logicalH = src.logicalH > 1.0 ? src.logicalH : 1080.0;
+        dst.xMm = src.xMm;
+        dst.yMm = src.yMm;
     }
 
     snap.peerLayoutRevision = m_peerConfig.sharedLayout.revision;
@@ -5660,15 +5705,6 @@ void AppState::RespondPendingPeerTrust(bool allow)
     {
         m_peerLink->ApprovePendingTrust(allow);
     }
-}
-
-void AppState::SetPeerPairingOpen(bool /*open*/)
-{
-}
-
-void AppState::SubmitPeerPairCode(int discoveredIndex, int /*sixDigitCodeInt*/)
-{
-    ConnectPeerByDiscoveredIndex(discoveredIndex);
 }
 
 void AppState::UnpairPeer()

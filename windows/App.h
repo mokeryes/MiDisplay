@@ -30,9 +30,11 @@ private:
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Request(UINT message, LPARAM value = 0);
     void PostCommand(TrayProtocol::Command cmd, int value = 0);
+    bool SendCopyData(ULONG_PTR dataId, void const* payload, size_t size);
     void RequestExit();
     void EnsurePanel();
     void EnsureContextMenu();
+    void EnsureSettings();
     void PrewarmResidentViews();
     void Show(TrayProtocol::View view);
     void ShowHud();
@@ -42,6 +44,7 @@ private:
     HWND m_endpoint{};
     bool m_updateQueued{};
     bool m_prewarmed{};
+    bool m_wasPendingTrust{};
     TrayProtocol::Snapshot m_state{};
     std::unique_ptr<MainWindow> m_panel;
     std::unique_ptr<ContextMenuWindow> m_contextMenu;

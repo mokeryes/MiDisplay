@@ -10,6 +10,7 @@
 #include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
+#include "Util.h"
 #include "VolumeKeys.h"
 #include <commctrl.h>
 
@@ -329,6 +330,72 @@ namespace
                 // UI 常驻隐藏：忽略回收请求，永不强杀 UI 子进程（仅托盘退出 / 子进程意外崩溃时才清理或按需重拉）
                 return 0;
             }
+            if (msg == WM_COPYDATA)
+            {
+                HWND senderHwnd = reinterpret_cast<HWND>(w);
+                auto const* cds = reinterpret_cast<COPYDATASTRUCT const*>(l);
+                if (!senderHwnd || senderHwnd != host.endpoint || !cds || !cds->lpData || !host.state)
+                {
+                    return FALSE;
+                }
+                if (cds->dwData == PeerConnectIpId && cds->cbData == sizeof(PeerConnectIpPayload))
+                {
+                    PeerConnectIpPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    payload.ip[std::size(payload.ip) - 1] = '\0';
+                    std::string ip(payload.ip);
+                    if (!ip.empty())
+                    {
+                        host.state->ConnectPeerByIp(ip);
+                    }
+                    return TRUE;
+                }
+                if (cds->dwData == PeerApplyLayoutId && cds->cbData == sizeof(PeerApplyLayoutPayload))
+                {
+                    PeerApplyLayoutPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    int count = std::clamp(payload.displayCount, 0, MaxUnifiedDisplays);
+                    std::vector<PeerProtocol::UnifiedDisplayPlacement> displays;
+                    displays.reserve(static_cast<size_t>(count));
+                    for (int i = 0; i < count; ++i)
+                    {
+                        auto& src = payload.displays[i];
+                        src.hostId[std::size(src.hostId) - 1] = '\0';
+                        src.hostOs[std::size(src.hostOs) - 1] = '\0';
+                        src.hostName[std::size(src.hostName) - 1] = L'\0';
+                        src.displayKey[std::size(src.displayKey) - 1] = '\0';
+                        src.pnpId[std::size(src.pnpId) - 1] = '\0';
+                        src.title[std::size(src.title) - 1] = L'\0';
+                        PeerProtocol::UnifiedDisplayPlacement d{};
+                        d.hostId = src.hostId;
+                        d.hostOs = PeerProtocol::NormalizeOsTag(src.hostOs);
+                        d.hostName = Util::WideToUtf8(src.hostName);
+                        d.displayKey = src.displayKey;
+                        d.pnpId = src.pnpId;
+                        d.serialNumber = src.serialNumber;
+                        d.name = Util::WideToUtf8(src.title);
+                        d.isBuiltin = src.isBuiltin;
+                        d.isPrimary = src.isPrimary;
+                        d.rotationDegrees = src.rotationDegrees;
+                        d.widthMm = src.widthMm;
+                        d.heightMm = src.heightMm;
+                        d.logicalW = src.logicalW;
+                        d.logicalH = src.logicalH;
+                        d.xMm = src.xMm;
+                        d.yMm = src.yMm;
+                        if (!d.hostId.empty() && !d.displayKey.empty())
+                        {
+                            displays.push_back(std::move(d));
+                        }
+                    }
+                    if (!displays.empty())
+                    {
+                        host.state->ApplyCanvasUnifiedLayout(displays, payload.applyToSystem);
+                    }
+                    return TRUE;
+                }
+                return FALSE;
+            }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
             {
                 bool authorized = (sender && sender == host.endpoint);
@@ -390,10 +457,9 @@ namespace
                 ConfigureCursorGate();
                 keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
                 break;
-            case Command::PeerOpenPairing: state->SetPeerPairingOpen(value != 0); break;
-            case Command::PeerSubmitPairCode:
-                state->SubmitPeerPairCode((value >> 20) & 0xFF, value & 0xFFFFF);
-                break;
+            case Command::PeerScanNow: state->ScanPeersNow(); break;
+            case Command::PeerConnectDiscovered: state->ConnectPeerByDiscoveredIndex(value); break;
+            case Command::PeerRespondTrust: state->RespondPendingPeerTrust(value != 0); break;
             case Command::PeerUnpair: state->UnpairPeer(); break;
             case Command::PeerSyncLayout: state->ReloadAndSyncPeerLayout(); break;
             case Command::PeerDdcRelayBack: state->RelayDdcBackToLocal(value); break;
@@ -492,6 +558,11 @@ namespace
         bool SendSnapshot()
         {
             auto snapshot = state->Snapshot();
+            if (snapshot.hasPendingTrust && !lastSnapshotPendingTrust && child)
+            {
+                AllowSetForegroundWindow(GetProcessId(child.get()));
+            }
+            lastSnapshotPendingTrust = snapshot.hasPendingTrust;
             COPYDATASTRUCT data{ SnapshotId, sizeof(snapshot), &snapshot };
             // The receiving procedure only copies this POD, then posts its XAML
             // update. A stuck renderer must not hold the keyboard or device queue.
@@ -585,6 +656,7 @@ namespace
         ULONGLONG uiStartedAt{};
         bool publishQueued{};
         bool retiring{};
+        bool lastSnapshotPendingTrust{};
         std::vector<View> pendingViews;
     };
 }

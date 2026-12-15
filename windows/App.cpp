@@ -110,6 +110,24 @@ void App::PostCommand(Command cmd, int value)
     PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
 }
 
+bool App::SendCopyData(ULONG_PTR dataId, void const* payload, size_t size)
+{
+    if (!m_tray || !m_endpoint || !payload || size == 0) return false;
+    COPYDATASTRUCT cds{};
+    cds.dwData = dataId;
+    cds.cbData = static_cast<DWORD>(size);
+    cds.lpData = const_cast<void*>(payload);
+    DWORD_PTR result{};
+    return SendMessageTimeoutW(
+        m_tray,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(m_endpoint),
+        reinterpret_cast<LPARAM>(&cds),
+        SMTO_ABORTIFHUNG,
+        1000,
+        &result) != FALSE && result != 0;
+}
+
 void App::RequestExit()
 {
     Log::Line(L"UI requested application exit");
@@ -168,6 +186,37 @@ void App::EnsureContextMenu()
     Log::Line(L"context menu created");
 }
 
+void App::EnsureSettings()
+{
+    if (m_settings)
+    {
+        return;
+    }
+    m_settings = std::make_unique<SettingsWindow>();
+    m_settings->OnCaptureChanged = [this](bool enabled) {
+        return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
+    };
+    m_settings->OnSaved = [this] { Request(UINT(Command::DeviceChanged)); };
+    m_settings->OnCommand = [this](Command cmd, int value) {
+        PostCommand(cmd, value);
+    };
+    m_settings->OnSyncCommand = [this](Command cmd, int value) {
+        return Request(UINT(cmd), value) != 0;
+    };
+    m_settings->OnConnectPeerIp = [this](std::string const& ip) {
+        PeerConnectIpPayload payload{};
+        size_t n = std::min(ip.size(), std::size(payload.ip) - 1);
+        std::memcpy(payload.ip, ip.data(), n);
+        payload.ip[n] = '\0';
+        payload.ctrlPort = 49528;
+        SendCopyData(PeerConnectIpId, &payload, sizeof(payload));
+    };
+    m_settings->OnApplyUnifiedLayout = [this](PeerApplyLayoutPayload const& payload) {
+        SendCopyData(PeerApplyLayoutId, &payload, sizeof(payload));
+    };
+    m_settings->OnExitForUpgrade = [this] { RequestExit(); };
+}
+
 void App::PrewarmResidentViews()
 {
     if (m_prewarmed)
@@ -207,6 +256,14 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             if (self->m_contextMenu) self->m_contextMenu->ApplyState();
             if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
             self->SyncTransferCapsule();
+
+            // 首次来连信任请求自动置顶 SettingsWindow -> Pane::Synergy，避免用户停在托盘漏看确认横幅
+            bool becamePendingTrust = (!self->m_wasPendingTrust && self->m_state.hasPendingTrust);
+            self->m_wasPendingTrust = self->m_state.hasPendingTrust;
+            if (becamePendingTrust)
+            {
+                self->Show(View::SettingsSynergy);
+            }
             return 0;
         }
     }
@@ -330,25 +387,19 @@ void App::Show(View view)
         break;
 
     case View::Settings:
+    case View::SettingsSynergy:
         if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
         if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
-        if (!m_settings)
-        {
-            m_settings = std::make_unique<SettingsWindow>();
-            m_settings->OnCaptureChanged = [this](bool enabled) {
-                return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
-            };
-            m_settings->OnSaved = [this] { Request(UINT(Command::DeviceChanged)); };
-            m_settings->OnCommand = [this](Command cmd, int value) {
-                PostCommand(cmd, value);
-            };
-            m_settings->OnSyncCommand = [this](Command cmd, int value) {
-                return Request(UINT(cmd), value) != 0;
-            };
-            m_settings->OnExitForUpgrade = [this] { RequestExit(); };
-        }
+        EnsureSettings();
         m_settings->ApplySnapshot(m_state);
-        m_settings->Show();
+        if (view == View::SettingsSynergy)
+        {
+            m_settings->ShowOnSynergyPane();
+        }
+        else
+        {
+            m_settings->Show();
+        }
         break;
 
     case View::Hud:

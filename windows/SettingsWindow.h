@@ -40,6 +40,7 @@ public:
     SettingsWindow& operator=(SettingsWindow const&) = delete;
 
     void Show();
+    void ShowOnSynergyPane();
     void Hide();
     void ApplySnapshot(TrayProtocol::Snapshot const& state);
 
@@ -47,6 +48,8 @@ public:
     std::function<bool(bool)> OnCaptureChanged;
     std::function<void(TrayProtocol::Command, int)> OnCommand;
     std::function<bool(TrayProtocol::Command, int)> OnSyncCommand;
+    std::function<void(std::string const&)> OnConnectPeerIp;
+    std::function<void(TrayProtocol::PeerApplyLayoutPayload const&)> OnApplyUnifiedLayout;
     std::function<void()> OnExitForUpgrade;
 
     bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE; }
@@ -159,10 +162,14 @@ private:
     void RenderDiscoveredBleDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
     void SaveManualBleConfigForCurrent();
 
-    // 页签 2：双机协同（配对状态卡 + 物理毫米多主机显示布局画布 + 剪贴板 + Soft KVM）
+    // 页签 2：双机协同（零配对码附近设备 + 首次信任确认 + 全屏物理毫米画布 + 极简控制）
     void RebuildSynergyPane();
-    void UpdateSynergyCanvasVisuals();
-    void CommitSynergyLayoutEdit(PeerLayout::AdjacencyEdge edge, double offsetMm);
+    void SyncCanvasDisplaysFromSnapshot();
+    void RenderUnifiedCanvas();
+    void UpdateUnifiedCanvasPositionsAndSeams();
+    void ApplyCanvasMagneticSnap(size_t draggedIdx, double rawXMm, double rawYMm, double& outXMm, double& outYMm) const;
+    void ResolveCanvasOverlaps(size_t draggedIdx);
+    void CommitUnifiedCanvasApply();
     std::wstring BuildSynergySignature() const;
     void StartKvmTriggerRecording();
     void CancelKvmTriggerRecording();
@@ -306,10 +313,10 @@ private:
     LiquidGlass::InkToggle m_debugLogToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logNoticeText{ nullptr };
 
-    // 双机协同控件与画布交互状态
+    // 双机协同控件与全屏画布交互状态 (Synergy v2)
     std::wstring m_lastSynergySig;
-    int m_selectedDiscoveredPeerIndex{ 0 };
-    winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerCodeInputField{ nullptr };
+    bool m_manualIpExpanded{ false };
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerManualIpField{ nullptr };
     LiquidGlass::InkToggle m_clipboardSyncToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_defaultPasteDirText{ nullptr };
     LiquidGlass::InkToggle m_kvmEnabledToggle{};
@@ -318,23 +325,21 @@ private:
     LiquidGlass::InkToggle m_kvmElevatedTaskToggle{};
     bool m_recordingKvmTrigger{ false };
     uint32_t m_kvmRecordingSeenMods{ 0 };
+
     winrt::Microsoft::UI::Xaml::Controls::Canvas m_synergyCanvas{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_synergyAnchorBox{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_synergyPeerBox{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::Border m_synergySeamBar{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_synergyOffsetReadout{ nullptr };
-    PeerLayout::AdjacencyEdge m_canvasEdge{ PeerLayout::AdjacencyEdge::Right };
-    double m_canvasOffsetMm{ 0.0 };
-    double m_canvasLocalWMm{ 597.0 };
-    double m_canvasLocalHMm{ 336.0 };
-    double m_canvasPeerWMm{ 597.0 };
-    double m_canvasPeerHMm{ 336.0 };
-    double m_canvasScaleDipPerMm{ 0.24 };
-    double m_canvasAnchorLeft{ 0.0 };
-    double m_canvasAnchorTop{ 0.0 };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_canvasHeaderActions{ nullptr };
+    std::vector<TrayProtocol::UnifiedDisplayItem> m_canvasDisplays;
+    std::vector<winrt::Microsoft::UI::Xaml::FrameworkElement> m_canvasTileRoots;
+    std::vector<winrt::Microsoft::UI::Xaml::Controls::Border> m_canvasSeamBars;
+    int64_t m_canvasLoadedUpdatedAtMs{ -1 };
+    bool m_canvasDirty{ false };
+    double m_canvasScaleDipPerMm{ 0.20 };
+    double m_canvasOriginOffsetX{ 0.0 };
+    double m_canvasOriginOffsetY{ 0.0 };
     bool m_canvasDragging{ false };
-    double m_canvasDragStartX{ 0.0 };
-    double m_canvasDragStartY{ 0.0 };
-    double m_canvasPeerStartLeft{ 0.0 };
-    double m_canvasPeerStartTop{ 0.0 };
+    int m_canvasDragIndex{ -1 };
+    double m_canvasDragStartPtrX{ 0.0 };
+    double m_canvasDragStartPtrY{ 0.0 };
+    double m_canvasDragStartXMm{ 0.0 };
+    double m_canvasDragStartYMm{ 0.0 };
 };

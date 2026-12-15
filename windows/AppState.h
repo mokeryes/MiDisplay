@@ -146,9 +146,6 @@ public:
         bool applyToSystem);
     void ReloadAndSyncPeerLayout();
     void RelayDdcBackToLocal(int monitorIndex = -1);
-    // 兼容过渡桩（Milestone B 移除）
-    void SetPeerPairingOpen(bool open);
-    void SubmitPeerPairCode(int discoveredIndex, int sixDigitCodeInt);
 
     // —— 统一剪贴板与无限大小跨机文件/文件夹流式传输 ——
     void StartClipboardAndFileSync(HWND listenerHwnd);
