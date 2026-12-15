@@ -558,6 +558,35 @@ func runSoftKvmTests() {
         try kvmExpectEqual(custom.isTriggered(modifierFlags: [.maskControl], heldKeyCodes: [], heldMouseButtons: []), false)
     }
 
+    // 9. Config Soft KVM persistence defaults & round-trip
+    test("Config Soft KVM 默认偏好与 UserDefaults 持久化往返") {
+        let suite = "MiDisplayTests.softKvm.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw SoftKvmTestError(description: "无法创建测试用 UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        try kvmExpectEqual(Config.softKvmEnabled(in: defaults), true)
+        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), .default)
+        try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), true)
+        try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), false)
+
+        Config.setSoftKvmEnabled(false, in: defaults)
+        Config.setSoftKvmSwapCmdCtrl(false, in: defaults)
+        Config.setSoftKvmSwitchFocusFollow(true, in: defaults)
+        let customCfg = HoldToCrossTriggerConfig(
+            preset: .custom,
+            customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue,
+            customKeyCode: UInt16(kVK_ANSI_K)
+        )
+        Config.setSoftKvmTriggerConfig(customCfg, in: defaults)
+
+        try kvmExpectEqual(Config.softKvmEnabled(in: defaults), false)
+        try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), false)
+        try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
+        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), customCfg)
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

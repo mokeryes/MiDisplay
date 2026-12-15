@@ -185,8 +185,10 @@ final class AppState: ObservableObject {
     let permissionManager = PermissionManager()
     @Published var peerLink: PeerLinkController
     let clipboardSync: ClipboardSyncController
+    let softKvm: SoftKvmController
     private var peerLinkCancellable: AnyCancellable?
     private var clipboardSyncCancellable: AnyCancellable?
+    private var softKvmCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
     private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
@@ -249,6 +251,7 @@ final class AppState: ObservableObject {
         let peerLinkController = PeerLinkController()
         self.peerLink = peerLinkController
         self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
+        self.softKvm = SoftKvmController(peerLink: peerLinkController)
         Self.current = self
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -268,6 +271,7 @@ final class AppState: ObservableObject {
             MainActor.assumeIsolated {
                 self?.refreshSystemPermissions(reprobeLocalNetwork: true)
                 self?.refreshVolumeKeyCapture()
+                self?.softKvm.refreshAccessibilityStatus()
                 self?.refreshSystemDisplays()
                 self?.refreshLaunchAtLoginStatus()
             }
@@ -746,6 +750,18 @@ final class AppState: ObservableObject {
         clipboardSyncCancellable = clipboardSync.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        softKvmCancellable = softKvm.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        softKvm.smartMonitorPortLeasesProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.controllers.compactMap { ctrl -> [PortHostLease]? in
+                guard !ctrl.portHosts.isEmpty else { return nil }
+                return ctrl.portHosts.map { port, os in
+                    PortHostLease(port: port, os: os, hostId: os == .mac ? Config.hostId : nil)
+                }
+            }
+        }
         peerLink.onIncomingDdcRelayRequest = { [weak self] request in
             guard let self else {
                 return DdcRelayAck(requestId: request.requestId, ok: false, error: "app_state_unavailable")
@@ -796,6 +812,9 @@ final class AppState: ObservableObject {
     func switchExternalDisplayInput(_ controller: ExternalDisplayController, to code: UInt16) {
         let peerMatch = peerLink.peerMatch(forDisplayKey: controller.displayKey)
         if controller.display.isActive, controller.switchInputSource(to: code) {
+            if let peerMatch, peerMatch.peerAnchoredVcp60 == code {
+                softKvm.notifyInputSourceSwitchedToPeer(targetDisplayKey: peerMatch.peerDisplay.displayKey)
+            }
             return
         }
         if peerLink.isConnected, let peerMatch, peerMatch.peerDisplay.isActive {
@@ -1195,6 +1214,7 @@ final class AppState: ObservableObject {
         for ext in externalControllers {
             ext.stop()
         }
+        softKvm.stop()
         clipboardSync.stop()
         peerLink.stop()
         SoftwareGammaDimmer.shared.restoreAll()
@@ -2987,10 +3007,20 @@ final class AppState: ObservableObject {
         }
         guard !targets.isEmpty else {
             controller.switchSource(source.sourceId)
+            if controller.portHosts[source.sourceId] == .win {
+                softKvm.notifyInputSourceSwitchedToPeer()
+            }
             return
         }
+        var switchedAnyToPeer = false
         for target in targets {
             target.switchSource(source.sourceId)
+            if target.portHosts[source.sourceId] == .win {
+                switchedAnyToPeer = true
+            }
+        }
+        if switchedAnyToPeer {
+            softKvm.notifyInputSourceSwitchedToPeer()
         }
     }
 
@@ -3016,8 +3046,15 @@ final class AppState: ObservableObject {
             return
         }
 
+        var switchedAnyToPeer = false
         for controller in targets {
             controller.switchSource(source.sourceId)
+            if controller.portHosts[source.sourceId] == .win {
+                switchedAnyToPeer = true
+            }
+        }
+        if switchedAnyToPeer {
+            softKvm.notifyInputSourceSwitchedToPeer()
         }
 
         if targets.count >= 2 {
