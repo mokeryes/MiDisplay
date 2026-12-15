@@ -16,7 +16,7 @@ enum MenuBarVisualState: Equatable {
 /// - 统一使用经典横向宽屏显示器造型（已弃用竖向图标造型）；
 /// - 全部 5 种状态（online / partial / offline / unconfigured / adbMissing）通过单色透明度层级与几何符号清晰区分。
 enum MenuBarIcon {
-    static func image(for state: MenuBarVisualState, isPortrait _: Bool = false) -> NSImage {
+    static func image(for state: MenuBarVisualState, isPortrait _: Bool = false, transferProgress: Double? = nil) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -53,8 +53,23 @@ enum MenuBarIcon {
             ctx.addLine(to: CGPoint(x: centerX + baseHalfWidth, y: baseY))
             ctx.strokePath()
 
-            // 2. 按状态绘制屏幕内部克制单色符号
-            switch state {
+            // 2. 按状态绘制屏幕内部克制单色符号（若有活跃跨机传输，则优先绘制极简单色水平进度条）
+            if let progress = transferProgress {
+                let clamped = min(max(progress, 0.08), 1.0)
+                let trackRect = CGRect(x: bezel.minX + 2.5, y: bezel.midY - 1.25, width: bezel.width - 5.0, height: 2.5)
+                let trackPath = Path(roundedRect: trackRect, cornerRadius: 1.25, style: .continuous).cgPath
+                ctx.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
+                ctx.addPath(trackPath)
+                ctx.fillPath()
+
+                let fillWidth = max(2.5, trackRect.width * CGFloat(clamped))
+                let fillRect = CGRect(x: trackRect.minX, y: trackRect.minY, width: fillWidth, height: trackRect.height)
+                let fillPath = Path(roundedRect: fillRect, cornerRadius: 1.25, style: .continuous).cgPath
+                ctx.setFillColor(primaryColor)
+                ctx.addPath(fillPath)
+                ctx.fillPath()
+            } else {
+                switch state {
             case .online:
                 // 在线态：保持极简纯净的单色显示器轮廓
                 break
@@ -112,6 +127,7 @@ enum MenuBarIcon {
                 ctx.addLine(to: CGPoint(x: cx, y: cy - 0.6))
                 ctx.strokePath()
                 ctx.fillEllipse(in: CGRect(x: cx - 0.85, y: cy - 3.0, width: 1.7, height: 1.7))
+                }
             }
 
             return true

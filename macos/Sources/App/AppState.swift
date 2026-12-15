@@ -183,8 +183,10 @@ final class AppState: ObservableObject {
     let bleManager = BleManager()
     let displayManager = SystemDisplayManager()
     let permissionManager = PermissionManager()
-    @Published var peerLink = PeerLinkController()
+    @Published var peerLink: PeerLinkController
+    let clipboardSync: ClipboardSyncController
     private var peerLinkCancellable: AnyCancellable?
+    private var clipboardSyncCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
     private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
@@ -244,6 +246,9 @@ final class AppState: ObservableObject {
             accessibility: initialAX
         )
         self.launchAtLoginStatus = LaunchAtLogin.currentStatus()
+        let peerLinkController = PeerLinkController()
+        self.peerLink = peerLinkController
+        self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
         Self.current = self
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -738,6 +743,9 @@ final class AppState: ObservableObject {
         peerLinkCancellable = peerLink.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        clipboardSyncCancellable = clipboardSync.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         peerLink.onIncomingDdcRelayRequest = { [weak self] request in
             guard let self else {
                 return DdcRelayAck(requestId: request.requestId, ok: false, error: "app_state_unavailable")
@@ -1187,6 +1195,7 @@ final class AppState: ObservableObject {
         for ext in externalControllers {
             ext.stop()
         }
+        clipboardSync.stop()
         peerLink.stop()
         SoftwareGammaDimmer.shared.restoreAll()
         DisplayBlankingTransfer.restoreAll()

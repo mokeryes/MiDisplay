@@ -32,6 +32,7 @@ struct PeerSettingsView: View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 connectionAndPairingCard(p)
+                clipboardSyncSettingsCard(p)
                 PeerLayoutCanvasCard(peerLink: peerLink)
                 if peerLink.pairedPeer != nil && !peerLink.matchedDdcMonitors.isEmpty {
                     sharedDdcMonitorsCard(p)
@@ -407,6 +408,68 @@ struct PeerSettingsView: View {
         let mins = max(0, totalSeconds) / 60
         let secs = max(0, totalSeconds) % 60
         return String(format: "%02d:%02d", mins, secs)
+    }
+
+    // MARK: - 1.5 剪贴板与跨机文件粘贴协同设置卡片
+
+    private func clipboardSyncSettingsCard(_ p: DS.Palette) -> some View {
+        let syncEnabledBinding = Binding<Bool>(
+            get: { state.clipboardSync.isEnabled },
+            set: { state.clipboardSync.isEnabled = $0 }
+        )
+
+        return AirCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    AirIconWell(systemImage: "doc.on.clipboard", size: 34, iconSize: 15, radius: 10)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("剪贴板与跨机文件粘贴同步")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                        Text("自动同步文本与图片；文件与文件夹仅发轻量索引，在访达或聊天窗按 ⌘V 时直连流式传输。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.titanium)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    InkToggle(isOn: syncEnabledBinding, useJadeWhenOn: true)
+                }
+
+                Rectangle()
+                    .fill(p.hairline)
+                    .frame(height: 0.5)
+
+                AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("默认粘贴接收目录")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(p.ink)
+                            Text(state.clipboardSync.displayDefaultPasteDirectoryPath)
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button("选择目录…") {
+                            state.clipboardSync.chooseDefaultPasteDirectory()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+
+                        Button("打开") {
+                            state.clipboardSync.openDefaultPasteDirectory()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - 3. 跨机共享 DDC 物理显示器与双向切源接力卡
