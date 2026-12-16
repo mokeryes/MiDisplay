@@ -698,6 +698,12 @@ func runWave1CoreProtocolTests() {
         try w1ExpectEqual(decoded.linkedDisplayUUID, nil)
     }
 
+    check("BleStatus.stopped 与 BleStatus.waiting 状态文案区分") {
+        try w1Expect(BleStatus.stopped.label != BleStatus.waiting.label, "BleStatus.stopped and .waiting should have distinct labels")
+        try w1ExpectEqual(BleStatus.stopped.label, "已停止")
+        try w1ExpectEqual(BleStatus.waiting.label, "等待蓝牙")
+    }
+
     if failed > 0 {
         fputs("❌ Wave1CoreProtocolTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
