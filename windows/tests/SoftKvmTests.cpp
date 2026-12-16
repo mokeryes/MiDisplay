@@ -266,14 +266,16 @@ namespace
         EXPECT_TRUE(!outOfSeam.sendCrossEnter.has_value());
 
         // 重叠边缝正中（竖屏 y=1920 -> 物理 298.5mm -> Mac p_mm = 298.5 - 130.5 = 168mm -> Mac y = 720）
-        auto entered = winSm.OnLocalCursorAt(0.0, 1920.0, -4, 0, 1030);
+        auto entered = winSm.OnLocalCursorAt(0.0, 1920.0, -4, 0, 1030, 1030);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(entered.setLocalCursorLocked.has_value() && *entered.setLocalCursorLocked);
         EXPECT_TRUE(entered.sendCrossEnter.has_value());
         EXPECT_EQ(entered.sendCrossEnter->targetDisplayKey, "mac-disp-1");
-        // 从 Win 左边跨入 Mac 右边：entryX 内缩 2 单位 -> 2560 - 1 - 2 = 2557.0
-        EXPECT_NEAR(entered.sendCrossEnter->entryX, 2557.0, 0.5);
+        // 从 Win 左边跨入 Mac 右边：entryX 内缩 6 单位 -> 2560 - 1 - 6 = 2553.0
+        EXPECT_NEAR(entered.sendCrossEnter->entryX, 2553.0, 0.5);
         EXPECT_NEAR(entered.sendCrossEnter->entryY, 720.0, 1.5);
+        // 零锁存：跨出瞬间快捷键仍按住，CrossingArmedOnRemote 立刻为 true
+        EXPECT_TRUE(winSm.CrossingArmedOnRemote());
 
         // 跨屏中松开触发键保持 CrossedToPeer
         auto releaseWhileCrossed = winSm.OnLocalTriggerHeldChanged(false, 1050);
@@ -285,19 +287,21 @@ namespace
         winSm.OnLocalTriggerHeldChanged(true, 1080);
         EXPECT_TRUE(winSm.CrossingArmedOnRemote());
 
-        // 收到对端 0x31 KvmCrossLeave -> 回到 Locked 并解锁本机光标、定位回返回坐标
+        // 收到对端 0x31 KvmCrossLeave（仍按住触发键）-> 钳位至 6.0 并直入 ArmedLocal + 亮起 Jade 光环
         SoftKvm::KvmCrossLeaveMessage backMsg{ entered.sendCrossEnter->sessionId, "win-disp-1", 2.0, 1920.0, "edge_return" };
-        auto left = winSm.OnRemoteCrossLeave(backMsg);
-        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
-        EXPECT_TRUE(winSm.RequireTriggerReleaseAfterReturn());
+        auto left = winSm.OnRemoteCrossLeave(backMsg, 1090);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!winSm.RequireTriggerReleaseAfterAbort());
         EXPECT_TRUE(left.setLocalCursorLocked.has_value() && !(*left.setLocalCursorLocked));
         EXPECT_TRUE(left.warpLocalCursor.has_value());
-        EXPECT_NEAR(left.warpLocalCursor->first, 2.0, 0.1);
+        EXPECT_NEAR(left.warpLocalCursor->first, 6.0, 0.1);
         EXPECT_NEAR(left.warpLocalCursor->second, 1920.0, 0.1);
+        EXPECT_TRUE(left.updatePortalVisual.has_value());
+        EXPECT_EQ(left.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
 
-        // 返回后松开触发键，解除返回边沿锁存
+        // 返回后松开触发键 -> 平滑退回 Locked
         winSm.OnLocalTriggerHeldChanged(false, 1100);
-        EXPECT_TRUE(!winSm.RequireTriggerReleaseAfterReturn());
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
 
         // (c) 对端无活跃屏（peerTopology.activeDisplayCount == 0）-> BlockedNoPeerDisplay，禁止滑入黑屏！
         PeerProtocol::PeerHostTopology darkMacTopo = macTopo;
@@ -325,11 +329,12 @@ namespace
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ControlledByPeer);
         EXPECT_TRUE(recvEnter.runLocalKeyUpSweep);
         EXPECT_TRUE(recvEnter.warpLocalCursor.has_value());
+        EXPECT_NEAR(recvEnter.warpLocalCursor->first, 6.0, 0.1);
 
         // 未带 crossingArmedOnRemote 时推左边缘不返回
         auto stayBatch = SoftKvm::KvmInputBatch{ 77, SoftKvm::kBatchFlagSwapCmdCtrl, {} };
         winSm.OnRemoteInputBatch(stayBatch, 3100);
-        auto noRet = winSm.OnLocalCursorAt(0.0, 1920.0, -5, 0, 3110);
+        auto noRet = winSm.OnLocalCursorAt(0.0, 1920.0, -5, 0, 3110, 3110);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ControlledByPeer);
         EXPECT_TRUE(!noRet.sendCrossLeave.has_value());
 
@@ -339,13 +344,13 @@ namespace
         EXPECT_TRUE(armedFx.updatePortalVisual.has_value());
         EXPECT_EQ(armedFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
 
-        auto retFx = winSm.OnLocalCursorAt(0.0, 1920.0, -5, 0, 3220);
+        auto retFx = winSm.OnLocalCursorAt(0.0, 1920.0, -5, 0, 3220, 3220);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
         EXPECT_TRUE(retFx.runLocalKeyUpSweep);
         EXPECT_TRUE(retFx.sendCrossLeave.has_value());
         EXPECT_EQ(retFx.sendCrossLeave->sessionId, 77u);
         EXPECT_EQ(retFx.sendCrossLeave->returnDisplayKey, "mac-disp-1");
-        EXPECT_NEAR(retFx.sendCrossLeave->returnX, 2557.0, 0.5);
+        EXPECT_NEAR(retFx.sendCrossLeave->returnX, 2553.0, 0.5);
         EXPECT_NEAR(retFx.sendCrossLeave->returnY, 720.0, 1.5);
 
         // (e) 受控端 1500ms 看门狗超时自动退出 + Key-Up Sweep + 回发 0x34 emergency_reclaim 解锁主控端
@@ -561,8 +566,8 @@ namespace
         EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "mac-landscape");
     }
 
-    // 7. Wave 6 Fix 2: 跨出与跨回双边沿锁存（Edge-Latch）回归测试
-    void TestEdgeLatchOnCrossAndReturn()
+    // 7. 方案 #3: 移除松手沿锁存实现连续跨屏，仅 emergency_reclaim / 3xEsc 保留防死循环锁存
+    void TestContinuousCrossingAndAbortReleaseLatch()
     {
         PeerProtocol::PeerDisplayDescriptor winDisp{};
         winDisp.displayKey = "win-1";
@@ -597,51 +602,50 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateContext(true, winTopo, macTopo, layout);
 
-        // 按住触发键并跨出至 Mac
+        // 按住触发键并跨出至 Mac -> 零锁存，CrossingArmedOnRemote 立刻为 true，落点 inset = 6.0
         sm.OnLocalTriggerHeldChanged(true, 100);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
-        auto crossFx = sm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 110);
+        auto crossFx = sm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 110, 110);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
-        EXPECT_TRUE(sm.RequireTriggerReleaseAfterCross());
-        EXPECT_TRUE(!sm.CrossingArmedOnRemote());
-
-        // 跨屏后仍按住触发键（含连发）时，CrossingArmedOnRemote 必须保持 false
-        sm.OnLocalTriggerHeldChanged(true, 120);
-        sm.OnLocalTriggerHeldChanged(true, 150);
-        EXPECT_TRUE(!sm.CrossingArmedOnRemote());
-        EXPECT_TRUE(sm.RequireTriggerReleaseAfterCross());
-
-        // 松开触发键一次 -> 解除跨出锁存，保持 CrossedToPeer
-        sm.OnLocalTriggerHeldChanged(false, 200);
-        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
-        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterCross());
-        EXPECT_TRUE(!sm.CrossingArmedOnRemote());
-
-        // 再次按住触发键 -> CrossingArmedOnRemote 立刻变为 true
-        sm.OnLocalTriggerHeldChanged(true, 250);
+        EXPECT_NEAR(crossFx.sendCrossEnter->entryX, 6.0, 0.1);
         EXPECT_TRUE(sm.CrossingArmedOnRemote());
+        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
 
-        // 保持触发键按下期间收到对端 0x31 KvmCrossLeave -> 回到 Locked + Hidden 且锁存返回键
-        SoftKvm::KvmCrossLeaveMessage leaveMsg{ crossFx.sendCrossEnter->sessionId, "win-1", 1917.0, 540.0, "edge_return" };
-        auto leaveFx = sm.OnRemoteCrossLeave(leaveMsg);
-        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
-        EXPECT_TRUE(sm.RequireTriggerReleaseAfterReturn());
-        EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::Hidden);
+        // 保持触发键按下期间收到对端 0x31 KvmCrossLeave -> 直入 ArmedLocal + ArmedJade + 挂载防反弹门控
+        SoftKvm::KvmCrossLeaveMessage leaveMsg{ crossFx.sendCrossEnter->sessionId, "win-1", 1913.0, 540.0, "edge_return" };
+        auto leaveFx = sm.OnRemoteCrossLeave(leaveMsg, 200);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
+        EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::ArmedJade);
         EXPECT_TRUE(leaveFx.setLocalCursorLocked.has_value() && !(*leaveFx.setLocalCursorLocked));
+        EXPECT_TRUE(leaveFx.warpLocalCursor.has_value());
+        EXPECT_NEAR(leaveFx.warpLocalCursor->first, 1913.0, 0.1);
+        EXPECT_TRUE(sm.BounceGuard().active);
 
-        // 未松开触发键前持续收到 triggerHeld=true，必须保持 Locked + Hidden（绝不立刻弹回 ArmedLocal）
-        auto stillHeldFx = sm.OnLocalTriggerHeldChanged(true, 300);
+        // 松开触发键 -> 平滑回到 Locked + Hidden
+        sm.OnLocalTriggerHeldChanged(false, 250);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
         EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::Hidden);
+
+        // 再次按下触发键跨出，触发本地 3xEsc OnEmergencyReclaim -> 回到 Locked 并锁存 RequireTriggerReleaseAfterAbort
+        sm.OnLocalTriggerHeldChanged(true, 300);
+        auto crossFx2 = sm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 310, 310);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        (void)crossFx2;
+        auto abortFx = sm.OnEmergencyReclaim();
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(sm.RequireTriggerReleaseAfterAbort());
+        EXPECT_TRUE(abortFx.sendControlSync.has_value());
+
+        // 未松开触发键前保持 Locked（防拒收死循环）
+        auto stillHeldFx = sm.OnLocalTriggerHeldChanged(true, 350);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
         EXPECT_TRUE(!stillHeldFx.updatePortalVisual.has_value());
 
-        // 松开触发键 -> 解除返回锁存，保持 Locked
-        sm.OnLocalTriggerHeldChanged(false, 350);
-        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
-        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterReturn());
-
-        // 再次按下触发键 -> 正常进入 ArmedLocal 并亮起 Jade 光环
+        // 松开后清除异常锁存，再按下恢复 ArmedLocal
+        sm.OnLocalTriggerHeldChanged(false, 380);
+        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
         auto rearmFx = sm.OnLocalTriggerHeldChanged(true, 400);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(rearmFx.updatePortalVisual.has_value());
@@ -708,11 +712,11 @@ namespace
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(!preMove.sendCrossEnter.has_value());
 
-        auto crossRight = sm.OnLocalCursorAt(1935.0, 525.0, 25, 25, 120);
+        auto crossRight = sm.OnLocalCursorAt(1935.0, 525.0, 25, 25, 120, 120);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(crossRight.sendCrossEnter.has_value());
         EXPECT_EQ(crossRight.sendCrossEnter->targetDisplayKey, "mac-mid");
-        EXPECT_NEAR(crossRight.sendCrossEnter->entryX, 2.0, 0.5);
+        EXPECT_NEAR(crossRight.sendCrossEnter->entryX, 6.0, 0.5);
         EXPECT_NEAR(crossRight.sendCrossEnter->entryY, 680.0, 2.0);
 
         // 重置回 Locked 后测试反向穿越与防误触
@@ -734,11 +738,11 @@ namespace
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(!preLeft.sendCrossEnter.has_value());
 
-        auto crossLeft = sm.OnLocalCursorAt(1905.0, 525.0, -25, 25, 250);
+        auto crossLeft = sm.OnLocalCursorAt(1905.0, 525.0, -25, 25, 250, 250);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(crossLeft.sendCrossEnter.has_value());
         EXPECT_EQ(crossLeft.sendCrossEnter->targetDisplayKey, "mac-mid");
-        EXPECT_NEAR(crossLeft.sendCrossEnter->entryX, 2557.0, 0.5);
+        EXPECT_NEAR(crossLeft.sendCrossEnter->entryX, 2553.0, 0.5);
         EXPECT_NEAR(crossLeft.sendCrossEnter->entryY, 680.0, 2.0);
     }
 
@@ -1411,6 +1415,464 @@ namespace
         EXPECT_EQ(stallWin.moveStallOver80Ms, 0u);
         EXPECT_EQ(stallWin.moveStallOver150Ms, 0u);
     }
+
+    // 辅助：构造双机标准并排拓扑（Win 1920x1080 左 | Mac 2560x1440 右）
+    struct DualHostTestFixture
+    {
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        PeerProtocol::PeerHostTopology winTopo{};
+        PeerProtocol::PeerHostTopology macTopo{};
+        PeerProtocol::SharedPeerLayout layout{};
+        SoftKvm::SoftKvmStateMachine winSm; // Controller
+        SoftKvm::SoftKvmStateMachine macSm; // Controlled
+
+        DualHostTestFixture()
+        {
+            winDisp.displayKey = "win-1";
+            winDisp.isActive = true;
+            winDisp.isPrimary = true;
+            winDisp.boundsX = 0.0; winDisp.boundsY = 0.0;
+            winDisp.boundsW = 1920.0; winDisp.boundsH = 1080.0;
+            winDisp.orientedWidthMm = 597.0; winDisp.orientedHeightMm = 336.0;
+
+            macDisp.displayKey = "mac-1";
+            macDisp.isActive = true;
+            macDisp.isPrimary = true;
+            macDisp.boundsX = 0.0; macDisp.boundsY = 0.0;
+            macDisp.boundsW = 2560.0; macDisp.boundsH = 1440.0;
+            macDisp.orientedWidthMm = 597.0; macDisp.orientedHeightMm = 336.0;
+
+            winTopo.hostId = "win-host";
+            winTopo.os = "windows";
+            winTopo.activeDisplayCount = 1;
+            winTopo.displays = { winDisp };
+
+            macTopo.hostId = "mac-host";
+            macTopo.os = "macos";
+            macTopo.activeDisplayCount = 1;
+            macTopo.displays = { macDisp };
+
+            layout = PeerLayout::MakeDefaultLayout("win-host", winDisp, "mac-host", macDisp, 1000);
+
+            SoftKvm::SoftKvmConfig wCfg{};
+            wCfg.enabled = true;
+            wCfg.role = SoftKvm::KvmRole::Controller;
+            winSm.Configure(wCfg, "win-host");
+            winSm.UpdateContext(true, winTopo, macTopo, layout);
+
+            SoftKvm::SoftKvmConfig mCfg{};
+            mCfg.enabled = true;
+            mCfg.role = SoftKvm::KvmRole::Controlled;
+            macSm.Configure(mCfg, "mac-host");
+            macSm.UpdateContext(true, macTopo, winTopo, layout);
+        }
+    };
+
+    // 20. V1: 高速急停 0 反弹（< 28ms 硬驻留期间无论如何猛推进入边均 0 反弹，双端同构）
+    void TestV1HighSpeedStopZeroRebound()
+    {
+        DualHostTestFixture f;
+        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 40, 0, 1000, 1000);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(enterFx.sendCrossEnter.has_value());
+        EXPECT_NEAR(enterFx.sendCrossEnter->entryX, 6.0, 0.1);
+
+        // 受控端接收 0x30 并立即收到带 crossingArmedOnRemote 的首帧 keepalive
+        auto recvFx = f.macSm.OnRemoteCrossEnter(*enterFx.sendCrossEnter, 1000);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_NEAR(recvFx.warpLocalCursor->first, 6.0, 0.1);
+        f.macSm.OnRemoteInputBatch(
+            SoftKvm::KvmInputBatch{ enterFx.sendCrossEnter->sessionId, SoftKvm::kBatchFlagKeepalive | SoftKvm::kBatchFlagCrossingArmedOnRemote, {} },
+            1002);
+        EXPECT_TRUE(f.macSm.CrossingArmedOnRemote());
+
+        // < 28ms 内连续猛烈反向推左墙（模拟高速急停回弹），必须 0 反弹
+        for (uint64_t t = 1004; t <= 1027; t += 4)
+        {
+            auto fx = f.macSm.OnLocalCursorAt(0.0, 720.0, -35, 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+            EXPECT_TRUE(!fx.sendCrossLeave.has_value());
+        }
+
+        // 同样验证主控端返回直入 ArmedLocal 后 < 28ms 内猛推右墙 0 反弹
+        SoftKvm::KvmCrossLeaveMessage leave{ enterFx.sendCrossEnter->sessionId, "win-1", 1913.0, 540.0, "edge_return" };
+        f.winSm.OnRemoteCrossLeave(leave, 2000);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        for (uint64_t t = 2005; t <= 2027; t += 5)
+        {
+            auto fx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 35, 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+            EXPECT_TRUE(!fx.sendCrossEnter.has_value());
+        }
+    }
+
+    // 21. V2: 1s 内 5 次连续往返（全程按住快捷键不松手，0 误丢、0 反弹）
+    void TestV2FiveRoundTripsInOneSecondContinuousHold()
+    {
+        DualHostTestFixture f;
+        uint64_t t = 1000;
+        f.winSm.OnLocalTriggerHeldChanged(true, t);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+
+        for (int round = 0; round < 5; ++round)
+        {
+            // Win -> Mac（单程 100ms，5 往返总计 1000ms）
+            t += 10;
+            auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 12, 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+            EXPECT_TRUE(enterFx.sendCrossEnter.has_value());
+            EXPECT_TRUE(f.winSm.CrossingArmedOnRemote());
+
+            auto recvEnter = f.macSm.OnRemoteCrossEnter(*enterFx.sendCrossEnter, t);
+            EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+            EXPECT_NEAR(recvEnter.warpLocalCursor->first, 6.0, 0.1);
+            f.macSm.OnRemoteInputBatch(
+                SoftKvm::KvmInputBatch{ enterFx.sendCrossEnter->sessionId, SoftKvm::kBatchFlagKeepalive | SoftKvm::kBatchFlagCrossingArmedOnRemote, {} },
+                t + 2);
+
+            // 向内移动 >= 14px 解锁路径 A，且满足 >= 28ms 驻留后返回 Win
+            t += 30;
+            f.macSm.OnLocalCursorAt(25.0, 720.0, 19, 0, static_cast<int64_t>(t), t);
+            t += 30;
+            auto leaveFx = f.macSm.OnLocalCursorAt(0.0, 720.0, -25, 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(leaveFx.sendCrossLeave.has_value());
+            EXPECT_NEAR(leaveFx.sendCrossLeave->returnX, 1913.0, 0.5);
+
+            // Win 收到 0x31 直入 ArmedLocal（零松手）
+            auto retFx = f.winSm.OnRemoteCrossLeave(*leaveFx.sendCrossLeave, t);
+            EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+            EXPECT_TRUE(retFx.warpLocalCursor.has_value());
+            EXPECT_NEAR(retFx.warpLocalCursor->first, 1913.0, 0.5);
+
+            // 在 Win 向内离开 >= 14px 并满 >= 28ms，准备下一轮往返
+            t += 30;
+            f.winSm.OnLocalCursorAt(1890.0, 540.0, -23, 0, static_cast<int64_t>(t), t);
+            t += 30;
+            f.winSm.OnLocalCursorAt(1915.0, 540.0, 25, 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        }
+        EXPECT_TRUE((t - 1000) <= 1000);
+    }
+
+    // 22. V3: 浅跨 8px（未达 14px 路径 A）在 >= 28ms 后外推累计 10px 穿回，且向内移动清零累计
+    void TestV3ShallowCrossingOutwardPush10PxReturn()
+    {
+        DualHostTestFixture f;
+        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 1000, 1000);
+        EXPECT_TRUE(enterFx.sendCrossEnter.has_value());
+
+        f.macSm.OnRemoteCrossEnter(*enterFx.sendCrossEnter, 1000);
+        f.macSm.OnRemoteInputBatch(
+            SoftKvm::KvmInputBatch{ enterFx.sendCrossEnter->sessionId, SoftKvm::kBatchFlagKeepalive | SoftKvm::kBatchFlagCrossingArmedOnRemote, {} },
+            1002);
+
+        // 仅浅移至 x = 8.0（dPerp = 8.0 < 14.0，路径 A 未解锁）
+        f.macSm.OnLocalCursorAt(8.0, 720.0, 2, 0, 1010, 1010);
+        EXPECT_TRUE(!f.macSm.BounceGuard().spatialCleared);
+
+        // 已满 >= 28ms（t = 1040），先外推 6px（8 -> 2），累计 6 < 10 -> 拦截
+        auto push1 = f.macSm.OnLocalCursorAt(2.0, 720.0, -6, 0, 1040, 1040);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!push1.sendCrossLeave.has_value());
+
+        // 轻微向内移动 2px（2 -> 4）-> outwardAccum 必须立即归零！
+        f.macSm.OnLocalCursorAt(4.0, 720.0, 2, 0, 1050, 1050);
+        EXPECT_NEAR(f.macSm.BounceGuard().outwardAccum, 0.0, 1e-6);
+
+        // 再次外推 4px（4 -> 0，累计 4）+ 撞墙外推 4px（累计 8 < 10）-> 仍拦截
+        auto push2 = f.macSm.OnLocalCursorAt(0.0, 720.0, -4, 0, 1060, 1060);
+        EXPECT_TRUE(!push2.sendCrossLeave.has_value());
+        auto push3 = f.macSm.OnLocalCursorAt(0.0, 720.0, -4, 0, 1070, 1070);
+        EXPECT_TRUE(!push3.sendCrossLeave.has_value());
+
+        // 再撞墙外推 2px -> 累计达到 10.0px -> 路径 B 解锁，精确穿回！
+        auto push4 = f.macSm.OnLocalCursorAt(0.0, 720.0, -2, 0, 1080, 1080);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(push4.sendCrossLeave.has_value());
+        EXPECT_NEAR(push4.sendCrossLeave->returnX, 1913.0, 0.5);
+    }
+
+    // 23. V4: 10,000 帧 ±3px 高频抖动 0 误跨（双端 ArmedLocal 与 ControlledByPeer 均零误跨）
+    void TestV4TenThousandFrameJitterZeroFalseCross()
+    {
+        DualHostTestFixture f;
+        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 1000, 1000);
+        f.macSm.OnRemoteCrossEnter(*enterFx.sendCrossEnter, 1000);
+        f.macSm.OnRemoteInputBatch(
+            SoftKvm::KvmInputBatch{ enterFx.sendCrossEnter->sessionId, SoftKvm::kBatchFlagKeepalive | SoftKvm::kBatchFlagCrossingArmedOnRemote, {} },
+            1002);
+
+        // 落点 x = 6.0，满 28ms 后注入 10,000 帧 ±3px 震荡抖动（6 -> 3 -> 6 -> 9 -> 6）
+        static constexpr double kPattern[4] = { 3.0, 6.0, 9.0, 6.0 };
+        static constexpr int32_t kDx[4] = { -3, 3, 3, -3 };
+        uint64_t t = 1040;
+        for (int i = 0; i < 10000; ++i)
+        {
+            int idx = i & 3;
+            auto fx = f.macSm.OnLocalCursorAt(kPattern[idx], 720.0, kDx[idx], 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+            EXPECT_TRUE(!fx.sendCrossLeave.has_value());
+            t += 2;
+        }
+
+        // 主控端返回 ArmedLocal 落点 1913.0，同样注入 10,000 帧 ±3px 震荡抖动（1916 -> 1913 -> 1910 -> 1913）
+        SoftKvm::KvmCrossLeaveMessage leave{ enterFx.sendCrossEnter->sessionId, "win-1", 1913.0, 540.0, "edge_return" };
+        f.winSm.OnRemoteCrossLeave(leave, 30000);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        static constexpr double kWinPattern[4] = { 1916.0, 1913.0, 1910.0, 1913.0 };
+        static constexpr int32_t kWinDx[4] = { 3, -3, -3, 3 };
+        t = 30040;
+        for (int i = 0; i < 10000; ++i)
+        {
+            int idx = i & 3;
+            auto fx = f.winSm.OnLocalCursorAt(kWinPattern[idx], 540.0, kWinDx[idx], 0, static_cast<int64_t>(t), t);
+            EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+            EXPECT_TRUE(!fx.sendCrossEnter.has_value());
+            t += 2;
+        }
+    }
+
+    // 24. V5: 旧版 2px 入站落点钳位至 6px + 三明治对侧边缝不受 EntryBounceGuard 阻塞
+    void TestV5LegacyTwoPxInboundClampingAndOppositeSeamUnblocked()
+    {
+        // 三明治：[Win Left 0..1920] | [Mac Mid 0..2560] | [Win Right 1920..3840]
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-left"; w1.isActive = true; w1.isPrimary = true;
+        w1.boundsX = 0.0; w1.boundsY = 0.0; w1.boundsW = 1920.0; w1.boundsH = 1080.0;
+        w1.orientedWidthMm = 597.0; w1.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-right"; w2.isActive = true;
+        w2.boundsX = 1920.0; w2.boundsY = 0.0; w2.boundsW = 1920.0; w2.boundsH = 1080.0;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor macMid{};
+        macMid.displayKey = "mac-mid"; macMid.isActive = true; macMid.isPrimary = true;
+        macMid.boundsX = 0.0; macMid.boundsY = 0.0; macMid.boundsW = 2560.0; macMid.boundsH = 1440.0;
+        macMid.orientedWidthMm = 597.0; macMid.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.hostName = "Win"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { w1, w2 };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.hostName = "Mac"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1; macTopo.displays = { macMid };
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2; unified.updatedAtMs = 1000; unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-left",  "", 0, "Win Left",  false, true,  0, 597.0, 336.0, 1920.0, 1080.0,    0.0, 0.0 },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,  0, 597.0, 336.0, 2560.0, 1440.0,  597.0, 0.0 },
+            { "win-host", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 597.0, 336.0, 1920.0, 1080.0, 1194.0, 0.0 },
+        };
+
+        SoftKvm::SoftKvmStateMachine macSm;
+        SoftKvm::SoftKvmConfig mCfg{}; mCfg.enabled = true; mCfg.role = SoftKvm::KvmRole::Controlled;
+        macSm.Configure(mCfg, "mac-host");
+        macSm.UpdateUnifiedContext(true, macTopo, winTopo, unified);
+
+        // 旧版主控端发来 2.0px 落点（左缘进入）-> 必须钳位至 6.0px 并仅保护 ("mac-mid", Left)
+        auto enterFx = macSm.OnRemoteCrossEnter(
+            SoftKvm::KvmCrossEnterMessage{ 11, "win-host", "mac-mid", 2.0, 720.0, true, 1000 }, 1000);
+        EXPECT_TRUE(enterFx.warpLocalCursor.has_value());
+        EXPECT_NEAR(enterFx.warpLocalCursor->first, 6.0, 0.1);
+        EXPECT_TRUE(macSm.BounceGuard().active);
+        EXPECT_EQ(macSm.BounceGuard().displayKey, "mac-mid");
+        EXPECT_EQ(macSm.BounceGuard().enteredEdge, PeerLayout::AdjacencyEdge::Left);
+
+        // 武装状态下 < 28ms 时：左缘被拦截，但对侧右缘绝不被拦截！
+        macSm.OnRemoteInputBatch(
+            SoftKvm::KvmInputBatch{ 11, SoftKvm::kBatchFlagCrossingArmedOnRemote, {} }, 1005);
+        EXPECT_TRUE(macSm.BounceGuard().Blocks("mac-mid", PeerLayout::AdjacencyEdge::Left, 1010));
+        EXPECT_TRUE(!macSm.BounceGuard().Blocks("mac-mid", PeerLayout::AdjacencyEdge::Right, 1010));
+
+        auto rightExitFx = macSm.OnLocalCursorAt(2559.0, 720.0, 10, 0, 1010, 1010);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(rightExitFx.sendCrossLeave.has_value());
+        EXPECT_EQ(rightExitFx.sendCrossLeave->returnDisplayKey, "win-right");
+        EXPECT_NEAR(rightExitFx.sendCrossLeave->returnX, 1926.0, 0.5);
+
+        // 主控端收到旧版 2px returnX (1922.0 on win-right Left edge) -> 钳位至 1926.0
+        SoftKvm::SoftKvmStateMachine winSm;
+        SoftKvm::SoftKvmConfig wCfg{}; wCfg.enabled = true; wCfg.role = SoftKvm::KvmRole::Controller;
+        winSm.Configure(wCfg, "win-host");
+        winSm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        winSm.OnLocalTriggerHeldChanged(true, 2000);
+        auto outFx = winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 2010, 2010);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        auto legacyRet = winSm.OnRemoteCrossLeave(
+            SoftKvm::KvmCrossLeaveMessage{ outFx.sendCrossEnter->sessionId, "win-right", 1922.0, 540.0, "edge_return" },
+            2050);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(legacyRet.warpLocalCursor.has_value());
+        EXPECT_NEAR(legacyRet.warpLocalCursor->first, 1926.0, 0.1);
+    }
+
+    // 25. V6: emergency_reclaim 过期 sessionId 过滤 & m_requireTriggerReleaseAfterAbort
+    void TestV6EmergencyReclaimStaleSessionFilterAndAbortLatch()
+    {
+        DualHostTestFixture f;
+        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        auto c1 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 1010, 1010);
+        uint32_t sid1 = c1.sendCrossEnter->sessionId;
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+
+        // 返回后立刻开启新会话 #2
+        f.winSm.OnRemoteCrossLeave(SoftKvm::KvmCrossLeaveMessage{ sid1, "win-1", 1913.0, 540.0, "edge_return" }, 1100);
+        f.winSm.OnLocalCursorAt(1890.0, 540.0, -23, 0, 1130, 1130);
+        auto c2 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 29, 0, 1140, 1140);
+        uint32_t sid2 = c2.sendCrossEnter->sessionId;
+        EXPECT_TRUE(sid2 != sid1);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+
+        // 迟到的旧会话 #1 emergency_reclaim 必须被过滤忽略，不影响当前会话 #2
+        auto staleFx = f.winSm.OnRemoteControlSync(
+            SoftKvm::KvmControlSyncMessage{ sid1, "emergency_reclaim", "", "", 0 }, 1150);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_EQ(f.winSm.ActiveSessionId(), sid2);
+        EXPECT_TRUE(!staleFx.setLocalCursorLocked.has_value());
+
+        // 匹配当前会话 #2 的 emergency_reclaim -> 退回 Locked 并置 RequireTriggerReleaseAfterAbort
+        auto validFx = f.winSm.OnRemoteControlSync(
+            SoftKvm::KvmControlSyncMessage{ sid2, "emergency_reclaim", "", "", 0 }, 1160);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(validFx.setLocalCursorLocked.has_value() && !(*validFx.setLocalCursorLocked));
+        EXPECT_TRUE(f.winSm.RequireTriggerReleaseAfterAbort());
+
+        // 按键未松前拒绝再次进入 ArmedLocal（防拒收死循环）；松手后解除
+        f.winSm.OnLocalTriggerHeldChanged(true, 1200);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        f.winSm.OnLocalTriggerHeldChanged(false, 1210);
+        EXPECT_TRUE(!f.winSm.RequireTriggerReleaseAfterAbort());
+        f.winSm.OnLocalTriggerHeldChanged(true, 1220);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+    }
+
+    // 26. V7: SetCalibrationFreeCross 免快捷键自由跨屏 + SyncCursorAnchor 锚点同步
+    void TestV7CalibrationFreeCrossAndSyncCursorAnchor()
+    {
+        DualHostTestFixture f;
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!f.winSm.EffectiveTriggerHeld());
+
+        // 未按物理快捷键时开启校准模式 -> EffectiveTriggerHeld() 为 true 并直入 ArmedLocal
+        auto calOnFx = f.winSm.SetCalibrationFreeCross(true, 1000);
+        EXPECT_TRUE(f.winSm.CalibrationFreeCross());
+        EXPECT_TRUE(f.winSm.EffectiveTriggerHeld());
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(calOnFx.updatePortalVisual.has_value());
+        EXPECT_EQ(calOnFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+
+        // 免快捷键直接跨出 -> CrossingArmedOnRemote == true
+        auto crossFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 1010, 1010);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(f.winSm.CrossingArmedOnRemote());
+
+        // 跨回后因校准仍开启 -> 直入 ArmedLocal
+        f.winSm.OnRemoteCrossLeave(
+            SoftKvm::KvmCrossLeaveMessage{ crossFx.sendCrossEnter->sessionId, "win-1", 1913.0, 540.0, "edge_return" },
+            1100);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+
+        // SyncCursorAnchor 同步到屏幕中央后，轻微移动绝不产生伪线段误跨
+        f.winSm.SyncCursorAnchor(960.0, 540.0);
+        auto safeMove = f.winSm.OnLocalCursorAt(965.0, 540.0, 5, 0, 1150, 1150);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!safeMove.sendCrossEnter.has_value());
+
+        // 关闭校准模式 -> 平滑退回 Locked + Hidden
+        auto calOffFx = f.winSm.SetCalibrationFreeCross(false, 1200);
+        EXPECT_TRUE(!f.winSm.CalibrationFreeCross());
+        EXPECT_TRUE(!f.winSm.EffectiveTriggerHeld());
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(calOffFx.updatePortalVisual.has_value());
+        EXPECT_EQ(calOffFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::Hidden);
+    }
+
+    // 27. V8: 拖拽态贴边防误跨阻尼（关闭 ±3px 轻触；紧贴 <=1px + 150ms 内外推 >=14px；内接缝 >=6px；LBUTTONUP 清零）
+    void TestV8DragSeamHysteresisWallAndInnerSandwich()
+    {
+        // (a) 物理外边拖拽阻尼
+        DualHostTestFixture f;
+        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+
+        // 距离右缘 2px (1917，在常规 ±3px 带内但 > 1.0px) 拖拽外推 -> 必须拦截！
+        auto lightTouch = f.winSm.OnLocalCursorAt(1917.0, 540.0, 10, 0, 1010, 1010, /*isLocalDragging=*/true);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!lightTouch.sendCrossEnter.has_value());
+
+        // 紧贴右缘 (1919.0, <= 1.0px)：累计推 6 + 6 = 12px (< 14px) -> 仍拦截
+        auto d1 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 1020, 1020, true);
+        EXPECT_TRUE(!d1.sendCrossEnter.has_value());
+        auto d2 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 1050, 1050, true);
+        EXPECT_TRUE(!d2.sendCrossEnter.has_value());
+
+        // 模拟 WM_LBUTTONUP 立即清零阻尼累计 -> 之后再推 6px (< 14px) 不应直接跨屏
+        f.winSm.ResetLocalDragSeamHysteresis();
+        auto d3 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 1060, 1060, true);
+        EXPECT_TRUE(!d3.sendCrossEnter.has_value());
+
+        // 超出 150ms 窗口后旧累计失效：1060 -> 1220 (dt=160ms > 150ms) 推 10px (< 14px) -> 仍拦截
+        auto d4 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 1220, 1220, true);
+        EXPECT_TRUE(!d4.sendCrossEnter.has_value());
+
+        // 150ms 内再推 4px -> 累计 14.0px -> 正式跨屏！
+        auto d5 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 4, 0, 1260, 1260, true);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(d5.sendCrossEnter.has_value());
+
+        // (b) 三明治夹心内接缝拖拽越界 >= 6.0px 门槛（含多帧慢速拖拽）
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-left"; w1.isActive = true; w1.isPrimary = true;
+        w1.boundsX = 0.0; w1.boundsY = 0.0; w1.boundsW = 1920.0; w1.boundsH = 1080.0;
+        w1.orientedWidthMm = 597.0; w1.orientedHeightMm = 336.0;
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-right"; w2.isActive = true;
+        w2.boundsX = 1920.0; w2.boundsY = 0.0; w2.boundsW = 1920.0; w2.boundsH = 1080.0;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+        PeerProtocol::PeerDisplayDescriptor macMid{};
+        macMid.displayKey = "mac-mid"; macMid.isActive = true; macMid.isPrimary = true;
+        macMid.boundsX = 0.0; macMid.boundsY = 0.0; macMid.boundsW = 2560.0; macMid.boundsH = 1440.0;
+        macMid.orientedWidthMm = 597.0; macMid.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.hostName = "Win"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { w1, w2 };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.hostName = "Mac"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1; macTopo.displays = { macMid };
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2; unified.updatedAtMs = 1000; unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-left",  "", 0, "Win Left",  false, true,  0, 597.0, 336.0, 1920.0, 1080.0,    0.0, 0.0 },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,  0, 597.0, 336.0, 2560.0, 1440.0,  597.0, 0.0 },
+            { "win-host", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 597.0, 336.0, 1920.0, 1080.0, 1194.0, 0.0 },
+        };
+
+        SoftKvm::SoftKvmStateMachine sandSm;
+        SoftKvm::SoftKvmConfig sCfg{}; sCfg.enabled = true; sCfg.role = SoftKvm::KvmRole::Controller;
+        sandSm.Configure(sCfg, "win-host");
+        sandSm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        EXPECT_TRUE(sandSm.Geometries()[0].isInternalLocalSeam);
+
+        sandSm.OnLocalTriggerHeldChanged(true, 2000);
+        sandSm.OnLocalCursorAt(1912.0, 500.0, 4, 0, 2010, 2010, true);
+        // 越过 x=1920 仅 4px (1924.0 < 1926.0) -> 阻尼拦截
+        auto innerSmall = sandSm.OnLocalCursorAt(1924.0, 500.0, 12, 0, 2020, 2020, true);
+        EXPECT_EQ(sandSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!innerSmall.sendCrossEnter.has_value());
+        // 150ms 内继续拖至 1926.0（越界 >= 6.0px）-> 精准跨入 mac-mid！
+        auto innerPass = sandSm.OnLocalCursorAt(1926.0, 500.0, 2, 0, 2040, 2040, true);
+        EXPECT_EQ(sandSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(innerPass.sendCrossEnter.has_value());
+        EXPECT_EQ(innerPass.sendCrossEnter->targetDisplayKey, "mac-mid");
+        EXPECT_NEAR(innerPass.sendCrossEnter->entryX, 6.0, 0.5);
+    }
 } // namespace
 
 int main()
@@ -1422,7 +1884,7 @@ int main()
     RunTest("Hold-to-Cross state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
     RunTest("3x Esc, triggers, 2.5ms coalescer, wheel accumulator, 1500ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
     RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);
-    RunTest("Edge-latch on cross and return (require trigger release)", TestEdgeLatchOnCrossAndReturn);
+    RunTest("Continuous crossing (zero edge-latch) & abort release latch", TestContinuousCrossingAndAbortReleaseLatch);
     RunTest("Line-segment traversal across internal multi-monitor seam", TestLineSegmentInternalSeamTraversal);
     RunTest("Dual XMI27B3 (isSmartMonitor=true, serialNumber=0) crossing allowed", TestDualSmartMonitorXMI27B3TopologyCrossingAllowed);
     RunTest("ControlledByPeer preemption (0ms trigger + 1.2s idle) & full-edge sandwich", TestControlledByPeerPreemptionAndFullEdgeSandwich);
@@ -1435,6 +1897,14 @@ int main()
     RunTest("RemoteInjectQueue earliest enqueueUs & move coalescing metrics", TestRemoteInjectQueueEnqueueUsAndMoveMetrics);
     RunTest("LatencyHistogram & KvmSessionTelemetryWindow percentiles & summary", TestLatencyHistogramAndTelemetryWindow);
     RunTest("Pure-move gap isolation & active stall boundary telemetry", TestPureMoveGapAndStallTelemetry);
+    RunTest("V1: High-speed stop zero rebound (<28ms hard dwell)", TestV1HighSpeedStopZeroRebound);
+    RunTest("V2: 5 continuous round-trips in 1s without releasing trigger", TestV2FiveRoundTripsInOneSecondContinuousHold);
+    RunTest("V3: Shallow 8px crossing + 10px outward push return & inward reset", TestV3ShallowCrossingOutwardPush10PxReturn);
+    RunTest("V4: 10,000-frame +-3px jitter zero false cross", TestV4TenThousandFrameJitterZeroFalseCross);
+    RunTest("V5: Legacy 2px inbound clamping to 6px & opposite sandwich seam unblocked", TestV5LegacyTwoPxInboundClampingAndOppositeSeamUnblocked);
+    RunTest("V6: emergency_reclaim stale sessionId filter & abort release latch", TestV6EmergencyReclaimStaleSessionFilterAndAbortLatch);
+    RunTest("V7: SetCalibrationFreeCross free crossing & SyncCursorAnchor", TestV7CalibrationFreeCrossAndSyncCursorAnchor);
+    RunTest("V8: Drag seam hysteresis (1px wall, 14px/150ms, 6px inner seam, LBUTTONUP reset)", TestV8DragSeamHysteresisWallAndInnerSandwich);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

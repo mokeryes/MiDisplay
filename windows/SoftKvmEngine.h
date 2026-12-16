@@ -85,6 +85,9 @@ namespace SoftKvm
         void HandleSystemSuspendOrLock();
         void NotifyLocalSwitchedDisplayToPeer();
 
+        // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关
+        void SetCalibrationFreeCrossActive(bool active);
+
         KvmState CurrentState() const noexcept;
 
     private:
