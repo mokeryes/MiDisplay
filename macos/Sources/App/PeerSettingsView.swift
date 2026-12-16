@@ -27,7 +27,7 @@ struct PeerSettingsView: View {
                 }
 
                 connectionCard(p)
-                UnifiedArrangementCanvasCard(peerLink: peerLink)
+                UnifiedArrangementCanvasCard(peerLink: peerLink, calibration: state.screenCalibration)
                 SynergyControlsCard(softKvm: state.softKvm, clipboardSync: state.clipboardSync)
 
                 if peerLink.pairedPeer != nil && !peerLink.matchedDdcMonitors.isEmpty {
@@ -424,19 +424,22 @@ struct PeerSettingsView: View {
 
 struct UnifiedArrangementCanvasCard: View {
     @ObservedObject var peerLink: PeerLinkController
+    @ObservedObject var calibration: ScreenCalibrationController
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
-    @State private var draftDisplays: [UnifiedDisplayPlacement]?
-    @State private var hasUnappliedEdits = false
+    @State private var coarseDragDisplays: [UnifiedDisplayPlacement]?
 
     private var palette: DS.Palette {
         DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
     }
 
     private var displayedItems: [UnifiedDisplayPlacement] {
-        draftDisplays ?? peerLink.unifiedLayout?.displays ?? []
+        coarseDragDisplays
+            ?? calibration.liveDraftDisplays
+            ?? peerLink.unifiedLayout?.displays
+            ?? []
     }
 
     var body: some View {
@@ -448,25 +451,29 @@ struct UnifiedArrangementCanvasCard: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.ink)
 
+                    if calibration.isActive {
+                        Text("校准中 · 拖动调整粗排")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                            .lineLimit(1)
+                    }
+
                     Spacer(minLength: 8)
 
-                    if hasUnappliedEdits {
-                        Button("重置") {
-                            draftDisplays = nil
-                            hasUnappliedEdits = false
+                    if calibration.isActive {
+                        Button("完成校准") {
+                            coarseDragDisplays = nil
+                            calibration.commitAndFinishCalibration()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                    } else {
+                        Button("校准屏幕") {
+                            coarseDragDisplays = nil
+                            calibration.startCalibrationFromLocal()
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 28))
+                        .disabled(!calibration.canStartCalibration)
                     }
-
-                    Button("应用") {
-                        let toCommit = displayedItems
-                        guard !toCommit.isEmpty else { return }
-                        peerLink.applyUnifiedLayout(toCommit)
-                        draftDisplays = nil
-                        hasUnappliedEdits = false
-                    }
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: hasUnappliedEdits, height: 28))
-                    .disabled(displayedItems.isEmpty)
                 }
 
                 if displayedItems.isEmpty {
@@ -485,17 +492,21 @@ struct UnifiedArrangementCanvasCard: View {
                 } else {
                     UnifiedArrangementCanvasView(
                         displays: displayedItems,
-                        onUpdateDraft: { updated in
-                            draftDisplays = updated
-                            hasUnappliedEdits = (updated != (peerLink.unifiedLayout?.displays ?? []))
+                        isInteractive: calibration.isActive,
+                        onPreviewDraft: { updated in
+                            coarseDragDisplays = updated
+                        },
+                        onCommitDraft: { committed in
+                            coarseDragDisplays = nil
+                            calibration.applyCoarseArrangementChange(committed)
                         }
                     )
                 }
             }
         }
-        .onChange(of: peerLink.unifiedLayout) { _ in
-            if !hasUnappliedEdits {
-                draftDisplays = nil
+        .onChange(of: calibration.isActive) { active in
+            if !active {
+                coarseDragDisplays = nil
             }
         }
     }
@@ -565,10 +576,12 @@ struct WindowsVectorLogoShape: Shape {
     }
 }
 
-/// 全局俯视多屏等比排列画布（+X 右，+Y 下；全屏可独立磁吸拖动，渲染笔记本/显示器轮廓与 Mac/Windows 矢量标识）
+/// 全局俯视多屏等比排列画布（+X 右，+Y 下；默认只读预览，校准态解锁全屏独立磁吸粗排，渲染笔记本/显示器轮廓与 Mac/Windows 矢量标识）
 private struct UnifiedArrangementCanvasView: View {
     let displays: [UnifiedDisplayPlacement]
-    let onUpdateDraft: ([UnifiedDisplayPlacement]) -> Void
+    let isInteractive: Bool
+    let onPreviewDraft: ([UnifiedDisplayPlacement]) -> Void
+    let onCommitDraft: ([UnifiedDisplayPlacement]) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -621,9 +634,11 @@ private struct UnifiedArrangementCanvasView: View {
                         y: screenRect.minY + totalFrameH / 2.0
                     )
                     .zIndex(isDragging ? 10 : 1)
+                    .allowsHitTesting(isInteractive)
                     .gesture(
                         DragGesture(minimumDistance: 2, coordinateSpace: .named("unifiedArrangeCanvas"))
                             .onChanged { value in
+                                guard isInteractive else { return }
                                 if draggingId != disp.id {
                                     draggingId = disp.id
                                     dragStartOriginMm = CGPoint(x: disp.xMm, y: disp.yMm)
@@ -645,10 +660,17 @@ private struct UnifiedArrangementCanvasView: View {
                                 if let idx = next.firstIndex(where: { $0.id == disp.id }) {
                                     next[idx].xMm = PeerLayoutEngine.round1(snapped.x)
                                     next[idx].yMm = PeerLayoutEngine.round1(snapped.y)
-                                    onUpdateDraft(next)
+                                    onPreviewDraft(next)
                                 }
                             }
                             .onEnded { _ in
+                                guard isInteractive else {
+                                    draggingId = nil
+                                    dragStartOriginMm = nil
+                                    frozenLayoutScale = nil
+                                    frozenWorldOrigin = nil
+                                    return
+                                }
                                 if let idx = displays.firstIndex(where: { $0.id == disp.id }) {
                                     let others = displays.filter { $0.id != disp.id }
                                     let resolved = resolveFinalNonOverlap(
@@ -657,13 +679,14 @@ private struct UnifiedArrangementCanvasView: View {
                                     )
                                     var next = displays
                                     next[idx] = resolved
-                                    onUpdateDraft(next)
+                                    onCommitDraft(next)
                                 }
                                 draggingId = nil
                                 dragStartOriginMm = nil
                                 frozenLayoutScale = nil
                                 frozenWorldOrigin = nil
-                            }
+                            },
+                        including: isInteractive ? .all : .none
                     )
                 }
 
