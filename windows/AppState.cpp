@@ -5,6 +5,7 @@
 #include "AppLogger.h"
 #include "Config.h"
 #include "Device.h"
+#include "LanScanner.h"
 #include "Util.h"
 
 #include <algorithm>
