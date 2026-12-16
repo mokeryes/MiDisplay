@@ -277,6 +277,8 @@ namespace PeerLink
             std::string peerIp;
             bool isLinkLocal{ false };
             bool isWired{ false };
+            std::string localIp;
+            TransportKind localTransport{ TransportKind::Unknown };
             uint64_t connectedAtMs{ 0 };
             uint64_t lastActivityMs{ 0 };
             uint64_t generation{ 0 };
@@ -354,7 +356,8 @@ namespace PeerLink
             uint16_t bulkPort,
             bool isLinkLocalHint,
             bool isWiredHint,
-            uint64_t nowMs)
+            uint64_t nowMs,
+            bool fromBeacon = false)
         {
             if (hostId.empty() || hostId == config.localHostId || ip.empty())
             {
@@ -387,7 +390,8 @@ namespace PeerLink
                 bulkPort > 0 ? bulkPort : PeerProtocol::kTcpBulkPort,
                 senderLinkLocal,
                 isWiredHint || senderLinkLocal,
-                nowMs);
+                nowMs,
+                fromBeacon);
             bool switched = false;
             rec.selector.SelectBest(nowMs, &switched);
             return changed || switched;
@@ -418,6 +422,8 @@ namespace PeerLink
                 snap.activePeerIp = controlChannel->peerIp;
                 snap.activeIsLinkLocal = controlChannel->isLinkLocal;
                 snap.activeIsWired = controlChannel->isWired;
+                snap.activeLocalIp = controlChannel->localIp;
+                snap.activeLocalTransport = controlChannel->localTransport;
             }
             else
             {
@@ -465,8 +471,7 @@ namespace PeerLink
                     {
                         if (ep.ip == snap.activePeerIp)
                         {
-                            snap.activeIsLinkLocal = ep.isLinkLocal;
-                            snap.activeIsWired = ep.isWiredHint;
+                            // 介质 / Link-Local 以控制通道 socket 的真实网卡为准，此处仅补充 RTT
                             if (ep.hasRttSample)
                             {
                                 snap.activeRttMs = std::max(0, static_cast<int>(std::lround(ep.ewmaRttUs / 1000.0)));
@@ -543,11 +548,33 @@ namespace PeerLink
             auto ch = std::make_shared<ActiveChannel>();
             ch->sock = sock;
             ch->peerIp = peerIp;
+
+            // 读取 socket 真实本机出站 IP，并探测其所在网卡介质（有线 / 无线）
+            bool localIsLinkLocal = false;
+            {
+                sockaddr_in localAddr{};
+                int localLen = sizeof(localAddr);
+                if (::getsockname(sock, reinterpret_cast<sockaddr*>(&localAddr), &localLen) == 0
+                    && localAddr.sin_family == AF_INET)
+                {
+                    ch->localIp = PeerIpFromSockaddr(localAddr);
+                    uint32_t const localIpHost = ::ntohl(localAddr.sin_addr.s_addr);
+                    localIsLinkLocal = LanScanner::IsLinkLocalIPv4(localIpHost);
+                    switch (LanScanner::ProbeLocalInterfaceTransport(localIpHost))
+                    {
+                    case LanScanner::LocalInterfaceTransport::Wired: ch->localTransport = TransportKind::Wired; break;
+                    case LanScanner::LocalInterfaceTransport::Wifi: ch->localTransport = TransportKind::Wifi; break;
+                    default: ch->localTransport = TransportKind::Unknown; break;
+                    }
+                }
+            }
+            bool peerIsLinkLocal = false;
             if (auto ipOpt = LanScanner::ParseIPv4(peerIp))
             {
-                ch->isLinkLocal = LanScanner::IsLinkLocalIPv4(*ipOpt);
-                ch->isWired = ch->isLinkLocal;
+                peerIsLinkLocal = LanScanner::IsLinkLocalIPv4(*ipOpt);
             }
+            ch->isLinkLocal = localIsLinkLocal || peerIsLinkLocal;
+            ch->isWired = (ch->localTransport == TransportKind::Wired);
             ch->connectedAtMs = SteadyNowMs();
             ch->lastActivityMs = ch->connectedAtMs;
 
@@ -556,22 +583,6 @@ namespace PeerLink
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 ch->generation = nextChannelGen++;
-                if (config.IsPaired())
-                {
-                    auto it = discovered.find(config.trustedPeer->peerHostId);
-                    if (it != discovered.end())
-                    {
-                        for (auto const& ep : it->second.selector.AllEndpoints())
-                        {
-                            if (ep.ip == peerIp)
-                            {
-                                ch->isLinkLocal = ep.isLinkLocal;
-                                ch->isWired = ep.isWiredHint;
-                                break;
-                            }
-                        }
-                    }
-                }
                 auto& slot = isBulk ? bulkChannel : controlChannel;
                 oldChannel = std::move(slot);
                 slot = ch;
@@ -1105,6 +1116,49 @@ namespace PeerLink
                 }
             };
 
+            // 多网卡场景：为每个活跃物理接口创建绑定该接口源 IP 的临时 UDP socket 发送，
+            // 避免所有广播/探测都只走默认 Wi-Fi 出口。优先绑定 49527（让对端回包仍落到主 udpSock），
+            // 失败则退化为临时端口（仅广播发现，无需回包）。
+            auto sendFromIface = [&](std::string const& srcIp, std::string const& dstIp, std::vector<uint8_t> const& pkt) -> bool {
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_port = ::htons(PeerProtocol::kUdpDiscoveryPort);
+                if (::inet_pton(AF_INET, dstIp.c_str(), &dst.sin_addr) != 1) return false;
+
+                uint16_t const ports[2] = { static_cast<uint16_t>(PeerProtocol::kUdpDiscoveryPort), static_cast<uint16_t>(0) };
+                for (uint16_t port : ports)
+                {
+                    SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                    if (s == INVALID_SOCKET) return false;
+                    BOOL on = TRUE;
+                    ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char const*>(&on), sizeof(on));
+                    ::setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char const*>(&on), sizeof(on));
+                    sockaddr_in src{};
+                    src.sin_family = AF_INET;
+                    src.sin_port = ::htons(port);
+                    if (::inet_pton(AF_INET, srcIp.c_str(), &src.sin_addr) != 1)
+                    {
+                        ::closesocket(s);
+                        return false;
+                    }
+                    if (::bind(s, reinterpret_cast<sockaddr*>(&src), sizeof(src)) != 0)
+                    {
+                        ::closesocket(s);
+                        continue;
+                    }
+                    int sent = ::sendto(
+                        s,
+                        reinterpret_cast<char const*>(pkt.data()),
+                        static_cast<int>(pkt.size()),
+                        0,
+                        reinterpret_cast<sockaddr*>(&dst),
+                        sizeof(dst));
+                    ::closesocket(s);
+                    return sent > 0;
+                }
+                return false;
+            };
+
             bool anyWired = false;
             bool anyLinkLocal = false;
             bool sentLinkLocalBcast = false;
@@ -1119,14 +1173,22 @@ namespace PeerLink
                 if (auto bcast = LanScanner::DirectedBroadcastIPv4(iface.ipv4, iface.netmask))
                 {
                     if (*bcast == "169.254.255.255") sentLinkLocalBcast = true;
-                    sendToIp(*bcast, bytes);
+                    if (!sendFromIface(iface.ipv4, *bcast, bytes))
+                    {
+                        sendToIp(*bcast, bytes);
+                    }
                 }
+                // 每个接口同时以自身源 IP 发送受限广播，保证各网卡均有出口
+                sendFromIface(iface.ipv4, "255.255.255.255", bytes);
             }
 
             baseBeacon.isLinkLocal = anyLinkLocal;
             baseBeacon.isWiredHint = anyWired;
-            auto globalBytes = PeerProtocol::EncodeUdpBeaconPacket(baseBeacon);
-            sendToIp("255.255.255.255", globalBytes);
+            if (ifaces.empty())
+            {
+                auto globalBytes = PeerProtocol::EncodeUdpBeaconPacket(baseBeacon);
+                sendToIp("255.255.255.255", globalBytes);
+            }
             if (kind == "discover" && !sentLinkLocalBcast)
             {
                 PeerProtocol::PeerBeaconPacket llPkt = baseBeacon;
@@ -1146,7 +1208,25 @@ namespace PeerLink
                 auto pingBytes = PeerProtocol::EncodeUdpRttProbePacket(ping);
                 for (auto const& ip : probeTargets)
                 {
-                    sendToIp(ip, pingBytes);
+                    // 目标与某接口同子网时，绑定该接口源 IP 发出，确保 RTT 反映该介质
+                    bool sent = false;
+                    if (auto dstOpt = LanScanner::ParseIPv4(ip))
+                    {
+                        for (auto const& iface : ifaces)
+                        {
+                            auto srcOpt = LanScanner::ParseIPv4(iface.ipv4);
+                            auto maskOpt = LanScanner::ParseIPv4(iface.netmask);
+                            if (srcOpt && maskOpt && ((*srcOpt & *maskOpt) == (*dstOpt & *maskOpt)))
+                            {
+                                sent = sendFromIface(iface.ipv4, ip, pingBytes);
+                                break;
+                            }
+                        }
+                    }
+                    if (!sent)
+                    {
+                        sendToIp(ip, pingBytes);
+                    }
                 }
             }
         }
@@ -1375,7 +1455,8 @@ namespace PeerLink
                             beacon->bulkPort,
                             beacon->isLinkLocal,
                             beacon->isWiredHint,
-                            rxNowMs);
+                            rxNowMs,
+                            true);
 
                         if (beacon->kind == "discover")
                         {
@@ -1398,6 +1479,21 @@ namespace PeerLink
 
                     if (shouldUnicastReply)
                     {
+                        // 以与对端同子网的本机物理网卡介质填充 isWiredHint，避免有线直连（非 169.254）被误报为无线
+                        if (auto senderOpt = LanScanner::ParseIPv4(senderIp))
+                        {
+                            for (auto const& iface : LanScanner::ActivePeerInterfaces())
+                            {
+                                auto srcOpt = LanScanner::ParseIPv4(iface.ipv4);
+                                auto maskOpt = LanScanner::ParseIPv4(iface.netmask);
+                                if (srcOpt && maskOpt && ((*srcOpt & *maskOpt) == (*senderOpt & *maskOpt)))
+                                {
+                                    replyPkt.isWiredHint = replyPkt.isWiredHint || iface.isWiredHint;
+                                    replyPkt.isLinkLocal = replyPkt.isLinkLocal || iface.isLinkLocal;
+                                    break;
+                                }
+                            }
+                        }
                         auto bytes = PeerProtocol::EncodeUdpBeaconPacket(replyPkt);
                         ::sendto(
                             udpSock,
@@ -1522,8 +1618,7 @@ namespace PeerLink
                         auto it = discovered.find(config.trustedPeer->peerHostId);
                         if (it != discovered.end())
                         {
-                            bool switched = false;
-                            desiredEp = it->second.selector.SelectBest(nowMs, &switched);
+                            desiredEp = it->second.selector.SelectBest(nowMs);
                             if (desiredEp)
                             {
                                 uint64_t elapsedDisc = (nowMs >= it->second.firstSeenMs)
@@ -1540,8 +1635,10 @@ namespace PeerLink
                                     connecting = true;
                                     lastDialAttemptMs = nowMs;
                                 }
-                                else if (ctrlCopy && switched && ctrlCopy->peerIp != desiredEp->ip
-                                    && canInitiate && (nowMs - lastDialAttemptMs) >= 2000)
+                                // UdpLoop 的 pong 回调已消费 SelectBest 的 switched 标志，
+                                // 这里直接以“活跃端点 != 当前控制通道端点”为准，并带 4s 退避平滑升轨
+                                else if (ctrlCopy && ctrlCopy->peerIp != desiredEp->ip
+                                    && canInitiate && (nowMs - lastDialAttemptMs) >= 4000)
                                 {
                                     shouldUpgradeEndpoint = true;
                                     lastDialAttemptMs = nowMs;

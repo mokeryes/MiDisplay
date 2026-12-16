@@ -69,18 +69,30 @@ namespace PeerLayout
             uint16_t bulkPort,
             bool isLinkLocal,
             bool isWiredHint,
-            uint64_t nowMs)
+            uint64_t nowMs,
+            bool fromBeacon = true)
         {
             auto& ep = m_endpoints[ip];
-            if (ep.ip.empty())
+            bool const existed = !ep.ip.empty();
+            if (!existed)
             {
                 ep.ip = ip;
                 ep.ewmaRttUs = isLinkLocal ? 400.0 : (isWiredHint ? 1200.0 : 4000.0);
             }
             ep.ctrlPort = ctrlPort;
             ep.bulkPort = bulkPort;
-            ep.isLinkLocal = isLinkLocal;
-            ep.isWiredHint = isWiredHint;
+            if (fromBeacon || !existed)
+            {
+                ep.isLinkLocal = isLinkLocal;
+                ep.isWiredHint = isWiredHint;
+            }
+            else
+            {
+                // 非 beacon（TCP 扫描 / 握手回调）无法判断介质，仅允许“升级”为有线/直连，
+                // 绝不把已被 beacon 确认的 isWiredHint / isLinkLocal 抹回 false。
+                ep.isLinkLocal = ep.isLinkLocal || isLinkLocal;
+                ep.isWiredHint = ep.isWiredHint || isWiredHint;
+            }
             ep.lastSeenMs = nowMs;
             ep.failed = false;
         }

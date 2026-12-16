@@ -459,6 +459,151 @@ namespace
         EXPECT_EQ(v2Parsed->trustedPeer->pairedAtMs, 1765757000000);
         EXPECT_EQ(v2Parsed->unifiedLayout.updatedAtMs, 1765757000999);
     }
+
+    // 7. PeerHostTopology 新增 localTransport / localLinkLocal 往返与旧版 JSON 向后兼容
+    void TestHostTopologyTransportFieldsCompat()
+    {
+        PeerProtocol::PeerHostTopology topo{};
+        topo.hostId = "win-host";
+        topo.hostName = "Moker-PC";
+        topo.os = "windows";
+        topo.localTransport = "wired";
+        topo.localLinkLocal = true;
+        auto json = PeerProtocol::SerializePeerHostTopology(topo);
+        EXPECT_TRUE(json.find("\"localTransport\":\"wired\"") != std::string::npos);
+        EXPECT_TRUE(json.find("\"localLinkLocal\":true") != std::string::npos);
+        auto parsed = PeerProtocol::ParsePeerHostTopology(json);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->localTransport, "wired");
+        EXPECT_TRUE(parsed->localLinkLocal);
+        EXPECT_TRUE(*parsed == topo);
+
+        topo.localTransport = "WiFi";
+        topo.localLinkLocal = false;
+        auto parsedWifi = PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(topo));
+        EXPECT_TRUE(parsedWifi.has_value());
+        EXPECT_EQ(parsedWifi->localTransport, "wifi");
+        EXPECT_TRUE(!parsedWifi->localLinkLocal);
+
+        // 旧版（无新字段）JSON：缺省为空串 / false
+        auto legacy = PeerProtocol::ParsePeerHostTopology(
+            R"({"hostId":"mac-host","hostName":"MacBook","os":"macos","activeDisplayCount":0,"displays":[]})");
+        EXPECT_TRUE(legacy.has_value());
+        EXPECT_TRUE(legacy->localTransport.empty());
+        EXPECT_TRUE(!legacy->localLinkLocal);
+
+        // 未知取值归一化为 unknown
+        auto weird = PeerProtocol::ParsePeerHostTopology(
+            R"({"hostId":"x","localTransport":"carrier-pigeon","localLinkLocal":true})");
+        EXPECT_TRUE(weird.has_value());
+        EXPECT_EQ(weird->localTransport, "unknown");
+        EXPECT_TRUE(weird->localLinkLocal);
+    }
+
+    // 8. 远端 SharedLayoutSync 4 屏布局 + 本机仅 1 块活跃屏（软断开「仅在 2 上显示」）→ 保留活跃屏坐标并剔除幽灵屏
+    void TestRemoteLayoutPrunesGhostDisplays()
+    {
+        auto makePlacement = [](std::string host, std::string os, std::string key, std::string pnp, uint32_t serial,
+                                double x, double y) {
+            PeerProtocol::UnifiedDisplayPlacement d{};
+            d.hostId = std::move(host);
+            d.hostOs = std::move(os);
+            d.displayKey = std::move(key);
+            d.pnpId = std::move(pnp);
+            d.serialNumber = serial;
+            d.xMm = x;
+            d.yMm = y;
+            return d;
+        };
+
+        PeerProtocol::UnifiedWorkspaceLayout remote{};
+        remote.v = PeerProtocol::kProtocolVersion;
+        remote.updatedAtMs = 1765757005000;
+        remote.updatedByHostId = "mac-host";
+        // 幽灵：Windows 1 号横屏 XMI27B3 serial 0（已软断开）与 3 号屏（已拔出）
+        remote.displays.push_back(makePlacement("win-host", "windows", "win-1", "XMI27B3", 0, -700.0, 0.0));
+        remote.displays.push_back(makePlacement("win-host", "windows", "win-2", "DEL4321", 777, 0.0, 120.0));
+        remote.displays.push_back(makePlacement("win-host", "windows", "win-3", "AOC0001", 5, -700.0, 400.0));
+        remote.displays.push_back(makePlacement("mac-host", "macos", "mac-builtin", "", 0, 597.0, 30.0));
+
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-host";
+        localTopo.hostName = "Moker-PC";
+        localTopo.os = "windows";
+        localTopo.activeDisplayCount = 1;
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-1"; w1.pnpId = "XMI27B3"; w1.serialNumber = 0; w1.isActive = false;
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-2"; w2.pnpId = "DEL4321"; w2.serialNumber = 777;
+        w2.isActive = true; w2.isPrimary = true;
+        w2.boundsX = 0; w2.boundsY = 0; w2.boundsW = 2560; w2.boundsH = 1440;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+        localTopo.displays = { w1, w2 };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        PeerProtocol::PeerDisplayDescriptor m1{};
+        m1.displayKey = "mac-builtin"; m1.isActive = true; m1.isBuiltin = true; m1.isPrimary = true;
+        m1.boundsX = 0; m1.boundsY = 0; m1.boundsW = 1512; m1.boundsH = 982;
+        m1.orientedWidthMm = 302.0; m1.orientedHeightMm = 196.0;
+        macTopo.displays = { m1 };
+
+        auto merged = PeerLayout::SynthesizeOrMergeUnifiedLayout(remote, localTopo, macTopo, remote.updatedAtMs, false);
+        EXPECT_EQ(merged.displays.size(), 2u);
+        bool sawWin2 = false;
+        bool sawMac = false;
+        for (auto const& d : merged.displays)
+        {
+            EXPECT_TRUE(d.displayKey != "win-1");
+            EXPECT_TRUE(d.displayKey != "win-3");
+            EXPECT_TRUE(!(d.pnpId == "XMI27B3" && d.serialNumber == 0));
+            if (d.displayKey == "win-2")
+            {
+                sawWin2 = true;
+                EXPECT_NEAR(d.xMm, 0.0, 0.01);
+                EXPECT_NEAR(d.yMm, 120.0, 0.01);
+            }
+            if (d.displayKey == "mac-builtin")
+            {
+                sawMac = true;
+                EXPECT_NEAR(d.xMm, 597.0, 0.01);
+                EXPECT_NEAR(d.yMm, 30.0, 0.01);
+            }
+        }
+        EXPECT_TRUE(sawWin2 && sawMac);
+        EXPECT_EQ(merged.updatedAtMs, remote.updatedAtMs);
+    }
+
+    // 9. EndpointSelector：非 beacon 回调不得抹掉已由 beacon 确认的 isWiredHint / isLinkLocal
+    void TestEndpointSelectorKeepsWiredHint()
+    {
+        PeerLayout::EndpointSelector sel;
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 1000, true);
+        auto eps = sel.AllEndpoints();
+        EXPECT_EQ(eps.size(), 1u);
+        EXPECT_TRUE(eps[0].isWiredHint);
+
+        // TCP 扫描 / 握手回调（fromBeacon=false，hint=false）不应抹回
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, false, 1200, false);
+        eps = sel.AllEndpoints();
+        EXPECT_TRUE(eps[0].isWiredHint);
+        EXPECT_EQ(eps[0].lastSeenMs, 1200u);
+
+        // 真实 beacon 明确声明非有线时，允许降级（例如对端切到 Wi-Fi）
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, false, 1400, true);
+        eps = sel.AllEndpoints();
+        EXPECT_TRUE(!eps[0].isWiredHint);
+
+        // 非 beacon 首次发现的新端点保持传入值
+        sel.UpsertBeacon("192.168.1.9", 49528, 49529, false, false, 1500, false);
+        for (auto const& ep : sel.AllEndpoints())
+        {
+            if (ep.ip == "192.168.1.9") EXPECT_TRUE(!ep.isWiredHint);
+        }
+    }
 } // namespace
 
 int main()
@@ -470,6 +615,9 @@ int main()
     RunTest("ProjectHostDisplaysToOsOrigins Ignoring Peer OS & Closing Sandwich Gap", TestProjectHostDisplaysToOsOriginsClosesSandwichGap);
     RunTest("OS-to-mm Edge-Preserving BFS & Shared Monitor Occupancy Dedup", TestOsBfsAndSharedMonitorOccupancyDedup);
     RunTest("Link-Local/RTT Hysteresis & Backward-Safe v1/v2 Config Round-Trip", TestLegacyCompatibilityAndNetworkUtilities);
+    RunTest("PeerHostTopology localTransport/localLinkLocal Round-Trip & Legacy JSON Compat", TestHostTopologyTransportFieldsCompat);
+    RunTest("Remote SharedLayoutSync Merge Prunes Ghost Displays (XMI27B3 serial 0)", TestRemoteLayoutPrunesGhostDisplays);
+    RunTest("EndpointSelector Keeps Beacon-Confirmed isWiredHint Against TCP Upserts", TestEndpointSelectorKeepsWiredHint);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

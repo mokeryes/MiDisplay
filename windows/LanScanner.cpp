@@ -298,7 +298,9 @@ std::vector<InterfaceAddress> ActivePeerInterfaces() {
                 std::move(name),
                 FormatIPv4(ipHost),
                 FormatIPv4(maskHost),
-                hasGateway || IsLinkLocalIPv4(ipHost),
+                // 无网关的物理有线网口（如双机网线直连 10.10.10.2/24）同样视为优选物理网卡；
+                // 虚拟网卡已被上方 IF_TYPE / PhysicalAddressLength / IsVirtualAdapterWide 三道守卫排除
+                hasGateway || isWired || IsLinkLocalIPv4(ipHost),
                 isWired,
                 IsLinkLocalIPv4(ipHost)
             });
@@ -306,6 +308,50 @@ std::vector<InterfaceAddress> ActivePeerInterfaces() {
     }
 
     return FilterPeerInterfaces(raw);
+}
+
+LocalInterfaceTransport ProbeLocalInterfaceTransport(uint32_t localIpHostOrder) {
+    if (localIpHostOrder == 0u) {
+        return LocalInterfaceTransport::Unknown;
+    }
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG bufSize = 16 * 1024;
+    std::vector<BYTE> buffer;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+
+    for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(bufSize);
+        rc = ::GetAdaptersAddresses(
+            AF_INET,
+            flags,
+            nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+            &bufSize);
+    }
+    if (rc != NO_ERROR) {
+        return IsLinkLocalIPv4(localIpHostOrder) ? LocalInterfaceTransport::Wired : LocalInterfaceTransport::Unknown;
+    }
+
+    for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        for (PIP_ADAPTER_UNICAST_ADDRESS ua = adapter->FirstUnicastAddress;
+             ua != nullptr;
+             ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            auto const* sin = reinterpret_cast<sockaddr_in const*>(ua->Address.lpSockaddr);
+            if (::ntohl(sin->sin_addr.s_addr) != localIpHostOrder) {
+                continue;
+            }
+            return ClassifyLocalInterfaceTransport(static_cast<uint32_t>(adapter->IfType), localIpHostOrder);
+        }
+    }
+    return IsLinkLocalIPv4(localIpHostOrder) ? LocalInterfaceTransport::Wired : LocalInterfaceTransport::Unknown;
 }
 
 std::vector<std::wstring> ProbeHosts(
@@ -569,6 +615,11 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
 
 std::vector<InterfaceAddress> ActivePeerInterfaces() {
     return {};
+}
+
+LocalInterfaceTransport ProbeLocalInterfaceTransport(uint32_t localIpHostOrder) {
+    // 非 Windows 便携实现：仅 Link-Local 推断为有线，其余未知
+    return IsLinkLocalIPv4(localIpHostOrder) ? LocalInterfaceTransport::Wired : LocalInterfaceTransport::Unknown;
 }
 
 std::vector<std::wstring> ProbeHosts(

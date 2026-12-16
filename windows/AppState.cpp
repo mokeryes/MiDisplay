@@ -54,6 +54,34 @@ namespace
         dest[copyLen] = '\0';
     }
 
+    TrayProtocol::PeerTransportKind ToTrayTransport(PeerLink::TransportKind kind) noexcept
+    {
+        switch (kind)
+        {
+        case PeerLink::TransportKind::Wired: return TrayProtocol::PeerTransportKind::Wired;
+        case PeerLink::TransportKind::Wifi: return TrayProtocol::PeerTransportKind::Wifi;
+        default: return TrayProtocol::PeerTransportKind::Unknown;
+        }
+    }
+
+    // TopologyHello 的 "wired" / "wifi" / "unknown"（空串视为旧版未上报）
+    TrayProtocol::PeerTransportKind ParseTransportTag(std::string const& tag) noexcept
+    {
+        if (tag == "wired") return TrayProtocol::PeerTransportKind::Wired;
+        if (tag == "wifi") return TrayProtocol::PeerTransportKind::Wifi;
+        return TrayProtocol::PeerTransportKind::Unknown;
+    }
+
+    char const* TransportTag(PeerLink::TransportKind kind) noexcept
+    {
+        switch (kind)
+        {
+        case PeerLink::TransportKind::Wired: return "wired";
+        case PeerLink::TransportKind::Wifi: return "wifi";
+        default: return "unknown";
+        }
+    }
+
     constexpr auto kBacklightWriteDebounce = std::chrono::milliseconds(250);
     // 面板滑块拖动期间高频 SetBacklight / SetVolume 的尾次合并窗口（远小于 UI ~80ms 发送节拍，保证平滑跟手）
     constexpr auto kSliderDragDebounce = std::chrono::milliseconds(40);
@@ -668,6 +696,13 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     CopyAsciiTruncated(snap.peerHostId, std::size(snap.peerHostId), m_peerState.peerHostId);
     CopyAsciiTruncated(snap.peerOs, std::size(snap.peerOs), m_peerState.peerOs);
     CopyAsciiTruncated(snap.peerActiveIp, std::size(snap.peerActiveIp), m_peerState.activePeerIp);
+    CopyAsciiTruncated(snap.peerLocalIp, std::size(snap.peerLocalIp), m_peerState.activeLocalIp);
+    snap.peerLocalTransport = ToTrayTransport(m_peerState.activeLocalTransport);
+    if (m_peerState.controlConnected && m_peerTopology.has_value())
+    {
+        snap.peerRemoteTransport = ParseTransportTag(m_peerTopology->localTransport);
+        snap.peerRemoteIsLinkLocal = m_peerTopology->localLinkLocal;
+    }
     CopyWideTruncated(snap.peerErrorMessage, std::size(snap.peerErrorMessage), Util::Utf8ToWide(m_peerState.lastError));
 
     if (m_peerState.pendingTrust.has_value())
@@ -4950,6 +4985,14 @@ void AppState::ReconcileOffHostDisconnect()
             m_displays = std::move(liveDisplays);
             ApplyDisplayMapping();
         }
+        // 此处已抢先刷新 m_displays，300ms 后的 WM_DISPLAYCHANGE -> RefreshPhysicalDisplays 将算出
+        // displaysChanged == false 而吞掉双机同步；因此必须在这里立即把新拓扑同步给对端。
+        if (m_initialized)
+        {
+            SyncLocalOsLayoutChangeToUnified();
+            SyncSoftKvmContext();
+            stateChanged = true;
+        }
     }
 
     for (auto const& unplugged : unpluggedEntriesToReconcile)
@@ -5173,6 +5216,11 @@ void AppState::StartPeerLink()
             std::nullopt, localTopo, std::nullopt, 0, true);
         needSave = true;
     }
+    else if (!m_displays.empty() && SanitizeUnifiedLayoutAgainstLocalTopology())
+    {
+        // 磁盘上的陈旧多屏布局已按当前真实本机拓扑清洗（Sanitize 内部已持久化 unifiedLayout）
+        needSave = true;
+    }
     if (needSave)
     {
         Config::SavePeerLinkConfig(m_peerConfig);
@@ -5281,6 +5329,11 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         : m_peerState.localHostName;
     topo.os = "windows";
     topo.activeDisplayCount = static_cast<int>(m_displays.size());
+    // 上报本机控制 socket 的真实连接介质，供对端展示「本机有线/对端无线」等异构文案
+    topo.localTransport = TransportTag(m_peerState.controlConnected
+        ? m_peerState.activeLocalTransport
+        : PeerLink::TransportKind::Unknown);
+    topo.localLinkLocal = m_peerState.controlConnected && m_peerState.activeIsLinkLocal;
 
     std::unordered_set<std::string> emittedKeys;
     for (auto const& disp : m_displays)
@@ -5355,6 +5408,30 @@ void AppState::SendPeerLayoutIfConnected(bool applyToSystem)
     wire.applyToSystem = applyToSystem;
     std::string json = PeerProtocol::SerializeUnifiedWorkspaceLayout(wire);
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::SharedLayoutSync, json);
+}
+
+bool AppState::SanitizeUnifiedLayoutAgainstLocalTopology()
+{
+    if (m_displays.empty() || m_peerConfig.unifiedLayout.IsEmpty()) return false;
+    auto localTopo = BuildLocalPeerTopology();
+    bool anyActive = false;
+    for (auto const& d : localTopo.displays)
+    {
+        if (d.isActive) { anyActive = true; break; }
+    }
+    if (!anyActive) return false;
+
+    auto const& current = m_peerConfig.unifiedLayout;
+    // 保留已有活跃屏坐标，裁掉本机已软断开/拔出的陈旧屏；保留原 updatedAtMs / updatedByHostId，避免覆盖对端更新的布局
+    auto cleaned = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        current, localTopo, m_peerTopology, current.updatedAtMs, false);
+    cleaned.updatedByHostId = current.updatedByHostId;
+    cleaned.applyToSystem = false;
+    if (cleaned.displays == current.displays) return false;
+
+    m_peerConfig.unifiedLayout = std::move(cleaned);
+    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    return true;
 }
 
 void AppState::SyncLocalOsLayoutChangeToUnified()
@@ -5440,6 +5517,12 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     bool justConnected = (!m_wasPeerControlConnected && snap.controlConnected);
     bool justDisconnected = (m_wasPeerControlConnected && !snap.controlConnected);
     std::string prevPeerHostName = m_peerState.peerHostName;
+    // 已连接期间无缝切网（有线 <-> 无线 / 对端或本机 IP 变化）需把最新介质补发给对端
+    bool const linkMediumChanged = m_wasPeerControlConnected && snap.controlConnected
+        && (m_peerState.activePeerIp != snap.activePeerIp
+            || m_peerState.activeLocalIp != snap.activeLocalIp
+            || m_peerState.activeLocalTransport != snap.activeLocalTransport
+            || m_peerState.activeIsLinkLocal != snap.activeIsLinkLocal);
     m_wasPeerControlConnected = snap.controlConnected;
     m_peerState = snap;
 
@@ -5449,6 +5532,8 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
             "PeerLink connected to " + snap.peerHostName + " (" + snap.activePeerIp + ")",
             MiDisplay::LogCategory::Topology);
         SendPeerTopologyIfConnected();
+        // 重连前先以当前真实本机拓扑清洗磁盘/内存里的陈旧布局，绝不把已软断开/拔出的幽灵屏推回对端
+        SanitizeUnifiedLayoutAgainstLocalTopology();
         if (!m_peerConfig.unifiedLayout.IsEmpty() && m_peerConfig.unifiedLayout.updatedAtMs > 0)
         {
             SendPeerLayoutIfConnected(false);
@@ -5458,6 +5543,14 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         {
             m_softKvm->SendRoleSyncToPeer();
         }
+    }
+    else if (linkMediumChanged)
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "PeerLink medium changed: " + snap.activePeerIp + " <- " + snap.activeLocalIp
+                + " (" + TransportTag(snap.activeLocalTransport) + ")",
+            MiDisplay::LogCategory::Topology);
+        SendPeerTopologyIfConnected();
     }
     else if (justDisconnected)
     {
@@ -5560,7 +5653,26 @@ void AppState::HandlePeerControlMessage(
             if (PeerLayout::IsRemoteUnifiedLayoutNewer(localOpt, *remote))
             {
                 bool shouldApplyToSystem = remote->applyToSystem;
-                m_peerConfig.unifiedLayout = *remote;
+                // 严禁原样全盘覆写：以远端坐标为基础，结合真实本机拓扑与对端拓扑裁掉幽灵屏
+                // （本机已软断开 / 拔出的屏、对端已下线的屏），同时保留远端对仍活跃屏的排布。
+                auto localTopo = BuildLocalPeerTopology();
+                bool anyLocalActive = false;
+                for (auto const& d : localTopo.displays)
+                {
+                    if (d.isActive) { anyLocalActive = true; break; }
+                }
+                if (anyLocalActive)
+                {
+                    std::optional<PeerProtocol::UnifiedWorkspaceLayout> remoteOpt = *remote;
+                    auto pruned = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                        remoteOpt, localTopo, m_peerTopology, remote->updatedAtMs, false);
+                    pruned.updatedByHostId = remote->updatedByHostId;
+                    m_peerConfig.unifiedLayout = std::move(pruned);
+                }
+                else
+                {
+                    m_peerConfig.unifiedLayout = *remote;
+                }
                 m_peerConfig.unifiedLayout.applyToSystem = false;
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
                 SyncSoftKvmContext();

@@ -1679,9 +1679,27 @@ namespace PeerProtocol
         std::string os{ "windows" };
         int activeDisplayCount{ 0 };
         std::vector<PeerDisplayDescriptor> displays;
+        // 向后兼容扩展：本机当前控制 socket 的连接介质 "wired" | "wifi" | "unknown"（空串=旧版未上报）
+        std::string localTransport;
+        // 当前控制 socket 是否为 169.254.0.0/16 Link-Local 直连（缺失=false）
+        bool localLinkLocal{ false };
 
         bool operator==(PeerHostTopology const&) const = default;
     };
+
+    // 归一化连接介质标签：仅允许 "wired" / "wifi" / "unknown"（大小写不敏感，其它值一律 "unknown"）
+    inline std::string NormalizeTransportTag(std::string_view raw)
+    {
+        std::string lower;
+        lower.reserve(raw.size());
+        for (char ch : raw)
+        {
+            lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+        }
+        if (lower == "wired" || lower == "ethernet") return "wired";
+        if (lower == "wifi" || lower == "wi-fi" || lower == "wireless") return "wifi";
+        return "unknown";
+    }
 
     inline Json::Value ToJson(PeerDisplayDescriptor const& d)
     {
@@ -1750,6 +1768,11 @@ namespace PeerProtocol
             arr.push_back(ToJson(d));
         }
         obj["displays"] = std::move(arr);
+        if (!topo.localTransport.empty())
+        {
+            obj["localTransport"] = NormalizeTransportTag(topo.localTransport);
+        }
+        obj["localLinkLocal"] = topo.localLinkLocal;
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -1762,6 +1785,8 @@ namespace PeerProtocol
         if (auto const* p = root->Get("hostName")) topo.hostName = p->AsString();
         if (auto const* p = root->Get("os")) topo.os = NormalizeOsTag(p->AsString());
         if (auto const* p = root->Get("activeDisplayCount")) topo.activeDisplayCount = static_cast<int>(p->AsInt64());
+        if (auto const* p = root->Get("localTransport")) topo.localTransport = NormalizeTransportTag(p->AsString());
+        if (auto const* p = root->Get("localLinkLocal")) topo.localLinkLocal = p->AsBool(false);
         if (auto const* p = root->Get("displays"); p && p->AsArray())
         {
             for (auto const& item : *p->AsArray())

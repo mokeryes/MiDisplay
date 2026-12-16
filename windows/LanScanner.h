@@ -462,6 +462,34 @@ inline std::vector<std::string> CollectScanTargets(
 std::vector<InterfaceAddress> ActivePrivateInterfaces();
 std::vector<InterfaceAddress> ActivePeerInterfaces();
 
+// 本机出站 Socket 所在网卡介质（有线 / 无线 / 未知），用于连接介质展示与 TopologyHello 上报
+enum class LocalInterfaceTransport : uint8_t {
+    Unknown = 0,
+    Wired = 1,
+    Wifi = 2,
+};
+
+// 根据适配器 IfType 与本机 IP 推断介质（纯逻辑，便携可测）
+// ifType 取值：6=ETHERNET_CSMACD, 62=FASTETHER, 69=FASTETHER_FX, 71=IEEE80211, 117=GIGABITETHERNET
+inline LocalInterfaceTransport ClassifyLocalInterfaceTransport(uint32_t ifType, uint32_t localIpHostOrder) noexcept {
+    constexpr uint32_t kIfEthernet = 6u;
+    constexpr uint32_t kIfFastEther = 62u;
+    constexpr uint32_t kIfFastEtherFx = 69u;
+    constexpr uint32_t kIfWifi = 71u;
+    constexpr uint32_t kIfGigabitEther = 117u;
+    if (ifType == kIfWifi) {
+        return LocalInterfaceTransport::Wifi;
+    }
+    if (ifType == kIfEthernet || ifType == kIfFastEther || ifType == kIfFastEtherFx || ifType == kIfGigabitEther ||
+        IsLinkLocalIPv4(localIpHostOrder)) {
+        return LocalInterfaceTransport::Wired;
+    }
+    return LocalInterfaceTransport::Unknown;
+}
+
+// 查询本机 IPv4（主机字节序）所在的 UP 适配器介质；Windows 走 GetAdaptersAddresses，其他平台仅按 Link-Local 推断
+LocalInterfaceTransport ProbeLocalInterfaceTransport(uint32_t localIpHostOrder);
+
 std::vector<std::wstring> ProbeHosts(
     std::vector<std::string> const& hosts,
     uint16_t port = kDefaultAdbPort,

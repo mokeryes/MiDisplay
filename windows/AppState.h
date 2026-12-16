@@ -406,6 +406,8 @@ private:
     void SendPeerTopologyIfConnected();
     void SendPeerLayoutIfConnected(bool applyToSystem = false);
     void SyncLocalOsLayoutChangeToUnified();
+    // 以当前真实本机活跃拓扑清洗 m_peerConfig.unifiedLayout 中陈旧的本机屏（保留 updatedAtMs / 作者）；返回是否发生改动
+    bool SanitizeUnifiedLayoutAgainstLocalTopology();
     void ApplyUnifiedLayoutToLocalSystem(PeerProtocol::UnifiedWorkspaceLayout const& layout);
     void SyncSoftKvmContext();
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);

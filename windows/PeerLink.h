@@ -28,6 +28,14 @@ namespace PeerLink
         Connected = 3,
     };
 
+    // 连接介质（本机出站 socket 所在网卡）
+    enum class TransportKind : uint8_t
+    {
+        Unknown = 0,
+        Wired = 1,
+        Wifi = 2,
+    };
+
     struct DiscoveredHost
     {
         std::string hostId;
@@ -63,6 +71,9 @@ namespace PeerLink
         bool isScanning{ false };
         int activeRttMs{ -1 };
         std::string activePeerIp;
+        // 控制通道 socket 的真实本机出站 IP 与网卡介质（getsockname + GetAdaptersAddresses）
+        std::string activeLocalIp;
+        TransportKind activeLocalTransport{ TransportKind::Unknown };
         std::string localHostId;
         std::string localHostName;
         std::string peerHostId;
