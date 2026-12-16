@@ -858,6 +858,342 @@ func runPeerTests() {
         try peerExpectEqual(PeerLinkDiagnosticReport.empty.connectionMetadataLine, nil)
     }
 
+    // 12. Clamshell Close -> Reopen via updateLocalClusterFromOsChange (Zero Drift)
+    test("盒盖开盖布局零漂移：updateLocalClusterFromOsChange 以存活参考屏平移对齐（3 屏真实拓扑）") {
+        let winPortrait = UnifiedDisplayPlacement(
+            hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-portrait",
+            pnpId: "XMI27B3", serialNumber: 101, name: "Win 竖屏", isBuiltin: false, isPrimary: true,
+            rotationDegrees: 90, widthMm: 336.0, heightMm: 599.3, logicalW: 1440, logicalH: 2560,
+            xMm: 600.1, yMm: -102.3
+        )
+        let macLandscape = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+            pnpId: "DELA1B2", serialNumber: 202, name: "Mac 横屏", isBuiltin: false, isPrimary: false,
+            rotationDegrees: 0, widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: 936.1, yMm: -5.0
+        )
+        let macBuiltin = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+            pnpId: "", serialNumber: 0, name: "Mac 内置屏", isBuiltin: true, isPrimary: true,
+            rotationDegrees: 0, widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+            xMm: 1535.4, yMm: 139.6
+        )
+        let initialLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 1000,
+            updatedByHostId: "mac-1",
+            displays: [winPortrait, macLandscape, macBuiltin]
+        )
+
+        let winTopo = PeerHostTopology(
+            hostId: "win-1", hostName: "Moker-PC", os: "windows", activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-portrait", name: "Win 竖屏", pnpId: "XMI27B3", serialNumber: 101,
+                    boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 336.0, orientedHeightMm: 599.3,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+
+        // 12a. 模拟合盖：Mac 内置屏消失，Mac 横屏升为主屏
+        let closedMacTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "mac-ext", name: "Mac 横屏", pnpId: "DELA1B2", serialNumber: 202,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+            ]
+        )
+        let closedLayout = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: initialLayout,
+            localTopology: closedMacTopo,
+            peerTopology: winTopo,
+            updatedAtMs: 2000
+        )
+        try peerExpectEqual(closedLayout.displays.count, 2)
+        let closedMacExt = closedLayout.displays.first(where: { $0.displayKey == "mac-ext" })!
+        let closedWin = closedLayout.displays.first(where: { $0.displayKey == "win-portrait" })!
+        try peerExpectClose(closedMacExt.xMm, 936.1, tolerance: 0.1)
+        try peerExpectClose(closedMacExt.yMm, -5.0, tolerance: 0.1)
+        try peerExpectClose(closedWin.xMm, 600.1, tolerance: 0.1)
+        try peerExpectClose(closedWin.yMm, -102.3, tolerance: 0.1)
+
+        // 12b. 模拟开盖：Mac 内置屏恢复为主屏，OS 中 Mac 横屏位于其左侧 dx = -599.3 mm, dy = -144.6 mm
+        // (-723.0 / 1117.0) * 223.4 = -144.6 mm 精确对应
+        let reopenedMacTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "mac-builtin", name: "Mac 内置屏", pnpId: "", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 1728, boundsH: 1117,
+                    pixelWidth: 3456, pixelHeight: 2234, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 344.7, orientedHeightMm: 223.4,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "mac-ext", name: "Mac 横屏", pnpId: "DELA1B2", serialNumber: 202,
+                    boundsX: -2560, boundsY: -723, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+            ]
+        )
+        let reopenedLayout = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: closedLayout,
+            localTopology: reopenedMacTopo,
+            peerTopology: winTopo,
+            updatedAtMs: 3000
+        )
+        try peerExpectEqual(reopenedLayout.displays.count, 3)
+        let rWin = reopenedLayout.displays.first(where: { $0.displayKey == "win-portrait" })!
+        let rExt = reopenedLayout.displays.first(where: { $0.displayKey == "mac-ext" })!
+        let rBuiltin = reopenedLayout.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        try peerExpectClose(rWin.xMm, 600.1, tolerance: 0.1, "Win 竖屏不可被推离")
+        try peerExpectClose(rWin.yMm, -102.3, tolerance: 0.1, "Win 竖屏不可被推离")
+        try peerExpectClose(rExt.xMm, 936.1, tolerance: 0.1, "Mac 横屏坐标应零漂移")
+        try peerExpectClose(rExt.yMm, -5.0, tolerance: 0.1, "Mac 横屏坐标应零漂移")
+        try peerExpectClose(rBuiltin.xMm, 1535.4, tolerance: 0.1, "Mac 内置屏应精准复位")
+        try peerExpectClose(rBuiltin.yMm, 139.6, tolerance: 0.1, "Mac 内置屏应精准复位")
+    }
+
+    // 13. Clamshell Close -> Reopen via reconcileUnifiedLayout (Zero Drift)
+    test("盒盖开盖布局零漂移：reconcileUnifiedLayout 本机主屏回归不回退原点撕裂集群") {
+        let closedLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 2000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-portrait",
+                    pnpId: "XMI27B3", serialNumber: 101, name: "Win 竖屏", isBuiltin: false, isPrimary: true,
+                    rotationDegrees: 90, widthMm: 336.0, heightMm: 599.3, logicalW: 1440, logicalH: 2560,
+                    xMm: 600.1, yMm: -102.3
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+                    pnpId: "DELA1B2", serialNumber: 202, name: "Mac 横屏", isBuiltin: false, isPrimary: true,
+                    rotationDegrees: 0, widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 936.1, yMm: -5.0
+                ),
+            ]
+        )
+        let reopenedMacTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "mac-builtin", name: "Mac 内置屏", pnpId: "", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 1728, boundsH: 1117,
+                    pixelWidth: 3456, pixelHeight: 2234, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 344.7, orientedHeightMm: 223.4,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "mac-ext", name: "Mac 横屏", pnpId: "DELA1B2", serialNumber: 202,
+                    boundsX: -2560, boundsY: -723, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+            ]
+        )
+        let winTopo = PeerHostTopology(
+            hostId: "win-1", hostName: "Moker-PC", os: "windows", activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-portrait", name: "Win 竖屏", pnpId: "XMI27B3", serialNumber: 101,
+                    boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 336.0, orientedHeightMm: 599.3,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+
+        let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: closedLayout,
+            localTopology: reopenedMacTopo,
+            peerTopology: winTopo,
+            updatedByHostId: "mac-1",
+            updatedAtMs: 3000
+        )
+        try peerExpectEqual(reconciled.displays.count, 3)
+        let rWin = reconciled.displays.first(where: { $0.displayKey == "win-portrait" })!
+        let rExt = reconciled.displays.first(where: { $0.displayKey == "mac-ext" })!
+        let rBuiltin = reconciled.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        try peerExpectClose(rBuiltin.xMm, 1535.4, tolerance: 0.1, "Mac 内置屏应精准回到 (1535.4, 139.6)")
+        try peerExpectClose(rBuiltin.yMm, 139.6, tolerance: 0.1, "Mac 内置屏应精准回到 (1535.4, 139.6)")
+        try peerExpectClose(rExt.xMm, 936.1, tolerance: 0.1, "Mac 横屏应留在 (936.1, -5.0)")
+        try peerExpectClose(rExt.yMm, -5.0, tolerance: 0.1, "Mac 横屏应留在 (936.1, -5.0)")
+        try peerExpectClose(rWin.xMm, 600.1, tolerance: 0.1, "Win 竖屏应留在 (600.1, -102.3)")
+        try peerExpectClose(rWin.yMm, -102.3, tolerance: 0.1, "Win 竖屏应留在 (600.1, -102.3)")
+    }
+
+    // 14. Peer Returning Display Reference Alignment
+    test("对端回归屏参考对齐：对端主屏下线后恢复按对端 OS 相对偏移精准复位，而非盲目挂右侧居中") {
+        // 现有布局中：本机在右侧 (1000, 0)，对端仅剩副屏 win-sub 在 (500, 50)
+        let existingLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 1000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-main",
+                    name: "Mac Main", isBuiltin: true, isPrimary: true,
+                    widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+                    xMm: 1000.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-sub",
+                    pnpId: "DEL0002", serialNumber: 2, name: "Win Sub", isBuiltin: false, isPrimary: true,
+                    widthMm: 336.0, heightMm: 597.0, logicalW: 1440, logicalH: 2560,
+                    xMm: 500.0, yMm: 50.0
+                ),
+            ]
+        )
+        let macTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "mac-main", name: "Mac Main", pnpId: "", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 1728, boundsH: 1117,
+                    pixelWidth: 3456, pixelHeight: 2234, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 344.7, orientedHeightMm: 223.4,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+        // 对端主屏 win-primary 回归，在 Windows OS 中位于 win-sub 左侧（win-sub 在 win-primary 右侧 boundsX = 2560, boundsY = 360）
+        // 在 raw 中：win-primary @ (0, 0, 597x336)，win-sub @ (597.0, (360/1440)*336 = 84.0)
+        // 以存活屏 win-sub @ (500.0, 50.0) 平移：dx = 500 - 597 = -97.0，dy = 50 - 84 = -34.0
+        // 故 win-primary 应精准复位到 (-97.0, -34.0)，而非被扔到 baseBox.maxX (1344.7) 右侧！
+        let winReopenedTopo = PeerHostTopology(
+            hostId: "win-1", hostName: "Moker-PC", os: "windows", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-primary", name: "Win Primary", pnpId: "DEL0001", serialNumber: 1,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+                    orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "win-sub", name: "Win Sub", pnpId: "DEL0002", serialNumber: 2,
+                    boundsX: 2560, boundsY: 360, boundsW: 1440, boundsH: 2560,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 336.0, orientedHeightMm: 597.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+
+        let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: existingLayout,
+            localTopology: macTopo,
+            peerTopology: winReopenedTopo,
+            updatedByHostId: "win-1",
+            updatedAtMs: 2000
+        )
+        try peerExpectEqual(reconciled.displays.count, 3)
+        let pWinPrimary = reconciled.displays.first(where: { $0.displayKey == "win-primary" })!
+        let pWinSub = reconciled.displays.first(where: { $0.displayKey == "win-sub" })!
+        try peerExpectClose(pWinSub.xMm, 500.0, tolerance: 0.1, "存活对端副屏保持原坐标")
+        try peerExpectClose(pWinSub.yMm, 50.0, tolerance: 0.1, "存活对端副屏保持原坐标")
+        try peerExpectClose(pWinPrimary.xMm, -97.0, tolerance: 0.1, "回归对端主屏应按 OS 偏移精准复位到左侧")
+        try peerExpectClose(pWinPrimary.yMm, -34.0, tolerance: 0.1, "回归对端主屏应按 OS 偏移精准复位到左侧")
+
+        // updateLocalClusterFromOsChange 的对端分支也应保持一致的参考屏平移对齐
+        let updatedFromOs = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: existingLayout,
+            localTopology: macTopo,
+            peerTopology: winReopenedTopo,
+            updatedAtMs: 2500
+        )
+        let osWinPrimary = updatedFromOs.displays.first(where: { $0.displayKey == "win-primary" })!
+        try peerExpectClose(osWinPrimary.xMm, -97.0, tolerance: 0.1)
+        try peerExpectClose(osWinPrimary.yMm, -34.0, tolerance: 0.1)
+    }
+
+    // 15. Complete Display Key Replacement Fallback
+    test("全量换屏兜底：本地所有 displayKey 全部变更时仍锚定原本地旧坐标而非漂移到原点") {
+        let existingLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 1000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "old-mac-1",
+                    name: "Old Mac Screen", isBuiltin: false, isPrimary: true,
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 820.5, yMm: -120.0
+                ),
+            ]
+        )
+        let brandNewLocalTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "new-mac-primary", name: "New Primary", pnpId: "GSM1111", serialNumber: 11,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 600.0, orientedHeightMm: 340.0,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "new-mac-side", name: "New Side", pnpId: "GSM2222", serialNumber: 22,
+                    boundsX: 2560, boundsY: 0, boundsW: 1920, boundsH: 1080,
+                    pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1.0, rotationDegrees: 0,
+                    orientedWidthMm: 500.0, orientedHeightMm: 280.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+            ]
+        )
+
+        let fromOs = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: existingLayout,
+            localTopology: brandNewLocalTopo,
+            peerTopology: nil,
+            updatedAtMs: 2000
+        )
+        try peerExpectEqual(fromOs.displays.count, 2)
+        let osNewPrimary = fromOs.displays.first(where: { $0.displayKey == "new-mac-primary" })!
+        let osNewSide = fromOs.displays.first(where: { $0.displayKey == "new-mac-side" })!
+        try peerExpectClose(osNewPrimary.xMm, 820.5, tolerance: 0.1)
+        try peerExpectClose(osNewPrimary.yMm, -120.0, tolerance: 0.1)
+        try peerExpectClose(osNewSide.xMm, 1420.5, tolerance: 0.1)
+        try peerExpectClose(osNewSide.yMm, -120.0, tolerance: 0.1)
+
+        let fromReconcile = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: existingLayout,
+            localTopology: brandNewLocalTopo,
+            peerTopology: nil,
+            updatedByHostId: "mac-1",
+            updatedAtMs: 3000
+        )
+        try peerExpectEqual(fromReconcile.displays.count, 2)
+        let recNewPrimary = fromReconcile.displays.first(where: { $0.displayKey == "new-mac-primary" })!
+        let recNewSide = fromReconcile.displays.first(where: { $0.displayKey == "new-mac-side" })!
+        try peerExpectClose(recNewPrimary.xMm, 820.5, tolerance: 0.1)
+        try peerExpectClose(recNewPrimary.yMm, -120.0, tolerance: 0.1)
+        try peerExpectClose(recNewSide.xMm, 1420.5, tolerance: 0.1)
+        try peerExpectClose(recNewSide.yMm, -120.0, tolerance: 0.1)
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
