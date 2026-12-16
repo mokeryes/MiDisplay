@@ -7,7 +7,7 @@
 // - 路径穿越拒绝 + Windows 非法字符/保留设备名清洗 + .DS_Store 过滤
 // - <0.2ms 顶层 RemoteFileIndex 构建、并发目录统计、符号链接防环/防越界递归流式发送器
 // - 磁盘余量预检（+16MB 安全余量）、.midisplay-part 原子暂存、流式 SHA-256 校验、Name (1) 永不覆盖命名
-// - EWMA 速率/ETA 平滑与 250ms 胶囊显隐 / 4.5s 自动收起状态机
+// - EWMA 速率/ETA 平滑与传输全程常驻胶囊状态机（小文件 1s / 普通文件 3s 完成停留）
 
 #include "PeerProtocol.h"
 
@@ -40,10 +40,12 @@ namespace ClipboardSync
     inline constexpr size_t kChunkSizeBytes = 256u * 1024u;                // 262144 B = 256 KB
     inline constexpr uint64_t kDiskSpaceSafetyMarginBytes = 16ULL * 1024ULL * 1024ULL; // 16 MB
     inline constexpr uint64_t kMaxClipboardBlobBytes = 256ULL * 1024ULL * 1024ULL;     // 256 MB 剪贴板内存安全上限
-    inline constexpr uint64_t kCapsuleShowDelayMs = 250;
-    inline constexpr uint64_t kCapsuleAutoCollapseMs = 4500;
+    inline constexpr uint64_t kFastTransferThresholdMs = 250;
+    inline constexpr uint64_t kFastCompleteBannerHoldMs = 1000;
     inline constexpr uint64_t kProgressFeedbackIntervalMs = 200;
     inline constexpr uint64_t kCompleteBannerHoldMs = 3000;
+    inline constexpr uint64_t kFailedBannerHoldMs = 6000;
+    inline constexpr uint64_t kSenderCompleteAckTimeoutMs = 15000;
 
     // =========================================================================
     // 1. C++20 跨平台 UTF-8 <-> std::filesystem::path 与时间/随机数工具
@@ -2037,6 +2039,11 @@ namespace ClipboardSync
         bool completedUnder250ms{ false };
         uint64_t startedAtMs{ 0 };
         uint64_t completedAtMs{ 0 };
+
+        uint64_t CompleteBannerHoldMs() const noexcept
+        {
+            return completedUnder250ms ? kFastCompleteBannerHoldMs : kCompleteBannerHoldMs;
+        }
     };
 
     class TransferProgressTracker
@@ -2066,9 +2073,11 @@ namespace ClipboardSync
             m_snap.totalFiles = initialTotalFiles;
             m_snap.totalBytes = initialTotalBytes;
             m_snap.startedAtMs = nowMs;
+            m_snap.capsuleVisible = true;
+            m_snap.capsuleCollapsed = false;
             m_lastSampleMs = nowMs;
             m_lastSampleBytes = 0;
-            m_capsuleShownAtMs = 0;
+            m_capsuleShownAtMs = nowMs;
             m_hasEwma = false;
         }
 
@@ -2138,23 +2147,16 @@ namespace ClipboardSync
         void TickCapsuleVisibility(uint64_t nowMs)
         {
             if (m_snap.phase != TransferPhase::Running) return;
-            uint64_t elapsed = (nowMs >= m_snap.startedAtMs) ? (nowMs - m_snap.startedAtMs) : 0;
-
-            if (!m_snap.capsuleVisible && !m_snap.capsuleCollapsed && elapsed >= kCapsuleShowDelayMs)
+            // 传输期间全程常驻，绝不自动隐藏或折叠
+            m_snap.capsuleVisible = true;
+            m_snap.capsuleCollapsed = false;
+            if (m_capsuleShownAtMs == 0)
             {
-                m_snap.capsuleVisible = true;
                 m_capsuleShownAtMs = nowMs;
-            }
-            else if (m_snap.capsuleVisible && m_capsuleShownAtMs > 0
-                && nowMs >= m_capsuleShownAtMs
-                && (nowMs - m_capsuleShownAtMs) >= kCapsuleAutoCollapseMs)
-            {
-                m_snap.capsuleVisible = false;
-                m_snap.capsuleCollapsed = true;
             }
         }
 
-        // 传输进行中再次按下 Ctrl+V：重新展开胶囊 4.5s
+        // 传输进行中再次按下 Ctrl+V：保持胶囊常驻可见
         void RevealCapsule(uint64_t nowMs)
         {
             if (m_snap.phase != TransferPhase::Running) return;
@@ -2163,10 +2165,14 @@ namespace ClipboardSync
             m_capsuleShownAtMs = nowMs;
         }
 
-        void CollapseCapsule()
+        bool DismissTerminalCapsule()
         {
-            m_snap.capsuleVisible = false;
-            m_snap.capsuleCollapsed = true;
+            if (m_snap.phase == TransferPhase::Completed || m_snap.phase == TransferPhase::Failed)
+            {
+                Reset();
+                return true;
+            }
+            return false;
         }
 
         bool MarkCompleted(uint64_t nowMs, std::string firstFinalizedPathUtf8 = {})
@@ -2177,22 +2183,15 @@ namespace ClipboardSync
             m_snap.percent = 100;
             m_snap.etaSeconds = 0;
             m_snap.completedAtMs = nowMs;
-            m_snap.completedUnder250ms = (elapsed < kCapsuleShowDelayMs);
+            m_snap.completedUnder250ms = (elapsed < kFastTransferThresholdMs);
             if (!firstFinalizedPathUtf8.empty())
             {
                 m_snap.firstFinalizedPathUtf8 = std::move(firstFinalizedPathUtf8);
             }
-            // < 250ms 瞬间完成时不弹胶囊；已显示过胶囊则保持短暂完成态 3s（由宿主定时器收起）
-            if (m_snap.completedUnder250ms)
-            {
-                m_snap.capsuleVisible = false;
-            }
-            else
-            {
-                m_snap.capsuleVisible = true;
-                m_snap.capsuleCollapsed = false;
-                m_capsuleShownAtMs = nowMs;
-            }
+            // 无论是否 < 250ms，均保持胶囊可见（小文件停留 1s，普通/大文件停留 3s，由宿主定时器收起）
+            m_snap.capsuleVisible = true;
+            m_snap.capsuleCollapsed = false;
+            m_capsuleShownAtMs = nowMs;
             return m_snap.completedUnder250ms;
         }
 

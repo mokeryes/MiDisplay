@@ -288,7 +288,7 @@ void App::SyncTransferCapsule()
     {
         m_transferCapsule = std::make_unique<TransferHud::TransferCapsuleHud>();
         m_transferCapsule->OnCancel = [this] { PostCommand(Command::CancelFileTransfer, 0); };
-        m_transferCapsule->OnCollapse = [this] { PostCommand(Command::CollapseTransferCapsule, 0); };
+        m_transferCapsule->OnDismiss = [this] { PostCommand(Command::DismissTransferCapsule, 0); };
         m_transferCapsule->OnOpenFolder = [](std::wstring const& firstPath, std::wstring const& destDir) {
             ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
         };

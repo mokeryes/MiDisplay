@@ -563,6 +563,7 @@ namespace ClipboardAndFileSync
         std::thread sendThread;
         std::atomic<bool> sendCancelFlag{ false };
         std::string activeSendTransferId;
+        uint64_t sendStreamEndSentAtMs{ 0 };
 
         // 并发 Bulk 接收状态（由 Bulk 读取线程写入，受 bulkMutex 保护）
         std::mutex bulkMutex;
@@ -904,7 +905,7 @@ namespace ClipboardAndFileSync
             uint64_t nowMs = NowSteadyMs();
             if (progressTracker.Snapshot().phase == ClipboardSync::TransferPhase::Running)
             {
-                // 传输已在进行中：不重复发起，重新展开悬浮胶囊 4.5s
+                // 传输已在进行中：不重复发起，保持悬浮胶囊常驻可见
                 progressTracker.RevealCapsule(nowMs);
                 NotifyUi();
                 return;
@@ -933,6 +934,7 @@ namespace ClipboardAndFileSync
                 lastProgressFeedbackMs = nowMs;
             }
 
+            sendStreamEndSentAtMs = 0;
             progressTracker.Begin(
                 transferId,
                 ClipboardSync::TransferDirection::Receiving,
@@ -997,6 +999,7 @@ namespace ClipboardAndFileSync
     {
         if (!m_impl) return;
         m_impl->stopping.store(true, std::memory_order_release);
+        m_impl->sendStreamEndSentAtMs = 0;
         m_impl->JoinSendThread();
         m_impl->JoinBlobSendThread();
         {
@@ -1048,6 +1051,7 @@ namespace ClipboardAndFileSync
         if (wasConnected && !controlConnected)
         {
             // 对端断线：立即清理暂存 .midisplay-part 并解除 Ctrl+V 拦截
+            m_impl->sendStreamEndSentAtMs = 0;
             m_impl->JoinSendThread();
             {
                 std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
@@ -1330,6 +1334,15 @@ namespace ClipboardAndFileSync
         if (prev.phase == ClipboardSync::TransferPhase::Running)
         {
             m_impl->progressTracker.TickCapsuleVisibility(nowMs);
+            if (prev.direction == ClipboardSync::TransferDirection::Sending
+                && m_impl->sendStreamEndSentAtMs > 0
+                && nowMs >= m_impl->sendStreamEndSentAtMs
+                && (nowMs - m_impl->sendStreamEndSentAtMs) >= ClipboardSync::kSenderCompleteAckTimeoutMs)
+            {
+                m_impl->sendStreamEndSentAtMs = 0;
+                m_impl->progressTracker.MarkCompleted(nowMs);
+                changed = true;
+            }
             auto cur = m_impl->progressTracker.Snapshot();
             if (cur.capsuleVisible != prev.capsuleVisible || cur.capsuleCollapsed != prev.capsuleCollapsed)
             {
@@ -1338,9 +1351,10 @@ namespace ClipboardAndFileSync
         }
         else if (prev.phase == ClipboardSync::TransferPhase::Completed)
         {
-            // 完成态在面板/胶囊保留 3 秒后自动恢复空闲
+            // 完成态在面板/胶囊保留（小文件 <250ms 停留 1 秒，普通/大文件停留 3 秒）后自动恢复空闲
+            uint64_t holdMs = prev.CompleteBannerHoldMs();
             if (prev.completedAtMs > 0 && nowMs >= prev.completedAtMs
-                && (nowMs - prev.completedAtMs) >= ClipboardSync::kCompleteBannerHoldMs)
+                && (nowMs - prev.completedAtMs) >= holdMs)
             {
                 m_impl->progressTracker.Reset();
                 changed = true;
@@ -1350,7 +1364,7 @@ namespace ClipboardAndFileSync
         {
             // 告警态保留 6 秒后收起胶囊
             if (prev.completedAtMs > 0 && nowMs >= prev.completedAtMs
-                && (nowMs - prev.completedAtMs) >= 6000)
+                && (nowMs - prev.completedAtMs) >= ClipboardSync::kFailedBannerHoldMs)
             {
                 m_impl->progressTracker.Reset();
                 changed = true;
@@ -1434,6 +1448,7 @@ namespace ClipboardAndFileSync
             std::wstring headlineW = FormatIndexHeadline(idx);
             uint64_t nowMs = NowSteadyMs();
 
+            m_impl->sendStreamEndSentAtMs = 0;
             m_impl->progressTracker.Begin(
                 req.transferId,
                 ClipboardSync::TransferDirection::Sending,
@@ -1482,14 +1497,18 @@ namespace ClipboardAndFileSync
                     uint64_t now = NowSteadyMs();
                     if (res.ok)
                     {
-                        m_impl->progressTracker.MarkCompleted(now);
+                        // 等待接收端校验原子落盘后发回 complete_ack 再切 Completed（附 15s 保底超时）
+                        m_impl->progressTracker.Update(now, res.totalBytes, res.totalBytes, res.totalFiles, res.totalFiles, true);
+                        m_impl->sendStreamEndSentAtMs = now;
                     }
                     else if (res.cancelled)
                     {
+                        m_impl->sendStreamEndSentAtMs = 0;
                         m_impl->progressTracker.MarkCancelled(now);
                     }
                     else
                     {
+                        m_impl->sendStreamEndSentAtMs = 0;
                         m_impl->progressTracker.MarkFailed(now, res.error.empty() ? "发送失败" : res.error);
                     }
                     m_impl->NotifyUi();
@@ -1516,6 +1535,7 @@ namespace ClipboardAndFileSync
                 }
                 if (matchedSend)
                 {
+                    m_impl->sendStreamEndSentAtMs = 0;
                     std::string errMsg = (ctrl.reason == "insufficient_space")
                         ? "对端磁盘空间不足"
                         : (ctrl.reason == "user_cancelled" ? "" : "传输已取消");
@@ -1565,7 +1585,15 @@ namespace ClipboardAndFileSync
                     && snap.direction == ClipboardSync::TransferDirection::Sending
                     && snap.phase == ClipboardSync::TransferPhase::Running)
                 {
-                    m_impl->progressTracker.MarkCompleted(NowSteadyMs());
+                    uint64_t now = NowSteadyMs();
+                    m_impl->sendStreamEndSentAtMs = 0;
+                    if (ctrl.totalBytes > 0 || ctrl.bytesDone > 0)
+                    {
+                        uint64_t doneBytes = (std::max)(snap.bytesDone, (std::max)(ctrl.bytesDone, ctrl.totalBytes));
+                        uint64_t totalBytes = (std::max)(doneBytes, ctrl.totalBytes > 0 ? ctrl.totalBytes : snap.totalBytes);
+                        m_impl->progressTracker.Update(now, doneBytes, totalBytes, snap.totalFiles, snap.totalFiles, true);
+                    }
+                    m_impl->progressTracker.MarkCompleted(now);
                     m_impl->NotifyUi();
                 }
             }
@@ -1840,6 +1868,7 @@ namespace ClipboardAndFileSync
 
     void Manager::CancelActiveTransfer()
     {
+        m_impl->sendStreamEndSentAtMs = 0;
         auto snap = m_impl->progressTracker.Snapshot();
         if (snap.phase != ClipboardSync::TransferPhase::Running)
         {
@@ -1873,10 +1902,12 @@ namespace ClipboardAndFileSync
         m_impl->NotifyUi();
     }
 
-    void Manager::CollapseTransferCapsule()
+    void Manager::DismissTransferCapsule()
     {
-        m_impl->progressTracker.CollapseCapsule();
-        m_impl->NotifyUi();
+        if (m_impl->progressTracker.DismissTerminalCapsule())
+        {
+            m_impl->NotifyUi();
+        }
     }
 
     UiSnapshot Manager::GetUiSnapshot() const
@@ -1916,7 +1947,7 @@ namespace ClipboardAndFileSync
     void Manager::TriggerPasteToDefaultFolder() {}
     void Manager::DismissPendingRemoteIndex() {}
     void Manager::CancelActiveTransfer() {}
-    void Manager::CollapseTransferCapsule() {}
+    void Manager::DismissTransferCapsule() {}
     UiSnapshot Manager::GetUiSnapshot() const { return {}; }
     void OpenFolderAndSelectPath(std::wstring const&, std::wstring const&) {}
     std::optional<std::wstring> PickFolderDialog(void*, std::wstring const&) { return std::nullopt; }

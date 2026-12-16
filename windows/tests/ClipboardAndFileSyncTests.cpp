@@ -510,7 +510,7 @@ namespace
         EXPECT_EQ(lowSpaceRx.ErrorReason(), "insufficient_space");
     }
 
-    // 6. EWMA 速率/ETA 平滑与 250ms 延迟显隐 / 4.5s 自动收起 / Ctrl+V 重新展开状态机
+    // 6. EWMA 速率/ETA 平滑与全程常驻胶囊状态机（0ms 立即展示、永不自动收起、小文件 1s / 普通文件 3s）
     void TestEwmaAndCapsuleStateMachine()
     {
         ClipboardSync::TransferProgressTracker tracker;
@@ -525,34 +525,54 @@ namespace
             /*initialTotalBytes=*/100ULL * 1024ULL * 1024ULL, // 100 MB
             /*manifestFinal=*/true);
 
-        // < 250ms 时不弹出胶囊
+        // 1. Begin 后 t=0 立即显示，不折叠
+        EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
+
+        // EWMA 速率与 ETA 验证（t=1200ms：10 MB / 0.2s = 50 MB/s）
         tracker.Update(1200, 10ULL * 1024ULL * 1024ULL, 100ULL * 1024ULL * 1024ULL, 0, 1, true);
-        EXPECT_TRUE(!tracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
         EXPECT_EQ(tracker.Snapshot().percent, 10);
-        // 10 MB / 0.2s = 50 MB/s
         EXPECT_NEAR(tracker.Snapshot().ewmaBytesPerSec, 50.0 * 1024.0 * 1024.0, 1024.0);
         EXPECT_EQ(tracker.Snapshot().etaSeconds, 2);
 
-        // >= 250ms (t=1260ms) 时自动弹出胶囊
-        tracker.Update(1260, 13ULL * 1024ULL * 1024ULL, 100ULL * 1024ULL * 1024ULL, 0, 1, true);
+        // 2. 传输持续 5 秒、30 秒、120 秒后依然全程常驻可见、永不自动隐藏或折叠
+        tracker.Update(6000, 30ULL * 1024ULL * 1024ULL, 100ULL * 1024ULL * 1024ULL, 0, 1, true);
         EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
         EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
 
-        // 4.5s 后 (1260 + 4500 = 5760ms) 自动静默收起
-        tracker.Update(5760, 60ULL * 1024ULL * 1024ULL, 100ULL * 1024ULL * 1024ULL, 0, 1, true);
-        EXPECT_TRUE(!tracker.Snapshot().capsuleVisible);
-        EXPECT_TRUE(tracker.Snapshot().capsuleCollapsed);
-
-        // 进行中再次按 Ctrl+V 重新展开 4.5s
-        tracker.RevealCapsule(5800);
+        tracker.TickCapsuleVisibility(31000);
         EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
         EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
-        tracker.TickCapsuleVisibility(10200); // 4.4s 仍可见
+
+        tracker.Update(121000, 95ULL * 1024ULL * 1024ULL, 100ULL * 1024ULL * 1024ULL, 0, 1, true);
+        tracker.TickCapsuleVisibility(121500);
         EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
-        tracker.TickCapsuleVisibility(10300); // 4.5s 再次自动收起
+        EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
+
+        // 3. Running 状态下调用 DismissTerminalCapsule 返回 false 且绝不隐藏进度
+        EXPECT_TRUE(!tracker.DismissTerminalCapsule());
+        EXPECT_EQ(static_cast<int>(tracker.Snapshot().phase), static_cast<int>(ClipboardSync::TransferPhase::Running));
+        EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
+
+        // 4. 普通/大文件（>= 250ms）完成：返回 false、保持可见、完成停留 3000ms
+        bool normalUnder250 = tracker.MarkCompleted(122000, "/tmp/dest/Archive.zip");
+        EXPECT_TRUE(!normalUnder250);
+        EXPECT_TRUE(!tracker.Snapshot().completedUnder250ms);
+        EXPECT_TRUE(tracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(!tracker.Snapshot().capsuleCollapsed);
+        EXPECT_EQ(tracker.Snapshot().percent, 100);
+        EXPECT_EQ(tracker.Snapshot().CompleteBannerHoldMs(), ClipboardSync::kCompleteBannerHoldMs);
+        EXPECT_EQ(tracker.Snapshot().CompleteBannerHoldMs(), 3000ULL);
+
+        // 6a. Completed 终态调用 DismissTerminalCapsule 返回 true 并重置为 Idle + capsuleVisible == false
+        EXPECT_TRUE(tracker.DismissTerminalCapsule());
+        EXPECT_EQ(static_cast<int>(tracker.Snapshot().phase), static_cast<int>(ClipboardSync::TransferPhase::Idle));
         EXPECT_TRUE(!tracker.Snapshot().capsuleVisible);
 
-        // < 250ms 瞬间完成场景：不弹胶囊且返回 completedUnder250ms = true
+        // 5. 极速小文件（< 250ms）：Begin 即刻显示，MarkCompleted 返回 true 且仍保持可见、停留 1000ms
         ClipboardSync::TransferProgressTracker fastTracker;
         fastTracker.Begin(
             "tr-fast",
@@ -562,10 +582,35 @@ namespace
             "/tmp/dest",
             /*nowMs=*/2000,
             1, 4096, true);
+        EXPECT_TRUE(fastTracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(!fastTracker.Snapshot().capsuleCollapsed);
+
         bool under250 = fastTracker.MarkCompleted(2120, "/tmp/dest/note.png");
         EXPECT_TRUE(under250);
-        EXPECT_TRUE(!fastTracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(fastTracker.Snapshot().completedUnder250ms);
+        EXPECT_TRUE(fastTracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(!fastTracker.Snapshot().capsuleCollapsed);
         EXPECT_EQ(fastTracker.Snapshot().percent, 100);
+        EXPECT_EQ(fastTracker.Snapshot().CompleteBannerHoldMs(), ClipboardSync::kFastCompleteBannerHoldMs);
+        EXPECT_EQ(fastTracker.Snapshot().CompleteBannerHoldMs(), 1000ULL);
+
+        // 6b. Failed 终态调用 DismissTerminalCapsule 返回 true 并重置为 Idle + capsuleVisible == false
+        ClipboardSync::TransferProgressTracker failTracker;
+        failTracker.Begin(
+            "tr-fail",
+            ClipboardSync::TransferDirection::Sending,
+            "broken.bin",
+            ClipboardSync::PasteTargetKind::OtherApp,
+            "",
+            /*nowMs=*/3000,
+            1, 8192, true);
+        EXPECT_TRUE(failTracker.Snapshot().capsuleVisible);
+        failTracker.MarkFailed(3500, "network_error");
+        EXPECT_EQ(static_cast<int>(failTracker.Snapshot().phase), static_cast<int>(ClipboardSync::TransferPhase::Failed));
+        EXPECT_TRUE(failTracker.Snapshot().capsuleVisible);
+        EXPECT_TRUE(failTracker.DismissTerminalCapsule());
+        EXPECT_EQ(static_cast<int>(failTracker.Snapshot().phase), static_cast<int>(ClipboardSync::TransferPhase::Idle));
+        EXPECT_TRUE(!failTracker.Snapshot().capsuleVisible);
     }
 } // namespace
 
@@ -577,7 +622,7 @@ int main()
     RunTest("Clipboard Blob Multi-Chunk Reassembly & SHA-256 Verification", TestClipboardBlobReassembly);
     RunTest("Path Traversal Rejection, Windows Sanitizer & .DS_Store Filter", TestPathSanitizationAndTraversal);
     RunTest("End-to-End FS Streaming, Symlink Guard, Rollback, Space Precheck & Name(1)", TestEndToEndFilesystemStreaming);
-    RunTest("EWMA Speed/ETA Smoothing & 250ms/4.5s Capsule State Machine", TestEwmaAndCapsuleStateMachine);
+    RunTest("EWMA Speed/ETA Smoothing & Persistent Transfer Capsule State Machine", TestEwmaAndCapsuleStateMachine);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
