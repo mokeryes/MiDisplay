@@ -186,9 +186,11 @@ final class AppState: ObservableObject {
     @Published var peerLink: PeerLinkController
     let clipboardSync: ClipboardSyncController
     let softKvm: SoftKvmController
+    let screenCalibration: ScreenCalibrationController
     private var peerLinkCancellable: AnyCancellable?
     private var clipboardSyncCancellable: AnyCancellable?
     private var softKvmCancellable: AnyCancellable?
+    private var screenCalibrationCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
     private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
@@ -249,9 +251,11 @@ final class AppState: ObservableObject {
         )
         self.launchAtLoginStatus = LaunchAtLogin.currentStatus()
         let peerLinkController = PeerLinkController()
+        let softKvmController = SoftKvmController(peerLink: peerLinkController)
         self.peerLink = peerLinkController
         self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
-        self.softKvm = SoftKvmController(peerLink: peerLinkController)
+        self.softKvm = softKvmController
+        self.screenCalibration = ScreenCalibrationController(peerLink: peerLinkController, softKvm: softKvmController)
         Self.current = self
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -753,6 +757,12 @@ final class AppState: ObservableObject {
         softKvmCancellable = softKvm.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        screenCalibrationCancellable = screenCalibration.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        screenCalibration.onRefreshLocalDisplays = { [weak self] in
+            self?.refreshSystemDisplays(fromOsDisplayChange: false)
+        }
         softKvm.smartMonitorPortLeasesProvider = { [weak self] in
             guard let self else { return [] }
             return self.controllers.compactMap { ctrl -> [PortHostLease]? in
@@ -768,9 +778,9 @@ final class AppState: ObservableObject {
             }
             return self.handleIncomingDdcRelayRequest(request)
         }
-        peerLink.onApplyLocalDisplayOrigins = { [weak self] origins in
+        peerLink.onApplyLocalDisplayOrigins = { [weak self] origins, configureOption in
             guard let self else { return false }
-            return self.displayManager.applyDisplayOrigins(origins)
+            return self.displayManager.applyDisplayOrigins(origins, configureOption: configureOption)
         }
     }
 
@@ -1221,6 +1231,7 @@ final class AppState: ObservableObject {
         for ext in externalControllers {
             ext.stop()
         }
+        screenCalibration.stop()
         softKvm.stop()
         clipboardSync.stop()
         peerLink.stop()

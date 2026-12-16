@@ -32,7 +32,15 @@ final class PeerLinkController: ObservableObject {
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
-    var onApplyLocalDisplayOrigins: (([(displayId: CGDirectDisplayID, x: Int32, y: Int32)]) -> Bool)?
+    var onApplyLocalDisplayOrigins: (([(displayId: CGDirectDisplayID, x: Int32, y: Int32)], CGConfigureOption) -> Bool)?
+    /// 实屏校准会话是否处于激活态（用于延长防回环抑制与拦截入站 0x11 的即时系统提交）
+    var isCalibrationActiveProvider: () -> Bool = { false }
+    /// 收到对端 `0x14 CalibrationStateSync` 时交给 `ScreenCalibrationController` 处理
+    var onIncomingCalibrationStateSync: ((CalibrationStateSyncPayload) -> Void)?
+    /// 收到对端 `0x15 CalibrationCursorSync` 时交给 `ScreenCalibrationController` 更新平行辅助线
+    var onIncomingCalibrationCursorSync: ((CalibrationCursorSyncPayload) -> Void)?
+    /// 校准期间收到对端 `0x11 SharedLayoutSync` 胜出布局后的专用回调（由校准控制器按 `.forSession` 分级提交）
+    var onIncomingCalibrationLayoutApplied: ((UnifiedWorkspaceLayout, Bool) -> Void)?
 
     let identityStore: PeerIdentityStore
     let connection: PeerConnectionEngine
@@ -398,7 +406,7 @@ final class PeerLinkController: ObservableObject {
 
         let boundsSignature = Self.activeBoundsSignature(for: descriptors)
         let nowMs = PeerLayoutEngine.currentEpochMs()
-        let isSuppressed = nowMs <= suppressOsLayoutCallbackUntilMs
+        let isSuppressed = (nowMs <= suppressOsLayoutCallbackUntilMs) || isCalibrationActiveProvider()
         let boundsActuallyChanged = !lastLocalOsBoundsSignature.isEmpty && boundsSignature != lastLocalOsBoundsSignature
         lastLocalOsBoundsSignature = boundsSignature
 
@@ -457,10 +465,35 @@ final class PeerLinkController: ObservableObject {
         applyUnifiedLayoutToLocalSystem(stamped)
     }
 
-    /// 将多屏布局严格过滤为仅本机 macOS 活跃屏幕，闭合跨机夹心缝隙并写入系统排列（含 2500ms 防回环守卫）。
-    func applyUnifiedLayoutToLocalSystem(_ layout: UnifiedWorkspaceLayout) {
+    /// 实屏校准期间更新统一布局、持久化并按需广播 `0x11`（不自动触发 `.permanently` OS 写回，由校准控制器按分级策略提交）
+    func commitCalibrationUnifiedLayout(_ layout: UnifiedWorkspaceLayout, broadcastToPeer: Bool) {
+        unifiedLayout = layout
+        identityStore.saveUnifiedLayout(layout)
+        if broadcastToPeer && isConnected {
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
+        }
+    }
+
+    func sendCalibrationStateSync(_ payload: CalibrationStateSyncPayload) {
+        guard isConnected else { return }
+        _ = connection.sendControlJSON(msgType: .calibrationStateSync, value: payload)
+    }
+
+    func sendCalibrationCursorSync(_ payload: CalibrationCursorSyncPayload) {
+        guard isConnected else { return }
+        _ = connection.sendControl(msgType: .calibrationCursorSync, payload: payload.encode())
+    }
+
+    /// 将多屏布局严格过滤为仅本机 macOS 活跃屏幕，闭合跨机夹心缝隙并写入系统排列（默认 2500ms / 校准期 4000ms 防回环守卫）。
+    @discardableResult
+    func applyUnifiedLayoutToLocalSystem(
+        _ layout: UnifiedWorkspaceLayout,
+        configureOption: CGConfigureOption = .permanently,
+        suppressWindowMs: Int64 = 2500,
+        forceApplyEvenIfUnchanged: Bool = false
+    ) -> [CalibrationOriginCompensation]? {
         let activePhysical = lastSystemDisplaysSnapshot.filter { $0.isPhysical && $0.isActive }
-        guard activePhysical.count >= 2 else { return }
+        guard activePhysical.count >= 2 else { return nil }
 
         var localDisplaySizes: [String: CGSize] = [:]
         var displayByKey: [String: SystemDisplayInfo] = [:]
@@ -478,9 +511,10 @@ final class PeerLinkController: ObservableObject {
             localDisplaySizes: localDisplaySizes,
             primaryDisplayKey: primaryKey
         )
-        guard projected.count >= 2 else { return }
+        guard projected.count >= 2 else { return nil }
 
         var originsToApply: [(displayId: CGDirectDisplayID, x: Int32, y: Int32)] = []
+        var compensations: [CalibrationOriginCompensation] = []
         var anyDiffers = false
         for item in projected {
             guard let disp = displayByKey[item.displayKey] else { continue }
@@ -490,12 +524,23 @@ final class PeerLinkController: ObservableObject {
                 anyDiffers = true
             }
             originsToApply.append((displayId: disp.id, x: Int32(item.osX), y: Int32(item.osY)))
+            let size = localDisplaySizes[item.displayKey] ?? CGSize(width: CGFloat(item.osW), height: CGFloat(item.osH))
+            compensations.append(CalibrationOriginCompensation(
+                displayId: disp.id,
+                oldOrigin: disp.bounds.origin,
+                newOrigin: CGPoint(x: CGFloat(item.osX), y: CGFloat(item.osY)),
+                size: size
+            ))
         }
 
-        guard anyDiffers, originsToApply.count >= 2 else { return }
+        guard (anyDiffers || forceApplyEvenIfUnchanged), originsToApply.count >= 2 else { return nil }
 
-        suppressOsLayoutCallbackUntilMs = PeerLayoutEngine.currentEpochMs() + 2500
-        _ = onApplyLocalDisplayOrigins?(originsToApply)
+        let targetSuppressUntil = PeerLayoutEngine.currentEpochMs() + max(suppressWindowMs, 2500)
+        if targetSuppressUntil > suppressOsLayoutCallbackUntilMs {
+            suppressOsLayoutCallbackUntilMs = targetSuppressUntil
+        }
+        let ok = onApplyLocalDisplayOrigins?(originsToApply, configureOption) ?? false
+        return ok ? compensations : nil
     }
 
     // MARK: - 双向 DDC 接力请求
@@ -668,6 +713,20 @@ final class PeerLinkController: ObservableObject {
             guard let ack = try? JSONDecoder().decode(DdcRelayAck.self, from: payload) else { return }
             Task { @MainActor [weak self] in
                 self?.handleIncomingDdcRelayAck(ack)
+            }
+        }
+
+        connection.registerControlHandler(for: .calibrationStateSync) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(CalibrationStateSyncPayload.self, from: payload) else { return }
+            Task { @MainActor [weak self] in
+                self?.onIncomingCalibrationStateSync?(decoded)
+            }
+        }
+
+        connection.registerControlHandler(for: .calibrationCursorSync) { [weak self] _, payload in
+            guard let decoded = try? CalibrationCursorSyncPayload.decode(payload) else { return }
+            Task { @MainActor [weak self] in
+                self?.onIncomingCalibrationCursorSync?(decoded)
             }
         }
     }
@@ -1537,7 +1596,9 @@ final class PeerLinkController: ObservableObject {
             }
             unifiedLayout = stored
             identityStore.saveUnifiedLayout(stored)
-            if remote.applyToSystem {
+            if isCalibrationActiveProvider() {
+                onIncomingCalibrationLayoutApplied?(stored, remote.applyToSystem)
+            } else if remote.applyToSystem {
                 applyUnifiedLayoutToLocalSystem(stored)
             }
         } else if let local = localBefore, local.updatedAtMs > remote.updatedAtMs, isConnected {

@@ -1828,6 +1828,146 @@ func runPeerTests() {
         }
     }
 
+    // 24. Single-Host Multi-Display Calibration (L-Shape intraHost seams + OS origin projection)
+    test("单机 L 型三屏实屏校准：同时解析纵横蓝缝、切向拖动仅平移副屏并正确投影 macOS 原点") {
+        let localTopo = PeerHostTopology(
+            hostId: "mac-solo",
+            hostName: "MacBook Pro",
+            os: "macos",
+            activeDisplayCount: 3,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "primary", name: "Main 27U", pnpId: "XMI27B3", serialNumber: 10,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "right-ext", name: "Side 24", pnpId: "DEL2400", serialNumber: 11,
+                    boundsX: 2560, boundsY: 0, boundsW: 1920, boundsH: 1080,
+                    pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1.0, rotationDegrees: 0,
+                    orientedWidthMm: 527.0, orientedHeightMm: 296.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "bottom-builtin", name: "Built-in", pnpId: "APP0001", serialNumber: 12,
+                    boundsX: 400, boundsY: 1440, boundsW: 1728, boundsH: 1117,
+                    pixelWidth: 3456, pixelHeight: 2234, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 344.7, orientedHeightMm: 223.4,
+                    isActive: true, isBuiltin: true, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+
+        let placements = PeerLayoutEngine.convertHostTopologyToMmPlacements(topology: localTopo, anchorOriginMm: .zero)
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 8000,
+            updatedByHostId: "mac-solo",
+            applyToSystem: false,
+            displays: placements
+        )
+
+        let resolution = PeerLayoutEngine.resolveAllWorkspaceSeams(
+            layout: layout,
+            localTopology: localTopo,
+            peerTopology: nil
+        )
+        try peerExpectEqual(resolution.seams.count, 2, "L-shape should produce 1 vertical + 1 horizontal intraHost seam")
+        try peerExpect(resolution.seams.contains { $0.kind == .intraHost && $0.axis == .vertical }, "vertical intraHost seam")
+        try peerExpect(resolution.seams.contains { $0.kind == .intraHost && $0.axis == .horizontal }, "horizontal intraHost seam")
+
+        // 沿竖缝向下拖动副屏 +42mm：主屏保持 yMm=0，副屏移至 yMm=+42mm
+        let verticalSeam = resolution.seams.first { $0.axis == .vertical }!
+        let shifted = PeerLayoutEngine.applySeamTangentDelta(
+            layout: layout,
+            seamId: verticalSeam.seamId,
+            deltaMm: 42.0,
+            anchorHostId: "mac-solo"
+        )
+        let primaryAfter = shifted.displays.first { $0.displayKey == "primary" }!
+        let sideAfter = shifted.displays.first { $0.displayKey == "right-ext" }!
+        try peerExpectClose(primaryAfter.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(sideAfter.yMm, 42.0, tolerance: 0.05)
+
+        // 投影到 macOS OS 原点：主屏 (0,0)，副屏 Y 应偏移约 (42/336)*1440 = +180pt
+        let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: shifted,
+            hostId: "mac-solo",
+            localDisplaySizes: [
+                "primary": CGSize(width: 2560, height: 1440),
+                "right-ext": CGSize(width: 1920, height: 1080),
+                "bottom-builtin": CGSize(width: 1728, height: 1117),
+            ],
+            primaryDisplayKey: "primary"
+        )
+        let projPrimary = projected.first { $0.displayKey == "primary" }!
+        let projSide = projected.first { $0.displayKey == "right-ext" }!
+        try peerExpectEqual(projPrimary.osX, 0)
+        try peerExpectEqual(projPrimary.osY, 0)
+        try peerExpectEqual(projSide.osX, 2560)
+        try peerExpect(abs(projSide.osY - 180) <= 2, "secondary display OS Y should shift by ~180pt, got \(projSide.osY)")
+    }
+
+    // 25. Cross-Host Seam Drag Leaves Intra-Host OS Origins Untouched (0ms flicker-free 0x11)
+    test("跨机蓝边拖动不改变本机同机多屏 OS 投影原点，确保 0x11(applyToSystem=false) 零闪烁") {
+        let baseLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 9000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-left",
+                    name: "Mac Left", isPrimary: true,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 0.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-right",
+                    name: "Mac Right", isPrimary: false,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 1920, logicalH: 1080,
+                    xMm: 500.0, yMm: 20.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-main",
+                    name: "Win Main", isPrimary: true,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 1000.0, yMm: 20.0
+                ),
+            ]
+        )
+
+        let sizes: [String: CGSize] = [
+            "mac-left": CGSize(width: 2560, height: 1440),
+            "mac-right": CGSize(width: 1920, height: 1080),
+        ]
+        let beforeProj = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: baseLayout,
+            hostId: "mac-1",
+            localDisplaySizes: sizes,
+            primaryDisplayKey: "mac-left"
+        )
+
+        let crossSeamId = "mac-1#mac-right:right->win-1#win-main:left"
+        let afterCrossShift = PeerLayoutEngine.applySeamTangentDelta(
+            layout: baseLayout,
+            seamId: crossSeamId,
+            deltaMm: -65.0,
+            anchorHostId: "mac-1"
+        )
+        let afterProj = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: afterCrossShift,
+            hostId: "mac-1",
+            localDisplaySizes: sizes,
+            primaryDisplayKey: "mac-left"
+        )
+        try peerExpectEqual(afterProj, beforeProj, "cross-host drag must keep local OS origins identical")
+        let winAfter = afterCrossShift.displays.first { $0.displayKey == "win-main" }!
+        try peerExpectClose(winAfter.yMm, -45.0, tolerance: 0.05)
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
