@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// MARK: - 方案 #1 macOS 实屏红/蓝光晕校准浮层（每屏 4 条 76pt 45°斜接面板池 + 4pt 穿屏平行辅助线池 + 发起端顶部「完成」液态玻璃胶囊）
+// MARK: - 方案 C macOS 实屏校准浮层（哑光赤陶丝 + 冰川青光轨 + 物理世界对齐标尺 + 曜石游标滑块 + 双衬底光学准线 + 双色图例完成胶囊）
 
 private final class CalibrationClickThroughPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -60,7 +60,7 @@ private final class CalibrationInteractivePillPanel: NSPanel {
     }
 }
 
-// MARK: - 1. 单边 76pt 红/蓝分段光晕（45°斜接防紫块）与蓝色中点双向拖动曜石胶囊视图（isFlipped = true，坐标直接对齐 CG 逻辑点）
+// MARK: - 1. 单边 76pt 哑光赤陶丝 / 冰川青光轨（45°斜接防混色）+ 物理世界对齐标尺 + T 形端点止点 + 曜石游标滑块视图（isFlipped = true）
 
 private final class CalibrationEdgeStripView: NSView {
     struct RenderState: Equatable {
@@ -68,6 +68,8 @@ private final class CalibrationEdgeStripView: NSView {
         var segments: [DisplayEdgeSegment] = []
         var hoveredSeamId: String? = nil
         var draggingSeamId: String? = nil
+        var worldOriginMm: Double = 0.0
+        var mmPerLogicalPt: Double = 0.0
     }
 
     var renderState = RenderState() {
@@ -81,47 +83,69 @@ private final class CalibrationEdgeStripView: NSView {
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
 
-    // 与 Windows 端 100% 逐数值对齐的 ≥4× 物理光晕几何常量（1 pt ≡ 1 DIP）
-    private static let redGlowDepth: CGFloat = 52.0
-    private static let redCoreDepth: CGFloat = 10.0
-    private static let redSpecularDepth: CGFloat = 1.5
+    // 方案 C 与 Windows 端逐数值 1:1 对齐的几何常量（1 pt ≡ 1 DIP）
+    private static let terracottaEdgeThickness: CGFloat = 3.0
+    private static let terracottaGlowDepth: CGFloat = 16.0
+    private static let cornerBracketInset: CGFloat = 7.5
+    private static let cornerBracketArm: CGFloat = 9.0
+    private static let cornerBracketLineWidth: CGFloat = 1.15
 
-    private static let blueGlowDepth: CGFloat = 56.0
-    private static let blueCoreDepth: CGFloat = 12.0
+    private static let tealRailThickness: CGFloat = 5.0
+    private static let tealCoreThickness: CGFloat = 1.5
+    private static let tealGlowDepth: CGFloat = 38.0
 
-    private static let blueActiveGlowDepth: CGFloat = 72.0
-    private static let blueActiveCoreDepth: CGFloat = 18.0
-    private static let blueActiveSpecularDepth: CGFloat = 2.5
+    private static let tealActiveRailThickness: CGFloat = 7.0
+    private static let tealActiveCoreThickness: CGFloat = 1.8
+    private static let tealActiveGlowDepth: CGFloat = 46.0
 
-    private static let badgeEdgeInset: CGFloat = 8.0
+    private static let badgeEdgeInset: CGFloat = 10.0
     private static let badgeFullSegmentMinPt: CGFloat = 96.0
     private static let badgeMinSegmentPt: CGFloat = 36.0
     private static let miterOverlapEps: CGFloat = 0.35
 
-    // 实屏红/蓝校准专属物理光晕色板（#E03E2D 不可通行红 / #2E7CF6 可通行蓝 / #70AEFF 高亮蓝）
-    private static let redCore = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.92)
-    private static let redSpecular = NSColor(srgbRed: 1.0, green: 146.0 / 255.0, blue: 134.0 / 255.0, alpha: 0.58)
-    private static let redGlow0 = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.62)
-    private static let redGlow1 = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.34)
-    private static let redGlow2 = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.12)
+    // 方案 C 核心色板 Token（哑光赤陶 #A66B60 / 冰川青 #2AA89A / 亮冰川青 #5EEAD4 / 光学冰白 #ECFEFF / 熏黑曜石 #131518）
+    private static let terracottaEdge = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.72)
+    private static let terracottaGlow0 = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.22)
+    private static let terracottaGlowClear = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.0)
+    private static let terracottaBracket = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.56)
 
-    private static let blueCore = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.95)
-    private static let blueGlow0 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.68)
-    private static let blueGlow1 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.38)
-    private static let blueGlow2 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.14)
+    private static let tealRailNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.96)
+    private static let tealRailActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94)
+    private static let iceCoreActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.98)
 
-    private static let blueActiveCore = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 1.0)
-    private static let blueActiveGlow0 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.86)
-    private static let blueActiveGlow1 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.52)
-    private static let blueActiveGlow2 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.22)
-    private static let blueActiveSpecular = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.72)
+    private static let tealGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.46)
+    private static let tealGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.14)
+    private static let tealGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.035)
+    private static let tealGlowClear = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.0)
 
-    private static let glyphBacking = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.84)
-    private static let glyphActiveBacking = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.94)
-    private static let glyphBorderNormal = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.80)
-    private static let glyphBorderActive = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 0.98)
-    private static let glyphInnerRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)
-    private static let glyphStroke = NSColor(srgbRed: 248.0 / 255.0, green: 249.0 / 255.0, blue: 1.0, alpha: 0.98)
+    private static let tealActiveGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
+    private static let tealActiveGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.24)
+    private static let tealActiveGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.06)
+
+    // 标尺与 T 形止点色板
+    private static let rulerDarkBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.55)
+    private static let rulerMajorNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.78)
+    private static let rulerMajorActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.90)
+    private static let rulerMinorNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.44)
+    private static let rulerMinorActive = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.62)
+    private static let rulerNumeralShadow = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.88)
+    private static let tStopDarkBacking = NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55)
+    private static let tStopNormal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let tStopActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+
+    // 熏黑曜石游标滑块色板
+    private static let handleBackingNormal = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88)
+    private static let handleBackingActive = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.95)
+    private static let handleBorderNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.82)
+    private static let handleBorderActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.98)
+    private static let handleInnerRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
+    private static let handleChevronNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.92)
+    private static let handleChevronActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+    private static let handleKnurlNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 1.0)
+    private static let handleKnurlActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+
+    private static let rulerFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -132,7 +156,7 @@ private final class CalibrationEdgeStripView: NSView {
         let edge = renderState.edge
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
 
-        // Pass 1：45° 斜接梯形裁剪内绘制全部红/蓝光晕、主核与贴边亮丝（彻底杜绝四角红蓝叠色紫块）
+        // Pass 1：45° 斜接梯形裁剪内绘制全部赤陶丝 / 冰川青主轨与指数内晕（彻底杜绝四角叠加混色）
         ctx.saveGState()
         let miterPath = buildMiterClipPath(for: edge)
         ctx.addPath(miterPath)
@@ -144,77 +168,114 @@ private final class CalibrationEdgeStripView: NSView {
             let length = end - start
             guard length > 0.5 else { continue }
 
-            let isBlue = seg.isBlueSeam
-            let isDragging = isBlue && seg.seamId != nil && seg.seamId == renderState.draggingSeamId
-            let isHovered = isBlue && seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
+            let isSeam = seg.isBlueSeam
+            let isDragging = isSeam && seg.seamId != nil && seg.seamId == renderState.draggingSeamId
+            let isActive = isSeam && seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
 
-            let glowDepth: CGFloat = isBlue ? (isHovered ? Self.blueActiveGlowDepth : Self.blueGlowDepth) : Self.redGlowDepth
-            let coreDepth: CGFloat = isBlue ? (isHovered ? Self.blueActiveCoreDepth : Self.blueCoreDepth) : Self.redCoreDepth
+            if isSeam {
+                let glowDepth = isActive ? Self.tealActiveGlowDepth : Self.tealGlowDepth
+                let railDepth = isActive ? Self.tealActiveRailThickness : Self.tealRailThickness
+                let coreDepth = isActive ? Self.tealActiveCoreThickness : Self.tealCoreThickness
 
-            let segGlowRect = segmentRect(edge: edge, start: start, length: length, depth: glowDepth)
-            let segCoreRect = segmentRect(edge: edge, start: start, length: length, depth: coreDepth)
+                let segGlowRect = segmentRect(edge: edge, start: start, length: length, depth: glowDepth)
+                let segRailRect = segmentRect(edge: edge, start: start, length: length, depth: railDepth)
 
-            // 1. 边缘向内 4 段指数感渐变光晕
-            if let space = colorSpace {
-                let colors: [CGColor]
-                let locations: [CGFloat]
-                if isBlue {
-                    colors = isHovered
-                        ? [Self.blueActiveGlow0.cgColor, Self.blueActiveGlow1.cgColor, Self.blueActiveGlow2.cgColor, NSColor.clear.cgColor]
-                        : [Self.blueGlow0.cgColor, Self.blueGlow1.cgColor, Self.blueGlow2.cgColor, NSColor.clear.cgColor]
-                    locations = [0.0, 0.24, 0.58, 1.0]
-                } else {
-                    colors = [Self.redGlow0.cgColor, Self.redGlow1.cgColor, Self.redGlow2.cgColor, NSColor.clear.cgColor]
-                    locations = [0.0, 0.22, 0.55, 1.0]
+                // 1. 高斯感指数内晕
+                if let space = colorSpace {
+                    let colors: [CGColor] = isActive
+                        ? [Self.tealActiveGlow0.cgColor, Self.tealActiveGlow1.cgColor, Self.tealActiveGlow2.cgColor, Self.tealGlowClear.cgColor]
+                        : [Self.tealGlow0.cgColor, Self.tealGlow1.cgColor, Self.tealGlow2.cgColor, Self.tealGlowClear.cgColor]
+                    let locations: [CGFloat] = isActive ? [0.0, 0.28, 0.65, 1.0] : [0.0, 0.32, 0.70, 1.0]
+                    if let gradient = CGGradient(
+                        colorsSpace: space,
+                        colors: colors as CFArray,
+                        locations: locations
+                    ) {
+                        let (gradStart, gradEnd) = gradientPoints(for: edge, in: segGlowRect)
+                        ctx.saveGState()
+                        ctx.clip(to: segGlowRect)
+                        ctx.drawLinearGradient(gradient, start: gradStart, end: gradEnd, options: [])
+                        ctx.restoreGState()
+                    }
                 }
-                if let gradient = CGGradient(
-                    colorsSpace: space,
-                    colors: colors as CFArray,
-                    locations: locations
-                ) {
+
+                // 2. 冰川青主轨（常态 5.0pt / 悬停拖动 7.0pt）
+                ctx.setFillColor((isActive ? Self.tealRailActive : Self.tealRailNormal).cgColor)
+                ctx.fill(segRailRect)
+
+                // 3. 主轨中央光学冰白亮芯（常态 1.5pt / 激活 1.8pt）
+                let coreRect = centeredFilamentRect(edge: edge, start: start, length: length, railDepth: railDepth, coreDepth: coreDepth)
+                ctx.setFillColor((isActive ? Self.iceCoreActive : Self.iceCoreNormal).cgColor)
+                ctx.fill(coreRect)
+            } else {
+                // 不可通行边：16.0pt 暖暗内晕 + 3.0pt 哑光赤陶实细边
+                let segGlowRect = segmentRect(edge: edge, start: start, length: length, depth: Self.terracottaGlowDepth)
+                let segEdgeRect = segmentRect(edge: edge, start: start, length: length, depth: Self.terracottaEdgeThickness)
+
+                if let space = colorSpace,
+                   let gradient = CGGradient(
+                       colorsSpace: space,
+                       colors: [Self.terracottaGlow0.cgColor, Self.terracottaGlowClear.cgColor] as CFArray,
+                       locations: [0.0, 1.0]
+                   ) {
                     let (gradStart, gradEnd) = gradientPoints(for: edge, in: segGlowRect)
                     ctx.saveGState()
                     ctx.clip(to: segGlowRect)
                     ctx.drawLinearGradient(gradient, start: gradStart, end: gradEnd, options: [])
                     ctx.restoreGState()
                 }
-            }
 
-            // 2. 贴边高清晰光带主核
-            ctx.setFillColor((isBlue ? (isHovered ? Self.blueActiveCore : Self.blueCore) : Self.redCore).cgColor)
-            ctx.fill(segCoreRect)
-
-            // 3. 贴边高亮芯 / 悬停拖拽态蓝边纯白镜面亮丝
-            if !isBlue {
-                let redSpecRect = segmentRect(edge: edge, start: start, length: length, depth: Self.redSpecularDepth)
-                ctx.setFillColor(Self.redSpecular.cgColor)
-                ctx.fill(redSpecRect)
-            } else if isHovered {
-                let specRect = segmentRect(edge: edge, start: start, length: length, depth: Self.blueActiveSpecularDepth)
-                ctx.setFillColor(Self.blueActiveSpecular.cgColor)
-                ctx.fill(specRect)
+                ctx.setFillColor(Self.terracottaEdge.cgColor)
+                ctx.fill(segEdgeRect)
             }
         }
 
         ctx.restoreGState()
 
-        // Pass 2：45° 裁切外绘制蓝段中点高对比曜石双向拖动胶囊（确保短边胶囊永不被斜切）
+        // Pass 2：45° 裁切之外绘制四角 L 形折角标、物理世界对齐毫米标尺、建筑制图 T 形止点与熏黑曜石游标滑块
+        drawCornerBracketsIfNeeded(in: ctx, edge: edge)
+
         for seg in renderState.segments where seg.isBlueSeam {
             let start = CGFloat(seg.startLogical)
             let end = CGFloat(seg.endLogical)
             let length = end - start
-            guard length >= Self.badgeMinSegmentPt else { continue }
+            guard length > 2.0 else { continue }
 
             let isDragging = seg.seamId != nil && seg.seamId == renderState.draggingSeamId
-            let isHovered = seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
-            let scale: CGFloat = length >= Self.badgeFullSegmentMinPt ? 1.0 : (length / Self.badgeFullSegmentMinPt)
-            drawBidirectionalDragGlyph(
+            let isActive = seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
+            let railDepth = isActive ? Self.tealActiveRailThickness : Self.tealRailThickness
+
+            // 物理世界对齐毫米刻度尺
+            drawWorldAlignedMillimeterRuler(
                 in: ctx,
                 edge: edge,
-                midpoint: (start + end) * 0.5,
-                scale: scale,
-                highlighted: isHovered
+                start: start,
+                end: end,
+                railDepth: railDepth,
+                active: isActive
             )
+
+            // 建筑制图 T 形端点止点
+            drawArchitecturalTStops(
+                in: ctx,
+                edge: edge,
+                start: start,
+                end: end,
+                railDepth: railDepth,
+                active: isActive
+            )
+
+            // 熏黑曜石游标滑块手柄
+            if length >= Self.badgeMinSegmentPt {
+                let scale: CGFloat = length >= Self.badgeFullSegmentMinPt ? 1.0 : (length / Self.badgeFullSegmentMinPt)
+                drawVernierDragHandle(
+                    in: ctx,
+                    edge: edge,
+                    midpoint: (start + end) * 0.5,
+                    scale: scale,
+                    highlighted: isActive
+                )
+            }
         }
     }
 
@@ -285,6 +346,26 @@ private final class CalibrationEdgeStripView: NSView {
         }
     }
 
+    private func centeredFilamentRect(
+        edge: PeerScreenEdge,
+        start: CGFloat,
+        length: CGFloat,
+        railDepth: CGFloat,
+        coreDepth: CGFloat
+    ) -> CGRect {
+        let inset = (railDepth - coreDepth) * 0.5
+        switch edge {
+        case .left:
+            return CGRect(x: inset, y: start, width: coreDepth, height: length)
+        case .right:
+            return CGRect(x: bounds.width - inset - coreDepth, y: start, width: coreDepth, height: length)
+        case .top:
+            return CGRect(x: start, y: inset, width: length, height: coreDepth)
+        case .bottom:
+            return CGRect(x: start, y: bounds.height - inset - coreDepth, width: length, height: coreDepth)
+        }
+    }
+
     private func gradientPoints(for edge: PeerScreenEdge, in rect: CGRect) -> (CGPoint, CGPoint) {
         switch edge {
         case .left:
@@ -300,7 +381,222 @@ private final class CalibrationEdgeStripView: NSView {
         }
     }
 
-    private func drawBidirectionalDragGlyph(
+    /// 四角精密 L 形折角标：仅在 `.top` 面板画左上/右上角、在 `.bottom` 面板画左下/右下角，防止横纵面板重叠双画
+    private func drawCornerBracketsIfNeeded(in ctx: CGContext, edge: PeerScreenEdge) {
+        guard edge == .top || edge == .bottom else { return }
+        let w = bounds.width
+        let h = bounds.height
+        let inset = Self.cornerBracketInset
+        let arm = Self.cornerBracketArm
+        guard w > inset * 2.0 + arm, h > inset + arm else { return }
+
+        ctx.saveGState()
+        ctx.setStrokeColor(Self.terracottaBracket.cgColor)
+        ctx.setLineWidth(Self.cornerBracketLineWidth)
+        ctx.setLineCap(.square)
+
+        if edge == .top {
+            // 左上角
+            ctx.move(to: CGPoint(x: inset + arm, y: inset))
+            ctx.addLine(to: CGPoint(x: inset, y: inset))
+            ctx.addLine(to: CGPoint(x: inset, y: inset + arm))
+            // 右上角
+            ctx.move(to: CGPoint(x: w - inset - arm, y: inset))
+            ctx.addLine(to: CGPoint(x: w - inset, y: inset))
+            ctx.addLine(to: CGPoint(x: w - inset, y: inset + arm))
+        } else {
+            // 左下角
+            ctx.move(to: CGPoint(x: inset + arm, y: h - inset))
+            ctx.addLine(to: CGPoint(x: inset, y: h - inset))
+            ctx.addLine(to: CGPoint(x: inset, y: h - inset - arm))
+            // 右下角
+            ctx.move(to: CGPoint(x: w - inset - arm, y: h - inset))
+            ctx.addLine(to: CGPoint(x: w - inset, y: h - inset))
+            ctx.addLine(to: CGPoint(x: w - inset, y: h - inset - arm))
+        }
+
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// 物理世界单向对齐毫米刻度尺（每 10mm 小刻度 / 每 50mm 主刻度与数字，双背景暗衬底保障纯白/纯黑均清晰）
+    private func drawWorldAlignedMillimeterRuler(
+        in ctx: CGContext,
+        edge: PeerScreenEdge,
+        start: CGFloat,
+        end: CGFloat,
+        railDepth: CGFloat,
+        active: Bool
+    ) {
+        let mmPerPt = renderState.mmPerLogicalPt
+        let originMm = renderState.worldOriginMm
+        guard mmPerPt > 1e-6, mmPerPt.isFinite, originMm.isFinite else { return }
+        guard end - start > 10.0 else { return }
+
+        let startWorldMm = originMm + Double(start) * mmPerPt
+        let endWorldMm = originMm + Double(end) * mmPerPt
+        let firstTickMm = Int(ceil(startWorldMm / 10.0)) * 10
+        let lastTickMm = Int(floor(endWorldMm / 10.0)) * 10
+        guard firstTickMm <= lastTickMm, (lastTickMm - firstTickMm) / 10 <= 2000 else { return }
+
+        let w = bounds.width
+        let h = bounds.height
+        let baseOffset = railDepth + 1.0
+        let mid = (start + end) * 0.5
+        let majorColor = active ? Self.rulerMajorActive : Self.rulerMajorNormal
+        let minorColor = active ? Self.rulerMinorActive : Self.rulerMinorNormal
+        let numeralAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.rulerFont,
+            .foregroundColor: majorColor,
+        ]
+
+        ctx.saveGState()
+        ctx.setLineCap(.butt)
+
+        var wMm = firstTickMm
+        while wMm <= lastTickMm {
+            let localPt = CGFloat((Double(wMm) - originMm) / mmPerPt)
+            let alignedPos = localPt.rounded() + 0.5
+            if alignedPos >= start + 5.0 && alignedPos <= end - 5.0 {
+                let isMajor = ((wMm % 50) + 50) % 50 == 0
+                let tickLen: CGFloat = isMajor ? 11.5 : 5.5
+                let tickWidth: CGFloat = isMajor ? 1.15 : 0.9
+
+                let p0: CGPoint
+                let p1: CGPoint
+                switch edge {
+                case .left:
+                    p0 = CGPoint(x: baseOffset, y: alignedPos)
+                    p1 = CGPoint(x: baseOffset + tickLen, y: alignedPos)
+                case .right:
+                    p0 = CGPoint(x: w - baseOffset, y: alignedPos)
+                    p1 = CGPoint(x: w - baseOffset - tickLen, y: alignedPos)
+                case .top:
+                    p0 = CGPoint(x: alignedPos, y: baseOffset)
+                    p1 = CGPoint(x: alignedPos, y: baseOffset + tickLen)
+                case .bottom:
+                    p0 = CGPoint(x: alignedPos, y: h - baseOffset)
+                    p1 = CGPoint(x: alignedPos, y: h - baseOffset - tickLen)
+                }
+
+                // 暗衬底（#080A0E @ 0.55，线宽 +1.0pt）
+                ctx.setStrokeColor(Self.rulerDarkBacking.cgColor)
+                ctx.setLineWidth(tickWidth + 1.0)
+                ctx.move(to: p0)
+                ctx.addLine(to: p1)
+                ctx.strokePath()
+
+                // 精密亮刻度
+                ctx.setStrokeColor((isMajor ? majorColor : minorColor).cgColor)
+                ctx.setLineWidth(tickWidth)
+                ctx.move(to: p0)
+                ctx.addLine(to: p1)
+                ctx.strokePath()
+
+                // 50mm 主刻度数字（避开游标滑块中点 ±56pt 与端点 ±18pt）
+                if isMajor && abs(alignedPos - mid) > 56.0 && alignedPos > start + 18.0 && alignedPos < end - 18.0 {
+                    let label = "\(abs(wMm))"
+                    let attrStr = NSAttributedString(string: label, attributes: numeralAttrs)
+                    let strSize = attrStr.size()
+                    let textOrigin: CGPoint
+                    switch edge {
+                    case .left:
+                        textOrigin = CGPoint(x: baseOffset + tickLen + 4.0, y: alignedPos - strSize.height * 0.5)
+                    case .right:
+                        textOrigin = CGPoint(x: w - baseOffset - tickLen - 4.0 - strSize.width, y: alignedPos - strSize.height * 0.5)
+                    case .top:
+                        textOrigin = CGPoint(x: alignedPos - strSize.width * 0.5, y: baseOffset + tickLen + 4.0)
+                    case .bottom:
+                        textOrigin = CGPoint(x: alignedPos - strSize.width * 0.5, y: h - baseOffset - tickLen - 4.0 - strSize.height)
+                    }
+
+                    ctx.saveGState()
+                    ctx.setShadow(offset: .zero, blur: 2.2, color: Self.rulerNumeralShadow.cgColor)
+                    attrStr.draw(at: textOrigin)
+                    ctx.restoreGState()
+                }
+            }
+            wMm += 10
+        }
+
+        ctx.restoreGState()
+    }
+
+    /// 建筑制图 T 形端点止点（长 14pt 常态 / 18pt 悬停拖动，内端 ±3.5pt 短横帽，先暗衬 3.2pt 再冰川青亮丝 1.5pt）
+    private func drawArchitecturalTStops(
+        in ctx: CGContext,
+        edge: PeerScreenEdge,
+        start: CGFloat,
+        end: CGFloat,
+        railDepth: CGFloat,
+        active: Bool
+    ) {
+        let w = bounds.width
+        let h = bounds.height
+        let tStopLen: CGFloat = active ? 18.0 : 14.0
+        let totalReach = railDepth + tStopLen
+        let tCapHalf: CGFloat = 3.5
+        let span = edge.isVerticalBoundary ? h : w
+        let endpoints: [CGFloat] = [
+            max(1.5, min(span - 1.5, start)),
+            max(1.5, min(span - 1.5, end)),
+        ]
+
+        ctx.saveGState()
+        ctx.setLineCap(.butt)
+
+        for pos in endpoints {
+            let stemStart: CGPoint
+            let stemEnd: CGPoint
+            let capStart: CGPoint
+            let capEnd: CGPoint
+            switch edge {
+            case .left:
+                stemStart = CGPoint(x: 0, y: pos)
+                stemEnd = CGPoint(x: totalReach, y: pos)
+                capStart = CGPoint(x: totalReach, y: max(1.0, pos - tCapHalf))
+                capEnd = CGPoint(x: totalReach, y: min(h - 1.0, pos + tCapHalf))
+            case .right:
+                stemStart = CGPoint(x: w, y: pos)
+                stemEnd = CGPoint(x: w - totalReach, y: pos)
+                capStart = CGPoint(x: w - totalReach, y: max(1.0, pos - tCapHalf))
+                capEnd = CGPoint(x: w - totalReach, y: min(h - 1.0, pos + tCapHalf))
+            case .top:
+                stemStart = CGPoint(x: pos, y: 0)
+                stemEnd = CGPoint(x: pos, y: totalReach)
+                capStart = CGPoint(x: max(1.0, pos - tCapHalf), y: totalReach)
+                capEnd = CGPoint(x: min(w - 1.0, pos + tCapHalf), y: totalReach)
+            case .bottom:
+                stemStart = CGPoint(x: pos, y: h)
+                stemEnd = CGPoint(x: pos, y: h - totalReach)
+                capStart = CGPoint(x: max(1.0, pos - tCapHalf), y: h - totalReach)
+                capEnd = CGPoint(x: min(w - 1.0, pos + tCapHalf), y: h - totalReach)
+            }
+
+            // 暗衬底 3.2pt
+            ctx.setStrokeColor(Self.tStopDarkBacking.cgColor)
+            ctx.setLineWidth(3.2)
+            ctx.move(to: stemStart)
+            ctx.addLine(to: stemEnd)
+            ctx.move(to: capStart)
+            ctx.addLine(to: capEnd)
+            ctx.strokePath()
+
+            // 冰川青亮丝 1.5pt
+            ctx.setStrokeColor((active ? Self.tStopActive : Self.tStopNormal).cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.move(to: stemStart)
+            ctx.addLine(to: stemEnd)
+            ctx.move(to: capStart)
+            ctx.addLine(to: capEnd)
+            ctx.strokePath()
+        }
+
+        ctx.restoreGState()
+    }
+
+    /// 熏黑曜石游标滑块手柄（长轴 94/102pt × 短轴 36/40pt，内缩 10pt，双翼纤细 chevron + 3 道防滑滚花短线）
+    private func drawVernierDragHandle(
         in ctx: CGContext,
         edge: PeerScreenEdge,
         midpoint: CGFloat,
@@ -309,15 +605,16 @@ private final class CalibrationEdgeStripView: NSView {
     ) {
         ctx.saveGState()
 
-        let badgeLong: CGFloat = (highlighted ? 88.0 : 76.0) * scale
-        let badgeShort: CGFloat = (highlighted ? 52.0 : 44.0) * scale
+        let badgeLong: CGFloat = (highlighted ? 102.0 : 94.0) * scale
+        let badgeShort: CGFloat = (highlighted ? 40.0 : 36.0) * scale
         let insetFromEdge: CGFloat = Self.badgeEdgeInset
-        let borderWidth: CGFloat = (highlighted ? 4.4 : 3.2) * scale
+        let borderWidth: CGFloat = (highlighted ? 2.0 : 1.5) * scale
+        let clampMargin = badgeLong * 0.5 + borderWidth + 2.0
 
         let badgeRect: CGRect
         switch edge {
         case .left:
-            let clampedMidY = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.height - badgeLong * 0.5 - borderWidth))
+            let clampedMidY = min(max(midpoint, clampMargin), max(clampMargin, bounds.height - clampMargin))
             badgeRect = CGRect(
                 x: insetFromEdge,
                 y: clampedMidY - badgeLong * 0.5,
@@ -325,7 +622,7 @@ private final class CalibrationEdgeStripView: NSView {
                 height: badgeLong
             )
         case .right:
-            let clampedMidY = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.height - badgeLong * 0.5 - borderWidth))
+            let clampedMidY = min(max(midpoint, clampMargin), max(clampMargin, bounds.height - clampMargin))
             badgeRect = CGRect(
                 x: bounds.width - insetFromEdge - badgeShort,
                 y: clampedMidY - badgeLong * 0.5,
@@ -333,7 +630,7 @@ private final class CalibrationEdgeStripView: NSView {
                 height: badgeLong
             )
         case .top:
-            let clampedMidX = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.width - badgeLong * 0.5 - borderWidth))
+            let clampedMidX = min(max(midpoint, clampMargin), max(clampMargin, bounds.width - clampMargin))
             badgeRect = CGRect(
                 x: clampedMidX - badgeLong * 0.5,
                 y: insetFromEdge,
@@ -341,7 +638,7 @@ private final class CalibrationEdgeStripView: NSView {
                 height: badgeShort
             )
         case .bottom:
-            let clampedMidX = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.width - badgeLong * 0.5 - borderWidth))
+            let clampedMidX = min(max(midpoint, clampMargin), max(clampMargin, bounds.width - clampMargin))
             badgeRect = CGRect(
                 x: clampedMidX - badgeLong * 0.5,
                 y: bounds.height - insetFromEdge - badgeShort,
@@ -353,73 +650,94 @@ private final class CalibrationEdgeStripView: NSView {
         let radius = min(badgeRect.width, badgeRect.height) * 0.5
         let pillPath = CGPath(roundedRect: badgeRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-        // 1. 曜石底 + 轻阴影
+        // 1. 熏黑曜石底（#131518 @ 0.88 / 0.95）+ 轻阴影
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 8 * scale, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 8.0 * scale, color: NSColor.black.withAlphaComponent(0.42).cgColor)
         ctx.addPath(pillPath)
-        ctx.setFillColor((highlighted ? Self.glyphActiveBacking : Self.glyphBacking).cgColor)
+        ctx.setFillColor((highlighted ? Self.handleBackingActive : Self.handleBackingNormal).cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
-        // 2. 外描边（常态 #2E7CF6 @ 0.80 线宽 3.2；高亮 #70AEFF @ 0.98 线宽 4.4）
+        // 2. 冰川青外描边（常态 #2AA89A @ 0.82 线宽 1.5；激活 #5EEAD4 @ 0.98 线宽 2.0）
         ctx.addPath(pillPath)
-        ctx.setStrokeColor((highlighted ? Self.glyphBorderActive : Self.glyphBorderNormal).cgColor)
+        ctx.setStrokeColor((highlighted ? Self.handleBorderActive : Self.handleBorderNormal).cgColor)
         ctx.setLineWidth(borderWidth)
         ctx.strokePath()
 
-        // 3. 内缘 1.0pt 镜面高光
+        // 3. 内缘 1.0pt 镜面亮丝（#FFFFFF @ 0.18）
         let innerInset = borderWidth * 0.5 + 0.75 * scale
         let innerRect = badgeRect.insetBy(dx: innerInset, dy: innerInset)
         if innerRect.width > 2.0 && innerRect.height > 2.0 {
             let innerRadius = min(innerRect.width, innerRect.height) * 0.5
             let innerPath = CGPath(roundedRect: innerRect, cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil)
             ctx.addPath(innerPath)
-            ctx.setStrokeColor(Self.glyphInnerRim.cgColor)
+            ctx.setStrokeColor(Self.handleInnerRim.cgColor)
             ctx.setLineWidth(max(0.75, 1.0 * scale))
             ctx.strokePath()
         }
 
-        // 4. 矢量双向箭头（竖缝 ↕ / 横缝 ↔）：箭杆总长 42/50，翼长 10/12，线宽 5.6/6.6，#F8F9FF @ 0.98
-        ctx.setStrokeColor(Self.glyphStroke.cgColor)
-        ctx.setLineWidth((highlighted ? 6.6 : 5.6) * scale)
+        let cx = badgeRect.midX
+        let cy = badgeRect.midY
+
+        // 4. 双翼纤细 chevron（竖缝 ⌃/⌄，横缝 ‹/›，线宽 2.2pt，激活向外舒张 1.5pt）
+        ctx.setStrokeColor((highlighted ? Self.handleChevronActive : Self.handleChevronNormal).cgColor)
+        ctx.setLineWidth(2.2 * scale)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
-        let cx = badgeRect.midX
-        let cy = badgeRect.midY
-        let halfStem: CGFloat = (highlighted ? 25.0 : 21.0) * scale
-        let head: CGFloat = (highlighted ? 12.0 : 10.0) * scale
+        let chevOffset: CGFloat = (22.0 + (highlighted ? 1.5 : 0.0)) * scale
+        let chevHalfSpan: CGFloat = 5.5 * scale
+        let chevHalfDepth: CGFloat = 2.75 * scale
+
         if edge.isVerticalBoundary {
-            // 中轴
-            ctx.move(to: CGPoint(x: cx, y: cy - halfStem))
-            ctx.addLine(to: CGPoint(x: cx, y: cy + halfStem))
-            // 上箭头
-            ctx.move(to: CGPoint(x: cx - head, y: cy - halfStem + head))
-            ctx.addLine(to: CGPoint(x: cx, y: cy - halfStem))
-            ctx.addLine(to: CGPoint(x: cx + head, y: cy - halfStem + head))
-            // 下箭头
-            ctx.move(to: CGPoint(x: cx - head, y: cy + halfStem - head))
-            ctx.addLine(to: CGPoint(x: cx, y: cy + halfStem))
-            ctx.addLine(to: CGPoint(x: cx + head, y: cy + halfStem - head))
+            // 上翼 ⌃
+            let topY = cy - chevOffset
+            ctx.move(to: CGPoint(x: cx - chevHalfSpan, y: topY + chevHalfDepth))
+            ctx.addLine(to: CGPoint(x: cx, y: topY - chevHalfDepth))
+            ctx.addLine(to: CGPoint(x: cx + chevHalfSpan, y: topY + chevHalfDepth))
+            // 下翼 ⌄
+            let botY = cy + chevOffset
+            ctx.move(to: CGPoint(x: cx - chevHalfSpan, y: botY - chevHalfDepth))
+            ctx.addLine(to: CGPoint(x: cx, y: botY + chevHalfDepth))
+            ctx.addLine(to: CGPoint(x: cx + chevHalfSpan, y: botY - chevHalfDepth))
         } else {
-            // 中轴
-            ctx.move(to: CGPoint(x: cx - halfStem, y: cy))
-            ctx.addLine(to: CGPoint(x: cx + halfStem, y: cy))
-            // 左箭头
-            ctx.move(to: CGPoint(x: cx - halfStem + head, y: cy - head))
-            ctx.addLine(to: CGPoint(x: cx - halfStem, y: cy))
-            ctx.addLine(to: CGPoint(x: cx - halfStem + head, y: cy + head))
-            // 右箭头
-            ctx.move(to: CGPoint(x: cx + halfStem - head, y: cy - head))
-            ctx.addLine(to: CGPoint(x: cx + halfStem, y: cy))
-            ctx.addLine(to: CGPoint(x: cx + halfStem - head, y: cy + head))
+            // 左翼 ‹
+            let leftX = cx - chevOffset
+            ctx.move(to: CGPoint(x: leftX + chevHalfDepth, y: cy - chevHalfSpan))
+            ctx.addLine(to: CGPoint(x: leftX - chevHalfDepth, y: cy))
+            ctx.addLine(to: CGPoint(x: leftX + chevHalfDepth, y: cy + chevHalfSpan))
+            // 右翼 ›
+            let rightX = cx + chevOffset
+            ctx.move(to: CGPoint(x: rightX - chevHalfDepth, y: cy - chevHalfSpan))
+            ctx.addLine(to: CGPoint(x: rightX + chevHalfDepth, y: cy))
+            ctx.addLine(to: CGPoint(x: rightX - chevHalfDepth, y: cy + chevHalfSpan))
         }
         ctx.strokePath()
+
+        // 5. 中央 3 道精密防滑滚花短线（长 12pt，间距 4.5pt，线宽 1.6pt，冰川青）
+        ctx.setStrokeColor((highlighted ? Self.handleKnurlActive : Self.handleKnurlNormal).cgColor)
+        ctx.setLineWidth(1.6 * scale)
+        ctx.setLineCap(.round)
+
+        let knurlHalfLen: CGFloat = 6.0 * scale
+        let knurlSpacing: CGFloat = 4.5 * scale
+        for idx in -1...1 {
+            let delta = CGFloat(idx) * knurlSpacing
+            if edge.isVerticalBoundary {
+                ctx.move(to: CGPoint(x: cx - knurlHalfLen, y: cy + delta))
+                ctx.addLine(to: CGPoint(x: cx + knurlHalfLen, y: cy + delta))
+            } else {
+                ctx.move(to: CGPoint(x: cx + delta, y: cy - knurlHalfLen))
+                ctx.addLine(to: CGPoint(x: cx + delta, y: cy + knurlHalfLen))
+            }
+        }
+        ctx.strokePath()
+
         ctx.restoreGState()
     }
 }
 
-// MARK: - 2. 跨屏 4pt 平行辅助线视图（蓝晕 4.0 + 核心亮白丝 1.2；初始化绘制一次，拖动/移动仅调用 setFrameOrigin，0 位图重绘）
+// MARK: - 2. 跨屏 4pt 双衬底光学冰白准线视图（两侧 1.2pt 熏黑暗衬 + 中央 1.2pt 冰白核心；拖动强调态轻晕冰川青微光；0 位图重绘快路径）
 
 private final class CalibrationGuideLineView: NSView {
     let isHorizontal: Bool
@@ -433,10 +751,10 @@ private final class CalibrationGuideLineView: NSView {
 
     override var isOpaque: Bool { false }
 
-    private static let outerShadow = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.36)
-    private static let coreLine = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.90)
-    private static let coreLineEmphasized = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 0.98)
-    private static let whiteCenter = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
+    private static let darkBacking = NSColor(srgbRed: 10.0 / 255.0, green: 12.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.68)
+    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.96)
+    private static let iceCoreEmphasized = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    private static let tealHaloEmphasized = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.52)
 
     init(frame: NSRect, isHorizontal: Bool) {
         self.isHorizontal = isHorizontal
@@ -452,33 +770,46 @@ private final class CalibrationGuideLineView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
 
-        // 4.0pt 蓝晕主带（含轻暗衬底保障浅色壁纸对比度）+ 1.2pt 核心亮白丝
-        ctx.setFillColor(Self.outerShadow.cgColor)
-        ctx.fill(bounds)
+        // 两侧各 1.2pt 熏黑暗衬 (#0A0C10 @ 0.68) 包裹中央 1.2pt 光学冰白核心 (#ECFEFF @ 0.96)
+        let coreThickness: CGFloat = 1.2
+        let backingThickness: CGFloat = 1.2
+        let haloThickness: CGFloat = 2.4
 
-        let coreColor = isEmphasized ? Self.coreLineEmphasized : Self.coreLine
-        let whiteCoreThickness: CGFloat = 1.2
         if isHorizontal {
-            let blueBand = CGRect(x: 0, y: 0.4, width: bounds.width, height: max(1.0, bounds.height - 0.8))
-            ctx.setFillColor(coreColor.cgColor)
-            ctx.fill(blueBand)
+            let centerY = bounds.height * 0.5
+            let coreMinY = centerY - coreThickness * 0.5
 
-            let spec = CGRect(x: 0, y: (bounds.height - whiteCoreThickness) * 0.5, width: bounds.width, height: whiteCoreThickness)
-            ctx.setFillColor(Self.whiteCenter.cgColor)
-            ctx.fill(spec)
+            ctx.setFillColor(Self.darkBacking.cgColor)
+            ctx.fill(CGRect(x: 0, y: coreMinY - backingThickness, width: bounds.width, height: backingThickness))
+            ctx.fill(CGRect(x: 0, y: coreMinY + coreThickness, width: bounds.width, height: backingThickness))
+
+            if isEmphasized {
+                ctx.setFillColor(Self.tealHaloEmphasized.cgColor)
+                ctx.fill(CGRect(x: 0, y: centerY - haloThickness * 0.5, width: bounds.width, height: haloThickness))
+            }
+
+            ctx.setFillColor((isEmphasized ? Self.iceCoreEmphasized : Self.iceCoreNormal).cgColor)
+            ctx.fill(CGRect(x: 0, y: coreMinY, width: bounds.width, height: coreThickness))
         } else {
-            let blueBand = CGRect(x: 0.4, y: 0, width: max(1.0, bounds.width - 0.8), height: bounds.height)
-            ctx.setFillColor(coreColor.cgColor)
-            ctx.fill(blueBand)
+            let centerX = bounds.width * 0.5
+            let coreMinX = centerX - coreThickness * 0.5
 
-            let spec = CGRect(x: (bounds.width - whiteCoreThickness) * 0.5, y: 0, width: whiteCoreThickness, height: bounds.height)
-            ctx.setFillColor(Self.whiteCenter.cgColor)
-            ctx.fill(spec)
+            ctx.setFillColor(Self.darkBacking.cgColor)
+            ctx.fill(CGRect(x: coreMinX - backingThickness, y: 0, width: backingThickness, height: bounds.height))
+            ctx.fill(CGRect(x: coreMinX + coreThickness, y: 0, width: backingThickness, height: bounds.height))
+
+            if isEmphasized {
+                ctx.setFillColor(Self.tealHaloEmphasized.cgColor)
+                ctx.fill(CGRect(x: centerX - haloThickness * 0.5, y: 0, width: haloThickness, height: bounds.height))
+            }
+
+            ctx.setFillColor((isEmphasized ? Self.iceCoreEmphasized : Self.iceCoreNormal).cgColor)
+            ctx.fill(CGRect(x: coreMinX, y: 0, width: coreThickness, height: bounds.height))
         }
     }
 }
 
-// MARK: - 3. 拖动时跟随显示的毫米偏移读数胶囊（Smoked Obsidian Liquid Glass，高 32pt，字号 14pt Semibold Tabular）
+// MARK: - 3. 拖动时跟随显示的毫米偏移读数胶囊（方案 C 熏黑曜石底 + 冰川青微圆点 + 等宽数字，高 32pt）
 
 private final class CalibrationDragReadoutView: NSView {
     static let shadowInset: CGFloat = 5.0
@@ -494,21 +825,25 @@ private final class CalibrationDragReadoutView: NSView {
 
     override var isOpaque: Bool { false }
 
-    private static let obsidianFill = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.90)
-    private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)
-    private static let outerHairline = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.45)
-    private static let inkLight = NSColor(srgbRed: 244.0 / 255.0, green: 244.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.98)
+    private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.92)
+    private static let tealBorder = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
+    private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.16)
+    private static let statusDotColor = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let inkIce = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+
+    private static let dotDiameter: CGFloat = 6.0
+    private static let dotGap: CGFloat = 7.0
 
     private static var textAttributes: [NSAttributedString.Key: Any] {
         [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 14.0, weight: .semibold),
-            .foregroundColor: inkLight,
+            .foregroundColor: inkIce,
         ]
     }
 
     func preferredSize() -> NSSize {
         let size = (text as NSString).size(withAttributes: Self.textAttributes)
-        let pillW = ceil(max(74.0, size.width + 26.0))
+        let pillW = ceil(max(86.0, 12.0 + Self.dotDiameter + Self.dotGap + size.width + 13.0))
         return NSSize(
             width: pillW + Self.shadowInset * 2.0,
             height: Self.pillHeight + Self.shadowInset * 2.0
@@ -525,19 +860,22 @@ private final class CalibrationDragReadoutView: NSView {
         let radius = pillRect.height * 0.5
         let path = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
+        // 1. 熏黑曜石底（#131518 @ 0.92）+ 柔和投影
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor.black.withAlphaComponent(0.32).cgColor)
+        ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor.black.withAlphaComponent(0.36).cgColor)
         ctx.addPath(path)
         ctx.setFillColor(Self.obsidianFill.cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
+        // 2. 1.0pt 冰川青微亮描边（#2AA89A @ 0.58）
         ctx.addPath(path)
-        ctx.setStrokeColor(Self.outerHairline.cgColor)
-        ctx.setLineWidth(0.5)
+        ctx.setStrokeColor(Self.tealBorder.cgColor)
+        ctx.setLineWidth(1.0)
         ctx.strokePath()
 
-        let innerRect = pillRect.insetBy(dx: 0.75, dy: 0.75)
+        // 3. 内缘 0.75pt 白亮丝（#FFFFFF @ 0.16）
+        let innerRect = pillRect.insetBy(dx: 1.0, dy: 1.0)
         let innerPath = CGPath(
             roundedRect: innerRect,
             cornerWidth: max(1, innerRect.height * 0.5),
@@ -546,20 +884,36 @@ private final class CalibrationDragReadoutView: NSView {
         )
         ctx.addPath(innerPath)
         ctx.setStrokeColor(Self.specularRim.cgColor)
-        ctx.setLineWidth(1.0)
+        ctx.setLineWidth(0.75)
         ctx.strokePath()
 
+        // 4. 左侧 6pt 冰川青状态微圆点 + 右侧等宽数字 ±N mm
         let attrStr = NSAttributedString(string: text, attributes: Self.textAttributes)
         let strSize = attrStr.size()
-        let origin = CGPoint(
-            x: pillRect.midX - strSize.width * 0.5,
+        let contentWidth = Self.dotDiameter + Self.dotGap + strSize.width
+        let startX = pillRect.midX - contentWidth * 0.5
+
+        let dotRect = CGRect(
+            x: startX,
+            y: pillRect.midY - Self.dotDiameter * 0.5,
+            width: Self.dotDiameter,
+            height: Self.dotDiameter
+        )
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 4.0, color: Self.statusDotColor.withAlphaComponent(0.55).cgColor)
+        ctx.setFillColor(Self.statusDotColor.cgColor)
+        ctx.fillEllipse(in: dotRect)
+        ctx.restoreGState()
+
+        let textOrigin = CGPoint(
+            x: startX + Self.dotDiameter + Self.dotGap,
             y: pillRect.midY - strSize.height * 0.5 - 0.5
         )
-        attrStr.draw(at: origin)
+        attrStr.draw(at: textOrigin)
     }
 }
 
-// MARK: - 4. 发起端顶部 Smoked Obsidian Liquid Glass「完成」轻浮层（严格遵循 DESIGN.md，零蓝色、零 Emoji）
+// MARK: - 4. 发起端顶部方案 C 双色图例一体化液态玻璃「完成」胶囊（严格遵循 DESIGN.md，零蓝色、零 Emoji）
 
 private final class CalibrationDonePillView: NSView {
     var onDoneClicked: (() -> Void)?
@@ -585,27 +939,30 @@ private final class CalibrationDonePillView: NSView {
     override var isOpaque: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    private static let hintText = "拖动蓝边校准 · 划过自由跨屏"
+    private static let hintText = "可跨接缝 · 拖动滑块对齐"
     private static let doneText = "完成"
 
-    // DESIGN.md Smoked Obsidian Liquid Glass 色板
-    private static let obsidianFill = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.86)
-    private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
-    private static let outerHairline = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.45)
-    private static let titaniumHint = NSColor(srgbRed: 184.0 / 255.0, green: 184.0 / 255.0, blue: 192.0 / 255.0, alpha: 0.92)
+    // 方案 C 熏黑曜石 + 双色图例色板
+    private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88)
+    private static let outerIceBorder = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.16)
+    private static let topSpecularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
+    private static let legendTerracotta = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.85)
+    private static let legendTeal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let hintInk = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.90)
+    private static let dividerColor = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.16)
 
-    // 墨黑主胶囊按钮（#111114 深黑底 + 锐利亮白边与纯白文字，零饱和蓝）
-    private static let buttonFillNormal = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.96)
-    private static let buttonFillHover = NSColor(srgbRed: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.98)
-    private static let buttonFillPressed = NSColor(srgbRed: 52.0 / 255.0, green: 52.0 / 255.0, blue: 60.0 / 255.0, alpha: 1.0)
-    private static let buttonRimNormal = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.28)
-    private static let buttonRimHover = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.46)
-    private static let buttonLabelColor = NSColor(srgbRed: 248.0 / 255.0, green: 248.0 / 255.0, blue: 250.0 / 255.0, alpha: 0.98)
+    // 右侧「完成」胶囊按钮色板
+    private static let buttonFillNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.12)
+    private static let buttonFillHover = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.24)
+    private static let buttonFillPressed = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.34)
+    private static let buttonRimNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.22)
+    private static let buttonRimHover = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.58)
+    private static let buttonLabelColor = NSColor(srgbRed: 244.0 / 255.0, green: 248.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
 
     private static var hintAttributes: [NSAttributedString.Key: Any] {
         [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-            .foregroundColor: titaniumHint,
+            .foregroundColor: hintInk,
         ]
     }
 
@@ -617,13 +974,15 @@ private final class CalibrationDonePillView: NSView {
     }
 
     private let outerShadowInset: CGFloat = 10.0
-    private let pillHeight: CGFloat = 40.0
+    private let pillHeight: CGFloat = 42.0
+    private let dotDiameter: CGFloat = 6.0
+    private let dotGap: CGFloat = 4.0
     private let buttonWidth: CGFloat = 60.0
     private let buttonHeight: CGFloat = 28.0
 
     func preferredSize() -> NSSize {
         let hintSize = (Self.hintText as NSString).size(withAttributes: Self.hintAttributes)
-        let pillWidth = ceil(18.0 + hintSize.width + 14.0 + buttonWidth + 7.0)
+        let pillWidth = ceil(15.0 + dotDiameter + dotGap + dotDiameter + 8.0 + hintSize.width + 12.0 + 1.0 + 10.0 + buttonWidth + 7.0)
         return NSSize(
             width: pillWidth + outerShadowInset * 2.0,
             height: pillHeight + outerShadowInset * 2.0
@@ -637,7 +996,7 @@ private final class CalibrationDonePillView: NSView {
     private func buttonRect() -> CGRect {
         let pill = pillRect()
         return CGRect(
-            x: pill.maxX - 6.0 - buttonWidth,
+            x: pill.maxX - 7.0 - buttonWidth,
             y: pill.midY - buttonHeight * 0.5,
             width: buttonWidth,
             height: buttonHeight
@@ -701,21 +1060,24 @@ private final class CalibrationDonePillView: NSView {
         let cornerRadius = pill.height * 0.5
         let pillPath = CGPath(roundedRect: pill, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
 
-        // 1. 烟熏曜石胶囊主体（#111114 @ 86%）+ 轻阴影
+        // 1. 熏黑曜石胶囊主体（#131518 @ 88%）+ 柔和投影
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 10, color: NSColor.black.withAlphaComponent(0.36).cgColor)
+        ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 12, color: NSColor.black.withAlphaComponent(0.40).cgColor)
         ctx.addPath(pillPath)
         ctx.setFillColor(Self.obsidianFill.cgColor)
         ctx.fillPath()
         ctx.restoreGState()
 
-        // 2. 外缘细暗边 + 内缘 1pt 镜面高光 Rim Light (#FFFFFF @ 18%)
+        // 2. 1.0pt 冰白柔边（#ECFEFF @ 0.16）
         ctx.addPath(pillPath)
-        ctx.setStrokeColor(Self.outerHairline.cgColor)
-        ctx.setLineWidth(0.5)
+        ctx.setStrokeColor(Self.outerIceBorder.cgColor)
+        ctx.setLineWidth(1.0)
         ctx.strokePath()
 
-        let innerRim = pill.insetBy(dx: 0.75, dy: 0.75)
+        // 3. 顶部内亮丝（#FFFFFF @ 0.18，AppKit 非翻转坐标 y 向上，裁切上半胶囊绘制顶部镜面高光）
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: pill.minX, y: pill.midY, width: pill.width, height: pill.height * 0.5))
+        let innerRim = pill.insetBy(dx: 1.0, dy: 1.0)
         let innerRimPath = CGPath(
             roundedRect: innerRim,
             cornerWidth: max(1, innerRim.height * 0.5),
@@ -723,20 +1085,40 @@ private final class CalibrationDonePillView: NSView {
             transform: nil
         )
         ctx.addPath(innerRimPath)
-        ctx.setStrokeColor(Self.specularRim.cgColor)
-        ctx.setLineWidth(1.0)
+        ctx.setStrokeColor(Self.topSpecularRim.cgColor)
+        ctx.setLineWidth(0.85)
         ctx.strokePath()
+        ctx.restoreGState()
 
-        // 3. 钛灰提示文案
+        // 4. 左侧双色图例微圆点（哑光赤陶 #A66B60 @ 0.85 + 冰川青 #5EEAD4）
+        let dot1X = pill.minX + 15.0
+        let dotY = pill.midY - dotDiameter * 0.5
+        ctx.setFillColor(Self.legendTerracotta.cgColor)
+        ctx.fillEllipse(in: CGRect(x: dot1X, y: dotY, width: dotDiameter, height: dotDiameter))
+
+        let dot2X = dot1X + dotDiameter + dotGap
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 4.0, color: Self.legendTeal.withAlphaComponent(0.60).cgColor)
+        ctx.setFillColor(Self.legendTeal.cgColor)
+        ctx.fillEllipse(in: CGRect(x: dot2X, y: dotY, width: dotDiameter, height: dotDiameter))
+        ctx.restoreGState()
+
+        // 5. 提示文案（可跨接缝 · 拖动滑块对齐）
         let hintAttr = NSAttributedString(string: Self.hintText, attributes: Self.hintAttributes)
         let hintSize = hintAttr.size()
+        let hintX = dot2X + dotDiameter + 8.0
         let hintOrigin = CGPoint(
-            x: pill.minX + 16.0,
+            x: hintX,
             y: pill.midY - hintSize.height * 0.5 - 0.5
         )
         hintAttr.draw(at: hintOrigin)
 
-        // 4. 墨黑主胶囊按钮「完成」
+        // 6. 1pt × 16pt 竖向分割线（#E8EDF2 @ 0.16）
+        let dividerX = floor(hintX + hintSize.width + 12.0) + 0.5
+        ctx.setFillColor(Self.dividerColor.cgColor)
+        ctx.fill(CGRect(x: dividerX - 0.5, y: pill.midY - 8.0, width: 1.0, height: 16.0))
+
+        // 7. 右侧「完成」胶囊按钮
         let btn = buttonRect()
         let btnPath = CGPath(roundedRect: btn, cornerWidth: btn.height * 0.5, cornerHeight: btn.height * 0.5, transform: nil)
         let btnFill: NSColor
@@ -773,7 +1155,7 @@ private final class CalibrationDonePillView: NSView {
     }
 }
 
-// MARK: - 5. 实屏红/蓝光晕 + 穿屏辅助线 + 顶部「完成」轻浮层统一管理器
+// MARK: - 5. 实屏方案 C 校准边轨 + 光学准线 + 顶部「完成」轻浮层统一管理器
 
 @MainActor
 final class ScreenCalibrationOverlayController {
@@ -935,11 +1317,29 @@ final class ScreenCalibrationOverlayController {
                     segments = [DisplayEdgeSegment(startLogical: 0, endLogical: span, isBlueSeam: false, seamId: nil)]
                 }
 
+                let placement = placementMap[disp.displayKey]
+                let worldOriginMm: Double
+                let mmPerLogicalPt: Double
+                if let p = placement {
+                    if edge.isVerticalBoundary {
+                        worldOriginMm = p.yMm
+                        mmPerLogicalPt = disp.boundsH > 0 ? (p.heightMm / max(1.0, disp.boundsH)) : 0.0
+                    } else {
+                        worldOriginMm = p.xMm
+                        mmPerLogicalPt = disp.boundsW > 0 ? (p.widthMm / max(1.0, disp.boundsW)) : 0.0
+                    }
+                } else {
+                    worldOriginMm = 0.0
+                    mmPerLogicalPt = 0.0
+                }
+
                 entry.view.renderState = CalibrationEdgeStripView.RenderState(
                     edge: edge,
                     segments: segments,
                     hoveredSeamId: hoveredSeamId,
-                    draggingSeamId: draggingSeamId
+                    draggingSeamId: draggingSeamId,
+                    worldOriginMm: worldOriginMm,
+                    mmPerLogicalPt: mmPerLogicalPt
                 )
                 entry.panel.orderFrontRegardless()
             }
