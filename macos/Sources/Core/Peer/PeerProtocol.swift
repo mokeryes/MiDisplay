@@ -749,6 +749,37 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     let os: String
     let activeDisplayCount: Int
     let displays: [PeerDisplayDescriptor]
+    let localTransport: String?
+    let localLinkLocal: Bool?
+
+    init(
+        hostId: String,
+        hostName: String,
+        os: String,
+        activeDisplayCount: Int,
+        displays: [PeerDisplayDescriptor],
+        localTransport: String? = nil,
+        localLinkLocal: Bool? = nil
+    ) {
+        self.hostId = hostId
+        self.hostName = hostName
+        self.os = os
+        self.activeDisplayCount = activeDisplayCount
+        self.displays = displays
+        self.localTransport = localTransport
+        self.localLinkLocal = localLinkLocal
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hostId = try c.decode(String.self, forKey: .hostId)
+        self.hostName = try c.decode(String.self, forKey: .hostName)
+        self.os = try c.decode(String.self, forKey: .os)
+        self.activeDisplayCount = try c.decode(Int.self, forKey: .activeDisplayCount)
+        self.displays = try c.decode([PeerDisplayDescriptor].self, forKey: .displays)
+        self.localTransport = try c.decodeIfPresent(String.self, forKey: .localTransport)
+        self.localLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .localLinkLocal)
+    }
 }
 
 enum PeerScreenEdge: String, Codable, CaseIterable, Equatable, Sendable {
@@ -1318,10 +1349,11 @@ enum PeerLayoutEngine {
     }
 
     /// 响应用户在本机系统设置中修改屏幕排列（Section 3.3）：
-    /// 锚定本机主屏当前 `(xMm, yMm)`，按 OS 边界 BFS 重建本机集群，保留对端屏幕（若重叠 > 1mm 则向外推离）。
+    /// 锚定本机主屏当前 `(xMm, yMm)`，按 OS 边界 BFS 重建本机集群，按已知对端活跃拓扑裁剪离线/软断开屏幕（保留仍活跃对端屏幕并推离重叠 > 1mm）。
     static func updateLocalClusterFromOsChange(
         existingLayout: UnifiedWorkspaceLayout?,
         localTopology: PeerHostTopology,
+        peerTopology: PeerHostTopology? = nil,
         updatedAtMs: Int64
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
@@ -1339,11 +1371,54 @@ enum PeerLayoutEngine {
         }
 
         let updatedLocals = convertHostTopologyToMmPlacements(topology: localTopology, anchorOriginMm: anchorOrigin)
-        let existingPeers = existingDisplays.filter { $0.hostId != localTopology.hostId }
+
+        var peerPlacements: [UnifiedDisplayPlacement] = []
+        if let peerTopo = peerTopology {
+            let peerActive = peerTopo.displays.filter(\.isActive)
+            let existingPeerByKey = Dictionary(
+                existingDisplays.filter { $0.hostId == peerTopo.hostId }.map { ($0.displayKey, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            if !peerActive.isEmpty {
+                let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
+                if anyPeerExisted {
+                    let existingPeerPlaced = peerActive.compactMap { desc -> UnifiedDisplayPlacement? in
+                        guard let prev = existingPeerByKey[desc.displayKey] else { return nil }
+                        return updatedPlacement(from: prev, descriptor: desc, topology: peerTopo)
+                    }
+                    let missingPeers = peerActive.filter { existingPeerByKey[$0.displayKey] == nil }
+                    peerPlacements = existingPeerPlaced
+                    if !missingPeers.isEmpty {
+                        let baseBox = boundingBoxMm(of: updatedLocals + peerPlacements)
+                        var cursorX = baseBox?.maxX ?? 0.0
+                        let midY = baseBox?.midY ?? 0.0
+                        for desc in missingPeers {
+                            let h = round1(max(desc.orientedHeightMm, 10.0))
+                            let w = round1(max(desc.orientedWidthMm, 10.0))
+                            peerPlacements.append(UnifiedDisplayPlacement(
+                                hostId: peerTopo.hostId, hostOs: peerTopo.os, hostName: peerTopo.hostName,
+                                displayKey: desc.displayKey, pnpId: desc.pnpId, serialNumber: desc.serialNumber,
+                                name: desc.name, isBuiltin: desc.isBuiltin, isPrimary: desc.isPrimary,
+                                rotationDegrees: desc.rotationDegrees, widthMm: w, heightMm: h,
+                                logicalW: max(desc.boundsW, 1.0), logicalH: max(desc.boundsH, 1.0),
+                                xMm: round1(cursorX), yMm: round1(midY - h * 0.5)
+                            ))
+                            cursorX += w
+                        }
+                    }
+                } else {
+                    let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
+                    peerPlacements = placeClusterToRight(cluster: peerCluster, existing: updatedLocals)
+                }
+            }
+        } else {
+            peerPlacements = existingDisplays.filter { $0.hostId != localTopology.hostId }
+        }
+
         let dedupPeers = deduplicateSharedPeerDisplays(
             localPlacements: updatedLocals,
-            peerPlacements: existingPeers,
-            peerTopologyKnown: false
+            peerPlacements: peerPlacements,
+            peerTopologyKnown: peerTopology != nil
         )
         let adjustedPeers = pushOverlappingDisplaysOutward(moving: dedupPeers, fixed: updatedLocals)
 

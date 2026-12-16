@@ -1,6 +1,7 @@
 import CoreWLAN
 import Darwin
 import Foundation
+import SystemConfiguration
 
 // MARK: - 局域网协同控制链路诊断（Wi-Fi 5GHz / AWDL 跳频冲突检测 + 单调控制 RTT 抖动统计）
 
@@ -8,6 +9,14 @@ enum PeerTransportKind: String, Equatable, Sendable {
     case wired = "wired"
     case wifi = "wifi"
     case unknown = "unknown"
+
+    static func parse(_ raw: String?) -> PeerTransportKind {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return .unknown
+        }
+        return PeerTransportKind(rawValue: trimmed) ?? .unknown
+    }
 }
 
 enum PeerWifiChannelBand: String, Equatable, Sendable {
@@ -119,17 +128,83 @@ struct PeerLinkAdvisory: Equatable, Sendable {
 struct PeerLinkDiagnosticReport: Equatable, Sendable {
     let transport: PeerTransportKind
     let activeInterfaceName: String?
+    let localIP: String?
+    let remoteIP: String?
+    let isLinkLocal: Bool
+    let peerTransport: PeerTransportKind
+    let peerLinkLocal: Bool
     let wifi: PeerWifiSnapshot?
     let rttSummary: String
     let advisory: PeerLinkAdvisory
 
+    init(
+        transport: PeerTransportKind,
+        activeInterfaceName: String?,
+        localIP: String? = nil,
+        remoteIP: String? = nil,
+        isLinkLocal: Bool = false,
+        peerTransport: PeerTransportKind = .unknown,
+        peerLinkLocal: Bool = false,
+        wifi: PeerWifiSnapshot?,
+        rttSummary: String,
+        advisory: PeerLinkAdvisory
+    ) {
+        self.transport = transport
+        self.activeInterfaceName = activeInterfaceName
+        self.localIP = localIP
+        self.remoteIP = remoteIP
+        self.isLinkLocal = isLinkLocal
+        self.peerTransport = peerTransport
+        self.peerLinkLocal = peerLinkLocal
+        self.wifi = wifi
+        self.rttSummary = rttSummary
+        self.advisory = advisory
+    }
+
     static let empty = PeerLinkDiagnosticReport(
         transport: .unknown,
         activeInterfaceName: nil,
+        localIP: nil,
+        remoteIP: nil,
+        isLinkLocal: false,
+        peerTransport: .unknown,
+        peerLinkLocal: false,
         wifi: nil,
         rttSummary: "n/a",
         advisory: .none
     )
+
+    var displayTransportLabel: String {
+        PeerLinkDiagnosticsEvaluator.transportDisplay(
+            localTransport: transport,
+            remoteTransport: peerTransport,
+            isLinkLocal: isLinkLocal || peerLinkLocal
+        ).label
+    }
+
+    var displayTransportSymbol: String {
+        PeerLinkDiagnosticsEvaluator.transportDisplay(
+            localTransport: transport,
+            remoteTransport: peerTransport,
+            isLinkLocal: isLinkLocal || peerLinkLocal
+        ).symbol
+    }
+
+    var connectionMetadataLine: String? {
+        let trimmedRemote = remoteIP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedLocal = localIP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedRemote.isEmpty && trimmedLocal.isEmpty && transport == .unknown && peerTransport == .unknown {
+            return nil
+        }
+        var segments: [String] = [displayTransportLabel]
+        if !trimmedRemote.isEmpty {
+            segments.append("对端 \(trimmedRemote)")
+        }
+        if !trimmedLocal.isEmpty {
+            segments.append("本机 \(trimmedLocal)")
+        }
+        return segments.joined(separator: " · ")
+    }
 
     func formattedSummary(statusLabel: String, roleLabel: String) -> String {
         let transportDesc: String
@@ -170,26 +245,61 @@ enum PeerLinkDiagnosticsEvaluator {
         return awdlChannel44Regions.contains(raw) ? 44 : 149
     }
 
+    static func isLinkLocalIPv4(_ ip: String?) -> Bool {
+        guard let ip, let val = LanScanner.parseIPv4(ip) else { return false }
+        return (val & 0xFFFF_0000) == 0xA9FE_0000
+    }
+
+    /// 双端统一的异构连接介质文案与单色 SF Symbol 映射
+    static func transportDisplay(
+        localTransport: PeerTransportKind,
+        remoteTransport: PeerTransportKind,
+        isLinkLocal: Bool
+    ) -> (label: String, symbol: String) {
+        switch (localTransport, remoteTransport) {
+        case (.wired, .wifi):
+            return ("本机有线/对端无线", "cable.connector")
+        case (.wifi, .wired):
+            return ("本机无线/对端有线", "wifi")
+        case (.wired, .wired), (.wired, .unknown):
+            return (isLinkLocal ? "有线直连" : "有线连接", "cable.connector")
+        case (.wifi, .wifi), (.wifi, .unknown):
+            return ("无线连接", "wifi")
+        case (.unknown, .wired):
+            return ("有线连接", "cable.connector")
+        case (.unknown, .wifi):
+            return ("无线连接", "wifi")
+        case (.unknown, .unknown):
+            return ("局域网连接", "network")
+        }
+    }
+
     static func resolveTransportKind(
         localInterfaceName: String?,
         wifiInterfaceName: String?,
-        remoteIP: String?
+        remoteIP: String?,
+        localInterfaceTransportHint: PeerTransportKind? = nil
     ) -> PeerTransportKind {
         let local = localInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let wifi = wifiInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if !local.isEmpty {
-            if !wifi.isEmpty && local == wifi {
-                return .wifi
+            if let hint = localInterfaceTransportHint, hint != .unknown {
+                return hint
             }
-            if local != "lo0" {
-                return .wired
+            if !wifi.isEmpty {
+                if local == wifi {
+                    return .wifi
+                }
+                if local != "lo0" {
+                    return .wired
+                }
             }
         }
-        if let remoteIP, let ip = LanScanner.parseIPv4(remoteIP), (ip & 0xFFFF_0000) == 0xA9FE_0000 {
+        if isLinkLocalIPv4(remoteIP) {
             return .wired
         }
-        if !wifi.isEmpty {
+        if !wifi.isEmpty && local.isEmpty {
             return .wifi
         }
         return .unknown
@@ -306,8 +416,31 @@ enum PeerLinkSystemProbe {
         )
     }
 
-    static func localInterfaceName(forSocketFd fd: Int32) -> String? {
-        guard fd >= 0 else { return nil }
+    /// 通过 SystemConfiguration 同步识别 BSD 网卡的物理介质类型（Wi-Fi vs 有线），杜绝刚建连时尚无 Wi-Fi 快照的误判。
+    static func interfaceTransportKind(forBSDName bsdName: String?) -> PeerTransportKind? {
+        guard let name = bsdName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty,
+              let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
+            return nil
+        }
+        for iface in list {
+            guard let ifaceName = SCNetworkInterfaceGetBSDName(iface) as String?,
+                  ifaceName == name,
+                  let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
+                continue
+            }
+            if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                return .wifi
+            }
+            if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                return .wired
+            }
+        }
+        return nil
+    }
+
+    static func localEndpointInfo(forSocketFd fd: Int32) -> (interfaceName: String?, localIP: String?) {
+        guard fd >= 0 else { return (nil, nil) }
         var localAddr = sockaddr_in()
         var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
         let rc = withUnsafeMutablePointer(to: &localAddr) { ptr in
@@ -316,14 +449,15 @@ enum PeerLinkSystemProbe {
             }
         }
         guard rc == 0, localAddr.sin_family == sa_family_t(AF_INET) else {
-            return nil
+            return (nil, nil)
         }
         let targetIp = localAddr.sin_addr.s_addr
-        guard targetIp != 0 else { return nil }
+        guard targetIp != 0 else { return (nil, nil) }
+        let localIP = LanScanner.formatIPv4(UInt32(bigEndian: targetIp))
 
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard Darwin.getifaddrs(&ifaddr) == 0, let first = ifaddr else {
-            return nil
+            return (nil, localIP)
         }
         defer { Darwin.freeifaddrs(first) }
 
@@ -334,11 +468,15 @@ enum PeerLinkSystemProbe {
                let namePtr = current.pointee.ifa_name {
                 let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
                 if sin.sin_addr.s_addr == targetIp {
-                    return String(cString: namePtr)
+                    return (String(cString: namePtr), localIP)
                 }
             }
             cursor = current.pointee.ifa_next
         }
-        return nil
+        return (nil, localIP)
+    }
+
+    static func localInterfaceName(forSocketFd fd: Int32) -> String? {
+        localEndpointInfo(forSocketFd: fd).interfaceName
     }
 }

@@ -28,6 +28,31 @@ enum PeerNetworkInterfaces {
         (ipv4 & netmask) | ~netmask
     }
 
+    /// 匹配与目标 IPv4 同网段的本机物理网卡（`(target & mask) == (iface & mask)`，优先有线/直连）。
+    static func matchingSourceInterface(
+        forTargetIP targetIP: String,
+        among interfaces: [PeerInterfaceInfo]
+    ) -> PeerInterfaceInfo? {
+        guard let targetVal = LanScanner.parseIPv4(targetIP) else { return nil }
+        var best: PeerInterfaceInfo?
+        var bestScore = -1
+        for iface in interfaces {
+            guard let ipVal = LanScanner.parseIPv4(iface.ipv4),
+                  let maskVal = LanScanner.parseIPv4(iface.netmask),
+                  LanScanner.isValidNetmask(maskVal) else {
+                continue
+            }
+            if (targetVal & maskVal) == (ipVal & maskVal) {
+                let score = (iface.isLinkLocal && iface.isWiredHint ? 3 : (iface.isWiredHint ? 2 : (iface.isLinkLocal ? 1 : 0)))
+                if score > bestScore {
+                    bestScore = score
+                    best = iface
+                }
+            }
+        }
+        return best
+    }
+
     /// 纯函数过滤与排序：剔除虚拟/隧道/VPN 网卡、公网/回环地址与非法掩码；排序优先直连网线 > 有线局域网 > Wi-Fi。
     static func filterEligibleInterfaces(_ candidates: [PeerInterfaceInfo]) -> [PeerInterfaceInfo] {
         var result: [PeerInterfaceInfo] = []
@@ -264,7 +289,8 @@ struct PeerEndpointSelector: Equatable, Sendable {
         ctrlPort: UInt16,
         bulkPort: UInt16,
         isLinkLocal: Bool,
-        isWiredHint: Bool,
+        isWiredHint: Bool?,
+        preserveWiredHint: Bool = false,
         nowMs: Int64
     ) {
         let inferredLinkLocal = isLinkLocal || (LanScanner.parseIPv4(ip).map(PeerNetworkInterfaces.isLinkLocalIPv4) ?? false)
@@ -272,7 +298,11 @@ struct PeerEndpointSelector: Equatable, Sendable {
             existing.ctrlPort = ctrlPort
             existing.bulkPort = bulkPort
             existing.isLinkLocal = inferredLinkLocal
-            existing.isWiredHint = isWiredHint
+            if inferredLinkLocal {
+                existing.isWiredHint = true
+            } else if let hint = isWiredHint {
+                existing.isWiredHint = preserveWiredHint ? (existing.isWiredHint || hint) : hint
+            }
             existing.lastSeenMs = nowMs
             existing.isFailed = false
             candidatesByIp[ip] = existing
@@ -282,7 +312,7 @@ struct PeerEndpointSelector: Equatable, Sendable {
                 ctrlPort: ctrlPort,
                 bulkPort: bulkPort,
                 isLinkLocal: inferredLinkLocal,
-                isWiredHint: isWiredHint,
+                isWiredHint: (isWiredHint ?? false) || inferredLinkLocal,
                 ewmaRttUs: nil,
                 consecutiveHealthyProbes: 0,
                 lastSeenMs: nowMs,
@@ -520,7 +550,7 @@ final class PeerDiscoveryService {
                                 ctrlPort: ack.ctrlPort,
                                 bulkPort: ack.bulkPort,
                                 isLinkLocal: false,
-                                isWiredHint: target.isWiredHint
+                                isWiredHint: target.isWiredHint ? true : nil
                             )
                         }
                     }
@@ -537,6 +567,7 @@ final class PeerDiscoveryService {
     }
 
     /// 双向发现写入接口：供 TCP 49528 扫描收到 `probe_ack` 及监听端收到 `probe_hello` 时立刻写入 `discoveredHosts`。
+    /// 注意：纯 TCP 握手（`isWiredHint == nil` 或本地无线侧扫描）不会将已有已知有线端点的 `isWiredHint` 覆盖为 `false`。
     func recordDiscoveredHost(
         hostId: String,
         hostName: String,
@@ -545,7 +576,7 @@ final class PeerDiscoveryService {
         ctrlPort: UInt16,
         bulkPort: UInt16,
         isLinkLocal: Bool? = nil,
-        isWiredHint: Bool = false
+        isWiredHint: Bool? = nil
     ) {
         guard !hostId.isEmpty, hostId != localHostId, !ip.isEmpty else { return }
         queue.async { [weak self] in
@@ -553,6 +584,13 @@ final class PeerDiscoveryService {
             let nowMs = PeerLayoutEngine.currentEpochMs()
             let ipVal = LanScanner.parseIPv4(ip)
             let linkLocal = isLinkLocal ?? (ipVal.map(PeerNetworkInterfaces.isLinkLocalIPv4) ?? false)
+            let localMatchingIface = PeerNetworkInterfaces.matchingSourceInterface(
+                forTargetIP: ip,
+                among: PeerNetworkInterfaces.activeEligibleInterfaces()
+            )
+            let effectiveWired: Bool? = (isWiredHint == true || linkLocal || localMatchingIface?.isWiredHint == true)
+                ? true
+                : isWiredHint
             self.upsertPeerLocked(
                 hostId: hostId,
                 hostName: hostName,
@@ -561,7 +599,8 @@ final class PeerDiscoveryService {
                 ctrlPort: ctrlPort,
                 bulkPort: bulkPort,
                 isLinkLocal: linkLocal,
-                isWiredHint: isWiredHint || linkLocal,
+                isWiredHint: effectiveWired,
+                preserveWiredHint: true,
                 nowMs: nowMs
             )
             self.publishSnapshotLocked(nowMs: nowMs)
@@ -697,9 +736,9 @@ final class PeerDiscoveryService {
             )
             guard let wire = try? PeerUdpCodec.encode(packet) else { continue }
             if sentTargets.insert(iface.broadcastIPv4).inserted {
-                sendDatagramLocked(wire, toIP: iface.broadcastIPv4, port: udpPort, bindSourceIP: iface.ipv4)
+                sendDatagramLocked(wire, toIP: iface.broadcastIPv4, port: udpPort, bindSourceIP: iface.ipv4, bindInterfaceName: iface.name)
             }
-            sendDatagramLocked(wire, toIP: "255.255.255.255", port: udpPort, bindSourceIP: iface.ipv4)
+            sendDatagramLocked(wire, toIP: "255.255.255.255", port: udpPort, bindSourceIP: iface.ipv4, bindInterfaceName: iface.name)
         }
 
         if includeLinkLocalBroadcast && !sentTargets.contains("169.254.255.255") {
@@ -721,6 +760,7 @@ final class PeerDiscoveryService {
         guard socketFd >= 0 else { return }
         let nowUs = Self.monotonicMicros()
         pendingProbes = pendingProbes.filter { nowUs - $0.value.sentUs <= 6_000_000 }
+        let interfaces = PeerNetworkInterfaces.activeEligibleInterfaces()
 
         for (hostId, peer) in peersByHostId {
             for candidate in peer.selector.candidatesByIp.values {
@@ -735,31 +775,69 @@ final class PeerDiscoveryService {
                     sentUs: nowUs
                 )
                 if let wire = try? PeerUdpCodec.encode(ping) {
-                    sendDatagramLocked(wire, toIP: candidate.ip, port: udpPort, bindSourceIP: nil)
+                    let matchingIface = PeerNetworkInterfaces.matchingSourceInterface(
+                        forTargetIP: candidate.ip,
+                        among: interfaces
+                    )
+                    sendDatagramLocked(
+                        wire,
+                        toIP: candidate.ip,
+                        port: udpPort,
+                        bindSourceIP: matchingIface?.ipv4,
+                        bindInterfaceName: matchingIface?.name
+                    )
                 }
             }
         }
     }
 
-    private func sendDatagramLocked(_ data: Data, toIP ip: String, port: UInt16, bindSourceIP: String?) {
+    private func sendDatagramLocked(
+        _ data: Data,
+        toIP ip: String,
+        port: UInt16,
+        bindSourceIP: String?,
+        bindInterfaceName: String? = nil
+    ) {
         guard socketFd >= 0, let ipVal = LanScanner.parseIPv4(ip) else { return }
 
         var targetFd = socketFd
         var tempFd: Int32 = -1
-        if let srcIp = bindSourceIP, let srcVal = LanScanner.parseIPv4(srcIp) {
+        var boundIfAppliedOnMainSocket = false
+
+        // 优先在监听主 socket 上临时设置 IP_BOUND_IF 强制从同网段接口发出：
+        // 既避免多网卡/169.254 错路由到 Wi-Fi en0，又保持源端口为 udpPort(49527) 让对端 pong/beacon 回复直达本 socket。
+        if let ifaceName = bindInterfaceName, !ifaceName.isEmpty {
+            var ifIndex = Darwin.if_nametoindex(ifaceName)
+            if ifIndex > 0,
+               Darwin.setsockopt(socketFd, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size)) == 0 {
+                boundIfAppliedOnMainSocket = true
+            }
+        }
+
+        if !boundIfAppliedOnMainSocket, let srcIp = bindSourceIP, let srcVal = LanScanner.parseIPv4(srcIp) {
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
             if fd >= 0 {
                 var one: Int32 = 1
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 var srcAddr = sockaddr_in()
                 srcAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
                 srcAddr.sin_family = sa_family_t(AF_INET)
-                srcAddr.sin_port = 0
+                srcAddr.sin_port = udpPort.bigEndian
                 srcAddr.sin_addr = in_addr(s_addr: srcVal.bigEndian)
-                let rc = withUnsafePointer(to: &srcAddr) { ptr in
+                var rc = withUnsafePointer(to: &srcAddr) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                         Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if rc != 0 {
+                    srcAddr.sin_port = 0
+                    rc = withUnsafePointer(to: &srcAddr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                            Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
                     }
                 }
                 if rc == 0 {
@@ -771,6 +849,10 @@ final class PeerDiscoveryService {
             }
         }
         defer {
+            if boundIfAppliedOnMainSocket {
+                var zeroIf: UInt32 = 0
+                _ = Darwin.setsockopt(socketFd, IPPROTO_IP, IP_BOUND_IF, &zeroIf, socklen_t(MemoryLayout<UInt32>.size))
+            }
             if tempFd >= 0 {
                 Darwin.close(tempFd)
             }
@@ -818,6 +900,11 @@ final class PeerDiscoveryService {
             switch packet {
             case .beacon(let beacon):
                 guard beacon.hostId != localHostId, !beacon.hostId.isEmpty else { continue }
+                let isLL = beacon.isLinkLocal || PeerNetworkInterfaces.isLinkLocalIPv4(senderIpVal)
+                let matchingIface = PeerNetworkInterfaces.matchingSourceInterface(
+                    forTargetIP: senderIp,
+                    among: PeerNetworkInterfaces.activeEligibleInterfaces()
+                )
                 upsertPeerLocked(
                     hostId: beacon.hostId,
                     hostName: beacon.hostName,
@@ -825,8 +912,9 @@ final class PeerDiscoveryService {
                     ip: senderIp,
                     ctrlPort: beacon.ctrlPort,
                     bulkPort: beacon.bulkPort,
-                    isLinkLocal: beacon.isLinkLocal || PeerNetworkInterfaces.isLinkLocalIPv4(senderIpVal),
-                    isWiredHint: beacon.isWiredHint,
+                    isLinkLocal: isLL,
+                    isWiredHint: beacon.isWiredHint || isLL || (matchingIface?.isWiredHint == true),
+                    preserveWiredHint: false,
                     nowMs: nowMs
                 )
                 changed = true
@@ -834,6 +922,11 @@ final class PeerDiscoveryService {
             case .discover(let query):
                 guard query.hostId != localHostId, !query.hostId.isEmpty else { continue }
                 let isLL = query.isLinkLocal || PeerNetworkInterfaces.isLinkLocalIPv4(senderIpVal)
+                let matchingIface = PeerNetworkInterfaces.matchingSourceInterface(
+                    forTargetIP: senderIp,
+                    among: PeerNetworkInterfaces.activeEligibleInterfaces()
+                )
+                let isWired = query.isWiredHint || isLL || (matchingIface?.isWiredHint == true)
                 upsertPeerLocked(
                     hostId: query.hostId,
                     hostName: query.hostName,
@@ -842,19 +935,26 @@ final class PeerDiscoveryService {
                     ctrlPort: query.ctrlPort,
                     bulkPort: query.bulkPort,
                     isLinkLocal: isLL,
-                    isWiredHint: query.isWiredHint,
+                    isWiredHint: isWired,
+                    preserveWiredHint: false,
                     nowMs: nowMs
                 )
                 changed = true
-                // 立即单播回复本机 beacon 给查询者
+                // 立即单播回复本机 beacon 给查询者（优先从同网段接口发出）
                 let reply = makeLocalBeaconPacket(
                     kind: "beacon",
                     isLinkLocal: isLL,
-                    isWiredHint: query.isWiredHint || isLL,
+                    isWiredHint: isWired,
                     nowMs: nowMs
                 )
                 if let wire = try? PeerUdpCodec.encode(reply) {
-                    sendDatagramLocked(wire, toIP: senderIp, port: senderPort > 0 ? senderPort : udpPort, bindSourceIP: nil)
+                    sendDatagramLocked(
+                        wire,
+                        toIP: senderIp,
+                        port: senderPort > 0 ? senderPort : udpPort,
+                        bindSourceIP: matchingIface?.ipv4,
+                        bindInterfaceName: matchingIface?.name
+                    )
                 }
 
             case .rttProbe(let probe):
@@ -867,7 +967,17 @@ final class PeerDiscoveryService {
                         sentUs: probe.sentUs
                     )
                     if let wire = try? PeerUdpCodec.encode(pong) {
-                        sendDatagramLocked(wire, toIP: senderIp, port: senderPort > 0 ? senderPort : udpPort, bindSourceIP: nil)
+                        let matchingIface = PeerNetworkInterfaces.matchingSourceInterface(
+                            forTargetIP: senderIp,
+                            among: PeerNetworkInterfaces.activeEligibleInterfaces()
+                        )
+                        sendDatagramLocked(
+                            wire,
+                            toIP: senderIp,
+                            port: senderPort > 0 ? senderPort : udpPort,
+                            bindSourceIP: matchingIface?.ipv4,
+                            bindInterfaceName: matchingIface?.name
+                        )
                     }
                 } else if probe.kind == "pong" {
                     let nowUs = Self.monotonicMicros()
@@ -900,7 +1010,8 @@ final class PeerDiscoveryService {
         ctrlPort: UInt16,
         bulkPort: UInt16,
         isLinkLocal: Bool,
-        isWiredHint: Bool,
+        isWiredHint: Bool?,
+        preserveWiredHint: Bool = false,
         nowMs: Int64
     ) {
         var peer = peersByHostId[hostId] ?? TrackedPeer(
@@ -920,6 +1031,7 @@ final class PeerDiscoveryService {
             bulkPort: bulkPort,
             isLinkLocal: isLinkLocal,
             isWiredHint: isWiredHint,
+            preserveWiredHint: preserveWiredHint,
             nowMs: nowMs
         )
         let sel = peer.selector.selectEndpoint(nowMs: nowMs)
