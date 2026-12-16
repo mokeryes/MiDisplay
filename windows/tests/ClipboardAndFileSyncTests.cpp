@@ -1,4 +1,6 @@
+#include "ClipboardAndFileSync.h"
 #include "ClipboardSyncProtocol.h"
+#include "TransferCapsuleHud.h"
 #include "PeerProtocol.h"
 
 #include <chrono>
@@ -695,6 +697,91 @@ namespace
         EXPECT_TRUE(*commitParsed == commit);
         EXPECT_TRUE(!ClipboardSync::ParseDragDropCommit(R"({"dragId":"","kvmSessionId":42})").has_value());
     }
+
+    void TestIsolatedDragFileTokenSlotAndZeroClipboardPollution()
+    {
+        // 1) 常规剪贴板状态机先武装一个 Ctrl+V RemoteFileIndex，同时记录本机复制文件令牌
+        ClipboardSync::ClipboardStateMachine clipSm;
+        clipSm.SetLocalHostId("win-source");
+
+        std::vector<std::filesystem::path> clipPaths = { std::filesystem::path("/tmp/clip_existing.txt") };
+        uint64_t clipClock = clipSm.OnLocalCopyFiles("clip-tok-1", clipPaths);
+        EXPECT_TRUE(clipClock >= 1);
+        EXPECT_TRUE(clipSm.ValidatePullToken("clip-tok-1").has_value());
+
+        // 2) 独立 DragFileTokenSlot 签发 30s 拖拽令牌，完全不干扰剪贴板状态机
+        ClipboardAndFileSync::DragFileTokenSlot dragSlot;
+        std::vector<std::filesystem::path> dragPaths = { std::filesystem::path("/tmp/dragged_deck.pdf") };
+        uint64_t const t0 = 10000;
+        dragSlot.Authorize("drag-tok-abc", "drag-id-1", dragPaths, t0);
+
+        EXPECT_TRUE(dragSlot.HasValidToken(t0));
+        EXPECT_EQ(dragSlot.ActiveDragId(), std::string("drag-id-1"));
+        EXPECT_EQ(dragSlot.ActiveToken(), std::string("drag-tok-abc"));
+
+        // 查常规剪贴板槽仍命中旧 Ctrl+V 令牌，未被拖拽覆盖
+        auto clipHit = clipSm.ValidatePullToken("clip-tok-1");
+        EXPECT_TRUE(clipHit.has_value());
+        EXPECT_EQ(clipHit->size(), static_cast<size_t>(1));
+        EXPECT_TRUE(!clipSm.ValidatePullToken("drag-tok-abc").has_value());
+
+        // 查独立拖拽槽在 30s 内命中，30001ms 过期失效
+        auto dragHit0 = dragSlot.Validate("drag-tok-abc", t0);
+        EXPECT_TRUE(dragHit0.has_value());
+        EXPECT_EQ(dragHit0->front(), dragPaths.front());
+        auto dragHitEdge = dragSlot.Validate("drag-tok-abc", t0 + ClipboardAndFileSync::kDragFileTokenTtlMs);
+        EXPECT_TRUE(dragHitEdge.has_value());
+        auto dragExpired = dragSlot.Validate("drag-tok-abc", t0 + ClipboardAndFileSync::kDragFileTokenTtlMs + 1);
+        EXPECT_TRUE(!dragExpired.has_value());
+        EXPECT_TRUE(!dragSlot.HasValidToken(t0 + ClipboardAndFileSync::kDragFileTokenTtlMs + 1));
+
+        // 错误令牌与不匹配 dragId 吊销不影响有效槽位
+        EXPECT_TRUE(!dragSlot.Validate("wrong-tok", t0).has_value());
+        dragSlot.Revoke("other-drag-id");
+        EXPECT_TRUE(dragSlot.HasValidToken(t0));
+
+        // 匹配 dragId 吊销立即生效，且不影响常规剪贴板槽
+        dragSlot.Revoke("drag-id-1");
+        EXPECT_TRUE(!dragSlot.HasValidToken(t0));
+        EXPECT_TRUE(!dragSlot.Validate("drag-tok-abc", t0).has_value());
+        EXPECT_TRUE(clipSm.ValidatePullToken("clip-tok-1").has_value());
+    }
+
+    void TestFallbackDefaultCapsuleNoticeAndPathSummary()
+    {
+        EXPECT_EQ(ClipboardAndFileSync::kFallbackDefaultBannerHoldMs, static_cast<uint64_t>(6000));
+
+        TransferHud::CapsuleModel m{};
+        m.visible = true;
+        m.direction = TransferHud::Direction::Receiving;
+        m.phase = TransferHud::Phase::Completed;
+        m.destDir = L"C:\\Users\\moker\\Downloads\\MiDisplay";
+        EXPECT_TRUE(!TransferHud::IsFallbackDefaultNoticeModel(m));
+
+        // 方式 1：显式布尔标记
+        m.fallbackDefaultNotice = true;
+        EXPECT_TRUE(TransferHud::IsFallbackDefaultNoticeModel(m));
+
+        // 方式 2：经 TrayProtocol::Snapshot transferError 哨兵透传（Completed + Receiving）
+        m.fallbackDefaultNotice = false;
+        m.errorMessage = TransferHud::kFallbackNoticeMarker;
+        EXPECT_TRUE(TransferHud::IsFallbackDefaultNoticeModel(m));
+
+        // 发送方向或非完成态绝不误判为回退提示
+        m.direction = TransferHud::Direction::Sending;
+        EXPECT_TRUE(!TransferHud::IsFallbackDefaultNoticeModel(m));
+        m.direction = TransferHud::Direction::Receiving;
+        m.phase = TransferHud::Phase::Running;
+        EXPECT_TRUE(!TransferHud::IsFallbackDefaultNoticeModel(m));
+
+        // 路径摘要格式化
+        EXPECT_EQ(TransferHud::FormatFallbackPathSummaryW(L"", 30), std::wstring(L"默认目录"));
+        EXPECT_EQ(TransferHud::FormatFallbackPathSummaryW(L"D:\\Inbox", 30), std::wstring(L"D:\\Inbox"));
+        std::wstring longPath = L"C:\\Users\\Administrator\\Documents\\Downloads\\MiDisplay";
+        std::wstring summary = TransferHud::FormatFallbackPathSummaryW(longPath, 26);
+        EXPECT_TRUE(summary.size() <= 26);
+        EXPECT_TRUE(summary.find(L"Downloads\\MiDisplay") != std::wstring::npos);
+    }
 } // namespace
 
 int main()
@@ -707,6 +794,8 @@ int main()
     RunTest("End-to-End FS Streaming, Symlink Guard, Rollback, Space Precheck & Name(1)", TestEndToEndFilesystemStreaming);
     RunTest("EWMA Speed/ETA Smoothing & Persistent Transfer Capsule State Machine", TestEwmaAndCapsuleStateMachine);
     RunTest("0x2B/0x2C Cross-Device Drag Payloads & 10-Category DragFileIconKind Coverage", TestDragSessionPayloadsAndIconKinds);
+    RunTest("Isolated DragFileTokenSlot (30s TTL) & Zero Clipboard Pollution", TestIsolatedDragFileTokenSlotAndZeroClipboardPollution);
+    RunTest("Fallback-Default 6.0s Amber Capsule Notice & Path Summary", TestFallbackDefaultCapsuleNoticeAndPathSummary);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

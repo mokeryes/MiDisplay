@@ -6,6 +6,7 @@
 #include "Config.h"
 #include "Device.h"
 #include "LanScanner.h"
+#include "TransferCapsuleHud.h"
 #include "Util.h"
 
 #include <algorithm>
@@ -911,7 +912,14 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         snap.transferEtaSeconds = clip.transfer.etaSeconds;
         snap.transferCapsuleVisible = clip.transfer.capsuleVisible;
         CopyWideTruncated(snap.transferHeadline, std::size(snap.transferHeadline), Util::Utf8ToWide(clip.transfer.headline));
-        CopyWideTruncated(snap.transferError, std::size(snap.transferError), Util::Utf8ToWide(clip.transfer.errorMessage));
+        if (clip.transferFallbackDefaultNotice)
+        {
+            CopyWideTruncated(snap.transferError, std::size(snap.transferError), TransferHud::kFallbackNoticeMarker);
+        }
+        else
+        {
+            CopyWideTruncated(snap.transferError, std::size(snap.transferError), Util::Utf8ToWide(clip.transfer.errorMessage));
+        }
         CopyWideTruncated(snap.transferFirstPath, std::size(snap.transferFirstPath), Util::Utf8ToWide(clip.transfer.firstFinalizedPathUtf8));
         CopyWideTruncated(snap.transferDestDir, std::size(snap.transferDestDir), Util::Utf8ToWide(clip.transfer.destDirUtf8));
     }
@@ -5934,6 +5942,8 @@ void AppState::HandlePeerControlMessage(
     case PeerProtocol::PeerMessageType::RemoteFileIndex:
     case PeerProtocol::PeerMessageType::FilePullRequest:
     case PeerProtocol::PeerMessageType::FileTransferControl:
+    case PeerProtocol::PeerMessageType::DragSessionSync:
+    case PeerProtocol::PeerMessageType::DragDropCommit:
     {
         if (m_clipSync)
         {
@@ -6213,6 +6223,15 @@ void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
             }
         }
     };
+    cbs.onRemoteDragVisualChanged = [weakSelf](bool active, ClipboardSync::DragFileIconKind iconKind, int itemCount) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_softKvm)
+            {
+                self->m_softKvm->SetRemoteDragVisual(active, iconKind, itemCount);
+            }
+        }
+    };
 
     m_clipSync->Start(
         listenerHwnd,
@@ -6395,6 +6414,41 @@ void AppState::StartSoftKvm()
                 if (auto self = weakSelf.lock())
                 {
                     self->AbortScreenCalibration(reason, /*notifyPeer=*/true);
+                }
+            });
+        }
+    };
+    cbs.onAuthorizeDragToken = [weakSelf](
+        std::string const& token,
+        std::string const& dragId,
+        std::vector<std::filesystem::path> const& paths) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_clipSync)
+            {
+                self->m_clipSync->AuthorizeDragToken(token, dragId, paths);
+            }
+        }
+    };
+    cbs.onRevokeDragToken = [weakSelf](std::string const& dragId) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_clipSync)
+            {
+                self->m_clipSync->RevokeDragToken(dragId);
+            }
+        }
+    };
+    cbs.onClearRemoteDragSession = [weakSelf, dispatch]() {
+        if (dispatch)
+        {
+            dispatch([weakSelf]() {
+                if (auto self = weakSelf.lock())
+                {
+                    if (self->m_clipSync)
+                    {
+                        self->m_clipSync->ClearRemoteDragSession();
+                    }
                 }
             });
         }

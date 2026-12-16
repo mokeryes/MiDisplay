@@ -22,6 +22,7 @@ namespace TransferHud
         constexpr wchar_t kCapsuleWindowClass[] = L"MiDisplayTransferCapsuleHud";
         constexpr float kShadowInsetDip = 16.0f;
         constexpr float kBodyWidthDip = 296.0f;
+        constexpr float kFallbackBodyWidthDip = 352.0f;
         constexpr float kBodyHeightDip = 64.0f;
         constexpr float kBodyRadiusDip = 20.0f;
         constexpr float kMarginFromWorkEdgeDip = 16.0f;
@@ -228,6 +229,7 @@ namespace TransferHud
     {
         m_visible = false;
         m_hoverCancel = false;
+        m_hoverOpenBtn = false;
         m_hoverBody = false;
         if (m_hwnd && IsWindowVisible(m_hwnd) != FALSE)
         {
@@ -387,6 +389,15 @@ namespace TransferHud
             && dipY >= m_cancelRectDip.top && dipY <= m_cancelRectDip.bottom;
     }
 
+    bool TransferCapsuleHud::HitTestOpenBtn(int clientX, int clientY) const noexcept
+    {
+        if (m_openBtnRectDip.right <= m_openBtnRectDip.left) return false;
+        float dipX = static_cast<float>(clientX / (m_scale > 0.0 ? m_scale : 1.0));
+        float dipY = static_cast<float>(clientY / (m_scale > 0.0 ? m_scale : 1.0));
+        return dipX >= m_openBtnRectDip.left && dipX <= m_openBtnRectDip.right
+            && dipY >= m_openBtnRectDip.top && dipY <= m_openBtnRectDip.bottom;
+    }
+
     bool TransferCapsuleHud::HitTestBody(int clientX, int clientY) const noexcept
     {
         float dipX = static_cast<float>(clientX / (m_scale > 0.0 ? m_scale : 1.0));
@@ -427,6 +438,7 @@ namespace TransferHud
             int cx = GET_X_LPARAM(lParam);
             int cy = GET_Y_LPARAM(lParam);
             bool inCancel = HitTestCancel(cx, cy);
+            bool inOpenBtn = HitTestOpenBtn(cx, cy);
             bool inBody = HitTestBody(cx, cy);
             if (!m_trackingMouse)
             {
@@ -434,9 +446,10 @@ namespace TransferHud
                 TrackMouseEvent(&tme);
                 m_trackingMouse = true;
             }
-            if (inCancel != m_hoverCancel || inBody != m_hoverBody)
+            if (inCancel != m_hoverCancel || inOpenBtn != m_hoverOpenBtn || inBody != m_hoverBody)
             {
                 m_hoverCancel = inCancel;
+                m_hoverOpenBtn = inOpenBtn;
                 m_hoverBody = inBody;
                 if (m_visible) RenderAndPresent();
             }
@@ -445,9 +458,10 @@ namespace TransferHud
 
         case WM_MOUSELEAVE:
             m_trackingMouse = false;
-            if (m_hoverCancel || m_hoverBody)
+            if (m_hoverCancel || m_hoverOpenBtn || m_hoverBody)
             {
                 m_hoverCancel = false;
+                m_hoverOpenBtn = false;
                 m_hoverBody = false;
                 if (m_visible) RenderAndPresent();
             }
@@ -468,6 +482,13 @@ namespace TransferHud
                     if (OnDismiss) OnDismiss();
                     HideImmediately();
                 }
+                return 0;
+            }
+            if (HitTestOpenBtn(cx, cy))
+            {
+                if (OnOpenFolder) OnOpenFolder(m_model.firstPath, m_model.destDir);
+                if (OnDismiss) OnDismiss();
+                HideImmediately();
                 return 0;
             }
             if (HitTestBody(cx, cy))
@@ -533,7 +554,9 @@ namespace TransferHud
         UINT dpi = QueryMonitorDpi(mon, m_hwnd);
         m_scale = static_cast<double>(dpi > 0 ? dpi : 96U) / 96.0;
 
-        float totalW = kBodyWidthDip + kShadowInsetDip * 2.0f;
+        bool const isFallbackNotice = IsFallbackDefaultNoticeModel(m_model);
+        float const bodyWidthDip = isFallbackNotice ? kFallbackBodyWidthDip : kBodyWidthDip;
+        float totalW = bodyWidthDip + kShadowInsetDip * 2.0f;
         float totalH = kBodyHeightDip + kShadowInsetDip * 2.0f;
         int pixelW = (std::max)(1, static_cast<int>(std::lround(totalW * m_scale)));
         int pixelH = (std::max)(1, static_cast<int>(std::lround(totalH * m_scale)));
@@ -541,7 +564,7 @@ namespace TransferHud
 
         int insetPx = static_cast<int>(std::lround(kShadowInsetDip * m_scale));
         int marginPx = static_cast<int>(std::lround(kMarginFromWorkEdgeDip * m_scale));
-        int bodyPxW = static_cast<int>(std::lround(kBodyWidthDip * m_scale));
+        int bodyPxW = static_cast<int>(std::lround(bodyWidthDip * m_scale));
         int bodyPxH = static_cast<int>(std::lround(kBodyHeightDip * m_scale));
 
         int bodyLeft = work.right - bodyPxW - marginPx;
@@ -551,13 +574,25 @@ namespace TransferHud
         m_bodyRectDip = D2D1::RectF(
             kShadowInsetDip,
             kShadowInsetDip,
-            kShadowInsetDip + kBodyWidthDip,
+            kShadowInsetDip + bodyWidthDip,
             kShadowInsetDip + kBodyHeightDip);
         m_cancelRectDip = D2D1::RectF(
             m_bodyRectDip.right - 34.0f,
             m_bodyRectDip.top + 8.0f,
             m_bodyRectDip.right - 10.0f,
             m_bodyRectDip.top + 32.0f);
+        if (isFallbackNotice)
+        {
+            m_openBtnRectDip = D2D1::RectF(
+                m_cancelRectDip.left - 62.0f,
+                m_bodyRectDip.top + 14.0f,
+                m_cancelRectDip.left - 6.0f,
+                m_bodyRectDip.top + 38.0f);
+        }
+        else
+        {
+            m_openBtnRectDip = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        }
 
         std::memset(m_dibBits, 0, static_cast<size_t>(pixelW) * static_cast<size_t>(pixelH) * 4u);
         RECT bindRect{ 0, 0, pixelW, pixelH };
@@ -596,12 +631,14 @@ namespace TransferHud
         if (!rt || !m_d2dFactory || !m_dwriteFactory) return;
 
         bool const dark = SystemUsesDarkTheme();
+        bool const isFallbackNotice = IsFallbackDefaultNoticeModel(m_model);
 
         // DESIGN.md 严格单色 Liquid Glass 令牌（禁止 #0071E3 / #007AFF 蓝与 Emoji）
         D2D1_COLOR_F const ink = dark ? RgbaF(0xF4, 0xF4, 0xF7, 1.0f) : RgbaF(0x11, 0x11, 0x14, 1.0f);
         D2D1_COLOR_F const titanium = dark ? RgbaF(0x9C, 0x9C, 0xA5, 1.0f) : RgbaF(0x63, 0x63, 0x6A, 1.0f);
         D2D1_COLOR_F const jade = dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x1A, 0x9E, 0x6F, 1.0f);
         D2D1_COLOR_F const ember = dark ? RgbaF(0xF2, 0x65, 0x38, 1.0f) : RgbaF(0xD9, 0x48, 0x0F, 1.0f);
+        D2D1_COLOR_F const amber = dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xC2, 0x6A, 0x08, 1.0f);
         D2D1_COLOR_F const trackBg = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.12f) : RgbaF(0x11, 0x11, 0x14, 0.09f);
 
         D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(m_bodyRectDip, kBodyRadiusDip, kBodyRadiusDip);
@@ -696,20 +733,23 @@ namespace TransferHud
             }
         }
 
-        // 3. 左侧矢量图标（无 Emoji：发送向上箭头 / 接收向下箭头 / 完成勾 / 失败叹号）
+        // 3. 左侧矢量图标（无 Emoji：发送向上箭头 / 接收向下箭头 / 完成勾 / 琥珀色回退文件夹 / 失败叹号）
         float iconCx = m_bodyRectDip.left + 22.0f;
         float iconCy = m_bodyRectDip.top + 25.0f;
         D2D1_COLOR_F accentColor = ink;
-        if (m_model.phase == Phase::Completed) accentColor = jade;
+        if (isFallbackNotice) accentColor = amber;
+        else if (m_model.phase == Phase::Completed) accentColor = jade;
         else if (m_model.phase == Phase::Failed) accentColor = ember;
 
         {
             ComPtr<ID2D1SolidColorBrush> wellBrush;
-            D2D1_COLOR_F wellColor = (m_model.phase == Phase::Completed)
-                ? RgbaF(0x1A, 0x9E, 0x6F, dark ? 0.22f : 0.12f)
-                : (m_model.phase == Phase::Failed
-                    ? RgbaF(0xD9, 0x48, 0x0F, dark ? 0.22f : 0.12f)
-                    : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.09f) : RgbaF(0x11, 0x11, 0x14, 0.06f)));
+            D2D1_COLOR_F wellColor = isFallbackNotice
+                ? RgbaF(0xD9, 0x77, 0x06, dark ? 0.24f : 0.14f)
+                : ((m_model.phase == Phase::Completed)
+                    ? RgbaF(0x1A, 0x9E, 0x6F, dark ? 0.22f : 0.12f)
+                    : (m_model.phase == Phase::Failed
+                        ? RgbaF(0xD9, 0x48, 0x0F, dark ? 0.22f : 0.12f)
+                        : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.09f) : RgbaF(0x11, 0x11, 0x14, 0.06f))));
             rt->CreateSolidColorBrush(wellColor, &wellBrush);
             if (wellBrush) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(iconCx, iconCy), 11.0f, 11.0f), wellBrush.Get());
 
@@ -717,7 +757,28 @@ namespace TransferHud
             rt->CreateSolidColorBrush(accentColor, &glyphBrush);
             if (glyphBrush)
             {
-                if (m_model.phase == Phase::Completed)
+                if (isFallbackNotice)
+                {
+                    // 琥珀色文件夹定位矢量轮廓
+                    ComPtr<ID2D1PathGeometry> folderGeom;
+                    if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&folderGeom)) && folderGeom)
+                    {
+                        ComPtr<ID2D1GeometrySink> sink;
+                        if (SUCCEEDED(folderGeom->Open(&sink)) && sink)
+                        {
+                            sink->BeginFigure(D2D1::Point2F(iconCx - 5.2f, iconCy - 4.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(iconCx - 1.4f, iconCy - 4.0f));
+                            sink->AddLine(D2D1::Point2F(iconCx - 0.1f, iconCy - 2.4f));
+                            sink->AddLine(D2D1::Point2F(iconCx + 5.2f, iconCy - 2.4f));
+                            sink->AddLine(D2D1::Point2F(iconCx + 5.2f, iconCy + 4.2f));
+                            sink->AddLine(D2D1::Point2F(iconCx - 5.2f, iconCy + 4.2f));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->Close();
+                            rt->DrawGeometry(folderGeom.Get(), glyphBrush.Get(), 1.45f);
+                        }
+                    }
+                }
+                else if (m_model.phase == Phase::Completed)
                 {
                     rt->DrawLine(D2D1::Point2F(iconCx - 4.0f, iconCy + 0.5f), D2D1::Point2F(iconCx - 1.0f, iconCy + 3.5f), glyphBrush.Get(), 1.7f);
                     rt->DrawLine(D2D1::Point2F(iconCx - 1.0f, iconCy + 3.5f), D2D1::Point2F(iconCx + 4.5f, iconCy - 3.0f), glyphBrush.Get(), 1.7f);
@@ -742,52 +803,65 @@ namespace TransferHud
             }
         }
 
-        // 4. 文本排布（第 1 行：文件名 + 项数 | 右侧百分比；第 2 行：字节/速度/ETA 或 计算中 / 完成 / 错误）
+        // 4. 文本排布（回退默认目录：amber 标题 + 路径摘要 + 一键打开定位按钮；常规态：文件名 + 百分比 + 速度/ETA）
         float textLeft = m_bodyRectDip.left + 40.0f;
-        float percentRight = m_cancelRectDip.left - 6.0f;
-        float percentW = 46.0f;
+        float percentRight = isFallbackNotice ? (m_openBtnRectDip.left - 8.0f) : (m_cancelRectDip.left - 6.0f);
+        float percentW = isFallbackNotice ? 0.0f : 46.0f;
         float titleW = (std::max)(40.0f, percentRight - percentW - textLeft - 4.0f);
 
-        std::wstring titleText = m_model.headline.empty()
-            ? (m_model.direction == Direction::Sending ? L"正在发送文件" : L"正在接收文件")
-            : m_model.headline;
-        if (m_model.totalFiles > 1)
-        {
-            titleText += L" (" + std::to_wstring(m_model.filesDone) + L"/" + std::to_wstring(m_model.totalFiles) + L")";
-        }
-
+        std::wstring titleText;
         std::wstring pctText;
-        if (m_model.phase == Phase::Completed) pctText = L"完成";
-        else if (m_model.phase == Phase::Failed) pctText = L"失败";
-        else if (!m_model.manifestFinal) pctText = L"…";
-        else pctText = std::to_wstring(std::clamp(m_model.percent, 0, 100)) + L"%";
-
         std::wstring subText;
-        if (m_model.phase == Phase::Failed)
+        if (isFallbackNotice)
         {
-            subText = m_model.errorMessage.empty() ? L"传输失败" : m_model.errorMessage;
-        }
-        else if (m_model.phase == Phase::Completed)
-        {
-            subText = (m_model.direction == Direction::Receiving)
-                ? (FormatByteSizeW(m_model.bytesDone) + L" · 点击打开所在文件夹")
-                : (FormatByteSizeW(m_model.bytesDone) + L" · 对端已接收");
-        }
-        else if (!m_model.manifestFinal)
-        {
-            subText = L"正在计算大小…";
-            if (m_model.bytesDone > 0) subText += L" · " + FormatByteSizeW(m_model.bytesDone);
+            titleText = L"未识别落点目录，已存至默认目录";
+            subText = FormatFallbackPathSummaryW(m_model.destDir, 30);
+            if (m_model.bytesDone > 0)
+            {
+                subText += L" · " + FormatByteSizeW(m_model.bytesDone);
+            }
         }
         else
         {
-            subText = FormatByteSizeW(m_model.bytesDone) + L" / " + FormatByteSizeW(m_model.totalBytes);
-            auto spd = FormatSpeedW(m_model.ewmaBytesPerSec);
-            if (!spd.empty()) subText += L" · " + spd;
-            auto eta = FormatEtaW(m_model.etaSeconds);
-            if (!eta.empty()) subText += L" · " + eta;
+            titleText = m_model.headline.empty()
+                ? (m_model.direction == Direction::Sending ? L"正在发送文件" : L"正在接收文件")
+                : m_model.headline;
+            if (m_model.totalFiles > 1)
+            {
+                titleText += L" (" + std::to_wstring(m_model.filesDone) + L"/" + std::to_wstring(m_model.totalFiles) + L")";
+            }
+
+            if (m_model.phase == Phase::Completed) pctText = L"完成";
+            else if (m_model.phase == Phase::Failed) pctText = L"失败";
+            else if (!m_model.manifestFinal) pctText = L"…";
+            else pctText = std::to_wstring(std::clamp(m_model.percent, 0, 100)) + L"%";
+
+            if (m_model.phase == Phase::Failed)
+            {
+                subText = m_model.errorMessage.empty() ? L"传输失败" : m_model.errorMessage;
+            }
+            else if (m_model.phase == Phase::Completed)
+            {
+                subText = (m_model.direction == Direction::Receiving)
+                    ? (FormatByteSizeW(m_model.bytesDone) + L" · 点击打开所在文件夹")
+                    : (FormatByteSizeW(m_model.bytesDone) + L" · 对端已接收");
+            }
+            else if (!m_model.manifestFinal)
+            {
+                subText = L"正在计算大小…";
+                if (m_model.bytesDone > 0) subText += L" · " + FormatByteSizeW(m_model.bytesDone);
+            }
+            else
+            {
+                subText = FormatByteSizeW(m_model.bytesDone) + L" / " + FormatByteSizeW(m_model.totalBytes);
+                auto spd = FormatSpeedW(m_model.ewmaBytesPerSec);
+                if (!spd.empty()) subText += L" · " + spd;
+                auto eta = FormatEtaW(m_model.etaSeconds);
+                if (!eta.empty()) subText += L" · " + eta;
+            }
         }
 
-        auto titleFmt = CreateFormat(m_dwriteFactory.Get(), L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        auto titleFmt = CreateFormat(m_dwriteFactory.Get(), L"Segoe UI Variable Text", isFallbackNotice ? 12.0f : 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         auto pctFmt = CreateFormat(m_dwriteFactory.Get(), L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
         auto subFmt = CreateFormat(m_dwriteFactory.Get(), L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_NORMAL);
 
@@ -795,21 +869,55 @@ namespace TransferHud
         rt->CreateSolidColorBrush(ink, &inkBrush);
         rt->CreateSolidColorBrush(titanium, &titBrush);
         rt->CreateSolidColorBrush(
-            m_model.phase == Phase::Completed ? jade : (m_model.phase == Phase::Failed ? ember : ink),
+            isFallbackNotice ? amber : (m_model.phase == Phase::Completed ? jade : (m_model.phase == Phase::Failed ? ember : ink)),
             &pctBrush);
-        rt->CreateSolidColorBrush(m_model.phase == Phase::Failed ? ember : titanium, &subBrush);
+        rt->CreateSolidColorBrush(
+            m_model.phase == Phase::Failed ? ember : (isFallbackNotice ? amber : titanium),
+            &subBrush);
 
         if (auto tl = CreateTabularLayout(m_dwriteFactory.Get(), titleFmt.Get(), titleText, titleW, 18.0f, true))
         {
             rt->DrawTextLayout(D2D1::Point2F(textLeft, m_bodyRectDip.top + 10.0f), tl.Get(), inkBrush.Get());
         }
-        if (auto pl = CreateTabularLayout(m_dwriteFactory.Get(), pctFmt.Get(), pctText, percentW, 18.0f, true))
+        if (!pctText.empty())
         {
-            rt->DrawTextLayout(D2D1::Point2F(percentRight - percentW, m_bodyRectDip.top + 10.0f), pl.Get(), pctBrush.Get());
+            if (auto pl = CreateTabularLayout(m_dwriteFactory.Get(), pctFmt.Get(), pctText, percentW, 18.0f, true))
+            {
+                rt->DrawTextLayout(D2D1::Point2F(percentRight - percentW, m_bodyRectDip.top + 10.0f), pl.Get(), pctBrush.Get());
+            }
         }
-        if (auto sl = CreateTabularLayout(m_dwriteFactory.Get(), subFmt.Get(), subText, m_cancelRectDip.left - textLeft - 4.0f, 16.0f, true))
+        float subMaxW = (isFallbackNotice ? m_openBtnRectDip.left : m_cancelRectDip.left) - textLeft - 6.0f;
+        if (auto sl = CreateTabularLayout(m_dwriteFactory.Get(), subFmt.Get(), subText, (std::max)(40.0f, subMaxW), 16.0f, true))
         {
             rt->DrawTextLayout(D2D1::Point2F(textLeft, m_bodyRectDip.top + 29.0f), sl.Get(), subBrush.Get());
+        }
+
+        // 4b. 默认目录回退专用一键「打开定位」液态玻璃胶囊按钮
+        if (isFallbackNotice && m_openBtnRectDip.right > m_openBtnRectDip.left)
+        {
+            D2D1_ROUNDED_RECT btnRr = D2D1::RoundedRect(m_openBtnRectDip, 12.0f, 12.0f);
+            ComPtr<ID2D1SolidColorBrush> btnBgBrush;
+            D2D1_COLOR_F btnBg = m_hoverOpenBtn
+                ? RgbaF(0xD9, 0x77, 0x06, dark ? 0.34f : 0.22f)
+                : RgbaF(0xD9, 0x77, 0x06, dark ? 0.22f : 0.13f);
+            rt->CreateSolidColorBrush(btnBg, &btnBgBrush);
+            if (btnBgBrush) rt->FillRoundedRectangle(btnRr, btnBgBrush.Get());
+
+            ComPtr<ID2D1SolidColorBrush> btnStrokeBrush;
+            rt->CreateSolidColorBrush(RgbaF(0xD9, 0x77, 0x06, dark ? 0.50f : 0.35f), &btnStrokeBrush);
+            if (btnStrokeBrush) rt->DrawRoundedRectangle(btnRr, btnStrokeBrush.Get(), 0.75f);
+
+            auto btnFmt = CreateFormat(m_dwriteFactory.Get(), L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (auto bl = CreateTabularLayout(
+                    m_dwriteFactory.Get(),
+                    btnFmt.Get(),
+                    L"打开定位",
+                    m_openBtnRectDip.right - m_openBtnRectDip.left,
+                    m_openBtnRectDip.bottom - m_openBtnRectDip.top,
+                    false))
+            {
+                rt->DrawTextLayout(D2D1::Point2F(m_openBtnRectDip.left, m_openBtnRectDip.top), bl.Get(), pctBrush.Get());
+            }
         }
 
         // 5. 右上角 × 按钮（运行中用于取消，完成/失败终态用于关闭）
@@ -851,7 +959,9 @@ namespace TransferHud
         float fillW = (barRight - barLeft) * frac;
         D2D1_RECT_F fillRect = D2D1::RectF(barLeft, barTop, barLeft + (std::max)(4.0f, fillW), barBottom);
         ComPtr<ID2D1SolidColorBrush> fillBarBrush;
-        rt->CreateSolidColorBrush(m_model.phase == Phase::Failed ? ember : jade, &fillBarBrush);
+        rt->CreateSolidColorBrush(
+            isFallbackNotice ? amber : (m_model.phase == Phase::Failed ? ember : jade),
+            &fillBarBrush);
         if (fillBarBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, 2.0f, 2.0f), fillBarBrush.Get());
     }
 } // namespace TransferHud
