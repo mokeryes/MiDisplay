@@ -228,6 +228,7 @@ final class PeerChannelSession {
     let channel: PeerChannelKind
     let remoteIP: String
     let localInterfaceName: String?
+    let localIP: String?
     let peerRecord: TrustedPeerRecord
 
     private let fd: Int32
@@ -251,7 +252,9 @@ final class PeerChannelSession {
     ) {
         self.channel = channel
         self.remoteIP = remoteIP
-        self.localInterfaceName = PeerLinkSystemProbe.localInterfaceName(forSocketFd: fd)
+        let localEndpoint = PeerLinkSystemProbe.localEndpointInfo(forSocketFd: fd)
+        self.localInterfaceName = localEndpoint.interfaceName
+        self.localIP = localEndpoint.localIP
         self.peerRecord = peerRecord
         self.fd = fd
         self.initialTrailingBytes = initialTrailingBytes
@@ -568,6 +571,12 @@ final class PeerConnectionEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return controlSession?.localInterfaceName
+    }
+
+    var activeControlLocalIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlSession?.localIP
     }
 
     var currentPendingTrustRequest: PendingTrustRequest? {
