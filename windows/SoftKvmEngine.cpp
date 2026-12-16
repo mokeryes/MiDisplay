@@ -1924,6 +1924,7 @@ namespace SoftKvm
                                 if (self->atomicCalibrationActive.load(std::memory_order_acquire))
                                 {
                                     self->localSeamDrag = {};
+                                    self->vkConsumedDownInRemote[VK_ESCAPE] = true;
                                     self->QueueCalibrationAbort("user_cancel");
                                     reclaimed = true;
                                     consume = true;
@@ -3449,10 +3450,11 @@ namespace SoftKvm
             m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
             m_impl->SyncStateAtomicsLocked();
 
+            KvmState const beforeFreeCross = m_impl->sm.State();
             bool const prevArmedRemote = m_impl->sm.CrossingArmedOnRemote();
             auto fx = m_impl->sm.SetCalibrationFreeCross(active, MonotonicNowMs());
             m_impl->ExecuteEffectsLocked(fx);
-            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            m_impl->OnSessionTransitionLocked(beforeFreeCross, m_impl->sm.State());
             if (m_impl->sm.State() == KvmState::CrossedToPeer
                 && m_impl->sm.CrossingArmedOnRemote() != prevArmedRemote)
             {

@@ -471,6 +471,7 @@ namespace
             case Command::DismissTransferCapsule: state->DismissTransferCapsule(); break;
             case Command::ReloadSoftKvmConfig: state->ReloadSoftKvmConfig(); break;
             case Command::SetElevatedStartupTask: state->SetElevatedStartupTaskEnabled(value != 0); break;
+            case Command::SetScreenCalibration: state->SetScreenCalibration(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;

@@ -24,7 +24,7 @@ namespace Calibration
 
         constexpr UINT kMsgSyncScene = WM_APP + 240;
         constexpr UINT kMsgMoveGuides = WM_APP + 241;
-        constexpr UINT kMsgHideAll = WM_APP + 242;
+        constexpr UINT kMsgShutdown = WM_APP + 242;
 
         // 发起端顶部 Smoked Obsidian Liquid Glass「完成」轻浮层尺寸（DIP）
         constexpr float kDonePillShadowPadDip = 12.0f;
@@ -203,43 +203,62 @@ namespace Calibration
 
     ScreenRectPx ScreenCalibrationOverlay::GetDonePillScreenRect() const noexcept
     {
-        if (!m_donePillVisibleAtomic.load(std::memory_order_acquire))
+        for (int attempt = 0; attempt < 8; ++attempt)
         {
-            return ScreenRectPx{};
+            uint64_t const seq1 = m_donePillSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1ULL) != 0ULL)
+            {
+                continue;
+            }
+            bool const visible = m_donePillVisibleAtomic.load(std::memory_order_relaxed);
+            ScreenRectPx rect{};
+            if (visible)
+            {
+                rect.left = m_donePillLeftAtomic.load(std::memory_order_relaxed);
+                rect.top = m_donePillTopAtomic.load(std::memory_order_relaxed);
+                rect.right = m_donePillRightAtomic.load(std::memory_order_relaxed);
+                rect.bottom = m_donePillBottomAtomic.load(std::memory_order_relaxed);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (m_donePillSeq.load(std::memory_order_relaxed) == seq1)
+            {
+                return visible ? rect : ScreenRectPx{};
+            }
         }
-        ScreenRectPx rect{};
-        rect.left = m_donePillLeftAtomic.load(std::memory_order_relaxed);
-        rect.top = m_donePillTopAtomic.load(std::memory_order_relaxed);
-        rect.right = m_donePillRightAtomic.load(std::memory_order_relaxed);
-        rect.bottom = m_donePillBottomAtomic.load(std::memory_order_relaxed);
-        if (!m_donePillVisibleAtomic.load(std::memory_order_acquire))
-        {
-            return ScreenRectPx{};
-        }
-        return rect;
+        return ScreenRectPx{};
     }
 
     void ScreenCalibrationOverlay::PublishDonePillRect(ScreenRectPx const& rect) noexcept
     {
+        uint64_t const cur = m_donePillSeq.load(std::memory_order_relaxed);
+        m_donePillSeq.store(cur + 1ULL, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         if (rect.IsEmpty())
         {
-            m_donePillVisibleAtomic.store(false, std::memory_order_release);
+            m_donePillVisibleAtomic.store(false, std::memory_order_relaxed);
             m_donePillLeftAtomic.store(0, std::memory_order_relaxed);
             m_donePillTopAtomic.store(0, std::memory_order_relaxed);
             m_donePillRightAtomic.store(0, std::memory_order_relaxed);
             m_donePillBottomAtomic.store(0, std::memory_order_relaxed);
-            return;
         }
-        m_donePillLeftAtomic.store(rect.left, std::memory_order_relaxed);
-        m_donePillTopAtomic.store(rect.top, std::memory_order_relaxed);
-        m_donePillRightAtomic.store(rect.right, std::memory_order_relaxed);
-        m_donePillBottomAtomic.store(rect.bottom, std::memory_order_relaxed);
-        m_donePillVisibleAtomic.store(true, std::memory_order_release);
+        else
+        {
+            m_donePillLeftAtomic.store(rect.left, std::memory_order_relaxed);
+            m_donePillTopAtomic.store(rect.top, std::memory_order_relaxed);
+            m_donePillRightAtomic.store(rect.right, std::memory_order_relaxed);
+            m_donePillBottomAtomic.store(rect.bottom, std::memory_order_relaxed);
+            m_donePillVisibleAtomic.store(true, std::memory_order_relaxed);
+        }
+        m_donePillSeq.store(cur + 2ULL, std::memory_order_release);
     }
 
     bool ScreenCalibrationOverlay::EnsureThreadStarted()
     {
         std::unique_lock<std::mutex> lk(m_mutex);
+        if (m_stopped)
+        {
+            return false;
+        }
         if (m_uiThread.joinable())
         {
             return m_cmdHwnd != nullptr;
@@ -304,10 +323,9 @@ namespace Calibration
         HWND target = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
+            m_pendingScene = OverlayScene{};
             m_pendingScene.active = false;
-            m_pendingScene.draggingSeamId.clear();
-            m_pendingScene.hoveredSeamId.clear();
-            m_sceneDirty = false;
+            m_sceneDirty = true;
             target = m_cmdHwnd;
         }
         {
@@ -317,7 +335,7 @@ namespace Calibration
         }
         if (target)
         {
-            PostMessageW(target, kMsgHideAll, 0, 0);
+            PostMessageW(target, kMsgSyncScene, 0, 0);
         }
     }
 
@@ -328,6 +346,7 @@ namespace Calibration
         HWND target = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
+            m_stopped = true;
             target = m_cmdHwnd;
             m_cmdHwnd = nullptr;
             m_atomicCmdHwnd.store(nullptr, std::memory_order_release);
@@ -338,7 +357,7 @@ namespace Calibration
         }
         if (target)
         {
-            PostMessageW(target, WM_QUIT, 0, 0);
+            PostMessageW(target, kMsgShutdown, 0, 0);
         }
         if (toJoin.joinable())
         {
@@ -450,9 +469,10 @@ namespace Calibration
             self->ApplyCursorGuidesOnUiThread();
             return 0;
         }
-        case kMsgHideAll:
+        case kMsgShutdown:
         {
             self->HideAllOnUiThread();
+            PostQuitMessage(0);
             return 0;
         }
         default:
@@ -843,6 +863,10 @@ namespace Calibration
         PeerLayout::AdjacencyEdge edge,
         OverlayScene const& scene)
     {
+        if (!EnsureGraphicsResources() || !m_dcTarget || !m_d2dFactory)
+        {
+            return;
+        }
         if (!EnsureSurfaceWindow(surface, kPassiveWindowClass, /*interactive=*/false, nullptr))
         {
             return;
@@ -1057,6 +1081,10 @@ namespace Calibration
         bool horizontal,
         double scale)
     {
+        if (!EnsureGraphicsResources() || !m_dcTarget)
+        {
+            return;
+        }
         if (!EnsureSurfaceBitmap(surface, pixelW, pixelH))
         {
             return;
@@ -1191,6 +1219,10 @@ namespace Calibration
         if (scene.draggingSeamId.empty())
         {
             HideSurface(m_dragBadge);
+            return;
+        }
+        if (!EnsureGraphicsResources() || !m_dcTarget || !m_dwriteFactory)
+        {
             return;
         }
 
@@ -1334,6 +1366,10 @@ namespace Calibration
 
     void ScreenCalibrationOverlay::RenderDonePillOnUiThread(OverlayScene const& scene)
     {
+        if (!EnsureGraphicsResources() || !m_dcTarget || !m_d2dFactory || !m_dwriteFactory)
+        {
+            return;
+        }
         LocalDisplayCalibrationSurfaceSpec const* hostDisp = nullptr;
         if (!scene.initiatorGdiDeviceName.empty())
         {

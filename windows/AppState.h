@@ -461,12 +461,12 @@ private:
     Dispatch m_dispatch;
     std::vector<std::function<void()>> m_handlers;
 
+    std::unique_ptr<Calibration::ScreenCalibrationOverlay> m_calibrationOverlay;
     std::unique_ptr<BleManager> m_bleManager;
     std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
     std::unique_ptr<PeerLink::Manager> m_peerLink;
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
-    std::unique_ptr<Calibration::ScreenCalibrationOverlay> m_calibrationOverlay;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
 
     // —— 方案 #1 实屏校准会话状态（托盘线程真值 + 原子/叶子锁热路径镜像）——

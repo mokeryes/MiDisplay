@@ -247,10 +247,6 @@ AppState::~AppState()
     }
     m_calibrationActive = false;
     m_calibrationActiveAtomic.store(false, std::memory_order_release);
-    if (m_calibrationOverlay)
-    {
-        m_calibrationOverlay->Stop();
-    }
     if (m_clipSync)
     {
         m_clipSync->Stop();
@@ -263,6 +259,11 @@ AppState::~AppState()
     if (m_peerLink)
     {
         m_peerLink->Stop();
+    }
+    // 严格先停 SoftKvm 与 PeerLink，再销毁校准浮层线程，避免停机窗口期内在途回调重入浮层
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->Stop();
     }
 }
 
@@ -924,6 +925,10 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmState = m_softKvm ? static_cast<int>(m_softKvm->CurrentState()) : 0;
     snap.kvmProcessElevated = m_processElevated;
     snap.kvmElevatedTaskInstalled = m_elevatedTaskInstalled;
+
+    // —— 填充实屏校准会话 POD 快照 ——
+    snap.screenCalibrationActive = m_calibrationActive;
+    snap.screenCalibrationIsInitiator = IsScreenCalibrationInitiator();
 
     return snap;
 }
@@ -5123,10 +5128,6 @@ void AppState::PrepareForShutdown()
 
     m_calibrationActive = false;
     m_calibrationActiveAtomic.store(false, std::memory_order_release);
-    if (m_calibrationOverlay)
-    {
-        m_calibrationOverlay->Stop();
-    }
     if (m_clipSync)
     {
         m_clipSync->Stop();
@@ -5139,6 +5140,11 @@ void AppState::PrepareForShutdown()
     if (m_peerLink)
     {
         m_peerLink->Stop();
+    }
+    // 严格先停 SoftKvm 与 PeerLink，再销毁校准浮层线程，避免停机窗口期内在途回调重入浮层
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->Stop();
     }
 
     // 1. 无条件还原所有 Gamma 消隐与本会话临时软断开的显示拓扑，绝不把黑屏或断开残留留给用户
@@ -5784,6 +5790,10 @@ void AppState::HandlePeerControlMessage(
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
             }
             SyncSoftKvmContext();
+            if (m_calibrationActive)
+            {
+                RefreshCalibrationOverlayAndKvm();
+            }
             // 对端拓扑（含 hostId / os）已知后再发一次 role_sync，确保对端裁决时本机身份已就绪
             if (m_softKvm && m_peerState.controlConnected)
             {
@@ -6965,8 +6975,8 @@ void AppState::HandleCalibrationCursorMovedFromEngine(int cursorX, int cursorY, 
         m_calibrationOverlay->UpdateCursorMm(ptMm->x, ptMm->y, /*visible=*/true, dragging);
     }
 
-    // 60Hz（16ms 节流）发送 0x15 CalibrationCursorSync 16B 大端二进制物理毫米光标
-    if (m_peerControlConnectedAtomic.load(std::memory_order_acquire) && m_peerLink)
+    // 60Hz（16ms 节流）投递至托盘线程发送 0x15 CalibrationCursorSync 16B 大端二进制物理毫米光标（绝不在 hookThread 同步阻塞 TCP）
+    if (m_peerControlConnectedAtomic.load(std::memory_order_acquire))
     {
         uint64_t prevSent = m_lastCursorSyncSentMsAtomic.load(std::memory_order_acquire);
         if (nowMs >= prevSent && (nowMs - prevSent) >= kCalibrationCursorSyncIntervalMs)
@@ -6980,11 +6990,20 @@ void AppState::HandleCalibrationCursorMovedFromEngine(int cursorX, int cursorY, 
                 pkt.cursorXMm = static_cast<float>(ptMm->x);
                 pkt.cursorYMm = static_cast<float>(ptMm->y);
                 auto encoded = PeerProtocol::EncodeCalibrationCursorSync(pkt);
-                m_peerLink->SendControlMessage(
-                    PeerProtocol::PeerMessageType::CalibrationCursorSync,
-                    encoded.data(),
-                    encoded.size(),
-                    0);
+                auto weakSelf = weak_from_this();
+                Post([weakSelf, encoded]() {
+                    if (auto self = weakSelf.lock())
+                    {
+                        if (self->m_calibrationActive && self->m_peerLink && self->m_peerState.controlConnected)
+                        {
+                            self->m_peerLink->SendControlMessage(
+                                PeerProtocol::PeerMessageType::CalibrationCursorSync,
+                                encoded.data(),
+                                encoded.size(),
+                                0);
+                        }
+                    }
+                });
             }
         }
     }

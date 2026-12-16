@@ -557,6 +557,7 @@ namespace Calibration
         std::condition_variable m_readyCv;
         bool m_threadReady{ false };
         bool m_threadStartFailed{ false };
+        bool m_stopped{ false };
         std::thread m_uiThread;
         HWND m_cmdHwnd{ nullptr };
         std::atomic<HWND> m_atomicCmdHwnd{ nullptr };
@@ -573,7 +574,8 @@ namespace Calibration
         bool m_cursorDragging{ false };
         std::atomic<bool> m_guidePostPending{ false };
 
-        // 零锁 Done Pill 物理屏幕矩形镜像
+        // 零锁 Seqlock Done Pill 物理屏幕矩形镜像（防 torn / ABA 读）
+        std::atomic<uint64_t> m_donePillSeq{ 0 };
         std::atomic<bool> m_donePillVisibleAtomic{ false };
         std::atomic<int> m_donePillLeftAtomic{ 0 };
         std::atomic<int> m_donePillTopAtomic{ 0 };
