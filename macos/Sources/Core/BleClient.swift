@@ -34,7 +34,8 @@ enum BleStatus: Equatable {
 
     var label: String {
         switch self {
-        case .stopped, .waiting: return "等待蓝牙"
+        case .stopped: return "已停止"
+        case .waiting: return "等待蓝牙"
         case .unavailable: return "蓝牙不可用"
         case .poweredOff: return "蓝牙已关闭"
         case .permissionDenied: return "未授权蓝牙访问"
