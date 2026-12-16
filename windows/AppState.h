@@ -451,8 +451,11 @@ private:
     bool m_syncInputSwitch{ false };
     bool m_showPictureControls{ true };
     bool m_showDisplayCard{ true };
+    static constexpr uint64_t kSoftReconnectSyntheticGraceMs = 4000;
+
     bool m_offHostAutoDisconnectEnabled{ true };
     bool m_reconcilingOffHost{ false };
+    uint64_t m_lastSoftReconnectAtMs{ 0 };
     bool m_shutdownPrepared{ false };
 
     OffHostDisconnect::Coordinator m_offHostCoordinator;

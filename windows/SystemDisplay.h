@@ -80,6 +80,32 @@ namespace SystemDisplay
         {
             return (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
         }
+
+        inline bool EqualsAsciiIgnoreCase(std::wstring_view lhs, std::wstring_view rhs) noexcept
+        {
+            if (lhs.size() != rhs.size()) return false;
+            for (size_t i = 0; i < lhs.size(); ++i)
+            {
+                if (ToAsciiUpper(lhs[i]) != ToAsciiUpper(rhs[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        inline bool StartsWithAsciiIgnoreCase(std::wstring_view text, std::wstring_view prefix) noexcept
+        {
+            if (text.size() < prefix.size()) return false;
+            for (size_t i = 0; i < prefix.size(); ++i)
+            {
+                if (ToAsciiUpper(text[i]) != ToAsciiUpper(prefix[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
     } // namespace Detail
 
     // 显示器物理视频传输协议族（供端口归属引擎筛选候选端口：HDMI -> {23,24}, DP -> {29,30}）
@@ -1078,6 +1104,50 @@ namespace SystemDisplay
             return DisplayBackendKind::Ddc;
         }
         return DisplayBackendKind::SoftwareGamma;
+    }
+
+    // 判断 stableKey 是否属于无 EDID PnP 路径的 GDI 设备名兜底键（例如 CCD 软重连/唤醒窗口期瞬态返回的 \\.\DISPLAYx）。
+    inline bool IsGdiFallbackDisplayKey(
+        std::wstring_view stableKey,
+        std::wstring_view gdiDeviceName = {})
+    {
+        if (stableKey.empty())
+        {
+            return false;
+        }
+        if (!SmartMonitorCatalog::ExtractEdidHardwareId(stableKey).empty())
+        {
+            return false;
+        }
+        if (!gdiDeviceName.empty() && Detail::EqualsAsciiIgnoreCase(stableKey, gdiDeviceName))
+        {
+            return true;
+        }
+        static constexpr std::wstring_view kGdiDisplayPrefix = L"\\\\.\\DISPLAY";
+        return Detail::StartsWithAsciiIgnoreCase(stableKey, kGdiDisplayPrefix);
+    }
+
+    // 决定是否抑制将某块物理屏幕合成为通用外接屏条目（Tier 2 DDC / Tier 3 SoftwareGamma）：
+    // - 非外接屏或已识别的智能显示器本身不进入通用外接屏合成；
+    // - 当存在未匹配到物理屏的已配置智能显示器，或刚执行完 CCD 软重连处于拓扑稳定宽限期时，
+    //   抑制无 EDID 的 GDI 兜底键（\\.\DISPLAYx）合成，避免将唤醒中的智能显示器误判为幽灵通用屏并触发无效 DDC 探测；
+    // - 具备真实 EDID PnP 路径的通用外接屏（如 \\?\DISPLAY#DELA1B2#...）永不抑制；
+    //   无未匹配智能屏且不在软重连宽限期时，GDI 兜底屏仍允许正常合成。
+    inline bool ShouldSuppressSyntheticExternalDisplay(
+        DisplayInfo const& display,
+        bool hasUnmatchedConfiguredSmartMonitor,
+        bool withinSoftReconnectSettlingWindow)
+    {
+        if (!display.IsExternalDisplay() || display.IsConfigurableSmartMonitor())
+        {
+            return true;
+        }
+        if (IsGdiFallbackDisplayKey(display.stableKey, display.gdiDeviceName)
+            && (hasUnmatchedConfiguredSmartMonitor || withinSoftReconnectSettlingWindow))
+        {
+            return true;
+        }
+        return false;
     }
 
     // GDI 256 级 3 通道 Gamma LUT 原始数据结构（与 Win32 WORD[3][256] 内存布局 1:1 一致）
