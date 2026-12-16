@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import CoreGraphics
+import Darwin
 import Foundation
 
 // MARK: - Soft KVM Wire Contract v1 常量与消息载荷（0x30..0x34）
@@ -832,6 +833,61 @@ struct KvmWheelDeltaCoalescer: Equatable, Sendable {
     }
 }
 
+// MARK: - Mach Timebase 溢出安全换算（修复 Apple Silicon CGEvent.timestamp 24MHz ticks 单位）
+
+public enum KvmMachTimebase {
+    private static let cachedInfo: (numer: UInt32, denom: UInt32) = {
+        var info = mach_timebase_info_data_t()
+        if mach_timebase_info(&info) == KERN_SUCCESS, info.numer > 0, info.denom > 0 {
+            return (info.numer, info.denom)
+        }
+        return (1, 1)
+    }()
+
+    /// 将 Mach 原始 ticks 溢出安全地换算为纳秒（`ticks * numer / denom`）。
+    public static func ticksToNanoseconds(_ ticks: UInt64, numer: UInt32, denom: UInt32) -> UInt64 {
+        guard ticks > 0, numer > 0, denom > 0 else { return 0 }
+        if numer == denom { return ticks }
+        let denom64 = UInt64(denom)
+        let product = ticks.multipliedFullWidth(by: UInt64(numer))
+        if product.high >= denom64 {
+            return UInt64.max
+        }
+        let (quotient, _) = denom64.dividingFullWidth(product)
+        return quotient
+    }
+
+    /// 将 `CGEvent.timestamp` 归一化为单调纳秒时间戳：
+    /// - Apple Silicon (`numer=125, denom=3`) 下原始值为 24MHz Mach ticks，换算后与 `nowNs` 仅差 ~1ms；
+    /// - 若未来系统或合成事件直接提供纳秒，则 `rawTimestamp` 更接近 `nowNs`，自动保留原值。
+    public static func normalizeCGEventTimestampToNanoseconds(
+        rawTimestamp: UInt64,
+        nowNs: UInt64,
+        numer: UInt32,
+        denom: UInt32
+    ) -> UInt64 {
+        guard rawTimestamp > 0 else { return 0 }
+        guard numer > 0, denom > 0, numer != denom else { return rawTimestamp }
+        let converted = ticksToNanoseconds(rawTimestamp, numer: numer, denom: denom)
+        let diffConverted = converted >= nowNs ? (converted - nowNs) : (nowNs - converted)
+        let diffRaw = rawTimestamp >= nowNs ? (rawTimestamp - nowNs) : (nowNs - rawTimestamp)
+        return diffConverted <= diffRaw ? converted : rawTimestamp
+    }
+
+    public static func normalizeCGEventTimestampToNanoseconds(
+        rawTimestamp: UInt64,
+        nowNs: UInt64
+    ) -> UInt64 {
+        let info = cachedInfo
+        return normalizeCGEventTimestampToNanoseconds(
+            rawTimestamp: rawTimestamp,
+            nowNs: nowNs,
+            numer: info.numer,
+            denom: info.denom
+        )
+    }
+}
+
 // MARK: - 轻量跨屏键鼠分段遥测统计（有界环形采样，无隐私泄露，纯值类型可单测）
 
 struct KvmLatencyStats: Equatable, Sendable {
@@ -943,6 +999,14 @@ struct KvmTelemetryBucket: Equatable, Sendable {
     var mouseMoveEvents: Int = 0
     var hidGapOver8Count: Int = 0
     var hidGapOver16Count: Int = 0
+    var hidMaxActiveGapMs: Double = 0
+    var hidStallOver40Count: Int = 0
+    var hidStallOver80Count: Int = 0
+    var hidStallOver150Count: Int = 0
+    var emitMaxActiveGapMs: Double = 0
+    var emitStallOver40Count: Int = 0
+    var emitStallOver80Count: Int = 0
+    var emitStallOver150Count: Int = 0
     var pushFlushCount: Int = 0
     var timerFlushCount: Int = 0
     var immediateFlushCount: Int = 0
@@ -969,6 +1033,14 @@ struct KvmTelemetryBucket: Equatable, Sendable {
 
     var hasActivityOrAnomaly: Bool {
         mouseMoveEvents > 0
+            || hidMaxActiveGapMs > 0
+            || hidStallOver40Count > 0
+            || hidStallOver80Count > 0
+            || hidStallOver150Count > 0
+            || emitMaxActiveGapMs > 0
+            || emitStallOver40Count > 0
+            || emitStallOver80Count > 0
+            || emitStallOver150Count > 0
             || pushFlushCount > 0
             || timerFlushCount > 0
             || immediateFlushCount > 0
@@ -989,6 +1061,14 @@ struct KvmTelemetryBucket: Equatable, Sendable {
         mouseMoveEvents = 0
         hidGapOver8Count = 0
         hidGapOver16Count = 0
+        hidMaxActiveGapMs = 0
+        hidStallOver40Count = 0
+        hidStallOver80Count = 0
+        hidStallOver150Count = 0
+        emitMaxActiveGapMs = 0
+        emitStallOver40Count = 0
+        emitStallOver80Count = 0
+        emitStallOver150Count = 0
         pushFlushCount = 0
         timerFlushCount = 0
         immediateFlushCount = 0
@@ -1002,8 +1082,10 @@ struct KvmTelemetryBucket: Equatable, Sendable {
 }
 
 struct KvmSessionTelemetryTracker: Equatable, Sendable {
-    /// 超过该毫秒数的相邻鼠标移动间隔视为用户停手空闲，不计入连续移动 `hidGapMs` / `emitGapMs` 异常毛刺。
+    /// 超过该毫秒数的相邻鼠标移动间隔不计入连续移动 `hidGapMs` / `emitGapMs` 常规直方图（避免污染回报率均值）。
     static let maxContinuousGapMs: Double = 250.0
+    /// 活跃长停顿统计上限（ms）：250ms–1500ms 之间的真实 AirDrop/无线跳频停顿单独纳入停顿统计，>1500ms 视为停手空闲。
+    public static let maxActiveStallGapMs: Double = 1_500.0
     /// 忽略明显异常的排队延迟（例如合成事件 timestamp=0 或时钟跳变）。
     static let maxPlausibleTapQueueDelayMs: Double = 10_000.0
 
@@ -1017,7 +1099,7 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
         self.sessionTotal = KvmTelemetryBucket(sampleCapacity: sampleCapacity)
     }
 
-    /// 记录一次跨屏态鼠标移动事件（由 `CGEvent.timestamp` 与当前单调纳秒时钟计算 HID 间隔与 Tap 排队延迟）。
+    /// 记录一次跨屏态鼠标移动事件（由归一化后的纳秒时间戳与当前单调纳秒时钟计算 HID 间隔、长停顿与 Tap 排队延迟）。
     mutating func recordMouseMoveEvent(eventTimestampNs: UInt64, nowNs: UInt64) {
         window.mouseMoveEvents += 1
         sessionTotal.mouseMoveEvents += 1
@@ -1037,16 +1119,39 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
                         sessionTotal.hidGapOver16Count += 1
                     }
                 }
+                if gapMs > 0.0 && gapMs <= Self.maxActiveStallGapMs {
+                    if gapMs > window.hidMaxActiveGapMs {
+                        window.hidMaxActiveGapMs = gapMs
+                    }
+                    if gapMs > sessionTotal.hidMaxActiveGapMs {
+                        sessionTotal.hidMaxActiveGapMs = gapMs
+                    }
+                    if gapMs > 40.0 {
+                        window.hidStallOver40Count += 1
+                        sessionTotal.hidStallOver40Count += 1
+                    }
+                    if gapMs > 80.0 {
+                        window.hidStallOver80Count += 1
+                        sessionTotal.hidStallOver80Count += 1
+                    }
+                    if gapMs > 150.0 {
+                        window.hidStallOver150Count += 1
+                        sessionTotal.hidStallOver150Count += 1
+                    }
+                }
             }
             lastMouseEventNs = eventTimestampNs
 
-            let queueDelayMs: Double
+            let queueDelayMs: Double?
             if nowNs >= eventTimestampNs {
                 queueDelayMs = Double(nowNs - eventTimestampNs) / 1_000_000.0
-            } else {
+            } else if (eventTimestampNs - nowNs) <= 1_000_000 {
+                // 允许 <= 1ms 的转换/舍入微偏，钳位为 0.0ms 而非丢弃
                 queueDelayMs = 0.0
+            } else {
+                queueDelayMs = nil
             }
-            if queueDelayMs <= Self.maxPlausibleTapQueueDelayMs {
+            if let queueDelayMs, queueDelayMs <= Self.maxPlausibleTapQueueDelayMs {
                 window.tapQueueDelayMs.record(queueDelayMs)
                 sessionTotal.tapQueueDelayMs.record(queueDelayMs)
             }
@@ -1063,6 +1168,26 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
                 if gapMs >= 5.0 && gapMs <= 7.5 {
                     window.beat5to7Count += 1
                     sessionTotal.beat5to7Count += 1
+                }
+            }
+            if gapMs > 0.0 && gapMs <= Self.maxActiveStallGapMs {
+                if gapMs > window.emitMaxActiveGapMs {
+                    window.emitMaxActiveGapMs = gapMs
+                }
+                if gapMs > sessionTotal.emitMaxActiveGapMs {
+                    sessionTotal.emitMaxActiveGapMs = gapMs
+                }
+                if gapMs > 40.0 {
+                    window.emitStallOver40Count += 1
+                    sessionTotal.emitStallOver40Count += 1
+                }
+                if gapMs > 80.0 {
+                    window.emitStallOver80Count += 1
+                    sessionTotal.emitStallOver80Count += 1
+                }
+                if gapMs > 150.0 {
+                    window.emitStallOver150Count += 1
+                    sessionTotal.emitStallOver150Count += 1
                 }
             }
         }
@@ -1222,7 +1347,72 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
             sendPart = "send=n/a"
         }
 
-        return "\(prefix) \(hidPart) \(tapPart) \(emitPart) \(sendQPart) \(sendPart) armed=\(bucket.armedFrames) modFix=\(bucket.modReconcileFixes) ev=k:\(bucket.keyEvents),b:\(bucket.buttonEvents),w:\(bucket.wheelEvents)"
+        let hidStallPart = String(
+            format: "hidStall(>40/80/150/max)=%d/%d/%d/%.1fms",
+            bucket.hidStallOver40Count,
+            bucket.hidStallOver80Count,
+            bucket.hidStallOver150Count,
+            bucket.hidMaxActiveGapMs
+        )
+        let emitStallPart = String(
+            format: "emitStall(>40/80/150/max)=%d/%d/%d/%.1fms",
+            bucket.emitStallOver40Count,
+            bucket.emitStallOver80Count,
+            bucket.emitStallOver150Count,
+            bucket.emitMaxActiveGapMs
+        )
+
+        return "\(prefix) \(hidPart) \(tapPart) \(emitPart) \(sendQPart) \(sendPart) armed=\(bucket.armedFrames) modFix=\(bucket.modReconcileFixes) ev=k:\(bucket.keyEvents),b:\(bucket.buttonEvents),w:\(bucket.wheelEvents) \(hidStallPart) \(emitStallPart)"
+    }
+}
+
+// MARK: - 跨屏态光标漂移检测护栏（防 AirDrop/前台应用激活导致 WindowServer 偷偷重关联硬件光标）
+
+public struct KvmCursorDriftGuard: Equatable, Sendable {
+    public let driftThresholdPoints: Double
+    public let reassertCooldownSeconds: Double
+    public let enterGraceSeconds: Double
+
+    private(set) var capturedAtUptime: Double?
+    private(set) var lastReassertUptime: Double?
+
+    public init(
+        driftThresholdPoints: Double = 2.0,
+        reassertCooldownSeconds: Double = 0.20,
+        enterGraceSeconds: Double = 0.08
+    ) {
+        self.driftThresholdPoints = max(0.0, driftThresholdPoints)
+        self.reassertCooldownSeconds = max(0.0, reassertCooldownSeconds)
+        self.enterGraceSeconds = max(0.0, enterGraceSeconds)
+    }
+
+    public mutating func markCaptured(atUptime nowUptime: Double) {
+        capturedAtUptime = nowUptime
+        lastReassertUptime = nil
+    }
+
+    public mutating func reset() {
+        capturedAtUptime = nil
+        lastReassertUptime = nil
+    }
+
+    public mutating func shouldReassert(
+        eventLocation: CGPoint,
+        parkingPoint: CGPoint,
+        nowUptime: Double
+    ) -> Bool {
+        if let capturedAt = capturedAtUptime, (nowUptime - capturedAt) < enterGraceSeconds {
+            return false
+        }
+        let drift = hypot(Double(eventLocation.x - parkingPoint.x), Double(eventLocation.y - parkingPoint.y))
+        guard drift.isFinite, drift > driftThresholdPoints else {
+            return false
+        }
+        if let lastReassert = lastReassertUptime, (nowUptime - lastReassert) < reassertCooldownSeconds {
+            return false
+        }
+        lastReassertUptime = nowUptime
+        return true
     }
 }
 

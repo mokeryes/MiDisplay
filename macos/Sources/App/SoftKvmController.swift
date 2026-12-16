@@ -244,6 +244,8 @@ final class SoftKvmController: ObservableObject {
     private var cursorHideBalanceCount: Int = 0
     private var capturedAnchorCenter: CGPoint = CGPoint(x: 640, y: 360)
     private var lastSlowTapWarnUptime: TimeInterval = 0
+    private var cursorDriftGuard = KvmCursorDriftGuard()
+    private var lastCursorDriftLogUptime: TimeInterval = 0
 
     // 受控态（ControlledByPeer）注入状态与零抑制 Warp 事件源
     private let injectedEventSource: CGEventSource? = CGEventSource(stateID: .privateState)
@@ -301,6 +303,12 @@ final class SoftKvmController: ObservableObject {
         }
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        for obs in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(obs)
         }
         // 绝对防御：析构时确保本机鼠标绝不处于解耦或隐藏状态
         CGAssociateMouseAndMouseCursorPosition(1)
@@ -489,6 +497,30 @@ final class SoftKvmController: ObservableObject {
             workspaceObservers.append(obs)
         }
 
+        let activateObs = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let detail = app?.bundleIdentifier ?? app?.localizedName
+            MainActor.assumeIsolated {
+                self?.handleWorkspaceContextChange(reason: "app_activated", detail: detail)
+            }
+        }
+        workspaceObservers.append(activateObs)
+
+        let spaceObs = wsCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWorkspaceContextChange(reason: "active_space_changed", detail: nil)
+            }
+        }
+        workspaceObservers.append(spaceObs)
+
         let lockObs = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsLocked"),
             object: nil,
@@ -509,6 +541,40 @@ final class SoftKvmController: ObservableObject {
                 self?.handleLocalDisplayTopologyChanged(trigger: "screen_parameters")
             }
         }
+    }
+
+    private func handleWorkspaceContextChange(reason: String, detail: String?) {
+        guard case .crossedToPeer(let sessionId) = stateMachine.state else {
+            return
+        }
+        if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        reassertCrossedCursorCapture(warpTo: lastParkingPoint)
+
+        let detailPart = detail.map { ", app=\($0)" } ?? ""
+        AppLogger.shared.info(
+            "Soft KVM 系统上下文变更(\(reason)\(detailPart))，已重申跨屏光标捕获 (session=#\(sessionId))",
+            category: .peer
+        )
+
+        cursorReassertWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.cursorReassertWorkItem = nil
+                guard case .crossedToPeer(let currentSessionId) = self.stateMachine.state,
+                      currentSessionId == sessionId else {
+                    return
+                }
+                if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+                self.reassertCrossedCursorCapture(warpTo: self.lastParkingPoint)
+            }
+        }
+        cursorReassertWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: workItem)
     }
 
     private func handleLocalDisplayTopologyChanged(trigger: String) {
@@ -904,7 +970,40 @@ final class SoftKvmController: ObservableObject {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             // 轻量硬件修饰键对账：防止跨屏期间 flagsChanged 抬起丢失导致 crossingArmedOnRemote 整段会话粘滞 true
             reconcileModifiersFromHardwareMouseEvent(event, cursor: capturedAnchorCenter, fromEventTap: true)
-            telemetryTracker.recordMouseMoveEvent(eventTimestampNs: event.timestamp, nowNs: nowNs)
+            let eventNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
+                rawTimestamp: event.timestamp,
+                nowNs: nowNs
+            )
+            telemetryTracker.recordMouseMoveEvent(eventTimestampNs: eventNs, nowNs: nowNs)
+
+            // 被动坐标漂移兜底（零系统调用）：若系统静默恢复鼠标-光标耦合导致指针偏离停泊点，异步重申捕获
+            let location = event.location
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if case .crossedToPeer(let expectedSessionId) = stateMachine.state,
+               cursorDriftGuard.shouldReassert(
+                   eventLocation: location,
+                   parkingPoint: lastParkingPoint,
+                   nowUptime: nowUptime
+               ) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard self.stateMachine.state == .crossedToPeer(sessionId: expectedSessionId) else {
+                        return
+                    }
+                    if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+                        CGEvent.tapEnable(tap: tap, enable: true)
+                    }
+                    self.reassertCrossedCursorCapture(warpTo: self.lastParkingPoint)
+                    let logNow = ProcessInfo.processInfo.systemUptime
+                    if (logNow - self.lastCursorDriftLogUptime) >= 1.0 {
+                        self.lastCursorDriftLogUptime = logNow
+                        AppLogger.shared.info(
+                            "Soft KVM 检测到跨屏光标坐标漂移，已异步重申光标捕获 (session=#\(expectedSessionId))",
+                            category: .peer
+                        )
+                    }
+                }
+            }
 
             let dx = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
             let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
@@ -1679,6 +1778,8 @@ final class SoftKvmController: ObservableObject {
         // 同时保留 `capturedAnchorCenter` 作为精确退出边缘坐标，供紧急收回时原位复原。
         let hiddenParkingPoint = centerOfDisplayContaining(safeAnchor)
         lastParkingPoint = hiddenParkingPoint
+        cursorDriftGuard.markCaptured(atUptime: ProcessInfo.processInfo.systemUptime)
+        lastCursorDriftLogUptime = 0
 
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
@@ -1719,6 +1820,7 @@ final class SoftKvmController: ObservableObject {
     private func restoreLocalCursorSafely(warpTo: CGPoint?) {
         cursorReassertWorkItem?.cancel()
         cursorReassertWorkItem = nil
+        cursorDriftGuard.reset()
 
         mouseCoalescer.reset()
         wheelCoalescer.reset()
