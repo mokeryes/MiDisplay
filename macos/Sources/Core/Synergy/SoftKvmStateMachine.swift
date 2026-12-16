@@ -634,16 +634,29 @@ struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - 高回报率鼠标相对位移前沿节流合并器（首包 0ms 即发，连续高回报率锁定 4ms/250Hz 稳态节拍）
+// MARK: - 高回报率鼠标相对位移前沿节流合并器（首包 0ms 即发，连续高回报率锁定 4ms/250Hz 稳态节拍，抗相位锁相拍频）
 
 struct KvmMouseDeltaCoalescer: Equatable, Sendable {
     let windowMs: Double
+    /// 前沿容差（ms）：吸收 250Hz/500Hz/1000Hz USB 鼠标 ±0.1~0.25ms 硬件抖动（如 3.88ms < 4.0ms），
+    /// 避免因差 0.1ms 落入尾包定时器进而与固定周期定时器锁相产生 4ms/6ms 交替拍频。
+    /// 仅当 `windowMs >= 1.0` 时生效；`windowMs == 0` 仍 0ms 立即吐出。
+    let earlyEmitToleranceMs: Double
     private(set) var pendingDx: Int32 = 0
     private(set) var pendingDy: Int32 = 0
     private(set) var lastEmitMs: Double?
 
-    init(windowMs: Double = SoftKvmWireConstants.mouseCoalesceWindowMs) {
-        self.windowMs = max(0.0, windowMs)
+    init(
+        windowMs: Double = SoftKvmWireConstants.mouseCoalesceWindowMs,
+        earlyEmitToleranceMs: Double = 0.25
+    ) {
+        let safeWindow = max(0.0, windowMs)
+        self.windowMs = safeWindow
+        if safeWindow >= 1.0 {
+            self.earlyEmitToleranceMs = min(max(0.0, earlyEmitToleranceMs), safeWindow * 0.25)
+        } else {
+            self.earlyEmitToleranceMs = 0.0
+        }
     }
 
     var hasPending: Bool {
@@ -651,16 +664,29 @@ struct KvmMouseDeltaCoalescer: Equatable, Sendable {
     }
 
     /// 累加一次相对鼠标位移：
-    /// - 空闲首帧或距上次发出已满 `windowMs` 时 **0ms 前沿即时发出**（消除 120/125Hz 与慢速移动时的尾部定时等待与 4ms/12ms 拍频抖动）；
-    /// - 窗口内高频事件自动累加，满 `windowMs` 后按固定节拍一次性吐出。
+    /// - 空闲首帧或距上次发出已满 `windowMs - earlyEmitToleranceMs` 时 **前沿即时发出**；
+    /// - 连续移动期内（`elapsed <= windowMs * 1.5`）将节拍锚点按 `min(nowMs, last + windowMs)` 固定步进，
+    ///   防止单次 OS 调度晚发导致后续正常回报永久偏相掉入 4ms/6ms 交替拍频；
+    /// - 窗口内高频事件自动累加，满窗后一次性吐出，位移总和零丢失。
     mutating func push(dx: Int32, dy: Int32, atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
         guard dx != 0 || dy != 0 else { return nil }
         pendingDx = saturatingAdd(pendingDx, dx)
         pendingDy = saturatingAdd(pendingDy, dy)
 
         if let last = lastEmitMs {
-            if nowMs < last || nowMs - last >= windowMs {
+            if nowMs < last {
                 return flush(atMs: nowMs)
+            }
+            let elapsed = nowMs - last
+            let threshold = max(0.0, windowMs - earlyEmitToleranceMs)
+            if elapsed >= threshold {
+                let nextAnchor: Double
+                if windowMs > 0.0 && elapsed <= windowMs * 1.5 {
+                    nextAnchor = min(nowMs, last + windowMs)
+                } else {
+                    nextAnchor = nowMs
+                }
+                return flush(atMs: nextAnchor)
             }
             return nil
         }
@@ -670,10 +696,31 @@ struct KvmMouseDeltaCoalescer: Equatable, Sendable {
     /// 若距上次发出已满 `windowMs` 且缓冲区仍有尾包位移，则立即吐出；否则返回 nil。
     mutating func flushIfDue(atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
         guard hasPending else { return nil }
-        if let last = lastEmitMs, nowMs >= last, nowMs - last < windowMs {
-            return nil
+        if let last = lastEmitMs {
+            if nowMs < last {
+                return flush(atMs: nowMs)
+            }
+            let elapsed = nowMs - last
+            if elapsed < windowMs {
+                return nil
+            }
+            let nextAnchor: Double
+            if windowMs > 0.0 && elapsed <= windowMs * 1.5 {
+                nextAnchor = min(nowMs, last + windowMs)
+            } else {
+                nextAnchor = nowMs
+            }
+            return flush(atMs: nextAnchor)
         }
         return flush(atMs: nowMs)
+    }
+
+    /// 距离当前缓冲尾包到期的剩余等待时间（ms）：无 pending 返回 `nil`；已到期返回 `0.0`；否则返回 `max(0.0, (lastEmitMs + windowMs) - nowMs)`。
+    func remainingDelayMs(atMs nowMs: Double) -> Double? {
+        guard hasPending else { return nil }
+        guard let last = lastEmitMs else { return 0.0 }
+        if nowMs < last { return 0.0 }
+        return max(0.0, (last + windowMs) - nowMs)
     }
 
     /// 无条件清空并吐出当前待发位移（如按键/鼠标点击前先冲刷位移以保序）。
@@ -704,7 +751,7 @@ struct KvmMouseDeltaCoalescer: Equatable, Sendable {
     }
 }
 
-// MARK: - 高频滚轮增量合并器（~120Hz 8ms 窗口合并，消除单次拨轮数百包冲击对端平滑滚动动画）
+// MARK: - 高频滚轮增量合并器（~60Hz 16ms 窗口合并，消除单次拨轮数百包冲击对端平滑滚动动画）
 
 struct KvmWheelDeltaCoalescer: Equatable, Sendable {
     let windowMs: Double
@@ -750,6 +797,14 @@ struct KvmWheelDeltaCoalescer: Equatable, Sendable {
         return flush()
     }
 
+    /// 距离当前滚轮缓冲尾包到期的剩余等待时间（ms）：无 pending 返回 `nil`；已到期返回 `0.0`。
+    func remainingDelayMs(atMs nowMs: Double) -> Double? {
+        guard hasPending else { return nil }
+        guard let start = windowStartMs else { return 0.0 }
+        if nowMs < start { return 0.0 }
+        return max(0.0, (start + windowMs) - nowMs)
+    }
+
     mutating func flush() -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
         guard hasPending else {
             windowStartMs = nil
@@ -774,6 +829,400 @@ struct KvmWheelDeltaCoalescer: Equatable, Sendable {
         if sum > Int64(Int32.max) { return Int32.max }
         if sum < Int64(Int32.min) { return Int32.min }
         return Int32(sum)
+    }
+}
+
+// MARK: - 轻量跨屏键鼠分段遥测统计（有界环形采样，无隐私泄露，纯值类型可单测）
+
+struct KvmLatencyStats: Equatable, Sendable {
+    let capacity: Int
+    private var samples: [Double] = []
+    private var writeIndex: Int = 0
+    private(set) var count: Int = 0
+    private(set) var max: Double = 0.0
+    private(set) var sum: Double = 0.0
+
+    init(capacity: Int = 512) {
+        self.capacity = Swift.max(1, capacity)
+    }
+
+    /// 当前有界窗口内实际保留的样本数（`<= capacity`）
+    var sampleCount: Int { samples.count }
+
+    mutating func record(_ ms: Double) {
+        guard ms.isFinite else { return }
+        let value = Swift.max(0.0, ms)
+        count += 1
+        sum += value
+        if count == 1 || value > max {
+            max = value
+        }
+        if samples.count < capacity {
+            if samples.isEmpty {
+                samples.reserveCapacity(Swift.min(capacity, 64))
+            }
+            samples.append(value)
+        } else {
+            samples[writeIndex] = value
+            writeIndex = (writeIndex + 1) % capacity
+        }
+    }
+
+    /// 合并来自后台发送队列的批次统计（保留总计数/真实最大值并合入有界样本分布）
+    mutating func merge(_ other: KvmLatencyStats) {
+        guard other.count > 0 else { return }
+        if count == 0 || other.max > max {
+            max = other.max
+        }
+        count += other.count
+        sum += other.sum
+        for sample in other.samples {
+            if samples.count < capacity {
+                if samples.isEmpty {
+                    samples.reserveCapacity(Swift.min(capacity, 64))
+                }
+                samples.append(sample)
+            } else {
+                samples[writeIndex] = sample
+                writeIndex = (writeIndex + 1) % capacity
+            }
+        }
+    }
+
+    var mean: Double {
+        count > 0 ? (sum / Double(count)) : 0.0
+    }
+
+    var p50: Double {
+        percentile(0.50)
+    }
+
+    var p95: Double {
+        percentile(0.95)
+    }
+
+    func percentile(_ p: Double) -> Double {
+        guard !samples.isEmpty else { return 0.0 }
+        let sorted = samples.sorted()
+        let clampedP = Swift.min(Swift.max(p, 0.0), 1.0)
+        let rank = Int(ceil(clampedP * Double(sorted.count))) - 1
+        let idx = Swift.min(Swift.max(rank, 0), sorted.count - 1)
+        return sorted[idx]
+    }
+
+    func countOver(_ threshold: Double) -> Int {
+        var hits = 0
+        for value in samples where value > threshold {
+            hits += 1
+        }
+        return hits
+    }
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        writeIndex = 0
+        count = 0
+        max = 0.0
+        sum = 0.0
+    }
+}
+
+enum KvmMouseFlushSource: String, Equatable, Sendable {
+    case push
+    case timer
+    case immediate
+}
+
+struct KvmTelemetryBucket: Equatable, Sendable {
+    var hidGapMs: KvmLatencyStats
+    var tapQueueDelayMs: KvmLatencyStats
+    var emitGapMs: KvmLatencyStats
+    var sendQueueWaitMs: KvmLatencyStats
+    var sendCallMs: KvmLatencyStats
+
+    var mouseMoveEvents: Int = 0
+    var hidGapOver8Count: Int = 0
+    var hidGapOver16Count: Int = 0
+    var pushFlushCount: Int = 0
+    var timerFlushCount: Int = 0
+    var immediateFlushCount: Int = 0
+    var beat5to7Count: Int = 0
+    var armedFrames: Int = 0
+    var modReconcileFixes: Int = 0
+    var keyEvents: Int = 0
+    var buttonEvents: Int = 0
+    var wheelEvents: Int = 0
+
+    init(sampleCapacity: Int = 512) {
+        self.hidGapMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.tapQueueDelayMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.emitGapMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.sendQueueWaitMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.sendCallMs = KvmLatencyStats(capacity: sampleCapacity)
+    }
+
+    /// 连续活跃移动期的有效输入回报率（Hz）；无连续间隔采样时返回 0。
+    var effectiveInputHz: Double {
+        guard hidGapMs.count > 0, hidGapMs.mean > 0.0 else { return 0.0 }
+        return 1000.0 / hidGapMs.mean
+    }
+
+    var hasActivityOrAnomaly: Bool {
+        mouseMoveEvents > 0
+            || pushFlushCount > 0
+            || timerFlushCount > 0
+            || immediateFlushCount > 0
+            || keyEvents > 0
+            || buttonEvents > 0
+            || wheelEvents > 0
+            || sendQueueWaitMs.count > 0
+            || armedFrames > 0
+            || modReconcileFixes > 0
+    }
+
+    mutating func reset() {
+        hidGapMs.reset()
+        tapQueueDelayMs.reset()
+        emitGapMs.reset()
+        sendQueueWaitMs.reset()
+        sendCallMs.reset()
+        mouseMoveEvents = 0
+        hidGapOver8Count = 0
+        hidGapOver16Count = 0
+        pushFlushCount = 0
+        timerFlushCount = 0
+        immediateFlushCount = 0
+        beat5to7Count = 0
+        armedFrames = 0
+        modReconcileFixes = 0
+        keyEvents = 0
+        buttonEvents = 0
+        wheelEvents = 0
+    }
+}
+
+struct KvmSessionTelemetryTracker: Equatable, Sendable {
+    /// 超过该毫秒数的相邻鼠标移动间隔视为用户停手空闲，不计入连续移动 `hidGapMs` / `emitGapMs` 异常毛刺。
+    static let maxContinuousGapMs: Double = 250.0
+    /// 忽略明显异常的排队延迟（例如合成事件 timestamp=0 或时钟跳变）。
+    static let maxPlausibleTapQueueDelayMs: Double = 10_000.0
+
+    private(set) var window: KvmTelemetryBucket
+    private(set) var sessionTotal: KvmTelemetryBucket
+    private var lastMouseEventNs: UInt64?
+    private var lastMouseEmitMs: Double?
+
+    init(sampleCapacity: Int = 512) {
+        self.window = KvmTelemetryBucket(sampleCapacity: sampleCapacity)
+        self.sessionTotal = KvmTelemetryBucket(sampleCapacity: sampleCapacity)
+    }
+
+    /// 记录一次跨屏态鼠标移动事件（由 `CGEvent.timestamp` 与当前单调纳秒时钟计算 HID 间隔与 Tap 排队延迟）。
+    mutating func recordMouseMoveEvent(eventTimestampNs: UInt64, nowNs: UInt64) {
+        window.mouseMoveEvents += 1
+        sessionTotal.mouseMoveEvents += 1
+
+        if eventTimestampNs > 0 {
+            if let prevNs = lastMouseEventNs, eventTimestampNs >= prevNs {
+                let gapMs = Double(eventTimestampNs - prevNs) / 1_000_000.0
+                if gapMs > 0.0 && gapMs <= Self.maxContinuousGapMs {
+                    window.hidGapMs.record(gapMs)
+                    sessionTotal.hidGapMs.record(gapMs)
+                    if gapMs > 8.0 {
+                        window.hidGapOver8Count += 1
+                        sessionTotal.hidGapOver8Count += 1
+                    }
+                    if gapMs > 16.0 {
+                        window.hidGapOver16Count += 1
+                        sessionTotal.hidGapOver16Count += 1
+                    }
+                }
+            }
+            lastMouseEventNs = eventTimestampNs
+
+            let queueDelayMs: Double
+            if nowNs >= eventTimestampNs {
+                queueDelayMs = Double(nowNs - eventTimestampNs) / 1_000_000.0
+            } else {
+                queueDelayMs = 0.0
+            }
+            if queueDelayMs <= Self.maxPlausibleTapQueueDelayMs {
+                window.tapQueueDelayMs.record(queueDelayMs)
+                sessionTotal.tapQueueDelayMs.record(queueDelayMs)
+            }
+        }
+    }
+
+    /// 记录一次包含鼠标相对位移的 `0x32` 批次发出时刻与触发来源（前沿 push / 对齐定时器 timer / 按键前 immediate）。
+    mutating func recordMouseBatchEmit(atMs nowMs: Double, source: KvmMouseFlushSource) {
+        if let prevEmit = lastMouseEmitMs, nowMs >= prevEmit {
+            let gapMs = nowMs - prevEmit
+            if gapMs <= Self.maxContinuousGapMs {
+                window.emitGapMs.record(gapMs)
+                sessionTotal.emitGapMs.record(gapMs)
+                if gapMs >= 5.0 && gapMs <= 7.5 {
+                    window.beat5to7Count += 1
+                    sessionTotal.beat5to7Count += 1
+                }
+            }
+        }
+        lastMouseEmitMs = nowMs
+
+        switch source {
+        case .push:
+            window.pushFlushCount += 1
+            sessionTotal.pushFlushCount += 1
+        case .timer:
+            window.timerFlushCount += 1
+            sessionTotal.timerFlushCount += 1
+        case .immediate:
+            window.immediateFlushCount += 1
+            sessionTotal.immediateFlushCount += 1
+        }
+    }
+
+    /// 记录单次 `keepalivePumpQueue` 排队等待与 `Darwin.send` 耗时（ms）。
+    mutating func recordSendSample(queueWaitMs: Double, sendCallMs: Double) {
+        window.sendQueueWaitMs.record(queueWaitMs)
+        sessionTotal.sendQueueWaitMs.record(queueWaitMs)
+        window.sendCallMs.record(sendCallMs)
+        sessionTotal.sendCallMs.record(sendCallMs)
+    }
+
+    /// 合并从后台发送队列批量排空的发送耗时统计（免每帧跨线程锁争用）。
+    mutating func mergeSendTelemetry(queueWait: KvmLatencyStats, sendCall: KvmLatencyStats) {
+        window.sendQueueWaitMs.merge(queueWait)
+        sessionTotal.sendQueueWaitMs.merge(queueWait)
+        window.sendCallMs.merge(sendCall)
+        sessionTotal.sendCallMs.merge(sendCall)
+    }
+
+    mutating func recordArmedFrame() {
+        window.armedFrames += 1
+        sessionTotal.armedFrames += 1
+    }
+
+    mutating func recordModReconcileFix() {
+        window.modReconcileFixes += 1
+        sessionTotal.modReconcileFixes += 1
+    }
+
+    mutating func recordKeyEvent() {
+        window.keyEvents += 1
+        sessionTotal.keyEvents += 1
+    }
+
+    mutating func recordButtonEvent() {
+        window.buttonEvents += 1
+        sessionTotal.buttonEvents += 1
+    }
+
+    mutating func recordWheelEvent() {
+        window.wheelEvents += 1
+        sessionTotal.wheelEvents += 1
+    }
+
+    /// 滚动重置 2 秒窗口（保留会话累计统计与跨窗口相邻事件时间戳，消除窗口边界伪毛刺）。
+    mutating func rotateWindow() {
+        window.reset()
+    }
+
+    mutating func reset() {
+        window.reset()
+        sessionTotal.reset()
+        lastMouseEventNs = nil
+        lastMouseEmitMs = nil
+    }
+
+    /// 格式化当前 2 秒窗口紧凑单行遥测日志（严禁输出任何按键字符或键码）。
+    func formatWindowSummary(sessionId: UInt32, windowSec: Double) -> String {
+        Self.formatBucket(
+            prefix: String(format: "Soft KVM 遥测[#%u %.1fs]", sessionId, max(0.0, windowSec)),
+            bucket: window
+        )
+    }
+
+    /// 格式化整段跨屏会话退出时的紧凑单行汇总遥测日志。
+    func formatSessionSummary(sessionId: UInt32, totalSec: Double) -> String {
+        Self.formatBucket(
+            prefix: String(format: "Soft KVM 遥测汇总[#%u %.1fs]", sessionId, max(0.0, totalSec)),
+            bucket: sessionTotal
+        )
+    }
+
+    private static func formatBucket(prefix: String, bucket: KvmTelemetryBucket) -> String {
+        guard bucket.hasActivityOrAnomaly else {
+            return "\(prefix) idle"
+        }
+        let hidPart: String
+        if bucket.hidGapMs.count > 0 {
+            hidPart = String(
+                format: "hid=%.0fHz(n=%d p50=%.1f p95=%.1f max=%.1f >8=%d >16=%d)",
+                bucket.effectiveInputHz,
+                bucket.mouseMoveEvents,
+                bucket.hidGapMs.p50,
+                bucket.hidGapMs.p95,
+                bucket.hidGapMs.max,
+                bucket.hidGapOver8Count,
+                bucket.hidGapOver16Count
+            )
+        } else {
+            hidPart = "hid=0Hz(n=\(bucket.mouseMoveEvents))"
+        }
+
+        let tapPart: String
+        if bucket.tapQueueDelayMs.count > 0 {
+            tapPart = String(
+                format: "tapQ=%.1f/%.1f/%.1fms",
+                bucket.tapQueueDelayMs.p50,
+                bucket.tapQueueDelayMs.p95,
+                bucket.tapQueueDelayMs.max
+            )
+        } else {
+            tapPart = "tapQ=n/a"
+        }
+
+        let emitPart: String
+        if bucket.emitGapMs.count > 0 {
+            emitPart = String(
+                format: "emit=%.1f/%.1f/%.1fms(push=%d,tmr=%d,imm=%d,beat5-7=%d)",
+                bucket.emitGapMs.p50,
+                bucket.emitGapMs.p95,
+                bucket.emitGapMs.max,
+                bucket.pushFlushCount,
+                bucket.timerFlushCount,
+                bucket.immediateFlushCount,
+                bucket.beat5to7Count
+            )
+        } else {
+            emitPart = "emit=n/a(push=\(bucket.pushFlushCount),tmr=\(bucket.timerFlushCount),imm=\(bucket.immediateFlushCount),beat5-7=\(bucket.beat5to7Count))"
+        }
+
+        let sendQPart: String
+        if bucket.sendQueueWaitMs.count > 0 {
+            sendQPart = String(
+                format: "sendQ=%.1f/%.1f/%.1fms",
+                bucket.sendQueueWaitMs.p50,
+                bucket.sendQueueWaitMs.p95,
+                bucket.sendQueueWaitMs.max
+            )
+        } else {
+            sendQPart = "sendQ=n/a"
+        }
+
+        let sendPart: String
+        if bucket.sendCallMs.count > 0 {
+            sendPart = String(
+                format: "send=%.1f/%.1f/%.1fms",
+                bucket.sendCallMs.p50,
+                bucket.sendCallMs.p95,
+                bucket.sendCallMs.max
+            )
+        } else {
+            sendPart = "send=n/a"
+        }
+
+        return "\(prefix) \(hidPart) \(tapPart) \(emitPart) \(sendQPart) \(sendPart) armed=\(bucket.armedFrames) modFix=\(bucket.modReconcileFixes) ev=k:\(bucket.keyEvents),b:\(bucket.buttonEvents),w:\(bucket.wheelEvents)"
     }
 }
 

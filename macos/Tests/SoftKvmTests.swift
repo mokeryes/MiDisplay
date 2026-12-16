@@ -1529,6 +1529,215 @@ func runSoftKvmTests() {
         try kvmExpectEqual(jitterAdv.kind, .highControlJitter(maxRttMs: 83, spikeCount: 3, sampleCount: 8))
     }
 
+    // 23. KvmMouseDeltaCoalescer anti-phase-locking (250Hz jitter, 500Hz, 1000Hz) & remainingDelayMs
+    test("KvmMouseDeltaCoalescer 抗相位锁相（250Hz 抖动/500Hz/1000Hz 零 4ms/6ms 拍频与零位移丢失）及 remainingDelayMs") {
+        // (a) 250Hz USB 鼠标 ±0.12ms 抖动序列：3.88ms, 3.95ms, 4.05ms, 3.92ms 循环
+        var coal250 = KvmMouseDeltaCoalescer(windowMs: 4.0)
+        try kvmExpectNear(coal250.earlyEmitToleranceMs, 0.25, tolerance: 0.001)
+        try kvmExpect(coal250.remainingDelayMs(atMs: 0.0) == nil, "empty coalescer must return nil remainingDelayMs")
+
+        let jitterSteps: [Double] = [3.88, 3.95, 4.05, 3.92]
+        var t250 = 100.0
+        var totalInX250: Int32 = 0
+        var totalInY250: Int32 = 0
+        var totalOutX250: Int32 = 0
+        var totalOutY250: Int32 = 0
+        var emitTimes250: [Double] = []
+
+        for i in 0..<40 {
+            let dx: Int32 = Int32((i % 5) + 1)
+            let dy: Int32 = Int32(((i % 3) - 1) * 2)
+            totalInX250 += dx
+            totalInY250 += dy
+            let emitted = coal250.push(dx: dx, dy: dy, atMs: t250)
+            try kvmExpect(emitted != nil, "250Hz jitter frame #\(i) at \(t250)ms must emit on leading edge without falling into timer")
+            if let e = emitted {
+                totalOutX250 += e.dx
+                totalOutY250 += e.dy
+                emitTimes250.append(t250)
+            }
+            t250 += jitterSteps[i % jitterSteps.count]
+        }
+        try kvmExpectEqual(totalOutX250, totalInX250, "250Hz total dx must match with zero loss")
+        try kvmExpectEqual(totalOutY250, totalInY250, "250Hz total dy must match with zero loss")
+        try kvmExpect(!coal250.hasPending)
+        for idx in 1..<emitTimes250.count {
+            let gap = emitTimes250[idx] - emitTimes250[idx - 1]
+            try kvmExpect(gap >= 3.75 && gap <= 4.30, "250Hz emit gap \(gap)ms must stay locked near 4ms (no 5..7.5ms beat)")
+        }
+
+        // (b) 500Hz (2ms 步进含抖动与单次 +0.35ms 瞬时晚到) 稳定锁定 ~4ms，不触发 6ms 拍频
+        var coal500 = KvmMouseDeltaCoalescer(windowMs: 4.0)
+        let timestamps500: [Double] = [
+            0.0, 2.02, 3.94, 6.01, 7.92, 10.03, 12.35, // 12.35ms 晚到 +0.35ms，锚点固定步进至 11.92ms，防止下帧 16.0ms 失锁
+            14.0, 16.0, 18.0, 20.0, 22.0, 24.0,
+        ]
+        var inX500: Int32 = 0
+        var outX500: Int32 = 0
+        var emitTimes500: [Double] = []
+        for (i, ts) in timestamps500.enumerated() {
+            let dx: Int32 = Int32(i + 1)
+            inX500 += dx
+            if let e = coal500.push(dx: dx, dy: 0, atMs: ts) {
+                outX500 += e.dx
+                emitTimes500.append(ts)
+            }
+        }
+        if let tail = coal500.flush(atMs: 28.0) {
+            outX500 += tail.dx
+        }
+        try kvmExpectEqual(outX500, inX500, "500Hz total dx must match with zero loss")
+        for idx in 1..<emitTimes500.count {
+            let gap = emitTimes500[idx] - emitTimes500[idx - 1]
+            try kvmExpect(gap < 5.0, "500Hz emit gap \(gap)ms must not fall into 5..7.5ms beat")
+        }
+
+        // (c) 1000Hz (1ms 步进) 精确合并至 250Hz (~4ms) 且位移总和零丢失
+        var coal1000 = KvmMouseDeltaCoalescer(windowMs: 4.0)
+        var inX1000: Int32 = 0
+        var outX1000: Int32 = 0
+        var emitTimes1000: [Double] = []
+        for ms in 0...40 {
+            inX1000 += 2
+            if let e = coal1000.push(dx: 2, dy: 0, atMs: Double(ms)) {
+                outX1000 += e.dx
+                emitTimes1000.append(Double(ms))
+            }
+        }
+        if let tail = coal1000.flushIfDue(atMs: 44.0) {
+            outX1000 += tail.dx
+        }
+        try kvmExpectEqual(outX1000, inX1000, "1000Hz total dx must match with zero loss")
+        try kvmExpectEqual(emitTimes1000.count, 11, "0,4,8,...,40ms should produce 11 steady 250Hz batches")
+        for idx in 1..<emitTimes1000.count {
+            try kvmExpectNear(emitTimes1000[idx] - emitTimes1000[idx - 1], 4.0, tolerance: 0.01)
+        }
+
+        // (d) remainingDelayMs 精准计算 & windowMs == 0 即时吐出
+        var coalDelay = KvmMouseDeltaCoalescer(windowMs: 4.0)
+        _ = coalDelay.push(dx: 5, dy: 0, atMs: 10.0)
+        try kvmExpect(coalDelay.remainingDelayMs(atMs: 11.0) == nil, "no pending after emit")
+        try kvmExpect(coalDelay.push(dx: 3, dy: 1, atMs: 11.5) == nil)
+        try kvmExpectNear(coalDelay.remainingDelayMs(atMs: 11.5) ?? -1, 2.5, tolerance: 0.001)
+        try kvmExpectNear(coalDelay.remainingDelayMs(atMs: 13.8) ?? -1, 0.2, tolerance: 0.001)
+        try kvmExpectNear(coalDelay.remainingDelayMs(atMs: 14.0) ?? -1, 0.0, tolerance: 0.001)
+        try kvmExpectNear(coalDelay.remainingDelayMs(atMs: 15.2) ?? -1, 0.0, tolerance: 0.001)
+
+        var zeroWin = KvmMouseDeltaCoalescer(windowMs: 0.0)
+        try kvmExpectEqual(zeroWin.earlyEmitToleranceMs, 0.0)
+        try kvmExpectEqual(zeroWin.push(dx: 1, dy: 2, atMs: 1.0)?.dx, 1)
+        try kvmExpectEqual(zeroWin.push(dx: 3, dy: 4, atMs: 1.1)?.dx, 3)
+
+        var wheelDelay = KvmWheelDeltaCoalescer(windowMs: 16.0)
+        try kvmExpect(wheelDelay.remainingDelayMs(atMs: 10.0) == nil)
+        try kvmExpect(wheelDelay.push(wireX: 0, wireY: 12, isContinuous: true, atMs: 10.0) == nil)
+        try kvmExpectNear(wheelDelay.remainingDelayMs(atMs: 14.0) ?? -1, 12.0, tolerance: 0.001)
+        try kvmExpectNear(wheelDelay.remainingDelayMs(atMs: 26.5) ?? -1, 0.0, tolerance: 0.001)
+    }
+
+    // 24. KvmLatencyStats & KvmSessionTelemetryTracker stats, thresholds, ring window & formatting
+    test("KvmLatencyStats 与 KvmSessionTelemetryTracker 分段遥测统计（p50/p95/max、>8/>16、beat5-7、单行格式）") {
+        // (a) KvmLatencyStats percentiles, thresholds & bounded ring eviction
+        var stats = KvmLatencyStats(capacity: 10)
+        try kvmExpectEqual(stats.count, 0)
+        try kvmExpectEqual(stats.p50, 0.0)
+        try kvmExpectEqual(stats.p95, 0.0)
+        try kvmExpectEqual(stats.max, 0.0)
+
+        for v in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.5, 12.0, 20.0] {
+            stats.record(v)
+        }
+        try kvmExpectEqual(stats.count, 10)
+        try kvmExpectEqual(stats.sampleCount, 10)
+        try kvmExpectNear(stats.p50, 5.0, tolerance: 0.01)
+        try kvmExpectNear(stats.p95, 20.0, tolerance: 0.01)
+        try kvmExpectNear(stats.max, 20.0, tolerance: 0.01)
+        try kvmExpectEqual(stats.countOver(8.0), 3, "8.5, 12.0, 20.0 > 8.0")
+        try kvmExpectEqual(stats.countOver(16.0), 1, "20.0 > 16.0")
+
+        // Eviction: recording 5 more small values keeps sampleCount capped at 10 while preserving true count=15 and max=20.0
+        for _ in 0..<5 {
+            stats.record(4.0)
+        }
+        try kvmExpectEqual(stats.count, 15)
+        try kvmExpectEqual(stats.sampleCount, 10)
+        try kvmExpectNear(stats.max, 20.0, tolerance: 0.01)
+
+        // Merge from background pump stats
+        var bg = KvmLatencyStats(capacity: 10)
+        bg.record(0.2)
+        bg.record(28.5)
+        stats.merge(bg)
+        try kvmExpectEqual(stats.count, 17)
+        try kvmExpectNear(stats.max, 28.5, tolerance: 0.01)
+
+        stats.reset()
+        try kvmExpectEqual(stats.count, 0)
+        try kvmExpectEqual(stats.sampleCount, 0)
+        try kvmExpectEqual(stats.max, 0.0)
+
+        // (b) KvmSessionTelemetryTracker full pipeline & window rotation
+        var tracker = KvmSessionTelemetryTracker()
+        let idleLine = tracker.formatWindowSummary(sessionId: 7, windowSec: 2.0)
+        try kvmExpectEqual(idleLine, "Soft KVM 遥测[#7 2.0s] idle")
+        try kvmExpect(!tracker.window.hasActivityOrAnomaly)
+
+        // Simulate mouse move events: 4ms, 4ms, 10ms (>8), 20ms (>16), then 500ms idle pause (ignored as hand pause), then 4ms
+        var evNs: UInt64 = 1_000_000_000
+        let gapsMs: [Double] = [0.0, 4.0, 4.0, 10.0, 20.0, 500.0, 4.0]
+        for gap in gapsMs {
+            evNs += UInt64((gap * 1_000_000.0).rounded())
+            // Tap queue delay = 0.5ms
+            tracker.recordMouseMoveEvent(eventTimestampNs: evNs, nowNs: evNs + 500_000)
+        }
+        try kvmExpectEqual(tracker.window.mouseMoveEvents, 7)
+        try kvmExpectEqual(tracker.window.hidGapMs.count, 5, "500ms idle pause must be excluded from active hidGapMs")
+        try kvmExpectEqual(tracker.window.hidGapOver8Count, 2, "10ms and 20ms > 8ms")
+        try kvmExpectEqual(tracker.window.hidGapOver16Count, 1, "20ms > 16ms")
+        try kvmExpectNear(tracker.window.hidGapMs.max, 20.0, tolerance: 0.05)
+        try kvmExpectNear(tracker.window.tapQueueDelayMs.p50, 0.5, tolerance: 0.05)
+        try kvmExpect(tracker.window.effectiveInputHz > 100.0 && tracker.window.effectiveInputHz < 130.0)
+
+        // Simulate emit batches: 0ms (push), 4.0ms (push), 10.0ms (timer, gap=6.0 -> beat5to7!), 14.0ms (push), 19.5ms (timer, gap=5.5 -> beat5to7!)
+        tracker.recordMouseBatchEmit(atMs: 0.0, source: .push)
+        tracker.recordMouseBatchEmit(atMs: 4.0, source: .push)
+        tracker.recordMouseBatchEmit(atMs: 10.0, source: .timer)
+        tracker.recordMouseBatchEmit(atMs: 14.0, source: .push)
+        tracker.recordMouseBatchEmit(atMs: 19.5, source: .timer)
+        try kvmExpectEqual(tracker.window.pushFlushCount, 3)
+        try kvmExpectEqual(tracker.window.timerFlushCount, 2)
+        try kvmExpectEqual(tracker.window.beat5to7Count, 2, "6.0ms and 5.5ms fall in [5.0, 7.5]ms")
+
+        tracker.recordSendSample(queueWaitMs: 0.2, sendCallMs: 0.1)
+        tracker.recordSendSample(queueWaitMs: 0.6, sendCallMs: 0.4)
+        tracker.recordArmedFrame()
+        tracker.recordModReconcileFix()
+        tracker.recordKeyEvent()
+        tracker.recordKeyEvent()
+        tracker.recordButtonEvent()
+        tracker.recordWheelEvent()
+
+        let line = tracker.formatWindowSummary(sessionId: 12, windowSec: 2.0)
+        try kvmExpect(!line.contains("\n"), "window summary must be a single compact line")
+        try kvmExpect(line.contains("Soft KVM 遥测[#12 2.0s]"), "missing prefix: \(line)")
+        try kvmExpect(line.contains(">8=2 >16=1"), "missing >8/>16 counts: \(line)")
+        try kvmExpect(line.contains("push=3,tmr=2,imm=0,beat5-7=2"), "missing emit breakdown: \(line)")
+        try kvmExpect(line.contains("armed=1 modFix=1 ev=k:2,b:1,w:1"), "missing counters: \(line)")
+
+        // Rotate window: window resets cleanly while sessionTotal keeps cumulative data
+        tracker.rotateWindow()
+        try kvmExpect(!tracker.window.hasActivityOrAnomaly)
+        try kvmExpectEqual(tracker.sessionTotal.pushFlushCount, 3)
+        try kvmExpectEqual(tracker.sessionTotal.timerFlushCount, 2)
+        try kvmExpectEqual(tracker.sessionTotal.beat5to7Count, 2)
+        try kvmExpectEqual(tracker.sessionTotal.armedFrames, 1)
+        try kvmExpectEqual(tracker.sessionTotal.modReconcileFixes, 1)
+
+        let totalLine = tracker.formatSessionSummary(sessionId: 12, totalSec: 6.4)
+        try kvmExpect(totalLine.contains("Soft KVM 遥测汇总[#12 6.4s]"), "missing session summary prefix: \(totalLine)")
+        try kvmExpect(totalLine.contains("push=3,tmr=2,imm=0,beat5-7=2"), "session summary must retain totals: \(totalLine)")
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
