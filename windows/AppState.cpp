@@ -1105,8 +1105,21 @@ void AppState::ProbeDdcForEntry(std::shared_ptr<MonitorEntry> const& entry)
                 }
                 self->SendPeerTopologyIfConnected();
 
+                std::string probeLabel = entry->extPref.edidHardwareId;
+                if (probeLabel.empty())
+                {
+                    std::wstring const& fallbackWide = !entry->gdiDeviceName.empty()
+                        ? entry->gdiDeviceName
+                        : (!entry->physicalDisplayKey.empty() ? entry->physicalDisplayKey : entry->profile.name);
+                    probeLabel = Util::WideToUtf8(fallbackWide);
+                }
+                if (probeLabel.empty())
+                {
+                    probeLabel = entry->profile.id.empty() ? std::string("unknown") : entry->profile.id;
+                }
+
                 MiDisplay::AppLogger::Shared().Info(
-                    "DDC probe finished for " + entry->extPref.edidHardwareId
+                    "DDC probe finished for " + probeLabel
                         + ": backend=" + std::to_string(static_cast<int>(entry->backendKind))
                         + " ddc=" + (entry->ddcHardwareSupported ? "1" : "0")
                         + " vol=" + (entry->ddcVolume.supported ? "1" : "0")
@@ -1130,7 +1143,10 @@ void AppState::StartEntry(std::shared_ptr<MonitorEntry> const& entry)
     entry->pendingLocalSwitchExpiresAt = {};
     if (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty())
     {
-        SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(entry->pinnedDisplayKey);
+        if (SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(entry->pinnedDisplayKey))
+        {
+            m_lastSoftReconnectAtMs = MonotonicNowMs();
+        }
         ClearEntrySoftDisconnectPin(*entry);
         m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
     }
@@ -1218,7 +1234,10 @@ void AppState::StopEntry(std::shared_ptr<MonitorEntry> const& entry)
     entry->pendingLocalSwitchExpiresAt = {};
     if (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty())
     {
-        SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(entry->pinnedDisplayKey);
+        if (SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(entry->pinnedDisplayKey))
+        {
+            m_lastSoftReconnectAtMs = MonotonicNowMs();
+        }
         ClearEntrySoftDisconnectPin(*entry);
         m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
     }
@@ -3416,10 +3435,27 @@ bool AppState::ApplyDisplayMapping()
 
     // 2. 对账非智能外接显示器（Tier 2 DDC/CI 与 Tier 3 SoftwareGamma）：
     //    从系统物理屏幕拓扑自动合成独立控制条目，绝不写入 Smart Monitors 配置表，绝不污染 DisplayIdentityMapper。
+    //    在存在未匹配智能显示器或刚完成 CCD 软重连的宽限期内，抑制无 EDID 的 GDI 兜底键（\\.\DISPLAYx）合成。
+    bool hasUnmatchedConfiguredSmartMonitor = false;
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry->isSyntheticExternal && (!entry->hasPhysicalDisplay || entry->isAutoSoftDisconnected))
+        {
+            hasUnmatchedConfiguredSmartMonitor = true;
+            break;
+        }
+    }
+    uint64_t const nowMs = MonotonicNowMs();
+    bool const withinSoftReconnectGrace =
+        m_lastSoftReconnectAtMs > 0
+        && nowMs >= m_lastSoftReconnectAtMs
+        && (nowMs - m_lastSoftReconnectAtMs) < kSoftReconnectSyntheticGraceMs;
+
     std::unordered_set<std::wstring> activeNonSmartKeys;
     for (auto const& display : m_displays)
     {
-        if (display.IsExternalDisplay() && !display.IsConfigurableSmartMonitor())
+        if (!SystemDisplay::ShouldSuppressSyntheticExternalDisplay(
+                display, hasUnmatchedConfiguredSmartMonitor, withinSoftReconnectGrace))
         {
             activeNonSmartKeys.insert(display.stableKey);
         }
@@ -3448,7 +3484,11 @@ bool AppState::ApplyDisplayMapping()
     for (size_t i = 0; i < m_displays.size(); ++i)
     {
         auto const& display = m_displays[i];
-        if (!display.IsExternalDisplay() || display.IsConfigurableSmartMonitor()) continue;
+        if (SystemDisplay::ShouldSuppressSyntheticExternalDisplay(
+                display, hasUnmatchedConfiguredSmartMonitor, withinSoftReconnectGrace))
+        {
+            continue;
+        }
 
         std::shared_ptr<MonitorEntry> entry;
         for (auto const& existing : m_monitors)
@@ -4702,6 +4742,7 @@ void AppState::ReloadOffHostAutoDisconnectSetting()
         m_offHostCoordinator.Reset();
         if (anyRestored)
         {
+            m_lastSoftReconnectAtMs = MonotonicNowMs();
             MiDisplay::AppLogger::Shared().Info(
                 "Off-host auto-disconnect disabled; restored all soft-disconnected displays",
                 MiDisplay::LogCategory::Topology);
@@ -4806,6 +4847,7 @@ void AppState::ReconcileOffHostDisconnect()
             std::wstring const key = !entry->pinnedDisplayKey.empty() ? entry->pinnedDisplayKey : act.displayKey;
             if (SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(key))
             {
+                m_lastSoftReconnectAtMs = MonotonicNowMs();
                 auto restoredPort = entry->pinnedLocalPort;
                 ClearEntrySoftDisconnectPin(*entry);
                 m_offHostCoordinator.NotifyReconnectSucceeded(entry->profile.id);
@@ -5397,6 +5439,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
 {
     bool justConnected = (!m_wasPeerControlConnected && snap.controlConnected);
     bool justDisconnected = (m_wasPeerControlConnected && !snap.controlConnected);
+    std::string prevPeerHostName = m_peerState.peerHostName;
     m_wasPeerControlConnected = snap.controlConnected;
     m_peerState = snap;
 
@@ -5418,6 +5461,14 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     }
     else if (justDisconnected)
     {
+        std::string const& disconnectedPeer = !m_peerState.peerHostName.empty()
+            ? m_peerState.peerHostName
+            : prevPeerHostName;
+        MiDisplay::AppLogger::Shared().Info(
+            "PeerLink disconnected from "
+                + (disconnectedPeer.empty() ? std::string("peer") : disconnectedPeer)
+                + (m_peerState.lastError.empty() ? std::string() : (" (" + m_peerState.lastError + ")")),
+            MiDisplay::LogCategory::Topology);
         m_peerTopology.reset();
         m_peerLearnedInputByDisplayKey.clear();
     }

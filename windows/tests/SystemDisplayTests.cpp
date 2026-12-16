@@ -680,6 +680,75 @@ int main()
         Expect(!unbindOrd.state.changed, "普通外接屏解绑必须忽略");
     });
 
+    check("IsGdiFallbackDisplayKey & ShouldSuppressSyntheticExternalDisplay：瞬态 GDI 兜底外接屏抑制与真实通用屏放行", [] {
+        // 1. IsGdiFallbackDisplayKey
+        Expect(
+            SystemDisplay::IsGdiFallbackDisplayKey(L"\\\\.\\DISPLAY2", L"\\\\.\\DISPLAY2"),
+            "与 gdiDeviceName 相同的 \\\\.\\DISPLAY2 应判定为 GDI 兜底键");
+        Expect(
+            SystemDisplay::IsGdiFallbackDisplayKey(L"\\\\.\\display1", L""),
+            "大小写不敏感的 \\\\.\\display1 前缀应判定为 GDI 兜底键");
+        Expect(
+            SystemDisplay::IsGdiFallbackDisplayKey(L"\\\\.\\DISPLAY3", L"\\\\.\\display3"),
+            "大小写不敏感匹配 gdiDeviceName 应判定为 GDI 兜底键");
+        Expect(
+            !SystemDisplay::IsGdiFallbackDisplayKey(
+                L"\\\\?\\DISPLAY#DELA1B2#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+                L"\\\\.\\DISPLAY2"),
+            "带真实通用 EDID 的 PnP 路径绝不是 GDI 兜底键");
+        Expect(
+            !SystemDisplay::IsGdiFallbackDisplayKey(
+                L"\\\\?\\DISPLAY#XMI27B3#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+                L"\\\\.\\DISPLAY1"),
+            "带智能显示器 EDID 的 PnP 路径绝不是 GDI 兜底键");
+        Expect(
+            !SystemDisplay::IsGdiFallbackDisplayKey(L"", L""),
+            "空 stableKey 不应判定为 GDI 兜底键");
+
+        // 2. ShouldSuppressSyntheticExternalDisplay
+        auto transientGdiFallback = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\.\\DISPLAY2", L"\\\\.\\DISPLAY2", L"",
+            false, false, 3840, 2160, 60, 0, { 3840, 0, 7680, 2160 });
+        Expect(transientGdiFallback.IsExternalDisplay(), "瞬态 GDI 兜底屏应满足 IsExternalDisplay");
+        Expect(!transientGdiFallback.IsConfigurableSmartMonitor(), "瞬态 GDI 兜底屏无 EDID，不应识别为智能显示器");
+
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, true, false),
+            "存在未匹配智能显示器时，必须抑制瞬态 GDI 兜底外接屏合成");
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, false, true),
+            "处于 SoftReconnect 稳定宽限期时，必须抑制瞬态 GDI 兜底外接屏合成");
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, true, true),
+            "双重守卫激活时，必须抑制瞬态 GDI 兜底外接屏合成");
+        Expect(
+            !SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, false, false),
+            "无未匹配智能显示器且不在宽限期时，纯虚拟/GDI 兜底外接屏仍允许正常合成");
+
+        auto realGenericExternal = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#DELA1B2#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            L"\\\\.\\DISPLAY3", L"DELL U2723QE",
+            false, false, 3840, 2160, 60, 0, { 3840, 0, 7680, 2160 });
+        Expect(
+            !SystemDisplay::ShouldSuppressSyntheticExternalDisplay(realGenericExternal, true, true),
+            "带真实 EDID PnP 路径的通用外接屏永不抑制");
+
+        auto smartMonitor = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B3#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, true, 3840, 2160, 160, 0, { 0, 0, 3840, 2160 });
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(smartMonitor, false, false),
+            "白名单智能显示器不应进入通用外接屏合成");
+
+        auto builtinDisplay = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\.\\DISPLAY1", L"\\\\.\\DISPLAY1", L"\u5185\u7F6E\u663E\u793A\u5668",
+            true, true, 2560, 1600, 120, 0, { 0, 0, 2560, 1600 });
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(builtinDisplay, false, false),
+            "内置显示器不应进入通用外接屏合成");
+    });
+
     check("非 Windows 平台空桩可安全调用且零崩溃", [] {
 #ifndef _WIN32
         Expect(SystemDisplay::EnumerateActiveDisplays().empty(), "非 Win32 枚举应返回空列表");
