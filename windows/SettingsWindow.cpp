@@ -6274,7 +6274,7 @@ void SettingsWindow::RebuildSynergyPane()
             mediumTxt.Foreground(Ui::Brush(m_palette.Titanium));
             mediumTxt.VerticalAlignment(VerticalAlignment::Center);
             mediumTxt.MaxLines(1);
-            mediumTxt.MaxWidth(380.0);
+            mediumTxt.MaxWidth(440.0);
             mediumTxt.TextTrimming(TextTrimming::CharacterEllipsis);
             LiquidGlass::SetTabularDigits(mediumTxt);
             ToolTipService::SetToolTip(mediumTxt, box_value(hstring(mediumLine)));

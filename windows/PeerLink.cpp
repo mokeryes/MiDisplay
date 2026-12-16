@@ -1117,17 +1117,23 @@ namespace PeerLink
             };
 
             // 多网卡场景：为每个活跃物理接口创建绑定该接口源 IP 的临时 UDP socket 发送，
-            // 避免所有广播/探测都只走默认 Wi-Fi 出口。优先绑定 49527（让对端回包仍落到主 udpSock），
-            // 失败则退化为临时端口（仅广播发现，无需回包）。
-            auto sendFromIface = [&](std::string const& srcIp, std::string const& dstIp, std::vector<uint8_t> const& pkt) -> bool {
+            // 避免所有广播/探测都只走默认 Wi-Fi 出口。优先绑定 49527（让对端回包仍落到主 udpSock）；
+            // 当需要接收回包（discover / RTT ping）时严禁退化到立即关闭的临时端口 0，失败则返回 false 交由主 udpSock 兜底。
+            auto sendFromIface = [&](
+                std::string const& srcIp,
+                std::string const& dstIp,
+                std::vector<uint8_t> const& pkt,
+                bool requireDiscoveryPort = false) -> bool {
                 sockaddr_in dst{};
                 dst.sin_family = AF_INET;
                 dst.sin_port = ::htons(PeerProtocol::kUdpDiscoveryPort);
                 if (::inet_pton(AF_INET, dstIp.c_str(), &dst.sin_addr) != 1) return false;
 
                 uint16_t const ports[2] = { static_cast<uint16_t>(PeerProtocol::kUdpDiscoveryPort), static_cast<uint16_t>(0) };
-                for (uint16_t port : ports)
+                size_t const portAttempts = requireDiscoveryPort ? 1u : 2u;
+                for (size_t attempt = 0; attempt < portAttempts; ++attempt)
                 {
+                    uint16_t const port = ports[attempt];
                     SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                     if (s == INVALID_SOCKET) return false;
                     BOOL on = TRUE;
@@ -1159,6 +1165,7 @@ namespace PeerLink
                 return false;
             };
 
+            bool const needsReply = (kind == "discover");
             bool anyWired = false;
             bool anyLinkLocal = false;
             bool sentLinkLocalBcast = false;
@@ -1173,13 +1180,13 @@ namespace PeerLink
                 if (auto bcast = LanScanner::DirectedBroadcastIPv4(iface.ipv4, iface.netmask))
                 {
                     if (*bcast == "169.254.255.255") sentLinkLocalBcast = true;
-                    if (!sendFromIface(iface.ipv4, *bcast, bytes))
+                    if (!sendFromIface(iface.ipv4, *bcast, bytes, needsReply))
                     {
                         sendToIp(*bcast, bytes);
                     }
                 }
                 // 每个接口同时以自身源 IP 发送受限广播，保证各网卡均有出口
-                sendFromIface(iface.ipv4, "255.255.255.255", bytes);
+                sendFromIface(iface.ipv4, "255.255.255.255", bytes, needsReply);
             }
 
             baseBeacon.isLinkLocal = anyLinkLocal;
@@ -1208,7 +1215,7 @@ namespace PeerLink
                 auto pingBytes = PeerProtocol::EncodeUdpRttProbePacket(ping);
                 for (auto const& ip : probeTargets)
                 {
-                    // 目标与某接口同子网时，绑定该接口源 IP 发出，确保 RTT 反映该介质
+                    // 目标与某接口同子网时，绑定该接口源 IP + 49527 发出，确保 RTT 反映该介质且 pong 能回落主 udpSock
                     bool sent = false;
                     if (auto dstOpt = LanScanner::ParseIPv4(ip))
                     {
@@ -1218,7 +1225,7 @@ namespace PeerLink
                             auto maskOpt = LanScanner::ParseIPv4(iface.netmask);
                             if (srcOpt && maskOpt && ((*srcOpt & *maskOpt) == (*dstOpt & *maskOpt)))
                             {
-                                sent = sendFromIface(iface.ipv4, ip, pingBytes);
+                                sent = sendFromIface(iface.ipv4, ip, pingBytes, true);
                                 break;
                             }
                         }
