@@ -1682,4 +1682,591 @@ namespace PeerLayout
         }
         return seams;
     }
+
+    // =========================================================================
+    // 5. 全接缝与红光晕补集几何引擎（实屏校准方案 #1，与 macOS PeerLayoutEngine 1:1 对齐）
+    // =========================================================================
+
+    enum class WorkspaceSeamKind : int
+    {
+        IntraHost = 0,
+        CrossHost = 1,
+    };
+
+    enum class WorkspaceSeamAxis : int
+    {
+        Vertical = 0,
+        Horizontal = 1,
+    };
+
+    struct WorkspaceSeamDescriptor
+    {
+        std::string seamId;
+        WorkspaceSeamKind kind{ WorkspaceSeamKind::CrossHost };
+        WorkspaceSeamAxis axis{ WorkspaceSeamAxis::Vertical };
+        std::string anchorHostId;
+        std::string anchorDisplayKey;
+        std::string targetHostId;
+        std::string targetDisplayKey;
+        AdjacencyEdge anchorEdge{ AdjacencyEdge::Right };
+        AdjacencyEdge targetEdge{ AdjacencyEdge::Left };
+        double anchorStartLogical{ 0.0 };
+        double anchorEndLogical{ 0.0 };
+        double targetStartLogical{ 0.0 };
+        double targetEndLogical{ 0.0 };
+        double overlapStartMm{ 0.0 };
+        double overlapEndMm{ 0.0 };
+        double offsetMm{ 0.0 };
+
+        double OverlapLengthMm() const noexcept
+        {
+            return std::max(0.0, overlapEndMm - overlapStartMm);
+        }
+
+        bool operator==(WorkspaceSeamDescriptor const&) const = default;
+    };
+
+    struct DisplayEdgeSegment
+    {
+        double startLogical{ 0.0 };
+        double endLogical{ 0.0 };
+        bool isBlueSeam{ false };
+        std::optional<std::string> seamId;
+
+        bool operator==(DisplayEdgeSegment const&) const = default;
+    };
+
+    struct DisplayBorderLayout
+    {
+        std::string hostId;
+        std::string displayKey;
+        std::vector<DisplayEdgeSegment> left;
+        std::vector<DisplayEdgeSegment> right;
+        std::vector<DisplayEdgeSegment> top;
+        std::vector<DisplayEdgeSegment> bottom;
+
+        std::vector<DisplayEdgeSegment> const& SegmentsFor(AdjacencyEdge edge) const noexcept
+        {
+            switch (edge)
+            {
+            case AdjacencyEdge::Left: return left;
+            case AdjacencyEdge::Right: return right;
+            case AdjacencyEdge::Top: return top;
+            case AdjacencyEdge::Bottom: return bottom;
+            }
+            return right;
+        }
+
+        bool operator==(DisplayBorderLayout const&) const = default;
+    };
+
+    struct WorkspaceSeamResolution
+    {
+        std::vector<WorkspaceSeamDescriptor> seams;
+        std::vector<DisplayBorderLayout> borders;
+
+        DisplayBorderLayout const* FindBorder(std::string_view hostId, std::string_view displayKey) const noexcept
+        {
+            for (auto const& b : borders)
+            {
+                if (b.hostId == hostId && b.displayKey == displayKey)
+                {
+                    return &b;
+                }
+            }
+            return nullptr;
+        }
+
+        bool operator==(WorkspaceSeamResolution const&) const = default;
+    };
+
+    struct Point2D
+    {
+        double x{ 0.0 };
+        double y{ 0.0 };
+
+        bool operator==(Point2D const&) const = default;
+    };
+
+    // 将 moving 集合中与 fixed 重叠 > 1mm 的屏幕沿最小距离方向推离（与 macOS pushOverlappingDisplaysOutward 1:1 对齐）
+    inline std::vector<PeerProtocol::UnifiedDisplayPlacement> PushOverlappingDisplaysOutward(
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> const& moving,
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> const& fixed)
+    {
+        if (fixed.empty()) return moving;
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> placed = fixed;
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> out;
+        out.reserve(moving.size());
+
+        for (auto const& item : moving)
+        {
+            auto current = item;
+            size_t const maxIters = placed.size() * 3 + 4;
+            for (size_t iter = 0; iter < maxIters; ++iter)
+            {
+                PeerProtocol::UnifiedDisplayPlacement const* blocker = nullptr;
+                for (auto const& b : placed)
+                {
+                    if (UnifiedDetail::RectsOverlapByMoreThan(current, b, 1.0))
+                    {
+                        blocker = &b;
+                        break;
+                    }
+                }
+                if (!blocker) break;
+
+                double candRightX = blocker->RightMm();
+                double candLeftX = blocker->xMm - current.widthMm;
+                double candBottomY = blocker->BottomMm();
+                double candTopY = blocker->yMm - current.heightMm;
+
+                double distRight = std::fabs(candRightX - current.xMm);
+                double distLeft = std::fabs(candLeftX - current.xMm);
+                double distBottom = std::fabs(candBottomY - current.yMm);
+                double distTop = std::fabs(candTopY - current.yMm);
+
+                double bestDist = distRight;
+                int bestDir = 0;
+                if (distLeft < bestDist) { bestDist = distLeft; bestDir = 1; }
+                if (distBottom < bestDist) { bestDist = distBottom; bestDir = 2; }
+                if (distTop < bestDist) { bestDist = distTop; bestDir = 3; }
+
+                if (bestDir == 0) current.xMm = UnifiedDetail::Round1(candRightX);
+                else if (bestDir == 1) current.xMm = UnifiedDetail::Round1(candLeftX);
+                else if (bestDir == 2) current.yMm = UnifiedDetail::Round1(candBottomY);
+                else current.yMm = UnifiedDetail::Round1(candTopY);
+            }
+            out.push_back(current);
+            placed.push_back(std::move(current));
+        }
+        return out;
+    }
+
+    // 同时解析同机相邻屏接缝 (IntraHost) + 跨机相邻屏接缝 (CrossHost)（gap <= 15mm, overlap >= 20mm），
+    // 并为每块活跃屏的 4 条边输出 [0, spanLogical] 无重叠无死区红/蓝补集切片。
+    inline WorkspaceSeamResolution ResolveAllWorkspaceSeams(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        std::optional<PeerProtocol::PeerHostTopology> const& localTopology,
+        std::optional<PeerProtocol::PeerHostTopology> const& peerTopology)
+    {
+        struct ResolvedDisplayNode
+        {
+            PeerProtocol::UnifiedDisplayPlacement placement;
+            double logicalW{ 1.0 };
+            double logicalH{ 1.0 };
+        };
+
+        std::unordered_map<std::string, std::unordered_map<std::string, PeerProtocol::PeerDisplayDescriptor const*>> topoByHost;
+        auto registerTopo = [&](std::optional<PeerProtocol::PeerHostTopology> const& topoOpt) {
+            if (!topoOpt.has_value()) return;
+            auto& hostMap = topoByHost[topoOpt->hostId];
+            for (auto const& d : topoOpt->displays)
+            {
+                hostMap[d.displayKey] = &d;
+            }
+        };
+        registerTopo(localTopology);
+        registerTopo(peerTopology);
+
+        std::unordered_map<std::string, bool> seenIds;
+        std::vector<ResolvedDisplayNode> nodes;
+        nodes.reserve(layout.displays.size());
+
+        for (auto const& p : layout.displays)
+        {
+            if (p.hostId.empty() || p.displayKey.empty()) continue;
+            std::string uid = p.hostId + "#" + p.displayKey;
+            if (!seenIds.emplace(uid, true).second) continue;
+
+            auto hostIt = topoByHost.find(p.hostId);
+            if (hostIt != topoByHost.end())
+            {
+                auto dispIt = hostIt->second.find(p.displayKey);
+                if (dispIt == hostIt->second.end() || !dispIt->second->isActive)
+                {
+                    continue;
+                }
+                auto const& desc = *dispIt->second;
+                double lw = desc.boundsW > 0.0 ? desc.boundsW : std::max(p.logicalW, 1.0);
+                double lh = desc.boundsH > 0.0 ? desc.boundsH : std::max(p.logicalH, 1.0);
+                nodes.push_back(ResolvedDisplayNode{ p, lw, lh });
+            }
+            else
+            {
+                nodes.push_back(ResolvedDisplayNode{ p, std::max(p.logicalW, 1.0), std::max(p.logicalH, 1.0) });
+            }
+        }
+
+        auto isCanonicalFirst = [](
+            PeerProtocol::UnifiedDisplayPlacement const& a,
+            PeerProtocol::UnifiedDisplayPlacement const& b) noexcept -> bool {
+            if (a.hostId != b.hostId) return a.hostId < b.hostId;
+            if (a.isPrimary != b.isPrimary) return a.isPrimary;
+            return a.displayKey < b.displayKey;
+        };
+
+        WorkspaceSeamResolution result{};
+        if (nodes.size() >= 2)
+        {
+            for (size_t i = 0; i + 1 < nodes.size(); ++i)
+            {
+                for (size_t j = i + 1; j < nodes.size(); ++j)
+                {
+                    bool firstIsI = isCanonicalFirst(nodes[i].placement, nodes[j].placement);
+                    auto const& anchorNode = firstIsI ? nodes[i] : nodes[j];
+                    auto const& targetNode = firstIsI ? nodes[j] : nodes[i];
+                    auto const& a = anchorNode.placement;
+                    auto const& b = targetNode.placement;
+
+                    double vOverlapStart = std::max(a.yMm, b.yMm);
+                    double vOverlapEnd = std::min(a.BottomMm(), b.BottomMm());
+                    double vOverlap = vOverlapEnd - vOverlapStart;
+
+                    double hOverlapStart = std::max(a.xMm, b.xMm);
+                    double hOverlapEnd = std::min(a.RightMm(), b.RightMm());
+                    double hOverlap = hOverlapEnd - hOverlapStart;
+
+                    struct EdgeCandidate
+                    {
+                        WorkspaceSeamAxis axis{ WorkspaceSeamAxis::Vertical };
+                        AdjacencyEdge anchorEdge{ AdjacencyEdge::Right };
+                        AdjacencyEdge targetEdge{ AdjacencyEdge::Left };
+                        double gapMm{ 0.0 };
+                        double overlapStartMm{ 0.0 };
+                        double overlapEndMm{ 0.0 };
+                        double offsetMm{ 0.0 };
+                    };
+
+                    std::vector<EdgeCandidate> candidates;
+                    if (vOverlap >= kSeamMinOverlapMm)
+                    {
+                        double gapRight = std::fabs(b.xMm - a.RightMm());
+                        if (gapRight <= kSeamTouchGapMaxMm)
+                        {
+                            candidates.push_back(EdgeCandidate{
+                                WorkspaceSeamAxis::Vertical, AdjacencyEdge::Right, AdjacencyEdge::Left,
+                                gapRight, vOverlapStart, vOverlapEnd, b.yMm - a.yMm
+                            });
+                        }
+                        double gapLeft = std::fabs(a.xMm - b.RightMm());
+                        if (gapLeft <= kSeamTouchGapMaxMm)
+                        {
+                            candidates.push_back(EdgeCandidate{
+                                WorkspaceSeamAxis::Vertical, AdjacencyEdge::Left, AdjacencyEdge::Right,
+                                gapLeft, vOverlapStart, vOverlapEnd, b.yMm - a.yMm
+                            });
+                        }
+                    }
+                    if (hOverlap >= kSeamMinOverlapMm)
+                    {
+                        double gapBottom = std::fabs(b.yMm - a.BottomMm());
+                        if (gapBottom <= kSeamTouchGapMaxMm)
+                        {
+                            candidates.push_back(EdgeCandidate{
+                                WorkspaceSeamAxis::Horizontal, AdjacencyEdge::Bottom, AdjacencyEdge::Top,
+                                gapBottom, hOverlapStart, hOverlapEnd, b.xMm - a.xMm
+                            });
+                        }
+                        double gapTop = std::fabs(a.yMm - b.BottomMm());
+                        if (gapTop <= kSeamTouchGapMaxMm)
+                        {
+                            candidates.push_back(EdgeCandidate{
+                                WorkspaceSeamAxis::Horizontal, AdjacencyEdge::Top, AdjacencyEdge::Bottom,
+                                gapTop, hOverlapStart, hOverlapEnd, b.xMm - a.xMm
+                            });
+                        }
+                    }
+
+                    if (candidates.empty()) continue;
+
+                    auto bestIt = std::min_element(candidates.begin(), candidates.end(), [](EdgeCandidate const& lhs, EdgeCandidate const& rhs) {
+                        if (std::fabs(lhs.gapMm - rhs.gapMm) > 1e-6)
+                        {
+                            return lhs.gapMm < rhs.gapMm;
+                        }
+                        return (lhs.overlapEndMm - lhs.overlapStartMm) > (rhs.overlapEndMm - rhs.overlapStartMm);
+                    });
+                    auto const& best = *bestIt;
+
+                    bool isVertical = (best.axis == WorkspaceSeamAxis::Vertical);
+                    double anchorOriginMm = isVertical ? a.yMm : a.xMm;
+                    double anchorExtentMm = std::max(isVertical ? a.heightMm : a.widthMm, 1.0);
+                    double anchorSpanLogical = isVertical ? anchorNode.logicalH : anchorNode.logicalW;
+
+                    double targetOriginMm = isVertical ? b.yMm : b.xMm;
+                    double targetExtentMm = std::max(isVertical ? b.heightMm : b.widthMm, 1.0);
+                    double targetSpanLogical = isVertical ? targetNode.logicalH : targetNode.logicalW;
+
+                    double aStartRatio = std::clamp((best.overlapStartMm - anchorOriginMm) / anchorExtentMm, 0.0, 1.0);
+                    double aEndRatio = std::clamp((best.overlapEndMm - anchorOriginMm) / anchorExtentMm, 0.0, 1.0);
+                    double tStartRatio = std::clamp((best.overlapStartMm - targetOriginMm) / targetExtentMm, 0.0, 1.0);
+                    double tEndRatio = std::clamp((best.overlapEndMm - targetOriginMm) / targetExtentMm, 0.0, 1.0);
+
+                    WorkspaceSeamDescriptor desc{};
+                    desc.seamId = a.hostId + "#" + a.displayKey + ":" + EdgeToString(best.anchorEdge)
+                        + "->" + b.hostId + "#" + b.displayKey + ":" + EdgeToString(best.targetEdge);
+                    desc.kind = (a.hostId == b.hostId) ? WorkspaceSeamKind::IntraHost : WorkspaceSeamKind::CrossHost;
+                    desc.axis = best.axis;
+                    desc.anchorHostId = a.hostId;
+                    desc.anchorDisplayKey = a.displayKey;
+                    desc.targetHostId = b.hostId;
+                    desc.targetDisplayKey = b.displayKey;
+                    desc.anchorEdge = best.anchorEdge;
+                    desc.targetEdge = best.targetEdge;
+                    desc.anchorStartLogical = aStartRatio * anchorSpanLogical;
+                    desc.anchorEndLogical = aEndRatio * anchorSpanLogical;
+                    desc.targetStartLogical = tStartRatio * targetSpanLogical;
+                    desc.targetEndLogical = tEndRatio * targetSpanLogical;
+                    desc.overlapStartMm = best.overlapStartMm;
+                    desc.overlapEndMm = best.overlapEndMm;
+                    desc.offsetMm = best.offsetMm;
+                    result.seams.push_back(std::move(desc));
+                }
+            }
+        }
+
+        std::sort(result.seams.begin(), result.seams.end(), [](WorkspaceSeamDescriptor const& lhs, WorkspaceSeamDescriptor const& rhs) {
+            return lhs.seamId < rhs.seamId;
+        });
+
+        auto buildEdgeSegments = [&](
+            std::string const& hostId,
+            std::string const& displayKey,
+            AdjacencyEdge edge,
+            double spanLogical) -> std::vector<DisplayEdgeSegment> {
+            double safeSpan = std::max(spanLogical, 0.0);
+            if (safeSpan <= 0.0) return {};
+
+            struct BlueInterval
+            {
+                double start{ 0.0 };
+                double end{ 0.0 };
+                std::string seamId;
+            };
+            std::vector<BlueInterval> blues;
+            for (auto const& seam : result.seams)
+            {
+                if (seam.anchorHostId == hostId && seam.anchorDisplayKey == displayKey && seam.anchorEdge == edge)
+                {
+                    double s = std::clamp(seam.anchorStartLogical, 0.0, safeSpan);
+                    double e = std::clamp(seam.anchorEndLogical, 0.0, safeSpan);
+                    if (e - s > 1e-6) blues.push_back(BlueInterval{ s, e, seam.seamId });
+                }
+                if (seam.targetHostId == hostId && seam.targetDisplayKey == displayKey && seam.targetEdge == edge)
+                {
+                    double s = std::clamp(seam.targetStartLogical, 0.0, safeSpan);
+                    double e = std::clamp(seam.targetEndLogical, 0.0, safeSpan);
+                    if (e - s > 1e-6) blues.push_back(BlueInterval{ s, e, seam.seamId });
+                }
+            }
+
+            std::sort(blues.begin(), blues.end(), [](BlueInterval const& lhs, BlueInterval const& rhs) {
+                if (std::fabs(lhs.start - rhs.start) > 1e-6) return lhs.start < rhs.start;
+                if (std::fabs(lhs.end - rhs.end) > 1e-6) return lhs.end < rhs.end;
+                return lhs.seamId < rhs.seamId;
+            });
+
+            std::vector<DisplayEdgeSegment> segments;
+            double cursor = 0.0;
+            for (auto const& b : blues)
+            {
+                double s = std::max(b.start, cursor);
+                if (b.end <= s + 1e-6) continue;
+                if (s > cursor + 1e-6)
+                {
+                    segments.push_back(DisplayEdgeSegment{ cursor, s, false, std::nullopt });
+                }
+                segments.push_back(DisplayEdgeSegment{ s, b.end, true, b.seamId });
+                cursor = b.end;
+            }
+            if (safeSpan - cursor > 1e-6 || segments.empty())
+            {
+                segments.push_back(DisplayEdgeSegment{ cursor, safeSpan, false, std::nullopt });
+            }
+
+            for (size_t idx = 0; idx < segments.size(); ++idx)
+            {
+                segments[idx].startLogical = (idx == 0) ? 0.0 : segments[idx - 1].endLogical;
+                if (idx + 1 == segments.size())
+                {
+                    segments[idx].endLogical = safeSpan;
+                }
+            }
+            return segments;
+        };
+
+        result.borders.reserve(nodes.size());
+        for (auto const& node : nodes)
+        {
+            DisplayBorderLayout border{};
+            border.hostId = node.placement.hostId;
+            border.displayKey = node.placement.displayKey;
+            border.left = buildEdgeSegments(border.hostId, border.displayKey, AdjacencyEdge::Left, node.logicalH);
+            border.right = buildEdgeSegments(border.hostId, border.displayKey, AdjacencyEdge::Right, node.logicalH);
+            border.top = buildEdgeSegments(border.hostId, border.displayKey, AdjacencyEdge::Top, node.logicalW);
+            border.bottom = buildEdgeSegments(border.hostId, border.displayKey, AdjacencyEdge::Bottom, node.logicalW);
+            result.borders.push_back(std::move(border));
+        }
+
+        return result;
+    }
+
+    // 沿接缝切向（竖缝改 yMm、横缝改 xMm）平移目标屏，固定靠近主屏/发起端 (anchorHostId) 一侧的屏，并推离重叠屏
+    inline PeerProtocol::UnifiedWorkspaceLayout ApplySeamTangentDelta(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        std::string_view seamId,
+        double deltaMm,
+        std::string_view anchorHostId)
+    {
+        if (!std::isfinite(deltaMm) || std::fabs(deltaMm) <= 1e-9) return layout;
+        auto resolution = ResolveAllWorkspaceSeams(layout, std::nullopt, std::nullopt);
+        WorkspaceSeamDescriptor const* matchedSeam = nullptr;
+        for (auto const& s : resolution.seams)
+        {
+            if (s.seamId == seamId)
+            {
+                matchedSeam = &s;
+                break;
+            }
+        }
+        if (!matchedSeam) return layout;
+
+        std::optional<size_t> anchorIdx;
+        std::optional<size_t> targetIdx;
+        for (size_t i = 0; i < layout.displays.size(); ++i)
+        {
+            auto const& d = layout.displays[i];
+            if (!anchorIdx && d.hostId == matchedSeam->anchorHostId && d.displayKey == matchedSeam->anchorDisplayKey)
+            {
+                anchorIdx = i;
+            }
+            if (!targetIdx && d.hostId == matchedSeam->targetHostId && d.displayKey == matchedSeam->targetDisplayKey)
+            {
+                targetIdx = i;
+            }
+        }
+        if (!anchorIdx || !targetIdx) return layout;
+
+        auto const& dispA = layout.displays[*anchorIdx];
+        auto const& dispB = layout.displays[*targetIdx];
+
+        bool fixedIsA = true;
+        if (dispA.hostId != dispB.hostId)
+        {
+            if (!anchorHostId.empty())
+            {
+                if (dispA.hostId == anchorHostId) fixedIsA = true;
+                else if (dispB.hostId == anchorHostId) fixedIsA = false;
+                else if (dispA.isPrimary != dispB.isPrimary) fixedIsA = dispA.isPrimary;
+            }
+            else if (dispA.isPrimary != dispB.isPrimary)
+            {
+                fixedIsA = dispA.isPrimary;
+            }
+        }
+        else
+        {
+            if (dispA.isPrimary != dispB.isPrimary)
+            {
+                fixedIsA = dispA.isPrimary;
+            }
+            else
+            {
+                for (auto const& d : layout.displays)
+                {
+                    if (d.hostId == dispA.hostId && d.isPrimary)
+                    {
+                        double distA = std::hypot(dispA.MidXMm() - d.MidXMm(), dispA.MidYMm() - d.MidYMm());
+                        double distB = std::hypot(dispB.MidXMm() - d.MidXMm(), dispB.MidYMm() - d.MidYMm());
+                        if (std::fabs(distA - distB) > 1e-6)
+                        {
+                            fixedIsA = (distA < distB);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        size_t const fixedIdx = fixedIsA ? *anchorIdx : *targetIdx;
+        size_t const movingIdx = fixedIsA ? *targetIdx : *anchorIdx;
+
+        auto fixedDisp = layout.displays[fixedIdx];
+        auto movedDisp = layout.displays[movingIdx];
+
+        if (matchedSeam->axis == WorkspaceSeamAxis::Vertical)
+        {
+            double nextY = movedDisp.yMm + deltaMm;
+            double minY = fixedDisp.yMm - movedDisp.heightMm + kSeamMinOverlapMm;
+            double maxY = fixedDisp.BottomMm() - kSeamMinOverlapMm;
+            if (minY <= maxY) nextY = std::clamp(nextY, minY, maxY);
+            movedDisp.yMm = UnifiedDetail::Round1(nextY);
+        }
+        else
+        {
+            double nextX = movedDisp.xMm + deltaMm;
+            double minX = fixedDisp.xMm - movedDisp.widthMm + kSeamMinOverlapMm;
+            double maxX = fixedDisp.RightMm() - kSeamMinOverlapMm;
+            if (minX <= maxX) nextX = std::clamp(nextX, minX, maxX);
+            movedDisp.xMm = UnifiedDetail::Round1(nextX);
+        }
+
+        std::vector<size_t> otherIndices;
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> others;
+        for (size_t i = 0; i < layout.displays.size(); ++i)
+        {
+            if (i == fixedIdx || i == movingIdx) continue;
+            otherIndices.push_back(i);
+            others.push_back(layout.displays[i]);
+        }
+
+        auto pushedOthers = PushOverlappingDisplaysOutward(others, { fixedDisp, movedDisp });
+
+        auto nextLayout = layout;
+        nextLayout.displays[fixedIdx] = fixedDisp;
+        nextLayout.displays[movingIdx] = movedDisp;
+        for (size_t k = 0; k < otherIndices.size(); ++k)
+        {
+            nextLayout.displays[otherIndices[k]] = pushedOthers[k];
+        }
+        return nextLayout;
+    }
+
+    // 逻辑坐标（OS 全局点/像素）-> 全局物理毫米坐标投影（与 MapAnchorToPeer 严格零误差同构）
+    inline Point2D LogicalPointToPhysicalMm(
+        PeerProtocol::PeerDisplayDescriptor const& display,
+        PeerProtocol::UnifiedDisplayPlacement const& placement,
+        Point2D point) noexcept
+    {
+        double boundsW = std::max(display.boundsW, 1.0);
+        double boundsH = std::max(display.boundsH, 1.0);
+        double widthMm = placement.widthMm > 0.0 ? placement.widthMm : SafeMmExtent(display.orientedWidthMm, boundsW);
+        double heightMm = placement.heightMm > 0.0 ? placement.heightMm : SafeMmExtent(display.orientedHeightMm, boundsH);
+
+        double tx = std::clamp((point.x - display.boundsX) / boundsW, 0.0, 1.0);
+        double ty = std::clamp((point.y - display.boundsY) / boundsH, 0.0, 1.0);
+        return Point2D{
+            placement.xMm + tx * widthMm,
+            placement.yMm + ty * heightMm,
+        };
+    }
+
+    // 全局物理毫米坐标 -> 逻辑坐标（OS 全局点/像素）逆投影（与 MapAnchorToPeer 严格零误差同构）
+    inline Point2D PhysicalMmToLogicalPoint(
+        PeerProtocol::PeerDisplayDescriptor const& display,
+        PeerProtocol::UnifiedDisplayPlacement const& placement,
+        Point2D pointMm) noexcept
+    {
+        double boundsW = std::max(display.boundsW, 1.0);
+        double boundsH = std::max(display.boundsH, 1.0);
+        double widthMm = placement.widthMm > 0.0 ? placement.widthMm : SafeMmExtent(display.orientedWidthMm, boundsW);
+        double heightMm = placement.heightMm > 0.0 ? placement.heightMm : SafeMmExtent(display.orientedHeightMm, boundsH);
+
+        double ux = std::clamp((pointMm.x - placement.xMm) / widthMm, 0.0, 1.0);
+        double uy = std::clamp((pointMm.y - placement.yMm) / heightMm, 0.0, 1.0);
+        return Point2D{
+            ClampLogicalCoord(display.boundsX + ux * boundsW, display.boundsX, boundsW),
+            ClampLogicalCoord(display.boundsY + uy * boundsH, display.boundsY, boundsH),
+        };
+    }
 } // namespace PeerLayout

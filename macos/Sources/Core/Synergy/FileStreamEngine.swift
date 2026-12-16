@@ -18,6 +18,15 @@ final class FileStreamEngine {
 
     /// 源端已授权能力令牌 -> 顶层授权路径（支持同一次复制多次粘贴到不同目录，直至被新复制覆盖）
     private var authorizedTokens: [String: [AuthorizedFileRoot]] = [:]
+
+    /// 跨设备拖拽专用短期一次性能力令牌槽（与常规剪贴板 `authorizedTokens` 彻底隔离，绝不互相覆盖）
+    private struct DragAuthorizedSlot {
+        let roots: [AuthorizedFileRoot]
+        let expiresAt: TimeInterval
+        var isConsumed: Bool
+    }
+
+    private var dragAuthorizedTokens: [String: DragAuthorizedSlot] = [:]
     private var nextStreamId: UInt16 = 100
 
     private var activeSend: ActiveSendState?
@@ -162,6 +171,31 @@ final class FileStreamEngine {
     func revokeAllTokens() {
         stateLock.lock()
         authorizedTokens.removeAll()
+        stateLock.unlock()
+    }
+
+    func authorizeDragToken(
+        _ token: String,
+        roots: [AuthorizedFileRoot],
+        expiresInSeconds: TimeInterval = 30
+    ) {
+        guard !token.isEmpty, !roots.isEmpty else { return }
+        let now = clockProvider()
+        let ttl = max(expiresInSeconds, 0)
+        stateLock.lock()
+        dragAuthorizedTokens = dragAuthorizedTokens.filter { !$0.value.isConsumed && $0.value.expiresAt >= now }
+        dragAuthorizedTokens[token] = DragAuthorizedSlot(
+            roots: roots,
+            expiresAt: now + ttl,
+            isConsumed: false
+        )
+        stateLock.unlock()
+    }
+
+    func revokeDragToken(_ token: String) {
+        guard !token.isEmpty else { return }
+        stateLock.lock()
+        dragAuthorizedTokens.removeValue(forKey: token)
         stateLock.unlock()
     }
 
@@ -346,11 +380,20 @@ final class FileStreamEngine {
     // MARK: - 源端流式发送实现（0ms Manifest + 并发目录统计 + 256KB 分块 + SHA-256）
 
     private func handleIncomingPullRequest(_ req: FilePullRequestPayload) {
+        let pullNow = clockProvider()
         stateLock.lock()
-        let roots = authorizedTokens[req.token]
+        dragAuthorizedTokens = dragAuthorizedTokens.filter { !$0.value.isConsumed && $0.value.expiresAt >= pullNow }
+        var resolvedRoots = authorizedTokens[req.token]
+        if resolvedRoots == nil, var dragSlot = dragAuthorizedTokens[req.token] {
+            if !dragSlot.isConsumed && pullNow <= dragSlot.expiresAt {
+                dragSlot.isConsumed = true
+                dragAuthorizedTokens[req.token] = dragSlot
+                resolvedRoots = dragSlot.roots
+            }
+        }
         stateLock.unlock()
 
-        guard let roots, !roots.isEmpty else {
+        guard let roots = resolvedRoots, !roots.isEmpty else {
             _ = transport.sendBulkJSON(
                 msgType: .fileStreamManifest,
                 streamId: req.streamId,

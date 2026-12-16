@@ -649,6 +649,31 @@ namespace SystemDisplay
             return parsed;
         }
 
+        void QueryMonitorEffectiveDpi(HMONITOR hMonitor, UINT& outDpiX, UINT& outDpiY) noexcept
+        {
+            outDpiX = 96;
+            outDpiY = 96;
+            if (!hMonitor) return;
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            static GetDpiForMonitorFn const s_fn = []() -> GetDpiForMonitorFn {
+                HMODULE shcore = ::GetModuleHandleW(L"Shcore.dll");
+                if (!shcore)
+                {
+                    shcore = ::LoadLibraryW(L"Shcore.dll");
+                }
+                if (!shcore) return nullptr;
+                return reinterpret_cast<GetDpiForMonitorFn>(::GetProcAddress(shcore, "GetDpiForMonitor"));
+            }();
+            if (!s_fn) return;
+            UINT dx = 96;
+            UINT dy = 96;
+            if (SUCCEEDED(s_fn(hMonitor, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx > 0 && dy > 0)
+            {
+                outDpiX = dx;
+                outDpiY = dy;
+            }
+        }
+
         BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM lParam)
         {
             auto* ctx = reinterpret_cast<EnumContext*>(lParam);
@@ -745,10 +770,13 @@ namespace SystemDisplay
             }
             if (!(rawW > 0.0 && rawH > 0.0))
             {
-                int bw = info.bounds.Width() > 0 ? info.bounds.Width() : 1920;
-                int bh = info.bounds.Height() > 0 ? info.bounds.Height() : 1080;
-                rawW = static_cast<double>(bw) / 96.0 * 25.4;
-                rawH = static_cast<double>(bh) / 96.0 * 25.4;
+                UINT dpiX = 96;
+                UINT dpiY = 96;
+                QueryMonitorEffectiveDpi(hMonitor, dpiX, dpiY);
+                auto [fbW, fbH] = ComputeFallbackSizeMmFromDpi(
+                    info.bounds.Width(), info.bounds.Height(), dpiX, dpiY);
+                rawW = fbW;
+                rawH = fbH;
             }
             info.widthMm = rawW;
             info.heightMm = rawH;
@@ -1518,6 +1546,102 @@ namespace SystemDisplay
         LONG commit = ::ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
         return commit == DISP_CHANGE_SUCCESSFUL;
     }
+
+    bool ApplyDisplayOriginsCcd(std::vector<DisplayOriginUpdate> const& updates, bool saveToDatabase)
+    {
+        if (updates.size() <= 1)
+        {
+            return true;
+        }
+
+        std::unordered_map<std::wstring, DisplayOriginUpdate const*> updateByDevice;
+        updateByDevice.reserve(updates.size());
+        for (auto const& u : updates)
+        {
+            std::wstring normDev = NormalizeDevicePathKey(u.gdiDeviceName);
+            if (!normDev.empty())
+            {
+                updateByDevice[std::move(normDev)] = &u;
+            }
+        }
+        if (updateByDevice.empty())
+        {
+            return false;
+        }
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        if (!QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, paths, modes) || paths.empty() || modes.empty())
+        {
+            return ApplyDisplayOrigins(updates);
+        }
+
+        size_t matchedSources = 0;
+        std::unordered_set<UINT32> updatedSourceModeIndices;
+        for (auto const& path : paths)
+        {
+            if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+            sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            sourceName.header.size = sizeof(sourceName);
+            sourceName.header.adapterId = path.sourceInfo.adapterId;
+            sourceName.header.id = path.sourceInfo.id;
+            if (::DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS
+                || sourceName.viewGdiDeviceName[0] == L'\0')
+            {
+                continue;
+            }
+
+            std::wstring normDev = NormalizeDevicePathKey(sourceName.viewGdiDeviceName);
+            auto it = updateByDevice.find(normDev);
+            if (it == updateByDevice.end())
+            {
+                continue;
+            }
+
+            auto srcIdx = GetPathSourceModeIdx(path, modes.size());
+            if (!srcIdx.has_value())
+            {
+                continue;
+            }
+            auto& mode = modes[*srcIdx];
+            if (mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            {
+                continue;
+            }
+
+            mode.sourceMode.position.x = static_cast<LONG>(it->second->osX);
+            mode.sourceMode.position.y = static_cast<LONG>(it->second->osY);
+            if (updatedSourceModeIndices.insert(*srcIdx).second)
+            {
+                ++matchedSources;
+            }
+        }
+
+        if (matchedSources == 0)
+        {
+            return ApplyDisplayOrigins(updates);
+        }
+
+        EnsurePrimaryZeroOrigin(paths, modes);
+
+        UINT32 const flags = SDC_APPLY
+            | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+            | SDC_ALLOW_CHANGES
+            | (saveToDatabase ? SDC_SAVE_TO_DATABASE : 0u);
+        LONG const status = ::SetDisplayConfig(
+            static_cast<UINT32>(paths.size()),
+            paths.data(),
+            static_cast<UINT32>(modes.size()),
+            modes.data(),
+            flags);
+        if (status == ERROR_SUCCESS)
+        {
+            return true;
+        }
+        return ApplyDisplayOrigins(updates);
+    }
 } // namespace SystemDisplay
 
 #else
@@ -1540,6 +1664,11 @@ namespace SystemDisplay
     }
 
     bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& /*updates*/)
+    {
+        return false;
+    }
+
+    bool ApplyDisplayOriginsCcd(std::vector<DisplayOriginUpdate> const& /*updates*/, bool /*saveToDatabase*/)
     {
         return false;
     }

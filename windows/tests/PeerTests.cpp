@@ -1047,6 +1047,307 @@ namespace
         best = cold.SelectBest(120, &switched);
         EXPECT_TRUE(best.has_value() && best->ip == "10.10.10.1");
     }
+
+    // 14. 0x14 CalibrationStateSync JSON & 0x15 CalibrationCursorSync 16B Big-Endian Exact Vector
+    void TestCalibrationWireCodecsAndExactHexVectors()
+    {
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::CalibrationStateSync), 0x14u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::CalibrationCursorSync), 0x15u);
+
+        // 0x14 JSON round-trip (all 4 reasons + calibrationId > INT32_MAX)
+        for (std::string const& reason : { std::string("user_start"), std::string("user_commit"), std::string("user_cancel"), std::string("abort_safety") })
+        {
+            PeerProtocol::CalibrationStateSyncPayload state{};
+            state.v = 2;
+            state.calibrationId = 0x80000042u;
+            state.active = (reason == "user_start");
+            state.initiatorHostId = "mac-host-01";
+            state.activeDriverHostId = "win-host-02";
+            state.tsMs = 1770000123456LL;
+            state.reason = reason;
+
+            std::string json = PeerProtocol::SerializeCalibrationStateSync(state);
+            auto parsed = PeerProtocol::ParseCalibrationStateSync(json);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_TRUE(*parsed == state);
+        }
+
+        // Cross-platform exact 16B BE hex vector #1 (100% identical to macOS Swift)
+        PeerProtocol::CalibrationCursorSyncPayload cursor1{};
+        cursor1.calibrationId = 0x12345678u;
+        cursor1.visible = true;
+        cursor1.dragging = true;
+        cursor1.cursorXMm = 612.5f;
+        cursor1.cursorYMm = -42.25f;
+        auto raw1 = PeerProtocol::EncodeCalibrationCursorSync(cursor1);
+        EXPECT_EQ(raw1.size(), 16u);
+        EXPECT_EQ(PeerProtocol::BytesToHex(raw1), std::string("123456780300000044192000c2290000"));
+        auto dec1 = PeerProtocol::DecodeCalibrationCursorSync(raw1);
+        EXPECT_TRUE(dec1.has_value());
+        EXPECT_TRUE(*dec1 == cursor1);
+
+        // Cross-platform exact 16B BE hex vector #2
+        PeerProtocol::CalibrationCursorSyncPayload cursor2{};
+        cursor2.calibrationId = 0xDEADBEEFu;
+        cursor2.visible = false;
+        cursor2.dragging = true;
+        cursor2.cursorXMm = 0.0f;
+        cursor2.cursorYMm = 1024.75f;
+        auto raw2 = PeerProtocol::EncodeCalibrationCursorSync(cursor2);
+        EXPECT_EQ(PeerProtocol::BytesToHex(raw2), std::string("deadbeef020000000000000044801800"));
+        auto dec2 = PeerProtocol::DecodeCalibrationCursorSync(raw2);
+        EXPECT_TRUE(dec2.has_value());
+        EXPECT_TRUE(*dec2 == cursor2);
+
+        // Reject invalid lengths & NaN
+        std::vector<uint8_t> shortBuf(15, 0);
+        std::vector<uint8_t> longBuf(17, 0);
+        EXPECT_TRUE(!PeerProtocol::DecodeCalibrationCursorSync(shortBuf).has_value());
+        EXPECT_TRUE(!PeerProtocol::DecodeCalibrationCursorSync(longBuf).has_value());
+        std::array<uint8_t, 16> nanBuf = {
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x7F, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        EXPECT_TRUE(!PeerProtocol::DecodeCalibrationCursorSync(nanBuf).has_value());
+    }
+
+    // 15. 4-Screen Full-Seam Resolution & Red/Blue Complement Border Slicing
+    void TestFourScreenFullSeamsAndComplementBorders()
+    {
+        PeerProtocol::PeerDisplayDescriptor macBuiltin{};
+        macBuiltin.displayKey = "mac-builtin";
+        macBuiltin.name = "MacBook Pro";
+        macBuiltin.boundsX = 0; macBuiltin.boundsY = 0; macBuiltin.boundsW = 1728; macBuiltin.boundsH = 1117;
+        macBuiltin.pixelWidth = 3456; macBuiltin.pixelHeight = 2234; macBuiltin.scaleFactor = 2.0;
+        macBuiltin.orientedWidthMm = 344.7; macBuiltin.orientedHeightMm = 223.4;
+        macBuiltin.isActive = true; macBuiltin.isBuiltin = true; macBuiltin.isPrimary = true;
+
+        PeerProtocol::PeerDisplayDescriptor macExt{};
+        macExt.displayKey = "mac-ext";
+        macExt.name = "Mac 27U";
+        macExt.pnpId = "XMI27B3"; macExt.serialNumber = 101;
+        macExt.boundsX = 1728; macExt.boundsY = -563; macExt.boundsW = 2560; macExt.boundsH = 1440;
+        macExt.pixelWidth = 5120; macExt.pixelHeight = 2880; macExt.scaleFactor = 2.0;
+        macExt.orientedWidthMm = 597.0; macExt.orientedHeightMm = 336.0;
+        macExt.isActive = true;
+
+        PeerProtocol::PeerDisplayDescriptor winPort{};
+        winPort.displayKey = "win-portrait";
+        winPort.name = "Win Portrait";
+        winPort.pnpId = "DEL2701"; winPort.serialNumber = 201;
+        winPort.boundsX = 0; winPort.boundsY = 0; winPort.boundsW = 2160; winPort.boundsH = 3840;
+        winPort.pixelWidth = 2160; winPort.pixelHeight = 3840; winPort.scaleFactor = 1.5; winPort.rotationDegrees = 90;
+        winPort.orientedWidthMm = 336.0; winPort.orientedHeightMm = 597.0;
+        winPort.isActive = true; winPort.isPrimary = true;
+
+        PeerProtocol::PeerDisplayDescriptor winLand{};
+        winLand.displayKey = "win-land";
+        winLand.name = "Win Landscape";
+        winLand.pnpId = "DEL2702"; winLand.serialNumber = 202;
+        winLand.boundsX = 2160; winLand.boundsY = 480; winLand.boundsW = 3840; winLand.boundsH = 2160;
+        winLand.pixelWidth = 3840; winLand.pixelHeight = 2160; winLand.scaleFactor = 1.75;
+        winLand.orientedWidthMm = 597.0; winLand.orientedHeightMm = 336.0;
+        winLand.isActive = true;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1"; macTopo.hostName = "MacBook Pro"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 2; macTopo.displays = { macBuiltin, macExt };
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1"; winTopo.hostName = "Moker-PC"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { winPort, winLand };
+
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 5000;
+        layout.updatedByHostId = "mac-1";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-builtin", "", 0, "MacBook Pro", true, true, 0, 344.7, 223.4, 1728, 1117, 0.0, 112.6 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-ext", "XMI27B3", 101, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 344.7, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-portrait", "DEL2701", 201, "Win Portrait", false, true, 90, 336.0, 597.0, 2160, 3840, 941.7, -130.5 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-land", "DEL2702", 202, "Win Landscape", false, false, 0, 597.0, 336.0, 3840, 2160, 1277.7, 0.0 },
+        };
+
+        auto resolved = PeerLayout::ResolveAllWorkspaceSeams(layout, winTopo, macTopo);
+        EXPECT_EQ(resolved.seams.size(), 3u);
+        EXPECT_EQ(resolved.borders.size(), 4u);
+
+        auto findSeam = [&](std::string_view id) -> PeerLayout::WorkspaceSeamDescriptor const* {
+            for (auto const& s : resolved.seams)
+            {
+                if (s.seamId == id) return &s;
+            }
+            return nullptr;
+        };
+
+        auto const* intraMac = findSeam("mac-1#mac-builtin:right->mac-1#mac-ext:left");
+        auto const* crossMid = findSeam("mac-1#mac-ext:right->win-1#win-portrait:left");
+        auto const* intraWin = findSeam("win-1#win-portrait:right->win-1#win-land:left");
+        EXPECT_TRUE(intraMac != nullptr && intraMac->kind == PeerLayout::WorkspaceSeamKind::IntraHost);
+        EXPECT_TRUE(crossMid != nullptr && crossMid->kind == PeerLayout::WorkspaceSeamKind::CrossHost);
+        EXPECT_TRUE(intraWin != nullptr && intraWin->kind == PeerLayout::WorkspaceSeamKind::IntraHost);
+        EXPECT_NEAR(intraMac->OverlapLengthMm(), 223.4, 0.01);
+        EXPECT_NEAR(crossMid->OverlapLengthMm(), 336.0, 0.01);
+        EXPECT_NEAR(intraWin->OverlapLengthMm(), 336.0, 0.01);
+
+        struct ExpectedSpan { char const* host; char const* key; double w; double h; };
+        ExpectedSpan spans[] = {
+            { "mac-1", "mac-builtin", 1728.0, 1117.0 },
+            { "mac-1", "mac-ext", 2560.0, 1440.0 },
+            { "win-1", "win-portrait", 2160.0, 3840.0 },
+            { "win-1", "win-land", 3840.0, 2160.0 },
+        };
+        for (auto const& sp : spans)
+        {
+            auto const* border = resolved.FindBorder(sp.host, sp.key);
+            EXPECT_TRUE(border != nullptr);
+            std::pair<PeerLayout::AdjacencyEdge, double> edges[] = {
+                { PeerLayout::AdjacencyEdge::Left, sp.h },
+                { PeerLayout::AdjacencyEdge::Right, sp.h },
+                { PeerLayout::AdjacencyEdge::Top, sp.w },
+                { PeerLayout::AdjacencyEdge::Bottom, sp.w },
+            };
+            for (auto const& [edge, span] : edges)
+            {
+                auto const& segs = border->SegmentsFor(edge);
+                EXPECT_TRUE(!segs.empty());
+                EXPECT_NEAR(segs.front().startLogical, 0.0, 1e-6);
+                EXPECT_NEAR(segs.back().endLogical, span, 1e-6);
+                double sumLen = 0.0;
+                for (size_t k = 0; k < segs.size(); ++k)
+                {
+                    EXPECT_TRUE(segs[k].endLogical > segs[k].startLogical);
+                    EXPECT_TRUE(segs[k].startLogical >= 0.0 && segs[k].endLogical <= span + 1e-6);
+                    EXPECT_EQ(segs[k].isBlueSeam, segs[k].seamId.has_value());
+                    if (k > 0)
+                    {
+                        EXPECT_NEAR(segs[k].startLogical, segs[k - 1].endLogical, 1e-9);
+                    }
+                    sumLen += (segs[k].endLogical - segs[k].startLogical);
+                }
+                EXPECT_NEAR(sumLen, span, 1e-6);
+            }
+        }
+
+        auto const* macExtBorder = resolved.FindBorder("mac-1", "mac-ext");
+        EXPECT_EQ(macExtBorder->left.size(), 2u);
+        EXPECT_TRUE(!macExtBorder->left[0].isBlueSeam && macExtBorder->left[1].isBlueSeam);
+        EXPECT_NEAR(macExtBorder->left[0].endLogical, (112.6 / 336.0) * 1440.0, 0.05);
+
+        auto const* winPortBorder = resolved.FindBorder("win-1", "win-portrait");
+        EXPECT_EQ(winPortBorder->left.size(), 3u);
+        EXPECT_TRUE(!winPortBorder->left[0].isBlueSeam && winPortBorder->left[1].isBlueSeam && !winPortBorder->left[2].isBlueSeam);
+        EXPECT_NEAR(winPortBorder->left[1].startLogical, (130.5 / 597.0) * 3840.0, 0.05);
+        EXPECT_NEAR(winPortBorder->left[1].endLogical, (466.5 / 597.0) * 3840.0, 0.05);
+        EXPECT_EQ(winPortBorder->right.size(), 3u);
+    }
+
+    // 16. ApplySeamTangentDelta + PushOverlappingDisplaysOutward + Mixed DPI Projection & No-EDID DPI Fallback
+    void TestSeamTangentDeltaAndMixedDpiProjection()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 6000;
+        layout.updatedByHostId = "mac-1";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Win Side", false, true, 0, 500.0, 300.0, 2560, 1440, 500.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-below", "", 0, "Win Below", false, false, 0, 500.0, 300.0, 1920, 1080, 500.0, 300.0 },
+        };
+
+        auto shifted = PeerLayout::ApplySeamTangentDelta(
+            layout, "mac-1#mac-main:right->win-1#win-side:left", 50.0, "mac-1");
+        EXPECT_NEAR(shifted.displays[0].xMm, 0.0, 0.05);
+        EXPECT_NEAR(shifted.displays[0].yMm, 0.0, 0.05);
+        EXPECT_NEAR(shifted.displays[1].xMm, 500.0, 0.05);
+        EXPECT_NEAR(shifted.displays[1].yMm, 50.0, 0.05);
+        EXPECT_NEAR(shifted.displays[2].yMm, 350.0, 0.05);
+
+        for (size_t i = 0; i + 1 < shifted.displays.size(); ++i)
+        {
+            for (size_t j = i + 1; j < shifted.displays.size(); ++j)
+            {
+                auto const& a = shifted.displays[i];
+                auto const& b = shifted.displays[j];
+                double ox = std::min(a.RightMm(), b.RightMm()) - std::max(a.xMm, b.xMm);
+                double oy = std::min(a.BottomMm(), b.BottomMm()) - std::max(a.yMm, b.yMm);
+                EXPECT_TRUE(!(ox > 1.0 && oy > 1.0));
+            }
+        }
+
+        // Horizontal seam tangent delta + min-overlap clamp
+        PeerProtocol::UnifiedWorkspaceLayout hLayout{};
+        hLayout.updatedAtMs = 7000;
+        hLayout.updatedByHostId = "mac-1";
+        hLayout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "top", "", 0, "Top", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "bottom", "", 0, "Bottom", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 300.0 },
+        };
+        auto hShifted = PeerLayout::ApplySeamTangentDelta(
+            hLayout, "mac-1#top:bottom->win-1#bottom:top", 75.5, "mac-1");
+        EXPECT_NEAR(hShifted.displays[1].xMm, 75.5, 0.05);
+        EXPECT_NEAR(hShifted.displays[1].yMm, 300.0, 0.05);
+        auto hClamped = PeerLayout::ApplySeamTangentDelta(
+            hLayout, "mac-1#top:bottom->win-1#bottom:top", 9999.0, "mac-1");
+        EXPECT_NEAR(hClamped.displays[1].xMm, 480.0, 0.05);
+
+        // Mixed DPI (macOS 2.0x pt <-> Win 150%/175% px) mm <-> logical projection error < 1.0 & MapAnchorToPeer isomorphism
+        PeerProtocol::PeerDisplayDescriptor macDesc{};
+        macDesc.displayKey = "mac-retina";
+        macDesc.boundsX = -2560; macDesc.boundsY = -360; macDesc.boundsW = 2560; macDesc.boundsH = 1440;
+        macDesc.scaleFactor = 2.0; macDesc.orientedWidthMm = 597.0; macDesc.orientedHeightMm = 336.0;
+        PeerProtocol::UnifiedDisplayPlacement macPlace{ "mac-1", "macos", "Mac", "mac-retina", "", 0, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 0.0, 0.0 };
+
+        PeerProtocol::PeerDisplayDescriptor win150Desc{};
+        win150Desc.displayKey = "win-150";
+        win150Desc.boundsX = 0; win150Desc.boundsY = 0; win150Desc.boundsW = 2560; win150Desc.boundsH = 1440;
+        win150Desc.scaleFactor = 1.5; win150Desc.orientedWidthMm = 597.0; win150Desc.orientedHeightMm = 336.0;
+        PeerProtocol::UnifiedDisplayPlacement win150Place{ "win-1", "windows", "Win", "win-150", "", 0, "Win 150%", false, true, 0, 597.0, 336.0, 2560, 1440, 597.0, -42.0 };
+
+        PeerProtocol::PeerDisplayDescriptor win175Desc{};
+        win175Desc.displayKey = "win-175";
+        win175Desc.boundsX = 2560; win175Desc.boundsY = 120; win175Desc.boundsW = 3840; win175Desc.boundsH = 2160;
+        win175Desc.scaleFactor = 1.75; win175Desc.orientedWidthMm = 597.0; win175Desc.orientedHeightMm = 336.0;
+        PeerProtocol::UnifiedDisplayPlacement win175Place{ "win-1", "windows", "Win", "win-175", "", 0, "Win 175%", false, false, 0, 597.0, 336.0, 3840, 2160, 1194.0, 30.0 };
+
+        auto checkRoundTrip = [&](PeerProtocol::PeerDisplayDescriptor const& d, PeerProtocol::UnifiedDisplayPlacement const& p, PeerLayout::Point2D pt) {
+            auto mm = PeerLayout::LogicalPointToPhysicalMm(d, p, pt);
+            auto back = PeerLayout::PhysicalMmToLogicalPoint(d, p, mm);
+            EXPECT_NEAR(back.x, pt.x, 1.0);
+            EXPECT_NEAR(back.y, pt.y, 1.0);
+
+            PeerProtocol::CalibrationCursorSyncPayload wire{ 7u, true, false, static_cast<float>(mm.x), static_cast<float>(mm.y) };
+            auto dec = PeerProtocol::DecodeCalibrationCursorSync(PeerProtocol::EncodeCalibrationCursorSync(wire));
+            EXPECT_TRUE(dec.has_value());
+            auto backWire = PeerLayout::PhysicalMmToLogicalPoint(d, p, { dec->cursorXMm, dec->cursorYMm });
+            EXPECT_NEAR(backWire.x, pt.x, 1.0);
+            EXPECT_NEAR(backWire.y, pt.y, 1.0);
+        };
+        checkRoundTrip(macDesc, macPlace, { -1280.0, 360.0 });
+        checkRoundTrip(win150Desc, win150Place, { 1920.0, 987.0 });
+        checkRoundTrip(win175Desc, win175Place, { 4123.0, 1650.0 });
+
+        // Exact isomorphism with MapAnchorToPeer
+        for (double macY : { -360.0, 0.0, 360.0, 720.0, 1079.0 })
+        {
+            PeerLayout::Point2D edgePt{ macDesc.boundsX + macDesc.boundsW - 1.0, macY };
+            auto expected = PeerLayout::MapAnchorToPeer(
+                macDesc, win150Desc, PeerLayout::AdjacencyEdge::Right,
+                win150Place.yMm - macPlace.yMm, edgePt.x, edgePt.y);
+            auto mm = PeerLayout::LogicalPointToPhysicalMm(macDesc, macPlace, edgePt);
+            auto projected = PeerLayout::PhysicalMmToLogicalPoint(win150Desc, win150Place, mm);
+            EXPECT_NEAR(projected.y, expected.y, 1e-6);
+        }
+
+        // Verify no-EDID DPI fallback formula fixes 3840x2160 @ 150% (144 DPI) & 175% (168 DPI)
+        auto [w150, h150] = SystemDisplay::ComputeFallbackSizeMmFromDpi(3840, 2160, 144, 144);
+        EXPECT_NEAR(w150, (3840.0 / 144.0) * 25.4, 1e-6);
+        EXPECT_NEAR(h150, (2160.0 / 144.0) * 25.4, 1e-6);
+        auto [w175, h175] = SystemDisplay::ComputeFallbackSizeMmFromDpi(3840, 2160, 168, 168);
+        EXPECT_NEAR(w175, (3840.0 / 168.0) * 25.4, 1e-6);
+        EXPECT_NEAR(h175, (2160.0 / 168.0) * 25.4, 1e-6);
+        auto [wFallback, hFallback] = SystemDisplay::ComputeFallbackSizeMmFromDpi(1920, 1080, 0, 0);
+        EXPECT_NEAR(wFallback, (1920.0 / 96.0) * 25.4, 1e-6);
+        EXPECT_NEAR(hFallback, (1080.0 / 96.0) * 25.4, 1e-6);
+    }
 } // namespace
 
 int main()
@@ -1065,6 +1366,9 @@ int main()
     RunTest("Peer Clamshell Reopen Preserves Exact Relative Offset (Right & Left)", TestPeerClamshellReopenPreservesRelativeOffset);
     RunTest("PeerHostTopology advertisedEndpoints Round-Trip & Legacy JSON Compat", TestAdvertisedEndpointsRoundTripAndCompat);
     RunTest("Strict Medium Tiering: Healthy Wired Never Downgrades To Wi-Fi", TestStrictMediumTierNoDowngrade);
+    RunTest("0x14 CalibrationStateSync JSON & 0x15 16B Big-Endian Exact Vector", TestCalibrationWireCodecsAndExactHexVectors);
+    RunTest("4-Screen Full Seams & Red/Blue Complement Border Slicing", TestFourScreenFullSeamsAndComplementBorders);
+    RunTest("ApplySeamTangentDelta + Overlap Push-Out + Mixed-DPI Projection & DPI Fallback", TestSeamTangentDeltaAndMixedDpiProjection);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

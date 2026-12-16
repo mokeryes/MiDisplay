@@ -185,6 +185,8 @@ namespace ClipboardSync
         bool operator==(FileIndexItem const&) const = default;
     };
 
+    using RemoteFileTopEntry = FileIndexItem;
+
     struct RemoteFileIndexPayload
     {
         uint64_t clock{ 0 };
@@ -571,6 +573,221 @@ namespace ClipboardSync
         {
             return std::nullopt;
         }
+        return out;
+    }
+
+    // =========================================================================
+    // 2.1 跨设备拖拽文件传输（0x2B / 0x2C）与 10 类统一图标分类
+    // =========================================================================
+
+    enum class DragFileIconKind : int
+    {
+        Folder = 0,
+        Multi = 1,
+        Image = 2,
+        Video = 3,
+        Audio = 4,
+        Archive = 5,
+        Pdf = 6,
+        Doc = 7,
+        Code = 8,
+        Generic = 9,
+    };
+
+    inline std::string DragFileIconKindToString(DragFileIconKind kind)
+    {
+        switch (kind)
+        {
+        case DragFileIconKind::Folder: return "folder";
+        case DragFileIconKind::Multi: return "multi";
+        case DragFileIconKind::Image: return "image";
+        case DragFileIconKind::Video: return "video";
+        case DragFileIconKind::Audio: return "audio";
+        case DragFileIconKind::Archive: return "archive";
+        case DragFileIconKind::Pdf: return "pdf";
+        case DragFileIconKind::Doc: return "doc";
+        case DragFileIconKind::Code: return "code";
+        case DragFileIconKind::Generic: return "generic";
+        }
+        return "generic";
+    }
+
+    inline DragFileIconKind ParseDragFileIconKind(std::string_view raw) noexcept
+    {
+        if (raw == "folder") return DragFileIconKind::Folder;
+        if (raw == "multi") return DragFileIconKind::Multi;
+        if (raw == "image") return DragFileIconKind::Image;
+        if (raw == "video") return DragFileIconKind::Video;
+        if (raw == "audio") return DragFileIconKind::Audio;
+        if (raw == "archive") return DragFileIconKind::Archive;
+        if (raw == "pdf") return DragFileIconKind::Pdf;
+        if (raw == "doc") return DragFileIconKind::Doc;
+        if (raw == "code") return DragFileIconKind::Code;
+        return DragFileIconKind::Generic;
+    }
+
+    // 纯函数：将顶层拖拽条目列表映射为跨端 10 类统一图标类型（与 macOS resolveDragFileIconKind 1:1 同构）
+    inline DragFileIconKind ResolveDragFileIconKind(std::vector<FileIndexItem> const& items)
+    {
+        if (items.empty()) return DragFileIconKind::Generic;
+        if (items.size() > 1) return DragFileIconKind::Multi;
+        auto const& first = items[0];
+        if (first.isDir) return DragFileIconKind::Folder;
+
+        std::string_view name = first.name;
+        size_t slash = name.find_last_of("/\\");
+        std::string_view base = (slash == std::string_view::npos) ? name : name.substr(slash + 1);
+        size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos || dot == 0 || dot + 1 >= base.size())
+        {
+            return DragFileIconKind::Generic;
+        }
+        std::string ext = ToLowerAscii(base.substr(dot + 1));
+        if (ext == "pdf") return DragFileIconKind::Pdf;
+
+        static std::unordered_set<std::string_view> const kImageExts = {
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif",
+            "heic", "heif", "svg", "ico", "raw", "dng", "psd", "avif",
+        };
+        static std::unordered_set<std::string_view> const kVideoExts = {
+            "mp4", "mov", "mkv", "avi", "webm", "wmv", "flv", "m4v",
+            "mpg", "mpeg", "m2ts", "mts", "3gp",
+        };
+        static std::unordered_set<std::string_view> const kAudioExts = {
+            "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "opus",
+            "aiff", "aif", "alac", "mid", "midi",
+        };
+        static std::unordered_set<std::string_view> const kArchiveExts = {
+            "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+            "dmg", "iso", "pkg", "zst", "cab",
+        };
+        static std::unordered_set<std::string_view> const kDocExts = {
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf",
+            "md", "markdown", "csv", "pages", "numbers", "key",
+            "odt", "ods", "odp", "epub",
+        };
+        static std::unordered_set<std::string_view> const kCodeExts = {
+            "swift", "c", "h", "cc", "cpp", "cxx", "hpp", "hxx", "m", "mm",
+            "cs", "java", "kt", "kts", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx",
+            "go", "rs", "rb", "php", "sh", "zsh", "bash", "ps1", "bat", "cmd",
+            "json", "yaml", "yml", "toml", "xml", "html", "htm", "css", "scss", "less",
+            "sql", "proto", "gradle", "cmake", "lua", "r", "dart", "vue", "svelte",
+        };
+
+        if (kImageExts.contains(ext)) return DragFileIconKind::Image;
+        if (kVideoExts.contains(ext)) return DragFileIconKind::Video;
+        if (kAudioExts.contains(ext)) return DragFileIconKind::Audio;
+        if (kArchiveExts.contains(ext)) return DragFileIconKind::Archive;
+        if (kDocExts.contains(ext)) return DragFileIconKind::Doc;
+        if (kCodeExts.contains(ext)) return DragFileIconKind::Code;
+        return DragFileIconKind::Generic;
+    }
+
+    // 0x2B DragSessionSync
+    struct DragSessionSyncPayload
+    {
+        std::string dragId;
+        uint32_t kvmSessionId{ 0 };
+        std::string action; // "enter" | "cancel"
+        std::string originHostId;
+        std::string token;
+        DragFileIconKind iconKind{ DragFileIconKind::Generic };
+        int itemCount{ 0 };
+        bool hasDirectories{ false };
+        uint64_t knownBytes{ 0 };
+        std::vector<RemoteFileTopEntry> items;
+
+        bool operator==(DragSessionSyncPayload const&) const = default;
+    };
+
+    inline std::string SerializeDragSessionSync(DragSessionSyncPayload const& pkt)
+    {
+        PeerProtocol::Json::Object obj;
+        obj["dragId"] = pkt.dragId;
+        obj["kvmSessionId"] = static_cast<int64_t>(pkt.kvmSessionId);
+        obj["action"] = pkt.action;
+        obj["originHostId"] = pkt.originHostId;
+        obj["token"] = pkt.token;
+        obj["iconKind"] = DragFileIconKindToString(pkt.iconKind);
+        obj["itemCount"] = pkt.itemCount;
+        obj["hasDirectories"] = pkt.hasDirectories;
+        obj["knownBytes"] = pkt.knownBytes;
+        PeerProtocol::Json::Array arr;
+        arr.reserve(pkt.items.size());
+        for (auto const& it : pkt.items)
+        {
+            PeerProtocol::Json::Object itemObj;
+            itemObj["name"] = it.name;
+            itemObj["isDir"] = it.isDir;
+            itemObj["sizeBytes"] = it.sizeBytes;
+            arr.push_back(PeerProtocol::Json::Value(std::move(itemObj)));
+        }
+        obj["items"] = std::move(arr);
+        return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<DragSessionSyncPayload> ParseDragSessionSync(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        DragSessionSyncPayload out{};
+        if (auto const* p = root->Get("dragId")) out.dragId = p->AsString();
+        if (auto const* p = root->Get("kvmSessionId")) out.kvmSessionId = static_cast<uint32_t>(Detail::NonNegativeU64(p));
+        if (auto const* p = root->Get("action")) out.action = p->AsString();
+        if (auto const* p = root->Get("originHostId")) out.originHostId = p->AsString();
+        if (auto const* p = root->Get("token")) out.token = p->AsString();
+        if (auto const* p = root->Get("iconKind")) out.iconKind = ParseDragFileIconKind(p->AsString());
+        if (auto const* p = root->Get("itemCount")) out.itemCount = static_cast<int>(p->AsInt64());
+        if (auto const* p = root->Get("hasDirectories")) out.hasDirectories = p->AsBool();
+        if (auto const* p = root->Get("knownBytes")) out.knownBytes = Detail::NonNegativeU64(p);
+        if (auto const* p = root->Get("items"); p && p->AsArray())
+        {
+            for (auto const& elem : *p->AsArray())
+            {
+                if (!elem.IsObject()) continue;
+                RemoteFileTopEntry item{};
+                if (auto const* n = elem.Get("name")) item.name = n->AsString();
+                if (auto const* d = elem.Get("isDir")) item.isDir = d->AsBool();
+                if (auto const* s = elem.Get("sizeBytes")) item.sizeBytes = Detail::NonNegativeU64(s);
+                if (!item.name.empty()) out.items.push_back(std::move(item));
+            }
+        }
+        if (out.itemCount == 0 && !out.items.empty())
+        {
+            out.itemCount = static_cast<int>(out.items.size());
+        }
+        if (out.dragId.empty() || (out.action != "enter" && out.action != "cancel"))
+        {
+            return std::nullopt;
+        }
+        return out;
+    }
+
+    // 0x2C DragDropCommit
+    struct DragDropCommitPayload
+    {
+        std::string dragId;
+        uint32_t kvmSessionId{ 0 };
+
+        bool operator==(DragDropCommitPayload const&) const = default;
+    };
+
+    inline std::string SerializeDragDropCommit(DragDropCommitPayload const& pkt)
+    {
+        PeerProtocol::Json::Object obj;
+        obj["dragId"] = pkt.dragId;
+        obj["kvmSessionId"] = static_cast<int64_t>(pkt.kvmSessionId);
+        return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<DragDropCommitPayload> ParseDragDropCommit(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        DragDropCommitPayload out{};
+        if (auto const* p = root->Get("dragId")) out.dragId = p->AsString();
+        if (auto const* p = root->Get("kvmSessionId")) out.kvmSessionId = static_cast<uint32_t>(Detail::NonNegativeU64(p));
+        if (out.dragId.empty()) return std::nullopt;
         return out;
     }
 
