@@ -1051,30 +1051,54 @@ namespace PeerLayout
 
                     if (std::fabs(D.boundsX - (A.boundsX + aW)) <= kOsAdjacentGapPx && vOverlap > -kOsAdjacentGapPx)
                     {
-                        // Right of A
+                        // Right of A：按 OS 垂直重叠中点通过 A 换算物理 yRefMm，再用 D 自身高度反推 yMm（跨 PPI 零漂移）
+                        double const ovStartOs = std::max(A.boundsY, D.boundsY);
+                        double const ovEndOs = std::min(A.boundsY + aH, D.boundsY + dH);
+                        double const yRefOs = (ovEndOs >= ovStartOs)
+                            ? 0.5 * (ovStartOs + ovEndOs)
+                            : std::clamp(D.boundsY + dH * 0.5, A.boundsY, A.boundsY + aH);
+                        double const yRefMm = Ap.yMm + ((yRefOs - A.boundsY) / aH) * Ap.heightMm;
                         xMm = Ap.xMm + Ap.widthMm;
-                        yMm = Ap.yMm + ((D.boundsY - A.boundsY) / aH) * Ap.heightMm;
+                        yMm = yRefMm - ((yRefOs - D.boundsY) / dH) * dHeightMm;
                         matched = true;
                     }
                     else if (std::fabs((D.boundsX + dW) - A.boundsX) <= kOsAdjacentGapPx && vOverlap > -kOsAdjacentGapPx)
                     {
-                        // Left of A
+                        // Left of A：跨 PPI 重叠中点反推
+                        double const ovStartOs = std::max(A.boundsY, D.boundsY);
+                        double const ovEndOs = std::min(A.boundsY + aH, D.boundsY + dH);
+                        double const yRefOs = (ovEndOs >= ovStartOs)
+                            ? 0.5 * (ovStartOs + ovEndOs)
+                            : std::clamp(D.boundsY + dH * 0.5, A.boundsY, A.boundsY + aH);
+                        double const yRefMm = Ap.yMm + ((yRefOs - A.boundsY) / aH) * Ap.heightMm;
                         xMm = Ap.xMm - dWidthMm;
-                        yMm = Ap.yMm + ((D.boundsY - A.boundsY) / aH) * Ap.heightMm;
+                        yMm = yRefMm - ((yRefOs - D.boundsY) / dH) * dHeightMm;
                         matched = true;
                     }
                     else if (std::fabs(D.boundsY - (A.boundsY + aH)) <= kOsAdjacentGapPx && hOverlap > -kOsAdjacentGapPx)
                     {
-                        // Bottom of A
+                        // Bottom of A：按 OS 水平重叠中点通过 A 换算物理 xRefMm，再用 D 自身宽度反推 xMm
+                        double const ovStartOs = std::max(A.boundsX, D.boundsX);
+                        double const ovEndOs = std::min(A.boundsX + aW, D.boundsX + dW);
+                        double const xRefOs = (ovEndOs >= ovStartOs)
+                            ? 0.5 * (ovStartOs + ovEndOs)
+                            : std::clamp(D.boundsX + dW * 0.5, A.boundsX, A.boundsX + aW);
+                        double const xRefMm = Ap.xMm + ((xRefOs - A.boundsX) / aW) * Ap.widthMm;
                         yMm = Ap.yMm + Ap.heightMm;
-                        xMm = Ap.xMm + ((D.boundsX - A.boundsX) / aW) * Ap.widthMm;
+                        xMm = xRefMm - ((xRefOs - D.boundsX) / dW) * dWidthMm;
                         matched = true;
                     }
                     else if (std::fabs((D.boundsY + dH) - A.boundsY) <= kOsAdjacentGapPx && hOverlap > -kOsAdjacentGapPx)
                     {
-                        // Top of A
+                        // Top of A：跨 PPI 重叠中点反推
+                        double const ovStartOs = std::max(A.boundsX, D.boundsX);
+                        double const ovEndOs = std::min(A.boundsX + aW, D.boundsX + dW);
+                        double const xRefOs = (ovEndOs >= ovStartOs)
+                            ? 0.5 * (ovStartOs + ovEndOs)
+                            : std::clamp(D.boundsX + dW * 0.5, A.boundsX, A.boundsX + aW);
+                        double const xRefMm = Ap.xMm + ((xRefOs - A.boundsX) / aW) * Ap.widthMm;
                         yMm = Ap.yMm - dHeightMm;
-                        xMm = Ap.xMm + ((D.boundsX - A.boundsX) / aW) * Ap.widthMm;
+                        xMm = xRefMm - ((xRefOs - D.boundsX) / dW) * dWidthMm;
                         matched = true;
                     }
 
@@ -1551,9 +1575,15 @@ namespace PeerLayout
                     dir = AdjacencyEdge::Left;
                     osX = A.osX - D.target.osW;
                 }
-                int rawY = static_cast<int>(std::lround(
-                    static_cast<double>(A.osY)
-                    + ((D.mm.yMm - A.mm.yMm) / std::max(A.mm.heightMm, 1.0)) * static_cast<double>(A.target.osH)));
+                double const ovStartMm = std::max(A.mm.yMm, D.mm.yMm);
+                double const ovEndMm = std::min(A.mm.BottomMm(), D.mm.BottomMm());
+                double const yRefMm = (ovEndMm >= ovStartMm)
+                    ? 0.5 * (ovStartMm + ovEndMm)
+                    : std::clamp(D.mm.MidYMm(), A.mm.yMm, A.mm.BottomMm());
+                double const yRefOs = static_cast<double>(A.osY)
+                    + ((yRefMm - A.mm.yMm) / std::max(A.mm.heightMm, 1.0)) * static_cast<double>(A.target.osH);
+                int const rawY = static_cast<int>(std::llround(
+                    yRefOs - ((yRefMm - D.mm.yMm) / std::max(D.mm.heightMm, 1.0)) * static_cast<double>(D.target.osH)));
                 int minOverlapY = std::min(64, std::min(A.target.osH, D.target.osH) / 2);
                 int loY = A.osY - D.target.osH + minOverlapY;
                 int hiY = A.osY + A.target.osH - minOverlapY;
@@ -1571,9 +1601,15 @@ namespace PeerLayout
                     dir = AdjacencyEdge::Top;
                     osY = A.osY - D.target.osH;
                 }
-                int rawX = static_cast<int>(std::lround(
-                    static_cast<double>(A.osX)
-                    + ((D.mm.xMm - A.mm.xMm) / std::max(A.mm.widthMm, 1.0)) * static_cast<double>(A.target.osW)));
+                double const ovStartMm = std::max(A.mm.xMm, D.mm.xMm);
+                double const ovEndMm = std::min(A.mm.RightMm(), D.mm.RightMm());
+                double const xRefMm = (ovEndMm >= ovStartMm)
+                    ? 0.5 * (ovStartMm + ovEndMm)
+                    : std::clamp(D.mm.MidXMm(), A.mm.xMm, A.mm.RightMm());
+                double const xRefOs = static_cast<double>(A.osX)
+                    + ((xRefMm - A.mm.xMm) / std::max(A.mm.widthMm, 1.0)) * static_cast<double>(A.target.osW);
+                int const rawX = static_cast<int>(std::llround(
+                    xRefOs - ((xRefMm - D.mm.xMm) / std::max(D.mm.widthMm, 1.0)) * static_cast<double>(D.target.osW)));
                 int minOverlapX = std::min(64, std::min(A.target.osW, D.target.osW) / 2);
                 int loX = A.osX - D.target.osW + minOverlapX;
                 int hiX = A.osX + A.target.osW - minOverlapX;
@@ -2211,23 +2247,45 @@ namespace PeerLayout
             movedDisp.xMm = UnifiedDetail::Round1(nextX);
         }
 
+        double const dxMm = movedDisp.xMm - layout.displays[movingIdx].xMm;
+        double const dyMm = movedDisp.yMm - layout.displays[movingIdx].yMm;
+        bool const isCrossHost = (matchedSeam->kind == WorkspaceSeamKind::CrossHost)
+            || (dispA.hostId != dispB.hostId);
+
+        auto nextLayout = layout;
+        nextLayout.displays[fixedIdx] = fixedDisp;
+        nextLayout.displays[movingIdx] = movedDisp;
+
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> fixedObstacles;
+        fixedObstacles.push_back(fixedDisp);
+        fixedObstacles.push_back(movedDisp);
+
         std::vector<size_t> otherIndices;
         std::vector<PeerProtocol::UnifiedDisplayPlacement> others;
         for (size_t i = 0; i < layout.displays.size(); ++i)
         {
             if (i == fixedIdx || i == movingIdx) continue;
+            if (isCrossHost && layout.displays[i].hostId == movedDisp.hostId)
+            {
+                // 跨机蓝缝拖动：对移动主机名下全部屏幕做刚体平移，保持同机多屏既有相对排列不被撕裂
+                auto rigidDisp = layout.displays[i];
+                rigidDisp.xMm = UnifiedDetail::Round1(rigidDisp.xMm + dxMm);
+                rigidDisp.yMm = UnifiedDetail::Round1(rigidDisp.yMm + dyMm);
+                nextLayout.displays[i] = rigidDisp;
+                fixedObstacles.push_back(rigidDisp);
+                continue;
+            }
             otherIndices.push_back(i);
             others.push_back(layout.displays[i]);
         }
 
-        auto pushedOthers = PushOverlappingDisplaysOutward(others, { fixedDisp, movedDisp });
-
-        auto nextLayout = layout;
-        nextLayout.displays[fixedIdx] = fixedDisp;
-        nextLayout.displays[movingIdx] = movedDisp;
-        for (size_t k = 0; k < otherIndices.size(); ++k)
+        if (!others.empty())
         {
-            nextLayout.displays[otherIndices[k]] = pushedOthers[k];
+            auto pushedOthers = PushOverlappingDisplaysOutward(others, fixedObstacles);
+            for (size_t k = 0; k < otherIndices.size(); ++k)
+            {
+                nextLayout.displays[otherIndices[k]] = pushedOthers[k];
+            }
         }
         return nextLayout;
     }

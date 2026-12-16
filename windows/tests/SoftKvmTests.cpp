@@ -884,9 +884,15 @@ namespace
         EXPECT_TRUE(preemptFx.updatePortalVisual.has_value());
         EXPECT_EQ(preemptFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
 
-        // 在竖屏下半悬垂区 Y = 850 从 -15 单帧跨过 x = 0 到 +12 -> 精准进入 win-horiz，不漏穿到 mac-built
+        // 严格物理重叠：竖屏下半悬垂非重叠区 Y = 850（超出 [-750.7, 684.6]）绝不触发虚假跨屏；
+        // 物理重叠区内 Y = 200 从 -15 单帧跨过 x = 0 到 +12 -> 精准进入 win-horiz，不漏穿到 mac-built
         macSm.OnLocalCursorAt(-15.0, 850.0, 5, 0, 1170);
-        auto crossFx = macSm.OnLocalCursorAt(12.0, 850.0, 27, 0, 1180);
+        auto deadZoneFx = macSm.OnLocalCursorAt(12.0, 850.0, 27, 0, 1175);
+        EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!deadZoneFx.sendCrossEnter.has_value());
+
+        macSm.SyncCursorAnchor(-15.0, 200.0);
+        auto crossFx = macSm.OnLocalCursorAt(12.0, 200.0, 27, 0, 1180);
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
         EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, "win-horiz");
@@ -2081,6 +2087,114 @@ namespace
             EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
         }
     }
+
+    // 31. 回归：竖屏相邻横屏严格忠于物理重叠段（不扩展为整边，翡翠绿导轨与跨屏热区同构，非重叠死区禁止跨入/跨回）
+    void TestResolveUnifiedCrossingGeometriesPortraitNextToLandscapePreservesExactOverlapSeam()
+    {
+        PeerProtocol::PeerDisplayDescriptor winPort{};
+        winPort.displayKey = "win-portrait-27";
+        winPort.isActive = true;
+        winPort.isPrimary = true;
+        winPort.rotationDegrees = 90;
+        winPort.boundsX = 0.0;
+        winPort.boundsY = 0.0;
+        winPort.boundsW = 2160.0;
+        winPort.boundsH = 3840.0;
+        winPort.pixelWidth = 2160;
+        winPort.pixelHeight = 3840;
+        winPort.orientedWidthMm = 336.0;
+        winPort.orientedHeightMm = 597.0;
+
+        PeerProtocol::PeerDisplayDescriptor macLand{};
+        macLand.displayKey = "mac-land-27";
+        macLand.isActive = true;
+        macLand.isPrimary = false;
+        macLand.boundsX = -2560.0;
+        macLand.boundsY = -516.0;
+        macLand.boundsW = 2560.0;
+        macLand.boundsH = 1440.0;
+        macLand.pixelWidth = 5120;
+        macLand.pixelHeight = 2880;
+        macLand.orientedWidthMm = 599.3;
+        macLand.orientedHeightMm = 340.2;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 1;
+        winTopo.displays = { winPort };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macLand };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2;
+        unified.updatedAtMs = 12345;
+        unified.updatedByHostId = "mac-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-portrait-27", "XMI27B3", 1, "Win Portrait", false, true, 90, 336.0, 597.0, 2160.0, 3840.0, 0.0, -256.4 },
+            { "mac-host", "macos", "Mac", "mac-land-27", "XMI27B3", 2, "Mac Landscape", false, false, 0, 599.3, 340.2, 2560.0, 1440.0, -599.3, -195.1 },
+        };
+
+        auto geoms = SoftKvm::ResolveUnifiedCrossingGeometries("win-host", winTopo, &macTopo, unified);
+        EXPECT_EQ(geoms.size(), 1u);
+        EXPECT_EQ(geoms[0].localExitEdge, PeerLayout::AdjacencyEdge::Left);
+        // 真实物理重叠段 [-195.1 .. 145.1] mm 投影到 Win 竖屏 [0..3840] -> [394.3 .. 2582.5]（绝非 0..3840）
+        EXPECT_NEAR(geoms[0].seam.anchorStartLogical, 394.3, 0.2);
+        EXPECT_NEAR(geoms[0].seam.anchorEndLogical, 2582.5, 0.2);
+
+        // 翡翠绿导轨长度严格等于物理重叠长度
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+
+        auto armFx = sm.OnLocalTriggerHeldChanged(true, 1000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(armFx.updatePortalVisual.has_value());
+        EXPECT_EQ(armFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+        EXPECT_NEAR(armFx.updatePortalVisual->seamStartLogical, 394.3, 0.2);
+        EXPECT_NEAR(armFx.updatePortalVisual->seamEndLogical, 2582.5, 0.2);
+
+        // 非重叠死区 y_win = 100 / y_win = 3400 向左推边绝不触发 CrossEnter
+        sm.OnLocalCursorAt(4.0, 100.0, -6, 0, 1010);
+        auto topMissFx = sm.OnLocalCursorAt(0.0, 100.0, -10, 0, 1020);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!topMissFx.sendCrossEnter.has_value());
+
+        sm.OnLocalCursorAt(4.0, 3400.0, -6, 0, 1030);
+        auto botMissFx = sm.OnLocalCursorAt(0.0, 3400.0, -10, 0, 1040);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!botMissFx.sendCrossEnter.has_value());
+
+        // 物理重叠区内 y_win = 1500 向左推边精准触发 CrossEnter
+        sm.OnLocalCursorAt(4.0, 1500.0, -6, 0, 1050);
+        auto hitFx = sm.OnLocalCursorAt(0.0, 1500.0, -10, 0, 1060);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(hitFx.sendCrossEnter.has_value());
+        EXPECT_EQ(hitFx.sendCrossEnter->targetDisplayKey, "mac-land-27");
+
+        // 受控端返程（ControlledByPeer）在非重叠死区 y_win = 100 / y_win = 3400 绝不触发 CrossLeave
+        sm.OnAbortOrDisconnect("test_reset");
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        sm.Configure(cfg, "win-host");
+        sm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 77, "mac-host", "win-portrait-27", 20.0, 1500.0, true, 2000 }, 2000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        sm.OnLocalCursorAt(20.0, 100.0, 0, 0, 2050, 2050);
+        auto leaveTopMiss = sm.OnLocalCursorAt(0.0, 100.0, -10, 0, 2060, 2060);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!leaveTopMiss.sendCrossLeave.has_value());
+
+        sm.OnLocalCursorAt(20.0, 3400.0, 0, 0, 2070, 2070);
+        auto leaveBotMiss = sm.OnLocalCursorAt(0.0, 3400.0, -10, 0, 2080, 2080);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!leaveBotMiss.sendCrossLeave.has_value());
+    }
 } // namespace
 
 int main()
@@ -2116,6 +2230,7 @@ int main()
     RunTest("V9: DragCandidateCache 10x idempotency, top-64 stat cap & LBUTTONUP cleanup", TestV9DragCandidateCacheIdempotencyAndTop64StatCap);
     RunTest("V10: Armed drag badge top-right placement, edge flip & >=12 DIP clearance", TestV10DragBadgeTopRightPlacementAnd12DipClearance);
     RunTest("V11: Deferred source-drag cancellation (Path A/B/C & safety abort)", TestV11DeferredSourceDragCancellationThreePathsAndSafetyAbort);
+    RunTest("ResolveUnifiedCrossingGeometries_PortraitNextToLandscape_PreservesExactOverlapSeam", TestResolveUnifiedCrossingGeometriesPortraitNextToLandscapePreservesExactOverlapSeam);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

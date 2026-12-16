@@ -1,12 +1,12 @@
 #pragma once
 
 // MiDisplay 方案 #1 实屏物理校准 Direct2D 稀疏多表面浮层与便携几何/热区仲裁模块：
-// 1. 每屏 4 条 16 DIP 窄条穿透表面池（按 gdiDeviceName 键复用，严禁整屏 4K DIB）：
-//    红光晕 (#E03E2D 不可穿) + 蓝光晕 (#2E7CF6 可穿，含同机/跨机) + 蓝缝中点矢量双向拖动微标 (↕ / ↔)
-// 2. 每屏池化 3 DIP 跨屏平行辅助线穿透细条：收到物理毫米光标后仅调用
+// 1. 每屏 4 条 76 DIP 穿透表面池（按 gdiDeviceName 键复用，45° 斜接梯形裁剪防拐角紫块，严禁整屏 4K DIB）：
+//    红光晕 (#E03E2D 不可穿) + 蓝光晕 (#2E7CF6 可穿，含同机/跨机) + 蓝缝中点曜石胶囊双向拖动标识 (↕ / ↔)
+// 2. 每屏池化 4 DIP 跨屏平行辅助线穿透细条（1.2 DIP 亮白丝 + 4 DIP 蓝晕）：收到物理毫米光标后仅调用
 //    SetWindowPos(..., SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW)，0 位图重绘、120/160Hz 零卡顿
 // 3. 发起端顶部 Smoked Obsidian Liquid Glass「完成」交互轻浮层（仅 localHostId == initiatorHostId 显示），
-//    不设 WS_EX_TRANSPARENT 且处理 WM_MOUSEACTIVATE -> MA_NOACTIVATE，并暴露无锁 GetDonePillScreenRect() 供钩子优先放行。
+//    距物理顶边 >= 84 DIP 且距工作区顶边 >= 24 DIP，暴露无锁 GetDonePillScreenRect() 与 HitTestDoneButtonScreenPx() 供钩子放行与 UIPI 兜底。
 
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
@@ -40,10 +40,16 @@
 
 namespace Calibration
 {
-    inline constexpr double kEdgeStripThicknessDip = 16.0;
-    inline constexpr double kBlueHotzoneDip = 14.0;
-    inline constexpr double kGuideLineThicknessDip = 3.0;
-    inline constexpr double kDonePillTopMarginDip = 24.0;
+    inline constexpr double kEdgeStripThicknessDip = 76.0;
+    inline constexpr double kBlueHotzoneDip = 32.0;          // 全边核心轨热区深度（DIP）
+    inline constexpr double kBlueHandleDepthDip = 64.0;      // 蓝段中点双向手柄胶囊热区深度（DIP）
+    inline constexpr double kBlueHandleLengthDip = 104.0;    // 蓝段中点双向手柄胶囊热区切向长度（DIP）
+    inline constexpr double kBlueHandleFullSeamMinDip = 96.0;// >= 96 DIP 全尺寸胶囊；[36, 96) 按 len/96 等比缩放
+    inline constexpr double kBlueHandleVisibleMinDip = 36.0; // < 36 DIP 短蓝缝不绘胶囊
+    inline constexpr double kGuideLineThicknessDip = 4.0;    // 跨屏平行辅助线厚度（1.2 DIP 亮白丝 + 4 DIP 蓝晕）
+    inline constexpr double kDonePillTopMarginDip = 84.0;    // 顶部「完成」轻浮层距屏幕物理顶边最小距离（DIP）
+    inline constexpr double kDonePillWorkAreaMinTopMarginDip = 24.0;
+    inline constexpr double kDragBadgeEdgeInsetDip = 86.0;   // 拖动毫米读数胶囊距边内缩（DIP）
 
     struct ScreenRectPx
     {
@@ -98,6 +104,7 @@ namespace Calibration
     {
         std::string seamId;
         std::string displayKey;
+        ScreenRectPx boundsPx{};
         PeerLayout::AdjacencyEdge edge{ PeerLayout::AdjacencyEdge::Right };
         PeerLayout::WorkspaceSeamAxis axis{ PeerLayout::WorkspaceSeamAxis::Vertical };
         double mmPerPixel{ 0.25 };
@@ -249,7 +256,10 @@ namespace Calibration
         return -1.0;
     }
 
-    // 命中检测：优先排除「完成」轻浮层矩形（100% 放行点击），再检测指针是否位于本机任意屏 [0..14 DIP] 蓝带热区内
+    // 复合蓝边抓取热区命中检测：
+    // 1. 优先排除「完成」轻浮层矩形（100% 放行点击）；
+    // 2. 命中条件为：全边核心轨 [0..32 DIP] ∪ 蓝段中点双向手柄胶囊 [0..64 DIP × 104 DIP]（短蓝缝 [36..96 DIP) 按 len/96 等比收窄手柄长度，<36 DIP 仅核心轨）。
+    //    32..76 DIP 非手柄外围淡晕区绝不误拦截底层窗口点击。
     inline std::optional<BlueSeamHitResult> HitTestBlueSeamHotzone(
         OverlayScene const& scene,
         PeerProtocol::UnifiedWorkspaceLayout const& layout,
@@ -296,7 +306,8 @@ namespace Calibration
         int const clampedX = std::clamp(cursorX, hostDisp->boundsPx.left, (std::max)(hostDisp->boundsPx.left, hostDisp->boundsPx.right - 1));
         int const clampedY = std::clamp(cursorY, hostDisp->boundsPx.top, (std::max)(hostDisp->boundsPx.top, hostDisp->boundsPx.bottom - 1));
         double const scale = (hostDisp->dpiScale > 0.1) ? hostDisp->dpiScale : 1.0;
-        int const hotzonePx = (std::max)(1, static_cast<int>(std::lround(kBlueHotzoneDip * scale)));
+        int const coreRailPx = (std::max)(1, static_cast<int>(std::lround(kBlueHotzoneDip * scale)));
+        int const handleDepthPx = (std::max)(coreRailPx, static_cast<int>(std::lround(kBlueHandleDepthDip * scale)));
 
         struct EdgeCandidate
         {
@@ -312,11 +323,11 @@ namespace Calibration
         } };
 
         std::optional<BlueSeamHitResult> bestHit;
-        int bestDist = hotzonePx + 1;
+        int bestDist = handleDepthPx + 1;
 
         for (auto const& c : candidates)
         {
-            if (c.distPx < 0 || c.distPx > hotzonePx || c.distPx >= bestDist)
+            if (c.distPx < 0 || c.distPx > handleDepthPx || c.distPx >= bestDist)
             {
                 continue;
             }
@@ -327,7 +338,30 @@ namespace Calibration
                 {
                     continue;
                 }
-                if (c.tangentPos >= seg.startLogical - 1.0 && c.tangentPos <= seg.endLogical + 1.0)
+                bool const inTangentSpan = (c.tangentPos >= seg.startLogical - 1.0 && c.tangentPos <= seg.endLogical + 1.0);
+                if (!inTangentSpan)
+                {
+                    continue;
+                }
+                bool const inCoreRail = (c.distPx <= coreRailPx);
+                bool inHandleCapsule = false;
+                if (!inCoreRail && c.distPx <= handleDepthPx)
+                {
+                    double const segLenDip = (seg.endLogical - seg.startLogical) / scale;
+                    if (segLenDip >= kBlueHandleVisibleMinDip)
+                    {
+                        double const capScale = (segLenDip >= kBlueHandleFullSeamMinDip)
+                            ? 1.0
+                            : (segLenDip / kBlueHandleFullSeamMinDip);
+                        double const halfHandlePx = 0.5 * (kBlueHandleLengthDip * capScale) * scale;
+                        double const midTangent = 0.5 * (seg.startLogical + seg.endLogical);
+                        if (std::fabs(c.tangentPos - midTangent) <= halfHandlePx)
+                        {
+                            inHandleCapsule = true;
+                        }
+                    }
+                }
+                if (inCoreRail || inHandleCapsule)
                 {
                     PeerLayout::WorkspaceSeamDescriptor const* seamDesc = nullptr;
                     for (auto const& s : scene.seams)
@@ -350,6 +384,7 @@ namespace Calibration
                     BlueSeamHitResult hit{};
                     hit.seamId = *seg.seamId;
                     hit.displayKey = hostDisp->displayKey;
+                    hit.boundsPx = hostDisp->boundsPx;
                     hit.edge = c.edge;
                     hit.axis = isVertical ? PeerLayout::WorkspaceSeamAxis::Vertical : PeerLayout::WorkspaceSeamAxis::Horizontal;
                     hit.mmPerPixel = extentMm / spanPx;
@@ -486,6 +521,9 @@ namespace Calibration
         // 零锁原子读取：获取发起端顶部「完成」轻浮层的物理屏幕 RECT（供 MouseHookProc 优先 100% 放行点击）
         ScreenRectPx GetDonePillScreenRect() const noexcept;
 
+        // 零锁原子检测：判断屏幕物理像素坐标是否命中顶部「完成」按钮（供 SoftKvmEngine UIPI 高权前台点击兜底）
+        bool HitTestDoneButtonScreenPx(int x, int y) const noexcept;
+
     private:
 #ifdef _WIN32
         struct LayeredSurface
@@ -551,7 +589,8 @@ namespace Calibration
         LRESULT HandleDonePillMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
         bool HitTestDonePillBody(int clientX, int clientY) const noexcept;
         bool HitTestDoneButton(int clientX, int clientY) const noexcept;
-        void PublishDonePillRect(ScreenRectPx const& rect) noexcept;
+        void PublishDonePillRects(ScreenRectPx const& pillRect, ScreenRectPx const& btnRect) noexcept;
+        ScreenRectPx GetDoneButtonScreenRect() const noexcept;
 
         mutable std::mutex m_mutex;
         std::condition_variable m_readyCv;
@@ -574,13 +613,17 @@ namespace Calibration
         bool m_cursorDragging{ false };
         std::atomic<bool> m_guidePostPending{ false };
 
-        // 零锁 Seqlock Done Pill 物理屏幕矩形镜像（防 torn / ABA 读）
+        // 零锁 Seqlock Done Pill & Done Button 物理屏幕矩形镜像（防 torn / ABA 读）
         std::atomic<uint64_t> m_donePillSeq{ 0 };
         std::atomic<bool> m_donePillVisibleAtomic{ false };
         std::atomic<int> m_donePillLeftAtomic{ 0 };
         std::atomic<int> m_donePillTopAtomic{ 0 };
         std::atomic<int> m_donePillRightAtomic{ 0 };
         std::atomic<int> m_donePillBottomAtomic{ 0 };
+        std::atomic<int> m_doneBtnLeftAtomic{ 0 };
+        std::atomic<int> m_doneBtnTopAtomic{ 0 };
+        std::atomic<int> m_doneBtnRightAtomic{ 0 };
+        std::atomic<int> m_doneBtnBottomAtomic{ 0 };
 
         // 仅在浮层 UI 线程访问的 Direct2D/DirectWrite 与表面池
         Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;

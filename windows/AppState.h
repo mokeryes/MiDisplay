@@ -169,7 +169,7 @@ public:
     // —— 方案 #1 实屏红/蓝光晕物理校准与画布粗排统一会话 ——
     void SetScreenCalibration(bool active);
     void FinishScreenCalibration();
-    void AbortScreenCalibration(std::string const& reason, bool notifyPeer);
+    void AbortScreenCalibration(std::string const& reason, bool notifyPeer, bool preserveActiveSession = false);
     bool IsScreenCalibrationActive() const noexcept { return m_calibrationActive; }
     bool IsScreenCalibrationInitiator() const noexcept
     {
@@ -429,9 +429,14 @@ private:
     void SyncSoftKvmContext();
 
     // 方案 #1 实屏校准内部协调
+    bool DidPeerIntraHostOriginsChange(
+        PeerProtocol::UnifiedWorkspaceLayout const& prevLayout,
+        PeerProtocol::UnifiedWorkspaceLayout const& nextLayout) const;
     Calibration::OverlayScene BuildCalibrationOverlayScene(PeerProtocol::UnifiedWorkspaceLayout const& layout) const;
-    void RefreshCalibrationOverlayAndKvm(PeerProtocol::UnifiedWorkspaceLayout const* previewLayout = nullptr);
-    void SyncSoftKvmCalibrationSession();
+    void RefreshCalibrationOverlayAndKvm(
+        PeerProtocol::UnifiedWorkspaceLayout const* previewLayout = nullptr,
+        PeerLayout::Point2D const* previewPeerDeltaMm = nullptr);
+    void SyncSoftKvmCalibrationSession(bool preserveActiveSession = false);
     void SendCalibrationStateSyncIfConnected(bool active, std::string const& reason);
     void HandleCalibrationStateSyncMessage(std::string_view json);
     void HandleRemoteCalibrationCursorSync(std::vector<uint8_t> const& payload);
@@ -494,6 +499,11 @@ private:
     std::atomic<uint64_t> m_lastCursorSyncSentMsAtomic{ 0 };
     mutable std::mutex m_calibrationCursorMutex;
     std::vector<Calibration::LocalDisplayCalibrationSurfaceSpec> m_calibrationLocalDisplaysCache;
+    bool m_hasLastCalCursorPx{ false };
+    int m_lastCalCursorX{ 0 };
+    int m_lastCalCursorY{ 0 };
+    bool m_lastCalCursorDragging{ false };
+    PeerLayout::Point2D m_calibrationPreviewPeerDeltaMm{ 0.0, 0.0 };
     bool m_processElevated{ false };
     bool m_elevatedTaskInstalled{ false };
     PeerProtocol::PeerLinkConfig m_peerConfig{};

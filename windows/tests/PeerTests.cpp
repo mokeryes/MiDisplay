@@ -337,10 +337,10 @@ namespace
         EXPECT_EQ(projected[0].osX, 0);
         EXPECT_EQ(projected[0].osY, 0);
         // Win Portrait 紧贴 Win Builtin 右缘 (osX == 1920)，彻底消除中间 600mm Mac 屏缝隙！
-        // 且按比例垂直偏移: rawY = round((-100 / 200) * 1080) = -540，在允许重叠区间 [-2496, 1016] 内
+        // 跨 PPI 重叠中点投影: ov=[0,200], yRefMm=100 -> yRefOs=540 -> rawY = round(540 - (200/600)*2560) = -313
         EXPECT_EQ(projected[1].displayKey, "win-portrait");
         EXPECT_EQ(projected[1].osX, 1920);
-        EXPECT_EQ(projected[1].osY, -540);
+        EXPECT_EQ(projected[1].osY, -313);
 
         // 若单屏 Mac 执行投影，仅返回 1 项 (0, 0) 无操作
         auto macProjected = PeerLayout::ProjectHostDisplaysToOsOrigins(
@@ -378,8 +378,8 @@ namespace
         EXPECT_NEAR(mmPlacements[0].xMm, 10.0, 0.01);
         EXPECT_NEAR(mmPlacements[0].yMm, 20.0, 0.01);
         EXPECT_NEAR(mmPlacements[1].xMm, 10.0 + 344.0, 0.01);
-        // yMm = 20 + (-540 / 1080) * 194 = 20 - 97 = -77
-        EXPECT_NEAR(mmPlacements[1].yMm, -77.0, 0.01);
+        // 跨 PPI OS 垂直重叠中点反推: ovOs=[0,900], yRefOs=450 -> yRefMm=20+(450/1080)*194=100.833 -> yMm=100.833-(990/1440)*336=-130.2
+        EXPECT_NEAR(mmPlacements[1].yMm, -130.2, 0.1);
 
         // 对端 Mac 报告 Built-in 活跃 + 同一台共享外接屏 XMI27B3 (99887766) 非活跃（已切给 Win）
         PeerProtocol::PeerHostTopology macTopo{};
@@ -752,7 +752,8 @@ namespace
             EXPECT_NEAR(secAfterRe->xMm, 336.0, 0.1);
             EXPECT_NEAR(secAfterRe->yMm, 50.0, 0.1);
             EXPECT_NEAR(priAfterRe->xMm, 933.0, 0.1);
-            EXPECT_NEAR(priAfterRe->yMm, 194.0, 0.1);
+            // 跨 PPI OS 重叠中点反推: ws.boundsY=-720 -> ovOs=[0,720], yRefOs=360 -> ws 相对 wp yMm=-180.0 -> wp=50+180=230.0
+            EXPECT_NEAR(priAfterRe->yMm, 230.0, 0.2);
         }
     }
 
@@ -876,7 +877,8 @@ namespace
         EXPECT_NEAR(macExtRe->xMm, 936.1, 0.1);
         EXPECT_NEAR(macExtRe->yMm, -5.0, 0.1);
         EXPECT_NEAR(macBuiltinRe->xMm, 1535.4, 0.1);
-        EXPECT_NEAR(macBuiltinRe->yMm, 139.6, 0.1);
+        // 跨 PPI OS 重叠中点反推: me.boundsY=-724.5 -> ovOs=[0,715.5], yRefOs=357.75 -> me 相对 mb yMm=-181.9 -> mb=-5+181.9=176.9
+        EXPECT_NEAR(macBuiltinRe->yMm, 176.9, 0.2);
 
         // 额外场景：回归对端屏位于存活对端屏左侧，必须准确落在左侧而非被放到最右侧
         PeerProtocol::UnifiedWorkspaceLayout leftExisting{};
@@ -933,7 +935,8 @@ namespace
         EXPECT_NEAR(macExtLeft->yMm, 100.0, 0.1);
         // 内置屏右缘紧贴 Mac 横屏左缘 (598.0 + 302.0 == 900.0)
         EXPECT_NEAR(macBuiltinLeft->xMm, 598.0, 0.1);
-        EXPECT_NEAR(macBuiltinLeft->yMm, 139.9, 0.1);
+        // 跨 PPI OS 重叠中点反推: ovOs=[0,982], yRefOs=491 -> yRefMm=98 -> me 相对 mb yMm=-63.8 -> mb=100+63.8=163.8
+        EXPECT_NEAR(macBuiltinLeft->yMm, 163.8, 0.2);
     }
 
     // 12. advertisedEndpoints 往返、旧版 JSON 兼容与线协议字段名
@@ -1464,8 +1467,8 @@ namespace
         auto missRed = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 50, Calibration::ScreenRectPx{});
         EXPECT_TRUE(!missRed.has_value());
 
-        // Outside 14 DIP (21px @ 150%) hotzone on Main (25px inward): must NOT hit!
-        auto missDeep = Calibration::HitTestBlueSeamHotzone(scene, layout, 2374, 500, Calibration::ScreenRectPx{});
+        // Outside 32 DIP (48px @ 150%) core rail AND away from midpoint handle (y=260, mid=600) on Main (56px inward): must NOT hit!
+        auto missDeep = Calibration::HitTestBlueSeamHotzone(scene, layout, 2343, 260, Calibration::ScreenRectPx{});
         EXPECT_TRUE(!missDeep.has_value());
 
         // Done pill priority passthrough: even if overlapping hotzone, Done pill suppresses hit!
@@ -1497,6 +1500,184 @@ namespace
         EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(-12.2) == L"-12 mm");
         EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(0.0) == L"0 mm");
     }
+
+    // 18. 跨 PPI 原点投影与 Mac 引擎逐项同构 + 逆向 ConvertHostTopologyToMmPlacements 闭环误差 < 2mm
+    void TestProjectHostDisplaysToOsOriginsCrossPpiMatchesMacEngine()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.v = 2;
+        layout.updatedAtMs = 99000;
+        layout.updatedByHostId = "mac-host";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{
+                "mac-host", "macos", "MacBook Pro", "mac-id-1", "APP0001", 1, "Built-in",
+                true, true, 0, 301.2, 195.6, 1512.0, 982.0, 0.0, -54.9 },
+            PeerProtocol::UnifiedDisplayPlacement{
+                "mac-host", "macos", "MacBook Pro", "mac-id-3", "XMI27B3", 3, "Mi 27",
+                false, false, 0, 599.3, 340.2, 2560.0, 1440.0, -599.3, -195.1 },
+        };
+
+        std::vector<PeerLayout::OsDisplayTarget> targets = {
+            { "mac-id-1", "APP0001", 1, 1512, 982, true },
+            { "mac-id-3", "XMI27B3", 3, 2560, 1440, false },
+        };
+
+        auto projected = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, "mac-host", targets);
+        EXPECT_EQ(projected.size(), 2u);
+        EXPECT_EQ(projected[0].displayKey, "mac-id-1");
+        EXPECT_EQ(projected[0].osX, 0);
+        EXPECT_EQ(projected[0].osY, 0);
+        EXPECT_EQ(projected[1].displayKey, "mac-id-3");
+        EXPECT_EQ(projected[1].osX, -2560);
+        EXPECT_EQ(projected[1].osY, -516);
+
+        // 逆向 OS -> mm 拓扑反推闭环校验：误差 < 2.0 mm
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 2;
+
+        PeerProtocol::PeerDisplayDescriptor d1{};
+        d1.displayKey = "mac-id-1"; d1.isActive = true; d1.isBuiltin = true; d1.isPrimary = true;
+        d1.boundsX = 0.0; d1.boundsY = 0.0; d1.boundsW = 1512.0; d1.boundsH = 982.0;
+        d1.orientedWidthMm = 301.2; d1.orientedHeightMm = 195.6;
+
+        PeerProtocol::PeerDisplayDescriptor d3{};
+        d3.displayKey = "mac-id-3"; d3.isActive = true; d3.isPrimary = false;
+        d3.boundsX = static_cast<double>(projected[1].osX);
+        d3.boundsY = static_cast<double>(projected[1].osY);
+        d3.boundsW = 2560.0; d3.boundsH = 1440.0;
+        d3.orientedWidthMm = 599.3; d3.orientedHeightMm = 340.2;
+        macTopo.displays = { d1, d3 };
+
+        auto roundTripped = PeerLayout::ConvertHostTopologyToMmPlacements(macTopo, 0.0, -54.9);
+        EXPECT_EQ(roundTripped.size(), 2u);
+        EXPECT_NEAR(roundTripped[1].xMm, -599.3, 0.2);
+        EXPECT_TRUE(std::fabs(roundTripped[1].yMm - (-195.1)) < 2.0);
+    }
+
+    // 19. CrossHost 蓝缝拖动整机刚体平移保护同机多屏相对间距；IntraHost 仅单独移动单屏
+    void TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 10000;
+        layout.updatedByHostId = "mac-1";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", true, true, 0, 300.0, 200.0, 1512, 982, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-ext", "", 0, "Mac Ext", false, false, 0, 500.0, 300.0, 2560, 1440, 300.0, -50.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-left", "", 0, "Win Left", false, true, 0, 400.0, 300.0, 2560, 1440, 800.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 400.0, 300.0, 2560, 1440, 1200.0, 80.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-above", "", 0, "Win Above", false, false, 0, 400.0, 300.0, 2560, 1440, 800.0, -300.0 },
+        };
+
+        // CrossHost 拖动 +40mm：win-1 名下三块屏同步刚体平移 +40mm，相对间距 100% 保持，mac-1 不动
+        auto crossShifted = PeerLayout::ApplySeamTangentDelta(
+            layout, "mac-1#mac-ext:right->win-1#win-left:left", 40.0, "mac-1");
+        EXPECT_NEAR(crossShifted.displays[0].yMm, 0.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[1].yMm, -50.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[2].yMm, 40.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[3].yMm, 120.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[4].yMm, -260.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[3].yMm - crossShifted.displays[2].yMm, 80.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[4].yMm - crossShifted.displays[2].yMm, -300.0, 0.05);
+
+        // IntraHost 拖动 -25mm：仅副屏 win-right 单独移动，主屏 win-left 与另一副屏 win-above 不变
+        auto intraShifted = PeerLayout::ApplySeamTangentDelta(
+            layout, "win-1#win-left:right->win-1#win-right:left", -25.0, "mac-1");
+        EXPECT_NEAR(intraShifted.displays[2].yMm, 0.0, 0.05);
+        EXPECT_NEAR(intraShifted.displays[3].yMm, 55.0, 0.05);
+        EXPECT_NEAR(intraShifted.displays[4].yMm, -300.0, 0.05);
+    }
+
+    // 20. 复合蓝边抓取热区：核心轨 32 DIP ∪ 中点手柄 64×104 DIP，32..76 DIP 非手柄外围淡晕区绝不误拦截
+    void TestScreenCalibrationHotzoneCompositeCoreRailAndHandle()
+    {
+        EXPECT_NEAR(Calibration::kEdgeStripThicknessDip, 76.0, 1e-6);
+        EXPECT_NEAR(Calibration::kBlueHotzoneDip, 32.0, 1e-6);
+        EXPECT_NEAR(Calibration::kBlueHandleDepthDip, 64.0, 1e-6);
+        EXPECT_NEAR(Calibration::kBlueHandleLengthDip, 104.0, 1e-6);
+        EXPECT_NEAR(Calibration::kGuideLineThicknessDip, 4.0, 1e-6);
+        EXPECT_NEAR(Calibration::kDonePillTopMarginDip, 84.0, 1e-6);
+        EXPECT_NEAR(Calibration::kDragBadgeEdgeInsetDip, 86.0, 1e-6);
+
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0 },
+        };
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-1";
+        localTopo.os = "windows";
+        PeerProtocol::PeerDisplayDescriptor descA{};
+        descA.displayKey = "win-main"; descA.boundsX = 0; descA.boundsY = 0; descA.boundsW = 2400; descA.boundsH = 1200;
+        descA.orientedWidthMm = 600; descA.orientedHeightMm = 300; descA.isActive = true; descA.isPrimary = true;
+        PeerProtocol::PeerDisplayDescriptor descB{};
+        descB.displayKey = "win-side"; descB.boundsX = 2400; descB.boundsY = 200; descB.boundsW = 1600; descB.boundsH = 800;
+        descB.orientedWidthMm = 400; descB.orientedHeightMm = 200; descB.isActive = true; descB.isPrimary = false;
+        localTopo.displays = { descA, descB };
+
+        auto res = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, std::nullopt);
+        EXPECT_EQ(res.seams.size(), 1u);
+
+        Calibration::OverlayScene scene{};
+        scene.active = true;
+        scene.isInitiator = true;
+        scene.localHostId = "win-1";
+        scene.initiatorHostId = "win-1";
+        scene.seams = res.seams;
+        scene.hasVerticalBlueSeam = true;
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec specA{};
+        specA.gdiDeviceName = L"\\\\.\\DISPLAY1";
+        specA.displayKey = "win-main";
+        specA.hostId = "win-1";
+        specA.boundsPx = { 0, 0, 2400, 1200 };
+        specA.dpiScale = 1.0; // 1 DIP == 1 px
+        specA.isPrimary = true;
+        specA.descriptor = descA;
+        specA.placement = layout.displays[0];
+        specA.border = *res.FindBorder("win-1", "win-main");
+        scene.displays = { specA };
+
+        // Right edge blue segment is y in [200..1000], midpoint y = 600, length = 800 DIP (>= 96 DIP full handle)
+        // 1. Core rail [0..32 DIP] off-midpoint (dist=30, y=260): HITS + boundsPx populated
+        auto coreHit = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 30, 260, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(coreHit.has_value());
+        EXPECT_TRUE(coreHit->boundsPx == specA.boundsPx);
+        EXPECT_EQ(coreHit->edge, PeerLayout::AdjacencyEdge::Right);
+
+        // 2. Midpoint handle [32..64 DIP] × [600-52..600+52] (dist=56, y=600 & y=650): HITS
+        auto handleCenterHit = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 56, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(handleCenterHit.has_value());
+        auto handleEdgeHit = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 60, 650, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(handleEdgeHit.has_value());
+
+        // 3. Outer fade zone (dist=48 in 32..64 DIP, off-midpoint y=260): MUST NOT intercept
+        auto fadeOffMidMiss = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 48, 260, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!fadeOffMidMiss.has_value());
+
+        // 4. Outer fade zone beyond handle depth (dist=70 in 64..76 DIP, even at midpoint y=600): MUST NOT intercept
+        auto fadeTooDeepMiss = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 70, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!fadeTooDeepMiss.has_value());
+
+        // 5. Done pill priority passthrough even over midpoint handle
+        Calibration::ScreenRectPx donePill{ 2330, 580, 2400, 620 };
+        auto donePass = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 56, 600, donePill);
+        EXPECT_TRUE(!donePass.has_value());
+
+        // 6. Short blue seam (< 36 DIP): core rail hits, outer handle does NOT exist
+        auto tinyScene = scene;
+        tinyScene.displays[0].border.right = {
+            PeerLayout::DisplayEdgeSegment{ 0.0, 585.0, false, std::nullopt },
+            PeerLayout::DisplayEdgeSegment{ 585.0, 615.0, true, res.seams[0].seamId },
+            PeerLayout::DisplayEdgeSegment{ 615.0, 1200.0, false, std::nullopt },
+        };
+        auto tinyCoreHit = Calibration::HitTestBlueSeamHotzone(tinyScene, layout, 2399 - 20, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(tinyCoreHit.has_value());
+        auto tinyOuterMiss = Calibration::HitTestBlueSeamHotzone(tinyScene, layout, 2399 - 45, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!tinyOuterMiss.has_value());
+    }
 } // namespace
 
 int main()
@@ -1519,6 +1700,9 @@ int main()
     RunTest("4-Screen Full Seams & Red/Blue Complement Border Slicing", TestFourScreenFullSeamsAndComplementBorders);
     RunTest("ApplySeamTangentDelta + Overlap Push-Out + Mixed-DPI Projection & DPI Fallback", TestSeamTangentDeltaAndMixedDpiProjection);
     RunTest("Calibration Hotzone, Done-Pill Passthrough, Tangent Sign, Origin-Only DDC Fast Path & TrayProtocol POD", TestCalibrationHotzoneSignOriginFastPathAndTrayPod);
+    RunTest("ProjectHostDisplaysToOsOrigins_CrossPpiMatchesMacEngine", TestProjectHostDisplaysToOsOriginsCrossPpiMatchesMacEngine);
+    RunTest("ApplySeamTangentDelta_CrossHostRigidBodyPreservesIntraHostSpacing", TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing);
+    RunTest("ScreenCalibrationHotzone_CompositeCoreRailAndHandle", TestScreenCalibrationHotzoneCompositeCoreRailAndHandle);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
