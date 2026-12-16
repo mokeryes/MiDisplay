@@ -227,6 +227,7 @@ enum PeerSocketHelpers {
 final class PeerChannelSession {
     let channel: PeerChannelKind
     let remoteIP: String
+    let localInterfaceName: String?
     let peerRecord: TrustedPeerRecord
 
     private let fd: Int32
@@ -250,6 +251,7 @@ final class PeerChannelSession {
     ) {
         self.channel = channel
         self.remoteIP = remoteIP
+        self.localInterfaceName = PeerLinkSystemProbe.localInterfaceName(forSocketFd: fd)
         self.peerRecord = peerRecord
         self.fd = fd
         self.initialTrailingBytes = initialTrailingBytes
@@ -498,6 +500,8 @@ final class PeerConnectionEngine {
     private var bulkSession: PeerChannelSession?
     private var activeRemoteBulkPort: UInt16 = PeerWireConstants.bulkPort
     private var lastControlActivityMs: Int64 = 0
+    private var lastPingTsMs: Int64 = 0
+    private var lastPingSentUptime: TimeInterval = 0
     private var heartbeatTimer: DispatchSourceTimer?
     private let heartbeatQueue = DispatchQueue(label: "com.midisplay.peer.heartbeat", qos: .utility)
 
@@ -520,6 +524,7 @@ final class PeerConnectionEngine {
     var onPendingTrustRequestChanged: ((PendingTrustRequest?) -> Void)?
     var onPeerUnpaired: (() -> Void)?
     var onClockSample: ((Int64, Int64, Int64, String) -> Void)? // (t1, t2, t3, peerHostId)
+    var onControlRttSample: ((Int) -> Void)? // 单调时钟测得的 Control 往返延迟（ms）
 
     init(
         identityStore: PeerIdentityStore,
@@ -557,6 +562,12 @@ final class PeerConnectionEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return controlSession?.remoteIP
+    }
+
+    var activeControlLocalInterface: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlSession?.localInterfaceName
     }
 
     var currentPendingTrustRequest: PendingTrustRequest? {
@@ -1262,6 +1273,19 @@ final class PeerConnectionEngine {
                 if let pong = try? JSONDecoder().decode(PeerHeartbeatPacket.self, from: payload),
                    let echoTs = pong.echoTsMs {
                     onClockSample?(echoTs, pong.tsMs, nowMs, peerHostId)
+                    var measuredRttMs: Int?
+                    stateLock.lock()
+                    if echoTs == lastPingTsMs && lastPingSentUptime > 0 {
+                        let elapsedMs = (ProcessInfo.processInfo.systemUptime - lastPingSentUptime) * 1000.0
+                        if elapsedMs >= 0 && elapsedMs <= 5000 {
+                            measuredRttMs = Int(elapsedMs.rounded())
+                        }
+                        lastPingSentUptime = 0
+                    }
+                    stateLock.unlock()
+                    if let measuredRttMs {
+                        onControlRttSample?(measuredRttMs)
+                    }
                 }
             } else if header.msgType == PeerMessageType.peerUnpairNotify.rawValue {
                 if let notify = try? JSONDecoder().decode(PeerUnpairNotifyPacket.self, from: payload),
@@ -1314,6 +1338,10 @@ final class PeerConnectionEngine {
             ctrl.close(notifyReason: "heartbeat_timeout")
             return
         }
+        stateLock.lock()
+        lastPingTsMs = nowMs
+        lastPingSentUptime = ProcessInfo.processInfo.systemUptime
+        stateLock.unlock()
         _ = ctrl.sendJSON(msgType: .heartbeatPing, value: PeerHeartbeatPacket(tsMs: nowMs))
     }
 

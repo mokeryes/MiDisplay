@@ -2208,6 +2208,7 @@ final class AppState: ObservableObject {
             "Debug Logging: \(debugLoggingEnabled ? "enabled" : "disabled")",
             "Off-Host Auto-Disconnect: \(offHostAutoDisconnectEnabled ? "enabled" : "disabled") (activeAutoDisconnected=\(offHostDisconnectState.autoDisconnectedMonitorIds.count))",
             "Permissions: accessibility=\(permissionSnapshot.accessibility) (mediaTapActive=\(volumeTapActive)), bluetooth=\(blePermLabel), localNetwork=\(localNetLabel)",
+            "Peer Link: \(peerLink.diagnosticSummary(role: softKvm.role))",
             "Display Snapshot: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
             "Configured Monitors: \(controllers.count)",
         ]

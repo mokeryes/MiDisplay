@@ -485,15 +485,27 @@ func runSoftKvmTests() {
         try kvmExpect(reclaimEffects.contains(.sendControlSync(KvmControlSyncPayload(sessionId: sid, action: "emergency_reclaim", targetDisplayKey: ""))))
     }
 
-    // 7. 2.5ms mouse coalescer & 120-unit scroll wheel accumulator
-    test("2.5ms 鼠标相对位移合并器与 120-刻度亚格滚轮小数累加器（不吞零）") {
+    // 7. Leading-edge mouse coalescer & 120-unit scroll wheel accumulator
+    test("前沿即时鼠标相对位移合并器与 120-刻度亚格滚轮小数累加器（不吞零）") {
         var coalescer = KvmMouseDeltaCoalescer(windowMs: 2.5)
-        try kvmExpect(coalescer.push(dx: 3, dy: -2, atMs: 10.0) == nil)
+        // 首包 0ms 前沿即发，消除低频/慢速移动时的尾部定时等待
+        let first = coalescer.push(dx: 3, dy: -2, atMs: 10.0)
+        try kvmExpectEqual(first?.dx, 3)
+        try kvmExpectEqual(first?.dy, -2)
+        try kvmExpect(!coalescer.hasPending)
+        // 窗口内 (11.0, 12.0 < 12.5) 合并累加不抢发，12.6ms (>= 12.5) 精确吐出合并值
         try kvmExpect(coalescer.push(dx: 4, dy: -1, atMs: 11.0) == nil)
         try kvmExpect(coalescer.push(dx: 2, dy: 5, atMs: 12.0) == nil)
         let emitted = coalescer.push(dx: 1, dy: 0, atMs: 12.6)
-        try kvmExpectEqual(emitted?.dx, 10)
-        try kvmExpectEqual(emitted?.dy, 2)
+        try kvmExpectEqual(emitted?.dx, 7)
+        try kvmExpectEqual(emitted?.dy, 4)
+        try kvmExpect(!coalescer.hasPending)
+        // 尾包延迟到期后由 flushIfDue 吐出
+        try kvmExpect(coalescer.push(dx: 2, dy: 3, atMs: 13.5) == nil)
+        try kvmExpect(coalescer.flushIfDue(atMs: 14.9) == nil)
+        let tail = coalescer.flushIfDue(atMs: 15.1)
+        try kvmExpectEqual(tail?.dx, 2)
+        try kvmExpectEqual(tail?.dy, 3)
         try kvmExpect(!coalescer.hasPending)
 
         // Sub-notch wheel accumulator: sending 10 tiny +6 wire units (1.5px each) must never truncate to 0
@@ -1169,31 +1181,37 @@ func runSoftKvmTests() {
         }
     }
 
-    // 18. 250Hz (4ms) mouse coalescing + concurrent move/wheel same-frame batch packing
-    test("250Hz 鼠标移动合并（4ms）与并发移动+滚轮同帧合并打包") {
+    // 18. Leading-edge 250Hz (4ms) mouse coalescing + concurrent move/wheel same-frame batch packing
+    test("前沿即时 250Hz 鼠标移动节流（4ms）与并发移动+滚轮同帧合并打包") {
         try kvmExpectEqual(SoftKvmWireConstants.mouseCoalesceWindowMs, 4.0)
         try kvmExpectEqual(SoftKvmWireConstants.wheelCoalesceWindowMs, 16.0)
 
         var mouseCoal = KvmMouseDeltaCoalescer()
         var wheelCoal = KvmWheelDeltaCoalescer()
 
-        // t=0..3ms 内持续 1000Hz 移动不抢发，t=4.0ms 吐出合并位移
-        try kvmExpect(mouseCoal.push(dx: 2, dy: -1, atMs: 100.0) == nil)
+        // t=100.0ms 首帧 0ms 前沿即时发出；100..104ms 窗口内持续 1000Hz 移动累加，t=104.2ms 锁定 4ms 节拍吐出
+        let lead = mouseCoal.push(dx: 2, dy: -1, atMs: 100.0)
+        try kvmExpectEqual(lead?.dx, 2)
+        try kvmExpectEqual(lead?.dy, -1)
         try kvmExpect(wheelCoal.push(wireX: 0, wireY: 120, isContinuous: false, atMs: 101.0) == nil)
         try kvmExpect(mouseCoal.push(dx: 3, dy: 2, atMs: 102.0) == nil)
         try kvmExpect(mouseCoal.push(dx: 4, dy: 0, atMs: 103.5) == nil)
         let move1 = mouseCoal.push(dx: 1, dy: 1, atMs: 104.2)
-        try kvmExpectEqual(move1?.dx, 10)
-        try kvmExpectEqual(move1?.dy, 2)
+        try kvmExpectEqual(move1?.dx, 8)
+        try kvmExpectEqual(move1?.dy, 3)
         // t=104.2ms 滚轮尚未到期（16ms 窗口），不拆包提前抢发
         try kvmExpect(wheelCoal.flushIfDue(atMs: 104.2) == nil)
 
-        // t=117.5ms 鼠标 4ms 窗口到期时，滚轮 16ms 窗口也已到期 -> 可在同一帧 0x32 中打包发出
-        try kvmExpect(mouseCoal.push(dx: 5, dy: -3, atMs: 113.0) == nil)
+        // 120/125Hz 低频移动（间隔 >= 4ms）每帧均 0ms 零延迟即时发出，绝不落入尾部等待拍频
+        let move125Hz = mouseCoal.push(dx: 5, dy: -3, atMs: 113.0)
+        try kvmExpectEqual(move125Hz?.dx, 5)
+        try kvmExpectEqual(move125Hz?.dy, -3)
+
+        // t=117.5ms 距 113.0ms >= 4ms，鼠标前沿吐出同时滚轮 16ms 窗口也已到期 -> 可在同一帧 0x32 中打包发出
         let move2 = mouseCoal.push(dx: 6, dy: -2, atMs: 117.5)
         let wheel2 = wheelCoal.flushIfDue(atMs: 117.5)
-        try kvmExpectEqual(move2?.dx, 11)
-        try kvmExpectEqual(move2?.dy, -5)
+        try kvmExpectEqual(move2?.dx, 6)
+        try kvmExpectEqual(move2?.dy, -2)
         try kvmExpectEqual(wheel2?.wireY, 120)
         try kvmExpectEqual(wheel2?.isContinuous, false)
     }
@@ -1419,6 +1437,96 @@ func runSoftKvmTests() {
         if Darwin.getsockopt(ctrl.fd, IPPROTO_IP, IP_TOS, &tos, &optLen) == 0 {
             try kvmExpectEqual(tos & IPTOS_LOWDELAY, IPTOS_LOWDELAY, "control socket should set IPTOS_LOWDELAY")
         }
+    }
+
+    // 22. Wi-Fi 5GHz AWDL channel conflict & Control RTT jitter diagnostics
+    test("PeerLinkDiagnosticsEvaluator Wi-Fi 5GHz/AWDL 跳频冲突判定与控制 RTT 抖动统计") {
+        // 监管区域 AWDL 社交信道映射（CN/US -> 149，DE/GB/JP -> 44）
+        try kvmExpectEqual(PeerLinkDiagnosticsEvaluator.recommendedAwdlSocialChannel(regionCode: "CN"), 149)
+        try kvmExpectEqual(PeerLinkDiagnosticsEvaluator.recommendedAwdlSocialChannel(regionCode: "US"), 149)
+        try kvmExpectEqual(PeerLinkDiagnosticsEvaluator.recommendedAwdlSocialChannel(regionCode: nil), 149)
+        try kvmExpectEqual(PeerLinkDiagnosticsEvaluator.recommendedAwdlSocialChannel(regionCode: "JP"), 44)
+        try kvmExpectEqual(PeerLinkDiagnosticsEvaluator.recommendedAwdlSocialChannel(regionCode: "DE"), 44)
+        try kvmExpectEqual(PeerLinkDiagnosticsEvaluator.recommendedAwdlSocialChannel(regionCode: "GB"), 44)
+
+        // 传输介质判定（Wi-Fi vs 有线 vs 169.254 链路本地直连）
+        try kvmExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(localInterfaceName: "en0", wifiInterfaceName: "en0", remoteIP: "192.168.3.53"),
+            .wifi
+        )
+        try kvmExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(localInterfaceName: "en4", wifiInterfaceName: "en0", remoteIP: "192.168.3.53"),
+            .wired
+        )
+        try kvmExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(localInterfaceName: nil, wifiInterfaceName: "en0", remoteIP: "169.254.12.34"),
+            .wired
+        )
+
+        // Wi-Fi 5GHz Ch44 + CN + awdl0=up -> 触发跳频冲突告警（建议改信道 149）
+        let ch44Wifi = PeerWifiSnapshot(
+            interfaceName: "en0",
+            powerOn: true,
+            channelNumber: 44,
+            channelBand: .band5GHz,
+            channelWidthMHz: 160,
+            countryCode: nil,
+            rssiDbm: -32,
+            txRateMbps: 1921,
+            awdlUpAndRunning: true
+        )
+        let emptyRtt = PeerRttTracker()
+        let conflict = PeerLinkDiagnosticsEvaluator.evaluate(
+            transport: .wifi,
+            wifi: ch44Wifi,
+            rtt: emptyRtt,
+            fallbackRegionCode: "CN"
+        )
+        try kvmExpectEqual(conflict.kind, .wifiAwdlChannelConflict(currentChannel: 44, recommendedChannel: 149))
+        try kvmExpect(conflict.isWarning)
+
+        // 同信道 149 或有线连接：零误报
+        let ch149Wifi = PeerWifiSnapshot(
+            interfaceName: "en0",
+            powerOn: true,
+            channelNumber: 149,
+            channelBand: .band5GHz,
+            channelWidthMHz: 80,
+            countryCode: "CN",
+            rssiDbm: -32,
+            txRateMbps: 1200,
+            awdlUpAndRunning: true
+        )
+        let okSameCh = PeerLinkDiagnosticsEvaluator.evaluate(
+            transport: .wifi,
+            wifi: ch149Wifi,
+            rtt: emptyRtt,
+            fallbackRegionCode: "CN"
+        )
+        try kvmExpectEqual(okSameCh.kind, .none)
+
+        let okWired = PeerLinkDiagnosticsEvaluator.evaluate(
+            transport: .wired,
+            wifi: ch44Wifi,
+            rtt: emptyRtt,
+            fallbackRegionCode: "CN"
+        )
+        try kvmExpectEqual(okWired.kind, .none)
+
+        // 即使同信道，当单调控制 RTT 出现持续毛刺（>=3 次 >=25ms 且峰值 >=40ms）也给出延迟抖动提示
+        var jitterRtt = PeerRttTracker(capacity: 8, spikeThresholdMs: 25)
+        for sample in [2, 3, 45, 2, 62, 1, 83, 2] {
+            jitterRtt.record(rttMs: sample)
+        }
+        try kvmExpectEqual(jitterRtt.spikeCount, 3)
+        try kvmExpectEqual(jitterRtt.maxMs, 83)
+        let jitterAdv = PeerLinkDiagnosticsEvaluator.evaluate(
+            transport: .wifi,
+            wifi: ch149Wifi,
+            rtt: jitterRtt,
+            fallbackRegionCode: "CN"
+        )
+        try kvmExpectEqual(jitterAdv.kind, .highControlJitter(maxRttMs: 83, spikeCount: 3, sampleCount: 8))
     }
 
     if failed > 0 {

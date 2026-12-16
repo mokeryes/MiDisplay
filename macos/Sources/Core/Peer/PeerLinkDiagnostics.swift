@@ -1,0 +1,344 @@
+import CoreWLAN
+import Darwin
+import Foundation
+
+// MARK: - 局域网协同控制链路诊断（Wi-Fi 5GHz / AWDL 跳频冲突检测 + 单调控制 RTT 抖动统计）
+
+enum PeerTransportKind: String, Equatable, Sendable {
+    case wired = "wired"
+    case wifi = "wifi"
+    case unknown = "unknown"
+}
+
+enum PeerWifiChannelBand: String, Equatable, Sendable {
+    case band2GHz = "2.4GHz"
+    case band5GHz = "5GHz"
+    case band6GHz = "6GHz"
+    case unknown = "unknown"
+}
+
+struct PeerWifiSnapshot: Equatable, Sendable {
+    let interfaceName: String?
+    let powerOn: Bool
+    let channelNumber: Int?
+    let channelBand: PeerWifiChannelBand
+    let channelWidthMHz: Int?
+    let countryCode: String?
+    let rssiDbm: Int?
+    let txRateMbps: Double?
+    let awdlUpAndRunning: Bool
+
+    var diagnosticSummary: String {
+        let iface = interfaceName ?? "wifi"
+        let ch = channelNumber.map(String.init) ?? "-"
+        let width = channelWidthMHz.map { "/\($0)MHz" } ?? ""
+        let rssi = rssiDbm.map { " rssi=\($0)dBm" } ?? ""
+        let tx = txRateMbps.map { String(format: " tx=%.0fMbps", $0) } ?? ""
+        let awdl = awdlUpAndRunning ? "up" : "down"
+        return "\(iface) ch=\(ch)/\(channelBand.rawValue)\(width)\(rssi)\(tx) awdl0=\(awdl)"
+    }
+}
+
+struct PeerRttTracker: Equatable, Sendable {
+    let capacity: Int
+    let spikeThresholdMs: Int
+    private(set) var samplesMs: [Int] = []
+
+    init(capacity: Int = 16, spikeThresholdMs: Int = 25) {
+        self.capacity = max(1, capacity)
+        self.spikeThresholdMs = max(1, spikeThresholdMs)
+    }
+
+    mutating func record(rttMs: Int) {
+        let clamped = min(max(0, rttMs), 5000)
+        samplesMs.append(clamped)
+        if samplesMs.count > capacity {
+            samplesMs.removeFirst(samplesMs.count - capacity)
+        }
+    }
+
+    mutating func reset() {
+        samplesMs.removeAll()
+    }
+
+    var latestMs: Int? {
+        samplesMs.last
+    }
+
+    var medianMs: Int? {
+        guard !samplesMs.isEmpty else { return nil }
+        let sorted = samplesMs.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    var maxMs: Int? {
+        samplesMs.max()
+    }
+
+    var spikeCount: Int {
+        samplesMs.reduce(0) { $0 + ($1 >= spikeThresholdMs ? 1 : 0) }
+    }
+
+    var diagnosticSummary: String {
+        guard let median = medianMs, let peak = maxMs else {
+            return "n/a"
+        }
+        return "median=\(median)ms max=\(peak)ms spikes=\(spikeCount)/\(samplesMs.count)"
+    }
+}
+
+enum PeerLinkAdvisoryKind: Equatable, Sendable {
+    case none
+    case wifiAwdlChannelConflict(currentChannel: Int, recommendedChannel: Int)
+    case highControlJitter(maxRttMs: Int, spikeCount: Int, sampleCount: Int)
+}
+
+struct PeerLinkAdvisory: Equatable, Sendable {
+    let kind: PeerLinkAdvisoryKind
+    let title: String
+    let suggestion: String
+
+    static let none = PeerLinkAdvisory(kind: .none, title: "", suggestion: "")
+
+    var isWarning: Bool {
+        kind != .none
+    }
+
+    var diagnosticTag: String {
+        switch kind {
+        case .none:
+            return "ok"
+        case .wifiAwdlChannelConflict(let current, let recommended):
+            return "wifiAwdlChannelConflict(\(current)->\(recommended))"
+        case .highControlJitter(let maxRttMs, let spikes, let total):
+            return "highControlJitter(max=\(maxRttMs)ms,spikes=\(spikes)/\(total))"
+        }
+    }
+}
+
+struct PeerLinkDiagnosticReport: Equatable, Sendable {
+    let transport: PeerTransportKind
+    let activeInterfaceName: String?
+    let wifi: PeerWifiSnapshot?
+    let rttSummary: String
+    let advisory: PeerLinkAdvisory
+
+    static let empty = PeerLinkDiagnosticReport(
+        transport: .unknown,
+        activeInterfaceName: nil,
+        wifi: nil,
+        rttSummary: "n/a",
+        advisory: .none
+    )
+
+    func formattedSummary(statusLabel: String, roleLabel: String) -> String {
+        let transportDesc: String
+        switch transport {
+        case .wifi:
+            if let wifi {
+                transportDesc = "wifi(\(wifi.diagnosticSummary))"
+            } else {
+                transportDesc = "wifi(\(activeInterfaceName ?? "en0"))"
+            }
+        case .wired:
+            transportDesc = "wired(\(activeInterfaceName ?? "eth"))"
+        case .unknown:
+            if let wifi, wifi.powerOn {
+                transportDesc = "unknown(\(wifi.diagnosticSummary))"
+            } else {
+                transportDesc = "unknown"
+            }
+        }
+        return "status=\(statusLabel), role=\(roleLabel), transport=\(transportDesc), rtt=\(rttSummary), advisory=\(advisory.diagnosticTag)"
+    }
+}
+
+enum PeerLinkDiagnosticsEvaluator {
+    /// 欧洲 / 英国 / 日本等 ETSI 监管区域 Apple AWDL 5GHz 社交信道为 44；中国 / 北美 / 亚太等区域为 149。
+    private static let awdlChannel44Regions: Set<String> = [
+        "AT", "BE", "BG", "CH", "CY", "CZ", "DE", "DK", "EE", "ES",
+        "FI", "FR", "GB", "GR", "HR", "HU", "IE", "IN", "IS", "IT",
+        "JP", "LI", "LT", "LU", "LV", "MT", "NL", "NO", "PL", "PT",
+        "RO", "RU", "SE", "SI", "SK", "TR", "UA", "UK", "ZA",
+    ]
+
+    static func recommendedAwdlSocialChannel(regionCode: String?) -> Int {
+        guard let raw = regionCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !raw.isEmpty else {
+            return 149
+        }
+        return awdlChannel44Regions.contains(raw) ? 44 : 149
+    }
+
+    static func resolveTransportKind(
+        localInterfaceName: String?,
+        wifiInterfaceName: String?,
+        remoteIP: String?
+    ) -> PeerTransportKind {
+        let local = localInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wifi = wifiInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !local.isEmpty {
+            if !wifi.isEmpty && local == wifi {
+                return .wifi
+            }
+            if local != "lo0" {
+                return .wired
+            }
+        }
+        if let remoteIP, let ip = LanScanner.parseIPv4(remoteIP), (ip & 0xFFFF_0000) == 0xA9FE_0000 {
+            return .wired
+        }
+        if !wifi.isEmpty {
+            return .wifi
+        }
+        return .unknown
+    }
+
+    static func evaluate(
+        transport: PeerTransportKind,
+        wifi: PeerWifiSnapshot?,
+        rtt: PeerRttTracker,
+        fallbackRegionCode: String? = nil
+    ) -> PeerLinkAdvisory {
+        if transport == .wifi,
+           let wifi,
+           wifi.powerOn,
+           wifi.channelBand == .band5GHz,
+           let currentChannel = wifi.channelNumber,
+           wifi.awdlUpAndRunning {
+            let region = (wifi.countryCode?.isEmpty == false) ? wifi.countryCode : fallbackRegionCode
+            let recommended = recommendedAwdlSocialChannel(regionCode: region)
+            if currentChannel != recommended {
+                return PeerLinkAdvisory(
+                    kind: .wifiAwdlChannelConflict(currentChannel: currentChannel, recommendedChannel: recommended),
+                    title: "Wi-Fi 信道 \(currentChannel) 存在系统跳频干扰",
+                    suggestion: "建议改 5GHz 信道 \(recommended) 或有线连接"
+                )
+            }
+        }
+
+        if rtt.samplesMs.count >= 4,
+           rtt.spikeCount >= 3,
+           let maxRtt = rtt.maxMs,
+           maxRtt >= 40 {
+            return PeerLinkAdvisory(
+                kind: .highControlJitter(maxRttMs: maxRtt, spikeCount: rtt.spikeCount, sampleCount: rtt.samplesMs.count),
+                title: "局域网控制延迟波动较高（峰值 \(maxRtt)ms）",
+                suggestion: "建议有线连接"
+            )
+        }
+
+        return .none
+    }
+}
+
+enum PeerLinkSystemProbe {
+    static func currentRegionCode() -> String? {
+        Locale.current.region?.identifier
+    }
+
+    static func isAwdlUpAndRunning() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return false
+        }
+        defer { Darwin.freeifaddrs(first) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            if let namePtr = current.pointee.ifa_name,
+               String(cString: namePtr) == "awdl0" {
+                let flags = Int32(current.pointee.ifa_flags)
+                if (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) {
+                    return true
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return false
+    }
+
+    static func probeWifiSnapshot() -> PeerWifiSnapshot? {
+        guard let iface = CWWiFiClient.shared().interface() else {
+            return nil
+        }
+        let channel = iface.wlanChannel()
+        let band: PeerWifiChannelBand
+        if let channel {
+            switch channel.channelBand {
+            case .band2GHz: band = .band2GHz
+            case .band5GHz: band = .band5GHz
+            case .band6GHz: band = .band6GHz
+            default: band = .unknown
+            }
+        } else {
+            band = .unknown
+        }
+
+        let widthMHz: Int?
+        if let channel {
+            switch channel.channelWidth {
+            case .width20MHz: widthMHz = 20
+            case .width40MHz: widthMHz = 40
+            case .width80MHz: widthMHz = 80
+            case .width160MHz: widthMHz = 160
+            default: widthMHz = nil
+            }
+        } else {
+            widthMHz = nil
+        }
+
+        let powerOn = iface.powerOn()
+        let rssi = powerOn ? iface.rssiValue() : 0
+        let txRate = powerOn ? iface.transmitRate() : 0
+
+        return PeerWifiSnapshot(
+            interfaceName: iface.interfaceName,
+            powerOn: powerOn,
+            channelNumber: channel?.channelNumber,
+            channelBand: band,
+            channelWidthMHz: widthMHz,
+            countryCode: iface.countryCode(),
+            rssiDbm: rssi != 0 ? rssi : nil,
+            txRateMbps: txRate > 0 ? txRate : nil,
+            awdlUpAndRunning: isAwdlUpAndRunning()
+        )
+    }
+
+    static func localInterfaceName(forSocketFd fd: Int32) -> String? {
+        guard fd >= 0 else { return nil }
+        var localAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafeMutablePointer(to: &localAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &addrLen)
+            }
+        }
+        guard rc == 0, localAddr.sin_family == sa_family_t(AF_INET) else {
+            return nil
+        }
+        let targetIp = localAddr.sin_addr.s_addr
+        guard targetIp != 0 else { return nil }
+
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return nil
+        }
+        defer { Darwin.freeifaddrs(first) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            if let sa = current.pointee.ifa_addr,
+               sa.pointee.sa_family == UInt8(AF_INET),
+               let namePtr = current.pointee.ifa_name {
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                if sin.sin_addr.s_addr == targetIp {
+                    return String(cString: namePtr)
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return nil
+    }
+}

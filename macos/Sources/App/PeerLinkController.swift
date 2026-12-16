@@ -26,6 +26,7 @@ final class PeerLinkController: ObservableObject {
     @Published private(set) var peerTopology: PeerHostTopology?
     @Published private(set) var unifiedLayout: UnifiedWorkspaceLayout?
     @Published private(set) var matchedDdcMonitors: [PeerMatchedDdcMonitor] = []
+    @Published private(set) var linkDiagnostics: PeerLinkDiagnosticReport = .empty
 
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
@@ -42,6 +43,7 @@ final class PeerLinkController: ObservableObject {
     private var lastLocalOsBoundsSignature: String = ""
 
     private var autoReconnectTimer: Timer?
+    private var linkDiagTimer: Timer?
     private var startupScanWorkItem: DispatchWorkItem?
     private var relayNoticeClearWorkItem: DispatchWorkItem?
     private var lastAutoDialAttemptAt: Date = .distantPast
@@ -49,6 +51,11 @@ final class PeerLinkController: ObservableObject {
     private var lastLocalMonitorsSnapshot: [LocalDdcMonitorIdentity] = []
     private var lastSystemDisplaysSnapshot: [SystemDisplayInfo] = []
     private var lastExternalControllersSnapshot: [ExternalDisplayController] = []
+    private var rttTracker = PeerRttTracker()
+    private var lastWifiSnapshot: PeerWifiSnapshot?
+    private var lastRegionCode: String? = PeerLinkSystemProbe.currentRegionCode()
+    private var lastLoggedAdvisoryTag: String = ""
+    private let wifiProbeQueue = DispatchQueue(label: "com.midisplay.peer.wifiprobe", qos: .utility)
 
     init(identityStore: PeerIdentityStore = PeerIdentityStore()) {
         self.identityStore = identityStore
@@ -163,6 +170,8 @@ final class PeerLinkController: ObservableObject {
         startupScanWorkItem = nil
         autoReconnectTimer?.invalidate()
         autoReconnectTimer = nil
+        linkDiagTimer?.invalidate()
+        linkDiagTimer = nil
         relayNoticeClearWorkItem?.cancel()
         relayNoticeClearWorkItem = nil
         trustPromptPanel.dismiss()
@@ -544,6 +553,14 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
+        connection.onControlRttSample = { [weak self] rttMs in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.rttTracker.record(rttMs: rttMs)
+                self.recomputeLinkDiagnostics()
+            }
+        }
+
         connection.onPeerUnpaired = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -634,7 +651,107 @@ final class PeerLinkController: ObservableObject {
             if let peerId = pairedPeer?.peerHostId {
                 clockCalibrator.updateBias(localHostId: identityStore.hostId, peerHostId: peerId)
             }
+            rttTracker.reset()
+            lastLoggedAdvisoryTag = ""
             onSessionAuthenticated()
+            refreshLinkDiagnostics()
+            startLinkDiagTimer()
+        } else if !isConnected {
+            rttTracker.reset()
+            lastLoggedAdvisoryTag = ""
+            linkDiagTimer?.invalidate()
+            linkDiagTimer = nil
+            recomputeLinkDiagnostics()
+        }
+    }
+
+    func refreshLinkDiagnostics() {
+        wifiProbeQueue.async { [weak self] in
+            let wifi = PeerLinkSystemProbe.probeWifiSnapshot()
+            let region = PeerLinkSystemProbe.currentRegionCode()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastWifiSnapshot = wifi
+                if let region, !region.isEmpty {
+                    self.lastRegionCode = region
+                }
+                self.recomputeLinkDiagnostics()
+            }
+        }
+    }
+
+    func diagnosticSummary(role: SoftKvmRole) -> String {
+        let statusLabel: String
+        switch linkStatus {
+        case .unpaired:
+            statusLabel = "unpaired"
+        case .disconnected:
+            statusLabel = "disconnected"
+        case .connecting(let ip):
+            statusLabel = "connecting(\(ip))"
+        case .connected(_, let ip, let bulkReady):
+            statusLabel = "connected(\(ip),bulk=\(bulkReady))"
+        }
+        return linkDiagnostics.formattedSummary(statusLabel: statusLabel, roleLabel: role.rawValue)
+    }
+
+    private func startLinkDiagTimer() {
+        linkDiagTimer?.invalidate()
+        let timer = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isConnected else { return }
+                self.refreshLinkDiagnostics()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        linkDiagTimer = timer
+    }
+
+    private func recomputeLinkDiagnostics() {
+        let activeIface = connection.activeControlLocalInterface
+        let remoteIP = connection.activeControlRemoteIP
+        let transport: PeerTransportKind
+        if isConnected {
+            transport = PeerLinkDiagnosticsEvaluator.resolveTransportKind(
+                localInterfaceName: activeIface,
+                wifiInterfaceName: lastWifiSnapshot?.interfaceName,
+                remoteIP: remoteIP
+            )
+        } else {
+            transport = .unknown
+        }
+
+        let advisory: PeerLinkAdvisory
+        if isConnected {
+            advisory = PeerLinkDiagnosticsEvaluator.evaluate(
+                transport: transport,
+                wifi: lastWifiSnapshot,
+                rtt: rttTracker,
+                fallbackRegionCode: lastRegionCode
+            )
+        } else {
+            advisory = .none
+        }
+
+        let report = PeerLinkDiagnosticReport(
+            transport: transport,
+            activeInterfaceName: activeIface,
+            wifi: lastWifiSnapshot,
+            rttSummary: rttTracker.diagnosticSummary,
+            advisory: advisory
+        )
+        if report != linkDiagnostics {
+            linkDiagnostics = report
+        }
+
+        if isConnected && advisory.isWarning && advisory.diagnosticTag != lastLoggedAdvisoryTag {
+            lastLoggedAdvisoryTag = advisory.diagnosticTag
+            AppLogger.shared.warning(
+                "PeerLink 控制链路抖动提示: \(advisory.title)（\(advisory.suggestion)）[\(report.formattedSummary(statusLabel: "connected", roleLabel: "local"))]",
+                category: .peer
+            )
+        } else if !advisory.isWarning {
+            lastLoggedAdvisoryTag = ""
         }
     }
 

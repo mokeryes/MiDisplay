@@ -306,12 +306,15 @@ final class CursorPortalOverlayController {
     private var haloView: CursorPortalHaloView?
 
     private var seamPanels: [(panel: ClickThroughPortalPanel, view: EdgePortalSeamView)] = []
+    private var cachedMainDisplayHeight: CGFloat?
+    private var lastHaloOrigin: NSPoint?
 
     private(set) var currentMode: SoftKvmOverlayMode = .hidden
 
     /// 根据状态机输出更新视觉模式（并在必要时同步定位到当前鼠标 CG 坐标）
     func apply(mode: SoftKvmOverlayMode, cursorCGPoint: CGPoint? = nil) {
         currentMode = mode
+        refreshMainDisplayHeight()
         switch mode {
         case .hidden:
             hideAll()
@@ -358,7 +361,10 @@ final class CursorPortalOverlayController {
 
     func hideAll() {
         currentMode = .hidden
-        haloPanel?.orderOut(nil)
+        lastHaloOrigin = nil
+        if haloPanel?.isVisible == true {
+            haloPanel?.orderOut(nil)
+        }
         hideSeams()
     }
 
@@ -404,7 +410,11 @@ final class CursorPortalOverlayController {
             originY = min(max(originY, frame.minY + 2), frame.maxY - size.height - 2)
         }
 
-        panel.setFrameOrigin(NSPoint(x: originX.rounded(), y: originY.rounded()))
+        let nextOrigin = NSPoint(x: originX.rounded(), y: originY.rounded())
+        if lastHaloOrigin != nextOrigin {
+            lastHaloOrigin = nextOrigin
+            panel.setFrameOrigin(nextOrigin)
+        }
     }
 
     private func showEdgeSeams(for seams: [SoftKvmResolvedSeam]) {
@@ -471,17 +481,26 @@ final class CursorPortalOverlayController {
     }
 
     private func hideSeams() {
-        for entry in seamPanels {
+        for entry in seamPanels where entry.panel.isVisible {
             entry.panel.orderOut(nil)
         }
     }
 
-    private func mainDisplayHeightCG() -> CGFloat {
+    private func refreshMainDisplayHeight() {
         let bounds = CGDisplayBounds(CGMainDisplayID())
         if bounds.height > 0 {
-            return bounds.height
+            cachedMainDisplayHeight = bounds.height
+        } else {
+            cachedMainDisplayHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? 1080
         }
-        return NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? 1080
+    }
+
+    private func mainDisplayHeightCG() -> CGFloat {
+        if let cached = cachedMainDisplayHeight, cached > 0 {
+            return cached
+        }
+        refreshMainDisplayHeight()
+        return cachedMainDisplayHeight ?? 1080
     }
 
     private func cgPointToCocoa(_ pt: CGPoint) -> NSPoint {

@@ -670,25 +670,33 @@ namespace SoftKvm
     class MouseDeltaCoalescer
     {
     public:
-        void AddDelta(int32_t dx, int32_t dy, uint64_t nowUs) noexcept
+        void AddDelta(int32_t dx, int32_t dy, uint64_t /*nowUs*/) noexcept
         {
             if (dx == 0 && dy == 0) return;
-            if (!m_hasPending)
-            {
-                m_windowStartUs = nowUs;
-                m_hasPending = true;
-            }
+            m_hasPending = true;
             m_dx += dx;
             m_dy += dy;
         }
 
         bool HasPending() const noexcept { return m_hasPending && (m_dx != 0 || m_dy != 0); }
 
+        // 前沿即时节流：空闲首帧或距上次发出已满 kCoalesceWindowUs 时立即就绪，窗口内高频位移则累加至到期
         bool ShouldFlush(uint64_t nowUs) const noexcept
         {
             if (!HasPending()) return false;
-            if (nowUs < m_windowStartUs) return true;
-            return (nowUs - m_windowStartUs) >= kCoalesceWindowUs;
+            if (!m_hasEmitted || nowUs < m_lastEmitUs) return true;
+            return (nowUs - m_lastEmitUs) >= kCoalesceWindowUs;
+        }
+
+        std::optional<std::pair<int32_t, int32_t>> Flush(uint64_t nowUs) noexcept
+        {
+            auto out = Flush();
+            if (out.has_value())
+            {
+                m_lastEmitUs = nowUs;
+                m_hasEmitted = true;
+            }
+            return out;
         }
 
         std::optional<std::pair<int32_t, int32_t>> Flush() noexcept
@@ -711,15 +719,17 @@ namespace SoftKvm
         {
             m_dx = 0;
             m_dy = 0;
-            m_windowStartUs = 0;
+            m_lastEmitUs = 0;
             m_hasPending = false;
+            m_hasEmitted = false;
         }
 
     private:
         int32_t m_dx{ 0 };
         int32_t m_dy{ 0 };
-        uint64_t m_windowStartUs{ 0 };
+        uint64_t m_lastEmitUs{ 0 };
         bool m_hasPending{ false };
+        bool m_hasEmitted{ false };
     };
 
     // 亚格滚轮小数累积器：支持任意步进量子（如 1 单位高精平滑滚动，或 120 单位传统刻痕模式），

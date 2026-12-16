@@ -426,16 +426,24 @@ namespace
         in.extraHeldVk = 0x58;
         EXPECT_TRUE(SoftKvm::IsTriggerHeld(cfg, in));
 
-        // 2.5ms 鼠标增量合并器
+        // 前沿即时 2.5ms 鼠标增量合并器：首包 0ms 即发，窗口内高频位移累加至到期再吐出
         SoftKvm::MouseDeltaCoalescer coalescer;
         coalescer.AddDelta(3, -2, 10000);
+        EXPECT_TRUE(coalescer.ShouldFlush(10000));
+        auto lead = coalescer.Flush(10000);
+        EXPECT_TRUE(lead.has_value());
+        EXPECT_EQ(lead->first, 3);
+        EXPECT_EQ(lead->second, -2);
+        EXPECT_TRUE(!coalescer.HasPending());
+
         coalescer.AddDelta(5, 4, 11000);
+        coalescer.AddDelta(2, -1, 12000);
         EXPECT_TRUE(!coalescer.ShouldFlush(12499));
         EXPECT_TRUE(coalescer.ShouldFlush(12500));
-        auto flushed = coalescer.Flush();
+        auto flushed = coalescer.Flush(12500);
         EXPECT_TRUE(flushed.has_value());
-        EXPECT_EQ(flushed->first, 8);
-        EXPECT_EQ(flushed->second, 2);
+        EXPECT_EQ(flushed->first, 7);
+        EXPECT_EQ(flushed->second, 3);
         EXPECT_TRUE(!coalescer.HasPending());
 
         // WHEEL_DELTA (120) 亚格小数累积器（模拟触控板微小移动 ±30 累积，永不截断归零）

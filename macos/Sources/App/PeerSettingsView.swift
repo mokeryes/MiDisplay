@@ -41,6 +41,7 @@ struct PeerSettingsView: View {
         .onAppear {
             state.syncPeerLinkTopology()
             state.softKvm.refreshAccessibilityStatus()
+            peerLink.refreshLinkDiagnostics()
             peerLink.scanNow()
         }
     }
@@ -86,6 +87,29 @@ struct PeerSettingsView: View {
                     connectedPeerSection(p, peer: paired)
                 } else {
                     unpairedDiscoverySection(p)
+                }
+
+                if peerLink.isConnected && peerLink.linkDiagnostics.advisory.isWarning {
+                    let advisory = peerLink.linkDiagnostics.advisory
+                    AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(p.ember)
+
+                            Text(advisory.title)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 8)
+
+                            Text(advisory.suggestion)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                        }
+                    }
                 }
 
                 if let err = peerLink.connectionError, !err.isEmpty {

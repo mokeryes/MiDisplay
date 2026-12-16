@@ -509,7 +509,7 @@ namespace SoftKvm
                     }
                     if (hid != 0)
                     {
-                        if (auto delta = coalescer.Flush())
+                        if (auto delta = coalescer.Flush(MonotonicNowUs()))
                         {
                             outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                         }
@@ -908,7 +908,7 @@ namespace SoftKvm
                 outboundQueue.clear();
                 return out;
             }
-            if (auto delta = coalescer.Flush())
+            if (auto delta = coalescer.Flush(MonotonicNowUs()))
             {
                 outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
             }
@@ -1260,7 +1260,7 @@ namespace SoftKvm
                                             self->vkForwardedToRemote[vk] = true;
                                             self->vkForwardedHid[vk] = *hid;
                                         }
-                                        if (auto delta = self->coalescer.Flush())
+                                        if (auto delta = self->coalescer.Flush(MonotonicNowUs()))
                                         {
                                             self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                                         }
@@ -1277,7 +1277,7 @@ namespace SoftKvm
                                         }
                                         if (shouldForwardUp)
                                         {
-                                            if (auto delta = self->coalescer.Flush())
+                                            if (auto delta = self->coalescer.Flush(MonotonicNowUs()))
                                             {
                                                 self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                                             }
@@ -1492,7 +1492,7 @@ namespace SoftKvm
                                 btn = (HIWORD(ms.mouseData) == XBUTTON2) ? MouseButtonCode::Forward : MouseButtonCode::Back;
                                 down = (wParam == WM_XBUTTONDOWN);
                             }
-                            if (auto delta = self->coalescer.Flush())
+                            if (auto delta = self->coalescer.Flush(nowUs))
                             {
                                 self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                             }
@@ -1506,7 +1506,7 @@ namespace SoftKvm
                             int16_t raw = static_cast<int16_t>(HIWORD(ms.mouseData));
                             int32_t hUnits = (wParam == WM_MOUSEHWHEEL) ? static_cast<int32_t>(raw) : 0;
                             int32_t vUnits = (wParam == WM_MOUSEWHEEL) ? static_cast<int32_t>(raw) : 0;
-                            if (auto delta = self->coalescer.Flush())
+                            if (auto delta = self->coalescer.Flush(nowUs))
                             {
                                 self->outboundQueue.push_back(KvmInputRecord::MakeMouseMove(delta->first, delta->second));
                             }

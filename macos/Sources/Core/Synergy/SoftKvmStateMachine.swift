@@ -634,13 +634,13 @@ struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - 2.5ms 高频鼠标相对位移合并器（适配 1000Hz~4000Hz 鼠标）
+// MARK: - 高回报率鼠标相对位移前沿节流合并器（首包 0ms 即发，连续高回报率锁定 4ms/250Hz 稳态节拍）
 
 struct KvmMouseDeltaCoalescer: Equatable, Sendable {
     let windowMs: Double
     private(set) var pendingDx: Int32 = 0
     private(set) var pendingDy: Int32 = 0
-    private(set) var windowStartMs: Double?
+    private(set) var lastEmitMs: Double?
 
     init(windowMs: Double = SoftKvmWireConstants.mouseCoalesceWindowMs) {
         self.windowMs = max(0.0, windowMs)
@@ -650,46 +650,50 @@ struct KvmMouseDeltaCoalescer: Equatable, Sendable {
         pendingDx != 0 || pendingDy != 0
     }
 
-    /// 累加一次相对鼠标位移；若距本窗口起点已达到 `windowMs` 则立即吐出合并结果。
+    /// 累加一次相对鼠标位移：
+    /// - 空闲首帧或距上次发出已满 `windowMs` 时 **0ms 前沿即时发出**（消除 120/125Hz 与慢速移动时的尾部定时等待与 4ms/12ms 拍频抖动）；
+    /// - 窗口内高频事件自动累加，满 `windowMs` 后按固定节拍一次性吐出。
     mutating func push(dx: Int32, dy: Int32, atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
         guard dx != 0 || dy != 0 else { return nil }
-        if windowStartMs == nil {
-            windowStartMs = nowMs
-        }
         pendingDx = saturatingAdd(pendingDx, dx)
         pendingDy = saturatingAdd(pendingDy, dy)
 
-        if let start = windowStartMs, nowMs - start >= windowMs {
-            return flush()
-        }
-        return nil
-    }
-
-    /// 若窗口已到期则吐出合并位移，否则返回 nil。
-    mutating func flushIfDue(atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
-        guard hasPending, let start = windowStartMs, nowMs - start >= windowMs else {
+        if let last = lastEmitMs {
+            if nowMs < last || nowMs - last >= windowMs {
+                return flush(atMs: nowMs)
+            }
             return nil
         }
-        return flush()
+        return flush(atMs: nowMs)
+    }
+
+    /// 若距上次发出已满 `windowMs` 且缓冲区仍有尾包位移，则立即吐出；否则返回 nil。
+    mutating func flushIfDue(atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
+        guard hasPending else { return nil }
+        if let last = lastEmitMs, nowMs >= last, nowMs - last < windowMs {
+            return nil
+        }
+        return flush(atMs: nowMs)
     }
 
     /// 无条件清空并吐出当前待发位移（如按键/鼠标点击前先冲刷位移以保序）。
-    mutating func flush() -> (dx: Int32, dy: Int32)? {
+    mutating func flush(atMs nowMs: Double? = nil) -> (dx: Int32, dy: Int32)? {
         guard hasPending else {
-            windowStartMs = nil
             return nil
         }
         let out = (dx: pendingDx, dy: pendingDy)
         pendingDx = 0
         pendingDy = 0
-        windowStartMs = nil
+        if let nowMs {
+            lastEmitMs = nowMs
+        }
         return out
     }
 
     mutating func reset() {
         pendingDx = 0
         pendingDy = 0
-        windowStartMs = nil
+        lastEmitMs = nil
     }
 
     private func saturatingAdd(_ a: Int32, _ b: Int32) -> Int32 {
