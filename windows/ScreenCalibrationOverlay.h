@@ -1,11 +1,12 @@
 #pragma once
 
-// MiDisplay 方案 #1 实屏物理校准 Direct2D 稀疏多表面浮层与便携几何/热区仲裁模块：
-// 1. 每屏 4 条 76 DIP 穿透表面池（按 gdiDeviceName 键复用，45° 斜接梯形裁剪防拐角紫块，严禁整屏 4K DIB）：
-//    红光晕 (#E03E2D 不可穿) + 蓝光晕 (#2E7CF6 可穿，含同机/跨机) + 蓝缝中点曜石胶囊双向拖动标识 (↕ / ↔)
-// 2. 每屏池化 4 DIP 跨屏平行辅助线穿透细条（1.2 DIP 亮白丝 + 4 DIP 蓝晕）：收到物理毫米光标后仅调用
+// MiDisplay 方案 C 实屏物理校准 Direct2D 稀疏多表面浮层与便携几何/热区仲裁模块：
+// 1. 每屏 4 条 76 DIP 穿透表面池（按 gdiDeviceName 键复用，Pass 1 45° 斜接梯形裁剪防拐角叠色，严禁整屏 4K DIB）：
+//    哑光赤陶丝 (#A66B60 不可穿) + 冰川青光轨 (#2AA89A / #5EEAD4 可穿，含同机/跨机) +
+//    Pass 2 四角 L 形折角标 + 物理世界单向对齐毫米标尺 + 建筑制图 T 形止点 + 熏黑曜石游标滑块手柄
+// 2. 每屏池化 4 DIP 跨屏平行光学准线穿透细条（双衬底暗边 + 1.2 DIP 光学冰白丝）：收到物理毫米光标后仅调用
 //    SetWindowPos(..., SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW)，0 位图重绘、120/160Hz 零卡顿
-// 3. 发起端顶部 Smoked Obsidian Liquid Glass「完成」交互轻浮层（仅 localHostId == initiatorHostId 显示），
+// 3. 发起端顶部 Smoked Obsidian Liquid Glass 双色图例一体化「完成」轻浮层（仅 localHostId == initiatorHostId 显示），
 //    距物理顶边 >= 84 DIP 且距工作区顶边 >= 24 DIP，暴露无锁 GetDonePillScreenRect() 与 HitTestDoneButtonScreenPx() 供钩子放行与 UIPI 兜底。
 
 #include "PeerLayout.h"
@@ -46,7 +47,7 @@ namespace Calibration
     inline constexpr double kBlueHandleLengthDip = 104.0;    // 蓝段中点双向手柄胶囊热区切向长度（DIP）
     inline constexpr double kBlueHandleFullSeamMinDip = 96.0;// >= 96 DIP 全尺寸胶囊；[36, 96) 按 len/96 等比缩放
     inline constexpr double kBlueHandleVisibleMinDip = 36.0; // < 36 DIP 短蓝缝不绘胶囊
-    inline constexpr double kGuideLineThicknessDip = 4.0;    // 跨屏平行辅助线厚度（1.2 DIP 亮白丝 + 4 DIP 蓝晕）
+    inline constexpr double kGuideLineThicknessDip = 4.0;    // 跨屏平行光学准线厚度（双衬底暗边 + 1.2 DIP 冰白核心）
     inline constexpr double kDonePillTopMarginDip = 84.0;    // 顶部「完成」轻浮层距屏幕物理顶边最小距离（DIP）
     inline constexpr double kDonePillWorkAreaMinTopMarginDip = 24.0;
     inline constexpr double kDragBadgeEdgeInsetDip = 86.0;   // 拖动毫米读数胶囊距边内缩（DIP）
@@ -550,6 +551,7 @@ namespace Calibration
             int lastGuideH{ 0 };
             int lastGuideThicknessPx{ 0 };
             double lastScale{ 0.0 };
+            bool lastGuideEmphasized{ false };
         };
 
         static LRESULT CALLBACK CommandWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -582,7 +584,7 @@ namespace Calibration
         void EnsureGuideBitmapsOnUiThread(
             DisplaySurfacePool& pool,
             LocalDisplayCalibrationSurfaceSpec const& disp);
-        void RenderGuideBitmapOnUiThread(LayeredSurface& surface, int pixelW, int pixelH, bool horizontal, double scale);
+        void RenderGuideBitmapOnUiThread(LayeredSurface& surface, int pixelW, int pixelH, bool horizontal, double scale, bool emphasized);
         void RenderDonePillOnUiThread(OverlayScene const& scene);
         void RenderDragBadgeOnUiThread(OverlayScene const& scene);
 
