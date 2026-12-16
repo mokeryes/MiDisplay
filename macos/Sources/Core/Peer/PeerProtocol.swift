@@ -1232,6 +1232,60 @@ enum PeerLayoutEngine {
 
     // MARK: - 6.2 合成 / 增量合并统一多屏布局 + OS 变更实时同步（Contract Section 3.1–3.3）
 
+    /// 将单主机活跃拓扑按物理毫米 BFS 转换后，通过「已有布局中仍存活的参考屏」平移对齐，
+    /// 避免盒盖/开盖或主屏下线回归时锚点错配导致的整组布局漂移与碰撞打散：
+    /// - 优先选用 `isPrimary == true` 且在 `existingByKey` 中存在的屏作为参考屏；
+    /// - 否则选用 `raw` 中第一个在 `existingByKey` 中存在的存活屏；
+    /// - 若整组屏均不在 `existingByKey` 中，回退至 `fallbackAnchor`（默认 `.zero`）。
+    static func alignClusterToExistingReference(
+        topology: PeerHostTopology,
+        existingByKey: [String: UnifiedDisplayPlacement],
+        fallbackAnchor: CGPoint? = nil,
+        preserveExistingCoordinates: Bool
+    ) -> [UnifiedDisplayPlacement] {
+        let raw = convertHostTopologyToMmPlacements(topology: topology, anchorOriginMm: .zero)
+        guard !raw.isEmpty else { return [] }
+
+        let ref = raw.first(where: { $0.isPrimary && existingByKey[$0.displayKey] != nil })
+            ?? raw.first(where: { existingByKey[$0.displayKey] != nil })
+
+        let dx: Double
+        let dy: Double
+        if let ref, let prevRef = existingByKey[ref.displayKey] {
+            dx = prevRef.xMm - ref.xMm
+            dy = prevRef.yMm - ref.yMm
+        } else if let fallbackAnchor {
+            dx = Double(fallbackAnchor.x)
+            dy = Double(fallbackAnchor.y)
+        } else {
+            dx = 0.0
+            dy = 0.0
+        }
+
+        let aligned = raw.map { item -> UnifiedDisplayPlacement in
+            if preserveExistingCoordinates, let prev = existingByKey[item.displayKey] {
+                return UnifiedDisplayPlacement(
+                    hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
+                    displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
+                    name: item.name, isBuiltin: item.isBuiltin, isPrimary: item.isPrimary,
+                    rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
+                    logicalW: item.logicalW, logicalH: item.logicalH,
+                    xMm: prev.xMm, yMm: prev.yMm
+                )
+            }
+            return UnifiedDisplayPlacement(
+                hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
+                displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
+                name: item.name, isBuiltin: item.isBuiltin, isPrimary: item.isPrimary,
+                rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
+                logicalW: item.logicalW, logicalH: item.logicalH,
+                xMm: round1(item.xMm + dx), yMm: round1(item.yMm + dy)
+            )
+        }
+
+        return preserveExistingCoordinates ? resolveInternalOverlaps(aligned) : aligned
+    }
+
     /// 当双机建立连接或初次初始化时，将本机与对端活跃显示拓扑融合为单一 `UnifiedWorkspaceLayout`：
     /// - 保留已有布局中仍活跃屏幕的 `(xMm, yMm)` 并刷新其尺寸/方向/名称元数据；
     /// - 自动剔除已下线或切离的屏幕（共享双输入显示器仅保留当前活跃 OS 侧条目）；
@@ -1245,7 +1299,7 @@ enum PeerLayoutEngine {
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
 
-        // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则按 OS 排布生成）
+        // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则以存活参考屏平移对齐）
         let localActive = localTopology.displays.filter(\.isActive)
         let existingLocalByKey = Dictionary(
             existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
@@ -1261,72 +1315,25 @@ enum PeerLayoutEngine {
                     return updatedPlacement(from: prev, descriptor: desc, topology: localTopology)
                 }
             } else {
-                // 保留主屏原锚点，按 OS 排布重构缺失或新接入屏幕
-                let primaryKey = localActive.first(where: \.isPrimary)?.displayKey ?? localActive[0].displayKey
-                let anchorPt = existingLocalByKey[primaryKey].map { CGPoint(x: $0.xMm, y: $0.yMm) } ?? .zero
-                let generated = convertHostTopologyToMmPlacements(topology: localTopology, anchorOriginMm: anchorPt)
-                localPlacements = generated.map { gen in
-                    if let prev = existingLocalByKey[gen.displayKey] {
-                        return UnifiedDisplayPlacement(
-                            hostId: gen.hostId, hostOs: gen.hostOs, hostName: gen.hostName,
-                            displayKey: gen.displayKey, pnpId: gen.pnpId, serialNumber: gen.serialNumber,
-                            name: gen.name, isBuiltin: gen.isBuiltin, isPrimary: gen.isPrimary,
-                            rotationDegrees: gen.rotationDegrees, widthMm: gen.widthMm, heightMm: gen.heightMm,
-                            logicalW: gen.logicalW, logicalH: gen.logicalH,
-                            xMm: prev.xMm, yMm: prev.yMm
-                        )
-                    }
-                    return gen
-                }
-                localPlacements = resolveInternalOverlaps(localPlacements)
+                let fallbackAnchor = existingDisplays
+                    .first(where: { $0.hostId == localTopology.hostId })
+                    .map { CGPoint(x: $0.xMm, y: $0.yMm) }
+                localPlacements = alignClusterToExistingReference(
+                    topology: localTopology,
+                    existingByKey: existingLocalByKey,
+                    fallbackAnchor: fallbackAnchor,
+                    preserveExistingCoordinates: true
+                )
             }
         }
 
         // 2. 构建对端活跃屏幕集合
-        var peerPlacements: [UnifiedDisplayPlacement] = []
-        if let peerTopo = peerTopology {
-            let peerActive = peerTopo.displays.filter(\.isActive)
-            let existingPeerByKey = Dictionary(
-                existingDisplays.filter { $0.hostId == peerTopo.hostId }.map { ($0.displayKey, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            if !peerActive.isEmpty {
-                let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
-                if anyPeerExisted {
-                    let existingPeerPlaced = peerActive.compactMap { desc -> UnifiedDisplayPlacement? in
-                        guard let prev = existingPeerByKey[desc.displayKey] else { return nil }
-                        return updatedPlacement(from: prev, descriptor: desc, topology: peerTopo)
-                    }
-                    let missingPeers = peerActive.filter { existingPeerByKey[$0.displayKey] == nil }
-                    peerPlacements = existingPeerPlaced
-                    if !missingPeers.isEmpty {
-                        let baseBox = boundingBoxMm(of: localPlacements + peerPlacements)
-                        var cursorX = baseBox?.maxX ?? 0.0
-                        let midY = baseBox?.midY ?? 0.0
-                        for desc in missingPeers {
-                            let h = round1(max(desc.orientedHeightMm, 10.0))
-                            let w = round1(max(desc.orientedWidthMm, 10.0))
-                            peerPlacements.append(UnifiedDisplayPlacement(
-                                hostId: peerTopo.hostId, hostOs: peerTopo.os, hostName: peerTopo.hostName,
-                                displayKey: desc.displayKey, pnpId: desc.pnpId, serialNumber: desc.serialNumber,
-                                name: desc.name, isBuiltin: desc.isBuiltin, isPrimary: desc.isPrimary,
-                                rotationDegrees: desc.rotationDegrees, widthMm: w, heightMm: h,
-                                logicalW: max(desc.boundsW, 1.0), logicalH: max(desc.boundsH, 1.0),
-                                xMm: round1(cursorX), yMm: round1(midY - h * 0.5)
-                            ))
-                            cursorX += w
-                        }
-                    }
-                } else {
-                    // 对端集群尚未出现在布局中 -> 整体放在本机集群右侧并物理毫米垂直居中
-                    let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
-                    peerPlacements = placeClusterToRight(cluster: peerCluster, existing: localPlacements)
-                }
-            }
-        } else {
-            // 对端暂离线：保留旧布局中的对端条目，避免在断线重连瞬间丢失用户排布
-            peerPlacements = existingDisplays.filter { $0.hostId != localTopology.hostId }
-        }
+        let peerPlacements = reconcilePeerCluster(
+            existingDisplays: existingDisplays,
+            localHostId: localTopology.hostId,
+            localPlacements: localPlacements,
+            peerTopology: peerTopology
+        )
 
         // 3. 共享双输入显示器去重：只保留已知活跃方（本地活跃已精确来自 localTopology；若对端离线且旧记录有同 PnP+Serial，剔除旧记录）
         let deduplicatedPeers = deduplicateSharedPeerDisplays(
@@ -1349,7 +1356,7 @@ enum PeerLayoutEngine {
     }
 
     /// 响应用户在本机系统设置中修改屏幕排列（Section 3.3）：
-    /// 锚定本机主屏当前 `(xMm, yMm)`，按 OS 边界 BFS 重建本机集群，按已知对端活跃拓扑裁剪离线/软断开屏幕（保留仍活跃对端屏幕并推离重叠 > 1mm）。
+    /// 以本机存活参考屏精确平移对齐按 OS 边界 BFS 重建的本机集群，按已知对端活跃拓扑裁剪离线/软断开屏幕（保留仍活跃对端屏幕并推离重叠 > 1mm）。
     static func updateLocalClusterFromOsChange(
         existingLayout: UnifiedWorkspaceLayout?,
         localTopology: PeerHostTopology,
@@ -1357,63 +1364,27 @@ enum PeerLayoutEngine {
         updatedAtMs: Int64
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
-        let localActive = localTopology.displays.filter(\.isActive)
-        let primaryKey = localActive.first(where: \.isPrimary)?.displayKey ?? localActive.first?.displayKey
+        let existingLocalByKey = Dictionary(
+            existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let fallbackAnchor = existingDisplays
+            .first(where: { $0.hostId == localTopology.hostId })
+            .map { CGPoint(x: $0.xMm, y: $0.yMm) }
 
-        let anchorOrigin: CGPoint
-        if let primaryKey,
-           let prevPrimary = existingDisplays.first(where: { $0.hostId == localTopology.hostId && $0.displayKey == primaryKey }) {
-            anchorOrigin = CGPoint(x: prevPrimary.xMm, y: prevPrimary.yMm)
-        } else if let prevAnyLocal = existingDisplays.first(where: { $0.hostId == localTopology.hostId }) {
-            anchorOrigin = CGPoint(x: prevAnyLocal.xMm, y: prevAnyLocal.yMm)
-        } else {
-            anchorOrigin = .zero
-        }
+        let updatedLocals = alignClusterToExistingReference(
+            topology: localTopology,
+            existingByKey: existingLocalByKey,
+            fallbackAnchor: fallbackAnchor,
+            preserveExistingCoordinates: false
+        )
 
-        let updatedLocals = convertHostTopologyToMmPlacements(topology: localTopology, anchorOriginMm: anchorOrigin)
-
-        var peerPlacements: [UnifiedDisplayPlacement] = []
-        if let peerTopo = peerTopology {
-            let peerActive = peerTopo.displays.filter(\.isActive)
-            let existingPeerByKey = Dictionary(
-                existingDisplays.filter { $0.hostId == peerTopo.hostId }.map { ($0.displayKey, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            if !peerActive.isEmpty {
-                let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
-                if anyPeerExisted {
-                    let existingPeerPlaced = peerActive.compactMap { desc -> UnifiedDisplayPlacement? in
-                        guard let prev = existingPeerByKey[desc.displayKey] else { return nil }
-                        return updatedPlacement(from: prev, descriptor: desc, topology: peerTopo)
-                    }
-                    let missingPeers = peerActive.filter { existingPeerByKey[$0.displayKey] == nil }
-                    peerPlacements = existingPeerPlaced
-                    if !missingPeers.isEmpty {
-                        let baseBox = boundingBoxMm(of: updatedLocals + peerPlacements)
-                        var cursorX = baseBox?.maxX ?? 0.0
-                        let midY = baseBox?.midY ?? 0.0
-                        for desc in missingPeers {
-                            let h = round1(max(desc.orientedHeightMm, 10.0))
-                            let w = round1(max(desc.orientedWidthMm, 10.0))
-                            peerPlacements.append(UnifiedDisplayPlacement(
-                                hostId: peerTopo.hostId, hostOs: peerTopo.os, hostName: peerTopo.hostName,
-                                displayKey: desc.displayKey, pnpId: desc.pnpId, serialNumber: desc.serialNumber,
-                                name: desc.name, isBuiltin: desc.isBuiltin, isPrimary: desc.isPrimary,
-                                rotationDegrees: desc.rotationDegrees, widthMm: w, heightMm: h,
-                                logicalW: max(desc.boundsW, 1.0), logicalH: max(desc.boundsH, 1.0),
-                                xMm: round1(cursorX), yMm: round1(midY - h * 0.5)
-                            ))
-                            cursorX += w
-                        }
-                    }
-                } else {
-                    let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
-                    peerPlacements = placeClusterToRight(cluster: peerCluster, existing: updatedLocals)
-                }
-            }
-        } else {
-            peerPlacements = existingDisplays.filter { $0.hostId != localTopology.hostId }
-        }
+        let peerPlacements = reconcilePeerCluster(
+            existingDisplays: existingDisplays,
+            localHostId: localTopology.hostId,
+            localPlacements: updatedLocals,
+            peerTopology: peerTopology
+        )
 
         let dedupPeers = deduplicateSharedPeerDisplays(
             localPlacements: updatedLocals,
@@ -1429,6 +1400,44 @@ enum PeerLayoutEngine {
             applyToSystem: false,
             displays: updatedLocals + adjustedPeers
         )
+    }
+
+    private static func reconcilePeerCluster(
+        existingDisplays: [UnifiedDisplayPlacement],
+        localHostId: String,
+        localPlacements: [UnifiedDisplayPlacement],
+        peerTopology: PeerHostTopology?
+    ) -> [UnifiedDisplayPlacement] {
+        guard let peerTopo = peerTopology else {
+            // 对端暂离线：保留旧布局中的对端条目，避免在断线重连瞬间丢失用户排布
+            return existingDisplays.filter { $0.hostId != localHostId }
+        }
+        let peerActive = peerTopo.displays.filter(\.isActive)
+        guard !peerActive.isEmpty else { return [] }
+
+        let existingPeerByKey = Dictionary(
+            existingDisplays.filter { $0.hostId == peerTopo.hostId }.map { ($0.displayKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
+        if anyPeerExisted {
+            let allPeersExisted = peerActive.allSatisfy { existingPeerByKey[$0.displayKey] != nil }
+            if allPeersExisted {
+                return peerActive.map { desc in
+                    let prev = existingPeerByKey[desc.displayKey]!
+                    return updatedPlacement(from: prev, descriptor: desc, topology: peerTopo)
+                }
+            }
+            return alignClusterToExistingReference(
+                topology: peerTopo,
+                existingByKey: existingPeerByKey,
+                fallbackAnchor: nil,
+                preserveExistingCoordinates: true
+            )
+        }
+        // 对端集群尚未出现在布局中 -> 整体放在本机集群右侧并物理毫米垂直居中
+        let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
+        return placeClusterToRight(cluster: peerCluster, existing: localPlacements)
     }
 
     private static func updatedPlacement(
