@@ -849,6 +849,373 @@ func runClipboardAndFileSyncTests() {
         }
     }
 
+    // 10. LocalDragCandidateIndex & LocalDragProbeCoordinator 10× 按放防风暴与未跨屏零干预
+    test("方案 #4 护栏一/三：LocalDragProbeCoordinator 10× 按放快捷键 O(1) 缓存复用与未跨屏零干预") {
+        var coord = LocalDragProbeCoordinator()
+        let fileURL = URL(fileURLWithPath: "/tmp/Spec.pdf")
+        let entry = RemoteFileTopEntry(name: "Spec.pdf", isDir: false, sizeBytes: 4096)
+        let root = AuthorizedFileRoot(indexName: "Spec.pdf", localURL: fileURL, isDirectory: false, knownSizeBytes: 4096)
+        let candidate = LocalDragCandidateIndex(
+            gestureId: 7,
+            fileURLs: [fileURL],
+            topEntries: [entry],
+            authorizedRoots: [root],
+            iconKind: resolveDragFileIconKind(items: [entry]),
+            itemCount: 1,
+            hasDirectories: false,
+            knownBytes: 4096
+        )
+        try cfExpectEqual(candidate.iconKind, .pdf)
+        try cfExpectEqual(candidate.isTransferableFileDrag, true)
+
+        // 1. leftMouseDown -> 仅触发异步基准采集
+        let downAction = coord.onLocalMouseDown(gestureId: 7)
+        try cfExpectEqual(downAction, .captureBaselineAsync(gestureId: 7))
+        coord.recordBaseline(gestureId: 7, changeCount: 101)
+
+        // 2. 达到 4pt 位移且武装 -> 首次派发单次后台探测
+        let firstEval = coord.evaluate(gestureId: 7, isLocalDragThresholdMet: true, isTriggerArmed: true)
+        try cfExpectEqual(firstEval, .startProbeAsync(gestureId: 7, expectedBaseline: 101))
+        try cfExpectEqual(coord.probeDispatchCount, 1)
+
+        // 探测在途时再次评估绝不重复派发
+        try cfExpectEqual(coord.evaluate(gestureId: 7, isLocalDragThresholdMet: true, isTriggerArmed: true), .none)
+        try cfExpectEqual(coord.probeDispatchCount, 1)
+
+        // 陈旧手势的探测回填必须被忽略
+        let staleResult = coord.completeProbe(gestureId: 6, candidate: candidate)
+        try cfExpect(staleResult == nil, "stale gestureId probe completion must be ignored")
+
+        // 当前手势回填成功
+        let resolved = coord.completeProbe(gestureId: 7, candidate: candidate)
+        try cfExpectEqual(resolved, candidate)
+
+        // 3. 10× 反复按放跨屏快捷键：0 新增探测，全部 O(1) 复用内存缓存
+        for _ in 0..<10 {
+            try cfExpectEqual(
+                coord.evaluate(gestureId: 7, isLocalDragThresholdMet: true, isTriggerArmed: false),
+                .hideOverlay
+            )
+            try cfExpectEqual(
+                coord.evaluate(gestureId: 7, isLocalDragThresholdMet: true, isTriggerArmed: true),
+                .reuseCachedOverlay(candidate)
+            )
+        }
+        try cfExpectEqual(coord.probeDispatchCount, 1, "10x toggle must never re-probe .drag pasteboard")
+        try cfExpectEqual(coord.cacheReuseCount, 10, "10x toggle must reuse in-memory cache every time")
+
+        // 4. 跨边晋升成功
+        try cfExpectEqual(coord.promoteOnSeamCrossed(gestureId: 7), candidate)
+
+        // 5. 未跨屏直接 leftMouseUp：静默清空内存域，后续晋升返回 nil
+        try cfExpectEqual(coord.onLocalMouseUpWithoutCross(gestureId: 7), .hideOverlay)
+        try cfExpect(coord.promoteOnSeamCrossed(gestureId: 7) == nil, "mouseUp without cross must clear candidate")
+
+        // 6. 未落盘 Promise 绝不可晋升为跨设备传输
+        _ = coord.onLocalMouseDown(gestureId: 8)
+        coord.recordBaseline(gestureId: 8, changeCount: 105)
+        _ = coord.evaluate(gestureId: 8, isLocalDragThresholdMet: true, isTriggerArmed: true)
+        let promised = LocalDragCandidateIndex(
+            gestureId: 8,
+            fileURLs: [],
+            topEntries: [],
+            authorizedRoots: [],
+            iconKind: .generic,
+            itemCount: 0,
+            hasDirectories: false,
+            knownBytes: 0,
+            isUnsupportedPromise: true
+        )
+        _ = coord.completeProbe(gestureId: 8, candidate: promised)
+        try cfExpectEqual(promised.isTransferableFileDrag, false)
+        try cfExpect(coord.promoteOnSeamCrossed(gestureId: 8) == nil, "promised-only drag must never promote")
+    }
+
+    // 11. Deferred Source-Drag Cancellation 三路径（A 拖回 / B 松快捷键反悔 / C 正式复制投放）+ 断连兜底 + 菜单栏安全停泊点
+    test("延迟取消三路径（A 拖回续接 / B 提前松快捷键反悔吞 up / C 正式投放取消源端）与菜单栏安全停泊点") {
+        let displayRect = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let parkPt = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: displayRect)
+        try cfExpectEqual(parkPt, CGPoint(x: 1922, y: 0), "safe parking must stay on menu bar top edge")
+
+        let fileURL = URL(fileURLWithPath: "/tmp/Deck.pptx")
+        let entry = RemoteFileTopEntry(name: "Deck.pptx", isDir: false, sizeBytes: 8192)
+        let candidate = LocalDragCandidateIndex(
+            gestureId: 21,
+            fileURLs: [fileURL],
+            topEntries: [entry],
+            authorizedRoots: [AuthorizedFileRoot(indexName: "Deck.pptx", localURL: fileURL, isDirectory: false, knownSizeBytes: 8192)],
+            iconKind: .doc,
+            itemCount: 1,
+            hasDirectories: false,
+            knownBytes: 8192
+        )
+
+        // 路径 A：跨入后拖错经 0x31 CrossLeave 拉回源端 -> cancel + revokeToken + preserveSourceDragForResume
+        do {
+            var sm = DeferredSourceDragStateMachine()
+            let enterEffects = sm.beginOutboundDrag(
+                dragId: "drag-path-a",
+                kvmSessionId: 10,
+                gestureId: 21,
+                originHostId: "mac-1",
+                token: "tok-a",
+                candidate: candidate
+            )
+            try cfExpectEqual(enterEffects.count, 1)
+            if case .sendDragSyncEnter(let sync) = enterEffects[0] {
+                try cfExpectEqual(sync.action, "enter")
+                try cfExpectEqual(sync.token, "tok-a")
+                try cfExpectEqual(sync.iconKind, .doc)
+            } else {
+                throw ClipFileTestError(description: "expected sendDragSyncEnter")
+            }
+
+            let returnEffects = sm.handleCrossLeaveReturnedToSource(sessionId: 10)
+            try cfExpectEqual(returnEffects.count, 3)
+            if case .sendDragSyncCancel(let cancel) = returnEffects[0] {
+                try cfExpectEqual(cancel.dragId, "drag-path-a")
+                try cfExpectEqual(cancel.action, "cancel")
+            } else {
+                throw ClipFileTestError(description: "expected sendDragSyncCancel on Path A")
+            }
+            try cfExpectEqual(returnEffects[1], .revokeDragToken("tok-a"))
+            try cfExpectEqual(returnEffects[2], .preserveSourceDragForResume)
+            try cfExpectEqual(sm.hasActiveSession, false)
+            try cfExpectEqual(sm.consumeNextPhysicalLeftUp, false, "Path A must NOT swallow local leftMouseUp")
+        }
+
+        // 路径 B：跨入后先松跨屏快捷键 -> cancel + revokeToken + 原子取消序列 + 吞并后续物理 leftMouseUp
+        do {
+            var sm = DeferredSourceDragStateMachine()
+            _ = sm.beginOutboundDrag(
+                dragId: "drag-path-b",
+                kvmSessionId: 11,
+                gestureId: 22,
+                originHostId: "mac-1",
+                token: "tok-b",
+                candidate: candidate
+            )
+            let bEffects = sm.handleTriggerReleasedWhileCrossed()
+            try cfExpectEqual(bEffects.count, 3)
+            if case .sendDragSyncCancel(let cancel) = bEffects[0] {
+                try cfExpectEqual(cancel.dragId, "drag-path-b")
+            } else {
+                throw ClipFileTestError(description: "expected sendDragSyncCancel on Path B")
+            }
+            try cfExpectEqual(bEffects[1], .revokeDragToken("tok-b"))
+            try cfExpectEqual(bEffects[2], .performAtomicSourceCancelSequence)
+            try cfExpectEqual(sm.consumeNextPhysicalLeftUp, true)
+
+            // 后续真正松开物理左键 -> 必须被无副作用吞并，绝不泄漏到任何一端
+            let (consumed, upEffects) = sm.handlePhysicalLeftMouseUpWhileCrossed(isTriggerStillHeld: false)
+            try cfExpectEqual(consumed, true)
+            try cfExpectEqual(upEffects, [])
+            try cfExpectEqual(sm.consumeNextPhysicalLeftUp, false)
+        }
+
+        // 路径 B 变体：若在吞并物理左键前先回到了本地态，本地态 leftMouseUp 也必须被吞并
+        do {
+            var sm = DeferredSourceDragStateMachine()
+            _ = sm.beginOutboundDrag(
+                dragId: "drag-path-b2",
+                kvmSessionId: 12,
+                gestureId: 23,
+                originHostId: "mac-1",
+                token: "tok-b2",
+                candidate: candidate
+            )
+            _ = sm.handleTriggerReleasedWhileCrossed()
+            try cfExpectEqual(sm.handlePhysicalLeftMouseUpWhileLocal(), true)
+            try cfExpectEqual(sm.handlePhysicalLeftMouseUpWhileLocal(), false)
+        }
+
+        // 路径 C：保持按住快捷键并松左键 -> 消费物理 up、发 0x2C DragDropCommit + 原子取消源端（不吊销 token）
+        do {
+            var sm = DeferredSourceDragStateMachine()
+            _ = sm.beginOutboundDrag(
+                dragId: "drag-path-c",
+                kvmSessionId: 13,
+                gestureId: 24,
+                originHostId: "mac-1",
+                token: "tok-c",
+                candidate: candidate
+            )
+            let (consumed, cEffects) = sm.handlePhysicalLeftMouseUpWhileCrossed(isTriggerStillHeld: true)
+            try cfExpectEqual(consumed, true)
+            try cfExpectEqual(cEffects, [
+                .sendDragDropCommit(DragDropCommitPayload(dragId: "drag-path-c", kvmSessionId: 13)),
+                .performAtomicSourceCancelSequence,
+            ])
+            try cfExpectEqual(sm.hasActiveSession, false)
+            try cfExpectEqual(sm.consumeNextPhysicalLeftUp, false)
+        }
+
+        // 断连 / 3×Esc 兜底
+        do {
+            var sm = DeferredSourceDragStateMachine()
+            _ = sm.beginOutboundDrag(
+                dragId: "drag-abort",
+                kvmSessionId: 14,
+                gestureId: 25,
+                originHostId: "mac-1",
+                token: "tok-abort",
+                candidate: candidate
+            )
+            let abortEffects = sm.handleAbortOrDisconnect(wasLeftButtonPhysicallyHeld: true)
+            try cfExpectEqual(abortEffects.count, 3)
+            try cfExpectEqual(abortEffects[1], .revokeDragToken("tok-abort"))
+            try cfExpectEqual(abortEffects[2], .performAtomicSourceCancelSequence)
+            try cfExpectEqual(sm.consumeNextPhysicalLeftUp, true)
+            // 新的物理左键按下重置陈旧吞并标记
+            sm.handlePhysicalLeftMouseDown()
+            try cfExpectEqual(sm.consumeNextPhysicalLeftUp, false)
+        }
+    }
+
+    // 12. 护栏二：拖拽浮标右上象限锚定 + 四边四角翻转 >= 12pt 热点绝对净空
+    test("方案 #4 护栏二：拖拽浮标右上象限锚定与贴边/四角翻转 >= 12pt 光标热点绝对净空") {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let haloSize = CGSize(width: 112, height: 38)
+
+        // 屏幕中央：必须严格落在右上方 (x + 18, y + 14)
+        let centerCursor = CGPoint(x: 800, y: 500)
+        let centerOrigin = DragHaloPlacementPolicy.computeOrigin(
+            cocoaCursor: centerCursor,
+            haloSize: haloSize,
+            screenFrame: screen,
+            isDragStyle: true
+        )
+        try cfExpectEqual(centerOrigin, CGPoint(x: 818, y: 514))
+        let centerRect = CGRect(origin: centerOrigin, size: haloSize)
+        try cfExpect(
+            DragHaloPlacementPolicy.distanceFromPoint(centerCursor, to: centerRect) >= 12.0,
+            "center drag halo must keep >= 12pt hotspot clearance"
+        )
+
+        // 全屏四边与四角极限坐标：无论如何翻转与钳位，都必须在屏内且距光标热点 >= 12pt
+        let edgePoints: [CGPoint] = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: 1727, y: 0),
+            CGPoint(x: 0, y: 1116),
+            CGPoint(x: 1727, y: 1116),
+            CGPoint(x: 1700, y: 1095),
+            CGPoint(x: 10, y: 1100),
+            CGPoint(x: 1715, y: 500),
+            CGPoint(x: 864, y: 1110),
+        ]
+        for pt in edgePoints {
+            let origin = DragHaloPlacementPolicy.computeOrigin(
+                cocoaCursor: pt,
+                haloSize: haloSize,
+                screenFrame: screen,
+                isDragStyle: true
+            )
+            let rect = CGRect(origin: origin, size: haloSize)
+            let dist = DragHaloPlacementPolicy.distanceFromPoint(pt, to: rect)
+            try cfExpect(dist >= 12.0, "drag halo at \(pt) violated >= 12pt clearance: got \(dist)")
+            try cfExpect(rect.minX >= screen.minX && rect.maxX <= screen.maxX, "drag halo X out of screen at \(pt)")
+            try cfExpect(rect.minY >= screen.minY && rect.maxY <= screen.maxY, "drag halo Y out of screen at \(pt)")
+        }
+    }
+
+    // 13. 回退默认目录胶囊 6.0s 停留时长与跨设备拖拽零剪贴板污染验证
+    test("回退默认目录胶囊 6.0s 完成态停留时长与跨设备拖拽零剪贴板状态污染") {
+        // 13a. 回退默认目录强制 6.0s 停留（即便为 <250ms 极速小文件也延长至 6.0s）
+        var sm = TransferCapsuleVisibilityStateMachine()
+        sm.onTransferStarted(transferId: "tr-drop-fallback", at: 500.0)
+        let hold = sm.onTransferCompleted(
+            transferId: "tr-drop-fallback",
+            at: 500.05,
+            isFastTransfer: true,
+            isDropFallbackToDefault: true
+        )
+        try cfExpectEqual(hold, TransferCapsuleVisibilityStateMachine.fallbackCompletionFadeSeconds)
+        try cfExpectEqual(hold, 6.0)
+        try cfExpectEqual(sm.onTick(at: 505.85).isCapsuleVisible, true)  // +5.8s 仍清晰可见
+        try cfExpectEqual(sm.onTick(at: 506.10), .hidden)               // +6.05s 自动淡出
+
+        let baseSnap = TransferProgressSnapshot(
+            transferId: "tr-drop-fallback",
+            direction: .receiving,
+            title: "Photo.png",
+            itemCount: 1,
+            completedFiles: 1,
+            totalFiles: 1,
+            bytesDone: 2048,
+            totalBytes: 2048,
+            manifestFinal: true,
+            speedBytesPerSec: 10240,
+            etaSeconds: 0,
+            phase: .completed,
+            destinationURL: URL(fileURLWithPath: "/tmp/Downloads", isDirectory: true),
+            finalizedURLs: [URL(fileURLWithPath: "/tmp/Downloads/Photo.png")],
+            startedAtUptime: 500.0
+        )
+        let enriched = baseSnap.withDropFallbackNotice(
+            title: "未识别落点目录，已存至默认目录",
+            pathSummary: "~/Downloads"
+        )
+        try cfExpectEqual(enriched.isDropFallbackToDefault, true)
+        try cfExpectEqual(enriched.fallbackNoticeTitle, "未识别落点目录，已存至默认目录")
+        try cfExpectEqual(enriched.fallbackNoticePathSummary, "~/Downloads")
+
+        // 13b. 跨设备拖拽走 FileStreamEngine 独立令牌槽拉流时，双端 ClipboardSyncEngine 的逻辑时钟与剪贴板状态 100% 零污染
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("midisplay-drag-zero-clip-\(UUID().uuidString)", isDirectory: true)
+        let srcFile = tmpDir.appendingPathComponent("Contract.pdf")
+        let dstDir = tmpDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        try Data("DRAG_PDF_BYTES".utf8).write(to: srcFile)
+
+        let txA = LoopbackSynergyTransport()
+        let txB = LoopbackSynergyTransport()
+        let engineA = ClipboardSyncEngine(localHostId: "mac-src", transport: txA)
+        let engineB = ClipboardSyncEngine(localHostId: "mac-dst", transport: txB)
+        txA.peerEngine = engineB
+        txB.peerEngine = engineA
+
+        // 先在常规剪贴板中写入一条用户文本（clock=1），随后执行一次完整跨设备拖拽拉流
+        _ = engineA.handleLocalCopy(changeCount: 1, pasteboardTypes: ["public.utf8-plain-text"], payload: .plainText("keep-clipboard-intact"))
+        try cfExpectEqual(engineA.logicalClock, 1)
+        try cfExpectEqual(engineB.logicalClock, 1)
+        try cfExpectEqual(engineB.currentState, .remoteText)
+        try cfExpect(engineB.armedRemoteFileIndex == nil)
+
+        let dragToken = FileTreeWalker.generateCapabilityToken()
+        engineA.fileStream.authorizeDragToken(
+            dragToken,
+            roots: [AuthorizedFileRoot(indexName: "Contract.pdf", localURL: srcFile, isDirectory: false, knownSizeBytes: 14)],
+            expiresInSeconds: 30
+        )
+        let dragDoneSem = DispatchSemaphore(value: 0)
+        var dragTerminal: TransferProgressSnapshot?
+        let ephemeralIndex = RemoteFileIndexPayload(
+            clock: 0,
+            originHostId: "mac-src",
+            cleared: false,
+            token: dragToken,
+            itemCount: 1,
+            hasDirectories: false,
+            knownBytes: 14,
+            items: [RemoteFileTopEntry(name: "Contract.pdf", isDir: false, sizeBytes: 14)]
+        )
+        let tid = engineB.fileStream.startPull(index: ephemeralIndex, destinationDir: dstDir, targetOs: "macos") { snap in
+            dragTerminal = snap
+            dragDoneSem.signal()
+        }
+        try cfExpect(tid != nil)
+        try cfExpect(dragDoneSem.wait(timeout: .now() + 5.0) == .success)
+        try cfExpectEqual(dragTerminal?.phase, .completed)
+        try cfExpectEqual(try String(contentsOf: dstDir.appendingPathComponent("Contract.pdf"), encoding: .utf8), "DRAG_PDF_BYTES")
+
+        // 拖拽完成后双端常规剪贴板逻辑时钟、当前状态与 armedRemoteFileIndex 纹丝未动！
+        try cfExpectEqual(engineA.logicalClock, 1)
+        try cfExpectEqual(engineB.logicalClock, 1)
+        try cfExpectEqual(engineB.currentState, .remoteText)
+        try cfExpect(engineB.armedRemoteFileIndex == nil)
+    }
+
     if failed > 0 {
         fputs("❌ Clipboard & File Sync 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

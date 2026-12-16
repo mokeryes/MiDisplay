@@ -24,21 +24,36 @@ struct TransferCapsuleView: View {
     @Environment(\.colorSchemeContrast) private var colorContrast
 
     static let capsuleWidth: CGFloat = 296
+    static let fallbackCapsuleWidth: CGFloat = 336
     static let shadowInset: CGFloat = 14
+
+    private var amberAccent: Color {
+        colorScheme == .dark ? Color(hex: 0xF59E0B) : Color(hex: 0xD97706)
+    }
+
+    private var amberWash: Color {
+        amberAccent.opacity(colorScheme == .dark ? 0.18 : 0.12)
+    }
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         if let snap = model.snapshot {
+            let isFallbackNotice = snap.isDropFallbackToDefault && snap.phase == .completed
+            let width = isFallbackNotice ? Self.fallbackCapsuleWidth : Self.capsuleWidth
             FloatingHudSurface(cornerRadius: 18) {
                 capsuleBody(snap, p: p)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .frame(width: Self.capsuleWidth, alignment: .leading)
+                    .frame(width: width, alignment: .leading)
             }
             .overlay {
                 if model.flashPulse {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .strokeBorder(p.jade.opacity(0.65), lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                } else if isFallbackNotice {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(amberAccent.opacity(0.48), lineWidth: 1.0)
                         .allowsHitTesting(false)
                 }
             }
@@ -136,7 +151,10 @@ struct TransferCapsuleView: View {
     }
 
     private func completedContent(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
-        HStack(alignment: .center, spacing: 9) {
+        if snap.isDropFallbackToDefault {
+            return AnyView(fallbackCompletedContent(snap, p: p))
+        }
+        return AnyView(HStack(alignment: .center, spacing: 9) {
             ZStack {
                 Circle()
                     .fill(p.jadeWash)
@@ -173,6 +191,67 @@ struct TransferCapsuleView: View {
                     .frame(width: 20, height: 20)
             }
             .buttonStyle(.plain)
+        })
+    }
+
+    private func fallbackCompletedContent(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
+        let noticeTitle = snap.fallbackNoticeTitle ?? "未识别落点目录，已存至默认目录"
+        let pathLabel = snap.fallbackNoticePathSummary
+            ?? snap.destinationURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }
+            ?? ""
+        let detailLine: String
+        if pathLabel.isEmpty {
+            detailLine = "\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))"
+        } else {
+            detailLine = "\(pathLabel) · \(snap.title)"
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 9) {
+                ZStack {
+                    Circle()
+                        .fill(amberWash)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "folder.badge.questionmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(amberAccent)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(noticeTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(detailLine)
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(p.titanium)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if snap.direction == .receiving && (!snap.finalizedURLs.isEmpty || snap.destinationURL != nil) {
+                HStack(spacing: 8) {
+                    Text(TransferProgressSnapshot.formatByteCount(snap.totalBytes))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium2)
+                    Spacer(minLength: 4)
+                    Button("在访达中显示", action: onRevealInFinder)
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        .font(.system(size: 11, weight: .semibold))
+                }
+            }
         }
     }
 
@@ -314,10 +393,12 @@ final class TransferCapsuleController {
 
     private func layoutAndPosition(_ panel: TransferCapsulePanel) {
         let inset = TransferCapsuleView.shadowInset
+        let isFallback = (model.snapshot?.isDropFallbackToDefault == true) && (model.snapshot?.phase == .completed)
+        let targetCapsuleWidth = isFallback ? TransferCapsuleView.fallbackCapsuleWidth : TransferCapsuleView.capsuleWidth
         hostingView?.layoutSubtreeIfNeeded()
-        let fitting = hostingView?.fittingSize ?? NSSize(width: TransferCapsuleView.capsuleWidth + inset * 2, height: 64 + inset * 2)
+        let fitting = hostingView?.fittingSize ?? NSSize(width: targetCapsuleWidth + inset * 2, height: 64 + inset * 2)
         let size = NSSize(
-            width: TransferCapsuleView.capsuleWidth + inset * 2,
+            width: targetCapsuleWidth + inset * 2,
             height: max(56 + inset * 2, ceil(fitting.height))
         )
         panel.setContentSize(size)

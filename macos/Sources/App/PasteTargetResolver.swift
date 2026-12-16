@@ -1,13 +1,15 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
-// MARK: - 智能粘贴目标解析器（单前台窗口权威 AX + 权限预检自适应超时 Finder AppleScript）
+// MARK: - 智能粘贴目标解析器（单前台窗口权威 AX + 权限预检自适应超时 Finder AppleScript + 跨设备拖拽坐标落点解析）
 
 enum PasteTargetKind: Equatable, Sendable {
     case finderWindow
     case desktop
     case otherApp
+    case fallbackDefault
 
     var logLabel: String {
         switch self {
@@ -17,6 +19,8 @@ enum PasteTargetKind: Equatable, Sendable {
             return "desktop"
         case .otherApp:
             return "otherApp"
+        case .fallbackDefault:
+            return "fallbackDefault"
         }
     }
 }
@@ -30,10 +34,39 @@ struct PasteTargetResolution: Equatable, Sendable {
 
 enum PasteTargetResolver {
     private static let finderBundleId = "com.apple.finder"
+    private static let dropResolveQueue = DispatchQueue(
+        label: "com.midisplay.drop.resolve",
+        qos: .userInitiated
+    )
     private static let appleScriptQueue = DispatchQueue(
         label: "com.midisplay.paste.applescript",
         qos: .userInitiated
     )
+    private static let finderWindowsByBoundsAppleScriptSource = """
+    tell application "Finder"
+        set outLines to {}
+        repeat with w in (every Finder window)
+            try
+                if (visible of w is true) and (collapsed of w is false) then
+                    set b to bounds of w
+                    set bStr to ((item 1 of b as integer) as text) & "," & ((item 2 of b as integer) as text) & "," & ((item 3 of b as integer) as text) & "," & ((item 4 of b as integer) as text)
+                    try
+                        set p to POSIX path of (target of w as alias)
+                        if p is not "" then
+                            set end of outLines to bStr & "|path:" & p
+                        else
+                            set end of outLines to bStr & "|virtual:"
+                        end if
+                    on error
+                        set end of outLines to bStr & "|virtual:"
+                    end try
+                end if
+            end try
+        end repeat
+        set AppleScript's text item delimiters to linefeed
+        return outLines as text
+    end tell
+    """
     private static let finderTargetAppleScriptSource = """
     tell application "Finder"
         try
@@ -61,6 +94,7 @@ enum PasteTargetResolver {
     private final class AppleScriptRunner: @unchecked Sendable {
         static let shared = AppleScriptRunner()
         private var compiledScript: NSAppleScript?
+        private var compiledBoundsScript: NSAppleScript?
 
         func queryFinderFolderPathOnSerialQueue() -> String? {
             if compiledScript == nil {
@@ -69,6 +103,21 @@ enum PasteTargetResolver {
                 compiledScript = script
             }
             guard let script = compiledScript else { return nil }
+            var errInfo: NSDictionary?
+            let output = script.executeAndReturnError(&errInfo)
+            guard errInfo == nil, let rawOutput = output.stringValue, !rawOutput.isEmpty else {
+                return nil
+            }
+            return rawOutput
+        }
+
+        func queryFinderWindowsByBoundsOnSerialQueue() -> String? {
+            if compiledBoundsScript == nil {
+                let script = NSAppleScript(source: PasteTargetResolver.finderWindowsByBoundsAppleScriptSource)
+                _ = script?.compileAndReturnError(nil)
+                compiledBoundsScript = script
+            }
+            guard let script = compiledBoundsScript else { return nil }
             var errInfo: NSDictionary?
             let output = script.executeAndReturnError(&errInfo)
             guard errInfo == nil, let rawOutput = output.stringValue, !rawOutput.isEmpty else {
@@ -89,6 +138,420 @@ enum PasteTargetResolver {
             completed = true
             return true
         }
+    }
+
+    /// 跨设备拖拽落点坐标 `(x, y)` 精准目录解析（支持穿透点击穿透浮标、识别任意前/后台访达窗口、命中子文件夹、区分非访达应用与虚拟视图并回退默认目录）。
+    @MainActor
+    static func resolveDropAt(
+        cgPoint: CGPoint,
+        defaultDirectory: URL,
+        appleScriptTimeoutSeconds: TimeInterval = 1.0,
+        completion: @escaping @MainActor (PasteTargetResolution) -> Void
+    ) {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let defaultDir = defaultDirectory.standardizedFileURL
+        let desktopURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop", isDirectory: true)
+            .standardizedFileURL
+
+        var bundleByPid: [pid_t: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            if let bid = app.bundleIdentifier {
+                bundleByPid[app.processIdentifier] = bid
+            }
+        }
+        let pidBundleMap = bundleByPid
+
+        dropResolveQueue.async {
+            let deliver: @Sendable (PasteTargetResolution) -> Void = { resolution in
+                Task { @MainActor in
+                    completion(resolution)
+                }
+            }
+
+            let makeFallback: @Sendable (String?, PasteTargetResolutionSource) -> PasteTargetResolution = { bundleId, source in
+                try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+                return PasteTargetResolution(
+                    directoryURL: defaultDir,
+                    kind: .fallbackDefault,
+                    frontmostBundleId: bundleId,
+                    source: source
+                )
+            }
+
+            // 1. 通过 CGWindowListCopyWindowInfo 识别落点处最顶层可交互应用窗口（排除桌面元素与点击穿透悬浮层）
+            let topInteractive = topmostInteractiveWindow(
+                at: cgPoint,
+                ownPid: ownPid,
+                bundleByPid: pidBundleMap
+            )
+
+            // 命中非访达应用窗口（浏览器、终端、聊天软件、Dock 等）-> 明确返回 .fallbackDefault，绝不误判为桌面
+            if let topInteractive, topInteractive.bundleId != finderBundleId {
+                deliver(makeFallback(topInteractive.bundleId, .otherAppDefault))
+                return
+            }
+
+            // 2. 通过 AXUIElementCopyElementAtPosition 穿透 ignoresMouseEvents 浮标，检测精确命中的访达元素与子文件夹
+            var candidateFinderBounds: CGRect? = topInteractive?.bounds
+            var shouldTryFinderBoundsAppleScript = (topInteractive?.bundleId == finderBundleId)
+
+            if AXIsProcessTrusted() {
+                let systemWide = AXUIElementCreateSystemWide()
+                var hitElement: AXUIElement?
+                let err = AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &hitElement)
+                if err == .success, let hitEl = hitElement {
+                    var hitPid: pid_t = 0
+                    AXUIElementGetPid(hitEl, &hitPid)
+                    let hitBundleId = pidBundleMap[hitPid]
+
+                    if let hitBundleId, hitBundleId != finderBundleId {
+                        deliver(makeFallback(hitBundleId, .otherAppDefault))
+                        return
+                    }
+
+                    if hitBundleId == finderBundleId {
+                        // 2a. 先检查是否直接落在子文件夹行/图标上（向上最多 6 层，跳过侧边栏/工具栏，stat 校验目录且排除 .app 包）
+                        if let subDir = resolveFinderSubfolderHit(from: hitEl) {
+                            let kind: PasteTargetKind = (subDir == desktopURL) ? .desktop : .finderWindow
+                            deliver(PasteTargetResolution(
+                                directoryURL: subDir,
+                                kind: kind,
+                                frontmostBundleId: finderBundleId,
+                                source: .axWindowDocument
+                            ))
+                            return
+                        }
+
+                        // 2b. 沿 kAXWindowAttribute（或父链）取所属访达窗口
+                        if let axWindow = enclosingAXWindow(of: hitEl) {
+                            let subrole = stringAttribute(kAXSubroleAttribute as CFString, of: axWindow)
+                            if subrole == "AXDesktopWindow" {
+                                deliver(PasteTargetResolution(
+                                    directoryURL: desktopURL,
+                                    kind: .desktop,
+                                    frontmostBundleId: finderBundleId,
+                                    source: .axDesktop
+                                ))
+                                return
+                            }
+
+                            guard isStandardFinderFolderWindow(axWindow) else {
+                                deliver(makeFallback(finderBundleId, .otherAppDefault))
+                                return
+                            }
+
+                            if let (dir, source) = extractAuthoritativeFolderURLFromFrontWindowAX(axWindow) {
+                                let kind: PasteTargetKind = (dir.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
+                                deliver(PasteTargetResolution(
+                                    directoryURL: dir,
+                                    kind: kind,
+                                    frontmostBundleId: finderBundleId,
+                                    source: source
+                                ))
+                                return
+                            }
+
+                            if candidateFinderBounds == nil {
+                                candidateFinderBounds = axWindowBounds(axWindow)
+                            }
+                            shouldTryFinderBoundsAppleScript = true
+                        }
+                    }
+                }
+            }
+
+            // 3. 若落点不在任何常规窗口内，判定为桌面
+            if !shouldTryFinderBoundsAppleScript {
+                deliver(PasteTargetResolution(
+                    directoryURL: desktopURL,
+                    kind: .desktop,
+                    frontmostBundleId: finderBundleId,
+                    source: .axDesktop
+                ))
+                return
+            }
+
+            // 4. 命中了访达窗口但 AX 未给出实体路径（可能是前/后台窗口隐藏了路径栏，或「最近使用」虚拟视图）：
+            //    异步走 Finder AppleScript 按窗口 bounds 精确匹配，无实体路径则返回 .fallbackDefault。
+            let targetBounds = candidateFinderBounds
+            let once = OnceCompletionFlag()
+            let deliverOnce: @Sendable (PasteTargetResolution) -> Void = { resolution in
+                guard once.tryClaim() else { return }
+                deliver(resolution)
+            }
+
+            appleScriptQueue.async {
+                let permissionStatus = checkFinderAutomationPermission()
+                guard let timeoutSeconds = PasteTargetPolicy.appleScriptTimeoutSeconds(
+                    for: permissionStatus,
+                    authorizedDefault: appleScriptTimeoutSeconds
+                ) else {
+                    let src: PasteTargetResolutionSource = (permissionStatus == .denied)
+                        ? .fallbackDesktopNoPermission
+                        : .fallbackDesktopError
+                    deliverOnce(makeFallback(finderBundleId, src))
+                    return
+                }
+
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
+                    deliverOnce(makeFallback(finderBundleId, .fallbackDesktopTimeout))
+                }
+
+                guard let rawOutput = AppleScriptRunner.shared.queryFinderWindowsByBoundsOnSerialQueue() else {
+                    deliverOnce(makeFallback(finderBundleId, .fallbackDesktopError))
+                    return
+                }
+
+                switch matchFinderWindowFromAppleScriptBounds(
+                    rawOutput: rawOutput,
+                    targetWindowBounds: targetBounds,
+                    dropCGPoint: cgPoint
+                ) {
+                case .directory(let dir):
+                    let kind: PasteTargetKind = (dir.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
+                    deliverOnce(PasteTargetResolution(
+                        directoryURL: dir,
+                        kind: kind,
+                        frontmostBundleId: finderBundleId,
+                        source: .appleScriptFrontWindow
+                    ))
+                case .virtualOrNoMatch:
+                    deliverOnce(makeFallback(finderBundleId, .otherAppDefault))
+                }
+            }
+        }
+    }
+
+    private struct TopmostWindowHit {
+        let pid: pid_t
+        let bundleId: String?
+        let bounds: CGRect
+    }
+
+    private static func topmostInteractiveWindow(
+        at cgPoint: CGPoint,
+        ownPid: pid_t,
+        bundleByPid: [pid_t: String]
+    ) -> TopmostWindowHit? {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+
+        for entry in infoList {
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            // 排除桌面壁纸/图标底层 (<0) 以及拖拽缩略图/屏保点击穿透层 (>=500)
+            guard layer >= 0 && layer < 500 else { continue }
+
+            let pid = pid_t((entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+            guard pid > 0 else { continue }
+
+            if let ownerName = entry[kCGWindowOwnerName as String] as? String, ownerName == "Window Server" {
+                continue
+            }
+
+            // 跳过本应用自身的悬浮胶囊与点击穿透门户层（statusBar=25 及以上）
+            if pid == ownPid && layer >= 25 {
+                continue
+            }
+
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width > 1,
+                  bounds.height > 1,
+                  bounds.contains(cgPoint) else {
+                continue
+            }
+
+            return TopmostWindowHit(
+                pid: pid,
+                bundleId: bundleByPid[pid],
+                bounds: bounds
+            )
+        }
+        return nil
+    }
+
+    /// 沿 `hitElement` 向上最多 6 层检查是否直接落在子文件夹图标/列表行上；
+    /// 自动复用 `PasteTargetPolicy.shouldSkipAXSubtree` 跳过侧边栏/工具栏，并通过 `stat` + `isPackageKey != true` 防止误入 `.app` 包。
+    private static func resolveFinderSubfolderHit(from hitElement: AXUIElement) -> URL? {
+        // 先沿父链向上检查是否位于侧边栏/工具栏等禁止子树内（最多 12 层，遇 AXWindow 终止）
+        var chain: [AXUIElement] = []
+        var cursor: AXUIElement? = hitElement
+        for _ in 0..<12 {
+            guard let el = cursor else { break }
+            let role = stringAttribute(kAXRoleAttribute as CFString, of: el) ?? ""
+            if role == (kAXWindowRole as String) || role == (kAXApplicationRole as String) {
+                break
+            }
+            let identifier = stringAttribute(kAXIdentifierAttribute as CFString, of: el) ?? ""
+            let desc = stringAttribute(kAXDescriptionAttribute as CFString, of: el) ?? ""
+            if PasteTargetPolicy.shouldSkipAXSubtree(role: role, identifier: identifier, description: desc) {
+                return nil
+            }
+            chain.append(el)
+            cursor = parentAXElement(of: el)
+        }
+
+        // 在前 6 层中查找具有实体非包目录 URL 的子文件夹元素
+        for el in chain.prefix(6) {
+            if let rawURL = rawFileURL(fromAXElement: el, attribute: kAXURLAttribute as CFString),
+               let dir = validatedNonPackageDirectory(url: rawURL) {
+                return dir
+            }
+            if let filename = stringAttribute(kAXFilenameAttribute as CFString, of: el),
+               filename.hasPrefix("/"),
+               let dir = validatedNonPackageDirectory(url: URL(fileURLWithPath: filename)) {
+                return dir
+            }
+        }
+        return nil
+    }
+
+    private static func enclosingAXWindow(of element: AXUIElement) -> AXUIElement? {
+        if let role = stringAttribute(kAXRoleAttribute as CFString, of: element),
+           role == (kAXWindowRole as String) {
+            return element
+        }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &winRef) == .success,
+           let obj = winRef,
+           CFGetTypeID(obj) == AXUIElementGetTypeID() {
+            return (obj as! AXUIElement)
+        }
+        var cursor: AXUIElement? = parentAXElement(of: element)
+        for _ in 0..<16 {
+            guard let el = cursor else { break }
+            if let role = stringAttribute(kAXRoleAttribute as CFString, of: el),
+               role == (kAXWindowRole as String) {
+                return el
+            }
+            cursor = parentAXElement(of: el)
+        }
+        return nil
+    }
+
+    private static func parentAXElement(of element: AXUIElement) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &ref) == .success,
+              let obj = ref,
+              CFGetTypeID(obj) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return (obj as! AXUIElement)
+    }
+
+    private static func axWindowBounds(_ windowElement: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(windowElement, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(windowElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef,
+              let sizeVal = sizeRef,
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    private enum FinderBoundsMatchResult {
+        case directory(URL)
+        case virtualOrNoMatch
+    }
+
+    private static func matchFinderWindowFromAppleScriptBounds(
+        rawOutput: String,
+        targetWindowBounds: CGRect?,
+        dropCGPoint: CGPoint
+    ) -> FinderBoundsMatchResult {
+        struct ParsedWin {
+            let rect: CGRect
+            let path: String?
+        }
+
+        var windows: [ParsedWin] = []
+        for rawLine in rawOutput.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, let pipeIdx = line.firstIndex(of: "|") else { continue }
+            let boundsPart = line[..<pipeIdx]
+            let targetPart = line[line.index(after: pipeIdx)...]
+            let nums = boundsPart.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard nums.count == 4 else { continue }
+            let rect = CGRect(
+                x: nums[0],
+                y: nums[1],
+                width: max(0, nums[2] - nums[0]),
+                height: max(0, nums[3] - nums[1])
+            )
+            let path: String?
+            if targetPart.hasPrefix("path:") {
+                let p = String(targetPart.dropFirst("path:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                path = p.hasPrefix("/") ? p : nil
+            } else {
+                path = nil
+            }
+            windows.append(ParsedWin(rect: rect, path: path))
+        }
+
+        // 优先与 CGWindowList 命中的访达窗口 bounds 精确匹配（防命中前层「最近使用」虚拟窗却误落到后层普通窗）
+        if let targetBounds = targetWindowBounds {
+            var bestMatch: (win: ParsedWin, score: CGFloat)?
+            for win in windows {
+                let dMinX = abs(win.rect.minX - targetBounds.minX)
+                let dMinY = abs(win.rect.minY - targetBounds.minY)
+                let dMaxX = abs(win.rect.maxX - targetBounds.maxX)
+                let dMaxY = abs(win.rect.maxY - targetBounds.maxY)
+                let maxEdgeDiff = max(max(dMinX, dMinY), max(dMaxX, dMaxY))
+                if maxEdgeDiff <= 16.0 {
+                    let score = dMinX + dMinY + dMaxX + dMaxY
+                    if bestMatch == nil || score < bestMatch!.score {
+                        bestMatch = (win, score)
+                    }
+                }
+            }
+            if let matched = bestMatch?.win {
+                if let p = matched.path, let dir = validatedExistingDirectory(path: p) {
+                    return .directory(dir)
+                }
+                return .virtualOrNoMatch
+            }
+        }
+
+        // 次选：按 AppleScript 从前到后顺序匹配首个包含 dropCGPoint 的访达窗口
+        for win in windows where win.rect.contains(dropCGPoint) {
+            if let p = win.path, let dir = validatedExistingDirectory(path: p) {
+                return .directory(dir)
+            }
+            return .virtualOrNoMatch
+        }
+
+        return .virtualOrNoMatch
+    }
+
+    private static func validatedNonPackageDirectory(url: URL) -> URL? {
+        let resolved = ((url as NSURL).filePathURL ?? url).standardizedFileURL
+        var st = stat()
+        guard stat(resolved.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+        }
+        if let values = try? resolved.resourceValues(forKeys: [.isPackageKey]),
+           values.isPackage == true {
+            return nil
+        }
+        return resolved
     }
 
     /// 异步解析最终接收目录（绝不阻塞 `@MainActor` 与 `CGEventTap`）：

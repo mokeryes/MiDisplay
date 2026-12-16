@@ -34,10 +34,15 @@ final class ClipboardSyncController: ObservableObject {
     @Published private(set) var isMenuBarTransferIndicatorActive: Bool = false
     @Published private(set) var menuBarTransferProgress: Double?
 
+    /// 跨设备拖拽回调（由 `AppState` 与 `SoftKvmController` 双向接线，与常规剪贴板状态机 100% 物理隔离）
+    var onInboundDragOverlayChanged: (@MainActor (CursorPortalOverlayController.DragOverlayState) -> Void)?
+    var currentDropCursorProvider: (@MainActor () -> CGPoint)?
+
     let engine: ClipboardSyncEngine
     private unowned let peerLink: PeerLinkController
     private let capsuleController = TransferCapsuleController()
     private var visibilitySM = TransferCapsuleVisibilityStateMachine()
+    private var activeInboundDragSession: DragSessionSyncPayload?
 
     private var pasteboardTimer: Timer?
     private var capsuleTickTimer: Timer?
@@ -56,6 +61,9 @@ final class ClipboardSyncController: ObservableObject {
         let transferId: String
         let targetKind: PasteTargetKind
         let startedAtUptime: TimeInterval
+        let isDragDrop: Bool
+        let isDropFallbackToDefault: Bool
+        let fallbackPathSummary: String?
     }
     private var pendingPullContext: PendingPullContext?
 
@@ -77,6 +85,7 @@ final class ClipboardSyncController: ObservableObject {
         wireCapsuleCallbacks()
         wirePeerLinkObservers()
         engine.attach(to: peerLink.connection)
+        wireCrossDeviceDragHandlers()
         Self.cleanupLegacyPasteStagingAsync()
 
         reconcilePasteboardTimer()
@@ -115,6 +124,157 @@ final class ClipboardSyncController: ObservableObject {
             cmdVEventHandlerRef = nil
         }
         capsuleController.hide()
+        clearInboundDragSession()
+    }
+
+    // MARK: - 方案 #2/#4 跨设备文件拖拽令牌授权与 0x2B/0x2C 独立通道（绝不触碰 ClipboardSyncEngine 时钟与剪贴板）
+
+    /// 源端跨过接缝时签发一次性 64hex `dragToken` 并仅写入 `FileStreamEngine` 独立拖拽令牌槽（30s TTL）。
+    func authorizeOutboundDragToken(candidate: LocalDragCandidateIndex) -> String {
+        let token = FileTreeWalker.generateCapabilityToken()
+        let roots: [AuthorizedFileRoot]
+        if candidate.fileURLs.count <= candidate.authorizedRoots.count && !candidate.authorizedRoots.isEmpty {
+            roots = candidate.authorizedRoots
+        } else if let built = FileTreeWalker.buildTopLevelIndex(
+            urls: candidate.fileURLs,
+            clock: 0,
+            originHostId: peerLink.localHostId,
+            explicitToken: token
+        ) {
+            roots = built.roots
+        } else {
+            roots = candidate.authorizedRoots
+        }
+        engine.fileStream.authorizeDragToken(token, roots: roots, expiresInSeconds: 30)
+        return token
+    }
+
+    /// 源端取消跨设备拖拽（路径 A 拖回 / 路径 B 提前松快捷键 / 断连）时立即吊销一次性 `dragToken`。
+    func revokeOutboundDragToken(_ token: String) {
+        engine.fileStream.revokeDragToken(token)
+    }
+
+    /// 清理目标端在途的跨设备拖拽会话并熄灭远端浮标。
+    func clearInboundDragSession() {
+        let hadSession = (activeInboundDragSession != nil)
+        activeInboundDragSession = nil
+        if hadSession {
+            onInboundDragOverlayChanged?(.none)
+        }
+    }
+
+    private func wireCrossDeviceDragHandlers() {
+        peerLink.connection.registerControlHandler(for: .dragSessionSync) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(DragSessionSyncPayload.self, from: payload) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleIncomingDragSessionSync(decoded)
+            }
+        }
+
+        peerLink.connection.registerControlHandler(for: .dragDropCommit) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(DragDropCommitPayload.self, from: payload) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleIncomingDragDropCommit(decoded)
+            }
+        }
+    }
+
+    private func handleIncomingDragSessionSync(_ payload: DragSessionSyncPayload) {
+        switch payload.action {
+        case "enter":
+            guard !payload.dragId.isEmpty, !payload.token.isEmpty, !payload.items.isEmpty else {
+                return
+            }
+            activeInboundDragSession = payload
+            let count = max(payload.itemCount, payload.items.count)
+            onInboundDragOverlayChanged?(.fileDrag(iconKind: payload.iconKind, itemCount: count))
+            AppLogger.shared.info(
+                "跨设备文件拖拽入站开始: dragId=\(payload.dragId), session=#\(payload.kvmSessionId), icon=\(payload.iconKind.rawValue), items=\(count)",
+                category: .peer
+            )
+
+        case "cancel":
+            if activeInboundDragSession == nil || payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId {
+                activeInboundDragSession = nil
+                onInboundDragOverlayChanged?(.none)
+                AppLogger.shared.info(
+                    "跨设备文件拖拽已取消: dragId=\(payload.dragId), session=#\(payload.kvmSessionId)",
+                    category: .peer
+                )
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func handleIncomingDragDropCommit(_ payload: DragDropCommitPayload) {
+        onInboundDragOverlayChanged?(.none)
+        guard let session = activeInboundDragSession, session.dragId == payload.dragId else {
+            return
+        }
+        activeInboundDragSession = nil
+
+        if activeTransfer?.phase.isActive == true {
+            resurfaceCapsuleForActiveTransfer()
+            AppLogger.shared.warning(
+                "跨设备文件拖拽投放时已有进行中的文件传输，已忽略本次投放: dragId=\(payload.dragId)",
+                category: .peer
+            )
+            return
+        }
+
+        let dropPoint = currentDropCursorProvider?() ?? CGEvent(source: nil)?.location ?? .zero
+        let resolveStart = ProcessInfo.processInfo.systemUptime
+        let itemCount = max(session.itemCount, session.items.count)
+
+        PasteTargetResolver.resolveDropAt(
+            cgPoint: dropPoint,
+            defaultDirectory: defaultPasteDirectoryURL
+        ) { [weak self] resolution in
+            guard let self else { return }
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - resolveStart) * 1000.0
+            let summary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+                frontmostBundleId: resolution.frontmostBundleId,
+                targetKindLabel: resolution.kind.logLabel,
+                source: resolution.source,
+                elapsedMs: elapsedMs,
+                itemCount: itemCount
+            )
+            AppLogger.shared.info("跨设备拖拽落点解析 -> \(summary)", category: .peer)
+
+            guard self.activeTransfer?.phase.isActive != true else {
+                self.resurfaceCapsuleForActiveTransfer()
+                return
+            }
+
+            let ephemeralDragIndex = RemoteFileIndexPayload(
+                clock: 0,
+                originHostId: session.originHostId,
+                cleared: false,
+                token: session.token,
+                itemCount: itemCount,
+                hasDirectories: session.hasDirectories,
+                knownBytes: session.knownBytes,
+                items: session.items
+            )
+            let isFallback = (resolution.kind == .fallbackDefault)
+            let fallbackPathSummary = isFallback
+                ? (resolution.directoryURL.path as NSString).abbreviatingWithTildeInPath
+                : nil
+            self.startPull(
+                index: ephemeralDragIndex,
+                destinationURL: resolution.directoryURL,
+                targetKind: resolution.kind,
+                isDragDrop: true,
+                isDropFallbackToDefault: isFallback,
+                fallbackPathSummary: fallbackPathSummary
+            )
+        }
     }
 
     // MARK: - 用户操作 API（供 PanelContent / PeerSettingsView / MenuBarController 调用）
@@ -232,6 +392,7 @@ final class ClipboardSyncController: ObservableObject {
                     self.reconcileCmdVInterception()
                     if !self.peerLink.isConnected {
                         self.engine.handleTransportDisconnected()
+                        self.clearInboundDragSession()
                     }
                 }
             }
@@ -503,7 +664,14 @@ final class ClipboardSyncController: ObservableObject {
         }
     }
 
-    private func startPull(index: RemoteFileIndexPayload, destinationURL: URL, targetKind: PasteTargetKind) {
+    private func startPull(
+        index: RemoteFileIndexPayload,
+        destinationURL: URL,
+        targetKind: PasteTargetKind,
+        isDragDrop: Bool = false,
+        isDropFallbackToDefault: Bool = false,
+        fallbackPathSummary: String? = nil
+    ) {
         let now = ProcessInfo.processInfo.systemUptime
         guard let transferId = engine.fileStream.startPull(index: index, destinationDir: destinationURL, targetOs: "macos") else {
             return
@@ -511,7 +679,10 @@ final class ClipboardSyncController: ObservableObject {
         pendingPullContext = PendingPullContext(
             transferId: transferId,
             targetKind: targetKind,
-            startedAtUptime: now
+            startedAtUptime: now,
+            isDragDrop: isDragDrop,
+            isDropFallbackToDefault: isDropFallbackToDefault,
+            fallbackPathSummary: fallbackPathSummary
         )
     }
 
@@ -520,44 +691,60 @@ final class ClipboardSyncController: ObservableObject {
     private func handleTransferProgress(_ snapshot: TransferProgressSnapshot) {
         let now = ProcessInfo.processInfo.systemUptime
         let prevTransferId = activeTransfer?.transferId
-        activeTransfer = snapshot
+        let matchingContext = (pendingPullContext?.transferId == snapshot.transferId) ? pendingPullContext : nil
+        let isDropFallback = matchingContext?.isDropFallbackToDefault ?? false
+        let effectiveSnapshot: TransferProgressSnapshot
+        if isDropFallback {
+            let pathSummary = matchingContext?.fallbackPathSummary
+                ?? snapshot.destinationURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }
+                ?? displayDefaultPasteDirectoryPath
+            effectiveSnapshot = snapshot.withDropFallbackNotice(
+                title: "未识别落点目录，已存至默认目录",
+                pathSummary: pathSummary
+            )
+        } else {
+            effectiveSnapshot = snapshot
+        }
 
-        switch snapshot.phase {
+        activeTransfer = effectiveSnapshot
+
+        switch effectiveSnapshot.phase {
         case .preparing, .active:
             panelCompletionClearWorkItem?.cancel()
             panelCompletionClearWorkItem = nil
-            if prevTransferId != snapshot.transferId {
-                visibilitySM.onTransferStarted(transferId: snapshot.transferId, at: now)
+            if prevTransferId != effectiveSnapshot.transferId {
+                visibilitySM.onTransferStarted(transferId: effectiveSnapshot.transferId, at: now)
                 ensureCapsuleTickTimer()
             }
             if visibilitySM.presentation.isCapsuleVisible {
-                capsuleController.show(snapshot: snapshot)
+                capsuleController.show(snapshot: effectiveSnapshot)
             }
 
         case .completed:
-            let elapsed = now - snapshot.startedAtUptime
+            let elapsed = now - effectiveSnapshot.startedAtUptime
             let isFast = elapsed <= TransferCapsuleVisibilityStateMachine.fastTransferThresholdSeconds
 
-            if snapshot.direction == .receiving,
-               let ctx = pendingPullContext,
-               ctx.transferId == snapshot.transferId {
+            if effectiveSnapshot.direction == .receiving,
+               let ctx = matchingContext {
                 pendingPullContext = nil
-                if ctx.targetKind == .otherApp && isFast && !snapshot.finalizedURLs.isEmpty {
-                    performSmallFileDirectAppPasteReplay(urls: snapshot.finalizedURLs)
+                // 仅常规剪贴板 Cmd+V 在非访达应用中触发 250ms 直贴回放；跨设备拖拽绝不触碰剪贴板！
+                if !ctx.isDragDrop && ctx.targetKind == .otherApp && isFast && !effectiveSnapshot.finalizedURLs.isEmpty {
+                    performSmallFileDirectAppPasteReplay(urls: effectiveSnapshot.finalizedURLs)
                 }
             }
 
             let holdDuration = visibilitySM.onTransferCompleted(
-                transferId: snapshot.transferId,
+                transferId: effectiveSnapshot.transferId,
                 at: now,
-                isFastTransfer: isFast
+                isFastTransfer: isFast,
+                isDropFallbackToDefault: isDropFallback
             )
-            capsuleController.show(snapshot: snapshot)
+            capsuleController.show(snapshot: effectiveSnapshot)
             ensureCapsuleTickTimer()
 
-            // 面板常驻完成卡停留时长与胶囊保持一致（极速小文件 1.0s / 普通文件 3.0s）
+            // 面板常驻完成卡停留时长与胶囊保持一致（极速小文件 1.0s / 普通文件 3.0s / 拖拽回退默认目录 6.0s）
             panelCompletionClearWorkItem?.cancel()
-            let completedId = snapshot.transferId
+            let completedId = effectiveSnapshot.transferId
             let clearWork = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -574,15 +761,15 @@ final class ClipboardSyncController: ObservableObject {
             )
 
         case .failed:
-            if pendingPullContext?.transferId == snapshot.transferId {
+            if pendingPullContext?.transferId == effectiveSnapshot.transferId {
                 pendingPullContext = nil
             }
-            visibilitySM.onTransferFailed(transferId: snapshot.transferId, at: now)
-            capsuleController.show(snapshot: snapshot)
+            visibilitySM.onTransferFailed(transferId: effectiveSnapshot.transferId, at: now)
+            capsuleController.show(snapshot: effectiveSnapshot)
             ensureCapsuleTickTimer()
 
         case .cancelled:
-            if pendingPullContext?.transferId == snapshot.transferId {
+            if pendingPullContext?.transferId == effectiveSnapshot.transferId {
                 pendingPullContext = nil
             }
             visibilitySM.onTransferCancelled()
