@@ -1194,6 +1194,235 @@ func runPeerTests() {
         try peerExpectClose(recNewSide.yMm, -120.0, tolerance: 0.1)
     }
 
+    // 16. AdvertisedEndpoints Wire Contract + Backward Compatibility
+    test("线协议契约：PeerHostTopology.advertisedEndpoints JSON 字节对齐与旧版缺省兼容") {
+        let eps = [
+            PeerAdvertisedEndpoint(
+                ip: "fe80::cd7:3884:9aec:e673",
+                family: "ipv6",
+                transport: "wired",
+                isLinkLocal: true,
+                ctrlPort: 49528,
+                bulkPort: 49529
+            ),
+            PeerAdvertisedEndpoint(
+                ip: "169.254.1.2",
+                family: "ipv4",
+                transport: "wired",
+                isLinkLocal: true,
+                ctrlPort: 49528,
+                bulkPort: 49529
+            ),
+            PeerAdvertisedEndpoint(
+                ip: "192.168.3.64",
+                family: "ipv4",
+                transport: "wifi",
+                isLinkLocal: false,
+                ctrlPort: 49528,
+                bulkPort: 49529
+            ),
+        ]
+        let topo = PeerHostTopology(
+            hostId: "mac-1",
+            hostName: "MacBook Pro",
+            os: "macos",
+            activeDisplayCount: 1,
+            displays: [],
+            localTransport: "wifi",
+            localLinkLocal: false,
+            advertisedEndpoints: eps
+        )
+        let data = try JSONEncoder().encode(topo)
+        let jsonObj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let rawEps = jsonObj?["advertisedEndpoints"] as? [[String: Any]]
+        try peerExpectEqual(rawEps?.count, 3)
+        try peerExpectEqual(rawEps?[0]["ip"] as? String, "fe80::cd7:3884:9aec:e673")
+        try peerExpectEqual(rawEps?[0]["family"] as? String, "ipv6")
+        try peerExpectEqual(rawEps?[0]["transport"] as? String, "wired")
+        try peerExpectEqual(rawEps?[0]["isLinkLocal"] as? Bool, true)
+        try peerExpectEqual(rawEps?[0]["ctrlPort"] as? Int, 49528)
+        try peerExpectEqual(rawEps?[0]["bulkPort"] as? Int, 49529)
+
+        let decoded = try JSONDecoder().decode(PeerHostTopology.self, from: data)
+        try peerExpectEqual(decoded, topo)
+
+        // 旧版无 advertisedEndpoints 字段 JSON 解码为 nil
+        let legacyJson = """
+        {"hostId":"win-old","hostName":"Old","os":"windows","activeDisplayCount":0,"displays":[]}
+        """
+        let decodedOld = try JSONDecoder().decode(PeerHostTopology.self, from: Data(legacyJson.utf8))
+        try peerExpectEqual(decodedOld.advertisedEndpoints, nil)
+    }
+
+    // 17. Strict Media Tiering (Wired Never Downgrades to Wi-Fi) & 6500ms Stale Tolerance
+    test("严格介质分级铁律：有线绝不因 Wi-Fi RTT 更低而降级 + 6500ms 陈旧宽限与断线秒退回无线") {
+        var selector = PeerEndpointSelector()
+        // Wi-Fi RTT 仅 400us，有线直连 fe80:: RTT 高达 2500us
+        selector.recordBeacon(ip: "192.168.3.64", ctrlPort: 49528, bulkPort: 49529, isLinkLocal: false, isWiredHint: false, nowMs: 1000)
+        selector.recordRttSample(ip: "192.168.3.64", rttUs: 400.0, nowMs: 1000)
+        try peerExpectEqual(selector.selectEndpoint(nowMs: 1000).endpoint?.ip, "192.168.3.64")
+
+        // 有线直连 fe80:: 出现并连续 2 次探活健康 -> 即使 RTT 更高也必须升轨到有线！
+        selector.recordBeacon(ip: "fe80::cd7:3884:9aec:e673%en8", ctrlPort: 49528, bulkPort: 49529, isLinkLocal: true, isWiredHint: true, nowMs: 1500)
+        selector.recordRttSample(ip: "fe80::cd7:3884:9aec:e673%en8", rttUs: 2500.0, nowMs: 1500)
+        try peerExpectEqual(selector.selectEndpoint(nowMs: 1500).endpoint?.ip, "192.168.3.64", "1 probe not enough to preempt")
+        selector.recordRttSample(ip: "fe80::cd7:3884:9aec:e673%en8", rttUs: 2500.0, nowMs: 2000)
+        let upgraded = selector.selectEndpoint(nowMs: 2000)
+        try peerExpectEqual(upgraded.switched, true)
+        try peerExpectEqual(upgraded.endpoint?.ip, "fe80::cd7:3884:9aec:e673%en8", "wired tier must strictly beat faster Wi-Fi")
+
+        // Wi-Fi 连续多次 100us 超低 RTT 探活 -> 绝对不可把健康有线踢回 Wi-Fi！
+        for i in 1...5 {
+            let ts = Int64(2000 + i * 500)
+            selector.recordRttSample(ip: "192.168.3.64", rttUs: 100.0, nowMs: ts)
+            let res = selector.selectEndpoint(nowMs: ts)
+            try peerExpectEqual(res.switched, false, "healthy wired must never downgrade to wifi")
+            try peerExpectEqual(res.endpoint?.ip, "fe80::cd7:3884:9aec:e673%en8")
+        }
+
+        // 5000ms（< 6500ms）单次丢包宽限：仍保持在有线
+        let withinGrace = selector.selectEndpoint(nowMs: 7000)
+        try peerExpectEqual(withinGrace.endpoint?.ip, "fe80::cd7:3884:9aec:e673%en8", "5000ms gap must stay healthy under 6500ms timeout")
+
+        // 真正标记有线失败（支持按裸 IP 匹配带 %scope 的端点）-> 立即回退到健康 Wi-Fi
+        selector.markFailed(ip: "fe80::cd7:3884:9aec:e673")
+        let fallback = selector.selectEndpoint(nowMs: 7100)
+        try peerExpectEqual(fallback.switched, true)
+        try peerExpectEqual(fallback.endpoint?.ip, "192.168.3.64")
+    }
+
+    // 18. IPv6 Link-Local Diagnostics Display & No Wi-Fi AWDL Warning on Wired
+    test("IPv6 链路本地诊断：紧凑单行展示与有线状态下彻底静默 Wi-Fi 44 信道 AWDL 告警") {
+        try peerExpect(PeerLinkDiagnosticsEvaluator.isLinkLocalAddress("fe80::cd7:3884:9aec:e673%en8"))
+        try peerExpect(PeerLinkDiagnosticsEvaluator.isLinkLocalAddress("169.254.1.2"))
+        try peerExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(
+                localInterfaceName: "en8",
+                wifiInterfaceName: nil,
+                remoteIP: "fe80::cd7:3884:9aec:e673",
+                localInterfaceTransportHint: nil
+            ),
+            .wired
+        )
+
+        let wifiCh44Conflict = PeerWifiSnapshot(
+            interfaceName: "en0",
+            powerOn: true,
+            channelNumber: 44,
+            channelBand: .band5GHz,
+            channelWidthMHz: 80,
+            countryCode: "CN",
+            rssiDbm: -55,
+            txRateMbps: 866,
+            awdlUpAndRunning: true
+        )
+        let wiredAdvisory = PeerLinkDiagnosticsEvaluator.evaluate(
+            transport: .wired,
+            wifi: wifiCh44Conflict,
+            rtt: PeerRttTracker(),
+            fallbackRegionCode: "CN"
+        )
+        try peerExpectEqual(wiredAdvisory, .none, "wired transport must not trigger Wi-Fi AWDL warning")
+
+        let reportV6 = PeerLinkDiagnosticReport(
+            transport: .wired,
+            activeInterfaceName: "en8",
+            localIP: "fe80::187f:1234:5678:abcd",
+            remoteIP: "fe80::cd7:3884:9aec:e673%en8",
+            isLinkLocal: true,
+            peerTransport: .wired,
+            peerLinkLocal: true,
+            wifi: wifiCh44Conflict,
+            rttSummary: "median=1ms max=2ms spikes=0/8",
+            advisory: wiredAdvisory
+        )
+        try peerExpectEqual(reportV6.displayTransportLabel, "有线直连")
+        try peerExpectEqual(reportV6.displayTransportSymbol, "cable.connector")
+        try peerExpectEqual(
+            reportV6.connectionMetadataLine,
+            "有线直连 · 对端 fe80::...e673 · 本机 fe80::...abcd"
+        )
+    }
+
+    // 19. Dual-Stack AF_INET6 (IPV6_V6ONLY=0) Listener Accepting Both IPv4 (127.0.0.1) & IPv6 (::1)
+    test("双栈 TCP 监听 (AF_INET6 IPV6_V6ONLY=0)：同时接受 IPv4 与 IPv6 连接并剥离 ::ffff: 前缀") {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-dualstack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let storeSrv = PeerIdentityStore(storageURL: tmpDir.appendingPathComponent("srv.json"))
+        let storeCli = PeerIdentityStore(storageURL: tmpDir.appendingPathComponent("cli.json"))
+
+        // bindAddress == nil -> 双栈 AF_INET6 (IPV6_V6ONLY=0)
+        let srv = PeerConnectionEngine(
+            identityStore: storeSrv,
+            localHostNameProvider: { "DualStack-Srv" },
+            controlPort: 0,
+            bulkPort: 0,
+            bindAddress: nil,
+            trustHoldTimeoutSeconds: 5.0
+        )
+        let cli = PeerConnectionEngine(
+            identityStore: storeCli,
+            localHostNameProvider: { "DualStack-Cli" },
+            controlPort: 0,
+            bulkPort: 0,
+            bindAddress: nil,
+            trustHoldTimeoutSeconds: 5.0
+        )
+        try srv.startListeners()
+        try cli.startListeners()
+        defer {
+            srv.stop()
+            cli.stop()
+        }
+
+        srv.onPendingTrustRequestChanged = { req in
+            if req != nil { srv.approvePendingTrustRequest() }
+        }
+
+        // 19a. 通过 IPv4 127.0.0.1 接入双栈监听器，验证服务端看到的 remoteIP & localIP 均已剥离 ::ffff:
+        let v4Sem = DispatchSemaphore(value: 0)
+        var v4Err: Error?
+        cli.connect(
+            ip: "127.0.0.1",
+            ctrlPort: srv.boundCtrlPort,
+            bulkPort: srv.boundBulkPort,
+            expectedHostId: storeSrv.hostId
+        ) { res in
+            if case .failure(let e) = res { v4Err = e }
+            v4Sem.signal()
+        }
+        try peerExpect(v4Sem.wait(timeout: .now() + 3.0) == .success, "IPv4 connect to dual-stack listener should finish")
+        try peerExpect(v4Err == nil, "IPv4 connect failed: \(String(describing: v4Err))")
+        try peerExpectEqual(srv.activeControlRemoteIP, "127.0.0.1", "server must strip ::ffff: prefix")
+        try peerExpectEqual(srv.activeControlLocalIP, "127.0.0.1", "server localEndpointInfo must strip ::ffff:")
+
+        // 19b. 静默升轨测试：已有连接上通过 IPv6 ::1 平滑替换（suppressConnectingStatus = true，不断信任状态）
+        let v6Sem = DispatchSemaphore(value: 0)
+        var v6Err: Error?
+        cli.connect(
+            ip: "::1",
+            ctrlPort: srv.boundCtrlPort,
+            bulkPort: srv.boundBulkPort,
+            expectedHostId: storeSrv.hostId,
+            suppressConnectingStatus: true
+        ) { res in
+            if case .failure(let e) = res { v6Err = e }
+            v6Sem.signal()
+        }
+        try peerExpect(v6Sem.wait(timeout: .now() + 3.0) == .success, "IPv6 ::1 connect to dual-stack listener should finish")
+        try peerExpect(v6Err == nil, "IPv6 ::1 connect failed: \(String(describing: v6Err))")
+        try peerExpectEqual(cli.activeControlRemoteIP, "::1")
+        let srvSwapDeadline = Date().addingTimeInterval(2.0)
+        while srv.activeControlRemoteIP != "::1" && Date() < srvSwapDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        try peerExpectEqual(srv.activeControlRemoteIP, "::1", "server should see native IPv6 ::1")
+        try peerExpectEqual(srv.activeControlLocalIP, "::1", "server localEndpointInfo should resolve ::1")
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

@@ -258,7 +258,18 @@ struct PeerEndpointCandidate: Equatable, Sendable {
     var lastSeenMs: Int64
     var isFailed: Bool
 
-    /// 有效路由代价（微秒等价，越低越优；-500us 网线直连，-200us 有线局域网）
+    /// 严格介质分级：0 = 有线直连 (Link-Local) < 1 = 有线局域网 < 2 = 无线 / 未知
+    var transportTier: Int {
+        if isWiredHint && isLinkLocal { return 0 }
+        if isWiredHint { return 1 }
+        return 2
+    }
+
+    var isIPv6: Bool {
+        ip.contains(":")
+    }
+
+    /// 有效路由代价（微秒等价，越低越优；同级内比较用，-500us 网线直连，-200us 有线局域网）
     var effectiveCostUs: Double {
         var cost = ewmaRttUs ?? 50_000.0
         if isLinkLocal && isWiredHint {
@@ -271,7 +282,8 @@ struct PeerEndpointCandidate: Equatable, Sendable {
 }
 
 struct PeerEndpointSelector: Equatable, Sendable {
-    static let staleTimeoutMs: Int64 = 2500
+    static let staleTimeoutMs: Int64 = 6500
+    static let resumeFallbackDelayMs: Int64 = 2500
     static let hysteresisMarginUs: Double = 300.0
     static let requiredHealthyProbesToPreempt: Int = 2
     static let ewmaAlpha: Double = 0.3
@@ -293,7 +305,7 @@ struct PeerEndpointSelector: Equatable, Sendable {
         preserveWiredHint: Bool = false,
         nowMs: Int64
     ) {
-        let inferredLinkLocal = isLinkLocal || (LanScanner.parseIPv4(ip).map(PeerNetworkInterfaces.isLinkLocalIPv4) ?? false)
+        let inferredLinkLocal = isLinkLocal || LanScanner.isLinkLocalAddress(ip)
         if var existing = candidatesByIp[ip] {
             existing.ctrlPort = ctrlPort
             existing.bulkPort = bulkPort
@@ -336,10 +348,17 @@ struct PeerEndpointSelector: Equatable, Sendable {
     }
 
     mutating func markFailed(ip: String) {
-        guard var existing = candidatesByIp[ip] else { return }
-        existing.isFailed = true
-        existing.consecutiveHealthyProbes = 0
-        candidatesByIp[ip] = existing
+        let (bareTarget, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(ip))
+        for key in Array(candidatesByIp.keys) {
+            let (bareKey, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(key))
+            if key == ip || (!bareTarget.isEmpty && bareKey == bareTarget) {
+                if var existing = candidatesByIp[key] {
+                    existing.isFailed = true
+                    existing.consecutiveHealthyProbes = 0
+                    candidatesByIp[key] = existing
+                }
+            }
+        }
     }
 
     mutating func pruneStale(nowMs: Int64, maxRetentionMs: Int64 = 30_000) {
@@ -349,17 +368,25 @@ struct PeerEndpointSelector: Equatable, Sendable {
         }
     }
 
+    static func compareCandidates(_ lhs: PeerEndpointCandidate, _ rhs: PeerEndpointCandidate) -> Bool {
+        if lhs.transportTier != rhs.transportTier {
+            return lhs.transportTier < rhs.transportTier
+        }
+        if lhs.transportTier == 0 && lhs.ewmaRttUs == nil && rhs.ewmaRttUs == nil && lhs.isIPv6 != rhs.isIPv6 {
+            return lhs.isIPv6
+        }
+        if abs(lhs.effectiveCostUs - rhs.effectiveCostUs) > 0.001 {
+            return lhs.effectiveCostUs < rhs.effectiveCostUs
+        }
+        return lhs.ip < rhs.ip
+    }
+
     @discardableResult
     mutating func selectEndpoint(nowMs: Int64) -> (endpoint: PeerEndpointCandidate?, switched: Bool) {
         let healthy = candidatesByIp.values.filter {
             !$0.isFailed && (nowMs - $0.lastSeenMs) <= Self.staleTimeoutMs
         }
-        let sortedHealthy = healthy.sorted { lhs, rhs in
-            if abs(lhs.effectiveCostUs - rhs.effectiveCostUs) > 0.001 {
-                return lhs.effectiveCostUs < rhs.effectiveCostUs
-            }
-            return lhs.ip < rhs.ip
-        }
+        let sortedHealthy = healthy.sorted(by: Self.compareCandidates)
 
         let currentActive: PeerEndpointCandidate? = activeEndpointIp.flatMap { candidatesByIp[$0] }
         let activeIsHealthy = currentActive.map {
@@ -379,6 +406,17 @@ struct PeerEndpointSelector: Equatable, Sendable {
 
         let activeCost = active.effectiveCostUs
         for candidate in sortedHealthy where candidate.ip != active.ip {
+            // 严格介质分级铁律：健康高优先级介质（有线直连/有线）绝不被低优先级（无线）抢占
+            if candidate.transportTier > active.transportTier {
+                continue
+            }
+            if candidate.transportTier < active.transportTier {
+                if candidate.consecutiveHealthyProbes >= Self.requiredHealthyProbesToPreempt {
+                    activeEndpointIp = candidate.ip
+                    return (candidate, true)
+                }
+                continue
+            }
             if candidate.consecutiveHealthyProbes >= Self.requiredHealthyProbesToPreempt
                 && (candidate.effectiveCostUs + Self.hysteresisMarginUs) < activeCost {
                 activeEndpointIp = candidate.ip
@@ -398,7 +436,7 @@ struct PeerEndpointSelector: Equatable, Sendable {
         if localHostId.lowercased() < peerHostId.lowercased() {
             return true
         }
-        return elapsedSinceDiscoveredMs >= staleTimeoutMs
+        return elapsedSinceDiscoveredMs >= resumeFallbackDelayMs
     }
 }
 
@@ -456,6 +494,9 @@ final class PeerDiscoveryService {
     private let scanQueue = DispatchQueue(label: "com.midisplay.peer.scanner", qos: .userInitiated, attributes: .concurrent)
     private var socketFd: Int32 = -1
     private var readSource: DispatchSourceRead?
+    private var socketFdV6: Int32 = -1
+    private var readSourceV6: DispatchSourceRead?
+    private var joinedV6MulticastIfIndices = Set<UInt32>()
     private var timerSource: DispatchSourceTimer?
     private var isRunning = false
     private var isScanning = false
@@ -582,15 +623,19 @@ final class PeerDiscoveryService {
         queue.async { [weak self] in
             guard let self else { return }
             let nowMs = PeerLayoutEngine.currentEpochMs()
-            let ipVal = LanScanner.parseIPv4(ip)
-            let linkLocal = isLinkLocal ?? (ipVal.map(PeerNetworkInterfaces.isLinkLocalIPv4) ?? false)
+            let (_, scopeIface) = LanScanner.splitScopedIP(ip)
+            let linkLocal = isLinkLocal ?? LanScanner.isLinkLocalAddress(ip)
             let localMatchingIface = PeerNetworkInterfaces.matchingSourceInterface(
                 forTargetIP: ip,
                 among: PeerNetworkInterfaces.activeEligibleInterfaces()
             )
-            let effectiveWired: Bool? = (isWiredHint == true || linkLocal || localMatchingIface?.isWiredHint == true)
+            let scopeTransport = PeerLinkSystemProbe.interfaceTransportKind(forBSDName: scopeIface)
+            let effectiveWired: Bool? = (isWiredHint == true
+                || linkLocal
+                || localMatchingIface?.isWiredHint == true
+                || scopeTransport == .wired)
                 ? true
-                : isWiredHint
+                : (scopeTransport == .wifi ? false : isWiredHint)
             self.upsertPeerLocked(
                 hostId: hostId,
                 hostName: hostName,
@@ -673,6 +718,8 @@ final class PeerDiscoveryService {
         reader.resume()
         readSource = reader
 
+        startIPv6MulticastSocketLocked()
+
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + .milliseconds(150), repeating: .seconds(2), leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
@@ -681,7 +728,84 @@ final class PeerDiscoveryService {
         timer.resume()
         timerSource = timer
 
-        AppLogger.shared.info("PeerDiscovery v2 已启动，监听 UDP:\(udpPort)", category: .peer)
+        AppLogger.shared.info("PeerDiscovery v2 已启动，监听 UDP:\(udpPort) (IPv4 + IPv6 ff02::1)", category: .peer)
+    }
+
+    private func startIPv6MulticastSocketLocked() {
+        let fd6 = Darwin.socket(AF_INET6, SOCK_DGRAM, 0)
+        guard fd6 >= 0 else { return }
+
+        var one: Int32 = 1
+        var zero: Int32 = 0
+        var hops: Int32 = 1
+        _ = Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd6, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd6, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &zero, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd6, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = Darwin.fcntl(fd6, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd6, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var bindAddr6 = sockaddr_in6()
+        bindAddr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        bindAddr6.sin6_family = sa_family_t(AF_INET6)
+        bindAddr6.sin6_port = udpPort.bigEndian
+        bindAddr6.sin6_addr = in6_addr()
+
+        let bindRc = withUnsafePointer(to: &bindAddr6) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd6, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindRc == 0 else {
+            AppLogger.shared.debug("PeerDiscovery 绑定 IPv6 UDP:\(udpPort) 失败: errno=\(errno)", category: .peer)
+            Darwin.close(fd6)
+            return
+        }
+
+        socketFdV6 = fd6
+        joinedV6MulticastIfIndices.removeAll()
+        refreshV6MulticastMembershipsLocked()
+
+        let reader6 = DispatchSource.makeReadSource(fileDescriptor: fd6, queue: queue)
+        reader6.setEventHandler { [weak self] in
+            self?.drainIncomingDatagramsV6Locked()
+        }
+        reader6.resume()
+        readSourceV6 = reader6
+    }
+
+    private func ensureJoinedV6MulticastLocked(ifIndex: UInt32) {
+        guard socketFdV6 >= 0, ifIndex > 0 else { return }
+        guard !joinedV6MulticastIfIndices.contains(ifIndex) else { return }
+        guard let mcastAddr = LanScanner.parseIPv6("ff02::1") else { return }
+
+        var mreq = ipv6_mreq(ipv6mr_multiaddr: mcastAddr, ipv6mr_interface: ifIndex)
+        let rc = Darwin.setsockopt(
+            socketFdV6,
+            IPPROTO_IPV6,
+            IPV6_JOIN_GROUP,
+            &mreq,
+            socklen_t(MemoryLayout<ipv6_mreq>.size)
+        )
+        if rc == 0 || errno == EADDRINUSE {
+            joinedV6MulticastIfIndices.insert(ifIndex)
+        }
+    }
+
+    private func refreshV6MulticastMembershipsLocked() {
+        guard socketFdV6 >= 0 else { return }
+        let wiredV6Ifaces = LanScanner.activePhysicalInterfaceEndpoints()
+            .filter { $0.family == "ipv6" && $0.isLinkLocal && $0.isWired && $0.ifIndex > 0 }
+        let activeSet = Set(wiredV6Ifaces.map(\.ifIndex))
+        joinedV6MulticastIfIndices = joinedV6MulticastIfIndices.intersection(activeSet)
+        for ep in wiredV6Ifaces {
+            ensureJoinedV6MulticastLocked(ifIndex: ep.ifIndex)
+        }
     }
 
     private func stopLocked() {
@@ -691,10 +815,17 @@ final class PeerDiscoveryService {
         timerSource = nil
         readSource?.cancel()
         readSource = nil
+        readSourceV6?.cancel()
+        readSourceV6 = nil
         if socketFd >= 0 {
             Darwin.close(socketFd)
             socketFd = -1
         }
+        if socketFdV6 >= 0 {
+            Darwin.close(socketFdV6)
+            socketFdV6 = -1
+        }
+        joinedV6MulticastIfIndices.removeAll()
         pendingProbes.removeAll()
     }
 
@@ -754,10 +885,26 @@ final class PeerDiscoveryService {
                 sendDatagramLocked(wire, toIP: "255.255.255.255", port: udpPort, bindSourceIP: nil)
             }
         }
+
+        // 物理有线口 IPv6 链路本地组播（ff02::1:49527），冷插无 Wi-Fi/DHCP 时也能 2 秒内发现对端 fe80::
+        if socketFdV6 >= 0 {
+            refreshV6MulticastMembershipsLocked()
+            let wiredV6Ifaces = LanScanner.activePhysicalInterfaceEndpoints()
+                .filter { $0.family == "ipv6" && $0.isLinkLocal && $0.isWired && $0.ifIndex > 0 }
+            var sentV6Indices = Set<UInt32>()
+            if !wiredV6Ifaces.isEmpty {
+                let v6Packet = makeLocalBeaconPacket(kind: kind, isLinkLocal: true, isWiredHint: true, nowMs: nowMs)
+                if let wire = try? PeerUdpCodec.encode(v6Packet) {
+                    for ep in wiredV6Ifaces where sentV6Indices.insert(ep.ifIndex).inserted {
+                        sendMulticastV6Locked(wire, port: udpPort, ifIndex: ep.ifIndex)
+                    }
+                }
+            }
+        }
     }
 
     private func sendRttProbesLocked(nowMs: Int64) {
-        guard socketFd >= 0 else { return }
+        guard socketFd >= 0 || socketFdV6 >= 0 else { return }
         let nowUs = Self.monotonicMicros()
         pendingProbes = pendingProbes.filter { nowUs - $0.value.sentUs <= 6_000_000 }
         let interfaces = PeerNetworkInterfaces.activeEligibleInterfaces()
@@ -775,17 +922,86 @@ final class PeerDiscoveryService {
                     sentUs: nowUs
                 )
                 if let wire = try? PeerUdpCodec.encode(ping) {
-                    let matchingIface = PeerNetworkInterfaces.matchingSourceInterface(
-                        forTargetIP: candidate.ip,
-                        among: interfaces
-                    )
-                    sendDatagramLocked(
-                        wire,
-                        toIP: candidate.ip,
-                        port: udpPort,
-                        bindSourceIP: matchingIface?.ipv4,
-                        bindInterfaceName: matchingIface?.name
-                    )
+                    if candidate.isIPv6 {
+                        let (_, scope) = LanScanner.splitScopedIP(candidate.ip)
+                        let scopeIdx = PeerSocketHelpers.resolveInterfaceIndex(scope)
+                        sendDatagramV6Locked(wire, toIP: candidate.ip, port: udpPort, scopeInterfaceIndex: scopeIdx)
+                    } else {
+                        let matchingIface = PeerNetworkInterfaces.matchingSourceInterface(
+                            forTargetIP: candidate.ip,
+                            among: interfaces
+                        )
+                        sendDatagramLocked(
+                            wire,
+                            toIP: candidate.ip,
+                            port: udpPort,
+                            bindSourceIP: matchingIface?.ipv4,
+                            bindInterfaceName: matchingIface?.name
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendMulticastV6Locked(_ data: Data, port: UInt16, ifIndex: UInt32) {
+        guard socketFdV6 >= 0, ifIndex > 0, let mcastAddr = LanScanner.parseIPv6("ff02::1") else { return }
+        var mcastIf = ifIndex
+        guard Darwin.setsockopt(socketFdV6, IPPROTO_IPV6, IPV6_MULTICAST_IF, &mcastIf, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+            return
+        }
+        var dst = sockaddr_in6()
+        dst.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        dst.sin6_family = sa_family_t(AF_INET6)
+        dst.sin6_port = port.bigEndian
+        dst.sin6_addr = mcastAddr
+        dst.sin6_scope_id = ifIndex
+
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            _ = withUnsafePointer(to: &dst) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.sendto(socketFdV6, base, data.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        }
+    }
+
+    private func sendDatagramV6Locked(_ data: Data, toIP ip: String, port: UInt16, scopeInterfaceIndex: UInt32) {
+        guard socketFdV6 >= 0 else { return }
+        let (bare, scope) = LanScanner.splitScopedIP(ip)
+        guard let in6Addr = LanScanner.parseIPv6(bare) else { return }
+        let resolvedScopeIdx = scopeInterfaceIndex > 0 ? scopeInterfaceIndex : PeerSocketHelpers.resolveInterfaceIndex(scope)
+        if LanScanner.isIPv6LinkLocalAddr(in6Addr) && resolvedScopeIdx == 0 {
+            return
+        }
+
+        var boundApplied = false
+        if resolvedScopeIdx > 0 {
+            var idx = resolvedScopeIdx
+            if Darwin.setsockopt(socketFdV6, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0 {
+                boundApplied = true
+            }
+        }
+        defer {
+            if boundApplied {
+                var zeroIf: UInt32 = 0
+                _ = Darwin.setsockopt(socketFdV6, IPPROTO_IPV6, IPV6_BOUND_IF, &zeroIf, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
+
+        var dst = sockaddr_in6()
+        dst.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        dst.sin6_family = sa_family_t(AF_INET6)
+        dst.sin6_port = port.bigEndian
+        dst.sin6_addr = in6Addr
+        dst.sin6_scope_id = resolvedScopeIdx
+
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            _ = withUnsafePointer(to: &dst) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.sendto(socketFdV6, base, data.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
                 }
             }
         }
@@ -1002,6 +1218,135 @@ final class PeerDiscoveryService {
         }
     }
 
+    private func drainIncomingDatagramsV6Locked() {
+        guard socketFdV6 >= 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        var changed = false
+        let nowMs = PeerLayoutEngine.currentEpochMs()
+
+        while true {
+            var srcAddr = sockaddr_in6()
+            var srcLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            let received = withUnsafeMutablePointer(to: &srcAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.recvfrom(socketFdV6, &buffer, buffer.count, 0, saPtr, &srcLen)
+                }
+            }
+            if received <= 0 {
+                break
+            }
+
+            let (cleanAddr, embeddedScope) = LanScanner.clearEmbeddedIPv6Scope(in: srcAddr.sin6_addr)
+            let bareIP = LanScanner.formatIPv6(cleanAddr)
+            guard !bareIP.isEmpty else { continue }
+            let scopeId = srcAddr.sin6_scope_id != 0 ? srcAddr.sin6_scope_id : embeddedScope
+            let ifaceName = PeerLinkSystemProbe.interfaceName(forIfIndex: scopeId)
+            if let ifaceName, LanScanner.isVirtualOrTunnelInterfaceName(ifaceName) {
+                continue
+            }
+
+            let isLL = LanScanner.isIPv6LinkLocalAddr(cleanAddr)
+            let senderEndpointIP: String
+            if isLL, let ifaceName, !ifaceName.isEmpty {
+                senderEndpointIP = "\(bareIP)%\(ifaceName)"
+            } else {
+                senderEndpointIP = bareIP
+            }
+            let senderPort = UInt16(bigEndian: srcAddr.sin6_port)
+            let data = Data(buffer[0..<received])
+            guard let packet = try? PeerUdpCodec.decode(data) else { continue }
+
+            let ifaceTransport = PeerLinkSystemProbe.interfaceTransportKind(forBSDName: ifaceName)
+
+            switch packet {
+            case .beacon(let beacon):
+                guard beacon.hostId != localHostId, !beacon.hostId.isEmpty else { continue }
+                let isWired = (ifaceTransport == .wired) || (ifaceTransport == nil && (beacon.isWiredHint || isLL))
+                upsertPeerLocked(
+                    hostId: beacon.hostId,
+                    hostName: beacon.hostName,
+                    os: beacon.os,
+                    ip: senderEndpointIP,
+                    ctrlPort: beacon.ctrlPort,
+                    bulkPort: beacon.bulkPort,
+                    isLinkLocal: isLL || beacon.isLinkLocal,
+                    isWiredHint: isWired,
+                    preserveWiredHint: false,
+                    nowMs: nowMs
+                )
+                changed = true
+
+            case .discover(let query):
+                guard query.hostId != localHostId, !query.hostId.isEmpty else { continue }
+                let isWired = (ifaceTransport == .wired) || (ifaceTransport == nil && (query.isWiredHint || isLL))
+                upsertPeerLocked(
+                    hostId: query.hostId,
+                    hostName: query.hostName,
+                    os: query.os,
+                    ip: senderEndpointIP,
+                    ctrlPort: query.ctrlPort,
+                    bulkPort: query.bulkPort,
+                    isLinkLocal: isLL || query.isLinkLocal,
+                    isWiredHint: isWired,
+                    preserveWiredHint: false,
+                    nowMs: nowMs
+                )
+                changed = true
+                let reply = makeLocalBeaconPacket(
+                    kind: "beacon",
+                    isLinkLocal: isLL,
+                    isWiredHint: isWired,
+                    nowMs: nowMs
+                )
+                if let wire = try? PeerUdpCodec.encode(reply) {
+                    sendDatagramV6Locked(
+                        wire,
+                        toIP: senderEndpointIP,
+                        port: senderPort > 0 ? senderPort : udpPort,
+                        scopeInterfaceIndex: scopeId
+                    )
+                }
+
+            case .rttProbe(let probe):
+                guard probe.hostId != localHostId else { continue }
+                if probe.kind == "ping" {
+                    let pong = PeerRttProbePacket(
+                        kind: "pong",
+                        hostId: localHostId,
+                        seq: probe.seq,
+                        sentUs: probe.sentUs
+                    )
+                    if let wire = try? PeerUdpCodec.encode(pong) {
+                        sendDatagramV6Locked(
+                            wire,
+                            toIP: senderEndpointIP,
+                            port: senderPort > 0 ? senderPort : udpPort,
+                            scopeInterfaceIndex: scopeId
+                        )
+                    }
+                } else if probe.kind == "pong" {
+                    let nowUs = Self.monotonicMicros()
+                    if let pending = pendingProbes.removeValue(forKey: probe.seq),
+                       var peer = peersByHostId[pending.hostId] {
+                        let rttUs = Double(max(10, nowUs - pending.sentUs))
+                        peer.lastSeenMs = nowMs
+                        peer.selector.recordRttSample(ip: pending.ip, rttUs: rttUs, nowMs: nowMs)
+                        let sel = peer.selector.selectEndpoint(nowMs: nowMs)
+                        peersByHostId[pending.hostId] = peer
+                        if sel.switched, let ep = sel.endpoint {
+                            onEndpointSwitched?(pending.hostId, ep)
+                        }
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        if changed {
+            publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
     private func upsertPeerLocked(
         hostId: String,
         hostName: String,
@@ -1065,6 +1410,9 @@ final class PeerDiscoveryService {
         for var peer in peersByHostId.values {
             let sel = peer.selector.selectEndpoint(nowMs: nowMs)
             let all = peer.selector.candidatesByIp.values.sorted { lhs, rhs in
+                if lhs.transportTier != rhs.transportTier {
+                    return lhs.transportTier < rhs.transportTier
+                }
                 if abs(lhs.effectiveCostUs - rhs.effectiveCostUs) > 0.001 {
                     return lhs.effectiveCostUs < rhs.effectiveCostUs
                 }

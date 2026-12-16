@@ -191,17 +191,19 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
     }
 
     var connectionMetadataLine: String? {
-        let trimmedRemote = remoteIP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let trimmedLocal = localIP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if trimmedRemote.isEmpty && trimmedLocal.isEmpty && transport == .unknown && peerTransport == .unknown {
+        let rawRemote = remoteIP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawLocal = localIP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if rawRemote.isEmpty && rawLocal.isEmpty && transport == .unknown && peerTransport == .unknown {
             return nil
         }
+        let displayRemote = rawRemote.isEmpty ? "" : LanScanner.formatCompactDisplayIP(rawRemote)
+        let displayLocal = rawLocal.isEmpty ? "" : LanScanner.formatCompactDisplayIP(rawLocal)
         var segments: [String] = [displayTransportLabel]
-        if !trimmedRemote.isEmpty {
-            segments.append("对端 \(trimmedRemote)")
+        if !displayRemote.isEmpty {
+            segments.append("对端 \(displayRemote)")
         }
-        if !trimmedLocal.isEmpty {
-            segments.append("本机 \(trimmedLocal)")
+        if !displayLocal.isEmpty {
+            segments.append("本机 \(displayLocal)")
         }
         return segments.joined(separator: " · ")
     }
@@ -246,8 +248,15 @@ enum PeerLinkDiagnosticsEvaluator {
     }
 
     static func isLinkLocalIPv4(_ ip: String?) -> Bool {
-        guard let ip, let val = LanScanner.parseIPv4(ip) else { return false }
+        guard let ip else { return false }
+        let stripped = LanScanner.stripIPv4MappedPrefix(ip)
+        guard let val = LanScanner.parseIPv4(stripped) else { return false }
         return (val & 0xFFFF_0000) == 0xA9FE_0000
+    }
+
+    static func isLinkLocalAddress(_ ip: String?) -> Bool {
+        guard let ip else { return false }
+        return LanScanner.isLinkLocalAddress(ip)
     }
 
     /// 双端统一的异构连接介质文案与单色 SF Symbol 映射
@@ -296,7 +305,7 @@ enum PeerLinkDiagnosticsEvaluator {
                 }
             }
         }
-        if isLinkLocalIPv4(remoteIP) {
+        if isLinkLocalAddress(remoteIP) {
             return .wired
         }
         if !wifi.isEmpty && local.isEmpty {
@@ -439,25 +448,18 @@ enum PeerLinkSystemProbe {
         return nil
     }
 
-    static func localEndpointInfo(forSocketFd fd: Int32) -> (interfaceName: String?, localIP: String?) {
-        guard fd >= 0 else { return (nil, nil) }
-        var localAddr = sockaddr_in()
-        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let rc = withUnsafeMutablePointer(to: &localAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.getsockname(fd, saPtr, &addrLen)
-            }
-        }
-        guard rc == 0, localAddr.sin_family == sa_family_t(AF_INET) else {
-            return (nil, nil)
-        }
-        let targetIp = localAddr.sin_addr.s_addr
-        guard targetIp != 0 else { return (nil, nil) }
-        let localIP = LanScanner.formatIPv4(UInt32(bigEndian: targetIp))
+    static func interfaceName(forIfIndex ifIndex: UInt32) -> String? {
+        guard ifIndex > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE) + 1)
+        guard Darwin.if_indextoname(ifIndex, &buf) != nil else { return nil }
+        let name = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
 
+    private static func findIPv4InterfaceName(forNetworkOrderIP targetIp: UInt32) -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard Darwin.getifaddrs(&ifaddr) == 0, let first = ifaddr else {
-            return (nil, localIP)
+            return nil
         }
         defer { Darwin.freeifaddrs(first) }
 
@@ -468,12 +470,85 @@ enum PeerLinkSystemProbe {
                let namePtr = current.pointee.ifa_name {
                 let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
                 if sin.sin_addr.s_addr == targetIp {
-                    return (String(cString: namePtr), localIP)
+                    return String(cString: namePtr)
                 }
             }
             cursor = current.pointee.ifa_next
         }
-        return (nil, localIP)
+        return nil
+    }
+
+    private static func findIPv6InterfaceName(forCleanIPv6 targetIP: String) -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return nil
+        }
+        defer { Darwin.freeifaddrs(first) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            if let sa = current.pointee.ifa_addr,
+               sa.pointee.sa_family == UInt8(AF_INET6),
+               let namePtr = current.pointee.ifa_name {
+                var sin6 = sockaddr_in6()
+                memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                let (clean, _) = LanScanner.clearEmbeddedIPv6Scope(in: sin6.sin6_addr)
+                if LanScanner.formatIPv6(clean) == targetIP {
+                    return String(cString: namePtr)
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return nil
+    }
+
+    static func localEndpointInfo(forSocketFd fd: Int32) -> (interfaceName: String?, localIP: String?) {
+        guard fd >= 0 else { return (nil, nil) }
+        var storage = sockaddr_storage()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let rc = withUnsafeMutablePointer(to: &storage) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &addrLen)
+            }
+        }
+        guard rc == 0 else {
+            return (nil, nil)
+        }
+
+        if storage.ss_family == sa_family_t(AF_INET) {
+            var localAddr = sockaddr_in()
+            memcpy(&localAddr, &storage, MemoryLayout<sockaddr_in>.size)
+            let targetIp = localAddr.sin_addr.s_addr
+            guard targetIp != 0 else { return (nil, nil) }
+            let localIP = LanScanner.formatIPv4(UInt32(bigEndian: targetIp))
+            return (findIPv4InterfaceName(forNetworkOrderIP: targetIp), localIP)
+        }
+
+        if storage.ss_family == sa_family_t(AF_INET6) {
+            var localAddr6 = sockaddr_in6()
+            memcpy(&localAddr6, &storage, MemoryLayout<sockaddr_in6>.size)
+
+            // IPv4-mapped IPv6（::ffff:x.x.x.x）自动转回 IPv4 并按原逻辑反查接口
+            if let mappedV4 = LanScanner.extractIPv4Mapped(from: localAddr6.sin6_addr) {
+                let localIP = LanScanner.formatIPv4(mappedV4)
+                let netOrder = mappedV4.bigEndian
+                return (findIPv4InterfaceName(forNetworkOrderIP: netOrder), localIP)
+            }
+
+            let (cleanAddr, embeddedScope) = LanScanner.clearEmbeddedIPv6Scope(in: localAddr6.sin6_addr)
+            let localIP = LanScanner.formatIPv6(cleanAddr)
+            guard !localIP.isEmpty, localIP != "::" else {
+                return (nil, nil)
+            }
+
+            let scopeId = localAddr6.sin6_scope_id != 0 ? localAddr6.sin6_scope_id : embeddedScope
+            if let iface = interfaceName(forIfIndex: scopeId) {
+                return (iface, localIP)
+            }
+            return (findIPv6InterfaceName(forCleanIPv6: localIP), localIP)
+        }
+
+        return (nil, nil)
     }
 
     static func localInterfaceName(forSocketFd fd: Int32) -> String? {

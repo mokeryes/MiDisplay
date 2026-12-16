@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SystemConfiguration
 
 /// 局域网无线 ADB（默认 5555 端口）快速发现器：
 /// - 通过 `getifaddrs` 读取本机活跃私有 IPv4 网卡及掩码，计算所在 `/24` 网段候选主机
@@ -21,6 +22,15 @@ enum LanScanner {
         let name: String
         let ipv4: String
         let netmask: String
+    }
+
+    struct PhysicalInterfaceEndpoint: Equatable, Hashable, Sendable {
+        let interfaceName: String
+        let ifIndex: UInt32
+        let ip: String          // 裸 IP，不含 "%scope"
+        let family: String      // "ipv4" | "ipv6"
+        let isWired: Bool
+        let isLinkLocal: Bool
     }
 
     // MARK: - 虚拟/隧道/桥接网卡过滤与 ADB CNXN 协议帧工具（纯函数，便于单测）
@@ -140,6 +150,170 @@ enum LanScanner {
         return false
     }
 
+    /// 判断是否为 IPv4 Link-Local 地址（169.254.0.0/16）
+    static func isLinkLocalIPv4Value(_ value: UInt32) -> Bool {
+        (value & 0xFFFF_0000) == 0xA9FE_0000
+    }
+
+    /// 剥离 IPv6 IPv4-mapped 前缀（如 `"::ffff:192.168.3.53"` -> `"192.168.3.53"`）
+    static func stripIPv4MappedPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let (addrPart, _) = splitScopedIP(trimmed)
+        let lower = addrPart.lowercased()
+        if lower.hasPrefix("::ffff:") {
+            let suffix = String(addrPart.dropFirst(7))
+            if let v4 = parseIPv4(suffix) {
+                return formatIPv4(v4)
+            }
+        }
+        if let in6 = parseIPv6(addrPart), let mappedV4 = extractIPv4Mapped(from: in6) {
+            return formatIPv4(mappedV4)
+        }
+        return trimmed
+    }
+
+    /// 拆分可能带作用域的 IP 字符串（如 `"fe80::1%en8"` -> `("fe80::1", "en8")`）
+    static func splitScopedIP(_ raw: String) -> (address: String, scope: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pctIdx = trimmed.firstIndex(of: "%") else {
+            return (trimmed, nil)
+        }
+        let address = String(trimmed[..<pctIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = trimmed.index(after: pctIdx)
+        let scope = String(trimmed[after...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (address, scope.isEmpty ? nil : scope)
+    }
+
+    /// 解析 IPv6 字符串（允许带 `%scope`，解析前自动剥离作用域）为 `in6_addr`
+    static func parseIPv6(_ raw: String) -> in6_addr? {
+        let (addr, _) = splitScopedIP(raw)
+        guard !addr.isEmpty, addr.contains(":") else { return nil }
+        var in6 = in6_addr()
+        let rc = addr.withCString { cstr in
+            Darwin.inet_pton(AF_INET6, cstr, &in6)
+        }
+        return rc == 1 ? in6 : nil
+    }
+
+    /// 将 `in6_addr` 格式化为标准压缩小写 IPv6 字符串
+    static func formatIPv6(_ addr: in6_addr) -> String {
+        var copy = addr
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard Darwin.inet_ntop(AF_INET6, &copy, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return ""
+        }
+        return String(cString: buf).lowercased()
+    }
+
+    /// 从 `in6_addr` 读取前两字节并判定是否属于 `fe80::/10` 链路本地地址
+    static func isIPv6LinkLocalAddr(_ addr: in6_addr) -> Bool {
+        withUnsafeBytes(of: addr) { raw in
+            guard raw.count >= 2 else { return false }
+            return raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80
+        }
+    }
+
+    /// 若 `in6_addr` 为 IPv4-mapped（`::ffff:0:0/96`），提取主机字节序 IPv4 `UInt32`
+    static func extractIPv4Mapped(from addr: in6_addr) -> UInt32? {
+        withUnsafeBytes(of: addr) { raw in
+            guard raw.count == 16 else { return nil }
+            for i in 0..<10 where raw[i] != 0 {
+                return nil
+            }
+            guard raw[10] == 0xFF && raw[11] == 0xFF else { return nil }
+            return (UInt32(raw[12]) << 24)
+                | (UInt32(raw[13]) << 16)
+                | (UInt32(raw[14]) << 8)
+                | UInt32(raw[15])
+        }
+    }
+
+    /// 清除 Darwin/KAME 在 `getifaddrs` 中嵌入到 `fe80::/10` 第 2~3 字节的 scope ID，并返回提取出的 embedded scope ID（若有）
+    static func clearEmbeddedIPv6Scope(in addr: in6_addr) -> (clean: in6_addr, embeddedScopeId: UInt32) {
+        guard isIPv6LinkLocalAddr(addr) else {
+            return (addr, 0)
+        }
+        var copy = addr
+        var embedded: UInt32 = 0
+        withUnsafeMutableBytes(of: &copy) { raw in
+            guard raw.count >= 4 else { return }
+            embedded = (UInt32(raw[2]) << 8) | UInt32(raw[3])
+            raw[2] = 0
+            raw[3] = 0
+        }
+        return (copy, embedded)
+    }
+
+    /// 校验是否为合法 IPv6 字符串（允许附带合法 `%scope`）
+    static func isValidIPv6(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let pctIdx = trimmed.firstIndex(of: "%") {
+            let after = trimmed.index(after: pctIdx)
+            let scope = String(trimmed[after...])
+            guard !scope.isEmpty,
+                  !scope.contains("%"),
+                  scope.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }) else {
+                return false
+            }
+            let addr = String(trimmed[..<pctIdx])
+            return parseIPv6(addr) != nil
+        }
+        return parseIPv6(trimmed) != nil
+    }
+
+    /// 判断是否为 IPv6 Link-Local（`fe80::/10`，允许带 `%scope`）
+    static func isIPv6LinkLocal(_ raw: String) -> Bool {
+        guard let in6 = parseIPv6(raw) else { return false }
+        return isIPv6LinkLocalAddr(in6)
+    }
+
+    /// 判断是否为 Link-Local 地址（同时匹配 IPv4 `169.254.0.0/16` 与 IPv6 `fe80::/10`，兼容 `::ffff:` 与 `%scope`）
+    static func isLinkLocalAddress(_ raw: String) -> Bool {
+        let stripped = stripIPv4MappedPrefix(raw)
+        let (bare, _) = splitScopedIP(stripped)
+        if let v4 = parseIPv4(bare) {
+            return isLinkLocalIPv4Value(v4)
+        }
+        return isIPv6LinkLocal(bare)
+    }
+
+    /// 判断是否为合法主机 IP（支持 IPv4 与 IPv6，IPv6 可带 `%scope`）
+    static func isValidHostIP(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if parseIPv4(trimmed) != nil { return true }
+        return isValidIPv6(trimmed)
+    }
+
+    /// 用于 UI 单行紧凑展示的 IP 格式化：
+    /// - 剥离 `::ffff:` 与 `%scope`
+    /// - IPv4 原样返回
+    /// - 超过 20 字符的 IPv6 缩略为 `fe80::...xxxx`（或 `首段:...末段`），防止撑破单行卡片
+    static func formatCompactDisplayIP(_ raw: String) -> String {
+        let stripped = stripIPv4MappedPrefix(raw)
+        let (bare, _) = splitScopedIP(stripped)
+        guard !bare.isEmpty else { return "" }
+        if let v4 = parseIPv4(bare) {
+            return formatIPv4(v4)
+        }
+        guard let in6 = parseIPv6(bare) else {
+            return bare
+        }
+        let canonical = formatIPv6(in6)
+        if canonical.count <= 20 {
+            return canonical
+        }
+        let segments = canonical.split(separator: ":", omittingEmptySubsequences: true)
+        let tail = segments.last.map(String.init) ?? String(canonical.suffix(4))
+        if canonical.hasPrefix("fe80::") {
+            return "fe80::...\(tail)"
+        }
+        let head = segments.first.map(String.init) ?? String(canonical.prefix(4))
+        return "\(head):...:\(tail)"
+    }
+
     /// 校验子网掩码是否为合法的连续前缀掩码（非全 0）
     static func isValidNetmask(_ mask: UInt32) -> Bool {
         guard mask != 0 else { return false }
@@ -231,6 +405,130 @@ enum LanScanner {
             let rEn = rhs.name.hasPrefix("en")
             if lEn != rEn { return lEn }
             return lhs.name < rhs.name
+        }
+    }
+
+    /// 枚举本机所有活跃物理网卡（仅物理以太网含拓展坞网卡如 `en8` 与 Wi-Fi，严格排除 `bridge*`/`anpi*`/`utun*`/`awdl*`/`llw*`/`lo*`）
+    /// 的有效单播 IPv4（RFC 1918 + 169.254.1.0..169.254.254.255）与 IPv6 Link-Local（`fe80::`）端点清单。
+    /// 排序优先级：有线 IPv6 `fe80::` > 有线 IPv4 Link-Local > 有线 IPv4 LAN > Wi-Fi IPv4 > Wi-Fi IPv6 `fe80::`。
+    static func activePhysicalInterfaceEndpoints() -> [PhysicalInterfaceEndpoint] {
+        var firstAddr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&firstAddr) == 0, let head = firstAddr else {
+            return []
+        }
+        defer { Darwin.freeifaddrs(head) }
+
+        var wiredByBSDName: [String: Bool] = [:]
+        if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for iface in list {
+                guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
+                      let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
+                    continue
+                }
+                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                    wiredByBSDName[bsdName] = false
+                } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                    wiredByBSDName[bsdName] = true
+                }
+            }
+        }
+
+        var endpoints: [PhysicalInterfaceEndpoint] = []
+        var seen = Set<String>()
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let ptr = cursor {
+            let ifa = ptr.pointee
+            cursor = ifa.ifa_next
+
+            let flags = Int32(bitPattern: ifa.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  (flags & IFF_POINTOPOINT) == 0,
+                  let addrPtr = ifa.ifa_addr,
+                  let namePtr = ifa.ifa_name else {
+                continue
+            }
+
+            let name = String(cString: namePtr)
+            guard !isVirtualOrTunnelInterfaceName(name) else { continue }
+
+            let family = addrPtr.pointee.sa_family
+            let ifIndex = Darwin.if_nametoindex(name)
+
+            if family == sa_family_t(AF_INET) {
+                var sin = sockaddr_in()
+                memcpy(&sin, addrPtr, MemoryLayout<sockaddr_in>.size)
+                let ipVal = UInt32(bigEndian: sin.sin_addr.s_addr)
+                let isLLHost = ipVal >= 0xA9FE_0100 && ipVal <= 0xA9FE_FEFF
+                guard isPrivateIPv4(ipVal) || isLLHost else { continue }
+
+                let isWired: Bool
+                if let known = wiredByBSDName[name] {
+                    isWired = known
+                } else {
+                    isWired = isLLHost && name.hasPrefix("en")
+                }
+
+                let ipStr = formatIPv4(ipVal)
+                let dedupKey = "\(name)|ipv4|\(ipStr)"
+                guard seen.insert(dedupKey).inserted else { continue }
+                endpoints.append(PhysicalInterfaceEndpoint(
+                    interfaceName: name,
+                    ifIndex: ifIndex,
+                    ip: ipStr,
+                    family: "ipv4",
+                    isWired: isWired,
+                    isLinkLocal: isLLHost
+                ))
+            } else if family == sa_family_t(AF_INET6) {
+                var sin6 = sockaddr_in6()
+                memcpy(&sin6, addrPtr, MemoryLayout<sockaddr_in6>.size)
+                guard isIPv6LinkLocalAddr(sin6.sin6_addr) else { continue }
+                let (cleanAddr, _) = clearEmbeddedIPv6Scope(in: sin6.sin6_addr)
+                let ipStr = formatIPv6(cleanAddr)
+                guard !ipStr.isEmpty else { continue }
+
+                // 物理接口必须是 SCNetworkInterface 识别出的 Ethernet 或 Wi-Fi（或 fallback en*）
+                let isWired: Bool
+                if let known = wiredByBSDName[name] {
+                    isWired = known
+                } else if name.hasPrefix("en") {
+                    isWired = false
+                } else {
+                    continue
+                }
+
+                let dedupKey = "\(name)|ipv6|\(ipStr)"
+                guard seen.insert(dedupKey).inserted else { continue }
+                endpoints.append(PhysicalInterfaceEndpoint(
+                    interfaceName: name,
+                    ifIndex: ifIndex,
+                    ip: ipStr,
+                    family: "ipv6",
+                    isWired: isWired,
+                    isLinkLocal: true
+                ))
+            }
+        }
+
+        return endpoints.sorted { lhs, rhs in
+            let lRank = physicalEndpointRank(lhs)
+            let rRank = physicalEndpointRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+            if lhs.interfaceName != rhs.interfaceName { return lhs.interfaceName < rhs.interfaceName }
+            return lhs.ip < rhs.ip
+        }
+    }
+
+    private static func physicalEndpointRank(_ ep: PhysicalInterfaceEndpoint) -> Int {
+        if ep.isWired {
+            if ep.family == "ipv6" && ep.isLinkLocal { return 0 }
+            if ep.family == "ipv4" && ep.isLinkLocal { return 1 }
+            return 2
+        } else {
+            if ep.family == "ipv4" { return 3 }
+            return 4
         }
     }
 
