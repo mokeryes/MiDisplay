@@ -1373,7 +1373,8 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
     public let reassertCooldownSeconds: Double
     public let enterGraceSeconds: Double
 
-    private(set) var capturedAtUptime: Double?
+    private(set) var graceUntilUptime: Double?
+    private(set) var anchorEventLocation: CGPoint?
     private(set) var lastReassertUptime: Double?
 
     public init(
@@ -1387,24 +1388,37 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
     }
 
     public mutating func markCaptured(atUptime nowUptime: Double) {
-        capturedAtUptime = nowUptime
+        graceUntilUptime = nowUptime + enterGraceSeconds
+        anchorEventLocation = nil
         lastReassertUptime = nil
     }
 
+    public mutating func markReasserted(atUptime nowUptime: Double) {
+        graceUntilUptime = nowUptime + enterGraceSeconds
+        anchorEventLocation = nil
+    }
+
     public mutating func reset() {
-        capturedAtUptime = nil
+        graceUntilUptime = nil
+        anchorEventLocation = nil
         lastReassertUptime = nil
     }
 
     public mutating func shouldReassert(
         eventLocation: CGPoint,
-        parkingPoint: CGPoint,
         nowUptime: Double
     ) -> Bool {
-        if let capturedAt = capturedAtUptime, (nowUptime - capturedAt) < enterGraceSeconds {
+        guard eventLocation.x.isFinite, eventLocation.y.isFinite else {
             return false
         }
-        let drift = hypot(Double(eventLocation.x - parkingPoint.x), Double(eventLocation.y - parkingPoint.y))
+        if let graceUntil = graceUntilUptime, nowUptime < graceUntil {
+            return false
+        }
+        guard let anchor = anchorEventLocation else {
+            anchorEventLocation = eventLocation
+            return false
+        }
+        let drift = hypot(Double(eventLocation.x - anchor.x), Double(eventLocation.y - anchor.y))
         guard drift.isFinite, drift > driftThresholdPoints else {
             return false
         }
@@ -1412,6 +1426,8 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
             return false
         }
         lastReassertUptime = nowUptime
+        anchorEventLocation = nil
+        graceUntilUptime = nowUptime + enterGraceSeconds
         return true
     }
 }

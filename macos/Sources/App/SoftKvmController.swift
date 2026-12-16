@@ -976,13 +976,13 @@ final class SoftKvmController: ObservableObject {
             )
             telemetryTracker.recordMouseMoveEvent(eventTimestampNs: eventNs, nowNs: nowNs)
 
-            // 被动坐标漂移兜底（零系统调用）：若系统静默恢复鼠标-光标耦合导致指针偏离停泊点，异步重申捕获
+            // 被动坐标漂移兜底（零系统调用）：检测跨屏解耦态下 event.location 的帧间相对位移，
+            // 若系统静默恢复鼠标-光标耦合导致指针跟手移动，异步重申捕获
             let location = event.location
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if case .crossedToPeer(let expectedSessionId) = stateMachine.state,
                cursorDriftGuard.shouldReassert(
                    eventLocation: location,
-                   parkingPoint: lastParkingPoint,
                    nowUptime: nowUptime
                ) {
                 DispatchQueue.main.async { [weak self] in
@@ -1805,6 +1805,7 @@ final class SoftKvmController: ObservableObject {
             lastParkingPoint = warpTo
             CGWarpMouseCursorPosition(warpTo)
         }
+        cursorDriftGuard.markReasserted(atUptime: ProcessInfo.processInfo.systemUptime)
         if cursorHideBalanceCount >= 16 {
             while cursorHideBalanceCount > 1 {
                 CGDisplayShowCursor(CGMainDisplayID())
