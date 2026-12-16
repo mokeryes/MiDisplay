@@ -2,18 +2,30 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-// MARK: - 智能粘贴目标解析器（多层 AXUIElement 零弹窗优先 + Finder AppleEvent 权威兜底，适配 macOS 13..27 默认隐藏代理图标与空文件夹）
+// MARK: - 智能粘贴目标解析器（单前台窗口权威 AX + 权限预检自适应超时 Finder AppleScript）
 
 enum PasteTargetKind: Equatable, Sendable {
     case finderWindow
     case desktop
     case otherApp
+
+    var logLabel: String {
+        switch self {
+        case .finderWindow:
+            return "finderWindow"
+        case .desktop:
+            return "desktop"
+        case .otherApp:
+            return "otherApp"
+        }
+    }
 }
 
 struct PasteTargetResolution: Equatable, Sendable {
     let directoryURL: URL
     let kind: PasteTargetKind
     let frontmostBundleId: String?
+    let source: PasteTargetResolutionSource
 }
 
 enum PasteTargetResolver {
@@ -24,14 +36,23 @@ enum PasteTargetResolver {
     )
     private static let finderTargetAppleScriptSource = """
     tell application "Finder"
+        try
+            set locPath to POSIX path of (insertion location as alias)
+            if locPath is not "" then
+                return "insertion:" & locPath
+            end if
+        end try
         if (count of Finder windows) > 0 then
             try
-                return POSIX path of (target of front Finder window as alias)
+                set frontWin to front Finder window
+                if (visible of frontWin is true) and (collapsed of frontWin is false) then
+                    set winPath to POSIX path of (target of frontWin as alias)
+                    if winPath is not "" then
+                        return "front_window:" & winPath
+                    end if
+                end if
             end try
         end if
-        try
-            return POSIX path of (insertion location as alias)
-        end try
     end tell
     return ""
     """
@@ -50,10 +71,10 @@ enum PasteTargetResolver {
             guard let script = compiledScript else { return nil }
             var errInfo: NSDictionary?
             let output = script.executeAndReturnError(&errInfo)
-            guard errInfo == nil, let rawPath = output.stringValue, !rawPath.isEmpty else {
+            guard errInfo == nil, let rawOutput = output.stringValue, !rawOutput.isEmpty else {
                 return nil
             }
-            return rawPath
+            return rawOutput
         }
     }
 
@@ -72,12 +93,12 @@ enum PasteTargetResolver {
 
     /// 异步解析最终接收目录（绝不阻塞 `@MainActor` 与 `CGEventTap`）：
     /// - 前台非访达：同步 `<0.1ms` 返回用户配置的默认接收目录；
-    /// - 前台为访达：先在 `<1ms` 内走多层 AXUIElement 零弹窗解析；仅当遇到默认隐藏代理图标 + 隐藏路径栏的纯空文件夹时，
-    ///   异步派发至后台串行队列执行 Finder AppleScript（带 `500ms` 超时保护，超时回退 `~/Desktop`）。
+    /// - 前台为访达：先在 `<1ms` 内仅检查唯一当前前台窗口的权威 AX 属性（窗口文档/代理与路径栏）；
+    ///   若未命中则派发至后台串行队列先做无弹窗自动化权限预检，再按自适应超时执行 Finder AppleScript（`insertion location` 优先）。
     @MainActor
     static func resolveAsync(
         defaultDirectory: URL,
-        appleScriptTimeoutSeconds: TimeInterval = 0.5,
+        appleScriptTimeoutSeconds: TimeInterval = 1.0,
         completion: @escaping @MainActor (PasteTargetResolution) -> Void
     ) {
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -89,7 +110,8 @@ enum PasteTargetResolver {
             completion(PasteTargetResolution(
                 directoryURL: targetDir,
                 kind: .otherApp,
-                frontmostBundleId: bundleId
+                frontmostBundleId: bundleId,
+                source: .otherAppDefault
             ))
             return
         }
@@ -99,12 +121,13 @@ enum PasteTargetResolver {
             .standardizedFileURL
 
         switch resolveActiveFinderTargetAXOnly(pid: pid) {
-        case .finderFolder(let folderURL):
+        case .finderFolder(let folderURL, let source):
             let kind: PasteTargetKind = (folderURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
             completion(PasteTargetResolution(
                 directoryURL: folderURL,
                 kind: kind,
-                frontmostBundleId: bundleId
+                frontmostBundleId: bundleId,
+                source: source
             ))
             return
 
@@ -112,7 +135,8 @@ enum PasteTargetResolver {
             completion(PasteTargetResolution(
                 directoryURL: desktopURL,
                 kind: .desktop,
-                frontmostBundleId: bundleId
+                frontmostBundleId: bundleId,
+                source: .axDesktop
             ))
             return
 
@@ -121,29 +145,47 @@ enum PasteTargetResolver {
         }
 
         let once = OnceCompletionFlag()
-        let deliver: @Sendable (URL) -> Void = { resolvedURL in
+        let deliver: @Sendable (URL, PasteTargetResolutionSource) -> Void = { resolvedURL, source in
             guard once.tryClaim() else { return }
             Task { @MainActor in
                 let kind: PasteTargetKind = (resolvedURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
                 completion(PasteTargetResolution(
                     directoryURL: resolvedURL,
                     kind: kind,
-                    frontmostBundleId: bundleId
+                    frontmostBundleId: bundleId,
+                    source: source
                 ))
             }
         }
 
-        let timeoutSeconds = max(0.05, appleScriptTimeoutSeconds)
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
-            deliver(desktopURL)
-        }
-
         appleScriptQueue.async {
-            if let rawPath = AppleScriptRunner.shared.queryFinderFolderPathOnSerialQueue(),
-               let folderURL = validatedExistingDirectory(path: rawPath) {
-                deliver(folderURL)
+            let permissionStatus = checkFinderAutomationPermission()
+            guard let timeoutSeconds = PasteTargetPolicy.appleScriptTimeoutSeconds(
+                for: permissionStatus,
+                authorizedDefault: appleScriptTimeoutSeconds
+            ) else {
+                if permissionStatus == .denied {
+                    AppLogger.shared.warning(
+                        "缺少控制访达的自动化权限，已回退到桌面。请在「系统设置 → 隐私与安全性 → 自动化」中允许 MiDisplay 控制访达。",
+                        category: .peer
+                    )
+                    deliver(desktopURL, .fallbackDesktopNoPermission)
+                } else {
+                    deliver(desktopURL, .fallbackDesktopError)
+                }
+                return
+            }
+
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
+                deliver(desktopURL, .fallbackDesktopTimeout)
+            }
+
+            if let rawOutput = AppleScriptRunner.shared.queryFinderFolderPathOnSerialQueue(),
+               let parsed = PasteTargetPolicy.parseAppleScriptResult(rawOutput),
+               let folderURL = validatedExistingDirectory(path: parsed.path) {
+                deliver(folderURL, parsed.source)
             } else {
-                deliver(desktopURL)
+                deliver(desktopURL, .fallbackDesktopError)
             }
         }
     }
@@ -160,18 +202,27 @@ enum PasteTargetResolver {
                 .standardizedFileURL
 
             switch resolveActiveFinderTargetAXOnly(pid: pid) {
-            case .finderFolder(let folderURL):
+            case .finderFolder(let folderURL, let source):
                 let kind: PasteTargetKind = (folderURL.standardizedFileURL == desktopURL) ? .desktop : .finderWindow
                 return PasteTargetResolution(
                     directoryURL: folderURL,
                     kind: kind,
-                    frontmostBundleId: bundleId
+                    frontmostBundleId: bundleId,
+                    source: source
                 )
-            case .desktopFocused, .needsAppleScriptFallback:
+            case .desktopFocused:
                 return PasteTargetResolution(
                     directoryURL: desktopURL,
                     kind: .desktop,
-                    frontmostBundleId: bundleId
+                    frontmostBundleId: bundleId,
+                    source: .axDesktop
+                )
+            case .needsAppleScriptFallback:
+                return PasteTargetResolution(
+                    directoryURL: desktopURL,
+                    kind: .desktop,
+                    frontmostBundleId: bundleId,
+                    source: .fallbackDesktopError
                 )
             }
         }
@@ -181,47 +232,73 @@ enum PasteTargetResolver {
         return PasteTargetResolution(
             directoryURL: targetDir,
             kind: .otherApp,
-            frontmostBundleId: bundleId
+            frontmostBundleId: bundleId,
+            source: .otherAppDefault
         )
     }
 
     private enum FinderAXOutcome {
-        case finderFolder(URL)
+        case finderFolder(URL, PasteTargetResolutionSource)
         case desktopFocused
         case needsAppleScriptFallback
     }
 
+    private static func checkFinderAutomationPermission() -> FinderAutomationPermissionStatus {
+        var targetDesc = AEAddressDesc()
+        let bundleBytes = Array(finderBundleId.utf8)
+        let createStatus: OSErr = bundleBytes.withUnsafeBytes { rawBuf in
+            guard let baseAddress = rawBuf.baseAddress else {
+                return OSErr(paramErr)
+            }
+            return AECreateDesc(
+                DescType(typeApplicationBundleID),
+                baseAddress,
+                rawBuf.count,
+                &targetDesc
+            )
+        }
+        guard createStatus == OSErr(noErr) else {
+            return .unknown(Int32(createStatus))
+        }
+        defer { AEDisposeDesc(&targetDesc) }
+        let permStatus: OSStatus = AEDeterminePermissionToAutomateTarget(
+            &targetDesc,
+            AEEventClass(typeWildCard),
+            AEEventID(typeWildCard),
+            false
+        )
+        return FinderAutomationPermissionStatus.from(osStatus: permStatus)
+    }
+
     @MainActor
     private static func resolveActiveFinderTargetAXOnly(pid: pid_t) -> FinderAXOutcome {
-        if AXIsProcessTrusted() {
-            let appElement = AXUIElementCreateApplication(pid)
-
-            // 1. 若当前聚焦窗口明确是桌面（即使后台还开着访达窗口），直接落桌面
-            var focusedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-               let focusedObj = focusedRef,
-               CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
-                let focusedWin = focusedObj as! AXUIElement
-                if stringAttribute(kAXSubroleAttribute as CFString, of: focusedWin) == "AXDesktopWindow" {
-                    return .desktopFocused
-                }
-            }
-
-            // 2. 收集候选标准访达窗口（跳过 macOS 27 Liquid Glass 非激活附属层与桌面层）
-            let windows = candidateFinderWindows(appElement: appElement)
-            for win in windows {
-                if let dir = extractFolderURLFromFinderWindowAX(win) {
-                    return .finderFolder(dir)
-                }
-            }
+        guard AXIsProcessTrusted() else {
+            return .needsAppleScriptFallback
         }
 
-        // 3. 针对默认隐藏标题栏代理图标 + 隐藏路径栏的纯空文件夹，交由后台串行队列执行 AppleScript 兜底
+        let appElement = AXUIElementCreateApplication(pid)
+
+        // 仅取唯一当前前台窗口（优先 kAXFocusedWindowAttribute，缺失时回退 kAXMainWindowAttribute），绝不遍历后台窗口列表
+        guard let frontWindow = activeFrontmostFinderWindow(appElement: appElement) else {
+            return .needsAppleScriptFallback
+        }
+
+        if stringAttribute(kAXSubroleAttribute as CFString, of: frontWindow) == "AXDesktopWindow" {
+            return .desktopFocused
+        }
+
+        guard isStandardFinderFolderWindow(frontWindow) else {
+            return .needsAppleScriptFallback
+        }
+
+        if let (dir, source) = extractAuthoritativeFolderURLFromFrontWindowAX(frontWindow) {
+            return .finderFolder(dir, source)
+        }
+
         return .needsAppleScriptFallback
     }
 
-    private static func candidateFinderWindows(appElement: AXUIElement) -> [AXUIElement] {
-        var result: [AXUIElement] = []
+    private static func activeFrontmostFinderWindow(appElement: AXUIElement) -> AXUIElement? {
         let singleAttrs: [CFString] = [
             kAXFocusedWindowAttribute as CFString,
             kAXMainWindowAttribute as CFString,
@@ -231,28 +308,15 @@ enum PasteTargetResolver {
             if AXUIElementCopyAttributeValue(appElement, attr, &ref) == .success,
                let obj = ref,
                CFGetTypeID(obj) == AXUIElementGetTypeID() {
-                let el = obj as! AXUIElement
-                if isStandardFinderFolderWindow(el) {
-                    result.append(el)
-                }
+                return (obj as! AXUIElement)
             }
         }
-
-        var listRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef) == .success,
-           let arr = listRef as? [AXUIElement] {
-            for el in arr where isStandardFinderFolderWindow(el) {
-                if !result.contains(where: { CFEqual($0, el) }) {
-                    result.append(el)
-                }
-            }
-        }
-        return result
+        return nil
     }
 
     private static func isStandardFinderFolderWindow(_ windowElement: AXUIElement) -> Bool {
-        if let role = stringAttribute(kAXRoleAttribute as CFString, of: windowElement),
-           role != (kAXWindowRole as String) {
+        guard let role = stringAttribute(kAXRoleAttribute as CFString, of: windowElement),
+              role == (kAXWindowRole as String) else {
             return false
         }
         if let subrole = stringAttribute(kAXSubroleAttribute as CFString, of: windowElement) {
@@ -263,13 +327,15 @@ enum PasteTargetResolver {
         return true
     }
 
-    private static func extractFolderURLFromFinderWindowAX(_ windowElement: AXUIElement) -> URL? {
-        // 2a. 窗口级 AXDocument / AXURL / AXProxy
+    private static func extractAuthoritativeFolderURLFromFrontWindowAX(
+        _ windowElement: AXUIElement
+    ) -> (URL, PasteTargetResolutionSource)? {
+        // 1. 窗口级权威属性：AXDocument / AXURL / AXProxy
         if let dir = existingDirectoryURL(fromAXElement: windowElement, attribute: kAXDocumentAttribute as CFString) {
-            return dir
+            return (dir, .axWindowDocument)
         }
         if let dir = existingDirectoryURL(fromAXElement: windowElement, attribute: kAXURLAttribute as CFString) {
-            return dir
+            return (dir, .axWindowDocument)
         }
         var proxyRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(windowElement, kAXProxyAttribute as CFString, &proxyRef) == .success,
@@ -277,21 +343,19 @@ enum PasteTargetResolver {
            CFGetTypeID(proxyObj) == AXUIElementGetTypeID() {
             let proxyEl = proxyObj as! AXUIElement
             if let dir = existingDirectoryURL(fromAXElement: proxyEl, attribute: kAXURLAttribute as CFString) {
-                return dir
+                return (dir, .axWindowDocument)
             }
             if let filename = stringAttribute(kAXFilenameAttribute as CFString, of: proxyEl),
                let dir = validatedExistingDirectory(path: filename) {
-                return dir
+                return (dir, .axWindowDocument)
             }
         }
 
-        // 2b. 有界 BFS 扫描非侧边栏内容区：
-        // - 若开启了路径栏（AXPathControl），直接取末端目录 URL；
-        // - 若当前目录已有任意文件/子目录（如刚导出的日志），内容视图（AXOutline / AXList / AXGroup）子项携带的 AXURL 父目录即当前目录！
+        // 2. 极浅有界 BFS（maxDepth = 5, maxVisited = 80）仅寻找路径栏 AXPathControl
         var queue: [(element: AXUIElement, depth: Int)] = [(windowElement, 0)]
         var visited = 0
-        let maxVisited = 200
-        let maxDepth = 7
+        let maxVisited = 80
+        let maxDepth = 5
         var index = 0
 
         while index < queue.count && visited < maxVisited {
@@ -300,32 +364,24 @@ enum PasteTargetResolver {
             visited += 1
 
             let role = stringAttribute(kAXRoleAttribute as CFString, of: current) ?? ""
-            let identifier = (stringAttribute(kAXIdentifierAttribute as CFString, of: current) ?? "").lowercased()
-            let desc = (stringAttribute(kAXDescriptionAttribute as CFString, of: current) ?? "").lowercased()
+            let identifier = stringAttribute(kAXIdentifierAttribute as CFString, of: current) ?? ""
+            let desc = stringAttribute(kAXDescriptionAttribute as CFString, of: current) ?? ""
 
-            // 严格跳过访达左侧边栏（避免把「个人收藏」中的桌面/下载链接误识别为当前目录）
-            if identifier.contains("sidebar") || desc.contains("sidebar") || desc.contains("边栏") {
+            if PasteTargetPolicy.shouldSkipAXSubtree(role: role, identifier: identifier, description: desc) {
                 continue
             }
 
             if role == "AXPathControl" {
                 if let pathDir = extractDeepestPathBarDirectory(from: current) {
-                    return pathDir
+                    return (pathDir, .axPathBar)
                 }
                 continue
-            }
-
-            if role == (kAXOutlineRole as String) || role == (kAXListRole as String) || role == "AXBrowser" {
-                if let parentDir = inferParentDirectoryFromContentContainer(current) {
-                    return parentDir
-                }
             }
 
             guard depth < maxDepth else { continue }
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement] {
-                // 在 AXSplitGroup 中将右侧主内容区排在前面优先扫描，天然规避左侧边栏
                 let ordered: [AXUIElement]
                 if role == (kAXSplitGroupRole as String), children.count >= 2 {
                     ordered = Array(children.reversed())
@@ -353,54 +409,6 @@ enum PasteTargetResolver {
             }
         }
         return nil
-    }
-
-    private static func inferParentDirectoryFromContentContainer(_ container: AXUIElement) -> URL? {
-        var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(container, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-              let children = childrenRef as? [AXUIElement], !children.isEmpty else {
-            return nil
-        }
-
-        var inferredParent: URL?
-        var checkedItems = 0
-        for child in children.prefix(24) {
-            for itemURL in collectFileURLs(in: child, maxDepth: 2) {
-                let parent = itemURL.standardizedFileURL.deletingLastPathComponent()
-                guard let validParent = validatedExistingDirectory(url: parent) else { continue }
-                if let existing = inferredParent {
-                    if existing != validParent {
-                        // 不同行父目录不一致（例如侧边栏或「最近项目」聚合视图），放弃推断改走 AppleScript 权威查询
-                        return nil
-                    }
-                } else {
-                    inferredParent = validParent
-                }
-                checkedItems += 1
-                if checkedItems >= 3 {
-                    return inferredParent
-                }
-            }
-        }
-        return inferredParent
-    }
-
-    private static func collectFileURLs(in element: AXUIElement, maxDepth: Int) -> [URL] {
-        var urls: [URL] = []
-        if let u = rawFileURL(fromAXElement: element, attribute: kAXURLAttribute as CFString) {
-            urls.append(u)
-            return urls
-        }
-        guard maxDepth > 0 else { return urls }
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let children = childrenRef as? [AXUIElement] {
-            for child in children.prefix(8) {
-                urls.append(contentsOf: collectFileURLs(in: child, maxDepth: maxDepth - 1))
-                if !urls.isEmpty { break }
-            }
-        }
-        return urls
     }
 
     private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
