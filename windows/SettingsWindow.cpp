@@ -258,6 +258,51 @@ namespace
         return badge;
     }
 
+    // 连接介质文案 + 图标（与 macOS 端统一）：
+    //   本机有线/对端无线、本机无线/对端有线、有线直连/有线连接、无线连接、局域网连接
+    struct PeerTransportLabel
+    {
+        std::wstring text;
+        wchar_t const* glyph;
+    };
+
+    PeerTransportLabel DescribePeerTransport(
+        TrayProtocol::PeerTransportKind local,
+        TrayProtocol::PeerTransportKind remote,
+        bool isLinkLocal)
+    {
+        using Kind = TrayProtocol::PeerTransportKind;
+        constexpr wchar_t const* kWiredGlyph = L"\uE839";   // Ethernet
+        constexpr wchar_t const* kWifiGlyph = L"\uE701";    // Wi-Fi
+        constexpr wchar_t const* kNetworkGlyph = L"\uE774"; // Globe / Network
+
+        if (local == Kind::Wired && remote == Kind::Wifi)
+        {
+            return { L"本机有线/对端无线", kWiredGlyph };
+        }
+        if (local == Kind::Wifi && remote == Kind::Wired)
+        {
+            return { L"本机无线/对端有线", kWifiGlyph };
+        }
+        if (local == Kind::Wired)
+        {
+            return { isLinkLocal ? L"有线直连" : L"有线连接", kWiredGlyph };
+        }
+        if (local == Kind::Wifi)
+        {
+            return { L"无线连接", kWifiGlyph };
+        }
+        if (remote == Kind::Wired)
+        {
+            return { L"有线连接", kWiredGlyph };
+        }
+        if (remote == Kind::Wifi)
+        {
+            return { L"无线连接", kWifiGlyph };
+        }
+        return { L"局域网连接", kNetworkGlyph };
+    }
+
     Border CreateJadeTagPill(std::wstring const& text, UiPalette const& p)
     {
         Border badge;
@@ -5966,6 +6011,12 @@ std::wstring SettingsWindow::BuildSynergySignature() const
     sig += (m_snapshot.peerIsScanning ? L"S1|" : L"S0|");
     sig += std::wstring(m_snapshot.peerHostName) + L"|";
     sig += Util::Utf8ToWide(m_snapshot.peerOs) + L"|";
+    sig += L"LK:" + Util::Utf8ToWide(m_snapshot.peerActiveIp)
+        + L":" + Util::Utf8ToWide(m_snapshot.peerLocalIp)
+        + L":" + std::to_wstring(static_cast<int>(m_snapshot.peerLocalTransport))
+        + L":" + std::to_wstring(static_cast<int>(m_snapshot.peerRemoteTransport))
+        + (m_snapshot.peerIsLinkLocal ? L":L1" : L":L0")
+        + (m_snapshot.peerRemoteIsLinkLocal ? L":R1|" : L":R0|");
     sig += std::wstring(m_snapshot.peerErrorMessage) + L"|";
     sig += (m_snapshot.hasPendingTrust ? L"TR1:" : L"TR0:");
     if (m_snapshot.hasPendingTrust)
@@ -6139,7 +6190,7 @@ void SettingsWindow::RebuildSynergyPane()
 
     if (m_snapshot.peerPaired)
     {
-        // 已配对 / 已连接行：图标 + 主机名 + OS 标签 + 状态点 + [切回本机] [断开]
+        // 已配对 / 已连接行：设备图标井 + 两行信息（主机名 + OS 标签 / 连接介质 + 双端 IP）+ [状态] [切回本机] [断开]
         Grid pairedRow;
         pairedRow.ColumnSpacing(12.0);
         ColumnDefinition pc0; pc0.Width(GridLength{ 1.0, GridUnitType::Star });
@@ -6149,16 +6200,24 @@ void SettingsWindow::RebuildSynergyPane()
 
         StackPanel leftInfo;
         leftInfo.Orientation(Orientation::Horizontal);
-        leftInfo.Spacing(10.0);
+        leftInfo.Spacing(12.0);
         leftInfo.VerticalAlignment(VerticalAlignment::Center);
 
-        FontIcon devIcon;
-        devIcon.FontFamily(FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-        devIcon.Glyph(std::string(m_snapshot.peerOs) == "macos" ? L"\uE7F8" : L"\uE7F4");
-        devIcon.FontSize(18.0);
-        devIcon.Foreground(Ui::Brush(m_palette.Ink));
-        devIcon.VerticalAlignment(VerticalAlignment::Center);
-        leftInfo.Children().Append(devIcon);
+        bool const peerIsMac = (std::string(m_snapshot.peerOs) == "macos");
+        auto devWell = LiquidGlass::CreateAirIconWell(
+            peerIsMac ? L"\uE7F8" : L"\uE7F4", m_palette, 38.0, 17.0, 11.0);
+        devWell.VerticalAlignment(VerticalAlignment::Center);
+        leftInfo.Children().Append(devWell);
+
+        StackPanel infoStack;
+        infoStack.Orientation(Orientation::Vertical);
+        infoStack.Spacing(4.0);
+        infoStack.VerticalAlignment(VerticalAlignment::Center);
+
+        // 第一行：主机名 + OS 标签
+        StackPanel titleRow;
+        titleRow.Orientation(Orientation::Horizontal);
+        titleRow.Spacing(8.0);
 
         std::wstring peerName = m_snapshot.peerHostName[0] != L'\0'
             ? std::wstring(m_snapshot.peerHostName)
@@ -6169,23 +6228,74 @@ void SettingsWindow::RebuildSynergyPane()
         nameTxt.FontWeight(FontWeights::SemiBold());
         nameTxt.Foreground(Ui::Brush(m_palette.Ink));
         nameTxt.VerticalAlignment(VerticalAlignment::Center);
-        leftInfo.Children().Append(nameTxt);
+        titleRow.Children().Append(nameTxt);
 
-        std::wstring peerOsLabel = (std::string(m_snapshot.peerOs) == "macos") ? L"macOS" : L"Windows";
-        leftInfo.Children().Append(CreateCompactTagPill(peerOsLabel, m_palette));
+        std::wstring peerOsLabel = peerIsMac ? L"macOS" : L"Windows";
+        titleRow.Children().Append(CreateCompactTagPill(peerOsLabel, m_palette));
+        infoStack.Children().Append(titleRow);
 
-        std::wstring statusText = L"离线";
         bool online = m_snapshot.peerControlConnected;
-        if (online) statusText = L"已连接";
-        else if (m_snapshot.peerStatus == TrayProtocol::PeerLinkStatus::Connecting) statusText = L"连接中";
-        leftInfo.Children().Append(LiquidGlass::CreateStatusPill(statusText, online, m_palette, false));
 
+        // 第二行（仅已连接且有介质 / IP 信息时）：介质图标 + "<介质文案> · 对端 <IP> · 本机 <IP>"
+        std::wstring const remoteIpW = Util::Utf8ToWide(m_snapshot.peerActiveIp);
+        std::wstring const localIpW = Util::Utf8ToWide(m_snapshot.peerLocalIp);
+        if (online && (!remoteIpW.empty() || !localIpW.empty()))
+        {
+            auto const label = DescribePeerTransport(
+                m_snapshot.peerLocalTransport,
+                m_snapshot.peerRemoteTransport,
+                m_snapshot.peerIsLinkLocal || m_snapshot.peerRemoteIsLinkLocal);
+            std::wstring mediumLine = label.text;
+            if (!remoteIpW.empty())
+            {
+                mediumLine += L" \u00B7 对端 " + remoteIpW;
+            }
+            if (!localIpW.empty())
+            {
+                mediumLine += L" \u00B7 本机 " + localIpW;
+            }
+
+            StackPanel mediumRow;
+            mediumRow.Orientation(Orientation::Horizontal);
+            mediumRow.Spacing(6.0);
+
+            FontIcon mediumIcon;
+            mediumIcon.FontFamily(LiquidGlass::IconFontFamily());
+            mediumIcon.Glyph(label.glyph);
+            mediumIcon.FontSize(11.5);
+            mediumIcon.Foreground(Ui::Brush(m_palette.Titanium));
+            mediumIcon.VerticalAlignment(VerticalAlignment::Center);
+            mediumRow.Children().Append(mediumIcon);
+
+            TextBlock mediumTxt;
+            mediumTxt.Text(hstring(mediumLine));
+            mediumTxt.FontSize(12.0);
+            mediumTxt.FontWeight(FontWeights::Medium());
+            mediumTxt.Foreground(Ui::Brush(m_palette.Titanium));
+            mediumTxt.VerticalAlignment(VerticalAlignment::Center);
+            mediumTxt.MaxLines(1);
+            mediumTxt.MaxWidth(380.0);
+            mediumTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            LiquidGlass::SetTabularDigits(mediumTxt);
+            ToolTipService::SetToolTip(mediumTxt, box_value(hstring(mediumLine)));
+            mediumRow.Children().Append(mediumTxt);
+            infoStack.Children().Append(mediumRow);
+        }
+
+        leftInfo.Children().Append(infoStack);
         Grid::SetColumn(leftInfo, 0);
         pairedRow.Children().Append(leftInfo);
+
+        // 右侧操作区：状态胶囊 + [切回本机] + [断开]
+        std::wstring statusText = L"离线";
+        if (online) statusText = L"已连接";
+        else if (m_snapshot.peerStatus == TrayProtocol::PeerLinkStatus::Connecting) statusText = L"连接中";
 
         StackPanel actions;
         actions.Orientation(Orientation::Horizontal);
         actions.Spacing(8.0);
+        actions.VerticalAlignment(VerticalAlignment::Center);
+        actions.Children().Append(LiquidGlass::CreateStatusPill(statusText, online, m_palette, false));
         if (m_snapshot.canRelayPullBackToLocal)
         {
             actions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
@@ -6289,6 +6399,18 @@ void SettingsWindow::RebuildSynergyPane()
                 left.Children().Append(nameT);
 
                 left.Children().Append(CreateCompactTagPill(isMac ? L"macOS" : L"Windows", m_palette));
+                if (host.ip[0] != '\0')
+                {
+                    TextBlock ipT;
+                    ipT.Text(hstring(Util::Utf8ToWide(host.ip)));
+                    ipT.FontSize(12.0);
+                    ipT.Foreground(Ui::Brush(m_palette.Titanium2));
+                    ipT.VerticalAlignment(VerticalAlignment::Center);
+                    ipT.MaxLines(1);
+                    ipT.TextTrimming(TextTrimming::CharacterEllipsis);
+                    LiquidGlass::SetTabularDigits(ipT);
+                    left.Children().Append(ipT);
+                }
                 Grid::SetColumn(left, 0);
                 row.Children().Append(left);
 
