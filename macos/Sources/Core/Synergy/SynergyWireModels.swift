@@ -51,6 +51,8 @@ struct RemoteFileIndexItem: Codable, Equatable, Sendable {
     let sizeBytes: UInt64
 }
 
+typealias RemoteFileTopEntry = RemoteFileIndexItem
+
 struct RemoteFileIndexPayload: Codable, Equatable, Sendable {
     let clock: UInt64
     let originHostId: String
@@ -129,6 +131,152 @@ struct FileTransferControlPayload: Codable, Equatable, Sendable {
     let reason: String
     let bytesDone: UInt64
     let totalBytes: UInt64
+}
+
+// MARK: - 0x2B..0x2C 跨设备拖拽文件传输模型与 10 类统一图标分类
+
+enum DragFileIconKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case folder
+    case multi
+    case image
+    case video
+    case audio
+    case archive
+    case pdf
+    case doc
+    case code
+    case generic
+
+    private static let imageExts: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif",
+        "heic", "heif", "svg", "ico", "raw", "dng", "psd", "avif",
+    ]
+    private static let videoExts: Set<String> = [
+        "mp4", "mov", "mkv", "avi", "webm", "wmv", "flv", "m4v",
+        "mpg", "mpeg", "m2ts", "mts", "3gp",
+    ]
+    private static let audioExts: Set<String> = [
+        "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "opus",
+        "aiff", "aif", "alac", "mid", "midi",
+    ]
+    private static let archiveExts: Set<String> = [
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+        "dmg", "iso", "pkg", "zst", "cab",
+    ]
+    private static let docExts: Set<String> = [
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf",
+        "md", "markdown", "csv", "pages", "numbers", "key",
+        "odt", "ods", "odp", "epub",
+    ]
+    private static let codeExts: Set<String> = [
+        "swift", "c", "h", "cc", "cpp", "cxx", "hpp", "hxx", "m", "mm",
+        "cs", "java", "kt", "kts", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx",
+        "go", "rs", "rb", "php", "sh", "zsh", "bash", "ps1", "bat", "cmd",
+        "json", "yaml", "yml", "toml", "xml", "html", "htm", "css", "scss", "less",
+        "sql", "proto", "gradle", "cmake", "lua", "r", "dart", "vue", "svelte",
+    ]
+
+    static func resolve(items: [RemoteFileTopEntry]) -> DragFileIconKind {
+        resolveDragFileIconKind(items: items)
+    }
+
+    fileprivate static func classifyExtension(_ extLowercased: String) -> DragFileIconKind {
+        guard !extLowercased.isEmpty else { return .generic }
+        if extLowercased == "pdf" { return .pdf }
+        if imageExts.contains(extLowercased) { return .image }
+        if videoExts.contains(extLowercased) { return .video }
+        if audioExts.contains(extLowercased) { return .audio }
+        if archiveExts.contains(extLowercased) { return .archive }
+        if docExts.contains(extLowercased) { return .doc }
+        if codeExts.contains(extLowercased) { return .code }
+        return .generic
+    }
+}
+
+/// 纯函数：将顶层拖拽条目列表映射为跨端 10 类统一图标类型（与 Windows `ClipboardSync::ResolveDragFileIconKind` 1:1 同构）。
+func resolveDragFileIconKind(items: [RemoteFileTopEntry]) -> DragFileIconKind {
+    guard !items.isEmpty else { return .generic }
+    if items.count > 1 { return .multi }
+    let first = items[0]
+    if first.isDir { return .folder }
+
+    let name = first.name
+    let baseStart: String.Index
+    if let slash = name.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
+        baseStart = name.index(after: slash)
+    } else {
+        baseStart = name.startIndex
+    }
+    let base = name[baseStart...]
+    guard let dot = base.lastIndex(of: "."),
+          dot > base.startIndex,
+          base.index(after: dot) < base.endIndex else {
+        return .generic
+    }
+    let ext = base[base.index(after: dot)...].lowercased()
+    return DragFileIconKind.classifyExtension(ext)
+}
+
+struct DragSessionSyncPayload: Codable, Equatable, Sendable {
+    let dragId: String
+    let kvmSessionId: UInt32
+    let action: String // "enter" | "cancel"
+    let originHostId: String
+    let token: String
+    let iconKind: DragFileIconKind
+    let itemCount: Int
+    let hasDirectories: Bool
+    let knownBytes: UInt64
+    let items: [RemoteFileTopEntry]
+
+    init(
+        dragId: String,
+        kvmSessionId: UInt32,
+        action: String,
+        originHostId: String,
+        token: String,
+        iconKind: DragFileIconKind,
+        itemCount: Int,
+        hasDirectories: Bool,
+        knownBytes: UInt64,
+        items: [RemoteFileTopEntry]
+    ) {
+        self.dragId = dragId
+        self.kvmSessionId = kvmSessionId
+        self.action = action
+        self.originHostId = originHostId
+        self.token = token
+        self.iconKind = iconKind
+        self.itemCount = itemCount
+        self.hasDirectories = hasDirectories
+        self.knownBytes = knownBytes
+        self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.dragId = try c.decode(String.self, forKey: .dragId)
+        self.kvmSessionId = try c.decodeIfPresent(UInt32.self, forKey: .kvmSessionId) ?? 0
+        self.action = try c.decode(String.self, forKey: .action)
+        self.originHostId = try c.decodeIfPresent(String.self, forKey: .originHostId) ?? ""
+        self.token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        if let rawKind = try c.decodeIfPresent(String.self, forKey: .iconKind) {
+            self.iconKind = DragFileIconKind(rawValue: rawKind) ?? .generic
+        } else {
+            self.iconKind = .generic
+        }
+        let decodedItems = try c.decodeIfPresent([RemoteFileTopEntry].self, forKey: .items) ?? []
+        self.items = decodedItems
+        let rawCount = try c.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+        self.itemCount = (rawCount == 0 && !decodedItems.isEmpty) ? decodedItems.count : rawCount
+        self.hasDirectories = try c.decodeIfPresent(Bool.self, forKey: .hasDirectories) ?? false
+        self.knownBytes = try c.decodeIfPresent(UInt64.self, forKey: .knownBytes) ?? 0
+    }
+}
+
+struct DragDropCommitPayload: Codable, Equatable, Sendable {
+    let dragId: String
+    let kvmSessionId: UInt32
 }
 
 // MARK: - 0x28 FileChunkData 二进制帧编解码（[4B uint32_be entryId][bytes]）

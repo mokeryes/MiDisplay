@@ -32,8 +32,10 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case sharedLayoutSync = 0x11
     case ddcRelayRequest = 0x12
     case ddcRelayAck = 0x13
+    case calibrationStateSync = 0x14
+    case calibrationCursorSync = 0x15
 
-    // Phase 3: Unified Clipboard & Index-Based File/Folder Streaming (0x20..0x2A)
+    // Phase 3: Unified Clipboard, Index-Based File/Folder Streaming & Cross-Device Drag (0x20..0x2C)
     case clipboardText = 0x20
     case clipboardBlobStart = 0x21
     case clipboardBlobChunk = 0x22
@@ -45,6 +47,8 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case fileChunkData = 0x28
     case fileStreamEnd = 0x29
     case fileTransferControl = 0x2A
+    case dragSessionSync = 0x2B
+    case dragDropCommit = 0x2C
 
     // Phase 4: Hold-to-Cross Soft KVM & USB HID Input Transport (0x30..0x34)
     case kvmCrossEnter = 0x30
@@ -1091,6 +1095,115 @@ struct DdcRelayAck: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - 5.3 实屏物理校准协议帧（0x14 CalibrationStateSync JSON & 0x15 CalibrationCursorSync 16B BE）
+
+struct CalibrationStateSyncPayload: Codable, Equatable, Sendable {
+    let v: Int
+    let calibrationId: UInt32
+    let active: Bool
+    let initiatorHostId: String
+    let activeDriverHostId: String
+    let tsMs: Int64
+    let reason: String // "user_start" | "user_commit" | "user_cancel" | "abort_safety"
+
+    init(
+        v: Int = PeerWireConstants.protocolVersion,
+        calibrationId: UInt32,
+        active: Bool,
+        initiatorHostId: String,
+        activeDriverHostId: String,
+        tsMs: Int64 = PeerLayoutEngine.currentEpochMs(),
+        reason: String
+    ) {
+        self.v = v
+        self.calibrationId = calibrationId
+        self.active = active
+        self.initiatorHostId = initiatorHostId
+        self.activeDriverHostId = activeDriverHostId
+        self.tsMs = tsMs
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.v = try c.decodeIfPresent(Int.self, forKey: .v) ?? PeerWireConstants.protocolVersion
+        self.calibrationId = try c.decode(UInt32.self, forKey: .calibrationId)
+        self.active = try c.decode(Bool.self, forKey: .active)
+        self.initiatorHostId = try c.decodeIfPresent(String.self, forKey: .initiatorHostId) ?? ""
+        self.activeDriverHostId = try c.decodeIfPresent(String.self, forKey: .activeDriverHostId) ?? ""
+        self.tsMs = try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+    }
+}
+
+/// 0x15 CalibrationCursorSync（固定 16 字节大端二进制）：
+/// `[0..3: uint32_be calibrationId][4: uint8 flags (bit0=visible, bit1=dragging)][5..7: 0]`
+/// `[8..11: float32_be cursorXMm][12..15: float32_be cursorYMm]`
+struct CalibrationCursorSyncPayload: Equatable, Sendable {
+    static let encodedByteCount: Int = 16
+    static let flagVisible: UInt8 = 0x01
+    static let flagDragging: UInt8 = 0x02
+
+    let calibrationId: UInt32
+    let visible: Bool
+    let dragging: Bool
+    let cursorXMm: Float
+    let cursorYMm: Float
+
+    var flags: UInt8 {
+        (visible ? Self.flagVisible : 0) | (dragging ? Self.flagDragging : 0)
+    }
+
+    init(
+        calibrationId: UInt32,
+        visible: Bool,
+        dragging: Bool,
+        cursorXMm: Float,
+        cursorYMm: Float
+    ) {
+        self.calibrationId = calibrationId
+        self.visible = visible
+        self.dragging = dragging
+        self.cursorXMm = cursorXMm
+        self.cursorYMm = cursorYMm
+    }
+
+    func encode() -> Data {
+        var out = Data()
+        out.reserveCapacity(Self.encodedByteCount)
+        appendBE32(calibrationId, to: &out)
+        out.append(flags)
+        out.append(0)
+        out.append(0)
+        out.append(0)
+        appendBE32(cursorXMm.bitPattern, to: &out)
+        appendBE32(cursorYMm.bitPattern, to: &out)
+        return out
+    }
+
+    static func decode(_ data: Data) throws -> CalibrationCursorSyncPayload {
+        guard data.count == encodedByteCount else {
+            throw PeerWireError.invalidLength(data.count)
+        }
+        let calibrationId = readBE32(data, offset: 0)
+        let flags = data[data.index(data.startIndex, offsetBy: 4)]
+        let xBits = readBE32(data, offset: 8)
+        let yBits = readBE32(data, offset: 12)
+        let cursorXMm = Float(bitPattern: xBits)
+        let cursorYMm = Float(bitPattern: yBits)
+        guard cursorXMm.isFinite, cursorYMm.isFinite else {
+            throw PeerWireError.malformedHeader
+        }
+        return CalibrationCursorSyncPayload(
+            calibrationId: calibrationId,
+            visible: (flags & flagVisible) != 0,
+            dragging: (flags & flagDragging) != 0,
+            cursorXMm: cursorXMm,
+            cursorYMm: cursorYMm
+        )
+    }
+}
+
 // MARK: - 6. 物理毫米坐标映射、统一多屏布局引擎与每系统投影算法（纯函数，100% 可单测）
 
 struct PeerOverlapSeam: Equatable, Sendable {
@@ -1105,7 +1218,77 @@ struct PeerOverlapSeam: Equatable, Sendable {
     let peerEndPt: Double
 }
 
+enum WorkspaceSeamKind: String, Codable, Equatable, Sendable {
+    case intraHost
+    case crossHost
+}
+
+enum WorkspaceSeamAxis: String, Codable, Equatable, Sendable {
+    case vertical
+    case horizontal
+}
+
+struct WorkspaceSeamDescriptor: Equatable, Identifiable, Sendable {
+    let seamId: String
+    let kind: WorkspaceSeamKind
+    let axis: WorkspaceSeamAxis
+    let anchorHostId: String
+    let anchorDisplayKey: String
+    let targetHostId: String
+    let targetDisplayKey: String
+    let anchorEdge: PeerScreenEdge
+    let targetEdge: PeerScreenEdge
+    let anchorStartLogical: Double
+    let anchorEndLogical: Double
+    let targetStartLogical: Double
+    let targetEndLogical: Double
+    let overlapStartMm: Double
+    let overlapEndMm: Double
+    let offsetMm: Double
+
+    var id: String { seamId }
+    var overlapLengthMm: Double { max(0.0, overlapEndMm - overlapStartMm) }
+}
+
+struct DisplayEdgeSegment: Equatable, Sendable {
+    let startLogical: Double
+    let endLogical: Double
+    let isBlueSeam: Bool
+    let seamId: String?
+}
+
+struct DisplayBorderLayout: Equatable, Identifiable, Sendable {
+    let hostId: String
+    let displayKey: String
+    let left: [DisplayEdgeSegment]
+    let right: [DisplayEdgeSegment]
+    let top: [DisplayEdgeSegment]
+    let bottom: [DisplayEdgeSegment]
+
+    var id: String { "\(hostId)#\(displayKey)" }
+
+    func segments(for edge: PeerScreenEdge) -> [DisplayEdgeSegment] {
+        switch edge {
+        case .left: return left
+        case .right: return right
+        case .top: return top
+        case .bottom: return bottom
+        }
+    }
+}
+
+struct WorkspaceSeamResolution: Equatable, Sendable {
+    let seams: [WorkspaceSeamDescriptor]
+    let borders: [DisplayBorderLayout]
+
+    func border(hostId: String, displayKey: String) -> DisplayBorderLayout? {
+        borders.first { $0.hostId == hostId && $0.displayKey == displayKey }
+    }
+}
+
 enum PeerLayoutEngine {
+    static let seamTouchGapMaxMm: Double = 15.0
+    static let seamMinOverlapMm: Double = 20.0
     /// 首次默认布局（用于单屏对回退）：对端主屏放在本机主屏右侧，并在物理毫米上垂直居中对齐。
     static func defaultAdjacency(
         anchorHostId: String,
@@ -1939,6 +2122,412 @@ enum PeerLayoutEngine {
                 peerEndPt: peerEndPt
             )
         }
+    }
+
+    // MARK: - 6.5 全接缝与红光晕补集几何引擎（实屏校准方案 #1）
+
+    /// 同时解析同机相邻屏接缝（`intraHost`）与跨机相邻屏接缝（`crossHost`）（`gap <= 15mm, overlap >= 20mm`），
+    /// 并为每块活跃屏的 `left / right / top / bottom` 物理边输出 `[0, spanLogical]` 精确切分的红/蓝补集切片。
+    static func resolveAllWorkspaceSeams(
+        layout: UnifiedWorkspaceLayout,
+        localTopology: PeerHostTopology?,
+        peerTopology: PeerHostTopology?
+    ) -> WorkspaceSeamResolution {
+        struct ResolvedDisplayNode {
+            let placement: UnifiedDisplayPlacement
+            let logicalW: Double
+            let logicalH: Double
+        }
+
+        var topoByHost: [String: [String: PeerDisplayDescriptor]] = [:]
+        for topo in [localTopology, peerTopology].compactMap({ $0 }) {
+            var map: [String: PeerDisplayDescriptor] = [:]
+            for d in topo.displays {
+                map[d.displayKey] = d
+            }
+            topoByHost[topo.hostId] = map
+        }
+
+        var seenIds = Set<String>()
+        var nodes: [ResolvedDisplayNode] = []
+        nodes.reserveCapacity(layout.displays.count)
+
+        for p in layout.displays {
+            guard !p.hostId.isEmpty, !p.displayKey.isEmpty else { continue }
+            let uid = "\(p.hostId)#\(p.displayKey)"
+            guard seenIds.insert(uid).inserted else { continue }
+
+            if let hostMap = topoByHost[p.hostId] {
+                guard let desc = hostMap[p.displayKey], desc.isActive else { continue }
+                let lw = desc.boundsW > 0 ? desc.boundsW : max(p.logicalW, 1.0)
+                let lh = desc.boundsH > 0 ? desc.boundsH : max(p.logicalH, 1.0)
+                nodes.append(ResolvedDisplayNode(placement: p, logicalW: lw, logicalH: lh))
+            } else {
+                let lw = max(p.logicalW, 1.0)
+                let lh = max(p.logicalH, 1.0)
+                nodes.append(ResolvedDisplayNode(placement: p, logicalW: lw, logicalH: lh))
+            }
+        }
+
+        func isCanonicalFirst(_ a: UnifiedDisplayPlacement, _ b: UnifiedDisplayPlacement) -> Bool {
+            if a.hostId != b.hostId {
+                return a.hostId < b.hostId
+            }
+            if a.isPrimary != b.isPrimary {
+                return a.isPrimary
+            }
+            return a.displayKey < b.displayKey
+        }
+
+        var seams: [WorkspaceSeamDescriptor] = []
+        if nodes.count >= 2 {
+            for i in 0..<(nodes.count - 1) {
+                for j in (i + 1)..<nodes.count {
+                    let firstIsI = isCanonicalFirst(nodes[i].placement, nodes[j].placement)
+                    let anchorNode = firstIsI ? nodes[i] : nodes[j]
+                    let targetNode = firstIsI ? nodes[j] : nodes[i]
+                    let a = anchorNode.placement
+                    let b = targetNode.placement
+
+                    let vOverlapStart = max(a.yMm, b.yMm)
+                    let vOverlapEnd = min(a.maxYMm, b.maxYMm)
+                    let vOverlap = vOverlapEnd - vOverlapStart
+
+                    let hOverlapStart = max(a.xMm, b.xMm)
+                    let hOverlapEnd = min(a.maxXMm, b.maxXMm)
+                    let hOverlap = hOverlapEnd - hOverlapStart
+
+                    struct EdgeCandidate {
+                        let axis: WorkspaceSeamAxis
+                        let anchorEdge: PeerScreenEdge
+                        let targetEdge: PeerScreenEdge
+                        let gapMm: Double
+                        let overlapStartMm: Double
+                        let overlapEndMm: Double
+                        let offsetMm: Double
+                    }
+
+                    var candidates: [EdgeCandidate] = []
+                    if vOverlap >= seamMinOverlapMm {
+                        let gapRight = abs(b.xMm - a.maxXMm)
+                        if gapRight <= seamTouchGapMaxMm {
+                            candidates.append(EdgeCandidate(
+                                axis: .vertical, anchorEdge: .right, targetEdge: .left,
+                                gapMm: gapRight, overlapStartMm: vOverlapStart, overlapEndMm: vOverlapEnd,
+                                offsetMm: b.yMm - a.yMm
+                            ))
+                        }
+                        let gapLeft = abs(a.xMm - b.maxXMm)
+                        if gapLeft <= seamTouchGapMaxMm {
+                            candidates.append(EdgeCandidate(
+                                axis: .vertical, anchorEdge: .left, targetEdge: .right,
+                                gapMm: gapLeft, overlapStartMm: vOverlapStart, overlapEndMm: vOverlapEnd,
+                                offsetMm: b.yMm - a.yMm
+                            ))
+                        }
+                    }
+                    if hOverlap >= seamMinOverlapMm {
+                        let gapBottom = abs(b.yMm - a.maxYMm)
+                        if gapBottom <= seamTouchGapMaxMm {
+                            candidates.append(EdgeCandidate(
+                                axis: .horizontal, anchorEdge: .bottom, targetEdge: .top,
+                                gapMm: gapBottom, overlapStartMm: hOverlapStart, overlapEndMm: hOverlapEnd,
+                                offsetMm: b.xMm - a.xMm
+                            ))
+                        }
+                        let gapTop = abs(a.yMm - b.maxYMm)
+                        if gapTop <= seamTouchGapMaxMm {
+                            candidates.append(EdgeCandidate(
+                                axis: .horizontal, anchorEdge: .top, targetEdge: .bottom,
+                                gapMm: gapTop, overlapStartMm: hOverlapStart, overlapEndMm: hOverlapEnd,
+                                offsetMm: b.xMm - a.xMm
+                            ))
+                        }
+                    }
+
+                    guard let best = candidates.min(by: { lhs, rhs in
+                        if abs(lhs.gapMm - rhs.gapMm) > 1e-6 {
+                            return lhs.gapMm < rhs.gapMm
+                        }
+                        return (lhs.overlapEndMm - lhs.overlapStartMm) > (rhs.overlapEndMm - rhs.overlapStartMm)
+                    }) else {
+                        continue
+                    }
+
+                    let anchorOriginMm = best.axis == .vertical ? a.yMm : a.xMm
+                    let anchorExtentMm = max(best.axis == .vertical ? a.heightMm : a.widthMm, 1.0)
+                    let anchorSpanLogical = best.axis == .vertical ? anchorNode.logicalH : anchorNode.logicalW
+
+                    let targetOriginMm = best.axis == .vertical ? b.yMm : b.xMm
+                    let targetExtentMm = max(best.axis == .vertical ? b.heightMm : b.widthMm, 1.0)
+                    let targetSpanLogical = best.axis == .vertical ? targetNode.logicalH : targetNode.logicalW
+
+                    let aStartRatio = clamp((best.overlapStartMm - anchorOriginMm) / anchorExtentMm, min: 0.0, max: 1.0)
+                    let aEndRatio = clamp((best.overlapEndMm - anchorOriginMm) / anchorExtentMm, min: 0.0, max: 1.0)
+                    let tStartRatio = clamp((best.overlapStartMm - targetOriginMm) / targetExtentMm, min: 0.0, max: 1.0)
+                    let tEndRatio = clamp((best.overlapEndMm - targetOriginMm) / targetExtentMm, min: 0.0, max: 1.0)
+
+                    let kind: WorkspaceSeamKind = (a.hostId == b.hostId) ? .intraHost : .crossHost
+                    let seamId = "\(a.hostId)#\(a.displayKey):\(best.anchorEdge.rawValue)->\(b.hostId)#\(b.displayKey):\(best.targetEdge.rawValue)"
+
+                    seams.append(WorkspaceSeamDescriptor(
+                        seamId: seamId,
+                        kind: kind,
+                        axis: best.axis,
+                        anchorHostId: a.hostId,
+                        anchorDisplayKey: a.displayKey,
+                        targetHostId: b.hostId,
+                        targetDisplayKey: b.displayKey,
+                        anchorEdge: best.anchorEdge,
+                        targetEdge: best.targetEdge,
+                        anchorStartLogical: aStartRatio * anchorSpanLogical,
+                        anchorEndLogical: aEndRatio * anchorSpanLogical,
+                        targetStartLogical: tStartRatio * targetSpanLogical,
+                        targetEndLogical: tEndRatio * targetSpanLogical,
+                        overlapStartMm: best.overlapStartMm,
+                        overlapEndMm: best.overlapEndMm,
+                        offsetMm: best.offsetMm
+                    ))
+                }
+            }
+        }
+        seams.sort { $0.seamId < $1.seamId }
+
+        func buildEdgeSegments(
+            hostId: String,
+            displayKey: String,
+            edge: PeerScreenEdge,
+            spanLogical: Double
+        ) -> [DisplayEdgeSegment] {
+            let safeSpan = max(spanLogical, 0.0)
+            guard safeSpan > 0.0 else { return [] }
+
+            var blues: [(start: Double, end: Double, seamId: String)] = []
+            for seam in seams {
+                if seam.anchorHostId == hostId && seam.anchorDisplayKey == displayKey && seam.anchorEdge == edge {
+                    let s = clamp(seam.anchorStartLogical, min: 0.0, max: safeSpan)
+                    let e = clamp(seam.anchorEndLogical, min: 0.0, max: safeSpan)
+                    if e - s > 1e-6 {
+                        blues.append((s, e, seam.seamId))
+                    }
+                }
+                if seam.targetHostId == hostId && seam.targetDisplayKey == displayKey && seam.targetEdge == edge {
+                    let s = clamp(seam.targetStartLogical, min: 0.0, max: safeSpan)
+                    let e = clamp(seam.targetEndLogical, min: 0.0, max: safeSpan)
+                    if e - s > 1e-6 {
+                        blues.append((s, e, seam.seamId))
+                    }
+                }
+            }
+
+            blues.sort { lhs, rhs in
+                if abs(lhs.start - rhs.start) > 1e-6 { return lhs.start < rhs.start }
+                if abs(lhs.end - rhs.end) > 1e-6 { return lhs.end < rhs.end }
+                return lhs.seamId < rhs.seamId
+            }
+
+            var segments: [DisplayEdgeSegment] = []
+            var cursor = 0.0
+            for b in blues {
+                let s = max(b.start, cursor)
+                guard b.end > s + 1e-6 else { continue }
+                if s > cursor + 1e-6 {
+                    segments.append(DisplayEdgeSegment(
+                        startLogical: cursor,
+                        endLogical: s,
+                        isBlueSeam: false,
+                        seamId: nil
+                    ))
+                }
+                segments.append(DisplayEdgeSegment(
+                    startLogical: s,
+                    endLogical: b.end,
+                    isBlueSeam: true,
+                    seamId: b.seamId
+                ))
+                cursor = b.end
+            }
+
+            if safeSpan - cursor > 1e-6 || segments.isEmpty {
+                segments.append(DisplayEdgeSegment(
+                    startLogical: cursor,
+                    endLogical: safeSpan,
+                    isBlueSeam: false,
+                    seamId: nil
+                ))
+            }
+
+            // 严格闭合首尾与相邻段边界，杜绝浮点缝隙与越界
+            if !segments.isEmpty {
+                var snapped: [DisplayEdgeSegment] = []
+                snapped.reserveCapacity(segments.count)
+                for idx in segments.indices {
+                    let seg = segments[idx]
+                    let start = (idx == 0) ? 0.0 : snapped[idx - 1].endLogical
+                    let end = (idx == segments.count - 1) ? safeSpan : seg.endLogical
+                    snapped.append(DisplayEdgeSegment(
+                        startLogical: start,
+                        endLogical: end,
+                        isBlueSeam: seg.isBlueSeam,
+                        seamId: seg.seamId
+                    ))
+                }
+                return snapped
+            }
+            return segments
+        }
+
+        let borders = nodes.map { node in
+            DisplayBorderLayout(
+                hostId: node.placement.hostId,
+                displayKey: node.placement.displayKey,
+                left: buildEdgeSegments(hostId: node.placement.hostId, displayKey: node.placement.displayKey, edge: .left, spanLogical: node.logicalH),
+                right: buildEdgeSegments(hostId: node.placement.hostId, displayKey: node.placement.displayKey, edge: .right, spanLogical: node.logicalH),
+                top: buildEdgeSegments(hostId: node.placement.hostId, displayKey: node.placement.displayKey, edge: .top, spanLogical: node.logicalW),
+                bottom: buildEdgeSegments(hostId: node.placement.hostId, displayKey: node.placement.displayKey, edge: .bottom, spanLogical: node.logicalW)
+            )
+        }
+
+        return WorkspaceSeamResolution(seams: seams, borders: borders)
+    }
+
+    /// 仅沿接缝切向（竖缝改 `yMm`、横缝改 `xMm`）平移目标屏：
+    /// - 以靠近主屏 / 发起端（`anchorHostId`）一侧的屏作为固定锚点，另一侧作为平移目标屏；
+    /// - 限制目标屏保持至少 `seamMinOverlapMm`（20mm）公共重叠段，防止拖脱接缝；
+    /// - 调用 `pushOverlappingDisplaysOutward` 推离任何因平移而产生 `> 1mm` 重叠的第三块屏幕。
+    static func applySeamTangentDelta(
+        layout: UnifiedWorkspaceLayout,
+        seamId: String,
+        deltaMm: Double,
+        anchorHostId: String
+    ) -> UnifiedWorkspaceLayout {
+        guard deltaMm.isFinite, abs(deltaMm) > 1e-9 else { return layout }
+        let resolution = resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
+        guard let seam = resolution.seams.first(where: { $0.seamId == seamId }) else {
+            return layout
+        }
+
+        guard let anchorIdx = layout.displays.firstIndex(where: {
+            $0.hostId == seam.anchorHostId && $0.displayKey == seam.anchorDisplayKey
+        }),
+        let targetIdx = layout.displays.firstIndex(where: {
+            $0.hostId == seam.targetHostId && $0.displayKey == seam.targetDisplayKey
+        }) else {
+            return layout
+        }
+
+        let dispA = layout.displays[anchorIdx]
+        let dispB = layout.displays[targetIdx]
+
+        let fixedIsA: Bool = {
+            if dispA.hostId != dispB.hostId {
+                if !anchorHostId.isEmpty {
+                    if dispA.hostId == anchorHostId { return true }
+                    if dispB.hostId == anchorHostId { return false }
+                }
+                if dispA.isPrimary != dispB.isPrimary { return dispA.isPrimary }
+                return true
+            }
+            // 同机接缝：主屏固定；若均非主屏，则距离本机主屏中心更近者固定
+            if dispA.isPrimary != dispB.isPrimary {
+                return dispA.isPrimary
+            }
+            if let hostPrimary = layout.displays.first(where: { $0.hostId == dispA.hostId && $0.isPrimary }) {
+                let distA = hypot(dispA.midXMm - hostPrimary.midXMm, dispA.midYMm - hostPrimary.midYMm)
+                let distB = hypot(dispB.midXMm - hostPrimary.midXMm, dispB.midYMm - hostPrimary.midYMm)
+                if abs(distA - distB) > 1e-6 {
+                    return distA < distB
+                }
+            }
+            return true
+        }()
+
+        let fixedIdx = fixedIsA ? anchorIdx : targetIdx
+        let movingIdx = fixedIsA ? targetIdx : anchorIdx
+
+        let fixedDisp = layout.displays[fixedIdx]
+        var movedDisp = layout.displays[movingIdx]
+
+        switch seam.axis {
+        case .vertical:
+            var nextY = movedDisp.yMm + deltaMm
+            let minY = fixedDisp.yMm - movedDisp.heightMm + seamMinOverlapMm
+            let maxY = fixedDisp.maxYMm - seamMinOverlapMm
+            if minY <= maxY {
+                nextY = clamp(nextY, min: minY, max: maxY)
+            }
+            movedDisp.yMm = round1(nextY)
+        case .horizontal:
+            var nextX = movedDisp.xMm + deltaMm
+            let minX = fixedDisp.xMm - movedDisp.widthMm + seamMinOverlapMm
+            let maxX = fixedDisp.maxXMm - seamMinOverlapMm
+            if minX <= maxX {
+                nextX = clamp(nextX, min: minX, max: maxX)
+            }
+            movedDisp.xMm = round1(nextX)
+        }
+
+        var others: [(index: Int, display: UnifiedDisplayPlacement)] = []
+        others.reserveCapacity(max(0, layout.displays.count - 2))
+        for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
+            others.append((idx, disp))
+        }
+
+        let pushedOthers = pushOverlappingDisplaysOutward(
+            moving: others.map(\.display),
+            fixed: [fixedDisp, movedDisp]
+        )
+
+        var updatedDisplays = layout.displays
+        updatedDisplays[fixedIdx] = fixedDisp
+        updatedDisplays[movingIdx] = movedDisp
+        for (item, pushed) in zip(others, pushedOthers) {
+            updatedDisplays[item.index] = pushed
+        }
+
+        var nextLayout = layout
+        nextLayout.displays = updatedDisplays
+        return nextLayout
+    }
+
+    /// 逻辑坐标（OS 全局点/像素）→ 全局物理毫米坐标投影（与 `mapAnchorToPeer` 严格零误差同构）
+    static func logicalPointToPhysicalMm(
+        display: PeerDisplayDescriptor,
+        placement: UnifiedDisplayPlacement,
+        point: CGPoint
+    ) -> CGPoint {
+        let boundsW = max(display.boundsW, 1.0)
+        let boundsH = max(display.boundsH, 1.0)
+        let widthMm = placement.widthMm > 0 ? placement.widthMm : max(display.orientedWidthMm, 1.0)
+        let heightMm = placement.heightMm > 0 ? placement.heightMm : max(display.orientedHeightMm, 1.0)
+
+        let tx = clamp((Double(point.x) - display.boundsX) / boundsW, min: 0.0, max: 1.0)
+        let ty = clamp((Double(point.y) - display.boundsY) / boundsH, min: 0.0, max: 1.0)
+        return CGPoint(
+            x: placement.xMm + tx * widthMm,
+            y: placement.yMm + ty * heightMm
+        )
+    }
+
+    /// 全局物理毫米坐标 → 逻辑坐标（OS 全局点/像素）逆投影（与 `mapAnchorToPeer` 严格零误差同构）
+    static func physicalMmToLogicalPoint(
+        display: PeerDisplayDescriptor,
+        placement: UnifiedDisplayPlacement,
+        pointMm: CGPoint
+    ) -> CGPoint {
+        let boundsW = max(display.boundsW, 1.0)
+        let boundsH = max(display.boundsH, 1.0)
+        let widthMm = placement.widthMm > 0 ? placement.widthMm : max(display.orientedWidthMm, 1.0)
+        let heightMm = placement.heightMm > 0 ? placement.heightMm : max(display.orientedHeightMm, 1.0)
+
+        let ux = clamp((Double(pointMm.x) - placement.xMm) / widthMm, min: 0.0, max: 1.0)
+        let uy = clamp((Double(pointMm.y) - placement.yMm) / heightMm, min: 0.0, max: 1.0)
+        let maxX = display.boundsX + max(boundsW - 1.0, 0.0)
+        let maxY = display.boundsY + max(boundsH - 1.0, 0.0)
+        return CGPoint(
+            x: clamp(display.boundsX + ux * boundsW, min: display.boundsX, max: maxX),
+            y: clamp(display.boundsY + uy * boundsH, min: display.boundsY, max: maxY)
+        )
     }
 
     static func clamp(_ value: Double, min lower: Double, max upper: Double) -> Double {

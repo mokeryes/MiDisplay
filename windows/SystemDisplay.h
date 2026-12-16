@@ -292,6 +292,20 @@ namespace SystemDisplay
         return out;
     }
 
+    // 无 EDID / GDI 毫米尺寸时，结合显示器有效 DPI（默认 96）将物理像素边界换算为毫米尺寸
+    inline std::pair<double, double> ComputeFallbackSizeMmFromDpi(
+        int boundsW,
+        int boundsH,
+        unsigned int dpiX,
+        unsigned int dpiY) noexcept
+    {
+        double effW = (boundsW > 0) ? static_cast<double>(boundsW) : 1920.0;
+        double effH = (boundsH > 0) ? static_cast<double>(boundsH) : 1080.0;
+        double effDpiX = (dpiX > 0u) ? static_cast<double>(dpiX) : 96.0;
+        double effDpiY = (dpiY > 0u) ? static_cast<double>(dpiY) : 96.0;
+        return { (effW / effDpiX) * 25.4, (effH / effDpiY) * 25.4 };
+    }
+
     // 规范化旋转后的物理尺寸（mm）：
     // - 若硬件尺寸无效（<= 0），回退到 bounds / 96.0 * 25.4；
     // - 根据当前桌面逻辑边界（或旋转角度）确保竖屏满足 orientedW <= orientedH，横屏满足 orientedW >= orientedH。
@@ -1225,6 +1239,10 @@ namespace SystemDisplay
 
     // 使用 Win32 ChangeDisplaySettingsExW (CDS_UPDATEREGISTRY | CDS_NORESET + 最终原子提交) 批量写入本机多屏坐标
     bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates);
+
+    // 使用 Win32 CCD (QueryDisplayConfig + SetDisplayConfig) 仅修改源模式原点，避免 ChangeDisplaySettingsExW 长黑屏；
+    // saveToDatabase == false 时仅会话生效，true 时附加 SDC_SAVE_TO_DATABASE；CCD 失败时自动回退 ApplyDisplayOrigins。
+    bool ApplyDisplayOriginsCcd(std::vector<DisplayOriginUpdate> const& updates, bool saveToDatabase);
 
     // Gamma 纯黑消隐、连续 SoftwareGamma 调光（0..100）与可靠基线还原器
     class GammaBlanker

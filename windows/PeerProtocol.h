@@ -75,8 +75,10 @@ namespace PeerProtocol
         SharedLayoutSync = 0x11,
         DdcRelayRequest = 0x12,
         DdcRelayAck = 0x13,
+        CalibrationStateSync = 0x14,
+        CalibrationCursorSync = 0x15,
 
-        // Phase 3: 剪贴板与无限大小索引式文件/文件夹流式传输（Control / Bulk）
+        // Phase 3: 剪贴板、无限大小索引式文件/文件夹流式传输与跨设备拖拽（Control / Bulk）
         ClipboardText = 0x20,
         ClipboardBlobStart = 0x21,
         ClipboardBlobChunk = 0x22,
@@ -88,6 +90,8 @@ namespace PeerProtocol
         FileChunkData = 0x28,
         FileStreamEnd = 0x29,
         FileTransferControl = 0x2A,
+        DragSessionSync = 0x2B,
+        DragDropCommit = 0x2C,
 
         // Phase 4: Soft KVM Hold-to-Cross 键鼠跨屏与 USB HID 输入传输（Wire Contract v1）
         KvmCrossEnter = 0x30,
@@ -2156,6 +2160,140 @@ namespace PeerProtocol
         if (auto const* p = root->Get("error")) ack.error = p->AsString();
         if (auto const* p = root->Get("matchedDisplayKey")) ack.matchedDisplayKey = p->AsString();
         return ack;
+    }
+
+    // —— 实屏物理校准协议帧（0x14 CalibrationStateSync JSON & 0x15 CalibrationCursorSync 16B BE）——
+
+    struct CalibrationStateSyncPayload
+    {
+        int v{ kProtocolVersion };
+        uint32_t calibrationId{ 0 };
+        bool active{ false };
+        std::string initiatorHostId;
+        std::string activeDriverHostId;
+        int64_t tsMs{ 0 };
+        std::string reason; // "user_start" | "user_commit" | "user_cancel" | "abort_safety"
+
+        bool operator==(CalibrationStateSyncPayload const&) const = default;
+    };
+
+    inline std::string SerializeCalibrationStateSync(CalibrationStateSyncPayload const& pkt)
+    {
+        Json::Object obj;
+        obj["v"] = pkt.v;
+        obj["calibrationId"] = static_cast<int64_t>(pkt.calibrationId);
+        obj["active"] = pkt.active;
+        obj["initiatorHostId"] = pkt.initiatorHostId;
+        obj["activeDriverHostId"] = pkt.activeDriverHostId;
+        obj["tsMs"] = pkt.tsMs;
+        obj["reason"] = pkt.reason;
+        return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::optional<CalibrationStateSyncPayload> ParseCalibrationStateSync(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        auto const* calIdVal = root->Get("calibrationId");
+        auto const* activeVal = root->Get("active");
+        if (!calIdVal || !calIdVal->IsNumber() || !activeVal || !activeVal->IsBool())
+        {
+            return std::nullopt;
+        }
+        int64_t rawCalId = calIdVal->AsInt64(-1);
+        if (rawCalId < 0 || rawCalId > static_cast<int64_t>(0xFFFFFFFFu))
+        {
+            return std::nullopt;
+        }
+        CalibrationStateSyncPayload out{};
+        if (auto const* p = root->Get("v")) out.v = static_cast<int>(p->AsInt64(kProtocolVersion));
+        out.calibrationId = static_cast<uint32_t>(rawCalId);
+        out.active = activeVal->AsBool();
+        if (auto const* p = root->Get("initiatorHostId")) out.initiatorHostId = p->AsString();
+        if (auto const* p = root->Get("activeDriverHostId")) out.activeDriverHostId = p->AsString();
+        if (auto const* p = root->Get("tsMs")) out.tsMs = p->AsInt64();
+        if (auto const* p = root->Get("reason")) out.reason = p->AsString();
+        return out;
+    }
+
+    inline constexpr size_t kCalibrationCursorSyncBytes = 16;
+    inline constexpr uint8_t kCalibrationCursorFlagVisible = 0x01u;
+    inline constexpr uint8_t kCalibrationCursorFlagDragging = 0x02u;
+
+    // 0x15 CalibrationCursorSync（16B 大端二进制）：
+    // [0..3: uint32_be calibrationId][4: uint8 flags (bit0=visible, bit1=dragging)][5..7: 0]
+    // [8..11: float32_be cursorXMm][12..15: float32_be cursorYMm]
+    struct CalibrationCursorSyncPayload
+    {
+        uint32_t calibrationId{ 0 };
+        bool visible{ false };
+        bool dragging{ false };
+        float cursorXMm{ 0.0f };
+        float cursorYMm{ 0.0f };
+
+        uint8_t Flags() const noexcept
+        {
+            return static_cast<uint8_t>(
+                (visible ? kCalibrationCursorFlagVisible : 0u)
+                | (dragging ? kCalibrationCursorFlagDragging : 0u));
+        }
+
+        bool operator==(CalibrationCursorSyncPayload const&) const = default;
+    };
+
+    inline std::array<uint8_t, kCalibrationCursorSyncBytes> EncodeCalibrationCursorSync(
+        CalibrationCursorSyncPayload const& pkt) noexcept
+    {
+        std::array<uint8_t, kCalibrationCursorSyncBytes> out{};
+        WriteBe32(out.data() + 0, pkt.calibrationId);
+        out[4] = pkt.Flags();
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        uint32_t xBits = 0;
+        uint32_t yBits = 0;
+        static_assert(sizeof(float) == sizeof(uint32_t), "IEEE-754 float32 expected");
+        std::memcpy(&xBits, &pkt.cursorXMm, sizeof(uint32_t));
+        std::memcpy(&yBits, &pkt.cursorYMm, sizeof(uint32_t));
+        WriteBe32(out.data() + 8, xBits);
+        WriteBe32(out.data() + 12, yBits);
+        return out;
+    }
+
+    inline std::optional<CalibrationCursorSyncPayload> DecodeCalibrationCursorSync(
+        uint8_t const* data,
+        size_t len) noexcept
+    {
+        if (!data || len != kCalibrationCursorSyncBytes)
+        {
+            return std::nullopt;
+        }
+        CalibrationCursorSyncPayload out{};
+        out.calibrationId = ReadBe32(data + 0);
+        uint8_t flags = data[4];
+        out.visible = (flags & kCalibrationCursorFlagVisible) != 0u;
+        out.dragging = (flags & kCalibrationCursorFlagDragging) != 0u;
+        uint32_t xBits = ReadBe32(data + 8);
+        uint32_t yBits = ReadBe32(data + 12);
+        std::memcpy(&out.cursorXMm, &xBits, sizeof(float));
+        std::memcpy(&out.cursorYMm, &yBits, sizeof(float));
+        if (!std::isfinite(out.cursorXMm) || !std::isfinite(out.cursorYMm))
+        {
+            return std::nullopt;
+        }
+        return out;
+    }
+
+    inline std::optional<CalibrationCursorSyncPayload> DecodeCalibrationCursorSync(
+        std::array<uint8_t, kCalibrationCursorSyncBytes> const& raw) noexcept
+    {
+        return DecodeCalibrationCursorSync(raw.data(), raw.size());
+    }
+
+    inline std::optional<CalibrationCursorSyncPayload> DecodeCalibrationCursorSync(
+        std::vector<uint8_t> const& raw) noexcept
+    {
+        return DecodeCalibrationCursorSync(raw.data(), raw.size());
     }
 
     // —— 心跳包 JSON（含时钟校准 echoTsMs）——

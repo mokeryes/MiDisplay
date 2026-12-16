@@ -2203,9 +2203,12 @@ final class SystemDisplayManager {
         return allActivated
     }
 
-    /// 原子提交 macOS 多屏系统排列原点（仅作用于本机活跃显示器，写入永久系统配置）。
+    /// 原子提交 macOS 多屏系统排列原点（仅作用于本机活跃显示器；默认 `.permanently`，实屏校准拖拽过程可传 `.forSession`）。
     @discardableResult
-    func applyDisplayOrigins(_ origins: [(displayId: CGDirectDisplayID, x: Int32, y: Int32)]) -> Bool {
+    func applyDisplayOrigins(
+        _ origins: [(displayId: CGDirectDisplayID, x: Int32, y: Int32)],
+        configureOption: CGConfigureOption = .permanently
+    ) -> Bool {
         guard origins.count >= 2 else { return true }
         var configRef: CGDisplayConfigRef?
         let beginStatus = CGBeginDisplayConfiguration(&configRef)
@@ -2224,10 +2227,16 @@ final class SystemDisplayManager {
                 return false
             }
         }
-        let commitStatus = CGCompleteDisplayConfiguration(config, .permanently)
+        let commitStatus = CGCompleteDisplayConfiguration(config, configureOption)
         if commitStatus == .success {
             let desc = origins.map { "id=\($0.displayId)->(\($0.x),\($0.y))" }.joined(separator: ", ")
-            AppLogger.shared.info("applyDisplayOrigins 已写入 macOS 显示排列: [\(desc)]", category: .peer)
+            let optLabel: String
+            switch configureOption {
+            case .forSession: optLabel = "forSession"
+            case .forAppOnly: optLabel = "forAppOnly"
+            default: optLabel = "permanently"
+            }
+            AppLogger.shared.info("applyDisplayOrigins 已写入 macOS 显示排列(\(optLabel)): [\(desc)]", category: .peer)
             return true
         }
         AppLogger.shared.warning("applyDisplayOrigins CGCompleteDisplayConfiguration 失败: \(commitStatus.rawValue)", category: .peer)
