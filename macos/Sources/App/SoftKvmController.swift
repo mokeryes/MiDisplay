@@ -232,6 +232,14 @@ final class SoftKvmController: ObservableObject {
     /// 当前 `CrossedToPeer` 会话内实际已向对端发送过 `keyDown` 的键码集合（用于精确补发 `keyUp` 防粘键）
     private var forwardedRemoteKeyCodes: Set<UInt16> = []
     private var lastLocalCursorPoint: CGPoint = .zero
+    /// 最近一次从跨屏态恢复并 `CGWarpMouseCursorPosition` 时的 Mach 单调纳秒时间戳，用于丢弃 Warp 前停泊点旧管道帧
+    private var returnWarpTimestampNs: UInt64 = 0
+
+    // 本地左键记账与纯内存 O(1) 拖拽手势跟踪（<5µs，100% 透传，服务方案 #2/#4 拖拽阻尼与 Wave 3 跨机拖文件）
+    private var mouseLeftPassedToLocalOs: Bool = false
+    private var localDragStartPoint: CGPoint?
+    private var localDragThresholdMet: Bool = false
+    private var activeDragGestureId: UInt64 = 0
 
     private static let standardModifierMask: UInt64 =
         CGEventFlags.maskControl.rawValue
@@ -377,6 +385,22 @@ final class SoftKvmController: ObservableObject {
             nowMs: currentUptimeMs()
         )
         applyEffects(effects)
+    }
+
+    /// 供校准流程 / 免快捷键跨屏模式开启或关闭免按键自由跨屏（Wave 2 方案 #1 钩子）。
+    func setCalibrationFreeCrossActive(_ active: Bool) {
+        let effects = stateMachine.setCalibrationFreeCrossActive(
+            active,
+            context: buildContext(),
+            cursor: currentCursorCGPoint(),
+            nowMs: currentUptimeMs()
+        )
+        if !effects.isEmpty {
+            applyEffects(effects)
+        } else {
+            syncOutboundKeepaliveBox()
+        }
+        reconcileEventTap()
     }
 
     func stop() {
@@ -792,6 +816,11 @@ final class SoftKvmController: ObservableObject {
         keysPassedToLocalOs.removeAll()
         suppressedTriggerKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
+        returnWarpTimestampNs = 0
+        mouseLeftPassedToLocalOs = false
+        localDragStartPoint = nil
+        localDragThresholdMet = false
+        stateMachine.resetLocalDragSeamHysteresis()
         if wasRunning {
             AppLogger.shared.info("Soft KVM CGEventTap 已停止（原模式: \(prevMode)）", category: .peer)
         }
@@ -925,25 +954,85 @@ final class SoftKvmController: ObservableObject {
             }
             return Unmanaged.passUnretained(event)
 
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+        case .leftMouseDown:
             let loc = event.location
             lastLocalCursorPoint = loc
-            if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
-                // 仅使用纯硬件鼠标事件自带的 `event.flags` 清洗遗漏抬起的修饰键，不依赖 `.hidSystemState`
-                reconcileModifiersFromHardwareMouseEvent(event, cursor: loc, fromEventTap: true)
+            mouseLeftPassedToLocalOs = true
+            localDragStartPoint = loc
+            localDragThresholdMet = false
+            activeDragGestureId &+= 1
+            stateMachine.resetLocalDragSeamHysteresis()
+            return Unmanaged.passUnretained(event)
+
+        case .leftMouseUp:
+            let loc = event.location
+            lastLocalCursorPoint = loc
+            mouseLeftPassedToLocalOs = false
+            localDragStartPoint = nil
+            localDragThresholdMet = false
+            stateMachine.resetLocalDragSeamHysteresis()
+            return Unmanaged.passUnretained(event)
+
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let eventNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
+                rawTimestamp: event.timestamp,
+                nowNs: nowNs
+            )
+            let isPreWarpStaleFrame: Bool
+            if returnWarpTimestampNs > 0 && eventNs > 0 {
+                if eventNs < returnWarpTimestampNs {
+                    isPreWarpStaleFrame = true
+                } else {
+                    returnWarpTimestampNs = 0
+                    isPreWarpStaleFrame = false
+                }
+            } else {
+                isPreWarpStaleFrame = false
             }
+
+            let loc = event.location
+            if !isPreWarpStaleFrame {
+                lastLocalCursorPoint = loc
+                if type == .leftMouseDragged {
+                    if !mouseLeftPassedToLocalOs {
+                        mouseLeftPassedToLocalOs = true
+                    }
+                    if localDragStartPoint == nil {
+                        localDragStartPoint = loc
+                    }
+                    if !localDragThresholdMet, let start = localDragStartPoint {
+                        let dist = hypot(Double(loc.x - start.x), Double(loc.y - start.y))
+                        if dist >= 4.0 {
+                            localDragThresholdMet = true
+                        }
+                    }
+                } else if type == .mouseMoved && mouseLeftPassedToLocalOs {
+                    mouseLeftPassedToLocalOs = false
+                    localDragStartPoint = nil
+                    localDragThresholdMet = false
+                    stateMachine.resetLocalDragSeamHysteresis()
+                }
+            }
+
             if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
+                // 仅使用 HID 层纯硬件鼠标事件自带的 `event.flags` 清洗遗漏抬起的修饰键，不依赖 `.hidSystemState`
+                reconcileModifiersFromHardwareMouseEvent(event, cursor: lastLocalCursorPoint, fromEventTap: true)
+            }
+            if !isPreWarpStaleFrame && (stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay) {
                 // 同步更新 120/160Hz 光标门户光环位置
                 overlay.updateCursorPosition(cgPoint: loc)
             }
-            if stateMachine.state == .armedLocal {
+            if !isPreWarpStaleFrame && stateMachine.state == .armedLocal {
                 let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
                 let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+                let isLocalDragging = (type == .leftMouseDragged) && localDragThresholdMet
                 let effects = stateMachine.handleLocalCursorMove(
                     to: loc,
                     delta: CGVector(dx: dx, dy: dy),
                     context: buildContext(),
-                    nowMs: currentUptimeMs()
+                    nowMs: currentUptimeMs(),
+                    isLocalDragging: isLocalDragging
                 )
                 if !effects.isEmpty {
                     applyEffects(effects, fromEventTap: true)
@@ -1041,6 +1130,14 @@ final class SoftKvmController: ObservableObject {
                 // 若该侧键被配置为 Hold-to-Cross 触发键，仅切换 crossingArmedOnRemote，不转发为对端后退/前进点击
                 if triggerConfig.consumesMouseButton(button) {
                     return nil
+                }
+                // 本机拖拽跨出后在跨屏态收到对应的本地 leftMouseUp：释放本机左键防粘滞，不向对端发送无配对的 up
+                if button == .left && !isDown && mouseLeftPassedToLocalOs {
+                    mouseLeftPassedToLocalOs = false
+                    localDragStartPoint = nil
+                    localDragThresholdMet = false
+                    stateMachine.resetLocalDragSeamHysteresis()
+                    return Unmanaged.passUnretained(event)
                 }
                 flushPendingMouseDeltaAndTransmit(additional: [.mouseButton(button, isDown: isDown)], nowMs: nowMs, nowMsDouble: nowMsDouble)
             }
@@ -1829,6 +1926,9 @@ final class SoftKvmController: ObservableObject {
         disarmCoalesceTimer()
         suppressedTriggerKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
+        localDragStartPoint = nil
+        localDragThresholdMet = false
+        stateMachine.resetLocalDragSeamHysteresis()
 
         let wasDissociated = isMouseDissociated
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
@@ -1838,6 +1938,7 @@ final class SoftKvmController: ObservableObject {
         if let restorePoint {
             let clamped = clampToActiveLocalDisplays(restorePoint)
             CGWarpMouseCursorPosition(clamped)
+            returnWarpTimestampNs = DispatchTime.now().uptimeNanoseconds
             lastLocalCursorPoint = clamped
         }
         while cursorHideBalanceCount > 0 {
@@ -2067,9 +2168,10 @@ final class SoftKvmController: ObservableObject {
         suppressedTriggerKeyCodes.formUnion(activeTrigger)
     }
 
-    /// 仅依赖 `CGEventTap` 回调中纯硬件鼠标事件（`eventSourceUnixProcessID == 0`）自带的 `event.flags`
-    /// 清洗本地遗漏抬起的修饰键，绝不调用 `CGEventSource.flagsState(.hidSystemState)`（避免未授「输入监控」权限时返回 0 误清快捷键）。
+    /// 仅在 HID 层级 Tap 下依赖 `CGEventTap` 回调中纯硬件鼠标事件（`eventSourceUnixProcessID == 0`）自带的 `event.flags`
+    /// 清洗本地遗漏抬起的修饰键，防止 Session Tap 退化模式下误判，且绝不调用 `CGEventSource.flagsState(.hidSystemState)`。
     private func reconcileModifiersFromHardwareMouseEvent(_ event: CGEvent, cursor: CGPoint, fromEventTap: Bool = false) {
+        guard currentTapLocationLabel == "HID" else { return }
         let hasTrackedMods = (localModifierFlags.rawValue & Self.standardModifierMask) != 0
         guard hasTrackedMods || stateMachine.isEffectiveCrossingArmedOnRemote else { return }
         guard event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else { return }
@@ -2361,7 +2463,8 @@ final class SoftKvmController: ObservableObject {
             unifiedLayout: peerLink.unifiedLayout,
             swapCmdCtrl: swapCmdCtrl,
             portHostAllSharedDisplaysOnLocal: portHostEval.allSharedOnLocal,
-            peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount
+            peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount,
+            isCalibrationFreeCrossActive: stateMachine.isCalibrationFreeCrossActive
         )
     }
 
