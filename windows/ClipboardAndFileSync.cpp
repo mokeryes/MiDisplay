@@ -307,6 +307,41 @@ namespace ClipboardAndFileSync
             return false;
         }
 
+        bool IsTaskbarWindow(HWND hwnd)
+        {
+            if (!hwnd) return false;
+            wchar_t cls[64]{};
+            if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) return false;
+            return std::wcscmp(cls, L"Shell_TrayWnd") == 0
+                || std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0
+                || std::wcscmp(cls, L"NotifyIconOverflowWindow") == 0
+                || std::wcscmp(cls, L"TaskListThumbnailWnd") == 0;
+        }
+
+        bool IsDesktopOrShellView(HWND hitHwnd, HWND rootHwnd)
+        {
+            if (IsDesktopWindow(rootHwnd))
+            {
+                return true;
+            }
+            HWND cur = hitHwnd;
+            for (int depth = 0; cur && depth < 12; ++depth)
+            {
+                wchar_t cls[64]{};
+                if (GetClassNameW(cur, cls, static_cast<int>(std::size(cls))) > 0
+                    && std::wcscmp(cls, L"SHELLDLL_DefView") == 0)
+                {
+                    HWND parent = GetParent(cur);
+                    if (parent && IsDesktopWindow(parent))
+                    {
+                        return true;
+                    }
+                }
+                cur = GetParent(cur);
+            }
+            return false;
+        }
+
         bool IsExplorerWindow(HWND fg)
         {
             if (!fg) return false;
@@ -315,9 +350,33 @@ namespace ClipboardAndFileSync
             return std::wcscmp(cls, L"CabinetWClass") == 0 || std::wcscmp(cls, L"ExploreWClass") == 0;
         }
 
-        // 通过 IShellWindows 精准获取当前聚焦 File Explorer 窗口（含 Windows 11 多标签活动标签页）路径
-        std::optional<std::wstring> QueryActiveExplorerFolder(HWND fg)
+        HWND FindExplorerTabHwnd(HWND targetRoot, std::optional<POINT> hitPt)
         {
+            if (!targetRoot) return nullptr;
+            if (hitPt.has_value())
+            {
+                HWND hitHwnd = WindowFromPoint(*hitPt);
+                HWND cur = hitHwnd;
+                for (int depth = 0; cur && cur != targetRoot && depth < 16; ++depth)
+                {
+                    wchar_t cls[64]{};
+                    if (GetClassNameW(cur, cls, static_cast<int>(std::size(cls))) > 0
+                        && std::wcscmp(cls, L"ShellTabWindowClass") == 0)
+                    {
+                        return cur;
+                    }
+                    cur = GetParent(cur);
+                }
+            }
+            // Windows 11 多标签页资源管理器：第一个 ShellTabWindowClass 子窗口即该窗口当前激活标签页
+            return FindWindowExW(targetRoot, nullptr, L"ShellTabWindowClass", nullptr);
+        }
+
+        // 泛化版本：通过 IShellWindows 精准获取任意前台或非焦点后台 File Explorer 窗口（含 Win11 多标签活动标签页）实体路径；
+        // 若为“此电脑/主页/图库/网络”等无文件系统虚拟目录则返回 nullopt（由调用方回退至默认目录）
+        std::optional<std::wstring> QueryActiveExplorerFolder(HWND targetRoot, std::optional<POINT> hitPt = std::nullopt)
+        {
+            if (!targetRoot) return std::nullopt;
             ScopedComApt com;
             ComPtr<IShellWindows> shellWindows;
             if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&shellWindows)))
@@ -326,8 +385,7 @@ namespace ClipboardAndFileSync
                 return std::nullopt;
             }
 
-            // Windows 11 多标签页资源管理器：第一个 ShellTabWindowClass 子窗口即当前激活标签页
-            HWND activeTabHwnd = FindWindowExW(fg, nullptr, L"ShellTabWindowClass", nullptr);
+            HWND activeTabHwnd = FindExplorerTabHwnd(targetRoot, hitPt);
 
             long count = 0;
             if (FAILED(shellWindows->get_Count(&count)) || count <= 0)
@@ -353,7 +411,7 @@ namespace ClipboardAndFileSync
 
                 SHANDLE_PTR rawHwnd = 0;
                 if (FAILED(webApp->get_HWND(&rawHwnd))) continue;
-                if (reinterpret_cast<HWND>(rawHwnd) != fg) continue;
+                if (reinterpret_cast<HWND>(rawHwnd) != targetRoot) continue;
 
                 ComPtr<IServiceProvider> sp;
                 if (FAILED(webApp.As(&sp)) || !sp) continue;
@@ -391,6 +449,11 @@ namespace ClipboardAndFileSync
                     {
                         fallbackPath = std::wstring(pathBuf);
                     }
+                }
+                else if (matchesActiveTab)
+                {
+                    // 精确命中当前活动标签页且为虚拟目录（此电脑/主页/图库等）：直接返回 nullopt 触发默认目录回退
+                    return std::nullopt;
                 }
             }
             return fallbackPath;
@@ -447,6 +510,18 @@ namespace ClipboardAndFileSync
             std::wstring first = Util::Utf8ToWide(idx.items.front().name);
             if (idx.itemCount <= 1) return first;
             return first + L" 等 " + std::to_wstring(idx.itemCount) + L" 项";
+        }
+
+        std::wstring FormatDragHeadline(ClipboardSync::DragSessionSyncPayload const& drag)
+        {
+            if (drag.items.empty())
+            {
+                int count = (std::max)(1, drag.itemCount);
+                return std::to_wstring(count) + L" 项拖拽文件";
+            }
+            std::wstring first = Util::Utf8ToWide(drag.items.front().name);
+            if (drag.itemCount <= 1) return first;
+            return first + L" 等 " + std::to_wstring(drag.itemCount) + L" 项";
         }
     } // namespace
 
@@ -558,6 +633,14 @@ namespace ClipboardAndFileSync
         ClipboardSync::ClipboardStateMachine stateMachine;
         ClipboardSync::TransferProgressTracker progressTracker;
 
+        // 独立跨设备拖拽授权槽（叶子锁 dragTokenMutex，完全隔离于常规剪贴板 stateMachine）
+        mutable std::mutex dragTokenMutex;
+        DragFileTokenSlot dragFileToken;
+
+        // 目标端活跃远端拖拽会话（仅在托盘线程访问）
+        std::optional<ClipboardSync::DragSessionSyncPayload> activeRemoteDrag;
+        bool completedFallbackDefaultNotice{ false };
+
         // 并发发送状态
         std::mutex sendMutex;
         std::thread sendThread;
@@ -572,6 +655,8 @@ namespace ClipboardAndFileSync
         uint16_t activeRecvStreamId{ 0 };
         std::string activeRecvTransferId;
         ClipboardSync::PasteTargetKind activeRecvTargetKind{ ClipboardSync::PasteTargetKind::OtherApp };
+        bool activeRecvIsDragDrop{ false };
+        bool activeRecvFallbackDefault{ false };
         std::wstring activeRecvDestDir;
         uint64_t lastProgressFeedbackMs{ 0 };
 
@@ -680,6 +765,22 @@ namespace ClipboardAndFileSync
             }
             activeRecvStreamId = 0;
             activeRecvTransferId.clear();
+            activeRecvIsDragDrop = false;
+            activeRecvFallbackDefault = false;
+        }
+
+        std::optional<std::vector<std::filesystem::path>> ValidateDragToken(std::string_view token, uint64_t nowMs) const
+        {
+            std::lock_guard<std::mutex> lock(dragTokenMutex);
+            return dragFileToken.Validate(token, nowMs);
+        }
+
+        void NotifyRemoteDragVisual(bool active, ClipboardSync::DragFileIconKind iconKind, int itemCount) const
+        {
+            if (callbacks.onRemoteDragVisualChanged)
+            {
+                callbacks.onRemoteDragVisualChanged(active, iconKind, itemCount);
+            }
         }
 
         bool WriteUnicodeTextToClipboard(std::wstring const& wide, std::string const& utf8HashHex)
@@ -869,6 +970,12 @@ namespace ClipboardAndFileSync
             std::wstring destDir;
         };
 
+        struct DetectedDropTarget
+        {
+            DropTargetKind kind{ DropTargetKind::FallbackDefault };
+            std::wstring destDir;
+        };
+
         DetectedTarget DetectPasteTarget(bool forceDefaultDir) const
         {
             std::wstring fallback = defaultPasteDir.empty() ? DefaultPasteDirectoryPath() : defaultPasteDir;
@@ -894,6 +1001,121 @@ namespace ClipboardAndFileSync
                 }
             }
             return { ClipboardSync::PasteTargetKind::OtherApp, fallback };
+        }
+
+        // 目标端按鼠标落点坐标 (x, y) 精准识别目录（穿透 WS_EX_TRANSPARENT 浮标，支持前台与非焦点后台 Explorer）
+        DetectedDropTarget DetectDropTargetAtPoint(POINT pt) const
+        {
+            std::wstring fallback = defaultPasteDir.empty() ? DefaultPasteDirectoryPath() : defaultPasteDir;
+            HWND hitHwnd = WindowFromPoint(pt);
+            if (!hitHwnd)
+            {
+                return { DropTargetKind::FallbackDefault, fallback };
+            }
+            HWND rootHwnd = GetAncestor(hitHwnd, GA_ROOT);
+            if (!rootHwnd || IsTaskbarWindow(rootHwnd) || IsTaskbarWindow(hitHwnd))
+            {
+                return { DropTargetKind::FallbackDefault, fallback };
+            }
+
+            if (IsDesktopOrShellView(hitHwnd, rootHwnd))
+            {
+                std::wstring desktop = QueryKnownFolderPath(FOLDERID_Desktop);
+                if (!desktop.empty())
+                {
+                    return { DropTargetKind::Desktop, desktop };
+                }
+                return { DropTargetKind::FallbackDefault, fallback };
+            }
+
+            if (IsExplorerWindow(rootHwnd))
+            {
+                if (auto folder = QueryActiveExplorerFolder(rootHwnd, pt))
+                {
+                    return { DropTargetKind::Explorer, *folder };
+                }
+                // 虚拟目录（此电脑 / 主页 / 图库 / 网络等）回退默认目录
+                return { DropTargetKind::FallbackDefault, fallback };
+            }
+
+            // 其他普通应用（浏览器、终端、聊天软件等）回退默认目录
+            return { DropTargetKind::FallbackDefault, fallback };
+        }
+
+        void TriggerDragDropReceive(
+            ClipboardSync::DragSessionSyncPayload const& drag,
+            DetectedDropTarget const& dropTarget)
+        {
+            if (!controlConnected || !bulkConnected || drag.token.empty())
+            {
+                return;
+            }
+
+            uint64_t nowMs = NowSteadyMs();
+            if (progressTracker.Snapshot().phase == ClipboardSync::TransferPhase::Running)
+            {
+                progressTracker.RevealCapsule(nowMs);
+                NotifyUi();
+                return;
+            }
+
+            std::error_code dirEc;
+            std::filesystem::create_directories(std::filesystem::path(dropTarget.destDir), dirEc);
+
+            std::string transferId = ClipboardSync::GenerateTransferId();
+            uint16_t streamId = AllocateStreamId();
+            std::wstring headlineW = FormatDragHeadline(drag);
+            ClipboardSync::PasteTargetKind pasteKind =
+                (dropTarget.kind == DropTargetKind::Desktop)
+                ? ClipboardSync::PasteTargetKind::Desktop
+                : ((dropTarget.kind == DropTargetKind::Explorer)
+                    ? ClipboardSync::PasteTargetKind::Explorer
+                    : ClipboardSync::PasteTargetKind::OtherApp);
+            bool const isFallback = (dropTarget.kind == DropTargetKind::FallbackDefault);
+
+            {
+                std::lock_guard<std::mutex> lock(bulkMutex);
+                AbortReceiverLocked("superseded");
+                fileReceiver = std::make_unique<ClipboardSync::FileTransferReceiver>(
+                    transferId,
+                    std::filesystem::path(dropTarget.destDir),
+                    /*sanitizeForWindows=*/true,
+                    &QueryWin32FreeDiskSpace);
+                activeRecvStreamId = streamId;
+                activeRecvTransferId = transferId;
+                activeRecvTargetKind = pasteKind;
+                activeRecvIsDragDrop = true;
+                activeRecvFallbackDefault = isFallback;
+                activeRecvDestDir = dropTarget.destDir;
+                lastProgressFeedbackMs = nowMs;
+            }
+
+            sendStreamEndSentAtMs = 0;
+            completedFallbackDefaultNotice = false;
+            progressTracker.Begin(
+                transferId,
+                ClipboardSync::TransferDirection::Receiving,
+                Util::WideToUtf8(headlineW),
+                pasteKind,
+                Util::WideToUtf8(dropTarget.destDir),
+                nowMs,
+                (std::max)(1, drag.itemCount),
+                drag.knownBytes,
+                !drag.hasDirectories);
+
+            ClipboardSync::FilePullRequestPayload req{};
+            req.transferId = transferId;
+            req.token = drag.token;
+            req.streamId = streamId;
+            req.targetOs = "windows";
+            if (callbacks.sendControlJson)
+            {
+                callbacks.sendControlJson(
+                    PeerProtocol::PeerMessageType::FilePullRequest,
+                    ClipboardSync::SerializeFilePullRequest(req),
+                    0);
+            }
+            NotifyUi();
         }
 
         void TriggerPaste(bool forceDefaultDir)
@@ -930,11 +1152,14 @@ namespace ClipboardAndFileSync
                 activeRecvStreamId = streamId;
                 activeRecvTransferId = transferId;
                 activeRecvTargetKind = target.kind;
+                activeRecvIsDragDrop = false;
+                activeRecvFallbackDefault = false;
                 activeRecvDestDir = target.destDir;
                 lastProgressFeedbackMs = nowMs;
             }
 
             sendStreamEndSentAtMs = 0;
+            completedFallbackDefaultNotice = false;
             progressTracker.Begin(
                 transferId,
                 ClipboardSync::TransferDirection::Receiving,
@@ -1007,6 +1232,16 @@ namespace ClipboardAndFileSync
             m_impl->AbortReceiverLocked("shutdown");
             m_impl->blobReceiver.Reset();
         }
+        {
+            std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+            m_impl->dragFileToken.Revoke();
+        }
+        if (m_impl->activeRemoteDrag.has_value())
+        {
+            m_impl->activeRemoteDrag.reset();
+            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
+        }
+        m_impl->completedFallbackDefaultNotice = false;
         if (m_impl->listenerHwnd)
         {
             if (m_impl->pasteHotkeyRegistered)
@@ -1063,9 +1298,45 @@ namespace ClipboardAndFileSync
                 m_impl->progressTracker.MarkFailed(NowSteadyMs(), "对端连接已断开");
             }
             m_impl->stateMachine.DisarmRemoteIndex();
+            {
+                std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+                m_impl->dragFileToken.Revoke();
+            }
+            if (m_impl->activeRemoteDrag.has_value())
+            {
+                m_impl->activeRemoteDrag.reset();
+                m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
+            }
         }
         m_impl->SyncPasteHotkey();
         m_impl->NotifyUi();
+    }
+
+    void Manager::AuthorizeDragToken(
+        std::string const& token,
+        std::string const& dragId,
+        std::vector<std::filesystem::path> const& paths)
+    {
+        if (!m_impl) return;
+        std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+        m_impl->dragFileToken.Authorize(token, dragId, paths, NowSteadyMs(), kDragFileTokenTtlMs);
+    }
+
+    void Manager::RevokeDragToken(std::string const& dragId)
+    {
+        if (!m_impl) return;
+        std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+        m_impl->dragFileToken.Revoke(dragId);
+    }
+
+    void Manager::ClearRemoteDragSession()
+    {
+        if (!m_impl) return;
+        if (m_impl->activeRemoteDrag.has_value())
+        {
+            m_impl->activeRemoteDrag.reset();
+            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
+        }
     }
 
     void Manager::HandleClipboardUpdate()
@@ -1358,11 +1629,14 @@ namespace ClipboardAndFileSync
         }
         else if (prev.phase == ClipboardSync::TransferPhase::Completed)
         {
-            // 完成态在面板/胶囊保留（小文件 <250ms 停留 1 秒，普通/大文件停留 3 秒）后自动恢复空闲
-            uint64_t holdMs = prev.CompleteBannerHoldMs();
+            // 默认目录回退提示停留 6.0 秒；常规完成态小文件 (<250ms) 停留 1 秒，普通/大文件停留 3 秒
+            uint64_t holdMs = m_impl->completedFallbackDefaultNotice
+                ? kFallbackDefaultBannerHoldMs
+                : prev.CompleteBannerHoldMs();
             if (prev.completedAtMs > 0 && nowMs >= prev.completedAtMs
                 && (nowMs - prev.completedAtMs) >= holdMs)
             {
+                m_impl->completedFallbackDefaultNotice = false;
                 m_impl->progressTracker.Reset();
                 changed = true;
             }
@@ -1373,6 +1647,7 @@ namespace ClipboardAndFileSync
             if (prev.completedAtMs > 0 && nowMs >= prev.completedAtMs
                 && (nowMs - prev.completedAtMs) >= ClipboardSync::kFailedBannerHoldMs)
             {
+                m_impl->completedFallbackDefaultNotice = false;
                 m_impl->progressTracker.Reset();
                 changed = true;
             }
@@ -1428,13 +1703,18 @@ namespace ClipboardAndFileSync
             if (!reqOpt) return;
             auto const& req = *reqOpt;
 
+            // 先查常规剪贴板槽，未命中则查独立 m_dragFileToken（零剪贴板污染、不覆写既有 Ctrl+V 索引）
             auto pathsOpt = m_impl->enabled ? m_impl->stateMachine.ValidatePullToken(req.token) : std::nullopt;
+            if (!pathsOpt)
+            {
+                pathsOpt = m_impl->ValidateDragToken(req.token, NowSteadyMs());
+            }
             if (!pathsOpt || pathsOpt->empty() || !m_impl->bulkConnected)
             {
                 ClipboardSync::FileStreamManifestPayload errMf{};
                 errMf.transferId = req.transferId;
                 errMf.ok = false;
-                errMf.error = !m_impl->enabled ? "sync_disabled" : "invalid_or_expired_token";
+                errMf.error = !m_impl->bulkConnected ? "bulk_disconnected" : "invalid_or_expired_token";
                 errMf.manifestFinal = true;
                 std::string errJson = ClipboardSync::SerializeFileStreamManifest(errMf);
                 if (m_impl->callbacks.sendBulkMessage)
@@ -1450,6 +1730,7 @@ namespace ClipboardAndFileSync
 
             // 源端立即（0ms）启动并发流式发送，并在本机也投影发送进度！
             m_impl->JoinSendThread();
+            m_impl->completedFallbackDefaultNotice = false;
             auto paths = std::move(*pathsOpt);
             auto idx = ClipboardSync::BuildRemoteFileIndex(paths, m_impl->stateMachine.CurrentClock(), m_impl->stateMachine.LocalHostId(), req.token);
             std::wstring headlineW = FormatIndexHeadline(idx);
@@ -1611,6 +1892,55 @@ namespace ClipboardAndFileSync
                     m_impl->NotifyUi();
                 }
             }
+            break;
+        }
+        case PeerProtocol::PeerMessageType::DragSessionSync:
+        {
+            auto pktOpt = ClipboardSync::ParseDragSessionSync(json);
+            if (!pktOpt) return;
+            auto const& pkt = *pktOpt;
+            if (pkt.action == "enter")
+            {
+                m_impl->activeRemoteDrag = pkt;
+                m_impl->NotifyRemoteDragVisual(true, pkt.iconKind, (std::max)(1, pkt.itemCount));
+            }
+            else if (pkt.action == "cancel")
+            {
+                if (!m_impl->activeRemoteDrag.has_value()
+                    || m_impl->activeRemoteDrag->dragId == pkt.dragId
+                    || pkt.dragId.empty())
+                {
+                    m_impl->activeRemoteDrag.reset();
+                    m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
+                }
+            }
+            break;
+        }
+        case PeerProtocol::PeerMessageType::DragDropCommit:
+        {
+            auto commitOpt = ClipboardSync::ParseDragDropCommit(json);
+            if (!commitOpt) return;
+            auto const& commit = *commitOpt;
+            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
+            if (!m_impl->activeRemoteDrag.has_value()
+                || m_impl->activeRemoteDrag->dragId != commit.dragId)
+            {
+                return;
+            }
+            auto drag = std::move(*m_impl->activeRemoteDrag);
+            m_impl->activeRemoteDrag.reset();
+
+            POINT curPt{};
+            if (GetCursorPos(&curPt) == FALSE)
+            {
+                std::wstring fallback = m_impl->defaultPasteDir.empty()
+                    ? DefaultPasteDirectoryPath()
+                    : m_impl->defaultPasteDir;
+                m_impl->TriggerDragDropReceive(drag, Impl::DetectedDropTarget{ DropTargetKind::FallbackDefault, fallback });
+                break;
+            }
+            auto dropTarget = m_impl->DetectDropTargetAtPoint(curPt);
+            m_impl->TriggerDragDropReceive(drag, dropTarget);
             break;
         }
         default:
@@ -1828,9 +2158,13 @@ namespace ClipboardAndFileSync
                 int filesDone = m_impl->fileReceiver->FilesDone();
                 auto finalized = m_impl->fileReceiver->FinalizedPaths();
                 auto targetKind = m_impl->activeRecvTargetKind;
+                bool const isDragDrop = m_impl->activeRecvIsDragDrop;
+                bool const isFallbackDefault = m_impl->activeRecvFallbackDefault;
                 m_impl->fileReceiver.reset();
                 m_impl->activeRecvStreamId = 0;
                 m_impl->activeRecvTransferId.clear();
+                m_impl->activeRecvIsDragDrop = false;
+                m_impl->activeRecvFallbackDefault = false;
 
                 ClipboardSync::FileTransferControlPayload ack{ tid, "complete_ack", "", done, tot };
                 if (m_impl->callbacks.sendControlJson)
@@ -1842,17 +2176,18 @@ namespace ClipboardAndFileSync
                 }
 
                 std::string firstPathUtf8 = finalized.empty() ? std::string{} : ClipboardSync::FsPathToUtf8(finalized.front());
-                m_impl->PostToTray([this, tid, done, tot, filesDone, targetKind, finalized = std::move(finalized), firstPathUtf8 = std::move(firstPathUtf8)]() {
+                m_impl->PostToTray([this, tid, done, tot, filesDone, targetKind, isDragDrop, isFallbackDefault, finalized = std::move(finalized), firstPathUtf8 = std::move(firstPathUtf8)]() {
                     uint64_t now = NowSteadyMs();
                     bool under250 = false;
                     if (m_impl->progressTracker.Snapshot().transferId == tid)
                     {
                         m_impl->progressTracker.Update(now, done, tot, filesDone, filesDone, true);
                         under250 = m_impl->progressTracker.MarkCompleted(now, firstPathUtf8);
+                        m_impl->completedFallbackDefaultNotice = isDragDrop && isFallbackDefault;
                     }
 
-                    // < 250ms 小文件直贴聊天/任意应用：将已落盘路径写入 CF_HDROP，暂解热键并注入原生 Ctrl+V
-                    if (targetKind == ClipboardSync::PasteTargetKind::OtherApp && under250 && !finalized.empty())
+                    // < 250ms 小文件直贴聊天/任意应用（仅常规 Ctrl+V 粘贴触发；跨设备拖拽落盘绝不篡改系统剪贴板）
+                    if (!isDragDrop && targetKind == ClipboardSync::PasteTargetKind::OtherApp && under250 && !finalized.empty())
                     {
                         if (m_impl->WriteFilesHdropToClipboard(finalized))
                         {
@@ -1920,6 +2255,7 @@ namespace ClipboardAndFileSync
     {
         if (m_impl->progressTracker.DismissTerminalCapsule())
         {
+            m_impl->completedFallbackDefaultNotice = false;
             m_impl->NotifyUi();
         }
     }
@@ -1938,6 +2274,8 @@ namespace ClipboardAndFileSync
             out.pendingRemote.displayName = FormatIndexHeadline(idx);
         }
         out.transfer = m_impl->progressTracker.Snapshot();
+        out.transferFallbackDefaultNotice = (out.transfer.phase == ClipboardSync::TransferPhase::Completed)
+            && m_impl->completedFallbackDefaultNotice;
         return out;
     }
 } // namespace ClipboardAndFileSync
@@ -1953,6 +2291,9 @@ namespace ClipboardAndFileSync
     void Manager::SetEnabled(bool) {}
     void Manager::SetDefaultPasteDirectory(std::wstring) {}
     void Manager::SetPeerConnectionState(bool, bool, std::string) {}
+    void Manager::AuthorizeDragToken(std::string const&, std::string const&, std::vector<std::filesystem::path> const&) {}
+    void Manager::RevokeDragToken(std::string const&) {}
+    void Manager::ClearRemoteDragSession() {}
     void Manager::HandleClipboardUpdate() {}
     bool Manager::HandleHotkey(int) { return false; }
     void Manager::Tick() {}
