@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -415,6 +416,8 @@ namespace SoftKvm
             uint64_t windowStartMs{ 0 };
             uint64_t lastBatchArrivalUs{ 0 };
             bool hasLastBatchArrival{ false };
+            uint64_t lastMoveBatchArrivalUs{ 0 };
+            bool hasLastMoveBatchArrival{ false };
             bool armedActive{ false };
             uint64_t armedSinceMs{ 0 };
             uint64_t armedTransitions{ 0 };
@@ -539,6 +542,7 @@ namespace SoftKvm
             uint64_t arrivalUs,
             uint64_t nowMs,
             uint64_t lockWaitUs,
+            bool hasMouseMove,
             bool armedFlipped,
             bool curArmed)
         {
@@ -554,6 +558,16 @@ namespace SoftKvm
             telemetry.lastBatchArrivalUs = arrivalUs;
             telemetry.hasLastBatchArrival = true;
             telemetry.window.RecordBatchArrival(hasGap, gapMs);
+            if (hasMouseMove)
+            {
+                bool const hasMoveGap = telemetry.hasLastMoveBatchArrival && arrivalUs >= telemetry.lastMoveBatchArrivalUs;
+                double const moveGapMs = hasMoveGap
+                    ? static_cast<double>(arrivalUs - telemetry.lastMoveBatchArrivalUs) / 1000.0
+                    : 0.0;
+                telemetry.lastMoveBatchArrivalUs = arrivalUs;
+                telemetry.hasLastMoveBatchArrival = true;
+                telemetry.window.RecordMoveBatchArrival(hasMoveGap, moveGapMs);
+            }
             telemetry.window.RecordStateLockWaitUs(static_cast<double>(lockWaitUs));
             if (armedFlipped)
             {
@@ -714,6 +728,10 @@ namespace SoftKvm
                             + " exitSweep=" + std::to_string(telemetry.sessionKeySweepCount);
                         telemetry.active = false;
                         telemetry.sessionId = 0;
+                        telemetry.lastBatchArrivalUs = 0;
+                        telemetry.hasLastBatchArrival = false;
+                        telemetry.lastMoveBatchArrivalUs = 0;
+                        telemetry.hasLastMoveBatchArrival = false;
                         telemetry.window.ResetWindow();
                     }
                 }
@@ -2429,6 +2447,7 @@ namespace SoftKvm
         std::vector<uint8_t> const& payload)
     {
         if (!m_impl) return;
+        uint64_t const recvNowUs = MonotonicNowUs();
         uint64_t nowMs = MonotonicNowMs();
 
         Impl::OutboundNetworkBatch out{};
@@ -2487,14 +2506,26 @@ namespace SoftKvm
                 uint32_t activeSid = m_impl->sm.ActiveSessionId();
                 bool armedRemote = m_impl->sm.CrossingArmedOnRemote();
 
-                uint64_t const batchNowUs = MonotonicNowUs();
+                bool hasMouseMove = false;
+                for (auto const& rec : batch.events)
+                {
+                    if (rec.eventKind == InputEventKind::MouseMoveRelative)
+                    {
+                        hasMouseMove = true;
+                        break;
+                    }
+                }
+
                 m_impl->RecordRemoteBatchTelemetry(
                     activeSid,
-                    batchNowUs,
+                    recvNowUs,
                     nowMs,
                     lockWaitUs,
+                    hasMouseMove,
                     wasControlled && (armedRemote != prevArmed),
                     armedRemote);
+
+                uint64_t const batchNowUs = MonotonicNowUs();
 
                 // CRITICAL: 仅在 stateMutex 内收集待入队事件，待 stateMutex 释放后再统一入队并单次 notify_one()，
                 // 彻底消除 ctrlReadThread 持 stateMutex 期间唤醒高优 injectThread 造成的优先级反转锁护航。
