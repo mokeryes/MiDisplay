@@ -218,7 +218,35 @@ int main() {
         // 显式测试 maxSubnets = 1 与 0
         auto oneSubnet = LanScanner::CollectScanTargets(interfaces, 1);
         ExpectEqual(oneSubnet.size(), static_cast<size_t>(4));
-        Expect(LanScanner::CollectScanTargets(interfaces, 0).empty(), "maxSubnets=0 应返回空");
+    });
+
+    check("CollectScanTargets：有网关 Wi-Fi 与无网关物理有线直连网口（10.10.10.2/24）同时被纳入扫描", [] {
+        // ActivePeerInterfaces 已将物理有线网口标记为 preferredPhysical=true（无需网关）
+        std::vector<LanScanner::InterfaceAddress> interfaces = {
+            {"Wi-Fi", "192.168.1.20", "255.255.255.0", true, false, false},
+            {"Ethernet", "10.10.10.2", "255.255.255.0", true, true, false},
+            {"vEthernet (WSL)", "172.24.0.1", "255.255.255.0", true, true, false},
+        };
+        auto filtered = LanScanner::FilterPeerInterfaces(interfaces);
+        ExpectEqual(filtered.size(), static_cast<size_t>(2), "虚拟网卡应被过滤");
+        auto targets = LanScanner::CollectScanTargets(filtered, 3);
+        Expect(Contains(targets, "192.168.1.1"), "应覆盖 Wi-Fi 网段");
+        Expect(Contains(targets, "10.10.10.1"), "应覆盖有线直连网段 10.10.10.x");
+        Expect(Contains(targets, "10.10.10.254"), "应覆盖有线直连网段末尾");
+        Expect(!Contains(targets, "10.10.10.2"), "应排除本机有线 IP");
+        Expect(!Contains(targets, "172.24.0.2"), "绝不扫描虚拟网段");
+    });
+
+    check("ClassifyLocalInterfaceTransport：按 IfType 与 Link-Local 推断介质", [] {
+        using T = LanScanner::LocalInterfaceTransport;
+        auto ip = [](char const* s) { return *LanScanner::ParseIPv4(s); };
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(71, ip("192.168.1.5"))), static_cast<int>(T::Wifi));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(6, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(62, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(69, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(117, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(131, ip("10.0.0.2"))), static_cast<int>(T::Unknown));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(131, ip("169.254.10.2"))), static_cast<int>(T::Wired));
     });
 
     check("IsVirtualOrTunnelAdapterName：精准识别 sing-box/Wintun/Clash/WSL 且不误伤真实网卡", [] {

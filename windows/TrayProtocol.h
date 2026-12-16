@@ -123,6 +123,14 @@ namespace TrayProtocol
         Connected = 3,
     };
 
+    // 连接介质（与 PeerLink::TransportKind 对齐，POD 传输）
+    enum class PeerTransportKind : uint8_t
+    {
+        Unknown = 0,
+        Wired = 1,
+        Wifi = 2,
+    };
+
     enum class PeerLayoutEdge : int
     {
         Right = 0,
@@ -319,6 +327,11 @@ namespace TrayProtocol
         char peerHostId[48]{};
         char peerOs[16]{};
         char peerActiveIp[24]{};
+        // 本机出站 socket 所在网卡 / 对端上报的连接介质（用于「本机有线/对端无线」等异构展示）
+        PeerTransportKind peerLocalTransport{ PeerTransportKind::Unknown };
+        PeerTransportKind peerRemoteTransport{ PeerTransportKind::Unknown };
+        bool peerRemoteIsLinkLocal{ false };
+        char peerLocalIp[24]{};
         wchar_t peerErrorMessage[96]{};
         int peerDiscoveredCount{ 0 };
         PeerDiscoveredHostItem peerDiscovered[MaxPeerDiscoveredHosts]{};
