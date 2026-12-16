@@ -33,7 +33,6 @@ final class ClipboardSyncController: ObservableObject {
     @Published private(set) var activeTransfer: TransferProgressSnapshot?
     @Published private(set) var isMenuBarTransferIndicatorActive: Bool = false
     @Published private(set) var menuBarTransferProgress: Double?
-    @Published private(set) var isCapsuleCollapsedToMenuBar: Bool = false
 
     let engine: ClipboardSyncEngine
     private unowned let peerLink: PeerLinkController
@@ -150,15 +149,6 @@ final class ClipboardSyncController: ObservableObject {
         syncCapsuleStateToUI()
     }
 
-    func expandTransferCapsuleFromMenuBar() {
-        guard let snap = activeTransfer, snap.phase.isActive else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        visibilitySM.onUserExpand(transferId: snap.transferId, at: now)
-        capsuleController.show(snapshot: snap)
-        syncCapsuleStateToUI()
-        ensureCapsuleTickTimer()
-    }
-
     func revealCompletedFilesInFinder() {
         guard let snap = activeTransfer else { return }
         if !snap.finalizedURLs.isEmpty {
@@ -221,12 +211,6 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func wireCapsuleCallbacks() {
-        capsuleController.onCollapse = { [weak self] in
-            guard let self else { return }
-            self.visibilitySM.onUserCollapse()
-            self.capsuleController.hide()
-            self.syncCapsuleStateToUI()
-        }
         capsuleController.onCancel = { [weak self] in
             self?.cancelActiveTransfer()
         }
@@ -547,13 +531,12 @@ final class ClipboardSyncController: ObservableObject {
                 ensureCapsuleTickTimer()
             }
             if visibilitySM.presentation.isCapsuleVisible {
-                capsuleController.update(snapshot: snapshot)
+                capsuleController.show(snapshot: snapshot)
             }
 
         case .completed:
             let elapsed = now - snapshot.startedAtUptime
-            let isFast = elapsed <= TransferCapsuleVisibilityStateMachine.showDelaySeconds
-            var didReplayChatPaste = false
+            let isFast = elapsed <= TransferCapsuleVisibilityStateMachine.fastTransferThresholdSeconds
 
             if snapshot.direction == .receiving,
                let ctx = pendingPullContext,
@@ -561,23 +544,18 @@ final class ClipboardSyncController: ObservableObject {
                 pendingPullContext = nil
                 if ctx.targetKind == .otherApp && isFast && !snapshot.finalizedURLs.isEmpty {
                     performSmallFileDirectAppPasteReplay(urls: snapshot.finalizedURLs)
-                    didReplayChatPaste = true
                 }
             }
 
-            visibilitySM.onTransferCompleted(
+            let holdDuration = visibilitySM.onTransferCompleted(
                 transferId: snapshot.transferId,
                 at: now,
-                suppressFastToast: isFast || didReplayChatPaste
+                isFastTransfer: isFast
             )
-            if visibilitySM.presentation.isCapsuleVisible {
-                capsuleController.show(snapshot: snapshot)
-                ensureCapsuleTickTimer()
-            } else {
-                capsuleController.hide()
-            }
+            capsuleController.show(snapshot: snapshot)
+            ensureCapsuleTickTimer()
 
-            // 面板常驻完成卡 3 秒后自动淡出清理（无论极速胶囊是否被抑制）
+            // 面板常驻完成卡停留时长与胶囊保持一致（极速小文件 1.0s / 普通文件 3.0s）
             panelCompletionClearWorkItem?.cancel()
             let completedId = snapshot.transferId
             let clearWork = DispatchWorkItem { [weak self] in
@@ -591,7 +569,7 @@ final class ClipboardSyncController: ObservableObject {
             }
             panelCompletionClearWorkItem = clearWork
             DispatchQueue.main.asyncAfter(
-                deadline: .now() + TransferCapsuleVisibilityStateMachine.completionFadeSeconds,
+                deadline: .now() + holdDuration,
                 execute: clearWork
             )
 
@@ -684,8 +662,6 @@ final class ClipboardSyncController: ObservableObject {
                 if let snap = activeTransfer {
                     capsuleController.show(snapshot: snap)
                 }
-            case .collapsedToMenuBar:
-                capsuleController.hide()
             case .hidden:
                 capsuleController.hide()
                 if activeTransfer?.phase.isTerminal == true {
@@ -695,8 +671,6 @@ final class ClipboardSyncController: ObservableObject {
                 if let snap = activeTransfer {
                     capsuleController.show(snapshot: snap)
                 }
-            case .pendingThreshold:
-                break
             }
         }
 
@@ -712,15 +686,6 @@ final class ClipboardSyncController: ObservableObject {
         let active = visibilitySM.presentation.isMenuBarIndicatorActive && (activeTransfer?.phase.isActive == true)
         if isMenuBarTransferIndicatorActive != active {
             isMenuBarTransferIndicatorActive = active
-        }
-        let collapsed: Bool
-        if case .collapsedToMenuBar = visibilitySM.presentation {
-            collapsed = true
-        } else {
-            collapsed = false
-        }
-        if isCapsuleCollapsedToMenuBar != collapsed {
-            isCapsuleCollapsedToMenuBar = collapsed
         }
         let progress = active ? activeTransfer?.fraction : nil
         if menuBarTransferProgress != progress {

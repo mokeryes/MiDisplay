@@ -241,22 +241,30 @@ final class FileStreamEngine {
         stateLock.lock()
         let tx = activeSend
         let rx = activeReceive
-        tx?.isCancelled = true
+        var cancelSendPayload: FileTransferControlPayload?
+        var cancelSendSnapshot: TransferProgressSnapshot?
+        if let tx, !tx.isFinished, !tx.isCancelled {
+            tx.isCancelled = true
+            tx.isFinished = true
+            cancelSendPayload = FileTransferControlPayload(
+                transferId: tx.transferId,
+                action: "cancel",
+                reason: reason,
+                bytesDone: tx.bytesDone,
+                totalBytes: tx.totalBytes
+            )
+            cancelSendSnapshot = makeSendSnapshot(tx, phase: .cancelled, speed: 0, eta: nil)
+            if activeSend === tx { activeSend = nil }
+        }
         stateLock.unlock()
 
-        if let tx, !tx.isFinished {
+        if let cancelSendPayload, let cancelSendSnapshot {
             _ = transport.sendControlJSON(
                 msgType: .fileTransferControl,
                 streamId: 0,
-                value: FileTransferControlPayload(
-                    transferId: tx.transferId,
-                    action: "cancel",
-                    reason: reason,
-                    bytesDone: tx.bytesDone,
-                    totalBytes: tx.totalBytes
-                )
+                value: cancelSendPayload
             )
-            emitSnapshot(makeSendSnapshot(tx, phase: .cancelled, speed: 0, eta: nil))
+            emitSnapshot(cancelSendSnapshot)
         }
 
         if let rx, !rx.isTerminated {
@@ -270,15 +278,17 @@ final class FileStreamEngine {
         stateLock.lock()
         let tx = activeSend
         let rx = activeReceive
-        tx?.isCancelled = true
+        var failedSendSnapshot: TransferProgressSnapshot?
+        if let tx, !tx.isFinished, !tx.isCancelled {
+            tx.isCancelled = true
+            tx.isFinished = true
+            failedSendSnapshot = makeSendSnapshot(tx, phase: .failed("连接已断开"), speed: 0, eta: nil)
+            if activeSend === tx { activeSend = nil }
+        }
         stateLock.unlock()
 
-        if let tx, !tx.isFinished {
-            stateLock.lock()
-            tx.isFinished = true
-            if activeSend === tx { activeSend = nil }
-            stateLock.unlock()
-            emitSnapshot(makeSendSnapshot(tx, phase: .failed("连接已断开"), speed: 0, eta: nil))
+        if let failedSendSnapshot {
+            emitSnapshot(failedSendSnapshot)
         }
 
         if let rx, !rx.isTerminated {
@@ -568,18 +578,17 @@ final class FileStreamEngine {
         }
 
         stateLock.lock()
-        let wasCancelled = tx.isCancelled
-        if !wasCancelled {
-            tx.isFinished = true
+        let wasCancelledOrFinished = tx.isCancelled || tx.isFinished
+        if !wasCancelledOrFinished {
             tx.manifestFinal = true
-            tx.totalFiles = streamedFiles
-            tx.totalBytes = streamedBytes
-            tx.bytesDone = streamedBytes
+            tx.bytesDone = max(tx.bytesDone, streamedBytes)
+            tx.totalBytes = max(tx.totalBytes, streamedBytes)
             tx.completedFiles = streamedFiles
+            tx.totalFiles = max(tx.totalFiles, streamedFiles)
         }
         stateLock.unlock()
 
-        if wasCancelled {
+        if wasCancelledOrFinished {
             return
         }
 
@@ -597,11 +606,38 @@ final class FileStreamEngine {
             return
         }
 
+        // 等待接收端落盘校验后回传 complete_ack 再切 .completed，保持进度胶囊常驻显示
         stateLock.lock()
-        let finalSnap = makeSendSnapshot(tx, phase: .completed, speed: tx.estimator.ewmaBytesPerSec, eta: 0)
-        if activeSend === tx { activeSend = nil }
+        tx.manifestFinal = true
+        tx.bytesDone = max(tx.bytesDone, streamedBytes)
+        tx.totalBytes = max(tx.totalBytes, streamedBytes)
+        tx.completedFiles = streamedFiles
+        tx.totalFiles = max(tx.totalFiles, streamedFiles)
+        let activeSnap: TransferProgressSnapshot?
+        if !tx.isFinished && !tx.isCancelled && activeSend === tx {
+            activeSnap = makeSendSnapshot(tx, phase: .active, speed: tx.estimator.ewmaBytesPerSec, eta: nil)
+        } else {
+            activeSnap = nil
+        }
         stateLock.unlock()
-        emitSnapshot(finalSnap)
+
+        if let activeSnap {
+            emitSnapshot(activeSnap)
+            // 15 秒兜底收尾：防止旧端不回 complete_ack 导致发送端悬挂
+            streamQueue.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                guard self.activeSend === tx, !tx.isFinished, !tx.isCancelled else {
+                    self.stateLock.unlock()
+                    return
+                }
+                tx.isFinished = true
+                let fallbackSnap = self.makeSendSnapshot(tx, phase: .completed, speed: tx.estimator.ewmaBytesPerSec, eta: 0)
+                self.activeSend = nil
+                self.stateLock.unlock()
+                self.emitSnapshot(fallbackSnap)
+            }
+        }
     }
 
     private func finishSendWithFailure(_ tx: ActiveSendState, message: String) {
@@ -639,19 +675,20 @@ final class FileStreamEngine {
             stateLock.lock()
             let matchingSend = (activeSend?.transferId == ctrl.transferId) ? activeSend : nil
             let matchingRecv = (activeReceive?.transferId == ctrl.transferId) ? activeReceive : nil
-            matchingSend?.isCancelled = true
-            stateLock.unlock()
-
-            if let tx = matchingSend, !tx.isFinished {
-                stateLock.lock()
+            var sendCancelSnap: TransferProgressSnapshot?
+            if let tx = matchingSend, !tx.isFinished, !tx.isCancelled {
+                tx.isCancelled = true
                 tx.isFinished = true
                 let phase: TransferPhase = (ctrl.reason == "insufficient_space")
                     ? .failed("对端磁盘空间不足")
                     : (ctrl.reason == "user_cancelled" ? .cancelled : .failed(Self.localizedErrorReason(ctrl.reason)))
-                let snap = makeSendSnapshot(tx, phase: phase, speed: 0, eta: nil)
+                sendCancelSnap = makeSendSnapshot(tx, phase: phase, speed: 0, eta: nil)
                 if activeSend === tx { activeSend = nil }
-                stateLock.unlock()
-                emitSnapshot(snap)
+            }
+            stateLock.unlock()
+
+            if let sendCancelSnap {
+                emitSnapshot(sendCancelSnap)
             }
             if matchingRecv != nil {
                 receiveQueue.async { [weak self] in
@@ -684,7 +721,7 @@ final class FileStreamEngine {
 
         case "complete_ack":
             stateLock.lock()
-            guard let tx = activeSend, tx.transferId == ctrl.transferId else {
+            guard let tx = activeSend, tx.transferId == ctrl.transferId, !tx.isFinished, !tx.isCancelled else {
                 stateLock.unlock()
                 return
             }

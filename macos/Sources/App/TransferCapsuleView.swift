@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Layer 1 · 右上角不抢焦点 Liquid Glass 悬浮传输进度胶囊（>250ms 出现，4.5s 自动折叠入菜单栏）
+// MARK: - Layer 1 · 右上角不抢焦点 Liquid Glass 悬浮传输进度胶囊（传输期间全程常驻直至完成、小文件完成后显示 1s、无手动收起交互）
 
 private final class TransferCapsulePanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -16,7 +16,6 @@ final class TransferCapsuleModel: ObservableObject {
 
 struct TransferCapsuleView: View {
     @ObservedObject var model: TransferCapsuleModel
-    let onCollapse: () -> Void
     let onCancel: () -> Void
     let onRevealInFinder: () -> Void
     let onDismiss: () -> Void
@@ -110,27 +109,15 @@ struct TransferCapsuleView: View {
                     }
                 }
 
-                HStack(spacing: 4) {
-                    Button(action: onCollapse) {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(p.titanium)
-                            .frame(width: 20, height: 20)
-                            .background(p.tile.opacity(0.8), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("收起至菜单栏")
-
-                    Button(action: onCancel) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(p.titanium)
-                            .frame(width: 20, height: 20)
-                            .background(p.tile.opacity(0.8), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("取消传输")
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(p.titanium)
+                        .frame(width: 20, height: 20)
+                        .background(p.tile.opacity(0.8), in: Circle())
                 }
+                .buttonStyle(.plain)
+                .help("取消传输")
             }
 
             // 单色极简进度轨道 + 翡翠绿进度填充
@@ -231,20 +218,23 @@ final class TransferCapsuleController {
     private var panel: TransferCapsulePanel?
     private var hostingView: NSHostingView<TransferCapsuleView>?
     private var flashResetWorkItem: DispatchWorkItem?
+    private var hideGeneration: UInt64 = 0
 
-    var onCollapse: (() -> Void)?
     var onCancel: (() -> Void)?
     var onRevealInFinder: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     func show(snapshot: TransferProgressSnapshot) {
+        hideGeneration &+= 1
         model.snapshot = snapshot
         let panel = ensurePanel()
         layoutAndPosition(panel)
-        if !panel.isVisible {
-            panel.alphaValue = 1
-            panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            panel.animator().alphaValue = 1
         }
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
     }
 
     func update(snapshot: TransferProgressSnapshot) {
@@ -265,18 +255,22 @@ final class TransferCapsuleController {
     }
 
     func hide() {
+        hideGeneration &+= 1
+        let gen = hideGeneration
         flashResetWorkItem?.cancel()
         model.flashPulse = false
         guard let panel, panel.isVisible else { return }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.orderOut(nil)
+            panel.alphaValue = 1
             return
         }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.2
             panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
+        }, completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
+                guard let self, self.hideGeneration == gen else { return }
                 panel?.orderOut(nil)
                 panel?.alphaValue = 1
             }
@@ -305,7 +299,6 @@ final class TransferCapsuleController {
 
         let root = TransferCapsuleView(
             model: model,
-            onCollapse: { [weak self] in self?.onCollapse?() },
             onCancel: { [weak self] in self?.onCancel?() },
             onRevealInFinder: { [weak self] in self?.onRevealInFinder?() },
             onDismiss: { [weak self] in self?.onDismiss?() }

@@ -639,12 +639,6 @@ struct PanelContent: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(p.titanium)
                         Spacer()
-                        if state.clipboardSync.isCapsuleCollapsedToMenuBar {
-                            Button("悬浮显示") {
-                                state.clipboardSync.expandTransferCapsuleFromMenuBar()
-                            }
-                            .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
-                        }
                         Button("取消") {
                             state.clipboardSync.cancelActiveTransfer()
                         }
