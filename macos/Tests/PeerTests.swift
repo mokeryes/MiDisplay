@@ -463,8 +463,8 @@ func runPeerTests() {
 
         // Mac 内置屏自动闭合中间 336mm 的 Windows 夹心缝隙，严丝合缝贴在 Mac 外接屏左侧（osX = -1512）！
         try peerExpectEqual(pBuiltin.osX, -1512, "sandwich gap must close cleanly to left edge")
-        // 比例对齐 Y: (140 - 0) / 336 * 1440 = 600
-        try peerExpectEqual(pBuiltin.osY, 600, "proportional Y alignment preserved")
+        // 跨 PPI 重叠中点对齐 Y: ov=[140, 336] -> yRefMm=238 -> yRefOs=1020 -> rawY=round(1020 - 491)=529
+        try peerExpectEqual(pBuiltin.osY, 529, "cross-PPI midpoint Y alignment preserved")
 
         // OS 布局变更 BFS：两块相邻 Mac 屏转为物理毫米并推开重叠的 Windows 屏
         let macTopo = PeerHostTopology(
@@ -495,7 +495,8 @@ func runPeerTests() {
         try peerExpectEqual(bfsPlacements.count, 2)
         let bfsBuiltin = bfsPlacements.first(where: { $0.displayKey == "mac-builtin" })!
         try peerExpectClose(bfsBuiltin.xMm, -302.0)
-        try peerExpectClose(bfsBuiltin.yMm, (458.0 / 1440.0) * 336.0, tolerance: 0.2)
+        // 跨 PPI 重叠中点反推: ovOs=[458, 1440] -> yRefOs=949 -> yRefMm=(949/1440)*336=221.433 -> yMm=221.433-98=123.4
+        try peerExpectClose(bfsBuiltin.yMm, 123.4, tolerance: 0.2)
     }
 
     // 7. Cross-Host DDC Monitor Matching & Bidirectional Relay Routing
@@ -964,7 +965,8 @@ func runPeerTests() {
         try peerExpectClose(rExt.xMm, 936.1, tolerance: 0.1, "Mac 横屏坐标应零漂移")
         try peerExpectClose(rExt.yMm, -5.0, tolerance: 0.1, "Mac 横屏坐标应零漂移")
         try peerExpectClose(rBuiltin.xMm, 1535.4, tolerance: 0.1, "Mac 内置屏应精准复位")
-        try peerExpectClose(rBuiltin.yMm, 139.6, tolerance: 0.1, "Mac 内置屏应精准复位")
+        // 跨 PPI 重叠中点反推（boundsY=-723, ovOs=[0,717], yRefOs=358.5）：mac-ext 相对 mac-builtin 为 -180.7mm -> 175.7mm
+        try peerExpectClose(rBuiltin.yMm, 175.7, tolerance: 0.1, "Mac 内置屏应按跨 PPI 重叠中点精准复位")
     }
 
     // 13. Clamshell Close -> Reopen via reconcileUnifiedLayout (Zero Drift)
@@ -1033,8 +1035,8 @@ func runPeerTests() {
         let rWin = reconciled.displays.first(where: { $0.displayKey == "win-portrait" })!
         let rExt = reconciled.displays.first(where: { $0.displayKey == "mac-ext" })!
         let rBuiltin = reconciled.displays.first(where: { $0.displayKey == "mac-builtin" })!
-        try peerExpectClose(rBuiltin.xMm, 1535.4, tolerance: 0.1, "Mac 内置屏应精准回到 (1535.4, 139.6)")
-        try peerExpectClose(rBuiltin.yMm, 139.6, tolerance: 0.1, "Mac 内置屏应精准回到 (1535.4, 139.6)")
+        try peerExpectClose(rBuiltin.xMm, 1535.4, tolerance: 0.1, "Mac 内置屏应精准回到 X=1535.4")
+        try peerExpectClose(rBuiltin.yMm, 175.7, tolerance: 0.1, "Mac 内置屏应按跨 PPI 重叠中点精准回到 Y=175.7")
         try peerExpectClose(rExt.xMm, 936.1, tolerance: 0.1, "Mac 横屏应留在 (936.1, -5.0)")
         try peerExpectClose(rExt.yMm, -5.0, tolerance: 0.1, "Mac 横屏应留在 (936.1, -5.0)")
         try peerExpectClose(rWin.xMm, 600.1, tolerance: 0.1, "Win 竖屏应留在 (600.1, -102.3)")
@@ -1114,7 +1116,7 @@ func runPeerTests() {
         try peerExpectClose(pWinSub.xMm, 500.0, tolerance: 0.1, "存活对端副屏保持原坐标")
         try peerExpectClose(pWinSub.yMm, 50.0, tolerance: 0.1, "存活对端副屏保持原坐标")
         try peerExpectClose(pWinPrimary.xMm, -97.0, tolerance: 0.1, "回归对端主屏应按 OS 偏移精准复位到左侧")
-        try peerExpectClose(pWinPrimary.yMm, -34.0, tolerance: 0.1, "回归对端主屏应按 OS 偏移精准复位到左侧")
+        try peerExpectClose(pWinPrimary.yMm, -34.1, tolerance: 0.15, "回归对端主屏应按跨 PPI 重叠中点精准复位到左侧")
 
         // updateLocalClusterFromOsChange 的对端分支也应保持一致的参考屏平移对齐
         let updatedFromOs = PeerLayoutEngine.updateLocalClusterFromOsChange(
@@ -1125,7 +1127,7 @@ func runPeerTests() {
         )
         let osWinPrimary = updatedFromOs.displays.first(where: { $0.displayKey == "win-primary" })!
         try peerExpectClose(osWinPrimary.xMm, -97.0, tolerance: 0.1)
-        try peerExpectClose(osWinPrimary.yMm, -34.0, tolerance: 0.1)
+        try peerExpectClose(osWinPrimary.yMm, -34.1, tolerance: 0.15)
     }
 
     // 15. Complete Display Key Replacement Fallback
@@ -1176,7 +1178,8 @@ func runPeerTests() {
         try peerExpectClose(osNewPrimary.xMm, 820.5, tolerance: 0.1)
         try peerExpectClose(osNewPrimary.yMm, -120.0, tolerance: 0.1)
         try peerExpectClose(osNewSide.xMm, 1420.5, tolerance: 0.1)
-        try peerExpectClose(osNewSide.yMm, -120.0, tolerance: 0.1)
+        // 跨 PPI 重叠中点反推: (540/1440)*340 - (540/1080)*280 = -12.5mm -> -120.0 - 12.5 = -132.5
+        try peerExpectClose(osNewSide.yMm, -132.5, tolerance: 0.1)
 
         let fromReconcile = PeerLayoutEngine.reconcileUnifiedLayout(
             existingLayout: existingLayout,
@@ -1191,7 +1194,7 @@ func runPeerTests() {
         try peerExpectClose(recNewPrimary.xMm, 820.5, tolerance: 0.1)
         try peerExpectClose(recNewPrimary.yMm, -120.0, tolerance: 0.1)
         try peerExpectClose(recNewSide.xMm, 1420.5, tolerance: 0.1)
-        try peerExpectClose(recNewSide.yMm, -120.0, tolerance: 0.1)
+        try peerExpectClose(recNewSide.yMm, -132.5, tolerance: 0.1)
     }
 
     // 16. AdvertisedEndpoints Wire Contract + Backward Compatibility
@@ -1880,7 +1883,8 @@ func runPeerTests() {
         try peerExpect(resolution.seams.contains { $0.kind == .intraHost && $0.axis == .vertical }, "vertical intraHost seam")
         try peerExpect(resolution.seams.contains { $0.kind == .intraHost && $0.axis == .horizontal }, "horizontal intraHost seam")
 
-        // 沿竖缝向下拖动副屏 +42mm：主屏保持 yMm=0，副屏移至 yMm=+42mm
+        // 沿竖缝向下拖动副屏 +42mm：主屏保持 yMm=0，副屏相对初值（跨 PPI 重叠中点 -22.0mm）净移 +42.0mm 至 +20.0mm
+        let sideBefore = layout.displays.first { $0.displayKey == "right-ext" }!
         let verticalSeam = resolution.seams.first { $0.axis == .vertical }!
         let shifted = PeerLayoutEngine.applySeamTangentDelta(
             layout: layout,
@@ -1891,7 +1895,8 @@ func runPeerTests() {
         let primaryAfter = shifted.displays.first { $0.displayKey == "primary" }!
         let sideAfter = shifted.displays.first { $0.displayKey == "right-ext" }!
         try peerExpectClose(primaryAfter.yMm, 0.0, tolerance: 0.05)
-        try peerExpectClose(sideAfter.yMm, 42.0, tolerance: 0.05)
+        try peerExpectClose(sideAfter.yMm - sideBefore.yMm, 42.0, tolerance: 0.05)
+        try peerExpectClose(sideAfter.yMm, 20.0, tolerance: 0.05)
 
         // 投影到 macOS OS 原点：主屏 (0,0)，副屏 Y 应偏移约 (42/336)*1440 = +180pt
         let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
@@ -1966,6 +1971,141 @@ func runPeerTests() {
         try peerExpectEqual(afterProj, beforeProj, "cross-host drag must keep local OS origins identical")
         let winAfter = afterCrossShift.displays.first { $0.displayKey == "win-main" }!
         try peerExpectClose(winAfter.yMm, -45.0, tolerance: 0.05)
+    }
+
+    // 26. Cross-PPI OS Origin Projection Midpoint Alignment & Reverse Round-Trip (Bug 1B Core Fix)
+    test("跨 PPI 原点投影中点对齐与逆向反推（实机 MacBook 14\" + 27\" 外接屏 osY == -516）") {
+        let id1 = UnifiedDisplayPlacement(
+            hostId: "mac-real", hostOs: "macos", hostName: "MacBook Pro", displayKey: "id=1",
+            name: "Built-in", isBuiltin: true, isPrimary: true,
+            widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982,
+            xMm: 0.0, yMm: -54.9
+        )
+        let id3 = UnifiedDisplayPlacement(
+            hostId: "mac-real", hostOs: "macos", hostName: "MacBook Pro", displayKey: "id=3",
+            name: "27\" External", isBuiltin: false, isPrimary: false,
+            widthMm: 599.3, heightMm: 340.2, logicalW: 2560, logicalH: 1440,
+            xMm: -599.3, yMm: -195.1
+        )
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 10000,
+            updatedByHostId: "mac-real",
+            displays: [id1, id3]
+        )
+
+        let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: layout,
+            hostId: "mac-real",
+            localDisplaySizes: [
+                "id=1": CGSize(width: 1512, height: 982),
+                "id=3": CGSize(width: 2560, height: 1440),
+            ],
+            primaryDisplayKey: "id=1"
+        )
+        let proj1 = projected.first { $0.displayKey == "id=1" }!
+        let proj3 = projected.first { $0.displayKey == "id=3" }!
+        try peerExpectEqual(proj1.osX, 0)
+        try peerExpectEqual(proj1.osY, 0)
+        try peerExpectEqual(proj3.osX, -2560)
+        try peerExpectEqual(proj3.osY, -516, "cross-PPI overlap midpoint projection must yield exact osY == -516")
+
+        // 验证重叠中心点 yMm = +42.9 在两侧的 OS Y 误差 <= 1pt
+        let yRefMm = 42.9
+        let osYOn1 = Double(proj1.osY) + ((yRefMm - id1.yMm) / id1.heightMm) * Double(proj1.osH)
+        let osYOn3 = Double(proj3.osY) + ((yRefMm - id3.yMm) / id3.heightMm) * Double(proj3.osH)
+        try peerExpect(abs(osYOn1 - osYOn3) <= 1.0, "overlap midpoint OS Y must match within 1pt, got \(osYOn1) vs \(osYOn3)")
+
+        // 逆向反推 convertHostTopologyToMmPlacements 误差 < 2mm
+        let topo = PeerHostTopology(
+            hostId: "mac-real", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "id=1", name: "Built-in", pnpId: "APPA04E", serialNumber: 1,
+                    boundsX: Double(proj1.osX), boundsY: Double(proj1.osY), boundsW: 1512, boundsH: 982,
+                    pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 301.2, orientedHeightMm: 195.6,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "id=3", name: "27\" External", pnpId: "XMI27B3", serialNumber: 2,
+                    boundsX: Double(proj3.osX), boundsY: Double(proj3.osY), boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 340.2,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29
+                ),
+            ]
+        )
+        let reversed = PeerLayoutEngine.convertHostTopologyToMmPlacements(
+            topology: topo,
+            anchorOriginMm: CGPoint(x: 0.0, y: -54.9)
+        )
+        let rev3 = reversed.first { $0.displayKey == "id=3" }!
+        try peerExpect(abs(rev3.yMm - id3.yMm) < 2.0, "reverse mm projection error must be < 2mm, got \(rev3.yMm) vs \(id3.yMm)")
+    }
+
+    // 27. Cross-Host Blue Seam Rigid-Body Shift vs Intra-Host Single-Display Shift
+    test("跨机蓝缝拖动同机多屏整机刚体保距平移 vs 同机蓝缝仅移单块副屏") {
+        let winPrimary = UnifiedDisplayPlacement(
+            hostId: "win-1", hostOs: "windows", hostName: "WinPC", displayKey: "win-vert",
+            name: "Win 27\" Portrait", isPrimary: true, rotationDegrees: 90,
+            widthMm: 336.0, heightMm: 597.0, logicalW: 2160, logicalH: 3840,
+            xMm: 0.0, yMm: -256.4
+        )
+        let macExt = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+            name: "Mac 27\"", isPrimary: false,
+            widthMm: 599.3, heightMm: 340.2, logicalW: 2560, logicalH: 1440,
+            xMm: -599.3, yMm: -195.1
+        )
+        let macBuiltin = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+            name: "Mac Builtin", isBuiltin: true, isPrimary: true,
+            widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982,
+            xMm: -900.5, yMm: -54.9
+        )
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 11000,
+            updatedByHostId: "win-1",
+            displays: [winPrimary, macExt, macBuiltin]
+        )
+
+        let origRelX = macBuiltin.xMm - macExt.xMm
+        let origRelY = macBuiltin.yMm - macExt.yMm
+
+        // 1) CrossHost 蓝缝拖动（win-1 固定、mac-1 移动 +55mm）：mac-1 名下全部 2 块屏刚体同步平移，相对间距 0 变化
+        let res = PeerLayoutEngine.resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
+        let crossSeam = res.seams.first { $0.kind == .crossHost }!
+        let afterCross = PeerLayoutEngine.applySeamTangentDelta(
+            layout: layout,
+            seamId: crossSeam.seamId,
+            deltaMm: 55.0,
+            anchorHostId: "win-1"
+        )
+        let winAfterCross = afterCross.displays.first { $0.displayKey == "win-vert" }!
+        let macExtAfterCross = afterCross.displays.first { $0.displayKey == "mac-ext" }!
+        let macBuiltinAfterCross = afterCross.displays.first { $0.displayKey == "mac-builtin" }!
+        try peerExpectClose(winAfterCross.yMm, winPrimary.yMm, tolerance: 0.01, "anchor host display must remain fixed")
+        try peerExpectClose(macExtAfterCross.yMm, macExt.yMm + 55.0, tolerance: 0.05, "moving seam display shifts by +55mm")
+        try peerExpectClose(macBuiltinAfterCross.yMm, macBuiltin.yMm + 55.0, tolerance: 0.05, "sibling display on moving host must translate rigidly by +55mm")
+        try peerExpectClose(macBuiltinAfterCross.xMm - macExtAfterCross.xMm, origRelX, tolerance: 0.01, "intra-host X spacing must remain 0 drift")
+        try peerExpectClose(macBuiltinAfterCross.yMm - macExtAfterCross.yMm, origRelY, tolerance: 0.01, "intra-host Y spacing must remain 0 drift")
+
+        // 2) IntraHost 蓝缝拖动（mac-builtin 为主屏固定、mac-ext 副屏移动 +25mm）：仅 mac-ext 移动，mac-builtin 与 win-vert 保持不动
+        let intraSeam = res.seams.first { $0.kind == .intraHost }!
+        let afterIntra = PeerLayoutEngine.applySeamTangentDelta(
+            layout: layout,
+            seamId: intraSeam.seamId,
+            deltaMm: 25.0,
+            anchorHostId: "mac-1"
+        )
+        let macBuiltinAfterIntra = afterIntra.displays.first { $0.displayKey == "mac-builtin" }!
+        let macExtAfterIntra = afterIntra.displays.first { $0.displayKey == "mac-ext" }!
+        let winAfterIntra = afterIntra.displays.first { $0.displayKey == "win-vert" }!
+        try peerExpectClose(macBuiltinAfterIntra.yMm, macBuiltin.yMm, tolerance: 0.01, "intraHost primary stays fixed")
+        try peerExpectClose(macExtAfterIntra.yMm, macExt.yMm + 25.0, tolerance: 0.05, "intraHost secondary shifts by +25mm")
+        try peerExpectClose(winAfterIntra.yMm, winPrimary.yMm, tolerance: 0.01, "peer display unaffected by intraHost shift")
     }
 
     if failed > 0 {

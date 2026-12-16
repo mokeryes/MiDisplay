@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// MARK: - 方案 #1 macOS 实屏红/蓝光晕校准浮层（每屏 4 条 16pt 稀疏面板池 + 3pt 穿屏平行辅助线池 + 发起端顶部「完成」液态玻璃胶囊）
+// MARK: - 方案 #1 macOS 实屏红/蓝光晕校准浮层（每屏 4 条 76pt 45°斜接面板池 + 4pt 穿屏平行辅助线池 + 发起端顶部「完成」液态玻璃胶囊）
 
 private final class CalibrationClickThroughPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -60,7 +60,7 @@ private final class CalibrationInteractivePillPanel: NSPanel {
     }
 }
 
-// MARK: - 1. 单边 16pt 红/蓝分段光晕与蓝色中点双向拖动微标视图（isFlipped = true，坐标直接对齐 CG 逻辑点）
+// MARK: - 1. 单边 76pt 红/蓝分段光晕（45°斜接防紫块）与蓝色中点双向拖动曜石胶囊视图（isFlipped = true，坐标直接对齐 CG 逻辑点）
 
 private final class CalibrationEdgeStripView: NSView {
     struct RenderState: Equatable {
@@ -81,23 +81,47 @@ private final class CalibrationEdgeStripView: NSView {
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
 
-    // 实屏红/蓝校准专属物理光晕色板（#E03E2D 不可通行红 / #2E7CF6 可通行蓝）
-    private static let redCore = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.94)
-    private static let redGlowStart = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.44)
-    private static let redGlowMid = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.14)
+    // 与 Windows 端 100% 逐数值对齐的 ≥4× 物理光晕几何常量（1 pt ≡ 1 DIP）
+    private static let redGlowDepth: CGFloat = 52.0
+    private static let redCoreDepth: CGFloat = 10.0
+    private static let redSpecularDepth: CGFloat = 1.5
 
-    private static let blueCore = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.96)
-    private static let blueGlowStart = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.50)
-    private static let blueGlowMid = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.18)
+    private static let blueGlowDepth: CGFloat = 56.0
+    private static let blueCoreDepth: CGFloat = 12.0
+
+    private static let blueActiveGlowDepth: CGFloat = 72.0
+    private static let blueActiveCoreDepth: CGFloat = 18.0
+    private static let blueActiveSpecularDepth: CGFloat = 2.5
+
+    private static let badgeEdgeInset: CGFloat = 8.0
+    private static let badgeFullSegmentMinPt: CGFloat = 96.0
+    private static let badgeMinSegmentPt: CGFloat = 36.0
+    private static let miterOverlapEps: CGFloat = 0.35
+
+    // 实屏红/蓝校准专属物理光晕色板（#E03E2D 不可通行红 / #2E7CF6 可通行蓝 / #70AEFF 高亮蓝）
+    private static let redCore = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.92)
+    private static let redSpecular = NSColor(srgbRed: 1.0, green: 146.0 / 255.0, blue: 134.0 / 255.0, alpha: 0.58)
+    private static let redGlow0 = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.62)
+    private static let redGlow1 = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.34)
+    private static let redGlow2 = NSColor(srgbRed: 224.0 / 255.0, green: 62.0 / 255.0, blue: 45.0 / 255.0, alpha: 0.12)
+
+    private static let blueCore = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.95)
+    private static let blueGlow0 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.68)
+    private static let blueGlow1 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.38)
+    private static let blueGlow2 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.14)
 
     private static let blueActiveCore = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 1.0)
-    private static let blueActiveGlowStart = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.72)
-    private static let blueActiveGlowMid = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.30)
+    private static let blueActiveGlow0 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.86)
+    private static let blueActiveGlow1 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.52)
+    private static let blueActiveGlow2 = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.22)
+    private static let blueActiveSpecular = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.72)
 
-    private static let glyphBacking = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.78)
-    private static let glyphActiveBacking = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.92)
-    private static let glyphStroke = NSColor(srgbRed: 248.0 / 255.0, green: 249.0 / 255.0, blue: 1.0, alpha: 0.96)
-    private static let specularHighlight = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.65)
+    private static let glyphBacking = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.84)
+    private static let glyphActiveBacking = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.94)
+    private static let glyphBorderNormal = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.80)
+    private static let glyphBorderActive = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 0.98)
+    private static let glyphInnerRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)
+    private static let glyphStroke = NSColor(srgbRed: 248.0 / 255.0, green: 249.0 / 255.0, blue: 1.0, alpha: 0.98)
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -107,6 +131,12 @@ private final class CalibrationEdgeStripView: NSView {
 
         let edge = renderState.edge
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+
+        // Pass 1：45° 斜接梯形裁剪内绘制全部红/蓝光晕、主核与贴边亮丝（彻底杜绝四角红蓝叠色紫块）
+        ctx.saveGState()
+        let miterPath = buildMiterClipPath(for: edge)
+        ctx.addPath(miterPath)
+        ctx.clip()
 
         for seg in renderState.segments {
             let start = CGFloat(seg.startLogical)
@@ -118,27 +148,29 @@ private final class CalibrationEdgeStripView: NSView {
             let isDragging = isBlue && seg.seamId != nil && seg.seamId == renderState.draggingSeamId
             let isHovered = isBlue && seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
 
-            let glowDepth: CGFloat = isBlue ? (isHovered ? 14.0 : 6.0) : 6.0
-            let coreDepth: CGFloat = isBlue ? (isHovered ? 3.0 : 2.0) : 2.0
+            let glowDepth: CGFloat = isBlue ? (isHovered ? Self.blueActiveGlowDepth : Self.blueGlowDepth) : Self.redGlowDepth
+            let coreDepth: CGFloat = isBlue ? (isHovered ? Self.blueActiveCoreDepth : Self.blueCoreDepth) : Self.redCoreDepth
 
             let segGlowRect = segmentRect(edge: edge, start: start, length: length, depth: glowDepth)
             let segCoreRect = segmentRect(edge: edge, start: start, length: length, depth: coreDepth)
 
-            // 1. 边缘向内渐变光晕
+            // 1. 边缘向内 4 段指数感渐变光晕
             if let space = colorSpace {
-                let startColor: NSColor
-                let midColor: NSColor
+                let colors: [CGColor]
+                let locations: [CGFloat]
                 if isBlue {
-                    startColor = isHovered ? Self.blueActiveGlowStart : Self.blueGlowStart
-                    midColor = isHovered ? Self.blueActiveGlowMid : Self.blueGlowMid
+                    colors = isHovered
+                        ? [Self.blueActiveGlow0.cgColor, Self.blueActiveGlow1.cgColor, Self.blueActiveGlow2.cgColor, NSColor.clear.cgColor]
+                        : [Self.blueGlow0.cgColor, Self.blueGlow1.cgColor, Self.blueGlow2.cgColor, NSColor.clear.cgColor]
+                    locations = [0.0, 0.24, 0.58, 1.0]
                 } else {
-                    startColor = Self.redGlowStart
-                    midColor = Self.redGlowMid
+                    colors = [Self.redGlow0.cgColor, Self.redGlow1.cgColor, Self.redGlow2.cgColor, NSColor.clear.cgColor]
+                    locations = [0.0, 0.22, 0.55, 1.0]
                 }
                 if let gradient = CGGradient(
                     colorsSpace: space,
-                    colors: [startColor.cgColor, midColor.cgColor, NSColor.clear.cgColor] as CFArray,
-                    locations: [0.0, 0.45, 1.0]
+                    colors: colors as CFArray,
+                    locations: locations
                 ) {
                     let (gradStart, gradEnd) = gradientPoints(for: edge, in: segGlowRect)
                     ctx.saveGState()
@@ -152,24 +184,91 @@ private final class CalibrationEdgeStripView: NSView {
             ctx.setFillColor((isBlue ? (isHovered ? Self.blueActiveCore : Self.blueCore) : Self.redCore).cgColor)
             ctx.fill(segCoreRect)
 
-            // 3. 悬停/拖拽态蓝边中心光学亮丝
-            if isBlue && isHovered {
-                let specRect = segmentRect(edge: edge, start: start, length: length, depth: 0.75)
-                ctx.setFillColor(Self.specularHighlight.cgColor)
+            // 3. 贴边高亮芯 / 悬停拖拽态蓝边纯白镜面亮丝
+            if !isBlue {
+                let redSpecRect = segmentRect(edge: edge, start: start, length: length, depth: Self.redSpecularDepth)
+                ctx.setFillColor(Self.redSpecular.cgColor)
+                ctx.fill(redSpecRect)
+            } else if isHovered {
+                let specRect = segmentRect(edge: edge, start: start, length: length, depth: Self.blueActiveSpecularDepth)
+                ctx.setFillColor(Self.blueActiveSpecular.cgColor)
                 ctx.fill(specRect)
             }
-
-            // 4. 蓝段中点高对比矢量双向拖动微标（竖缝 ↕ / 横缝 ↔）
-            if isBlue && length >= 22.0 {
-                drawBidirectionalDragGlyph(
-                    in: ctx,
-                    edge: edge,
-                    midpoint: (start + end) * 0.5,
-                    highlighted: isHovered,
-                    dragging: isDragging
-                )
-            }
         }
+
+        ctx.restoreGState()
+
+        // Pass 2：45° 裁切外绘制蓝段中点高对比曜石双向拖动胶囊（确保短边胶囊永不被斜切）
+        for seg in renderState.segments where seg.isBlueSeam {
+            let start = CGFloat(seg.startLogical)
+            let end = CGFloat(seg.endLogical)
+            let length = end - start
+            guard length >= Self.badgeMinSegmentPt else { continue }
+
+            let isDragging = seg.seamId != nil && seg.seamId == renderState.draggingSeamId
+            let isHovered = seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
+            let scale: CGFloat = length >= Self.badgeFullSegmentMinPt ? 1.0 : (length / Self.badgeFullSegmentMinPt)
+            drawBidirectionalDragGlyph(
+                in: ctx,
+                edge: edge,
+                midpoint: (start + end) * 0.5,
+                scale: scale,
+                highlighted: isHovered
+            )
+        }
+    }
+
+    /// 构造 45° 斜接梯形裁剪路径（`isFlipped == true`：x 向右、y 向下；外边全长，内边两端各内缩 `T`；
+    /// Top/Bottom 两条 45° 斜边外扩 `0.35pt` 消除相邻面板间 1px 抗锯齿暗丝）
+    private func buildMiterClipPath(for edge: PeerScreenEdge) -> CGPath {
+        let w = bounds.width
+        let h = bounds.height
+        let eps = Self.miterOverlapEps
+        let path = CGMutablePath()
+
+        switch edge {
+        case .left:
+            // 外边 x = 0（全高 h），内边 x = w（两端内缩 t）
+            let t = min(w, h * 0.5)
+            path.move(to: CGPoint(x: 0, y: 0))
+            path.addLine(to: CGPoint(x: w, y: t))
+            path.addLine(to: CGPoint(x: w, y: h - t))
+            path.addLine(to: CGPoint(x: 0, y: h))
+            path.closeSubpath()
+
+        case .right:
+            // 外边 x = w（全高 h），内边 x = 0（两端内缩 t）
+            let t = min(w, h * 0.5)
+            path.move(to: CGPoint(x: w, y: 0))
+            path.addLine(to: CGPoint(x: w, y: h))
+            path.addLine(to: CGPoint(x: 0, y: h - t))
+            path.addLine(to: CGPoint(x: 0, y: t))
+            path.closeSubpath()
+
+        case .top:
+            // 外边 y = 0（全宽 w），内边 y = h（两端内缩 t，并沿斜边微扩 0.35pt 消暗丝）
+            let t = min(h, w * 0.5)
+            let leftInnerX = max(0, t - eps)
+            let rightInnerX = min(w, w - t + eps)
+            path.move(to: CGPoint(x: 0, y: 0))
+            path.addLine(to: CGPoint(x: w, y: 0))
+            path.addLine(to: CGPoint(x: rightInnerX, y: h))
+            path.addLine(to: CGPoint(x: leftInnerX, y: h))
+            path.closeSubpath()
+
+        case .bottom:
+            // 外边 y = h（全宽 w），内边 y = 0（两端内缩 t，并沿斜边微扩 0.35pt 消暗丝）
+            let t = min(h, w * 0.5)
+            let leftInnerX = max(0, t - eps)
+            let rightInnerX = min(w, w - t + eps)
+            path.move(to: CGPoint(x: 0, y: h))
+            path.addLine(to: CGPoint(x: w, y: h))
+            path.addLine(to: CGPoint(x: rightInnerX, y: 0))
+            path.addLine(to: CGPoint(x: leftInnerX, y: 0))
+            path.closeSubpath()
+        }
+
+        return path
     }
 
     private func segmentRect(edge: PeerScreenEdge, start: CGFloat, length: CGFloat, depth: CGFloat) -> CGRect {
@@ -205,41 +304,46 @@ private final class CalibrationEdgeStripView: NSView {
         in ctx: CGContext,
         edge: PeerScreenEdge,
         midpoint: CGFloat,
-        highlighted: Bool,
-        dragging: Bool
+        scale: CGFloat,
+        highlighted: Bool
     ) {
         ctx.saveGState()
 
-        let badgeRect: CGRect
-        let badgeLong: CGFloat = highlighted ? 22.0 : 18.0
-        let badgeShort: CGFloat = highlighted ? 13.0 : 11.0
-        let insetFromEdge: CGFloat = highlighted ? 1.5 : 1.5
+        let badgeLong: CGFloat = (highlighted ? 88.0 : 76.0) * scale
+        let badgeShort: CGFloat = (highlighted ? 52.0 : 44.0) * scale
+        let insetFromEdge: CGFloat = Self.badgeEdgeInset
+        let borderWidth: CGFloat = (highlighted ? 4.4 : 3.2) * scale
 
+        let badgeRect: CGRect
         switch edge {
         case .left:
+            let clampedMidY = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.height - badgeLong * 0.5 - borderWidth))
             badgeRect = CGRect(
                 x: insetFromEdge,
-                y: midpoint - badgeLong * 0.5,
+                y: clampedMidY - badgeLong * 0.5,
                 width: badgeShort,
                 height: badgeLong
             )
         case .right:
+            let clampedMidY = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.height - badgeLong * 0.5 - borderWidth))
             badgeRect = CGRect(
                 x: bounds.width - insetFromEdge - badgeShort,
-                y: midpoint - badgeLong * 0.5,
+                y: clampedMidY - badgeLong * 0.5,
                 width: badgeShort,
                 height: badgeLong
             )
         case .top:
+            let clampedMidX = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.width - badgeLong * 0.5 - borderWidth))
             badgeRect = CGRect(
-                x: midpoint - badgeLong * 0.5,
+                x: clampedMidX - badgeLong * 0.5,
                 y: insetFromEdge,
                 width: badgeLong,
                 height: badgeShort
             )
         case .bottom:
+            let clampedMidX = min(max(midpoint, badgeLong * 0.5 + borderWidth), max(badgeLong * 0.5 + borderWidth, bounds.width - badgeLong * 0.5 - borderWidth))
             badgeRect = CGRect(
-                x: midpoint - badgeLong * 0.5,
+                x: clampedMidX - badgeLong * 0.5,
                 y: bounds.height - insetFromEdge - badgeShort,
                 width: badgeLong,
                 height: badgeShort
@@ -249,26 +353,43 @@ private final class CalibrationEdgeStripView: NSView {
         let radius = min(badgeRect.width, badgeRect.height) * 0.5
         let pillPath = CGPath(roundedRect: badgeRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
+        // 1. 曜石底 + 轻阴影
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 8 * scale, color: NSColor.black.withAlphaComponent(0.38).cgColor)
         ctx.addPath(pillPath)
         ctx.setFillColor((highlighted ? Self.glyphActiveBacking : Self.glyphBacking).cgColor)
         ctx.fillPath()
+        ctx.restoreGState()
 
+        // 2. 外描边（常态 #2E7CF6 @ 0.80 线宽 3.2；高亮 #70AEFF @ 0.98 线宽 4.4）
         ctx.addPath(pillPath)
-        ctx.setStrokeColor((dragging ? Self.blueActiveCore : Self.blueCore).withAlphaComponent(highlighted ? 0.95 : 0.72).cgColor)
-        ctx.setLineWidth(highlighted ? 1.1 : 0.8)
+        ctx.setStrokeColor((highlighted ? Self.glyphBorderActive : Self.glyphBorderNormal).cgColor)
+        ctx.setLineWidth(borderWidth)
         ctx.strokePath()
 
-        // 矢量双向箭头：竖缝画 ↕，横缝画 ↔
+        // 3. 内缘 1.0pt 镜面高光
+        let innerInset = borderWidth * 0.5 + 0.75 * scale
+        let innerRect = badgeRect.insetBy(dx: innerInset, dy: innerInset)
+        if innerRect.width > 2.0 && innerRect.height > 2.0 {
+            let innerRadius = min(innerRect.width, innerRect.height) * 0.5
+            let innerPath = CGPath(roundedRect: innerRect, cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil)
+            ctx.addPath(innerPath)
+            ctx.setStrokeColor(Self.glyphInnerRim.cgColor)
+            ctx.setLineWidth(max(0.75, 1.0 * scale))
+            ctx.strokePath()
+        }
+
+        // 4. 矢量双向箭头（竖缝 ↕ / 横缝 ↔）：箭杆总长 42/50，翼长 10/12，线宽 5.6/6.6，#F8F9FF @ 0.98
         ctx.setStrokeColor(Self.glyphStroke.cgColor)
-        ctx.setLineWidth(highlighted ? 1.5 : 1.25)
+        ctx.setLineWidth((highlighted ? 6.6 : 5.6) * scale)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
         let cx = badgeRect.midX
         let cy = badgeRect.midY
+        let halfStem: CGFloat = (highlighted ? 25.0 : 21.0) * scale
+        let head: CGFloat = (highlighted ? 12.0 : 10.0) * scale
         if edge.isVerticalBoundary {
-            let halfStem: CGFloat = highlighted ? 5.6 : 4.4
-            let head: CGFloat = highlighted ? 2.5 : 2.1
             // 中轴
             ctx.move(to: CGPoint(x: cx, y: cy - halfStem))
             ctx.addLine(to: CGPoint(x: cx, y: cy + halfStem))
@@ -281,8 +402,6 @@ private final class CalibrationEdgeStripView: NSView {
             ctx.addLine(to: CGPoint(x: cx, y: cy + halfStem))
             ctx.addLine(to: CGPoint(x: cx + head, y: cy + halfStem - head))
         } else {
-            let halfStem: CGFloat = highlighted ? 5.6 : 4.4
-            let head: CGFloat = highlighted ? 2.5 : 2.1
             // 中轴
             ctx.move(to: CGPoint(x: cx - halfStem, y: cy))
             ctx.addLine(to: CGPoint(x: cx + halfStem, y: cy))
@@ -300,7 +419,7 @@ private final class CalibrationEdgeStripView: NSView {
     }
 }
 
-// MARK: - 2. 跨屏 3pt 平行辅助线视图（初始化绘制一次，拖动/移动仅调用 setFrameOrigin，0 位图重绘）
+// MARK: - 2. 跨屏 4pt 平行辅助线视图（蓝晕 4.0 + 核心亮白丝 1.2；初始化绘制一次，拖动/移动仅调用 setFrameOrigin，0 位图重绘）
 
 private final class CalibrationGuideLineView: NSView {
     let isHorizontal: Bool
@@ -314,10 +433,10 @@ private final class CalibrationGuideLineView: NSView {
 
     override var isOpaque: Bool { false }
 
-    private static let outerShadow = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.42)
-    private static let coreLine = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.92)
-    private static let coreLineEmphasized = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 1.0)
-    private static let whiteCenter = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.86)
+    private static let outerShadow = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.36)
+    private static let coreLine = NSColor(srgbRed: 46.0 / 255.0, green: 124.0 / 255.0, blue: 246.0 / 255.0, alpha: 0.90)
+    private static let coreLineEmphasized = NSColor(srgbRed: 112.0 / 255.0, green: 174.0 / 255.0, blue: 1.0, alpha: 0.98)
+    private static let whiteCenter = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
 
     init(frame: NSRect, isHorizontal: Bool) {
         self.isHorizontal = isHorizontal
@@ -333,34 +452,38 @@ private final class CalibrationGuideLineView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
 
-        // 外缘微暗衬底 + 蓝光主丝 + 0.75pt 亮白核心，浅色/深色壁纸均像素级清晰
+        // 4.0pt 蓝晕主带（含轻暗衬底保障浅色壁纸对比度）+ 1.2pt 核心亮白丝
         ctx.setFillColor(Self.outerShadow.cgColor)
         ctx.fill(bounds)
 
         let coreColor = isEmphasized ? Self.coreLineEmphasized : Self.coreLine
+        let whiteCoreThickness: CGFloat = 1.2
         if isHorizontal {
-            let blueBand = CGRect(x: 0, y: 0.5, width: bounds.width, height: max(1.0, bounds.height - 1.0))
+            let blueBand = CGRect(x: 0, y: 0.4, width: bounds.width, height: max(1.0, bounds.height - 0.8))
             ctx.setFillColor(coreColor.cgColor)
             ctx.fill(blueBand)
 
-            let spec = CGRect(x: 0, y: (bounds.height - 0.75) * 0.5, width: bounds.width, height: 0.75)
+            let spec = CGRect(x: 0, y: (bounds.height - whiteCoreThickness) * 0.5, width: bounds.width, height: whiteCoreThickness)
             ctx.setFillColor(Self.whiteCenter.cgColor)
             ctx.fill(spec)
         } else {
-            let blueBand = CGRect(x: 0.5, y: 0, width: max(1.0, bounds.width - 1.0), height: bounds.height)
+            let blueBand = CGRect(x: 0.4, y: 0, width: max(1.0, bounds.width - 0.8), height: bounds.height)
             ctx.setFillColor(coreColor.cgColor)
             ctx.fill(blueBand)
 
-            let spec = CGRect(x: (bounds.width - 0.75) * 0.5, y: 0, width: 0.75, height: bounds.height)
+            let spec = CGRect(x: (bounds.width - whiteCoreThickness) * 0.5, y: 0, width: whiteCoreThickness, height: bounds.height)
             ctx.setFillColor(Self.whiteCenter.cgColor)
             ctx.fill(spec)
         }
     }
 }
 
-// MARK: - 3. 拖动时跟随显示的毫米偏移读数胶囊（Smoked Obsidian Liquid Glass）
+// MARK: - 3. 拖动时跟随显示的毫米偏移读数胶囊（Smoked Obsidian Liquid Glass，高 32pt，字号 14pt Semibold Tabular）
 
 private final class CalibrationDragReadoutView: NSView {
+    static let shadowInset: CGFloat = 5.0
+    static let pillHeight: CGFloat = 32.0
+
     var text: String = "0 mm" {
         didSet {
             if text != oldValue {
@@ -371,22 +494,25 @@ private final class CalibrationDragReadoutView: NSView {
 
     override var isOpaque: Bool { false }
 
-    private static let obsidianFill = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.88)
-    private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.20)
+    private static let obsidianFill = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.90)
+    private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)
     private static let outerHairline = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.45)
     private static let inkLight = NSColor(srgbRed: 244.0 / 255.0, green: 244.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.98)
 
     private static var textAttributes: [NSAttributedString.Key: Any] {
         [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 14.0, weight: .semibold),
             .foregroundColor: inkLight,
         ]
     }
 
     func preferredSize() -> NSSize {
         let size = (text as NSString).size(withAttributes: Self.textAttributes)
-        let pillW = ceil(max(62, size.width + 22))
-        return NSSize(width: pillW + 10, height: 34)
+        let pillW = ceil(max(74.0, size.width + 26.0))
+        return NSSize(
+            width: pillW + Self.shadowInset * 2.0,
+            height: Self.pillHeight + Self.shadowInset * 2.0
+        )
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -395,7 +521,7 @@ private final class CalibrationDragReadoutView: NSView {
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
 
-        let pillRect = bounds.insetBy(dx: 5, dy: 5)
+        let pillRect = bounds.insetBy(dx: Self.shadowInset, dy: Self.shadowInset)
         let radius = pillRect.height * 0.5
         let path = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
@@ -651,8 +777,11 @@ private final class CalibrationDonePillView: NSView {
 
 @MainActor
 final class ScreenCalibrationOverlayController {
-    static let edgeStripThicknessPt: CGFloat = 16.0
-    static let guideLineThicknessPt: CGFloat = 3.0
+    static let edgeStripThicknessPt: CGFloat = 76.0
+    static let guideLineThicknessPt: CGFloat = 4.0
+    static let dragReadoutEdgeInsetPt: CGFloat = 86.0
+    static let donePillPhysicalTopInsetPt: CGFloat = 84.0
+    static let donePillVisibleTopInsetPt: CGFloat = 24.0
 
     @MainActor
     private final class DisplayBorderPool {
@@ -662,7 +791,8 @@ final class ScreenCalibrationOverlayController {
             if let existing = panels[edge] {
                 return existing
             }
-            let view = CalibrationEdgeStripView(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+            let t = ScreenCalibrationOverlayController.edgeStripThicknessPt
+            let view = CalibrationEdgeStripView(frame: NSRect(x: 0, y: 0, width: t, height: t))
             let panel = CalibrationClickThroughPanel(contentRect: view.frame)
             panel.contentView = view
             let pair = (panel: panel, view: view)
@@ -958,7 +1088,7 @@ final class ScreenCalibrationOverlayController {
         }
 
         if dragReadoutPanel == nil {
-            let view = CalibrationDragReadoutView(frame: NSRect(x: 0, y: 0, width: 76, height: 34))
+            let view = CalibrationDragReadoutView(frame: NSRect(x: 0, y: 0, width: 84, height: 42))
             let panel = CalibrationClickThroughPanel(contentRect: view.frame)
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
             panel.contentView = view
@@ -974,21 +1104,24 @@ final class ScreenCalibrationOverlayController {
         }
 
         let cocoaCursor = cgPointToCocoa(cursorCGPoint)
+        // 拖动时 cursorCGPoint 钳位在距屏边 2pt 处；读数胶囊视觉边缘距物理屏边内缩 86.0pt（避让 76pt 光晕与双向胶囊）
+        let cursorRailInset: CGFloat = 2.0
+        let panelGapFromCursor = Self.dragReadoutEdgeInsetPt - cursorRailInset - CalibrationDragReadoutView.shadowInset
         var originX: CGFloat
         var originY: CGFloat
         switch edge {
         case .right:
-            originX = cocoaCursor.x - size.width - 14.0
+            originX = cocoaCursor.x - size.width - panelGapFromCursor
             originY = cocoaCursor.y - size.height * 0.5
         case .left:
-            originX = cocoaCursor.x + 14.0
+            originX = cocoaCursor.x + panelGapFromCursor
             originY = cocoaCursor.y - size.height * 0.5
         case .top:
             originX = cocoaCursor.x - size.width * 0.5
-            originY = cocoaCursor.y - size.height - 14.0
+            originY = cocoaCursor.y - size.height - panelGapFromCursor
         case .bottom:
             originX = cocoaCursor.x - size.width * 0.5
-            originY = cocoaCursor.y + 14.0
+            originY = cocoaCursor.y + panelGapFromCursor
         }
 
         if let screen = screenContaining(cocoaPoint: cocoaCursor) {
@@ -1073,11 +1206,17 @@ final class ScreenCalibrationOverlayController {
         }()
 
         if let screen = targetScreen {
+            let sf = screen.frame
             let vf = screen.visibleFrame
-            // 位于发起屏顶部水平居中、visibleFrame.maxY - 18pt（自动避让菜单栏、刘海与顶边 14pt 蓝带）
+            // AppKit y 向上坐标系：视觉顶边须距屏幕物理顶边至少 84.0pt（避让 76pt 顶边蓝带与双向胶囊），且距工作区顶边至少 24.0pt
             let pillVisualTopInset: CGFloat = 10.0 // outerShadowInset
+            let targetVisualTopY = min(
+                sf.maxY - Self.donePillPhysicalTopInsetPt,
+                vf.maxY - Self.donePillVisibleTopInsetPt
+            )
             let originX = (vf.midX - size.width * 0.5).rounded()
-            let originY = (vf.maxY - 18.0 - size.height + pillVisualTopInset).rounded()
+            let rawOriginY = (targetVisualTopY - size.height + pillVisualTopInset).rounded()
+            let originY = max(vf.minY + 8.0, rawOriginY)
             let targetFrame = NSRect(origin: NSPoint(x: originX, y: originY), size: size)
             if !framesNearlyEqual(panel.frame, targetFrame) {
                 panel.setFrame(targetFrame, display: true)

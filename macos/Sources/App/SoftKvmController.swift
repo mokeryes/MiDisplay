@@ -478,14 +478,24 @@ final class SoftKvmController: ObservableObject {
         setCalibrationFreeCrossActive(asDriver)
     }
 
-    /// 退出实屏校准会话：恢复原始 Soft KVM 角色与 `CGEventTap` 最小化模式，释放任何在途跨屏会话。
-    func exitCalibrationSession() {
+    /// 退出实屏校准会话：恢复原始 Soft KVM 角色与 `CGEventTap` 最小化模式。
+    /// - Parameter preserveActiveSession: 正常提交完成时为 `true`，当 Soft KVM 启用且未发生临时角色反转时，
+    ///   不触发 `emergencyReleaseAndReset("calibration_end")`，平滑保留在途 `.crossedToPeer` / `.controlledByPeer` 会话，
+    ///   仅关闭免快捷键自由跨屏（`.armedLocal` 无快捷键按住时自动退回 `.locked`）。
+    func exitCalibrationSession(preserveActiveSession: Bool = false) {
         let wasActive = isCalibrationSessionActive
+        let previousOverride = calibrationRoleOverride
+        let shouldPreserve = SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+            preserveRequested: preserveActiveSession,
+            isKvmEnabled: isEnabled,
+            persistentRole: role,
+            calibrationRoleOverride: previousOverride
+        )
         isCalibrationSessionActive = false
         calibrationRoleOverride = nil
         calibrationDonePillMouseDownActive = false
         calibrationLocalTripleEscape.reset()
-        if stateMachine.state != .locked {
+        if !shouldPreserve && stateMachine.state != .locked {
             emergencyReleaseAndReset(reason: "calibration_end")
         }
         setCalibrationFreeCrossActive(false)
@@ -799,7 +809,9 @@ final class SoftKvmController: ObservableObject {
     private var desiredTapMode: TapMode {
         if isCalibrationSessionActive {
             guard AXIsProcessTrusted() else { return .none }
-            return effectiveRole == .controller ? .controllerFull : .controlledEscapeOnly
+            // 校准期无论本机为主控或被控角色，均挂载 `.controllerFull` 使本机触控板/鼠标可驱动辅助线与拖蓝边
+            // （`.controlledByPeer` 已有 `selfInjectedMagicTag` 注入直通，不受影响）
+            return .controllerFull
         }
         guard isEnabled, peerLink.pairedPeer != nil, AXIsProcessTrusted() else {
             return .none
@@ -1023,6 +1035,73 @@ final class SoftKvmController: ObservableObject {
     // MARK: - 本地态事件处理（0% 误触锁边；按住解锁键后 120Hz 同步更新门户光环并在命中重叠边时穿越）
 
     private func handleEventWhileLocal(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        // 实屏校准期（含本机为被控端 `.locked` 态）：优先处理 Done Pill 放行、蓝边拖拽及本地触控板辅助线/悬停
+        if isCalibrationSessionActive {
+            switch type {
+            case .leftMouseDown:
+                let loc = event.location
+                lastLocalCursorPoint = loc
+                if let cal = calibrationController {
+                    if cal.shouldPassThroughDonePill(at: loc) {
+                        calibrationDonePillMouseDownActive = true
+                        return Unmanaged.passUnretained(event)
+                    }
+                    if let clampedStart = cal.handleLeftMouseDown(at: loc, isRemoteInjected: false) {
+                        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
+                        CGWarpMouseCursorPosition(clampedStart)
+                        lastLocalCursorPoint = clampedStart
+                        return nil
+                    }
+                }
+                if effectiveRole != .controller {
+                    return Unmanaged.passUnretained(event)
+                }
+
+            case .leftMouseUp:
+                let loc = event.location
+                lastLocalCursorPoint = loc
+                if calibrationDonePillMouseDownActive {
+                    calibrationDonePillMouseDownActive = false
+                    return Unmanaged.passUnretained(event)
+                }
+                if calibrationController?.handleLeftMouseUp(isRemoteInjected: false) == true {
+                    return nil
+                }
+                if effectiveRole != .controller {
+                    return Unmanaged.passUnretained(event)
+                }
+
+            case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                if calibrationDonePillMouseDownActive && type == .leftMouseDragged {
+                    return Unmanaged.passUnretained(event)
+                }
+                if let cal = calibrationController, cal.isSeamDragging {
+                    let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
+                    let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+                    if let nextPt = cal.handleLeftMouseDragged(
+                        deltaX: dx,
+                        deltaY: dy,
+                        fallbackCGPoint: event.location,
+                        isRemoteInjected: false
+                    ) {
+                        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
+                        CGWarpMouseCursorPosition(nextPt)
+                        lastLocalCursorPoint = nextPt
+                    }
+                    return nil
+                }
+                if effectiveRole != .controller {
+                    let loc = event.location
+                    lastLocalCursorPoint = loc
+                    calibrationController?.handleCursorMoved(cgPoint: loc, isRemoteInjected: false)
+                    return Unmanaged.passUnretained(event)
+                }
+
+            default:
+                break
+            }
+        }
+
         guard effectiveRole == .controller else {
             return Unmanaged.passUnretained(event)
         }
@@ -1088,18 +1167,6 @@ final class SoftKvmController: ObservableObject {
         case .leftMouseDown:
             let loc = event.location
             lastLocalCursorPoint = loc
-            if isCalibrationSessionActive, let cal = calibrationController {
-                if cal.shouldPassThroughDonePill(at: loc) {
-                    calibrationDonePillMouseDownActive = true
-                    return Unmanaged.passUnretained(event)
-                }
-                if let clampedStart = cal.handleLeftMouseDown(at: loc, isRemoteInjected: false) {
-                    MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-                    CGWarpMouseCursorPosition(clampedStart)
-                    lastLocalCursorPoint = clampedStart
-                    return nil
-                }
-            }
             sourceDragCancelGeneration &+= 1
             deferredDragSM.handlePhysicalLeftMouseDown()
             mouseLeftPassedToLocalOs = true
@@ -1115,15 +1182,6 @@ final class SoftKvmController: ObservableObject {
         case .leftMouseUp:
             let loc = event.location
             lastLocalCursorPoint = loc
-            if isCalibrationSessionActive {
-                if calibrationDonePillMouseDownActive {
-                    calibrationDonePillMouseDownActive = false
-                    return Unmanaged.passUnretained(event)
-                }
-                if calibrationController?.handleLeftMouseUp(isRemoteInjected: false) == true {
-                    return nil
-                }
-            }
             let endedGestureId = activeDragGestureId
             mouseLeftPassedToLocalOs = false
             localDragStartPoint = nil
@@ -1138,26 +1196,6 @@ final class SoftKvmController: ObservableObject {
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            if isCalibrationSessionActive {
-                if calibrationDonePillMouseDownActive && type == .leftMouseDragged {
-                    return Unmanaged.passUnretained(event)
-                }
-                if let cal = calibrationController, cal.isSeamDragging {
-                    let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
-                    let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
-                    if let nextPt = cal.handleLeftMouseDragged(
-                        deltaX: dx,
-                        deltaY: dy,
-                        fallbackCGPoint: event.location,
-                        isRemoteInjected: false
-                    ) {
-                        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-                        CGWarpMouseCursorPosition(nextPt)
-                        lastLocalCursorPoint = nextPt
-                    }
-                    return nil
-                }
-            }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let eventNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
                 rawTimestamp: event.timestamp,
@@ -1218,7 +1256,7 @@ final class SoftKvmController: ObservableObject {
                 // 同步更新 120/160Hz 光标门户光环位置
                 overlay.updateCursorPosition(cgPoint: loc)
             }
-            if !isPreWarpStaleFrame && stateMachine.state == .armedLocal {
+            if !isPreWarpStaleFrame && (stateMachine.state == .armedLocal || (stateMachine.state == .locked && isCalibrationSessionActive)) {
                 let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
                 let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
                 let isLocalDragging = (type == .leftMouseDragged) && localDragThresholdMet
@@ -1277,7 +1315,11 @@ final class SoftKvmController: ObservableObject {
                     if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
                         CGEvent.tapEnable(tap: tap, enable: true)
                     }
-                    self.reassertCrossedCursorCapture(warpTo: self.lastParkingPoint)
+                    let warpTarget = KvmCursorDriftGuard.reassertWarpTarget(
+                        lastParkingPoint: self.lastParkingPoint,
+                        hasActiveDeferredDrag: self.deferredDragSM.hasActiveSession
+                    )
+                    self.reassertCrossedCursorCapture(warpTo: warpTarget)
                     let logNow = ProcessInfo.processInfo.systemUptime
                     if (logNow - self.lastCursorDriftLogUptime) >= 1.0 {
                         self.lastCursorDriftLogUptime = logNow

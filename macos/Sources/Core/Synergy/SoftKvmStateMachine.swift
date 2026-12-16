@@ -1444,6 +1444,89 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
         graceUntilUptime = nowUptime + enterGraceSeconds
         return true
     }
+
+    /// 跨屏态漂移重申时的停泊点策略：
+    /// - 常规跨屏态（`hasActiveDeferredDrag == false`）：严禁传入 `warpTo` 调用 `CGWarpMouseCursorPosition`（返回 `nil`），
+    ///   仅维持隐藏平衡计数，彻底根除后台态每秒 WindowServer 150~230ms 全局输入抑制（`hidStall`）；
+    /// - 延迟文件拖拽跨屏挂起态（`hasActiveDeferredDrag == true`）：按需停泊至安全停泊点防误投。
+    public static func reassertWarpTarget(
+        lastParkingPoint: CGPoint?,
+        hasActiveDeferredDrag: Bool
+    ) -> CGPoint? {
+        hasActiveDeferredDrag ? lastParkingPoint : nil
+    }
+}
+
+/// 实屏校准会话的角色仲裁与退出会话保持纯逻辑策略（供 `ScreenCalibrationController`、`SoftKvmController` 与回归单测共用）
+enum SoftKvmCalibrationPolicy {
+    /// 启动本地实屏校准时严格解耦 `initiatorHostId` 与 `activeDriverHostId`
+    static func resolveActiveDriverHostId(
+        localHostId: String,
+        peerHostId: String?,
+        peerConnected: Bool,
+        currentState: SoftKvmState,
+        isKvmEnabled: Bool,
+        persistentRole: SoftKvmRole
+    ) -> String {
+        guard peerConnected, let peerId = peerHostId, !peerId.isEmpty else {
+            return localHostId
+        }
+        switch currentState {
+        case .controlledByPeer:
+            return peerId
+        case .crossedToPeer:
+            return localHostId
+        case .locked, .armedLocal, .blockedNoPeerDisplay:
+            if isKvmEnabled {
+                return persistentRole == .controller ? localHostId : peerId
+            }
+            return localHostId
+        }
+    }
+
+    /// 退出校准会话时是否平滑保留当前在途 Soft KVM 会话（不调用 `emergencyReleaseAndReset`）
+    static func shouldPreserveSessionOnCalibrationExit(
+        preserveRequested: Bool,
+        isKvmEnabled: Bool,
+        persistentRole: SoftKvmRole,
+        calibrationRoleOverride: SoftKvmRole?
+    ) -> Bool {
+        preserveRequested && isKvmEnabled && calibrationRoleOverride == persistentRole
+    }
+
+    /// 免按键 `.locked` 态收到 `emergency_reclaim` 后的退避冷却窗口（毫秒）
+    static let emergencyReclaimBackoffMs: Int64 = 600
+
+    /// 实屏校准蓝边复合抓取热区：全边紧贴核心轨 `[0..32.0 pt]` ∪ 蓝段中点双向手柄胶囊热区 `[0..64.0 pt] × [mid - 52.0, mid + 52.0]`
+    /// （短蓝缝 `< 96pt` 按胶囊缩放比例收窄手柄高度与深度，`< 36pt` 不绘胶囊仅保留核心轨）
+    static let blueSeamCoreHotzonePt: Double = 32.0
+    static let blueSeamHandleDepthPt: Double = 64.0
+    static let blueSeamHandleHalfLengthPt: Double = 52.0
+    static let blueSeamHandleFullSegmentMinPt: Double = 96.0
+    static let blueSeamHandleMinSegmentPt: Double = 36.0
+
+    static func isPointInBlueSeamHotzone(
+        inwardDistPt: Double,
+        tangentPt: Double,
+        segmentStartPt: Double,
+        segmentEndPt: Double
+    ) -> Bool {
+        let segLen = segmentEndPt - segmentStartPt
+        guard segLen > 0.5 else { return false }
+        // 1. 全边紧贴核心轨 [0..32.0 pt]（保留 2pt 贴边防抖容差）
+        if inwardDistPt >= -2.0 && inwardDistPt <= blueSeamCoreHotzonePt
+            && tangentPt >= segmentStartPt - 2.0 && tangentPt <= segmentEndPt + 2.0 {
+            return true
+        }
+        // 2. 蓝段中点双向手柄胶囊热区 [0..64.0 pt] × [mid - 52.0, mid + 52.0]
+        guard segLen >= blueSeamHandleMinSegmentPt else { return false }
+        let scale = segLen >= blueSeamHandleFullSegmentMinPt ? 1.0 : (segLen / blueSeamHandleFullSegmentMinPt)
+        let handleDepth = max(blueSeamCoreHotzonePt, 8.0 + (blueSeamHandleDepthPt - 8.0) * scale)
+        let halfSpan = blueSeamHandleHalfLengthPt * scale
+        let mid = (segmentStartPt + segmentEndPt) * 0.5
+        return inwardDistPt >= -2.0 && inwardDistPt <= handleDepth
+            && tangentPt >= mid - halfSpan && tangentPt <= mid + halfSpan
+    }
 }
 
 // MARK: - 滚轮归一化与亚格小数累加器（120 单位 = 1 标准格，防高精度触控板吞零）
@@ -2356,6 +2439,8 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var lastControlledRealInputMs: Int64 = 0
     /// 最近一次主动结束受控会话（发出 CrossLeave / emergency_reclaim）或发送孤儿自愈帧的时间戳（防在途尾包抖动）
     private(set) var lastOutboundSessionEndMs: Int64?
+    /// 最近一次收到对端 `0x34 emergency_reclaim` 的时间戳，用于 `.locked` 免按键模式 600ms 拒收退避防风暴
+    private(set) var lastEmergencyReclaimAtMs: Int64?
     private(set) var tripleEscape = TripleEscapeDetector()
     private(set) var controlledSweepTracker = KeyUpSweepTracker()
 
@@ -2463,39 +2548,9 @@ struct SoftKvmStateMachine: Sendable {
                     }
                 }
 
-                // 当本机某屏幕的某一侧仅与唯一一块对端屏幕相邻时（如 27" 竖屏相邻 27" 横屏），
-                // 将该侧跨屏捕获段扩展至整条边（入口落点仍按物理毫米等比映射并平滑钳位），消除高矮屏差导致的夹心越界死区。
-                var edgeCounts: [String: Int] = [:]
-                for s in rawSeams {
-                    edgeCounts["\(s.localDisplay.displayKey)|\(s.localEdge.rawValue)", default: 0] += 1
-                }
-                let seams = rawSeams.map { s -> SoftKvmResolvedSeam in
-                    guard edgeCounts["\(s.localDisplay.displayKey)|\(s.localEdge.rawValue)"] == 1 else {
-                        return s
-                    }
-                    let fullStart: Double
-                    let fullEnd: Double
-                    switch s.localEdge {
-                    case .left, .right:
-                        fullStart = s.localDisplay.boundsY
-                        fullEnd = s.localDisplay.boundsY + s.localDisplay.boundsH
-                    case .top, .bottom:
-                        fullStart = s.localDisplay.boundsX
-                        fullEnd = s.localDisplay.boundsX + s.localDisplay.boundsW
-                    }
-                    return SoftKvmResolvedSeam(
-                        localDisplay: s.localDisplay,
-                        peerDisplay: s.peerDisplay,
-                        localEdge: s.localEdge,
-                        localSeamStartPt: fullStart,
-                        localSeamEndPt: fullEnd,
-                        localIsAnchor: s.localIsAnchor,
-                        edgeOnAnchor: s.edgeOnAnchor,
-                        offsetMm: s.offsetMm,
-                        overlapLengthMm: s.overlapLengthMm
-                    )
-                }
-                return seams
+                // 严格保留 `PeerLayoutEngine.computeOverlapSeam` 算出的真实物理重叠区间（端点享有 `crossingHitPoint` 现有 ±2.0pt 容差），
+                // 使常规跨屏边界与翡翠绿门户条 100% 忠于真实物理重叠区，彻底消灭高矮屏非重叠死区 `clamp(0, 1)` 垂直猛跳。
+                return rawSeams
             }
         }
 
@@ -2925,7 +2980,12 @@ struct SoftKvmStateMachine: Sendable {
             )
 
         case .locked:
-            guard context.isCalibrationFreeCrossActive, !requireTriggerReleaseAfterAbort else {
+            let freeCrossEnabled = context.isCalibrationFreeCrossActive || isCalibrationFreeCrossActive
+            guard freeCrossEnabled, !requireTriggerReleaseAfterAbort else {
+                return []
+            }
+            if let lastReclaimMs = lastEmergencyReclaimAtMs,
+               (nowMs - lastReclaimMs) < SoftKvmCalibrationPolicy.emergencyReclaimBackoffMs {
                 return []
             }
             return evaluateLocalCrossingMove(
@@ -3422,6 +3482,7 @@ struct SoftKvmStateMachine: Sendable {
             state = .locked
             isCrossingArmedOnRemote = false
             requireTriggerReleaseAfterAbort = isTriggerHeldLocally
+            lastEmergencyReclaimAtMs = nowMs
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
             prevCursorPoint = nil
