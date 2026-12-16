@@ -188,6 +188,31 @@ namespace
         if (!spatialTag.empty()) badge += L" · " + spatialTag;
         return badge;
     }
+
+    double QueryDpiScaleForDisplayRect(SystemDisplay::Rect const& bounds) noexcept
+    {
+        POINT center{ (bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2 };
+        HMONITOR mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        if (mon)
+        {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            static GetDpiForMonitorFn s_fn = []() -> GetDpiForMonitorFn {
+                HMODULE shcore = GetModuleHandleW(L"Shcore.dll");
+                if (!shcore) shcore = LoadLibraryW(L"Shcore.dll");
+                if (!shcore) return nullptr;
+                return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+            }();
+            if (s_fn)
+            {
+                UINT dx = 96, dy = 96;
+                if (SUCCEEDED(s_fn(mon, 0, &dx, &dy)) && dx > 0)
+                {
+                    return static_cast<double>(dx) / 96.0;
+                }
+            }
+        }
+        return 1.0;
+    }
 }
 
 AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
@@ -197,6 +222,7 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
     m_offHostAutoDisconnectEnabled = Config::OffHostAutoDisconnectEnabled();
+    m_calibrationOverlay = std::make_unique<Calibration::ScreenCalibrationOverlay>();
     m_displays = EnumerateSortedDisplays();
     ReloadProfiles();
 }
@@ -219,6 +245,8 @@ AppState::~AppState()
     {
         m_ddcManager->Shutdown();
     }
+    m_calibrationActive = false;
+    m_calibrationActiveAtomic.store(false, std::memory_order_release);
     if (m_clipSync)
     {
         m_clipSync->Stop();
@@ -231,6 +259,11 @@ AppState::~AppState()
     if (m_peerLink)
     {
         m_peerLink->Stop();
+    }
+    // 严格先停 SoftKvm 与 PeerLink，再销毁校准浮层线程，避免停机窗口期内在途回调重入浮层
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->Stop();
     }
 }
 
@@ -892,6 +925,10 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmState = m_softKvm ? static_cast<int>(m_softKvm->CurrentState()) : 0;
     snap.kvmProcessElevated = m_processElevated;
     snap.kvmElevatedTaskInstalled = m_elevatedTaskInstalled;
+
+    // —— 填充实屏校准会话 POD 快照 ——
+    snap.screenCalibrationActive = m_calibrationActive;
+    snap.screenCalibrationIsInitiator = IsScreenCalibrationInitiator();
 
     return snap;
 }
@@ -1597,6 +1634,11 @@ void AppState::SelectMonitor(int index)
 
 void AppState::Refresh(bool fromTimer)
 {
+    if (fromTimer && m_calibrationActive)
+    {
+        CheckCalibrationIdleTimeout();
+    }
+
     if (!m_initialized)
     {
         m_initialized = true;
@@ -3662,9 +3704,11 @@ void AppState::RefreshPhysicalDisplays()
     }
 
     bool displaysChanged = !(displays == m_displays);
+    bool const originOnlyChange = displaysChanged && Calibration::IsOriginOnlyDisplayChange(m_displays, displays);
     auto previousMapping = m_displayMapping;
-    if (displaysChanged && m_ddcManager)
+    if (displaysChanged && !originOnlyChange && m_ddcManager)
     {
+        // 防 DDC 掉线快路径：仅当活跃显示器集合/分辨率/旋转真正变化时才销毁 DDC 句柄；纯原点平移跳过
         m_ddcManager->InvalidateTopology();
     }
     m_displays = std::move(displays);
@@ -3672,12 +3716,17 @@ void AppState::RefreshPhysicalDisplays()
     if (displaysChanged || mappingChanged || !(m_displayMapping == previousMapping))
     {
         MiDisplay::AppLogger::Shared().Info(
-            "Display topology changed: " + std::to_string(m_displays.size()) + " active display(s)",
+            originOnlyChange
+                ? ("Display origins shifted (origin-only fast path, DDC preserved): " + std::to_string(m_displays.size()) + " active display(s)")
+                : ("Display topology changed: " + std::to_string(m_displays.size()) + " active display(s)"),
             MiDisplay::LogCategory::Topology);
         if (m_initialized)
         {
-            ReconcileAllPortHosts(false);
-            ReconcileOffHostDisconnect();
+            if (!originOnlyChange)
+            {
+                ReconcileAllPortHosts(false);
+                ReconcileOffHostDisconnect();
+            }
             if (displaysChanged && MonotonicNowMs() > m_suppressOsLayoutCallbackUntilMs)
             {
                 SyncLocalOsLayoutChangeToUnified();
@@ -3686,6 +3735,10 @@ void AppState::RefreshPhysicalDisplays()
             {
                 SendPeerTopologyIfConnected();
             }
+        }
+        if (m_calibrationActive)
+        {
+            RefreshCalibrationOverlayAndKvm();
         }
         Notify();
     }
@@ -5073,6 +5126,8 @@ void AppState::PrepareForShutdown()
     if (m_shutdownPrepared) return;
     m_shutdownPrepared = true;
 
+    m_calibrationActive = false;
+    m_calibrationActiveAtomic.store(false, std::memory_order_release);
     if (m_clipSync)
     {
         m_clipSync->Stop();
@@ -5085,6 +5140,11 @@ void AppState::PrepareForShutdown()
     if (m_peerLink)
     {
         m_peerLink->Stop();
+    }
+    // 严格先停 SoftKvm 与 PeerLink，再销毁校准浮层线程，避免停机窗口期内在途回调重入浮层
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->Stop();
     }
 
     // 1. 无条件还原所有 Gamma 消隐与本会话临时软断开的显示拓扑，绝不把黑屏或断开残留留给用户
@@ -5307,6 +5367,15 @@ void AppState::StartPeerLink()
             }
             return;
         }
+        // 方案 #1 实屏校准 0x15 CalibrationCursorSync（16B 二进制 60Hz）：直通低延迟浮层线程，零托盘排队抖动
+        if (msgType == PeerProtocol::PeerMessageType::CalibrationCursorSync)
+        {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandleRemoteCalibrationCursorSync(payload);
+            }
+            return;
+        }
         dispatch([weakSelf, msgType, streamId, payload]() {
             if (auto self = weakSelf.lock())
             {
@@ -5517,11 +5586,16 @@ void AppState::SyncLocalOsLayoutChangeToUnified()
     SendPeerLayoutIfConnected(false);
 }
 
-void AppState::ApplyUnifiedLayoutToLocalSystem(PeerProtocol::UnifiedWorkspaceLayout const& layout)
+bool AppState::ApplyUnifiedLayoutToLocalSystem(
+    PeerProtocol::UnifiedWorkspaceLayout const& layout,
+    bool useCcd,
+    bool saveToDatabase,
+    uint64_t suppressMs,
+    bool forcePersist)
 {
     if (m_displays.size() <= 1 || m_peerConfig.localHostId.empty())
     {
-        return;
+        return false;
     }
 
     std::vector<PeerLayout::OsDisplayTarget> localTargets;
@@ -5541,7 +5615,7 @@ void AppState::ApplyUnifiedLayoutToLocalSystem(PeerProtocol::UnifiedWorkspaceLay
     auto projected = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, m_peerConfig.localHostId, localTargets);
     if (projected.size() <= 1)
     {
-        return;
+        return false;
     }
 
     std::vector<SystemDisplay::DisplayOriginUpdate> updates;
@@ -5564,17 +5638,21 @@ void AppState::ApplyUnifiedLayoutToLocalSystem(PeerProtocol::UnifiedWorkspaceLay
         }
     }
 
-    if (!anyDiff || updates.size() <= 1)
+    if ((!anyDiff && !forcePersist) || updates.size() <= 1)
     {
-        return;
+        return false;
     }
 
-    m_suppressOsLayoutCallbackUntilMs = MonotonicNowMs() + PeerProtocol::kOsLayoutSuppressionMs;
-    bool applied = SystemDisplay::ApplyDisplayOrigins(updates);
+    m_suppressOsLayoutCallbackUntilMs = MonotonicNowMs() + suppressMs;
+    bool applied = useCcd
+        ? SystemDisplay::ApplyDisplayOriginsCcd(updates, saveToDatabase)
+        : SystemDisplay::ApplyDisplayOrigins(updates);
     MiDisplay::AppLogger::Shared().Info(
-        std::string("ApplyUnifiedLayoutToLocalSystem: ") + (applied ? "ok" : "failed")
+        std::string("ApplyUnifiedLayoutToLocalSystem(") + (useCcd ? (saveToDatabase ? "ccd+save" : "ccd") : "cds") + "): "
+            + (applied ? "ok" : "failed")
             + " (" + std::to_string(updates.size()) + " displays)",
         MiDisplay::LogCategory::Topology);
+    return applied;
 }
 
 void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
@@ -5589,6 +5667,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
             || m_peerState.activeLocalTransport != snap.activeLocalTransport
             || m_peerState.activeIsLinkLocal != snap.activeIsLinkLocal);
     m_wasPeerControlConnected = snap.controlConnected;
+    m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
 
     if (justConnected)
@@ -5629,6 +5708,10 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
             MiDisplay::LogCategory::Topology);
         m_peerTopology.reset();
         m_peerLearnedInputByDisplayKey.clear();
+        if (m_calibrationActive)
+        {
+            AbortScreenCalibration("abort_safety", /*notifyPeer=*/false);
+        }
     }
     if (m_clipSync)
     {
@@ -5659,6 +5742,10 @@ void AppState::HandlePeerPairingFailed(std::string const& error)
 
 void AppState::HandlePeerRemoteUnpaired()
 {
+    if (m_calibrationActive)
+    {
+        AbortScreenCalibration("abort_safety", /*notifyPeer=*/false);
+    }
     m_peerConfig.trustedPeer.reset();
     m_peerTopology.reset();
     m_peerLearnedInputByDisplayKey.clear();
@@ -5703,6 +5790,10 @@ void AppState::HandlePeerControlMessage(
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
             }
             SyncSoftKvmContext();
+            if (m_calibrationActive)
+            {
+                RefreshCalibrationOverlayAndKvm();
+            }
             // 对端拓扑（含 hostId / os）已知后再发一次 role_sync，确保对端裁决时本机身份已就绪
             if (m_softKvm && m_peerState.controlConnected)
             {
@@ -5746,9 +5837,22 @@ void AppState::HandlePeerControlMessage(
                 m_peerConfig.unifiedLayout.applyToSystem = false;
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
                 SyncSoftKvmContext();
-                if (shouldApplyToSystem)
+                if (m_calibrationActive)
                 {
-                    ApplyUnifiedLayoutToLocalSystem(m_peerConfig.unifiedLayout);
+                    // 校准期内收到的 0x11：若涉本机多屏原点变化采用 CCD 零闪烁快路径（4000ms 防回环），并同步刷新浮层与热区
+                    if (ApplyUnifiedLayoutToLocalSystem(
+                            m_peerConfig.unifiedLayout,
+                            /*useCcd=*/true,
+                            /*saveToDatabase=*/false,
+                            kCalibrationCcdSuppressMs))
+                    {
+                        m_calibrationHasIntraHostOriginChanges = true;
+                    }
+                    RefreshCalibrationOverlayAndKvm();
+                }
+                else if (shouldApplyToSystem)
+                {
+                    ApplyUnifiedLayoutToLocalSystem(m_peerConfig.unifiedLayout, /*useCcd=*/true, /*saveToDatabase=*/true);
                 }
                 Notify();
             }
@@ -5758,6 +5862,16 @@ void AppState::HandlePeerControlMessage(
                 SendPeerLayoutIfConnected(false);
             }
         }
+        break;
+    }
+    case PeerProtocol::PeerMessageType::CalibrationStateSync:
+    {
+        HandleCalibrationStateSyncMessage(json);
+        break;
+    }
+    case PeerProtocol::PeerMessageType::CalibrationCursorSync:
+    {
+        HandleRemoteCalibrationCursorSync(payload);
         break;
     }
     case PeerProtocol::PeerMessageType::DdcRelayRequest:
@@ -5952,6 +6066,10 @@ void AppState::RespondPendingPeerTrust(bool allow)
 
 void AppState::UnpairPeer()
 {
+    if (m_calibrationActive)
+    {
+        AbortScreenCalibration("abort_safety", /*notifyPeer=*/false);
+    }
     if (m_peerLink)
     {
         m_peerLink->Unpair();
@@ -5990,12 +6108,30 @@ void AppState::ApplyCanvasUnifiedLayout(
 
     m_peerConfig.unifiedLayout = std::move(next);
     Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
-    SendPeerLayoutIfConnected(applyToSystem);
-    if (applyToSystem)
+    if (m_calibrationActive)
     {
-        ApplyUnifiedLayoutToLocalSystem(m_peerConfig.unifiedLayout);
+        TouchCalibrationActivity();
+        SendPeerLayoutIfConnected(/*applyToSystem=*/false);
+        if (ApplyUnifiedLayoutToLocalSystem(
+                m_peerConfig.unifiedLayout,
+                /*useCcd=*/true,
+                /*saveToDatabase=*/false,
+                kCalibrationCcdSuppressMs))
+        {
+            m_calibrationHasIntraHostOriginChanges = true;
+        }
+        SyncSoftKvmContext();
+        RefreshCalibrationOverlayAndKvm();
     }
-    SyncSoftKvmContext();
+    else
+    {
+        SendPeerLayoutIfConnected(applyToSystem);
+        if (applyToSystem)
+        {
+            ApplyUnifiedLayoutToLocalSystem(m_peerConfig.unifiedLayout, /*useCcd=*/true, /*saveToDatabase=*/true);
+        }
+        SyncSoftKvmContext();
+    }
     Notify();
 }
 
@@ -6142,6 +6278,10 @@ void AppState::DismissTransferCapsule()
 
 void AppState::HandleSystemSuspend()
 {
+    if (m_calibrationActive)
+    {
+        AbortScreenCalibration("abort_safety", /*notifyPeer=*/true);
+    }
     if (m_softKvm)
     {
         m_softKvm->HandleSystemSuspendOrLock();
@@ -6199,6 +6339,81 @@ void AppState::StartSoftKvm()
             });
         }
     };
+    cbs.getCalibrationDonePillRect = [weakSelf]() -> Calibration::ScreenRectPx {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_calibrationOverlay)
+            {
+                return self->m_calibrationOverlay->GetDonePillScreenRect();
+            }
+        }
+        return Calibration::ScreenRectPx{};
+    };
+    cbs.onCalibrationCursorMoved = [weakSelf](int cursorX, int cursorY, bool dragging) {
+        if (auto self = weakSelf.lock())
+        {
+            self->HandleCalibrationCursorMovedFromEngine(cursorX, cursorY, dragging);
+        }
+    };
+    cbs.onCalibrationHoverChanged = [weakSelf, dispatch](std::string const& seamId) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, seamId]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleCalibrationHoverChanged(seamId);
+                }
+            });
+        }
+    };
+    cbs.onCalibrationSeamDragUpdate = [weakSelf, dispatch](std::string const& seamId, double deltaMm) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, seamId, deltaMm]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleCalibrationSeamDragUpdate(seamId, deltaMm);
+                }
+            });
+        }
+    };
+    cbs.onCalibrationSeamDragEnd = [weakSelf, dispatch](std::string const& seamId, double finalDeltaMm) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, seamId, finalDeltaMm]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleCalibrationSeamDragEnd(seamId, finalDeltaMm);
+                }
+            });
+        }
+    };
+    cbs.onCalibrationAbortRequested = [weakSelf, dispatch](std::string const& reason) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, reason]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->AbortScreenCalibration(reason, /*notifyPeer=*/true);
+                }
+            });
+        }
+    };
+
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->SetOnFinishClicked([weakSelf, dispatch]() {
+            if (dispatch)
+            {
+                dispatch([weakSelf]() {
+                    if (auto self = weakSelf.lock())
+                    {
+                        self->FinishScreenCalibration();
+                    }
+                });
+            }
+        });
+    }
 
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
     SyncSoftKvmContext();
@@ -6253,5 +6468,631 @@ void AppState::SetElevatedStartupTaskEnabled(bool enabled)
     SoftKvm::SetElevatedStartupTaskEnabled(enabled);
     m_processElevated = SoftKvm::IsCurrentProcessElevated();
     m_elevatedTaskInstalled = SoftKvm::IsElevatedStartupTaskInstalled();
+    Notify();
+}
+
+// =============================================================================
+// 方案 #1：Windows 实屏红/蓝光晕物理校准与画布粗排统一闭环
+// =============================================================================
+
+void AppState::TouchCalibrationActivity() noexcept
+{
+    uint64_t nowMs = MonotonicNowMs();
+    m_calibrationLastActivityMs = nowMs;
+    m_calibrationLastActivityMsAtomic.store(nowMs, std::memory_order_release);
+}
+
+void AppState::CheckCalibrationIdleTimeout()
+{
+    if (!m_calibrationActive)
+    {
+        return;
+    }
+    uint64_t const nowMs = MonotonicNowMs();
+    uint64_t const lastMs = std::max(
+        m_calibrationLastActivityMs,
+        m_calibrationLastActivityMsAtomic.load(std::memory_order_acquire));
+    if (nowMs >= lastMs && (nowMs - lastMs) >= kCalibrationIdleTimeoutMs)
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "Screen calibration idle timeout (10min), exiting safely",
+            MiDisplay::LogCategory::Topology);
+        AbortScreenCalibration("abort_safety", /*notifyPeer=*/true);
+    }
+}
+
+Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
+    PeerProtocol::UnifiedWorkspaceLayout const& layout) const
+{
+    Calibration::OverlayScene scene{};
+    scene.active = m_calibrationActive;
+    scene.localHostId = m_peerConfig.localHostId;
+    scene.initiatorHostId = m_calibrationInitiatorHostId;
+    scene.isInitiator = m_calibrationActive
+        && !m_peerConfig.localHostId.empty()
+        && m_calibrationInitiatorHostId == m_peerConfig.localHostId;
+    scene.initiatorGdiDeviceName = m_calibrationInitiatorGdiDeviceName;
+    scene.hoveredSeamId = m_calibrationHoveredSeamId;
+    scene.draggingSeamId = m_calibrationDraggingSeamId;
+    scene.draggingDeltaMm = m_calibrationDraggingDeltaMm;
+
+    if (!m_calibrationActive || m_displays.empty())
+    {
+        return scene;
+    }
+
+    auto localTopo = BuildLocalPeerTopology();
+    auto resolution = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, m_peerTopology);
+    scene.seams = resolution.seams;
+    for (auto const& seam : resolution.seams)
+    {
+        if (seam.axis == PeerLayout::WorkspaceSeamAxis::Vertical)
+        {
+            scene.hasVerticalBlueSeam = true;
+        }
+        else
+        {
+            scene.hasHorizontalBlueSeam = true;
+        }
+    }
+
+    scene.displays.reserve(m_displays.size());
+    for (auto const& disp : m_displays)
+    {
+        if (disp.gdiDeviceName.empty()) continue;
+        std::string const dispKey = Util::WideToUtf8(disp.stableKey);
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec spec{};
+        spec.gdiDeviceName = disp.gdiDeviceName;
+        spec.displayKey = dispKey;
+        spec.hostId = m_peerConfig.localHostId;
+        spec.boundsPx = Calibration::ScreenRectPx{ disp.bounds.left, disp.bounds.top, disp.bounds.right, disp.bounds.bottom };
+        spec.workAreaPx = Calibration::ScreenRectPx{ disp.workArea.left, disp.workArea.top, disp.workArea.right, disp.workArea.bottom };
+        spec.dpiScale = QueryDpiScaleForDisplayRect(disp.bounds);
+        spec.isPrimary = disp.isPrimary;
+
+        for (auto const& d : localTopo.displays)
+        {
+            if (d.displayKey == dispKey)
+            {
+                spec.descriptor = d;
+                break;
+            }
+        }
+        bool foundPlacement = false;
+        for (auto const& p : layout.displays)
+        {
+            if (p.hostId == m_peerConfig.localHostId && p.displayKey == dispKey)
+            {
+                spec.placement = p;
+                foundPlacement = true;
+                break;
+            }
+        }
+        if (!foundPlacement)
+        {
+            auto [ow, oh] = disp.EffectiveOrientedSizeMm();
+            spec.placement.hostId = m_peerConfig.localHostId;
+            spec.placement.hostOs = "windows";
+            spec.placement.displayKey = dispKey;
+            spec.placement.widthMm = ow;
+            spec.placement.heightMm = oh;
+            spec.placement.logicalW = static_cast<double>(std::max(1, disp.bounds.Width()));
+            spec.placement.logicalH = static_cast<double>(std::max(1, disp.bounds.Height()));
+            spec.placement.isPrimary = disp.isPrimary;
+        }
+
+        if (auto const* border = resolution.FindBorder(m_peerConfig.localHostId, dispKey))
+        {
+            spec.border = *border;
+        }
+        else
+        {
+            double const w = static_cast<double>(std::max(1, disp.bounds.Width()));
+            double const h = static_cast<double>(std::max(1, disp.bounds.Height()));
+            spec.border.hostId = m_peerConfig.localHostId;
+            spec.border.displayKey = dispKey;
+            spec.border.left = { PeerLayout::DisplayEdgeSegment{ 0.0, h, false, std::nullopt } };
+            spec.border.right = { PeerLayout::DisplayEdgeSegment{ 0.0, h, false, std::nullopt } };
+            spec.border.top = { PeerLayout::DisplayEdgeSegment{ 0.0, w, false, std::nullopt } };
+            spec.border.bottom = { PeerLayout::DisplayEdgeSegment{ 0.0, w, false, std::nullopt } };
+        }
+        scene.displays.push_back(std::move(spec));
+    }
+
+    return scene;
+}
+
+void AppState::RefreshCalibrationOverlayAndKvm(PeerProtocol::UnifiedWorkspaceLayout const* previewLayout)
+{
+    if (!m_calibrationActive)
+    {
+        if (m_calibrationOverlay)
+        {
+            m_calibrationOverlay->Hide();
+        }
+        return;
+    }
+
+    auto const& effectiveLayout = previewLayout ? *previewLayout : m_peerConfig.unifiedLayout;
+    auto scene = BuildCalibrationOverlayScene(effectiveLayout);
+
+    {
+        std::lock_guard<std::mutex> lk(m_calibrationCursorMutex);
+        m_calibrationLocalDisplaysCache = scene.displays;
+    }
+
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->UpdateScene(scene);
+    }
+    if (!previewLayout && m_softKvm)
+    {
+        m_softKvm->UpdateCalibrationGeometry(scene, effectiveLayout);
+    }
+}
+
+void AppState::SyncSoftKvmCalibrationSession()
+{
+    if (!m_softKvm)
+    {
+        return;
+    }
+    if (!m_calibrationActive)
+    {
+        m_softKvm->SetCalibrationSession(
+            false,
+            std::nullopt,
+            Calibration::OverlayScene{},
+            PeerProtocol::UnifiedWorkspaceLayout{});
+        return;
+    }
+
+    std::optional<SoftKvm::KvmRole> roleOverride;
+    if (m_peerState.controlConnected && !m_calibrationActiveDriverHostId.empty())
+    {
+        roleOverride = (m_calibrationActiveDriverHostId == m_peerConfig.localHostId)
+            ? SoftKvm::KvmRole::Controller
+            : SoftKvm::KvmRole::Controlled;
+    }
+    auto scene = BuildCalibrationOverlayScene(m_peerConfig.unifiedLayout);
+    m_softKvm->SetCalibrationSession(true, roleOverride, scene, m_peerConfig.unifiedLayout);
+}
+
+void AppState::SendCalibrationStateSyncIfConnected(bool active, std::string const& reason)
+{
+    if (!m_peerLink || !m_peerState.controlConnected)
+    {
+        return;
+    }
+    PeerProtocol::CalibrationStateSyncPayload pkt{};
+    pkt.v = PeerProtocol::kProtocolVersion;
+    pkt.calibrationId = m_calibrationId;
+    pkt.active = active;
+    pkt.initiatorHostId = m_calibrationInitiatorHostId;
+    pkt.activeDriverHostId = m_calibrationActiveDriverHostId;
+    pkt.tsMs = active ? m_calibrationTsMs : CanonicalNowMs();
+    pkt.reason = reason;
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::CalibrationStateSync,
+        PeerProtocol::SerializeCalibrationStateSync(pkt));
+}
+
+void AppState::SetScreenCalibration(bool active)
+{
+    if (!active)
+    {
+        FinishScreenCalibration();
+        return;
+    }
+    if (m_calibrationActive)
+    {
+        return;
+    }
+    if (m_peerConfig.localHostId.empty())
+    {
+        m_peerConfig.localHostId = m_hostId.empty() ? Config::GenerateId() : m_hostId;
+    }
+
+    auto localTopo = BuildLocalPeerTopology();
+    if (m_peerConfig.unifiedLayout.IsEmpty() && !localTopo.displays.empty())
+    {
+        m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true);
+        Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    }
+
+    // 双机已连接（总活跃屏 >= 2）或单机未连接但本机 >= 2 活跃屏均可进入校准
+    bool const dualHostReady = m_peerState.controlConnected && m_peerConfig.unifiedLayout.displays.size() >= 2;
+    bool const singleHostReady = m_displays.size() >= 2;
+    if (!dualHostReady && !singleHostReady)
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "Screen calibration skipped: fewer than 2 active displays",
+            MiDisplay::LogCategory::Topology);
+        return;
+    }
+
+    // 定位发起端顶部「完成」轻浮层所在屏：优先光标所在屏，回退主屏
+    m_calibrationInitiatorGdiDeviceName.clear();
+    if (auto curDisp = CachedDisplayAtCursor(); curDisp && !curDisp->gdiDeviceName.empty())
+    {
+        m_calibrationInitiatorGdiDeviceName = curDisp->gdiDeviceName;
+    }
+    else
+    {
+        for (auto const& d : m_displays)
+        {
+            if (d.isPrimary && !d.gdiDeviceName.empty())
+            {
+                m_calibrationInitiatorGdiDeviceName = d.gdiDeviceName;
+                break;
+            }
+        }
+        if (m_calibrationInitiatorGdiDeviceName.empty() && !m_displays.empty())
+        {
+            m_calibrationInitiatorGdiDeviceName = m_displays.front().gdiDeviceName;
+        }
+    }
+
+    uint32_t nextId = ++m_calibrationSeq;
+    if (nextId == 0) nextId = ++m_calibrationSeq;
+
+    m_calibrationActive = true;
+    m_calibrationId = nextId;
+    m_calibrationInitiatorHostId = m_peerConfig.localHostId;
+    m_calibrationActiveDriverHostId = m_peerConfig.localHostId;
+    m_calibrationTsMs = CanonicalNowMs();
+    m_calibrationHasIntraHostOriginChanges = false;
+    m_calibrationDragBaseLayout.reset();
+    m_calibrationHoveredSeamId.clear();
+    m_calibrationDraggingSeamId.clear();
+    m_calibrationDraggingDeltaMm = 0.0;
+
+    m_calibrationIdAtomic.store(m_calibrationId, std::memory_order_release);
+    m_calibrationActiveAtomic.store(true, std::memory_order_release);
+    TouchCalibrationActivity();
+
+    MiDisplay::AppLogger::Shared().Info(
+        "Screen calibration started (#" + std::to_string(m_calibrationId)
+            + (m_peerState.controlConnected ? ", dual-host)" : ", single-host)"),
+        MiDisplay::LogCategory::Topology);
+
+    SendCalibrationStateSyncIfConnected(true, "user_start");
+    SyncSoftKvmContext();
+    SyncSoftKvmCalibrationSession();
+    RefreshCalibrationOverlayAndKvm();
+
+    POINT cur{};
+    if (GetCursorPos(&cur) != FALSE)
+    {
+        HandleCalibrationCursorMovedFromEngine(cur.x, cur.y, false);
+    }
+    Notify();
+}
+
+void AppState::FinishScreenCalibration()
+{
+    if (!m_calibrationActive)
+    {
+        return;
+    }
+
+    m_calibrationDragBaseLayout.reset();
+    m_calibrationHoveredSeamId.clear();
+    m_calibrationDraggingSeamId.clear();
+    m_calibrationDraggingDeltaMm = 0.0;
+
+    if (m_calibrationHasIntraHostOriginChanges)
+    {
+        ApplyUnifiedLayoutToLocalSystem(
+            m_peerConfig.unifiedLayout,
+            /*useCcd=*/true,
+            /*saveToDatabase=*/true,
+            kCalibrationCcdSuppressMs,
+            /*forcePersist=*/true);
+    }
+    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    SendPeerLayoutIfConnected(/*applyToSystem=*/false);
+    SendCalibrationStateSyncIfConnected(false, "user_commit");
+
+    MiDisplay::AppLogger::Shared().Info(
+        "Screen calibration committed (#" + std::to_string(m_calibrationId) + ")",
+        MiDisplay::LogCategory::Topology);
+
+    m_calibrationActive = false;
+    m_calibrationHasIntraHostOriginChanges = false;
+    m_calibrationActiveAtomic.store(false, std::memory_order_release);
+    m_calibrationIdAtomic.store(0, std::memory_order_release);
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->Hide();
+    }
+    SyncSoftKvmCalibrationSession();
+    Notify();
+}
+
+void AppState::AbortScreenCalibration(std::string const& reason, bool notifyPeer)
+{
+    if (!m_calibrationActive)
+    {
+        return;
+    }
+
+    if (notifyPeer)
+    {
+        SendCalibrationStateSyncIfConnected(false, reason);
+    }
+
+    MiDisplay::AppLogger::Shared().Info(
+        "Screen calibration exited (#" + std::to_string(m_calibrationId) + ", reason=" + reason + ")",
+        MiDisplay::LogCategory::Topology);
+
+    m_calibrationActive = false;
+    m_calibrationHasIntraHostOriginChanges = false;
+    m_calibrationDragBaseLayout.reset();
+    m_calibrationHoveredSeamId.clear();
+    m_calibrationDraggingSeamId.clear();
+    m_calibrationDraggingDeltaMm = 0.0;
+    m_calibrationActiveAtomic.store(false, std::memory_order_release);
+    m_calibrationIdAtomic.store(0, std::memory_order_release);
+
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->Hide();
+    }
+    SyncSoftKvmCalibrationSession();
+    Notify();
+}
+
+void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
+{
+    auto pktOpt = PeerProtocol::ParseCalibrationStateSync(json);
+    if (!pktOpt)
+    {
+        return;
+    }
+    auto const& pkt = *pktOpt;
+
+    if (pkt.active)
+    {
+        if (!Calibration::ShouldAcceptRemoteCalibrationStart(
+                m_calibrationActive,
+                m_calibrationTsMs,
+                m_calibrationInitiatorHostId,
+                pkt.tsMs,
+                pkt.initiatorHostId))
+        {
+            // 本机并发发起在 (tsMs, initiatorHostId) LWW 中胜出：回推本机状态促成双端收敛
+            SendCalibrationStateSyncIfConnected(true, "user_start");
+            return;
+        }
+
+        auto localTopo = BuildLocalPeerTopology();
+        if (m_peerConfig.unifiedLayout.IsEmpty() && !localTopo.displays.empty())
+        {
+            m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true);
+        }
+
+        m_calibrationActive = true;
+        m_calibrationId = pkt.calibrationId;
+        m_calibrationInitiatorHostId = pkt.initiatorHostId;
+        m_calibrationActiveDriverHostId = pkt.activeDriverHostId;
+        m_calibrationTsMs = pkt.tsMs;
+        m_calibrationHasIntraHostOriginChanges = false;
+        m_calibrationDragBaseLayout.reset();
+        m_calibrationHoveredSeamId.clear();
+        m_calibrationDraggingSeamId.clear();
+        m_calibrationDraggingDeltaMm = 0.0;
+
+        m_calibrationIdAtomic.store(m_calibrationId, std::memory_order_release);
+        m_calibrationActiveAtomic.store(true, std::memory_order_release);
+        TouchCalibrationActivity();
+
+        MiDisplay::AppLogger::Shared().Info(
+            "Screen calibration joined from peer (#" + std::to_string(m_calibrationId)
+                + ", initiator=" + m_calibrationInitiatorHostId + ")",
+            MiDisplay::LogCategory::Topology);
+
+        SyncSoftKvmContext();
+        SyncSoftKvmCalibrationSession();
+        RefreshCalibrationOverlayAndKvm();
+        Notify();
+    }
+    else
+    {
+        if (!m_calibrationActive)
+        {
+            return;
+        }
+        if (pkt.calibrationId != 0 && pkt.calibrationId != m_calibrationId && pkt.tsMs < m_calibrationTsMs)
+        {
+            return;
+        }
+        if (pkt.reason == "user_commit" && m_calibrationHasIntraHostOriginChanges)
+        {
+            ApplyUnifiedLayoutToLocalSystem(
+                m_peerConfig.unifiedLayout,
+                /*useCcd=*/true,
+                /*saveToDatabase=*/true,
+                kCalibrationCcdSuppressMs,
+                /*forcePersist=*/true);
+            Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+        }
+        AbortScreenCalibration(pkt.reason.empty() ? "peer_end" : pkt.reason, /*notifyPeer=*/false);
+    }
+}
+
+void AppState::HandleRemoteCalibrationCursorSync(std::vector<uint8_t> const& payload)
+{
+    if (!m_calibrationActiveAtomic.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    auto pktOpt = PeerProtocol::DecodeCalibrationCursorSync(payload);
+    if (!pktOpt)
+    {
+        return;
+    }
+    uint32_t const activeId = m_calibrationIdAtomic.load(std::memory_order_acquire);
+    if (pktOpt->calibrationId != 0 && activeId != 0 && pktOpt->calibrationId != activeId)
+    {
+        return;
+    }
+    m_calibrationLastActivityMsAtomic.store(MonotonicNowMs(), std::memory_order_release);
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->UpdateCursorMm(
+            static_cast<double>(pktOpt->cursorXMm),
+            static_cast<double>(pktOpt->cursorYMm),
+            pktOpt->visible,
+            pktOpt->dragging);
+    }
+}
+
+void AppState::HandleCalibrationCursorMovedFromEngine(int cursorX, int cursorY, bool dragging)
+{
+    if (!m_calibrationActiveAtomic.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    std::optional<PeerLayout::Point2D> ptMm;
+    {
+        std::lock_guard<std::mutex> lk(m_calibrationCursorMutex);
+        ptMm = Calibration::ProjectLocalCursorToPhysicalMm(m_calibrationLocalDisplaysCache, cursorX, cursorY);
+    }
+    if (!ptMm)
+    {
+        return;
+    }
+
+    uint64_t const nowMs = MonotonicNowMs();
+    m_calibrationLastActivityMsAtomic.store(nowMs, std::memory_order_release);
+
+    if (m_calibrationOverlay)
+    {
+        m_calibrationOverlay->UpdateCursorMm(ptMm->x, ptMm->y, /*visible=*/true, dragging);
+    }
+
+    // 60Hz（16ms 节流）投递至托盘线程发送 0x15 CalibrationCursorSync 16B 大端二进制物理毫米光标（绝不在 hookThread 同步阻塞 TCP）
+    if (m_peerControlConnectedAtomic.load(std::memory_order_acquire))
+    {
+        uint64_t prevSent = m_lastCursorSyncSentMsAtomic.load(std::memory_order_acquire);
+        if (nowMs >= prevSent && (nowMs - prevSent) >= kCalibrationCursorSyncIntervalMs)
+        {
+            if (m_lastCursorSyncSentMsAtomic.compare_exchange_strong(prevSent, nowMs, std::memory_order_acq_rel))
+            {
+                PeerProtocol::CalibrationCursorSyncPayload pkt{};
+                pkt.calibrationId = m_calibrationIdAtomic.load(std::memory_order_acquire);
+                pkt.visible = true;
+                pkt.dragging = dragging;
+                pkt.cursorXMm = static_cast<float>(ptMm->x);
+                pkt.cursorYMm = static_cast<float>(ptMm->y);
+                auto encoded = PeerProtocol::EncodeCalibrationCursorSync(pkt);
+                auto weakSelf = weak_from_this();
+                Post([weakSelf, encoded]() {
+                    if (auto self = weakSelf.lock())
+                    {
+                        if (self->m_calibrationActive && self->m_peerLink && self->m_peerState.controlConnected)
+                        {
+                            self->m_peerLink->SendControlMessage(
+                                PeerProtocol::PeerMessageType::CalibrationCursorSync,
+                                encoded.data(),
+                                encoded.size(),
+                                0);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+void AppState::HandleCalibrationHoverChanged(std::string const& hoveredSeamId)
+{
+    if (!m_calibrationActive || !m_calibrationDraggingSeamId.empty())
+    {
+        return;
+    }
+    if (m_calibrationHoveredSeamId == hoveredSeamId)
+    {
+        return;
+    }
+    m_calibrationHoveredSeamId = hoveredSeamId;
+    TouchCalibrationActivity();
+    RefreshCalibrationOverlayAndKvm();
+}
+
+void AppState::HandleCalibrationSeamDragUpdate(std::string const& seamId, double deltaMm)
+{
+    if (!m_calibrationActive || seamId.empty())
+    {
+        return;
+    }
+    TouchCalibrationActivity();
+    if (!m_calibrationDragBaseLayout.has_value() || m_calibrationDraggingSeamId != seamId)
+    {
+        m_calibrationDragBaseLayout = m_peerConfig.unifiedLayout;
+        m_calibrationDraggingSeamId = seamId;
+        m_calibrationHoveredSeamId = seamId;
+    }
+    m_calibrationDraggingDeltaMm = deltaMm;
+
+    // 拖动中纯内存预览 + 刷新光晕与毫米读数（0 OS 调用、0 落盘、0 网络广播）
+    auto previewLayout = PeerLayout::ApplySeamTangentDelta(
+        *m_calibrationDragBaseLayout,
+        seamId,
+        deltaMm,
+        m_calibrationInitiatorHostId);
+    RefreshCalibrationOverlayAndKvm(&previewLayout);
+}
+
+void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double finalDeltaMm)
+{
+    if (!m_calibrationActive)
+    {
+        return;
+    }
+    TouchCalibrationActivity();
+
+    PeerProtocol::UnifiedWorkspaceLayout baseLayout = m_calibrationDragBaseLayout.has_value()
+        ? *m_calibrationDragBaseLayout
+        : m_peerConfig.unifiedLayout;
+    m_calibrationDragBaseLayout.reset();
+    m_calibrationDraggingSeamId.clear();
+    m_calibrationDraggingDeltaMm = 0.0;
+
+    if (!seamId.empty() && std::isfinite(finalDeltaMm) && std::fabs(finalDeltaMm) > 0.05)
+    {
+        auto nextLayout = PeerLayout::ApplySeamTangentDelta(
+            baseLayout,
+            seamId,
+            finalDeltaMm,
+            m_calibrationInitiatorHostId);
+        nextLayout.v = PeerProtocol::kProtocolVersion;
+        nextLayout.updatedAtMs = CanonicalNowMs();
+        nextLayout.updatedByHostId = m_peerConfig.localHostId;
+        nextLayout.applyToSystem = false;
+
+        m_peerConfig.unifiedLayout = std::move(nextLayout);
+        Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+
+        // 松手分级提交：
+        // - 含同机多屏原点变化：调用 CCD 会话级提交 (saveToDatabase=false) + 4000ms 防回环；
+        // - 仅跨机边改动：ApplyUnifiedLayoutToLocalSystem 检测到本机无差异直接跳过 (0 OS 调用)，仅发 0x11(applyToSystem=false)
+        if (ApplyUnifiedLayoutToLocalSystem(
+                m_peerConfig.unifiedLayout,
+                /*useCcd=*/true,
+                /*saveToDatabase=*/false,
+                kCalibrationCcdSuppressMs))
+        {
+            m_calibrationHasIntraHostOriginChanges = true;
+        }
+        SendPeerLayoutIfConnected(/*applyToSystem=*/false);
+        SyncSoftKvmContext();
+    }
+
+    RefreshCalibrationOverlayAndKvm();
     Notify();
 }

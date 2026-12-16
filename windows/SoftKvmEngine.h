@@ -8,6 +8,7 @@
 
 #include "CursorPortalOverlay.h"
 #include "PeerProtocol.h"
+#include "ScreenCalibrationOverlay.h"
 #include "SoftKvmProtocol.h"
 
 #include <cstdint>
@@ -37,6 +38,14 @@ namespace SoftKvm
         std::function<void(KvmState)> onStateChanged;
         // 对端 0x34 role_sync 经 LWW 裁决改变本机角色后回调（无锁上下文）：AppState 据此持久化配置并刷新设置页
         std::function<void(KvmRole, std::string const&, int64_t)> onRoleSynced;
+
+        // 方案 #1 实屏校准回调（均在钩子与状态锁之外异步触发，getCalibrationDonePillRect 须为零锁原子读取）
+        std::function<Calibration::ScreenRectPx()> getCalibrationDonePillRect;
+        std::function<void(int /*cursorX*/, int /*cursorY*/, bool /*dragging*/)> onCalibrationCursorMoved;
+        std::function<void(std::string const& /*hoveredSeamId*/)> onCalibrationHoverChanged;
+        std::function<void(std::string const& /*seamId*/, double /*deltaMm*/)> onCalibrationSeamDragUpdate;
+        std::function<void(std::string const& /*seamId*/, double /*finalDeltaMm*/)> onCalibrationSeamDragEnd;
+        std::function<void(std::string const& /*reason*/)> onCalibrationAbortRequested;
     };
 
     class Engine
@@ -85,8 +94,16 @@ namespace SoftKvm
         void HandleSystemSuspendOrLock();
         void NotifyLocalSwitchedDisplayToPeer();
 
-        // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关
+        // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关与完整蓝带仲裁会话控制
         void SetCalibrationFreeCrossActive(bool active);
+        void SetCalibrationSession(
+            bool active,
+            std::optional<KvmRole> runtimeRoleOverride,
+            Calibration::OverlayScene const& scene,
+            PeerProtocol::UnifiedWorkspaceLayout const& layout);
+        void UpdateCalibrationGeometry(
+            Calibration::OverlayScene const& scene,
+            PeerProtocol::UnifiedWorkspaceLayout const& layout);
 
         KvmState CurrentState() const noexcept;
 

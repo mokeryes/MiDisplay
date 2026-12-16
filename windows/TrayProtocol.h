@@ -86,6 +86,7 @@ namespace TrayProtocol
         DismissTransferCapsule,     // 关闭已完成/失败状态的右下角传输悬浮胶囊
         ReloadSoftKvmConfig,        // 设置页更新跨屏键鼠配置（开关/热键/互换CmdCtrl/切源跟随）后重载
         SetElevatedStartupTask,     // value: 0/1（免 UAC HighestAvailable 计划任务自启开关）
+        SetScreenCalibration,       // value: 1=开启实屏校准, 0=完成并退出校准
         Exit
     };
 
@@ -394,6 +395,10 @@ namespace TrayProtocol
         int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
         bool kvmProcessElevated{ false };
         bool kvmElevatedTaskInstalled{ false };
+
+        // —— 方案 #1 实屏红/蓝光晕校准会话状态（严格 POD）——
+        bool screenCalibrationActive{ false };
+        bool screenCalibrationIsInitiator{ false };
     };
 
     static_assert(std::is_trivially_copyable_v<Snapshot>);

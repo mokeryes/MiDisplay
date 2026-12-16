@@ -1,7 +1,9 @@
 #include "LanScanner.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
+#include "ScreenCalibrationOverlay.h"
 #include "SystemDisplay.h"
+#include "TrayProtocol.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -1348,6 +1350,153 @@ namespace
         EXPECT_NEAR(wFallback, (1920.0 / 96.0) * 25.4, 1e-6);
         EXPECT_NEAR(hFallback, (1080.0 / 96.0) * 25.4, 1e-6);
     }
+
+    void TestCalibrationHotzoneSignOriginFastPathAndTrayPod()
+    {
+        // 1. TrayProtocol POD & Command range invariant
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::Snapshot>);
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::SetScreenCalibration) >= static_cast<UINT>(TrayProtocol::Command::Refresh));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::SetScreenCalibration) < static_cast<UINT>(TrayProtocol::Command::Exit));
+        TrayProtocol::Snapshot snap{};
+        EXPECT_TRUE(!snap.screenCalibrationActive);
+        EXPECT_TRUE(!snap.screenCalibrationIsInitiator);
+
+        // 2. 0x14 LWW concurrent start arbitration
+        EXPECT_TRUE(Calibration::ShouldAcceptRemoteCalibrationStart(false, 1000, "win-a", 500, "mac-a"));
+        EXPECT_TRUE(Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "win-a", 1001, "mac-a"));
+        EXPECT_TRUE(!Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "win-a", 999, "mac-z"));
+        EXPECT_TRUE(Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "host-a", 1000, "host-b"));
+        EXPECT_TRUE(!Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "host-b", 1000, "host-a"));
+
+        // 3. Anti-DDC-drop fast path: origin-only shift (including sorted order swap) vs resolution/topology change
+        SystemDisplay::DisplayInfo d1{};
+        d1.stableKey = L"DISPLAY#XMI27B3#1";
+        d1.gdiDeviceName = L"\\\\.\\DISPLAY1";
+        d1.bounds = { 0, 0, 3840, 2160 };
+        d1.pixelWidth = 3840;
+        d1.pixelHeight = 2160;
+        d1.rotationDegrees = 0;
+
+        SystemDisplay::DisplayInfo d2{};
+        d2.stableKey = L"DISPLAY#DEL1234#2";
+        d2.gdiDeviceName = L"\\\\.\\DISPLAY2";
+        d2.bounds = { 3840, 0, 5760, 1080 };
+        d2.pixelWidth = 1920;
+        d2.pixelHeight = 1080;
+        d2.rotationDegrees = 0;
+
+        std::vector<SystemDisplay::DisplayInfo> prev{ d1, d2 };
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, prev)); // no move
+
+        auto d2Moved = d2;
+        d2Moved.bounds = { -1920, 240, 0, 1320 }; // moved left of primary -> sort order swaps!
+        std::vector<SystemDisplay::DisplayInfo> shifted{ d2Moved, d1 };
+        EXPECT_TRUE(Calibration::IsOriginOnlyDisplayChange(prev, shifted));
+
+        auto d2Resized = d2Moved;
+        d2Resized.bounds = { -2560, 240, 0, 1680 };
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, { d2Resized, d1 }));
+
+        auto d2Rotated = d2Moved;
+        d2Rotated.rotationDegrees = 90;
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, { d2Rotated, d1 }));
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, { d1 }));
+
+        // 4. Blue seam hotzone hit-test, Done pill priority passthrough, tangent drag sign on fixed & moving displays
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0 },
+        };
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-1";
+        localTopo.os = "windows";
+        PeerProtocol::PeerDisplayDescriptor descA{};
+        descA.displayKey = "win-main"; descA.boundsX = 0; descA.boundsY = 0; descA.boundsW = 2400; descA.boundsH = 1200;
+        descA.orientedWidthMm = 600; descA.orientedHeightMm = 300; descA.isActive = true; descA.isPrimary = true;
+        PeerProtocol::PeerDisplayDescriptor descB{};
+        descB.displayKey = "win-side"; descB.boundsX = 2400; descB.boundsY = 200; descB.boundsW = 1600; descB.boundsH = 800;
+        descB.orientedWidthMm = 400; descB.orientedHeightMm = 200; descB.isActive = true; descB.isPrimary = false;
+        localTopo.displays = { descA, descB };
+
+        auto res = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, std::nullopt);
+        EXPECT_EQ(res.seams.size(), 1u);
+
+        Calibration::OverlayScene scene{};
+        scene.active = true;
+        scene.isInitiator = true;
+        scene.localHostId = "win-1";
+        scene.initiatorHostId = "win-1";
+        scene.seams = res.seams;
+        scene.hasVerticalBlueSeam = true;
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec specA{};
+        specA.gdiDeviceName = L"\\\\.\\DISPLAY1";
+        specA.displayKey = "win-main";
+        specA.hostId = "win-1";
+        specA.boundsPx = { 0, 0, 2400, 1200 };
+        specA.dpiScale = 1.5; // 14 DIP -> 21 px hotzone
+        specA.isPrimary = true;
+        specA.descriptor = descA;
+        specA.placement = layout.displays[0];
+        specA.border = *res.FindBorder("win-1", "win-main");
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec specB{};
+        specB.gdiDeviceName = L"\\\\.\\DISPLAY2";
+        specB.displayKey = "win-side";
+        specB.hostId = "win-1";
+        specB.boundsPx = { 2400, 200, 4000, 1000 };
+        specB.dpiScale = 1.0; // 14 DIP -> 14 px hotzone
+        specB.isPrimary = false;
+        specB.descriptor = descB;
+        specB.placement = layout.displays[1];
+        specB.border = *res.FindBorder("win-1", "win-side");
+        scene.displays = { specA, specB };
+
+        // Overlap on Main right edge is y in [50..250] mm -> [200..1000] px
+        // Hit inside blue right edge (10px inward, y=500): hits!
+        auto hitA = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 500, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(hitA.has_value());
+        EXPECT_EQ(hitA->seamId, res.seams[0].seamId);
+        EXPECT_NEAR(hitA->tangentSign, 1.0, 1e-6); // Main is fixed -> +1
+
+        // Red segment on Main right edge (y=50 < 200): must NOT hit!
+        auto missRed = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 50, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!missRed.has_value());
+
+        // Outside 14 DIP (21px @ 150%) hotzone on Main (25px inward): must NOT hit!
+        auto missDeep = Calibration::HitTestBlueSeamHotzone(scene, layout, 2374, 500, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!missDeep.has_value());
+
+        // Done pill priority passthrough: even if overlapping hotzone, Done pill suppresses hit!
+        Calibration::ScreenRectPx donePill{ 2380, 480, 2400, 520 };
+        auto passDone = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 500, donePill);
+        EXPECT_TRUE(!passDone.has_value());
+
+        // Hit on Side left edge (moving display): tangentSign must be -1.0!
+        auto hitB = Calibration::HitTestBlueSeamHotzone(scene, layout, 2405, 500, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(hitB.has_value());
+        EXPECT_NEAR(hitB->tangentSign, -1.0, 1e-6);
+
+        // Verify direct manipulation physics: dragging DOWN (+20mm) on Main shifts Main's blue start down by +20mm
+        auto afterDragA = PeerLayout::ApplySeamTangentDelta(layout, hitA->seamId, 20.0 * hitA->tangentSign, "win-1");
+        EXPECT_NEAR(afterDragA.displays[1].yMm, 70.0, 1e-6);
+        // Dragging DOWN (+20mm) on Side (moving display) shifts Side's yMm by -20mm so overlap on Side shifts down
+        auto afterDragB = PeerLayout::ApplySeamTangentDelta(layout, hitB->seamId, 20.0 * hitB->tangentSign, "win-1");
+        EXPECT_NEAR(afterDragB.displays[1].yMm, 30.0, 1e-6);
+
+        // 5. Guide line physical span check & mm badge formatting
+        auto guideInRange = Calibration::ComputeGuideLinePositionPx(specB, { 700.0, 150.0 }, 3, PeerLayout::WorkspaceSeamAxis::Vertical);
+        EXPECT_TRUE(guideInRange.has_value());
+        EXPECT_EQ(*guideInRange, 200 + 400 - 1); // midpoint of specB (200..1000) minus 3/2
+
+        auto guideOutOfRange = Calibration::ComputeGuideLinePositionPx(specB, { 100.0, 10.0 }, 3, PeerLayout::WorkspaceSeamAxis::Vertical);
+        EXPECT_TRUE(!guideOutOfRange.has_value()); // y=10mm is above Side's top (50mm)
+
+        EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(18.4) == L"+18 mm");
+        EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(-12.2) == L"-12 mm");
+        EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(0.0) == L"0 mm");
+    }
 } // namespace
 
 int main()
@@ -1369,6 +1518,7 @@ int main()
     RunTest("0x14 CalibrationStateSync JSON & 0x15 16B Big-Endian Exact Vector", TestCalibrationWireCodecsAndExactHexVectors);
     RunTest("4-Screen Full Seams & Red/Blue Complement Border Slicing", TestFourScreenFullSeamsAndComplementBorders);
     RunTest("ApplySeamTangentDelta + Overlap Push-Out + Mixed-DPI Projection & DPI Fallback", TestSeamTangentDeltaAndMixedDpiProjection);
+    RunTest("Calibration Hotzone, Done-Pill Passthrough, Tangent Sign, Origin-Only DDC Fast Path & TrayProtocol POD", TestCalibrationHotzoneSignOriginFastPathAndTrayPod);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

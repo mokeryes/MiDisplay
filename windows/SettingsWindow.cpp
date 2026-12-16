@@ -1244,6 +1244,13 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         }
     }
 
+    if (!m_snapshot.screenCalibrationActive && m_canvasDragging)
+    {
+        m_canvasDragging = false;
+        m_canvasDragIndex = -1;
+        m_canvasDirty = false;
+    }
+
     if (IsVisible() && m_activePane == Pane::Monitors)
     {
         bool anyFieldFocused =
@@ -6060,7 +6067,9 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         + std::to_wstring(kvmCfg.roleUpdatedAtMs) + L":"
         + (m_recordingKvmTrigger ? L"R1:" : L"R0:")
         + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
-        + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0");
+        + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0")
+        + L"|CAL:" + (m_snapshot.screenCalibrationActive ? L"1:" : L"0:")
+        + (m_snapshot.screenCalibrationIsInitiator ? L"1" : L"0");
     return sig;
 }
 
@@ -6536,27 +6545,37 @@ void SettingsWindow::RebuildSynergyPane()
     m_canvasHeaderActions = StackPanel();
     m_canvasHeaderActions.Orientation(Orientation::Horizontal);
     m_canvasHeaderActions.Spacing(8.0);
-    if (m_canvasDirty)
+    if (m_snapshot.screenCalibrationActive)
     {
         m_canvasHeaderActions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
-            L"重置",
+            L"完成校准",
             m_palette,
             [this] {
                 m_canvasDirty = false;
-                SyncCanvasDisplaysFromSnapshot();
-                RebuildSynergyPane();
+                if (OnCommand) OnCommand(TrayProtocol::Command::SetScreenCalibration, 0);
             },
-            /*prominent=*/false,
+            /*prominent=*/true,
             28.0));
     }
-    m_canvasHeaderActions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
-        L"应用",
-        m_palette,
-        [this] {
-            CommitUnifiedCanvasApply();
-        },
-        /*prominent=*/m_canvasDirty,
-        28.0));
+    else
+    {
+        bool const canCalibrate = (m_canvasDisplays.size() >= 2);
+        auto calBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"校准屏幕",
+            m_palette,
+            [this, canCalibrate] {
+                if (!canCalibrate) return;
+                if (OnCommand) OnCommand(TrayProtocol::Command::SetScreenCalibration, 1);
+            },
+            /*prominent=*/false,
+            28.0);
+        if (!canCalibrate)
+        {
+            calBtn.Opacity(0.45);
+            calBtn.IsHitTestVisible(false);
+        }
+        m_canvasHeaderActions.Children().Append(calBtn);
+    }
     Grid::SetColumn(m_canvasHeaderActions, 1);
     arrangeHeader.Children().Append(m_canvasHeaderActions);
     arrangeCardBody.Children().Append(arrangeHeader);
@@ -6983,8 +7002,10 @@ void SettingsWindow::RenderUnifiedCanvas()
             tileRoot.Children().Append(foot);
         }
 
-        // 每块屏幕独立指针拖拽（严格全限定 winrt::Windows::Foundation::IInspectable）
+        // 每块屏幕独立指针拖拽（严格全限定 winrt::Windows::Foundation::IInspectable）：
+        // 默认态只读禁拖；校准态解锁粗排，松手立即同步更新实屏光晕与接缝
         tileRoot.PointerPressed([this, i](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
+            if (!m_snapshot.screenCalibrationActive) return;
             if (!m_synergyCanvas || i >= m_canvasDisplays.size() || i >= m_canvasTileRoots.size()) return;
             auto pt = e.GetCurrentPoint(m_synergyCanvas).Position();
             m_canvasDragging = true;
@@ -6999,6 +7020,7 @@ void SettingsWindow::RenderUnifiedCanvas()
         });
 
         tileRoot.PointerMoved([this, i](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
+            if (!m_snapshot.screenCalibrationActive) return;
             if (!m_canvasDragging || m_canvasDragIndex != static_cast<int>(i) || !m_synergyCanvas) return;
             if (i >= m_canvasDisplays.size()) return;
             auto pt = e.GetCurrentPoint(m_synergyCanvas).Position();
@@ -7024,12 +7046,9 @@ void SettingsWindow::RenderUnifiedCanvas()
                 Canvas::SetZIndex(m_canvasTileRoots[i], 1);
             }
             ResolveCanvasOverlaps(i);
-            bool wasDirty = m_canvasDirty;
-            m_canvasDirty = true;
-            if (!wasDirty)
+            if (m_snapshot.screenCalibrationActive)
             {
-                // 首次脏编辑后重建顶部 [重置]/[应用] 按钮状态并重新居中画布
-                RebuildSynergyPane();
+                CommitUnifiedCanvasApply();
             }
             else
             {
@@ -7265,7 +7284,7 @@ void SettingsWindow::CommitUnifiedCanvasApply()
 
     m_canvasDirty = false;
     OnApplyUnifiedLayout(payload);
-    RebuildSynergyPane();
+    RenderUnifiedCanvas();
 }
 
 void SettingsWindow::StartKvmTriggerRecording()

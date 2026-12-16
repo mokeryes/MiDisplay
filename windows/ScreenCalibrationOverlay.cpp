@@ -1,0 +1,1786 @@
+#include "ScreenCalibrationOverlay.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_set>
+
+#ifdef _WIN32
+
+#include <windowsx.h>
+
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+
+using Microsoft::WRL::ComPtr;
+
+namespace Calibration
+{
+    namespace
+    {
+        constexpr wchar_t kCmdWindowClass[] = L"MiDisplayCalibrationOverlayCmd";
+        constexpr wchar_t kPassiveWindowClass[] = L"MiDisplayCalibrationOverlayPassive";
+        constexpr wchar_t kDonePillWindowClass[] = L"MiDisplayCalibrationDonePill";
+
+        constexpr UINT kMsgSyncScene = WM_APP + 240;
+        constexpr UINT kMsgMoveGuides = WM_APP + 241;
+        constexpr UINT kMsgShutdown = WM_APP + 242;
+
+        // 发起端顶部 Smoked Obsidian Liquid Glass「完成」轻浮层尺寸（DIP）
+        constexpr float kDonePillShadowPadDip = 12.0f;
+        constexpr float kDonePillWidthDip = 312.0f;
+        constexpr float kDonePillHeightDip = 44.0f;
+        constexpr float kDoneBtnWidthDip = 64.0f;
+        constexpr float kDoneBtnHeightDip = 28.0f;
+
+        // 拖动毫米读数胶囊尺寸（DIP）
+        constexpr float kDragBadgeShadowPadDip = 8.0f;
+        constexpr float kDragBadgeWidthDip = 84.0f;
+        constexpr float kDragBadgeHeightDip = 28.0f;
+
+        D2D1_COLOR_F RgbaF(uint8_t r, uint8_t g, uint8_t b, float a) noexcept
+        {
+            return D2D1::ColorF(
+                static_cast<float>(r) / 255.0f,
+                static_cast<float>(g) / 255.0f,
+                static_cast<float>(b) / 255.0f,
+                std::clamp(a, 0.0f, 1.0f));
+        }
+
+        // 校准光晕语义色（红 #E03E2D 不可穿，蓝 #2E7CF6 可穿）与 DESIGN.md Smoked Obsidian Liquid Glass
+        D2D1_COLOR_F ColorRedGlow(float a) noexcept { return RgbaF(0xE0, 0x3E, 0x2D, a); }
+        D2D1_COLOR_F ColorBlueGlow(float a) noexcept { return RgbaF(0x2E, 0x7C, 0xF6, a); }
+        D2D1_COLOR_F ColorObsidian(float a) noexcept { return RgbaF(0x11, 0x11, 0x14, a); }
+        D2D1_COLOR_F ColorWhite(float a) noexcept { return RgbaF(0xFF, 0xFF, 0xFF, a); }
+
+        size_t EdgeToIndex(PeerLayout::AdjacencyEdge edge) noexcept
+        {
+            switch (edge)
+            {
+            case PeerLayout::AdjacencyEdge::Left: return 0;
+            case PeerLayout::AdjacencyEdge::Right: return 1;
+            case PeerLayout::AdjacencyEdge::Top: return 2;
+            case PeerLayout::AdjacencyEdge::Bottom: return 3;
+            }
+            return 0;
+        }
+
+        ComPtr<IDWriteTextFormat> CreateTextFormat(
+            IDWriteFactory* dw,
+            float sizeDip,
+            DWRITE_FONT_WEIGHT weight,
+            DWRITE_TEXT_ALIGNMENT align)
+        {
+            ComPtr<IDWriteTextFormat> fmt;
+            if (!dw) return fmt;
+            if (FAILED(dw->CreateTextFormat(
+                    L"Segoe UI",
+                    nullptr,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    sizeDip,
+                    L"zh-CN",
+                    &fmt)) || !fmt)
+            {
+                return nullptr;
+            }
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            fmt->SetTextAlignment(align);
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            return fmt;
+        }
+
+        ComPtr<IDWriteTextLayout> CreateTextLayout(
+            IDWriteFactory* dw,
+            IDWriteTextFormat* fmt,
+            std::wstring const& text,
+            float maxW,
+            float maxH,
+            bool tabular)
+        {
+            ComPtr<IDWriteTextLayout> layout;
+            if (!dw || !fmt) return layout;
+            if (FAILED(dw->CreateTextLayout(
+                    text.c_str(),
+                    static_cast<UINT32>(text.size()),
+                    fmt,
+                    (std::max)(1.0f, maxW),
+                    (std::max)(1.0f, maxH),
+                    &layout)) || !layout)
+            {
+                return nullptr;
+            }
+            if (tabular && !text.empty())
+            {
+                ComPtr<IDWriteTypography> typo;
+                if (SUCCEEDED(dw->CreateTypography(&typo)) && typo)
+                {
+                    DWRITE_FONT_FEATURE feat{};
+                    feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
+                    feat.parameter = 1;
+                    typo->AddFontFeature(feat);
+                    DWRITE_TEXT_RANGE range{ 0, static_cast<UINT32>(text.size()) };
+                    layout->SetTypography(typo.Get(), range);
+                }
+            }
+            return layout;
+        }
+
+        void DrawBidirectionalArrow(
+            ID2D1RenderTarget* rt,
+            ID2D1Factory* factory,
+            float cx,
+            float cy,
+            bool vertical,
+            bool highlighted)
+        {
+            if (!rt || !factory) return;
+
+            if (highlighted)
+            {
+                float pillW = vertical ? 11.0f : 22.0f;
+                float pillH = vertical ? 22.0f : 11.0f;
+                D2D1_RECT_F pr = D2D1::RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f);
+                float r = (std::min)(pillW, pillH) * 0.5f;
+                ComPtr<ID2D1SolidColorBrush> bgBrush;
+                ComPtr<ID2D1SolidColorBrush> rimBrush;
+                rt->CreateSolidColorBrush(ColorObsidian(0.76f), &bgBrush);
+                rt->CreateSolidColorBrush(ColorWhite(0.28f), &rimBrush);
+                if (bgBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(pr, r, r), bgBrush.Get());
+                if (rimBrush) rt->DrawRoundedRectangle(D2D1::RoundedRect(pr, r, r), rimBrush.Get(), 0.9f);
+            }
+
+            ComPtr<ID2D1SolidColorBrush> strokeBrush;
+            rt->CreateSolidColorBrush(ColorWhite(highlighted ? 0.98f : 0.88f), &strokeBrush);
+            if (!strokeBrush) return;
+
+            ComPtr<ID2D1StrokeStyle> roundStyle;
+            D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_LINE_JOIN_ROUND);
+            factory->CreateStrokeStyle(sp, nullptr, 0, &roundStyle);
+
+            float const halfSpan = highlighted ? 6.2f : 5.2f;
+            float const headLen = highlighted ? 3.0f : 2.5f;
+            float const strokeW = highlighted ? 1.65f : 1.4f;
+
+            if (vertical)
+            {
+                // 竖缝 ↕ 微标
+                rt->DrawLine(D2D1::Point2F(cx, cy - halfSpan), D2D1::Point2F(cx, cy + halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx - headLen, cy - halfSpan + headLen), D2D1::Point2F(cx, cy - halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx + headLen, cy - halfSpan + headLen), D2D1::Point2F(cx, cy - halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx - headLen, cy + halfSpan - headLen), D2D1::Point2F(cx, cy + halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx + headLen, cy + halfSpan - headLen), D2D1::Point2F(cx, cy + halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
+            }
+            else
+            {
+                // 横缝 ↔ 微标
+                rt->DrawLine(D2D1::Point2F(cx - halfSpan, cy), D2D1::Point2F(cx + halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx - halfSpan + headLen, cy - headLen), D2D1::Point2F(cx - halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx - halfSpan + headLen, cy + headLen), D2D1::Point2F(cx - halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx + halfSpan - headLen, cy - headLen), D2D1::Point2F(cx + halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
+                rt->DrawLine(D2D1::Point2F(cx + halfSpan - headLen, cy + headLen), D2D1::Point2F(cx + halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
+            }
+        }
+    } // namespace
+
+    ScreenCalibrationOverlay::ScreenCalibrationOverlay() = default;
+
+    ScreenCalibrationOverlay::~ScreenCalibrationOverlay()
+    {
+        Stop();
+    }
+
+    void ScreenCalibrationOverlay::SetOnFinishClicked(std::function<void()> callback)
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_onFinishClicked = std::move(callback);
+    }
+
+    ScreenRectPx ScreenCalibrationOverlay::GetDonePillScreenRect() const noexcept
+    {
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            uint64_t const seq1 = m_donePillSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1ULL) != 0ULL)
+            {
+                continue;
+            }
+            bool const visible = m_donePillVisibleAtomic.load(std::memory_order_relaxed);
+            ScreenRectPx rect{};
+            if (visible)
+            {
+                rect.left = m_donePillLeftAtomic.load(std::memory_order_relaxed);
+                rect.top = m_donePillTopAtomic.load(std::memory_order_relaxed);
+                rect.right = m_donePillRightAtomic.load(std::memory_order_relaxed);
+                rect.bottom = m_donePillBottomAtomic.load(std::memory_order_relaxed);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (m_donePillSeq.load(std::memory_order_relaxed) == seq1)
+            {
+                return visible ? rect : ScreenRectPx{};
+            }
+        }
+        return ScreenRectPx{};
+    }
+
+    void ScreenCalibrationOverlay::PublishDonePillRect(ScreenRectPx const& rect) noexcept
+    {
+        uint64_t const cur = m_donePillSeq.load(std::memory_order_relaxed);
+        m_donePillSeq.store(cur + 1ULL, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        if (rect.IsEmpty())
+        {
+            m_donePillVisibleAtomic.store(false, std::memory_order_relaxed);
+            m_donePillLeftAtomic.store(0, std::memory_order_relaxed);
+            m_donePillTopAtomic.store(0, std::memory_order_relaxed);
+            m_donePillRightAtomic.store(0, std::memory_order_relaxed);
+            m_donePillBottomAtomic.store(0, std::memory_order_relaxed);
+        }
+        else
+        {
+            m_donePillLeftAtomic.store(rect.left, std::memory_order_relaxed);
+            m_donePillTopAtomic.store(rect.top, std::memory_order_relaxed);
+            m_donePillRightAtomic.store(rect.right, std::memory_order_relaxed);
+            m_donePillBottomAtomic.store(rect.bottom, std::memory_order_relaxed);
+            m_donePillVisibleAtomic.store(true, std::memory_order_relaxed);
+        }
+        m_donePillSeq.store(cur + 2ULL, std::memory_order_release);
+    }
+
+    bool ScreenCalibrationOverlay::EnsureThreadStarted()
+    {
+        std::unique_lock<std::mutex> lk(m_mutex);
+        if (m_stopped)
+        {
+            return false;
+        }
+        if (m_uiThread.joinable())
+        {
+            return m_cmdHwnd != nullptr;
+        }
+        m_threadReady = false;
+        m_threadStartFailed = false;
+        m_uiThread = std::thread([this] { UiThreadLoop(); });
+        m_readyCv.wait(lk, [this] { return m_threadReady || m_threadStartFailed; });
+        return m_cmdHwnd != nullptr && !m_threadStartFailed;
+    }
+
+    void ScreenCalibrationOverlay::UpdateScene(OverlayScene scene)
+    {
+        if (!scene.active)
+        {
+            Hide();
+            return;
+        }
+        if (!EnsureThreadStarted())
+        {
+            return;
+        }
+        HWND target = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_pendingScene = std::move(scene);
+            m_sceneDirty = true;
+            target = m_cmdHwnd;
+        }
+        if (target)
+        {
+            PostMessageW(target, kMsgSyncScene, 0, 0);
+        }
+    }
+
+    void ScreenCalibrationOverlay::UpdateCursorMm(double xMm, double yMm, bool visible, bool dragging)
+    {
+        if (!std::isfinite(xMm) || !std::isfinite(yMm))
+        {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_cursorMutex);
+            m_cursorXMm = xMm;
+            m_cursorYMm = yMm;
+            m_cursorVisible = visible;
+            m_cursorDragging = dragging;
+        }
+        HWND target = m_atomicCmdHwnd.load(std::memory_order_acquire);
+        if (target && !m_guidePostPending.exchange(true, std::memory_order_acq_rel))
+        {
+            if (PostMessageW(target, kMsgMoveGuides, 0, 0) == FALSE)
+            {
+                m_guidePostPending.store(false, std::memory_order_release);
+            }
+        }
+    }
+
+    void ScreenCalibrationOverlay::Hide()
+    {
+        PublishDonePillRect(ScreenRectPx{});
+        HWND target = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_pendingScene = OverlayScene{};
+            m_pendingScene.active = false;
+            m_sceneDirty = true;
+            target = m_cmdHwnd;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_cursorMutex);
+            m_cursorVisible = false;
+            m_cursorDragging = false;
+        }
+        if (target)
+        {
+            PostMessageW(target, kMsgSyncScene, 0, 0);
+        }
+    }
+
+    void ScreenCalibrationOverlay::Stop()
+    {
+        PublishDonePillRect(ScreenRectPx{});
+        std::thread toJoin;
+        HWND target = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_stopped = true;
+            target = m_cmdHwnd;
+            m_cmdHwnd = nullptr;
+            m_atomicCmdHwnd.store(nullptr, std::memory_order_release);
+            if (m_uiThread.joinable())
+            {
+                toJoin = std::move(m_uiThread);
+            }
+        }
+        if (target)
+        {
+            PostMessageW(target, kMsgShutdown, 0, 0);
+        }
+        if (toJoin.joinable())
+        {
+            toJoin.join();
+        }
+    }
+
+    void ScreenCalibrationOverlay::UiThreadLoop()
+    {
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW existing{};
+        existing.cbSize = sizeof(existing);
+        if (GetClassInfoExW(inst, kCmdWindowClass, &existing) == FALSE)
+        {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = &ScreenCalibrationOverlay::CommandWindowProc;
+            wc.hInstance = inst;
+            wc.lpszClassName = kCmdWindowClass;
+            RegisterClassExW(&wc);
+        }
+
+        HWND cmd = CreateWindowExW(
+            0,
+            kCmdWindowClass,
+            L"",
+            0,
+            0, 0, 0, 0,
+            HWND_MESSAGE,
+            nullptr,
+            inst,
+            this);
+
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_cmdHwnd = cmd;
+            m_atomicCmdHwnd.store(cmd, std::memory_order_release);
+            m_threadReady = (cmd != nullptr);
+            m_threadStartFailed = (cmd == nullptr);
+        }
+        m_readyCv.notify_all();
+
+        if (!cmd)
+        {
+            return;
+        }
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        ReleaseAllSurfacesOnUiThread();
+        PublishDonePillRect(ScreenRectPx{});
+
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_atomicCmdHwnd.store(nullptr, std::memory_order_release);
+            m_cmdHwnd = nullptr;
+        }
+        SetWindowLongPtrW(cmd, GWLP_USERDATA, 0);
+        DestroyWindow(cmd);
+    }
+
+    LRESULT CALLBACK ScreenCalibrationOverlay::CommandWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (msg == WM_NCCREATE)
+        {
+            auto const* cs = reinterpret_cast<CREATESTRUCTW const*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<ScreenCalibrationOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        switch (msg)
+        {
+        case kMsgSyncScene:
+        {
+            OverlayScene scene{};
+            bool hasScene = false;
+            {
+                std::lock_guard<std::mutex> lk(self->m_mutex);
+                if (self->m_sceneDirty)
+                {
+                    scene = self->m_pendingScene;
+                    self->m_sceneDirty = false;
+                    hasScene = true;
+                }
+            }
+            if (hasScene)
+            {
+                if (scene.active)
+                {
+                    self->ApplySceneOnUiThread(scene);
+                }
+                else
+                {
+                    self->HideAllOnUiThread();
+                }
+            }
+            return 0;
+        }
+        case kMsgMoveGuides:
+        {
+            self->m_guidePostPending.store(false, std::memory_order_release);
+            self->ApplyCursorGuidesOnUiThread();
+            return 0;
+        }
+        case kMsgShutdown:
+        {
+            self->HideAllOnUiThread();
+            PostQuitMessage(0);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    LRESULT CALLBACK ScreenCalibrationOverlay::PassiveWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        switch (msg)
+        {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    LRESULT CALLBACK ScreenCalibrationOverlay::DonePillWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (msg == WM_NCCREATE)
+        {
+            auto const* cs = reinterpret_cast<CREATESTRUCTW const*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<ScreenCalibrationOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        return self->HandleDonePillMessage(hwnd, msg, wParam, lParam);
+    }
+
+    bool ScreenCalibrationOverlay::EnsureGraphicsResources()
+    {
+        if (!m_d2dFactory)
+        {
+            if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf())) || !m_d2dFactory)
+            {
+                return false;
+            }
+        }
+        if (!m_dwriteFactory)
+        {
+            if (FAILED(DWriteCreateFactory(
+                    DWRITE_FACTORY_TYPE_SHARED,
+                    __uuidof(IDWriteFactory),
+                    reinterpret_cast<IUnknown**>(m_dwriteFactory.GetAddressOf()))) || !m_dwriteFactory)
+            {
+                return false;
+            }
+        }
+        if (!m_dcTarget)
+        {
+            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f,
+                96.0f,
+                D2D1_RENDER_TARGET_USAGE_NONE,
+                D2D1_FEATURE_LEVEL_DEFAULT);
+            if (FAILED(m_d2dFactory->CreateDCRenderTarget(&props, m_dcTarget.GetAddressOf())) || !m_dcTarget)
+            {
+                return false;
+            }
+            m_dcTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            m_dcTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        return true;
+    }
+
+    void ScreenCalibrationOverlay::ReleaseAllSurfacesOnUiThread()
+    {
+        for (auto& kv : m_screenPool)
+        {
+            for (auto& e : kv.second.edges) DestroySurface(e);
+            DestroySurface(kv.second.horizGuide);
+            DestroySurface(kv.second.vertGuide);
+        }
+        m_screenPool.clear();
+        if (m_donePill.hwnd)
+        {
+            SetWindowLongPtrW(m_donePill.hwnd, GWLP_USERDATA, 0);
+        }
+        DestroySurface(m_donePill);
+        DestroySurface(m_dragBadge);
+        m_dcTarget.Reset();
+        m_dwriteFactory.Reset();
+        m_d2dFactory.Reset();
+    }
+
+    bool ScreenCalibrationOverlay::EnsureSurfaceWindow(
+        LayeredSurface& surface,
+        wchar_t const* className,
+        bool interactive,
+        void* userData)
+    {
+        if (surface.hwnd && IsWindow(surface.hwnd) != FALSE)
+        {
+            return true;
+        }
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW existing{};
+        existing.cbSize = sizeof(existing);
+        if (GetClassInfoExW(inst, className, &existing) == FALSE)
+        {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = interactive ? &ScreenCalibrationOverlay::DonePillWindowProc : &ScreenCalibrationOverlay::PassiveWindowProc;
+            wc.hInstance = inst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = className;
+            if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            {
+                return false;
+            }
+        }
+        DWORD exStyle = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        if (!interactive)
+        {
+            exStyle |= WS_EX_TRANSPARENT;
+        }
+        surface.hwnd = CreateWindowExW(
+            exStyle,
+            className,
+            L"",
+            WS_POPUP,
+            0, 0, 1, 1,
+            nullptr,
+            nullptr,
+            inst,
+            userData);
+        surface.visible = false;
+        surface.bitmapUploaded = false;
+        return surface.hwnd != nullptr;
+    }
+
+    bool ScreenCalibrationOverlay::EnsureSurfaceBitmap(LayeredSurface& surface, int pixelWidth, int pixelHeight)
+    {
+        if (pixelWidth <= 0 || pixelHeight <= 0) return false;
+        if (surface.memDc && surface.dib && surface.width == pixelWidth && surface.height == pixelHeight)
+        {
+            return true;
+        }
+        ReleaseSurfaceBitmap(surface);
+
+        HDC screenDc = GetDC(nullptr);
+        surface.memDc = CreateCompatibleDC(screenDc);
+        ReleaseDC(nullptr, screenDc);
+        if (!surface.memDc) return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = pixelWidth;
+        bmi.bmiHeader.biHeight = -pixelHeight; // top-down 32bpp premultiplied DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        surface.dib = CreateDIBSection(surface.memDc, &bmi, DIB_RGB_COLORS, &surface.bits, nullptr, 0);
+        if (!surface.dib || !surface.bits)
+        {
+            ReleaseSurfaceBitmap(surface);
+            return false;
+        }
+        surface.oldBmp = SelectObject(surface.memDc, surface.dib);
+        surface.width = pixelWidth;
+        surface.height = pixelHeight;
+        surface.bitmapUploaded = false;
+        return true;
+    }
+
+    void ScreenCalibrationOverlay::ReleaseSurfaceBitmap(LayeredSurface& surface)
+    {
+        if (surface.memDc && surface.oldBmp)
+        {
+            SelectObject(surface.memDc, surface.oldBmp);
+            surface.oldBmp = nullptr;
+        }
+        if (surface.dib)
+        {
+            DeleteObject(surface.dib);
+            surface.dib = nullptr;
+        }
+        if (surface.memDc)
+        {
+            DeleteDC(surface.memDc);
+            surface.memDc = nullptr;
+        }
+        surface.bits = nullptr;
+        surface.width = 0;
+        surface.height = 0;
+        surface.bitmapUploaded = false;
+    }
+
+    void ScreenCalibrationOverlay::DestroySurface(LayeredSurface& surface)
+    {
+        if (surface.hwnd)
+        {
+            DestroyWindow(surface.hwnd);
+            surface.hwnd = nullptr;
+        }
+        surface.visible = false;
+        ReleaseSurfaceBitmap(surface);
+    }
+
+    bool ScreenCalibrationOverlay::PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha)
+    {
+        if (!surface.hwnd || !surface.memDc || surface.width <= 0 || surface.height <= 0)
+        {
+            return false;
+        }
+        POINT dstPos{ x, y };
+        SIZE wndSize{ surface.width, surface.height };
+        POINT srcPos{ 0, 0 };
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = alpha;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+
+        BOOL ok = UpdateLayeredWindow(
+            surface.hwnd,
+            nullptr,
+            &dstPos,
+            &wndSize,
+            surface.memDc,
+            &srcPos,
+            0,
+            &blend,
+            ULW_ALPHA);
+        if (!ok) return false;
+
+        surface.lastX = x;
+        surface.lastY = y;
+        surface.bitmapUploaded = true;
+        if (!surface.visible || IsWindowVisible(surface.hwnd) == FALSE)
+        {
+            SetWindowPos(
+                surface.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+            surface.visible = true;
+        }
+        return true;
+    }
+
+    void ScreenCalibrationOverlay::MoveGuideSurfaceFast(LayeredSurface& surface, int x, int y)
+    {
+        if (!surface.hwnd || !surface.bitmapUploaded)
+        {
+            return;
+        }
+        if (surface.visible && surface.lastX == x && surface.lastY == y)
+        {
+            return;
+        }
+        if (!surface.visible)
+        {
+            // 首次显现（或移入该屏物理区间）：复用已上传 DWM 分层位图，零重绘展示并置顶
+            SetWindowPos(
+                surface.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+            surface.visible = true;
+            surface.lastX = x;
+            surface.lastY = y;
+            return;
+        }
+        // 120/160Hz 热路径：仅调用 SetWindowPos(..., SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW)
+        SetWindowPos(
+            surface.hwnd,
+            nullptr,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+        surface.lastX = x;
+        surface.lastY = y;
+    }
+
+    void ScreenCalibrationOverlay::HideSurface(LayeredSurface& surface)
+    {
+        if (surface.hwnd && (surface.visible || IsWindowVisible(surface.hwnd) != FALSE))
+        {
+            ShowWindow(surface.hwnd, SW_HIDE);
+        }
+        surface.visible = false;
+    }
+
+    void ScreenCalibrationOverlay::HideAllOnUiThread()
+    {
+        m_activeScene.active = false;
+        for (auto& kv : m_screenPool)
+        {
+            for (auto& e : kv.second.edges) HideSurface(e);
+            HideSurface(kv.second.horizGuide);
+            HideSurface(kv.second.vertGuide);
+        }
+        m_doneHover = false;
+        m_donePressed = false;
+        m_doneTrackingMouse = false;
+        HideSurface(m_donePill);
+        HideSurface(m_dragBadge);
+        PublishDonePillRect(ScreenRectPx{});
+    }
+
+    void ScreenCalibrationOverlay::ApplySceneOnUiThread(OverlayScene const& scene)
+    {
+        m_activeScene = scene;
+        if (!EnsureGraphicsResources())
+        {
+            return;
+        }
+
+        // 1. 隐藏已不在活跃列表中的显示器表面池，保留按 gdiDeviceName 键复用的活跃池
+        std::unordered_set<std::wstring> activeKeys;
+        activeKeys.reserve(scene.displays.size());
+        for (auto const& d : scene.displays)
+        {
+            if (!d.gdiDeviceName.empty())
+            {
+                activeKeys.insert(d.gdiDeviceName);
+            }
+        }
+        for (auto& kv : m_screenPool)
+        {
+            if (activeKeys.count(kv.first) == 0)
+            {
+                for (auto& e : kv.second.edges) HideSurface(e);
+                HideSurface(kv.second.horizGuide);
+                HideSurface(kv.second.vertGuide);
+            }
+        }
+
+        // 2. 为每块活跃屏渲染 4 条 16 DIP 红/蓝光晕窄条 + 预生成 3 DIP 辅助线位图池
+        constexpr std::array<PeerLayout::AdjacencyEdge, 4> kEdges = {
+            PeerLayout::AdjacencyEdge::Left,
+            PeerLayout::AdjacencyEdge::Right,
+            PeerLayout::AdjacencyEdge::Top,
+            PeerLayout::AdjacencyEdge::Bottom,
+        };
+        for (auto const& disp : scene.displays)
+        {
+            if (disp.gdiDeviceName.empty() || disp.boundsPx.IsEmpty())
+            {
+                continue;
+            }
+            auto& pool = m_screenPool[disp.gdiDeviceName];
+            for (auto edge : kEdges)
+            {
+                RenderEdgeStripOnUiThread(pool.edges[EdgeToIndex(edge)], disp, edge, scene);
+            }
+            EnsureGuideBitmapsOnUiThread(pool, disp);
+        }
+
+        // 3. 拖动时的毫米偏移读数胶囊
+        RenderDragBadgeOnUiThread(scene);
+
+        // 4. 发起端顶部 Liquid Glass「完成」轻浮层（仅 localHostId == initiatorHostId 显示）
+        if (scene.isInitiator && !scene.displays.empty())
+        {
+            RenderDonePillOnUiThread(scene);
+        }
+        else
+        {
+            HideSurface(m_donePill);
+            PublishDonePillRect(ScreenRectPx{});
+        }
+
+        // 5. 同步当前光标位置的辅助线
+        ApplyCursorGuidesOnUiThread();
+    }
+
+    void ScreenCalibrationOverlay::RenderEdgeStripOnUiThread(
+        LayeredSurface& surface,
+        LocalDisplayCalibrationSurfaceSpec const& disp,
+        PeerLayout::AdjacencyEdge edge,
+        OverlayScene const& scene)
+    {
+        if (!EnsureGraphicsResources() || !m_dcTarget || !m_d2dFactory)
+        {
+            return;
+        }
+        if (!EnsureSurfaceWindow(surface, kPassiveWindowClass, /*interactive=*/false, nullptr))
+        {
+            return;
+        }
+        double const scale = (disp.dpiScale > 0.1) ? disp.dpiScale : 1.0;
+        int const stripPx = (std::max)(2, static_cast<int>(std::lround(kEdgeStripThicknessDip * scale)));
+        bool const isVertical = (edge == PeerLayout::AdjacencyEdge::Left || edge == PeerLayout::AdjacencyEdge::Right);
+
+        int pxW = isVertical ? stripPx : disp.boundsPx.Width();
+        int pxH = isVertical ? disp.boundsPx.Height() : stripPx;
+        if (pxW <= 0 || pxH <= 0)
+        {
+            HideSurface(surface);
+            return;
+        }
+        if (!EnsureSurfaceBitmap(surface, pxW, pxH))
+        {
+            return;
+        }
+
+        std::memset(surface.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+        RECT bindRect{ 0, 0, pxW, pxH };
+        if (FAILED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+        {
+            return;
+        }
+
+        float const fScale = static_cast<float>(scale);
+        float const thickDip = static_cast<float>(kEdgeStripThicknessDip);
+        float const spanDip = static_cast<float>(isVertical ? pxH : pxW) / fScale;
+        auto const& segments = disp.border.SegmentsFor(edge);
+
+        auto drawAll = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            for (auto const& seg : segments)
+            {
+                float sDip = std::clamp(static_cast<float>(seg.startLogical / scale), 0.0f, spanDip);
+                float eDip = std::clamp(static_cast<float>(seg.endLogical / scale), 0.0f, spanDip);
+                if (eDip - sDip < 0.5f) continue;
+
+                bool const isBlue = seg.isBlueSeam;
+                bool const isHovered = isBlue && seg.seamId.has_value() && !scene.hoveredSeamId.empty() && (*seg.seamId == scene.hoveredSeamId);
+                bool const isDragging = isBlue && seg.seamId.has_value() && !scene.draggingSeamId.empty() && (*seg.seamId == scene.draggingSeamId);
+                bool const highlighted = isHovered || isDragging;
+
+                float const glowReachDip = isBlue ? (highlighted ? thickDip : 13.0f) : 11.5f;
+                float const coreWidthDip = isBlue ? (highlighted ? 4.5f : 3.0f) : 2.5f;
+
+                D2D1_GRADIENT_STOP stops[4]{};
+                if (isBlue)
+                {
+                    stops[0] = { 0.00f, ColorBlueGlow(highlighted ? 0.96f : 0.84f) };
+                    stops[1] = { 0.28f, ColorBlueGlow(highlighted ? 0.72f : 0.50f) };
+                    stops[2] = { 0.65f, ColorBlueGlow(highlighted ? 0.34f : 0.16f) };
+                    stops[3] = { 1.00f, ColorBlueGlow(0.00f) };
+                }
+                else
+                {
+                    stops[0] = { 0.00f, ColorRedGlow(0.76f) };
+                    stops[1] = { 0.25f, ColorRedGlow(0.46f) };
+                    stops[2] = { 0.62f, ColorRedGlow(0.14f) };
+                    stops[3] = { 1.00f, ColorRedGlow(0.00f) };
+                }
+
+                D2D1_RECT_F segRect{};
+                D2D1_RECT_F coreRect{};
+                D2D1_POINT_2F gradStart{};
+                D2D1_POINT_2F gradEnd{};
+
+                switch (edge)
+                {
+                case PeerLayout::AdjacencyEdge::Left:
+                    segRect = D2D1::RectF(0.0f, sDip, glowReachDip, eDip);
+                    coreRect = D2D1::RectF(0.0f, sDip, coreWidthDip, eDip);
+                    gradStart = D2D1::Point2F(0.0f, sDip);
+                    gradEnd = D2D1::Point2F(glowReachDip, sDip);
+                    break;
+                case PeerLayout::AdjacencyEdge::Right:
+                    segRect = D2D1::RectF(thickDip - glowReachDip, sDip, thickDip, eDip);
+                    coreRect = D2D1::RectF(thickDip - coreWidthDip, sDip, thickDip, eDip);
+                    gradStart = D2D1::Point2F(thickDip, sDip);
+                    gradEnd = D2D1::Point2F(thickDip - glowReachDip, sDip);
+                    break;
+                case PeerLayout::AdjacencyEdge::Top:
+                    segRect = D2D1::RectF(sDip, 0.0f, eDip, glowReachDip);
+                    coreRect = D2D1::RectF(sDip, 0.0f, eDip, coreWidthDip);
+                    gradStart = D2D1::Point2F(sDip, 0.0f);
+                    gradEnd = D2D1::Point2F(sDip, glowReachDip);
+                    break;
+                case PeerLayout::AdjacencyEdge::Bottom:
+                    segRect = D2D1::RectF(sDip, thickDip - glowReachDip, eDip, thickDip);
+                    coreRect = D2D1::RectF(sDip, thickDip - coreWidthDip, eDip, thickDip);
+                    gradStart = D2D1::Point2F(sDip, thickDip);
+                    gradEnd = D2D1::Point2F(sDip, thickDip - glowReachDip);
+                    break;
+                }
+
+                ComPtr<ID2D1GradientStopCollection> coll;
+                ComPtr<ID2D1LinearGradientBrush> gradBrush;
+                if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 4, &coll))
+                    && SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(gradStart, gradEnd),
+                        coll.Get(),
+                        &gradBrush)))
+                {
+                    m_dcTarget->FillRectangle(segRect, gradBrush.Get());
+                }
+
+                ComPtr<ID2D1SolidColorBrush> coreBrush;
+                m_dcTarget->CreateSolidColorBrush(
+                    isBlue ? ColorBlueGlow(highlighted ? 1.0f : 0.94f) : ColorRedGlow(0.88f),
+                    &coreBrush);
+                if (coreBrush)
+                {
+                    m_dcTarget->FillRectangle(coreRect, coreBrush.Get());
+                }
+
+                if (isBlue && (eDip - sDip) >= 24.0f)
+                {
+                    float midSpan = (sDip + eDip) * 0.5f;
+                    float cx = 0.0f;
+                    float cy = 0.0f;
+                    switch (edge)
+                    {
+                    case PeerLayout::AdjacencyEdge::Left:   cx = 8.0f; cy = midSpan; break;
+                    case PeerLayout::AdjacencyEdge::Right:  cx = thickDip - 8.0f; cy = midSpan; break;
+                    case PeerLayout::AdjacencyEdge::Top:    cx = midSpan; cy = 8.0f; break;
+                    case PeerLayout::AdjacencyEdge::Bottom: cx = midSpan; cy = thickDip - 8.0f; break;
+                    }
+                    DrawBidirectionalArrow(m_dcTarget.Get(), m_d2dFactory.Get(), cx, cy, isVertical, highlighted);
+                }
+            }
+        };
+
+        drawAll();
+        if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+            {
+                drawAll();
+                m_dcTarget->EndDraw();
+            }
+        }
+
+        int posX = disp.boundsPx.left;
+        int posY = disp.boundsPx.top;
+        if (edge == PeerLayout::AdjacencyEdge::Right)
+        {
+            posX = disp.boundsPx.right - pxW;
+        }
+        else if (edge == PeerLayout::AdjacencyEdge::Bottom)
+        {
+            posY = disp.boundsPx.bottom - pxH;
+        }
+        PresentSurface(surface, posX, posY, 255);
+    }
+
+    void ScreenCalibrationOverlay::EnsureGuideBitmapsOnUiThread(
+        DisplaySurfacePool& pool,
+        LocalDisplayCalibrationSurfaceSpec const& disp)
+    {
+        double const scale = (disp.dpiScale > 0.1) ? disp.dpiScale : 1.0;
+        int const guidePx = (std::max)(3, static_cast<int>(std::lround(kGuideLineThicknessDip * scale)));
+        int const dispW = disp.boundsPx.Width();
+        int const dispH = disp.boundsPx.Height();
+        if (dispW <= 0 || dispH <= 0) return;
+
+        bool const dimsChanged = (pool.lastGuideW != dispW || pool.lastGuideH != dispH
+            || pool.lastGuideThicknessPx != guidePx || std::fabs(pool.lastScale - scale) > 1e-3);
+
+        if (m_activeScene.hasVerticalBlueSeam)
+        {
+            if (EnsureSurfaceWindow(pool.horizGuide, kPassiveWindowClass, /*interactive=*/false, nullptr)
+                && (dimsChanged || !pool.horizGuide.bitmapUploaded))
+            {
+                RenderGuideBitmapOnUiThread(pool.horizGuide, dispW, guidePx, /*horizontal=*/true, scale);
+            }
+        }
+        else
+        {
+            HideSurface(pool.horizGuide);
+        }
+
+        if (m_activeScene.hasHorizontalBlueSeam)
+        {
+            if (EnsureSurfaceWindow(pool.vertGuide, kPassiveWindowClass, /*interactive=*/false, nullptr)
+                && (dimsChanged || !pool.vertGuide.bitmapUploaded))
+            {
+                RenderGuideBitmapOnUiThread(pool.vertGuide, guidePx, dispH, /*horizontal=*/false, scale);
+            }
+        }
+        else
+        {
+            HideSurface(pool.vertGuide);
+        }
+
+        pool.lastGuideW = dispW;
+        pool.lastGuideH = dispH;
+        pool.lastGuideThicknessPx = guidePx;
+        pool.lastScale = scale;
+    }
+
+    void ScreenCalibrationOverlay::RenderGuideBitmapOnUiThread(
+        LayeredSurface& surface,
+        int pixelW,
+        int pixelH,
+        bool horizontal,
+        double scale)
+    {
+        if (!EnsureGraphicsResources() || !m_dcTarget)
+        {
+            return;
+        }
+        if (!EnsureSurfaceBitmap(surface, pixelW, pixelH))
+        {
+            return;
+        }
+        std::memset(surface.bits, 0, static_cast<size_t>(pixelW) * static_cast<size_t>(pixelH) * 4u);
+        RECT bindRect{ 0, 0, pixelW, pixelH };
+        if (FAILED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+        {
+            return;
+        }
+
+        float const fScale = static_cast<float>(scale > 0.1 ? scale : 1.0);
+        float const wDip = static_cast<float>(pixelW) / fScale;
+        float const hDip = static_cast<float>(pixelH) / fScale;
+
+        auto drawGuide = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            ComPtr<ID2D1SolidColorBrush> haloBrush;
+            ComPtr<ID2D1SolidColorBrush> coreBrush;
+            m_dcTarget->CreateSolidColorBrush(ColorBlueGlow(0.68f), &haloBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.92f), &coreBrush);
+            if (haloBrush)
+            {
+                m_dcTarget->FillRectangle(D2D1::RectF(0.0f, 0.0f, wDip, hDip), haloBrush.Get());
+            }
+            if (coreBrush)
+            {
+                if (horizontal)
+                {
+                    float cy = hDip * 0.5f;
+                    m_dcTarget->FillRectangle(D2D1::RectF(0.0f, cy - 0.5f, wDip, cy + 0.5f), coreBrush.Get());
+                }
+                else
+                {
+                    float cx = wDip * 0.5f;
+                    m_dcTarget->FillRectangle(D2D1::RectF(cx - 0.5f, 0.0f, cx + 0.5f, hDip), coreBrush.Get());
+                }
+            }
+        };
+
+        drawGuide();
+        if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+            {
+                drawGuide();
+                m_dcTarget->EndDraw();
+            }
+        }
+
+        // 先静默上传位图到 DWM（保持隐藏状态直到光标位置命中该屏物理区间），之后纯 SetWindowPos(SWP_NOREDRAW) 零重绘移动
+        POINT dstPos{ surface.lastX, surface.lastY };
+        SIZE wndSize{ surface.width, surface.height };
+        POINT srcPos{ 0, 0 };
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        if (UpdateLayeredWindow(surface.hwnd, nullptr, &dstPos, &wndSize, surface.memDc, &srcPos, 0, &blend, ULW_ALPHA) != FALSE)
+        {
+            surface.bitmapUploaded = true;
+        }
+    }
+
+    void ScreenCalibrationOverlay::ApplyCursorGuidesOnUiThread()
+    {
+        if (!m_activeScene.active)
+        {
+            return;
+        }
+        double curXMm = 0.0;
+        double curYMm = 0.0;
+        bool visible = false;
+        {
+            std::lock_guard<std::mutex> lk(m_cursorMutex);
+            curXMm = m_cursorXMm;
+            curYMm = m_cursorYMm;
+            visible = m_cursorVisible;
+        }
+
+        PeerLayout::Point2D cursorMm{ curXMm, curYMm };
+        for (auto const& disp : m_activeScene.displays)
+        {
+            auto it = m_screenPool.find(disp.gdiDeviceName);
+            if (it == m_screenPool.end()) continue;
+            auto& pool = it->second;
+            int const guidePx = (std::max)(3, pool.lastGuideThicknessPx > 0 ? pool.lastGuideThicknessPx : 3);
+
+            if (visible && m_activeScene.hasVerticalBlueSeam)
+            {
+                auto targetY = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Vertical);
+                if (targetY.has_value())
+                {
+                    MoveGuideSurfaceFast(pool.horizGuide, disp.boundsPx.left, *targetY);
+                }
+                else
+                {
+                    HideSurface(pool.horizGuide);
+                }
+            }
+            else
+            {
+                HideSurface(pool.horizGuide);
+            }
+
+            if (visible && m_activeScene.hasHorizontalBlueSeam)
+            {
+                auto targetX = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Horizontal);
+                if (targetX.has_value())
+                {
+                    MoveGuideSurfaceFast(pool.vertGuide, *targetX, disp.boundsPx.top);
+                }
+                else
+                {
+                    HideSurface(pool.vertGuide);
+                }
+            }
+            else
+            {
+                HideSurface(pool.vertGuide);
+            }
+        }
+    }
+
+    void ScreenCalibrationOverlay::RenderDragBadgeOnUiThread(OverlayScene const& scene)
+    {
+        if (scene.draggingSeamId.empty())
+        {
+            HideSurface(m_dragBadge);
+            return;
+        }
+        if (!EnsureGraphicsResources() || !m_dcTarget || !m_dwriteFactory)
+        {
+            return;
+        }
+
+        // 在本机所有活跃屏中查找当前被拖动蓝缝对应的边段，定位读数胶囊于蓝缝中点内侧 22 DIP
+        LocalDisplayCalibrationSurfaceSpec const* targetDisp = nullptr;
+        PeerLayout::AdjacencyEdge targetEdge = PeerLayout::AdjacencyEdge::Right;
+        double midSpanLogical = 0.0;
+        bool found = false;
+        constexpr std::array<PeerLayout::AdjacencyEdge, 4> kEdges = {
+            PeerLayout::AdjacencyEdge::Left,
+            PeerLayout::AdjacencyEdge::Right,
+            PeerLayout::AdjacencyEdge::Top,
+            PeerLayout::AdjacencyEdge::Bottom,
+        };
+        for (auto const& disp : scene.displays)
+        {
+            for (auto edge : kEdges)
+            {
+                for (auto const& seg : disp.border.SegmentsFor(edge))
+                {
+                    if (seg.isBlueSeam && seg.seamId && *seg.seamId == scene.draggingSeamId)
+                    {
+                        targetDisp = &disp;
+                        targetEdge = edge;
+                        midSpanLogical = (seg.startLogical + seg.endLogical) * 0.5;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+            if (found) break;
+        }
+
+        if (!found || !targetDisp || !EnsureSurfaceWindow(m_dragBadge, kPassiveWindowClass, /*interactive=*/false, nullptr))
+        {
+            HideSurface(m_dragBadge);
+            return;
+        }
+
+        double const scale = (targetDisp->dpiScale > 0.1) ? targetDisp->dpiScale : 1.0;
+        float const totalW = kDragBadgeWidthDip + kDragBadgeShadowPadDip * 2.0f;
+        float const totalH = kDragBadgeHeightDip + kDragBadgeShadowPadDip * 2.0f;
+        int const pxW = (std::max)(1, static_cast<int>(std::lround(totalW * scale)));
+        int const pxH = (std::max)(1, static_cast<int>(std::lround(totalH * scale)));
+        if (!EnsureSurfaceBitmap(m_dragBadge, pxW, pxH))
+        {
+            return;
+        }
+
+        std::memset(m_dragBadge.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+        RECT bindRect{ 0, 0, pxW, pxH };
+        if (FAILED(m_dcTarget->BindDC(m_dragBadge.memDc, &bindRect)))
+        {
+            return;
+        }
+
+        std::wstring const badgeText = FormatDeltaMmBadgeText(scene.draggingDeltaMm);
+        float const fScale = static_cast<float>(scale);
+
+        auto drawBadge = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            D2D1_RECT_F body = D2D1::RectF(
+                kDragBadgeShadowPadDip,
+                kDragBadgeShadowPadDip,
+                kDragBadgeShadowPadDip + kDragBadgeWidthDip,
+                kDragBadgeShadowPadDip + kDragBadgeHeightDip);
+            float const r = kDragBadgeHeightDip * 0.5f;
+
+            ComPtr<ID2D1SolidColorBrush> shadowBrush;
+            m_dcTarget->CreateSolidColorBrush(RgbaF(0, 0, 0, 0.24f), &shadowBrush);
+            if (shadowBrush)
+            {
+                D2D1_RECT_F sr = D2D1::RectF(body.left - 2.0f, body.top + 1.5f, body.right + 2.0f, body.bottom + 4.5f);
+                m_dcTarget->FillRoundedRectangle(D2D1::RoundedRect(sr, r + 2.0f, r + 2.0f), shadowBrush.Get());
+            }
+
+            ComPtr<ID2D1SolidColorBrush> bgBrush;
+            ComPtr<ID2D1SolidColorBrush> rimBrush;
+            ComPtr<ID2D1SolidColorBrush> textBrush;
+            m_dcTarget->CreateSolidColorBrush(ColorObsidian(0.88f), &bgBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.22f), &rimBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.96f), &textBrush);
+
+            if (bgBrush) m_dcTarget->FillRoundedRectangle(D2D1::RoundedRect(body, r, r), bgBrush.Get());
+            if (rimBrush) m_dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(body, r, r), rimBrush.Get(), 1.0f);
+
+            auto fmt = CreateTextFormat(m_dwriteFactory.Get(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+            auto layout = CreateTextLayout(m_dwriteFactory.Get(), fmt.Get(), badgeText, kDragBadgeWidthDip, kDragBadgeHeightDip, /*tabular=*/true);
+            if (layout && textBrush)
+            {
+                m_dcTarget->DrawTextLayout(D2D1::Point2F(body.left, body.top), layout.Get(), textBrush.Get());
+            }
+        };
+
+        drawBadge();
+        if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(m_dragBadge.memDc, &bindRect)))
+            {
+                drawBadge();
+                m_dcTarget->EndDraw();
+            }
+        }
+
+        int const insetPx = static_cast<int>(std::lround(22.0 * scale));
+        int const padPx = static_cast<int>(std::lround(kDragBadgeShadowPadDip * scale));
+        int const bodyPxW = static_cast<int>(std::lround(kDragBadgeWidthDip * scale));
+        int const bodyPxH = static_cast<int>(std::lround(kDragBadgeHeightDip * scale));
+
+        int bx = targetDisp->boundsPx.left + insetPx;
+        int by = targetDisp->boundsPx.top + insetPx;
+        switch (targetEdge)
+        {
+        case PeerLayout::AdjacencyEdge::Left:
+            bx = targetDisp->boundsPx.left + insetPx;
+            by = targetDisp->boundsPx.top + static_cast<int>(std::lround(midSpanLogical)) - bodyPxH / 2;
+            break;
+        case PeerLayout::AdjacencyEdge::Right:
+            bx = targetDisp->boundsPx.right - insetPx - bodyPxW;
+            by = targetDisp->boundsPx.top + static_cast<int>(std::lround(midSpanLogical)) - bodyPxH / 2;
+            break;
+        case PeerLayout::AdjacencyEdge::Top:
+            bx = targetDisp->boundsPx.left + static_cast<int>(std::lround(midSpanLogical)) - bodyPxW / 2;
+            by = targetDisp->boundsPx.top + insetPx;
+            break;
+        case PeerLayout::AdjacencyEdge::Bottom:
+            bx = targetDisp->boundsPx.left + static_cast<int>(std::lround(midSpanLogical)) - bodyPxW / 2;
+            by = targetDisp->boundsPx.bottom - insetPx - bodyPxH;
+            break;
+        }
+        bx = std::clamp(bx, targetDisp->boundsPx.left + 8, (std::max)(targetDisp->boundsPx.left + 8, targetDisp->boundsPx.right - bodyPxW - 8));
+        by = std::clamp(by, targetDisp->boundsPx.top + 8, (std::max)(targetDisp->boundsPx.top + 8, targetDisp->boundsPx.bottom - bodyPxH - 8));
+        PresentSurface(m_dragBadge, bx - padPx, by - padPx, 255);
+    }
+
+    void ScreenCalibrationOverlay::RenderDonePillOnUiThread(OverlayScene const& scene)
+    {
+        if (!EnsureGraphicsResources() || !m_dcTarget || !m_d2dFactory || !m_dwriteFactory)
+        {
+            return;
+        }
+        LocalDisplayCalibrationSurfaceSpec const* hostDisp = nullptr;
+        if (!scene.initiatorGdiDeviceName.empty())
+        {
+            for (auto const& d : scene.displays)
+            {
+                if (d.gdiDeviceName == scene.initiatorGdiDeviceName)
+                {
+                    hostDisp = &d;
+                    break;
+                }
+            }
+        }
+        if (!hostDisp)
+        {
+            for (auto const& d : scene.displays)
+            {
+                if (d.isPrimary)
+                {
+                    hostDisp = &d;
+                    break;
+                }
+            }
+        }
+        if (!hostDisp && !scene.displays.empty())
+        {
+            hostDisp = &scene.displays.front();
+        }
+        if (!hostDisp || !EnsureSurfaceWindow(m_donePill, kDonePillWindowClass, /*interactive=*/true, this))
+        {
+            HideSurface(m_donePill);
+            PublishDonePillRect(ScreenRectPx{});
+            return;
+        }
+
+        double const scale = (hostDisp->dpiScale > 0.1) ? hostDisp->dpiScale : 1.0;
+        m_donePillScale = scale;
+
+        float const totalW = kDonePillWidthDip + kDonePillShadowPadDip * 2.0f;
+        float const totalH = kDonePillHeightDip + kDonePillShadowPadDip * 2.0f;
+        int const pxW = (std::max)(1, static_cast<int>(std::lround(totalW * scale)));
+        int const pxH = (std::max)(1, static_cast<int>(std::lround(totalH * scale)));
+        if (!EnsureSurfaceBitmap(m_donePill, pxW, pxH))
+        {
+            return;
+        }
+
+        m_donePillBodyDip = D2D1::RectF(
+            kDonePillShadowPadDip,
+            kDonePillShadowPadDip,
+            kDonePillShadowPadDip + kDonePillWidthDip,
+            kDonePillShadowPadDip + kDonePillHeightDip);
+        m_doneButtonDip = D2D1::RectF(
+            m_donePillBodyDip.right - 8.0f - kDoneBtnWidthDip,
+            m_donePillBodyDip.top + (kDonePillHeightDip - kDoneBtnHeightDip) * 0.5f,
+            m_donePillBodyDip.right - 8.0f,
+            m_donePillBodyDip.top + (kDonePillHeightDip + kDoneBtnHeightDip) * 0.5f);
+
+        std::memset(m_donePill.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+        RECT bindRect{ 0, 0, pxW, pxH };
+        if (FAILED(m_dcTarget->BindDC(m_donePill.memDc, &bindRect)))
+        {
+            return;
+        }
+
+        float const fScale = static_cast<float>(scale);
+
+        auto drawPill = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            float const pillRadius = kDonePillHeightDip * 0.5f;
+            D2D1_ROUNDED_RECT pillShape = D2D1::RoundedRect(m_donePillBodyDip, pillRadius, pillRadius);
+
+            // 1. 外部光学阴影（仅在胶囊外绘制）
+            ComPtr<ID2D1RoundedRectangleGeometry> bodyGeom;
+            ComPtr<ID2D1RectangleGeometry> canvasGeom;
+            ComPtr<ID2D1PathGeometry> extMask;
+            if (SUCCEEDED(m_d2dFactory->CreateRoundedRectangleGeometry(pillShape, &bodyGeom))
+                && SUCCEEDED(m_d2dFactory->CreateRectangleGeometry(D2D1::RectF(0.0f, 0.0f, totalW, totalH), &canvasGeom))
+                && SUCCEEDED(m_d2dFactory->CreatePathGeometry(&extMask)))
+            {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(extMask->Open(&sink)))
+                {
+                    canvasGeom->CombineWithGeometry(bodyGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
+                    sink->Close();
+                    ComPtr<ID2D1Layer> layer;
+                    if (SUCCEEDED(m_dcTarget->CreateLayer(nullptr, &layer)))
+                    {
+                        m_dcTarget->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), extMask.Get()), layer.Get());
+                        struct ShadowPass { float expand; float offsetY; float alpha; };
+                        ShadowPass const passes[] = {
+                            { 6.0f, 4.5f, 0.14f },
+                            { 3.0f, 2.5f, 0.20f },
+                        };
+                        for (auto const& sp : passes)
+                        {
+                            D2D1_RECT_F sr = D2D1::RectF(
+                                m_donePillBodyDip.left - sp.expand,
+                                m_donePillBodyDip.top - sp.expand + sp.offsetY,
+                                m_donePillBodyDip.right + sp.expand,
+                                m_donePillBodyDip.bottom + sp.expand + sp.offsetY);
+                            ComPtr<ID2D1SolidColorBrush> sb;
+                            m_dcTarget->CreateSolidColorBrush(RgbaF(0, 0, 0, sp.alpha), &sb);
+                            if (sb)
+                            {
+                                m_dcTarget->FillRoundedRectangle(
+                                    D2D1::RoundedRect(sr, pillRadius + sp.expand * 0.5f, pillRadius + sp.expand * 0.5f),
+                                    sb.Get());
+                            }
+                        }
+                        m_dcTarget->PopLayer();
+                    }
+                }
+            }
+
+            // 2. Smoked Obsidian Liquid Glass 胶囊底 (#111114 @ 86%) + 1 DIP 镜面边 (#FFFFFF @ 18%)
+            ComPtr<ID2D1SolidColorBrush> bgBrush;
+            ComPtr<ID2D1SolidColorBrush> rimBrush;
+            m_dcTarget->CreateSolidColorBrush(ColorObsidian(0.86f), &bgBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush);
+            if (bgBrush) m_dcTarget->FillRoundedRectangle(pillShape, bgBrush.Get());
+            if (rimBrush) m_dcTarget->DrawRoundedRectangle(pillShape, rimBrush.Get(), 1.0f);
+
+            // 3. 左侧引导文案（零 Emoji、单色白）
+            float const labelLeft = m_donePillBodyDip.left + 16.0f;
+            float const labelW = (std::max)(10.0f, m_doneButtonDip.left - labelLeft - 10.0f);
+            auto labelFmt = CreateTextFormat(m_dwriteFactory.Get(), 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
+            auto labelLayout = CreateTextLayout(
+                m_dwriteFactory.Get(),
+                labelFmt.Get(),
+                L"拖动蓝边校准 \u00B7 划过自由跨屏",
+                labelW,
+                kDonePillHeightDip,
+                /*tabular=*/false);
+            ComPtr<ID2D1SolidColorBrush> labelBrush;
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.90f), &labelBrush);
+            if (labelLayout && labelBrush)
+            {
+                m_dcTarget->DrawTextLayout(D2D1::Point2F(labelLeft, m_donePillBodyDip.top), labelLayout.Get(), labelBrush.Get());
+            }
+
+            // 4. 右侧墨黑「完成」按钮（DESIGN.md Smoked Ink Capsule，零 #007AFF 蓝）
+            float const btnR = kDoneBtnHeightDip * 0.5f;
+            D2D1_ROUNDED_RECT btnShape = D2D1::RoundedRect(m_doneButtonDip, btnR, btnR);
+            ComPtr<ID2D1SolidColorBrush> btnFill;
+            ComPtr<ID2D1SolidColorBrush> btnRim;
+            ComPtr<ID2D1SolidColorBrush> btnTextBrush;
+            if (m_donePressed)
+            {
+                m_dcTarget->CreateSolidColorBrush(RgbaF(0x28, 0x28, 0x2E, 0.98f), &btnFill);
+                m_dcTarget->CreateSolidColorBrush(ColorWhite(0.42f), &btnRim);
+            }
+            else if (m_doneHover)
+            {
+                m_dcTarget->CreateSolidColorBrush(RgbaF(0x1E, 0x1E, 0x23, 0.98f), &btnFill);
+                m_dcTarget->CreateSolidColorBrush(ColorWhite(0.36f), &btnRim);
+            }
+            else
+            {
+                m_dcTarget->CreateSolidColorBrush(ColorObsidian(0.98f), &btnFill);
+                m_dcTarget->CreateSolidColorBrush(ColorWhite(0.24f), &btnRim);
+            }
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.98f), &btnTextBrush);
+
+            if (btnFill) m_dcTarget->FillRoundedRectangle(btnShape, btnFill.Get());
+            if (btnRim) m_dcTarget->DrawRoundedRectangle(btnShape, btnRim.Get(), 1.0f);
+
+            auto btnFmt = CreateTextFormat(m_dwriteFactory.Get(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+            auto btnLayout = CreateTextLayout(m_dwriteFactory.Get(), btnFmt.Get(), L"完成", kDoneBtnWidthDip, kDoneBtnHeightDip, false);
+            if (btnLayout && btnTextBrush)
+            {
+                m_dcTarget->DrawTextLayout(
+                    D2D1::Point2F(m_doneButtonDip.left, m_doneButtonDip.top),
+                    btnLayout.Get(),
+                    btnTextBrush.Get());
+            }
+        };
+
+        drawPill();
+        if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(m_donePill.memDc, &bindRect)))
+            {
+                drawPill();
+                m_dcTarget->EndDraw();
+            }
+        }
+
+        // 置于发起屏 rcWork.top + 24 DIP 水平居中（严格避让顶边 14 DIP 蓝带）
+        ScreenRectPx const work = !hostDisp->workAreaPx.IsEmpty() ? hostDisp->workAreaPx : hostDisp->boundsPx;
+        int const padPx = static_cast<int>(std::lround(kDonePillShadowPadDip * scale));
+        int const bodyPxW = static_cast<int>(std::lround(kDonePillWidthDip * scale));
+        int const bodyPxH = static_cast<int>(std::lround(kDonePillHeightDip * scale));
+        int const topMarginPx = static_cast<int>(std::lround(kDonePillTopMarginDip * scale));
+
+        int const bodyLeft = work.left + (work.Width() - bodyPxW) / 2;
+        int const bodyTop = work.top + topMarginPx;
+        int const winX = bodyLeft - padPx;
+        int const winY = bodyTop - padPx;
+
+        PresentSurface(m_donePill, winX, winY, 255);
+        // 保证顶部「完成」轻浮层位于所有边带/辅助线之上
+        SetWindowPos(m_donePill.hwnd, HWND_TOPMOST, winX, winY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+
+        ScreenRectPx screenBodyRect{ bodyLeft, bodyTop, bodyLeft + bodyPxW, bodyTop + bodyPxH };
+        PublishDonePillRect(screenBodyRect);
+    }
+
+    bool ScreenCalibrationOverlay::HitTestDonePillBody(int clientX, int clientY) const noexcept
+    {
+        double const s = (m_donePillScale > 0.1) ? m_donePillScale : 1.0;
+        float const dx = static_cast<float>(clientX / s);
+        float const dy = static_cast<float>(clientY / s);
+        return dx >= m_donePillBodyDip.left && dx <= m_donePillBodyDip.right
+            && dy >= m_donePillBodyDip.top && dy <= m_donePillBodyDip.bottom;
+    }
+
+    bool ScreenCalibrationOverlay::HitTestDoneButton(int clientX, int clientY) const noexcept
+    {
+        double const s = (m_donePillScale > 0.1) ? m_donePillScale : 1.0;
+        float const dx = static_cast<float>(clientX / s);
+        float const dy = static_cast<float>(clientY / s);
+        return dx >= m_doneButtonDip.left - 3.0f && dx <= m_doneButtonDip.right + 3.0f
+            && dy >= m_doneButtonDip.top - 3.0f && dy <= m_doneButtonDip.bottom + 3.0f;
+    }
+
+    LRESULT ScreenCalibrationOverlay::HandleDonePillMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        switch (msg)
+        {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_NCHITTEST:
+        {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            return HitTestDonePillBody(pt.x, pt.y) ? HTCLIENT : HTTRANSPARENT;
+        }
+
+        case WM_SETCURSOR:
+        {
+            if (LOWORD(lParam) == HTCLIENT)
+            {
+                POINT pt{};
+                if (GetCursorPos(&pt) != FALSE)
+                {
+                    ScreenToClient(hwnd, &pt);
+                    SetCursor(LoadCursorW(nullptr, HitTestDoneButton(pt.x, pt.y) ? IDC_HAND : IDC_ARROW));
+                    return TRUE;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_MOUSEMOVE:
+        {
+            int const cx = GET_X_LPARAM(lParam);
+            int const cy = GET_Y_LPARAM(lParam);
+            if (!m_doneTrackingMouse)
+            {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                m_doneTrackingMouse = true;
+            }
+            bool const inBtn = HitTestDoneButton(cx, cy);
+            if (inBtn != m_doneHover)
+            {
+                m_doneHover = inBtn;
+                if (m_activeScene.active && m_activeScene.isInitiator)
+                {
+                    RenderDonePillOnUiThread(m_activeScene);
+                }
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+        {
+            m_doneTrackingMouse = false;
+            if (m_doneHover)
+            {
+                m_doneHover = false;
+                if (m_activeScene.active && m_activeScene.isInitiator)
+                {
+                    RenderDonePillOnUiThread(m_activeScene);
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN:
+        {
+            int const cx = GET_X_LPARAM(lParam);
+            int const cy = GET_Y_LPARAM(lParam);
+            if (HitTestDoneButton(cx, cy))
+            {
+                m_donePressed = true;
+                SetCapture(hwnd);
+                if (m_activeScene.active && m_activeScene.isInitiator)
+                {
+                    RenderDonePillOnUiThread(m_activeScene);
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+        {
+            int const cx = GET_X_LPARAM(lParam);
+            int const cy = GET_Y_LPARAM(lParam);
+            bool const wasPressed = m_donePressed;
+            if (wasPressed)
+            {
+                m_donePressed = false;
+                if (GetCapture() == hwnd)
+                {
+                    ReleaseCapture();
+                }
+                if (m_activeScene.active && m_activeScene.isInitiator)
+                {
+                    RenderDonePillOnUiThread(m_activeScene);
+                }
+            }
+            if (wasPressed && HitTestDoneButton(cx, cy))
+            {
+                std::function<void()> cb;
+                {
+                    std::lock_guard<std::mutex> lk(m_mutex);
+                    cb = m_onFinishClicked;
+                }
+                if (cb)
+                {
+                    cb();
+                }
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED:
+        {
+            if (m_donePressed)
+            {
+                m_donePressed = false;
+                if (m_activeScene.active && m_activeScene.isInitiator)
+                {
+                    RenderDonePillOnUiThread(m_activeScene);
+                }
+            }
+            return 0;
+        }
+
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+} // namespace Calibration
+
+#else
+
+namespace Calibration
+{
+    ScreenCalibrationOverlay::ScreenCalibrationOverlay() = default;
+    ScreenCalibrationOverlay::~ScreenCalibrationOverlay() = default;
+
+    void ScreenCalibrationOverlay::SetOnFinishClicked(std::function<void()> callback)
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_onFinishClicked = std::move(callback);
+    }
+
+    void ScreenCalibrationOverlay::UpdateScene(OverlayScene scene)
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_pendingScene = std::move(scene);
+    }
+
+    void ScreenCalibrationOverlay::UpdateCursorMm(double, double, bool, bool) {}
+
+    void ScreenCalibrationOverlay::Hide()
+    {
+        m_donePillVisibleAtomic.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_pendingScene.active = false;
+    }
+
+    void ScreenCalibrationOverlay::Stop()
+    {
+        Hide();
+    }
+
+    ScreenRectPx ScreenCalibrationOverlay::GetDonePillScreenRect() const noexcept
+    {
+        if (!m_donePillVisibleAtomic.load(std::memory_order_acquire))
+        {
+            return ScreenRectPx{};
+        }
+        return ScreenRectPx{
+            m_donePillLeftAtomic.load(std::memory_order_relaxed),
+            m_donePillTopAtomic.load(std::memory_order_relaxed),
+            m_donePillRightAtomic.load(std::memory_order_relaxed),
+            m_donePillBottomAtomic.load(std::memory_order_relaxed),
+        };
+    }
+} // namespace Calibration
+
+#endif
