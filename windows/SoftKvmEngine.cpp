@@ -245,7 +245,7 @@ namespace SoftKvm
             NoteSendInputResult(TimedSendInput(1, &in, stats), "key");
         }
 
-        void InjectMouseButton(MouseButtonCode button, bool down, InjectStats& stats) noexcept
+        UINT InjectMouseButton(MouseButtonCode button, bool down, InjectStats& stats) noexcept
         {
             INPUT in{};
             in.type = INPUT_MOUSE;
@@ -270,9 +270,55 @@ namespace SoftKvm
                 in.mi.mouseData = XBUTTON2;
                 break;
             default:
-                return;
+                return 0;
             }
-            NoteSendInputResult(TimedSendInput(1, &in, stats), "mouseButton");
+            UINT const sent = TimedSendInput(1, &in, stats);
+            NoteSendInputResult(sent, "mouseButton");
+            return sent;
+        }
+
+        // 将蓝边拖动时的光标坐标钳位到对应屏内侧 2px 滑轨（切向钳位至 [boundsMin + 1, boundsMax - 1]）
+        POINT ComputeCalibrationSeamRailPoint(
+            Calibration::ScreenRectPx const& bounds,
+            PeerLayout::AdjacencyEdge edge,
+            int targetX,
+            int targetY) noexcept
+        {
+            if (bounds.IsEmpty())
+            {
+                return POINT{ targetX, targetY };
+            }
+            int const maxXInclusive = (std::max)(bounds.left, bounds.right - 1);
+            int const maxYInclusive = (std::max)(bounds.top, bounds.bottom - 1);
+            int const clampMinX = (std::min)(bounds.left + 1, maxXInclusive);
+            int const clampMaxX = (std::max)(clampMinX, maxXInclusive - 1);
+            int const clampMinY = (std::min)(bounds.top + 1, maxYInclusive);
+            int const clampMaxY = (std::max)(clampMinY, maxYInclusive - 1);
+
+            switch (edge)
+            {
+            case PeerLayout::AdjacencyEdge::Left:
+                return POINT{
+                    std::clamp(bounds.left + 2, bounds.left, maxXInclusive),
+                    std::clamp(targetY, clampMinY, clampMaxY)
+                };
+            case PeerLayout::AdjacencyEdge::Right:
+                return POINT{
+                    std::clamp(maxXInclusive - 2, bounds.left, maxXInclusive),
+                    std::clamp(targetY, clampMinY, clampMaxY)
+                };
+            case PeerLayout::AdjacencyEdge::Top:
+                return POINT{
+                    std::clamp(targetX, clampMinX, clampMaxX),
+                    std::clamp(bounds.top + 2, bounds.top, maxYInclusive)
+                };
+            case PeerLayout::AdjacencyEdge::Bottom:
+                return POINT{
+                    std::clamp(targetX, clampMinX, clampMaxX),
+                    std::clamp(maxYInclusive - 2, bounds.top, maxYInclusive)
+                };
+            }
+            return POINT{ targetX, targetY };
         }
 
         void InjectMouseWarpAbsolute(double x, double y, InjectStats& stats) noexcept
@@ -521,10 +567,13 @@ namespace SoftKvm
             uint32_t sessionId{ 0 };
             uint64_t calGen{ 0 };
             std::string seamId;
+            Calibration::ScreenRectPx boundsPx{};
+            PeerLayout::AdjacencyEdge edge{ PeerLayout::AdjacencyEdge::Right };
             PeerLayout::WorkspaceSeamAxis axis{ PeerLayout::WorkspaceSeamAxis::Vertical };
             double mmPerPixel{ 0.25 };
             double tangentSign{ 1.0 };
             POINT anchorPt{ 0, 0 };
+            POINT currentRailPt{ 0, 0 };
             double accumTangentPx{ 0.0 };
         };
         std::mutex calibrationMutex;
@@ -534,6 +583,7 @@ namespace SoftKvm
         std::string localHoveredSeamId;   // 仅在 hookThread / stateMutex 内访问
         SeamDragSession remoteSeamDrag{}; // 仅在 injectThread 内访问
         std::string remoteHoveredSeamId;  // 仅在 injectThread 内访问
+        bool remoteDoneBtnBlockedDown{ false }; // 仅在 injectThread 内访问：UIPI 阻塞按下「完成」按钮标记
 
         // 校准事件异步冲刷队列（叶子锁 calibrationEventMutex：绝不阻塞钩子/injectThread）
         struct CalibrationEventQueue
@@ -548,6 +598,7 @@ namespace SoftKvm
             std::string dragUpdateSeamId;
             double dragUpdateDeltaMm{ 0.0 };
             std::vector<std::pair<std::string, double>> dragEnds;
+            bool finishRequested{ false };
             std::vector<std::string> aborts;
             bool postPending{ false };
         };
@@ -625,6 +676,15 @@ namespace SoftKvm
             return Calibration::ScreenRectPx{};
         }
 
+        bool HitTestDoneButton(int x, int y) const noexcept
+        {
+            if (callbacks.hitTestCalibrationDoneButton)
+            {
+                return callbacks.hitTestCalibrationDoneButton(x, y);
+            }
+            return false;
+        }
+
         std::optional<Calibration::BlueSeamHitResult> HitTestBlueSeam(
             int cursorX,
             int cursorY,
@@ -686,6 +746,13 @@ namespace SoftKvm
             PostCalibrationFlushLocked();
         }
 
+        void QueueCalibrationFinish()
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.finishRequested = true;
+            PostCalibrationFlushLocked();
+        }
+
         void QueueCalibrationAbort(std::string const& reason)
         {
             std::lock_guard<std::mutex> lk(calibrationEventMutex);
@@ -708,11 +775,13 @@ namespace SoftKvm
                 batch.dragUpdateSeamId = std::move(calEvents.dragUpdateSeamId);
                 batch.dragUpdateDeltaMm = calEvents.dragUpdateDeltaMm;
                 batch.dragEnds.swap(calEvents.dragEnds);
+                batch.finishRequested = calEvents.finishRequested;
                 batch.aborts.swap(calEvents.aborts);
 
                 calEvents.hasCursor = false;
                 calEvents.hasHover = false;
                 calEvents.hasDragUpdate = false;
+                calEvents.finishRequested = false;
                 calEvents.postPending = false;
             }
 
@@ -734,6 +803,10 @@ namespace SoftKvm
                 {
                     callbacks.onCalibrationSeamDragEnd(ended.first, ended.second);
                 }
+            }
+            if (batch.finishRequested && callbacks.onCalibrationFinishRequested)
+            {
+                callbacks.onCalibrationFinishRequested();
             }
             for (auto const& reason : batch.aborts)
             {
@@ -1540,6 +1613,7 @@ namespace SoftKvm
                 || (remoteSeamDrag.active && (remoteSeamDrag.sessionId != activeControlledSid || remoteSeamDrag.calGen != calGen)))
             {
                 remoteSeamDrag = {};
+                remoteDoneBtnBlockedDown = false;
                 if (!calActive)
                 {
                     remoteHoveredSeamId.clear();
@@ -1594,10 +1668,23 @@ namespace SoftKvm
                     ++stats.moveOps;
                     if (calActive && op.sessionId != 0 && remoteSeamDrag.active)
                     {
-                        // 方案 #1 受控端预注入蓝带拖拽：拦截 Move（不调用 SendInput）并冻结返程 CrossLeave，原地沿切向计算 Δmm
+                        // 方案 #1 受控端预注入蓝带拖拽：拦截 Move（不调用 SendInput）并冻结返程 CrossLeave，
+                        // 沿蓝边滑轨平滑移动光标（切向钳位、法向内缩 2px）并实时刷新辅助线与 0x15 广播
                         int32_t const dPx = (remoteSeamDrag.axis == PeerLayout::WorkspaceSeamAxis::Vertical) ? op.y : op.x;
                         remoteSeamDrag.accumTangentPx += static_cast<double>(dPx);
                         double const deltaMm = remoteSeamDrag.accumTangentPx * remoteSeamDrag.mmPerPixel * remoteSeamDrag.tangentSign;
+                        int const nextX = remoteSeamDrag.currentRailPt.x
+                            + ((remoteSeamDrag.axis == PeerLayout::WorkspaceSeamAxis::Horizontal) ? op.x : 0);
+                        int const nextY = remoteSeamDrag.currentRailPt.y
+                            + ((remoteSeamDrag.axis == PeerLayout::WorkspaceSeamAxis::Vertical) ? op.y : 0);
+                        POINT const railPt = ComputeCalibrationSeamRailPoint(
+                            remoteSeamDrag.boundsPx,
+                            remoteSeamDrag.edge,
+                            nextX,
+                            nextY);
+                        remoteSeamDrag.currentRailPt = railPt;
+                        SetCursorPos(railPt.x, railPt.y);
+                        QueueCalibrationCursor(railPt.x, railPt.y, true);
                         QueueCalibrationDragUpdate(remoteSeamDrag.seamId, deltaMm);
                         break;
                     }
@@ -1693,17 +1780,23 @@ namespace SoftKvm
                                 auto hit = HitTestBlueSeam(cur.x, cur.y, doneRect);
                                 if (hit.has_value())
                                 {
-                                    // 受控端预注入拦截：光标在 [0..14 DIP] 蓝带内收到左键按下 -> 注入 OS 前吞掉并冻结返程 CrossLeave
+                                    // 受控端预注入拦截：光标在复合蓝带热区内收到左键按下 -> 注入 OS 前吞掉并冻结返程 CrossLeave
                                     remoteSeamDrag = {};
                                     remoteSeamDrag.active = true;
                                     remoteSeamDrag.sessionId = activeControlledSid;
                                     remoteSeamDrag.calGen = calGen;
                                     remoteSeamDrag.seamId = hit->seamId;
+                                    remoteSeamDrag.boundsPx = hit->boundsPx;
+                                    remoteSeamDrag.edge = hit->edge;
                                     remoteSeamDrag.axis = hit->axis;
                                     remoteSeamDrag.mmPerPixel = hit->mmPerPixel;
                                     remoteSeamDrag.tangentSign = hit->tangentSign;
-                                    remoteSeamDrag.anchorPt = cur;
+                                    POINT const startRail = ComputeCalibrationSeamRailPoint(hit->boundsPx, hit->edge, cur.x, cur.y);
+                                    remoteSeamDrag.anchorPt = startRail;
+                                    remoteSeamDrag.currentRailPt = startRail;
                                     remoteSeamDrag.accumTangentPx = 0.0;
+                                    SetCursorPos(startRail.x, startRail.y);
+                                    QueueCalibrationCursor(startRail.x, startRail.y, true);
                                     QueueCalibrationDragUpdate(hit->seamId, 0.0);
                                     break;
                                 }
@@ -1718,7 +1811,28 @@ namespace SoftKvm
                             break;
                         }
                     }
-                    InjectMouseButton(btn, op.down, stats);
+                    UINT const sentBtn = InjectMouseButton(btn, op.down, stats);
+                    if (calActive && op.sessionId != 0 && btn == MouseButtonCode::Left)
+                    {
+                        if (op.down)
+                        {
+                            POINT cur{};
+                            remoteDoneBtnBlockedDown = (sentBtn == 0 && GetCursorPos(&cur) != FALSE && HitTestDoneButton(cur.x, cur.y));
+                        }
+                        else
+                        {
+                            bool const wasBlockedDown = remoteDoneBtnBlockedDown;
+                            remoteDoneBtnBlockedDown = false;
+                            if (sentBtn == 0 || wasBlockedDown)
+                            {
+                                POINT cur{};
+                                if (GetCursorPos(&cur) != FALSE && HitTestDoneButton(cur.x, cur.y))
+                                {
+                                    QueueCalibrationFinish();
+                                }
+                            }
+                        }
+                    }
                     break;
                 }
                 case PendingInjectKind::MouseWheel:
@@ -2444,14 +2558,21 @@ namespace SoftKvm
                             if (wParam == WM_MOUSEMOVE)
                             {
                                 int32_t const dPx = (self->localSeamDrag.axis == PeerLayout::WorkspaceSeamAxis::Vertical)
-                                    ? static_cast<int32_t>(ms.pt.y - self->localSeamDrag.anchorPt.y)
-                                    : static_cast<int32_t>(ms.pt.x - self->localSeamDrag.anchorPt.x);
+                                    ? static_cast<int32_t>(ms.pt.y - self->localSeamDrag.currentRailPt.y)
+                                    : static_cast<int32_t>(ms.pt.x - self->localSeamDrag.currentRailPt.x);
                                 self->localSeamDrag.accumTangentPx += static_cast<double>(dPx);
                                 double const deltaMm = self->localSeamDrag.accumTangentPx
                                     * self->localSeamDrag.mmPerPixel
                                     * self->localSeamDrag.tangentSign;
+                                POINT const railPt = ComputeCalibrationSeamRailPoint(
+                                    self->localSeamDrag.boundsPx,
+                                    self->localSeamDrag.edge,
+                                    ms.pt.x,
+                                    ms.pt.y);
+                                self->localSeamDrag.currentRailPt = railPt;
+                                SetCursorPos(railPt.x, railPt.y);
+                                self->QueueCalibrationCursor(railPt.x, railPt.y, true);
                                 self->QueueCalibrationDragUpdate(self->localSeamDrag.seamId, deltaMm);
-                                self->QueueCalibrationCursor(self->localSeamDrag.anchorPt.x, self->localSeamDrag.anchorPt.y, true);
                                 consume = true;
                                 calibrationHandled = true;
                             }
@@ -2495,15 +2616,21 @@ namespace SoftKvm
                                 auto hit = self->HitTestBlueSeam(ms.pt.x, ms.pt.y, doneRect);
                                 if (hit.has_value())
                                 {
-                                    // 在 [0..14 DIP] 蓝带热区内按下左键：返回 1 吞掉 Down/Move/Up 并冻结跨屏
+                                    // 在复合蓝带热区内按下左键：返回 1 吞掉 Down/Move/Up 并冻结跨屏，光标吸附至蓝边内侧 2px 滑轨
                                     self->localSeamDrag = {};
                                     self->localSeamDrag.active = true;
                                     self->localSeamDrag.seamId = hit->seamId;
+                                    self->localSeamDrag.boundsPx = hit->boundsPx;
+                                    self->localSeamDrag.edge = hit->edge;
                                     self->localSeamDrag.axis = hit->axis;
                                     self->localSeamDrag.mmPerPixel = hit->mmPerPixel;
                                     self->localSeamDrag.tangentSign = hit->tangentSign;
-                                    self->localSeamDrag.anchorPt = ms.pt;
+                                    POINT const startRail = ComputeCalibrationSeamRailPoint(hit->boundsPx, hit->edge, ms.pt.x, ms.pt.y);
+                                    self->localSeamDrag.anchorPt = startRail;
+                                    self->localSeamDrag.currentRailPt = startRail;
                                     self->localSeamDrag.accumTangentPx = 0.0;
+                                    SetCursorPos(startRail.x, startRail.y);
+                                    self->QueueCalibrationCursor(startRail.x, startRail.y, true);
                                     self->QueueCalibrationDragUpdate(hit->seamId, 0.0);
                                     consume = true;
                                     calibrationHandled = true;
@@ -3903,7 +4030,8 @@ namespace SoftKvm
         bool active,
         std::optional<KvmRole> runtimeRoleOverride,
         Calibration::OverlayScene const& scene,
-        PeerProtocol::UnifiedWorkspaceLayout const& layout)
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        bool preserveActiveSession)
     {
         if (!m_impl) return;
         m_impl->atomicCalibrationGen.fetch_add(1, std::memory_order_acq_rel);
@@ -3928,7 +4056,11 @@ namespace SoftKvm
 
             SoftKvmConfig eff = m_impl->ComputeEffectiveConfigLocked();
             bool const roleChanged = (eff.role != m_impl->config.role);
-            if (((!active && prevActive) || roleChanged) && m_impl->sm.State() != KvmState::Locked)
+            // 仅在角色真正切换、非正常提交退出（abort_safety / user_cancel / 断连 / 超时）或 Soft KVM 未开启时强制回收会话；
+            // 启动校准(!roleChanged)及正常提交退出(preserveActiveSession && eff.enabled && !roleChanged)严格保持在途 ControlledByPeer/CrossedToPeer 会话。
+            bool const shouldAbort = roleChanged
+                || (!active && prevActive && (!preserveActiveSession || !eff.enabled));
+            if (shouldAbort && m_impl->sm.State() != KvmState::Locked)
             {
                 KvmState beforeAbort = m_impl->sm.State();
                 m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
@@ -4029,7 +4161,7 @@ namespace SoftKvm
     void Engine::HandleSystemSuspendOrLock() {}
     void Engine::NotifyLocalSwitchedDisplayToPeer() {}
     void Engine::SetCalibrationFreeCrossActive(bool) {}
-    void Engine::SetCalibrationSession(bool, std::optional<KvmRole>, Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
+    void Engine::SetCalibrationSession(bool, std::optional<KvmRole>, Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&, bool) {}
     void Engine::UpdateCalibrationGeometry(Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     void Engine::SetRemoteDragVisual(bool, ClipboardSync::DragFileIconKind, int) {}
     KvmState Engine::CurrentState() const noexcept { return m_impl ? m_impl->state : KvmState::Locked; }

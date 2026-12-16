@@ -1578,34 +1578,7 @@ namespace SoftKvm
             out.push_back(std::move(g));
         }
 
-        // 当本机某屏幕的某一侧仅与唯一一块对端屏幕相邻时（如竖屏相邻横屏），
-        // 将该侧跨屏捕获段扩展至整条边（入口落点仍按物理毫米等比映射并平滑夹紧），消除高矮屏差导致的三明治死区。
-        for (size_t i = 0; i < out.size(); ++i)
-        {
-            size_t sameEdgeCount = 0;
-            for (size_t j = 0; j < out.size(); ++j)
-            {
-                if (out[j].localDisplay.displayKey == out[i].localDisplay.displayKey
-                    && out[j].localExitEdge == out[i].localExitEdge)
-                {
-                    ++sameEdgeCount;
-                }
-            }
-            if (sameEdgeCount == 1)
-            {
-                if (out[i].localExitEdge == PeerLayout::AdjacencyEdge::Left
-                    || out[i].localExitEdge == PeerLayout::AdjacencyEdge::Right)
-                {
-                    out[i].seam.anchorStartLogical = out[i].localDisplay.boundsY;
-                    out[i].seam.anchorEndLogical = out[i].localDisplay.boundsY + out[i].localDisplay.boundsH;
-                }
-                else
-                {
-                    out[i].seam.anchorStartLogical = out[i].localDisplay.boundsX;
-                    out[i].seam.anchorEndLogical = out[i].localDisplay.boundsX + out[i].localDisplay.boundsW;
-                }
-            }
-        }
+        // 严格保持物理毫米重叠段（ComputeOverlapSeam），不做全边扩展，确保跨屏检测与翡翠绿导轨 100% 忠于真实物理重叠。
         return out;
     }
 

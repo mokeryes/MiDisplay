@@ -41,12 +41,14 @@ namespace SoftKvm
         // 对端 0x34 role_sync 经 LWW 裁决改变本机角色后回调（无锁上下文）：AppState 据此持久化配置并刷新设置页
         std::function<void(KvmRole, std::string const&, int64_t)> onRoleSynced;
 
-        // 方案 #1 实屏校准回调（均在钩子与状态锁之外异步触发，getCalibrationDonePillRect 须为零锁原子读取）
+        // 方案 #1 实屏校准回调（均在钩子与状态锁之外异步触发，getCalibrationDonePillRect / hitTestCalibrationDoneButton 须为零锁原子读取）
         std::function<Calibration::ScreenRectPx()> getCalibrationDonePillRect;
+        std::function<bool(int /*x*/, int /*y*/)> hitTestCalibrationDoneButton;
         std::function<void(int /*cursorX*/, int /*cursorY*/, bool /*dragging*/)> onCalibrationCursorMoved;
         std::function<void(std::string const& /*hoveredSeamId*/)> onCalibrationHoverChanged;
         std::function<void(std::string const& /*seamId*/, double /*deltaMm*/)> onCalibrationSeamDragUpdate;
         std::function<void(std::string const& /*seamId*/, double /*finalDeltaMm*/)> onCalibrationSeamDragEnd;
+        std::function<void()> onCalibrationFinishRequested;
         std::function<void(std::string const& /*reason*/)> onCalibrationAbortRequested;
 
         // 方案 #2/#4 跨设备文件拖拽回调（均在释放 stateMutex 后触发，绝不阻塞钩子）
@@ -110,7 +112,8 @@ namespace SoftKvm
             bool active,
             std::optional<KvmRole> runtimeRoleOverride,
             Calibration::OverlayScene const& scene,
-            PeerProtocol::UnifiedWorkspaceLayout const& layout);
+            PeerProtocol::UnifiedWorkspaceLayout const& layout,
+            bool preserveActiveSession = false);
         void UpdateCalibrationGeometry(
             Calibration::OverlayScene const& scene,
             PeerProtocol::UnifiedWorkspaceLayout const& layout);

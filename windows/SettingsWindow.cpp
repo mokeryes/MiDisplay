@@ -6547,15 +6547,26 @@ void SettingsWindow::RebuildSynergyPane()
     m_canvasHeaderActions.Spacing(8.0);
     if (m_snapshot.screenCalibrationActive)
     {
-        m_canvasHeaderActions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
-            L"完成校准",
-            m_palette,
-            [this] {
-                m_canvasDirty = false;
-                if (OnCommand) OnCommand(TrayProtocol::Command::SetScreenCalibration, 0);
-            },
-            /*prominent=*/true,
-            28.0));
+        if (m_snapshot.screenCalibrationIsInitiator)
+        {
+            m_canvasHeaderActions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
+                L"完成校准",
+                m_palette,
+                [this] {
+                    m_canvasDirty = false;
+                    if (OnCommand) OnCommand(TrayProtocol::Command::SetScreenCalibration, 0);
+                },
+                /*prominent=*/true,
+                28.0));
+        }
+        else
+        {
+            m_canvasHeaderActions.Children().Append(LiquidGlass::CreateStatusPill(
+                L"对端校准中",
+                /*isOnline=*/true,
+                m_palette,
+                /*isError=*/false));
+        }
     }
     else
     {

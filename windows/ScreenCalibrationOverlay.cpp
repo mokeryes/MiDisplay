@@ -35,8 +35,8 @@ namespace Calibration
 
         // 拖动毫米读数胶囊尺寸（DIP）
         constexpr float kDragBadgeShadowPadDip = 8.0f;
-        constexpr float kDragBadgeWidthDip = 84.0f;
-        constexpr float kDragBadgeHeightDip = 28.0f;
+        constexpr float kDragBadgeWidthDip = 96.0f;
+        constexpr float kDragBadgeHeightDip = 32.0f;
 
         D2D1_COLOR_F RgbaF(uint8_t r, uint8_t g, uint8_t b, float a) noexcept
         {
@@ -47,9 +47,11 @@ namespace Calibration
                 std::clamp(a, 0.0f, 1.0f));
         }
 
-        // 校准光晕语义色（红 #E03E2D 不可穿，蓝 #2E7CF6 可穿）与 DESIGN.md Smoked Obsidian Liquid Glass
+        // 校准光晕语义色（红 #E03E2D 不可穿，蓝 #2E7CF6 可穿，高亮蓝 #70AEFF）与 DESIGN.md Smoked Obsidian Liquid Glass
         D2D1_COLOR_F ColorRedGlow(float a) noexcept { return RgbaF(0xE0, 0x3E, 0x2D, a); }
         D2D1_COLOR_F ColorBlueGlow(float a) noexcept { return RgbaF(0x2E, 0x7C, 0xF6, a); }
+        D2D1_COLOR_F ColorBlueHighlight(float a) noexcept { return RgbaF(0x70, 0xAE, 0xFF, a); }
+        D2D1_COLOR_F ColorArrowWhite(float a) noexcept { return RgbaF(0xF8, 0xF9, 0xFF, a); }
         D2D1_COLOR_F ColorObsidian(float a) noexcept { return RgbaF(0x11, 0x11, 0x14, a); }
         D2D1_COLOR_F ColorWhite(float a) noexcept { return RgbaF(0xFF, 0xFF, 0xFF, a); }
 
@@ -133,26 +135,67 @@ namespace Calibration
             float cx,
             float cy,
             bool vertical,
-            bool highlighted)
+            bool highlighted,
+            float capScale)
         {
-            if (!rt || !factory) return;
+            if (!rt || !factory || capScale <= 0.05f) return;
 
-            if (highlighted)
+            // 双态均绘制曜石胶囊底板（常态 76×44 DIP，悬停/拖拽 88×52 DIP，短蓝缝等比缩放）
+            float const tangentLen = (highlighted ? 88.0f : 76.0f) * capScale;
+            float const depth = (highlighted ? 52.0f : 44.0f) * capScale;
+            float const pillW = vertical ? depth : tangentLen;
+            float const pillH = vertical ? tangentLen : depth;
+            D2D1_RECT_F const pr = D2D1::RectF(
+                cx - pillW * 0.5f,
+                cy - pillH * 0.5f,
+                cx + pillW * 0.5f,
+                cy + pillH * 0.5f);
+            float const r = (std::min)(pillW, pillH) * 0.5f;
+            float const borderW = (highlighted ? 4.4f : 3.2f) * capScale;
+            float const innerRimW = 1.0f * capScale;
+
+            ComPtr<ID2D1SolidColorBrush> bgBrush;
+            ComPtr<ID2D1SolidColorBrush> rimBrush;
+            ComPtr<ID2D1SolidColorBrush> specBrush;
+            rt->CreateSolidColorBrush(ColorObsidian(highlighted ? 0.94f : 0.84f), &bgBrush);
+            rt->CreateSolidColorBrush(
+                highlighted ? ColorBlueHighlight(0.98f) : ColorBlueGlow(0.80f),
+                &rimBrush);
+            rt->CreateSolidColorBrush(ColorWhite(highlighted ? 0.30f : 0.22f), &specBrush);
+
+            if (bgBrush)
             {
-                float pillW = vertical ? 11.0f : 22.0f;
-                float pillH = vertical ? 22.0f : 11.0f;
-                D2D1_RECT_F pr = D2D1::RectF(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f);
-                float r = (std::min)(pillW, pillH) * 0.5f;
-                ComPtr<ID2D1SolidColorBrush> bgBrush;
-                ComPtr<ID2D1SolidColorBrush> rimBrush;
-                rt->CreateSolidColorBrush(ColorObsidian(0.76f), &bgBrush);
-                rt->CreateSolidColorBrush(ColorWhite(0.28f), &rimBrush);
-                if (bgBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(pr, r, r), bgBrush.Get());
-                if (rimBrush) rt->DrawRoundedRectangle(D2D1::RoundedRect(pr, r, r), rimBrush.Get(), 0.9f);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(pr, r, r), bgBrush.Get());
+            }
+            if (rimBrush)
+            {
+                float const halfBorder = borderW * 0.5f;
+                D2D1_RECT_F const strokeRect = D2D1::RectF(
+                    pr.left + halfBorder,
+                    pr.top + halfBorder,
+                    pr.right - halfBorder,
+                    pr.bottom - halfBorder);
+                float const strokeR = (std::max)(1.0f, r - halfBorder);
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(strokeRect, strokeR, strokeR), rimBrush.Get(), borderW);
+            }
+            if (specBrush)
+            {
+                float const innerInset = borderW + innerRimW * 0.5f;
+                if ((pr.right - pr.left) > innerInset * 2.0f + 2.0f
+                    && (pr.bottom - pr.top) > innerInset * 2.0f + 2.0f)
+                {
+                    D2D1_RECT_F const innerRect = D2D1::RectF(
+                        pr.left + innerInset,
+                        pr.top + innerInset,
+                        pr.right - innerInset,
+                        pr.bottom - innerInset);
+                    float const innerR = (std::max)(1.0f, r - innerInset);
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(innerRect, innerR, innerR), specBrush.Get(), innerRimW);
+                }
             }
 
             ComPtr<ID2D1SolidColorBrush> strokeBrush;
-            rt->CreateSolidColorBrush(ColorWhite(highlighted ? 0.98f : 0.88f), &strokeBrush);
+            rt->CreateSolidColorBrush(ColorArrowWhite(0.98f), &strokeBrush);
             if (!strokeBrush) return;
 
             ComPtr<ID2D1StrokeStyle> roundStyle;
@@ -163,13 +206,14 @@ namespace Calibration
                 D2D1_LINE_JOIN_ROUND);
             factory->CreateStrokeStyle(sp, nullptr, 0, &roundStyle);
 
-            float const halfSpan = highlighted ? 6.2f : 5.2f;
-            float const headLen = highlighted ? 3.0f : 2.5f;
-            float const strokeW = highlighted ? 1.65f : 1.4f;
+            // 箭杆总长 42.0 / 50.0 DIP，翼长 10.0 / 12.0 DIP，线宽 5.6 / 6.6 DIP
+            float const halfSpan = (highlighted ? 25.0f : 21.0f) * capScale;
+            float const headLen = (highlighted ? 12.0f : 10.0f) * capScale;
+            float const strokeW = (highlighted ? 6.6f : 5.6f) * capScale;
 
             if (vertical)
             {
-                // 竖缝 ↕ 微标
+                // 竖缝 ↕ 双向标识
                 rt->DrawLine(D2D1::Point2F(cx, cy - halfSpan), D2D1::Point2F(cx, cy + halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
                 rt->DrawLine(D2D1::Point2F(cx - headLen, cy - halfSpan + headLen), D2D1::Point2F(cx, cy - halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
                 rt->DrawLine(D2D1::Point2F(cx + headLen, cy - halfSpan + headLen), D2D1::Point2F(cx, cy - halfSpan), strokeBrush.Get(), strokeW, roundStyle.Get());
@@ -178,13 +222,97 @@ namespace Calibration
             }
             else
             {
-                // 横缝 ↔ 微标
+                // 横缝 ↔ 双向标识
                 rt->DrawLine(D2D1::Point2F(cx - halfSpan, cy), D2D1::Point2F(cx + halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
                 rt->DrawLine(D2D1::Point2F(cx - halfSpan + headLen, cy - headLen), D2D1::Point2F(cx - halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
                 rt->DrawLine(D2D1::Point2F(cx - halfSpan + headLen, cy + headLen), D2D1::Point2F(cx - halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
                 rt->DrawLine(D2D1::Point2F(cx + halfSpan - headLen, cy - headLen), D2D1::Point2F(cx + halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
                 rt->DrawLine(D2D1::Point2F(cx + halfSpan - headLen, cy + headLen), D2D1::Point2F(cx + halfSpan, cy), strokeBrush.Get(), strokeW, roundStyle.Get());
             }
+        }
+
+        ComPtr<ID2D1PathGeometry> CreateMiterTrapezoidGeometry(
+            ID2D1Factory* factory,
+            PeerLayout::AdjacencyEdge edge,
+            float thickDip,
+            float spanDip)
+        {
+            ComPtr<ID2D1PathGeometry> geom;
+            if (!factory || thickDip <= 0.5f || spanDip <= 0.5f) return geom;
+            if (FAILED(factory->CreatePathGeometry(&geom)) || !geom) return nullptr;
+
+            ComPtr<ID2D1GeometrySink> sink;
+            if (FAILED(geom->Open(&sink)) || !sink) return nullptr;
+
+            float const m = (std::min)(thickDip, spanDip * 0.5f);
+            // Top / Bottom 两条 45° 斜边向对侧微扩 0.35 DIP，彻底消除拐角亚像素暗丝且防红蓝叠色紫块
+            constexpr float kMiterExpandDip = 0.35f;
+
+            switch (edge)
+            {
+            case PeerLayout::AdjacencyEdge::Left:
+                sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(m, m));
+                sink->AddLine(D2D1::Point2F(m, spanDip - m));
+                sink->AddLine(D2D1::Point2F(0.0f, spanDip));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                break;
+
+            case PeerLayout::AdjacencyEdge::Right:
+                sink->BeginFigure(D2D1::Point2F(thickDip, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(thickDip, spanDip));
+                sink->AddLine(D2D1::Point2F(thickDip - m, spanDip - m));
+                sink->AddLine(D2D1::Point2F(thickDip - m, m));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                break;
+
+            case PeerLayout::AdjacencyEdge::Top:
+            {
+                float const eps = (std::min)(kMiterExpandDip, m);
+                float const leftInnerX = (std::max)(0.0f, m - eps);
+                float const rightInnerX = (std::min)(spanDip, spanDip - m + eps);
+                sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(spanDip, 0.0f));
+                sink->AddLine(D2D1::Point2F(spanDip, eps));
+                if (rightInnerX >= leftInnerX)
+                {
+                    sink->AddLine(D2D1::Point2F(rightInnerX, m));
+                    sink->AddLine(D2D1::Point2F(leftInnerX, m));
+                }
+                else
+                {
+                    sink->AddLine(D2D1::Point2F(spanDip * 0.5f, m));
+                }
+                sink->AddLine(D2D1::Point2F(0.0f, eps));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                break;
+            }
+
+            case PeerLayout::AdjacencyEdge::Bottom:
+            {
+                float const eps = (std::min)(kMiterExpandDip, m);
+                float const leftInnerX = (std::max)(0.0f, m - eps);
+                float const rightInnerX = (std::min)(spanDip, spanDip - m + eps);
+                sink->BeginFigure(D2D1::Point2F(0.0f, thickDip), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(0.0f, thickDip - eps));
+                if (rightInnerX >= leftInnerX)
+                {
+                    sink->AddLine(D2D1::Point2F(leftInnerX, thickDip - m));
+                    sink->AddLine(D2D1::Point2F(rightInnerX, thickDip - m));
+                }
+                else
+                {
+                    sink->AddLine(D2D1::Point2F(spanDip * 0.5f, thickDip - m));
+                }
+                sink->AddLine(D2D1::Point2F(spanDip, thickDip - eps));
+                sink->AddLine(D2D1::Point2F(spanDip, thickDip));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                break;
+            }
+            }
+
+            if (FAILED(sink->Close())) return nullptr;
+            return geom;
         }
     } // namespace
 
@@ -228,25 +356,66 @@ namespace Calibration
         return ScreenRectPx{};
     }
 
-    void ScreenCalibrationOverlay::PublishDonePillRect(ScreenRectPx const& rect) noexcept
+    ScreenRectPx ScreenCalibrationOverlay::GetDoneButtonScreenRect() const noexcept
+    {
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            uint64_t const seq1 = m_donePillSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1ULL) != 0ULL)
+            {
+                continue;
+            }
+            bool const visible = m_donePillVisibleAtomic.load(std::memory_order_relaxed);
+            ScreenRectPx rect{};
+            if (visible)
+            {
+                rect.left = m_doneBtnLeftAtomic.load(std::memory_order_relaxed);
+                rect.top = m_doneBtnTopAtomic.load(std::memory_order_relaxed);
+                rect.right = m_doneBtnRightAtomic.load(std::memory_order_relaxed);
+                rect.bottom = m_doneBtnBottomAtomic.load(std::memory_order_relaxed);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (m_donePillSeq.load(std::memory_order_relaxed) == seq1)
+            {
+                return visible ? rect : ScreenRectPx{};
+            }
+        }
+        return ScreenRectPx{};
+    }
+
+    bool ScreenCalibrationOverlay::HitTestDoneButtonScreenPx(int x, int y) const noexcept
+    {
+        ScreenRectPx const btnRect = GetDoneButtonScreenRect();
+        return !btnRect.IsEmpty() && btnRect.Contains(x, y);
+    }
+
+    void ScreenCalibrationOverlay::PublishDonePillRects(ScreenRectPx const& pillRect, ScreenRectPx const& btnRect) noexcept
     {
         uint64_t const cur = m_donePillSeq.load(std::memory_order_relaxed);
         m_donePillSeq.store(cur + 1ULL, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
-        if (rect.IsEmpty())
+        if (pillRect.IsEmpty())
         {
             m_donePillVisibleAtomic.store(false, std::memory_order_relaxed);
             m_donePillLeftAtomic.store(0, std::memory_order_relaxed);
             m_donePillTopAtomic.store(0, std::memory_order_relaxed);
             m_donePillRightAtomic.store(0, std::memory_order_relaxed);
             m_donePillBottomAtomic.store(0, std::memory_order_relaxed);
+            m_doneBtnLeftAtomic.store(0, std::memory_order_relaxed);
+            m_doneBtnTopAtomic.store(0, std::memory_order_relaxed);
+            m_doneBtnRightAtomic.store(0, std::memory_order_relaxed);
+            m_doneBtnBottomAtomic.store(0, std::memory_order_relaxed);
         }
         else
         {
-            m_donePillLeftAtomic.store(rect.left, std::memory_order_relaxed);
-            m_donePillTopAtomic.store(rect.top, std::memory_order_relaxed);
-            m_donePillRightAtomic.store(rect.right, std::memory_order_relaxed);
-            m_donePillBottomAtomic.store(rect.bottom, std::memory_order_relaxed);
+            m_donePillLeftAtomic.store(pillRect.left, std::memory_order_relaxed);
+            m_donePillTopAtomic.store(pillRect.top, std::memory_order_relaxed);
+            m_donePillRightAtomic.store(pillRect.right, std::memory_order_relaxed);
+            m_donePillBottomAtomic.store(pillRect.bottom, std::memory_order_relaxed);
+            m_doneBtnLeftAtomic.store(btnRect.left, std::memory_order_relaxed);
+            m_doneBtnTopAtomic.store(btnRect.top, std::memory_order_relaxed);
+            m_doneBtnRightAtomic.store(btnRect.right, std::memory_order_relaxed);
+            m_doneBtnBottomAtomic.store(btnRect.bottom, std::memory_order_relaxed);
             m_donePillVisibleAtomic.store(true, std::memory_order_relaxed);
         }
         m_donePillSeq.store(cur + 2ULL, std::memory_order_release);
@@ -319,7 +488,7 @@ namespace Calibration
 
     void ScreenCalibrationOverlay::Hide()
     {
-        PublishDonePillRect(ScreenRectPx{});
+        PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
         HWND target = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
@@ -341,7 +510,7 @@ namespace Calibration
 
     void ScreenCalibrationOverlay::Stop()
     {
-        PublishDonePillRect(ScreenRectPx{});
+        PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
         std::thread toJoin;
         HWND target = nullptr;
         {
@@ -413,7 +582,7 @@ namespace Calibration
         }
 
         ReleaseAllSurfacesOnUiThread();
-        PublishDonePillRect(ScreenRectPx{});
+        PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
 
         {
             std::lock_guard<std::mutex> lk(m_mutex);
@@ -787,7 +956,7 @@ namespace Calibration
         m_doneTrackingMouse = false;
         HideSurface(m_donePill);
         HideSurface(m_dragBadge);
-        PublishDonePillRect(ScreenRectPx{});
+        PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
     }
 
     void ScreenCalibrationOverlay::ApplySceneOnUiThread(OverlayScene const& scene)
@@ -850,7 +1019,7 @@ namespace Calibration
         else
         {
             HideSurface(m_donePill);
-            PublishDonePillRect(ScreenRectPx{});
+            PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
         }
 
         // 5. 同步当前光标位置的辅助线
@@ -905,6 +1074,18 @@ namespace Calibration
             m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
             m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
+            // 45° 斜接梯形裁剪层：彻底消除四边拐角红/蓝重叠紫块与亚像素暗丝
+            ComPtr<ID2D1PathGeometry> miterGeom = CreateMiterTrapezoidGeometry(m_d2dFactory.Get(), edge, thickDip, spanDip);
+            ComPtr<ID2D1Layer> miterLayer;
+            bool pushedMiterLayer = false;
+            if (miterGeom && SUCCEEDED(m_dcTarget->CreateLayer(nullptr, &miterLayer)) && miterLayer)
+            {
+                m_dcTarget->PushLayer(
+                    D2D1::LayerParameters(D2D1::InfiniteRect(), miterGeom.Get()),
+                    miterLayer.Get());
+                pushedMiterLayer = true;
+            }
+
             for (auto const& seg : segments)
             {
                 float sDip = std::clamp(static_cast<float>(seg.startLogical / scale), 0.0f, spanDip);
@@ -916,27 +1097,29 @@ namespace Calibration
                 bool const isDragging = isBlue && seg.seamId.has_value() && !scene.draggingSeamId.empty() && (*seg.seamId == scene.draggingSeamId);
                 bool const highlighted = isHovered || isDragging;
 
-                float const glowReachDip = isBlue ? (highlighted ? thickDip : 13.0f) : 11.5f;
-                float const coreWidthDip = isBlue ? (highlighted ? 4.5f : 3.0f) : 2.5f;
+                float const glowReachDip = isBlue ? (highlighted ? 72.0f : 56.0f) : 52.0f;
+                float const coreWidthDip = isBlue ? (highlighted ? 18.0f : 12.0f) : 10.0f;
+                float const filamentWidthDip = isBlue ? (highlighted ? 2.5f : 0.0f) : 1.5f;
 
                 D2D1_GRADIENT_STOP stops[4]{};
                 if (isBlue)
                 {
-                    stops[0] = { 0.00f, ColorBlueGlow(highlighted ? 0.96f : 0.84f) };
-                    stops[1] = { 0.28f, ColorBlueGlow(highlighted ? 0.72f : 0.50f) };
-                    stops[2] = { 0.65f, ColorBlueGlow(highlighted ? 0.34f : 0.16f) };
+                    stops[0] = { 0.00f, ColorBlueGlow(highlighted ? 0.86f : 0.68f) };
+                    stops[1] = { 0.24f, ColorBlueGlow(highlighted ? 0.52f : 0.38f) };
+                    stops[2] = { 0.58f, ColorBlueGlow(highlighted ? 0.22f : 0.14f) };
                     stops[3] = { 1.00f, ColorBlueGlow(0.00f) };
                 }
                 else
                 {
-                    stops[0] = { 0.00f, ColorRedGlow(0.76f) };
-                    stops[1] = { 0.25f, ColorRedGlow(0.46f) };
-                    stops[2] = { 0.62f, ColorRedGlow(0.14f) };
+                    stops[0] = { 0.00f, ColorRedGlow(0.62f) };
+                    stops[1] = { 0.22f, ColorRedGlow(0.34f) };
+                    stops[2] = { 0.55f, ColorRedGlow(0.12f) };
                     stops[3] = { 1.00f, ColorRedGlow(0.00f) };
                 }
 
                 D2D1_RECT_F segRect{};
                 D2D1_RECT_F coreRect{};
+                D2D1_RECT_F filamentRect{};
                 D2D1_POINT_2F gradStart{};
                 D2D1_POINT_2F gradEnd{};
 
@@ -945,24 +1128,28 @@ namespace Calibration
                 case PeerLayout::AdjacencyEdge::Left:
                     segRect = D2D1::RectF(0.0f, sDip, glowReachDip, eDip);
                     coreRect = D2D1::RectF(0.0f, sDip, coreWidthDip, eDip);
+                    filamentRect = D2D1::RectF(0.0f, sDip, filamentWidthDip, eDip);
                     gradStart = D2D1::Point2F(0.0f, sDip);
                     gradEnd = D2D1::Point2F(glowReachDip, sDip);
                     break;
                 case PeerLayout::AdjacencyEdge::Right:
                     segRect = D2D1::RectF(thickDip - glowReachDip, sDip, thickDip, eDip);
                     coreRect = D2D1::RectF(thickDip - coreWidthDip, sDip, thickDip, eDip);
+                    filamentRect = D2D1::RectF(thickDip - filamentWidthDip, sDip, thickDip, eDip);
                     gradStart = D2D1::Point2F(thickDip, sDip);
                     gradEnd = D2D1::Point2F(thickDip - glowReachDip, sDip);
                     break;
                 case PeerLayout::AdjacencyEdge::Top:
                     segRect = D2D1::RectF(sDip, 0.0f, eDip, glowReachDip);
                     coreRect = D2D1::RectF(sDip, 0.0f, eDip, coreWidthDip);
+                    filamentRect = D2D1::RectF(sDip, 0.0f, eDip, filamentWidthDip);
                     gradStart = D2D1::Point2F(sDip, 0.0f);
                     gradEnd = D2D1::Point2F(sDip, glowReachDip);
                     break;
                 case PeerLayout::AdjacencyEdge::Bottom:
                     segRect = D2D1::RectF(sDip, thickDip - glowReachDip, eDip, thickDip);
                     coreRect = D2D1::RectF(sDip, thickDip - coreWidthDip, eDip, thickDip);
+                    filamentRect = D2D1::RectF(sDip, thickDip - filamentWidthDip, eDip, thickDip);
                     gradStart = D2D1::Point2F(sDip, thickDip);
                     gradEnd = D2D1::Point2F(sDip, thickDip - glowReachDip);
                     break;
@@ -981,27 +1168,66 @@ namespace Calibration
 
                 ComPtr<ID2D1SolidColorBrush> coreBrush;
                 m_dcTarget->CreateSolidColorBrush(
-                    isBlue ? ColorBlueGlow(highlighted ? 1.0f : 0.94f) : ColorRedGlow(0.88f),
+                    isBlue
+                        ? (highlighted ? ColorBlueHighlight(1.0f) : ColorBlueGlow(0.95f))
+                        : ColorRedGlow(0.92f),
                     &coreBrush);
                 if (coreBrush)
                 {
                     m_dcTarget->FillRectangle(coreRect, coreBrush.Get());
                 }
 
-                if (isBlue && (eDip - sDip) >= 24.0f)
+                if (filamentWidthDip > 0.1f)
                 {
-                    float midSpan = (sDip + eDip) * 0.5f;
-                    float cx = 0.0f;
-                    float cy = 0.0f;
-                    switch (edge)
+                    ComPtr<ID2D1SolidColorBrush> filamentBrush;
+                    m_dcTarget->CreateSolidColorBrush(
+                        isBlue ? ColorWhite(0.72f) : ColorWhite(0.45f),
+                        &filamentBrush);
+                    if (filamentBrush)
                     {
-                    case PeerLayout::AdjacencyEdge::Left:   cx = 8.0f; cy = midSpan; break;
-                    case PeerLayout::AdjacencyEdge::Right:  cx = thickDip - 8.0f; cy = midSpan; break;
-                    case PeerLayout::AdjacencyEdge::Top:    cx = midSpan; cy = 8.0f; break;
-                    case PeerLayout::AdjacencyEdge::Bottom: cx = midSpan; cy = thickDip - 8.0f; break;
+                        m_dcTarget->FillRectangle(filamentRect, filamentBrush.Get());
                     }
-                    DrawBidirectionalArrow(m_dcTarget.Get(), m_d2dFactory.Get(), cx, cy, isVertical, highlighted);
                 }
+            }
+
+            if (pushedMiterLayer)
+            {
+                m_dcTarget->PopLayer();
+            }
+
+            // 在 45° 斜接裁切外绘制双向 ↕/↔ 曜石胶囊（保证短蓝缝靠近拐角时不被斜接边裁切）
+            for (auto const& seg : segments)
+            {
+                if (!seg.isBlueSeam) continue;
+                float sDip = std::clamp(static_cast<float>(seg.startLogical / scale), 0.0f, spanDip);
+                float eDip = std::clamp(static_cast<float>(seg.endLogical / scale), 0.0f, spanDip);
+                float const segLenDip = eDip - sDip;
+                if (segLenDip < static_cast<float>(kBlueHandleVisibleMinDip)) continue;
+
+                bool const isHovered = seg.seamId.has_value() && !scene.hoveredSeamId.empty() && (*seg.seamId == scene.hoveredSeamId);
+                bool const isDragging = seg.seamId.has_value() && !scene.draggingSeamId.empty() && (*seg.seamId == scene.draggingSeamId);
+                bool const highlighted = isHovered || isDragging;
+
+                float const capScale = (segLenDip >= static_cast<float>(kBlueHandleFullSeamMinDip))
+                    ? 1.0f
+                    : (segLenDip / static_cast<float>(kBlueHandleFullSeamMinDip));
+                float const depth = (highlighted ? 52.0f : 44.0f) * capScale;
+                float const tangentLen = (highlighted ? 88.0f : 76.0f) * capScale;
+                float const centerFromEdge = 8.0f * capScale + depth * 0.5f; // 常态 30.0 DIP，悬停 34.0 DIP
+                float const minMid = (std::min)(spanDip * 0.5f, tangentLen * 0.5f + 2.0f);
+                float const maxMid = (std::max)(minMid, spanDip - minMid);
+                float const midSpan = std::clamp((sDip + eDip) * 0.5f, minMid, maxMid);
+
+                float cx = 0.0f;
+                float cy = 0.0f;
+                switch (edge)
+                {
+                case PeerLayout::AdjacencyEdge::Left:   cx = centerFromEdge; cy = midSpan; break;
+                case PeerLayout::AdjacencyEdge::Right:  cx = thickDip - centerFromEdge; cy = midSpan; break;
+                case PeerLayout::AdjacencyEdge::Top:    cx = midSpan; cy = centerFromEdge; break;
+                case PeerLayout::AdjacencyEdge::Bottom: cx = midSpan; cy = thickDip - centerFromEdge; break;
+                }
+                DrawBidirectionalArrow(m_dcTarget.Get(), m_d2dFactory.Get(), cx, cy, isVertical, highlighted, capScale);
             }
         };
 
@@ -1034,7 +1260,7 @@ namespace Calibration
         LocalDisplayCalibrationSurfaceSpec const& disp)
     {
         double const scale = (disp.dpiScale > 0.1) ? disp.dpiScale : 1.0;
-        int const guidePx = (std::max)(3, static_cast<int>(std::lround(kGuideLineThicknessDip * scale)));
+        int const guidePx = (std::max)(4, static_cast<int>(std::lround(kGuideLineThicknessDip * scale)));
         int const dispW = disp.boundsPx.Width();
         int const dispH = disp.boundsPx.Height();
         if (dispW <= 0 || dispH <= 0) return;
@@ -1109,22 +1335,23 @@ namespace Calibration
             ComPtr<ID2D1SolidColorBrush> haloBrush;
             ComPtr<ID2D1SolidColorBrush> coreBrush;
             m_dcTarget->CreateSolidColorBrush(ColorBlueGlow(0.68f), &haloBrush);
-            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.92f), &coreBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorWhite(0.95f), &coreBrush);
             if (haloBrush)
             {
                 m_dcTarget->FillRectangle(D2D1::RectF(0.0f, 0.0f, wDip, hDip), haloBrush.Get());
             }
             if (coreBrush)
             {
+                // 1.2 DIP 亮白核心丝 + 4.0 DIP 蓝晕
                 if (horizontal)
                 {
                     float cy = hDip * 0.5f;
-                    m_dcTarget->FillRectangle(D2D1::RectF(0.0f, cy - 0.5f, wDip, cy + 0.5f), coreBrush.Get());
+                    m_dcTarget->FillRectangle(D2D1::RectF(0.0f, cy - 0.6f, wDip, cy + 0.6f), coreBrush.Get());
                 }
                 else
                 {
                     float cx = wDip * 0.5f;
-                    m_dcTarget->FillRectangle(D2D1::RectF(cx - 0.5f, 0.0f, cx + 0.5f, hDip), coreBrush.Get());
+                    m_dcTarget->FillRectangle(D2D1::RectF(cx - 0.6f, 0.0f, cx + 0.6f, hDip), coreBrush.Get());
                 }
             }
         };
@@ -1176,7 +1403,7 @@ namespace Calibration
             auto it = m_screenPool.find(disp.gdiDeviceName);
             if (it == m_screenPool.end()) continue;
             auto& pool = it->second;
-            int const guidePx = (std::max)(3, pool.lastGuideThicknessPx > 0 ? pool.lastGuideThicknessPx : 3);
+            int const guidePx = (std::max)(4, pool.lastGuideThicknessPx > 0 ? pool.lastGuideThicknessPx : 4);
 
             if (visible && m_activeScene.hasVerticalBlueSeam)
             {
@@ -1314,7 +1541,7 @@ namespace Calibration
             if (bgBrush) m_dcTarget->FillRoundedRectangle(D2D1::RoundedRect(body, r, r), bgBrush.Get());
             if (rimBrush) m_dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(body, r, r), rimBrush.Get(), 1.0f);
 
-            auto fmt = CreateTextFormat(m_dwriteFactory.Get(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+            auto fmt = CreateTextFormat(m_dwriteFactory.Get(), 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
             auto layout = CreateTextLayout(m_dwriteFactory.Get(), fmt.Get(), badgeText, kDragBadgeWidthDip, kDragBadgeHeightDip, /*tabular=*/true);
             if (layout && textBrush)
             {
@@ -1333,10 +1560,32 @@ namespace Calibration
             }
         }
 
-        int const insetPx = static_cast<int>(std::lround(22.0 * scale));
+        // 距边内缩 86 DIP（完全避让 76 DIP 光晕与 88×52 悬停胶囊），并优先跟随当前光标切向坐标
+        int const insetPx = static_cast<int>(std::lround(kDragBadgeEdgeInsetDip * scale));
         int const padPx = static_cast<int>(std::lround(kDragBadgeShadowPadDip * scale));
         int const bodyPxW = static_cast<int>(std::lround(kDragBadgeWidthDip * scale));
         int const bodyPxH = static_cast<int>(std::lround(kDragBadgeHeightDip * scale));
+
+        bool hasCursor = false;
+        double curXMm = 0.0;
+        double curYMm = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(m_cursorMutex);
+            hasCursor = m_cursorVisible;
+            curXMm = m_cursorXMm;
+            curYMm = m_cursorYMm;
+        }
+        int tangentAnchorX = targetDisp->boundsPx.left + static_cast<int>(std::lround(midSpanLogical));
+        int tangentAnchorY = targetDisp->boundsPx.top + static_cast<int>(std::lround(midSpanLogical));
+        if (hasCursor)
+        {
+            auto curPt = PeerLayout::PhysicalMmToLogicalPoint(
+                targetDisp->descriptor,
+                targetDisp->placement,
+                PeerLayout::Point2D{ curXMm, curYMm });
+            tangentAnchorX = static_cast<int>(std::lround(curPt.x));
+            tangentAnchorY = static_cast<int>(std::lround(curPt.y));
+        }
 
         int bx = targetDisp->boundsPx.left + insetPx;
         int by = targetDisp->boundsPx.top + insetPx;
@@ -1344,18 +1593,18 @@ namespace Calibration
         {
         case PeerLayout::AdjacencyEdge::Left:
             bx = targetDisp->boundsPx.left + insetPx;
-            by = targetDisp->boundsPx.top + static_cast<int>(std::lround(midSpanLogical)) - bodyPxH / 2;
+            by = tangentAnchorY - bodyPxH / 2;
             break;
         case PeerLayout::AdjacencyEdge::Right:
             bx = targetDisp->boundsPx.right - insetPx - bodyPxW;
-            by = targetDisp->boundsPx.top + static_cast<int>(std::lround(midSpanLogical)) - bodyPxH / 2;
+            by = tangentAnchorY - bodyPxH / 2;
             break;
         case PeerLayout::AdjacencyEdge::Top:
-            bx = targetDisp->boundsPx.left + static_cast<int>(std::lround(midSpanLogical)) - bodyPxW / 2;
+            bx = tangentAnchorX - bodyPxW / 2;
             by = targetDisp->boundsPx.top + insetPx;
             break;
         case PeerLayout::AdjacencyEdge::Bottom:
-            bx = targetDisp->boundsPx.left + static_cast<int>(std::lround(midSpanLogical)) - bodyPxW / 2;
+            bx = tangentAnchorX - bodyPxW / 2;
             by = targetDisp->boundsPx.bottom - insetPx - bodyPxH;
             break;
         }
@@ -1400,7 +1649,7 @@ namespace Calibration
         if (!hostDisp || !EnsureSurfaceWindow(m_donePill, kDonePillWindowClass, /*interactive=*/true, this))
         {
             HideSurface(m_donePill);
-            PublishDonePillRect(ScreenRectPx{});
+            PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
             return;
         }
 
@@ -1562,15 +1811,16 @@ namespace Calibration
             }
         }
 
-        // 置于发起屏 rcWork.top + 24 DIP 水平居中（严格避让顶边 14 DIP 蓝带）
+        // 置于发起屏水平居中：严格满足距屏幕物理顶边 >= 84 DIP（避让 76 DIP 顶部蓝带与手柄）且距工作区顶边 >= 24 DIP
         ScreenRectPx const work = !hostDisp->workAreaPx.IsEmpty() ? hostDisp->workAreaPx : hostDisp->boundsPx;
         int const padPx = static_cast<int>(std::lround(kDonePillShadowPadDip * scale));
         int const bodyPxW = static_cast<int>(std::lround(kDonePillWidthDip * scale));
         int const bodyPxH = static_cast<int>(std::lround(kDonePillHeightDip * scale));
-        int const topMarginPx = static_cast<int>(std::lround(kDonePillTopMarginDip * scale));
+        int const physTopMinY = hostDisp->boundsPx.top + static_cast<int>(std::lround(kDonePillTopMarginDip * scale));
+        int const workTopMinY = work.top + static_cast<int>(std::lround(kDonePillWorkAreaMinTopMarginDip * scale));
 
         int const bodyLeft = work.left + (work.Width() - bodyPxW) / 2;
-        int const bodyTop = work.top + topMarginPx;
+        int const bodyTop = (std::max)(physTopMinY, workTopMinY);
         int const winX = bodyLeft - padPx;
         int const winY = bodyTop - padPx;
 
@@ -1579,7 +1829,13 @@ namespace Calibration
         SetWindowPos(m_donePill.hwnd, HWND_TOPMOST, winX, winY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
 
         ScreenRectPx screenBodyRect{ bodyLeft, bodyTop, bodyLeft + bodyPxW, bodyTop + bodyPxH };
-        PublishDonePillRect(screenBodyRect);
+        ScreenRectPx screenBtnRect{
+            bodyLeft + static_cast<int>(std::lround((m_doneButtonDip.left - m_donePillBodyDip.left - 3.0f) * scale)),
+            bodyTop + static_cast<int>(std::lround((m_doneButtonDip.top - m_donePillBodyDip.top - 3.0f) * scale)),
+            bodyLeft + static_cast<int>(std::lround((m_doneButtonDip.right - m_donePillBodyDip.left + 3.0f) * scale)),
+            bodyTop + static_cast<int>(std::lround((m_doneButtonDip.bottom - m_donePillBodyDip.top + 3.0f) * scale)),
+        };
+        PublishDonePillRects(screenBodyRect, screenBtnRect);
     }
 
     bool ScreenCalibrationOverlay::HitTestDonePillBody(int clientX, int clientY) const noexcept
@@ -1780,6 +2036,12 @@ namespace Calibration
             m_donePillRightAtomic.load(std::memory_order_relaxed),
             m_donePillBottomAtomic.load(std::memory_order_relaxed),
         };
+    }
+
+    bool ScreenCalibrationOverlay::HitTestDoneButtonScreenPx(int x, int y) const noexcept
+    {
+        ScreenRectPx const rect = GetDonePillScreenRect();
+        return !rect.IsEmpty() && rect.Contains(x, y);
     }
 } // namespace Calibration
 
