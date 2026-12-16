@@ -1340,6 +1340,13 @@ namespace ClipboardAndFileSync
                 && (nowMs - m_impl->sendStreamEndSentAtMs) >= ClipboardSync::kSenderCompleteAckTimeoutMs)
             {
                 m_impl->sendStreamEndSentAtMs = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m_impl->sendMutex);
+                    if (m_impl->activeSendTransferId == prev.transferId)
+                    {
+                        m_impl->activeSendTransferId.clear();
+                    }
+                }
                 m_impl->progressTracker.MarkCompleted(nowMs);
                 changed = true;
             }
@@ -1498,7 +1505,7 @@ namespace ClipboardAndFileSync
                     if (res.ok)
                     {
                         // 等待接收端校验原子落盘后发回 complete_ack 再切 Completed（附 15s 保底超时）
-                        m_impl->progressTracker.Update(now, res.totalBytes, res.totalBytes, res.totalFiles, res.totalFiles, true);
+                        m_impl->progressTracker.Update(now, res.bytesSent, res.bytesSent, res.filesSent, res.filesSent, true);
                         m_impl->sendStreamEndSentAtMs = now;
                     }
                     else if (res.cancelled)
@@ -1580,13 +1587,20 @@ namespace ClipboardAndFileSync
             }
             else if (ctrl.action == "complete_ack")
             {
-                auto const& snap = m_impl->progressTracker.Snapshot();
+                auto const snap = m_impl->progressTracker.Snapshot();
                 if (snap.transferId == ctrl.transferId
                     && snap.direction == ClipboardSync::TransferDirection::Sending
                     && snap.phase == ClipboardSync::TransferPhase::Running)
                 {
                     uint64_t now = NowSteadyMs();
                     m_impl->sendStreamEndSentAtMs = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(m_impl->sendMutex);
+                        if (m_impl->activeSendTransferId == ctrl.transferId)
+                        {
+                            m_impl->activeSendTransferId.clear();
+                        }
+                    }
                     if (ctrl.totalBytes > 0 || ctrl.bytesDone > 0)
                     {
                         uint64_t doneBytes = (std::max)(snap.bytesDone, (std::max)(ctrl.bytesDone, ctrl.totalBytes));
