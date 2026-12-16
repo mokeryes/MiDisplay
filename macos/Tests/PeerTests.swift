@@ -575,6 +575,289 @@ func runPeerTests() {
         try peerExpectEqual(target?.displayKey, "mac-dell-1")
     }
 
+    // 8. PeerHostTopology Backward-Compatible Transport Metadata JSON Codec
+    test("PeerHostTopology 扩展字段（localTransport / localLinkLocal）编解码与旧版 JSON 向后兼容") {
+        let withMeta = PeerHostTopology(
+            hostId: "mac-1",
+            hostName: "MacBook Pro",
+            os: "macos",
+            activeDisplayCount: 1,
+            displays: [],
+            localTransport: "wired",
+            localLinkLocal: true
+        )
+        let encoded = try JSONEncoder().encode(withMeta)
+        let decoded = try JSONDecoder().decode(PeerHostTopology.self, from: encoded)
+        try peerExpectEqual(decoded, withMeta)
+        try peerExpectEqual(decoded.localTransport, "wired")
+        try peerExpectEqual(decoded.localLinkLocal, true)
+
+        // 旧版本无 localTransport / localLinkLocal 字段 JSON 必须 100% 无损反序列化
+        let legacyJson = """
+        {
+          "hostId": "win-legacy",
+          "hostName": "Old-Win",
+          "os": "windows",
+          "activeDisplayCount": 0,
+          "displays": []
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(PeerHostTopology.self, from: Data(legacyJson.utf8))
+        try peerExpectEqual(decodedLegacy.hostId, "win-legacy")
+        try peerExpectEqual(decodedLegacy.localTransport, nil)
+        try peerExpectEqual(decodedLegacy.localLinkLocal, nil)
+    }
+
+    // 9. Ghost Screen Eradication: updateLocalClusterFromOsChange + reconcileUnifiedLayout on SharedLayoutSync
+    test("幽灵屏幕根治：updateLocalClusterFromOsChange 剔除已下线 XMI27B3 (serial=0) 幽灵屏 + SharedLayoutSync 裁剪") {
+        let macBuiltin = PeerDisplayDescriptor(
+            displayKey: "mac-builtin", name: "Built-in", pnpId: "", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 302, orientedHeightMm: 196,
+            isActive: true, isBuiltin: true, isPrimary: true,
+            isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        // 共享小米 27 寸屏（serialNumber == 0）刚切换到 Mac 竖屏模式
+        let macSharedXmiVert = PeerDisplayDescriptor(
+            displayKey: "mac-xmi", name: "XMI27B3", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 1512, boundsY: -300, boundsW: 1440, boundsH: 2560,
+            pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+            orientedWidthMm: 336, orientedHeightMm: 597,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let macTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 2, displays: [macBuiltin, macSharedXmiVert]
+        )
+
+        // Windows 侧：原来的 XMI27B3 横屏已软断开/下线（isActive = false），仅剩自己的另一块活跃屏 win-main
+        let winMainDesc = PeerDisplayDescriptor(
+            displayKey: "win-main", name: "DELL U2723QE", pnpId: "DELA1B2", serialNumber: 42,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+            orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isBuiltin: false, isPrimary: true,
+            isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+        )
+        let winOfflineGhostDesc = PeerDisplayDescriptor(
+            displayKey: "win-xmi-ghost", name: "XMI27B3", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 2560, boundsY: 0, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+            orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: false, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let winTopo = PeerHostTopology(
+            hostId: "win-1", hostName: "Moker-PC", os: "windows",
+            activeDisplayCount: 1, displays: [winMainDesc, winOfflineGhostDesc]
+        )
+
+        // 旧布局里残留了 win-xmi-ghost（serialNumber == 0 的横屏）
+        let staleLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 1000,
+            updatedByHostId: "win-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+                    name: "Built-in", isBuiltin: true, isPrimary: true,
+                    widthMm: 302, heightMm: 196, logicalW: 1512, logicalH: 982, xMm: 0, yMm: 0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-main",
+                    pnpId: "DELA1B2", serialNumber: 42, name: "DELL Old Name", isPrimary: true,
+                    widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 700, yMm: -50
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-xmi-ghost",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "XMI27B3",
+                    widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 1297, yMm: -50
+                ),
+            ]
+        )
+
+        // 9a. OS 变更时传入 peerTopology，必须彻底剔除 win-xmi-ghost 并保留 win-main 的用户坐标 (700, -50) 与刷新名称
+        let updatedFromOs = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: staleLayout,
+            localTopology: macTopo,
+            peerTopology: winTopo,
+            updatedAtMs: 2000
+        )
+        try peerExpect(!updatedFromOs.displays.contains(where: { $0.displayKey == "win-xmi-ghost" }), "offline XMI27B3 ghost must be pruned")
+        try peerExpectEqual(updatedFromOs.displays.count, 3)
+        let keptWinMain = updatedFromOs.displays.first(where: { $0.displayKey == "win-main" })
+        try peerExpect(keptWinMain != nil, "active peer display must be preserved")
+        try peerExpectClose(keptWinMain!.xMm, 700.0)
+        try peerExpectClose(keptWinMain!.yMm, -50.0)
+        try peerExpectEqual(keptWinMain!.name, "DELL U2723QE")
+
+        // 9b. 收到赢得 LWW 但携带幽灵屏（旧本机屏 + 旧对端屏）的远端 SharedLayoutSync，经 reconcileUnifiedLayout 保留活跃坐标并裁剪幽灵屏
+        let remoteWinningWithGhosts = UnifiedWorkspaceLayout(
+            updatedAtMs: 3000,
+            updatedByHostId: "win-1",
+            applyToSystem: true,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+                    name: "Built-in", isBuiltin: true, isPrimary: true,
+                    widthMm: 302, heightMm: 196, logicalW: 1512, logicalH: 982, xMm: 10, yMm: 20
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-xmi",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "XMI27B3", rotationDegrees: 90,
+                    widthMm: 336, heightMm: 597, logicalW: 1440, logicalH: 2560, xMm: 312, yMm: -100
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-dead-ghost",
+                    name: "Dead Mac Screen", widthMm: 500, heightMm: 300, logicalW: 1920, logicalH: 1080, xMm: -500, yMm: 0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-main",
+                    pnpId: "DELA1B2", serialNumber: 42, name: "DELL U2723QE", isPrimary: true,
+                    widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 648, yMm: 40
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-xmi-ghost",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "XMI27B3",
+                    widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 1245, yMm: 40
+                ),
+            ]
+        )
+        let prunedRemote = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: remoteWinningWithGhosts,
+            localTopology: macTopo,
+            peerTopology: winTopo,
+            updatedByHostId: remoteWinningWithGhosts.updatedByHostId,
+            updatedAtMs: remoteWinningWithGhosts.updatedAtMs
+        )
+        try peerExpectEqual(prunedRemote.displays.count, 3)
+        try peerExpect(!prunedRemote.displays.contains(where: { $0.displayKey == "mac-dead-ghost" }), "dead local ghost must be pruned")
+        try peerExpect(!prunedRemote.displays.contains(where: { $0.displayKey == "win-xmi-ghost" }), "dead peer ghost must be pruned")
+        let syncedWinMain = prunedRemote.displays.first(where: { $0.displayKey == "win-main" })!
+        try peerExpectClose(syncedWinMain.xMm, 648.0, tolerance: 0.1, "active peer coordinate from remote must be kept")
+        try peerExpectClose(syncedWinMain.yMm, 40.0, tolerance: 0.1, "active peer coordinate from remote must be kept")
+    }
+
+    // 10. Wired Auto-Discovery Source Interface Matching & isWiredHint Protection
+    test("有线直连源网卡同网段匹配（优先 wired）与 TCP 握手不覆盖已知 isWiredHint") {
+        let ifaces = [
+            PeerInterfaceInfo(name: "en0", ipv4: "192.168.3.10", netmask: "255.255.255.0", broadcastIPv4: "192.168.3.255", isLinkLocal: false, isWiredHint: false),
+            PeerInterfaceInfo(name: "en5", ipv4: "192.168.3.11", netmask: "255.255.255.0", broadcastIPv4: "192.168.3.255", isLinkLocal: false, isWiredHint: true),
+            PeerInterfaceInfo(name: "en6", ipv4: "169.254.42.10", netmask: "255.255.0.0", broadcastIPv4: "169.254.255.255", isLinkLocal: true, isWiredHint: true),
+        ]
+        try peerExpectEqual(PeerNetworkInterfaces.matchingSourceInterface(forTargetIP: "169.254.99.5", among: ifaces)?.name, "en6")
+        try peerExpectEqual(PeerNetworkInterfaces.matchingSourceInterface(forTargetIP: "192.168.3.53", among: ifaces)?.name, "en5", "same subnet should prefer wired interface")
+        try peerExpectEqual(PeerNetworkInterfaces.matchingSourceInterface(forTargetIP: "10.0.0.5", among: ifaces), nil)
+
+        var selector = PeerEndpointSelector()
+        selector.recordBeacon(ip: "192.168.3.53", ctrlPort: 49528, bulkPort: 49529, isLinkLocal: false, isWiredHint: true, nowMs: 1000)
+        try peerExpectEqual(selector.candidatesByIp["192.168.3.53"]?.isWiredHint, true)
+        // 后续收到纯 TCP probe（isWiredHint == nil 或 preserveWiredHint: true + false）不可把已知 wired 覆盖成 false
+        selector.recordBeacon(ip: "192.168.3.53", ctrlPort: 49528, bulkPort: 49529, isLinkLocal: false, isWiredHint: nil, preserveWiredHint: true, nowMs: 1200)
+        try peerExpectEqual(selector.candidatesByIp["192.168.3.53"]?.isWiredHint, true)
+        selector.recordBeacon(ip: "192.168.3.53", ctrlPort: 49528, bulkPort: 49529, isLinkLocal: false, isWiredHint: false, preserveWiredHint: true, nowMs: 1400)
+        try peerExpectEqual(selector.candidatesByIp["192.168.3.53"]?.isWiredHint, true)
+    }
+
+    // 11. Transport Kind Race Fix (No wifiSnapshot) + Heterogeneous Transport Labels & Dual-IP Formatting
+    test("介质识别防竞态（无 wifiSnapshot 不误判 Wi-Fi 为 wired）与异构连接文案/双端 IP 拼装") {
+        // 无 wifiSnapshot 时：传入同步 SCNetworkInterface 提示 .wifi -> .wifi
+        try peerExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(
+                localInterfaceName: "en0",
+                wifiInterfaceName: nil,
+                remoteIP: "192.168.3.53",
+                localInterfaceTransportHint: .wifi
+            ),
+            .wifi
+        )
+        // 无 wifiSnapshot 且无同步提示时：不可盲目把 en0 判成 .wired，应回退 .unknown
+        try peerExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(
+                localInterfaceName: "en0",
+                wifiInterfaceName: nil,
+                remoteIP: "192.168.3.53",
+                localInterfaceTransportHint: nil
+            ),
+            .unknown
+        )
+        // 169.254 Link-Local 即使无 wifiSnapshot 也判定为 .wired
+        try peerExpectEqual(
+            PeerLinkDiagnosticsEvaluator.resolveTransportKind(
+                localInterfaceName: "en5",
+                wifiInterfaceName: nil,
+                remoteIP: "169.254.42.20",
+                localInterfaceTransportHint: nil
+            ),
+            .wired
+        )
+
+        // 异构介质文案与图标 + 双端 IP 拼装
+        let directWired = PeerLinkDiagnosticReport(
+            transport: .wired, activeInterfaceName: "en5",
+            localIP: "169.254.42.10", remoteIP: "169.254.42.20",
+            isLinkLocal: true, peerTransport: .wired, peerLinkLocal: true,
+            wifi: nil, rttSummary: "n/a", advisory: .none
+        )
+        try peerExpectEqual(directWired.displayTransportLabel, "有线直连")
+        try peerExpectEqual(directWired.displayTransportSymbol, "cable.connector")
+        try peerExpectEqual(directWired.connectionMetadataLine, "有线直连 · 对端 169.254.42.20 · 本机 169.254.42.10")
+
+        let lanWired = PeerLinkDiagnosticReport(
+            transport: .wired, activeInterfaceName: "en5",
+            localIP: "192.168.3.10", remoteIP: "192.168.3.53",
+            isLinkLocal: false, peerTransport: .wired, peerLinkLocal: false,
+            wifi: nil, rttSummary: "n/a", advisory: .none
+        )
+        try peerExpectEqual(lanWired.displayTransportLabel, "有线连接")
+        try peerExpectEqual(lanWired.displayTransportSymbol, "cable.connector")
+        try peerExpectEqual(lanWired.connectionMetadataLine, "有线连接 · 对端 192.168.3.53 · 本机 192.168.3.10")
+
+        let bothWifi = PeerLinkDiagnosticReport(
+            transport: .wifi, activeInterfaceName: "en0",
+            localIP: "192.168.3.10", remoteIP: "192.168.3.53",
+            isLinkLocal: false, peerTransport: .wifi, peerLinkLocal: false,
+            wifi: nil, rttSummary: "n/a", advisory: .none
+        )
+        try peerExpectEqual(bothWifi.displayTransportLabel, "无线连接")
+        try peerExpectEqual(bothWifi.displayTransportSymbol, "wifi")
+        try peerExpectEqual(bothWifi.connectionMetadataLine, "无线连接 · 对端 192.168.3.53 · 本机 192.168.3.10")
+
+        let localWiredRemoteWifi = PeerLinkDiagnosticReport(
+            transport: .wired, activeInterfaceName: "en5",
+            localIP: "192.168.3.10", remoteIP: "192.168.3.53",
+            isLinkLocal: false, peerTransport: .wifi, peerLinkLocal: false,
+            wifi: nil, rttSummary: "n/a", advisory: .none
+        )
+        try peerExpectEqual(localWiredRemoteWifi.displayTransportLabel, "本机有线/对端无线")
+        try peerExpectEqual(localWiredRemoteWifi.displayTransportSymbol, "cable.connector")
+        try peerExpectEqual(localWiredRemoteWifi.connectionMetadataLine, "本机有线/对端无线 · 对端 192.168.3.53 · 本机 192.168.3.10")
+
+        let localWifiRemoteWired = PeerLinkDiagnosticReport(
+            transport: .wifi, activeInterfaceName: "en0",
+            localIP: "192.168.3.10", remoteIP: "192.168.3.53",
+            isLinkLocal: false, peerTransport: .wired, peerLinkLocal: false,
+            wifi: nil, rttSummary: "n/a", advisory: .none
+        )
+        try peerExpectEqual(localWifiRemoteWired.displayTransportLabel, "本机无线/对端有线")
+        try peerExpectEqual(localWifiRemoteWired.displayTransportSymbol, "wifi")
+        try peerExpectEqual(localWifiRemoteWired.connectionMetadataLine, "本机无线/对端有线 · 对端 192.168.3.53 · 本机 192.168.3.10")
+
+        // 未知介质与单侧 IP 缺失省略对应段
+        let partialIp = PeerLinkDiagnosticReport(
+            transport: .unknown, activeInterfaceName: nil,
+            localIP: nil, remoteIP: "192.168.3.53",
+            isLinkLocal: false, peerTransport: .unknown, peerLinkLocal: false,
+            wifi: nil, rttSummary: "n/a", advisory: .none
+        )
+        try peerExpectEqual(partialIp.displayTransportLabel, "局域网连接")
+        try peerExpectEqual(partialIp.displayTransportSymbol, "network")
+        try peerExpectEqual(partialIp.connectionMetadataLine, "局域网连接 · 对端 192.168.3.53")
+
+        try peerExpectEqual(PeerLinkDiagnosticReport.empty.connectionMetadataLine, nil)
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

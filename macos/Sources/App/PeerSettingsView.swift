@@ -133,6 +133,7 @@ struct PeerSettingsView: View {
     private func connectedPeerSection(_ p: DS.Palette, peer: TrustedPeerRecord) -> some View {
         let osLabel = peer.peerOs.lowercased() == "windows" ? "Windows" : "macOS"
         let discovered = peerLink.pairedDiscoveredHost
+        let diag = peerLink.linkDiagnostics
 
         return HStack(alignment: .center, spacing: 12) {
             AirIconWell(
@@ -142,13 +143,30 @@ struct PeerSettingsView: View {
                 radius: 11
             )
 
-            HStack(spacing: 8) {
-                Text(peer.peerHostName)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(peer.peerHostName)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(1)
 
-                osCapsuleTag(p, title: osLabel)
+                    osCapsuleTag(p, title: osLabel)
+                }
+
+                if peerLink.isConnected, let metaLine = diag.connectionMetadataLine {
+                    HStack(spacing: 5) {
+                        Image(systemName: diag.displayTransportSymbol)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.titanium)
+
+                        Text(metaLine)
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(p.titanium)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .help(metaLine)
+                }
             }
 
             Spacer(minLength: 8)
@@ -230,12 +248,21 @@ struct PeerSettingsView: View {
                                     radius: 9
                                 )
 
-                                Text(host.hostName)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(p.ink)
-                                    .lineLimit(1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(host.hostName)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(p.ink)
+                                            .lineLimit(1)
 
-                                osCapsuleTag(p, title: host.osDisplayLabel)
+                                        osCapsuleTag(p, title: host.osDisplayLabel)
+                                    }
+
+                                    Text(host.activeEndpoint.ip)
+                                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(p.titanium2)
+                                        .lineLimit(1)
+                                }
 
                                 Spacer(minLength: 8)
 

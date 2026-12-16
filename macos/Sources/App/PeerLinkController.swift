@@ -47,6 +47,12 @@ final class PeerLinkController: ObservableObject {
     private var startupScanWorkItem: DispatchWorkItem?
     private var relayNoticeClearWorkItem: DispatchWorkItem?
     private var lastAutoDialAttemptAt: Date = .distantPast
+    private var lastUpgradeDialAttemptAt: Date = .distantPast
+    private var lastConnectedRemoteIP: String?
+    private var lastConnectedLocalInterface: String?
+    private var peerReportedTransport: PeerTransportKind = .unknown
+    private var peerReportedLinkLocal: Bool = false
+    private var lastSentTransportKey: String?
     private var isStarted = false
     private var lastLocalMonitorsSnapshot: [LocalDdcMonitorIdentity] = []
     private var lastSystemDisplaysSnapshot: [SystemDisplayInfo] = []
@@ -273,6 +279,12 @@ final class PeerLinkController: ObservableObject {
         connectionError = nil
         pendingTrustRequest = nil
         linkStatus = .unpaired
+        lastConnectedRemoteIP = nil
+        lastConnectedLocalInterface = nil
+        peerReportedTransport = .unknown
+        peerReportedLinkLocal = false
+        lastSentTransportKey = nil
+        recomputeLinkDiagnostics()
         if let localTopo = localTopology {
             let localOnly = PeerLayoutEngine.convertHostTopologyToMmPlacements(topology: localTopo, anchorOriginMm: .zero)
             unifiedLayout = UnifiedWorkspaceLayout(
@@ -342,7 +354,9 @@ final class PeerLinkController: ObservableObject {
             hostName: localHostName,
             os: "macos",
             activeDisplayCount: descriptors.filter(\.isActive).count,
-            displays: descriptors
+            displays: descriptors,
+            localTransport: isConnected ? linkDiagnostics.transport.rawValue : nil,
+            localLinkLocal: isConnected ? linkDiagnostics.isLinkLocal : nil
         )
 
         let topologyChanged = (topology != localTopology)
@@ -356,16 +370,17 @@ final class PeerLinkController: ObservableObject {
         lastLocalOsBoundsSignature = boundsSignature
 
         if fromOsDisplayChange && !isSuppressed && boundsActuallyChanged {
-            // 用户在 macOS 系统设置中调整了屏幕排列或热插拔屏幕 -> 实时重建本机集群、盖新时间戳并立即推送
+            // 用户在 macOS 系统设置中调整了屏幕排列或热插拔屏幕 -> 实时重建本机集群、按对端活跃拓扑裁剪离线屏、盖新时间戳并立即推送
             let updated = PeerLayoutEngine.updateLocalClusterFromOsChange(
                 existingLayout: unifiedLayout,
                 localTopology: topology,
+                peerTopology: peerTopology,
                 updatedAtMs: canonicalNowMs()
             )
             unifiedLayout = updated
             identityStore.saveUnifiedLayout(updated)
             if isConnected {
-                _ = connection.sendControlJSON(msgType: .topologyHello, value: topology)
+                sendLocalTopologyWithCurrentTransport()
                 _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: updated)
             }
         } else {
@@ -386,7 +401,7 @@ final class PeerLinkController: ObservableObject {
                 }
             }
             if topologyChanged && isConnected {
-                _ = connection.sendControlJSON(msgType: .topologyHello, value: topology)
+                sendLocalTopologyWithCurrentTransport()
             }
         }
     }
@@ -647,16 +662,44 @@ final class PeerLinkController: ObservableObject {
         linkStatus = status
         pairedPeer = identityStore.pairedPeer
 
+        let currentRemoteIP = connection.activeControlRemoteIP
+        let currentLocalIface = connection.activeControlLocalInterface
+
         if isConnected && !wasConnected {
+            lastConnectedRemoteIP = currentRemoteIP
+            lastConnectedLocalInterface = currentLocalIface
+            peerReportedTransport = .unknown
+            peerReportedLinkLocal = false
+            lastSentTransportKey = nil
             if let peerId = pairedPeer?.peerHostId {
                 clockCalibrator.updateBias(localHostId: identityStore.hostId, peerHostId: peerId)
             }
             rttTracker.reset()
             lastLoggedAdvisoryTag = ""
+            recomputeLinkDiagnostics()
             onSessionAuthenticated()
             refreshLinkDiagnostics()
             startLinkDiagTimer()
+        } else if isConnected && wasConnected {
+            // 无缝链路切换（如 Wi-Fi 升轨到有线直连）时立即刷新诊断并补发最新 localTransport
+            if currentRemoteIP != lastConnectedRemoteIP || currentLocalIface != lastConnectedLocalInterface {
+                lastConnectedRemoteIP = currentRemoteIP
+                lastConnectedLocalInterface = currentLocalIface
+                peerReportedTransport = .unknown
+                peerReportedLinkLocal = false
+                lastSentTransportKey = nil
+                rttTracker.reset()
+                lastLoggedAdvisoryTag = ""
+                recomputeLinkDiagnostics()
+                sendLocalTopologyWithCurrentTransport()
+                refreshLinkDiagnostics()
+            }
         } else if !isConnected {
+            lastConnectedRemoteIP = nil
+            lastConnectedLocalInterface = nil
+            peerReportedTransport = .unknown
+            peerReportedLinkLocal = false
+            lastSentTransportKey = nil
             rttTracker.reset()
             lastLoggedAdvisoryTag = ""
             linkDiagTimer?.invalidate()
@@ -708,18 +751,28 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func recomputeLinkDiagnostics() {
-        let activeIface = connection.activeControlLocalInterface
-        let remoteIP = connection.activeControlRemoteIP
+        let activeIface = isConnected ? connection.activeControlLocalInterface : nil
+        let localIP = isConnected ? connection.activeControlLocalIP : nil
+        let remoteIP = isConnected ? connection.activeControlRemoteIP : nil
+        let syncTransportHint = isConnected ? PeerLinkSystemProbe.interfaceTransportKind(forBSDName: activeIface) : nil
         let transport: PeerTransportKind
         if isConnected {
             transport = PeerLinkDiagnosticsEvaluator.resolveTransportKind(
                 localInterfaceName: activeIface,
                 wifiInterfaceName: lastWifiSnapshot?.interfaceName,
-                remoteIP: remoteIP
+                remoteIP: remoteIP,
+                localInterfaceTransportHint: syncTransportHint
             )
         } else {
             transport = .unknown
         }
+
+        let isLinkLocal = isConnected && (
+            PeerLinkDiagnosticsEvaluator.isLinkLocalIPv4(localIP)
+                || PeerLinkDiagnosticsEvaluator.isLinkLocalIPv4(remoteIP)
+        )
+        let peerTransport: PeerTransportKind = isConnected ? peerReportedTransport : .unknown
+        let peerLinkLocal: Bool = isConnected ? peerReportedLinkLocal : false
 
         let advisory: PeerLinkAdvisory
         if isConnected {
@@ -736,12 +789,25 @@ final class PeerLinkController: ObservableObject {
         let report = PeerLinkDiagnosticReport(
             transport: transport,
             activeInterfaceName: activeIface,
+            localIP: localIP,
+            remoteIP: remoteIP,
+            isLinkLocal: isLinkLocal,
+            peerTransport: peerTransport,
+            peerLinkLocal: peerLinkLocal,
             wifi: lastWifiSnapshot,
             rttSummary: rttTracker.diagnosticSummary,
             advisory: advisory
         )
         if report != linkDiagnostics {
             linkDiagnostics = report
+        }
+
+        // 若本机自身传输介质或 Link-Local 状态在建连后发生真实变化，补发一次 TopologyHello 同步给对端（避免循环）
+        if isConnected {
+            let currentTransportKey = "\(transport.rawValue)|\(isLinkLocal)"
+            if lastSentTransportKey != nil && lastSentTransportKey != currentTransportKey {
+                sendLocalTopologyWithCurrentTransport()
+            }
         }
 
         if isConnected && advisory.isWarning && advisory.diagnosticTag != lastLoggedAdvisoryTag {
@@ -755,10 +821,49 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
-    private func onSessionAuthenticated() {
-        if let topo = localTopology {
-            _ = connection.sendControlJSON(msgType: .topologyHello, value: topo)
+    private func sendLocalTopologyWithCurrentTransport() {
+        guard let current = localTopology else { return }
+        let transportStr = isConnected ? linkDiagnostics.transport.rawValue : nil
+        let linkLocalFlag = isConnected ? linkDiagnostics.isLinkLocal : nil
+        let updated = PeerHostTopology(
+            hostId: current.hostId,
+            hostName: current.hostName,
+            os: current.os,
+            activeDisplayCount: current.activeDisplayCount,
+            displays: current.displays,
+            localTransport: transportStr,
+            localLinkLocal: linkLocalFlag
+        )
+        localTopology = updated
+        if isConnected {
+            _ = connection.sendControlJSON(msgType: .topologyHello, value: updated)
+            lastSentTransportKey = "\(linkDiagnostics.transport.rawValue)|\(linkDiagnostics.isLinkLocal)"
         }
+    }
+
+    private func onSessionAuthenticated() {
+        recomputeLinkDiagnostics()
+
+        // 发送 SharedLayoutSync 前先针对当前本机活跃拓扑清洗掉已不存在的本机旧屏，杜绝发送幽灵屏
+        if let localTopo = localTopology {
+            let existingStamp = unifiedLayout?.updatedAtMs ?? canonicalNowMs()
+            let existingBy = unifiedLayout?.updatedByHostId ?? identityStore.hostId
+            let cleaned = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: unifiedLayout,
+                localTopology: localTopo,
+                peerTopology: peerTopology,
+                updatedByHostId: existingBy,
+                updatedAtMs: existingStamp
+            )
+            if cleaned != unifiedLayout {
+                unifiedLayout = cleaned
+                if pairedPeer != nil {
+                    identityStore.saveUnifiedLayout(cleaned)
+                }
+            }
+        }
+
+        sendLocalTopologyWithCurrentTransport()
         if let layout = unifiedLayout, !layout.displays.isEmpty {
             var syncCopy = layout
             syncCopy.applyToSystem = false
@@ -769,16 +874,44 @@ final class PeerLinkController: ObservableObject {
     private func handleDiscoveredHostsChanged(_ hosts: [PeerDiscoveredHost]) {
         discoveredHosts = hosts
         maybeAutoConnectPairedPeer()
+        maybeUpgradeActiveEndpoint()
     }
 
     private func handleEndpointSwitched(hostId: String, endpoint: PeerEndpointCandidate) {
         guard let peer = pairedPeer, peer.peerHostId == hostId else { return }
         if let activeIP = connection.activeControlRemoteIP, activeIP != endpoint.ip {
+            lastUpgradeDialAttemptAt = Date()
             AppLogger.shared.info("PeerLink 检测到更优链路 \(endpoint.ip)（原 \(activeIP)），执行平滑切换", category: .peer)
             dialKnownPeer(to: endpoint, hostId: hostId)
         } else if !isConnected {
             maybeAutoConnectPairedPeer()
         }
+    }
+
+    /// 持续健康升轨：若当前已连接在次优链路（如 Wi-Fi），而发现表中最优健康端点不同且冷却已过（>=4s），自动重试切到更优链路。
+    private func maybeUpgradeActiveEndpoint() {
+        guard isStarted,
+              !isConnecting,
+              isConnected,
+              let peer = pairedPeer,
+              let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }),
+              let activeIP = connection.activeControlRemoteIP else {
+            return
+        }
+        let candidate = host.activeEndpoint
+        guard candidate.ip != activeIP,
+              !candidate.isFailed,
+              candidate.consecutiveHealthyProbes >= PeerEndpointSelector.requiredHealthyProbesToPreempt else {
+            return
+        }
+        let now = Date()
+        guard now.timeIntervalSince(lastUpgradeDialAttemptAt) >= 4.0 else { return }
+        lastUpgradeDialAttemptAt = now
+        AppLogger.shared.info(
+            "PeerLink 持续升轨检测到更优健康链路 \(candidate.ip)（原 \(activeIP)），尝试平滑切换",
+            category: .peer
+        )
+        dialKnownPeer(to: candidate, hostId: peer.peerHostId)
     }
 
     private func maybeAutoConnectPairedPeer() {
@@ -827,6 +960,8 @@ final class PeerLinkController: ObservableObject {
 
     private func handleIncomingTopology(_ topo: PeerHostTopology) {
         peerTopology = topo
+        peerReportedTransport = PeerTransportKind.parse(topo.localTransport)
+        peerReportedLinkLocal = topo.localLinkLocal ?? false
         if var peer = pairedPeer, peer.peerHostId == topo.hostId,
            (peer.peerHostName != topo.hostName || peer.peerOs != topo.os.lowercased()) {
             peer.peerHostName = topo.hostName
@@ -835,6 +970,7 @@ final class PeerLinkController: ObservableObject {
             pairedPeer = peer
         }
         rebuildLocalDdcIdentitiesAndMatch()
+        recomputeLinkDiagnostics()
 
         if let localTopo = localTopology {
             let hadPeerDisplays = unifiedLayout?.displays.contains(where: { $0.hostId == topo.hostId }) ?? false
@@ -859,16 +995,45 @@ final class PeerLinkController: ObservableObject {
         let localBefore = unifiedLayout
         let resolved = PeerLayoutEngine.resolveConflict(local: localBefore, remote: remote)
         if resolved == remote {
-            let stored = remote
-            // 若对端布局缺少本机或对端元数据，先保留对端坐标并更新状态
+            var stored: UnifiedWorkspaceLayout
+            if let localTopo = localTopology {
+                // 保留远端对仍活跃屏幕的坐标，同时按双方当前活跃拓扑彻底剔除已下线的幽灵屏
+                stored = PeerLayoutEngine.reconcileUnifiedLayout(
+                    existingLayout: remote,
+                    localTopology: localTopo,
+                    peerTopology: peerTopology,
+                    updatedByHostId: remote.updatedByHostId,
+                    updatedAtMs: remote.updatedAtMs
+                )
+                stored.applyToSystem = remote.applyToSystem
+            } else if let peerTopo = peerTopology {
+                let activePeerKeys = Set(peerTopo.displays.filter(\.isActive).map(\.displayKey))
+                stored = remote
+                stored.displays = remote.displays.filter {
+                    $0.hostId != peerTopo.hostId || activePeerKeys.contains($0.displayKey)
+                }
+            } else {
+                stored = remote
+            }
             unifiedLayout = stored
             identityStore.saveUnifiedLayout(stored)
             if remote.applyToSystem {
-                applyUnifiedLayoutToLocalSystem(remote)
+                applyUnifiedLayoutToLocalSystem(stored)
             }
         } else if let local = localBefore, local.updatedAtMs > remote.updatedAtMs, isConnected {
-            // 本机拥有更新时间戳 -> 回推本机布局覆盖对端陈旧副本
-            var pushCopy = local
+            // 本机拥有更新时间戳 -> 先按活跃拓扑清洗后回推本机布局覆盖对端陈旧副本
+            var pushCopy: UnifiedWorkspaceLayout
+            if let localTopo = localTopology {
+                pushCopy = PeerLayoutEngine.reconcileUnifiedLayout(
+                    existingLayout: local,
+                    localTopology: localTopo,
+                    peerTopology: peerTopology,
+                    updatedByHostId: local.updatedByHostId,
+                    updatedAtMs: local.updatedAtMs
+                )
+            } else {
+                pushCopy = local
+            }
             pushCopy.applyToSystem = false
             _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: pushCopy)
         }
@@ -951,6 +1116,7 @@ final class PeerLinkController: ObservableObject {
         let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.maybeAutoConnectPairedPeer()
+                self?.maybeUpgradeActiveEndpoint()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
