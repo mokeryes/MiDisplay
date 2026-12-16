@@ -604,6 +604,335 @@ namespace
             if (ep.ip == "192.168.1.9") EXPECT_TRUE(!ep.isWiredHint);
         }
     }
+
+    // 10. 本地主屏离线再回归（refreshLocalPositionsFromOs = true 与 false 两种模式）
+    //     3 屏拓扑（对端屏 + 本地副屏 + 本地主屏）→ 本地主屏移除、副屏升主屏 → 本地主屏回归，
+    //     所有 3 块屏幕均须精准回到原始坐标，且对端屏不被误推。
+    void TestLocalPrimaryDisconnectReconnectPreservesLayout()
+    {
+        auto findDisp = [](PeerProtocol::UnifiedWorkspaceLayout const& layout,
+                           std::string const& hostId,
+                           std::string const& key) -> PeerProtocol::UnifiedDisplayPlacement const* {
+            for (auto const& d : layout.displays)
+            {
+                if (d.hostId == hostId && d.displayKey == key) return &d;
+            }
+            return nullptr;
+        };
+
+        auto makeInitialLayout = []() {
+            PeerProtocol::UnifiedWorkspaceLayout layout{};
+            layout.v = PeerProtocol::kProtocolVersion;
+            layout.updatedAtMs = 1765757010000;
+            layout.updatedByHostId = "win-host";
+
+            PeerProtocol::UnifiedDisplayPlacement macExt{};
+            macExt.hostId = "mac-host";
+            macExt.hostOs = "macos";
+            macExt.displayKey = "mac-ext";
+            macExt.isPrimary = true;
+            macExt.widthMm = 336.0;
+            macExt.heightMm = 597.0;
+            macExt.logicalW = 1440.0;
+            macExt.logicalH = 2560.0;
+            macExt.xMm = 0.0;
+            macExt.yMm = 0.0;
+
+            PeerProtocol::UnifiedDisplayPlacement winSec{};
+            winSec.hostId = "win-host";
+            winSec.hostOs = "windows";
+            winSec.displayKey = "win-secondary";
+            winSec.isPrimary = false;
+            winSec.widthMm = 597.0;
+            winSec.heightMm = 336.0;
+            winSec.logicalW = 2560.0;
+            winSec.logicalH = 1440.0;
+            winSec.xMm = 336.0;
+            winSec.yMm = 50.0;
+
+            PeerProtocol::UnifiedDisplayPlacement winPri{};
+            winPri.hostId = "win-host";
+            winPri.hostOs = "windows";
+            winPri.displayKey = "win-primary";
+            winPri.isBuiltin = true;
+            winPri.isPrimary = true;
+            winPri.widthMm = 344.0;
+            winPri.heightMm = 216.0;
+            winPri.logicalW = 1920.0;
+            winPri.logicalH = 1080.0;
+            winPri.xMm = 933.0;
+            winPri.yMm = 194.0;
+
+            layout.displays = { macExt, winSec, winPri };
+            return layout;
+        };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor m{};
+            m.displayKey = "mac-ext";
+            m.isActive = true;
+            m.isPrimary = true;
+            m.boundsX = 0; m.boundsY = 0; m.boundsW = 1440; m.boundsH = 2560;
+            m.orientedWidthMm = 336.0; m.orientedHeightMm = 597.0;
+            macTopo.displays = { m };
+        }
+
+        // 阶段 A：本地主屏离线，副屏升为主屏
+        PeerProtocol::PeerHostTopology winDisconnected{};
+        winDisconnected.hostId = "win-host";
+        winDisconnected.hostName = "Moker-PC";
+        winDisconnected.os = "windows";
+        winDisconnected.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor ws{};
+            ws.displayKey = "win-secondary";
+            ws.isActive = true;
+            ws.isPrimary = true;
+            ws.boundsX = 0; ws.boundsY = 0; ws.boundsW = 2560; ws.boundsH = 1440;
+            ws.orientedWidthMm = 597.0; ws.orientedHeightMm = 336.0;
+            winDisconnected.displays = { ws };
+        }
+
+        // 阶段 B：本地主屏回归（副屏在主屏左侧，相对偏移 (-597.0, -144.0) mm）
+        PeerProtocol::PeerHostTopology winReconnected{};
+        winReconnected.hostId = "win-host";
+        winReconnected.hostName = "Moker-PC";
+        winReconnected.os = "windows";
+        winReconnected.activeDisplayCount = 2;
+        {
+            PeerProtocol::PeerDisplayDescriptor wp{};
+            wp.displayKey = "win-primary";
+            wp.isActive = true;
+            wp.isBuiltin = true;
+            wp.isPrimary = true;
+            wp.boundsX = 0; wp.boundsY = 0; wp.boundsW = 1920; wp.boundsH = 1080;
+            wp.orientedWidthMm = 344.0; wp.orientedHeightMm = 216.0;
+
+            PeerProtocol::PeerDisplayDescriptor ws{};
+            ws.displayKey = "win-secondary";
+            ws.isActive = true;
+            ws.isPrimary = false;
+            ws.boundsX = -2560; ws.boundsY = -720; ws.boundsW = 2560; ws.boundsH = 1440;
+            ws.orientedWidthMm = 597.0; ws.orientedHeightMm = 336.0;
+
+            winReconnected.displays = { wp, ws };
+        }
+
+        for (bool refreshLocal : { true, false })
+        {
+            auto initial = makeInitialLayout();
+
+            auto afterDisconnect = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                initial, winDisconnected, macTopo, initial.updatedAtMs + 100, refreshLocal);
+            EXPECT_EQ(afterDisconnect.displays.size(), 2u);
+            auto const* macAfterDisc = findDisp(afterDisconnect, "mac-host", "mac-ext");
+            auto const* secAfterDisc = findDisp(afterDisconnect, "win-host", "win-secondary");
+            EXPECT_TRUE(macAfterDisc != nullptr && secAfterDisc != nullptr);
+            EXPECT_NEAR(macAfterDisc->xMm, 0.0, 0.1);
+            EXPECT_NEAR(macAfterDisc->yMm, 0.0, 0.1);
+            EXPECT_NEAR(secAfterDisc->xMm, 336.0, 0.1);
+            EXPECT_NEAR(secAfterDisc->yMm, 50.0, 0.1);
+
+            auto afterReconnect = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                afterDisconnect, winReconnected, macTopo, initial.updatedAtMs + 200, refreshLocal);
+            EXPECT_EQ(afterReconnect.displays.size(), 3u);
+            auto const* macAfterRe = findDisp(afterReconnect, "mac-host", "mac-ext");
+            auto const* secAfterRe = findDisp(afterReconnect, "win-host", "win-secondary");
+            auto const* priAfterRe = findDisp(afterReconnect, "win-host", "win-primary");
+            EXPECT_TRUE(macAfterRe != nullptr && secAfterRe != nullptr && priAfterRe != nullptr);
+            EXPECT_NEAR(macAfterRe->xMm, 0.0, 0.1);
+            EXPECT_NEAR(macAfterRe->yMm, 0.0, 0.1);
+            EXPECT_NEAR(secAfterRe->xMm, 336.0, 0.1);
+            EXPECT_NEAR(secAfterRe->yMm, 50.0, 0.1);
+            EXPECT_NEAR(priAfterRe->xMm, 933.0, 0.1);
+            EXPECT_NEAR(priAfterRe->yMm, 194.0, 0.1);
+        }
+    }
+
+    // 11. 对端盒盖再开盖（Mac 发来 TopologyHello 时 Windows 端 SynthesizeOrMergeUnifiedLayout）
+    //     验证回归主屏精确落回 (1535.4, 139.6)，且回归对端屏在存活对端屏左侧时亦准确落回左侧。
+    void TestPeerClamshellReopenPreservesRelativeOffset()
+    {
+        auto findDisp = [](PeerProtocol::UnifiedWorkspaceLayout const& layout,
+                           std::string const& hostId,
+                           std::string const& key) -> PeerProtocol::UnifiedDisplayPlacement const* {
+            for (auto const& d : layout.displays)
+            {
+                if (d.hostId == hostId && d.displayKey == key) return &d;
+            }
+            return nullptr;
+        };
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.hostName = "Moker-PC";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor wp{};
+            wp.displayKey = "win-portrait";
+            wp.isActive = true;
+            wp.isPrimary = true;
+            wp.rotationDegrees = 90;
+            wp.boundsX = 0; wp.boundsY = 0; wp.boundsW = 1440; wp.boundsH = 2560;
+            wp.orientedWidthMm = 336.0; wp.orientedHeightMm = 597.0;
+            winTopo.displays = { wp };
+        }
+
+        // 初始 3 屏布局：Win 竖屏 (600.1, -102.3) + Mac 横屏 (936.1, -5.0) + Mac 内置屏 [Primary] (1535.4, 139.6)
+        PeerProtocol::UnifiedWorkspaceLayout initial{};
+        initial.v = PeerProtocol::kProtocolVersion;
+        initial.updatedAtMs = 1765757020000;
+        initial.updatedByHostId = "win-host";
+        {
+            PeerProtocol::UnifiedDisplayPlacement winP{};
+            winP.hostId = "win-host"; winP.hostOs = "windows"; winP.displayKey = "win-portrait";
+            winP.isPrimary = true; winP.rotationDegrees = 90;
+            winP.widthMm = 336.0; winP.heightMm = 597.0;
+            winP.logicalW = 1440.0; winP.logicalH = 2560.0;
+            winP.xMm = 600.1; winP.yMm = -102.3;
+
+            PeerProtocol::UnifiedDisplayPlacement macExt{};
+            macExt.hostId = "mac-host"; macExt.hostOs = "macos"; macExt.displayKey = "mac-ext";
+            macExt.isPrimary = false;
+            macExt.widthMm = 599.3; macExt.heightMm = 337.1;
+            macExt.logicalW = 2560.0; macExt.logicalH = 1440.0;
+            macExt.xMm = 936.1; macExt.yMm = -5.0;
+
+            PeerProtocol::UnifiedDisplayPlacement macBuiltin{};
+            macBuiltin.hostId = "mac-host"; macBuiltin.hostOs = "macos"; macBuiltin.displayKey = "mac-builtin";
+            macBuiltin.isBuiltin = true; macBuiltin.isPrimary = true;
+            macBuiltin.widthMm = 302.0; macBuiltin.heightMm = 196.0;
+            macBuiltin.logicalW = 1512.0; macBuiltin.logicalH = 982.0;
+            macBuiltin.xMm = 1535.4; macBuiltin.yMm = 139.6;
+
+            initial.displays = { winP, macExt, macBuiltin };
+        }
+
+        // Mac 盒盖：仅剩 Mac 横屏
+        PeerProtocol::PeerHostTopology macClosed{};
+        macClosed.hostId = "mac-host";
+        macClosed.hostName = "MacBook Pro";
+        macClosed.os = "macos";
+        macClosed.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor me{};
+            me.displayKey = "mac-ext";
+            me.isActive = true; me.isPrimary = true;
+            me.boundsX = 0; me.boundsY = 0; me.boundsW = 2560; me.boundsH = 1440;
+            me.orientedWidthMm = 599.3; me.orientedHeightMm = 337.1;
+            macClosed.displays = { me };
+        }
+
+        auto afterClose = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            initial, winTopo, macClosed, initial.updatedAtMs + 100, false);
+        EXPECT_EQ(afterClose.displays.size(), 2u);
+        auto const* winClosed = findDisp(afterClose, "win-host", "win-portrait");
+        auto const* macExtClosed = findDisp(afterClose, "mac-host", "mac-ext");
+        EXPECT_TRUE(winClosed != nullptr && macExtClosed != nullptr);
+        EXPECT_NEAR(winClosed->xMm, 600.1, 0.1);
+        EXPECT_NEAR(winClosed->yMm, -102.3, 0.1);
+        EXPECT_NEAR(macExtClosed->xMm, 936.1, 0.1);
+        EXPECT_NEAR(macExtClosed->yMm, -5.0, 0.1);
+
+        // Mac 开盖：Mac 内置屏 [Primary] 回归（Mac 横屏在内置屏左侧，y 偏移 (-724.5/982)*196 = -144.6 mm）
+        PeerProtocol::PeerHostTopology macReopen{};
+        macReopen.hostId = "mac-host";
+        macReopen.hostName = "MacBook Pro";
+        macReopen.os = "macos";
+        macReopen.activeDisplayCount = 2;
+        {
+            PeerProtocol::PeerDisplayDescriptor mb{};
+            mb.displayKey = "mac-builtin";
+            mb.isActive = true; mb.isBuiltin = true; mb.isPrimary = true;
+            mb.boundsX = 0; mb.boundsY = 0; mb.boundsW = 1512; mb.boundsH = 982;
+            mb.orientedWidthMm = 302.0; mb.orientedHeightMm = 196.0;
+
+            PeerProtocol::PeerDisplayDescriptor me{};
+            me.displayKey = "mac-ext";
+            me.isActive = true; me.isPrimary = false;
+            me.boundsX = -2560; me.boundsY = -724.5; me.boundsW = 2560; me.boundsH = 1440;
+            me.orientedWidthMm = 599.3; me.orientedHeightMm = 337.1;
+
+            macReopen.displays = { mb, me };
+        }
+
+        auto afterReopen = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            afterClose, winTopo, macReopen, initial.updatedAtMs + 200, false);
+        EXPECT_EQ(afterReopen.displays.size(), 3u);
+        auto const* winRe = findDisp(afterReopen, "win-host", "win-portrait");
+        auto const* macExtRe = findDisp(afterReopen, "mac-host", "mac-ext");
+        auto const* macBuiltinRe = findDisp(afterReopen, "mac-host", "mac-builtin");
+        EXPECT_TRUE(winRe != nullptr && macExtRe != nullptr && macBuiltinRe != nullptr);
+        EXPECT_NEAR(winRe->xMm, 600.1, 0.1);
+        EXPECT_NEAR(winRe->yMm, -102.3, 0.1);
+        EXPECT_NEAR(macExtRe->xMm, 936.1, 0.1);
+        EXPECT_NEAR(macExtRe->yMm, -5.0, 0.1);
+        EXPECT_NEAR(macBuiltinRe->xMm, 1535.4, 0.1);
+        EXPECT_NEAR(macBuiltinRe->yMm, 139.6, 0.1);
+
+        // 额外场景：回归对端屏位于存活对端屏左侧，必须准确落在左侧而非被放到最右侧
+        PeerProtocol::UnifiedWorkspaceLayout leftExisting{};
+        leftExisting.v = PeerProtocol::kProtocolVersion;
+        leftExisting.updatedAtMs = 1765757030000;
+        leftExisting.updatedByHostId = "win-host";
+        {
+            PeerProtocol::UnifiedDisplayPlacement winP{};
+            winP.hostId = "win-host"; winP.hostOs = "windows"; winP.displayKey = "win-portrait";
+            winP.isPrimary = true;
+            winP.widthMm = 336.0; winP.heightMm = 597.0;
+            winP.logicalW = 1440.0; winP.logicalH = 2560.0;
+            winP.xMm = 0.0; winP.yMm = 0.0;
+
+            PeerProtocol::UnifiedDisplayPlacement macExt{};
+            macExt.hostId = "mac-host"; macExt.hostOs = "macos"; macExt.displayKey = "mac-ext";
+            macExt.isPrimary = true;
+            macExt.widthMm = 599.3; macExt.heightMm = 337.1;
+            macExt.logicalW = 2560.0; macExt.logicalH = 1440.0;
+            macExt.xMm = 900.0; macExt.yMm = 100.0;
+
+            leftExisting.displays = { winP, macExt };
+        }
+
+        PeerProtocol::PeerHostTopology macReopenLeft{};
+        macReopenLeft.hostId = "mac-host";
+        macReopenLeft.hostName = "MacBook Pro";
+        macReopenLeft.os = "macos";
+        macReopenLeft.activeDisplayCount = 2;
+        {
+            PeerProtocol::PeerDisplayDescriptor mb{};
+            mb.displayKey = "mac-builtin";
+            mb.isActive = true; mb.isBuiltin = true; mb.isPrimary = true;
+            mb.boundsX = 0; mb.boundsY = 0; mb.boundsW = 1512; mb.boundsH = 982;
+            mb.orientedWidthMm = 302.0; mb.orientedHeightMm = 196.0;
+
+            // Mac 横屏在内置屏右侧 => 回归的 Mac 内置屏应落在 Mac 横屏左侧 (x = 900 - 302 = 598.0)
+            PeerProtocol::PeerDisplayDescriptor me{};
+            me.displayKey = "mac-ext";
+            me.isActive = true; me.isPrimary = false;
+            me.boundsX = 1512; me.boundsY = -200; me.boundsW = 2560; me.boundsH = 1440;
+            me.orientedWidthMm = 599.3; me.orientedHeightMm = 337.1;
+
+            macReopenLeft.displays = { mb, me };
+        }
+
+        auto afterLeftReopen = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            leftExisting, winTopo, macReopenLeft, leftExisting.updatedAtMs + 100, false);
+        EXPECT_EQ(afterLeftReopen.displays.size(), 3u);
+        auto const* macExtLeft = findDisp(afterLeftReopen, "mac-host", "mac-ext");
+        auto const* macBuiltinLeft = findDisp(afterLeftReopen, "mac-host", "mac-builtin");
+        EXPECT_TRUE(macExtLeft != nullptr && macBuiltinLeft != nullptr);
+        EXPECT_NEAR(macExtLeft->xMm, 900.0, 0.1);
+        EXPECT_NEAR(macExtLeft->yMm, 100.0, 0.1);
+        // 内置屏右缘紧贴 Mac 横屏左缘 (598.0 + 302.0 == 900.0)
+        EXPECT_NEAR(macBuiltinLeft->xMm, 598.0, 0.1);
+        EXPECT_NEAR(macBuiltinLeft->yMm, 139.9, 0.1);
+    }
 } // namespace
 
 int main()
@@ -618,6 +947,8 @@ int main()
     RunTest("PeerHostTopology localTransport/localLinkLocal Round-Trip & Legacy JSON Compat", TestHostTopologyTransportFieldsCompat);
     RunTest("Remote SharedLayoutSync Merge Prunes Ghost Displays (XMI27B3 serial 0)", TestRemoteLayoutPrunesGhostDisplays);
     RunTest("EndpointSelector Keeps Beacon-Confirmed isWiredHint Against TCP Upserts", TestEndpointSelectorKeepsWiredHint);
+    RunTest("Local Primary Disconnect/Reconnect Preserves 3-Screen Layout (refresh true/false)", TestLocalPrimaryDisconnectReconnectPreservesLayout);
+    RunTest("Peer Clamshell Reopen Preserves Exact Relative Offset (Right & Left)", TestPeerClamshellReopenPreservesRelativeOffset);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

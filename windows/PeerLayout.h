@@ -832,6 +832,70 @@ namespace PeerLayout
             return p;
         }
 
+        inline double Round1(double v) noexcept
+        {
+            double r = std::round(v * 10.0) / 10.0;
+            return (r == 0.0) ? 0.0 : r;
+        }
+
+        struct ShiftMm
+        {
+            double dx{ 0.0 };
+            double dy{ 0.0 };
+        };
+
+        template <typename FindExistingFn>
+        inline std::optional<ShiftMm> ComputeSurvivingReferenceShift(
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> const& rawPlacements,
+            FindExistingFn const& findExisting)
+        {
+            PeerProtocol::UnifiedDisplayPlacement const* ref = nullptr;
+            PeerProtocol::UnifiedDisplayPlacement const* prevRef = nullptr;
+
+            // 1. 优先选主屏且在 existing 中存活的屏幕
+            for (auto const& p : rawPlacements)
+            {
+                if (!p.isPrimary) continue;
+                if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                {
+                    ref = &p;
+                    prevRef = prev;
+                    break;
+                }
+            }
+            // 2. 否则选 rawPlacements 中第一个在 existing 中存活的屏幕
+            if (!ref)
+            {
+                for (auto const& p : rawPlacements)
+                {
+                    if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                    {
+                        ref = &p;
+                        prevRef = prev;
+                        break;
+                    }
+                }
+            }
+
+            if (!ref || !prevRef)
+            {
+                return std::nullopt;
+            }
+            return ShiftMm{ prevRef->xMm - ref->xMm, prevRef->yMm - ref->yMm };
+        }
+
+        inline void ApplyShiftRounded(
+            std::vector<PeerProtocol::UnifiedDisplayPlacement>& placements,
+            double shiftX,
+            double shiftY) noexcept
+        {
+            for (auto& p : placements)
+            {
+                p.xMm = Round1(p.xMm + shiftX);
+                p.yMm = Round1(p.yMm + shiftY);
+            }
+        }
+
         inline bool RectsOverlapByMoreThan(
             PeerProtocol::UnifiedDisplayPlacement const& a,
             PeerProtocol::UnifiedDisplayPlacement const& b,
@@ -1031,58 +1095,77 @@ namespace PeerLayout
             return nullptr;
         };
 
-        // 1. 构造本地活跃屏幕集合
+        // 1. 构造本地活跃屏幕集合（按存活参考屏整体平移对齐，避免主屏离线再回归退化回 (0, 0)）
         std::vector<PeerProtocol::UnifiedDisplayPlacement> localPlacements;
-        double anchorX = 0.0;
-        double anchorY = 0.0;
-        if (existing)
+        auto rawLocals = ConvertHostTopologyToMmPlacements(localTopo, 0.0, 0.0);
+        auto localRefShift = UnifiedDetail::ComputeSurvivingReferenceShift(rawLocals, findExisting);
+
+        double localShiftX = 0.0;
+        double localShiftY = 0.0;
+        if (localRefShift.has_value())
         {
-            for (auto const& d : localTopo.displays)
+            localShiftX = localRefShift->dx;
+            localShiftY = localRefShift->dy;
+        }
+        else if (existing)
+        {
+            // 兼容兜底：本地集群无一存活屏时，回退至 existing 中任意旧的本地屏原点
+            for (auto const& d : existing->displays)
             {
-                if (!d.isActive) continue;
-                if (d.isPrimary)
+                if (d.hostId == localTopo.hostId)
                 {
-                    if (auto const* prev = findExisting(localTopo.hostId, d.displayKey))
-                    {
-                        anchorX = prev->xMm;
-                        anchorY = prev->yMm;
-                    }
+                    localShiftX = d.xMm;
+                    localShiftY = d.yMm;
                     break;
                 }
             }
         }
+        UnifiedDetail::ApplyShiftRounded(rawLocals, localShiftX, localShiftY);
 
-        auto osLocalPlacements = ConvertHostTopologyToMmPlacements(localTopo, anchorX, anchorY);
-        if (refreshLocalPositionsFromOs || !existing || existing->displays.empty())
+        if (refreshLocalPositionsFromOs || !existing || existing->displays.empty() || !localRefShift.has_value())
         {
-            localPlacements = std::move(osLocalPlacements);
+            localPlacements = std::move(rawLocals);
         }
         else
         {
-            bool anyLocalExisted = false;
-            for (auto const& p : osLocalPlacements)
+            // 增量合并模式：存活本地屏保留既有坐标，新增/回归本地屏落到平移对齐后的精确 OS 相对坐标
+            std::vector<bool> isNewLocal(rawLocals.size(), false);
+            localPlacements.reserve(rawLocals.size());
+            for (size_t i = 0; i < rawLocals.size(); ++i)
             {
-                if (findExisting(p.hostId, p.displayKey))
+                auto p = std::move(rawLocals[i]);
+                if (auto const* prev = findExisting(p.hostId, p.displayKey))
                 {
-                    anyLocalExisted = true;
-                    break;
+                    p.xMm = prev->xMm;
+                    p.yMm = prev->yMm;
                 }
-            }
-            if (!anyLocalExisted)
-            {
-                localPlacements = std::move(osLocalPlacements);
-            }
-            else
-            {
-                // 保留已有本地屏幕位置；若有新插拔的本地屏则放到当前 OS 相对位置
-                for (auto p : osLocalPlacements)
+                else
                 {
-                    if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                    isNewLocal[i] = true;
+                }
+                localPlacements.push_back(std::move(p));
+            }
+
+            // 若新增/回归本地屏与既有存活屏或先前已落位的新增屏发生内部重叠 (> 1 mm)，仅推离新增/回归屏
+            for (size_t i = 0; i < localPlacements.size(); ++i)
+            {
+                if (!isNewLocal[i]) continue;
+                auto& cand = localPlacements[i];
+                for (int iter = 0; iter < 16; ++iter)
+                {
+                    bool overlapped = false;
+                    for (size_t j = 0; j < localPlacements.size(); ++j)
                     {
-                        p.xMm = prev->xMm;
-                        p.yMm = prev->yMm;
+                        if (j == i) continue;
+                        if (isNewLocal[j] && j > i) continue;
+                        if (UnifiedDetail::RectsOverlapByMoreThan(cand, localPlacements[j], 1.0))
+                        {
+                            UnifiedDetail::PushPeerOutOfLocalOverlap(cand, localPlacements[j]);
+                            overlapped = true;
+                            break;
+                        }
                     }
-                    localPlacements.push_back(std::move(p));
+                    if (!overlapped) break;
                 }
             }
         }
@@ -1102,30 +1185,76 @@ namespace PeerLayout
 
         if (peerTopo.has_value())
         {
-            auto osPeerPlacements = ConvertHostTopologyToMmPlacements(*peerTopo, 0.0, 0.0);
-            std::vector<PeerProtocol::UnifiedDisplayPlacement> preservedPeer;
-            std::vector<PeerProtocol::UnifiedDisplayPlacement> missingPeer;
-
-            for (auto p : osPeerPlacements)
+            auto osPeerAll = ConvertHostTopologyToMmPlacements(*peerTopo, 0.0, 0.0);
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> rawPeers;
+            rawPeers.reserve(osPeerAll.size());
+            for (auto& p : osPeerAll)
             {
-                if (isDuplicateOfLocal(p)) continue;
-                if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                if (!isDuplicateOfLocal(p))
                 {
-                    p.xMm = prev->xMm;
-                    p.yMm = prev->yMm;
-                    preservedPeer.push_back(std::move(p));
-                }
-                else
-                {
-                    missingPeer.push_back(std::move(p));
+                    rawPeers.push_back(std::move(p));
                 }
             }
 
-            peerPlacements = std::move(preservedPeer);
-
-            if (!missingPeer.empty())
+            auto peerRefShift = UnifiedDetail::ComputeSurvivingReferenceShift(rawPeers, findExisting);
+            if (peerRefShift.has_value())
             {
-                // 将缺失的对端集群紧贴现有包围盒右侧并按物理毫米垂直居中
+                // 有存活对端屏：以存活参考屏平移整组对端 OS 集群，保留存活屏坐标，回归/新增屏落至精确 OS 相对坐标
+                UnifiedDetail::ApplyShiftRounded(rawPeers, peerRefShift->dx, peerRefShift->dy);
+
+                std::vector<bool> isNewPeer(rawPeers.size(), false);
+                peerPlacements.reserve(rawPeers.size());
+                for (size_t i = 0; i < rawPeers.size(); ++i)
+                {
+                    auto p = std::move(rawPeers[i]);
+                    if (auto const* prev = findExisting(p.hostId, p.displayKey))
+                    {
+                        p.xMm = prev->xMm;
+                        p.yMm = prev->yMm;
+                    }
+                    else
+                    {
+                        isNewPeer[i] = true;
+                    }
+                    peerPlacements.push_back(std::move(p));
+                }
+
+                // 若回归/新增对端屏与本地屏或其他已落位对端屏重叠 (> 1 mm)，仅推离该回归/新增对端屏
+                for (size_t i = 0; i < peerPlacements.size(); ++i)
+                {
+                    if (!isNewPeer[i]) continue;
+                    auto& cand = peerPlacements[i];
+                    for (int iter = 0; iter < 16; ++iter)
+                    {
+                        bool overlapped = false;
+                        for (auto const& lr : localPlacements)
+                        {
+                            if (UnifiedDetail::RectsOverlapByMoreThan(cand, lr, 1.0))
+                            {
+                                UnifiedDetail::PushPeerOutOfLocalOverlap(cand, lr);
+                                overlapped = true;
+                                break;
+                            }
+                        }
+                        if (overlapped) continue;
+                        for (size_t j = 0; j < peerPlacements.size(); ++j)
+                        {
+                            if (j == i) continue;
+                            if (isNewPeer[j] && j > i) continue;
+                            if (UnifiedDetail::RectsOverlapByMoreThan(cand, peerPlacements[j], 1.0))
+                            {
+                                UnifiedDetail::PushPeerOutOfLocalOverlap(cand, peerPlacements[j]);
+                                overlapped = true;
+                                break;
+                            }
+                        }
+                        if (!overlapped) break;
+                    }
+                }
+            }
+            else if (!rawPeers.empty())
+            {
+                // 无任何存活对端屏（对端首次接入）：将整组对端集群紧贴本地外接包围盒右侧并按物理毫米垂直居中
                 double existRight = 0.0;
                 double existMinY = 0.0;
                 double existMaxY = 0.0;
@@ -1146,12 +1275,11 @@ namespace PeerLayout
                     }
                 };
                 for (auto const& r : localPlacements) includeBox(r);
-                for (auto const& r : peerPlacements) includeBox(r);
 
-                double missMinX = missingPeer.front().xMm;
-                double missMinY = missingPeer.front().yMm;
-                double missMaxY = missingPeer.front().BottomMm();
-                for (auto const& r : missingPeer)
+                double missMinX = rawPeers.front().xMm;
+                double missMinY = rawPeers.front().yMm;
+                double missMaxY = rawPeers.front().BottomMm();
+                for (auto const& r : rawPeers)
                 {
                     missMinX = std::min(missMinX, r.xMm);
                     missMinY = std::min(missMinY, r.yMm);
@@ -1163,7 +1291,7 @@ namespace PeerLayout
                     ? (((existMinY + existMaxY) * 0.5) - ((missMinY + missMaxY) * 0.5))
                     : 0.0;
 
-                for (auto& r : missingPeer)
+                for (auto& r : rawPeers)
                 {
                     r.xMm += shiftX;
                     r.yMm += shiftY;
