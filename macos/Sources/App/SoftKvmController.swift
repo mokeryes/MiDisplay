@@ -241,10 +241,29 @@ final class SoftKvmController: ObservableObject {
     private var lastParkingPoint: CGPoint = .zero
 
     // 跨屏会话轻量分段遥测状态（仅计数与延迟分布，严禁记录任何按键字符/键码）
+    private struct CrossedFirstFrameSample {
+        let dtFromWarpMs: Double
+        let dx: Int32
+        let dy: Int32
+        let loc: CGPoint
+    }
+
     private var telemetryTracker = KvmSessionTelemetryTracker()
     private var telemetrySessionId: UInt32?
     private var telemetrySessionStartUptime: TimeInterval = 0
     private var telemetryWindowStartUptime: TimeInterval = 0
+    private var enterWarpTimestampNs: UInt64 = 0
+    private var lastAssociateErrorRaw: Int32 = 0
+    private var pendingCrossOriginCursor: CGPoint?
+    private var pendingCrossOriginDelta: CGVector = .zero
+    private var firstFrameSamplesSessionId: UInt32?
+    private var firstFrameSamples: [CrossedFirstFrameSample] = []
+    private var firstWireMoves: [(dtMs: Double, dx: Int32, dy: Int32)] = []
+    private var firstFrameSamplesLogged: Bool = false
+    private var postWarpDeltaFilter = KvmPostWarpDeltaFilter()
+    private var lastObservedCrossedCursorLocation: CGPoint?
+    private var nonDragDriftReassertCount: Int = 0
+    private var droppedPostWarpFrameCount: Int = 0
 
     // 本地物理输入追踪（用于精准判定 Hold-to-Cross 触发键组合）
     private var localModifierFlags: CGEventFlags = []
@@ -689,7 +708,11 @@ final class SoftKvmController: ObservableObject {
         if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
-        reassertCrossedCursorCapture(warpTo: lastParkingPoint)
+        let contextWarpTarget = KvmCursorDriftGuard.reassertWarpTarget(
+            lastParkingPoint: lastParkingPoint,
+            hasActiveDeferredDrag: deferredDragSM.hasActiveSession
+        )
+        reassertCrossedCursorCapture(warpTo: contextWarpTarget)
 
         let detailPart = detail.map { ", app=\($0)" } ?? ""
         AppLogger.shared.info(
@@ -709,7 +732,11 @@ final class SoftKvmController: ObservableObject {
                 if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
                     CGEvent.tapEnable(tap: tap, enable: true)
                 }
-                self.reassertCrossedCursorCapture(warpTo: self.lastParkingPoint)
+                let delayedWarpTarget = KvmCursorDriftGuard.reassertWarpTarget(
+                    lastParkingPoint: self.lastParkingPoint,
+                    hasActiveDeferredDrag: self.deferredDragSM.hasActiveSession
+                )
+                self.reassertCrossedCursorCapture(warpTo: delayedWarpTarget)
             }
         }
         cursorReassertWorkItem = workItem
@@ -726,15 +753,19 @@ final class SoftKvmController: ObservableObject {
             capturedAnchorCenter = clampToActiveLocalDisplays(capturedAnchorCenter)
             lastLocalCursorPoint = capturedAnchorCenter
             let hiddenParkingPoint: CGPoint
+            let topoWarpTarget: CGPoint?
             if deferredDragSM.hasActiveSession {
                 hiddenParkingPoint = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(
                     for: displayRectContaining(capturedAnchorCenter)
                 )
+                topoWarpTarget = hiddenParkingPoint
             } else {
-                hiddenParkingPoint = centerOfDisplayContaining(capturedAnchorCenter)
+                hiddenParkingPoint = capturedAnchorCenter
+                topoWarpTarget = nil
             }
+            lastParkingPoint = hiddenParkingPoint
 
-            reassertCrossedCursorCapture(warpTo: hiddenParkingPoint)
+            reassertCrossedCursorCapture(warpTo: topoWarpTarget)
             AppLogger.shared.info(
                 "Soft KVM 显示拓扑变更(\(trigger))，已重申跨屏光标捕获 (session=#\(sessionId), parking=(\(Int(hiddenParkingPoint.x.rounded())),\(Int(hiddenParkingPoint.y.rounded()))))",
                 category: .peer
@@ -1260,6 +1291,8 @@ final class SoftKvmController: ObservableObject {
                 let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
                 let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
                 let isLocalDragging = (type == .leftMouseDragged) && localDragThresholdMet
+                pendingCrossOriginCursor = loc
+                pendingCrossOriginDelta = CGVector(dx: dx, dy: dy)
                 let effects = stateMachine.handleLocalCursorMove(
                     to: loc,
                     delta: CGVector(dx: dx, dy: dy),
@@ -1269,9 +1302,12 @@ final class SoftKvmController: ObservableObject {
                 )
                 if !effects.isEmpty {
                     applyEffects(effects, fromEventTap: true)
+                    pendingCrossOriginCursor = nil
                     if stateMachine.state.isCrossedToPeer {
                         return nil
                     }
+                } else {
+                    pendingCrossOriginCursor = nil
                 }
             }
             return Unmanaged.passUnretained(event)
@@ -1299,10 +1335,15 @@ final class SoftKvmController: ObservableObject {
             telemetryTracker.recordMouseMoveEvent(eventTimestampNs: eventNs, nowNs: nowNs)
 
             // 被动坐标漂移兜底（零系统调用）：检测跨屏解耦态下 event.location 的帧间相对位移，
-            // 若系统静默恢复鼠标-光标耦合导致指针跟手移动，异步重申捕获
+            // 若系统静默恢复鼠标-光标耦合导致指针跟手移动，按会话重申预算异步重申捕获（后台常规跨屏最多 1 次，杜绝 5Hz hidStall）
             let location = event.location
+            lastObservedCrossedCursorLocation = location
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if case .crossedToPeer(let expectedSessionId) = stateMachine.state,
+               KvmCursorDriftGuard.shouldExecuteDriftReassert(
+                   hasActiveDeferredDrag: deferredDragSM.hasActiveSession,
+                   nonDragReassertCount: nonDragDriftReassertCount
+               ),
                cursorDriftGuard.shouldReassert(
                    eventLocation: location,
                    nowUptime: nowUptime
@@ -1312,19 +1353,30 @@ final class SoftKvmController: ObservableObject {
                     guard self.stateMachine.state == .crossedToPeer(sessionId: expectedSessionId) else {
                         return
                     }
+                    let isDeferredDrag = self.deferredDragSM.hasActiveSession
+                    guard KvmCursorDriftGuard.shouldExecuteDriftReassert(
+                        hasActiveDeferredDrag: isDeferredDrag,
+                        nonDragReassertCount: self.nonDragDriftReassertCount
+                    ) else {
+                        return
+                    }
+                    if !isDeferredDrag {
+                        self.nonDragDriftReassertCount += 1
+                    }
                     if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
                         CGEvent.tapEnable(tap: tap, enable: true)
                     }
                     let warpTarget = KvmCursorDriftGuard.reassertWarpTarget(
                         lastParkingPoint: self.lastParkingPoint,
-                        hasActiveDeferredDrag: self.deferredDragSM.hasActiveSession
+                        hasActiveDeferredDrag: isDeferredDrag
                     )
                     self.reassertCrossedCursorCapture(warpTo: warpTarget)
                     let logNow = ProcessInfo.processInfo.systemUptime
                     if (logNow - self.lastCursorDriftLogUptime) >= 1.0 {
                         self.lastCursorDriftLogUptime = logNow
+                        let modeNote = isDeferredDrag ? "dragPark" : "onceOnly"
                         AppLogger.shared.info(
-                            "Soft KVM 检测到跨屏光标坐标漂移，已异步重申光标捕获 (session=#\(expectedSessionId))",
+                            "Soft KVM 检测到跨屏光标坐标漂移，已异步重申光标捕获 (session=#\(expectedSessionId), mode=\(modeNote))",
                             category: .peer
                         )
                     }
@@ -1333,6 +1385,29 @@ final class SoftKvmController: ObservableObject {
 
             let dx = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
             let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
+            if !firstFrameSamplesLogged,
+               case .crossedToPeer(let expectedSid) = stateMachine.state,
+               firstFrameSamplesSessionId == expectedSid,
+               firstFrameSamples.count < 8 {
+                let dtMs: Double
+                if enterWarpTimestampNs == 0 {
+                    dtMs = 0
+                } else if eventNs >= enterWarpTimestampNs {
+                    dtMs = Double(eventNs - enterWarpTimestampNs) / 1_000_000.0
+                } else {
+                    dtMs = -Double(enterWarpTimestampNs - eventNs) / 1_000_000.0
+                }
+                firstFrameSamples.append(CrossedFirstFrameSample(
+                    dtFromWarpMs: dtMs,
+                    dx: dx,
+                    dy: dy,
+                    loc: location
+                ))
+            }
+            if postWarpDeltaFilter.shouldDrop(dx: dx, dy: dy, eventTimestampNs: eventNs) {
+                droppedPostWarpFrameCount += 1
+                return nil
+            }
             if dx != 0 || dy != 0 {
                 if let coalesced = mouseCoalescer.push(dx: dx, dy: dy, atMs: nowMsDouble) {
                     var outEvents: [KvmInputEvent] = [.mouseMove(dx: coalesced.dx, dy: coalesced.dy)]
@@ -1347,6 +1422,19 @@ final class SoftKvmController: ObservableObject {
                     scheduleCoalescedFlushIfNeeded(nowMsDouble: nowMsDouble)
                 } else {
                     scheduleCoalescedFlushIfNeeded(nowMsDouble: nowMsDouble)
+                }
+            }
+            if !firstFrameSamplesLogged,
+               let sid = firstFrameSamplesSessionId,
+               firstFrameSamples.count >= 8 {
+                firstFrameSamplesLogged = true
+                let summaryLine = formatFirstFramesSummary(
+                    sessionId: sid,
+                    rawFrames: firstFrameSamples,
+                    wireMoves: firstWireMoves
+                )
+                DispatchQueue.main.async {
+                    AppLogger.shared.info(summaryLine, category: .peer)
                 }
             }
             // 已通过 .cghidEventTap + SetsCursorInBackground + CGAssociateMouseAndMouseCursorPosition(0) + CGDisplayHideCursor
@@ -1630,6 +1718,19 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleIncomingCrossLeave(_ payload: KvmCrossLeavePayload) {
+        let rawReturn = CGPoint(x: payload.returnX, y: payload.returnY)
+        let clampedReturn = clampToActiveLocalDisplays(rawReturn)
+        AppLogger.shared.info(
+            String(
+                format: "Soft KVM 跨回坐标[#%u] reason=%@ disp=%@ raw=(%.1f,%.1f) clamped=(%.1f,%.1f)",
+                payload.sessionId,
+                payload.reason,
+                payload.returnDisplayKey,
+                rawReturn.x, rawReturn.y,
+                clampedReturn.x, clampedReturn.y
+            ),
+            category: .peer
+        )
         if deferredDragSM.hasActiveSession {
             // 路径 A：拖错拉回源设备（不松左键、保持按住快捷键经 0x31 CrossLeave 划回源端）
             let dragEffects = deferredDragSM.handleCrossLeaveReturnedToSource(sessionId: payload.sessionId)
@@ -2074,10 +2175,24 @@ final class SoftKvmController: ObservableObject {
 
         var exitTelemetryLogs: [String] = []
         if exitedCrossed {
-            exitTelemetryLogs = finalizeCrossedTelemetry(exitingSessionId: oldState.activeSessionId)
+            if !firstFrameSamplesLogged, let sid = firstFrameSamplesSessionId ?? oldState.activeSessionId,
+               (!firstFrameSamples.isEmpty || !firstWireMoves.isEmpty) {
+                exitTelemetryLogs.append(formatFirstFramesSummary(
+                    sessionId: sid,
+                    rawFrames: firstFrameSamples,
+                    wireMoves: firstWireMoves
+                ))
+            }
+            firstFrameSamplesSessionId = nil
+            firstFrameSamples.removeAll(keepingCapacity: true)
+            firstWireMoves.removeAll(keepingCapacity: true)
+            firstFrameSamplesLogged = false
+            exitTelemetryLogs.append(contentsOf: finalizeCrossedTelemetry(exitingSessionId: oldState.activeSessionId))
         }
 
         var deferredOverlay: (mode: SoftKvmOverlayMode, cursor: CGPoint)?
+        var capturedAnchorCenter: CGPoint?
+        var capturedCrossEnterPayload: KvmCrossEnterPayload?
 
         for effect in effects {
             switch effect {
@@ -2102,6 +2217,7 @@ final class SoftKvmController: ObservableObject {
                 }
 
             case .captureLocalInput(let anchorCenter):
+                capturedAnchorCenter = anchorCenter
                 captureLocalCursor(
                     anchorCenter: anchorCenter,
                     useMenuBarSafeParking: promotedDragCandidate != nil
@@ -2119,6 +2235,7 @@ final class SoftKvmController: ObservableObject {
                 CGWarpMouseCursorPosition(clamped)
 
             case .sendCrossEnter(let payload):
+                capturedCrossEnterPayload = payload
                 enqueueOutboundControlJSON(msgType: .kvmCrossEnter, value: payload)
                 syncOutboundKeepaliveBox()
 
@@ -2173,6 +2290,10 @@ final class SoftKvmController: ObservableObject {
             telemetrySessionId = newSessionId
             telemetrySessionStartUptime = nowUptime
             telemetryWindowStartUptime = nowUptime
+            firstFrameSamplesSessionId = newSessionId
+            firstFrameSamples.removeAll(keepingCapacity: true)
+            firstWireMoves.removeAll(keepingCapacity: true)
+            firstFrameSamplesLogged = false
             enterSnapshot = CrossedEntrySnapshot(
                 sessionId: newSessionId,
                 tapLabel: currentTapLocationLabel,
@@ -2181,7 +2302,12 @@ final class SoftKvmController: ObservableObject {
                 heldKeysCount: localHeldKeyCodes.count,
                 triggerHeld: stateMachine.isTriggerHeldLocally,
                 armedOnRemote: stateMachine.isEffectiveCrossingArmedOnRemote,
-                cursorHideBalance: cursorHideBalanceCount
+                cursorHideBalance: cursorHideBalanceCount,
+                crossCursor: pendingCrossOriginCursor ?? capturedAnchorCenter ?? lastLocalCursorPoint,
+                crossDelta: pendingCrossOriginDelta,
+                exitAnchor: capturedAnchorCenter,
+                enterPayload: capturedCrossEnterPayload,
+                assocErrRaw: lastAssociateErrorRaw
             )
         }
 
@@ -2253,31 +2379,49 @@ final class SoftKvmController: ObservableObject {
         forwardedRemoteKeyCodes.removeAll()
 
         // 跨设备文件拖拽期间必须停泊在菜单栏顶边安全点 (displayMinX + 2, displayMinY)，避免悬浮在访达/桌面文件夹上触发弹簧文件夹；
-        // 普通跨屏沿用屏幕中心安全停泊点。
+        // 常规跨屏原地隐藏停泊（严禁调用 CGWarpMouseCursorPosition 瞬移到屏幕中心，彻底杜绝 macOS 后台向首帧注入 (park - cross) 跳变位移与 20~43ms 跨入卡顿）。
+        let preWarpOrigin = pendingCrossOriginCursor ?? safeAnchor
         let hiddenParkingPoint: CGPoint
         if useMenuBarSafeParking {
             hiddenParkingPoint = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(
                 for: displayRectContaining(safeAnchor)
             )
         } else {
-            hiddenParkingPoint = centerOfDisplayContaining(safeAnchor)
+            hiddenParkingPoint = safeAnchor
         }
         lastParkingPoint = hiddenParkingPoint
+        lastObservedCrossedCursorLocation = preWarpOrigin
+        postWarpDeltaFilter.reset()
+        nonDragDriftReassertCount = 0
+        droppedPostWarpFrameCount = 0
         cursorDriftGuard.markCaptured(atUptime: ProcessInfo.processInfo.systemUptime)
         lastCursorDriftLogUptime = 0
 
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
-        // 先解耦硬件鼠标与系统光标，再将隐藏光标移位到安全停泊点，避免移位瞬间引发关联位移抖动或边界重入
-        CGAssociateMouseAndMouseCursorPosition(0)
+        lastAssociateErrorRaw = CGAssociateMouseAndMouseCursorPosition(0).rawValue
         isMouseDissociated = true
-        CGWarpMouseCursorPosition(hiddenParkingPoint)
+        if useMenuBarSafeParking {
+            warpCrossedCursorSafely(to: hiddenParkingPoint, from: preWarpOrigin)
+        } else {
+            enterWarpTimestampNs = DispatchTime.now().uptimeNanoseconds
+        }
         if cursorHideBalanceCount == 0 {
             if CGDisplayHideCursor(CGMainDisplayID()) == .success {
                 cursorHideBalanceCount = 1
             }
         }
+    }
+
+    private func warpCrossedCursorSafely(to target: CGPoint, from preWarpPoint: CGPoint?) {
+        let origin = preWarpPoint ?? lastObservedCrossedCursorLocation ?? currentCursorCGPoint()
+        lastParkingPoint = target
+        CGWarpMouseCursorPosition(target)
+        let warpNs = DispatchTime.now().uptimeNanoseconds
+        enterWarpTimestampNs = warpNs
+        postWarpDeltaFilter.arm(from: origin, to: target, warpTimestampNs: warpNs)
+        lastObservedCrossedCursorLocation = target
     }
 
     private func reassertCrossedCursorCapture(warpTo: CGPoint?) {
@@ -2287,8 +2431,7 @@ final class SoftKvmController: ObservableObject {
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
         if let warpTo {
-            lastParkingPoint = warpTo
-            CGWarpMouseCursorPosition(warpTo)
+            warpCrossedCursorSafely(to: warpTo, from: lastObservedCrossedCursorLocation)
         }
         cursorDriftGuard.markReasserted(atUptime: ProcessInfo.processInfo.systemUptime)
         if cursorHideBalanceCount >= 16 {
@@ -2307,6 +2450,9 @@ final class SoftKvmController: ObservableObject {
         cursorReassertWorkItem?.cancel()
         cursorReassertWorkItem = nil
         cursorDriftGuard.reset()
+        postWarpDeltaFilter.reset()
+        lastObservedCrossedCursorLocation = nil
+        nonDragDriftReassertCount = 0
 
         mouseCoalescer.reset()
         wheelCoalescer.reset()
@@ -2428,9 +2574,13 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func postSafeCancelEscape(at safePark: CGPoint) {
-        lastParkingPoint = safePark
         MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-        CGWarpMouseCursorPosition(safePark)
+        if stateMachine.state.isCrossedToPeer {
+            warpCrossedCursorSafely(to: safePark, from: lastObservedCrossedCursorLocation)
+        } else {
+            lastParkingPoint = safePark
+            CGWarpMouseCursorPosition(safePark)
+        }
 
         let source = injectedEventSource
         if let escDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: true) {
@@ -2828,6 +2978,22 @@ final class SoftKvmController: ObservableObject {
         if batch.flags.contains(.crossingArmedOnRemote) {
             telemetryTracker.recordArmedFrame()
         }
+        if !firstFrameSamplesLogged, firstWireMoves.count < 8 {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let dtMs: Double
+            if enterWarpTimestampNs == 0 {
+                dtMs = 0
+            } else if nowNs >= enterWarpTimestampNs {
+                dtMs = Double(nowNs - enterWarpTimestampNs) / 1_000_000.0
+            } else {
+                dtMs = -Double(enterWarpTimestampNs - nowNs) / 1_000_000.0
+            }
+            for ev in events where ev.kind == .mouseMoveRelative {
+                if firstWireMoves.count < 8 {
+                    firstWireMoves.append((dtMs: dtMs, dx: ev.valX, dy: ev.valY))
+                }
+            }
+        }
         if let encoded = try? KvmInputBatchCodec.encode(batch) {
             enqueueOutboundControlBinary(msgType: .kvmInputBatch, payload: encoded)
         }
@@ -2861,6 +3027,11 @@ final class SoftKvmController: ObservableObject {
         let triggerHeld: Bool
         let armedOnRemote: Bool
         let cursorHideBalance: Int
+        let crossCursor: CGPoint
+        let crossDelta: CGVector
+        let exitAnchor: CGPoint?
+        let enterPayload: KvmCrossEnterPayload?
+        let assocErrRaw: Int32
     }
 
     private func logCrossedEntrySnapshot(_ snapshot: CrossedEntrySnapshot) {
@@ -2885,6 +3056,63 @@ final class SoftKvmController: ObservableObject {
             diagSummary
         )
         AppLogger.shared.info(msg, category: .peer)
+
+        let ctx = buildContext()
+        let seams = SoftKvmStateMachine.resolveActiveSeams(context: ctx)
+        let matchedSeam: SoftKvmResolvedSeam?
+        if let payload = snapshot.enterPayload {
+            matchedSeam = seams.first(where: { $0.peerDisplay.displayKey == payload.targetDisplayKey }) ?? seams.first
+        } else {
+            matchedSeam = seams.first
+        }
+        let seamDesc: String
+        if let s = matchedSeam {
+            let l = s.localDisplay
+            let p = s.peerDisplay
+            let lPos = ctx.unifiedLayout?.displays.first(where: { $0.hostId == ctx.localHostId && $0.displayKey == l.displayKey })
+            let pPos = ctx.unifiedLayout?.displays.first(where: { $0.hostId == (ctx.peerTopology?.hostId ?? "") && $0.displayKey == p.displayKey })
+            let lPosStr = lPos.map { String(format: "(%.1f,%.1f %.1fx%.1f)", $0.xMm, $0.yMm, $0.widthMm, $0.heightMm) } ?? "nil"
+            let pPosStr = pPos.map { String(format: "(%.1f,%.1f %.1fx%.1f)", $0.xMm, $0.yMm, $0.widthMm, $0.heightMm) } ?? "nil"
+            seamDesc = String(
+                format: "edge=%@ offMm=%.1f seamPt=(%.1f..%.1f) local=(%.0f,%.0f %.0fx%.0f mm=%.1fx%.1f u=%@) peer=(%.0f,%.0f %.0fx%.0f mm=%.1fx%.1f u=%@)",
+                s.localEdge.rawValue,
+                s.offsetMm,
+                s.localSeamStartPt, s.localSeamEndPt,
+                l.boundsX, l.boundsY, l.boundsW, l.boundsH, l.orientedWidthMm, l.orientedHeightMm, lPosStr,
+                p.boundsX, p.boundsY, p.boundsW, p.boundsH, p.orientedWidthMm, p.orientedHeightMm, pPosStr
+            )
+        } else {
+            seamDesc = "none"
+        }
+        let anchorStr = snapshot.exitAnchor.map { String(format: "(%.1f,%.1f)", $0.x, $0.y) } ?? "nil"
+        let entryStr = snapshot.enterPayload.map { String(format: "%@:(%.1f,%.1f)", $0.targetDisplayKey, $0.entryX, $0.entryY) } ?? "nil"
+        let coordMsg = String(
+            format: "Soft KVM 跨入坐标[#%u] cross=(%.1f,%.1f) d=(%.0f,%.0f) anchor=%@ -> entry=%@ park=(%.1f,%.1f) assocErr=%d seam=[%@]",
+            snapshot.sessionId,
+            snapshot.crossCursor.x, snapshot.crossCursor.y,
+            snapshot.crossDelta.dx, snapshot.crossDelta.dy,
+            anchorStr,
+            entryStr,
+            snapshot.parkingPoint.x, snapshot.parkingPoint.y,
+            snapshot.assocErrRaw,
+            seamDesc
+        )
+        AppLogger.shared.info(coordMsg, category: .peer)
+    }
+
+    private func formatFirstFramesSummary(
+        sessionId: UInt32,
+        rawFrames: [CrossedFirstFrameSample],
+        wireMoves: [(dtMs: Double, dx: Int32, dy: Int32)]
+    ) -> String {
+        let rawDesc = rawFrames.enumerated().map { idx, f in
+            String(format: "#%d(dt=%+.1fms d=(%d,%d) loc=(%.0f,%.0f))", idx + 1, f.dtFromWarpMs, f.dx, f.dy, f.loc.x, f.loc.y)
+        }.joined(separator: " ")
+        let wireDesc = wireMoves.enumerated().map { idx, w in
+            String(format: "w%d(dt=%+.1fms d=(%d,%d))", idx + 1, w.dtMs, w.dx, w.dy)
+        }.joined(separator: " ")
+        let droppedSuffix = droppedPostWarpFrameCount > 0 ? " droppedWarp=\(droppedPostWarpFrameCount)" : ""
+        return "Soft KVM 跨入首帧[#\(sessionId)] raw=[\(rawDesc)] wire=[\(wireDesc)]\(droppedSuffix)"
     }
 
     private func emitPeriodicTelemetryIfDue() {

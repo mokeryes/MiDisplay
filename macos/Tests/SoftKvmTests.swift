@@ -2751,6 +2751,72 @@ func runSoftKvmTests() {
             KvmCursorDriftGuard.reassertWarpTarget(lastParkingPoint: nil, hasActiveDeferredDrag: true),
             nil
         )
+        // 后台常规跨屏单次会话最多重申 1 次，杜绝 5Hz CGAssociateMouseAndMouseCursorPosition(0) 导致 150~700ms hidStall
+        try kvmExpectEqual(
+            KvmCursorDriftGuard.shouldExecuteDriftReassert(hasActiveDeferredDrag: false, nonDragReassertCount: 0),
+            true
+        )
+        try kvmExpectEqual(
+            KvmCursorDriftGuard.shouldExecuteDriftReassert(hasActiveDeferredDrag: false, nonDragReassertCount: 1),
+            false
+        )
+        try kvmExpectEqual(
+            KvmCursorDriftGuard.shouldExecuteDriftReassert(hasActiveDeferredDrag: true, nonDragReassertCount: 5),
+            true
+        )
+    }
+
+    // 38. KvmPostWarpDeltaFilter real-device Mac->Win warp-contaminated delta suppression & zero false positives
+    test("KvmPostWarpDeltaFilter 精准吸收 macOS Warp 首帧跳变（上下半区/菜单栏停泊/旧残帧）且真解耦零误杀") {
+        let tWarp: UInt64 = 10_000_000_000
+
+        // 1) 上半区实测样本：(-2558.2, -223.7) -> (-1280, 190)，首帧 d=(+1277, +414) (+0.1ms) 必须丢弃并解除武装
+        var fUpper = KvmPostWarpDeltaFilter()
+        fUpper.arm(from: CGPoint(x: -2558.2, y: -223.7), to: CGPoint(x: -1280.0, y: 190.0), warpTimestampNs: tWarp)
+        try kvmExpect(fUpper.isArmed, "filter should be armed for large warp")
+        // Warp 前旧管线残帧必须丢弃且保持武装
+        try kvmExpectEqual(fUpper.shouldDrop(dx: -2, dy: 0, eventTimestampNs: tWarp - 500_000), true)
+        try kvmExpect(fUpper.isArmed, "pre-warp stale frame must keep filter armed")
+        // Warp 污染首帧必须丢弃并立刻解除武装
+        try kvmExpectEqual(fUpper.shouldDrop(dx: 1277, dy: 414, eventTimestampNs: tWarp + 100_000), true)
+        try kvmExpect(!fUpper.isArmed, "filter must disarm immediately after catching warp frame")
+        // 后续真实移动放行
+        try kvmExpectEqual(fUpper.shouldDrop(dx: -1, dy: 0, eventTimestampNs: tWarp + 3_000_000), false)
+
+        // 2) 下半区实测样本：(-2557.4, 676.6) -> (-1280, 190)，首帧 d=(+1276, -486) (+2.4ms) 必须丢弃
+        var fLower = KvmPostWarpDeltaFilter()
+        fLower.arm(from: CGPoint(x: -2557.4, y: 676.6), to: CGPoint(x: -1280.0, y: 190.0), warpTimestampNs: tWarp)
+        try kvmExpectEqual(fLower.shouldDrop(dx: 1276, dy: -486, eventTimestampNs: tWarp + 2_400_000), true)
+        try kvmExpect(!fLower.isArmed)
+        try kvmExpectEqual(fLower.shouldDrop(dx: -1, dy: 0, eventTimestampNs: tWarp + 5_000_000), false)
+
+        // 3) 跨设备文件拖拽菜单栏顶边停泊：(-2558, 676) -> (-2558, -530)，纯垂直跳变 (0, -1205) 必须丢弃
+        var fDragPark = KvmPostWarpDeltaFilter()
+        fDragPark.arm(from: CGPoint(x: -2558.0, y: 676.0), to: CGPoint(x: -2558.0, y: -530.0), warpTimestampNs: tWarp)
+        try kvmExpectEqual(fDragPark.shouldDrop(dx: -1, dy: -1205, eventTimestampNs: tWarp + 1_200_000), true)
+        try kvmExpect(!fDragPark.isArmed)
+
+        // 4) 前台真解耦态（macOS 未注入 Warp 跳变）：真实小位移零误杀，4 帧后自动解除武装
+        var fClean = KvmPostWarpDeltaFilter()
+        fClean.arm(from: CGPoint(x: -2558.0, y: 676.0), to: CGPoint(x: -2558.0, y: -530.0), warpTimestampNs: tWarp)
+        for i in 1...4 {
+            try kvmExpectEqual(
+                fClean.shouldDrop(dx: -3, dy: 1, eventTimestampNs: tWarp + UInt64(i) * 1_000_000),
+                false,
+                "genuine post-warp move #\(i) must not be dropped"
+            )
+        }
+        try kvmExpect(!fClean.isArmed, "filter must auto-disarm after 4 clean post-warp moves")
+
+        // 5) 超过 120ms 窗口自动解除武装；原地停泊 (<4pt) 不武装
+        var fTimeout = KvmPostWarpDeltaFilter()
+        fTimeout.arm(from: CGPoint(x: -2558.0, y: 676.0), to: CGPoint(x: -1280.0, y: 190.0), warpTimestampNs: tWarp)
+        try kvmExpectEqual(fTimeout.shouldDrop(dx: 1276, dy: -486, eventTimestampNs: tWarp + 150_000_000), false)
+        try kvmExpect(!fTimeout.isArmed)
+
+        var fInPlace = KvmPostWarpDeltaFilter()
+        fInPlace.arm(from: CGPoint(x: -2558.0, y: 676.0), to: CGPoint(x: -2559.0, y: 676.0), warpTimestampNs: tWarp)
+        try kvmExpect(!fInPlace.isArmed, "in-place parking (<4pt) must not arm filter")
     }
 
     if failed > 0 {

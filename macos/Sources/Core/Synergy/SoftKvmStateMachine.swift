@@ -1455,6 +1455,101 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
     ) -> CGPoint? {
         hasActiveDeferredDrag ? lastParkingPoint : nil
     }
+
+    /// 后台态常规跨屏漂移重申预算：
+    /// - 延迟文件拖拽挂起态（`hasActiveDeferredDrag == true`）：允许持续按需停泊，防止本地拖拽触发弹簧文件夹；
+    /// - 常规跨屏态（`hasActiveDeferredDrag == false`）：单次会话最多重申 1 次（应对前台临时弹窗打断）；
+    ///   若 WindowServer 在后台持续忽略 `CGAssociateMouseAndMouseCursorPosition(0)`，禁止 5Hz 反复调用触发 150~700ms `hidStall`。
+    public static func shouldExecuteDriftReassert(
+        hasActiveDeferredDrag: Bool,
+        nonDragReassertCount: Int
+    ) -> Bool {
+        hasActiveDeferredDrag || nonDragReassertCount < 1
+    }
+}
+
+/// 吸收 macOS `CGWarpMouseCursorPosition` 注入到紧随其后的首帧硬件 `CGEvent` 的虚假位移跳变 `(warpTarget - preWarpPos)`：
+/// - 实测 macOS 26/27 WindowServer 在后台未真正解耦时调用 `CGWarpMouseCursorPosition(park)`，
+///   紧接着的首帧硬件鼠标事件（`dt = +0.1..+2.4ms`）会携带 `delta ≈ (park - preWarp) + realDelta`；
+/// - 同时拦截 `eventTimestampNs < warpTimestampNs` 的 Warp 前旧管线残帧；
+/// - 若系统已真解耦未注入跳变（小位移真移动），绝不误杀，最多观察 4 个非零帧或 120ms 后自动解除。
+public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
+    public struct PendingWarp: Equatable, Sendable {
+        public let expectedDeltaX: Double
+        public let expectedDeltaY: Double
+        public let warpTimestampNs: UInt64
+        public var observedNonZeroPostFrames: Int
+    }
+
+    public static let defaultMaxWindowNs: UInt64 = 120_000_000
+    public static let defaultMaxObservedFrames: Int = 4
+
+    public private(set) var pendingWarp: PendingWarp?
+
+    public init() {}
+
+    public var isArmed: Bool { pendingWarp != nil }
+
+    public mutating func reset() {
+        pendingWarp = nil
+    }
+
+    public mutating func arm(from preWarpPoint: CGPoint, to targetPoint: CGPoint, warpTimestampNs: UInt64) {
+        let wx = Double(targetPoint.x - preWarpPoint.x)
+        let wy = Double(targetPoint.y - preWarpPoint.y)
+        guard wx.isFinite, wy.isFinite else {
+            pendingWarp = nil
+            return
+        }
+        guard hypot(wx, wy) >= 4.0 else {
+            pendingWarp = nil
+            return
+        }
+        pendingWarp = PendingWarp(
+            expectedDeltaX: wx,
+            expectedDeltaY: wy,
+            warpTimestampNs: warpTimestampNs,
+            observedNonZeroPostFrames: 0
+        )
+    }
+
+    /// 过滤一帧硬件鼠标位移：返回 `true` 表示该帧为 Warp 前残帧或 Warp 污染跳变帧，应静默丢弃不向对端转发。
+    public mutating func shouldDrop(dx: Int32, dy: Int32, eventTimestampNs: UInt64) -> Bool {
+        guard var pending = pendingWarp else {
+            return false
+        }
+        if eventTimestampNs > 0 && pending.warpTimestampNs > 0 && eventTimestampNs < pending.warpTimestampNs {
+            return true
+        }
+        if eventTimestampNs > 0 && pending.warpTimestampNs > 0,
+           (eventTimestampNs - pending.warpTimestampNs) > Self.defaultMaxWindowNs {
+            pendingWarp = nil
+            return false
+        }
+        if dx == 0 && dy == 0 {
+            return false
+        }
+
+        let fx = Double(dx)
+        let fy = Double(dy)
+        let warpMag = hypot(pending.expectedDeltaX, pending.expectedDeltaY)
+        let rawMag = hypot(fx, fy)
+        let resMag = hypot(fx - pending.expectedDeltaX, fy - pending.expectedDeltaY)
+        let tol = (warpMag < 20.0) ? min(4.0, warpMag * 0.4) : max(64.0, warpMag * 0.25)
+
+        if rawMag >= max(3.0, warpMag * 0.5) && resMag <= tol && resMag < rawMag * 0.5 {
+            pendingWarp = nil
+            return true
+        }
+
+        pending.observedNonZeroPostFrames += 1
+        if pending.observedNonZeroPostFrames >= Self.defaultMaxObservedFrames {
+            pendingWarp = nil
+        } else {
+            pendingWarp = pending
+        }
+        return false
+    }
 }
 
 /// 实屏校准会话的角色仲裁与退出会话保持纯逻辑策略（供 `ScreenCalibrationController`、`SoftKvmController` 与回归单测共用）
