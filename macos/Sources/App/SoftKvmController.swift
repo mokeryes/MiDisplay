@@ -161,6 +161,8 @@ final class SoftKvmController: ObservableObject {
     private var localTopologyCancellable: AnyCancellable?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
+    private var screenParametersObserver: NSObjectProtocol?
+    private var cursorReassertWorkItem: DispatchWorkItem?
     private var lastObservedState: SoftKvmState = .locked
     private var overlayApplyGeneration: UInt64 = 0
     private var cachedActiveDisplayRects: [CGRect] = []
@@ -239,7 +241,11 @@ final class SoftKvmController: ObservableObject {
     }
 
     deinit {
+        cursorReassertWorkItem?.cancel()
         if let obs = defaultsObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         // 绝对防御：析构时确保本机鼠标绝不处于解耦或隐藏状态
@@ -321,6 +327,10 @@ final class SoftKvmController: ObservableObject {
         peerLinkCancellable = nil
         localTopologyCancellable?.cancel()
         localTopologyCancellable = nil
+        if let obs = screenParametersObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenParametersObserver = nil
+        }
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -395,7 +405,7 @@ final class SoftKvmController: ObservableObject {
         }
         localTopologyCancellable = peerLink.$localTopology.sink { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshCachedDisplayRects()
+                self?.handleLocalDisplayTopologyChanged(trigger: "local_topology")
             }
         }
     }
@@ -435,6 +445,81 @@ final class SoftKvmController: ObservableObject {
             }
         }
         distributedObservers.append(lockObs)
+
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleLocalDisplayTopologyChanged(trigger: "screen_parameters")
+            }
+        }
+    }
+
+    private func handleLocalDisplayTopologyChanged(trigger: String) {
+        refreshCachedDisplayRects()
+        if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+
+        if case .crossedToPeer(let sessionId) = stateMachine.state {
+            capturedAnchorCenter = clampToActiveLocalDisplays(capturedAnchorCenter)
+            lastLocalCursorPoint = capturedAnchorCenter
+            let hiddenParkingPoint = centerOfDisplayContaining(capturedAnchorCenter)
+
+            reassertCrossedCursorCapture(warpTo: hiddenParkingPoint)
+            AppLogger.shared.info(
+                "Soft KVM 显示拓扑变更(\(trigger))，已重申跨屏光标捕获 (session=#\(sessionId), parking=(\(Int(hiddenParkingPoint.x.rounded())),\(Int(hiddenParkingPoint.y.rounded()))))",
+                category: .peer
+            )
+
+            cursorReassertWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.cursorReassertWorkItem = nil
+                    guard case .crossedToPeer(let currentSessionId) = self.stateMachine.state,
+                          currentSessionId == sessionId,
+                          self.isMouseDissociated else {
+                        return
+                    }
+                    self.refreshCachedDisplayRects()
+                    self.capturedAnchorCenter = self.clampToActiveLocalDisplays(self.capturedAnchorCenter)
+                    self.lastLocalCursorPoint = self.capturedAnchorCenter
+                    if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+                        CGEvent.tapEnable(tap: tap, enable: true)
+                    }
+                    self.reassertCrossedCursorCapture(warpTo: nil)
+                }
+            }
+            cursorReassertWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: workItem)
+            return
+        }
+
+        guard overlay.currentMode != .hidden else { return }
+        switch overlay.currentMode {
+        case .hidden:
+            break
+        case .armedLocal(_, let peerHostName):
+            let seams = SoftKvmStateMachine.resolveActiveSeams(context: buildContext())
+            overlayApplyGeneration &+= 1
+            overlay.apply(
+                mode: .armedLocal(seams: seams, peerHostName: peerHostName),
+                cursorCGPoint: currentCursorCGPoint()
+            )
+        case .armedRemoteReturn(let existingSeams, let peerHostName):
+            let seams = SoftKvmStateMachine.resolveActiveSeams(context: buildContext())
+            overlayApplyGeneration &+= 1
+            overlay.apply(
+                mode: .armedRemoteReturn(seams: seams.isEmpty ? existingSeams : seams, peerHostName: peerHostName),
+                cursorCGPoint: currentCursorCGPoint()
+            )
+        case .blockedNoPeerDisplay:
+            overlayApplyGeneration &+= 1
+            overlay.apply(mode: overlay.currentMode, cursorCGPoint: currentCursorCGPoint())
+        }
     }
 
     private func startPermissionRefreshTimer() {
@@ -1440,6 +1525,9 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func captureLocalCursor(anchorCenter: CGPoint) {
+        cursorReassertWorkItem?.cancel()
+        cursorReassertWorkItem = nil
+
         let safeAnchor = clampToActiveLocalDisplays(anchorCenter)
         capturedAnchorCenter = safeAnchor
         lastLocalCursorPoint = safeAnchor
@@ -1456,7 +1544,7 @@ final class SoftKvmController: ObservableObject {
 
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
-        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
+        MacBackgroundCursorBridge.enableBackgroundCursorControl()
         CGWarpMouseCursorPosition(hiddenParkingPoint)
         CGAssociateMouseAndMouseCursorPosition(0)
         isMouseDissociated = true
@@ -1467,8 +1555,31 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func reassertCrossedCursorCapture(warpTo: CGPoint?) {
+        combinedSessionEventSource?.localEventsSuppressionInterval = 0
+        hidSystemEventSource?.localEventsSuppressionInterval = 0
+        MacBackgroundCursorBridge.enableBackgroundCursorControl()
+        if let warpTo {
+            CGWarpMouseCursorPosition(warpTo)
+        }
+        CGAssociateMouseAndMouseCursorPosition(0)
+        isMouseDissociated = true
+        if cursorHideBalanceCount >= 16 {
+            while cursorHideBalanceCount > 1 {
+                CGDisplayShowCursor(CGMainDisplayID())
+                cursorHideBalanceCount -= 1
+            }
+        }
+        if CGDisplayHideCursor(CGMainDisplayID()) == .success {
+            cursorHideBalanceCount = min(cursorHideBalanceCount + 1, 16)
+        }
+    }
+
     /// CRITICAL CURSOR SAFETY：无论任何原因离开跨屏态，无条件恢复鼠标与光标位置绑定并解除隐藏。
     private func restoreLocalCursorSafely(warpTo: CGPoint?) {
+        cursorReassertWorkItem?.cancel()
+        cursorReassertWorkItem = nil
+
         mouseCoalescer.reset()
         wheelCoalescer.reset()
         wheelAccumulator.reset()
