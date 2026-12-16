@@ -72,6 +72,10 @@ final class SoftKvmController: ObservableObject {
     var smartMonitorPortLeasesProvider: () -> [[PortHostLease]] = { [] }
     /// 由 `ScreenCalibrationController` 注入：实屏红/蓝校准态的蓝带拖拽仲裁与 Done Pill 放行钩子
     weak var calibrationController: ScreenCalibrationController?
+    /// 由 `AppState` 注入：方案 #2/#4 跨设备拖拽一次性令牌授权、吊销与受控态结束清理
+    var dragTokenAuthorizer: ((LocalDragCandidateIndex) -> String)?
+    var dragTokenRevoker: ((String) -> Void)?
+    var onControlledSessionEnded: (() -> Void)?
 
     private var isCalibrationSessionActive: Bool = false
     private var calibrationRoleOverride: SoftKvmRole?
@@ -81,9 +85,19 @@ final class SoftKvmController: ObservableObject {
     private var effectiveRole: SoftKvmRole { calibrationRoleOverride ?? role }
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
     var currentInjectedCursorPos: CGPoint { injectedCursorPos }
+    var currentDropTargetCGPoint: CGPoint {
+        if stateMachine.state.isControlledByPeer {
+            return injectedCursorPos
+        }
+        return lastLocalCursorPoint != .zero ? lastLocalCursorPoint : currentCursorCGPoint()
+    }
 
     private unowned let peerLink: PeerLinkController
     private let overlay = CursorPortalOverlayController()
+    private let dragMonitor = MacDragSessionMonitor()
+    private var deferredDragSM = DeferredSourceDragStateMachine()
+    private var sourceDragCancelGeneration: UInt64 = 0
+    private var preserveLocalDragOnNextRestore: Bool = false
     private var stateMachine = SoftKvmStateMachine()
     private var mouseCoalescer = KvmMouseDeltaCoalescer(windowMs: SoftKvmWireConstants.mouseCoalesceWindowMs)
     private var wheelCoalescer = KvmWheelDeltaCoalescer(windowMs: SoftKvmWireConstants.wheelCoalesceWindowMs)
@@ -310,9 +324,45 @@ final class SoftKvmController: ObservableObject {
         wirePeerControlHandlers()
         wirePeerLinkObservers()
         wireSystemLifecycleObservers()
+        wireDragMonitorCallbacks()
         refreshCachedDisplayRects()
         reconcileEventTap()
         startPermissionRefreshTimer()
+    }
+
+    private func wireDragMonitorCallbacks() {
+        dragMonitor.onOverlayCandidateChanged = { [weak self] candidate in
+            guard let self, !self.isCalibrationSessionActive else { return }
+            let overlayState: CursorPortalOverlayController.DragOverlayState
+            if let candidate {
+                if candidate.isUnsupportedPromise {
+                    overlayState = .unsupportedPromise
+                } else if candidate.isTransferableFileDrag {
+                    overlayState = .fileDrag(iconKind: candidate.iconKind, itemCount: candidate.itemCount)
+                } else {
+                    overlayState = .none
+                }
+            } else {
+                overlayState = .none
+            }
+            let pt = self.lastLocalCursorPoint != .zero ? self.lastLocalCursorPoint : self.currentCursorCGPoint()
+            self.overlay.setLocalDragOverlay(overlayState, cursorCGPoint: pt)
+        }
+    }
+
+    /// 供 `ClipboardSyncController` 收到 `0x2B DragSessionSync` 时驱动目标端拖拽浮标显隐。
+    func setInboundRemoteDragOverlay(_ state: CursorPortalOverlayController.DragOverlayState) {
+        guard !isCalibrationSessionActive else {
+            overlay.clearRemoteDragOverlay()
+            return
+        }
+        let pt = currentDropTargetCGPoint
+        switch state {
+        case .fileDrag(let iconKind, let itemCount):
+            overlay.showRemoteDragOverlay(iconKind: iconKind, itemCount: itemCount, cursorCGPoint: pt)
+        case .none, .unsupportedPromise:
+            overlay.clearRemoteDragOverlay(cursorCGPoint: pt)
+        }
     }
 
     deinit {
@@ -665,7 +715,14 @@ final class SoftKvmController: ObservableObject {
         if case .crossedToPeer(let sessionId) = stateMachine.state {
             capturedAnchorCenter = clampToActiveLocalDisplays(capturedAnchorCenter)
             lastLocalCursorPoint = capturedAnchorCenter
-            let hiddenParkingPoint = centerOfDisplayContaining(capturedAnchorCenter)
+            let hiddenParkingPoint: CGPoint
+            if deferredDragSM.hasActiveSession {
+                hiddenParkingPoint = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(
+                    for: displayRectContaining(capturedAnchorCenter)
+                )
+            } else {
+                hiddenParkingPoint = centerOfDisplayContaining(capturedAnchorCenter)
+            }
 
             reassertCrossedCursorCapture(warpTo: hiddenParkingPoint)
             AppLogger.shared.info(
@@ -879,6 +936,7 @@ final class SoftKvmController: ObservableObject {
         mouseLeftPassedToLocalOs = false
         localDragStartPoint = nil
         localDragThresholdMet = false
+        dragMonitor.cancelActiveGesture()
         stateMachine.resetLocalDragSeamHysteresis()
         if wasRunning {
             AppLogger.shared.info("Soft KVM CGEventTap 已停止（原模式: \(prevMode)）", category: .peer)
@@ -1042,11 +1100,16 @@ final class SoftKvmController: ObservableObject {
                     return nil
                 }
             }
+            sourceDragCancelGeneration &+= 1
+            deferredDragSM.handlePhysicalLeftMouseDown()
             mouseLeftPassedToLocalOs = true
             localDragStartPoint = loc
             localDragThresholdMet = false
             activeDragGestureId &+= 1
             stateMachine.resetLocalDragSeamHysteresis()
+            if !isCalibrationSessionActive {
+                dragMonitor.onLocalMouseDown(gestureId: activeDragGestureId)
+            }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
@@ -1061,10 +1124,17 @@ final class SoftKvmController: ObservableObject {
                     return nil
                 }
             }
+            let endedGestureId = activeDragGestureId
             mouseLeftPassedToLocalOs = false
             localDragStartPoint = nil
             localDragThresholdMet = false
             stateMachine.resetLocalDragSeamHysteresis()
+            if deferredDragSM.handlePhysicalLeftMouseUpWhileLocal() {
+                dragMonitor.cancelActiveGesture()
+                return nil
+            }
+            // 未跨屏零干预：仅静默清空独立内存索引与浮标，不发任何 0x24/0x2B/0x2C，100% 保持 OS 原生拖拽结果
+            dragMonitor.onLocalMouseUpWithoutCross(gestureId: endedGestureId)
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -1119,13 +1189,21 @@ final class SoftKvmController: ObservableObject {
                         let dist = hypot(Double(loc.x - start.x), Double(loc.y - start.y))
                         if dist >= 4.0 {
                             localDragThresholdMet = true
+                            if !isCalibrationSessionActive {
+                                dragMonitor.onLocalDragThresholdMet(
+                                    gestureId: activeDragGestureId,
+                                    isTriggerArmed: stateMachine.state == .armedLocal
+                                )
+                            }
                         }
                     }
                 } else if type == .mouseMoved && mouseLeftPassedToLocalOs {
+                    let endedGestureId = activeDragGestureId
                     mouseLeftPassedToLocalOs = false
                     localDragStartPoint = nil
                     localDragThresholdMet = false
                     stateMachine.resetLocalDragSeamHysteresis()
+                    dragMonitor.onLocalMouseUpWithoutCross(gestureId: endedGestureId)
                 }
             }
 
@@ -1248,13 +1326,48 @@ final class SoftKvmController: ObservableObject {
                 if triggerConfig.consumesMouseButton(button) {
                     return nil
                 }
-                // 本机拖拽跨出后在跨屏态收到对应的本地 leftMouseUp：释放本机左键防粘滞，不向对端发送无配对的 up
-                if button == .left && !isDown && mouseLeftPassedToLocalOs {
-                    mouseLeftPassedToLocalOs = false
-                    localDragStartPoint = nil
-                    localDragThresholdMet = false
-                    stateMachine.resetLocalDragSeamHysteresis()
-                    return Unmanaged.passUnretained(event)
+                if button == .left && !isDown {
+                    if deferredDragSM.hasActiveSession || deferredDragSM.consumeNextPhysicalLeftUp {
+                        // 路径 C 投放前先冲刷在途微位移，确保目标端光标精准停在最终落点坐标
+                        if deferredDragSM.hasActiveSession,
+                           let pendingMove = mouseCoalescer.flush(atMs: nowMsDouble) {
+                            disarmCoalesceTimer()
+                            transmitInputEvents(
+                                [.mouseMove(dx: pendingMove.dx, dy: pendingMove.dy)],
+                                nowMs: nowMs,
+                                nowMsDouble: nowMsDouble,
+                                mouseFlushSource: .immediate
+                            )
+                        }
+                        let (consumedByDrag, dragEffects) = deferredDragSM.handlePhysicalLeftMouseUpWhileCrossed(
+                            isTriggerStillHeld: stateMachine.effectiveTriggerHeld
+                        )
+                        if consumedByDrag {
+                            mouseLeftPassedToLocalOs = false
+                            localDragStartPoint = nil
+                            localDragThresholdMet = false
+                            stateMachine.resetLocalDragSeamHysteresis()
+                            dragMonitor.cancelActiveGesture()
+                            if !dragEffects.isEmpty {
+                                executeOutboundDragEffects(dragEffects, fromEventTap: true)
+                            }
+                            return nil
+                        }
+                    }
+                    // 非文件拖拽跨出后在跨屏态收到对应的本地 leftMouseUp：释放本机左键防粘滞，不向对端发送无配对的 up
+                    if mouseLeftPassedToLocalOs {
+                        let endedGestureId = activeDragGestureId
+                        mouseLeftPassedToLocalOs = false
+                        localDragStartPoint = nil
+                        localDragThresholdMet = false
+                        stateMachine.resetLocalDragSeamHysteresis()
+                        dragMonitor.onLocalMouseUpWithoutCross(gestureId: endedGestureId)
+                        return Unmanaged.passUnretained(event)
+                    }
+                }
+                // 跨设备文件拖拽会话期间绝不向对端转发左键按下状态，防止目标端出现误框选/误拖副作用
+                if button == .left && isDown && deferredDragSM.hasActiveSession {
+                    return nil
                 }
                 flushPendingMouseDeltaAndTransmit(additional: [.mouseButton(button, isDown: isDown)], nowMs: nowMs, nowMsDouble: nowMsDouble)
             }
@@ -1329,6 +1442,7 @@ final class SoftKvmController: ObservableObject {
             if isDown && keyCode == CGKeyCode(kVK_Escape) {
                 let reclaimEffects = stateMachine.handleLocalEscapePress(isRepeat: isRepeat, nowMs: nowMs)
                 if !reclaimEffects.isEmpty {
+                    abortActiveOutboundDragIfNeeded(fromEventTap: true, synchronous: false)
                     applyEffects(reclaimEffects, fromEventTap: true)
                     if isCalibrationSessionActive {
                         DispatchQueue.main.async { [weak self] in
@@ -1474,12 +1588,26 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleIncomingCrossLeave(_ payload: KvmCrossLeavePayload) {
+        if deferredDragSM.hasActiveSession {
+            // 路径 A：拖错拉回源设备（不松左键、保持按住快捷键经 0x31 CrossLeave 划回源端）
+            let dragEffects = deferredDragSM.handleCrossLeaveReturnedToSource(sessionId: payload.sessionId)
+            if !dragEffects.isEmpty {
+                executeOutboundDragEffects(dragEffects, fromEventTap: false)
+            }
+        }
         let effects = stateMachine.handleIncomingCrossLeave(
             payload,
             context: buildContext(),
             nowMs: currentUptimeMs()
         )
         applyEffects(effects)
+        if stateMachine.state == .armedLocal && mouseLeftPassedToLocalOs && localDragThresholdMet && !isCalibrationSessionActive {
+            dragMonitor.onTriggerArmedChanged(
+                gestureId: activeDragGestureId,
+                isLocalDragThresholdMet: true,
+                isTriggerArmed: true
+            )
+        }
     }
 
     private func handleIncomingInputBatch(_ batch: KvmInputBatch) {
@@ -1511,6 +1639,9 @@ final class SoftKvmController: ObservableObject {
         if payload.action == KvmControlSyncPayload.actionRoleSync {
             handleIncomingRoleSync(payload)
             return
+        }
+        if payload.action == KvmControlSyncPayload.actionEmergencyReclaim {
+            abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: false)
         }
         let effects = stateMachine.handleIncomingControlSync(
             payload,
@@ -1647,8 +1778,8 @@ final class SoftKvmController: ObservableObject {
 
             if isCalibrationSessionActive {
                 calibrationController?.handleCursorMoved(cgPoint: nextPos, isRemoteInjected: true)
-            } else if stateMachine.isCrossingArmedOnRemote {
-                // 同步更新受控端返回门户光环与上一帧位置，支持单帧跨夹心内接缝返回
+            } else if stateMachine.isCrossingArmedOnRemote || overlay.hasActiveRemoteDragOverlay {
+                // 同步更新受控端返回门户光环或跨设备文件拖拽浮标位置
                 overlay.updateCursorPosition(cgPoint: nextPos)
             }
             let returnEffects = stateMachine.handleControlledCursorAt(
@@ -1864,7 +1995,29 @@ final class SoftKvmController: ObservableObject {
                 if isCalibrationSessionActive, calibrationController?.isSeamDragging == true {
                     _ = calibrationController?.handleLeftMouseUp(isRemoteInjected: true)
                 }
+                if fromEventTap {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.overlay.clearRemoteDragOverlay()
+                        self?.onControlledSessionEnded?()
+                    }
+                } else {
+                    overlay.clearRemoteDragOverlay()
+                    onControlledSessionEnded?()
+                }
             }
+        }
+
+        // 跨过边界进入目标设备瞬间：O(1) 晋升已探测的本地拖拽文件索引，并决定源端隐藏光标是否停泊在菜单栏安全点（防弹簧文件夹）
+        var promotedDragCandidate: LocalDragCandidateIndex?
+        if enteredCrossed,
+           case .crossedToPeer(let newSessionId) = newState,
+           !isCalibrationSessionActive,
+           mouseLeftPassedToLocalOs,
+           localDragThresholdMet {
+            promotedDragCandidate = dragMonitor.promoteOnSeamCrossed(
+                gestureId: activeDragGestureId,
+                sessionId: newSessionId
+            )
         }
 
         // 修复竞态顺序：
@@ -1907,10 +2060,15 @@ final class SoftKvmController: ObservableObject {
                 }
 
             case .captureLocalInput(let anchorCenter):
-                captureLocalCursor(anchorCenter: anchorCenter)
+                captureLocalCursor(
+                    anchorCenter: anchorCenter,
+                    useMenuBarSafeParking: promotedDragCandidate != nil
+                )
 
             case .releaseLocalInput(let warpTo):
-                restoreLocalCursorSafely(warpTo: warpTo)
+                let preserveDrag = preserveLocalDragOnNextRestore
+                preserveLocalDragOnNextRestore = false
+                restoreLocalCursorSafely(warpTo: warpTo, preservingActiveLocalDrag: preserveDrag)
 
             case .warpLocalCursor(let target):
                 let clamped = clampToActiveLocalDisplays(target)
@@ -1945,6 +2103,25 @@ final class SoftKvmController: ObservableObject {
         }
 
         syncOutboundKeepaliveBox()
+
+        // 严格在 0x30 KvmCrossEnter 之后入队 0x2B DragSessionSync(enter)，确保 TCP 严格有序到达目标端
+        if let candidate = promotedDragCandidate,
+           case .crossedToPeer(let newSessionId) = newState,
+           let token = dragTokenAuthorizer?(candidate),
+           !token.isEmpty {
+            let dragId = "drag-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())"
+            let dragEffects = deferredDragSM.beginOutboundDrag(
+                dragId: dragId,
+                kvmSessionId: newSessionId,
+                gestureId: candidate.gestureId,
+                originHostId: peerLink.localHostId,
+                token: token,
+                candidate: candidate
+            )
+            if !dragEffects.isEmpty {
+                executeOutboundDragEffects(dragEffects, fromEventTap: fromEventTap)
+            }
+        }
 
         var enterSnapshot: CrossedEntrySnapshot?
         if enteredCrossed, case .crossedToPeer(let newSessionId) = newState {
@@ -2018,7 +2195,7 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    private func captureLocalCursor(anchorCenter: CGPoint) {
+    private func captureLocalCursor(anchorCenter: CGPoint, useMenuBarSafeParking: Bool = false) {
         cursorReassertWorkItem?.cancel()
         cursorReassertWorkItem = nil
 
@@ -2033,9 +2210,16 @@ final class SoftKvmController: ObservableObject {
         suppressedTriggerKeyCodes = currentlyHeldTriggerKeyCodes()
         forwardedRemoteKeyCodes.removeAll()
 
-        // 隐藏态停泊点远离双屏接缝（防止即便系统回退到 Session tap 时隐藏指针也贴着 x=0 频繁跨屏切换显示刷新率），
-        // 同时保留 `capturedAnchorCenter` 作为精确退出边缘坐标，供紧急收回时原位复原。
-        let hiddenParkingPoint = centerOfDisplayContaining(safeAnchor)
+        // 跨设备文件拖拽期间必须停泊在菜单栏顶边安全点 (displayMinX + 2, displayMinY)，避免悬浮在访达/桌面文件夹上触发弹簧文件夹；
+        // 普通跨屏沿用屏幕中心安全停泊点。
+        let hiddenParkingPoint: CGPoint
+        if useMenuBarSafeParking {
+            hiddenParkingPoint = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(
+                for: displayRectContaining(safeAnchor)
+            )
+        } else {
+            hiddenParkingPoint = centerOfDisplayContaining(safeAnchor)
+        }
         lastParkingPoint = hiddenParkingPoint
         cursorDriftGuard.markCaptured(atUptime: ProcessInfo.processInfo.systemUptime)
         lastCursorDriftLogUptime = 0
@@ -2077,7 +2261,7 @@ final class SoftKvmController: ObservableObject {
     }
 
     /// CRITICAL CURSOR SAFETY：无论任何原因离开跨屏态，无条件恢复鼠标与光标位置绑定并解除隐藏。
-    private func restoreLocalCursorSafely(warpTo: CGPoint?) {
+    private func restoreLocalCursorSafely(warpTo: CGPoint?, preservingActiveLocalDrag: Bool = false) {
         cursorReassertWorkItem?.cancel()
         cursorReassertWorkItem = nil
         cursorDriftGuard.reset()
@@ -2088,8 +2272,10 @@ final class SoftKvmController: ObservableObject {
         disarmCoalesceTimer()
         suppressedTriggerKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
-        localDragStartPoint = nil
-        localDragThresholdMet = false
+        if !preservingActiveLocalDrag {
+            localDragStartPoint = nil
+            localDragThresholdMet = false
+        }
         stateMachine.resetLocalDragSeamHysteresis()
 
         let wasDissociated = isMouseDissociated
@@ -2110,9 +2296,126 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func emergencyReleaseAndReset(reason: String) {
+        abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
         let effects = stateMachine.handleDisconnectOrSystemInterrupt(reason: reason, nowMs: currentUptimeMs())
         applyEffects(effects)
+        overlay.clearRemoteDragOverlay()
+        onControlledSessionEnded?()
         restoreLocalCursorSafely(warpTo: nil)
+    }
+
+    // MARK: - 方案 #2/#4 延迟取消源端安全序列与 0x2B/0x2C 执行器
+
+    private func abortActiveOutboundDragIfNeeded(fromEventTap: Bool, synchronous: Bool) {
+        guard deferredDragSM.hasActiveSession else { return }
+        let dragEffects = deferredDragSM.handleAbortOrDisconnect(wasLeftButtonPhysicallyHeld: mouseLeftPassedToLocalOs)
+        mouseLeftPassedToLocalOs = false
+        localDragStartPoint = nil
+        localDragThresholdMet = false
+        stateMachine.resetLocalDragSeamHysteresis()
+        dragMonitor.cancelActiveGesture()
+        if !dragEffects.isEmpty {
+            executeOutboundDragEffects(dragEffects, fromEventTap: fromEventTap, synchronousCancel: synchronous)
+        }
+    }
+
+    private func executeOutboundDragEffects(
+        _ effects: [DeferredSourceDragStateMachine.Effect],
+        fromEventTap: Bool,
+        synchronousCancel: Bool = false
+    ) {
+        for effect in effects {
+            switch effect {
+            case .sendDragSyncEnter(let payload):
+                enqueueOutboundControlJSON(msgType: .dragSessionSync, value: payload)
+
+            case .sendDragSyncCancel(let payload):
+                enqueueOutboundControlJSON(msgType: .dragSessionSync, value: payload)
+
+            case .sendDragDropCommit(let payload):
+                enqueueOutboundControlJSON(msgType: .dragDropCommit, value: payload)
+
+            case .revokeDragToken(let token):
+                dragTokenRevoker?(token)
+
+            case .preserveSourceDragForResume:
+                // 路径 A：保留本地左键与拖拽手势状态，解冻光标后下一帧无缝续接源端原生 NSDraggingSession
+                preserveLocalDragOnNextRestore = true
+
+            case .performAtomicSourceCancelSequence:
+                scheduleAtomicSourceDragCancelSequence(fromEventTap: fromEventTap, synchronous: synchronousCancel)
+            }
+        }
+    }
+
+    /// 原子安全取消源端挂起 `NSDraggingSession`（路径 B / 路径 C / 断连 / 3×Esc）：
+    /// 1. 保持停泊在菜单栏顶边安全点 `(displayMinX + 2, displayMinY)` 防触发弹簧文件夹；
+    /// 2. 使用 `.privateState` 事件源注入净空 `flags = []` 的 `kVK_Escape`（带自注入魔数 `0x4D494453`）；
+    /// 3. `+12ms` 后在同一安全停泊点补发净空 `flags = []` 的合成 `leftMouseUp` 干净结束拖拽会话（源端文件 100% 留原位）。
+    private func scheduleAtomicSourceDragCancelSequence(fromEventTap: Bool, synchronous: Bool) {
+        sourceDragCancelGeneration &+= 1
+        let gen = sourceDragCancelGeneration
+        let safePark = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(
+            for: displayRectContaining(capturedAnchorCenter)
+        )
+
+        if synchronous {
+            postSafeCancelEscape(at: safePark)
+            usleep(12_000)
+            postSafeCancelSyntheticLeftUp(at: safePark)
+            return
+        }
+
+        let runSequence: @MainActor () -> Void = { [weak self] in
+            guard let self, self.sourceDragCancelGeneration == gen else { return }
+            self.postSafeCancelEscape(at: safePark)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(12)) { [weak self] in
+                guard let self, self.sourceDragCancelGeneration == gen else { return }
+                self.postSafeCancelSyntheticLeftUp(at: safePark)
+            }
+        }
+
+        if fromEventTap {
+            // 严禁在 CGEventTap 同步回调栈内直接 CGEvent.post，推迟到下一个主 RunLoop tick 避免 WindowServer 重入
+            DispatchQueue.main.async {
+                runSequence()
+            }
+        } else {
+            runSequence()
+        }
+    }
+
+    private func postSafeCancelEscape(at safePark: CGPoint) {
+        lastParkingPoint = safePark
+        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
+        CGWarpMouseCursorPosition(safePark)
+
+        let source = injectedEventSource
+        if let escDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: true) {
+            escDown.flags = []
+            escDown.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+            escDown.post(tap: .cghidEventTap)
+        }
+        if let escUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: false) {
+            escUp.flags = []
+            escUp.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+            escUp.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postSafeCancelSyntheticLeftUp(at safePark: CGPoint) {
+        let source = injectedEventSource
+        if let upEvent = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: safePark,
+            mouseButton: .left
+        ) {
+            upEvent.flags = []
+            upEvent.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+            upEvent.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+            upEvent.post(tap: .cghidEventTap)
+        }
     }
 
     // MARK: - 活跃会话定时器（独立高优先级严格 GCD 保活泵 + 防 App Nap 低延迟令牌，Locked 态 0% CPU 占用）
@@ -2396,6 +2699,22 @@ final class SoftKvmController: ObservableObject {
             heldKeyCodes: localHeldKeyCodes,
             heldMouseButtons: localHeldMouseButtons
         )
+        // 路径 B：跨入对端后在松左键前先松开跨屏快捷键（反悔放弃）-> 立即发 0x2B(cancel)、吊销令牌并原子安全取消源端拖拽
+        if stateMachine.state.isCrossedToPeer,
+           deferredDragSM.hasActiveSession,
+           !held,
+           !stateMachine.isCalibrationFreeCrossActive {
+            let dragEffects = deferredDragSM.handleTriggerReleasedWhileCrossed()
+            mouseLeftPassedToLocalOs = false
+            localDragStartPoint = nil
+            localDragThresholdMet = false
+            stateMachine.resetLocalDragSeamHysteresis()
+            dragMonitor.cancelActiveGesture()
+            if !dragEffects.isEmpty {
+                executeOutboundDragEffects(dragEffects, fromEventTap: fromEventTap)
+            }
+        }
+
         let effects = stateMachine.setTriggerHeld(
             held,
             cursor: cursor,
@@ -2404,6 +2723,15 @@ final class SoftKvmController: ObservableObject {
         )
         if !effects.isEmpty {
             applyEffects(effects, fromEventTap: fromEventTap)
+        }
+
+        if !isCalibrationSessionActive && !stateMachine.state.isCrossedToPeer && !stateMachine.state.isControlledByPeer {
+            let isArmedLocal = (stateMachine.state == .armedLocal)
+            dragMonitor.onTriggerArmedChanged(
+                gestureId: mouseLeftPassedToLocalOs ? activeDragGestureId : nil,
+                isLocalDragThresholdMet: localDragThresholdMet,
+                isTriggerArmed: isArmedLocal
+            )
         }
     }
 
@@ -2676,6 +3004,17 @@ final class SoftKvmController: ObservableObject {
             }
         }
         return bestPoint
+    }
+
+    private func displayRectContaining(_ point: CGPoint) -> CGRect {
+        let rects = activeLocalDisplayRects()
+        if let matched = rects.first(where: { $0.contains(point) }) {
+            return matched
+        }
+        if let first = rects.first {
+            return first
+        }
+        return CGDisplayBounds(CGMainDisplayID())
     }
 
     private func centerOfDisplayContaining(_ point: CGPoint) -> CGPoint {

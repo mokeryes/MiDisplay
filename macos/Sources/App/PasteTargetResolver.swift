@@ -544,7 +544,7 @@ enum PasteTargetResolver {
     private static func validatedNonPackageDirectory(url: URL) -> URL? {
         let resolved = ((url as NSURL).filePathURL ?? url).standardizedFileURL
         var st = stat()
-        guard Darwin.stat(resolved.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+        guard stat(resolved.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
             return nil
         }
         if let values = try? resolved.resourceValues(forKeys: [.isPackageKey]),

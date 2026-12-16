@@ -772,6 +772,21 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        softKvm.dragTokenAuthorizer = { [weak self] candidate in
+            self?.clipboardSync.authorizeOutboundDragToken(candidate: candidate) ?? ""
+        }
+        softKvm.dragTokenRevoker = { [weak self] token in
+            self?.clipboardSync.revokeOutboundDragToken(token)
+        }
+        softKvm.onControlledSessionEnded = { [weak self] in
+            self?.clipboardSync.clearInboundDragSession()
+        }
+        clipboardSync.onInboundDragOverlayChanged = { [weak self] state in
+            self?.softKvm.setInboundRemoteDragOverlay(state)
+        }
+        clipboardSync.currentDropCursorProvider = { [weak self] in
+            self?.softKvm.currentDropTargetCGPoint ?? CGEvent(source: nil)?.location ?? .zero
+        }
         peerLink.onIncomingDdcRelayRequest = { [weak self] request in
             guard let self else {
                 return DdcRelayAck(requestId: request.requestId, ok: false, error: "app_state_unavailable")

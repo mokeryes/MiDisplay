@@ -292,7 +292,7 @@ final class MacDragSessionMonitor: LocalDragLifecycleSink {
             var modeType = lst.st_mode & S_IFMT
             if modeType == S_IFLNK {
                 var targetStat = stat()
-                guard Darwin.stat(url.path, &targetStat) == 0 else { continue }
+                guard stat(url.path, &targetStat) == 0 else { continue }
                 effectiveStat = targetStat
                 modeType = targetStat.st_mode & S_IFMT
             }
