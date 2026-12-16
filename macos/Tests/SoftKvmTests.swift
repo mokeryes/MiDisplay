@@ -1738,83 +1738,188 @@ func runSoftKvmTests() {
         try kvmExpect(totalLine.contains("push=3,tmr=2,imm=0,beat5-7=2"), "session summary must retain totals: \(totalLine)")
     }
 
-    // 25. P0-1: KvmCursorDriftGuard grace period, threshold, cooldown & reset semantics
-    test("KvmCursorDriftGuard 宽限期、2pt 阈值、200ms 冷却期与 reset/markCaptured 状态重置") {
+    // 25. KvmCursorDriftGuard relative frame-delta detection, fixed offset zero false positives, grace period, cooldown & reset semantics
+    test("KvmCursorDriftGuard 固定偏移零误报、微小抖动过滤、真实鬼影位移捕获与沉降重锚/冷却语义") {
         var guardState = KvmCursorDriftGuard()
         try kvmExpectNear(guardState.driftThresholdPoints, 2.0, tolerance: 0.0001)
         try kvmExpectNear(guardState.reassertCooldownSeconds, 0.20, tolerance: 0.0001)
         try kvmExpectNear(guardState.enterGraceSeconds, 0.08, tolerance: 0.0001)
 
-        let parking = CGPoint(x: 1280, y: 720)
+        // 场景 1（核心回归）：固定偏移零误报
+        // 进入跨屏后，event.location 始终停留在 (-500, 300)（远离任意停泊点），连续喂入 20 帧横跨 80ms 宽限期与数秒时间，全程必须 0 误报
         guardState.markCaptured(atUptime: 100.0)
+        let fixedAnchor = CGPoint(x: -500.0, y: 300.0)
+        for i in 0..<20 {
+            let t = 100.0 + Double(i) * 0.25 // 100.00s .. 104.75s
+            try kvmExpectEqual(
+                guardState.shouldReassert(eventLocation: fixedAnchor, nowUptime: t),
+                false,
+                "fixed stationary offset at frame \(i) (t=\(t)) must never false-trigger"
+            )
+        }
+        try kvmExpectEqual(guardState.anchorEventLocation, fixedAnchor)
 
-        // 进入宽限期 (< 0.08s) 内即使光标远离停泊点也绝不误触发
+        // 非有限数坐标安全忽略
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 500, y: 200), parkingPoint: parking, nowUptime: 100.0),
+            guardState.shouldReassert(eventLocation: CGPoint(x: Double.nan, y: 300.0), nowUptime: 105.0),
+            false,
+            "NaN coordinate must be ignored"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: -500.0, y: Double.infinity), nowUptime: 105.01),
+            false,
+            "infinite coordinate must be ignored"
+        )
+
+        // 场景 2：微小抖动（<= 2.0pt）零误报
+        guardState.markCaptured(atUptime: 200.0)
+        // 进入宽限期 (< 0.08s) 内即使坐标剧烈跳变也不锁定锚点、不误触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), nowUptime: 200.0),
             false,
             "should not trigger at t+0.00s"
         )
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 500, y: 200), parkingPoint: parking, nowUptime: 100.079),
+            guardState.shouldReassert(eventLocation: CGPoint(x: 900.0, y: 900.0), nowUptime: 200.079),
             false,
             "should not trigger at t+0.079s"
         )
+        try kvmExpectEqual(guardState.anchorEventLocation, nil, "anchor must stay nil during grace period")
 
-        // 超过宽限期 (>= 0.08s) 后，漂移 <= 2.0pt 不触发
+        // 宽限期过后首帧锁定锚点 (100, 100)
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1282.0, y: 720.0), parkingPoint: parking, nowUptime: 100.10),
+            guardState.shouldReassert(eventLocation: CGPoint(x: 100.0, y: 100.0), nowUptime: 200.08),
             false,
-            "exact 2.0pt drift must not trigger"
+            "first post-grace frame locks anchor without triggering"
         )
-        try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1281.5, y: 721.25), parkingPoint: parking, nowUptime: 100.11),
-            false,
-            "diagonal ~1.95pt drift (1.5, 1.25) must not trigger"
-        )
+        try kvmExpectEqual(guardState.anchorEventLocation, CGPoint(x: 100.0, y: 100.0))
 
-        // 漂移 > 2.0pt 立即触发
+        // 锚点附近 ±1.5pt 与边界 2.0pt 内抖动均不触发
+        let microJitters: [CGPoint] = [
+            CGPoint(x: 101.5, y: 100.0),
+            CGPoint(x: 98.5, y: 100.0),
+            CGPoint(x: 100.0, y: 101.5),
+            CGPoint(x: 100.0, y: 98.5),
+            CGPoint(x: 101.0, y: 101.0), // ~1.414pt
+            CGPoint(x: 101.5, y: 101.25), // ~1.95pt
+            CGPoint(x: 102.0, y: 100.0), // exact 2.0pt
+        ]
+        for (idx, pt) in microJitters.enumerated() {
+            try kvmExpectEqual(
+                guardState.shouldReassert(eventLocation: pt, nowUptime: 200.10 + Double(idx) * 0.01),
+                false,
+                "micro-jitter \(idx) at \(pt) within <= 2.0pt must not trigger"
+            )
+        }
+
+        // 场景 3：真实鬼影跟手移动（> 2.0pt）立即捕获
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1282.1, y: 720.0), parkingPoint: parking, nowUptime: 100.12),
+            guardState.shouldReassert(eventLocation: CGPoint(x: 103.0, y: 100.0), nowUptime: 200.20),
             true,
-            "2.1pt drift past grace period must trigger"
+            "3.0pt real ghost cursor movement must trigger immediately"
+        )
+        try kvmExpectEqual(guardState.anchorEventLocation, nil, "trigger must clear anchor for post-reassert re-anchoring")
+
+        // 场景 4：触发后 80ms 沉降重锚 + 200ms 冷却
+        // 4a. 触发后 80ms 沉降期内（200.20 ..< 200.28）不重复触发，也不锁定锚点
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 500.0, y: 500.0), nowUptime: 200.24),
+            false,
+            "must stay suppressed during post-trigger 80ms settling grace"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 600.0, y: 600.0), nowUptime: 200.279),
+            false,
+            "must stay suppressed at 79ms into settling grace"
+        )
+        try kvmExpectEqual(guardState.anchorEventLocation, nil)
+
+        // 4b. 沉降期过后（>= 200.28）第一帧重新锁定新锚点，即使新坐标 (400, 400) 远离旧锚点 (100, 100) 也不误报
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 400.0, y: 400.0), nowUptime: 200.285),
+            false,
+            "first frame after 80ms settling must re-anchor to new location without false trigger"
+        )
+        try kvmExpectEqual(guardState.anchorEventLocation, CGPoint(x: 400.0, y: 400.0))
+
+        // 4c. 在新锚点上移动 > 2.0pt，但仍在 200ms 冷却期内（200.35 - 200.20 = 0.15 < 0.20）不触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 410.0, y: 400.0), nowUptime: 200.35),
+            false,
+            "must respect 200ms cooldown even when moved > 2.0pt from new anchor"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 410.0, y: 400.0), nowUptime: 200.399),
+            false,
+            "must respect 200ms cooldown at 199ms"
         )
 
-        // 冷却期 (< 0.20s) 内不重复触发
+        // 4d. 满足 >= 200ms 冷却后（200.40 - 200.20 = 0.20），在新锚点上偏离 > 2.0pt 再次触发
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.25),
-            false,
-            "must stay suppressed during 0.20s cooldown"
-        )
-        try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.319),
-            false,
-            "must stay suppressed at 0.199s into cooldown"
-        )
-
-        // >= 0.20s 后允许再次触发
-        try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.321),
+            guardState.shouldReassert(eventLocation: CGPoint(x: 410.0, y: 400.0), nowUptime: 200.401),
             true,
-            "must trigger again once >= 0.20s cooldown elapsed"
+            "must trigger again once >= 200ms cooldown elapsed and > 2.0pt from new anchor"
         )
 
-        // reset() 清空全部状态，重新 markCaptured 后恢复新会话宽限期并清零冷却
+        // 场景 5：markReasserted、markCaptured、reset 完整行为覆盖
+        // 5a. 主动 markReasserted（如应用切换/空间切换/拓扑变更后 warp 光标）进入 80ms 沉降期，清空旧锚点但保留冷却，新位置保持静止零误报
+        guardState.markReasserted(atUptime: 200.45)
+        try kvmExpectEqual(guardState.anchorEventLocation, nil)
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 900.0, y: 100.0), nowUptime: 200.50),
+            false,
+            "during markReasserted 80ms grace must not trigger"
+        )
+        // 超过 80ms（200.45 + 0.08 = 200.53）后，光标停在全新位置 (1280, 720) 保持静止 -> 首帧重锚 + 后续全 false
+        for i in 0..<5 {
+            try kvmExpectEqual(
+                guardState.shouldReassert(eventLocation: CGPoint(x: 1280.0, y: 720.0), nowUptime: 200.54 + Double(i) * 0.05),
+                false,
+                "stationary cursor at new location after markReasserted must never trigger (step \(i))"
+            )
+        }
+        // 在新锚点上再次发生真实鬼影漂移（且已过 200ms 冷却）-> 立即捕获
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1285.0, y: 720.0), nowUptime: 200.80),
+            true,
+            "real drift after markReasserted re-anchor must still be detected"
+        )
+
+        // 5b. reset() 清空全部内部状态（grace/anchor/cooldown）
         guardState.reset()
+        try kvmExpectEqual(guardState.graceUntilUptime, nil)
+        try kvmExpectEqual(guardState.anchorEventLocation, nil)
+        try kvmExpectEqual(guardState.lastReassertUptime, nil)
+        // reset 后无宽限期：首帧立刻锁定锚点，紧接着下一帧移动 > 2.0pt 立即触发（不受旧冷却阻拦）
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.35),
-            true,
-            "after reset(), old cooldown must no longer block"
+            guardState.shouldReassert(eventLocation: CGPoint(x: 50.0, y: 50.0), nowUptime: 200.81),
+            false,
+            "first frame after reset locks anchor"
         )
-        guardState.markCaptured(atUptime: 200.0)
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), parkingPoint: parking, nowUptime: 200.04),
+            guardState.shouldReassert(eventLocation: CGPoint(x: 60.0, y: 50.0), nowUptime: 200.82),
+            true,
+            "after reset(), old cooldown must no longer block real drift"
+        )
+
+        // 5c. markCaptured() 重置冷却、清空锚点并启用全新 80ms 宽限期
+        guardState.markCaptured(atUptime: 300.0)
+        try kvmExpectEqual(guardState.lastReassertUptime, nil)
+        try kvmExpectEqual(guardState.anchorEventLocation, nil)
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), nowUptime: 300.04),
             false,
             "re-entering markCaptured must enforce fresh enterGraceSeconds"
         )
         try kvmExpectEqual(
-            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), parkingPoint: parking, nowUptime: 200.09),
+            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), nowUptime: 300.09),
+            false,
+            "first frame after fresh grace locks new anchor"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 15.0, y: 10.0), nowUptime: 300.10),
             true,
-            "after fresh grace period, drift must trigger immediately"
+            "real drift after fresh markCaptured anchor must trigger immediately"
         )
     }
 
