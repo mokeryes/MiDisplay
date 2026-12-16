@@ -279,19 +279,28 @@ struct TopologyMonitorCandidate: Equatable, Sendable {
     let linkedDisplayId: CGDirectDisplayID?
     /// 是否在线可达（`bleReady || adbOnline`）
     let isReachable: Bool
+    /// 本机在该显示器上锁定的物理端口（`PORT_HOST` 租约 / 自动软断开 pin）；当显示器正停留在异机输入时，
+    /// 用它推断本机侧应持有的端口，避免盲目回退 `29` / `23`
+    let lockedLocalPort: Int?
+    /// 显示器上报的已插视频线端口集合（`nil` 表示未知；仅 `PortHostSync.detectablePorts` 内端口可被检测）
+    let pluggedPorts: Set<Int>?
 
     init(
         id: UUID,
         name: String,
         currentSource: Int?,
         linkedDisplayId: CGDirectDisplayID?,
-        isReachable: Bool
+        isReachable: Bool,
+        lockedLocalPort: Int? = nil,
+        pluggedPorts: Set<Int>? = nil
     ) {
         self.id = id
         self.name = name
         self.currentSource = currentSource
         self.linkedDisplayId = linkedDisplayId
         self.isReachable = isReachable
+        self.lockedLocalPort = lockedLocalPort
+        self.pluggedPorts = pluggedPorts
     }
 }
 
@@ -397,8 +406,8 @@ enum TopologyRolePlanner {
                     ?? peers.first(where: { !isOnlineOnMac($0) })
                     ?? peers.first(where: { isDpSource($0.currentSource) })
                     ?? peers.first {
-                    let hdmiSource = (hdmi.currentSource == 24) ? 24 : 23
-                    let dpTargetSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+                    let hdmiSource = resolvedHdmiSource(for: hdmi)
+                    let dpTargetSource = resolvedDpSource(for: dp)
                     return .hdmiAndDp(
                         hdmiMonitorId: hdmi.id,
                         hdmiSource: hdmiSource,
@@ -418,9 +427,9 @@ enum TopologyRolePlanner {
                     ?? dpCandidates.first(where: { $0.id != onlineDp.id })!
                 return .dualDpStagger(
                     firstMonitorId: offlineDp.id,
-                    firstSource: normalizedPlanSource(offlineDp.currentSource, fallback: 29),
+                    firstSource: dualDpPlanSource(for: offlineDp),
                     secondMonitorId: onlineDp.id,
-                    secondSource: normalizedPlanSource(onlineDp.currentSource, fallback: 29)
+                    secondSource: dualDpPlanSource(for: onlineDp)
                 )
             }
 
@@ -429,7 +438,7 @@ enum TopologyRolePlanner {
                let hdmiSource = hdmi.currentSource {
                 let peers = reachable.filter { $0.id != hdmi.id }
                 if let dp = peers.first(where: { isOnlineOnMac($0) }) ?? peers.first {
-                    let dpSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+                    let dpSource = resolvedDpSource(for: dp)
                     return .dpAndHdmi(
                         dpMonitorId: dp.id,
                         dpSource: dpSource,
@@ -449,9 +458,9 @@ enum TopologyRolePlanner {
                 ?? reachable[0]
             return .dualDpStagger(
                 firstMonitorId: waking.id,
-                firstSource: normalizedPlanSource(waking.currentSource, fallback: 29),
+                firstSource: dualDpPlanSource(for: waking),
                 secondMonitorId: heldOnline.id,
-                secondSource: normalizedPlanSource(heldOnline.currentSource, fallback: 29)
+                secondSource: dualDpPlanSource(for: heldOnline)
             )
         }
 
@@ -460,7 +469,7 @@ enum TopologyRolePlanner {
            let hdmiSource = hdmi.currentSource {
             let nonHdmiPeers = reachable.filter { $0.id != hdmi.id && !isHdmiSource($0.currentSource) }
             if let dp = nonHdmiPeers.first(where: { !isOnlineOnMac($0) }) ?? nonHdmiPeers.first {
-                let dpTargetSource = isDpSource(dp.currentSource) ? dp.currentSource! : 29
+                let dpTargetSource = resolvedDpSource(for: dp)
                 return .hdmiAndDp(
                     hdmiMonitorId: hdmi.id,
                     hdmiSource: hdmiSource,
@@ -474,14 +483,36 @@ enum TopologyRolePlanner {
         let second = reachable.first(where: { $0.id != first.id && isOnlineOnMac($0) })
             ?? reachable.first(where: { $0.id != first.id })
             ?? reachable[1]
-        let firstSource = normalizedPlanSource(first.currentSource, fallback: 29)
-        let secondSource = normalizedPlanSource(second.currentSource, fallback: 29)
+        let firstSource = dualDpPlanSource(for: first)
+        let secondSource = dualDpPlanSource(for: second)
         return .dualDpStagger(
             firstMonitorId: first.id,
             firstSource: firstSource,
             secondMonitorId: second.id,
             secondSource: secondSource
         )
+    }
+
+    /// 解析 DP 族端口：当前源已在 DP 族则沿用；否则（如停留在异机 HDMI 输入）优先本机锁定端口，最后回退 `29`
+    private static func resolvedDpSource(for candidate: TopologyMonitorCandidate) -> Int {
+        if isDpSource(candidate.currentSource) { return candidate.currentSource! }
+        if isDpSource(candidate.lockedLocalPort) { return candidate.lockedLocalPort! }
+        return 29
+    }
+
+    /// 解析 HDMI 族端口：当前源已在 HDMI 族则沿用；否则优先本机锁定端口，最后回退 `23`
+    private static func resolvedHdmiSource(for candidate: TopologyMonitorCandidate) -> Int {
+        if isHdmiSource(candidate.currentSource) { return candidate.currentSource! }
+        if isHdmiSource(candidate.lockedLocalPort) { return candidate.lockedLocalPort! }
+        return 23
+    }
+
+    /// 双 DP 错峰计划源：当前源在 DP 族则沿用；否则若本机锁定端口属 DP 族则采用它；其余保持原有规范化行为
+    private static func dualDpPlanSource(for candidate: TopologyMonitorCandidate) -> Int {
+        if !isDpSource(candidate.currentSource), isDpSource(candidate.lockedLocalPort) {
+            return candidate.lockedLocalPort!
+        }
+        return normalizedPlanSource(candidate.currentSource, fallback: 29)
     }
 
     private static func normalizedPlanSource(_ source: Int?, fallback: Int) -> Int {
@@ -798,6 +829,10 @@ struct TopologyRebuildTiming: Equatable, Sendable {
     var dpRepulseAfterMs: Int
     /// 释放租约后等待双外接屏 `externalCount >= 2` 的收敛窗口（默认 8.0s）
     var finalConvergenceTimeoutMs: Int
+    /// 持锁屏当前正显示异机输入时，先切回本机输入源后等待其握手稳定的缓冲（默认 1.2s；仅当已知当前源 != 本机源时才触发）
+    var preSwitchHoldSettleMs: Int
+    /// 释放租约后观察异步 HPD 重训练是否真正开始的窗口（默认 1.5s；窗口内一旦见到 `externalCount < 2` 立即转入收敛等待）
+    var postReleaseSettleMs: Int
 
     init(
         hdmiLeaseMs: Int = 12_000,
@@ -806,7 +841,9 @@ struct TopologyRebuildTiming: Equatable, Sendable {
         dpStableRequiredTicks: Int = 4,
         dpWaitTimeoutMs: Int = 8_000,
         dpRepulseAfterMs: Int = 2_200,
-        finalConvergenceTimeoutMs: Int = 8_000
+        finalConvergenceTimeoutMs: Int = 8_000,
+        preSwitchHoldSettleMs: Int = 1_200,
+        postReleaseSettleMs: Int = 1_500
     ) {
         self.hdmiLeaseMs = hdmiLeaseMs
         self.afterHdmiDropLeadMs = afterHdmiDropLeadMs
@@ -815,6 +852,8 @@ struct TopologyRebuildTiming: Equatable, Sendable {
         self.dpWaitTimeoutMs = dpWaitTimeoutMs
         self.dpRepulseAfterMs = dpRepulseAfterMs
         self.finalConvergenceTimeoutMs = finalConvergenceTimeoutMs
+        self.preSwitchHoldSettleMs = preSwitchHoldSettleMs
+        self.postReleaseSettleMs = postReleaseSettleMs
     }
 
     static let `default` = TopologyRebuildTiming()
@@ -824,7 +863,7 @@ struct TopologyRebuildTiming: Equatable, Sendable {
 struct TopologyRebuildCoordinator: Sendable {
     private static let defaultPulseHoldMs = 800
     private static let finalStableRequiredTicks = 3
-    private static let convergenceFailedMessage =
+    static let convergenceFailedMessage =
         "已完成重握手，但 Mac 仍未同时识别到 2 台外接显示器（请检查视频线连接与显示器开机状态）"
 
     private enum SequenceMode {
@@ -876,9 +915,16 @@ struct TopologyRebuildCoordinator: Sendable {
         plan: TopologyRebuildPlan,
         driver: TopologyRebuildDriver,
         timing: TopologyRebuildTiming = .default,
+        currentSourceByMonitorId: [UUID: Int] = [:],
         onPhase: @escaping @Sendable (TopologyRebuildPhase) -> Void = { _ in }
     ) async -> TopologyRebuildPhase {
-        await Self.run(plan: plan, driver: driver, timing: timing, onPhase: onPhase)
+        await Self.run(
+            plan: plan,
+            driver: driver,
+            timing: timing,
+            currentSourceByMonitorId: currentSourceByMonitorId,
+            onPhase: onPhase
+        )
     }
 
     /// 执行一次性手动闭环拓扑重建，强保证租约 100% 释放
@@ -886,6 +932,7 @@ struct TopologyRebuildCoordinator: Sendable {
         plan: TopologyRebuildPlan,
         driver: TopologyRebuildDriver,
         timing: TopologyRebuildTiming = .default,
+        currentSourceByMonitorId: [UUID: Int] = [:],
         onPhase: @escaping @Sendable (TopologyRebuildPhase) -> Void = { _ in }
     ) async -> TopologyRebuildPhase {
         func emit(_ phase: TopologyRebuildPhase) -> TopologyRebuildPhase {
@@ -907,6 +954,7 @@ struct TopologyRebuildCoordinator: Sendable {
                 mode: .hdmiAndDp,
                 driver: driver,
                 timing: timing,
+                currentSourceByMonitorId: currentSourceByMonitorId,
                 onPhase: onPhase
             )
 
@@ -920,6 +968,7 @@ struct TopologyRebuildCoordinator: Sendable {
                 mode: .dpAndHdmi,
                 driver: driver,
                 timing: timing,
+                currentSourceByMonitorId: currentSourceByMonitorId,
                 onPhase: onPhase
             )
 
@@ -933,6 +982,7 @@ struct TopologyRebuildCoordinator: Sendable {
                 mode: .dualDpStagger,
                 driver: driver,
                 timing: timing,
+                currentSourceByMonitorId: currentSourceByMonitorId,
                 onPhase: onPhase
             )
         }
@@ -947,6 +997,7 @@ struct TopologyRebuildCoordinator: Sendable {
         mode: SequenceMode,
         driver: TopologyRebuildDriver,
         timing: TopologyRebuildTiming,
+        currentSourceByMonitorId: [UUID: Int],
         onPhase: @escaping @Sendable (TopologyRebuildPhase) -> Void
     ) async -> TopologyRebuildPhase {
         func finish(_ phase: TopologyRebuildPhase) -> TopologyRebuildPhase {
@@ -956,6 +1007,19 @@ struct TopologyRebuildCoordinator: Sendable {
 
         // Step 1: 持有租约释放带宽锁 / 并发竞争
         onPhase(mode.releasingPhase)
+
+        // Step 1a: 持锁屏当前正显示异机输入（如 Windows HDMI）时，非活动 DP/HDMI 口下发 EDID 翻转不会产生真实 HPD 掉线，
+        // 必须先把它切回本机输入源。仅当已知当前源明确不等于本机源时触发（未知/相等则保持原调用轨迹）。
+        if let current = currentSourceByMonitorId[heldMonitorId], current != heldSource {
+            _ = await driver.switchSource(heldMonitorId, heldSource)
+            if timing.preSwitchHoldSettleMs > 0 {
+                await driver.sleepMs(timing.preSwitchHoldSettleMs)
+            }
+            if Task.isCancelled {
+                return finish(.failed("已取消双屏拓扑重建"))
+            }
+        }
+
         let leaseAcquired = await driver.holdHpd(heldMonitorId, heldSource, timing.hdmiLeaseMs)
         guard leaseAcquired else {
             return finish(.failed(holdFailureMessage))
@@ -1051,6 +1115,32 @@ struct TopologyRebuildCoordinator: Sendable {
         var verifyWaitedMs = 0
         var convergedTicks = 0
 
+        // Step 6a: 租约释放后的 HPD 重训练是异步的——先观察 postReleaseSettleMs，
+        // 若期间出现 externalCount < 2（重训练真正开始）立即转入收敛等待，避免在掉线前误判成功；
+        // 若整个窗口始终 externalCount >= 2，则视为稳定，直接成功。
+        if timing.postReleaseSettleMs > 0 {
+            var settleWaitedMs = 0
+            var dipObserved = false
+            while true {
+                if Task.isCancelled {
+                    return finish(.failed("已取消双屏拓扑重建"))
+                }
+                if driver.captureTopology().externalCount < 2 {
+                    dipObserved = true
+                    break
+                }
+                if settleWaitedMs >= timing.postReleaseSettleMs {
+                    break
+                }
+                let stepMs = min(pollInterval, timing.postReleaseSettleMs - settleWaitedMs)
+                await driver.sleepMs(stepMs)
+                settleWaitedMs += stepMs
+            }
+            if !dipObserved {
+                return finish(.succeeded)
+            }
+        }
+
         while true {
             if Task.isCancelled {
                 return finish(.failed("已取消双屏拓扑重建"))
@@ -1075,5 +1165,91 @@ struct TopologyRebuildCoordinator: Sendable {
         }
 
         return finish(.failed(convergenceFailedMessage))
+    }
+}
+
+
+// MARK: - (E) 还原软断开屏幕的 WindowServer 上线等待（纯逻辑，可单测）
+
+extension TopologyRebuildCoordinator {
+    /// 等待刚被重新启用的软断开屏幕全部被 WindowServer 重新挂载上线。
+    /// - 首次轮询即全部在线时立即返回（零额外开销）；
+    /// - 否则按 `pollIntervalMs` 步进轮询，直到全部在线（返回 `true`）、`timeoutMs` 耗尽或 Task 取消（返回 `false`）。
+    static func waitForRestoredDisplaysOnline(
+        displayIds: [CGDirectDisplayID],
+        timeoutMs: Int = 2_500,
+        pollIntervalMs: Int = 50,
+        isDisplayOnline: (CGDirectDisplayID) -> Bool,
+        sleepMs: (Int) async -> Void = { ms in
+            guard ms > 0 else { return }
+            try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+        }
+    ) async -> Bool {
+        guard !displayIds.isEmpty else { return true }
+        let step = max(1, pollIntervalMs)
+        var waitedMs = 0
+        while true {
+            if displayIds.allSatisfy(isDisplayOnline) {
+                return true
+            }
+            if Task.isCancelled || waitedMs >= timeoutMs {
+                return false
+            }
+            let stepMs = min(step, timeoutMs - waitedMs)
+            await sleepMs(stepMs)
+            waitedMs += stepMs
+        }
+    }
+}
+
+// MARK: - (F) 拓扑重建失败原因诊断（纯函数，可单测）
+
+enum TopologyRebuildDiagnostics {
+    /// 取计划中「待唤醒屏」及其目标端口
+    static func wakingTarget(of plan: TopologyRebuildPlan) -> (monitorId: UUID, source: Int)? {
+        switch plan {
+        case .insufficientMonitors:
+            return nil
+        case .hdmiAndDp(_, _, let dpMonitorId, let dpTargetSource):
+            return (dpMonitorId, dpTargetSource)
+        case .dpAndHdmi(_, _, let hdmiMonitorId, let hdmiTargetSource):
+            return (hdmiMonitorId, hdmiTargetSource)
+        case .dualDpStagger(let firstMonitorId, let firstSource, _, _):
+            return (firstMonitorId, firstSource)
+        }
+    }
+
+    /// 重握手后仍未收敛时，若待唤醒屏上报的已插端口集合明确不含其可检测的目标端口，
+    /// 将通用收敛失败文案替换为精准的「视频线未插紧」提示；否则原样返回 `defaultReason`。
+    static func failureReason(
+        plan: TopologyRebuildPlan,
+        candidates: [TopologyMonitorCandidate],
+        defaultReason: String
+    ) -> String {
+        guard let target = wakingTarget(of: plan),
+              let candidate = candidates.first(where: { $0.id == target.monitorId }),
+              let plugged = candidate.pluggedPorts,
+              PortHostSync.detectablePorts.contains(target.source),
+              !plugged.contains(target.source) else {
+            return defaultReason
+        }
+        let sourceName = SourceItem.all.first(where: { $0.id == target.source })?.name ?? "端口 \(target.source)"
+        return "已完成重握手，但「\(candidate.name)」的 \(sourceName) 未检测到视频线连接（可能接口松动或未插紧），请检查视频线连接"
+    }
+
+    /// 候选屏摘要（用于规划日志），如 `竖屏(src=29,locked=29,plugged=23/29)`；未知值以 `-` 表示
+    static func describe(candidates: [TopologyMonitorCandidate]) -> String {
+        let items = candidates.map { c -> String in
+            let src = c.currentSource.map(String.init) ?? "-"
+            let locked = c.lockedLocalPort.map(String.init) ?? "-"
+            let plugged: String
+            if let ports = c.pluggedPorts {
+                plugged = ports.isEmpty ? "none" : ports.sorted().map(String.init).joined(separator: "/")
+            } else {
+                plugged = "-"
+            }
+            return "\(c.name)(src=\(src),locked=\(locked),plugged=\(plugged))"
+        }
+        return "[" + items.joined(separator: ", ") + "]"
     }
 }

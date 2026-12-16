@@ -14,6 +14,13 @@ extension MonitorController {
     var lockedLocalPort: Int? { portHostLockedPort }
     var effectiveLocalPort: Int? { portHostLockedPort ?? autoSoftDisconnectPin?.localPort }
 
+    /// 显示器当前上报的已插视频线端口集合（只读）：BLE 在线取 `STATE.plugged`，否则 ADB 在线取 `dumpsys tv_input` 快照，均不可用为 `nil`
+    var currentPluggedPorts: Set<Int>? {
+        if bluetoothHealth.online { return portHostBlePlugged }
+        if adbHealth.online { return portHostAdbSnapshot?.pluggedPorts }
+        return nil
+    }
+
     // MARK: 生命周期
 
     func startPortHostSync() {

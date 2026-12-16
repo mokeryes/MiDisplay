@@ -1184,7 +1184,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func reconnectAutoDisconnectedDisplaysForTopologyRebuild() {
+    /// 返回刚被重新启用的屏幕；**不**清除 `autoSoftDisconnectPin`（需等 WindowServer 重新挂载上线后再清，
+    /// 否则 `lockedLocalPort` 会瞬间掉为 `-` 并误发 `PORT_HOST clear`）。
+    private func reconnectAutoDisconnectedDisplaysForTopologyRebuild() -> [(monitorId: UUID, displayId: CGDirectDisplayID)] {
         offHostDisconnectWakeupWorkItem?.cancel()
         offHostDisconnectWakeupWorkItem = nil
         var nextState = offHostDisconnectState
@@ -1196,16 +1198,16 @@ final class AppState: ObservableObject {
             }
         )
         offHostDisconnectState = nextState
-        guard !actions.isEmpty else { return }
+        guard !actions.isEmpty else { return [] }
+        var restored: [(monitorId: UUID, displayId: CGDirectDisplayID)] = []
         for action in actions {
             if case .reconnect(let monitorId, let displayId, _) = action {
-                if let controller = controllers.first(where: { $0.id == monitorId }) {
-                    controller.autoSoftDisconnectPin = nil
-                }
+                restored.append((monitorId, displayId))
                 AppLogger.shared.info("手动拓扑重建前恢复异机自动软断开屏幕: displayId=\(displayId)", category: .topology)
             }
         }
         reloadSystemDisplaysSnapshot()
+        return restored
     }
 
     /// 退出前恢复所有由本应用关闭的屏幕与纯黑传输曲线（同步执行）
@@ -1338,13 +1340,23 @@ final class AppState: ObservableObject {
         topologyResetTask = nil
         topologyRebuildGeneration &+= 1
         let generation = topologyRebuildGeneration
-        reconnectAutoDisconnectedDisplaysForTopologyRebuild()
+        let restoredDisplays = reconnectAutoDisconnectedDisplaysForTopologyRebuild()
         isPreparingTopologyRebuild = true
         AppLogger.shared.info("手动触发显示拓扑重建（已配置显示器: \(controllers.count)）", category: .topology)
 
         topologyRebuildTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // 软断开 pin 在 WindowServer 重新挂载屏幕前保持不动；等待结束（或取消 / 异常退出）后统一清除，绝不泄漏
+            var pendingPinMonitorIds = restoredDisplays.map(\.monitorId)
+            var lockedPortBeforePinClear: [UUID: Int] = [:]
+            @MainActor func clearRestoredPins() {
+                for monitorId in pendingPinMonitorIds {
+                    self.controllers.first(where: { $0.id == monitorId })?.autoSoftDisconnectPin = nil
+                }
+                pendingPinMonitorIds = []
+            }
             defer {
+                clearRestoredPins()
                 self.isPreparingTopologyRebuild = false
                 self.topologyRebuildTask = nil
                 self.refreshSystemDisplays()
@@ -1360,6 +1372,27 @@ final class AppState: ObservableObject {
                 }
             }
 
+            // 1b. 等待 WindowServer 把刚恢复的软断开屏幕重新挂载上线（首轮已在线则零开销），避免 captureSnapshot 得到 ext=[]
+            if !restoredDisplays.isEmpty {
+                for controller in self.controllers where pendingPinMonitorIds.contains(controller.id) {
+                    if let port = controller.effectiveLocalPort {
+                        lockedPortBeforePinClear[controller.id] = port
+                    }
+                }
+                let waitStartedAt = DispatchTime.now().uptimeNanoseconds
+                let allOnline = await TopologyRebuildCoordinator.waitForRestoredDisplaysOnline(
+                    displayIds: restoredDisplays.map(\.displayId),
+                    isDisplayOnline: { CGDisplayIsOnline($0) != 0 && CGDisplayIsActive($0) != 0 }
+                )
+                let waitedMs = Int((DispatchTime.now().uptimeNanoseconds - waitStartedAt) / 1_000_000)
+                if allOnline {
+                    AppLogger.shared.info("已恢复的软断开屏幕均已重新上线（等待 \(waitedMs)ms）", category: .topology)
+                } else {
+                    AppLogger.shared.warning("已恢复的软断开屏幕等待 \(waitedMs)ms 后仍未全部上线（或任务已取消），继续规划", category: .topology)
+                }
+                clearRestoredPins()
+            }
+
             // 2. 采集当前 macOS 外接拓扑快照并构造候选列表
             self.refreshSystemDisplays()
             let topologySnapshot = DisplayTransportInspector.captureSnapshot()
@@ -1370,14 +1403,22 @@ final class AppState: ObservableObject {
                     name: self.resolvedMonitorName(for: controller),
                     currentSource: controller.currentSource,
                     linkedDisplayId: identityMap[controller.id],
-                    isReachable: controller.online || controller.bluetoothStatus == .ready || controller.adbHealth.online
+                    isReachable: controller.online || controller.bluetoothStatus == .ready || controller.adbHealth.online,
+                    lockedLocalPort: controller.effectiveLocalPort ?? lockedPortBeforePinClear[controller.id],
+                    pluggedPorts: controller.currentPluggedPorts
                 )
+            }
+            var currentSourceByMonitorId: [UUID: Int] = [:]
+            for controller in self.controllers {
+                if let source = controller.currentSource {
+                    currentSourceByMonitorId[controller.id] = source
+                }
             }
 
             // 3. 规划执行角色与策略
             let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: topologySnapshot)
             AppLogger.shared.info(
-                "拓扑重建角色规划完成: plan=\(self.describeTopologyPlan(plan)) snapshot(ext=\(topologySnapshot.externalDisplayIds), hdmi=\(topologySnapshot.activeHdmiCount), dp=\(topologySnapshot.activeDpCount))",
+                "拓扑重建角色规划完成: plan=\(self.describeTopologyPlan(plan)) candidates=\(TopologyRebuildDiagnostics.describe(candidates: candidates)) snapshot(ext=\(topologySnapshot.externalDisplayIds), hdmi=\(topologySnapshot.activeHdmiCount), dp=\(topologySnapshot.activeDpCount))",
                 category: .topology
             )
             if case .insufficientMonitors(let reason) = plan {
@@ -1411,9 +1452,10 @@ final class AppState: ObservableObject {
                 }
             )
 
-            let finalPhase = await TopologyRebuildCoordinator.run(
+            let coordinatorPhase = await TopologyRebuildCoordinator.run(
                 plan: plan,
                 driver: driver,
+                currentSourceByMonitorId: currentSourceByMonitorId,
                 onPhase: { [weak self] phase in
                     Task { @MainActor [weak self] in
                         guard let self,
@@ -1426,6 +1468,37 @@ final class AppState: ObservableObject {
                 }
             )
 
+            guard self.topologyRebuildGeneration == generation else { return }
+
+            // 收敛失败时：刷新等待唤醒屏的实时插拔状态，若其目标端口明确未检测到视频线，给出精准提示（不提前阻断握手）
+            var finalPhase = coordinatorPhase
+            if case .failed(let reason) = finalPhase, reason == TopologyRebuildCoordinator.convergenceFailedMessage {
+                if let target = TopologyRebuildDiagnostics.wakingTarget(of: plan),
+                   let wakingController = self.controllers.first(where: { $0.id == target.monitorId }) {
+                    await wakingController.refreshStateForTopologyDiagnostics()
+                }
+                let refreshedCandidates = candidates.map { c -> TopologyMonitorCandidate in
+                    guard let controller = self.controllers.first(where: { $0.id == c.id }) else { return c }
+                    return TopologyMonitorCandidate(
+                        id: c.id,
+                        name: c.name,
+                        currentSource: c.currentSource,
+                        linkedDisplayId: c.linkedDisplayId,
+                        isReachable: c.isReachable,
+                        lockedLocalPort: c.lockedLocalPort,
+                        pluggedPorts: controller.currentPluggedPorts ?? c.pluggedPorts
+                    )
+                }
+                let refined = TopologyRebuildDiagnostics.failureReason(
+                    plan: plan,
+                    candidates: refreshedCandidates,
+                    defaultReason: reason
+                )
+                if refined != reason {
+                    AppLogger.shared.warning("拓扑重建失败原因已精确定位: \(refined)", category: .topology)
+                    finalPhase = .failed(refined)
+                }
+            }
             guard self.topologyRebuildGeneration == generation else { return }
             self.topologyRebuildPhase = finalPhase
             switch finalPhase {
