@@ -459,6 +459,240 @@ inline std::vector<std::string> CollectScanTargets(
     return targets;
 }
 
+// ───────────────────────── IPv4 / IPv6 地址工具（纯 C++20 便携，零 Win32 依赖）─────────────────────────
+
+struct ScopedIP {
+    std::string address; // 不含 "%scope" 的裸地址
+    std::string scope;   // "%" 之后的 scope（可空）
+
+    bool operator==(ScopedIP const&) const = default;
+};
+
+namespace Detail {
+
+inline bool IsAsciiSpace(char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v';
+}
+
+inline int HexValue(char ch) noexcept {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+// 严格解析不含 scope 的 IPv6 字面量为 8 个 16 位组（支持 "::" 压缩与末尾内嵌 IPv4）
+inline bool ParseIPv6Groups(std::string_view text, uint16_t (&out)[8]) noexcept {
+    for (auto& g : out) g = 0;
+    if (text.size() < 2 || text.size() > 45) return false;
+
+    uint16_t head[8] = {};
+    uint16_t tail[8] = {};
+    size_t headCount = 0;
+    size_t tailCount = 0;
+    bool seenCompress = false;
+    size_t pos = 0;
+
+    if (text[0] == ':') {
+        if (text.size() < 2 || text[1] != ':') return false;
+        seenCompress = true;
+        pos = 2;
+    }
+
+    while (pos < text.size()) {
+        size_t end = text.find(':', pos);
+        std::string_view part = text.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos);
+        bool isLastPart = (end == std::string_view::npos);
+
+        if (part.empty()) {
+            // 出现 "::"（或位于末尾的单冒号，后者非法）
+            if (seenCompress || isLastPart) return false;
+            seenCompress = true;
+            pos = end + 1;
+            continue;
+        }
+
+        auto emit = [&](uint16_t value) -> bool {
+            size_t& count = seenCompress ? tailCount : headCount;
+            uint16_t* dst = seenCompress ? tail : head;
+            if (count >= 8) return false;
+            dst[count++] = value;
+            return true;
+        };
+
+        if (part.find('.') != std::string_view::npos) {
+            // 内嵌 IPv4 仅允许出现在末尾
+            if (!isLastPart) return false;
+            auto v4 = ParseIPv4(part);
+            if (!v4) return false;
+            if (!emit(static_cast<uint16_t>(*v4 >> 16)) || !emit(static_cast<uint16_t>(*v4 & 0xFFFFu))) return false;
+            pos = text.size();
+            break;
+        }
+
+        if (part.size() > 4) return false;
+        uint32_t value = 0;
+        for (char ch : part) {
+            int hv = HexValue(ch);
+            if (hv < 0) return false;
+            value = value * 16u + static_cast<uint32_t>(hv);
+        }
+        if (!emit(static_cast<uint16_t>(value))) return false;
+        if (isLastPart) {
+            pos = text.size();
+        } else {
+            pos = end + 1;
+            if (pos == text.size()) return false; // 以单冒号结尾
+        }
+    }
+
+    size_t total = headCount + tailCount;
+    if (seenCompress) {
+        if (total > 7) return false; // "::" 至少代表一个 0 组
+    } else if (total != 8) {
+        return false;
+    }
+    for (size_t i = 0; i < headCount; ++i) out[i] = head[i];
+    for (size_t i = 0; i < tailCount; ++i) out[8 - tailCount + i] = tail[i];
+    return true;
+}
+
+} // namespace Detail
+
+// 拆分 "addr%scope"：scope 缺失时为空串
+inline ScopedIP SplitScopedIP(std::string_view raw) {
+    size_t begin = 0;
+    size_t end = raw.size();
+    while (begin < end && Detail::IsAsciiSpace(raw[begin])) ++begin;
+    while (end > begin && Detail::IsAsciiSpace(raw[end - 1])) --end;
+    raw = raw.substr(begin, end - begin);
+
+    ScopedIP out;
+    size_t pct = raw.find('%');
+    if (pct == std::string_view::npos) {
+        out.address = std::string(raw);
+    } else {
+        out.address = std::string(raw.substr(0, pct));
+        out.scope = std::string(raw.substr(pct + 1));
+    }
+    return out;
+}
+
+// "::ffff:192.168.3.64" / "::ffff:c0a8:0340" -> "192.168.3.64"；其它输入（含 scope）原样返回
+inline std::string StripIPv4MappedPrefix(std::string_view raw) {
+    ScopedIP split = SplitScopedIP(raw);
+    uint16_t g[8] = {};
+    if (split.address.find(':') != std::string::npos && Detail::ParseIPv6Groups(split.address, g)) {
+        if (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFFu) {
+            uint32_t v4 = (static_cast<uint32_t>(g[6]) << 16) | g[7];
+            return FormatIPv4(v4);
+        }
+    }
+    return std::string(raw);
+}
+
+// 合法 IPv6 字面量（可带 "%scope"）
+inline bool IsValidIPv6Address(std::string_view raw) noexcept {
+    size_t pct = raw.find('%');
+    std::string_view addr = (pct == std::string_view::npos) ? raw : raw.substr(0, pct);
+    if (pct != std::string_view::npos) {
+        std::string_view scope = raw.substr(pct + 1);
+        if (scope.empty() || scope.size() > 64) return false;
+        for (char ch : scope) {
+            if (!(Detail::IsAsciiAlnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '{' || ch == '}')) return false;
+        }
+    }
+    uint16_t g[8];
+    return Detail::ParseIPv6Groups(addr, g);
+}
+
+// 精确识别 fe80::/10（大小写不敏感，允许含 "%scope"）
+inline bool IsIPv6LinkLocal(std::string_view raw) noexcept {
+    if (!IsValidIPv6Address(raw)) return false;
+    size_t pct = raw.find('%');
+    std::string_view addr = (pct == std::string_view::npos) ? raw : raw.substr(0, pct);
+    uint16_t g[8];
+    if (!Detail::ParseIPv6Groups(addr, g)) return false;
+    return (g[0] & 0xFFC0u) == 0xFE80u;
+}
+
+// 同时识别 IPv4 169.254.0.0/16 与 IPv6 fe80::/10（自动剥离 "::ffff:" 映射前缀与 "%scope"）
+inline bool IsLinkLocalAddress(std::string_view raw) {
+    std::string unmapped = StripIPv4MappedPrefix(raw);
+    ScopedIP split = SplitScopedIP(unmapped);
+    if (split.address.find(':') != std::string::npos) {
+        return IsIPv6LinkLocal(unmapped);
+    }
+    auto v4 = ParseIPv4(split.address);
+    if (!v4) return false;
+    return (*v4 & 0xFFFF0000u) == 0xA9FE0000u;
+}
+
+// 合法 IPv4 或 IPv6（IPv6 可带 "%scope"；首尾空白视为非法，调用方应先 Trim）
+inline bool IsValidHostAddress(std::string_view raw) noexcept {
+    if (raw.empty()) return false;
+    for (char ch : raw) {
+        if (Detail::IsAsciiSpace(ch)) return false;
+    }
+    if (raw.find(':') != std::string_view::npos) {
+        return IsValidIPv6Address(raw);
+    }
+    return ParseIPv4(raw).has_value();
+}
+
+// UI 紧凑展示：剥离 "::ffff:" 与 "%scope"；IPv4 原样；长 IPv6 缩略为 "fe80::...e673"
+inline std::string FormatCompactDisplayAddress(std::string_view raw) {
+    std::string unmapped = StripIPv4MappedPrefix(raw);
+    std::string addr = SplitScopedIP(unmapped).address;
+    if (addr.find(':') == std::string::npos) {
+        return addr;
+    }
+    constexpr size_t kMaxIPv6DisplayChars = 18;
+    if (addr.size() <= kMaxIPv6DisplayChars) {
+        return addr;
+    }
+    size_t firstColon = addr.find(':');
+    size_t lastColon = addr.rfind(':');
+    if (firstColon == std::string::npos || lastColon == std::string::npos || lastColon + 1 >= addr.size()) {
+        return addr;
+    }
+    std::string head = addr.substr(0, firstColon);
+    std::string tail = addr.substr(lastColon + 1);
+    if (head.empty()) head = ":";
+    return head + "::..." + tail;
+}
+
+// 本机活跃物理网卡端点（有线 / Wi-Fi，IPv4 单播与 IPv6 fe80:: Link-Local），用于 TopologyHello 带内交换
+struct ActivePhysicalEndpoint {
+    std::string ip;          // 裸 IP（无 "%scope"）
+    std::string family;      // "ipv4" | "ipv6"
+    bool isWired{ false };
+    bool isLinkLocal{ false };
+    uint32_t ipv4IfIndex{ 0 };
+    uint32_t ipv6IfIndex{ 0 };
+    std::string name;        // 适配器友好名（仅日志用）
+
+    bool operator==(ActivePhysicalEndpoint const&) const = default;
+};
+
+// 排序：有线 IPv6 fe80:: > 有线 IPv6 > 有线 IPv4 Link-Local > 有线 IPv4 > 其余（Wi-Fi，IPv6 在前）；稳定排序保持输入相对顺序
+inline int PhysicalEndpointRank(ActivePhysicalEndpoint const& ep) noexcept {
+    bool v6 = (ep.family == "ipv6");
+    if (ep.isWired) {
+        if (v6 && ep.isLinkLocal) return 0;
+        if (v6) return 1;
+        if (ep.isLinkLocal) return 2;
+        return 3;
+    }
+    return v6 ? 4 : 5;
+}
+
+inline void SortPhysicalEndpoints(std::vector<ActivePhysicalEndpoint>& endpoints) {
+    std::stable_sort(endpoints.begin(), endpoints.end(), [](ActivePhysicalEndpoint const& a, ActivePhysicalEndpoint const& b) {
+        return PhysicalEndpointRank(a) < PhysicalEndpointRank(b);
+    });
+}
+
 std::vector<InterfaceAddress> ActivePrivateInterfaces();
 std::vector<InterfaceAddress> ActivePeerInterfaces();
 
@@ -489,6 +723,12 @@ inline LocalInterfaceTransport ClassifyLocalInterfaceTransport(uint32_t ifType, 
 
 // 查询本机 IPv4（主机字节序）所在的 UP 适配器介质；Windows 走 GetAdaptersAddresses，其他平台仅按 Link-Local 推断
 LocalInterfaceTransport ProbeLocalInterfaceTransport(uint32_t localIpHostOrder);
+
+// 按适配器 IfIndex（IPv4 IfIndex 或 IPv6 Ipv6IfIndex 均可）反查介质；用于 AF_INET6 getsockname() 的 sin6_scope_id 判定
+LocalInterfaceTransport ClassifyInterfaceByIfIndex(uint32_t ifIndex);
+
+// 枚举全部 IfOperStatusUp 的物理有线 / Wi-Fi 适配器的 IPv4 单播与 IPv6 fe80:: 地址（严格过滤虚拟 / VPN / Tunnel / Loopback），已按有线优先排序
+std::vector<ActivePhysicalEndpoint> ActivePeerEndpoints();
 
 std::vector<std::wstring> ProbeHosts(
     std::vector<std::string> const& hosts,
