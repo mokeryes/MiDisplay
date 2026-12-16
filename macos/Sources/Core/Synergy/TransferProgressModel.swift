@@ -208,38 +208,36 @@ struct TransferSpeedEstimator: Equatable, Sendable {
     }
 }
 
-// MARK: - 悬浮进度胶囊显隐与自动折叠状态机（>250ms 显示、4.5s 自动折叠入菜单栏、完成 3s 淡出）
+// MARK: - 悬浮进度胶囊显隐状态机（全程常驻直至完成、极速小文件完成显示 1s、普通文件显示 3s、无自动/手动折叠）
 
 enum TransferCapsulePresentation: Equatable, Sendable {
     case hidden
-    case pendingThreshold(transferId: String, startedAt: TimeInterval)
-    case expanded(transferId: String, shownAt: TimeInterval)
-    case collapsedToMenuBar(transferId: String)
-    case completedToast(transferId: String, completedAt: TimeInterval)
+    case expanded(transferId: String, startedAt: TimeInterval)
+    case completedToast(transferId: String, completedAt: TimeInterval, holdDuration: TimeInterval)
     case errorToast(transferId: String, failedAt: TimeInterval)
 
     var isCapsuleVisible: Bool {
         switch self {
         case .expanded, .completedToast, .errorToast:
             return true
-        case .hidden, .pendingThreshold, .collapsedToMenuBar:
+        case .hidden:
             return false
         }
     }
 
     var isMenuBarIndicatorActive: Bool {
         switch self {
-        case .expanded, .collapsedToMenuBar:
+        case .expanded:
             return true
-        case .hidden, .pendingThreshold, .completedToast, .errorToast:
+        case .hidden, .completedToast, .errorToast:
             return false
         }
     }
 }
 
 struct TransferCapsuleVisibilityStateMachine: Equatable, Sendable {
-    static let showDelaySeconds: TimeInterval = 0.25
-    static let autoCollapseAfterShowSeconds: TimeInterval = 4.5
+    static let fastTransferThresholdSeconds: TimeInterval = 0.25
+    static let fastCompletionFadeSeconds: TimeInterval = 1.0
     static let completionFadeSeconds: TimeInterval = 3.0
     static let errorFadeSeconds: TimeInterval = 5.0
 
@@ -247,64 +245,50 @@ struct TransferCapsuleVisibilityStateMachine: Equatable, Sendable {
     private(set) var flashGeneration: Int = 0
 
     mutating func onTransferStarted(transferId: String, at now: TimeInterval) {
-        presentation = .pendingThreshold(transferId: transferId, startedAt: now)
+        presentation = .expanded(transferId: transferId, startedAt: now)
     }
 
     /// 定时步进：
-    /// - 传输超过 `250ms` 仍未完成 -> 弹出悬浮胶囊（`.expanded`）；
-    /// - 胶囊展开达到 `4.5s` -> 自动折叠进菜单栏指示器（`.collapsedToMenuBar`）；
-    /// - 完成提示达到 `3.0s` 或错误提示达到 `5.0s` -> 自动隐藏（`.hidden`）。
+    /// - 传输进行中（`.expanded`）全程常驻，绝不自动隐藏或折叠；
+    /// - 完成提示达到 `holdDuration`（极速小文件 `1.0s` / 普通文件 `3.0s`）或错误提示达到 `5.0s` -> 自动隐藏（`.hidden`）。
     @discardableResult
     mutating func onTick(at now: TimeInterval) -> TransferCapsulePresentation {
         switch presentation {
-        case .pendingThreshold(let transferId, let startedAt):
-            if now - startedAt >= Self.showDelaySeconds {
-                presentation = .expanded(transferId: transferId, shownAt: now)
-            }
-        case .expanded(let transferId, let shownAt):
-            if now - shownAt >= Self.autoCollapseAfterShowSeconds {
-                presentation = .collapsedToMenuBar(transferId: transferId)
-            }
-        case .completedToast(_, let completedAt):
-            if now - completedAt >= Self.completionFadeSeconds {
+        case .expanded:
+            break
+        case .completedToast(_, let completedAt, let holdDuration):
+            if now - completedAt >= holdDuration {
                 presentation = .hidden
             }
         case .errorToast(_, let failedAt):
             if now - failedAt >= Self.errorFadeSeconds {
                 presentation = .hidden
             }
-        case .hidden, .collapsedToMenuBar:
+        case .hidden:
             break
         }
         return presentation
     }
 
-    mutating func onUserCollapse() {
-        if case .expanded(let transferId, _) = presentation {
-            presentation = .collapsedToMenuBar(transferId: transferId)
-        }
-    }
-
-    mutating func onUserExpand(transferId: String, at now: TimeInterval) {
-        presentation = .expanded(transferId: transferId, shownAt: now)
-    }
-
-    /// 传输进行中再次按下 Cmd+V 时重新唤出并轻闪悬浮胶囊（绝不重复开流）。
+    /// 传输进行中再次按下 Cmd+V 时轻闪悬浮胶囊（绝不重复开流）。
     mutating func onRepeatPasteWhileActive(transferId: String, at now: TimeInterval) {
         flashGeneration &+= 1
-        presentation = .expanded(transferId: transferId, shownAt: now)
+        if case .expanded(let existingId, _) = presentation, existingId == transferId {
+            return
+        }
+        presentation = .expanded(transferId: transferId, startedAt: now)
     }
 
-    /// 传输完成：若此前未跨过 `250ms` 阈值且走直接粘贴回放则保持隐藏无闪烁；否则展示 `3s` 完成提示。
-    mutating func onTransferCompleted(transferId: String, at now: TimeInterval, suppressFastToast: Bool) {
-        switch presentation {
-        case .pendingThreshold(let id, _) where id == transferId && suppressFastToast:
-            presentation = .hidden
-        case .hidden where suppressFastToast:
-            presentation = .hidden
-        default:
-            presentation = .completedToast(transferId: transferId, completedAt: now)
-        }
+    /// 传输完成：极速小文件（`<= 250ms`）停留 `1.0s`，普通/大文件停留 `3.0s`，绝不静默抑制提示。
+    @discardableResult
+    mutating func onTransferCompleted(
+        transferId: String,
+        at now: TimeInterval,
+        isFastTransfer: Bool
+    ) -> TimeInterval {
+        let holdDuration = isFastTransfer ? Self.fastCompletionFadeSeconds : Self.completionFadeSeconds
+        presentation = .completedToast(transferId: transferId, completedAt: now, holdDuration: holdDuration)
+        return holdDuration
     }
 
     mutating func onTransferFailed(transferId: String, at now: TimeInterval) {

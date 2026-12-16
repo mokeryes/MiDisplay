@@ -303,11 +303,19 @@ func runClipboardAndFileSyncTests() {
         txB.peerEngine = hostA
 
         let doneSem = DispatchSemaphore(value: 0)
+        let senderDoneSem = DispatchSemaphore(value: 0)
         var finalSnapshot: TransferProgressSnapshot?
+        var senderFinalSnapshot: TransferProgressSnapshot?
         hostB.fileStream.onProgressUpdate = { snap in
             if snap.phase.isTerminal {
                 finalSnapshot = snap
                 doneSem.signal()
+            }
+        }
+        hostA.fileStream.onProgressUpdate = { snap in
+            if snap.phase.isTerminal {
+                senderFinalSnapshot = snap
+                senderDoneSem.signal()
             }
         }
 
@@ -322,8 +330,10 @@ func runClipboardAndFileSyncTests() {
 
         let transferId = hostB.pullArmedRemoteFiles(to: dstDir, targetOs: "macos")
         try cfExpect(transferId != nil, "pull should start")
-        try cfExpect(doneSem.wait(timeout: .now() + 5.0) == .success, "streaming transfer should finish")
+        try cfExpect(doneSem.wait(timeout: .now() + 5.0) == .success, "receiver streaming transfer should finish")
+        try cfExpect(senderDoneSem.wait(timeout: .now() + 5.0) == .success, "sender should finish after complete_ack")
         try cfExpectEqual(finalSnapshot?.phase, .completed)
+        try cfExpectEqual(senderFinalSnapshot?.phase, .completed)
 
         // 校验既有用户文件未被覆盖
         try cfExpectEqual(try Data(contentsOf: existingReport), Data("USER_ORIGINAL_FILE".utf8))
@@ -448,8 +458,8 @@ func runClipboardAndFileSyncTests() {
         }
     }
 
-    // 6. EWMA speed/ETA & 250ms / 4.5s capsule visibility state machine
-    test("EWMA 速率/ETA 计算与 250ms 显隐阈值 / 4.5s 自动折叠 / 重复 Cmd+V 唤出状态机") {
+    // 6. EWMA speed/ETA & always-visible capsule visibility state machine
+    test("EWMA 速率/ETA 计算与传输全程常驻 / 小文件 1s / 大文件 3s / 失败 5s / 重复 Cmd+V 状态机") {
         var est = TransferSpeedEstimator(alpha: 0.5, minSampleInterval: 0.1)
         let s0 = est.record(bytesDone: 0, totalBytes: 10_000_000, manifestFinal: true, at: 10.0)
         try cfExpectEqual(s0.speedBytesPerSec, 0)
@@ -471,33 +481,49 @@ func runClipboardAndFileSyncTests() {
 
         // Capsule visibility state machine
         var sm = TransferCapsuleVisibilityStateMachine()
-        // 极速小文件（<250ms 完成 + suppressFastToast）全程不弹窗
+
+        // 1) 极速小文件（<= 250ms 完成）：启动即展示 -> 完成后保持可见 1.0s 再隐藏
         sm.onTransferStarted(transferId: "tr-fast", at: 100.0)
-        try cfExpectEqual(sm.onTick(at: 100.15).isCapsuleVisible, false)
-        sm.onTransferCompleted(transferId: "tr-fast", at: 100.20, suppressFastToast: true)
-        try cfExpectEqual(sm.presentation, .hidden)
+        try cfExpectEqual(sm.presentation, .expanded(transferId: "tr-fast", startedAt: 100.0))
+        try cfExpectEqual(sm.presentation.isCapsuleVisible, true)
+        try cfExpectEqual(sm.presentation.isMenuBarIndicatorActive, true)
 
-        // 大文件：>250ms 弹出 -> 4.5s 自动折叠入菜单栏 -> 重复 Cmd+V 重新唤出并增加 flashGeneration -> 完成 3s 后隐藏
+        let fastHold = sm.onTransferCompleted(transferId: "tr-fast", at: 100.12, isFastTransfer: true)
+        try cfExpectEqual(fastHold, TransferCapsuleVisibilityStateMachine.fastCompletionFadeSeconds)
+        try cfExpectEqual(sm.presentation.isCapsuleVisible, true)
+        try cfExpectEqual(sm.presentation.isMenuBarIndicatorActive, false)
+        try cfExpectEqual(sm.onTick(at: 101.02).isCapsuleVisible, true)  // +0.90s 仍可见
+        try cfExpectEqual(sm.onTick(at: 101.17), .hidden)               // +1.05s 隐藏
+
+        // 2) 长时间传输（+4.5s / +30s / +120s 持续 tick）全程保持 .expanded，绝不自动隐藏
         sm.onTransferStarted(transferId: "tr-big", at: 200.0)
-        try cfExpectEqual(sm.onTick(at: 200.20).isCapsuleVisible, false)
-        try cfExpectEqual(sm.onTick(at: 200.26).isCapsuleVisible, true)
-        try cfExpectEqual(sm.presentation, .expanded(transferId: "tr-big", shownAt: 200.26))
+        try cfExpectEqual(sm.presentation, .expanded(transferId: "tr-big", startedAt: 200.0))
+        for offset in [4.5, 30.0, 120.0] {
+            let state = sm.onTick(at: 200.0 + offset)
+            try cfExpectEqual(state, .expanded(transferId: "tr-big", startedAt: 200.0))
+            try cfExpectEqual(state.isCapsuleVisible, true)
+            try cfExpectEqual(state.isMenuBarIndicatorActive, true)
+        }
 
-        try cfExpectEqual(sm.onTick(at: 204.70).isCapsuleVisible, true)
-        let collapsed = sm.onTick(at: 204.80)
-        try cfExpectEqual(collapsed, .collapsedToMenuBar(transferId: "tr-big"))
-        try cfExpectEqual(collapsed.isCapsuleVisible, false)
-        try cfExpectEqual(collapsed.isMenuBarIndicatorActive, true)
-
+        // 3) 重复 Cmd+V 递增 flashGeneration 且保留原 startedAt
         let prevFlash = sm.flashGeneration
-        sm.onRepeatPasteWhileActive(transferId: "tr-big", at: 205.5)
+        sm.onRepeatPasteWhileActive(transferId: "tr-big", at: 325.0)
         try cfExpectEqual(sm.flashGeneration, prevFlash + 1)
-        try cfExpectEqual(sm.presentation.isCapsuleVisible, true)
+        try cfExpectEqual(sm.presentation, .expanded(transferId: "tr-big", startedAt: 200.0))
 
-        sm.onTransferCompleted(transferId: "tr-big", at: 206.0, suppressFastToast: false)
+        // 4) 普通/大文件（> 250ms 完成）：完成后停留 3.0s 再隐藏
+        let normalHold = sm.onTransferCompleted(transferId: "tr-big", at: 330.0, isFastTransfer: false)
+        try cfExpectEqual(normalHold, TransferCapsuleVisibilityStateMachine.completionFadeSeconds)
         try cfExpectEqual(sm.presentation.isCapsuleVisible, true)
-        try cfExpectEqual(sm.onTick(at: 208.9).isCapsuleVisible, true)
-        try cfExpectEqual(sm.onTick(at: 209.1), .hidden)
+        try cfExpectEqual(sm.onTick(at: 332.9).isCapsuleVisible, true)  // +2.9s 仍可见
+        try cfExpectEqual(sm.onTick(at: 333.1), .hidden)                // +3.1s 隐藏
+
+        // 5) 失败态 5.0s 淡出
+        sm.onTransferStarted(transferId: "tr-err", at: 400.0)
+        sm.onTransferFailed(transferId: "tr-err", at: 401.0)
+        try cfExpectEqual(sm.presentation.isCapsuleVisible, true)
+        try cfExpectEqual(sm.onTick(at: 405.9).isCapsuleVisible, true)  // +4.9s 仍可见
+        try cfExpectEqual(sm.onTick(at: 406.1), .hidden)                // +5.1s 隐藏
     }
 
     // 7. PasteTargetPolicy: Finder automation permission, adaptive timeout, AX subtree skip, AppleScript parsing, privacy-safe summary
