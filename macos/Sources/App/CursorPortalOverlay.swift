@@ -29,6 +29,7 @@ private final class ClickThroughPortalPanel: NSPanel {
             .ignoresCycle,
             .fullScreenAuxiliary,
         ]
+        unregisterDraggedTypes()
     }
 }
 
@@ -37,7 +38,18 @@ private final class ClickThroughPortalPanel: NSPanel {
 private final class CursorPortalHaloView: NSView {
     enum Style: Equatable {
         case armed(edge: PeerScreenEdge, subtitle: String)
+        case armedDrag(iconKind: DragFileIconKind, itemCount: Int)
+        case armedDragUnsupported
         case blocked(reason: String)
+
+        var isDragStyle: Bool {
+            switch self {
+            case .armedDrag, .armedDragUnsupported:
+                return true
+            case .armed, .blocked:
+                return false
+            }
+        }
     }
 
     var style: Style = .armed(edge: .right, subtitle: "") {
@@ -54,6 +66,8 @@ private final class CursorPortalHaloView: NSView {
     private static let obsidianFill = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.86)
     private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
     private static let outerHairline = NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.42)
+    private static let dividerHairline = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.14)
+    private static let badgeFill = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.13)
     private static let jadeColor = NSColor(srgbRed: 26.0 / 255.0, green: 158.0 / 255.0, blue: 111.0 / 255.0, alpha: 1.0)
     private static let emberColor = NSColor(srgbRed: 217.0 / 255.0, green: 72.0 / 255.0, blue: 15.0 / 255.0, alpha: 1.0)
     private static let inkLight = NSColor(srgbRed: 244.0 / 255.0, green: 244.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.96)
@@ -63,6 +77,23 @@ private final class CursorPortalHaloView: NSView {
         switch style {
         case .armed:
             return NSSize(width: 68, height: 34)
+        case .armedDrag(let iconKind, let itemCount):
+            let showCountBadge = (iconKind == .multi || itemCount > 1)
+            if showCountBadge {
+                let badgeText = Self.formatDragCountBadge(itemCount)
+                let textWidth = (badgeText as NSString).size(withAttributes: Self.countBadgeAttributes()).width
+                let badgeWidth = ceil(max(22, textWidth + 9))
+                // 左侧信号点+⇄+分隔线+16×16图标(63pt) + 间距(5) + 角标 + 右边距(9) + 外阴影边距(10)
+                let pillWidth = 63 + 5 + badgeWidth + 9
+                return NSSize(width: ceil(pillWidth + 10), height: 38)
+            }
+            // 左侧信号点+⇄+分隔线+16×16图标(63pt) + 右边距(11) + 外阴影边距(10)
+            return NSSize(width: 84, height: 38)
+        case .armedDragUnsupported:
+            let text = "暂不支持云端项"
+            let textWidth = (text as NSString).size(withAttributes: Self.labelAttributes(color: Self.titaniumLight)).width
+            let pillWidth = ceil(max(114, 46 + textWidth + 12))
+            return NSSize(width: pillWidth + 10, height: 36)
         case .blocked(let reason):
             let textWidth = (reason as NSString).size(withAttributes: Self.labelAttributes(color: Self.inkLight)).width
             let pillWidth = ceil(max(78, 36 + textWidth + 14))
@@ -70,10 +101,29 @@ private final class CursorPortalHaloView: NSView {
         }
     }
 
+    private static func formatDragCountBadge(_ count: Int) -> String {
+        let clamped = max(2, count)
+        return clamped > 99 ? "×99+" : "×\(clamped)"
+    }
+
     private static func labelAttributes(color: NSColor) -> [NSAttributedString.Key: Any] {
         [
             .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
             .foregroundColor: color,
+        ]
+    }
+
+    private static func countBadgeAttributes() -> [NSAttributedString.Key: Any] {
+        [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: Self.inkLight,
+        ]
+    }
+
+    private static func pdfMicroAttributes() -> [NSAttributedString.Key: Any] {
+        [
+            .font: NSFont.monospacedSystemFont(ofSize: 5.0, weight: .bold),
+            .foregroundColor: Self.obsidianFill,
         ]
     }
 
@@ -124,6 +174,83 @@ private final class CursorPortalHaloView: NSView {
             // 锐利单色矢量 ⇄ 双向跨屏图标
             let glyphRect = CGRect(x: pillRect.minX + 25.5, y: centerY - 6.0, width: 20.0, height: 12.0)
             drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: Self.inkLight)
+
+        case .armedDrag(let iconKind, let itemCount):
+            // 1. Jade 翡翠绿信号点
+            let dotCenter = CGPoint(x: pillRect.minX + 12.0, y: centerY)
+            drawSignalDot(in: ctx, center: dotCenter, color: Self.jadeColor)
+
+            // 2. 紧凑单色矢量 ⇄ 跨屏箭头
+            let glyphRect = CGRect(x: pillRect.minX + 20.0, y: centerY - 5.5, width: 16.0, height: 11.0)
+            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: Self.titaniumLight)
+
+            // 3. 1pt 垂直镜面微分割线
+            let divX = pillRect.minX + 41.0
+            ctx.saveGState()
+            ctx.setStrokeColor(Self.dividerHairline.cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: divX, y: centerY - 6.0))
+            ctx.addLine(to: CGPoint(x: divX, y: centerY + 6.0))
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // 4. 双端统一 16×16 纯 CoreGraphics 矢量文件图标（10 类全覆盖）
+            let iconRect = CGRect(x: pillRect.minX + 47.0, y: centerY - 8.0, width: 16.0, height: 16.0)
+            drawDragFileVectorIcon(iconKind, in: ctx, rect: iconRect)
+
+            // 5. 多项目等宽数字角标（×N）
+            if iconKind == .multi || itemCount > 1 {
+                let badgeText = Self.formatDragCountBadge(itemCount)
+                let attrs = Self.countBadgeAttributes()
+                let attrStr = NSAttributedString(string: badgeText, attributes: attrs)
+                let textSize = attrStr.size()
+                let badgeWidth = ceil(max(22.0, textSize.width + 9.0))
+                let badgeHeight: CGFloat = 16.0
+                let badgeRect = CGRect(
+                    x: iconRect.maxX + 5.0,
+                    y: centerY - badgeHeight / 2.0,
+                    width: badgeWidth,
+                    height: badgeHeight
+                )
+                let badgePath = CGPath(
+                    roundedRect: badgeRect,
+                    cornerWidth: badgeHeight / 2.0,
+                    cornerHeight: badgeHeight / 2.0,
+                    transform: nil
+                )
+                ctx.saveGState()
+                ctx.addPath(badgePath)
+                ctx.setFillColor(Self.badgeFill.cgColor)
+                ctx.fillPath()
+                ctx.restoreGState()
+
+                let textOrigin = CGPoint(
+                    x: badgeRect.midX - textSize.width / 2.0,
+                    y: badgeRect.midY - textSize.height / 2.0 - 0.5
+                )
+                attrStr.draw(at: textOrigin)
+            }
+
+        case .armedDragUnsupported:
+            let dotCenter = CGPoint(x: pillRect.minX + 12.0, y: centerY)
+            drawSignalDot(in: ctx, center: dotCenter, color: Self.titaniumLight)
+
+            let glyphRect = CGRect(x: pillRect.minX + 20.0, y: centerY - 5.5, width: 16.0, height: 11.0)
+            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: Self.titaniumLight)
+
+            let divX = pillRect.minX + 40.5
+            ctx.saveGState()
+            ctx.setStrokeColor(Self.dividerHairline.cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: divX, y: centerY - 5.5))
+            ctx.addLine(to: CGPoint(x: divX, y: centerY + 5.5))
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            let attrs = Self.labelAttributes(color: Self.titaniumLight)
+            let attrStr = NSAttributedString(string: "暂不支持云端项", attributes: attrs)
+            let textSize = attrStr.size()
+            attrStr.draw(at: CGPoint(x: divX + 6.0, y: centerY - textSize.height / 2.0 - 0.5))
 
         case .blocked(let reason):
             // Ember 暖赤信号点 + 锁形矢量提示 + 紧凑文字（如「无活跃屏」）
@@ -209,6 +336,244 @@ private final class CursorPortalHaloView: NSView {
         ctx.addArc(center: arcCenter, radius: rect.width * 0.28, startAngle: 0, endAngle: .pi, clockwise: false)
         ctx.strokePath()
         ctx.restoreGState()
+    }
+
+    // MARK: - 双端统一 10 类 16×16 纯 CoreGraphics 矢量图标（零蓝色、零 Emoji、零系统异构图标）
+
+    private func drawDragFileVectorIcon(_ kind: DragFileIconKind, in ctx: CGContext, rect: CGRect) {
+        ctx.saveGState()
+        ctx.setStrokeColor(Self.inkLight.cgColor)
+        ctx.setFillColor(Self.inkLight.cgColor)
+        ctx.setLineWidth(1.25)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        switch kind {
+        case .folder:
+            drawFolderIcon(in: ctx, rect: rect)
+        case .multi:
+            drawMultiStackIcon(in: ctx, rect: rect)
+        case .image:
+            drawImageIcon(in: ctx, rect: rect)
+        case .video:
+            drawVideoIcon(in: ctx, rect: rect)
+        case .audio:
+            drawAudioIcon(in: ctx, rect: rect)
+        case .archive:
+            drawArchiveIcon(in: ctx, rect: rect)
+        case .pdf:
+            drawPdfIcon(in: ctx, rect: rect)
+        case .doc:
+            drawDocIcon(in: ctx, rect: rect)
+        case .code:
+            drawCodeIcon(in: ctx, rect: rect)
+        case .generic:
+            drawGenericPageIcon(in: ctx, rect: rect)
+        }
+        ctx.restoreGState()
+    }
+
+    /// 1. folder：带顶舌的极简单色文件夹轮廓（Cocoa Y 向上）
+    private func drawFolderIcon(in ctx: CGContext, rect: CGRect) {
+        let minX = rect.minX + 1.0
+        let maxX = rect.maxX - 1.0
+        let minY = rect.minY + 2.0
+        let maxY = rect.maxY - 2.0
+        let tabRight = minX + 5.2
+        let tabDropY = maxY - 2.2
+        let r: CGFloat = 1.6
+
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: minX + r, y: minY))
+        path.addLine(to: CGPoint(x: maxX - r, y: minY))
+        path.addQuadCurve(to: CGPoint(x: maxX, y: minY + r), control: CGPoint(x: maxX, y: minY))
+        path.addLine(to: CGPoint(x: maxX, y: tabDropY - r))
+        path.addQuadCurve(to: CGPoint(x: maxX - r, y: tabDropY), control: CGPoint(x: maxX, y: tabDropY))
+        path.addLine(to: CGPoint(x: tabRight + 1.4, y: tabDropY))
+        path.addLine(to: CGPoint(x: tabRight, y: maxY))
+        path.addLine(to: CGPoint(x: minX + r, y: maxY))
+        path.addQuadCurve(to: CGPoint(x: minX, y: maxY - r), control: CGPoint(x: minX, y: maxY))
+        path.addLine(to: CGPoint(x: minX, y: minY + r))
+        path.addQuadCurve(to: CGPoint(x: minX + r, y: minY), control: CGPoint(x: minX, y: minY))
+        path.closeSubpath()
+
+        ctx.addPath(path)
+        ctx.strokePath()
+    }
+
+    /// 2. multi：错落叠放双文档轮廓
+    private func drawMultiStackIcon(in ctx: CGContext, rect: CGRect) {
+        // 后层偏移纸张（低一阶亮度）
+        ctx.saveGState()
+        ctx.setStrokeColor(Self.titaniumLight.cgColor)
+        ctx.setLineWidth(1.1)
+        let backPath = CGMutablePath()
+        backPath.move(to: CGPoint(x: rect.minX + 4.5, y: rect.maxY - 1.5))
+        backPath.addLine(to: CGPoint(x: rect.maxX - 2.0, y: rect.maxY - 1.5))
+        backPath.addLine(to: CGPoint(x: rect.maxX - 2.0, y: rect.minY + 4.0))
+        ctx.addPath(backPath)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 前层主文档
+        let frontRect = CGRect(x: rect.minX + 1.5, y: rect.minY + 1.2, width: 9.8, height: 11.6)
+        drawFoldedSheet(in: ctx, rect: frontRect, fold: 3.0)
+    }
+
+    /// 3. image：圆角画框 + 山峰折线 + 左上微太阳圆点
+    private func drawImageIcon(in ctx: CGContext, rect: CGRect) {
+        let frame = rect.insetBy(dx: 1.2, dy: 1.8)
+        let framePath = CGPath(roundedRect: frame, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+        ctx.addPath(framePath)
+        ctx.strokePath()
+
+        // 左上角太阳点
+        let sunRect = CGRect(x: frame.minX + 2.5, y: frame.maxY - 4.8, width: 2.2, height: 2.2)
+        ctx.fillEllipse(in: sunRect)
+
+        // 山峰折线
+        ctx.move(to: CGPoint(x: frame.minX + 1.5, y: frame.minY + 2.2))
+        ctx.addLine(to: CGPoint(x: frame.minX + 5.2, y: frame.minY + 6.4))
+        ctx.addLine(to: CGPoint(x: frame.minX + 8.0, y: frame.minY + 4.0))
+        ctx.addLine(to: CGPoint(x: frame.minX + 10.4, y: frame.minY + 6.8))
+        ctx.addLine(to: CGPoint(x: frame.maxX - 1.5, y: frame.minY + 2.2))
+        ctx.strokePath()
+    }
+
+    /// 4. video：圆角影框 + 实心三角播放键
+    private func drawVideoIcon(in ctx: CGContext, rect: CGRect) {
+        let frame = rect.insetBy(dx: 1.2, dy: 2.2)
+        let framePath = CGPath(roundedRect: frame, cornerWidth: 2.2, cornerHeight: 2.2, transform: nil)
+        ctx.addPath(framePath)
+        ctx.strokePath()
+
+        let tri = CGMutablePath()
+        tri.move(to: CGPoint(x: rect.midX - 1.8, y: rect.midY + 3.0))
+        tri.addLine(to: CGPoint(x: rect.midX + 3.2, y: rect.midY))
+        tri.addLine(to: CGPoint(x: rect.midX - 1.8, y: rect.midY - 3.0))
+        tri.closeSubpath()
+        ctx.addPath(tri)
+        ctx.fillPath()
+    }
+
+    /// 5. audio：双连音符（音符头 + 符干 + 顶梁）
+    private func drawAudioIcon(in ctx: CGContext, rect: CGRect) {
+        // 两个音符头
+        ctx.fillEllipse(in: CGRect(x: rect.minX + 2.2, y: rect.minY + 1.8, width: 3.6, height: 3.0))
+        ctx.fillEllipse(in: CGRect(x: rect.maxX - 6.0, y: rect.minY + 3.0, width: 3.6, height: 3.0))
+
+        // 符干 + 顶梁
+        ctx.move(to: CGPoint(x: rect.minX + 5.3, y: rect.minY + 3.6))
+        ctx.addLine(to: CGPoint(x: rect.minX + 5.3, y: rect.maxY - 2.6))
+        ctx.addLine(to: CGPoint(x: rect.maxX - 2.9, y: rect.maxY - 1.4))
+        ctx.addLine(to: CGPoint(x: rect.maxX - 2.9, y: rect.minY + 4.8))
+        ctx.strokePath()
+    }
+
+    /// 6. archive：压缩包方盒 + 中轴拉链齿纹与拉头
+    private func drawArchiveIcon(in ctx: CGContext, rect: CGRect) {
+        let box = rect.insetBy(dx: 1.8, dy: 1.2)
+        let boxPath = CGPath(roundedRect: box, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+        ctx.addPath(boxPath)
+        ctx.strokePath()
+
+        // 中轴交错拉链齿
+        ctx.setLineWidth(1.1)
+        let midX = rect.midX
+        for i in 0..<3 {
+            let y = box.maxY - 2.6 - CGFloat(i) * 2.4
+            let xOffset: CGFloat = (i % 2 == 0) ? -1.4 : 0.2
+            ctx.move(to: CGPoint(x: midX + xOffset, y: y))
+            ctx.addLine(to: CGPoint(x: midX + xOffset + 1.4, y: y))
+        }
+        ctx.strokePath()
+
+        // 底部拉链滑块
+        let slider = CGRect(x: midX - 1.6, y: box.minY + 2.0, width: 3.2, height: 2.8)
+        let sliderPath = CGPath(roundedRect: slider, cornerWidth: 0.8, cornerHeight: 0.8, transform: nil)
+        ctx.addPath(sliderPath)
+        ctx.fillPath()
+    }
+
+    /// 7. pdf：折角文档 + 醒目单色反白 PDF 徽带
+    private func drawPdfIcon(in ctx: CGContext, rect: CGRect) {
+        let sheet = CGRect(x: rect.minX + 2.2, y: rect.minY + 1.0, width: 11.6, height: 14.0)
+        drawFoldedSheet(in: ctx, rect: sheet, fold: 3.4)
+
+        let band = CGRect(x: sheet.minX + 1.2, y: sheet.minY + 2.2, width: sheet.width - 2.4, height: 5.4)
+        let bandPath = CGPath(roundedRect: band, cornerWidth: 1.2, cornerHeight: 1.2, transform: nil)
+        ctx.addPath(bandPath)
+        ctx.fillPath()
+
+        let pdfStr = NSAttributedString(string: "PDF", attributes: Self.pdfMicroAttributes())
+        let sz = pdfStr.size()
+        pdfStr.draw(at: CGPoint(x: band.midX - sz.width / 2.0, y: band.midY - sz.height / 2.0))
+    }
+
+    /// 8. doc：折角文档 + 三行对齐正文短线
+    private func drawDocIcon(in ctx: CGContext, rect: CGRect) {
+        let sheet = CGRect(x: rect.minX + 2.2, y: rect.minY + 1.0, width: 11.6, height: 14.0)
+        drawFoldedSheet(in: ctx, rect: sheet, fold: 3.4)
+
+        ctx.setLineWidth(1.1)
+        let left = sheet.minX + 2.4
+        let right = sheet.maxX - 2.4
+        let ys: [CGFloat] = [sheet.minY + 8.0, sheet.minY + 5.6, sheet.minY + 3.2]
+        for (idx, y) in ys.enumerated() {
+            let lineEnd = (idx == 2) ? (right - 2.2) : right
+            ctx.move(to: CGPoint(x: left, y: y))
+            ctx.addLine(to: CGPoint(x: lineEnd, y: y))
+        }
+        ctx.strokePath()
+    }
+
+    /// 9. code：锐利单色 `< / >` 代码尖括号
+    private func drawCodeIcon(in ctx: CGContext, rect: CGRect) {
+        ctx.setLineWidth(1.35)
+        let midY = rect.midY
+        // 左尖括号 `<`
+        ctx.move(to: CGPoint(x: rect.minX + 5.2, y: midY + 3.8))
+        ctx.addLine(to: CGPoint(x: rect.minX + 1.6, y: midY))
+        ctx.addLine(to: CGPoint(x: rect.minX + 5.2, y: midY - 3.8))
+
+        // 右尖括号 `>`
+        ctx.move(to: CGPoint(x: rect.maxX - 5.2, y: midY + 3.8))
+        ctx.addLine(to: CGPoint(x: rect.maxX - 1.6, y: midY))
+        ctx.addLine(to: CGPoint(x: rect.maxX - 5.2, y: midY - 3.8))
+
+        // 中间斜杠 `/`
+        ctx.move(to: CGPoint(x: rect.midX - 1.2, y: midY - 4.4))
+        ctx.addLine(to: CGPoint(x: rect.midX + 1.2, y: midY + 4.4))
+        ctx.strokePath()
+    }
+
+    /// 10. generic：纯净单色折角文件纸张
+    private func drawGenericPageIcon(in ctx: CGContext, rect: CGRect) {
+        let sheet = CGRect(x: rect.minX + 2.2, y: rect.minY + 1.0, width: 11.6, height: 14.0)
+        drawFoldedSheet(in: ctx, rect: sheet, fold: 3.6)
+    }
+
+    private func drawFoldedSheet(in ctx: CGContext, rect: CGRect, fold: CGFloat) {
+        let r: CGFloat = 1.4
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - fold))
+        path.addLine(to: CGPoint(x: rect.maxX - fold, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
+        path.closeSubpath()
+        ctx.addPath(path)
+        ctx.strokePath()
+
+        // 折角内折线
+        ctx.move(to: CGPoint(x: rect.maxX - fold, y: rect.maxY))
+        ctx.addLine(to: CGPoint(x: rect.maxX - fold, y: rect.maxY - fold))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - fold))
+        ctx.strokePath()
     }
 }
 
@@ -302,6 +667,12 @@ private final class EdgePortalSeamView: NSView {
 
 @MainActor
 final class CursorPortalOverlayController {
+    enum DragOverlayState: Equatable {
+        case none
+        case fileDrag(iconKind: DragFileIconKind, itemCount: Int)
+        case unsupportedPromise
+    }
+
     private var haloPanel: ClickThroughPortalPanel?
     private var haloView: CursorPortalHaloView?
 
@@ -310,24 +681,87 @@ final class CursorPortalOverlayController {
     private var lastHaloOrigin: NSPoint?
 
     private(set) var currentMode: SoftKvmOverlayMode = .hidden
+    private(set) var localDragOverlay: DragOverlayState = .none
+    private(set) var remoteDragOverlay: DragOverlayState = .none
+
+    var hasActiveRemoteDragOverlay: Bool {
+        remoteDragOverlay != .none
+    }
+
+    /// 源端本地拖拽文件探测完成后设置/清理拖拽浮标覆盖（仅在 `.armedLocal` 态点亮，不干扰常规跨屏或远端拖拽浮标）。
+    func setLocalDragOverlay(_ state: DragOverlayState, cursorCGPoint: CGPoint? = nil) {
+        guard localDragOverlay != state else { return }
+        localDragOverlay = state
+        guard remoteDragOverlay == .none else { return }
+        if case .armedLocal = currentMode {
+            renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+        }
+    }
+
+    /// 目标端收到 `0x2B DragSessionSync(enter)` 时点亮跨设备拖拽浮标（在 `ControlledByPeer` 全程跟随远端注入光标）。
+    func showRemoteDragOverlay(iconKind: DragFileIconKind, itemCount: Int, cursorCGPoint: CGPoint) {
+        remoteDragOverlay = .fileDrag(iconKind: iconKind, itemCount: itemCount)
+        refreshMainDisplayHeight()
+        renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+    }
+
+    /// 目标端收到 `0x2B(cancel)` / `0x2C(commit)` 或退出受控态时立即熄灭拖拽浮标。
+    func clearRemoteDragOverlay(cursorCGPoint: CGPoint? = nil) {
+        guard remoteDragOverlay != .none else { return }
+        remoteDragOverlay = .none
+        renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+    }
 
     /// 根据状态机输出更新视觉模式（并在必要时同步定位到当前鼠标 CG 坐标）
     func apply(mode: SoftKvmOverlayMode, cursorCGPoint: CGPoint? = nil) {
         currentMode = mode
         refreshMainDisplayHeight()
-        switch mode {
-        case .hidden:
-            hideAll()
+        renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+    }
 
-        case .armedLocal(let seams, let peerHostName):
+    private func renderEffectiveOverlay(cursorCGPoint: CGPoint?) {
+        // 优先处理目标端（被控端）正在进行的跨设备文件拖拽浮标
+        if case .fileDrag(let iconKind, let itemCount) = remoteDragOverlay {
             ensureHaloPanel()
-            haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
+            haloView?.style = .armedDrag(iconKind: iconKind, itemCount: itemCount)
             resizeHaloPanel()
             if let pt = cursorCGPoint ?? currentCursorCGPoint() {
                 positionHalo(atCursorCGPoint: pt)
             }
             haloPanel?.orderFrontRegardless()
 
+            switch currentMode {
+            case .armedRemoteReturn(let seams, _), .armedLocal(let seams, _):
+                showEdgeSeams(for: seams)
+            case .hidden, .blockedNoPeerDisplay:
+                hideSeams()
+            }
+            return
+        }
+
+        switch currentMode {
+        case .hidden:
+            lastHaloOrigin = nil
+            if haloPanel?.isVisible == true {
+                haloPanel?.orderOut(nil)
+            }
+            hideSeams()
+
+        case .armedLocal(let seams, let peerHostName):
+            ensureHaloPanel()
+            switch localDragOverlay {
+            case .fileDrag(let iconKind, let itemCount):
+                haloView?.style = .armedDrag(iconKind: iconKind, itemCount: itemCount)
+            case .unsupportedPromise:
+                haloView?.style = .armedDragUnsupported
+            case .none:
+                haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
+            }
+            resizeHaloPanel()
+            if let pt = cursorCGPoint ?? currentCursorCGPoint() {
+                positionHalo(atCursorCGPoint: pt)
+            }
+            haloPanel?.orderFrontRegardless()
             showEdgeSeams(for: seams)
 
         case .armedRemoteReturn(let seams, let peerHostName):
@@ -338,7 +772,6 @@ final class CursorPortalOverlayController {
                 positionHalo(atCursorCGPoint: pt)
             }
             haloPanel?.orderFrontRegardless()
-
             showEdgeSeams(for: seams)
 
         case .blockedNoPeerDisplay(let reasonText):
@@ -355,12 +788,14 @@ final class CursorPortalOverlayController {
 
     /// 高频光标移动热路径（直接在事件回调中同步更新 panel 原点，无动画延迟，匹配 120/160Hz ProMotion）
     func updateCursorPosition(cgPoint: CGPoint) {
-        guard currentMode != .hidden, haloPanel?.isVisible == true else { return }
+        guard (currentMode != .hidden || remoteDragOverlay != .none), haloPanel?.isVisible == true else { return }
         positionHalo(atCursorCGPoint: cgPoint)
     }
 
     func hideAll() {
         currentMode = .hidden
+        localDragOverlay = .none
+        remoteDragOverlay = .none
         lastHaloOrigin = nil
         if haloPanel?.isVisible == true {
             haloPanel?.orderOut(nil)
@@ -390,27 +825,18 @@ final class CursorPortalOverlayController {
     }
 
     private func positionHalo(atCursorCGPoint cgPoint: CGPoint) {
-        guard let panel = haloPanel else { return }
+        guard let panel = haloPanel, let view = haloView else { return }
         let cocoaCursor = cgPointToCocoa(cgPoint)
         let size = panel.frame.size
+        let screenFrame = screenContaining(cocoaPoint: cocoaCursor)?.frame
 
-        // 默认锚定在光标热点右下方（不遮挡指针尖端）；临近屏幕右/下边时平滑翻转到左/上方
-        var originX = cocoaCursor.x + 14.0
-        var originY = cocoaCursor.y - size.height - 10.0
-
-        if let screen = screenContaining(cocoaPoint: cocoaCursor) {
-            let frame = screen.frame
-            if originX + size.width > frame.maxX - 4 {
-                originX = cocoaCursor.x - size.width - 10.0
-            }
-            if originY < frame.minY + 4 {
-                originY = cocoaCursor.y + 14.0
-            }
-            originX = min(max(originX, frame.minX + 2), frame.maxX - size.width - 2)
-            originY = min(max(originY, frame.minY + 2), frame.maxY - size.height - 2)
-        }
-
-        let nextOrigin = NSPoint(x: originX.rounded(), y: originY.rounded())
+        let computed = DragHaloPlacementPolicy.computeOrigin(
+            cocoaCursor: cocoaCursor,
+            haloSize: size,
+            screenFrame: screenFrame,
+            isDragStyle: view.style.isDragStyle
+        )
+        let nextOrigin = NSPoint(x: computed.x, y: computed.y)
         if lastHaloOrigin != nextOrigin {
             lastHaloOrigin = nextOrigin
             panel.setFrameOrigin(nextOrigin)
