@@ -28,7 +28,7 @@ enum PeerSocketError: Error, CustomStringConvertible {
 enum PeerSocketHelpers {
     static let bulkSocketBufferBytes: Int32 = 256 * 1024
 
-    static func configureTcpSocket(_ fd: Int32, noDelay: Bool, bufferSize: Int32?) {
+    static func configureTcpSocket(_ fd: Int32, noDelay: Bool, bufferSize: Int32?, isIPv6: Bool = false) {
         var one: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -38,7 +38,11 @@ enum PeerSocketHelpers {
             var serviceType: Int32 = NET_SERVICE_TYPE_AV
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
             var tos: Int32 = IPTOS_LOWDELAY
-            _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+            if isIPv6 {
+                _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
+            } else {
+                _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+            }
         }
         if var bufSize = bufferSize {
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
@@ -46,9 +50,48 @@ enum PeerSocketHelpers {
         }
     }
 
-    static func createTcpListener(
+    static func resolveInterfaceIndex(_ scopeOrName: String?) -> UInt32 {
+        guard let raw = scopeOrName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return 0
+        }
+        if let numeric = UInt32(raw), numeric > 0 {
+            return numeric
+        }
+        return Darwin.if_nametoindex(raw)
+    }
+
+    /// 从 `accept` / `recvfrom` 得到的 `sockaddr_storage` 提取对端展示用裸 IP、可回拨地址（含 IPv6 `%scope`）及接口名。
+    static func extractRemoteAddress(from storage: sockaddr_storage) -> (displayIP: String, dialTarget: String, scopeInterface: String?) {
+        var copy = storage
+        if copy.ss_family == sa_family_t(AF_INET) {
+            var sin = sockaddr_in()
+            memcpy(&sin, &copy, MemoryLayout<sockaddr_in>.size)
+            let ip = LanScanner.formatIPv4(UInt32(bigEndian: sin.sin_addr.s_addr))
+            return (ip, ip, nil)
+        }
+        if copy.ss_family == sa_family_t(AF_INET6) {
+            var sin6 = sockaddr_in6()
+            memcpy(&sin6, &copy, MemoryLayout<sockaddr_in6>.size)
+            if let mappedV4 = LanScanner.extractIPv4Mapped(from: sin6.sin6_addr) {
+                let ip = LanScanner.formatIPv4(mappedV4)
+                return (ip, ip, nil)
+            }
+            let (cleanAddr, embeddedScope) = LanScanner.clearEmbeddedIPv6Scope(in: sin6.sin6_addr)
+            let bareIP = LanScanner.formatIPv6(cleanAddr)
+            let scopeId = sin6.sin6_scope_id != 0 ? sin6.sin6_scope_id : embeddedScope
+            let iface = PeerLinkSystemProbe.interfaceName(forIfIndex: scopeId)
+            if LanScanner.isIPv6LinkLocal(bareIP), let iface, !iface.isEmpty {
+                return (bareIP, "\(bareIP)%\(iface)", iface)
+            }
+            return (bareIP, bareIP, iface)
+        }
+        return ("", "", nil)
+    }
+
+    private static func createIPv4TcpListener(
         port: UInt16,
-        bindAddress: String? = nil,
+        bindAddress: String?,
         noDelay: Bool,
         bufferSize: Int32?
     ) throws -> (fd: Int32, boundPort: UInt16) {
@@ -58,7 +101,7 @@ enum PeerSocketHelpers {
         }
         var one: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-        configureTcpSocket(fd, noDelay: noDelay, bufferSize: bufferSize)
+        configureTcpSocket(fd, noDelay: noDelay, bufferSize: bufferSize, isIPv6: false)
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -97,21 +140,201 @@ enum PeerSocketHelpers {
         return (fd, boundPort)
     }
 
+    private static func createIPv6TcpListener(
+        port: UInt16,
+        bindAddress: String?,
+        dualStack: Bool,
+        noDelay: Bool,
+        bufferSize: Int32?
+    ) throws -> (fd: Int32, boundPort: UInt16) {
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw PeerSocketError.socketCreateFailed(errno)
+        }
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var v6Only: Int32 = dualStack ? 0 : 1
+        if Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size)) != 0 && dualStack {
+            let err = errno
+            Darwin.close(fd)
+            throw PeerSocketError.bindFailed(port, err)
+        }
+        configureTcpSocket(fd, noDelay: noDelay, bufferSize: bufferSize, isIPv6: true)
+
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = port.bigEndian
+        if let bindAddress {
+            let (bare, scope) = LanScanner.splitScopedIP(bindAddress)
+            guard let in6 = LanScanner.parseIPv6(bare) else {
+                Darwin.close(fd)
+                throw PeerSocketError.bindFailed(port, EINVAL)
+            }
+            addr.sin6_addr = in6
+            if let scope {
+                addr.sin6_scope_id = resolveInterfaceIndex(scope)
+            }
+        } else {
+            addr.sin6_addr = in6_addr() // in6addr_any (::)
+        }
+
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindRc == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw PeerSocketError.bindFailed(port, err)
+        }
+        guard Darwin.listen(fd, 16) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw PeerSocketError.listenFailed(err)
+        }
+
+        var actual = sockaddr_in6()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        _ = withUnsafeMutablePointer(to: &actual) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &actualLen)
+            }
+        }
+        let boundPort = UInt16(bigEndian: actual.sin6_port)
+        return (fd, boundPort)
+    }
+
+    static func createTcpListener(
+        port: UInt16,
+        bindAddress: String? = nil,
+        noDelay: Bool,
+        bufferSize: Int32?
+    ) throws -> (fd: Int32, boundPort: UInt16) {
+        if let bindAddress {
+            let trimmed = bindAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            if LanScanner.parseIPv4(trimmed) != nil {
+                return try createIPv4TcpListener(port: port, bindAddress: trimmed, noDelay: noDelay, bufferSize: bufferSize)
+            }
+            if LanScanner.isValidIPv6(trimmed) {
+                return try createIPv6TcpListener(port: port, bindAddress: trimmed, dualStack: false, noDelay: noDelay, bufferSize: bufferSize)
+            }
+        }
+        // 默认优先创建双栈 AF_INET6（IPV6_V6ONLY = 0）同时接收 IPv4 与 IPv6 连接；若系统禁用 IPv6 则回退 AF_INET
+        do {
+            return try createIPv6TcpListener(port: port, bindAddress: nil, dualStack: true, noDelay: noDelay, bufferSize: bufferSize)
+        } catch {
+            return try createIPv4TcpListener(port: port, bindAddress: nil, noDelay: noDelay, bufferSize: bufferSize)
+        }
+    }
+
+    private static func waitForNonBlockingConnect(fd: Int32, ip: String, port: UInt16, timeoutMs: Int) throws {
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pollRc = Darwin.poll(&pfd, 1, Int32(max(50, timeoutMs)))
+        if pollRc == 0 {
+            throw PeerSocketError.connectTimedOut(ip, port)
+        }
+        if pollRc < 0 {
+            throw PeerSocketError.connectFailed(ip, port, errno)
+        }
+        var soErr: Int32 = 0
+        var optLen = socklen_t(MemoryLayout<Int32>.size)
+        if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &optLen) != 0 || soErr != 0 {
+            throw PeerSocketError.connectFailed(ip, port, soErr != 0 ? soErr : errno)
+        }
+    }
+
     static func connectTcp(
         ip: String,
         port: UInt16,
         timeoutMs: Int = 3000,
         noDelay: Bool,
-        bufferSize: Int32?
+        bufferSize: Int32?,
+        boundInterfaceName: String? = nil
     ) throws -> Int32 {
-        guard let ipVal = LanScanner.parseIPv4(ip) else {
+        let stripped = LanScanner.stripIPv4MappedPrefix(ip)
+        let (bareIP, parsedScope) = LanScanner.splitScopedIP(stripped)
+
+        if let ipVal = LanScanner.parseIPv4(bareIP) {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                throw PeerSocketError.socketCreateFailed(errno)
+            }
+            configureTcpSocket(fd, noDelay: noDelay, bufferSize: bufferSize, isIPv6: false)
+
+            // 有线 / Link-Local (169.254/16) 或显式指定网卡时绑定 IP_BOUND_IF，绕开 VPN utun* / Wi-Fi 路由劫持
+            var effectiveBindIface = boundInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (effectiveBindIface ?? "").isEmpty {
+                let activeIfaces = PeerNetworkInterfaces.activeEligibleInterfaces()
+                if let matched = PeerNetworkInterfaces.matchingSourceInterface(forTargetIP: bareIP, among: activeIfaces),
+                   matched.isWiredHint || matched.isLinkLocal {
+                    effectiveBindIface = matched.name
+                }
+            }
+            if let iface = effectiveBindIface, !iface.isEmpty {
+                var ifIdx = resolveInterfaceIndex(iface)
+                if ifIdx > 0 {
+                    _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+                }
+            }
+
+            let origFlags = Darwin.fcntl(fd, F_GETFL, 0)
+            guard origFlags >= 0, Darwin.fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) == 0 else {
+                let err = errno
+                Darwin.close(fd)
+                throw PeerSocketError.connectFailed(ip, port, err)
+            }
+
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = port.bigEndian
+            sin.sin_addr = in_addr(s_addr: ipVal.bigEndian)
+
+            let rc = withUnsafePointer(to: &sin) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+
+            if rc != 0 {
+                if errno != EINPROGRESS {
+                    let err = errno
+                    Darwin.close(fd)
+                    throw PeerSocketError.connectFailed(ip, port, err)
+                }
+                do {
+                    try waitForNonBlockingConnect(fd: fd, ip: ip, port: port, timeoutMs: timeoutMs)
+                } catch {
+                    Darwin.close(fd)
+                    throw error
+                }
+            }
+
+            _ = Darwin.fcntl(fd, F_SETFL, origFlags)
+            return fd
+        }
+
+        guard let in6Addr = LanScanner.parseIPv6(bareIP) else {
             throw PeerSocketError.connectFailed(ip, port, EINVAL)
         }
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+
+        let scopeToken = (parsedScope?.isEmpty == false) ? parsedScope : boundInterfaceName
+        var scopeIdx = resolveInterfaceIndex(scopeToken)
+        if LanScanner.isIPv6LinkLocalAddr(in6Addr) && scopeIdx == 0 {
+            throw PeerSocketError.connectFailed(ip, port, EINVAL)
+        }
+
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw PeerSocketError.socketCreateFailed(errno)
         }
-        configureTcpSocket(fd, noDelay: noDelay, bufferSize: bufferSize)
+        configureTcpSocket(fd, noDelay: noDelay, bufferSize: bufferSize, isIPv6: true)
+
+        if scopeIdx > 0 {
+            _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &scopeIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
 
         let origFlags = Darwin.fcntl(fd, F_GETFL, 0)
         guard origFlags >= 0, Darwin.fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) == 0 else {
@@ -120,15 +343,16 @@ enum PeerSocketHelpers {
             throw PeerSocketError.connectFailed(ip, port, err)
         }
 
-        var sin = sockaddr_in()
-        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        sin.sin_family = sa_family_t(AF_INET)
-        sin.sin_port = port.bigEndian
-        sin.sin_addr = in_addr(s_addr: ipVal.bigEndian)
+        var sin6 = sockaddr_in6()
+        sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        sin6.sin6_family = sa_family_t(AF_INET6)
+        sin6.sin6_port = port.bigEndian
+        sin6.sin6_addr = in6Addr
+        sin6.sin6_scope_id = scopeIdx
 
-        let rc = withUnsafePointer(to: &sin) { ptr in
+        let rc = withUnsafePointer(to: &sin6) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
 
@@ -138,22 +362,11 @@ enum PeerSocketHelpers {
                 Darwin.close(fd)
                 throw PeerSocketError.connectFailed(ip, port, err)
             }
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let pollRc = Darwin.poll(&pfd, 1, Int32(max(50, timeoutMs)))
-            if pollRc == 0 {
+            do {
+                try waitForNonBlockingConnect(fd: fd, ip: ip, port: port, timeoutMs: timeoutMs)
+            } catch {
                 Darwin.close(fd)
-                throw PeerSocketError.connectTimedOut(ip, port)
-            }
-            if pollRc < 0 {
-                let err = errno
-                Darwin.close(fd)
-                throw PeerSocketError.connectFailed(ip, port, err)
-            }
-            var soErr: Int32 = 0
-            var optLen = socklen_t(MemoryLayout<Int32>.size)
-            if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &optLen) != 0 || soErr != 0 {
-                Darwin.close(fd)
-                throw PeerSocketError.connectFailed(ip, port, soErr != 0 ? soErr : errno)
+                throw error
             }
         }
 
@@ -227,8 +440,12 @@ enum PeerSocketHelpers {
 final class PeerChannelSession {
     let channel: PeerChannelKind
     let remoteIP: String
+    let remoteDialTarget: String
+    let boundInterfaceName: String?
     let localInterfaceName: String?
     let localIP: String?
+    let localTransportKind: PeerTransportKind
+    let isLinkLocal: Bool
     let peerRecord: TrustedPeerRecord
 
     private let fd: Int32
@@ -246,15 +463,37 @@ final class PeerChannelSession {
     init(
         channel: PeerChannelKind,
         remoteIP: String,
+        remoteDialTarget: String? = nil,
+        boundInterfaceName: String? = nil,
         fd: Int32,
         peerRecord: TrustedPeerRecord,
         initialTrailingBytes: Data = Data()
     ) {
         self.channel = channel
-        self.remoteIP = remoteIP
+        let strippedRemote = LanScanner.stripIPv4MappedPrefix(remoteIP)
+        let (cleanRemote, parsedScope) = LanScanner.splitScopedIP(strippedRemote)
+        self.remoteIP = cleanRemote
         let localEndpoint = PeerLinkSystemProbe.localEndpointInfo(forSocketFd: fd)
-        self.localInterfaceName = localEndpoint.interfaceName
+        let resolvedIface = localEndpoint.interfaceName ?? boundInterfaceName ?? parsedScope
+        self.localInterfaceName = resolvedIface
         self.localIP = localEndpoint.localIP
+        self.boundInterfaceName = boundInterfaceName ?? parsedScope ?? localEndpoint.interfaceName
+        if let explicitTarget = remoteDialTarget, !explicitTarget.isEmpty {
+            self.remoteDialTarget = explicitTarget
+        } else if LanScanner.isIPv6LinkLocal(cleanRemote), let iface = self.boundInterfaceName, !iface.isEmpty {
+            self.remoteDialTarget = "\(cleanRemote)%\(iface)"
+        } else {
+            self.remoteDialTarget = cleanRemote
+        }
+        let syncHint = PeerLinkSystemProbe.interfaceTransportKind(forBSDName: resolvedIface)
+        self.localTransportKind = PeerLinkDiagnosticsEvaluator.resolveTransportKind(
+            localInterfaceName: resolvedIface,
+            wifiInterfaceName: nil,
+            remoteIP: cleanRemote,
+            localInterfaceTransportHint: syncHint
+        )
+        self.isLinkLocal = PeerLinkDiagnosticsEvaluator.isLinkLocalAddress(localEndpoint.localIP)
+            || PeerLinkDiagnosticsEvaluator.isLinkLocalAddress(cleanRemote)
         self.peerRecord = peerRecord
         self.fd = fd
         self.initialTrailingBytes = initialTrailingBytes
@@ -567,6 +806,18 @@ final class PeerConnectionEngine {
         return controlSession?.remoteIP
     }
 
+    var activeControlDialTarget: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlSession?.remoteDialTarget
+    }
+
+    var activeControlBoundInterface: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlSession?.boundInterfaceName
+    }
+
     var activeControlLocalInterface: String? {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -577,6 +828,28 @@ final class PeerConnectionEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return controlSession?.localIP
+    }
+
+    var activeControlLocalTransport: PeerTransportKind {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlSession?.localTransportKind ?? .unknown
+    }
+
+    var activeControlIsLinkLocal: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlSession?.isLinkLocal ?? false
+    }
+
+    var isActiveControlHeartbeatHealthy: Bool {
+        stateLock.lock()
+        let ctrl = controlSession
+        let lastAct = lastControlActivityMs
+        stateLock.unlock()
+        guard let ctrl, !ctrl.isClosed else { return false }
+        if lastAct <= 0 { return true }
+        return (PeerLayoutEngine.currentEpochMs() - lastAct) <= 5500
     }
 
     var currentPendingTrustRequest: PendingTrustRequest? {
@@ -799,24 +1072,42 @@ final class PeerConnectionEngine {
         ctrlPort: UInt16 = PeerWireConstants.controlPort,
         bulkPort: UInt16 = PeerWireConstants.bulkPort,
         expectedHostId: String? = nil,
+        boundInterfaceName: String? = nil,
         connectTimeoutMs: Int = 3000,
         handshakeTimeoutMs: Int = 32_000,
+        suppressConnectingStatus: Bool = false,
         completion: ((Result<TrustedPeerRecord, Error>) -> Void)? = nil
     ) {
-        onStatusChanged?(.connecting(ip: ip))
+        let stripped = LanScanner.stripIPv4MappedPrefix(ip)
+        let (cleanDisplayIP, parsedScope) = LanScanner.splitScopedIP(stripped)
+        let effectiveBoundIface = (boundInterfaceName?.isEmpty == false) ? boundInterfaceName : parsedScope
+        let dialTarget: String
+        if LanScanner.isIPv6LinkLocal(cleanDisplayIP),
+           parsedScope == nil,
+           let iface = effectiveBoundIface,
+           !iface.isEmpty {
+            dialTarget = "\(cleanDisplayIP)%\(iface)"
+        } else {
+            dialTarget = stripped
+        }
+
+        if !suppressConnectingStatus && !isControlConnected {
+            onStatusChanged?(.connecting(ip: cleanDisplayIP))
+        }
 
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.markOutboundDial(hostId: expectedHostId, ip: ip, active: true)
+            self.markOutboundDial(hostId: expectedHostId, ip: cleanDisplayIP, active: true)
             defer {
-                self.markOutboundDial(hostId: expectedHostId, ip: ip, active: false)
+                self.markOutboundDial(hostId: expectedHostId, ip: cleanDisplayIP, active: false)
             }
 
             do {
                 let (session, record) = try self.performClientHandshake(
-                    ip: ip,
+                    ip: dialTarget,
                     port: ctrlPort,
                     channel: .control,
+                    boundInterfaceName: effectiveBoundIface,
                     connectTimeoutMs: connectTimeoutMs,
                     handshakeTimeoutMs: handshakeTimeoutMs
                 )
@@ -830,16 +1121,23 @@ final class PeerConnectionEngine {
                 if !wasAlreadyTrusted {
                     self.onPaired?(record)
                 }
-                self.dialBulkChannelAsync(ip: ip, bulkPort: bulkPort)
+                let bulkBoundIface = effectiveBoundIface ?? session.boundInterfaceName ?? session.localInterfaceName
+                self.dialBulkChannelAsync(
+                    ip: session.remoteDialTarget,
+                    bulkPort: bulkPort,
+                    boundInterfaceName: bulkBoundIface
+                )
                 completion?(.success(record))
             } catch {
-                self.notifyStatusChanged()
+                if !suppressConnectingStatus && !self.isControlConnected {
+                    self.notifyStatusChanged()
+                }
                 completion?(.failure(error))
             }
         }
     }
 
-    private func dialBulkChannelAsync(ip: String, bulkPort: UInt16) {
+    private func dialBulkChannelAsync(ip: String, bulkPort: UInt16, boundInterfaceName: String? = nil) {
         guard bulkPort > 0 else { return }
         ioQueue.async { [weak self] in
             guard let self else { return }
@@ -848,6 +1146,7 @@ final class PeerConnectionEngine {
                     ip: ip,
                     port: bulkPort,
                     channel: .bulk,
+                    boundInterfaceName: boundInterfaceName,
                     connectTimeoutMs: 3000,
                     handshakeTimeoutMs: 5000
                 )
@@ -862,6 +1161,7 @@ final class PeerConnectionEngine {
         ip: String,
         port: UInt16,
         channel: PeerChannelKind,
+        boundInterfaceName: String? = nil,
         connectTimeoutMs: Int,
         handshakeTimeoutMs: Int
     ) throws -> (PeerChannelSession, TrustedPeerRecord) {
@@ -870,7 +1170,8 @@ final class PeerConnectionEngine {
             port: port,
             timeoutMs: connectTimeoutMs,
             noDelay: channel == .control,
-            bufferSize: channel == .bulk ? PeerSocketHelpers.bulkSocketBufferBytes : nil
+            bufferSize: channel == .bulk ? PeerSocketHelpers.bulkSocketBufferBytes : nil,
+            boundInterfaceName: boundInterfaceName
         )
         do {
             let t1 = PeerLayoutEngine.currentEpochMs()
@@ -909,16 +1210,19 @@ final class PeerConnectionEngine {
                 onClockSample?(echoTs, serverTs, t3, serverHostId)
             }
 
+            let (cleanIP, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(ip))
             let record = TrustedPeerRecord(
                 peerHostId: serverHostId,
-                peerHostName: serverHello.hostName ?? ip,
+                peerHostName: serverHello.hostName ?? cleanIP,
                 peerOs: serverHello.os ?? "windows",
                 pairedAtMs: t3
             )
             let trailing = decoder.drainRemainingBytes()
             let session = PeerChannelSession(
                 channel: channel,
-                remoteIP: ip,
+                remoteIP: cleanIP,
+                remoteDialTarget: ip,
+                boundInterfaceName: boundInterfaceName,
                 fd: fd,
                 peerRecord: record,
                 initialTrailingBytes: trailing
@@ -959,8 +1263,8 @@ final class PeerConnectionEngine {
                 break
             }
 
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var clientAddr = sockaddr_storage()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                     Darwin.accept(listenFd, saPtr, &clientLen)
@@ -971,20 +1275,34 @@ final class PeerConnectionEngine {
                 break
             }
 
-            let remoteIP = LanScanner.formatIPv4(UInt32(bigEndian: clientAddr.sin_addr.s_addr))
+            let remote = PeerSocketHelpers.extractRemoteAddress(from: clientAddr)
+            let isIPv6 = (clientAddr.ss_family == sa_family_t(AF_INET6)) && !remote.displayIP.contains(".")
             PeerSocketHelpers.configureTcpSocket(
                 clientFd,
                 noDelay: channel == .control,
-                bufferSize: channel == .bulk ? PeerSocketHelpers.bulkSocketBufferBytes : nil
+                bufferSize: channel == .bulk ? PeerSocketHelpers.bulkSocketBufferBytes : nil,
+                isIPv6: isIPv6
             )
 
             ioQueue.async { [weak self] in
-                self?.handleIncomingSocket(fd: clientFd, remoteIP: remoteIP, channel: channel)
+                self?.handleIncomingSocket(
+                    fd: clientFd,
+                    remoteDisplayIP: remote.displayIP,
+                    remoteDialTarget: remote.dialTarget,
+                    scopeInterface: remote.scopeInterface,
+                    channel: channel
+                )
             }
         }
     }
 
-    private func handleIncomingSocket(fd: Int32, remoteIP: String, channel: PeerChannelKind) {
+    private func handleIncomingSocket(
+        fd: Int32,
+        remoteDisplayIP: String,
+        remoteDialTarget: String,
+        scopeInterface: String?,
+        channel: PeerChannelKind
+    ) {
         do {
             var decoder = PeerHandshakeFrameDecoder()
             let firstData = try PeerSocketHelpers.readHandshakeFrame(fd: fd, decoder: &decoder, timeoutMs: 5000)
@@ -996,7 +1314,7 @@ final class PeerConnectionEngine {
                 if probe.v == PeerWireConstants.protocolVersion,
                    !probe.hostId.isEmpty,
                    probe.hostId != identityStore.hostId {
-                    onProbeReceived?(probe, remoteIP)
+                    onProbeReceived?(probe, remoteDialTarget)
                     let ack = PeerProbeAck(
                         ok: true,
                         hostId: identityStore.hostId,
@@ -1033,7 +1351,7 @@ final class PeerConnectionEngine {
 
             let existingTrusted = identityStore.pairedPeer
             let isAlreadyTrusted = (existingTrusted?.peerHostId == hello.hostId)
-            let isMutualDial = isCurrentlyDialing(hostId: hello.hostId, ip: remoteIP)
+            let isMutualDial = isCurrentlyDialing(hostId: hello.hostId, ip: remoteDisplayIP)
             var newlyPaired = false
 
             if isAlreadyTrusted {
@@ -1043,7 +1361,7 @@ final class PeerConnectionEngine {
                 newlyPaired = true
             } else if channel == .control {
                 // 首次入站连接：弹审批并保活控制 socket 最多 30s 等待用户点击「允许/拒绝」
-                let approved = waitForUserTrustApproval(hello: hello, remoteIP: remoteIP, fd: fd)
+                let approved = waitForUserTrustApproval(hello: hello, remoteIP: remoteDisplayIP, fd: fd)
                 guard approved else {
                     sendRejectedServerHello(fd: fd, error: "rejected")
                     Darwin.close(fd)
@@ -1087,7 +1405,9 @@ final class PeerConnectionEngine {
             let trailing = decoder.drainRemainingBytes()
             let session = PeerChannelSession(
                 channel: channel,
-                remoteIP: remoteIP,
+                remoteIP: remoteDisplayIP,
+                remoteDialTarget: remoteDialTarget,
+                boundInterfaceName: scopeInterface,
                 fd: fd,
                 peerRecord: record,
                 initialTrailingBytes: trailing
@@ -1097,7 +1417,7 @@ final class PeerConnectionEngine {
                 onPaired?(record)
             }
         } catch {
-            AppLogger.shared.warning("Peer 入站 \(channel.rawValue) 握手失败 (\(remoteIP)): \(error)", category: .peer)
+            AppLogger.shared.warning("Peer 入站 \(channel.rawValue) 握手失败 (\(remoteDisplayIP)): \(error)", category: .peer)
             Darwin.close(fd)
         }
     }

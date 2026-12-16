@@ -176,6 +176,66 @@ func runLanScannerTests() {
         try lanExpectEqual(miss, [])
     }
 
+    check("双栈 IP 工具函数：IPv4-mapped 剥离、%scope 拆分、IPv6/Link-Local 校验与紧凑展示") {
+        try lanExpectEqual(LanScanner.stripIPv4MappedPrefix("::ffff:192.168.3.53"), "192.168.3.53")
+        try lanExpectEqual(LanScanner.stripIPv4MappedPrefix("::FFFF:10.10.10.1"), "10.10.10.1")
+        try lanExpectEqual(LanScanner.stripIPv4MappedPrefix("::ffff:c0a8:0335"), "192.168.3.53")
+        try lanExpectEqual(LanScanner.stripIPv4MappedPrefix("fe80::1%en8"), "fe80::1%en8")
+        try lanExpectEqual(LanScanner.stripIPv4MappedPrefix("192.168.3.10"), "192.168.3.10")
+
+        let s1 = LanScanner.splitScopedIP("fe80::cd7:3884:9aec:e673%en8")
+        try lanExpectEqual(s1.address, "fe80::cd7:3884:9aec:e673")
+        try lanExpectEqual(s1.scope, "en8")
+        let s2 = LanScanner.splitScopedIP("192.168.3.10")
+        try lanExpectEqual(s2.address, "192.168.3.10")
+        try lanExpectEqual(s2.scope, nil)
+
+        try lanExpect(LanScanner.isValidIPv6("fe80::cd7:3884:9aec:e673"), "bare fe80 valid")
+        try lanExpect(LanScanner.isValidIPv6("fe80::cd7:3884:9aec:e673%en8"), "scoped fe80 valid")
+        try lanExpect(LanScanner.isValidIPv6("::1"), "::1 valid")
+        try lanExpect(!LanScanner.isValidIPv6("fe80::1%"), "trailing empty scope invalid")
+        try lanExpect(!LanScanner.isValidIPv6("192.168.3.10"), "IPv4 not IPv6")
+        try lanExpect(!LanScanner.isValidIPv6("not-an-ip"), "garbage not IPv6")
+
+        try lanExpect(LanScanner.isIPv6LinkLocal("fe80::1"), "fe80::1 is link-local")
+        try lanExpect(LanScanner.isIPv6LinkLocal("febf::abcd%en8"), "febf::/10 is link-local")
+        try lanExpect(!LanScanner.isIPv6LinkLocal("fc00::1"), "ULA not link-local")
+        try lanExpect(!LanScanner.isIPv6LinkLocal("2001:db8::1"), "global not link-local")
+
+        try lanExpect(LanScanner.isLinkLocalAddress("169.254.42.10"), "169.254 is link-local")
+        try lanExpect(LanScanner.isLinkLocalAddress("::ffff:169.254.42.10"), "v4-mapped 169.254 is link-local")
+        try lanExpect(LanScanner.isLinkLocalAddress("fe80::cd7:3884:9aec:e673%en8"), "scoped fe80 is link-local")
+        try lanExpect(!LanScanner.isLinkLocalAddress("192.168.3.53"), "LAN IPv4 not link-local")
+        try lanExpect(!LanScanner.isLinkLocalAddress("10.10.10.1"), "10.x not link-local")
+
+        try lanExpect(LanScanner.isValidHostIP("192.168.3.53"), "valid IPv4")
+        try lanExpect(LanScanner.isValidHostIP("fe80::1%en8"), "valid scoped IPv6")
+        try lanExpect(LanScanner.isValidHostIP("::1"), "valid IPv6")
+        try lanExpect(!LanScanner.isValidHostIP(""), "empty invalid")
+        try lanExpect(!LanScanner.isValidHostIP("192.168.3.999"), "out-of-range IPv4 invalid")
+
+        try lanExpectEqual(LanScanner.formatCompactDisplayIP("192.168.3.53"), "192.168.3.53")
+        try lanExpectEqual(LanScanner.formatCompactDisplayIP("::ffff:192.168.3.53"), "192.168.3.53")
+        try lanExpectEqual(LanScanner.formatCompactDisplayIP("fe80::1%en8"), "fe80::1")
+        try lanExpectEqual(LanScanner.formatCompactDisplayIP("fe80::cd7:3884:9aec:e673%en8"), "fe80::...e673")
+        try lanExpectEqual(LanScanner.formatCompactDisplayIP("2001:db8:85a3:1234:5678:8a2e:370:7334"), "2001:...:7334")
+    }
+
+    check("网卡过滤与活跃物理接口枚举：严格排除 bridge/anpi/utun/awdl/llw/lo 且裸 IP 不含 %scope") {
+        for blocked in ["bridge0", "bridge100", "anpi0", "anpi1", "utun4", "awdl0", "llw0", "lo0"] {
+            try lanExpect(LanScanner.isVirtualOrTunnelInterfaceName(blocked), "\(blocked) 必须被过滤")
+        }
+        for allowed in ["en0", "en5", "en8"] {
+            try lanExpect(!LanScanner.isVirtualOrTunnelInterfaceName(allowed), "\(allowed) 应放行")
+        }
+        let activeEndpoints = LanScanner.activePhysicalInterfaceEndpoints()
+        for ep in activeEndpoints {
+            try lanExpect(!LanScanner.isVirtualOrTunnelInterfaceName(ep.interfaceName), "枚举结果不得含虚拟接口 \(ep.interfaceName)")
+            try lanExpect(!ep.ip.contains("%"), "上报用裸 IP 不得含 %scope: \(ep.ip)")
+            try lanExpect(ep.family == "ipv4" || ep.family == "ipv6", "family 必须为 ipv4 或 ipv6")
+        }
+    }
+
     if failed == 0 {
         print("✅ 全部 \(total) 项 LanScanner 单元测试通过")
     } else {

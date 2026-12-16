@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Network
 import SwiftUI
 
 /// macOS 端 MiDisplay Peer Synergy v2 主控器：
@@ -62,6 +63,16 @@ final class PeerLinkController: ObservableObject {
     private var lastRegionCode: String? = PeerLinkSystemProbe.currentRegionCode()
     private var lastLoggedAdvisoryTag: String = ""
     private let wifiProbeQueue = DispatchQueue(label: "com.midisplay.peer.wifiprobe", qos: .utility)
+
+    // Scheme B: OS 网卡插拔监听 + 带内 advertisedEndpoints 双向无感有线升轨 + 阶梯退避
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.midisplay.peer.netpath", qos: .utility)
+    private var lastNetworkSnapshotSignature: String = ""
+    private var peerAdvertisedEndpoints: [PeerAdvertisedEndpoint] = []
+    private var isWiredUpgradeProbing = false
+    private var wiredUpgradeFailureCount = 0
+    private var nextWiredUpgradeAllowedAt: Date = .distantPast
+    private var lastFallbackDialAttemptAt: Date = .distantPast
 
     init(identityStore: PeerIdentityStore = PeerIdentityStore()) {
         self.identityStore = identityStore
@@ -158,6 +169,7 @@ final class PeerLinkController: ObservableObject {
             AppLogger.shared.warning("PeerLink 默认端口监听失败 (\(error))，仍保持发现服务运行", category: .peer)
         }
         discovery.start()
+        startNetworkPathMonitor()
         startAutoReconnectTimer()
 
         // 启动 500ms 后自动触发一次主动子网扫描与 UDP discover 查询
@@ -174,6 +186,7 @@ final class PeerLinkController: ObservableObject {
         isStarted = false
         startupScanWorkItem?.cancel()
         startupScanWorkItem = nil
+        stopNetworkPathMonitor()
         autoReconnectTimer?.invalidate()
         autoReconnectTimer = nil
         linkDiagTimer?.invalidate()
@@ -221,17 +234,29 @@ final class PeerLinkController: ObservableObject {
 
     func connectToManualIP(_ rawIP: String) {
         let trimmedIP = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard LanScanner.parseIPv4(trimmedIP) != nil else {
-            connectionError = "请输入有效的 IPv4 地址"
+        guard LanScanner.isValidHostIP(trimmedIP) else {
+            connectionError = "请输入有效的 IPv4 或 IPv6 地址"
             return
         }
+        let (bare, scope) = LanScanner.splitScopedIP(trimmedIP)
+        var boundIface: String? = scope
+        if boundIface == nil && LanScanner.isIPv6LinkLocal(bare) {
+            boundIface = LanScanner.activePhysicalInterfaceEndpoints()
+                .first(where: { $0.family == "ipv6" && $0.isLinkLocal && $0.isWired })?
+                .interfaceName
+                ?? LanScanner.activePhysicalInterfaceEndpoints()
+                .first(where: { $0.family == "ipv6" && $0.isLinkLocal })?
+                .interfaceName
+        }
+
         connectionError = nil
         isConnecting = true
         connection.connect(
             ip: trimmedIP,
             ctrlPort: PeerWireConstants.controlPort,
             bulkPort: PeerWireConstants.bulkPort,
-            expectedHostId: nil
+            expectedHostId: nil,
+            boundInterfaceName: boundIface
         ) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -259,8 +284,12 @@ final class PeerLinkController: ObservableObject {
     }
 
     func reconnectNow() {
-        guard let host = pairedDiscoveredHost else { return }
-        dialKnownPeer(to: host.activeEndpoint, hostId: host.hostId)
+        if let host = pairedDiscoveredHost {
+            let (_, scope) = LanScanner.splitScopedIP(host.activeEndpoint.ip)
+            dialKnownPeer(to: host.activeEndpoint, hostId: host.hostId, boundInterfaceName: scope)
+        } else {
+            _ = attemptImmediateFallbackReconnect(excludingBareIP: "")
+        }
     }
 
     func unpair() {
@@ -284,6 +313,9 @@ final class PeerLinkController: ObservableObject {
         peerReportedTransport = .unknown
         peerReportedLinkLocal = false
         lastSentTransportKey = nil
+        peerAdvertisedEndpoints = []
+        wiredUpgradeFailureCount = 0
+        nextWiredUpgradeAllowedAt = .distantPast
         recomputeLinkDiagnostics()
         if let localTopo = localTopology {
             let localOnly = PeerLayoutEngine.convertHostTopologyToMmPlacements(topology: localTopo, anchorOriginMm: .zero)
@@ -356,7 +388,8 @@ final class PeerLinkController: ObservableObject {
             activeDisplayCount: descriptors.filter(\.isActive).count,
             displays: descriptors,
             localTransport: isConnected ? linkDiagnostics.transport.rawValue : nil,
-            localLinkLocal: isConnected ? linkDiagnostics.isLinkLocal : nil
+            localLinkLocal: isConnected ? linkDiagnostics.isLinkLocal : nil,
+            advertisedEndpoints: buildLocalAdvertisedEndpoints()
         )
 
         let topologyChanged = (topology != localTopology)
@@ -605,6 +638,7 @@ final class PeerLinkController: ObservableObject {
                 AppLogger.shared.info("PeerLink Control 断开 (\(remoteIP)): \(reason ?? "unknown")", category: .peer)
                 if let peerId = self.pairedPeer?.peerHostId {
                     self.discovery.markEndpointFailed(hostId: peerId, ip: remoteIP)
+                    self.attemptImmediateFallbackReconnect(excludingBareIP: remoteIP)
                 }
             }
         }
@@ -768,8 +802,9 @@ final class PeerLinkController: ObservableObject {
         }
 
         let isLinkLocal = isConnected && (
-            PeerLinkDiagnosticsEvaluator.isLinkLocalIPv4(localIP)
-                || PeerLinkDiagnosticsEvaluator.isLinkLocalIPv4(remoteIP)
+            PeerLinkDiagnosticsEvaluator.isLinkLocalAddress(localIP)
+                || PeerLinkDiagnosticsEvaluator.isLinkLocalAddress(remoteIP)
+                || connection.activeControlIsLinkLocal
         )
         let peerTransport: PeerTransportKind = isConnected ? peerReportedTransport : .unknown
         let peerLinkLocal: Bool = isConnected ? peerReportedLinkLocal : false
@@ -821,10 +856,32 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
+    private func buildLocalAdvertisedEndpoints() -> [PeerAdvertisedEndpoint] {
+        let ctrlPort = Int(connection.boundCtrlPort > 0 ? connection.boundCtrlPort : PeerWireConstants.controlPort)
+        let bulkPort = Int(connection.boundBulkPort > 0 ? connection.boundBulkPort : PeerWireConstants.bulkPort)
+        let raw = LanScanner.activePhysicalInterfaceEndpoints()
+        var result: [PeerAdvertisedEndpoint] = []
+        var seenIPs = Set<String>()
+        result.reserveCapacity(raw.count)
+        for ep in raw {
+            guard seenIPs.insert(ep.ip).inserted else { continue }
+            result.append(PeerAdvertisedEndpoint(
+                ip: ep.ip,
+                family: ep.family,
+                transport: ep.isWired ? "wired" : "wifi",
+                isLinkLocal: ep.isLinkLocal,
+                ctrlPort: ctrlPort,
+                bulkPort: bulkPort
+            ))
+        }
+        return result
+    }
+
     private func sendLocalTopologyWithCurrentTransport() {
         guard let current = localTopology else { return }
         let transportStr = isConnected ? linkDiagnostics.transport.rawValue : nil
         let linkLocalFlag = isConnected ? linkDiagnostics.isLinkLocal : nil
+        let endpoints = buildLocalAdvertisedEndpoints()
         let updated = PeerHostTopology(
             hostId: current.hostId,
             hostName: current.hostName,
@@ -832,7 +889,8 @@ final class PeerLinkController: ObservableObject {
             activeDisplayCount: current.activeDisplayCount,
             displays: current.displays,
             localTransport: transportStr,
-            localLinkLocal: linkLocalFlag
+            localLinkLocal: linkLocalFlag,
+            advertisedEndpoints: endpoints
         )
         localTopology = updated
         if isConnected {
@@ -871,6 +929,21 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
+    /// 当前活跃控制信道的严格介质分级：0 = 有线直连 (Link-Local)，1 = 有线局域网，2 = 无线/未知
+    private func currentActiveTransportTier() -> Int {
+        guard isConnected else { return 2 }
+        let localTransport: PeerTransportKind
+        if connection.activeControlLocalTransport == .wired || linkDiagnostics.transport == .wired {
+            localTransport = .wired
+        } else {
+            localTransport = linkDiagnostics.transport
+        }
+        let isLL = linkDiagnostics.isLinkLocal || connection.activeControlIsLinkLocal
+        if localTransport == .wired && isLL { return 0 }
+        if localTransport == .wired { return 1 }
+        return 2
+    }
+
     private func handleDiscoveredHostsChanged(_ hosts: [PeerDiscoveredHost]) {
         discoveredHosts = hosts
         maybeAutoConnectPairedPeer()
@@ -879,73 +952,506 @@ final class PeerLinkController: ObservableObject {
 
     private func handleEndpointSwitched(hostId: String, endpoint: PeerEndpointCandidate) {
         guard let peer = pairedPeer, peer.peerHostId == hostId else { return }
-        if let activeIP = connection.activeControlRemoteIP, activeIP != endpoint.ip {
+        if isConnected, let activeIP = connection.activeControlRemoteIP {
+            let (activeBare, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(activeIP))
+            let (candBare, candScope) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(endpoint.ip))
+            guard candBare != activeBare else { return }
+
+            // 铁律：有线健康绝不降级回无线，也不在同级或低级端点间来回踢人
+            let activeTier = currentActiveTransportTier()
+            let candidateTier = endpoint.transportTier
+            if activeTier < 2 && connection.isActiveControlHeartbeatHealthy {
+                guard candidateTier < activeTier else {
+                    AppLogger.shared.debug(
+                        "PeerLink 保持当前健康有线链路 (tier=\(activeTier), \(activeBare))，忽略非更优切换候选 \(endpoint.ip) (tier=\(candidateTier))",
+                        category: .peer
+                    )
+                    return
+                }
+            } else {
+                guard candidateTier < activeTier else { return }
+            }
+
             lastUpgradeDialAttemptAt = Date()
-            AppLogger.shared.info("PeerLink 检测到更优链路 \(endpoint.ip)（原 \(activeIP)），执行平滑切换", category: .peer)
-            dialKnownPeer(to: endpoint, hostId: hostId)
+            AppLogger.shared.info("PeerLink 检测到更优链路 \(endpoint.ip)（原 \(activeIP)），执行平滑无感升轨", category: .peer)
+            dialKnownPeer(
+                to: endpoint,
+                hostId: hostId,
+                boundInterfaceName: candScope,
+                suppressConnectingStatus: true
+            )
         } else if !isConnected {
             maybeAutoConnectPairedPeer()
         }
     }
 
-    /// 持续健康升轨：若当前已连接在次优链路（如 Wi-Fi），而发现表中最优健康端点不同且冷却已过（>=4s），自动重试切到更优链路。
+    /// 持续健康升轨：优先基于带内 `advertisedEndpoints` 直接 TCP 探活升轨到有线，其次检查发现表更优有线候选。
+    /// 严格遵守“有线健康绝不降级回无线”铁律。
     private func maybeUpgradeActiveEndpoint() {
         guard isStarted,
               !isConnecting,
               isConnected,
               let peer = pairedPeer,
-              let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }),
               let activeIP = connection.activeControlRemoteIP else {
             return
         }
+
+        // 1. 优先尝试带内交换的有线端点直连升轨（不等待 UDP ping/pong，不受单边发起限制）
+        maybeProbeWiredUpgrade(immediate: false)
+
+        // 2. 兜底检查发现表中已通过 RTT 探活的更优有线端点
+        guard let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }) else {
+            return
+        }
         let candidate = host.activeEndpoint
-        guard candidate.ip != activeIP,
+        let (activeBare, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(activeIP))
+        let (candBare, candScope) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(candidate.ip))
+        guard candBare != activeBare,
               !candidate.isFailed,
               candidate.consecutiveHealthyProbes >= PeerEndpointSelector.requiredHealthyProbesToPreempt else {
             return
         }
+
+        let activeTier = currentActiveTransportTier()
+        let candidateTier = candidate.transportTier
+        // 严格只允许向上升轨（Wi-Fi -> 有线，或 有线局域网 -> 有线直连），健康有线严禁降级！
+        guard candidateTier < activeTier else { return }
+
         let now = Date()
         guard now.timeIntervalSince(lastUpgradeDialAttemptAt) >= 4.0 else { return }
         lastUpgradeDialAttemptAt = now
         AppLogger.shared.info(
-            "PeerLink 持续升轨检测到更优健康链路 \(candidate.ip)（原 \(activeIP)），尝试平滑切换",
+            "PeerLink 持续升轨检测到更优健康有线链路 \(candidate.ip)（原 \(activeIP)），尝试平滑无感切换",
             category: .peer
         )
-        dialKnownPeer(to: candidate, hostId: peer.peerHostId)
+        dialKnownPeer(
+            to: candidate,
+            hostId: peer.peerHostId,
+            boundInterfaceName: candScope,
+            suppressConnectingStatus: true
+        )
+    }
+
+    private struct WiredUpgradeDialPlan {
+        let dialTarget: String
+        let bareIP: String
+        let ctrlPort: UInt16
+        let bulkPort: UInt16
+        let boundInterfaceName: String?
+        let tier: Int
+    }
+
+    /// 构造有线升轨候选清单：
+    /// 1. 对端有线 IPv6 `fe80::` × 本机所有活跃物理有线口（配对为 `fe80::...%<enX>`，Tier 0）
+    /// 2. 对端有线 IPv4 Link-Local `169.254.x.x` × 本机同网段物理有线口（Tier 0）
+    /// 3. 对端有线局域网 IPv4 × 本机活跃物理有线口（Tier 1，仅当当前为无线时）
+    private func buildWiredUpgradeCandidates(currentTier: Int) -> [WiredUpgradeDialPlan] {
+        guard currentTier > 0, let peer = pairedPeer else { return [] }
+        let localEndpoints = LanScanner.activePhysicalInterfaceEndpoints()
+        let localWiredV6Ifaces = Array(Set(
+            localEndpoints
+                .filter { $0.isWired && $0.family == "ipv6" && $0.isLinkLocal }
+                .map(\.interfaceName)
+        )).sorted()
+        let localWiredV4Ifaces = localEndpoints.filter { $0.isWired && $0.family == "ipv4" }
+        let eligibleV4Ifaces = PeerNetworkInterfaces.activeEligibleInterfaces()
+
+        let activeBare = connection.activeControlRemoteIP.map {
+            LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix($0)).address
+        } ?? ""
+        let activeIface = connection.activeControlLocalInterface ?? ""
+
+        // 汇总对端有线候选（来自带内 TopologyHello.advertisedEndpoints + 发现表）
+        var peerWiredV6: [(ip: String, ctrlPort: UInt16, bulkPort: UInt16)] = []
+        var peerWiredV4LL: [(ip: String, ctrlPort: UInt16, bulkPort: UInt16)] = []
+        var peerWiredV4Lan: [(ip: String, ctrlPort: UInt16, bulkPort: UInt16)] = []
+
+        for ep in peerAdvertisedEndpoints {
+            let (bare, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(ep.ip))
+            guard !bare.isEmpty else { continue }
+            let cPort = UInt16(clamping: ep.ctrlPort > 0 ? ep.ctrlPort : Int(PeerWireConstants.controlPort))
+            let bPort = UInt16(clamping: ep.bulkPort > 0 ? ep.bulkPort : Int(PeerWireConstants.bulkPort))
+            let isWired = (ep.transport == "wired") || ep.isLinkLocal
+            guard isWired else { continue }
+
+            if ep.family == "ipv6" && LanScanner.isIPv6LinkLocal(bare) {
+                peerWiredV6.append((bare, cPort, bPort))
+            } else if LanScanner.parseIPv4(bare) != nil {
+                if LanScanner.isLinkLocalAddress(bare) {
+                    peerWiredV4LL.append((bare, cPort, bPort))
+                } else {
+                    peerWiredV4Lan.append((bare, cPort, bPort))
+                }
+            }
+        }
+
+        if let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }) {
+            for cand in host.allEndpoints where cand.isWiredHint && !cand.isFailed {
+                let (bare, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(cand.ip))
+                guard !bare.isEmpty else { continue }
+                if cand.isIPv6 && LanScanner.isIPv6LinkLocal(bare) {
+                    peerWiredV6.append((bare, cand.ctrlPort, cand.bulkPort))
+                } else if LanScanner.parseIPv4(bare) != nil {
+                    if cand.isLinkLocal {
+                        peerWiredV4LL.append((bare, cand.ctrlPort, cand.bulkPort))
+                    } else {
+                        peerWiredV4Lan.append((bare, cand.ctrlPort, cand.bulkPort))
+                    }
+                }
+            }
+        }
+
+        var plans: [WiredUpgradeDialPlan] = []
+        var seenKeys = Set<String>()
+
+        // Tier 0a: IPv6 fe80:: 配对每个本机活跃物理有线口
+        for target in peerWiredV6 {
+            for ifaceName in localWiredV6Ifaces {
+                let dial = "\(target.ip)%\(ifaceName)"
+                let key = "\(dial)|\(ifaceName)"
+                guard seenKeys.insert(key).inserted else { continue }
+                if target.ip == activeBare && ifaceName == activeIface { continue }
+                plans.append(WiredUpgradeDialPlan(
+                    dialTarget: dial,
+                    bareIP: target.ip,
+                    ctrlPort: target.ctrlPort,
+                    bulkPort: target.bulkPort,
+                    boundInterfaceName: ifaceName,
+                    tier: 0
+                ))
+            }
+        }
+
+        // Tier 0b: IPv4 169.254.x.x 配对本机物理有线 169.254 口
+        for target in peerWiredV4LL {
+            let matched = PeerNetworkInterfaces.matchingSourceInterface(forTargetIP: target.ip, among: eligibleV4Ifaces)
+            let candidateIfaces: [String]
+            if let matched, matched.isWiredHint {
+                candidateIfaces = [matched.name]
+            } else {
+                candidateIfaces = Array(Set(localWiredV4Ifaces.filter(\.isLinkLocal).map(\.interfaceName))).sorted()
+            }
+            for ifaceName in candidateIfaces {
+                let key = "\(target.ip)|\(ifaceName)"
+                guard seenKeys.insert(key).inserted else { continue }
+                if target.ip == activeBare && ifaceName == activeIface { continue }
+                plans.append(WiredUpgradeDialPlan(
+                    dialTarget: target.ip,
+                    bareIP: target.ip,
+                    ctrlPort: target.ctrlPort,
+                    bulkPort: target.bulkPort,
+                    boundInterfaceName: ifaceName,
+                    tier: 0
+                ))
+            }
+        }
+
+        // Tier 1: 有线 LAN IPv4（仅当当前处于无线 Tier 2 时升轨）
+        if currentTier > 1 {
+            for target in peerWiredV4Lan {
+                let matched = PeerNetworkInterfaces.matchingSourceInterface(forTargetIP: target.ip, among: eligibleV4Ifaces)
+                let candidateIfaces: [String]
+                if let matched, matched.isWiredHint {
+                    candidateIfaces = [matched.name]
+                } else {
+                    candidateIfaces = Array(Set(localWiredV4Ifaces.filter { !$0.isLinkLocal }.map(\.interfaceName))).sorted()
+                }
+                for ifaceName in candidateIfaces {
+                    let key = "\(target.ip)|\(ifaceName)"
+                    guard seenKeys.insert(key).inserted else { continue }
+                    if target.ip == activeBare && ifaceName == activeIface { continue }
+                    plans.append(WiredUpgradeDialPlan(
+                        dialTarget: target.ip,
+                        bareIP: target.ip,
+                        ctrlPort: target.ctrlPort,
+                        bulkPort: target.bulkPort,
+                        boundInterfaceName: ifaceName,
+                        tier: 1
+                    ))
+                }
+            }
+        }
+
+        return plans
+    }
+
+    /// 双向无感有线 TCP 探活升轨（阶梯退避 3s -> 10s -> 30s，网卡变更或收到新 advertisedEndpoints 立即重置）
+    private func maybeProbeWiredUpgrade(immediate: Bool) {
+        guard isStarted,
+              isConnected,
+              !isConnecting,
+              !isWiredUpgradeProbing,
+              let peer = pairedPeer else {
+            return
+        }
+        let activeTier = currentActiveTransportTier()
+        guard activeTier > 0 else { return }
+        if !immediate && Date() < nextWiredUpgradeAllowedAt {
+            return
+        }
+
+        let plans = buildWiredUpgradeCandidates(currentTier: activeTier)
+        guard !plans.isEmpty else { return }
+
+        isWiredUpgradeProbing = true
+        AppLogger.shared.info(
+            "PeerLink 启动无感有线升轨探活（当前 tier=\(activeTier)，候选数=\(plans.count)）",
+            category: .peer
+        )
+        runWiredUpgradeProbeStep(plans: plans, index: 0, hostId: peer.peerHostId)
+    }
+
+    private func runWiredUpgradeProbeStep(plans: [WiredUpgradeDialPlan], index: Int, hostId: String) {
+        guard isStarted, isConnected, pairedPeer?.peerHostId == hostId else {
+            isWiredUpgradeProbing = false
+            return
+        }
+        // 若探活期间对端已反连成功升轨至更优有线，立即收手
+        if currentActiveTransportTier() == 0 {
+            isWiredUpgradeProbing = false
+            wiredUpgradeFailureCount = 0
+            nextWiredUpgradeAllowedAt = .distantPast
+            return
+        }
+        guard index < plans.count else {
+            isWiredUpgradeProbing = false
+            wiredUpgradeFailureCount += 1
+            let delay: TimeInterval
+            switch wiredUpgradeFailureCount {
+            case 1: delay = 3.0
+            case 2: delay = 10.0
+            default: delay = 30.0
+            }
+            nextWiredUpgradeAllowedAt = Date().addingTimeInterval(delay)
+            AppLogger.shared.debug(
+                "PeerLink 有线升轨探活暂未连通，维持当前无线连接，\(Int(delay))s 后重试",
+                category: .peer
+            )
+            return
+        }
+
+        let plan = plans[index]
+        guard plan.tier < currentActiveTransportTier() else {
+            runWiredUpgradeProbeStep(plans: plans, index: index + 1, hostId: hostId)
+            return
+        }
+
+        connection.connect(
+            ip: plan.dialTarget,
+            ctrlPort: plan.ctrlPort,
+            bulkPort: plan.bulkPort,
+            expectedHostId: hostId,
+            boundInterfaceName: plan.boundInterfaceName,
+            connectTimeoutMs: 1200,
+            handshakeTimeoutMs: 3000,
+            suppressConnectingStatus: true
+        ) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.isWiredUpgradeProbing = false
+                    self.wiredUpgradeFailureCount = 0
+                    self.nextWiredUpgradeAllowedAt = .distantPast
+                    AppLogger.shared.info(
+                        "PeerLink 无感升轨成功：已切换至有线链路 \(plan.dialTarget) (iface=\(plan.boundInterfaceName ?? "-"))",
+                        category: .peer
+                    )
+                    self.recomputeLinkDiagnostics()
+                    self.sendLocalTopologyWithCurrentTransport()
+                case .failure(let error):
+                    AppLogger.shared.debug(
+                        "PeerLink 有线升轨候选 \(plan.dialTarget) 不可达: \(error)",
+                        category: .peer
+                    )
+                    self.runWiredUpgradeProbeStep(plans: plans, index: index + 1, hostId: hostId)
+                }
+            }
+        }
+    }
+
+    // MARK: - OS 网卡变化监听（NWPathMonitor）与拔线秒退回无线
+
+    private func startNetworkPathMonitor() {
+        stopNetworkPathMonitor()
+        lastNetworkSnapshotSignature = Self.networkEndpointsSignature(LanScanner.activePhysicalInterfaceEndpoints())
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemNetworkPathChanged()
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    private func stopNetworkPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    private func handleSystemNetworkPathChanged() {
+        guard isStarted else { return }
+        let activeEndpoints = LanScanner.activePhysicalInterfaceEndpoints()
+        let sig = Self.networkEndpointsSignature(activeEndpoints)
+        guard sig != lastNetworkSnapshotSignature else { return }
+        lastNetworkSnapshotSignature = sig
+
+        AppLogger.shared.info("PeerLink 检测到系统物理网卡变化，刷新端点并重置升轨退避", category: .peer)
+        wiredUpgradeFailureCount = 0
+        nextWiredUpgradeAllowedAt = .distantPast
+        discovery.broadcastBeaconNow()
+
+        if isConnected {
+            let activeLocalIface = connection.activeControlLocalInterface ?? ""
+            let activeLocalIfaces = Set(activeEndpoints.map(\.interfaceName))
+            let wasWired = currentActiveTransportTier() < 2
+
+            // 若当前走有线且该物理有线口已消失/断开，立即触发快速回退重连无线端点
+            if wasWired,
+               !activeLocalIface.isEmpty,
+               activeLocalIface != "lo0",
+               !activeLocalIfaces.contains(activeLocalIface) {
+                let deadRemote = connection.activeControlRemoteIP ?? ""
+                AppLogger.shared.warning(
+                    "PeerLink 当前有线网卡 \(activeLocalIface) 已断开，立即回退无线链路",
+                    category: .peer
+                )
+                if let peerId = pairedPeer?.peerHostId, !deadRemote.isEmpty {
+                    discovery.markEndpointFailed(hostId: peerId, ip: deadRemote)
+                }
+                if !attemptImmediateFallbackReconnect(excludingBareIP: deadRemote, keepExistingWhileDialing: true) {
+                    connection.disconnectActiveSessions()
+                }
+                return
+            }
+
+            // 1. 立即重发带最新 advertisedEndpoints 的 TopologyHello
+            sendLocalTopologyWithCurrentTransport()
+            // 2. 立即触发一轮有线升轨探测
+            maybeProbeWiredUpgrade(immediate: true)
+        } else if pairedPeer != nil {
+            maybeAutoConnectPairedPeer()
+        }
+    }
+
+    /// 断线或拔线后快速回退（优先其他健康有线，其次无线发现端点或对端上次上报的 Wi-Fi 端点）
+    @discardableResult
+    private func attemptImmediateFallbackReconnect(
+        excludingBareIP: String,
+        keepExistingWhileDialing: Bool = false
+    ) -> Bool {
+        guard isStarted,
+              !isConnecting,
+              let peer = pairedPeer else {
+            return false
+        }
+        let now = Date()
+        guard now.timeIntervalSince(lastFallbackDialAttemptAt) >= 0.8 else { return false }
+
+        let (excludedBare, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(excludingBareIP))
+        var candidates: [(ip: String, ctrlPort: UInt16, bulkPort: UInt16, boundIface: String?)] = []
+        var seen = Set<String>()
+
+        if let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }) {
+            for ep in host.allEndpoints where !ep.isFailed {
+                let (bare, scope) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(ep.ip))
+                guard !bare.isEmpty, bare != excludedBare, seen.insert(ep.ip).inserted else { continue }
+                candidates.append((ep.ip, ep.ctrlPort, ep.bulkPort, scope))
+            }
+        }
+
+        // 补充对端上次 TopologyHello 上报的 Wi-Fi / LAN 端点作为拔线无损退回兜底
+        for ep in peerAdvertisedEndpoints {
+            let (bare, _) = LanScanner.splitScopedIP(LanScanner.stripIPv4MappedPrefix(ep.ip))
+            guard !bare.isEmpty, bare != excludedBare else { continue }
+            guard ep.family == "ipv4" && !ep.isLinkLocal else { continue }
+            guard seen.insert(bare).inserted else { continue }
+            let cPort = UInt16(clamping: ep.ctrlPort > 0 ? ep.ctrlPort : Int(PeerWireConstants.controlPort))
+            let bPort = UInt16(clamping: ep.bulkPort > 0 ? ep.bulkPort : Int(PeerWireConstants.bulkPort))
+            candidates.append((bare, cPort, bPort, nil))
+        }
+
+        guard let first = candidates.first else { return false }
+        lastFallbackDialAttemptAt = now
+        lastAutoDialAttemptAt = now
+        AppLogger.shared.info("PeerLink 执行快速故障退回重连: \(first.ip)", category: .peer)
+        connection.connect(
+            ip: first.ip,
+            ctrlPort: first.ctrlPort,
+            bulkPort: first.bulkPort,
+            expectedHostId: peer.peerHostId,
+            boundInterfaceName: first.boundIface,
+            connectTimeoutMs: 2500,
+            handshakeTimeoutMs: 4000,
+            suppressConnectingStatus: keepExistingWhileDialing
+        ) { [weak self] result in
+            if case .failure(let error) = result {
+                AppLogger.shared.debug("PeerLink 快速回退重连 \(first.ip) 失败: \(error)", category: .peer)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let peerId = self.pairedPeer?.peerHostId {
+                        self.discovery.markEndpointFailed(hostId: peerId, ip: first.ip)
+                    }
+                    if keepExistingWhileDialing {
+                        self.connection.disconnectActiveSessions()
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private static func networkEndpointsSignature(_ endpoints: [LanScanner.PhysicalInterfaceEndpoint]) -> String {
+        endpoints
+            .map { "\($0.interfaceName)|\($0.family)|\($0.ip)|\($0.isWired)" }
+            .joined(separator: ";")
     }
 
     private func maybeAutoConnectPairedPeer() {
         guard isStarted,
               !isConnecting,
               !isConnected,
-              let peer = pairedPeer,
-              let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }) else {
+              let peer = pairedPeer else {
             return
         }
         if case .connecting = linkStatus { return }
 
         let now = Date()
         guard now.timeIntervalSince(lastAutoDialAttemptAt) >= 2.2 else { return }
-        let elapsedMs = max(0, PeerLayoutEngine.currentEpochMs() - host.firstSeenMs)
-        guard PeerEndpointSelector.shouldInitiateResume(
-            localHostId: identityStore.hostId,
-            peerHostId: peer.peerHostId,
-            elapsedSinceDiscoveredMs: elapsedMs
-        ) else {
-            return
+
+        if let host = discoveredHosts.first(where: { $0.hostId == peer.peerHostId }) {
+            let elapsedMs = max(0, PeerLayoutEngine.currentEpochMs() - host.firstSeenMs)
+            guard PeerEndpointSelector.shouldInitiateResume(
+                localHostId: identityStore.hostId,
+                peerHostId: peer.peerHostId,
+                elapsedSinceDiscoveredMs: elapsedMs
+            ) else {
+                return
+            }
+            let (_, scope) = LanScanner.splitScopedIP(host.activeEndpoint.ip)
+            dialKnownPeer(to: host.activeEndpoint, hostId: peer.peerHostId, boundInterfaceName: scope)
+        } else if !peerAdvertisedEndpoints.isEmpty {
+            _ = attemptImmediateFallbackReconnect(excludingBareIP: "")
         }
-        dialKnownPeer(to: host.activeEndpoint, hostId: peer.peerHostId)
     }
 
-    private func dialKnownPeer(to endpoint: PeerEndpointCandidate, hostId: String) {
+    private func dialKnownPeer(
+        to endpoint: PeerEndpointCandidate,
+        hostId: String,
+        boundInterfaceName: String? = nil,
+        suppressConnectingStatus: Bool = false
+    ) {
         lastAutoDialAttemptAt = Date()
         connection.connect(
             ip: endpoint.ip,
             ctrlPort: endpoint.ctrlPort,
             bulkPort: endpoint.bulkPort,
             expectedHostId: hostId,
+            boundInterfaceName: boundInterfaceName,
             connectTimeoutMs: 3000,
-            handshakeTimeoutMs: 5000
+            handshakeTimeoutMs: 5000,
+            suppressConnectingStatus: suppressConnectingStatus
         ) { [weak self] result in
             if case .failure(let error) = result {
                 AppLogger.shared.debug("PeerLink 自动重连 \(endpoint.ip) 失败: \(error)", category: .peer)
@@ -962,6 +1468,15 @@ final class PeerLinkController: ObservableObject {
         peerTopology = topo
         peerReportedTransport = PeerTransportKind.parse(topo.localTransport)
         peerReportedLinkLocal = topo.localLinkLocal ?? false
+        if let incomingEndpoints = topo.advertisedEndpoints {
+            let endpointsChanged = (incomingEndpoints != peerAdvertisedEndpoints)
+            peerAdvertisedEndpoints = incomingEndpoints
+            if endpointsChanged {
+                wiredUpgradeFailureCount = 0
+                nextWiredUpgradeAllowedAt = .distantPast
+                maybeProbeWiredUpgrade(immediate: true)
+            }
+        }
         if var peer = pairedPeer, peer.peerHostId == topo.hostId,
            (peer.peerHostName != topo.hostName || peer.peerOs != topo.os.lowercased()) {
             peer.peerHostName = topo.hostName
@@ -971,6 +1486,11 @@ final class PeerLinkController: ObservableObject {
         }
         rebuildLocalDdcIdentitiesAndMatch()
         recomputeLinkDiagnostics()
+
+        // 若本机刚收到对端拓扑且当前仍在无线，触发一次有线升轨检查
+        if currentActiveTransportTier() > 0 && !peerAdvertisedEndpoints.isEmpty {
+            maybeProbeWiredUpgrade(immediate: false)
+        }
 
         if let localTopo = localTopology {
             let hadPeerDisplays = unifiedLayout?.displays.contains(where: { $0.hostId == topo.hostId }) ?? false

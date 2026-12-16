@@ -743,6 +743,41 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+struct PeerAdvertisedEndpoint: Codable, Equatable, Hashable, Sendable {
+    let ip: String          // 裸 IP，不含 "%scope"，例如 "fe80::cd7:3884:9aec:e673"、"169.254.1.2"、"192.168.3.64"
+    let family: String      // "ipv4" | "ipv6"
+    let transport: String   // "wired" | "wifi" | "unknown"
+    let isLinkLocal: Bool   // fe80::/10 或 169.254.0.0/16 为 true
+    let ctrlPort: Int       // 默认 49528
+    let bulkPort: Int       // 默认 49529
+
+    init(
+        ip: String,
+        family: String,
+        transport: String,
+        isLinkLocal: Bool,
+        ctrlPort: Int = Int(PeerWireConstants.controlPort),
+        bulkPort: Int = Int(PeerWireConstants.bulkPort)
+    ) {
+        self.ip = ip
+        self.family = family.lowercased()
+        self.transport = transport.lowercased()
+        self.isLinkLocal = isLinkLocal
+        self.ctrlPort = ctrlPort
+        self.bulkPort = bulkPort
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ip = try c.decode(String.self, forKey: .ip)
+        self.family = (try c.decodeIfPresent(String.self, forKey: .family) ?? "ipv4").lowercased()
+        self.transport = (try c.decodeIfPresent(String.self, forKey: .transport) ?? "unknown").lowercased()
+        self.isLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .isLinkLocal) ?? false
+        self.ctrlPort = try c.decodeIfPresent(Int.self, forKey: .ctrlPort) ?? Int(PeerWireConstants.controlPort)
+        self.bulkPort = try c.decodeIfPresent(Int.self, forKey: .bulkPort) ?? Int(PeerWireConstants.bulkPort)
+    }
+}
+
 struct PeerHostTopology: Codable, Equatable, Sendable {
     let hostId: String
     let hostName: String
@@ -751,6 +786,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     let displays: [PeerDisplayDescriptor]
     let localTransport: String?
     let localLinkLocal: Bool?
+    let advertisedEndpoints: [PeerAdvertisedEndpoint]?
 
     init(
         hostId: String,
@@ -759,7 +795,8 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         activeDisplayCount: Int,
         displays: [PeerDisplayDescriptor],
         localTransport: String? = nil,
-        localLinkLocal: Bool? = nil
+        localLinkLocal: Bool? = nil,
+        advertisedEndpoints: [PeerAdvertisedEndpoint]? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
@@ -768,6 +805,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.displays = displays
         self.localTransport = localTransport
         self.localLinkLocal = localLinkLocal
+        self.advertisedEndpoints = advertisedEndpoints
     }
 
     init(from decoder: Decoder) throws {
@@ -779,6 +817,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.displays = try c.decode([PeerDisplayDescriptor].self, forKey: .displays)
         self.localTransport = try c.decodeIfPresent(String.self, forKey: .localTransport)
         self.localLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .localLinkLocal)
+        self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
     }
 }
 

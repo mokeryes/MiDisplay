@@ -154,18 +154,46 @@ struct PeerSettingsView: View {
                 }
 
                 if peerLink.isConnected, let metaLine = diag.connectionMetadataLine {
-                    HStack(spacing: 5) {
-                        Image(systemName: diag.displayTransportSymbol)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(p.titanium)
+                    let fullTooltip: String = {
+                        var parts = [diag.displayTransportLabel]
+                        if let r = diag.remoteIP, !r.isEmpty { parts.append("对端 \(r)") }
+                        if let l = diag.localIP, !l.isEmpty { parts.append("本机 \(l)") }
+                        return parts.joined(separator: " · ")
+                    }()
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: diag.displayTransportSymbol)
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(diag.displayTransportLabel)
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(p.ink)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(p.tile, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(p.hairline, lineWidth: 0.5)
+                        }
 
-                        Text(metaLine)
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(p.titanium)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        let ipSummary: String = {
+                            var segs: [String] = []
+                            if let r = diag.remoteIP, !r.isEmpty {
+                                segs.append("对端 \(LanScanner.formatCompactDisplayIP(r))")
+                            }
+                            if let l = diag.localIP, !l.isEmpty {
+                                segs.append("本机 \(LanScanner.formatCompactDisplayIP(l))")
+                            }
+                            return segs.joined(separator: " · ")
+                        }()
+                        if !ipSummary.isEmpty {
+                            Text(ipSummary)
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
-                    .help(metaLine)
+                    .help(fullTooltip.isEmpty ? metaLine : fullTooltip)
                 }
             }
 
@@ -258,10 +286,19 @@ struct PeerSettingsView: View {
                                         osCapsuleTag(p, title: host.osDisplayLabel)
                                     }
 
-                                    Text(host.activeEndpoint.ip)
-                                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(p.titanium2)
-                                        .lineLimit(1)
+                                    HStack(spacing: 5) {
+                                        Image(systemName: host.isWired ? "cable.connector" : "wifi")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(p.titanium)
+
+                                        let linkLabel = host.isDirectLinkLocal ? "有线直连" : (host.isWired ? "有线" : "无线")
+                                        Text("\(linkLabel) · \(LanScanner.formatCompactDisplayIP(host.activeEndpoint.ip))")
+                                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(p.titanium2)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    .help(host.activeEndpoint.ip)
                                 }
 
                                 Spacer(minLength: 8)
@@ -297,7 +334,7 @@ struct PeerSettingsView: View {
 
                 if showManualIpField {
                     HStack(spacing: 8) {
-                        TextField("192.168.1.100", text: $manualIpText)
+                        TextField("192.168.1.100 或 fe80::...%en8", text: $manualIpText)
                             .textFieldStyle(.plain)
                             .font(.system(size: 13).monospacedDigit())
                             .foregroundStyle(p.ink)
@@ -316,7 +353,7 @@ struct PeerSettingsView: View {
                             peerLink.connectToManualIP(manualIpText)
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 30))
-                        .disabled(peerLink.isConnecting || LanScanner.parseIPv4(manualIpText) == nil)
+                        .disabled(peerLink.isConnecting || !LanScanner.isValidHostIP(manualIpText))
                     }
                 }
             }
