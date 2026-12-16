@@ -1321,8 +1321,95 @@ namespace
         win.ResetWindow();
         EXPECT_TRUE(!win.HasActivity());
         EXPECT_EQ(win.batchCount, 0u);
+        EXPECT_EQ(win.moveBatchCount, 0u);
         EXPECT_EQ(win.enqueuedMoves, 0u);
         EXPECT_EQ(win.drainedMoves, 0u);
+    }
+
+    // 19. 纯鼠标移动包间隔过滤（不受 100ms keepalive / 纯按键包污染）与长停顿/停手边界校验
+    void TestPureMoveGapAndStallTelemetry()
+    {
+        // (a) 交替模拟 100ms keepalive、纯按键包与 4ms 连续移动包
+        SoftKvm::KvmSessionTelemetryWindow win;
+        win.RecordBatchArrival(false, 0.0);
+        win.RecordBatchArrival(true, 100.0); // keepalive
+        win.RecordBatchArrival(true, 100.0); // keepalive
+        win.RecordBatchArrival(true, 35.0);  // pure key packet
+        // 纯非移动阶段应输出 moveGapMs(p50/p95/max)=n/a
+        {
+            std::string noMoveSummary = win.FormatSummary(7, 2.0);
+            EXPECT_TRUE(noMoveSummary.find("moveGapMs(p50/p95/max)=n/a") != std::string::npos);
+            EXPECT_TRUE(noMoveSummary.find("moveStall(>40/80/150)=0/0/0") != std::string::npos);
+        }
+
+        // 模拟 10 个连续 4ms 纯移动包（中间穿插 keepalive 与纯键盘包到 RecordBatchArrival）
+        win.RecordBatchArrival(true, 4.0);
+        win.RecordMoveBatchArrival(false, 0.0);
+        for (int i = 0; i < 9; ++i)
+        {
+            win.RecordBatchArrival(true, 100.0); // keepalive 仅计入全量 batchGapMs
+            win.RecordBatchArrival(true, 45.0);  // 纯键盘包仅计入全量 batchGapMs
+            win.RecordBatchArrival(true, 4.0);
+            win.RecordMoveBatchArrival(true, 4.0);
+        }
+        EXPECT_EQ(win.moveBatchCount, 10u);
+        EXPECT_EQ(win.moveBatchGapMs.Count(), 9u);
+        EXPECT_NEAR(win.moveBatchGapMs.P50(), 4.0, 1e-9);
+        EXPECT_NEAR(win.moveBatchGapMs.P95(), 4.0, 1e-9);
+        EXPECT_NEAR(win.moveBatchGapMs.Max(), 4.0, 1e-9);
+        EXPECT_NEAR(win.moveMaxActiveGapMs, 4.0, 1e-9);
+        EXPECT_EQ(win.moveStallOver40Ms, 0u);
+        EXPECT_EQ(win.moveStallOver80Ms, 0u);
+        EXPECT_EQ(win.moveStallOver150Ms, 0u);
+        EXPECT_NEAR(win.EffectiveMoveBatchHz(2.0), 5.0, 1e-6);
+        // 确认全量 batchGapMs 确实包含 keepalive 的 100ms，证明二者独立隔离
+        EXPECT_NEAR(win.batchGapMs.Max(), 100.0, 1e-9);
+
+        // (b) 长停顿与停手边界测试：4.0 / 55.0 / 95.0 / 420.0 (250..1500ms) / 2200.0 (停手 >1500ms)
+        SoftKvm::KvmSessionTelemetryWindow stallWin;
+        stallWin.RecordMoveBatchArrival(false, 0.0);
+        stallWin.RecordMoveBatchArrival(true, 4.0);
+        stallWin.RecordMoveBatchArrival(true, 55.0);   // >40
+        stallWin.RecordMoveBatchArrival(true, 95.0);   // >40, >80
+        stallWin.RecordMoveBatchArrival(true, 420.0);  // >40, >80, >150, 且 >250ms 不入直方图
+        stallWin.RecordMoveBatchArrival(true, 2200.0); // >1500ms 停手，不入直方图也不计停顿/max
+
+        EXPECT_EQ(stallWin.moveBatchCount, 6u);
+        EXPECT_EQ(stallWin.moveStallOver40Ms, 3u);
+        EXPECT_EQ(stallWin.moveStallOver80Ms, 2u);
+        EXPECT_EQ(stallWin.moveStallOver150Ms, 1u);
+        EXPECT_NEAR(stallWin.moveMaxActiveGapMs, 420.0, 1e-9);
+        // 直方图仅含 4.0, 55.0, 95.0（不含 420.0 与 2200.0）
+        EXPECT_EQ(stallWin.moveBatchGapMs.Count(), 3u);
+        EXPECT_NEAR(stallWin.moveBatchGapMs.P50(), 55.0, 1e-9);
+        EXPECT_NEAR(stallWin.moveBatchGapMs.P95(), 95.0, 1e-9);
+        EXPECT_NEAR(stallWin.moveBatchGapMs.Max(), 95.0, 1e-9);
+        EXPECT_TRUE(stallWin.HasActivity());
+
+        std::string summary = stallWin.FormatSummary(99, 2.0);
+        EXPECT_TRUE(summary.find("moveGapMs(p50/p95/max)=55.0/95.0/420.0") != std::string::npos);
+        EXPECT_TRUE(summary.find("moveStall(>40/80/150)=3/2/1") != std::string::npos);
+        EXPECT_TRUE(summary.find("moveHz=3") != std::string::npos);
+
+        // (c) 仅有 250ms..1500ms 停顿样本（直方图为空但 moveMaxActiveGapMs > 0）时安全格式化
+        SoftKvm::KvmSessionTelemetryWindow onlyStallWin;
+        onlyStallWin.RecordMoveBatchArrival(false, 0.0);
+        onlyStallWin.RecordMoveBatchArrival(true, 420.0);
+        EXPECT_EQ(onlyStallWin.moveBatchGapMs.Count(), 0u);
+        EXPECT_NEAR(onlyStallWin.moveMaxActiveGapMs, 420.0, 1e-9);
+        std::string onlyStallSummary = onlyStallWin.FormatSummary(100, 1.0);
+        EXPECT_TRUE(onlyStallSummary.find("moveGapMs(p50/p95/max)=n/a/n/a/420.0") != std::string::npos);
+        EXPECT_TRUE(onlyStallSummary.find("moveStall(>40/80/150)=1/1/1") != std::string::npos);
+
+        // (d) ResetWindow 完整清零全部新增字段
+        stallWin.ResetWindow();
+        EXPECT_TRUE(!stallWin.HasActivity());
+        EXPECT_EQ(stallWin.moveBatchCount, 0u);
+        EXPECT_EQ(stallWin.moveBatchGapMs.Count(), 0u);
+        EXPECT_NEAR(stallWin.moveMaxActiveGapMs, 0.0, 1e-9);
+        EXPECT_EQ(stallWin.moveStallOver40Ms, 0u);
+        EXPECT_EQ(stallWin.moveStallOver80Ms, 0u);
+        EXPECT_EQ(stallWin.moveStallOver150Ms, 0u);
     }
 } // namespace
 
@@ -1347,6 +1434,7 @@ int main()
     RunTest("Role gating state machine (Controlled no-cross / Controller reject)", TestRoleGatingStateMachine);
     RunTest("RemoteInjectQueue earliest enqueueUs & move coalescing metrics", TestRemoteInjectQueueEnqueueUsAndMoveMetrics);
     RunTest("LatencyHistogram & KvmSessionTelemetryWindow percentiles & summary", TestLatencyHistogramAndTelemetryWindow);
+    RunTest("Pure-move gap isolation & active stall boundary telemetry", TestPureMoveGapAndStallTelemetry);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

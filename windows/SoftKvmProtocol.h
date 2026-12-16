@@ -1126,10 +1126,20 @@ namespace SoftKvm
 
     struct KvmSessionTelemetryWindow
     {
+        static constexpr double kMaxContinuousMoveGapMs = 250.0;
+        static constexpr double kMaxActiveStallGapMs = 1500.0;
+
         LatencyHistogram batchGapMs{};
         uint64_t batchCount{ 0 };
         uint64_t batchGapOver10Ms{ 0 };
         uint64_t batchGapOver20Ms{ 0 };
+
+        LatencyHistogram moveBatchGapMs{};
+        uint32_t moveBatchCount{ 0 };
+        double moveMaxActiveGapMs{ 0.0 };
+        uint32_t moveStallOver40Ms{ 0 };
+        uint32_t moveStallOver80Ms{ 0 };
+        uint32_t moveStallOver150Ms{ 0 };
 
         LatencyHistogram stateLockWaitUs{};
         LatencyHistogram queueDelayUs{};
@@ -1153,6 +1163,25 @@ namespace SoftKvm
                 batchGapMs.Record(gapMs);
                 if (gapMs > 10.0) ++batchGapOver10Ms;
                 if (gapMs > 20.0) ++batchGapOver20Ms;
+            }
+        }
+
+        void RecordMoveBatchArrival(bool hasGap, double gapMs) noexcept
+        {
+            ++moveBatchCount;
+            if (hasGap && gapMs >= 0.0 && std::isfinite(gapMs))
+            {
+                if (gapMs <= kMaxContinuousMoveGapMs)
+                {
+                    moveBatchGapMs.Record(gapMs);
+                }
+                if (gapMs <= kMaxActiveStallGapMs)
+                {
+                    moveMaxActiveGapMs = (std::max)(moveMaxActiveGapMs, gapMs);
+                    if (gapMs > 40.0) ++moveStallOver40Ms;
+                    if (gapMs > 80.0) ++moveStallOver80Ms;
+                    if (gapMs > 150.0) ++moveStallOver150Ms;
+                }
             }
         }
 
@@ -1190,6 +1219,15 @@ namespace SoftKvm
             return static_cast<double>(batchCount) / windowSec;
         }
 
+        double EffectiveMoveBatchHz(double windowSec) const noexcept
+        {
+            if (windowSec <= 0.0 || !std::isfinite(windowSec))
+            {
+                return 0.0;
+            }
+            return static_cast<double>(moveBatchCount) / windowSec;
+        }
+
         double MoveCoalesceRatio() const noexcept
         {
             if (drainedMoves == 0)
@@ -1202,6 +1240,10 @@ namespace SoftKvm
         bool HasActivity() const noexcept
         {
             return batchCount > 0
+                || moveBatchCount > 0
+                || moveStallOver40Ms > 0
+                || moveStallOver80Ms > 0
+                || moveStallOver150Ms > 0
                 || enqueuedMoves > 0
                 || drainedMoves > 0
                 || sendInputUs.Count() > 0
@@ -1218,6 +1260,12 @@ namespace SoftKvm
             batchCount = 0;
             batchGapOver10Ms = 0;
             batchGapOver20Ms = 0;
+            moveBatchGapMs.Reset();
+            moveBatchCount = 0;
+            moveMaxActiveGapMs = 0.0;
+            moveStallOver40Ms = 0;
+            moveStallOver80Ms = 0;
+            moveStallOver150Ms = 0;
             stateLockWaitUs.Reset();
             queueDelayUs.Reset();
             sendInputUs.Reset();
@@ -1235,7 +1283,32 @@ namespace SoftKvm
         std::string FormatSummary(uint32_t sessionId, double windowSec) const
         {
             double const safeWin = (windowSec > 0.0 && std::isfinite(windowSec)) ? windowSec : 0.0;
-            char buf[512]{};
+            char moveGapBuf[64]{};
+            if (moveBatchGapMs.Count() > 0)
+            {
+                double const moveMax = (std::max)(moveBatchGapMs.Max(), moveMaxActiveGapMs);
+                std::snprintf(
+                    moveGapBuf,
+                    sizeof(moveGapBuf),
+                    "%.1f/%.1f/%.1f",
+                    moveBatchGapMs.P50(),
+                    moveBatchGapMs.P95(),
+                    moveMax);
+            }
+            else if (moveMaxActiveGapMs > 0.0)
+            {
+                std::snprintf(
+                    moveGapBuf,
+                    sizeof(moveGapBuf),
+                    "n/a/n/a/%.1f",
+                    moveMaxActiveGapMs);
+            }
+            else
+            {
+                std::snprintf(moveGapBuf, sizeof(moveGapBuf), "n/a");
+            }
+
+            char buf[768]{};
             std::snprintf(
                 buf,
                 sizeof(buf),
@@ -1246,7 +1319,10 @@ namespace SoftKvm
                 "sendUs(p50=%.0f/p95=%.0f/max=%.0f fail=%llu) "
                 "moves=%llu->%llu(%.2fx) "
                 "ops(key=%llu btn=%llu whl=%llu sweep=%llu) "
-                "armed=%llu halo=%llu",
+                "armed=%llu halo=%llu "
+                "moveGapMs(p50/p95/max)=%s "
+                "moveStall(>40/80/150)=%u/%u/%u "
+                "moveHz=%.0f",
                 static_cast<unsigned>(sessionId),
                 safeWin,
                 EffectiveBatchHz(safeWin),
@@ -1272,7 +1348,12 @@ namespace SoftKvm
                 static_cast<unsigned long long>(wheelOps),
                 static_cast<unsigned long long>(keySweepCount),
                 static_cast<unsigned long long>(armedSlowPathHits),
-                static_cast<unsigned long long>(haloPosts));
+                static_cast<unsigned long long>(haloPosts),
+                moveGapBuf,
+                static_cast<unsigned>(moveStallOver40Ms),
+                static_cast<unsigned>(moveStallOver80Ms),
+                static_cast<unsigned>(moveStallOver150Ms),
+                EffectiveMoveBatchHz(safeWin));
             return std::string(buf);
         }
     };
