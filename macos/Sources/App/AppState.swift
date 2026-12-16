@@ -1382,7 +1382,10 @@ final class AppState: ObservableObject {
                 let waitStartedAt = DispatchTime.now().uptimeNanoseconds
                 let allOnline = await TopologyRebuildCoordinator.waitForRestoredDisplaysOnline(
                     displayIds: restoredDisplays.map(\.displayId),
-                    isDisplayOnline: { CGDisplayIsOnline($0) != 0 && CGDisplayIsActive($0) != 0 }
+                    isDisplayOnline: {
+                        DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline($0))
+                            && DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive($0))
+                    }
                 )
                 let waitedMs = Int((DispatchTime.now().uptimeNanoseconds - waitStartedAt) / 1_000_000)
                 if allOnline {
