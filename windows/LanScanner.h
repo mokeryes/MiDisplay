@@ -22,6 +22,7 @@ struct InterfaceAddress {
     bool preferredPhysical{ false };
     bool isWiredHint{ false };
     bool isLinkLocal{ false };
+    uint32_t ifIndex{ 0 }; // IPv4 IfIndex（用于 IP_UNICAST_IF 绑定物理出口；便携测试可忽略）
 };
 
 namespace Detail {

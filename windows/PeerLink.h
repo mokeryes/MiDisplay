@@ -92,6 +92,9 @@ namespace PeerLink
         std::function<void(PeerProtocol::TrustedPeerRecord const&)> onPairingSucceeded;
         std::function<void(std::string const& /*error*/)> onPairingFailed;
         std::function<void()> onRemoteUnpaired;
+        // OS 单播地址变化（网线插拔 / DHCP / APIPA / fe80:: 就绪）经 ~500ms 防抖后回调；
+        // 调用线程为 PeerLink 监督线程，回调内请勿长时间阻塞（UI 侧应 dispatch）。
+        std::function<void()> onLocalNetworkChanged;
     };
 
     class Manager
@@ -145,6 +148,12 @@ namespace PeerLink
             uint8_t const* payload,
             size_t payloadLen,
             uint16_t streamId = 0);
+
+        // 记录对端带内通告的物理网卡端点（TopologyHello.advertisedEndpoints）。
+        // 端点集合发生变化时立即清零有线升轨退避，下一监督周期即尝试 Windows -> 对端 有线主动出站升轨。
+        void SetPeerAdvertisedEndpoints(
+            std::string const& hostId,
+            std::vector<PeerProtocol::PeerAdvertisedEndpoint> const& endpoints);
 
         StateSnapshot GetStateSnapshot() const;
 
