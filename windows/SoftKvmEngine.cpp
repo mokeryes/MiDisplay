@@ -32,6 +32,7 @@ namespace SoftKvm
         constexpr UINT kMsgRefreshHooks = WM_APP + 213;
         constexpr UINT kMsgMoveHalo = WM_APP + 214;
         constexpr UINT kMsgFlushOutbound = WM_APP + 215;
+        constexpr UINT kMsgFlushCalibrationEvents = WM_APP + 216;
 
         constexpr UINT_PTR kTimerFlushCoalescer = 1;
         constexpr UINT_PTR kTimerKeepalive = 2;
@@ -404,7 +405,10 @@ namespace SoftKvm
         static thread_local Impl* s_threadSelf;
 
         std::mutex stateMutex;
+        SoftKvmConfig persistedConfig{};
         SoftKvmConfig config{};
+        bool calibrationActiveFlag{ false };
+        std::optional<KvmRole> calibrationRoleOverride;
         std::string localHostId;
         SoftKvmStateMachine sm;
         MouseDeltaCoalescer coalescer;
@@ -473,8 +477,50 @@ namespace SoftKvm
         std::atomic<int> atomicRole{ static_cast<int>(KvmRole::Controlled) }; // 钩子回调零锁读取当前角色
         std::atomic<bool> haloVisibleHint{ false };                           // injectThread 零锁判断是否需要通知 hookThread 移动光环
         std::atomic<HWND> postTargetHwnd{ nullptr };                          // injectThread 向 hookThread 投递消息的目标窗口
+        std::atomic<bool> atomicCalibrationActive{ false };                   // 校准模式零锁镜像
+        std::atomic<uint64_t> atomicCalibrationGen{ 0 };                      // 校准代次（用于 injectThread 失效陈旧蓝带拖拽）
         std::string peerHostId;                                               // 最近一次已知的对端 hostId / os（role_sync 裁决用）
         std::string peerOs;
+
+        // 方案 #1 蓝带热区几何（叶子锁 calibrationMutex：绝不在持此锁时获取 stateMutex / injectMutex）
+        struct SeamDragSession
+        {
+            bool active{ false };
+            uint32_t sessionId{ 0 };
+            uint64_t calGen{ 0 };
+            std::string seamId;
+            PeerLayout::WorkspaceSeamAxis axis{ PeerLayout::WorkspaceSeamAxis::Vertical };
+            double mmPerPixel{ 0.25 };
+            double tangentSign{ 1.0 };
+            POINT anchorPt{ 0, 0 };
+            double accumTangentPx{ 0.0 };
+        };
+        std::mutex calibrationMutex;
+        Calibration::OverlayScene calibrationScene{};
+        PeerProtocol::UnifiedWorkspaceLayout calibrationLayout{};
+        SeamDragSession localSeamDrag{};  // 仅在 hookThread / stateMutex 内访问
+        std::string localHoveredSeamId;   // 仅在 hookThread / stateMutex 内访问
+        SeamDragSession remoteSeamDrag{}; // 仅在 injectThread 内访问
+        std::string remoteHoveredSeamId;  // 仅在 injectThread 内访问
+
+        // 校准事件异步冲刷队列（叶子锁 calibrationEventMutex：绝不阻塞钩子/injectThread）
+        struct CalibrationEventQueue
+        {
+            bool hasCursor{ false };
+            int cursorX{ 0 };
+            int cursorY{ 0 };
+            bool cursorDragging{ false };
+            bool hasHover{ false };
+            std::string hoveredSeamId;
+            bool hasDragUpdate{ false };
+            std::string dragUpdateSeamId;
+            double dragUpdateDeltaMm{ 0.0 };
+            std::vector<std::pair<std::string, double>> dragEnds;
+            std::vector<std::string> aborts;
+            bool postPending{ false };
+        };
+        std::mutex calibrationEventMutex;
+        CalibrationEventQueue calEvents{};
 
         // 受控态分段遥测状态：由叶子锁 telemetryMutex 保护（绝不在持 telemetryMutex 时再取 stateMutex 或 injectMutex）
         struct TelemetrySessionState
@@ -521,6 +567,162 @@ namespace SoftKvm
         {
             pendingLogQueue.emplace_back(level, std::move(msg));
             ScheduleAsyncFlushLocked(false);
+        }
+
+        Calibration::ScreenRectPx ReadDonePillRect() const noexcept
+        {
+            if (callbacks.getCalibrationDonePillRect)
+            {
+                return callbacks.getCalibrationDonePillRect();
+            }
+            return Calibration::ScreenRectPx{};
+        }
+
+        std::optional<Calibration::BlueSeamHitResult> HitTestBlueSeam(
+            int cursorX,
+            int cursorY,
+            Calibration::ScreenRectPx const& donePillRect)
+        {
+            std::lock_guard<std::mutex> lk(calibrationMutex);
+            return Calibration::HitTestBlueSeamHotzone(
+                calibrationScene,
+                calibrationLayout,
+                cursorX,
+                cursorY,
+                donePillRect);
+        }
+
+        void PostCalibrationFlushLocked() noexcept
+        {
+            if (calEvents.postPending) return;
+            HWND target = postTargetHwnd.load(std::memory_order_acquire);
+            if (!target) return;
+            calEvents.postPending = true;
+            if (PostMessageW(target, kMsgFlushCalibrationEvents, 0, 0) == FALSE)
+            {
+                calEvents.postPending = false;
+            }
+        }
+
+        void QueueCalibrationCursor(int x, int y, bool dragging)
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.hasCursor = true;
+            calEvents.cursorX = x;
+            calEvents.cursorY = y;
+            calEvents.cursorDragging = dragging;
+            PostCalibrationFlushLocked();
+        }
+
+        void QueueCalibrationHover(std::string const& seamId)
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.hasHover = true;
+            calEvents.hoveredSeamId = seamId;
+            PostCalibrationFlushLocked();
+        }
+
+        void QueueCalibrationDragUpdate(std::string const& seamId, double deltaMm)
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.hasDragUpdate = true;
+            calEvents.dragUpdateSeamId = seamId;
+            calEvents.dragUpdateDeltaMm = deltaMm;
+            PostCalibrationFlushLocked();
+        }
+
+        void QueueCalibrationDragEnd(std::string const& seamId, double finalDeltaMm)
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.hasDragUpdate = false;
+            calEvents.dragEnds.emplace_back(seamId, finalDeltaMm);
+            PostCalibrationFlushLocked();
+        }
+
+        void QueueCalibrationAbort(std::string const& reason)
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.aborts.push_back(reason);
+            PostCalibrationFlushLocked();
+        }
+
+        void FlushCalibrationEventsOnWorkerThread()
+        {
+            CalibrationEventQueue batch{};
+            {
+                std::lock_guard<std::mutex> lk(calibrationEventMutex);
+                batch.hasCursor = calEvents.hasCursor;
+                batch.cursorX = calEvents.cursorX;
+                batch.cursorY = calEvents.cursorY;
+                batch.cursorDragging = calEvents.cursorDragging;
+                batch.hasHover = calEvents.hasHover;
+                batch.hoveredSeamId = std::move(calEvents.hoveredSeamId);
+                batch.hasDragUpdate = calEvents.hasDragUpdate;
+                batch.dragUpdateSeamId = std::move(calEvents.dragUpdateSeamId);
+                batch.dragUpdateDeltaMm = calEvents.dragUpdateDeltaMm;
+                batch.dragEnds.swap(calEvents.dragEnds);
+                batch.aborts.swap(calEvents.aborts);
+
+                calEvents.hasCursor = false;
+                calEvents.hasHover = false;
+                calEvents.hasDragUpdate = false;
+                calEvents.postPending = false;
+            }
+
+            if (batch.hasCursor && callbacks.onCalibrationCursorMoved)
+            {
+                callbacks.onCalibrationCursorMoved(batch.cursorX, batch.cursorY, batch.cursorDragging);
+            }
+            if (batch.hasHover && callbacks.onCalibrationHoverChanged)
+            {
+                callbacks.onCalibrationHoverChanged(batch.hoveredSeamId);
+            }
+            if (batch.hasDragUpdate && callbacks.onCalibrationSeamDragUpdate)
+            {
+                callbacks.onCalibrationSeamDragUpdate(batch.dragUpdateSeamId, batch.dragUpdateDeltaMm);
+            }
+            for (auto const& ended : batch.dragEnds)
+            {
+                if (callbacks.onCalibrationSeamDragEnd)
+                {
+                    callbacks.onCalibrationSeamDragEnd(ended.first, ended.second);
+                }
+            }
+            for (auto const& reason : batch.aborts)
+            {
+                if (callbacks.onCalibrationAbortRequested)
+                {
+                    callbacks.onCalibrationAbortRequested(reason);
+                }
+            }
+        }
+
+        SoftKvmConfig ComputeEffectiveConfigLocked() const noexcept
+        {
+            SoftKvmConfig eff = persistedConfig;
+            eff.triggerPreset = TriggerPreset::CtrlAlt;
+            eff.swapCmdCtrl = true;
+            if (calibrationActiveFlag)
+            {
+                eff.enabled = true;
+                if (calibrationRoleOverride.has_value())
+                {
+                    eff.role = *calibrationRoleOverride;
+                }
+            }
+            return eff;
+        }
+
+        KvmControlSyncMessage BuildPersistedRoleSyncMessageLocked() const
+        {
+            KvmControlSyncMessage msg{};
+            msg.sessionId = 0;
+            msg.action = std::string(kControlActionRoleSync);
+            msg.controllerHostId = (persistedConfig.role == KvmRole::Controller)
+                ? localHostId
+                : persistedConfig.controllerHostId;
+            msg.roleUpdatedAtMs = persistedConfig.roleUpdatedAtMs;
+            return msg;
         }
 
         bool HeldInputsHasAny() const noexcept
@@ -1123,6 +1325,17 @@ namespace SoftKvm
             bool const isControlledNow = (atomicState.load(std::memory_order_acquire) == static_cast<int>(KvmState::ControlledByPeer));
             uint32_t activeControlledSid = isControlledNow ? atomicControlledSid.load(std::memory_order_acquire) : 0;
             bool armedOnRemote = isControlledNow ? atomicArmedOnRemote.load(std::memory_order_acquire) : false;
+            bool const calActive = atomicCalibrationActive.load(std::memory_order_acquire);
+            uint64_t const calGen = atomicCalibrationGen.load(std::memory_order_acquire);
+            if (!calActive || !isControlledNow
+                || (remoteSeamDrag.active && (remoteSeamDrag.sessionId != activeControlledSid || remoteSeamDrag.calGen != calGen)))
+            {
+                remoteSeamDrag = {};
+                if (!calActive)
+                {
+                    remoteHoveredSeamId.clear();
+                }
+            }
 
             InjectStats stats{};
             bool stateChanged = false;
@@ -1170,6 +1383,15 @@ namespace SoftKvm
                 case PendingInjectKind::MouseMoveRelative:
                 {
                     ++stats.moveOps;
+                    if (calActive && op.sessionId != 0 && remoteSeamDrag.active)
+                    {
+                        // 方案 #1 受控端预注入蓝带拖拽：拦截 Move（不调用 SendInput）并冻结返程 CrossLeave，原地沿切向计算 Δmm
+                        int32_t const dPx = (remoteSeamDrag.axis == PeerLayout::WorkspaceSeamAxis::Vertical) ? op.y : op.x;
+                        remoteSeamDrag.accumTangentPx += static_cast<double>(dPx);
+                        double const deltaMm = remoteSeamDrag.accumTangentPx * remoteSeamDrag.mmPerPixel * remoteSeamDrag.tangentSign;
+                        QueueCalibrationDragUpdate(remoteSeamDrag.seamId, deltaMm);
+                        break;
+                    }
                     if (op.x != 0 || op.y != 0)
                     {
                         if (mouseBatchCount >= mouseBatch.size())
@@ -1186,40 +1408,55 @@ namespace SoftKvm
                         batchedMoveDx += op.x;
                         batchedMoveDy += op.y;
                     }
-                    if (op.checkReturnSeam || armedOnRemote)
+                    if (op.checkReturnSeam || armedOnRemote || (calActive && op.sessionId != 0))
                     {
                         ++stats.armedSlowPathHits;
                         flushMouseBatch();
                         POINT cur{};
                         if (GetCursorPos(&cur) != FALSE)
                         {
+                            if (calActive && op.sessionId != 0)
+                            {
+                                QueueCalibrationCursor(cur.x, cur.y, false);
+                                auto doneRect = ReadDonePillRect();
+                                auto hit = HitTestBlueSeam(cur.x, cur.y, doneRect);
+                                std::string nextHover = hit ? hit->seamId : std::string{};
+                                if (nextHover != remoteHoveredSeamId)
+                                {
+                                    remoteHoveredSeamId = nextHover;
+                                    QueueCalibrationHover(nextHover);
+                                }
+                            }
                             if (PostHaloMoveToHookThread(cur.x, cur.y))
                             {
                                 ++stats.haloPosts;
                             }
-                            std::lock_guard<std::mutex> lock(stateMutex);
-                            if (sm.State() == KvmState::ControlledByPeer
-                                && sm.ActiveSessionId() == op.sessionId
-                                && sm.CrossingArmedOnRemote())
+                            if (op.checkReturnSeam || armedOnRemote)
                             {
-                                KvmState prev = sm.State();
-                                auto retFx = sm.OnLocalCursorAt(
-                                    static_cast<double>(cur.x),
-                                    static_cast<double>(cur.y),
-                                    op.x,
-                                    op.y,
-                                    WallClockNowMs(),
-                                    MonotonicNowMs(),
-                                    false);
-                                // 网络发送一律 deferNetworkSend：由 hookThread 的 kMsgFlushOutbound 在无锁状态下发出，injectThread 不碰网络
-                                ExecuteEffectsLocked(retFx, /*deferNetworkSend=*/true);
-                                OnSessionTransitionLocked(prev, sm.State());
-                                if (prev != sm.State())
+                                std::lock_guard<std::mutex> lock(stateMutex);
+                                if (sm.State() == KvmState::ControlledByPeer
+                                    && sm.ActiveSessionId() == op.sessionId
+                                    && sm.CrossingArmedOnRemote())
                                 {
-                                    stateChanged = true;
-                                    nextState = sm.State();
-                                    activeControlledSid = (nextState == KvmState::ControlledByPeer) ? sm.ActiveSessionId() : 0;
-                                    armedOnRemote = sm.CrossingArmedOnRemote();
+                                    KvmState prev = sm.State();
+                                    auto retFx = sm.OnLocalCursorAt(
+                                        static_cast<double>(cur.x),
+                                        static_cast<double>(cur.y),
+                                        op.x,
+                                        op.y,
+                                        WallClockNowMs(),
+                                        MonotonicNowMs(),
+                                        false);
+                                    // 网络发送一律 deferNetworkSend：由 hookThread 的 kMsgFlushOutbound 在无锁状态下发出，injectThread 不碰网络
+                                    ExecuteEffectsLocked(retFx, /*deferNetworkSend=*/true);
+                                    OnSessionTransitionLocked(prev, sm.State());
+                                    if (prev != sm.State())
+                                    {
+                                        stateChanged = true;
+                                        nextState = sm.State();
+                                        activeControlledSid = (nextState == KvmState::ControlledByPeer) ? sm.ActiveSessionId() : 0;
+                                        armedOnRemote = sm.CrossingArmedOnRemote();
+                                    }
                                 }
                             }
                         }
@@ -1230,7 +1467,48 @@ namespace SoftKvm
                 {
                     flushMouseBatch();
                     ++stats.buttonOps;
-                    InjectMouseButton(static_cast<MouseButtonCode>(op.code), op.down, stats);
+                    auto const btn = static_cast<MouseButtonCode>(op.code);
+                    if (calActive && op.sessionId != 0 && btn == MouseButtonCode::Left)
+                    {
+                        if (op.down)
+                        {
+                            if (remoteSeamDrag.active)
+                            {
+                                break;
+                            }
+                            POINT cur{};
+                            if (GetCursorPos(&cur) != FALSE)
+                            {
+                                auto doneRect = ReadDonePillRect();
+                                auto hit = HitTestBlueSeam(cur.x, cur.y, doneRect);
+                                if (hit.has_value())
+                                {
+                                    // 受控端预注入拦截：光标在 [0..14 DIP] 蓝带内收到左键按下 -> 注入 OS 前吞掉并冻结返程 CrossLeave
+                                    remoteSeamDrag = {};
+                                    remoteSeamDrag.active = true;
+                                    remoteSeamDrag.sessionId = activeControlledSid;
+                                    remoteSeamDrag.calGen = calGen;
+                                    remoteSeamDrag.seamId = hit->seamId;
+                                    remoteSeamDrag.axis = hit->axis;
+                                    remoteSeamDrag.mmPerPixel = hit->mmPerPixel;
+                                    remoteSeamDrag.tangentSign = hit->tangentSign;
+                                    remoteSeamDrag.anchorPt = cur;
+                                    remoteSeamDrag.accumTangentPx = 0.0;
+                                    QueueCalibrationDragUpdate(hit->seamId, 0.0);
+                                    break;
+                                }
+                            }
+                        }
+                        else if (remoteSeamDrag.active)
+                        {
+                            double const finalDeltaMm = remoteSeamDrag.accumTangentPx * remoteSeamDrag.mmPerPixel * remoteSeamDrag.tangentSign;
+                            std::string finishedSeamId = remoteSeamDrag.seamId;
+                            remoteSeamDrag = {};
+                            QueueCalibrationDragEnd(finishedSeamId, finalDeltaMm);
+                            break;
+                        }
+                    }
+                    InjectMouseButton(btn, op.down, stats);
                     break;
                 }
                 case PendingInjectKind::MouseWheel:
@@ -1643,6 +1921,13 @@ namespace SoftKvm
                         {
                             if (self->escDetector.RecordEscPress(nowMs, isEscRepeat))
                             {
+                                if (self->atomicCalibrationActive.load(std::memory_order_acquire))
+                                {
+                                    self->localSeamDrag = {};
+                                    self->QueueCalibrationAbort("user_cancel");
+                                    reclaimed = true;
+                                    consume = true;
+                                }
                                 KvmState prev = self->sm.State();
                                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer)
                                 {
@@ -1878,12 +2163,98 @@ namespace SoftKvm
                     }
 
                     KvmState curState = self->sm.State();
+                    bool const calActive = self->atomicCalibrationActive.load(std::memory_order_acquire);
+                    bool calibrationHandled = false;
+                    bool inDonePillRect = false;
+
+                    // 1a. 方案 #1 实屏校准四象限仲裁（仅本地态生效；优先检查「完成」轻浮层 100% 放行点击）
+                    if (calActive
+                        && (curState == KvmState::Locked
+                            || curState == KvmState::ArmedLocal
+                            || curState == KvmState::BlockedNoPeerDisplay))
+                    {
+                        auto const doneRect = self->ReadDonePillRect();
+                        inDonePillRect = !doneRect.IsEmpty() && doneRect.Contains(ms.pt.x, ms.pt.y);
+
+                        if (self->localSeamDrag.active)
+                        {
+                            if (wParam == WM_MOUSEMOVE)
+                            {
+                                int32_t const dPx = (self->localSeamDrag.axis == PeerLayout::WorkspaceSeamAxis::Vertical)
+                                    ? static_cast<int32_t>(ms.pt.y - self->localSeamDrag.anchorPt.y)
+                                    : static_cast<int32_t>(ms.pt.x - self->localSeamDrag.anchorPt.x);
+                                self->localSeamDrag.accumTangentPx += static_cast<double>(dPx);
+                                double const deltaMm = self->localSeamDrag.accumTangentPx
+                                    * self->localSeamDrag.mmPerPixel
+                                    * self->localSeamDrag.tangentSign;
+                                self->QueueCalibrationDragUpdate(self->localSeamDrag.seamId, deltaMm);
+                                self->QueueCalibrationCursor(self->localSeamDrag.anchorPt.x, self->localSeamDrag.anchorPt.y, true);
+                                consume = true;
+                                calibrationHandled = true;
+                            }
+                            else if (wParam == WM_LBUTTONUP)
+                            {
+                                double const finalDeltaMm = self->localSeamDrag.accumTangentPx
+                                    * self->localSeamDrag.mmPerPixel
+                                    * self->localSeamDrag.tangentSign;
+                                std::string finishedSeamId = self->localSeamDrag.seamId;
+                                self->localSeamDrag = {};
+                                self->QueueCalibrationDragEnd(finishedSeamId, finalDeltaMm);
+                                consume = true;
+                                calibrationHandled = true;
+                            }
+                            else if (wParam == WM_LBUTTONDOWN)
+                            {
+                                consume = true;
+                                calibrationHandled = true;
+                            }
+                        }
+                        else if (wParam == WM_MOUSEMOVE)
+                        {
+                            self->QueueCalibrationCursor(ms.pt.x, ms.pt.y, false);
+                            auto hit = self->HitTestBlueSeam(ms.pt.x, ms.pt.y, doneRect);
+                            std::string nextHover = hit ? hit->seamId : std::string{};
+                            if (nextHover != self->localHoveredSeamId)
+                            {
+                                self->localHoveredSeamId = nextHover;
+                                self->QueueCalibrationHover(nextHover);
+                            }
+                        }
+                        else if (wParam == WM_LBUTTONDOWN)
+                        {
+                            if (inDonePillRect)
+                            {
+                                // 落在发起端顶部「完成」轻浮层内：100% 放行点击
+                                consume = false;
+                            }
+                            else
+                            {
+                                auto hit = self->HitTestBlueSeam(ms.pt.x, ms.pt.y, doneRect);
+                                if (hit.has_value())
+                                {
+                                    // 在 [0..14 DIP] 蓝带热区内按下左键：返回 1 吞掉 Down/Move/Up 并冻结跨屏
+                                    self->localSeamDrag = {};
+                                    self->localSeamDrag.active = true;
+                                    self->localSeamDrag.seamId = hit->seamId;
+                                    self->localSeamDrag.axis = hit->axis;
+                                    self->localSeamDrag.mmPerPixel = hit->mmPerPixel;
+                                    self->localSeamDrag.tangentSign = hit->tangentSign;
+                                    self->localSeamDrag.anchorPt = ms.pt;
+                                    self->localSeamDrag.accumTangentPx = 0.0;
+                                    self->QueueCalibrationDragUpdate(hit->seamId, 0.0);
+                                    consume = true;
+                                    calibrationHandled = true;
+                                }
+                            }
+                        }
+                    }
 
                     // 1b. 本地态（Locked / ArmedLocal / BlockedNoPeerDisplay）<5µs 纯内存拖拽手势跟踪
                     //     所有本地左键事件在未跨屏前 100% 放行 (consume 保持 false)
-                    if (curState == KvmState::Locked
-                        || curState == KvmState::ArmedLocal
-                        || curState == KvmState::BlockedNoPeerDisplay)
+                    if (!calibrationHandled
+                        && (curState == KvmState::Locked
+                            || curState == KvmState::ArmedLocal
+                            || curState == KvmState::BlockedNoPeerDisplay))
                     {
                         if (wParam == WM_LBUTTONDOWN)
                         {
@@ -1912,7 +2283,8 @@ namespace SoftKvm
                     }
 
                     // 2. ArmedLocal 状态下：120/160Hz 移动光标光环，并检测是否推过或线段穿越重叠边缝
-                    if (curState == KvmState::ArmedLocal || curState == KvmState::BlockedNoPeerDisplay)
+                    if (!calibrationHandled && !inDonePillRect
+                        && (curState == KvmState::ArmedLocal || curState == KvmState::BlockedNoPeerDisplay))
                     {
                         if (wParam == WM_MOUSEMOVE)
                         {
@@ -2120,6 +2492,12 @@ namespace SoftKvm
             {
             case kMsgApplyVisual:
             {
+                if (self->atomicCalibrationActive.load(std::memory_order_acquire))
+                {
+                    self->haloVisibleHint.store(false, std::memory_order_release);
+                    self->overlay.HideImmediately();
+                    return 0;
+                }
                 PortalVisualState vis{};
                 {
                     std::lock_guard lock(self->stateMutex);
@@ -2208,6 +2586,11 @@ namespace SoftKvm
                     out = self->CollectOutboundPayloadsLocked(false);
                 }
                 self->DispatchOutboundPayloadsUnlocked(out);
+                return 0;
+            }
+            case kMsgFlushCalibrationEvents:
+            {
+                self->FlushCalibrationEventsOnWorkerThread();
                 return 0;
             }
             case WM_TIMER:
@@ -2302,14 +2685,26 @@ namespace SoftKvm
             {
                 if (wParam == WTS_SESSION_LOCK || wParam == WTS_CONSOLE_DISCONNECT || wParam == WTS_REMOTE_DISCONNECT)
                 {
-                    std::lock_guard lock(self->stateMutex);
-                    KvmState prev = self->sm.State();
-                    self->ClearAllHeldAndDragInputsLocked();
-                    auto fx = self->sm.OnAbortOrDisconnect("session_lock");
-                    self->ExecuteEffectsLocked(fx);
-                    self->OnSessionTransitionLocked(prev, self->sm.State());
-                    self->ApplyCursorLockOnWorkerThread(false);
-                    self->NotifyStateChangedIfNeeded(prev, self->sm.State());
+                    bool notifyCalAbort = false;
+                    {
+                        std::lock_guard lock(self->stateMutex);
+                        if (self->calibrationActiveFlag)
+                        {
+                            self->localSeamDrag = {};
+                            notifyCalAbort = true;
+                        }
+                        KvmState prev = self->sm.State();
+                        self->ClearAllHeldAndDragInputsLocked();
+                        auto fx = self->sm.OnAbortOrDisconnect("session_lock");
+                        self->ExecuteEffectsLocked(fx);
+                        self->OnSessionTransitionLocked(prev, self->sm.State());
+                        self->ApplyCursorLockOnWorkerThread(false);
+                        self->NotifyStateChangedIfNeeded(prev, self->sm.State());
+                    }
+                    if (notifyCalAbort && self->callbacks.onCalibrationAbortRequested)
+                    {
+                        self->callbacks.onCalibrationAbortRequested("abort_safety");
+                    }
                 }
                 return 0;
             }
@@ -2317,14 +2712,26 @@ namespace SoftKvm
             {
                 if (wParam == PBT_APMSUSPEND)
                 {
-                    std::lock_guard lock(self->stateMutex);
-                    KvmState prev = self->sm.State();
-                    self->ClearAllHeldAndDragInputsLocked();
-                    auto fx = self->sm.OnAbortOrDisconnect("power_suspend");
-                    self->ExecuteEffectsLocked(fx);
-                    self->OnSessionTransitionLocked(prev, self->sm.State());
-                    self->ApplyCursorLockOnWorkerThread(false);
-                    self->NotifyStateChangedIfNeeded(prev, self->sm.State());
+                    bool notifyCalAbort = false;
+                    {
+                        std::lock_guard lock(self->stateMutex);
+                        if (self->calibrationActiveFlag)
+                        {
+                            self->localSeamDrag = {};
+                            notifyCalAbort = true;
+                        }
+                        KvmState prev = self->sm.State();
+                        self->ClearAllHeldAndDragInputsLocked();
+                        auto fx = self->sm.OnAbortOrDisconnect("power_suspend");
+                        self->ExecuteEffectsLocked(fx);
+                        self->OnSessionTransitionLocked(prev, self->sm.State());
+                        self->ApplyCursorLockOnWorkerThread(false);
+                        self->NotifyStateChangedIfNeeded(prev, self->sm.State());
+                    }
+                    if (notifyCalAbort && self->callbacks.onCalibrationAbortRequested)
+                    {
+                        self->callbacks.onCalibrationAbortRequested("abort_safety");
+                    }
                 }
                 return TRUE;
             }
@@ -2346,7 +2753,12 @@ namespace SoftKvm
         // 角色切换时：若当前非 Locked，先安全执行 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。
         bool ApplyConfigLocked(SoftKvmConfig const& next)
         {
-            bool const roleChanged = (next.role != config.role);
+            persistedConfig = next;
+            persistedConfig.triggerPreset = TriggerPreset::CtrlAlt;
+            persistedConfig.swapCmdCtrl = true;
+
+            SoftKvmConfig eff = ComputeEffectiveConfigLocked();
+            bool const roleChanged = (eff.role != config.role);
             if (roleChanged && sm.State() != KvmState::Locked)
             {
                 KvmState prev = sm.State();
@@ -2356,9 +2768,7 @@ namespace SoftKvm
                 NotifyStateChangedIfNeeded(prev, sm.State());
             }
 
-            config = next;
-            config.triggerPreset = TriggerPreset::CtrlAlt;
-            config.swapCmdCtrl = true;
+            config = eff;
             if (roleChanged)
             {
                 ClearAllHeldAndDragInputsLocked();
@@ -2384,17 +2794,20 @@ namespace SoftKvm
         // 角色驱动的最小钩子策略（仅在 hookThread 上调用）：
         //   Controlled：永不安装 WH_MOUSE_LL；WH_KEYBOARD_LL 仅在 ControlledByPeer 会话期间按需挂载（兜底 3×Esc），空闲态 0 钩子
         //   Controller：config.enabled 时挂载 WH_MOUSE_LL + WH_KEYBOARD_LL
+        //   方案 #1 校准期：无论当前角色，临时挂载双钩子支持蓝带拖拽、自由跨屏与 3×Esc 安全逃生，退出立即恢复原策略
         void SyncHookInstallation()
         {
             bool enabled = false;
+            bool calActive = false;
             bool wantMouse = false;
             bool wantKeyboard = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
                 enabled = config.enabled;
+                calActive = calibrationActiveFlag;
                 bool const isController = (config.role == KvmRole::Controller);
-                wantMouse = enabled && isController;
-                wantKeyboard = enabled && (isController || sm.State() == KvmState::ControlledByPeer);
+                wantMouse = calActive || (enabled && isController);
+                wantKeyboard = calActive || (enabled && (isController || sm.State() == KvmState::ControlledByPeer));
             }
 
             HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -2420,7 +2833,7 @@ namespace SoftKvm
             }
 
             hooksInstalled.store(kbHook != nullptr || mouseHook != nullptr);
-            if (!enabled)
+            if (!enabled && !calActive)
             {
                 ApplyCursorLockOnWorkerThread(false);
                 overlay.HideImmediately();
@@ -2517,9 +2930,15 @@ namespace SoftKvm
         Stop();
         {
             std::lock_guard lock(m_impl->stateMutex);
-            m_impl->config = config;
-            m_impl->config.triggerPreset = TriggerPreset::CtrlAlt;
-            m_impl->config.swapCmdCtrl = true;
+            m_impl->persistedConfig = config;
+            m_impl->persistedConfig.triggerPreset = TriggerPreset::CtrlAlt;
+            m_impl->persistedConfig.swapCmdCtrl = true;
+            m_impl->calibrationActiveFlag = false;
+            m_impl->calibrationRoleOverride.reset();
+            m_impl->atomicCalibrationActive.store(false, std::memory_order_release);
+            m_impl->localSeamDrag = {};
+            m_impl->localHoveredSeamId.clear();
+            m_impl->config = m_impl->ComputeEffectiveConfigLocked();
             m_impl->localHostId = std::move(localHostId);
             m_impl->callbacks = std::move(callbacks);
             m_impl->ClearAllHeldAndDragInputsLocked();
@@ -2622,7 +3041,7 @@ namespace SoftKvm
     {
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
-        SoftKvmConfig next = m_impl->config;
+        SoftKvmConfig next = m_impl->persistedConfig;
         next.role = role;
         next.controllerHostId = std::move(controllerHostId);
         next.roleUpdatedAtMs = roleUpdatedAtMs;
@@ -2637,7 +3056,7 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             sender = m_impl->callbacks.sendControlJson;
-            json = SerializeKvmControlSync(m_impl->sm.BuildRoleSyncMessage());
+            json = SerializeKvmControlSync(m_impl->BuildPersistedRoleSyncMessageLocked());
         }
         if (sender)
         {
@@ -2869,8 +3288,8 @@ namespace SoftKvm
                 {
                     if (msg->action == kControlActionRoleSync)
                     {
-                        // 0x34 role_sync：确定性 LWW 裁决（与 macOS 端同输入同结论）
-                        auto const& cfg = m_impl->config;
+                        // 0x34 role_sync：确定性 LWW 裁决（始终以持久化角色 persistedConfig 裁决，绝不被校准临时角色覆盖污染）
+                        auto const& cfg = m_impl->persistedConfig;
                         auto res = ResolveKvmRoleSync(
                             m_impl->localHostId,
                             "windows",
@@ -2892,16 +3311,16 @@ namespace SoftKvm
                             next.roleUpdatedAtMs = res.nextUpdatedAtMs;
                             m_impl->ApplyConfigLocked(next);
                             notifyRoleSynced = true;
-                            syncedRole = m_impl->config.role;
-                            syncedControllerHostId = m_impl->config.controllerHostId;
-                            syncedUpdatedAtMs = m_impl->config.roleUpdatedAtMs;
+                            syncedRole = m_impl->persistedConfig.role;
+                            syncedControllerHostId = m_impl->persistedConfig.controllerHostId;
+                            syncedUpdatedAtMs = m_impl->persistedConfig.roleUpdatedAtMs;
                         }
                         if (res.shouldEchoRoleSync)
                         {
-                            // 本机时间戳更新：回发 role_sync 对齐对端（随本函数末尾统一在无锁状态下发出）
+                            // 本机时间戳更新：回发持久化 role_sync 对齐对端（随本函数末尾统一在无锁状态下发出）
                             m_impl->pendingControlJsonQueue.emplace_back(
                                 PeerProtocol::PeerMessageType::KvmControlSync,
-                                SerializeKvmControlSync(m_impl->sm.BuildRoleSyncMessage()));
+                                SerializeKvmControlSync(m_impl->BuildPersistedRoleSyncMessageLocked()));
                         }
                     }
                     else
@@ -2986,6 +3405,80 @@ namespace SoftKvm
         m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }
 
+    void Engine::SetCalibrationSession(
+        bool active,
+        std::optional<KvmRole> runtimeRoleOverride,
+        Calibration::OverlayScene const& scene,
+        PeerProtocol::UnifiedWorkspaceLayout const& layout)
+    {
+        if (!m_impl) return;
+        m_impl->atomicCalibrationGen.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> calLock(m_impl->calibrationMutex);
+            m_impl->calibrationScene = active ? scene : Calibration::OverlayScene{};
+            m_impl->calibrationLayout = active ? layout : PeerProtocol::UnifiedWorkspaceLayout{};
+        }
+
+        KvmState prev = KvmState::Locked;
+        KvmState cur = KvmState::Locked;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+            prev = m_impl->sm.State();
+            m_impl->localSeamDrag = {};
+            m_impl->localHoveredSeamId.clear();
+
+            bool const prevActive = m_impl->calibrationActiveFlag;
+            m_impl->calibrationActiveFlag = active;
+            m_impl->calibrationRoleOverride = active ? runtimeRoleOverride : std::nullopt;
+            m_impl->atomicCalibrationActive.store(active, std::memory_order_release);
+
+            SoftKvmConfig eff = m_impl->ComputeEffectiveConfigLocked();
+            bool const roleChanged = (eff.role != m_impl->config.role);
+            if (((!active && prevActive) || roleChanged) && m_impl->sm.State() != KvmState::Locked)
+            {
+                KvmState beforeAbort = m_impl->sm.State();
+                m_impl->ClearAllHeldAndDragInputsLocked();
+                auto abortFx = m_impl->sm.OnAbortOrDisconnect(active ? "calibration_role_switch" : "calibration_end");
+                m_impl->ExecuteEffectsLocked(abortFx);
+                m_impl->OnSessionTransitionLocked(beforeAbort, m_impl->sm.State());
+                EmergencyUnlockCursorAtomic();
+            }
+
+            m_impl->config = eff;
+            m_impl->atomicRole.store(static_cast<int>(m_impl->config.role), std::memory_order_release);
+            m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            m_impl->SyncStateAtomicsLocked();
+
+            bool const prevArmedRemote = m_impl->sm.CrossingArmedOnRemote();
+            auto fx = m_impl->sm.SetCalibrationFreeCross(active, MonotonicNowMs());
+            m_impl->ExecuteEffectsLocked(fx);
+            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            if (m_impl->sm.State() == KvmState::CrossedToPeer
+                && m_impl->sm.CrossingArmedOnRemote() != prevArmedRemote)
+            {
+                m_impl->ScheduleAsyncFlushLocked(/*forceKeepalive=*/true);
+            }
+            cur = m_impl->sm.State();
+
+            if (m_impl->workerHwnd)
+            {
+                PostMessageW(m_impl->workerHwnd, kMsgRefreshHooks, 0, 0);
+                PostMessageW(m_impl->workerHwnd, kMsgApplyVisual, 0, 0);
+            }
+        }
+        m_impl->NotifyStateChangedIfNeeded(prev, cur);
+    }
+
+    void Engine::UpdateCalibrationGeometry(
+        Calibration::OverlayScene const& scene,
+        PeerProtocol::UnifiedWorkspaceLayout const& layout)
+    {
+        if (!m_impl) return;
+        std::lock_guard<std::mutex> calLock(m_impl->calibrationMutex);
+        m_impl->calibrationScene = scene;
+        m_impl->calibrationLayout = layout;
+    }
+
     KvmState Engine::CurrentState() const noexcept
     {
         if (!m_impl) return KvmState::Locked;
@@ -3020,6 +3513,8 @@ namespace SoftKvm
     void Engine::HandleSystemSuspendOrLock() {}
     void Engine::NotifyLocalSwitchedDisplayToPeer() {}
     void Engine::SetCalibrationFreeCrossActive(bool) {}
+    void Engine::SetCalibrationSession(bool, std::optional<KvmRole>, Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
+    void Engine::UpdateCalibrationGeometry(Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     KvmState Engine::CurrentState() const noexcept { return m_impl ? m_impl->state : KvmState::Locked; }
 } // namespace SoftKvm
 

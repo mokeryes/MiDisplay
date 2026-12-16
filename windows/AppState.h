@@ -22,6 +22,7 @@
 #include "PeerLink.h"
 #include "PeerProtocol.h"
 #include "PortHostSync.h"
+#include "ScreenCalibrationOverlay.h"
 #include "SoftKvmEngine.h"
 #include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
@@ -164,6 +165,17 @@ public:
     void ReloadSoftKvmConfig();
     void HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs);
     void SetElevatedStartupTaskEnabled(bool enabled);
+
+    // —— 方案 #1 实屏红/蓝光晕物理校准与画布粗排统一会话 ——
+    void SetScreenCalibration(bool active);
+    void FinishScreenCalibration();
+    void AbortScreenCalibration(std::string const& reason, bool notifyPeer);
+    bool IsScreenCalibrationActive() const noexcept { return m_calibrationActive; }
+    bool IsScreenCalibrationInitiator() const noexcept
+    {
+        return m_calibrationActive && !m_peerConfig.localHostId.empty()
+            && m_calibrationInitiatorHostId == m_peerConfig.localHostId;
+    }
 
 private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
@@ -408,8 +420,27 @@ private:
     void SyncLocalOsLayoutChangeToUnified();
     // 以当前真实本机活跃拓扑清洗 m_peerConfig.unifiedLayout 中陈旧的本机屏（保留 updatedAtMs / 作者）；返回是否发生改动
     bool SanitizeUnifiedLayoutAgainstLocalTopology();
-    void ApplyUnifiedLayoutToLocalSystem(PeerProtocol::UnifiedWorkspaceLayout const& layout);
+    bool ApplyUnifiedLayoutToLocalSystem(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        bool useCcd = false,
+        bool saveToDatabase = true,
+        uint64_t suppressMs = PeerProtocol::kOsLayoutSuppressionMs,
+        bool forcePersist = false);
     void SyncSoftKvmContext();
+
+    // 方案 #1 实屏校准内部协调
+    Calibration::OverlayScene BuildCalibrationOverlayScene(PeerProtocol::UnifiedWorkspaceLayout const& layout) const;
+    void RefreshCalibrationOverlayAndKvm(PeerProtocol::UnifiedWorkspaceLayout const* previewLayout = nullptr);
+    void SyncSoftKvmCalibrationSession();
+    void SendCalibrationStateSyncIfConnected(bool active, std::string const& reason);
+    void HandleCalibrationStateSyncMessage(std::string_view json);
+    void HandleRemoteCalibrationCursorSync(std::vector<uint8_t> const& payload);
+    void HandleCalibrationCursorMovedFromEngine(int cursorX, int cursorY, bool dragging);
+    void HandleCalibrationHoverChanged(std::string const& hoveredSeamId);
+    void HandleCalibrationSeamDragUpdate(std::string const& seamId, double deltaMm);
+    void HandleCalibrationSeamDragEnd(std::string const& seamId, double finalDeltaMm);
+    void CheckCalibrationIdleTimeout();
+    void TouchCalibrationActivity() noexcept;
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
     void HandlePeerControlMessage(PeerProtocol::PeerMessageType msgType, uint16_t streamId, std::vector<uint8_t> const& payload);
     void HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const& peer);
@@ -435,7 +466,34 @@ private:
     std::unique_ptr<PeerLink::Manager> m_peerLink;
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
+    std::unique_ptr<Calibration::ScreenCalibrationOverlay> m_calibrationOverlay;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
+
+    // —— 方案 #1 实屏校准会话状态（托盘线程真值 + 原子/叶子锁热路径镜像）——
+    static constexpr uint64_t kCalibrationIdleTimeoutMs = 10ULL * 60ULL * 1000ULL;
+    static constexpr uint64_t kCalibrationCursorSyncIntervalMs = 16ULL;
+    static constexpr uint64_t kCalibrationCcdSuppressMs = 4000ULL;
+    bool m_calibrationActive{ false };
+    uint32_t m_calibrationId{ 0 };
+    uint32_t m_calibrationSeq{ 0 };
+    std::string m_calibrationInitiatorHostId;
+    std::string m_calibrationActiveDriverHostId;
+    int64_t m_calibrationTsMs{ 0 };
+    bool m_calibrationHasIntraHostOriginChanges{ false };
+    uint64_t m_calibrationLastActivityMs{ 0 };
+    std::wstring m_calibrationInitiatorGdiDeviceName;
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> m_calibrationDragBaseLayout;
+    std::string m_calibrationHoveredSeamId;
+    std::string m_calibrationDraggingSeamId;
+    double m_calibrationDraggingDeltaMm{ 0.0 };
+
+    std::atomic<bool> m_calibrationActiveAtomic{ false };
+    std::atomic<uint32_t> m_calibrationIdAtomic{ 0 };
+    std::atomic<bool> m_peerControlConnectedAtomic{ false };
+    std::atomic<uint64_t> m_calibrationLastActivityMsAtomic{ 0 };
+    std::atomic<uint64_t> m_lastCursorSyncSentMsAtomic{ 0 };
+    mutable std::mutex m_calibrationCursorMutex;
+    std::vector<Calibration::LocalDisplayCalibrationSurfaceSpec> m_calibrationLocalDisplaysCache;
     bool m_processElevated{ false };
     bool m_elevatedTaskInstalled{ false };
     PeerProtocol::PeerLinkConfig m_peerConfig{};
