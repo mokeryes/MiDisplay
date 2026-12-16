@@ -34,6 +34,8 @@ namespace TransferHud
         Receiving = 2,
     };
 
+    inline constexpr wchar_t kFallbackNoticeMarker[] = L"__MIDISPLAY_FALLBACK_DEFAULT__";
+
     struct CapsuleModel
     {
         bool visible{ false };
@@ -51,7 +53,57 @@ namespace TransferHud
         std::wstring errorMessage;
         std::wstring firstPath;
         std::wstring destDir;
+        bool fallbackDefaultNotice{ false };
     };
+
+    inline bool IsFallbackDefaultNoticeModel(CapsuleModel const& model) noexcept
+    {
+        if (model.phase != Phase::Completed || model.direction != Direction::Receiving)
+        {
+            return false;
+        }
+        if (model.fallbackDefaultNotice)
+        {
+            return true;
+        }
+        return model.errorMessage.rfind(kFallbackNoticeMarker, 0) == 0;
+    }
+
+    inline std::wstring FormatFallbackPathSummaryW(std::wstring const& destDir, size_t maxChars = 30)
+    {
+        if (destDir.empty())
+        {
+            return L"默认目录";
+        }
+        if (destDir.size() <= maxChars)
+        {
+            return destDir;
+        }
+        // 保留末尾两级路径分量（如 "...\\Downloads\\MiDisplay"）
+        size_t lastSep = destDir.find_last_of(L"\\/");
+        if (lastSep != std::wstring::npos && lastSep > 0)
+        {
+            size_t prevSep = destDir.find_last_of(L"\\/", lastSep - 1);
+            if (prevSep != std::wstring::npos)
+            {
+                std::wstring tail = destDir.substr(prevSep);
+                if (tail.size() + 1 <= maxChars)
+                {
+                    return std::wstring(L"\x2026") + tail;
+                }
+            }
+            std::wstring leaf = destDir.substr(lastSep);
+            if (leaf.size() + 1 <= maxChars)
+            {
+                return std::wstring(L"\x2026") + leaf;
+            }
+        }
+        if (maxChars <= 2)
+        {
+            return destDir.substr(destDir.size() - maxChars);
+        }
+        return std::wstring(L"\x2026") + destDir.substr(destDir.size() - (maxChars - 1));
+    }
 
     // 格式化人类可读字节数（如 "12.4 MB"），统一供胶囊与主面板使用
     std::wstring FormatByteSizeW(uint64_t bytes);
@@ -89,6 +141,7 @@ namespace TransferHud
         void DrawScene(ID2D1RenderTarget* rt, float totalW, float totalH);
         bool UpdateLayeredAlpha(uint8_t alpha);
         bool HitTestCancel(int clientX, int clientY) const noexcept;
+        bool HitTestOpenBtn(int clientX, int clientY) const noexcept;
         bool HitTestBody(int clientX, int clientY) const noexcept;
 
         Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
@@ -106,11 +159,13 @@ namespace TransferHud
         POINT m_windowPos{ 0, 0 };
         bool m_visible{ false };
         bool m_hoverCancel{ false };
+        bool m_hoverOpenBtn{ false };
         bool m_hoverBody{ false };
         bool m_trackingMouse{ false };
 
         D2D1_RECT_F m_bodyRectDip{};
         D2D1_RECT_F m_cancelRectDip{};
+        D2D1_RECT_F m_openBtnRectDip{};
 #endif
         CapsuleModel m_model{};
     };

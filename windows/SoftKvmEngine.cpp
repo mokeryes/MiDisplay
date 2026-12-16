@@ -17,6 +17,7 @@
 #include "AppLogger.h"
 #include "Startup.h"
 #include "Util.h"
+#include "WinDragSessionMonitor.h"
 #include <windows.h>
 #include <wtsapi32.h>
 #pragma comment(lib, "wtsapi32.lib")
@@ -33,6 +34,7 @@ namespace SoftKvm
         constexpr UINT kMsgMoveHalo = WM_APP + 214;
         constexpr UINT kMsgFlushOutbound = WM_APP + 215;
         constexpr UINT kMsgFlushCalibrationEvents = WM_APP + 216;
+        constexpr UINT kMsgDragProbeReady = WM_APP + 217;
 
         constexpr UINT_PTR kTimerFlushCoalescer = 1;
         constexpr UINT_PTR kTimerKeepalive = 2;
@@ -430,13 +432,43 @@ namespace SoftKvm
         bool mouseX2PassedToLocalOs{ false };
         bool mouseX1ConsumedInRemote{ false };
         bool mouseX2ConsumedInRemote{ false };
-        // Wave 3 方案 #2/#4 预置：源端左键记账与 <5µs 纯内存拖拽手势跟踪（受 stateMutex 保护）
+        // Wave 3 方案 #2/#4：源端左键记账、<5µs 拖拽手势跟踪、独立候选缓存与延迟取消三路状态机（受 stateMutex 保护）
         bool mouseLeftPassedToLocalOs{ false };
         POINT dragStartPt{ 0, 0 };
         uint64_t dragStartMs{ 0 };
         bool localDragThresholdMet{ false };
         uint64_t activeDragGestureId{ 0 };
         uint64_t nextDragGestureId{ 0 };
+        uint64_t dragIdSeq{ 0 };
+        DragCandidateCache dragCache;
+        DeferredSourceDragCoordinator dragCoordinator;
+
+        // 目标端收到 0x2B(enter/cancel) 时的远端拖拽浮标状态（受 stateMutex 保护）
+        bool remoteDragVisualActive{ false };
+        ClipboardSync::DragFileIconKind remoteDragIconKind{ ClipboardSync::DragFileIconKind::Generic };
+        int remoteDragItemCount{ 0 };
+
+        // 常驻 STA 线程拖拽探测器 + 叶子锁结果槽（STA 线程绝不获取 stateMutex）
+        WinDragSessionMonitor dragMonitor;
+        std::mutex dragProbeResultMutex;
+        std::optional<LocalDragCandidateIndex> pendingDragProbeResult;
+
+        struct PendingDragTokenAuth
+        {
+            std::string token;
+            std::string dragId;
+            std::vector<std::filesystem::path> paths;
+        };
+        struct PendingSafeCancel
+        {
+            uintptr_t captureHwndValue{ 0 };
+            int parkedX{ 0 };
+            int parkedY{ 0 };
+        };
+        std::vector<PendingDragTokenAuth> pendingDragTokenAuths;
+        std::vector<std::string> pendingDragTokenRevokes;
+        std::vector<PendingSafeCancel> pendingSafeCancels;
+        bool pendingClearRemoteDragSession{ false };
         // UIPI / 锁屏检测轻量缓存（避免在 1000Hz WM_MOUSEMOVE 中反复打开进程令牌）
         HWND lastUipiFgHwnd{ nullptr };
         uint64_t lastUipiCheckMs{ 0 };
@@ -558,9 +590,24 @@ namespace SoftKvm
 
         struct OutboundNetworkBatch
         {
+            std::vector<PendingDragTokenAuth> dragTokenAuths;
+            std::vector<std::string> dragTokenRevokes;
+            std::vector<PendingSafeCancel> safeCancels;
+            bool clearRemoteDragSession{ false };
             std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> jsonMessages;
             std::vector<std::vector<uint8_t>> binaryBatches;
             std::vector<std::pair<MiDisplay::LogLevel, std::string>> logMessages;
+
+            bool Empty() const noexcept
+            {
+                return dragTokenAuths.empty()
+                    && dragTokenRevokes.empty()
+                    && safeCancels.empty()
+                    && !clearRemoteDragSession
+                    && jsonMessages.empty()
+                    && binaryBatches.empty()
+                    && logMessages.empty();
+            }
         };
 
         void QueueAsyncLogLocked(MiDisplay::LogLevel level, std::string msg)
@@ -738,12 +785,149 @@ namespace SoftKvm
 
         void ResetLocalDragTrackingLocked() noexcept
         {
+            bool const hadValidDrag = dragCache.HasValidCandidate(activeDragGestureId);
             mouseLeftPassedToLocalOs = false;
             dragStartPt = { 0, 0 };
             dragStartMs = 0;
             localDragThresholdMet = false;
             activeDragGestureId = 0;
+            dragCache.Invalidate();
+            dragMonitor.CancelAndInvalidateGesture();
             sm.ResetLocalDragSeamHysteresis();
+            if (hadValidDrag && workerHwnd)
+            {
+                PostMessageW(workerHwnd, kMsgApplyVisual, 0, 0);
+            }
+        }
+
+        void MaybeSubmitDragProbeLocked(POINT curPt) noexcept
+        {
+            if (atomicCalibrationActive.load(std::memory_order_acquire)) return;
+            if (!mouseLeftPassedToLocalOs || !localDragThresholdMet || activeDragGestureId == 0) return;
+            if (sm.State() != KvmState::ArmedLocal) return;
+
+            if (dragCache.MarkProbeSubmittedIfNew(activeDragGestureId))
+            {
+                dragMonitor.RequestProbeAsync(
+                    activeDragGestureId,
+                    static_cast<int>(dragStartPt.x),
+                    static_cast<int>(dragStartPt.y),
+                    static_cast<int>(curPt.x),
+                    static_cast<int>(curPt.y));
+            }
+            else if (dragCache.HasValidCandidate(activeDragGestureId) && workerHwnd)
+            {
+                // 同手势 10× 按放快捷键 O(1) 缓存复用：0 COM、0 IO、0 网络包，立即刷新浮标
+                PostMessageW(workerHwnd, kMsgApplyVisual, 0, 0);
+            }
+        }
+
+        void ApplyDeferredDragDecisionLocked(DeferredDragDecision const& d, bool deferNetworkSend)
+        {
+            if (d.kind == DeferredDragTransitionKind::None) return;
+            if (d.revokeDragToken)
+            {
+                pendingDragTokenRevokes.push_back(d.dragId);
+            }
+            if (d.runSafeSourceCancel)
+            {
+                pendingSafeCancels.push_back(PendingSafeCancel{ d.captureHwndValue, d.parkedX, d.parkedY });
+            }
+            if (d.sendDragCancel)
+            {
+                ClipboardSync::DragSessionSyncPayload cancelPkt{};
+                cancelPkt.dragId = d.dragId;
+                cancelPkt.kvmSessionId = d.kvmSessionId;
+                cancelPkt.action = "cancel";
+                cancelPkt.originHostId = localHostId;
+                pendingControlJsonQueue.emplace_back(
+                    PeerProtocol::PeerMessageType::DragSessionSync,
+                    ClipboardSync::SerializeDragSessionSync(cancelPkt));
+            }
+            if (d.sendDragCommit)
+            {
+                ClipboardSync::DragDropCommitPayload commitPkt{};
+                commitPkt.dragId = d.dragId;
+                commitPkt.kvmSessionId = d.kvmSessionId;
+                pendingControlJsonQueue.emplace_back(
+                    PeerProtocol::PeerMessageType::DragDropCommit,
+                    ClipboardSync::SerializeDragDropCommit(commitPkt));
+            }
+            if (deferNetworkSend && workerHwnd)
+            {
+                ScheduleAsyncFlushLocked(false);
+            }
+        }
+
+        void PromoteCrossedDragIfReadyLocked(bool onHookThread)
+        {
+            if (sm.State() != KvmState::CrossedToPeer) return;
+            if (!mouseLeftPassedToLocalOs || dragCoordinator.IsCrossedDragActive()) return;
+            auto candOpt = dragCache.GetIfMatches(activeDragGestureId);
+            if (!candOpt.has_value() || !candOpt->valid || candOpt->paths.empty()) return;
+
+            if (onHookThread)
+            {
+                ApplyCursorLockOnWorkerThread(true, /*parkAtSafeCorner=*/true);
+            }
+            else if (workerHwnd)
+            {
+                pendingLockState.store(true, std::memory_order_release);
+                PostMessageW(workerHwnd, kMsgApplyCursorLock, 2, 0);
+            }
+
+            std::string dragId = (localHostId.empty() ? std::string("win") : localHostId)
+                + "-d-" + std::to_string(MonotonicNowMs())
+                + "-" + std::to_string(++dragIdSeq);
+            std::string token = ClipboardSync::GenerateCapabilityToken();
+            uint32_t const sid = sm.ActiveSessionId();
+
+            CrossedDragSessionState session{};
+            session.active = true;
+            session.dragId = dragId;
+            session.token = token;
+            session.kvmSessionId = sid;
+            session.gestureId = candOpt->gestureId;
+            session.captureHwndValue = candOpt->captureHwndValue;
+            session.parkedX = static_cast<int>(lockAnchorPt.x);
+            session.parkedY = static_cast<int>(lockAnchorPt.y);
+            session.iconKind = candOpt->iconKind;
+            session.itemCount = candOpt->itemCount;
+            session.hasDirectories = candOpt->hasDirectories;
+            session.knownBytes = candOpt->knownBytes;
+            session.paths = candOpt->paths;
+            session.topEntries = candOpt->topEntries;
+
+            dragCoordinator.BeginCrossedDrag(session);
+
+            // 1) 注册独立 m_dragFileToken（在 DispatchOutboundPayloadsUnlocked 中先于 0x2B(enter) 发出执行）
+            pendingDragTokenAuths.push_back(PendingDragTokenAuth{ token, dragId, candOpt->paths });
+
+            // 2) 发送 0x2B DragSessionSync(action="enter")
+            ClipboardSync::DragSessionSyncPayload enterPkt{};
+            enterPkt.dragId = dragId;
+            enterPkt.kvmSessionId = sid;
+            enterPkt.action = "enter";
+            enterPkt.originHostId = localHostId;
+            enterPkt.token = token;
+            enterPkt.iconKind = candOpt->iconKind;
+            enterPkt.itemCount = candOpt->itemCount;
+            enterPkt.hasDirectories = candOpt->hasDirectories;
+            enterPkt.knownBytes = candOpt->knownBytes;
+            enterPkt.items = candOpt->topEntries;
+            pendingControlJsonQueue.emplace_back(
+                PeerProtocol::PeerMessageType::DragSessionSync,
+                ClipboardSync::SerializeDragSessionSync(enterPkt));
+            ScheduleAsyncFlushLocked(false);
+        }
+
+        void AbortActiveCrossedDragLocked(bool deferNetworkSend)
+        {
+            if (!dragCoordinator.IsCrossedDragActive()) return;
+            bool const leftHeld = mouseLeftPassedToLocalOs;
+            auto d = dragCoordinator.OnAbortOrDisconnect(leftHeld);
+            ApplyDeferredDragDecisionLocked(d, deferNetworkSend);
+            ResetLocalDragTrackingLocked();
         }
 
         void ClearAllHeldAndDragInputsLocked() noexcept
@@ -762,6 +946,7 @@ namespace SoftKvm
             lastUipiFgHwnd = nullptr;
             lastUipiCheckMs = 0;
             cachedUipiOrLocked = false;
+            dragCoordinator.ResetAll();
             ResetLocalDragTrackingLocked();
         }
 
@@ -1040,6 +1225,17 @@ namespace SoftKvm
 
             if (prev == KvmState::ControlledByPeer && cur != KvmState::ControlledByPeer)
             {
+                if (remoteDragVisualActive)
+                {
+                    remoteDragVisualActive = false;
+                    remoteDragItemCount = 0;
+                    pendingClearRemoteDragSession = true;
+                    ScheduleAsyncFlushLocked(false);
+                    if (workerHwnd)
+                    {
+                        PostMessageW(workerHwnd, kMsgApplyVisual, 0, 0);
+                    }
+                }
                 uint64_t const nowMs = MonotonicNowMs();
                 std::string exitSummary;
                 {
@@ -1125,12 +1321,25 @@ namespace SoftKvm
             }
             else if (prev == KvmState::CrossedToPeer)
             {
+                if (dragCoordinator.IsCrossedDragActive())
+                {
+                    // 非 Path A 正常返回（如看门狗/对端 emergency_reclaim/切角/断连）退出 CrossedToPeer 时强制安全取消
+                    AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
+                }
                 vkForwardedToRemote.fill(false);
                 vkForwardedHid.fill(0);
                 vkSuppressedAsTrigger.fill(false);
                 coalescer.Reset();
                 outboundQueue.clear();
                 pendingForceKeepalive = false;
+            }
+            if (cur == KvmState::ArmedLocal && mouseLeftPassedToLocalOs && localDragThresholdMet)
+            {
+                POINT curPt{};
+                if (GetCursorPos(&curPt) != FALSE)
+                {
+                    MaybeSubmitDragProbeLocked(curPt);
+                }
             }
         }
 
@@ -1408,7 +1617,8 @@ namespace SoftKvm
                         batchedMoveDx += op.x;
                         batchedMoveDy += op.y;
                     }
-                    if (op.checkReturnSeam || armedOnRemote || (calActive && op.sessionId != 0))
+                    bool const haloHint = haloVisibleHint.load(std::memory_order_acquire);
+                    if (op.checkReturnSeam || armedOnRemote || haloHint || (calActive && op.sessionId != 0))
                     {
                         ++stats.armedSlowPathHits;
                         flushMouseBatch();
@@ -1612,6 +1822,11 @@ namespace SoftKvm
         OutboundNetworkBatch CollectOutboundPayloadsLocked(bool forceKeepalive)
         {
             OutboundNetworkBatch out{};
+            out.dragTokenAuths.swap(pendingDragTokenAuths);
+            out.dragTokenRevokes.swap(pendingDragTokenRevokes);
+            out.safeCancels.swap(pendingSafeCancels);
+            out.clearRemoteDragSession = pendingClearRemoteDragSession;
+            pendingClearRemoteDragSession = false;
             out.jsonMessages.swap(pendingControlJsonQueue);
             out.logMessages.swap(pendingLogQueue);
 
@@ -1663,11 +1878,34 @@ namespace SoftKvm
             return out;
         }
 
-        void DispatchOutboundPayloadsUnlocked(OutboundNetworkBatch const& out) const
+        void DispatchOutboundPayloadsUnlocked(OutboundNetworkBatch const& out)
         {
             for (auto const& [level, line] : out.logMessages)
             {
                 MiDisplay::AppLogger::Shared().Log(level, MiDisplay::LogCategory::Input, line);
+            }
+            // 关键顺序：先于 0x2B(enter) 网络包注册独立 m_dragFileToken，防止对端竞态拉流时报无效令牌
+            if (callbacks.onAuthorizeDragToken)
+            {
+                for (auto const& auth : out.dragTokenAuths)
+                {
+                    callbacks.onAuthorizeDragToken(auth.token, auth.dragId, auth.paths);
+                }
+            }
+            if (callbacks.onRevokeDragToken)
+            {
+                for (auto const& dragId : out.dragTokenRevokes)
+                {
+                    callbacks.onRevokeDragToken(dragId);
+                }
+            }
+            if (out.clearRemoteDragSession && callbacks.onClearRemoteDragSession)
+            {
+                callbacks.onClearRemoteDragSession();
+            }
+            for (auto const& sc : out.safeCancels)
+            {
+                dragMonitor.ExecuteSafeSourceCancelAsync(sc.captureHwndValue, sc.parkedX, sc.parkedY);
             }
             if (callbacks.sendControlJson)
             {
@@ -1688,12 +1926,12 @@ namespace SoftKvm
             }
         }
 
-        void ApplyCursorLockOnWorkerThread(bool lock) noexcept
+        void ApplyCursorLockOnWorkerThread(bool lock, bool parkAtSafeCorner = false) noexcept
         {
             if (lock)
             {
-                // 若 MouseHookProc 已即时加锁，后续到达的 kMsgApplyCursorLock 绝不覆盖 lockAnchorPt 或移动光标
-                if (localCursorLocked)
+                // 若 MouseHookProc 已即时加锁且无需重停泊安全角，绝不覆盖 lockAnchorPt 或移动光标
+                if (localCursorLocked && !parkAtSafeCorner)
                 {
                     RECT clipRect{ lockAnchorPt.x, lockAnchorPt.y, lockAnchorPt.x + 1, lockAnchorPt.y + 1 };
                     ClipCursor(&clipRect);
@@ -1701,8 +1939,6 @@ namespace SoftKvm
                     return;
                 }
 
-                // 严格停靠在跨出前的精确最后停留像素（绝不跳到屏幕中心！），
-                // 仅当光标越出当前显示器矩形时才夹紧 1px 回到显示器内。
                 POINT cur{};
                 GetCursorPos(&cur);
                 POINT exitAnchorPt = cur;
@@ -1711,15 +1947,32 @@ namespace SoftKvm
                 mi.cbSize = sizeof(mi);
                 if (mon && GetMonitorInfoW(mon, &mi) != FALSE)
                 {
-                    LONG minX = mi.rcMonitor.left;
-                    LONG maxX = (std::max)(mi.rcMonitor.left, mi.rcMonitor.right - 1);
-                    LONG minY = mi.rcMonitor.top;
-                    LONG maxY = (std::max)(mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
-                    exitAnchorPt.x = std::clamp(cur.x, minX, maxX);
-                    exitAnchorPt.y = std::clamp(cur.y, minY, maxY);
-                    if (exitAnchorPt.x != cur.x || exitAnchorPt.y != cur.y)
+                    if (parkAtSafeCorner)
                     {
-                        SetCursorPos(exitAnchorPt.x, exitAnchorPt.y);
+                        // 跨设备文件拖拽期间：锁定停泊至不触发边缘文件夹/任务栏悬停的安全角（rcWork 排除任意边任务栏）
+                        LONG safeX = (std::max)(mi.rcWork.left + 1, mi.rcWork.right - 2);
+                        LONG safeY = (std::min)(mi.rcWork.bottom - 2, mi.rcWork.top + 1);
+                        exitAnchorPt.x = safeX;
+                        exitAnchorPt.y = safeY;
+                        if (exitAnchorPt.x != cur.x || exitAnchorPt.y != cur.y)
+                        {
+                            SetCursorPos(exitAnchorPt.x, exitAnchorPt.y);
+                        }
+                    }
+                    else
+                    {
+                        // 严格停靠在跨出前的精确最后停留像素（绝不跳到屏幕中心！），
+                        // 仅当光标越出当前显示器矩形时才夹紧 1px 回到显示器内。
+                        LONG minX = mi.rcMonitor.left;
+                        LONG maxX = (std::max)(mi.rcMonitor.left, mi.rcMonitor.right - 1);
+                        LONG minY = mi.rcMonitor.top;
+                        LONG maxY = (std::max)(mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
+                        exitAnchorPt.x = std::clamp(cur.x, minX, maxX);
+                        exitAnchorPt.y = std::clamp(cur.y, minY, maxY);
+                        if (exitAnchorPt.x != cur.x || exitAnchorPt.y != cur.y)
+                        {
+                            SetCursorPos(exitAnchorPt.x, exitAnchorPt.y);
+                        }
                     }
                 }
                 lockAnchorPt = exitAnchorPt;
@@ -1741,6 +1994,15 @@ namespace SoftKvm
             bool held = IsTriggerHeld(config, heldInputs);
             KvmState prev = sm.State();
             bool prevArmedRemote = sm.CrossingArmedOnRemote();
+
+            // 路径 B：跨入对端拖拽期间，松左键前先松开跨屏快捷键（反悔放弃）
+            if (prev == KvmState::CrossedToPeer && dragCoordinator.IsCrossedDragActive() && !held)
+            {
+                auto d = dragCoordinator.OnTriggerReleasedWhileCrossed();
+                ApplyDeferredDragDecisionLocked(d, deferNetworkSend);
+                ResetLocalDragTrackingLocked();
+            }
+
             auto fx = sm.OnLocalTriggerHeldChanged(held, nowMs);
             ExecuteEffectsLocked(fx, deferNetworkSend);
             OnSessionTransitionLocked(prev, sm.State());
@@ -2251,7 +2513,7 @@ namespace SoftKvm
                     }
 
                     // 1b. 本地态（Locked / ArmedLocal / BlockedNoPeerDisplay）<5µs 纯内存拖拽手势跟踪
-                    //     所有本地左键事件在未跨屏前 100% 放行 (consume 保持 false)
+                    //     所有本地左键事件在未跨屏前 100% 放行 (consume 保持 false)，仅路径 B 后吞掉残留物理 LeftUp
                     if (!calibrationHandled
                         && (curState == KvmState::Locked
                             || curState == KvmState::ArmedLocal
@@ -2259,6 +2521,9 @@ namespace SoftKvm
                     {
                         if (wParam == WM_LBUTTONDOWN)
                         {
+                            self->dragCoordinator.ClearPendingLeftUpOnNewLeftDown();
+                            self->dragCache.Invalidate();
+                            self->dragMonitor.CancelAndInvalidateGesture();
                             self->mouseLeftPassedToLocalOs = true;
                             self->dragStartPt = ms.pt;
                             self->dragStartMs = nowMs;
@@ -2267,18 +2532,27 @@ namespace SoftKvm
                         }
                         else if (wParam == WM_LBUTTONUP)
                         {
+                            if (self->dragCoordinator.ConsumePendingPhysicalLeftUp())
+                            {
+                                consume = true;
+                            }
                             self->ResetLocalDragTrackingLocked();
                         }
-                        else if (wParam == WM_MOUSEMOVE
-                            && self->mouseLeftPassedToLocalOs
-                            && !self->localDragThresholdMet)
+                        else if (wParam == WM_MOUSEMOVE && self->mouseLeftPassedToLocalOs)
                         {
-                            int const dragThreshX = (std::max)(1, GetSystemMetrics(SM_CXDRAG));
-                            int const dragThreshY = (std::max)(1, GetSystemMetrics(SM_CYDRAG));
-                            if (std::abs(ms.pt.x - self->dragStartPt.x) >= dragThreshX
-                                || std::abs(ms.pt.y - self->dragStartPt.y) >= dragThreshY)
+                            if (!self->localDragThresholdMet)
                             {
-                                self->localDragThresholdMet = true;
+                                int const dragThreshX = (std::max)(1, GetSystemMetrics(SM_CXDRAG));
+                                int const dragThreshY = (std::max)(1, GetSystemMetrics(SM_CYDRAG));
+                                if (std::abs(ms.pt.x - self->dragStartPt.x) >= dragThreshX
+                                    || std::abs(ms.pt.y - self->dragStartPt.y) >= dragThreshY)
+                                {
+                                    self->localDragThresholdMet = true;
+                                }
+                            }
+                            if (self->localDragThresholdMet && curState == KvmState::ArmedLocal)
+                            {
+                                self->MaybeSubmitDragProbeLocked(ms.pt);
                             }
                         }
                     }
@@ -2316,8 +2590,18 @@ namespace SoftKvm
                                     self->OnSessionTransitionLocked(curState, self->sm.State());
                                     if (self->sm.State() == KvmState::CrossedToPeer)
                                     {
-                                        // 立即就地锚定光标在最后停留像素，避免滑出且绝不跳中心
-                                        self->ApplyCursorLockOnWorkerThread(true);
+                                        bool const carryingFiles = self->mouseLeftPassedToLocalOs
+                                            && self->dragCache.HasValidCandidate(self->activeDragGestureId);
+                                        if (carryingFiles)
+                                        {
+                                            // 跨设备文件拖拽：锁定停泊至安全角、保持 OLE 挂起、签发 m_dragFileToken + 0x2B(enter)
+                                            self->PromoteCrossedDragIfReadyLocked(/*onHookThread=*/true);
+                                        }
+                                        else
+                                        {
+                                            // 立即就地锚定光标在最后停留像素，避免滑出且绝不跳中心
+                                            self->ApplyCursorLockOnWorkerThread(true);
+                                        }
                                         consume = true;
                                     }
                                 }
@@ -2329,14 +2613,37 @@ namespace SoftKvm
                     {
                         if (!self->localCursorLocked)
                         {
-                            self->ApplyCursorLockOnWorkerThread(true);
+                            self->ApplyCursorLockOnWorkerThread(true, self->dragCoordinator.IsCrossedDragActive());
                         }
                         bool leftButtonPassedUpToLocal = false;
-                        if (wParam == WM_LBUTTONUP && self->mouseLeftPassedToLocalOs)
+                        bool suppressRemoteLeftEvent = false;
+                        if (wParam == WM_LBUTTONUP && self->dragCoordinator.IsCrossedDragActive())
                         {
-                            // 跨屏前已放行给本地 OS 的左键按下，其配对松开必须还给本地 OS，防源端拖拽粘滞
+                            // 路径 C：跨入对端后保持按住快捷键并松开左键 -> 吞掉 WM_LBUTTONUP，发 0x2C DragDropCommit + 安全取消源端
+                            auto d = self->dragCoordinator.OnPhysicalLeftUpWhileCrossed();
+                            self->ApplyDeferredDragDecisionLocked(d, /*deferNetworkSend=*/true);
+                            self->ResetLocalDragTrackingLocked();
+                            suppressRemoteLeftEvent = true;
+                        }
+                        else if (wParam == WM_LBUTTONUP && self->dragCoordinator.ConsumePendingPhysicalLeftUp())
+                        {
+                            // 路径 B / 安全中止后用户真正松开物理左键 -> 吞掉孤儿 WM_LBUTTONUP，不漏给本机也不转发对端
+                            suppressRemoteLeftEvent = true;
+                        }
+                        else if (wParam == WM_LBUTTONDOWN && self->dragCoordinator.IsCrossedDragActive())
+                        {
+                            // 拖拽期间绝不向目标端转发左键按下（防目标端误框选）
+                            suppressRemoteLeftEvent = true;
+                        }
+                        else if (wParam == WM_LBUTTONUP && self->mouseLeftPassedToLocalOs)
+                        {
+                            // 非文件拖拽：跨屏前已放行给本地 OS 的左键按下，其配对松开必须还给本地 OS，防源端拖拽粘滞
                             self->ResetLocalDragTrackingLocked();
                             leftButtonPassedUpToLocal = true;
+                        }
+                        else if (wParam == WM_LBUTTONDOWN)
+                        {
+                            self->dragCoordinator.ClearPendingLeftUpOnNewLeftDown();
                         }
                         consume = !xButtonPassedUpToLocal && !leftButtonPassedUpToLocal;
                         switch (wParam)
@@ -2364,7 +2671,7 @@ namespace SoftKvm
                         case WM_XBUTTONDOWN:
                         case WM_XBUTTONUP:
                         {
-                            if (xButtonPassedUpToLocal || xButtonIsTrigger || leftButtonPassedUpToLocal)
+                            if (xButtonPassedUpToLocal || xButtonIsTrigger || leftButtonPassedUpToLocal || suppressRemoteLeftEvent)
                             {
                                 break;
                             }
@@ -2500,14 +2807,43 @@ namespace SoftKvm
                     return 0;
                 }
                 PortalVisualState vis{};
+                bool showDrag = false;
+                ClipboardSync::DragFileIconKind dragIcon = ClipboardSync::DragFileIconKind::Generic;
+                int dragCount = 0;
                 {
                     std::lock_guard lock(self->stateMutex);
                     vis = self->pendingVisual;
+                    if (self->remoteDragVisualActive && self->sm.State() == KvmState::ControlledByPeer)
+                    {
+                        showDrag = true;
+                        dragIcon = self->remoteDragIconKind;
+                        dragCount = self->remoteDragItemCount;
+                    }
+                    else if (self->sm.State() == KvmState::ArmedLocal
+                        && vis.mode == PortalVisualMode::ArmedJade
+                        && self->mouseLeftPassedToLocalOs
+                        && self->dragCache.HasValidCandidate(self->activeDragGestureId))
+                    {
+                        if (auto cand = self->dragCache.GetIfMatches(self->activeDragGestureId))
+                        {
+                            showDrag = true;
+                            dragIcon = cand->iconKind;
+                            dragCount = cand->itemCount;
+                        }
+                    }
                 }
-                self->haloVisibleHint.store(vis.mode != PortalVisualMode::Hidden, std::memory_order_release);
                 POINT cur{};
                 GetCursorPos(&cur);
-                self->overlay.UpdateVisual(vis, cur.x, cur.y);
+                if (showDrag)
+                {
+                    self->haloVisibleHint.store(true, std::memory_order_release);
+                    self->overlay.ShowArmedDragWithSeam(vis, cur.x, cur.y, dragIcon, dragCount);
+                }
+                else
+                {
+                    self->haloVisibleHint.store(vis.mode != PortalVisualMode::Hidden, std::memory_order_release);
+                    self->overlay.UpdateVisual(vis, cur.x, cur.y);
+                }
                 return 0;
             }
             case kMsgApplyCursorLock:
@@ -2516,7 +2852,51 @@ namespace SoftKvm
                 bool wantLock = (wParam != 0)
                     && self->pendingLockState.load(std::memory_order_acquire)
                     && (self->sm.State() == KvmState::CrossedToPeer);
-                self->ApplyCursorLockOnWorkerThread(wantLock);
+                bool parkSafe = (wParam == 2) || self->dragCoordinator.IsCrossedDragActive();
+                self->ApplyCursorLockOnWorkerThread(wantLock, parkSafe);
+                return 0;
+            }
+            case kMsgDragProbeReady:
+            {
+                std::optional<LocalDragCandidateIndex> result;
+                {
+                    std::lock_guard<std::mutex> lk(self->dragProbeResultMutex);
+                    result = std::move(self->pendingDragProbeResult);
+                    self->pendingDragProbeResult.reset();
+                }
+                if (!result.has_value())
+                {
+                    return 0;
+                }
+                bool refreshVisual = false;
+                OutboundNetworkBatch out{};
+                {
+                    std::lock_guard lock(self->stateMutex);
+                    if (result->gestureId == self->activeDragGestureId && self->mouseLeftPassedToLocalOs)
+                    {
+                        self->dragCache.StoreResult(*result);
+                        if (result->valid)
+                        {
+                            if (self->sm.State() == KvmState::ArmedLocal)
+                            {
+                                refreshVisual = true;
+                            }
+                            else if (self->sm.State() == KvmState::CrossedToPeer && !self->dragCoordinator.IsCrossedDragActive())
+                            {
+                                self->PromoteCrossedDragIfReadyLocked(/*onHookThread=*/true);
+                                out = self->CollectOutboundPayloadsLocked(false);
+                            }
+                        }
+                    }
+                }
+                if (!out.Empty())
+                {
+                    self->DispatchOutboundPayloadsUnlocked(out);
+                }
+                if (refreshVisual && self->workerHwnd)
+                {
+                    PostMessageW(self->workerHwnd, kMsgApplyVisual, 0, 0);
+                }
                 return 0;
             }
             case kMsgWarpCursor:
@@ -2641,6 +3021,10 @@ namespace SoftKvm
                         }
                         if (!self->pendingControlJsonQueue.empty()
                             || !self->pendingLogQueue.empty()
+                            || !self->pendingDragTokenAuths.empty()
+                            || !self->pendingDragTokenRevokes.empty()
+                            || !self->pendingSafeCancels.empty()
+                            || self->pendingClearRemoteDragSession
                             || self->pendingForceKeepalive
                             || !self->outboundQueue.empty())
                         {
@@ -2668,7 +3052,11 @@ namespace SoftKvm
                                 stateChanged = true;
                                 nextState = self->sm.State();
                             }
-                            if (!self->pendingControlJsonQueue.empty() || !self->pendingLogQueue.empty())
+                            if (!self->pendingControlJsonQueue.empty()
+                                || !self->pendingLogQueue.empty()
+                                || !self->pendingDragTokenRevokes.empty()
+                                || !self->pendingSafeCancels.empty()
+                                || self->pendingClearRemoteDragSession)
                             {
                                 out = self->CollectOutboundPayloadsLocked(false);
                             }
@@ -2687,6 +3075,7 @@ namespace SoftKvm
                 if (wParam == WTS_SESSION_LOCK || wParam == WTS_CONSOLE_DISCONNECT || wParam == WTS_REMOTE_DISCONNECT)
                 {
                     bool notifyCalAbort = false;
+                    OutboundNetworkBatch out{};
                     {
                         std::lock_guard lock(self->stateMutex);
                         if (self->calibrationActiveFlag)
@@ -2695,12 +3084,18 @@ namespace SoftKvm
                             notifyCalAbort = true;
                         }
                         KvmState prev = self->sm.State();
+                        self->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
                         self->ClearAllHeldAndDragInputsLocked();
                         auto fx = self->sm.OnAbortOrDisconnect("session_lock");
                         self->ExecuteEffectsLocked(fx);
                         self->OnSessionTransitionLocked(prev, self->sm.State());
                         self->ApplyCursorLockOnWorkerThread(false);
+                        out = self->CollectOutboundPayloadsLocked(false);
                         self->NotifyStateChangedIfNeeded(prev, self->sm.State());
+                    }
+                    if (!out.Empty())
+                    {
+                        self->DispatchOutboundPayloadsUnlocked(out);
                     }
                     if (notifyCalAbort && self->callbacks.onCalibrationAbortRequested)
                     {
@@ -2714,6 +3109,7 @@ namespace SoftKvm
                 if (wParam == PBT_APMSUSPEND)
                 {
                     bool notifyCalAbort = false;
+                    OutboundNetworkBatch out{};
                     {
                         std::lock_guard lock(self->stateMutex);
                         if (self->calibrationActiveFlag)
@@ -2722,12 +3118,18 @@ namespace SoftKvm
                             notifyCalAbort = true;
                         }
                         KvmState prev = self->sm.State();
+                        self->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
                         self->ClearAllHeldAndDragInputsLocked();
                         auto fx = self->sm.OnAbortOrDisconnect("power_suspend");
                         self->ExecuteEffectsLocked(fx);
                         self->OnSessionTransitionLocked(prev, self->sm.State());
                         self->ApplyCursorLockOnWorkerThread(false);
+                        out = self->CollectOutboundPayloadsLocked(false);
                         self->NotifyStateChangedIfNeeded(prev, self->sm.State());
+                    }
+                    if (!out.Empty())
+                    {
+                        self->DispatchOutboundPayloadsUnlocked(out);
                     }
                     if (notifyCalAbort && self->callbacks.onCalibrationAbortRequested)
                     {
@@ -2950,6 +3352,16 @@ namespace SoftKvm
             m_impl->outboundQueue.clear();
             m_impl->pendingControlJsonQueue.clear();
             m_impl->pendingLogQueue.clear();
+            m_impl->pendingDragTokenAuths.clear();
+            m_impl->pendingDragTokenRevokes.clear();
+            m_impl->pendingSafeCancels.clear();
+            m_impl->pendingClearRemoteDragSession = false;
+            m_impl->remoteDragVisualActive = false;
+            m_impl->remoteDragItemCount = 0;
+            {
+                std::lock_guard<std::mutex> probeLock(m_impl->dragProbeResultMutex);
+                m_impl->pendingDragProbeResult.reset();
+            }
             {
                 std::lock_guard<std::mutex> injectLock(m_impl->injectMutex);
                 m_impl->pendingRemoteInjectQueue.Clear();
@@ -2967,6 +3379,28 @@ namespace SoftKvm
         }
         m_impl->running.store(true);
         m_impl->injectStop.store(false, std::memory_order_release);
+        m_impl->dragMonitor.Start(
+            [impl = m_impl.get()](LocalDragCandidateIndex const& candidate) {
+                {
+                    std::lock_guard<std::mutex> lk(impl->dragProbeResultMutex);
+                    impl->pendingDragProbeResult = candidate;
+                }
+                HWND target = impl->postTargetHwnd.load(std::memory_order_acquire);
+                if (target)
+                {
+                    PostMessageW(target, kMsgDragProbeReady, 0, 0);
+                }
+            },
+            [impl = m_impl.get()]() {
+                // 在 injectThread 上发送带 kSelfInjectedExtraInfo 的 MOUSEEVENTF_LEFTUP 收尾源端左键状态
+                PendingInjectOp upOp{};
+                upOp.kind = PendingInjectKind::MouseButton;
+                upOp.down = false;
+                upOp.code = static_cast<uint16_t>(MouseButtonCode::Left);
+                upOp.sessionId = 0;
+                upOp.enqueueUs = MonotonicNowUs();
+                impl->EnqueueRemoteInject(upOp);
+            });
         try
         {
             // Thread 2：独立 injectThread（不装钩子、不跑消息泵）；Thread 3：纯净 hookThread
@@ -2975,6 +3409,7 @@ namespace SoftKvm
         }
         catch (...)
         {
+            m_impl->dragMonitor.Stop();
             {
                 std::lock_guard<std::mutex> injectLock(m_impl->injectMutex);
                 m_impl->injectStop.store(true, std::memory_order_release);
@@ -2993,13 +3428,21 @@ namespace SoftKvm
     void Engine::Stop()
     {
         if (!m_impl) return;
+        Impl::OutboundNetworkBatch out{};
         {
             std::lock_guard lock(m_impl->stateMutex);
             KvmState prev = m_impl->sm.State();
+            m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
             auto fx = m_impl->sm.OnAbortOrDisconnect("shutdown");
             m_impl->ExecuteEffectsLocked(fx);
             m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            out = m_impl->CollectOutboundPayloadsLocked(false);
         }
+        if (!out.Empty())
+        {
+            m_impl->DispatchOutboundPayloadsUnlocked(out);
+        }
+        m_impl->dragMonitor.Stop();
         EmergencyUnlockCursorAtomic();
         if (m_impl->workerThread.joinable())
         {
@@ -3072,22 +3515,34 @@ namespace SoftKvm
         PeerProtocol::SharedPeerLayout const& sharedLayout)
     {
         if (!m_impl) return;
-        std::lock_guard lock(m_impl->stateMutex);
-        KvmState prev = m_impl->sm.State();
-        m_impl->NotePeerTopologyLocked(peerTopology);
-        if (!localTopology.hostId.empty())
+        Impl::OutboundNetworkBatch out{};
+        KvmState prev = KvmState::Locked;
+        KvmState cur = KvmState::Locked;
         {
-            m_impl->localHostId = localTopology.hostId;
-            m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            std::lock_guard lock(m_impl->stateMutex);
+            prev = m_impl->sm.State();
+            m_impl->NotePeerTopologyLocked(peerTopology);
+            if (!localTopology.hostId.empty())
+            {
+                m_impl->localHostId = localTopology.hostId;
+                m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            }
+            m_impl->sm.UpdateContext(peerConnected, localTopology, peerTopology, sharedLayout);
+            if (!peerConnected && (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal))
+            {
+                m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
+                auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
+                m_impl->ExecuteEffectsLocked(fx);
+                m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+                out = m_impl->CollectOutboundPayloadsLocked(false);
+            }
+            cur = m_impl->sm.State();
         }
-        m_impl->sm.UpdateContext(peerConnected, localTopology, peerTopology, sharedLayout);
-        if (!peerConnected && (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal))
+        if (!out.Empty())
         {
-            auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
-            m_impl->ExecuteEffectsLocked(fx);
-            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            m_impl->DispatchOutboundPayloadsUnlocked(out);
         }
-        m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
+        m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }
 
     void Engine::UpdateUnifiedTopologyContext(
@@ -3097,22 +3552,34 @@ namespace SoftKvm
         PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout)
     {
         if (!m_impl) return;
-        std::lock_guard lock(m_impl->stateMutex);
-        KvmState prev = m_impl->sm.State();
-        m_impl->NotePeerTopologyLocked(peerTopology);
-        if (!localTopology.hostId.empty())
+        Impl::OutboundNetworkBatch out{};
+        KvmState prev = KvmState::Locked;
+        KvmState cur = KvmState::Locked;
         {
-            m_impl->localHostId = localTopology.hostId;
-            m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            std::lock_guard lock(m_impl->stateMutex);
+            prev = m_impl->sm.State();
+            m_impl->NotePeerTopologyLocked(peerTopology);
+            if (!localTopology.hostId.empty())
+            {
+                m_impl->localHostId = localTopology.hostId;
+                m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            }
+            m_impl->sm.UpdateUnifiedContext(peerConnected, localTopology, peerTopology, unifiedLayout);
+            if (!peerConnected && (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal))
+            {
+                m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
+                auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
+                m_impl->ExecuteEffectsLocked(fx);
+                m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+                out = m_impl->CollectOutboundPayloadsLocked(false);
+            }
+            cur = m_impl->sm.State();
         }
-        m_impl->sm.UpdateUnifiedContext(peerConnected, localTopology, peerTopology, unifiedLayout);
-        if (!peerConnected && (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal))
+        if (!out.Empty())
         {
-            auto fx = m_impl->sm.OnAbortOrDisconnect("disconnect");
-            m_impl->ExecuteEffectsLocked(fx);
-            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            m_impl->DispatchOutboundPayloadsUnlocked(out);
         }
-        m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
+        m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }
 
     void Engine::HandleControlMessage(
@@ -3157,6 +3624,15 @@ namespace SoftKvm
                 if (auto msg = ParseKvmCrossLeave(json))
                 {
                     auto fx = m_impl->sm.OnRemoteCrossLeave(*msg, nowMs);
+                    if (prev == KvmState::CrossedToPeer
+                        && m_impl->sm.State() != KvmState::CrossedToPeer
+                        && m_impl->dragCoordinator.IsCrossedDragActive())
+                    {
+                        // 路径 A：拖错拉回源端（不松左键、按住快捷键经 0x31 CrossLeave 返回）
+                        // 发 0x2B(cancel) 熄灭对端浮标并吊销 m_dragFileToken，保留 mouseLeftPassedToLocalOs 无缝续接源端 DoDragDrop！
+                        auto d = m_impl->dragCoordinator.OnReturnedToSourceViaCrossLeave();
+                        m_impl->ApplyDeferredDragDecisionLocked(d, /*deferNetworkSend=*/true);
+                    }
                     m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                 }
                 break;
@@ -3338,7 +3814,12 @@ namespace SoftKvm
 
             m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
             cur = m_impl->sm.State();
-            if (!m_impl->pendingControlJsonQueue.empty() || !m_impl->pendingLogQueue.empty())
+            if (!m_impl->pendingControlJsonQueue.empty()
+                || !m_impl->pendingLogQueue.empty()
+                || !m_impl->pendingDragTokenAuths.empty()
+                || !m_impl->pendingDragTokenRevokes.empty()
+                || !m_impl->pendingSafeCancels.empty()
+                || m_impl->pendingClearRemoteDragSession)
             {
                 out = m_impl->CollectOutboundPayloadsLocked(false);
             }
@@ -3349,7 +3830,7 @@ namespace SoftKvm
             m_impl->EnqueueRemoteInjectBatch(batchInjectOps);
         }
 
-        if (!out.jsonMessages.empty() || !out.binaryBatches.empty() || !out.logMessages.empty())
+        if (!out.Empty())
         {
             m_impl->DispatchOutboundPayloadsUnlocked(out);
         }
@@ -3363,14 +3844,26 @@ namespace SoftKvm
     void Engine::HandleSystemSuspendOrLock()
     {
         if (!m_impl) return;
-        std::lock_guard lock(m_impl->stateMutex);
-        KvmState prev = m_impl->sm.State();
-        m_impl->ClearAllHeldAndDragInputsLocked();
-        auto fx = m_impl->sm.OnAbortOrDisconnect("system_suspend");
-        m_impl->ExecuteEffectsLocked(fx);
-        m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+        Impl::OutboundNetworkBatch out{};
+        KvmState prev = KvmState::Locked;
+        KvmState cur = KvmState::Locked;
+        {
+            std::lock_guard lock(m_impl->stateMutex);
+            prev = m_impl->sm.State();
+            m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
+            m_impl->ClearAllHeldAndDragInputsLocked();
+            auto fx = m_impl->sm.OnAbortOrDisconnect("system_suspend");
+            m_impl->ExecuteEffectsLocked(fx);
+            m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            out = m_impl->CollectOutboundPayloadsLocked(false);
+            cur = m_impl->sm.State();
+        }
         EmergencyUnlockCursorAtomic();
-        m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
+        if (!out.Empty())
+        {
+            m_impl->DispatchOutboundPayloadsUnlocked(out);
+        }
+        m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }
 
     void Engine::NotifyLocalSwitchedDisplayToPeer()
@@ -3438,6 +3931,7 @@ namespace SoftKvm
             if (((!active && prevActive) || roleChanged) && m_impl->sm.State() != KvmState::Locked)
             {
                 KvmState beforeAbort = m_impl->sm.State();
+                m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
                 m_impl->ClearAllHeldAndDragInputsLocked();
                 auto abortFx = m_impl->sm.OnAbortOrDisconnect(active ? "calibration_role_switch" : "calibration_end");
                 m_impl->ExecuteEffectsLocked(abortFx);
@@ -3481,6 +3975,26 @@ namespace SoftKvm
         m_impl->calibrationLayout = layout;
     }
 
+    void Engine::SetRemoteDragVisual(
+        bool active,
+        ClipboardSync::DragFileIconKind iconKind,
+        int itemCount)
+    {
+        if (!m_impl) return;
+        HWND target = nullptr;
+        {
+            std::lock_guard lock(m_impl->stateMutex);
+            m_impl->remoteDragVisualActive = active;
+            m_impl->remoteDragIconKind = iconKind;
+            m_impl->remoteDragItemCount = active ? (std::max)(1, itemCount) : 0;
+            target = m_impl->workerHwnd;
+        }
+        if (target)
+        {
+            PostMessageW(target, kMsgApplyVisual, 0, 0);
+        }
+    }
+
     KvmState Engine::CurrentState() const noexcept
     {
         if (!m_impl) return KvmState::Locked;
@@ -3517,6 +4031,7 @@ namespace SoftKvm
     void Engine::SetCalibrationFreeCrossActive(bool) {}
     void Engine::SetCalibrationSession(bool, std::optional<KvmRole>, Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     void Engine::UpdateCalibrationGeometry(Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
+    void Engine::SetRemoteDragVisual(bool, ClipboardSync::DragFileIconKind, int) {}
     KvmState Engine::CurrentState() const noexcept { return m_impl ? m_impl->state : KvmState::Locked; }
 } // namespace SoftKvm
 

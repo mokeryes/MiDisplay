@@ -6,12 +6,14 @@
 // - ClipCursor 锚定锁与退出/崩溃/锁屏/休眠零残余解锁保障（EmergencyUnlockCursorAtomic）
 // - 管理员窗口操控增强（TokenElevation 查询 + schtasks.exe "MiDisplayElevated" ONLOGON /RL HIGHEST 免 UAC 计划任务）
 
+#include "ClipboardSyncProtocol.h"
 #include "CursorPortalOverlay.h"
 #include "PeerProtocol.h"
 #include "ScreenCalibrationOverlay.h"
 #include "SoftKvmProtocol.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -46,6 +48,14 @@ namespace SoftKvm
         std::function<void(std::string const& /*seamId*/, double /*deltaMm*/)> onCalibrationSeamDragUpdate;
         std::function<void(std::string const& /*seamId*/, double /*finalDeltaMm*/)> onCalibrationSeamDragEnd;
         std::function<void(std::string const& /*reason*/)> onCalibrationAbortRequested;
+
+        // 方案 #2/#4 跨设备文件拖拽回调（均在释放 stateMutex 后触发，绝不阻塞钩子）
+        std::function<void(
+            std::string const& /*token*/,
+            std::string const& /*dragId*/,
+            std::vector<std::filesystem::path> const& /*paths*/)> onAuthorizeDragToken;
+        std::function<void(std::string const& /*dragId*/)> onRevokeDragToken;
+        std::function<void()> onClearRemoteDragSession;
     };
 
     class Engine
@@ -104,6 +114,12 @@ namespace SoftKvm
         void UpdateCalibrationGeometry(
             Calibration::OverlayScene const& scene,
             PeerProtocol::UnifiedWorkspaceLayout const& layout);
+
+        // 方案 #2/#4 目标端收到 0x2B(enter/cancel) 或 0x2C 后点亮/熄灭对端光标旁 10 类 Direct2D 文件浮标
+        void SetRemoteDragVisual(
+            bool active,
+            ClipboardSync::DragFileIconKind iconKind,
+            int itemCount);
 
         KvmState CurrentState() const noexcept;
 

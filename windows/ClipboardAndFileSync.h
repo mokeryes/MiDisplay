@@ -81,11 +81,14 @@ namespace ClipboardAndFileSync
 
         std::optional<std::vector<std::filesystem::path>> Validate(std::string_view token, uint64_t nowMs) const
         {
-            if (!m_entry.has_value() || token.empty())
+            if (!m_entry.has_value() || token.empty() || token.size() != m_entry->token.size())
             {
                 return std::nullopt;
             }
-            if (m_entry->token != token)
+            if (!PeerProtocol::ConstantTimeEqual(
+                    reinterpret_cast<uint8_t const*>(token.data()),
+                    reinterpret_cast<uint8_t const*>(m_entry->token.data()),
+                    m_entry->token.size()))
             {
                 return std::nullopt;
             }

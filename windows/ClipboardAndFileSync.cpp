@@ -1317,7 +1317,7 @@ namespace ClipboardAndFileSync
         std::string const& dragId,
         std::vector<std::filesystem::path> const& paths)
     {
-        if (!m_impl) return;
+        if (!m_impl || m_impl->stopping.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
         m_impl->dragFileToken.Authorize(token, dragId, paths, NowSteadyMs(), kDragFileTokenTtlMs);
     }

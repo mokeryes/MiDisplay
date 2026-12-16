@@ -323,6 +323,11 @@ namespace SoftKvm
                         fallbackPaths = std::move(paths);
                     }
                 }
+                else if (matchesTab)
+                {
+                    // 精确命中活动标签页但无选中项（如导航树起拖）：立即返回空以干净落入层 2 探针，绝不误读非活动标签页
+                    return {};
+                }
             }
             return fallbackPaths;
         }

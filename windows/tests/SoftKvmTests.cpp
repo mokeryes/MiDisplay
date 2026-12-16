@@ -1,9 +1,14 @@
+#include "CursorPortalOverlay.h"
 #include "HidKeyMap.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 #include "SoftKvmProtocol.h"
+#include "WinDragSessionMonitor.h"
 
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <cstdint>
 #include <iostream>
 #include <set>
@@ -1873,6 +1878,209 @@ namespace
         EXPECT_EQ(innerPass.sendCrossEnter->targetDisplayKey, "mac-mid");
         EXPECT_NEAR(innerPass.sendCrossEnter->entryX, 6.0, 0.5);
     }
+
+    void TestV9DragCandidateCacheIdempotencyAndTop64StatCap()
+    {
+        namespace fs = std::filesystem;
+        auto uniq = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        fs::path root = fs::temp_directory_path() / ("midisplay_w3_drag_test_" + uniq);
+        fs::create_directories(root / "SubFolder");
+        {
+            std::ofstream f(root / "Manual.pdf", std::ios::binary);
+            f << "PDF-1.7-test-payload";
+        }
+
+        // 1) 单文件 PDF 与单目录分类
+        auto pdfCand = SoftKvm::BuildDragCandidateIndexFromPaths(101, { root / "Manual.pdf" }, 0x1234u);
+        EXPECT_TRUE(pdfCand.valid);
+        EXPECT_TRUE(pdfCand.probeCompleted);
+        EXPECT_EQ(pdfCand.itemCount, 1);
+        EXPECT_TRUE(!pdfCand.hasDirectories);
+        EXPECT_EQ(pdfCand.knownBytes, static_cast<uint64_t>(20));
+        EXPECT_EQ(pdfCand.iconKind, ClipboardSync::DragFileIconKind::Pdf);
+        EXPECT_EQ(pdfCand.captureHwndValue, static_cast<uintptr_t>(0x1234u));
+
+        auto dirCand = SoftKvm::BuildDragCandidateIndexFromPaths(102, { root / "SubFolder" }, 0x5678u);
+        EXPECT_TRUE(dirCand.valid);
+        EXPECT_TRUE(dirCand.hasDirectories);
+        EXPECT_EQ(dirCand.iconKind, ClipboardSync::DragFileIconKind::Folder);
+
+        // 2) 超过 64 项：仅对前 64 项执行非递归 stat，保留总 itemCount == 70 且归类 Multi
+        std::vector<fs::path> manyPaths;
+        manyPaths.reserve(70);
+        for (int i = 0; i < 70; ++i)
+        {
+            fs::path p = root / ("item_" + std::to_string(i) + ".txt");
+            if (i < 5)
+            {
+                std::ofstream f(p, std::ios::binary);
+                f << "abc";
+            }
+            manyPaths.push_back(p);
+        }
+        auto multiCand = SoftKvm::BuildDragCandidateIndexFromPaths(103, manyPaths, 0x9ABCu);
+        EXPECT_TRUE(multiCand.valid);
+        EXPECT_EQ(multiCand.itemCount, 70);
+        EXPECT_EQ(multiCand.topEntries.size(), SoftKvm::kMaxDragCandidateStatItems);
+        EXPECT_EQ(multiCand.iconKind, ClipboardSync::DragFileIconKind::Multi);
+
+        // 3) 同一拖拽手势反复按放快捷键 10 次：仅首次允许探测，后 9 次 O(1) 复用缓存，LBUTTONUP 静默清空
+        SoftKvm::DragCandidateCache cache;
+        int probeCount = 0;
+        for (int press = 0; press < 10; ++press)
+        {
+            if (cache.MarkProbeSubmittedIfNew(103))
+            {
+                ++probeCount;
+                EXPECT_TRUE(cache.StoreResult(multiCand));
+            }
+            auto hit = cache.GetIfMatches(103);
+            EXPECT_TRUE(hit.has_value());
+            EXPECT_EQ(hit->itemCount, 70);
+            EXPECT_EQ(hit->iconKind, ClipboardSync::DragFileIconKind::Multi);
+        }
+        EXPECT_EQ(probeCount, 1);
+
+        // 未跨屏 LBUTTONUP 静默销毁缓存
+        cache.Invalidate();
+        EXPECT_TRUE(!cache.HasValidCandidate(103));
+        EXPECT_TRUE(!cache.GetIfMatches(103).has_value());
+        EXPECT_EQ(cache.ProbedGestureId(), static_cast<uint64_t>(0));
+
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    void TestV10DragBadgeTopRightPlacementAnd12DipClearance()
+    {
+        double const scales[] = { 1.0, 1.25, 1.5, 2.0 };
+        struct MonitorBox { int l; int t; int r; int b; };
+        MonitorBox const monitors[] = {
+            { 0, 0, 1920, 1080 },
+            { -1920, 0, 0, 1080 },
+            { 0, 0, 3840, 2160 },
+        };
+
+        for (double scale : scales)
+        {
+            int const surfW = static_cast<int>(std::ceil(106.0 * scale));
+            int const surfH = static_cast<int>(std::ceil(44.0 * scale));
+            int const minClearPx = static_cast<int>(std::ceil(SoftKvm::kDragBadgeMinHotspotClearanceDip * scale));
+
+            for (auto const& mon : monitors)
+            {
+                // 屏幕中央：严格锚定光标右上方 (cursorX + 18*scale, cursorY - surfH - 14*scale)
+                int cx = (mon.l + mon.r) / 2;
+                int cy = (mon.t + mon.b) / 2;
+                auto centerRect = SoftKvm::ComputeArmedDragBadgeRect(
+                    cx, cy, surfW, surfH, mon.l, mon.t, mon.r, mon.b, scale);
+                EXPECT_EQ(centerRect.left, cx + static_cast<int>(std::lround(18.0 * scale)));
+                EXPECT_EQ(centerRect.bottom, cy - static_cast<int>(std::lround(14.0 * scale)));
+                EXPECT_TRUE(SoftKvm::ComputePointToHaloRectDistancePx(cx, cy, centerRect) >= static_cast<double>(minClearPx));
+
+                // 四角 + 四边极端坐标：贴边翻转且永不裁切，同时严格满足 >= 12 DIP 热点净空
+                int const xs[] = { mon.l, mon.l + 3, cx, mon.r - 4, mon.r - 1 };
+                int const ys[] = { mon.t, mon.t + 3, cy, mon.b - 4, mon.b - 1 };
+                for (int px : xs)
+                {
+                    for (int py : ys)
+                    {
+                        auto r = SoftKvm::ComputeArmedDragBadgeRect(
+                            px, py, surfW, surfH, mon.l, mon.t, mon.r, mon.b, scale);
+                        EXPECT_TRUE(r.left >= mon.l);
+                        EXPECT_TRUE(r.top >= mon.t);
+                        EXPECT_TRUE(r.right <= mon.r);
+                        EXPECT_TRUE(r.bottom <= mon.b);
+                        double dist = SoftKvm::ComputePointToHaloRectDistancePx(px, py, r);
+                        EXPECT_TRUE(dist >= static_cast<double>(minClearPx));
+                    }
+                }
+            }
+        }
+    }
+
+    void TestV11DeferredSourceDragCancellationThreePathsAndSafetyAbort()
+    {
+        auto makeSession = [](std::string id, uint32_t sid) {
+            SoftKvm::CrossedDragSessionState s{};
+            s.active = true;
+            s.dragId = std::move(id);
+            s.token = "tok-" + s.dragId;
+            s.kvmSessionId = sid;
+            s.gestureId = 7;
+            s.captureHwndValue = 0xBEEFu;
+            s.parkedX = 1918;
+            s.parkedY = 1;
+            s.iconKind = ClipboardSync::DragFileIconKind::Pdf;
+            s.itemCount = 1;
+            return s;
+        };
+
+        // 路径 A：拖错拉回源端（不松左键、按住快捷键经 0x31 CrossLeave 返回）
+        {
+            SoftKvm::DeferredSourceDragCoordinator coord;
+            coord.BeginCrossedDrag(makeSession("drag-a", 10));
+            EXPECT_TRUE(coord.IsCrossedDragActive());
+            auto d = coord.OnReturnedToSourceViaCrossLeave();
+            EXPECT_EQ(d.kind, SoftKvm::DeferredDragTransitionKind::PathAReturnSource);
+            EXPECT_TRUE(d.sendDragCancel);
+            EXPECT_TRUE(!d.sendDragCommit);
+            EXPECT_TRUE(d.revokeDragToken);
+            EXPECT_TRUE(!d.runSafeSourceCancel); // 严禁取消源端 DoDragDrop！
+            EXPECT_TRUE(d.preserveLocalLeftDrag);
+            EXPECT_TRUE(!coord.IsCrossedDragActive());
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
+        }
+
+        // 路径 B：跨入对端后松左键前先松开跨屏快捷键（反悔放弃）
+        {
+            SoftKvm::DeferredSourceDragCoordinator coord;
+            coord.BeginCrossedDrag(makeSession("drag-b", 11));
+            auto d = coord.OnTriggerReleasedWhileCrossed();
+            EXPECT_EQ(d.kind, SoftKvm::DeferredDragTransitionKind::PathBTriggerAbort);
+            EXPECT_TRUE(d.sendDragCancel);
+            EXPECT_TRUE(d.revokeDragToken);
+            EXPECT_TRUE(d.runSafeSourceCancel);
+            EXPECT_EQ(d.captureHwndValue, static_cast<uintptr_t>(0xBEEFu));
+            EXPECT_EQ(d.parkedX, 1918);
+            EXPECT_EQ(d.parkedY, 1);
+            EXPECT_TRUE(d.armConsumeSubsequentPhysicalLeftUp);
+            EXPECT_TRUE(!coord.IsCrossedDragActive());
+            EXPECT_TRUE(coord.ShouldConsumePhysicalLeftUp());
+            // 吞掉后续真实物理左键松开一次后自动清零
+            EXPECT_TRUE(coord.ConsumePendingPhysicalLeftUp());
+            EXPECT_TRUE(!coord.ConsumePendingPhysicalLeftUp());
+        }
+
+        // 路径 C：跨入对端后按住快捷键松开左键（正式复制投放）
+        {
+            SoftKvm::DeferredSourceDragCoordinator coord;
+            coord.BeginCrossedDrag(makeSession("drag-c", 12));
+            auto d = coord.OnPhysicalLeftUpWhileCrossed();
+            EXPECT_EQ(d.kind, SoftKvm::DeferredDragTransitionKind::PathCCommitDrop);
+            EXPECT_TRUE(d.sendDragCommit);
+            EXPECT_TRUE(!d.sendDragCancel);
+            EXPECT_TRUE(!d.revokeDragToken); // 保留 m_dragFileToken 30s 供对端拉流
+            EXPECT_TRUE(d.runSafeSourceCancel);
+            EXPECT_TRUE(d.swallowPhysicalLeftUpNow);
+            EXPECT_TRUE(!coord.IsCrossedDragActive());
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
+        }
+
+        // 断连 / 3×Esc 安全兜底
+        {
+            SoftKvm::DeferredSourceDragCoordinator coord;
+            coord.BeginCrossedDrag(makeSession("drag-abort", 13));
+            auto d = coord.OnAbortOrDisconnect(/*physicalLeftStillHeld=*/true);
+            EXPECT_EQ(d.kind, SoftKvm::DeferredDragTransitionKind::SafetyAbort);
+            EXPECT_TRUE(d.sendDragCancel);
+            EXPECT_TRUE(d.revokeDragToken);
+            EXPECT_TRUE(d.runSafeSourceCancel);
+            EXPECT_TRUE(coord.ShouldConsumePhysicalLeftUp());
+            coord.ClearPendingLeftUpOnNewLeftDown();
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
+        }
+    }
 } // namespace
 
 int main()
@@ -1905,6 +2113,9 @@ int main()
     RunTest("V6: emergency_reclaim stale sessionId filter & abort release latch", TestV6EmergencyReclaimStaleSessionFilterAndAbortLatch);
     RunTest("V7: SetCalibrationFreeCross free crossing & SyncCursorAnchor", TestV7CalibrationFreeCrossAndSyncCursorAnchor);
     RunTest("V8: Drag seam hysteresis (1px wall, 14px/150ms, 6px inner seam, LBUTTONUP reset)", TestV8DragSeamHysteresisWallAndInnerSandwich);
+    RunTest("V9: DragCandidateCache 10x idempotency, top-64 stat cap & LBUTTONUP cleanup", TestV9DragCandidateCacheIdempotencyAndTop64StatCap);
+    RunTest("V10: Armed drag badge top-right placement, edge flip & >=12 DIP clearance", TestV10DragBadgeTopRightPlacementAnd12DipClearance);
+    RunTest("V11: Deferred source-drag cancellation (Path A/B/C & safety abort)", TestV11DeferredSourceDragCancellationThreePathsAndSafetyAbort);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
