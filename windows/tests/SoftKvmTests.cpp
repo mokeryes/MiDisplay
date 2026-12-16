@@ -1193,6 +1193,137 @@ namespace
         EXPECT_TRUE(!ignoredBatch.sendControlSync.has_value());
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
     }
+
+    // 17. RemoteInjectQueue 合并连续 MouseMoveRelative 时保留最早非零 enqueueUs、保持栅栏顺序并统计压缩比
+    void TestRemoteInjectQueueEnqueueUsAndMoveMetrics()
+    {
+        SoftKvm::RemoteInjectQueue q;
+
+        // 1) 首条未打标(0) + 次条打标(5000) + 第三条较晚(5800) -> 采纳最早非零 5000，跨 Warp/Button/Key 栅栏断开
+        q.Enqueue({ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 12, 100, 200, 4900 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 12, 10, -5, 0 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 12, 20, 15, 5000 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, true,  0, 12, -4, 2, 5800 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseButton, true, false, 1, 12, 0, 0, 5900 });
+        // 按钮栅栏后新的移动组：先 7200 再 6800 -> 保留更早的 6800
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 12, 3, 4, 7200 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 12, 7, 6, 6800 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::KeyHid, true, false, 0x0004, 12, 0, 0, 7500 });
+
+        EXPECT_EQ(q.Size(), 5u);
+        EXPECT_EQ(q.EnqueuedMoveOps(), 5u);
+
+        uint64_t enqueuedMovesInDrain = 0;
+        auto ops = q.DrainAll(&enqueuedMovesInDrain);
+        EXPECT_EQ(enqueuedMovesInDrain, 5u);
+        EXPECT_EQ(q.EnqueuedMoveOps(), 5u);
+        EXPECT_EQ(q.DrainedMoveOps(), 2u);
+        EXPECT_EQ(ops.size(), 5u);
+
+        EXPECT_EQ(ops[0].kind, SoftKvm::PendingInjectKind::WarpAbsolute);
+        EXPECT_EQ(ops[0].enqueueUs, 4900u);
+
+        EXPECT_EQ(ops[1].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
+        EXPECT_EQ(ops[1].x, 26);
+        EXPECT_EQ(ops[1].y, 12);
+        EXPECT_TRUE(ops[1].checkReturnSeam);
+        EXPECT_EQ(ops[1].enqueueUs, 5000u);
+
+        EXPECT_EQ(ops[2].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_EQ(ops[2].enqueueUs, 5900u);
+
+        EXPECT_EQ(ops[3].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
+        EXPECT_EQ(ops[3].x, 10);
+        EXPECT_EQ(ops[3].y, 10);
+        EXPECT_EQ(ops[3].enqueueUs, 6800u);
+
+        EXPECT_EQ(ops[4].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(ops[4].enqueueUs, 7500u);
+    }
+
+    // 18. LatencyHistogram 与 KvmSessionTelemetryWindow 百分位、阈值计数、合并压缩比与摘要格式验证
+    void TestLatencyHistogramAndTelemetryWindow()
+    {
+        SoftKvm::LatencyHistogram hist;
+        EXPECT_EQ(hist.Count(), 0u);
+        EXPECT_NEAR(hist.P50(), 0.0, 1e-9);
+        EXPECT_NEAR(hist.P95(), 0.0, 1e-9);
+        EXPECT_NEAR(hist.Max(), 0.0, 1e-9);
+
+        // 1..100 均匀样本：p50 == 50, p95 == 95, max == 100, >10 == 90, >20 == 80
+        for (int i = 1; i <= 100; ++i)
+        {
+            hist.Record(static_cast<double>(i));
+        }
+        EXPECT_EQ(hist.Count(), 100u);
+        EXPECT_EQ(hist.SampleCount(), 100u);
+        EXPECT_NEAR(hist.P50(), 50.0, 1e-9);
+        EXPECT_NEAR(hist.P95(), 95.0, 1e-9);
+        EXPECT_NEAR(hist.Max(), 100.0, 1e-9);
+        EXPECT_EQ(hist.CountOver(10.0), 90u);
+        EXPECT_EQ(hist.CountOver(20.0), 80u);
+
+        // 环形缓冲溢出测试（>512 样本）：窗口内早期峰值 999.0 虽已被覆盖，Max() 仍精确保留 999.0
+        hist.Reset();
+        hist.Record(999.0);
+        for (int i = 0; i < 600; ++i)
+        {
+            hist.Record(4.0);
+        }
+        EXPECT_EQ(hist.Count(), 601u);
+        EXPECT_EQ(hist.SampleCount(), SoftKvm::LatencyHistogram::kCapacity);
+        EXPECT_NEAR(hist.P50(), 4.0, 1e-9);
+        EXPECT_NEAR(hist.P95(), 4.0, 1e-9);
+        EXPECT_NEAR(hist.Max(), 999.0, 1e-9);
+
+        // KvmSessionTelemetryWindow 综合校验
+        SoftKvm::KvmSessionTelemetryWindow win;
+        EXPECT_TRUE(!win.HasActivity());
+        win.RecordBatchArrival(false, 0.0);
+        win.RecordBatchArrival(true, 4.0);
+        win.RecordBatchArrival(true, 4.0);
+        win.RecordBatchArrival(true, 12.5); // >10ms
+        win.RecordBatchArrival(true, 25.0); // >10ms && >20ms
+        EXPECT_EQ(win.batchCount, 5u);
+        EXPECT_EQ(win.batchGapOver10Ms, 2u);
+        EXPECT_EQ(win.batchGapOver20Ms, 1u);
+        EXPECT_NEAR(win.EffectiveBatchHz(2.0), 2.5, 1e-6);
+
+        win.RecordStateLockWaitUs(15.0);
+        win.RecordStateLockWaitUs(80.0);
+        win.RecordQueueDelayUs(40.0);
+        win.RecordQueueDelayUs(120.0);
+        win.RecordSendInputUs(25.0, true);
+        win.RecordSendInputUs(60.0, false);
+        win.RecordMoves(100, 25);
+        win.armedSlowPathHits = 3;
+        win.haloPosts = 2;
+        win.keyOps = 7;
+        win.buttonOps = 4;
+        win.wheelOps = 2;
+        win.keySweepCount = 1;
+
+        EXPECT_TRUE(win.HasActivity());
+        EXPECT_EQ(win.sendInputFailCount, 1u);
+        EXPECT_NEAR(win.MoveCoalesceRatio(), 4.0, 1e-6);
+
+        std::string summary = win.FormatSummary(42, 2.0);
+        EXPECT_TRUE(summary.find("[KVM-TEL]") != std::string::npos);
+        EXPECT_TRUE(summary.find("sid=#42") != std::string::npos);
+        EXPECT_TRUE(summary.find("win=2.00s") != std::string::npos);
+        EXPECT_TRUE(summary.find("hz=2.5") != std::string::npos);
+        EXPECT_TRUE(summary.find(">10=2 >20=1") != std::string::npos);
+        EXPECT_TRUE(summary.find("fail=1") != std::string::npos);
+        EXPECT_TRUE(summary.find("moves=100->25(4.00x)") != std::string::npos);
+        EXPECT_TRUE(summary.find("ops(key=7 btn=4 whl=2 sweep=1)") != std::string::npos);
+        EXPECT_TRUE(summary.find("armed=3 halo=2") != std::string::npos);
+
+        win.ResetWindow();
+        EXPECT_TRUE(!win.HasActivity());
+        EXPECT_EQ(win.batchCount, 0u);
+        EXPECT_EQ(win.enqueuedMoves, 0u);
+        EXPECT_EQ(win.drainedMoves, 0u);
+    }
 } // namespace
 
 int main()
@@ -1214,6 +1345,8 @@ int main()
     RunTest("0x34 role_sync codec optional fields", TestRoleSyncControlSyncCodec);
     RunTest("ResolveKvmRoleSync deterministic LWW", TestResolveKvmRoleSyncLww);
     RunTest("Role gating state machine (Controlled no-cross / Controller reject)", TestRoleGatingStateMachine);
+    RunTest("RemoteInjectQueue earliest enqueueUs & move coalescing metrics", TestRemoteInjectQueueEnqueueUsAndMoveMetrics);
+    RunTest("LatencyHistogram & KvmSessionTelemetryWindow percentiles & summary", TestLatencyHistogramAndTelemetryWindow);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

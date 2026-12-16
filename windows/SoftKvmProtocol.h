@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -927,6 +929,7 @@ namespace SoftKvm
         uint32_t sessionId{ 0 }; // 0 = 无条件执行（如 KeyUpSweep 粘键释放）；>0 = 仅当当前受控会话匹配时注入
         int32_t x{ 0 };
         int32_t y{ 0 };
+        uint64_t enqueueUs{ 0 }; // 入队单调时间戳（µs）；0 = 未打标
 
         bool operator==(PendingInjectOp const&) const = default;
     };
@@ -936,6 +939,11 @@ namespace SoftKvm
     public:
         void Enqueue(PendingInjectOp const& op)
         {
+            if (op.kind == PendingInjectKind::MouseMoveRelative)
+            {
+                ++m_enqueuedMoveOps;
+                ++m_pendingEnqueuedMoves;
+            }
             if ((op.kind == PendingInjectKind::MouseMoveRelative || op.kind == PendingInjectKind::MouseWheel)
                 && !m_ops.empty())
             {
@@ -961,6 +969,10 @@ namespace SoftKvm
                         prev.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
                         prev.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
                         prev.checkReturnSeam = prev.checkReturnSeam || op.checkReturnSeam;
+                        if (op.enqueueUs != 0 && (prev.enqueueUs == 0 || op.enqueueUs < prev.enqueueUs))
+                        {
+                            prev.enqueueUs = op.enqueueUs;
+                        }
                         return;
                     }
                 }
@@ -975,23 +987,297 @@ namespace SoftKvm
                 return op.sessionId != 0 && op.sessionId != activeControlledSessionId;
             });
             m_ops.erase(it, m_ops.end());
+            if (m_ops.empty())
+            {
+                m_pendingEnqueuedMoves = 0;
+            }
         }
 
-        std::vector<PendingInjectOp> DrainAll() noexcept
+        std::vector<PendingInjectOp> DrainAll(uint64_t* outEnqueuedMoves = nullptr) noexcept
         {
             std::vector<PendingInjectOp> out;
             out.swap(m_ops);
+            uint64_t drainedMoves = 0;
+            for (auto const& op : out)
+            {
+                if (op.kind == PendingInjectKind::MouseMoveRelative)
+                {
+                    ++drainedMoves;
+                }
+            }
+            m_drainedMoveOps += drainedMoves;
+            if (outEnqueuedMoves)
+            {
+                *outEnqueuedMoves = m_pendingEnqueuedMoves;
+            }
+            m_pendingEnqueuedMoves = 0;
             return out;
         }
+
+        uint64_t EnqueuedMoveOps() const noexcept { return m_enqueuedMoveOps; }
+        uint64_t DrainedMoveOps() const noexcept { return m_drainedMoveOps; }
 
         bool Empty() const noexcept { return m_ops.empty(); }
         size_t Size() const noexcept { return m_ops.size(); }
 
-        void Clear() noexcept { m_ops.clear(); }
+        void Clear() noexcept
+        {
+            m_ops.clear();
+            m_pendingEnqueuedMoves = 0;
+            m_enqueuedMoveOps = 0;
+            m_drainedMoveOps = 0;
+        }
 
     private:
         std::vector<PendingInjectOp> m_ops;
+        uint64_t m_pendingEnqueuedMoves{ 0 };
+        uint64_t m_enqueuedMoveOps{ 0 };
+        uint64_t m_drainedMoveOps{ 0 };
     };
+
+    // =========================================================================
+    // 5b. 轻量低开销跨屏键鼠分段遥测统计（纯 C++20，零堆分配，无隐私泄露）
+    // =========================================================================
+
+    struct LatencyHistogram
+    {
+        static constexpr size_t kCapacity = 512;
+
+        void Record(double sample) noexcept
+        {
+            if (!std::isfinite(sample))
+            {
+                return;
+            }
+            if (sample < 0.0)
+            {
+                sample = 0.0;
+            }
+            m_samples[m_writeIdx] = sample;
+            m_writeIdx = (m_writeIdx + 1) % kCapacity;
+            if (m_stored < kCapacity)
+            {
+                ++m_stored;
+            }
+            ++m_totalCount;
+            if (m_totalCount == 1 || sample > m_max)
+            {
+                m_max = sample;
+            }
+        }
+
+        uint64_t Count() const noexcept { return m_totalCount; }
+        size_t SampleCount() const noexcept { return m_stored; }
+        double Max() const noexcept { return m_totalCount == 0 ? 0.0 : m_max; }
+
+        double Percentile(double p) const noexcept
+        {
+            if (m_stored == 0)
+            {
+                return 0.0;
+            }
+            std::array<double, kCapacity> sorted{};
+            std::copy_n(m_samples.begin(), m_stored, sorted.begin());
+            std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(m_stored));
+            double clamped = std::clamp(p, 0.0, 1.0);
+            size_t rank = static_cast<size_t>(std::ceil(clamped * static_cast<double>(m_stored)));
+            if (rank > 0)
+            {
+                --rank;
+            }
+            if (rank >= m_stored)
+            {
+                rank = m_stored - 1;
+            }
+            return sorted[rank];
+        }
+
+        double P50() const noexcept { return Percentile(0.50); }
+        double P95() const noexcept { return Percentile(0.95); }
+
+        uint64_t CountOver(double threshold) const noexcept
+        {
+            uint64_t hits = 0;
+            for (size_t i = 0; i < m_stored; ++i)
+            {
+                if (m_samples[i] > threshold)
+                {
+                    ++hits;
+                }
+            }
+            return hits;
+        }
+
+        void Reset() noexcept
+        {
+            m_writeIdx = 0;
+            m_stored = 0;
+            m_totalCount = 0;
+            m_max = 0.0;
+        }
+
+    private:
+        std::array<double, kCapacity> m_samples{};
+        size_t m_writeIdx{ 0 };
+        size_t m_stored{ 0 };
+        uint64_t m_totalCount{ 0 };
+        double m_max{ 0.0 };
+    };
+
+    struct KvmSessionTelemetryWindow
+    {
+        LatencyHistogram batchGapMs{};
+        uint64_t batchCount{ 0 };
+        uint64_t batchGapOver10Ms{ 0 };
+        uint64_t batchGapOver20Ms{ 0 };
+
+        LatencyHistogram stateLockWaitUs{};
+        LatencyHistogram queueDelayUs{};
+        LatencyHistogram sendInputUs{};
+        uint64_t sendInputFailCount{ 0 };
+
+        uint64_t enqueuedMoves{ 0 };
+        uint64_t drainedMoves{ 0 };
+        uint64_t armedSlowPathHits{ 0 };
+        uint64_t haloPosts{ 0 };
+        uint64_t keyOps{ 0 };
+        uint64_t buttonOps{ 0 };
+        uint64_t wheelOps{ 0 };
+        uint64_t keySweepCount{ 0 };
+
+        void RecordBatchArrival(bool hasGap, double gapMs) noexcept
+        {
+            ++batchCount;
+            if (hasGap)
+            {
+                batchGapMs.Record(gapMs);
+                if (gapMs > 10.0) ++batchGapOver10Ms;
+                if (gapMs > 20.0) ++batchGapOver20Ms;
+            }
+        }
+
+        void RecordStateLockWaitUs(double us) noexcept
+        {
+            stateLockWaitUs.Record(us);
+        }
+
+        void RecordQueueDelayUs(double us) noexcept
+        {
+            queueDelayUs.Record(us);
+        }
+
+        void RecordSendInputUs(double us, bool succeeded) noexcept
+        {
+            sendInputUs.Record(us);
+            if (!succeeded)
+            {
+                ++sendInputFailCount;
+            }
+        }
+
+        void RecordMoves(uint64_t enqueued, uint64_t drained) noexcept
+        {
+            enqueuedMoves += enqueued;
+            drainedMoves += drained;
+        }
+
+        double EffectiveBatchHz(double windowSec) const noexcept
+        {
+            if (windowSec <= 0.0 || !std::isfinite(windowSec))
+            {
+                return 0.0;
+            }
+            return static_cast<double>(batchCount) / windowSec;
+        }
+
+        double MoveCoalesceRatio() const noexcept
+        {
+            if (drainedMoves == 0)
+            {
+                return enqueuedMoves > 0 ? static_cast<double>(enqueuedMoves) : 1.0;
+            }
+            return static_cast<double>(enqueuedMoves) / static_cast<double>(drainedMoves);
+        }
+
+        bool HasActivity() const noexcept
+        {
+            return batchCount > 0
+                || enqueuedMoves > 0
+                || drainedMoves > 0
+                || sendInputUs.Count() > 0
+                || keyOps > 0
+                || buttonOps > 0
+                || wheelOps > 0
+                || keySweepCount > 0
+                || armedSlowPathHits > 0;
+        }
+
+        void ResetWindow() noexcept
+        {
+            batchGapMs.Reset();
+            batchCount = 0;
+            batchGapOver10Ms = 0;
+            batchGapOver20Ms = 0;
+            stateLockWaitUs.Reset();
+            queueDelayUs.Reset();
+            sendInputUs.Reset();
+            sendInputFailCount = 0;
+            enqueuedMoves = 0;
+            drainedMoves = 0;
+            armedSlowPathHits = 0;
+            haloPosts = 0;
+            keyOps = 0;
+            buttonOps = 0;
+            wheelOps = 0;
+            keySweepCount = 0;
+        }
+
+        std::string FormatSummary(uint32_t sessionId, double windowSec) const
+        {
+            double const safeWin = (windowSec > 0.0 && std::isfinite(windowSec)) ? windowSec : 0.0;
+            char buf[512]{};
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "[KVM-TEL] sid=#%u win=%.2fs hz=%.1f "
+                "batchGapMs(p50=%.1f/p95=%.1f/max=%.1f >10=%llu >20=%llu) "
+                "lockUs(p95=%.0f/max=%.0f) "
+                "qDelayUs(p50=%.0f/p95=%.0f/max=%.0f) "
+                "sendUs(p50=%.0f/p95=%.0f/max=%.0f fail=%llu) "
+                "moves=%llu->%llu(%.2fx) "
+                "ops(key=%llu btn=%llu whl=%llu sweep=%llu) "
+                "armed=%llu halo=%llu",
+                static_cast<unsigned>(sessionId),
+                safeWin,
+                EffectiveBatchHz(safeWin),
+                batchGapMs.P50(),
+                batchGapMs.P95(),
+                batchGapMs.Max(),
+                static_cast<unsigned long long>(batchGapOver10Ms),
+                static_cast<unsigned long long>(batchGapOver20Ms),
+                stateLockWaitUs.P95(),
+                stateLockWaitUs.Max(),
+                queueDelayUs.P50(),
+                queueDelayUs.P95(),
+                queueDelayUs.Max(),
+                sendInputUs.P50(),
+                sendInputUs.P95(),
+                sendInputUs.Max(),
+                static_cast<unsigned long long>(sendInputFailCount),
+                static_cast<unsigned long long>(enqueuedMoves),
+                static_cast<unsigned long long>(drainedMoves),
+                MoveCoalesceRatio(),
+                static_cast<unsigned long long>(keyOps),
+                static_cast<unsigned long long>(buttonOps),
+                static_cast<unsigned long long>(wheelOps),
+                static_cast<unsigned long long>(keySweepCount),
+                static_cast<unsigned long long>(armedSlowPathHits),
+                static_cast<unsigned long long>(haloPosts));
+            return std::string(buf);
+        }
+    };
+
+    using KvmTelemetryWindow = KvmSessionTelemetryWindow;
 
     // =========================================================================
     // 6. PortHostSync 活跃对端显示器门控 & 双向物理毫米边缝几何解析

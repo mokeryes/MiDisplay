@@ -138,16 +138,32 @@ namespace SoftKvm
             size_t buttonOps{ 0 };
             size_t keyOps{ 0 };
             size_t warpOps{ 0 };
+            uint64_t sendFailCount{ 0 };
+            uint64_t armedSlowPathHits{ 0 };
+            uint64_t haloPosts{ 0 };
+            std::array<uint64_t, 32> sendDurationsUs{};
+            size_t sendDurationCount{ 0 };
+            std::array<uint64_t, 32> queueDelaysUs{};
+            size_t queueDelayCount{ 0 };
         };
 
         UINT TimedSendInput(UINT count, INPUT* inputs, InjectStats& stats) noexcept
         {
             uint64_t const t0 = MonotonicNowUs();
             UINT const sent = SendInput(count, inputs, sizeof(INPUT));
-            uint64_t const dt = MonotonicNowUs() - t0;
+            uint64_t const t1 = MonotonicNowUs();
+            uint64_t const dt = (t1 >= t0) ? (t1 - t0) : 0;
             if (dt > stats.maxSendUs)
             {
                 stats.maxSendUs = dt;
+            }
+            if (stats.sendDurationCount < stats.sendDurationsUs.size())
+            {
+                stats.sendDurationsUs[stats.sendDurationCount++] = dt;
+            }
+            if (sent == 0)
+            {
+                ++stats.sendFailCount;
             }
             ++stats.sendBatches;
             return sent;
@@ -381,6 +397,8 @@ namespace SoftKvm
         POINT pendingWarpPt{ 0, 0 };
         std::atomic<bool> pendingLockState{ false };
         std::atomic<int> atomicState{ static_cast<int>(KvmState::Locked) };
+        std::atomic<uint32_t> atomicControlledSid{ 0 };   // 受控态活跃 sessionId 原子镜像（injectThread 免锁热路径）
+        std::atomic<bool> atomicArmedOnRemote{ false };   // 受控态返程武装状态原子镜像（!armedOnRemote 免抢 stateMutex）
         std::atomic<bool> running{ false };
         std::atomic<bool> hooksInstalled{ false };
         std::atomic<int> atomicRole{ static_cast<int>(KvmRole::Controlled) }; // 钩子回调零锁读取当前角色
@@ -388,6 +406,24 @@ namespace SoftKvm
         std::atomic<HWND> postTargetHwnd{ nullptr };                          // injectThread 向 hookThread 投递消息的目标窗口
         std::string peerHostId;                                               // 最近一次已知的对端 hostId / os（role_sync 裁决用）
         std::string peerOs;
+
+        // 受控态分段遥测状态：由叶子锁 telemetryMutex 保护（绝不在持 telemetryMutex 时再取 stateMutex 或 injectMutex）
+        struct TelemetrySessionState
+        {
+            uint32_t sessionId{ 0 };
+            bool active{ false };
+            uint64_t windowStartMs{ 0 };
+            uint64_t lastBatchArrivalUs{ 0 };
+            bool hasLastBatchArrival{ false };
+            bool armedActive{ false };
+            uint64_t armedSinceMs{ 0 };
+            uint64_t armedTransitions{ 0 };
+            uint64_t armedDurationMs{ 0 };
+            uint64_t sessionKeySweepCount{ 0 };
+            KvmSessionTelemetryWindow window{};
+        };
+        std::mutex telemetryMutex;
+        TelemetrySessionState telemetry{};
 
         // Thread 2：独立 injectThread —— 不装任何钩子、不跑消息泵，仅消费 RemoteInjectQueue 并在释放所有锁后批量 SendInput
         std::mutex injectMutex;
@@ -441,6 +477,22 @@ namespace SoftKvm
             }
         }
 
+        void SyncStateAtomicsLocked() noexcept
+        {
+            KvmState const st = sm.State();
+            atomicState.store(static_cast<int>(st), std::memory_order_release);
+            if (st == KvmState::ControlledByPeer)
+            {
+                atomicControlledSid.store(sm.ActiveSessionId(), std::memory_order_release);
+                atomicArmedOnRemote.store(sm.CrossingArmedOnRemote(), std::memory_order_release);
+            }
+            else
+            {
+                atomicControlledSid.store(0, std::memory_order_release);
+                atomicArmedOnRemote.store(false, std::memory_order_release);
+            }
+        }
+
         // 叶子锁 injectMutex：仅保护 pendingRemoteInjectQueue，临界区内绝不调用任何外部函数；
         // 允许在持有 stateMutex 时获取（stateMutex -> injectMutex 单向），injectThread 绝不在持 injectMutex 时再取 stateMutex。
         void EnqueueRemoteInject(PendingInjectOp const& op)
@@ -452,18 +504,74 @@ namespace SoftKvm
             injectCv.notify_one();
         }
 
+        // 整批入队并单次唤醒 injectThread（由 HandleControlMessage 在释放 stateMutex 后调用，彻底根治锁护航）
+        void EnqueueRemoteInjectBatch(std::vector<PendingInjectOp> const& ops)
+        {
+            if (ops.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(injectMutex);
+                for (auto const& op : ops)
+                {
+                    pendingRemoteInjectQueue.Enqueue(op);
+                }
+            }
+            injectCv.notify_one();
+        }
+
         void PurgeStaleInjectOps(uint32_t activeControlledSessionId)
         {
             std::lock_guard<std::mutex> lk(injectMutex);
             pendingRemoteInjectQueue.PurgeStaleSessionOps(activeControlledSessionId);
         }
 
-        void PostHaloMoveToHookThread(int x, int y) noexcept
+        bool PostHaloMoveToHookThread(int x, int y) noexcept
         {
             HWND target = postTargetHwnd.load(std::memory_order_acquire);
             if (target != nullptr && haloVisibleHint.load(std::memory_order_acquire))
             {
-                PostMessageW(target, kMsgMoveHalo, static_cast<WPARAM>(static_cast<intptr_t>(x)), static_cast<LPARAM>(y));
+                return PostMessageW(target, kMsgMoveHalo, static_cast<WPARAM>(static_cast<intptr_t>(x)), static_cast<LPARAM>(y)) != FALSE;
+            }
+            return false;
+        }
+
+        void RecordRemoteBatchTelemetry(
+            uint32_t sid,
+            uint64_t arrivalUs,
+            uint64_t nowMs,
+            uint64_t lockWaitUs,
+            bool armedFlipped,
+            bool curArmed)
+        {
+            std::lock_guard<std::mutex> lk(telemetryMutex);
+            if (!telemetry.active || telemetry.sessionId != sid)
+            {
+                return;
+            }
+            bool const hasGap = telemetry.hasLastBatchArrival && arrivalUs >= telemetry.lastBatchArrivalUs;
+            double const gapMs = hasGap
+                ? static_cast<double>(arrivalUs - telemetry.lastBatchArrivalUs) / 1000.0
+                : 0.0;
+            telemetry.lastBatchArrivalUs = arrivalUs;
+            telemetry.hasLastBatchArrival = true;
+            telemetry.window.RecordBatchArrival(hasGap, gapMs);
+            telemetry.window.RecordStateLockWaitUs(static_cast<double>(lockWaitUs));
+            if (armedFlipped)
+            {
+                ++telemetry.armedTransitions;
+                if (curArmed)
+                {
+                    telemetry.armedActive = true;
+                    telemetry.armedSinceMs = nowMs;
+                }
+                else
+                {
+                    if (telemetry.armedActive && nowMs >= telemetry.armedSinceMs)
+                    {
+                        telemetry.armedDurationMs += (nowMs - telemetry.armedSinceMs);
+                    }
+                    telemetry.armedActive = false;
+                    telemetry.armedSinceMs = 0;
+                }
             }
         }
 
@@ -528,17 +636,112 @@ namespace SoftKvm
 
         void OnSessionTransitionLocked(KvmState prev, KvmState cur)
         {
-            if (prev == cur)
-            {
-                lastLoggedSessionId = sm.ActiveSessionId();
-                return;
-            }
+            SyncStateAtomicsLocked();
             uint32_t prevSid = lastLoggedSessionId;
             uint32_t curSid = sm.ActiveSessionId();
+            if (prev == cur)
+            {
+                lastLoggedSessionId = curSid;
+                if (cur == KvmState::ControlledByPeer && prevSid != curSid && curSid != 0)
+                {
+                    // 受控会话无缝切换至新 sessionId：先落旧会话遥测摘要再开启新会话快照
+                    uint64_t const nowMs = MonotonicNowMs();
+                    bool const initialArmed = sm.CrossingArmedOnRemote();
+                    bool const elevated = IsCurrentProcessElevated();
+                    std::string exitSummary;
+                    {
+                        std::lock_guard<std::mutex> lk(telemetryMutex);
+                        if (telemetry.active)
+                        {
+                            if (telemetry.armedActive && nowMs >= telemetry.armedSinceMs)
+                            {
+                                telemetry.armedDurationMs += (nowMs - telemetry.armedSinceMs);
+                            }
+                            double const winSec = (nowMs >= telemetry.windowStartMs)
+                                ? static_cast<double>(nowMs - telemetry.windowStartMs) / 1000.0
+                                : 0.0;
+                            exitSummary = "[KVM-TEL] exit "
+                                + telemetry.window.FormatSummary(telemetry.sessionId, winSec)
+                                + " armedTrans=" + std::to_string(telemetry.armedTransitions)
+                                + " armedDurMs=" + std::to_string(telemetry.armedDurationMs)
+                                + " exitSweep=" + std::to_string(telemetry.sessionKeySweepCount);
+                        }
+                        telemetry = TelemetrySessionState{};
+                        telemetry.sessionId = curSid;
+                        telemetry.active = true;
+                        telemetry.windowStartMs = nowMs;
+                        telemetry.armedActive = initialArmed;
+                        telemetry.armedSinceMs = initialArmed ? nowMs : 0;
+                    }
+                    if (!exitSummary.empty())
+                    {
+                        QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(exitSummary));
+                    }
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Info,
+                        "[KVM-TEL] enter ControlledByPeer sid=#" + std::to_string(curSid)
+                        + " elevated=" + (elevated ? "1" : "0")
+                        + " armedOnRemote=" + (initialArmed ? "1" : "0"));
+                }
+                return;
+            }
             lastLoggedSessionId = curSid;
             QueueAsyncLogLocked(
                 MiDisplay::LogLevel::Info,
                 "Soft KVM 状态切换: " + FormatKvmStateLabel(prev, prevSid) + " -> " + FormatKvmStateLabel(cur, curSid));
+
+            if (prev == KvmState::ControlledByPeer && cur != KvmState::ControlledByPeer)
+            {
+                uint64_t const nowMs = MonotonicNowMs();
+                std::string exitSummary;
+                {
+                    std::lock_guard<std::mutex> lk(telemetryMutex);
+                    if (telemetry.active)
+                    {
+                        if (telemetry.armedActive && nowMs >= telemetry.armedSinceMs)
+                        {
+                            telemetry.armedDurationMs += (nowMs - telemetry.armedSinceMs);
+                        }
+                        telemetry.armedActive = false;
+                        telemetry.armedSinceMs = 0;
+                        double const winSec = (nowMs >= telemetry.windowStartMs)
+                            ? static_cast<double>(nowMs - telemetry.windowStartMs) / 1000.0
+                            : 0.0;
+                        exitSummary = "[KVM-TEL] exit "
+                            + telemetry.window.FormatSummary(telemetry.sessionId, winSec)
+                            + " armedTrans=" + std::to_string(telemetry.armedTransitions)
+                            + " armedDurMs=" + std::to_string(telemetry.armedDurationMs)
+                            + " exitSweep=" + std::to_string(telemetry.sessionKeySweepCount);
+                        telemetry.active = false;
+                        telemetry.sessionId = 0;
+                        telemetry.window.ResetWindow();
+                    }
+                }
+                if (!exitSummary.empty())
+                {
+                    QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(exitSummary));
+                }
+            }
+            else if (cur == KvmState::ControlledByPeer && prev != KvmState::ControlledByPeer)
+            {
+                uint64_t const nowMs = MonotonicNowMs();
+                bool const initialArmed = sm.CrossingArmedOnRemote();
+                bool const elevated = IsCurrentProcessElevated();
+                {
+                    std::lock_guard<std::mutex> lk(telemetryMutex);
+                    telemetry = TelemetrySessionState{};
+                    telemetry.sessionId = curSid;
+                    telemetry.active = true;
+                    telemetry.windowStartMs = nowMs;
+                    telemetry.armedActive = initialArmed;
+                    telemetry.armedSinceMs = initialArmed ? nowMs : 0;
+                }
+                QueueAsyncLogLocked(
+                    MiDisplay::LogLevel::Info,
+                    "[KVM-TEL] enter ControlledByPeer sid=#" + std::to_string(curSid)
+                    + " elevated=" + (elevated ? "1" : "0")
+                    + " armedOnRemote=" + (initialArmed ? "1" : "0"));
+            }
 
             controlledLocalMoveAccumPx = 0.0;
             if (config.role == KvmRole::Controlled
@@ -581,7 +784,7 @@ namespace SoftKvm
 
         void ExecuteEffectsLocked(StateMachineEffects const& fx, bool deferNetworkSend = false)
         {
-            atomicState.store(static_cast<int>(sm.State()), std::memory_order_release);
+            SyncStateAtomicsLocked();
 
             if (fx.runLocalKeyUpSweep)
             {
@@ -607,6 +810,7 @@ namespace SoftKvm
                     warpOp.sessionId = sm.ActiveSessionId();
                     warpOp.x = static_cast<int32_t>(pendingWarpPt.x);
                     warpOp.y = static_cast<int32_t>(pendingWarpPt.y);
+                    warpOp.enqueueUs = MonotonicNowUs();
                     EnqueueRemoteInject(warpOp);
                 }
                 else if (workerHwnd)
@@ -675,6 +879,14 @@ namespace SoftKvm
             auto drained = sweepTracker.DrainAll();
             wheelAcc.Reset();
             discreteWheelAcc.Reset();
+            uint64_t const sweptCount = static_cast<uint64_t>(drained.mouseButtons.size() + drained.hidKeys.size());
+            if (sweptCount > 0)
+            {
+                std::lock_guard<std::mutex> lk(telemetryMutex);
+                telemetry.window.keySweepCount += sweptCount;
+                telemetry.sessionKeySweepCount += sweptCount;
+            }
+            uint64_t const nowUs = MonotonicNowUs();
             // CRITICAL: 绝不在持有 stateMutex 时直接调用 SendInput！
             // 统一排入 injectThread (sessionId = 0 无条件释放)，由独立注入线程在释放所有锁后执行，彻底杜绝 hookThread <-> DIT 死锁。
             for (auto btn : drained.mouseButtons)
@@ -684,6 +896,7 @@ namespace SoftKvm
                 op.down = false;
                 op.code = static_cast<uint16_t>(btn);
                 op.sessionId = 0;
+                op.enqueueUs = nowUs;
                 EnqueueRemoteInject(op);
             }
             for (uint16_t hid : drained.hidKeys)
@@ -693,6 +906,7 @@ namespace SoftKvm
                 op.down = false;
                 op.code = hid;
                 op.sessionId = 0;
+                op.enqueueUs = nowUs;
                 EnqueueRemoteInject(op);
             }
         }
@@ -719,33 +933,27 @@ namespace SoftKvm
             ProcessPendingRemoteInjectionsOnInjectThread();
         }
 
-        // 仅在 injectThread 上调用：先在叶子锁内一次性取走队列，再在 stateMutex 内只读取会话快照，
-        // 随后在【不持有任何锁】的状态下批量执行 SendInput()。
+        // 仅在 injectThread 上调用：先在叶子锁内一次性取走队列，热路径通过原子镜像零锁校验会话与 armed 状态，
+        // 随后在【不持有任何锁】的状态下批量执行 SendInput()；仅在 op.checkReturnSeam || armedOnRemote 慢路径时才取 stateMutex。
         // 同批次内的 MouseMoveRelative 与 MouseWheel 合并为单次原子 SendInput 调用，减少穿越低级钩子链的次数。
         // 光环（CursorPortalOverlay / Direct2D HWND）只允许 hookThread 操作，这里一律 PostMessage(kMsgMoveHalo) 通知。
         void ProcessPendingRemoteInjectionsOnInjectThread()
         {
             uint64_t const startUs = MonotonicNowUs();
             std::vector<PendingInjectOp> ops;
+            uint64_t enqueuedMovesInDrain = 0;
             {
                 std::lock_guard<std::mutex> lk(injectMutex);
-                ops = pendingRemoteInjectQueue.DrainAll();
+                ops = pendingRemoteInjectQueue.DrainAll(&enqueuedMovesInDrain);
             }
             if (ops.empty())
             {
                 return;
             }
 
-            uint32_t activeControlledSid = 0;
-            bool armedOnRemote = false;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex);
-                if (sm.State() == KvmState::ControlledByPeer)
-                {
-                    activeControlledSid = sm.ActiveSessionId();
-                    armedOnRemote = sm.CrossingArmedOnRemote();
-                }
-            }
+            bool const isControlledNow = (atomicState.load(std::memory_order_acquire) == static_cast<int>(KvmState::ControlledByPeer));
+            uint32_t activeControlledSid = isControlledNow ? atomicControlledSid.load(std::memory_order_acquire) : 0;
+            bool armedOnRemote = isControlledNow ? atomicArmedOnRemote.load(std::memory_order_acquire) : false;
 
             InjectStats stats{};
             bool stateChanged = false;
@@ -771,6 +979,11 @@ namespace SoftKvm
                     }
                 }
 
+                if (op.enqueueUs > 0 && startUs >= op.enqueueUs && stats.queueDelayCount < stats.queueDelaysUs.size())
+                {
+                    stats.queueDelaysUs[stats.queueDelayCount++] = startUs - op.enqueueUs;
+                }
+
                 switch (op.kind)
                 {
                 case PendingInjectKind::WarpAbsolute:
@@ -779,7 +992,10 @@ namespace SoftKvm
                     ++stats.warpOps;
                     InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
                     SetCursorPos(op.x, op.y);
-                    PostHaloMoveToHookThread(op.x, op.y);
+                    if (PostHaloMoveToHookThread(op.x, op.y))
+                    {
+                        ++stats.haloPosts;
+                    }
                     break;
                 }
                 case PendingInjectKind::MouseMoveRelative:
@@ -803,11 +1019,15 @@ namespace SoftKvm
                     }
                     if (op.checkReturnSeam || armedOnRemote)
                     {
+                        ++stats.armedSlowPathHits;
                         flushMouseBatch();
                         POINT cur{};
                         if (GetCursorPos(&cur) != FALSE)
                         {
-                            PostHaloMoveToHookThread(cur.x, cur.y);
+                            if (PostHaloMoveToHookThread(cur.x, cur.y))
+                            {
+                                ++stats.haloPosts;
+                            }
                             std::lock_guard<std::mutex> lock(stateMutex);
                             if (sm.State() == KvmState::ControlledByPeer
                                 && sm.ActiveSessionId() == op.sessionId
@@ -884,6 +1104,53 @@ namespace SoftKvm
             }
 
             flushMouseBatch();
+
+            // 聚合本次排空遥测数据；若 2 秒窗口到期且有活动，则通过异步 pendingLogQueue 输出（绝不在 injectThread 同步落盘）
+            std::string periodicSummary;
+            {
+                uint64_t const nowMs = MonotonicNowMs();
+                std::lock_guard<std::mutex> lk(telemetryMutex);
+                if (telemetry.active && activeControlledSid != 0 && telemetry.sessionId == activeControlledSid)
+                {
+                    for (size_t i = 0; i < stats.queueDelayCount; ++i)
+                    {
+                        telemetry.window.RecordQueueDelayUs(static_cast<double>(stats.queueDelaysUs[i]));
+                    }
+                    for (size_t i = 0; i < stats.sendDurationCount; ++i)
+                    {
+                        telemetry.window.RecordSendInputUs(static_cast<double>(stats.sendDurationsUs[i]), true);
+                    }
+                    telemetry.window.sendInputFailCount += stats.sendFailCount;
+                    telemetry.window.RecordMoves(enqueuedMovesInDrain, static_cast<uint64_t>(stats.moveOps));
+                    telemetry.window.armedSlowPathHits += stats.armedSlowPathHits;
+                    telemetry.window.haloPosts += stats.haloPosts;
+                    telemetry.window.keyOps += static_cast<uint64_t>(stats.keyOps);
+                    telemetry.window.buttonOps += static_cast<uint64_t>(stats.buttonOps);
+                    telemetry.window.wheelOps += static_cast<uint64_t>(stats.wheelOps);
+
+                    if (nowMs >= telemetry.windowStartMs
+                        && (nowMs - telemetry.windowStartMs) >= 2000
+                        && telemetry.window.HasActivity())
+                    {
+                        double const winSec = static_cast<double>(nowMs - telemetry.windowStartMs) / 1000.0;
+                        uint64_t liveArmedMs = telemetry.armedDurationMs;
+                        if (telemetry.armedActive && nowMs >= telemetry.armedSinceMs)
+                        {
+                            liveArmedMs += (nowMs - telemetry.armedSinceMs);
+                        }
+                        periodicSummary = telemetry.window.FormatSummary(telemetry.sessionId, winSec)
+                            + " armedTrans=" + std::to_string(telemetry.armedTransitions)
+                            + " armedDurMs=" + std::to_string(liveArmedMs);
+                        telemetry.window.ResetWindow();
+                        telemetry.windowStartMs = nowMs;
+                    }
+                }
+            }
+            if (!periodicSummary.empty())
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(periodicSummary));
+            }
 
             if (stateChanged && callbacks.onStateChanged)
             {
@@ -1819,6 +2086,7 @@ namespace SoftKvm
             }
             atomicRole.store(static_cast<int>(config.role), std::memory_order_release);
             sm.Configure(config, localHostId);
+            SyncStateAtomicsLocked();
             if (!config.enabled)
             {
                 KvmState prev = sm.State();
@@ -1995,11 +2263,16 @@ namespace SoftKvm
                 std::lock_guard<std::mutex> injectLock(m_impl->injectMutex);
                 m_impl->pendingRemoteInjectQueue.Clear();
             }
+            {
+                std::lock_guard<std::mutex> telLock(m_impl->telemetryMutex);
+                m_impl->telemetry = Impl::TelemetrySessionState{};
+            }
             m_impl->flushMessagePosted = false;
             m_impl->pendingForceKeepalive = false;
             m_impl->atomicRole.store(static_cast<int>(m_impl->config.role), std::memory_order_release);
             m_impl->haloVisibleHint.store(false, std::memory_order_release);
             m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            m_impl->SyncStateAtomicsLocked();
         }
         m_impl->running.store(true);
         m_impl->injectStop.store(false, std::memory_order_release);
@@ -2159,6 +2432,7 @@ namespace SoftKvm
         uint64_t nowMs = MonotonicNowMs();
 
         Impl::OutboundNetworkBatch out{};
+        std::vector<PendingInjectOp> batchInjectOps;
         KvmState prev = KvmState::Locked;
         KvmState cur = KvmState::Locked;
         bool notifyRoleSynced = false;
@@ -2166,7 +2440,10 @@ namespace SoftKvm
         std::string syncedControllerHostId;
         int64_t syncedUpdatedAtMs = 0;
         {
+            uint64_t const lockReqUs = MonotonicNowUs();
             std::lock_guard lock(m_impl->stateMutex);
+            uint64_t const lockAcqUs = MonotonicNowUs();
+            uint64_t const lockWaitUs = (lockAcqUs >= lockReqUs) ? (lockAcqUs - lockReqUs) : 0;
             prev = m_impl->sm.State();
 
             switch (msgType)
@@ -2197,6 +2474,8 @@ namespace SoftKvm
                 auto batchOpt = DecodeKvmInputBatch(payload.data(), payload.size());
                 if (!batchOpt) break;
                 auto const& batch = *batchOpt;
+                bool const wasControlled = (m_impl->sm.State() == KvmState::ControlledByPeer);
+                bool const prevArmed = wasControlled && m_impl->sm.CrossingArmedOnRemote();
                 auto fx = m_impl->sm.OnRemoteInputBatch(batch, nowMs);
                 m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
 
@@ -2208,8 +2487,18 @@ namespace SoftKvm
                 uint32_t activeSid = m_impl->sm.ActiveSessionId();
                 bool armedRemote = m_impl->sm.CrossingArmedOnRemote();
 
-                // CRITICAL: 网络读线程仅在极短锁内解码与入队（<2us），绝不在 stateMutex 内调用 SendInput！
-                // 所有注入由独立 injectThread（不装钩子、不跑消息泵）在释放所有锁后批量执行，彻底消除 hookThread <-> DIT 的 1000ms AB-BA 死锁。
+                uint64_t const batchNowUs = MonotonicNowUs();
+                m_impl->RecordRemoteBatchTelemetry(
+                    activeSid,
+                    batchNowUs,
+                    nowMs,
+                    lockWaitUs,
+                    wasControlled && (armedRemote != prevArmed),
+                    armedRemote);
+
+                // CRITICAL: 仅在 stateMutex 内收集待入队事件，待 stateMutex 释放后再统一入队并单次 notify_one()，
+                // 彻底消除 ctrlReadThread 持 stateMutex 期间唤醒高优 injectThread 造成的优先级反转锁护航。
+                batchInjectOps.reserve(batch.events.size());
                 for (auto const& rec : batch.events)
                 {
                     switch (rec.eventKind)
@@ -2224,7 +2513,8 @@ namespace SoftKvm
                             op.sessionId = activeSid;
                             op.x = rec.valX;
                             op.y = rec.valY;
-                            m_impl->EnqueueRemoteInject(op);
+                            op.enqueueUs = batchNowUs;
+                            batchInjectOps.push_back(op);
                         }
                         break;
                     }
@@ -2238,7 +2528,8 @@ namespace SoftKvm
                         op.down = down;
                         op.code = static_cast<uint16_t>(btn);
                         op.sessionId = activeSid;
-                        m_impl->EnqueueRemoteInject(op);
+                        op.enqueueUs = batchNowUs;
+                        batchInjectOps.push_back(op);
                         break;
                     }
                     case InputEventKind::MouseWheel:
@@ -2254,7 +2545,8 @@ namespace SoftKvm
                             op.sessionId = activeSid;
                             op.x = emitted.horizontal;
                             op.y = emitted.vertical;
-                            m_impl->EnqueueRemoteInject(op);
+                            op.enqueueUs = batchNowUs;
+                            batchInjectOps.push_back(op);
                         }
                         break;
                     }
@@ -2268,7 +2560,8 @@ namespace SoftKvm
                         op.down = down;
                         op.code = mappedHid;
                         op.sessionId = activeSid;
-                        m_impl->EnqueueRemoteInject(op);
+                        op.enqueueUs = batchNowUs;
+                        batchInjectOps.push_back(op);
                         break;
                     }
                     }
@@ -2345,6 +2638,11 @@ namespace SoftKvm
             {
                 out = m_impl->CollectOutboundPayloadsLocked(false);
             }
+        }
+
+        if (!batchInjectOps.empty())
+        {
+            m_impl->EnqueueRemoteInjectBatch(batchInjectOps);
         }
 
         if (!out.jsonMessages.empty() || !out.binaryBatches.empty() || !out.logMessages.empty())
