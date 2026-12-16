@@ -1423,6 +1423,411 @@ func runPeerTests() {
         try peerExpectEqual(srv.activeControlLocalIP, "::1", "server localEndpointInfo should resolve ::1")
     }
 
+    // 20. 0x14 CalibrationStateSync JSON & 0x15 CalibrationCursorSync 16B Big-Endian Exact Vector
+    test("校准协议 0x14 JSON 与 0x15 16B 大端二进制精确字节向量跨端对齐") {
+        try peerExpectEqual(PeerMessageType.calibrationStateSync.rawValue, 0x14)
+        try peerExpectEqual(PeerMessageType.calibrationCursorSync.rawValue, 0x15)
+
+        // 0x14 JSON round-trip (含 > INT32_MAX 的 calibrationId 与全部 4 类 reason)
+        for reason in ["user_start", "user_commit", "user_cancel", "abort_safety"] {
+            let state = CalibrationStateSyncPayload(
+                v: 2,
+                calibrationId: 0x8000_0042,
+                active: reason == "user_start",
+                initiatorHostId: "mac-host-01",
+                activeDriverHostId: "win-host-02",
+                tsMs: 1_770_000_123_456,
+                reason: reason
+            )
+            let encoded = try JSONEncoder().encode(state)
+            let decoded = try JSONDecoder().decode(CalibrationStateSyncPayload.self, from: encoded)
+            try peerExpectEqual(decoded, state)
+        }
+
+        // 解析 Windows 端生成的精确 JSON 字符串
+        let winJson = #"{"active":true,"activeDriverHostId":"win-1","calibrationId":305419896,"initiatorHostId":"mac-1","reason":"user_start","tsMs":1770000123456,"v":2}"#
+        let parsedFromWin = try JSONDecoder().decode(CalibrationStateSyncPayload.self, from: Data(winJson.utf8))
+        try peerExpectEqual(parsedFromWin.v, 2)
+        try peerExpectEqual(parsedFromWin.calibrationId, 0x1234_5678)
+        try peerExpectEqual(parsedFromWin.active, true)
+        try peerExpectEqual(parsedFromWin.initiatorHostId, "mac-1")
+        try peerExpectEqual(parsedFromWin.activeDriverHostId, "win-1")
+        try peerExpectEqual(parsedFromWin.reason, "user_start")
+
+        // 0x15 16B BE 精确测试向量 #1:
+        // calId=0x12345678, visible=true, dragging=true (flags=0x03), x=612.5f (0x44192000), y=-42.25f (0xC2290000)
+        let cursor1 = CalibrationCursorSyncPayload(
+            calibrationId: 0x1234_5678,
+            visible: true,
+            dragging: true,
+            cursorXMm: 612.5,
+            cursorYMm: -42.25
+        )
+        let raw1 = cursor1.encode()
+        try peerExpectEqual(raw1.count, 16)
+        try peerExpectEqual(raw1.peerHexLowercased, "123456780300000044192000c2290000")
+        let dec1 = try CalibrationCursorSyncPayload.decode(raw1)
+        try peerExpectEqual(dec1, cursor1)
+
+        // 0x15 16B BE 精确测试向量 #2:
+        // calId=0xDEADBEEF, visible=false, dragging=true (flags=0x02), x=0.0f (0x00000000), y=1024.75f (0x44801800)
+        let cursor2 = CalibrationCursorSyncPayload(
+            calibrationId: 0xDEAD_BEEF,
+            visible: false,
+            dragging: true,
+            cursorXMm: 0.0,
+            cursorYMm: 1024.75
+        )
+        let raw2 = cursor2.encode()
+        try peerExpectEqual(raw2.peerHexLowercased, "deadbeef020000000000000044801800")
+        let dec2 = try CalibrationCursorSyncPayload.decode(raw2)
+        try peerExpectEqual(dec2, cursor2)
+
+        // 非法长度与 NaN 拒绝
+        for badLen in [0, 15, 17] {
+            let bad = Data(repeating: 0, count: badLen)
+            try peerExpect((try? CalibrationCursorSyncPayload.decode(bad)) == nil, "len \(badLen) must fail")
+        }
+        let nanPayload = Data([
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x7F, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        try peerExpect((try? CalibrationCursorSyncPayload.decode(nanPayload)) == nil, "NaN float must fail")
+    }
+
+    // 21. 4-Screen Full-Seam Resolution + Red/Blue Complement Slicing (Mac Builtin+Ext <-> Win Portrait+Landscape)
+    test("4 屏全接缝解析与红/蓝光晕补集切片：同机+跨机全覆盖、无重叠、无死区、无越界") {
+        let macBuiltinDesc = PeerDisplayDescriptor(
+            displayKey: "mac-builtin", name: "MacBook Pro", pnpId: "", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 1728, boundsH: 1117,
+            pixelWidth: 3456, pixelHeight: 2234, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 344.7, orientedHeightMm: 223.4,
+            isActive: true, isBuiltin: true, isPrimary: true,
+            isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let macExtDesc = PeerDisplayDescriptor(
+            displayKey: "mac-ext", name: "Mac 27U", pnpId: "XMI27B3", serialNumber: 101,
+            boundsX: 1728, boundsY: -563, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29
+        )
+        let winPortDesc = PeerDisplayDescriptor(
+            displayKey: "win-portrait", name: "Win Portrait", pnpId: "DEL2701", serialNumber: 201,
+            boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+            pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+            orientedWidthMm: 336.0, orientedHeightMm: 597.0,
+            isActive: true, isBuiltin: false, isPrimary: true,
+            isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+        )
+        let winLandDesc = PeerDisplayDescriptor(
+            displayKey: "win-land", name: "Win Landscape", pnpId: "DEL2702", serialNumber: 202,
+            boundsX: 2160, boundsY: 480, boundsW: 3840, boundsH: 2160,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.75, rotationDegrees: 0,
+            orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+        )
+
+        let macTopo = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 2, displays: [macBuiltinDesc, macExtDesc]
+        )
+        let winTopo = PeerHostTopology(
+            hostId: "win-1", hostName: "Moker-PC", os: "windows",
+            activeDisplayCount: 2, displays: [winPortDesc, winLandDesc]
+        )
+
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 5000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+                    name: "MacBook Pro", isBuiltin: true, isPrimary: true,
+                    widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+                    xMm: 0.0, yMm: 112.6
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+                    pnpId: "XMI27B3", serialNumber: 101, name: "Mac 27U", isPrimary: false,
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 344.7, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-portrait",
+                    pnpId: "DEL2701", serialNumber: 201, name: "Win Portrait", isPrimary: true, rotationDegrees: 90,
+                    widthMm: 336.0, heightMm: 597.0, logicalW: 2160, logicalH: 3840,
+                    xMm: 941.7, yMm: -130.5
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Moker-PC", displayKey: "win-land",
+                    pnpId: "DEL2702", serialNumber: 202, name: "Win Landscape", isPrimary: false,
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160,
+                    xMm: 1277.7, yMm: 0.0
+                ),
+            ]
+        )
+
+        let resolved = PeerLayoutEngine.resolveAllWorkspaceSeams(
+            layout: layout,
+            localTopology: macTopo,
+            peerTopology: winTopo
+        )
+
+        try peerExpectEqual(resolved.seams.count, 3)
+        try peerExpectEqual(resolved.borders.count, 4)
+
+        let intraMac = resolved.seams.first { $0.seamId == "mac-1#mac-builtin:right->mac-1#mac-ext:left" }
+        let crossMid = resolved.seams.first { $0.seamId == "mac-1#mac-ext:right->win-1#win-portrait:left" }
+        let intraWin = resolved.seams.first { $0.seamId == "win-1#win-portrait:right->win-1#win-land:left" }
+        try peerExpect(intraMac != nil && intraMac?.kind == .intraHost && intraMac?.axis == .vertical, "intraMac seam")
+        try peerExpect(crossMid != nil && crossMid?.kind == .crossHost && crossMid?.axis == .vertical, "crossMid seam")
+        try peerExpect(intraWin != nil && intraWin?.kind == .intraHost && intraWin?.axis == .vertical, "intraWin seam")
+        try peerExpectClose(intraMac!.overlapLengthMm, 223.4, tolerance: 0.01)
+        try peerExpectClose(crossMid!.overlapLengthMm, 336.0, tolerance: 0.01)
+        try peerExpectClose(intraWin!.overlapLengthMm, 336.0, tolerance: 0.01)
+
+        // 校验全部 4 块屏的 16 条边：严格 [0, span] 全覆盖、相邻无死区、无重叠、无越界
+        let expectedSpans: [(String, String, Double, Double)] = [
+            ("mac-1", "mac-builtin", 1728.0, 1117.0),
+            ("mac-1", "mac-ext", 2560.0, 1440.0),
+            ("win-1", "win-portrait", 2160.0, 3840.0),
+            ("win-1", "win-land", 3840.0, 2160.0),
+        ]
+        for (hostId, key, w, h) in expectedSpans {
+            guard let border = resolved.border(hostId: hostId, displayKey: key) else {
+                throw PeerTestError(description: "missing border for \(hostId)#\(key)")
+            }
+            for (edge, span) in [(PeerScreenEdge.left, h), (.right, h), (.top, w), (.bottom, w)] {
+                let segs = border.segments(for: edge)
+                try peerExpect(!segs.isEmpty, "edge must have at least 1 segment")
+                try peerExpectClose(segs.first!.startLogical, 0.0, tolerance: 1e-6)
+                try peerExpectClose(segs.last!.endLogical, span, tolerance: 1e-6)
+                var totalLen = 0.0
+                for idx in segs.indices {
+                    let seg = segs[idx]
+                    try peerExpect(seg.endLogical > seg.startLogical, "segment must have positive length")
+                    try peerExpect(seg.startLogical >= 0.0 && seg.endLogical <= span + 1e-6, "segment within bounds")
+                    try peerExpectEqual(seg.isBlueSeam, seg.seamId != nil)
+                    if idx > 0 {
+                        try peerExpectClose(seg.startLogical, segs[idx - 1].endLogical, tolerance: 1e-9, "zero gap/overlap")
+                    }
+                    totalLen += (seg.endLogical - seg.startLogical)
+                }
+                try peerExpectClose(totalLen, span, tolerance: 1e-6)
+            }
+        }
+
+        // mac-ext 左边：上半段红 [0, 482.57]，下半段蓝 [482.57, 1440]
+        let macExtLeft = resolved.border(hostId: "mac-1", displayKey: "mac-ext")!.left
+        try peerExpectEqual(macExtLeft.count, 2)
+        try peerExpectEqual(macExtLeft[0].isBlueSeam, false)
+        try peerExpectEqual(macExtLeft[1].isBlueSeam, true)
+        try peerExpectClose(macExtLeft[0].endLogical, (112.6 / 336.0) * 1440.0, tolerance: 0.05)
+
+        // win-portrait 左边与右边：上红 + 中蓝 + 下红（3 段）
+        let winPortLeft = resolved.border(hostId: "win-1", displayKey: "win-portrait")!.left
+        try peerExpectEqual(winPortLeft.count, 3)
+        try peerExpectEqual(winPortLeft.map(\.isBlueSeam), [false, true, false])
+        try peerExpectClose(winPortLeft[1].startLogical, (130.5 / 597.0) * 3840.0, tolerance: 0.05)
+        try peerExpectClose(winPortLeft[1].endLogical, (466.5 / 597.0) * 3840.0, tolerance: 0.05)
+
+        let winPortRight = resolved.border(hostId: "win-1", displayKey: "win-portrait")!.right
+        try peerExpectEqual(winPortRight.count, 3)
+        try peerExpectEqual(winPortRight.map(\.isBlueSeam), [false, true, false])
+
+        // mac-builtin 左/上/下边为全红单段
+        let macBuiltinBorder = resolved.border(hostId: "mac-1", displayKey: "mac-builtin")!
+        try peerExpectEqual(macBuiltinBorder.left.count, 1)
+        try peerExpectEqual(macBuiltinBorder.left[0].isBlueSeam, false)
+        try peerExpectEqual(macBuiltinBorder.right.count, 1)
+        try peerExpectEqual(macBuiltinBorder.right[0].isBlueSeam, true)
+    }
+
+    // 22. applySeamTangentDelta Tangent Shift + Overlap Push-Out
+    test("applySeamTangentDelta 沿接缝切向平移目标屏、尊重锚点侧并自动推离重叠屏") {
+        let baseLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 6000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-main",
+                    name: "Mac Main", isPrimary: true,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 0.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-side",
+                    name: "Win Side", isPrimary: true,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 500.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-below",
+                    name: "Win Below", isPrimary: false,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 1920, logicalH: 1080,
+                    xMm: 500.0, yMm: 300.0
+                ),
+            ]
+        )
+
+        let seamId = "mac-1#mac-main:right->win-1#win-side:left"
+        // 向下平移 +50mm（锚点为 mac-1 -> mac-main 固定，win-side 移至 y=50，win-below 被推离至 y=350 防重叠）
+        let shifted = PeerLayoutEngine.applySeamTangentDelta(
+            layout: baseLayout,
+            seamId: seamId,
+            deltaMm: 50.0,
+            anchorHostId: "mac-1"
+        )
+        let sMac = shifted.displays.first { $0.displayKey == "mac-main" }!
+        let sWinSide = shifted.displays.first { $0.displayKey == "win-side" }!
+        let sWinBelow = shifted.displays.first { $0.displayKey == "win-below" }!
+        try peerExpectClose(sMac.xMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(sMac.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(sWinSide.xMm, 500.0, tolerance: 0.05, "vertical seam must not alter xMm")
+        try peerExpectClose(sWinSide.yMm, 50.0, tolerance: 0.05)
+        try peerExpectClose(sWinBelow.yMm, 350.0, tolerance: 0.05, "overlapping 3rd display must be pushed outward")
+
+        // 验证任意两块屏重叠均 <= 1.0mm
+        for i in 0..<(shifted.displays.count - 1) {
+            for j in (i + 1)..<shifted.displays.count {
+                let a = shifted.displays[i]
+                let b = shifted.displays[j]
+                let ox = min(a.maxXMm, b.maxXMm) - max(a.xMm, b.xMm)
+                let oy = min(a.maxYMm, b.maxYMm) - max(a.yMm, b.yMm)
+                try peerExpect(!(ox > 1.0 && oy > 1.0), "no pair may overlap > 1mm")
+            }
+        }
+
+        // 横缝切向平移（仅改 xMm，不改 yMm）+ 超限夹紧（保持 >= 20mm 重叠）
+        let hLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 7000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "top",
+                    name: "Top", isPrimary: true,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 0.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "bottom",
+                    name: "Bottom", isPrimary: true,
+                    widthMm: 500.0, heightMm: 300.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 0.0, yMm: 300.0
+                ),
+            ]
+        )
+        let hSeamId = "mac-1#top:bottom->win-1#bottom:top"
+        let hShifted = PeerLayoutEngine.applySeamTangentDelta(
+            layout: hLayout,
+            seamId: hSeamId,
+            deltaMm: 75.5,
+            anchorHostId: "mac-1"
+        )
+        let hBottom = hShifted.displays.first { $0.displayKey == "bottom" }!
+        try peerExpectClose(hBottom.xMm, 75.5, tolerance: 0.05)
+        try peerExpectClose(hBottom.yMm, 300.0, tolerance: 0.05)
+
+        let hClamped = PeerLayoutEngine.applySeamTangentDelta(
+            layout: hLayout,
+            seamId: hSeamId,
+            deltaMm: 9999.0,
+            anchorHostId: "mac-1"
+        )
+        let hClampedBottom = hClamped.displays.first { $0.displayKey == "bottom" }!
+        try peerExpectClose(hClampedBottom.xMm, 480.0, tolerance: 0.05, "must keep >= 20mm overlap")
+    }
+
+    // 23. Mixed-DPI Physical mm <-> Logical Coordinate Bidirectional Projection (< 1.0 error + mapAnchorToPeer isomorphism)
+    test("混合 DPI（macOS 2.0x pt <-> Win 150%/175% px）毫米↔逻辑双向投影误差 < 1.0 且与 mapAnchorToPeer 同构") {
+        let macDesc = PeerDisplayDescriptor(
+            displayKey: "mac-retina", name: "Mac 27U", pnpId: "XMI27B3", serialNumber: 1,
+            boundsX: -2560, boundsY: -360, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29
+        )
+        let macPlace = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-retina",
+            name: "Mac 27U", widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: 0.0, yMm: 0.0
+        )
+
+        let win150Desc = PeerDisplayDescriptor(
+            displayKey: "win-150", name: "Win 150%", pnpId: "DEL1500", serialNumber: 2,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+            orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+            isActive: true, isBuiltin: false, isPrimary: true,
+            isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+        )
+        let win150Place = UnifiedDisplayPlacement(
+            hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-150",
+            name: "Win 150%", widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: 597.0, yMm: -42.0
+        )
+
+        let win175Desc = PeerDisplayDescriptor(
+            displayKey: "win-175", name: "Win 175%", pnpId: "DEL1750", serialNumber: 3,
+            boundsX: 2560, boundsY: 120, boundsW: 3840, boundsH: 2160,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.75, rotationDegrees: 0,
+            orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+        )
+        let win175Place = UnifiedDisplayPlacement(
+            hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-175",
+            name: "Win 175%", widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160,
+            xMm: 1194.0, yMm: 30.0
+        )
+
+        // 1. 各自屏幕往返投影误差 < 1.0（含 float32 0x15 线缆量化后仍 < 1.0）
+        let cases: [(PeerDisplayDescriptor, UnifiedDisplayPlacement, CGPoint)] = [
+            (macDesc, macPlace, CGPoint(x: -1280.0, y: 360.0)),
+            (win150Desc, win150Place, CGPoint(x: 1920.0, y: 987.0)),
+            (win175Desc, win175Place, CGPoint(x: 4123.0, y: 1650.0)),
+        ]
+        for (desc, place, pt) in cases {
+            let mm = PeerLayoutEngine.logicalPointToPhysicalMm(display: desc, placement: place, point: pt)
+            let back = PeerLayoutEngine.physicalMmToLogicalPoint(display: desc, placement: place, pointMm: mm)
+            try peerExpectClose(Double(back.x), Double(pt.x), tolerance: 1.0)
+            try peerExpectClose(Double(back.y), Double(pt.y), tolerance: 1.0)
+
+            // 模拟经过 0x15 float32 线缆编码后再投影回来
+            let wire = CalibrationCursorSyncPayload(
+                calibrationId: 7, visible: true, dragging: false,
+                cursorXMm: Float(mm.x), cursorYMm: Float(mm.y)
+            )
+            let decoded = try CalibrationCursorSyncPayload.decode(wire.encode())
+            let backAfterWire = PeerLayoutEngine.physicalMmToLogicalPoint(
+                display: desc,
+                placement: place,
+                pointMm: CGPoint(x: Double(decoded.cursorXMm), y: Double(decoded.cursorYMm))
+            )
+            try peerExpectClose(Double(backAfterWire.x), Double(pt.x), tolerance: 1.0)
+            try peerExpectClose(Double(backAfterWire.y), Double(pt.y), tolerance: 1.0)
+        }
+
+        // 2. 与 mapAnchorToPeer 严格零误差同构验证（mac-retina 右边 -> win-150 左边, offsetMm = -42.0）
+        for macY in [-360.0, 0.0, 360.0, 720.0, 1079.0] {
+            let edgePt = CGPoint(x: macDesc.boundsX + macDesc.boundsW - 1.0, y: macY)
+            let expected = PeerLayoutEngine.mapAnchorToPeer(
+                cursorPoint: edgePt,
+                anchor: macDesc,
+                peer: win150Desc,
+                edgeOnAnchor: .right,
+                offsetMm: win150Place.yMm - macPlace.yMm
+            )
+            let mm = PeerLayoutEngine.logicalPointToPhysicalMm(display: macDesc, placement: macPlace, point: edgePt)
+            let projectedOnWin = PeerLayoutEngine.physicalMmToLogicalPoint(display: win150Desc, placement: win150Place, pointMm: mm)
+            try peerExpectClose(Double(projectedOnWin.y), Double(expected.y), tolerance: 1e-6)
+        }
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

@@ -612,6 +612,89 @@ namespace
         EXPECT_EQ(static_cast<int>(failTracker.Snapshot().phase), static_cast<int>(ClipboardSync::TransferPhase::Idle));
         EXPECT_TRUE(!failTracker.Snapshot().capsuleVisible);
     }
+
+    // 7. 0x2B/0x2C 跨设备拖拽往返编解码与 DragFileIconKind 10 类全覆盖
+    void TestDragSessionPayloadsAndIconKinds()
+    {
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::DragSessionSync), 0x2Bu);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::DragDropCommit), 0x2Cu);
+
+        // 10 类统一图标全覆盖与字符串映射双向一致
+        struct KindCase { ClipboardSync::DragFileIconKind kind; char const* raw; };
+        KindCase allKinds[] = {
+            { ClipboardSync::DragFileIconKind::Folder, "folder" },
+            { ClipboardSync::DragFileIconKind::Multi, "multi" },
+            { ClipboardSync::DragFileIconKind::Image, "image" },
+            { ClipboardSync::DragFileIconKind::Video, "video" },
+            { ClipboardSync::DragFileIconKind::Audio, "audio" },
+            { ClipboardSync::DragFileIconKind::Archive, "archive" },
+            { ClipboardSync::DragFileIconKind::Pdf, "pdf" },
+            { ClipboardSync::DragFileIconKind::Doc, "doc" },
+            { ClipboardSync::DragFileIconKind::Code, "code" },
+            { ClipboardSync::DragFileIconKind::Generic, "generic" },
+        };
+        for (auto const& c : allKinds)
+        {
+            EXPECT_EQ(ClipboardSync::DragFileIconKindToString(c.kind), std::string(c.raw));
+            EXPECT_EQ(ClipboardSync::ParseDragFileIconKind(c.raw), c.kind);
+        }
+        EXPECT_EQ(ClipboardSync::ParseDragFileIconKind("unknown_future_kind"), ClipboardSync::DragFileIconKind::Generic);
+
+        using Item = ClipboardSync::RemoteFileTopEntry;
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "ProjectDir", true, 0 } }), ClipboardSync::DragFileIconKind::Folder);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "a.png", false, 100 }, Item{ "ProjectDir", true, 0 } }), ClipboardSync::DragFileIconKind::Multi);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "Photo.PNG", false, 512 } }), ClipboardSync::DragFileIconKind::Image);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "clip.mp4", false, 1024 } }), ClipboardSync::DragFileIconKind::Video);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "track.FLAC", false, 2048 } }), ClipboardSync::DragFileIconKind::Audio);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "bundle.tar.gz", false, 4096 } }), ClipboardSync::DragFileIconKind::Archive);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "Manual.PDF", false, 8192 } }), ClipboardSync::DragFileIconKind::Pdf);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "Notes.docx", false, 512 } }), ClipboardSync::DragFileIconKind::Doc);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "App.swift", false, 256 } }), ClipboardSync::DragFileIconKind::Code);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "main.ts", false, 256 } }), ClipboardSync::DragFileIconKind::Code);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "firmware.bin", false, 999 } }), ClipboardSync::DragFileIconKind::Generic);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ ".gitignore", false, 12 } }), ClipboardSync::DragFileIconKind::Generic);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({ Item{ "Makefile", false, 40 } }), ClipboardSync::DragFileIconKind::Generic);
+        EXPECT_EQ(ClipboardSync::ResolveDragFileIconKind({}), ClipboardSync::DragFileIconKind::Generic);
+
+        // 0x2B DragSessionSync round-trip ("enter" & "cancel")
+        ClipboardSync::DragSessionSyncPayload enter{};
+        enter.dragId = "drag-a1b2c3d4";
+        enter.kvmSessionId = 42u;
+        enter.action = "enter";
+        enter.originHostId = "mac-1";
+        enter.token = "drag-cap-token-0123456789abcdef";
+        enter.items = { Item{ "Design.pdf", false, 20480 }, Item{ "Assets", true, 0 } };
+        enter.iconKind = ClipboardSync::ResolveDragFileIconKind(enter.items);
+        enter.itemCount = 2;
+        enter.hasDirectories = true;
+        enter.knownBytes = 20480;
+        EXPECT_EQ(enter.iconKind, ClipboardSync::DragFileIconKind::Multi);
+
+        auto enterJson = ClipboardSync::SerializeDragSessionSync(enter);
+        auto enterParsed = ClipboardSync::ParseDragSessionSync(enterJson);
+        EXPECT_TRUE(enterParsed.has_value());
+        EXPECT_TRUE(*enterParsed == enter);
+
+        ClipboardSync::DragSessionSyncPayload cancel{};
+        cancel.dragId = "drag-a1b2c3d4";
+        cancel.kvmSessionId = 42u;
+        cancel.action = "cancel";
+        cancel.originHostId = "mac-1";
+        cancel.iconKind = ClipboardSync::DragFileIconKind::Generic;
+        auto cancelParsed = ClipboardSync::ParseDragSessionSync(ClipboardSync::SerializeDragSessionSync(cancel));
+        EXPECT_TRUE(cancelParsed.has_value());
+        EXPECT_TRUE(*cancelParsed == cancel);
+
+        // 非法 action 拒绝
+        EXPECT_TRUE(!ClipboardSync::ParseDragSessionSync(R"({"dragId":"d1","kvmSessionId":1,"action":"drop"})").has_value());
+
+        // 0x2C DragDropCommit round-trip
+        ClipboardSync::DragDropCommitPayload commit{ "drag-a1b2c3d4", 42u };
+        auto commitParsed = ClipboardSync::ParseDragDropCommit(ClipboardSync::SerializeDragDropCommit(commit));
+        EXPECT_TRUE(commitParsed.has_value());
+        EXPECT_TRUE(*commitParsed == commit);
+        EXPECT_TRUE(!ClipboardSync::ParseDragDropCommit(R"({"dragId":"","kvmSessionId":42})").has_value());
+    }
 } // namespace
 
 int main()
@@ -623,6 +706,7 @@ int main()
     RunTest("Path Traversal Rejection, Windows Sanitizer & .DS_Store Filter", TestPathSanitizationAndTraversal);
     RunTest("End-to-End FS Streaming, Symlink Guard, Rollback, Space Precheck & Name(1)", TestEndToEndFilesystemStreaming);
     RunTest("EWMA Speed/ETA Smoothing & Persistent Transfer Capsule State Machine", TestEwmaAndCapsuleStateMachine);
+    RunTest("0x2B/0x2C Cross-Device Drag Payloads & 10-Category DragFileIconKind Coverage", TestDragSessionPayloadsAndIconKinds);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

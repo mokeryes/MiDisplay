@@ -600,6 +600,255 @@ func runClipboardAndFileSyncTests() {
         try cfExpect(unknownAppSummary.contains("source=other_app_default"), "should include resolution source rawValue")
     }
 
+    // 8. 0x2B / 0x2C Cross-Device Drag Payloads & 10-Category DragFileIconKind Coverage
+    test("跨设备拖拽 0x2B/0x2C JSON 往返编解码与 DragFileIconKind 10 类全覆盖") {
+        try cfExpectEqual(PeerMessageType.dragSessionSync.rawValue, 0x2B)
+        try cfExpectEqual(PeerMessageType.dragDropCommit.rawValue, 0x2C)
+
+        // 10 类统一图标全覆盖
+        try cfExpectEqual(DragFileIconKind.allCases.count, 10)
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "ProjectDir", isDir: true, sizeBytes: 0)]),
+            .folder
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [
+                RemoteFileTopEntry(name: "a.png", isDir: false, sizeBytes: 100),
+                RemoteFileTopEntry(name: "ProjectDir", isDir: true, sizeBytes: 0),
+            ]),
+            .multi
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "Photo.PNG", isDir: false, sizeBytes: 512)]),
+            .image
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "clip.mp4", isDir: false, sizeBytes: 1024)]),
+            .video
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "track.FLAC", isDir: false, sizeBytes: 2048)]),
+            .audio
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "bundle.tar.gz", isDir: false, sizeBytes: 4096)]),
+            .archive
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "Manual.PDF", isDir: false, sizeBytes: 8192)]),
+            .pdf
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "Notes.docx", isDir: false, sizeBytes: 512)]),
+            .doc
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "App.swift", isDir: false, sizeBytes: 256)]),
+            .code
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "main.ts", isDir: false, sizeBytes: 256)]),
+            .code
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "firmware.bin", isDir: false, sizeBytes: 999)]),
+            .generic
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: ".gitignore", isDir: false, sizeBytes: 12)]),
+            .generic
+        )
+        try cfExpectEqual(
+            resolveDragFileIconKind(items: [RemoteFileTopEntry(name: "Makefile", isDir: false, sizeBytes: 40)]),
+            .generic
+        )
+        try cfExpectEqual(resolveDragFileIconKind(items: []), .generic)
+
+        // 0x2B DragSessionSync round-trip ("enter" & "cancel")
+        let items = [
+            RemoteFileTopEntry(name: "Design.pdf", isDir: false, sizeBytes: 20480),
+            RemoteFileTopEntry(name: "Assets", isDir: true, sizeBytes: 0),
+        ]
+        let syncEnter = DragSessionSyncPayload(
+            dragId: "drag-a1b2c3d4",
+            kvmSessionId: 42,
+            action: "enter",
+            originHostId: "mac-1",
+            token: "drag-cap-token-0123456789abcdef",
+            iconKind: resolveDragFileIconKind(items: items),
+            itemCount: 2,
+            hasDirectories: true,
+            knownBytes: 20480,
+            items: items
+        )
+        try cfExpectEqual(syncEnter.iconKind, .multi)
+        let syncData = try JSONEncoder().encode(syncEnter)
+        let syncDecoded = try JSONDecoder().decode(DragSessionSyncPayload.self, from: syncData)
+        try cfExpectEqual(syncDecoded, syncEnter)
+
+        let syncCancel = DragSessionSyncPayload(
+            dragId: "drag-a1b2c3d4",
+            kvmSessionId: 42,
+            action: "cancel",
+            originHostId: "mac-1",
+            token: "",
+            iconKind: .generic,
+            itemCount: 0,
+            hasDirectories: false,
+            knownBytes: 0,
+            items: []
+        )
+        let cancelDecoded = try JSONDecoder().decode(DragSessionSyncPayload.self, from: try JSONEncoder().encode(syncCancel))
+        try cfExpectEqual(cancelDecoded, syncCancel)
+
+        // 0x2C DragDropCommit round-trip
+        let commit = DragDropCommitPayload(dragId: "drag-a1b2c3d4", kvmSessionId: 42)
+        let commitDecoded = try JSONDecoder().decode(DragDropCommitPayload.self, from: try JSONEncoder().encode(commit))
+        try cfExpectEqual(commitDecoded, commit)
+    }
+
+    // 9. FileStreamEngine Drag Token Slot Isolation (authorize / consume / expire / revoke without polluting clipboard)
+    test("FileStreamEngine 拖拽令牌槽与常规剪贴板令牌完全隔离（授权/单次消费/过期/吊销零污染）") {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("midisplay-drag-token-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let clipFile = tempRoot.appendingPathComponent("clip.txt")
+        let dragFile = tempRoot.appendingPathComponent("drag.txt")
+        try Data("CLIPBOARD_CONTENT".utf8).write(to: clipFile)
+        try Data("DRAG_CONTENT".utf8).write(to: dragFile)
+
+        let clipRoot = AuthorizedFileRoot(indexName: "clip.txt", localURL: clipFile, isDirectory: false, knownSizeBytes: 17)
+        let dragRoot = AuthorizedFileRoot(indexName: "drag.txt", localURL: dragFile, isDirectory: false, knownSizeBytes: 12)
+
+        final class DirectFileLoopback: SynergyTransport {
+            weak var target: FileStreamEngine?
+            var isControlConnected: Bool = true
+            var isBulkConnected: Bool = true
+            private let lock = NSLock()
+            var manifests: [FileStreamManifestPayload] = []
+
+            @discardableResult
+            func sendControl(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool {
+                target?.handleIncomingControlFrame(msgType: msgType, payload: payload)
+                return true
+            }
+
+            @discardableResult
+            func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool {
+                if msgType == .fileStreamManifest,
+                   let mf = try? JSONDecoder().decode(FileStreamManifestPayload.self, from: payload) {
+                    lock.lock()
+                    manifests.append(mf)
+                    lock.unlock()
+                }
+                target?.handleIncomingBulkFrame(msgType: msgType, streamId: streamId, payload: payload)
+                return true
+            }
+        }
+
+        let clockLock = NSLock()
+        var mockNow: TimeInterval = 100.0
+        let nowProvider: () -> TimeInterval = {
+            clockLock.lock()
+            defer { clockLock.unlock() }
+            return mockNow
+        }
+
+        let txTransport = DirectFileLoopback()
+        let rxTransport = DirectFileLoopback()
+        let sender = FileStreamEngine(transport: txTransport, clockProvider: nowProvider)
+        let receiver = FileStreamEngine(transport: rxTransport, clockProvider: nowProvider)
+        txTransport.target = receiver
+        rxTransport.target = sender
+
+        // 1. 同时授权常规剪贴板令牌与拖拽令牌
+        sender.authorizeToken("clip-token-1", roots: [clipRoot])
+        sender.authorizeDragToken("drag-token-1", roots: [dragRoot], expiresInSeconds: 30)
+
+        func runPull(token: String, itemName: String, destName: String) throws -> TransferProgressSnapshot {
+            let dest = tempRoot.appendingPathComponent(destName, isDirectory: true)
+            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let sem = DispatchSemaphore(value: 0)
+            var terminal: TransferProgressSnapshot?
+            let idx = RemoteFileIndexPayload(
+                clock: 1,
+                originHostId: "mac-1",
+                cleared: false,
+                token: token,
+                itemCount: 1,
+                hasDirectories: false,
+                knownBytes: 12,
+                items: [RemoteFileIndexItem(name: itemName, isDir: false, sizeBytes: 12)]
+            )
+            let tid = receiver.startPull(index: idx, destinationDir: dest, targetOs: "macos") { snap in
+                terminal = snap
+                sem.signal()
+            }
+            try cfExpect(tid != nil, "startPull should succeed")
+            try cfExpect(sem.wait(timeout: .now() + 5.0) == .success, "pull \(token) timed out")
+            return terminal!
+        }
+
+        // 2. 拉取拖拽令牌成功，并落地 drag.txt
+        let dragSnap = try runPull(token: "drag-token-1", itemName: "drag.txt", destName: "dest-drag-1")
+        try cfExpectEqual(dragSnap.phase, .completed)
+        let landedDrag = try String(contentsOf: tempRoot.appendingPathComponent("dest-drag-1/drag.txt"), encoding: .utf8)
+        try cfExpectEqual(landedDrag, "DRAG_CONTENT")
+
+        // 3. 已消费的拖拽令牌二次拉取必须被拒绝
+        let dragReplay = try runPull(token: "drag-token-1", itemName: "drag.txt", destName: "dest-drag-replay")
+        if case .failed = dragReplay.phase {
+            // expected
+        } else {
+            throw ClipFileTestError(description: "replayed drag token must fail, got \(dragReplay.phase)")
+        }
+
+        // 4. 常规剪贴板令牌丝毫未受影响，仍可正常拉取（且支持多次粘贴）
+        let clipSnap1 = try runPull(token: "clip-token-1", itemName: "clip.txt", destName: "dest-clip-1")
+        try cfExpectEqual(clipSnap1.phase, .completed)
+        let landedClip = try String(contentsOf: tempRoot.appendingPathComponent("dest-clip-1/clip.txt"), encoding: .utf8)
+        try cfExpectEqual(landedClip, "CLIPBOARD_CONTENT")
+
+        // 5. 吊销常规剪贴板令牌 (revokeAllTokens) 不影响活跃拖拽令牌
+        sender.authorizeDragToken("drag-token-2", roots: [dragRoot], expiresInSeconds: 30)
+        sender.revokeAllTokens()
+        let clipAfterRevoke = try runPull(token: "clip-token-1", itemName: "clip.txt", destName: "dest-clip-revoked")
+        if case .failed = clipAfterRevoke.phase {
+            // expected
+        } else {
+            throw ClipFileTestError(description: "revoked clipboard token must fail")
+        }
+        let dragAfterClipRevoke = try runPull(token: "drag-token-2", itemName: "drag.txt", destName: "dest-drag-2")
+        try cfExpectEqual(dragAfterClipRevoke.phase, .completed)
+
+        // 6. revokeDragToken 仅吊销指定拖拽令牌，不影响常规剪贴板令牌
+        sender.authorizeToken("clip-token-2", roots: [clipRoot])
+        sender.authorizeDragToken("drag-token-3", roots: [dragRoot], expiresInSeconds: 30)
+        sender.revokeDragToken("drag-token-3")
+        let dragRevoked = try runPull(token: "drag-token-3", itemName: "drag.txt", destName: "dest-drag-3")
+        if case .failed = dragRevoked.phase {
+            // expected
+        } else {
+            throw ClipFileTestError(description: "revoked drag token must fail")
+        }
+        let clipStillValid = try runPull(token: "clip-token-2", itemName: "clip.txt", destName: "dest-clip-2")
+        try cfExpectEqual(clipStillValid.phase, .completed)
+
+        // 7. 过期拖拽令牌必须被拒绝
+        sender.authorizeDragToken("drag-token-exp", roots: [dragRoot], expiresInSeconds: 10)
+        clockLock.lock()
+        mockNow += 15.0
+        clockLock.unlock()
+        let dragExpired = try runPull(token: "drag-token-exp", itemName: "drag.txt", destName: "dest-drag-exp")
+        if case .failed = dragExpired.phase {
+            // expected
+        } else {
+            throw ClipFileTestError(description: "expired drag token must fail")
+        }
+    }
+
     if failed > 0 {
         fputs("❌ Clipboard & File Sync 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
