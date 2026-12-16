@@ -6237,8 +6237,11 @@ void SettingsWindow::RebuildSynergyPane()
         bool online = m_snapshot.peerControlConnected;
 
         // 第二行（仅已连接且有介质 / IP 信息时）：介质图标 + "<介质文案> · 对端 <IP> · 本机 <IP>"
-        std::wstring const remoteIpW = Util::Utf8ToWide(m_snapshot.peerActiveIp);
-        std::wstring const localIpW = Util::Utf8ToWide(m_snapshot.peerLocalIp);
+        // 紧凑展示地址（剥离 ::ffff: / %scope，长 IPv6 缩略为 fe80::...xxxx），保证副标题单行不撑破卡片
+        std::wstring const remoteIpW = Util::Utf8ToWide(
+            LanScanner::FormatCompactDisplayAddress(m_snapshot.peerActiveIp));
+        std::wstring const localIpW = Util::Utf8ToWide(
+            LanScanner::FormatCompactDisplayAddress(m_snapshot.peerLocalIp));
         if (online && (!remoteIpW.empty() || !localIpW.empty()))
         {
             auto const label = DescribePeerTransport(
@@ -6402,7 +6405,7 @@ void SettingsWindow::RebuildSynergyPane()
                 if (host.ip[0] != '\0')
                 {
                     TextBlock ipT;
-                    ipT.Text(hstring(Util::Utf8ToWide(host.ip)));
+                    ipT.Text(hstring(Util::Utf8ToWide(LanScanner::FormatCompactDisplayAddress(host.ip))));
                     ipT.FontSize(12.0);
                     ipT.Foreground(Ui::Brush(m_palette.Titanium2));
                     ipT.VerticalAlignment(VerticalAlignment::Center);
@@ -6458,7 +6461,7 @@ void SettingsWindow::RebuildSynergyPane()
             manualRow.ColumnDefinitions().Append(mc1);
 
             m_peerManualIpField = TextBox();
-            m_peerManualIpField.PlaceholderText(L"输入对端 IP 地址");
+            m_peerManualIpField.PlaceholderText(L"输入对端 IPv4 / IPv6 地址");
             StyleAirTextBox(m_peerManualIpField, m_palette, true);
             Grid::SetColumn(m_peerManualIpField, 0);
             manualRow.Children().Append(m_peerManualIpField);
@@ -6469,11 +6472,24 @@ void SettingsWindow::RebuildSynergyPane()
                 [this] {
                     if (!m_peerManualIpField) return;
                     std::wstring trimmed = Util::Trim(std::wstring(m_peerManualIpField.Text()));
-                    std::string ipUtf8 = Util::WideToUtf8(trimmed);
-                    if (!ipUtf8.empty() && OnConnectPeerIp)
+                    // 兼容粘贴 "[fe80::1%12]" 形式的 IPv6 字面量
+                    if (trimmed.size() >= 2 && trimmed.front() == L'[' && trimmed.back() == L']')
                     {
-                        OnConnectPeerIp(ipUtf8);
+                        trimmed = trimmed.substr(1, trimmed.size() - 2);
                     }
+                    std::string ipUtf8 = Util::WideToUtf8(trimmed);
+                    if (ipUtf8.empty() || !OnConnectPeerIp)
+                    {
+                        return;
+                    }
+                    // 校验放宽为合法 IPv4 或 IPv6（可带 %scope，如有线直连 fe80::...%12）
+                    if (!LanScanner::IsValidHostAddress(ipUtf8))
+                    {
+                        m_peerManualIpField.Text(L"");
+                        m_peerManualIpField.PlaceholderText(L"地址无效：请输入 IPv4 或 IPv6 地址");
+                        return;
+                    }
+                    OnConnectPeerIp(ipUtf8);
                 },
                 /*prominent=*/true,
                 32.0);

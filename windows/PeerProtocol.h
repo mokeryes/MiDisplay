@@ -1672,6 +1672,19 @@ namespace PeerProtocol
         bool operator==(PeerDisplayDescriptor const&) const = default;
     };
 
+    // 带内交换的物理网卡端点（跨平台共享线协议契约，与 macOS 端字节一致）
+    struct PeerAdvertisedEndpoint
+    {
+        std::string ip;          // 裸 IP，不含 "%scope"
+        std::string family;      // "ipv4" | "ipv6"
+        std::string transport;   // "wired" | "wifi" | "unknown"
+        bool isLinkLocal{ false }; // fe80::/10 或 169.254.0.0/16
+        uint16_t ctrlPort{ kTcpControlPort };
+        uint16_t bulkPort{ kTcpBulkPort };
+
+        bool operator==(PeerAdvertisedEndpoint const&) const = default;
+    };
+
     struct PeerHostTopology
     {
         std::string hostId;
@@ -1683,6 +1696,8 @@ namespace PeerProtocol
         std::string localTransport;
         // 当前控制 socket 是否为 169.254.0.0/16 Link-Local 直连（缺失=false）
         bool localLinkLocal{ false };
+        // 向后兼容扩展：本机活跃物理网卡端点列表（有线优先、IPv6 fe80:: 在前；缺失=旧版未上报）
+        std::vector<PeerAdvertisedEndpoint> advertisedEndpoints;
 
         bool operator==(PeerHostTopology const&) const = default;
     };
@@ -1754,6 +1769,45 @@ namespace PeerProtocol
         return d;
     }
 
+    inline Json::Value ToJson(PeerAdvertisedEndpoint const& e)
+    {
+        Json::Object obj;
+        obj["ip"] = e.ip;
+        obj["family"] = e.family;
+        obj["transport"] = NormalizeTransportTag(e.transport);
+        obj["isLinkLocal"] = e.isLinkLocal;
+        obj["ctrlPort"] = static_cast<int64_t>(e.ctrlPort);
+        obj["bulkPort"] = static_cast<int64_t>(e.bulkPort);
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PeerAdvertisedEndpoint> ParsePeerAdvertisedEndpoint(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        PeerAdvertisedEndpoint e{};
+        if (auto const* p = v.Get("ip")) e.ip = p->AsString();
+        if (auto const* p = v.Get("family")) e.family = p->AsString();
+        if (auto const* p = v.Get("transport")) e.transport = NormalizeTransportTag(p->AsString());
+        else e.transport = "unknown";
+        if (auto const* p = v.Get("isLinkLocal")) e.isLinkLocal = p->AsBool(false);
+        if (auto const* p = v.Get("ctrlPort"))
+        {
+            int64_t port = p->AsInt64(kTcpControlPort);
+            if (port > 0 && port <= 65535) e.ctrlPort = static_cast<uint16_t>(port);
+        }
+        if (auto const* p = v.Get("bulkPort"))
+        {
+            int64_t port = p->AsInt64(kTcpBulkPort);
+            if (port > 0 && port <= 65535) e.bulkPort = static_cast<uint16_t>(port);
+        }
+        if (e.ip.empty()) return std::nullopt;
+        if (e.family != "ipv4" && e.family != "ipv6")
+        {
+            e.family = (e.ip.find(':') != std::string::npos) ? "ipv6" : "ipv4";
+        }
+        return e;
+    }
+
     inline std::string SerializePeerHostTopology(PeerHostTopology const& topo)
     {
         Json::Object obj;
@@ -1773,6 +1827,16 @@ namespace PeerProtocol
             obj["localTransport"] = NormalizeTransportTag(topo.localTransport);
         }
         obj["localLinkLocal"] = topo.localLinkLocal;
+        if (!topo.advertisedEndpoints.empty())
+        {
+            Json::Array eps;
+            eps.reserve(topo.advertisedEndpoints.size());
+            for (auto const& e : topo.advertisedEndpoints)
+            {
+                eps.push_back(ToJson(e));
+            }
+            obj["advertisedEndpoints"] = std::move(eps);
+        }
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -1794,6 +1858,16 @@ namespace PeerProtocol
                 if (auto parsed = ParsePeerDisplayDescriptor(item))
                 {
                     topo.displays.push_back(std::move(*parsed));
+                }
+            }
+        }
+        if (auto const* p = root->Get("advertisedEndpoints"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (auto parsed = ParsePeerAdvertisedEndpoint(item))
+                {
+                    topo.advertisedEndpoints.push_back(std::move(*parsed));
                 }
             }
         }

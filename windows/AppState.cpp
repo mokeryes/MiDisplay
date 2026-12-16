@@ -8,9 +8,11 @@
 #include "Util.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 
 namespace
 {
@@ -80,6 +82,46 @@ namespace
         case PeerLink::TransportKind::Wifi: return "wifi";
         default: return "unknown";
         }
+    }
+
+    // 本机活跃物理网卡端点（TopologyHello.advertisedEndpoints）：GetAdaptersAddresses 有一定开销，
+    // 而 BuildLocalPeerTopology 在布局计算中被频繁调用，故带 1s TTL 缓存；网卡变化回调会主动失效。
+    std::mutex g_advertisedEndpointsMutex;
+    std::vector<PeerProtocol::PeerAdvertisedEndpoint> g_advertisedEndpointsCache;
+    std::chrono::steady_clock::time_point g_advertisedEndpointsStamp{};
+
+    void InvalidateAdvertisedEndpointsCache()
+    {
+        std::lock_guard<std::mutex> lock(g_advertisedEndpointsMutex);
+        g_advertisedEndpointsStamp = std::chrono::steady_clock::time_point{};
+    }
+
+    // 有线优先、IPv6 fe80:: 在前（LanScanner::ActivePeerEndpoints 已排序）；ip 为裸地址（无 %scope）
+    std::vector<PeerProtocol::PeerAdvertisedEndpoint> LocalAdvertisedEndpoints()
+    {
+        auto const now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(g_advertisedEndpointsMutex);
+            if (g_advertisedEndpointsStamp.time_since_epoch().count() != 0
+                && (now - g_advertisedEndpointsStamp) < std::chrono::seconds(1))
+            {
+                return g_advertisedEndpointsCache;
+            }
+        }
+        std::vector<PeerProtocol::PeerAdvertisedEndpoint> out;
+        for (auto const& ep : LanScanner::ActivePeerEndpoints())
+        {
+            PeerProtocol::PeerAdvertisedEndpoint adv{};
+            adv.ip = ep.ip;
+            adv.family = ep.family;
+            adv.transport = ep.isWired ? "wired" : "wifi";
+            adv.isLinkLocal = ep.isLinkLocal;
+            out.push_back(std::move(adv));
+        }
+        std::lock_guard<std::mutex> lock(g_advertisedEndpointsMutex);
+        g_advertisedEndpointsCache = out;
+        g_advertisedEndpointsStamp = now;
+        return out;
     }
 
     constexpr auto kBacklightWriteDebounce = std::chrono::milliseconds(250);
@@ -695,8 +737,13 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     CopyWideTruncated(snap.peerHostName, std::size(snap.peerHostName), Util::Utf8ToWide(m_peerState.peerHostName));
     CopyAsciiTruncated(snap.peerHostId, std::size(snap.peerHostId), m_peerState.peerHostId);
     CopyAsciiTruncated(snap.peerOs, std::size(snap.peerOs), m_peerState.peerOs);
-    CopyAsciiTruncated(snap.peerActiveIp, std::size(snap.peerActiveIp), m_peerState.activePeerIp);
-    CopyAsciiTruncated(snap.peerLocalIp, std::size(snap.peerLocalIp), m_peerState.activeLocalIp);
+    // 展示地址：剥离 ::ffff: 与 %scope，长 IPv6 缩略为 fe80::...xxxx，避免 char[24] 截断与撑破 UI 单行
+    CopyAsciiTruncated(
+        snap.peerActiveIp, std::size(snap.peerActiveIp),
+        LanScanner::FormatCompactDisplayAddress(m_peerState.activePeerIp));
+    CopyAsciiTruncated(
+        snap.peerLocalIp, std::size(snap.peerLocalIp),
+        LanScanner::FormatCompactDisplayAddress(m_peerState.activeLocalIp));
     snap.peerLocalTransport = ToTrayTransport(m_peerState.activeLocalTransport);
     if (m_peerState.controlConnected && m_peerTopology.has_value())
     {
@@ -724,7 +771,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         CopyAsciiTruncated(dst.hostId, std::size(dst.hostId), src.hostId);
         CopyWideTruncated(dst.hostName, std::size(dst.hostName), Util::Utf8ToWide(src.hostName));
         CopyAsciiTruncated(dst.os, std::size(dst.os), src.os);
-        CopyAsciiTruncated(dst.ip, std::size(dst.ip), src.bestIp);
+        CopyAsciiTruncated(dst.ip, std::size(dst.ip), LanScanner::FormatCompactDisplayAddress(src.bestIp));
         dst.ctrlPort = src.ctrlPort;
         dst.isLinkLocal = src.isLinkLocal;
         dst.isWiredHint = src.isWiredHint;
@@ -5303,6 +5350,20 @@ void AppState::StartPeerLink()
             }
         });
     };
+    // 网卡插拔 / DHCP / APIPA / fe80:: 就绪（PeerLink 已做 ~500ms 防抖）：失效缓存并向对端补发最新 TopologyHello
+    cbs.onLocalNetworkChanged = [weakSelf, dispatch]() {
+        InvalidateAdvertisedEndpointsCache();
+        dispatch([weakSelf]() {
+            if (auto self = weakSelf.lock())
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "Local network change: refreshing advertised endpoints",
+                    MiDisplay::LogCategory::Topology);
+                self->SendPeerTopologyIfConnected();
+                self->Notify();
+            }
+        });
+    };
 
     std::string hostName = Config::LocalComputerNameUtf8();
     m_peerLink->Start(m_peerConfig, hostName, std::move(cbs));
@@ -5333,7 +5394,10 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
     topo.localTransport = TransportTag(m_peerState.controlConnected
         ? m_peerState.activeLocalTransport
         : PeerLink::TransportKind::Unknown);
+    // activeIsLinkLocal 由 PeerLink 同时覆盖 IPv4 169.254/16 与 IPv6 fe80::/10
     topo.localLinkLocal = m_peerState.controlConnected && m_peerState.activeIsLinkLocal;
+    // 带内交换本机活跃物理网卡地址（有线优先、IPv6 fe80:: 在前），供对端发起有线主动升轨
+    topo.advertisedEndpoints = LocalAdvertisedEndpoints();
 
     std::unordered_set<std::string> emittedKeys;
     for (auto const& disp : m_displays)
@@ -5615,6 +5679,11 @@ void AppState::HandlePeerControlMessage(
     {
         if (auto topo = PeerProtocol::ParsePeerHostTopology(json))
         {
+            // 对端带内通告的物理网卡端点：交给 PeerLink 做 Windows -> 对端 有线主动出站升轨（空列表也需同步以清除陈旧端点）
+            if (m_peerLink)
+            {
+                m_peerLink->SetPeerAdvertisedEndpoints(topo->hostId, topo->advertisedEndpoints);
+            }
             m_peerTopology = std::move(*topo);
             ReconcilePeerDdcMatches();
 

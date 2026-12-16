@@ -24,7 +24,36 @@ namespace PeerLayout
     inline constexpr double kWiredLanBonusUs = 200.0;
     inline constexpr double kHysteresisMarginUs = 300.0;
     inline constexpr int kMinHealthyProbesForUpgrade = 2;
-    inline constexpr uint64_t kEndpointStaleTimeoutMs = 2500;
+    inline constexpr uint64_t kEndpointStaleTimeoutMs = 6500;
+
+    // 严格介质分级：wired + link-local (Tier 0) > wired LAN (Tier 1) > wifi / unknown (Tier 2)。
+    // 高一级的健康端点绝对优于低一级，RTT 仅在同级内部比较。
+    inline int EndpointMediumTier(bool isWired, bool isLinkLocal) noexcept
+    {
+        if (isWired) return isLinkLocal ? 0 : 1;
+        return 2;
+    }
+
+    // 纯函数：是否允许把“当前活跃连接”切换为“候选连接”。
+    // 铁律：活跃连接健康时绝不降级（有线 -> Wi-Fi、有线直连 -> 有线局域网均禁止），
+    // 仅允许 Wi-Fi -> 有线、有线局域网 -> 有线直连升轨，或同级内候选明显更优（滞回 kHysteresisMarginUs）。
+    // 活跃连接已不健康（断开 / 心跳超时）时允许任何候选接管（拔线后快速回退无线）。
+    inline bool ShouldSwitchActiveConnection(
+        bool activeIsWired,
+        bool activeIsLinkLocal,
+        bool candidateIsWired,
+        bool candidateIsLinkLocal,
+        bool activeHealthy = true,
+        double activeCostUs = 0.0,
+        double candidateCostUs = 0.0) noexcept
+    {
+        if (!activeHealthy) return true;
+        int const activeTier = EndpointMediumTier(activeIsWired, activeIsLinkLocal);
+        int const candidateTier = EndpointMediumTier(candidateIsWired, candidateIsLinkLocal);
+        if (candidateTier < activeTier) return true;
+        if (candidateTier > activeTier) return false;
+        return candidateCostUs + kHysteresisMarginUs < activeCostUs;
+    }
 
     inline double ComputeEndpointCostUs(double ewmaRttUs, bool isLinkLocal, bool isWiredHint) noexcept
     {
@@ -57,6 +86,11 @@ namespace PeerLayout
         double EffectiveCostUs() const noexcept
         {
             return ComputeEndpointCostUs(ewmaRttUs, isLinkLocal, isWiredHint);
+        }
+
+        int MediumTier() const noexcept
+        {
+            return EndpointMediumTier(isWiredHint, isLinkLocal);
         }
     };
 
@@ -192,8 +226,9 @@ namespace PeerLayout
                 for (auto const& [_, ep] : m_endpoints)
                 {
                     if (!isAlive(ep)) continue;
-                    if (!best || ep.EffectiveCostUs() < best->EffectiveCostUs()
-                        || (ep.EffectiveCostUs() == best->EffectiveCostUs() && ep.ip < best->ip))
+                    if (!best || ep.MediumTier() < best->MediumTier()
+                        || (ep.MediumTier() == best->MediumTier() && ep.EffectiveCostUs() < best->EffectiveCostUs())
+                        || (ep.MediumTier() == best->MediumTier() && ep.EffectiveCostUs() == best->EffectiveCostUs() && ep.ip < best->ip))
                     {
                         best = &ep;
                     }
@@ -207,7 +242,7 @@ namespace PeerLayout
                 return std::nullopt;
             }
 
-            // 已有健康活跃端点：仅当候选连续健康 >= 2 次且 candidateCost + 300 < activeCost 时升级切换
+            // 已有健康活跃端点：仅当候选连续健康 >= 2 次且（介质层级更高 或 同级内 candidateCost + 300 < activeCost）时升级切换
             double activeCost = current->EffectiveCostUs();
             CandidateEndpoint const* bestUpgrade = nullptr;
             for (auto const& [_, ep] : m_endpoints)
@@ -215,9 +250,15 @@ namespace PeerLayout
                 if (ep.ip == current->ip || !isAlive(ep)) continue;
                 if (ep.consecutiveHealthyProbes < kMinHealthyProbesForUpgrade) continue;
                 double candCost = ep.EffectiveCostUs();
-                if (candCost + kHysteresisMarginUs < activeCost)
+                // 严格介质分级：健康活跃端点绝不降级到更低介质层级
+                if (ShouldSwitchActiveConnection(
+                        current->isWiredHint, current->isLinkLocal,
+                        ep.isWiredHint, ep.isLinkLocal,
+                        true, activeCost, candCost))
                 {
-                    if (!bestUpgrade || candCost < bestUpgrade->EffectiveCostUs())
+                    if (!bestUpgrade
+                        || ep.MediumTier() < bestUpgrade->MediumTier()
+                        || (ep.MediumTier() == bestUpgrade->MediumTier() && candCost < bestUpgrade->EffectiveCostUs()))
                     {
                         bestUpgrade = &ep;
                     }

@@ -933,6 +933,120 @@ namespace
         EXPECT_NEAR(macBuiltinLeft->xMm, 598.0, 0.1);
         EXPECT_NEAR(macBuiltinLeft->yMm, 139.9, 0.1);
     }
+
+    // 12. advertisedEndpoints 往返、旧版 JSON 兼容与线协议字段名
+    void TestAdvertisedEndpointsRoundTripAndCompat()
+    {
+        PeerProtocol::PeerHostTopology topo{};
+        topo.hostId = "win-host-01";
+        topo.hostName = "Moker-PC";
+        topo.localTransport = "wired";
+        topo.localLinkLocal = true;
+
+        // 空列表：序列化不得出现 advertisedEndpoints 键（与旧版逐字节一致）
+        std::string legacyJson = PeerProtocol::SerializePeerHostTopology(topo);
+        EXPECT_TRUE(legacyJson.find("advertisedEndpoints") == std::string::npos);
+        auto legacyParsed = PeerProtocol::ParsePeerHostTopology(legacyJson);
+        EXPECT_TRUE(legacyParsed.has_value());
+        EXPECT_TRUE(legacyParsed->advertisedEndpoints.empty());
+
+        PeerProtocol::PeerAdvertisedEndpoint ll{};
+        ll.ip = "fe80::cd7:3884:9aec:e673";
+        ll.family = "ipv6";
+        ll.transport = "wired";
+        ll.isLinkLocal = true;
+        PeerProtocol::PeerAdvertisedEndpoint wifi{};
+        wifi.ip = "192.168.3.53";
+        wifi.family = "ipv4";
+        wifi.transport = "wifi";
+        wifi.ctrlPort = 50000;
+        wifi.bulkPort = 50001;
+        topo.advertisedEndpoints = { ll, wifi };
+
+        std::string json = PeerProtocol::SerializePeerHostTopology(topo);
+        EXPECT_TRUE(json.find("\"advertisedEndpoints\"") != std::string::npos);
+        EXPECT_TRUE(json.find("\"isLinkLocal\":true") != std::string::npos);
+        EXPECT_TRUE(json.find("\"ctrlPort\":49528") != std::string::npos);
+        EXPECT_TRUE(json.find("\"bulkPort\":49529") != std::string::npos);
+        EXPECT_TRUE(json.find("\"transport\":\"wired\"") != std::string::npos);
+        auto parsed = PeerProtocol::ParsePeerHostTopology(json);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_TRUE(parsed->advertisedEndpoints.size() == 2);
+        EXPECT_TRUE(parsed->advertisedEndpoints[0] == ll);
+        EXPECT_TRUE(parsed->advertisedEndpoints[1] == wifi);
+        EXPECT_TRUE(*parsed == topo);
+
+        // 缺省 ports / 非法 family 容错；缺少 ip 的条目被丢弃
+        std::string sparse =
+            R"({"hostId":"mac-1","advertisedEndpoints":[{"ip":"169.254.9.9","isLinkLocal":true,"transport":"Ethernet"},{"family":"ipv4"},{"ip":"fe80::1","family":"bogus"}]})";
+        auto sp = PeerProtocol::ParsePeerHostTopology(sparse);
+        EXPECT_TRUE(sp.has_value());
+        EXPECT_TRUE(sp->advertisedEndpoints.size() == 2);
+        EXPECT_EQ(sp->advertisedEndpoints[0].family, "ipv4");
+        EXPECT_EQ(sp->advertisedEndpoints[0].transport, "wired");
+        EXPECT_EQ(sp->advertisedEndpoints[0].ctrlPort, PeerProtocol::kTcpControlPort);
+        EXPECT_EQ(sp->advertisedEndpoints[0].bulkPort, PeerProtocol::kTcpBulkPort);
+        EXPECT_EQ(sp->advertisedEndpoints[1].family, "ipv6");
+    }
+
+    // 13. 严格介质分级：健康有线绝不降级到 Wi-Fi；Wi-Fi -> 有线、有线 LAN -> 有线直连升轨
+    void TestStrictMediumTierNoDowngrade()
+    {
+        EXPECT_EQ(PeerLayout::kEndpointStaleTimeoutMs, static_cast<uint64_t>(6500));
+        // 纯函数
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, false, false, false));
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, true, true, false));
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, true, false, false, true, 5000.0, 100.0));
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(false, false, true, false));
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(true, false, true, true));
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, false, true, false, true, 1000.0, 900.0));
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(true, false, true, false, true, 2000.0, 1000.0));
+        // 活跃连接已不健康：允许回退无线
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(true, true, false, false, false));
+
+        // 选择器：有线 RTT 劣于 Wi-Fi 也不得被 Wi-Fi 替换
+        PeerLayout::EndpointSelector sel;
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 1000);
+        sel.RecordRttSample("10.10.10.1", 9000.0, 1010);
+        bool switched = false;
+        auto best = sel.SelectBest(1020, &switched);
+        EXPECT_TRUE(best.has_value() && best->ip == "10.10.10.1");
+
+        sel.UpsertBeacon("192.168.3.64", 49528, 49529, false, false, 1030);
+        for (int i = 0; i < 4; ++i) sel.RecordRttSample("192.168.3.64", 300.0, 1040 + i * 10);
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 1100);
+        best = sel.SelectBest(1110, &switched);
+        EXPECT_TRUE(best.has_value() && !switched);
+        EXPECT_EQ(best->ip, "10.10.10.1");
+
+        // 有线 LAN -> 有线直连升轨（连续 2 次健康探测后）
+        sel.UpsertBeacon("169.254.7.7", 49528, 49529, true, true, 1200);
+        sel.RecordRttSample("169.254.7.7", 8000.0, 1210);
+        best = sel.SelectBest(1220, &switched);
+        EXPECT_TRUE(!switched);
+        sel.RecordRttSample("169.254.7.7", 8000.0, 1230);
+        best = sel.SelectBest(1240, &switched);
+        EXPECT_TRUE(switched && best->ip == "169.254.7.7");
+
+        // 放宽后的 stale 阈值：有线 beacon 静默 5s（< 6.5s）仍存活，不会被 Wi-Fi 取代
+        sel.UpsertBeacon("192.168.3.64", 49528, 49529, false, false, 6000);
+        best = sel.SelectBest(6200, &switched);
+        EXPECT_TRUE(best.has_value() && !switched && best->ip == "169.254.7.7");
+        // 有线端点失效（拔线）后立即回退无线
+        sel.MarkEndpointFailed("169.254.7.7");
+        sel.MarkEndpointFailed("10.10.10.1");
+        best = sel.SelectBest(6300, &switched);
+        EXPECT_TRUE(best.has_value() && switched && best->ip == "192.168.3.64");
+
+        // 全新选择：Wi-Fi 低延迟不得压过有线（介质层级优先）
+        PeerLayout::EndpointSelector cold;
+        cold.UpsertBeacon("192.168.3.64", 49528, 49529, false, false, 100);
+        cold.RecordRttSample("192.168.3.64", 100.0, 110);
+        cold.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 100);
+        cold.RecordRttSample("10.10.10.1", 5000.0, 110);
+        best = cold.SelectBest(120, &switched);
+        EXPECT_TRUE(best.has_value() && best->ip == "10.10.10.1");
+    }
 } // namespace
 
 int main()
@@ -949,6 +1063,8 @@ int main()
     RunTest("EndpointSelector Keeps Beacon-Confirmed isWiredHint Against TCP Upserts", TestEndpointSelectorKeepsWiredHint);
     RunTest("Local Primary Disconnect/Reconnect Preserves 3-Screen Layout (refresh true/false)", TestLocalPrimaryDisconnectReconnectPreservesLayout);
     RunTest("Peer Clamshell Reopen Preserves Exact Relative Offset (Right & Left)", TestPeerClamshellReopenPreservesRelativeOffset);
+    RunTest("PeerHostTopology advertisedEndpoints Round-Trip & Legacy JSON Compat", TestAdvertisedEndpointsRoundTripAndCompat);
+    RunTest("Strict Medium Tiering: Healthy Wired Never Downgrades To Wi-Fi", TestStrictMediumTierNoDowngrade);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
