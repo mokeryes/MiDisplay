@@ -1424,29 +1424,59 @@ enum PeerLayoutEngine {
         let gapTol = 8.0
         let vOverlap = min(a.boundsY + a.boundsH, d.boundsY + d.boundsH) - max(a.boundsY, d.boundsY)
         let hOverlap = min(a.boundsX + a.boundsW, d.boundsX + d.boundsW) - max(a.boundsX, d.boundsX)
+        let dWidthMm = max(d.orientedWidthMm, 10.0)
+        let dHeightMm = max(d.orientedHeightMm, 10.0)
 
         // Right of A
         if abs(d.boundsX - (a.boundsX + a.boundsW)) <= gapTol && vOverlap >= -gapTol {
             let xMm = aPl.xMm + aPl.widthMm
-            let yMm = aPl.yMm + ((d.boundsY - a.boundsY) / max(a.boundsH, 1.0)) * aPl.heightMm
+            let ovStartOs = max(a.boundsY, d.boundsY)
+            let ovEndOs = min(a.boundsY + a.boundsH, d.boundsY + d.boundsH)
+            let dMidY = d.boundsY + d.boundsH * 0.5
+            let yRefOs = (ovEndOs >= ovStartOs)
+                ? 0.5 * (ovStartOs + ovEndOs)
+                : clamp(dMidY, min: a.boundsY, max: a.boundsY + a.boundsH)
+            let yRefMm = aPl.yMm + ((yRefOs - a.boundsY) / max(a.boundsH, 1.0)) * aPl.heightMm
+            let yMm = yRefMm - ((yRefOs - d.boundsY) / max(d.boundsH, 1.0)) * dHeightMm
             return (xMm, yMm)
         }
         // Left of A
         if abs((d.boundsX + d.boundsW) - a.boundsX) <= gapTol && vOverlap >= -gapTol {
-            let xMm = aPl.xMm - d.orientedWidthMm
-            let yMm = aPl.yMm + ((d.boundsY - a.boundsY) / max(a.boundsH, 1.0)) * aPl.heightMm
+            let xMm = aPl.xMm - dWidthMm
+            let ovStartOs = max(a.boundsY, d.boundsY)
+            let ovEndOs = min(a.boundsY + a.boundsH, d.boundsY + d.boundsH)
+            let dMidY = d.boundsY + d.boundsH * 0.5
+            let yRefOs = (ovEndOs >= ovStartOs)
+                ? 0.5 * (ovStartOs + ovEndOs)
+                : clamp(dMidY, min: a.boundsY, max: a.boundsY + a.boundsH)
+            let yRefMm = aPl.yMm + ((yRefOs - a.boundsY) / max(a.boundsH, 1.0)) * aPl.heightMm
+            let yMm = yRefMm - ((yRefOs - d.boundsY) / max(d.boundsH, 1.0)) * dHeightMm
             return (xMm, yMm)
         }
         // Bottom of A
         if abs(d.boundsY - (a.boundsY + a.boundsH)) <= gapTol && hOverlap >= -gapTol {
             let yMm = aPl.yMm + aPl.heightMm
-            let xMm = aPl.xMm + ((d.boundsX - a.boundsX) / max(a.boundsW, 1.0)) * aPl.widthMm
+            let ovStartOs = max(a.boundsX, d.boundsX)
+            let ovEndOs = min(a.boundsX + a.boundsW, d.boundsX + d.boundsW)
+            let dMidX = d.boundsX + d.boundsW * 0.5
+            let xRefOs = (ovEndOs >= ovStartOs)
+                ? 0.5 * (ovStartOs + ovEndOs)
+                : clamp(dMidX, min: a.boundsX, max: a.boundsX + a.boundsW)
+            let xRefMm = aPl.xMm + ((xRefOs - a.boundsX) / max(a.boundsW, 1.0)) * aPl.widthMm
+            let xMm = xRefMm - ((xRefOs - d.boundsX) / max(d.boundsW, 1.0)) * dWidthMm
             return (xMm, yMm)
         }
         // Top of A
         if abs((d.boundsY + d.boundsH) - a.boundsY) <= gapTol && hOverlap >= -gapTol {
-            let yMm = aPl.yMm - d.orientedHeightMm
-            let xMm = aPl.xMm + ((d.boundsX - a.boundsX) / max(a.boundsW, 1.0)) * aPl.widthMm
+            let yMm = aPl.yMm - dHeightMm
+            let ovStartOs = max(a.boundsX, d.boundsX)
+            let ovEndOs = min(a.boundsX + a.boundsW, d.boundsX + d.boundsW)
+            let dMidX = d.boundsX + d.boundsW * 0.5
+            let xRefOs = (ovEndOs >= ovStartOs)
+                ? 0.5 * (ovStartOs + ovEndOs)
+                : clamp(dMidX, min: a.boundsX, max: a.boundsX + a.boundsW)
+            let xRefMm = aPl.xMm + ((xRefOs - a.boundsX) / max(a.boundsW, 1.0)) * aPl.widthMm
+            let xMm = xRefMm - ((xRefOs - d.boundsX) / max(d.boundsW, 1.0)) * dWidthMm
             return (xMm, yMm)
         }
         return nil
@@ -1915,7 +1945,13 @@ enum PeerLayoutEngine {
                     dir = .left
                     osX = aOrg.osX - dW
                 }
-                let rawY = Int((Double(aOrg.osY) + ((d.yMm - a.yMm) / max(a.heightMm, 1.0)) * Double(aOrg.osH)).rounded())
+                let ovStartMm = max(a.yMm, d.yMm)
+                let ovEndMm = min(a.maxYMm, d.maxYMm)
+                let yRefMm = (ovEndMm >= ovStartMm)
+                    ? 0.5 * (ovStartMm + ovEndMm)
+                    : min(max(d.midYMm, a.yMm), a.maxYMm)
+                let yRefOs = Double(aOrg.osY) + ((yRefMm - a.yMm) / max(a.heightMm, 1.0)) * Double(aOrg.osH)
+                let rawY = Int((yRefOs - ((yRefMm - d.yMm) / max(d.heightMm, 1.0)) * Double(dH)).rounded())
                 let minOverlapY = min(64, min(aOrg.osH, dH) / 2)
                 let minY = aOrg.osY - dH + minOverlapY
                 let maxY = aOrg.osY + aOrg.osH - minOverlapY
@@ -1928,7 +1964,13 @@ enum PeerLayoutEngine {
                     dir = .top
                     osY = aOrg.osY - dH
                 }
-                let rawX = Int((Double(aOrg.osX) + ((d.xMm - a.xMm) / max(a.widthMm, 1.0)) * Double(aOrg.osW)).rounded())
+                let ovStartMm = max(a.xMm, d.xMm)
+                let ovEndMm = min(a.maxXMm, d.maxXMm)
+                let xRefMm = (ovEndMm >= ovStartMm)
+                    ? 0.5 * (ovStartMm + ovEndMm)
+                    : min(max(d.midXMm, a.xMm), a.maxXMm)
+                let xRefOs = Double(aOrg.osX) + ((xRefMm - a.xMm) / max(a.widthMm, 1.0)) * Double(aOrg.osW)
+                let rawX = Int((xRefOs - ((xRefMm - d.xMm) / max(d.widthMm, 1.0)) * Double(dW)).rounded())
                 let minOverlapX = min(64, min(aOrg.osW, dW) / 2)
                 let minX = aOrg.osX - dW + minOverlapX
                 let maxX = aOrg.osX + aOrg.osW - minOverlapX
@@ -2446,7 +2488,8 @@ enum PeerLayoutEngine {
         let movingIdx = fixedIsA ? targetIdx : anchorIdx
 
         let fixedDisp = layout.displays[fixedIdx]
-        var movedDisp = layout.displays[movingIdx]
+        let oldMovingDisp = layout.displays[movingIdx]
+        var movedDisp = oldMovingDisp
 
         switch seam.axis {
         case .vertical:
@@ -2467,22 +2510,45 @@ enum PeerLayoutEngine {
             movedDisp.xMm = round1(nextX)
         }
 
-        var others: [(index: Int, display: UnifiedDisplayPlacement)] = []
-        others.reserveCapacity(max(0, layout.displays.count - 2))
-        for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
-            others.append((idx, disp))
-        }
-
-        let pushedOthers = pushOverlappingDisplaysOutward(
-            moving: others.map(\.display),
-            fixed: [fixedDisp, movedDisp]
-        )
+        let appliedDxMm = movedDisp.xMm - oldMovingDisp.xMm
+        let appliedDyMm = movedDisp.yMm - oldMovingDisp.yMm
 
         var updatedDisplays = layout.displays
         updatedDisplays[fixedIdx] = fixedDisp
         updatedDisplays[movingIdx] = movedDisp
-        for (item, pushed) in zip(others, pushedOthers) {
-            updatedDisplays[item.index] = pushed
+
+        var fixedGroup: [UnifiedDisplayPlacement] = [fixedDisp, movedDisp]
+        var others: [(index: Int, display: UnifiedDisplayPlacement)] = []
+        others.reserveCapacity(max(0, layout.displays.count - 2))
+
+        if seam.kind == .crossHost {
+            // 跨机蓝缝拖动：对 movingHostId 名下全部屏幕同步施加刚体平移，绝不撕裂同机多屏相对间距
+            let movingHostId = movedDisp.hostId
+            for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
+                if disp.hostId == movingHostId {
+                    var rigidSibling = disp
+                    rigidSibling.xMm = round1(disp.xMm + appliedDxMm)
+                    rigidSibling.yMm = round1(disp.yMm + appliedDyMm)
+                    updatedDisplays[idx] = rigidSibling
+                    fixedGroup.append(rigidSibling)
+                } else {
+                    others.append((idx, disp))
+                }
+            }
+        } else {
+            for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
+                others.append((idx, disp))
+            }
+        }
+
+        if !others.isEmpty {
+            let pushedOthers = pushOverlappingDisplaysOutward(
+                moving: others.map(\.display),
+                fixed: fixedGroup
+            )
+            for (item, pushed) in zip(others, pushedOthers) {
+                updatedDisplays[item.index] = pushed
+            }
         }
 
         var nextLayout = layout

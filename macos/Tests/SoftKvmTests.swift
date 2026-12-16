@@ -1098,45 +1098,89 @@ func runSoftKvmTests() {
         ))))
     }
 
-    // 16. Real user 3-screen sandwich overhang test: Mac Vertical 27" lower zone (Y=850 & Y=1300) -> Windows Horizontal 27"
-    test("Fix 7: 实机三屏夹心高矮差布局（Mac 27\" 竖屏下半区 Y=850/1300 -> Windows 27\" 横屏）无死区穿越不跳内置屏") {
+    // 16. Real 3-screen physical overlap seam strictness (no blind full-edge expansion, Bug 1B Core Fix)
+    test("真实三屏物理重叠非盲扩测试：Win 27\" 竖屏 + Mac 27\" 横屏有效边缝严格 [394.3, 2582.5]、非重叠死区不误跨、往返物理高度差 < 0.5mm") {
         let macBuiltin = makeDisplay(
-            key: "37D8832A-2D66-02CA-B9F7-8F30A301B230", name: "内置显示器", pnpId: "APPA04E", serialNumber: 4251086178,
+            key: "MAC-BUILTIN", name: "内置显示器", pnpId: "APPA04E", serialNumber: 1,
             boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, widthMm: 301.2, heightMm: 195.6
         )
-        let macVert = makeDisplay(
-            key: "060B4AFF-EA60-4873-B495-971A88301CEA", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 0,
-            boundsX: -1440, boundsY: -1013, boundsW: 1440, boundsH: 2560, widthMm: 340.2, heightMm: 599.3, isSmartMonitor: true
+        let macHoriz = makeDisplay(
+            key: "MAC-27-HORIZ", name: "Mac 27\"", pnpId: "XMI27B3", serialNumber: 2,
+            boundsX: -2560, boundsY: -516, boundsW: 2560, boundsH: 1440, widthMm: 599.3, heightMm: 340.2, isSmartMonitor: true
         )
-        let winHoriz = makeDisplay(
-            key: "WIN-XMI27B3", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 0,
-            boundsX: 0, boundsY: 0, boundsW: 3840, boundsH: 2160, widthMm: 597.0, heightMm: 336.0, isSmartMonitor: true
+        let winVert = makeDisplay(
+            key: "WIN-27-VERT", name: "Win 27\" Portrait", pnpId: "XMI27B3", serialNumber: 3,
+            boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840, widthMm: 336.0, heightMm: 597.0, isSmartMonitor: true
         )
-        let macTopo = PeerHostTopology(hostId: "MAC-REAL", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2, displays: [macBuiltin, macVert])
-        let winTopo = PeerHostTopology(hostId: "WIN-REAL", hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winHoriz])
+        let macTopo = PeerHostTopology(hostId: "MAC-REAL", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2, displays: [macBuiltin, macHoriz])
+        let winTopo = PeerHostTopology(hostId: "WIN-REAL", hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winVert])
         let unified = UnifiedWorkspaceLayout(
             updatedAtMs: 9000,
             updatedByHostId: "WIN-REAL",
             displays: [
-                UnifiedDisplayPlacement(hostId: "MAC-REAL", hostOs: "macos", hostName: "MacBook Pro", displayKey: macBuiltin.displayKey, pnpId: "APPA04E", serialNumber: 4251086178, name: "内置显示器", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982, xMm: 597.0, yMm: 0.0),
-                UnifiedDisplayPlacement(hostId: "MAC-REAL", hostOs: "macos", hostName: "MacBook Pro", displayKey: macVert.displayKey, pnpId: "XMI27B3", serialNumber: 0, name: "Mi Monitor", isBuiltin: false, isPrimary: false, rotationDegrees: 90, widthMm: 340.2, heightMm: 599.3, logicalW: 1440, logicalH: 2560, xMm: -340.2, yMm: -201.8),
-                UnifiedDisplayPlacement(hostId: "WIN-REAL", hostOs: "windows", hostName: "mpc", displayKey: winHoriz.displayKey, pnpId: "XMI27B3", serialNumber: 0, name: "Mi Monitor", isBuiltin: false, isPrimary: true, rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160, xMm: 0.0, yMm: -140.4),
+                UnifiedDisplayPlacement(hostId: "MAC-REAL", hostOs: "macos", hostName: "MacBook Pro", displayKey: macBuiltin.displayKey, pnpId: "APPA04E", serialNumber: 1, name: "内置显示器", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982, xMm: -900.5, yMm: -54.9),
+                UnifiedDisplayPlacement(hostId: "MAC-REAL", hostOs: "macos", hostName: "MacBook Pro", displayKey: macHoriz.displayKey, pnpId: "XMI27B3", serialNumber: 2, name: "Mac 27\"", isBuiltin: false, isPrimary: false, rotationDegrees: 0, widthMm: 599.3, heightMm: 340.2, logicalW: 2560, logicalH: 1440, xMm: -599.3, yMm: -195.1),
+                UnifiedDisplayPlacement(hostId: "WIN-REAL", hostOs: "windows", hostName: "mpc", displayKey: winVert.displayKey, pnpId: "XMI27B3", serialNumber: 3, name: "Win 27\" Portrait", isBuiltin: false, isPrimary: true, rotationDegrees: 90, widthMm: 336.0, heightMm: 597.0, logicalW: 2160, logicalH: 3840, xMm: 0.0, yMm: -256.4),
             ]
         )
-        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-REAL", peerHostName: "mpc", localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified)
 
-        var sm = SoftKvmStateMachine()
-        // 在 Mac 竖屏下半区 Y = 850（原本 > 684.6 会漏穿到 Mac 内置屏！）按住快捷键向右跨越 x = 0：
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -15, y: 850), context: ctx, nowMs: 100)
-        let fx = sm.handleLocalCursorMove(to: CGPoint(x: 12, y: 850), delta: CGVector(dx: 27, dy: 0), context: ctx, nowMs: 112)
-        try kvmExpect(sm.state.isCrossedToPeer, "lower overhanging region Y=850 of tall Mac vertical screen must enter Windows instead of jumping to Mac Built-in")
+        let winCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "WIN-REAL", peerHostName: "MacBook Pro", localTopology: winTopo, peerTopology: macTopo, unifiedLayout: unified)
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "MAC-REAL", peerHostName: "mpc", localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified)
+
+        // 1) Win 侧有效边缝必须严格为 [394.3, 2582.5] (±1px)，绝不盲扩至 [0, 3840]
+        let winSeams = SoftKvmStateMachine.resolveActiveSeams(context: winCtx)
+        try kvmExpectEqual(winSeams.count, 1, "expected 1 cross-host seam on Win vertical left edge")
+        let winSeam = winSeams[0]
+        try kvmExpectEqual(winSeam.localEdge, .left)
+        try kvmExpectNear(winSeam.localSeamStartPt, 394.3, tolerance: 1.0, "Win seam start must strictly match physical overlap 394.3px")
+        try kvmExpectNear(winSeam.localSeamEndPt, 2582.5, tolerance: 1.0, "Win seam end must strictly match physical overlap 2582.5px")
+
+        // 2) 非重叠死区 y_win=100 与 y_win=3400 必须 crossingHitPoint == nil
+        try kvmExpect(
+            winSeam.crossingHitPoint(from: CGPoint(x: 10, y: 100), to: CGPoint(x: 0.2, y: 100), delta: CGVector(dx: -10, dy: 0)) == nil,
+            "upper non-overlap dead zone y_win=100 must NOT cross"
+        )
+        try kvmExpect(
+            winSeam.crossingHitPoint(from: CGPoint(x: 10, y: 3400), to: CGPoint(x: 0.2, y: 3400), delta: CGVector(dx: -10, dy: 0)) == nil,
+            "lower non-overlap dead zone y_win=3400 must NOT cross"
+        )
+
+        // 3) 重叠区内双向 CrossEnter <-> CrossLeave 物理高度差 < 0.5mm
+        let testWinY = 1488.0 // 重叠区中段
+        let winStartMmY = -256.4 + (testWinY / 3840.0) * 597.0
+
+        var winSM = SoftKvmStateMachine()
+        var macSM = SoftKvmStateMachine()
+        _ = winSM.setTriggerHeld(true, cursor: CGPoint(x: 12, y: testWinY), context: winCtx, nowMs: 100)
+        let enterFx = winSM.handleLocalCursorMove(to: CGPoint(x: 0.2, y: testWinY), delta: CGVector(dx: -12, dy: 0), context: winCtx, nowMs: 112)
         var enterPayload: KvmCrossEnterPayload?
-        for e in fx {
+        var initKa: KvmInputBatch?
+        for e in enterFx {
             if case .sendCrossEnter(let p) = e { enterPayload = p }
+            if case .sendInputBatch(let b) = e { initKa = b }
         }
-        try kvmExpectEqual(enterPayload?.targetDisplayKey, "WIN-XMI27B3")
-        try kvmExpectNear(enterPayload?.entryX ?? -1, 6.0, tolerance: 0.5)
-        try kvmExpectNear(enterPayload?.entryY ?? -1, 2159.0, tolerance: 1.0, "overhanging bottom maps smoothly to bottom edge of Windows monitor")
+        guard let enter = enterPayload, let ka = initKa else {
+            throw SoftKvmTestError(description: "expected CrossEnter and initial keepalive within overlap zone")
+        }
+        try kvmExpectEqual(enter.targetDisplayKey, "MAC-27-HORIZ")
+        let macEntryMmY = -195.1 + ((enter.entryY - (-516.0)) / 1440.0) * 340.2
+        try kvmExpect(abs(macEntryMmY - winStartMmY) < 0.5, "CrossEnter physical height delta must be < 0.5mm, got \(abs(macEntryMmY - winStartMmY))")
+
+        // 从 Mac 同一高度返程回 Win，验证 CrossLeave 物理高度差同样 < 0.5mm
+        _ = macSM.handleIncomingCrossEnter(enter, context: macCtx, nowMs: 115)
+        _ = macSM.handleIncomingInputBatch(ka, context: macCtx, nowMs: 115)
+        _ = macSM.handleControlledCursorAt(CGPoint(x: -30, y: enter.entryY), delta: CGVector(dx: -24, dy: 0), context: macCtx, nowMs: 130)
+        let leaveFx = macSM.handleControlledCursorAt(CGPoint(x: -0.2, y: enter.entryY), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 160)
+        var leavePayload: KvmCrossLeavePayload?
+        for e in leaveFx {
+            if case .sendCrossLeave(let l) = e { leavePayload = l }
+        }
+        guard let leave = leavePayload else {
+            throw SoftKvmTestError(description: "expected CrossLeave on return within overlap zone")
+        }
+        try kvmExpectEqual(leave.returnDisplayKey, "WIN-27-VERT")
+        let winReturnMmY = -256.4 + (leave.returnY / 3840.0) * 597.0
+        try kvmExpect(abs(winReturnMmY - winStartMmY) < 0.5, "round-trip CrossEnter<->CrossLeave physical height delta must be < 0.5mm, got \(abs(winReturnMmY - winStartMmY))")
     }
 
     // 17. Bidirectional desync self-healing: disabled CrossEnter & orphaned 0x32 KvmInputBatch auto-rescue master via emergency_reclaim
@@ -2564,6 +2608,149 @@ func runSoftKvmTests() {
             if case .sendCrossEnter(let p) = $0 { return p.targetDisplayKey == "win-center" }
             return false
         })
+    }
+
+    // 36. Calibration role decoupling, exit session preservation vs emergency reclaim, 600ms backoff & composite hotzone
+    test("校准角色解耦、退出会话保留 vs 紧急回收、免按键 600ms 拒收退避冷却与复合蓝边热区") {
+        // 1) startCalibrationFromLocal 的 activeDriverHostId 仲裁覆盖全场景
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: false,
+                currentState: .locked, isKvmEnabled: true, persistentRole: .controlled
+            ),
+            "MAC", "disconnected must drive locally"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
+                currentState: .controlledByPeer(sessionId: 7), isKvmEnabled: true, persistentRole: .controller
+            ),
+            "WIN", "remote mouse clicking local button in .controlledByPeer must keep peer as driver"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
+                currentState: .crossedToPeer(sessionId: 8), isKvmEnabled: true, persistentRole: .controlled
+            ),
+            "MAC", ".crossedToPeer must keep local as driver"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
+                currentState: .locked, isKvmEnabled: true, persistentRole: .controlled
+            ),
+            "WIN", "idle with KVM enabled follows 0x34 persistent controller role"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+                localHostId: "MAC", peerHostId: "WIN", peerConnected: true,
+                currentState: .locked, isKvmEnabled: false, persistentRole: .controlled
+            ),
+            "MAC", "idle with KVM disabled falls back to local driver"
+        )
+
+        // 2) exitCalibrationSession 会话保留判定：仅 normal commit + KVM enabled + 未临时反转角色时保留
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+                preserveRequested: true, isKvmEnabled: true, persistentRole: .controller, calibrationRoleOverride: .controller
+            ),
+            true
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+                preserveRequested: true, isKvmEnabled: true, persistentRole: .controlled, calibrationRoleOverride: .controlled
+            ),
+            true
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+                preserveRequested: false, isKvmEnabled: true, persistentRole: .controller, calibrationRoleOverride: .controller
+            ),
+            false, "abort/cancel must trigger emergency release"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+                preserveRequested: true, isKvmEnabled: false, persistentRole: .controller, calibrationRoleOverride: .controller
+            ),
+            false, "disabled KVM must not preserve session"
+        )
+        try kvmExpectEqual(
+            SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+                preserveRequested: true, isKvmEnabled: true, persistentRole: .controlled, calibrationRoleOverride: .controller
+            ),
+            false, "temporarily inverted role must release on exit"
+        )
+
+        // 3) .crossedToPeer 正常退出关闭免按键：保留 .crossedToPeer 并下发 crossingArmedOnRemote=false 的 0x32
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macDisp, peerHostId: "WIN", peerDisplay: winDisp, updatedAtMs: 1000)
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout, isCalibrationFreeCrossActive: false)
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setCalibrationFreeCrossActive(true, context: macCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1000)
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 1010)
+        try kvmExpect(sm.state.isCrossedToPeer, "entered .crossedToPeer during calibration")
+
+        let preserveOffFx = sm.setCalibrationFreeCrossActive(false, context: macCtx, cursor: CGPoint(x: 2559.5, y: 720), nowMs: 1200)
+        try kvmExpect(sm.state.isCrossedToPeer, "normal calibration commit must preserve active .crossedToPeer session")
+        var offKeepalive: KvmInputBatch?
+        for e in preserveOffFx {
+            if case .sendInputBatch(let b) = e { offKeepalive = b }
+        }
+        try kvmExpect(offKeepalive != nil && !offKeepalive!.flags.contains(.crossingArmedOnRemote), "closing free-cross while crossed must disarm remote return")
+
+        // 4) .locked 免按键收到 emergency_reclaim 后强制 600ms 退避冷却防 250Hz 乒乓风暴
+        let freeCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout, isCalibrationFreeCrossActive: true)
+        let reclaimPayload = KvmControlSyncPayload(sessionId: sm.state.activeSessionId ?? 0, action: KvmControlSyncPayload.actionEmergencyReclaim, targetDisplayKey: "")
+        _ = sm.handleIncomingControlSync(reclaimPayload, context: freeCtx, nowMs: 2000)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.lastEmergencyReclaimAtMs, 2000)
+
+        // < 600ms 内撞边必须静默抑制，绝不重跨
+        let storm1 = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: freeCtx, nowMs: 2100)
+        try kvmExpect(storm1.isEmpty && sm.state == .locked, "must suppress free-cross at +100ms (<600ms) after emergency_reclaim")
+        let storm2 = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: freeCtx, nowMs: 2599)
+        try kvmExpect(storm2.isEmpty && sm.state == .locked, "must suppress free-cross at +599ms (<600ms) after emergency_reclaim")
+
+        // >= 600ms 后自动恢复可跨
+        let recovered = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: freeCtx, nowMs: 2600)
+        try kvmExpect(sm.state.isCrossedToPeer && !recovered.isEmpty, "free-cross must recover once 600ms backoff elapses")
+
+        // 5) 复合蓝边热区：[0..32pt] 全边核心轨 ∪ [0..64pt]×[mid-52, mid+52] 胶囊热区 + 短缝按比例收窄
+        try kvmExpect(SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 30.0, tangentPt: 110.0, segmentStartPt: 100.0, segmentEndPt: 400.0))
+        try kvmExpect(!SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 40.0, tangentPt: 110.0, segmentStartPt: 100.0, segmentEndPt: 400.0))
+        try kvmExpect(SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 60.0, tangentPt: 250.0, segmentStartPt: 100.0, segmentEndPt: 400.0))
+        try kvmExpect(!SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 66.0, tangentPt: 250.0, segmentStartPt: 100.0, segmentEndPt: 400.0))
+        // 短蓝缝 48pt (< 96pt, scale = 0.5): 胶囊手柄深度与半高按比例收窄
+        try kvmExpect(SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 35.0, tangentPt: 124.0, segmentStartPt: 100.0, segmentEndPt: 148.0))
+        try kvmExpect(!SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 50.0, tangentPt: 124.0, segmentStartPt: 100.0, segmentEndPt: 148.0))
+        // 超短蓝缝 30pt (< 36pt): 无手柄胶囊，仅保留 32pt 核心轨
+        try kvmExpect(SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 30.0, tangentPt: 115.0, segmentStartPt: 100.0, segmentEndPt: 130.0))
+        try kvmExpect(!SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(inwardDistPt: 40.0, tangentPt: 115.0, segmentStartPt: 100.0, segmentEndPt: 130.0))
+    }
+
+    // 37. Crossed-state drift reassert must NOT trigger periodic CGWarpMouseCursorPosition during normal crossing
+    test("常规跨屏态漂移重申不触发周期性 Warp（仅延迟文件拖拽挂起态按需停泊）") {
+        let parking = CGPoint(x: 1280, y: 12)
+        // 非拖拽常规跨屏态：严禁 warp（返回 nil），彻底根除 150~230ms WindowServer hidStall
+        try kvmExpectEqual(
+            KvmCursorDriftGuard.reassertWarpTarget(lastParkingPoint: parking, hasActiveDeferredDrag: false),
+            nil,
+            "normal crossed-state drift reassert must NOT warp cursor"
+        )
+        // 延迟文件拖拽挂起态：返回安全停泊点，防止本地拖拽预览误投放
+        try kvmExpectEqual(
+            KvmCursorDriftGuard.reassertWarpTarget(lastParkingPoint: parking, hasActiveDeferredDrag: true),
+            parking,
+            "deferred drag suspended state should warp to parking point on demand"
+        )
+        try kvmExpectEqual(
+            KvmCursorDriftGuard.reassertWarpTarget(lastParkingPoint: nil, hasActiveDeferredDrag: true),
+            nil
+        )
     }
 
     if failed > 0 {

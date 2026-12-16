@@ -461,11 +461,23 @@ struct UnifiedArrangementCanvasCard: View {
                     Spacer(minLength: 8)
 
                     if calibration.isActive {
-                        Button("完成校准") {
-                            coarseDragDisplays = nil
-                            calibration.commitAndFinishCalibration()
+                        if calibration.isInitiator {
+                            Button("完成校准") {
+                                coarseDragDisplays = nil
+                                calibration.commitAndFinishCalibration()
+                            }
+                            .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
+                        } else {
+                            Text("对端校准中")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.titanium)
+                                .padding(.horizontal, 11)
+                                .frame(height: 28)
+                                .background(p.tile, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(p.hairline, lineWidth: 0.75)
+                                }
                         }
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 28))
                     } else {
                         Button("校准屏幕") {
                             coarseDragDisplays = nil

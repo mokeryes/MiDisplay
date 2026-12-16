@@ -14,7 +14,9 @@ struct CalibrationOriginCompensation: Equatable {
 
 @MainActor
 final class ScreenCalibrationController: ObservableObject {
-    static let seamHotzonePt: Double = 14.0
+    static let seamHotzonePt: Double = SoftKvmCalibrationPolicy.blueSeamCoreHotzonePt
+    static let seamHandleHotzoneDepthPt: Double = SoftKvmCalibrationPolicy.blueSeamHandleDepthPt
+    static let seamHandleHotzoneHalfLengthPt: Double = SoftKvmCalibrationPolicy.blueSeamHandleHalfLengthPt
     static let cursorSyncIntervalMs: Int64 = 16 // 60Hz (16ms 节流)
     static let inactivityTimeoutSeconds: TimeInterval = 600.0 // 10 分钟无操作自动安全退出
     static let calibrationSuppressWindowMs: Int64 = 4000
@@ -39,6 +41,7 @@ final class ScreenCalibrationController: ObservableObject {
     private var sessionTsMs: Int64 = 0
     private var startedWithConnectedPeer: Bool = false
     private var currentResolution = WorkspaceSeamResolution(seams: [], borders: [])
+    private var lastCommittedLayout: UnifiedWorkspaceLayout?
     private var lastCursorSyncSentMs: Int64 = 0
     private var lastLocalCursorMm: CGPoint?
     private var inactivityTimer: Timer?
@@ -146,10 +149,19 @@ final class ScreenCalibrationController: ObservableObject {
         }
         let tsMs = peerLink.canonicalNowMs()
         let localHostId = peerLink.localHostId
+        let peerHostId = peerLink.peerTopology?.hostId ?? peerLink.pairedPeer?.peerHostId
+        let resolvedDriverHostId = SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
+            localHostId: localHostId,
+            peerHostId: peerHostId,
+            peerConnected: peerLink.isConnected,
+            currentState: softKvm.currentState,
+            isKvmEnabled: softKvm.isEnabled,
+            persistentRole: softKvm.role
+        )
 
         calibrationId = nextLocalCalibrationId
         initiatorHostId = localHostId
-        activeDriverHostId = localHostId
+        activeDriverHostId = resolvedDriverHostId
         sessionTsMs = tsMs
         isInitiator = true
         isActive = true
@@ -157,6 +169,7 @@ final class ScreenCalibrationController: ObservableObject {
         startedWithConnectedPeer = peerLink.isConnected
         activeSeamDrag = nil
         liveDraftDisplays = nil
+        lastCommittedLayout = effectiveCurrentLayout()
         lastCursorSyncSentMs = 0
 
         if peerLink.isConnected {
@@ -171,7 +184,7 @@ final class ScreenCalibrationController: ObservableObject {
             peerLink.sendCalibrationStateSync(payload)
         }
 
-        softKvm.enterCalibrationSession(asDriver: true)
+        softKvm.enterCalibrationSession(asDriver: activeDriverHostId == localHostId)
         renderOverlayNow(preferredInitiatorScreenPoint: currentCursorCGPoint())
         if let cursorPt = currentCursorCGPoint() {
             updateGuidesAndBroadcastCursor(cgPoint: cursorPt, dragging: false, forceSend: true)
@@ -179,7 +192,7 @@ final class ScreenCalibrationController: ObservableObject {
         resetInactivityTimer()
 
         AppLogger.shared.info(
-            "实屏校准已启动 (id=#\(calibrationId), dualHost=\(startedWithConnectedPeer), localRoleBefore=\(softKvm.role.rawValue))",
+            "实屏校准已启动 (id=#\(calibrationId), dualHost=\(startedWithConnectedPeer), driver=\(activeDriverHostId == localHostId ? "local" : "peer"), localRoleBefore=\(softKvm.role.rawValue))",
             category: .peer
         )
     }
@@ -203,7 +216,7 @@ final class ScreenCalibrationController: ObservableObject {
             layout.applyToSystem = false
             finalLayout = layout
 
-            // 若校准期间发生过同机多屏原点改动，补提一次 `.permanently` 正式落盘
+            // 若校准期间发生过同机多屏原点改动，补提一次 `.permanently` 正式落盘并立即刷新本地拓扑
             if hadIntraChanges {
                 let cursorBefore = currentCursorCGPoint()
                 let changes = peerLink.applyUnifiedLayoutToLocalSystem(
@@ -212,8 +225,11 @@ final class ScreenCalibrationController: ObservableObject {
                     suppressWindowMs: Self.calibrationSuppressWindowMs,
                     forceApplyEvenIfUnchanged: true
                 )
-                if let cursorBefore, let changes, !changes.isEmpty {
-                    compensateCursorAfterOriginChange(cursorBefore: cursorBefore, changes: changes, isRemoteInjected: false)
+                if let changes, !changes.isEmpty {
+                    onRefreshLocalDisplays?()
+                    if let cursorBefore {
+                        compensateCursorAfterOriginChange(cursorBefore: cursorBefore, changes: changes, isRemoteInjected: false)
+                    }
                 }
             }
 
@@ -232,7 +248,7 @@ final class ScreenCalibrationController: ObservableObject {
             peerLink.sendCalibrationStateSync(payload)
         }
 
-        teardownCalibrationSession(logReason: "user_commit")
+        teardownCalibrationSession(logReason: "user_commit", preserveKvmSession: true)
     }
 
     func abortCalibration(reason: String, notifyPeer: Bool) {
@@ -253,7 +269,7 @@ final class ScreenCalibrationController: ObservableObject {
             peerLink.sendCalibrationStateSync(payload)
         }
 
-        teardownCalibrationSession(logReason: reason)
+        teardownCalibrationSession(logReason: reason, preserveKvmSession: false)
     }
 
     func stop() {
@@ -299,6 +315,7 @@ final class ScreenCalibrationController: ObservableObject {
             }
         }
 
+        lastCommittedLayout = stamped
         peerLink.commitCalibrationUnifiedLayout(stamped, broadcastToPeer: peerLink.isConnected)
         renderOverlayNow()
         if let cursorMm = lastLocalCursorMm {
@@ -313,20 +330,20 @@ final class ScreenCalibrationController: ObservableObject {
         return rect.contains(cgPoint)
     }
 
-    /// 本地或受控屏常规移动（未按下左键拖蓝边时）：更新蓝带 14pt 热区高亮 + 120/160Hz 平行辅助线 + 60Hz `0x15` 广播
+    /// 本地或受控屏常规移动（未按下左键拖蓝边时）：更新复合蓝带热区高亮 + 120/160Hz 平行辅助线 + 60Hz `0x15` 广播
     func handleCursorMoved(cgPoint: CGPoint, isRemoteInjected: Bool) {
         guard isActive, activeSeamDrag == nil else { return }
         resetInactivityTimer()
 
-        let hit = hitTestBlueSeam(at: cgPoint)
+        let hit = shouldPassThroughDonePill(at: cgPoint) ? nil : hitTestBlueSeam(at: cgPoint)
         overlay.updateHoverAndDragState(hoveredSeamId: hit?.seam.seamId, draggingSeamId: nil)
         updateGuidesAndBroadcastCursor(cgPoint: cgPoint, dragging: false, forceSend: false)
     }
 
-    /// 蓝带 `[0..14pt]` 内按下左键：返回钳位后的起始点表示吞掉左键并进入 `SeamDragging`，返回 `nil` 表示放行
+    /// 复合蓝带热区内按下左键：返回钳位后的起始点表示吞掉左键并进入 `SeamDragging`，返回 `nil` 表示放行
     func handleLeftMouseDown(at cgPoint: CGPoint, isRemoteInjected: Bool) -> CGPoint? {
         guard isActive else { return nil }
-        if !isRemoteInjected && shouldPassThroughDonePill(at: cgPoint) {
+        if shouldPassThroughDonePill(at: cgPoint) {
             return nil
         }
         guard let hit = hitTestBlueSeam(at: cgPoint),
@@ -497,6 +514,7 @@ final class ScreenCalibrationController: ObservableObject {
                 }
             }
 
+            lastCommittedLayout = stamped
             peerLink.commitCalibrationUnifiedLayout(stamped, broadcastToPeer: peerLink.isConnected)
         }
 
@@ -556,16 +574,20 @@ final class ScreenCalibrationController: ObservableObject {
             let matchesSession = (payload.calibrationId == 0 || payload.calibrationId == calibrationId || payload.tsMs >= sessionTsMs)
             guard matchesSession else { return }
 
-            // 若对端发起方正式点击「完成」，且本机期间存在同机多屏改动，则补提一次 `.permanently` 落盘
-            if payload.reason == "user_commit", hasIntraHostOriginChanges, let layout = effectiveCurrentLayout() {
-                _ = peerLink.applyUnifiedLayoutToLocalSystem(
+            // 若对端发起方正式点击「完成」，且本机期间存在同机多屏改动，则补提一次 `.permanently` 落盘并立即刷新本地拓扑
+            let isNormalCommit = (payload.reason == "user_commit")
+            if isNormalCommit, hasIntraHostOriginChanges, let layout = effectiveCurrentLayout() {
+                let changes = peerLink.applyUnifiedLayoutToLocalSystem(
                     layout,
                     configureOption: .permanently,
                     suppressWindowMs: Self.calibrationSuppressWindowMs,
                     forceApplyEvenIfUnchanged: true
                 )
+                if let changes, !changes.isEmpty {
+                    onRefreshLocalDisplays?()
+                }
             }
-            teardownCalibrationSession(logReason: "peer_\(payload.reason)")
+            teardownCalibrationSession(logReason: "peer_\(payload.reason)", preserveKvmSession: isNormalCommit)
         }
     }
 
@@ -584,6 +606,7 @@ final class ScreenCalibrationController: ObservableObject {
         startedWithConnectedPeer = true
         activeSeamDrag = nil
         liveDraftDisplays = nil
+        lastCommittedLayout = effectiveCurrentLayout()
         lastCursorSyncSentMs = 0
 
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
@@ -614,7 +637,11 @@ final class ScreenCalibrationController: ObservableObject {
         guard isActive else { return }
         resetInactivityTimer()
 
-        if applyToSystem {
+        let previousLayout = lastCommittedLayout
+        let localOriginsChanged = previousLayout.map { localProjectedOriginsDiffer(old: $0, newDisplays: layout.displays) } ?? false
+        lastCommittedLayout = layout
+
+        if applyToSystem || localOriginsChanged {
             let cursorBefore = softKvm.currentState.isControlledByPeer
                 ? softKvm.currentInjectedCursorPos
                 : currentCursorCGPoint()
@@ -641,11 +668,12 @@ final class ScreenCalibrationController: ObservableObject {
 
     // MARK: - 5. 内部渲染、几何判定、坐标补偿与观察者接线
 
-    private func teardownCalibrationSession(logReason: String) {
+    private func teardownCalibrationSession(logReason: String, preserveKvmSession: Bool) {
         inactivityTimer?.invalidate()
         inactivityTimer = nil
         activeSeamDrag = nil
         liveDraftDisplays = nil
+        lastCommittedLayout = nil
         lastLocalCursorMm = nil
         currentResolution = WorkspaceSeamResolution(seams: [], borders: [])
 
@@ -658,9 +686,9 @@ final class ScreenCalibrationController: ObservableObject {
         startedWithConnectedPeer = false
 
         overlay.hideAll()
-        softKvm.exitCalibrationSession()
+        softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession)
 
-        AppLogger.shared.info("实屏校准已结束 (reason=\(logReason))", category: .peer)
+        AppLogger.shared.info("实屏校准已结束 (reason=\(logReason), preserveKvm=\(preserveKvmSession))", category: .peer)
     }
 
     private func effectiveCurrentLayout() -> UnifiedWorkspaceLayout? {
@@ -762,12 +790,30 @@ final class ScreenCalibrationController: ObservableObject {
         let nowMs = currentUptimeMs()
         if forceSend || (nowMs - lastCursorSyncSentMs) >= Self.cursorSyncIntervalMs {
             lastCursorSyncSentMs = nowMs
+            // 蓝边拖拽中扣除对端当前屏幕在草稿中相对已提交布局发生的平移差 ΔpeerMm，避免对端辅助线未收 0x11 前漂移与松手跳变
+            var remoteMmPoint = mmPoint
+            if dragging,
+               let drag = activeSeamDrag,
+               let peerHostId = peerLink.peerTopology?.hostId ?? peerLink.pairedPeer?.peerHostId {
+                let peerKey: String? = {
+                    if drag.seam.anchorHostId == peerHostId { return drag.seam.anchorDisplayKey }
+                    if drag.seam.targetHostId == peerHostId { return drag.seam.targetDisplayKey }
+                    return drag.draftLayout.displays.first(where: { $0.hostId == peerHostId })?.displayKey
+                }()
+                if let peerKey,
+                   let oldPeer = drag.startLayout.displays.first(where: { $0.hostId == peerHostId && $0.displayKey == peerKey }),
+                   let newPeer = drag.draftLayout.displays.first(where: { $0.hostId == peerHostId && $0.displayKey == peerKey }) {
+                    let dxPeerMm = newPeer.xMm - oldPeer.xMm
+                    let dyPeerMm = newPeer.yMm - oldPeer.yMm
+                    remoteMmPoint = CGPoint(x: mmPoint.x - dxPeerMm, y: mmPoint.y - dyPeerMm)
+                }
+            }
             let payload = CalibrationCursorSyncPayload(
                 calibrationId: calibrationId,
                 visible: true,
                 dragging: dragging,
-                cursorXMm: Float(mmPoint.x),
-                cursorYMm: Float(mmPoint.y)
+                cursorXMm: Float(remoteMmPoint.x),
+                cursorYMm: Float(remoteMmPoint.y)
             )
             peerLink.sendCalibrationCursorSync(payload)
         }
@@ -809,11 +855,16 @@ final class ScreenCalibrationController: ObservableObject {
                 tangentPt = Double(cgPoint.x) - disp.boundsX
             }
 
-            guard inwardDist >= -2.0 && inwardDist <= Self.seamHotzonePt else { continue }
+            guard inwardDist >= -2.0 && inwardDist <= Self.seamHandleHotzoneDepthPt else { continue }
 
             for seg in border.segments(for: edge) where seg.isBlueSeam {
                 guard let seamId = seg.seamId else { continue }
-                guard tangentPt >= seg.startLogical - 2.0 && tangentPt <= seg.endLogical + 2.0 else { continue }
+                guard SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(
+                    inwardDistPt: inwardDist,
+                    tangentPt: tangentPt,
+                    segmentStartPt: seg.startLogical,
+                    segmentEndPt: seg.endLogical
+                ) else { continue }
                 guard let seam = currentResolution.seams.first(where: { $0.seamId == seamId }) else { continue }
 
                 let absDist = max(0.0, inwardDist)
