@@ -489,10 +489,27 @@ final class ClipboardSyncController: ObservableObject {
             return
         }
         let armedToken = idx.token
+        let itemCount = idx.itemCount
+        let resolveStart = ProcessInfo.processInfo.systemUptime
         isResolvingPasteTarget = true
         PasteTargetResolver.resolveAsync(defaultDirectory: defaultPasteDirectoryURL) { [weak self] resolution in
             guard let self else { return }
             self.isResolvingPasteTarget = false
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - resolveStart) * 1000.0
+            let summary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+                frontmostBundleId: resolution.frontmostBundleId,
+                targetKindLabel: resolution.kind.logLabel,
+                source: resolution.source,
+                elapsedMs: elapsedMs,
+                itemCount: itemCount
+            )
+            AppLogger.shared.info(summary, category: .peer)
+            if resolution.source == .fallbackDesktopNoPermission {
+                AppLogger.shared.warning(
+                    "跨机文件粘贴因缺少访达自动化权限已回退至桌面，请在「系统设置 → 隐私与安全性 → 自动化」中允许 MiDisplay 控制访达",
+                    category: .peer
+                )
+            }
             guard self.activeTransfer?.phase.isActive != true,
                   let currentIdx = self.armedRemoteFileIndex,
                   currentIdx.token == armedToken else {

@@ -500,6 +500,80 @@ func runClipboardAndFileSyncTests() {
         try cfExpectEqual(sm.onTick(at: 209.1), .hidden)
     }
 
+    // 7. PasteTargetPolicy: Finder automation permission, adaptive timeout, AX subtree skip, AppleScript parsing, privacy-safe summary
+    test("PasteTargetPolicy 权限状态映射、自适应超时、AX 子树过滤、AppleScript 解析与脱敏诊断摘要") {
+        // 7a. FinderAutomationPermissionStatus.from(osStatus:)
+        try cfExpectEqual(FinderAutomationPermissionStatus.from(osStatus: 0), .authorized)
+        try cfExpectEqual(FinderAutomationPermissionStatus.from(osStatus: -1744), .requiresUserConsent)
+        try cfExpectEqual(FinderAutomationPermissionStatus.from(osStatus: -1743), .denied)
+        try cfExpectEqual(FinderAutomationPermissionStatus.from(osStatus: -600), .targetNotRunning)
+        try cfExpectEqual(FinderAutomationPermissionStatus.from(osStatus: -50), .unknown(-50))
+
+        // 7b. PasteTargetPolicy.appleScriptTimeoutSeconds
+        try cfExpectEqual(PasteTargetPolicy.appleScriptTimeoutSeconds(for: .authorized), 1.0)
+        try cfExpectEqual(PasteTargetPolicy.appleScriptTimeoutSeconds(for: .requiresUserConsent), 15.0)
+        try cfExpectEqual(PasteTargetPolicy.appleScriptTimeoutSeconds(for: .denied), nil)
+        try cfExpectEqual(PasteTargetPolicy.appleScriptTimeoutSeconds(for: .targetNotRunning), nil)
+        try cfExpectEqual(PasteTargetPolicy.appleScriptTimeoutSeconds(for: .unknown(-1)), 1.0)
+
+        // 7c. PasteTargetPolicy.shouldSkipAXSubtree
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXToolbar", identifier: "", description: ""), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXButton", identifier: "", description: ""), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXTabGroup", identifier: "", description: ""), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXMenuBar", identifier: "", description: ""), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXPopover", identifier: "", description: ""), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXOutline", identifier: "FinderSidebar", description: ""), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXGroup", identifier: "", description: "sidebar"), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXScrollArea", identifier: "", description: "左侧边栏"), true)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXSplitGroup", identifier: "", description: ""), false)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXPathControl", identifier: "PathBar", description: "路径栏"), false)
+        try cfExpectEqual(PasteTargetPolicy.shouldSkipAXSubtree(role: "AXGroup", identifier: "MainContent", description: ""), false)
+
+        // 7d. PasteTargetPolicy.parseAppleScriptResult
+        let parsedInsertion = PasteTargetPolicy.parseAppleScriptResult("insertion:/Users/test/Desktop\n")
+        try cfExpectEqual(parsedInsertion?.source, .appleScriptInsertion)
+        try cfExpectEqual(parsedInsertion?.path, "/Users/test/Desktop")
+
+        let parsedFrontWindow = PasteTargetPolicy.parseAppleScriptResult("front_window:/tmp/dir")
+        try cfExpectEqual(parsedFrontWindow?.source, .appleScriptFrontWindow)
+        try cfExpectEqual(parsedFrontWindow?.path, "/tmp/dir")
+
+        let parsedPlainPath = PasteTargetPolicy.parseAppleScriptResult("/tmp/dir\n")
+        try cfExpectEqual(parsedPlainPath?.source, .appleScriptInsertion)
+        try cfExpectEqual(parsedPlainPath?.path, "/tmp/dir")
+
+        try cfExpect(PasteTargetPolicy.parseAppleScriptResult("") == nil, "empty string must return nil")
+        try cfExpect(PasteTargetPolicy.parseAppleScriptResult("   \n ") == nil, "whitespace must return nil")
+        try cfExpect(PasteTargetPolicy.parseAppleScriptResult("relative/path") == nil, "relative path must return nil")
+        try cfExpect(PasteTargetPolicy.parseAppleScriptResult("insertion:relative/path") == nil, "prefixed relative path must return nil")
+        try cfExpect(PasteTargetPolicy.parseAppleScriptResult("front_window:") == nil, "empty prefixed path must return nil")
+
+        // 7e. PasteTargetPolicy.formatPrivacySafeDiagnosticSummary
+        let summary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+            frontmostBundleId: "com.apple.finder",
+            targetKindLabel: "finderWindow",
+            source: .appleScriptInsertion,
+            elapsedMs: 9.44,
+            itemCount: 1
+        )
+        try cfExpectEqual(
+            summary,
+            "跨机文件粘贴目标解析: app=com.apple.finder kind=finderWindow source=applescript_insertion items=1 cost=9.4ms"
+        )
+        try cfExpect(!summary.contains("/Users/"), "summary must not contain private paths")
+        try cfExpect(!summary.contains("Desktop"), "summary must not contain folder names")
+
+        let unknownAppSummary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+            frontmostBundleId: nil,
+            targetKindLabel: "otherApp",
+            source: .otherAppDefault,
+            elapsedMs: 0.2,
+            itemCount: 3
+        )
+        try cfExpect(unknownAppSummary.contains("app=unknown"), "nil bundleId should format as unknown")
+        try cfExpect(unknownAppSummary.contains("source=other_app_default"), "should include resolution source rawValue")
+    }
+
     if failed > 0 {
         fputs("❌ Clipboard & File Sync 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
