@@ -1738,6 +1738,227 @@ func runSoftKvmTests() {
         try kvmExpect(totalLine.contains("push=3,tmr=2,imm=0,beat5-7=2"), "session summary must retain totals: \(totalLine)")
     }
 
+    // 25. P0-1: KvmCursorDriftGuard grace period, threshold, cooldown & reset semantics
+    test("KvmCursorDriftGuard 宽限期、2pt 阈值、200ms 冷却期与 reset/markCaptured 状态重置") {
+        var guardState = KvmCursorDriftGuard()
+        try kvmExpectNear(guardState.driftThresholdPoints, 2.0, tolerance: 0.0001)
+        try kvmExpectNear(guardState.reassertCooldownSeconds, 0.20, tolerance: 0.0001)
+        try kvmExpectNear(guardState.enterGraceSeconds, 0.08, tolerance: 0.0001)
+
+        let parking = CGPoint(x: 1280, y: 720)
+        guardState.markCaptured(atUptime: 100.0)
+
+        // 进入宽限期 (< 0.08s) 内即使光标远离停泊点也绝不误触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 500, y: 200), parkingPoint: parking, nowUptime: 100.0),
+            false,
+            "should not trigger at t+0.00s"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 500, y: 200), parkingPoint: parking, nowUptime: 100.079),
+            false,
+            "should not trigger at t+0.079s"
+        )
+
+        // 超过宽限期 (>= 0.08s) 后，漂移 <= 2.0pt 不触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1282.0, y: 720.0), parkingPoint: parking, nowUptime: 100.10),
+            false,
+            "exact 2.0pt drift must not trigger"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1281.5, y: 721.25), parkingPoint: parking, nowUptime: 100.11),
+            false,
+            "diagonal ~1.95pt drift (1.5, 1.25) must not trigger"
+        )
+
+        // 漂移 > 2.0pt 立即触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1282.1, y: 720.0), parkingPoint: parking, nowUptime: 100.12),
+            true,
+            "2.1pt drift past grace period must trigger"
+        )
+
+        // 冷却期 (< 0.20s) 内不重复触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.25),
+            false,
+            "must stay suppressed during 0.20s cooldown"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.319),
+            false,
+            "must stay suppressed at 0.199s into cooldown"
+        )
+
+        // >= 0.20s 后允许再次触发
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.321),
+            true,
+            "must trigger again once >= 0.20s cooldown elapsed"
+        )
+
+        // reset() 清空全部状态，重新 markCaptured 后恢复新会话宽限期并清零冷却
+        guardState.reset()
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 1400.0, y: 800.0), parkingPoint: parking, nowUptime: 100.35),
+            true,
+            "after reset(), old cooldown must no longer block"
+        )
+        guardState.markCaptured(atUptime: 200.0)
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), parkingPoint: parking, nowUptime: 200.04),
+            false,
+            "re-entering markCaptured must enforce fresh enterGraceSeconds"
+        )
+        try kvmExpectEqual(
+            guardState.shouldReassert(eventLocation: CGPoint(x: 10.0, y: 10.0), parkingPoint: parking, nowUptime: 200.09),
+            true,
+            "after fresh grace period, drift must trigger immediately"
+        )
+    }
+
+    // 26. P0-2: KvmMachTimebase Apple Silicon ticks conversion, overflow safety & 1000Hz telemetry accuracy
+    test("KvmMachTimebase Apple Silicon 125/3 换算防溢出与 1000Hz 遥测回报率/tapQ 精确性") {
+        // Apple Silicon (24MHz: numer=125, denom=3): 24,000 ticks == 1,000,000 ns (1.0ms)
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(24_000, numer: 125, denom: 3), 1_000_000)
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(24_000_000, numer: 125, denom: 3), 1_000_000_000)
+
+        // Overflow safety: 2e17 * 125 = 2.5e19 > UInt64.max, but / 3 = 8,333,333,333,333,333,333 < UInt64.max
+        let hugeTicks: UInt64 = 200_000_000_000_000_000
+        try kvmExpectEqual(
+            KvmMachTimebase.ticksToNanoseconds(hugeTicks, numer: 125, denom: 3),
+            8_333_333_333_333_333_333,
+            "full-width multiply/divide must not overflow 64-bit intermediate product"
+        )
+        // Saturation when true quotient exceeds UInt64.max
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(UInt64.max, numer: 125, denom: 3), UInt64.max)
+
+        // Boundary cases: rawTimestamp == 0, denom == 0, numer == 0, Intel (1/1)
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(0, numer: 125, denom: 3), 0)
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(12_345, numer: 125, denom: 0), 0)
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(12_345, numer: 0, denom: 3), 0)
+        try kvmExpectEqual(KvmMachTimebase.ticksToNanoseconds(987_654_321, numer: 1, denom: 1), 987_654_321)
+
+        try kvmExpectEqual(
+            KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(rawTimestamp: 0, nowNs: 50_000_000_000, numer: 125, denom: 3),
+            0
+        )
+        try kvmExpectEqual(
+            KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(rawTimestamp: 99_999, nowNs: 50_000_000_000, numer: 125, denom: 0),
+            99_999
+        )
+        try kvmExpectEqual(
+            KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(rawTimestamp: 49_999_500_000, nowNs: 50_000_000_000, numer: 1, denom: 1),
+            49_999_500_000
+        )
+
+        // Forward compatibility: if a future OS or synthetic CGEvent already delivers nanoseconds, keep rawTimestamp
+        let alreadyNs: UInt64 = 500_000_000_000
+        let nowNsFuture: UInt64 = alreadyNs + 400_000 // +0.4ms
+        try kvmExpectEqual(
+            KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(rawTimestamp: alreadyNs, nowNs: nowNsFuture, numer: 125, denom: 3),
+            alreadyNs,
+            "already-nanosecond timestamp closer to nowNs must not be multiplied by 125/3"
+        )
+
+        // Simulate 1000Hz Apple Silicon mouse (24,000 ticks/frame, ~0.4ms tap queue delay)
+        var tracker = KvmSessionTelemetryTracker()
+        let baseTicks: UInt64 = 24_000_000_000 // 1000s uptime in 24MHz ticks -> 1_000_000_000_000 ns
+        for i in 0..<100 {
+            let rawTicks = baseTicks + UInt64(i) * 24_000
+            let trueEventNs = KvmMachTimebase.ticksToNanoseconds(rawTicks, numer: 125, denom: 3)
+            let nowNs = trueEventNs + 400_000 // 0.4ms queue delay
+            let normalizedNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
+                rawTimestamp: rawTicks,
+                nowNs: nowNs,
+                numer: 125,
+                denom: 3
+            )
+            try kvmExpectEqual(normalizedNs, trueEventNs)
+            tracker.recordMouseMoveEvent(eventTimestampNs: normalizedNs, nowNs: nowNs)
+        }
+        try kvmExpectEqual(tracker.window.mouseMoveEvents, 100)
+        try kvmExpectEqual(tracker.window.hidGapMs.count, 99)
+        try kvmExpectNear(tracker.window.hidGapMs.p50, 1.0, tolerance: 0.05, "1000Hz p50 must be ~1.0ms")
+        try kvmExpectNear(tracker.window.effectiveInputHz, 1000.0, tolerance: 10.0, "1000Hz input must report ~1000Hz, not 41667Hz")
+        try kvmExpectEqual(tracker.window.tapQueueDelayMs.count, 100, "tapQueueDelayMs must be populated (not n/a)")
+        try kvmExpectNear(tracker.window.tapQueueDelayMs.p50, 0.4, tolerance: 0.05)
+        let summary = tracker.formatWindowSummary(sessionId: 9, windowSec: 2.0)
+        try kvmExpect(!summary.contains("tapQ=n/a"), "tapQ must not be n/a after Apple Silicon timebase fix: \(summary)")
+
+        // Rounding skew check: eventTimestampNs slightly > nowNs (<= 1ms) clamps to 0.0ms instead of dropping; > 1ms is dropped
+        var skewTracker = KvmSessionTelemetryTracker()
+        skewTracker.recordMouseMoveEvent(eventTimestampNs: 10_000_500_000, nowNs: 10_000_000_000) // +0.5ms ahead -> clamp 0.0
+        try kvmExpectEqual(skewTracker.window.tapQueueDelayMs.count, 1)
+        try kvmExpectNear(skewTracker.window.tapQueueDelayMs.p50, 0.0, tolerance: 0.001)
+        skewTracker.recordMouseMoveEvent(eventTimestampNs: 10_005_000_000, nowNs: 10_000_000_000) // +5.0ms ahead -> dropped
+        try kvmExpectEqual(skewTracker.window.tapQueueDelayMs.count, 1, "future timestamp > 1ms ahead must be discarded")
+    }
+
+    // 27. P0-2: Independent active stall telemetry (250ms..1500ms captured, >1500ms excluded, hidGapMs/emitGapMs unpolluted)
+    test("KvmSessionTelemetryTracker 长停顿统计（50/100/420ms 准确计入，2500ms 停手排除，连续直方图零污染）") {
+        try kvmExpectNear(KvmSessionTelemetryTracker.maxActiveStallGapMs, 1_500.0, tolerance: 0.001)
+
+        var tracker = KvmSessionTelemetryTracker()
+        // HID gaps: 4ms, 50ms (>40), 100ms (>40, >80), 420ms (>40, >80, >150, excluded from hidGapMs), 2500ms (idle >1500ms), 4ms
+        var evNs: UInt64 = 10_000_000_000
+        let hidGapsMs: [Double] = [0.0, 4.0, 50.0, 100.0, 420.0, 2_500.0, 4.0]
+        for gap in hidGapsMs {
+            evNs += UInt64((gap * 1_000_000.0).rounded())
+            tracker.recordMouseMoveEvent(eventTimestampNs: evNs, nowNs: evNs + 200_000)
+        }
+
+        // Continuous hidGapMs must exclude both 420ms (>250ms) and 2500ms (>250ms): 4, 50, 100, 4 -> 4 samples, max=100ms
+        try kvmExpectEqual(tracker.window.hidGapMs.count, 4, "420ms and 2500ms must not pollute hidGapMs")
+        try kvmExpectNear(tracker.window.hidGapMs.max, 100.0, tolerance: 0.05)
+
+        // Active stall bucket captures 50, 100, 420ms and ignores 2500ms
+        try kvmExpectEqual(tracker.window.hidStallOver40Count, 3, "50, 100, 420 > 40ms")
+        try kvmExpectEqual(tracker.window.hidStallOver80Count, 2, "100, 420 > 80ms")
+        try kvmExpectEqual(tracker.window.hidStallOver150Count, 1, "420 > 150ms")
+        try kvmExpectNear(tracker.window.hidMaxActiveGapMs, 420.0, tolerance: 0.05, "2500ms idle must not raise hidMaxActiveGapMs")
+
+        // Emit gaps: 4ms, 50ms, 100ms, 420ms, 2500ms, 4ms
+        var emitMs: Double = 1_000.0
+        let emitGapsMs: [Double] = [0.0, 4.0, 50.0, 100.0, 420.0, 2_500.0, 4.0]
+        for gap in emitGapsMs {
+            emitMs += gap
+            tracker.recordMouseBatchEmit(atMs: emitMs, source: .push)
+        }
+
+        try kvmExpectEqual(tracker.window.emitGapMs.count, 4, "420ms and 2500ms must not pollute emitGapMs")
+        try kvmExpectNear(tracker.window.emitGapMs.max, 100.0, tolerance: 0.05)
+        try kvmExpectEqual(tracker.window.emitStallOver40Count, 3, "50, 100, 420 > 40ms")
+        try kvmExpectEqual(tracker.window.emitStallOver80Count, 2, "100, 420 > 80ms")
+        try kvmExpectEqual(tracker.window.emitStallOver150Count, 1, "420 > 150ms")
+        try kvmExpectNear(tracker.window.emitMaxActiveGapMs, 420.0, tolerance: 0.05, "2500ms idle must not raise emitMaxActiveGapMs")
+
+        let winLine = tracker.formatWindowSummary(sessionId: 33, windowSec: 2.0)
+        try kvmExpect(winLine.contains("hidStall(>40/80/150/max)=3/2/1/420.0ms"), "missing hidStall in: \(winLine)")
+        try kvmExpect(winLine.contains("emitStall(>40/80/150/max)=3/2/1/420.0ms"), "missing emitStall in: \(winLine)")
+
+        // Rotate window resets window stall counters while preserving sessionTotal
+        tracker.rotateWindow()
+        try kvmExpectEqual(tracker.window.hidStallOver40Count, 0)
+        try kvmExpectEqual(tracker.window.hidMaxActiveGapMs, 0.0)
+        try kvmExpectEqual(tracker.window.emitStallOver150Count, 0)
+        try kvmExpectEqual(tracker.window.emitMaxActiveGapMs, 0.0)
+
+        try kvmExpectEqual(tracker.sessionTotal.hidStallOver40Count, 3)
+        try kvmExpectEqual(tracker.sessionTotal.hidStallOver80Count, 2)
+        try kvmExpectEqual(tracker.sessionTotal.hidStallOver150Count, 1)
+        try kvmExpectNear(tracker.sessionTotal.hidMaxActiveGapMs, 420.0, tolerance: 0.05)
+        try kvmExpectEqual(tracker.sessionTotal.emitStallOver40Count, 3)
+        try kvmExpectEqual(tracker.sessionTotal.emitStallOver80Count, 2)
+        try kvmExpectEqual(tracker.sessionTotal.emitStallOver150Count, 1)
+        try kvmExpectNear(tracker.sessionTotal.emitMaxActiveGapMs, 420.0, tolerance: 0.05)
+
+        let sessionLine = tracker.formatSessionSummary(sessionId: 33, totalSec: 5.0)
+        try kvmExpect(sessionLine.contains("hidStall(>40/80/150/max)=3/2/1/420.0ms"), "missing session hidStall in: \(sessionLine)")
+        try kvmExpect(sessionLine.contains("emitStall(>40/80/150/max)=3/2/1/420.0ms"), "missing session emitStall in: \(sessionLine)")
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
