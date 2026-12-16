@@ -271,7 +271,7 @@ namespace TransferHud
             }
         }
 
-        // 无 WS_EX_TRANSPARENT 以支持点击 × 取消 / 收起 / 打开文件夹；MA_NOACTIVATE 保证永不抢焦点
+        // 无 WS_EX_TRANSPARENT 以支持点击 × 取消（运行中）或关闭（终态）/ 打开文件夹；MA_NOACTIVATE 保证永不抢焦点
         DWORD exStyle = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         m_hwnd = CreateWindowExW(
             exStyle,
@@ -465,21 +465,26 @@ namespace TransferHud
                 }
                 else
                 {
-                    if (OnCollapse) OnCollapse();
+                    if (OnDismiss) OnDismiss();
                     HideImmediately();
                 }
                 return 0;
             }
             if (HitTestBody(cx, cy))
             {
+                if (m_model.phase == Phase::Running)
+                {
+                    return 0;
+                }
                 if (m_model.phase == Phase::Completed && m_model.direction == Direction::Receiving)
                 {
                     if (OnOpenFolder) OnOpenFolder(m_model.firstPath, m_model.destDir);
+                    if (OnDismiss) OnDismiss();
                     HideImmediately();
                 }
                 else
                 {
-                    if (OnCollapse) OnCollapse();
+                    if (OnDismiss) OnDismiss();
                     HideImmediately();
                 }
                 return 0;
@@ -807,7 +812,7 @@ namespace TransferHud
             rt->DrawTextLayout(D2D1::Point2F(textLeft, m_bodyRectDip.top + 29.0f), sl.Get(), subBrush.Get());
         }
 
-        // 5. 右上角 × 取消/收起圆钮
+        // 5. 右上角 × 按钮（运行中用于取消，完成/失败终态用于关闭）
         {
             float cx = (m_cancelRectDip.left + m_cancelRectDip.right) * 0.5f;
             float cy = (m_cancelRectDip.top + m_cancelRectDip.bottom) * 0.5f;

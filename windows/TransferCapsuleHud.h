@@ -2,7 +2,8 @@
 
 // 逐像素 Alpha 分层透明（WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW）
 // Direct2D + DirectWrite Liquid Glass 跨机文件传输悬浮胶囊（296×64 DIP，屏幕右下角任务栏上方）。
-// 仅在传输耗时 > 250ms 时自动弹出，4.5s 自动收起；点击 × 取消 / 收起 / 打开文件夹绝不抢占前景窗口焦点（MA_NOACTIVATE）。
+// 传输开始即立刻弹出并全程常驻直至完成，无手动收起交互；小文件（< 250ms）完成后停留 1s，普通/大文件停留 3s；
+// 点击 × 取消（运行中）或关闭（终态）/ 打开文件夹绝不抢占前景窗口焦点（MA_NOACTIVATE）。
 
 #include <cstdint>
 #include <functional>
@@ -71,7 +72,7 @@ namespace TransferHud
         bool IsVisible() const;
 
         std::function<void()> OnCancel;
-        std::function<void()> OnCollapse;
+        std::function<void()> OnDismiss;
         std::function<void(std::wstring const& /*firstPath*/, std::wstring const& /*destDir*/)> OnOpenFolder;
 
     private:

@@ -6135,9 +6135,9 @@ void AppState::CancelFileTransfer()
     if (m_clipSync) m_clipSync->CancelActiveTransfer();
 }
 
-void AppState::CollapseTransferCapsule()
+void AppState::DismissTransferCapsule()
 {
-    if (m_clipSync) m_clipSync->CollapseTransferCapsule();
+    if (m_clipSync) m_clipSync->DismissTransferCapsule();
 }
 
 void AppState::HandleSystemSuspend()

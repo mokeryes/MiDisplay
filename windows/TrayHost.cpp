@@ -468,7 +468,7 @@ namespace
             case Command::PasteRemoteFilesToDefault: state->PasteRemoteFilesToDefault(); break;
             case Command::DismissRemoteFileIndex: state->DismissRemoteFileIndex(); break;
             case Command::CancelFileTransfer: state->CancelFileTransfer(); break;
-            case Command::CollapseTransferCapsule: state->CollapseTransferCapsule(); break;
+            case Command::DismissTransferCapsule: state->DismissTransferCapsule(); break;
             case Command::ReloadSoftKvmConfig: state->ReloadSoftKvmConfig(); break;
             case Command::SetElevatedStartupTask: state->SetElevatedStartupTaskEnabled(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;

@@ -83,7 +83,7 @@ namespace TrayProtocol
         PasteRemoteFilesToDefault,  // 主面板点击「粘贴至默认目录」触发跨机拉取
         DismissRemoteFileIndex,     // 主面板点击 × 忽略当前待粘贴跨机文件索引
         CancelFileTransfer,         // 悬浮胶囊或主面板点击 × 取消当前发送/接收传输
-        CollapseTransferCapsule,    // 收起右下角传输进度悬浮胶囊
+        DismissTransferCapsule,     // 关闭已完成/失败状态的右下角传输悬浮胶囊
         ReloadSoftKvmConfig,        // 设置页更新跨屏键鼠配置（开关/热键/互换CmdCtrl/切源跟随）后重载
         SetElevatedStartupTask,     // value: 0/1（免 UAC HighestAvailable 计划任务自启开关）
         Exit

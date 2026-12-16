@@ -103,7 +103,7 @@ namespace ClipboardAndFileSync
         void TriggerPasteToDefaultFolder();
         void DismissPendingRemoteIndex();
         void CancelActiveTransfer();
-        void CollapseTransferCapsule();
+        void DismissTransferCapsule();
 
         UiSnapshot GetUiSnapshot() const;
 

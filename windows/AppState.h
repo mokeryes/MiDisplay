@@ -157,7 +157,7 @@ public:
     void PasteRemoteFilesToDefault();
     void DismissRemoteFileIndex();
     void CancelFileTransfer();
-    void CollapseTransferCapsule();
+    void DismissTransferCapsule();
 
     // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) ——
     void StartSoftKvm();
