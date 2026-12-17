@@ -66,6 +66,8 @@ namespace PeerProtocol
     inline constexpr uint64_t kDiscoveredHostTtlMs = 30000;
     inline constexpr uint64_t kPendingTrustTimeoutMs = 30000;
     inline constexpr uint64_t kOsLayoutSuppressionMs = 2500;
+    inline constexpr uint64_t kWakeTopologyFreezeMs = 8000;
+    inline constexpr uint64_t kSuspendTopologyFreezeMs = 12000;
     inline constexpr int kBulkSocketBufferBytes = 256 * 1024;
 
     // —— 统一消息类型注册表（Phase 2 + Phase 3/4 + Synergy v2）——

@@ -45,35 +45,46 @@ namespace
     using XamlPath = winrt::Microsoft::UI::Xaml::Shapes::Path;
     using XamlRectangle = winrt::Microsoft::UI::Xaml::Shapes::Rectangle;
 
-    // 仅在显示排列画布的屏幕矩形内部绘制纯单色矢量 Apple / Windows 标识（严禁使用 U+F8FF 字符）
+    // 仅在显示排列画布的屏幕矩形内部绘制纯单色几何硬件标识（零商标特征）
     UIElement CreateOsVectorLogo(bool isMacOs, UiPalette const& palette, double logoDim)
     {
-        auto logoColor = palette.IsDark
-            ? Ui::Rgba(245, 245, 247, 224)
-            : Ui::Rgba(17, 17, 20, 214);
+        auto logoColor = Ui::WithAlpha(palette.Ink, 0.85);
         auto brush = Ui::Brush(logoColor);
         if (isMacOs)
         {
-            static constexpr wchar_t const* kApplePathXaml =
-                L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' "
-                L"Data='M18.71 19.5C17.88 20.74 17 21.95 15.66 21.97C14.32 22 13.89 21.18 12.37 21.18"
-                L"C10.84 21.18 10.37 21.95 9.1 22C7.79 22.05 6.8 20.68 5.96 19.47"
-                L"C4.25 17 2.94 12.45 4.7 9.39C5.57 7.87 7.13 6.91 8.82 6.88"
-                L"C10.1 6.86 11.32 7.75 12.11 7.75C12.89 7.75 14.37 6.68 15.92 6.84"
-                L"C16.57 6.87 18.39 7.1 19.56 8.82C19.47 8.88 17.39 10.1 17.41 12.63"
-                L"C17.44 15.65 20.06 16.66 20.09 16.67C20.06 16.74 19.67 18.11 18.71 19.5Z"
-                L"M13 3.5C13.73 2.67 14.94 2.04 15.94 2C16.07 3.17 15.6 4.35 14.9 5.19"
-                L"C14.21 6.04 13.07 6.7 11.95 6.61C11.8 5.46 12.36 4.26 13 3.5Z' "
-                L"Stretch='Uniform'/>";
-            auto obj = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kApplePathXaml);
-            auto path = obj.as<XamlPath>();
-            path.Fill(brush);
-            path.Width(logoDim * 0.88);
-            path.Height(logoDim);
-            path.HorizontalAlignment(HorizontalAlignment::Center);
-            path.VerticalAlignment(VerticalAlignment::Center);
-            path.IsHitTestVisible(false);
-            return path;
+            try
+            {
+                static constexpr wchar_t const* kLaptopHardwarePathXaml =
+                    L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' "
+                    L"Data='F0 M 2.5,3.5 H 17.5 V 13.5 H 2.5 Z "
+                    L"M 4.1,5.1 H 15.9 V 11.9 H 4.1 Z "
+                    L"M 1.0,15.2 H 19.0 V 16.6 H 1.0 Z' "
+                    L"Stretch='Uniform'/>";
+                auto obj = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kLaptopHardwarePathXaml);
+                if (auto path = obj.try_as<XamlPath>())
+                {
+                    path.Fill(brush);
+                    path.Width(logoDim);
+                    path.Height(logoDim);
+                    path.HorizontalAlignment(HorizontalAlignment::Center);
+                    path.VerticalAlignment(VerticalAlignment::Center);
+                    path.IsHitTestVisible(false);
+                    return path;
+                }
+            }
+            catch (...)
+            {
+            }
+            Border fallback;
+            fallback.Width(logoDim);
+            fallback.Height(logoDim * 0.72);
+            fallback.CornerRadius(LiquidGlass::UniformRadius(2.0));
+            fallback.BorderThickness(LiquidGlass::UniformThickness(1.5));
+            fallback.BorderBrush(brush);
+            fallback.HorizontalAlignment(HorizontalAlignment::Center);
+            fallback.VerticalAlignment(VerticalAlignment::Center);
+            fallback.IsHitTestVisible(false);
+            return fallback;
         }
 
         double pane = std::max(5.0, (logoDim - 2.0) * 0.5);
@@ -557,7 +568,7 @@ namespace
         case Hotkeys::ControlTargetMode::SelectedMonitor:
             return L"始终控制主面板当前选中的显示器";
         case Hotkeys::ControlTargetMode::AllOnline:
-            return L"同步调节所有已连接的红米显示器";
+            return L"同步调节所有已连接的外接显示器";
         case Hotkeys::ControlTargetMode::FixedMonitor:
             return L"控制指定显示器";
         }
@@ -592,7 +603,7 @@ namespace
         switch (mode)
         {
         case Hotkeys::ControlTargetMode::AllOnline:
-            return L"一键将所有已连接红米显示器联动切换至同一信号源（软 KVM）";
+            return L"一键将所有已连接外接显示器联动切换至同一信号源（软 KVM）";
         case Hotkeys::ControlTargetMode::CursorScreen:
             return L"切换鼠标所在物理屏幕对应的显示器，内置屏自动回退当前选中";
         case Hotkeys::ControlTargetMode::SelectedMonitor:
@@ -1111,7 +1122,17 @@ void SettingsWindow::Show()
     SetForegroundWindow(m_hwnd);
     ConfigureWindowSize(false);
 
-    // 首次打开且尚未配好显示器（或从未自动扫过）时自动扫描局域网 IP
+    // 仅当存在已保存智能屏配置或已连接智能屏时，才按需自动扫描局域网 :5555 ADB IP
+    bool hasSavedSmartProfile = !m_bindableProfiles.empty();
+    bool hasConnectedSmartDisplay = false;
+    for (auto const& d : m_physicalDisplays)
+    {
+        if (d.IsConfigurableSmartMonitor())
+        {
+            hasConnectedSmartDisplay = true;
+            break;
+        }
+    }
     bool hasConfiguredTransport = false;
     for (auto const& p : m_bindableProfiles)
     {
@@ -1125,7 +1146,7 @@ void SettingsWindow::Show()
     {
         OnCommand(TrayProtocol::Command::PeerScanNow, 0);
     }
-    if (!hasConfiguredTransport || !m_hasAutoScanned)
+    if ((hasSavedSmartProfile || hasConnectedSmartDisplay) && (!hasConfiguredTransport || !m_hasAutoScanned))
     {
         m_hasAutoScanned = true;
         StartLanScan();
@@ -2037,20 +2058,24 @@ void SettingsWindow::RebuildSidebar()
     Grid::SetColumn(titleLeft, 0);
     headerRow.Children().Append(titleLeft);
 
-    auto scanBtn = LiquidGlass::CreateInkCapsuleButton(
-        m_lanScanning ? L"扫描中…" : L"扫描 IP",
-        p,
-        m_lanScanning ? std::function<void()>{} : std::function<void()>{ [this] { StartLanScan(); } },
-        false,
-        26.0);
-    scanBtn.Padding(Thickness{ 11.0, 0.0, 11.0, 0.0 });
-    if (m_lanScanning)
+    bool const showSmartIpScan = (smartCount > 0 || !m_bindableProfiles.empty() || m_lanScanning || !m_unassignedIps.empty());
+    if (showSmartIpScan)
     {
-        scanBtn.Opacity(0.55);
-        scanBtn.IsHitTestVisible(false);
+        auto scanBtn = LiquidGlass::CreateInkCapsuleButton(
+            m_lanScanning ? L"扫描中…" : L"扫描 IP",
+            p,
+            m_lanScanning ? std::function<void()>{} : std::function<void()>{ [this] { StartLanScan(); } },
+            false,
+            26.0);
+        scanBtn.Padding(Thickness{ 11.0, 0.0, 11.0, 0.0 });
+        if (m_lanScanning)
+        {
+            scanBtn.Opacity(0.55);
+            scanBtn.IsHitTestVisible(false);
+        }
+        Grid::SetColumn(scanBtn, 1);
+        headerRow.Children().Append(scanBtn);
     }
-    Grid::SetColumn(scanBtn, 1);
-    headerRow.Children().Append(scanBtn);
 
     Grid::SetRow(headerRow, 0);
     cardLayout.Children().Append(headerRow);
@@ -6046,7 +6071,8 @@ std::wstring SettingsWindow::BuildSynergySignature() const
     for (int i = 0; i < std::clamp(m_snapshot.unifiedDisplayCount, 0, TrayProtocol::MaxUnifiedDisplays); ++i)
     {
         auto const& u = m_snapshot.unifiedDisplays[i];
-        sig += Util::Utf8ToWide(u.hostId) + L":" + Util::Utf8ToWide(u.displayKey)
+        sig += Util::Utf8ToWide(u.hostId) + L":" + std::wstring(u.hostName)
+            + L":" + Util::Utf8ToWide(u.displayKey)
             + L":" + (u.isBuiltin ? L"B" : L"E")
             + L":" + std::to_wstring(static_cast<int>(std::lround(u.xMm)))
             + L"," + std::to_wstring(static_cast<int>(std::lround(u.yMm)))
@@ -6106,6 +6132,12 @@ void SettingsWindow::SyncCanvasDisplaysFromSnapshot()
         size_t hn = std::min(hostId.size(), std::size(item.hostId) - 1);
         std::memcpy(item.hostId, hostId.data(), hn);
         std::memcpy(item.hostOs, "windows", 7);
+        std::wstring localHostName = m_snapshot.peerLocalHostName[0] != L'\0'
+            ? std::wstring(m_snapshot.peerLocalHostName)
+            : Util::Utf8ToWide(Config::LocalComputerNameUtf8());
+        size_t hnn = std::min(localHostName.size(), std::size(item.hostName) - 1);
+        std::memcpy(item.hostName, localHostName.data(), hnn * sizeof(wchar_t));
+        item.hostName[hnn] = L'\0';
         std::string keyUtf8 = Util::WideToUtf8(disp.stableKey);
         size_t kn = std::min(keyUtf8.size(), std::size(item.displayKey) - 1);
         std::memcpy(item.displayKey, keyUtf8.data(), kn);
@@ -6415,8 +6447,9 @@ void SettingsWindow::RebuildSynergyPane()
                 {
                     TextBlock ipT;
                     ipT.Text(hstring(Util::Utf8ToWide(LanScanner::FormatCompactDisplayAddress(host.ip))));
+                    ipT.FontFamily(MonospaceFontFamily());
                     ipT.FontSize(12.0);
-                    ipT.Foreground(Ui::Brush(m_palette.Titanium2));
+                    ipT.Foreground(Ui::Brush(m_palette.Titanium));
                     ipT.VerticalAlignment(VerticalAlignment::Center);
                     ipT.MaxLines(1);
                     ipT.TextTrimming(TextTrimming::CharacterEllipsis);
@@ -6928,7 +6961,7 @@ void SettingsWindow::RenderUnifiedCanvas()
     m_canvasOriginOffsetX = (kCanvasW - scaledW) * 0.5 - minX * m_canvasScaleDipPerMm;
     m_canvasOriginOffsetY = (kCanvasH - scaledH) * 0.5 - minY * m_canvasScaleDipPerMm;
 
-    // 2. 渲染每一块屏幕（内置屏 = 笔记本轮廓，外接屏 = 台式显示器轮廓，正中 = 纯单色矢量 Apple / Windows 标识）
+    // 2. 渲染每一块屏幕（内置屏 = 笔记本轮廓，外接屏 = 台式显示器轮廓，正中 = 纯单色几何硬件标识 + hostName 胶囊）
     m_canvasTileRoots.reserve(m_canvasDisplays.size());
     for (size_t i = 0; i < m_canvasDisplays.size(); ++i)
     {
@@ -6936,6 +6969,7 @@ void SettingsWindow::RenderUnifiedCanvas()
         double wDip = std::max(44.0, d.widthMm * m_canvasScaleDipPerMm);
         double hDip = std::max(32.0, d.heightMm * m_canvasScaleDipPerMm);
         bool isMac = (std::string(d.hostOs) == "macos");
+        bool hasHostName = (d.hostName[0] != L'\0');
 
         // 屏幕矩形本体
         Border screenBox;
@@ -6950,13 +6984,39 @@ void SettingsWindow::RenderUnifiedCanvas()
         StackPanel inner;
         inner.VerticalAlignment(VerticalAlignment::Center);
         inner.HorizontalAlignment(HorizontalAlignment::Center);
-        inner.Spacing(4.0);
+        inner.Spacing(hasHostName ? 2.5 : 4.0);
         inner.IsHitTestVisible(false);
 
-        double logoDim = std::clamp(std::min(wDip, hDip) * 0.36, 14.0, 24.0);
+        double logoDim = hasHostName
+            ? std::clamp(std::min(wDip, hDip) * 0.30, 12.0, 20.0)
+            : std::clamp(std::min(wDip, hDip) * 0.36, 14.0, 24.0);
         inner.Children().Append(CreateOsVectorLogo(isMac, m_palette, logoDim));
 
-        if (hDip >= 58.0 && d.title[0] != L'\0')
+        if (hasHostName && hDip >= 44.0)
+        {
+            Border hostPill;
+            hostPill.CornerRadius(LiquidGlass::UniformRadius(6.0));
+            hostPill.Padding(Thickness{ 5.0, 1.0, 5.0, 1.0 });
+            hostPill.HorizontalAlignment(HorizontalAlignment::Center);
+            hostPill.MaxWidth(std::max(32.0, wDip - 8.0));
+            hostPill.Background(Ui::Brush(Ui::WithAlpha(
+                d.isLocal ? m_palette.Ink : m_palette.Titanium,
+                m_palette.IsDark ? 0.18 : 0.10)));
+
+            TextBlock hostLabel;
+            hostLabel.Text(hstring(d.hostName));
+            hostLabel.FontSize(11.0);
+            hostLabel.FontWeight(FontWeights::SemiBold());
+            hostLabel.Foreground(Ui::Brush(d.isLocal ? m_palette.Ink : m_palette.Titanium));
+            hostLabel.HorizontalAlignment(HorizontalAlignment::Center);
+            hostLabel.MaxLines(1);
+            hostLabel.TextTrimming(TextTrimming::CharacterEllipsis);
+            hostPill.Child(hostLabel);
+            inner.Children().Append(hostPill);
+        }
+
+        double const titleMinH = hasHostName ? 72.0 : 58.0;
+        if (hDip >= titleMinH && d.title[0] != L'\0')
         {
             TextBlock nameLabel;
             nameLabel.Text(hstring(d.title));
@@ -7094,7 +7154,7 @@ void SettingsWindow::UpdateUnifiedCanvasPositionsAndSeams()
         Canvas::SetTop(m_canvasTileRoots[i], screenTop);
     }
 
-    // 2. 清除旧边缝高亮并重绘全部 2pt Jade (#1A9E6F) 跨系统相切边缝（macos <-> windows）
+    // 2. 清除旧边缝高亮并重绘全部相切边缝（CrossHost = SeamCrossHost 翡翠光缝，IntraHost = SeamIntraHost 单色微光缝，支持同构 Win↔Win）
     for (auto const& bar : m_canvasSeamBars)
     {
         uint32_t idx = 0;
@@ -7105,16 +7165,17 @@ void SettingsWindow::UpdateUnifiedCanvasPositionsAndSeams()
     }
     m_canvasSeamBars.clear();
 
-    auto addSeamBar = [&](double x, double y, double w, double h) {
+    auto addSeamBar = [&](double x, double y, double w, double h, PeerLayout::CanvasSeamKind kind) {
+        bool const isCross = (kind == PeerLayout::CanvasSeamKind::CrossHost);
         Border bar;
-        bar.Width(std::max(2.0, w));
-        bar.Height(std::max(2.0, h));
+        bar.Width(std::max(isCross ? 2.5 : 1.5, w));
+        bar.Height(std::max(isCross ? 2.5 : 1.5, h));
         bar.CornerRadius(LiquidGlass::UniformRadius(1.0));
-        bar.Background(Ui::Brush(m_palette.Jade));
+        bar.Background(Ui::Brush(isCross ? m_palette.SeamCrossHost : m_palette.SeamIntraHost));
         bar.IsHitTestVisible(false);
         Canvas::SetLeft(bar, x);
         Canvas::SetTop(bar, y);
-        Canvas::SetZIndex(bar, 20);
+        Canvas::SetZIndex(bar, isCross ? 21 : 20);
         m_synergyCanvas.Children().Append(bar);
         m_canvasSeamBars.push_back(bar);
     };
@@ -7122,12 +7183,15 @@ void SettingsWindow::UpdateUnifiedCanvasPositionsAndSeams()
     for (size_t i = 0; i < m_canvasDisplays.size(); ++i)
     {
         auto const& A = m_canvasDisplays[i];
-        std::string osA(A.hostOs);
         for (size_t j = i + 1; j < m_canvasDisplays.size(); ++j)
         {
             auto const& B = m_canvasDisplays[j];
-            std::string osB(B.hostOs);
-            if (osA == osB) continue; // 仅高亮 macos <-> windows 跨系统相切边缝
+            auto const seamKind = PeerLayout::ClassifyCanvasSeamKind(
+                A.hostId, A.isLocal, B.hostId, B.isLocal);
+            if (seamKind == PeerLayout::CanvasSeamKind::None) continue;
+
+            double const thickness = (seamKind == PeerLayout::CanvasSeamKind::CrossHost) ? 2.5 : 1.5;
+            double const halfT = thickness * 0.5;
 
             double aRight = A.xMm + A.widthMm;
             double aBottom = A.yMm + A.heightMm;
@@ -7143,15 +7207,15 @@ void SettingsWindow::UpdateUnifiedCanvasPositionsAndSeams()
             {
                 if (std::fabs(B.xMm - aRight) <= PeerLayout::kSeamTouchGapMaxMm)
                 {
-                    double xDip = m_canvasOriginOffsetX + ((aRight + B.xMm) * 0.5) * m_canvasScaleDipPerMm - 1.0;
+                    double xDip = m_canvasOriginOffsetX + ((aRight + B.xMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
                     double yDip = m_canvasOriginOffsetY + vStart * m_canvasScaleDipPerMm;
-                    addSeamBar(xDip, yDip, 2.0, (vEnd - vStart) * m_canvasScaleDipPerMm);
+                    addSeamBar(xDip, yDip, thickness, (vEnd - vStart) * m_canvasScaleDipPerMm, seamKind);
                 }
                 else if (std::fabs(bRight - A.xMm) <= PeerLayout::kSeamTouchGapMaxMm)
                 {
-                    double xDip = m_canvasOriginOffsetX + ((bRight + A.xMm) * 0.5) * m_canvasScaleDipPerMm - 1.0;
+                    double xDip = m_canvasOriginOffsetX + ((bRight + A.xMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
                     double yDip = m_canvasOriginOffsetY + vStart * m_canvasScaleDipPerMm;
-                    addSeamBar(xDip, yDip, 2.0, (vEnd - vStart) * m_canvasScaleDipPerMm);
+                    addSeamBar(xDip, yDip, thickness, (vEnd - vStart) * m_canvasScaleDipPerMm, seamKind);
                 }
             }
 
@@ -7160,14 +7224,14 @@ void SettingsWindow::UpdateUnifiedCanvasPositionsAndSeams()
                 if (std::fabs(B.yMm - aBottom) <= PeerLayout::kSeamTouchGapMaxMm)
                 {
                     double xDip = m_canvasOriginOffsetX + hStart * m_canvasScaleDipPerMm;
-                    double yDip = m_canvasOriginOffsetY + ((aBottom + B.yMm) * 0.5) * m_canvasScaleDipPerMm - 1.0;
-                    addSeamBar(xDip, yDip, (hEnd - hStart) * m_canvasScaleDipPerMm, 2.0);
+                    double yDip = m_canvasOriginOffsetY + ((aBottom + B.yMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
+                    addSeamBar(xDip, yDip, (hEnd - hStart) * m_canvasScaleDipPerMm, thickness, seamKind);
                 }
                 else if (std::fabs(bBottom - A.yMm) <= PeerLayout::kSeamTouchGapMaxMm)
                 {
                     double xDip = m_canvasOriginOffsetX + hStart * m_canvasScaleDipPerMm;
-                    double yDip = m_canvasOriginOffsetY + ((bBottom + A.yMm) * 0.5) * m_canvasScaleDipPerMm - 1.0;
-                    addSeamBar(xDip, yDip, (hEnd - hStart) * m_canvasScaleDipPerMm, 2.0);
+                    double yDip = m_canvasOriginOffsetY + ((bBottom + A.yMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
+                    addSeamBar(xDip, yDip, (hEnd - hStart) * m_canvasScaleDipPerMm, thickness, seamKind);
                 }
             }
         }

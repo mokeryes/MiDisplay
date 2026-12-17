@@ -2070,6 +2070,157 @@ namespace
             }
         }
     }
+
+    // 24. P0 v2.8.0: 双路径解绑保留本机校准、画布元数据回填、同构画布光缝分类、0mm HiDPI 修正与 16 屏容量
+    void TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback()
+    {
+        // A. StripRemotePeerDisplaysOnUnpair: 保留本机多屏精确 mm 校准坐标 + 仅清理远端 rememberedOrigins
+        {
+            PeerProtocol::UnifiedWorkspaceLayout existing{};
+            existing.v = PeerProtocol::kProtocolVersion;
+            existing.updatedAtMs = 10000;
+            existing.updatedByHostId = "win-local";
+
+            PeerProtocol::UnifiedDisplayPlacement loc1{};
+            loc1.hostId = "win-local";
+            loc1.hostOs = "windows";
+            loc1.hostName = "Desk-Win";
+            loc1.displayKey = "win-disp-1";
+            loc1.smartMonitorId = "AA11BB22";
+            loc1.widthMm = 597.0; loc1.heightMm = 336.0;
+            loc1.xMm = 12.5; loc1.yMm = -44.2;
+
+            PeerProtocol::UnifiedDisplayPlacement loc2{};
+            loc2.hostId = "win-local";
+            loc2.hostOs = "windows";
+            loc2.hostName = "Desk-Win";
+            loc2.displayKey = "win-disp-2";
+            loc2.widthMm = 336.0; loc2.heightMm = 597.0;
+            loc2.xMm = 609.5; loc2.yMm = -180.7;
+
+            PeerProtocol::UnifiedDisplayPlacement rem1{};
+            rem1.hostId = "win-peer";
+            rem1.hostOs = "windows";
+            rem1.hostName = "Laptop-Win";
+            rem1.displayKey = "peer-disp-1";
+            rem1.widthMm = 344.0; rem1.heightMm = 215.0;
+            rem1.xMm = -331.5; rem1.yMm = 30.0;
+
+            existing.displays = { loc1, loc2, rem1 };
+
+            std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> remembered{
+                { "win-local#win-disp-1", { 12.5, -44.2 } },
+                { "win-local#win-disp-2", { 609.5, -180.7 } },
+                { "win-local#win-offline-3", { -597.0, 0.0 } },
+                { "win-peer#peer-disp-1", { -331.5, 30.0 } },
+                { "old-mac#mac-1", { 999.0, 10.0 } },
+            };
+
+            auto stripped = PeerLayout::StripRemotePeerDisplaysOnUnpair(
+                existing, "win-local", remembered, 20000);
+            EXPECT_TRUE(stripped.has_value());
+            EXPECT_EQ(stripped->updatedAtMs, 20000);
+            EXPECT_EQ(stripped->updatedByHostId, "win-local");
+            EXPECT_EQ(stripped->displays.size(), size_t(2));
+            EXPECT_EQ(stripped->displays[0].displayKey, "win-disp-1");
+            EXPECT_NEAR(stripped->displays[0].xMm, 12.5, 1e-6);
+            EXPECT_NEAR(stripped->displays[0].yMm, -44.2, 1e-6);
+            EXPECT_NEAR(stripped->displays[0].widthMm, 597.0, 1e-6);
+            EXPECT_EQ(stripped->displays[0].smartMonitorId, "AA11BB22");
+            EXPECT_EQ(stripped->displays[1].displayKey, "win-disp-2");
+            EXPECT_NEAR(stripped->displays[1].xMm, 609.5, 1e-6);
+            EXPECT_NEAR(stripped->displays[1].yMm, -180.7, 1e-6);
+
+            // rememberedOrigins 清理了全部远端键，100% 保留本机活跃与离线记忆原点
+            EXPECT_EQ(remembered.size(), size_t(3));
+            EXPECT_TRUE(remembered.find("win-local#win-disp-1") != remembered.end());
+            EXPECT_TRUE(remembered.find("win-local#win-disp-2") != remembered.end());
+            EXPECT_TRUE(remembered.find("win-local#win-offline-3") != remembered.end());
+            EXPECT_TRUE(remembered.find("win-peer#peer-disp-1") == remembered.end());
+            EXPECT_TRUE(remembered.find("old-mac#mac-1") == remembered.end());
+
+            // existing == std::nullopt 时返回 nullopt 且仍清理远端键
+            remembered["ghost-peer#g1"] = { 1.0, 2.0 };
+            auto emptyStrip = PeerLayout::StripRemotePeerDisplaysOnUnpair(
+                std::nullopt, "win-local", remembered, 21000);
+            EXPECT_TRUE(!emptyStrip.has_value());
+            EXPECT_TRUE(remembered.find("ghost-peer#g1") == remembered.end());
+            EXPECT_TRUE(remembered.find("win-local#win-disp-1") != remembered.end());
+
+            // B. BackfillDisplayMetadataFromExisting: 画布提交（无 smartMonitorId）回填保留 smartMonitorId
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> canvasEdited = stripped->displays;
+            canvasEdited[0].smartMonitorId.clear();
+            canvasEdited[0].xMm = 50.0;
+            canvasEdited[0].yMm = -10.0;
+            PeerLayout::BackfillDisplayMetadataFromExisting(canvasEdited, existing);
+            EXPECT_EQ(canvasEdited[0].smartMonitorId, "AA11BB22");
+            EXPECT_NEAR(canvasEdited[0].xMm, 50.0, 1e-6);
+            EXPECT_NEAR(canvasEdited[0].yMm, -10.0, 1e-6);
+        }
+
+        // C. ClassifyCanvasSeamKind: 同构 Win↔Win 与同机接缝判定（绝不依赖 hostOs）
+        {
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("win-a", true, "win-b", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("win-a", true, "win-a", true)
+                == PeerLayout::CanvasSeamKind::IntraHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("mac-1", false, "mac-2", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+            // hostId 为空时回退 isLocalA != isLocalB
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("", true, "", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("", true, "", true)
+                == PeerLayout::CanvasSeamKind::IntraHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("win-a", true, "", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+        }
+
+        // D. SafeMmExtent HiDPI 修正 & 2 参数旧签名兼容
+        {
+            // 有真实 EDID mm 时原样返回
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(597.0, 3840.0, 2.0), 597.0, 1e-6);
+            // 旧双参数默认 dpiScale=1.0 兼容
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 1920.0), 508.0, 0.05);
+            // 4K 150% 无 EDID: 3840 / (96 * 1.5) * 25.4 ≈ 677.33mm（而非 1016mm 40 寸巨屏）
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 3840.0, 1.5), 677.333, 0.1);
+            // 4K 200% 无 EDID: 3840 / (96 * 2.0) * 25.4 = 508.0mm
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 3840.0, 2.0), 508.0, 0.05);
+            // 非法 dpiScale (<= 1.0) 安全钳位为 1.0
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 1920.0, 0.0), 508.0, 0.05);
+
+            // Windows 4K 150% (boundsW==pixelWidth==3840, scaleFactor=1.5, orientedWidthMm=0)
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = "win-hidpi"; winTopo.os = "windows";
+            PeerProtocol::PeerDisplayDescriptor win4k{};
+            win4k.displayKey = "w4k"; win4k.isActive = true; win4k.isPrimary = true;
+            win4k.boundsW = 3840.0; win4k.boundsH = 2160.0;
+            win4k.pixelWidth = 3840; win4k.pixelHeight = 2160;
+            win4k.scaleFactor = 1.5;
+            win4k.orientedWidthMm = 0.0; win4k.orientedHeightMm = 0.0;
+            auto winPlace = PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winTopo, win4k, 0.0, 0.0);
+            EXPECT_NEAR(winPlace.widthMm, 677.333, 0.1);
+            EXPECT_NEAR(winPlace.heightMm, 381.0, 0.1);
+
+            // macOS 5K Retina 2x (boundsW=2560 点坐标, pixelWidth=5120, scaleFactor=2.0, orientedWidthMm=0) 不重复除
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-hidpi"; macTopo.os = "macos";
+            PeerProtocol::PeerDisplayDescriptor mac5k{};
+            mac5k.displayKey = "m5k"; mac5k.isActive = true; mac5k.isPrimary = true;
+            mac5k.boundsW = 2560.0; mac5k.boundsH = 1440.0;
+            mac5k.pixelWidth = 5120; mac5k.pixelHeight = 2880;
+            mac5k.scaleFactor = 2.0;
+            mac5k.orientedWidthMm = 0.0; mac5k.orientedHeightMm = 0.0;
+            auto macPlace = PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macTopo, mac5k, 0.0, 0.0);
+            EXPECT_NEAR(macPlace.widthMm, 677.333, 0.1);
+            EXPECT_NEAR(macPlace.heightMm, 381.0, 0.1);
+        }
+
+        // E. TrayProtocol 容量扩容至 8 / 16
+        {
+            EXPECT_EQ(TrayProtocol::MaxPeerRemoteDisplays, 8);
+            EXPECT_EQ(TrayProtocol::MaxUnifiedDisplays, 16);
+        }
+    }
 } // namespace
 
 int main()
@@ -2098,6 +2249,7 @@ int main()
     RunTest("SmartMonitorId JSON Codec & RememberedDisplayOrigins Persistence", TestSmartMonitorIdAndRememberedOriginsCodec);
     RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);
     RunTest("OffHost Layout Guard Preserves Calibrated Peer & 3-Screen Round-Trip Seams", TestOffHostLayoutGuardPreservesCalibratedPeerAndThreeScreenRoundTrip);
+    RunTest("Unpair Preserves Local Calibration, Homogeneous Seams, HiDPI SafeMmExtent & 16-Display Capacity", TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
