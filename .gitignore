@@ -1,6 +1,7 @@
 build/
 .cache/
 .DS_Store
+docs/MiDisplayLogs-*.md
 
 android/build/
 android/.keystore/
