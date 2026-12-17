@@ -32,6 +32,8 @@ namespace OffHostDisconnect
     inline constexpr std::array<uint64_t, 3> kReconnectRetryDelaysMs = { 600, 1400, 2600 };
     // 三轮快速 HPD 重试后若显示器仍在慢速 DP Link Training，按低频兜底重试
     inline constexpr uint64_t kPostRetrySlowIntervalMs = 2500;
+    // 慢速兜底重试上限（12 次 ≈ 30s），达限后自动停止定时唤醒避免无限空转与日志刷屏
+    inline constexpr uint32_t kMaxSlowReconnectAttempts = 12;
 
     namespace Detail
     {
@@ -131,6 +133,11 @@ namespace OffHostDisconnect
         // 系统休眠挂起中或处于唤醒保护窗口（如 8s kWakeTopologyFreezeMs）时，冻结拔线计时避免误杀
         bool systemSuspended{ false };
         bool inWakeGraceWindow{ false };
+        // 孤儿非活动物理屏本地端口可信判定（由 AppState 经 ResolveTrustedInactiveLocalPort 显式填充；
+        // nullopt 兼容既有单测：有 EffectiveLocalPort 视为 true，无 EffectiveLocalPort 时仅单一物理口 Dp 可放行）
+        std::optional<bool> inactiveLocalPortTrusted;
+        // 待切目标端口已被其他主机占用（PeerLink 声明 / BLE 租约 / 原始 portHosts），禁止触发本机孤儿屏唤醒
+        bool pendingSwitchOwnedByOtherHost{ false };
     };
 
     inline TargetAvailability ResolveTargetAvailability(MonitorEvaluationInput const& in) noexcept
@@ -294,23 +301,65 @@ namespace OffHostDisconnect
                 bool const physAvailForRetry = (avail == TargetAvailability::Available);
                 bool const slowRetryOnly = (avail == TargetAvailability::QueryFailed);
 
-                // 1a. 功能开关被关闭：无条件立即重连恢复
+                // 1a. 功能开关被关闭：无条件立即重连恢复；若线缆真拔线且不在休眠/唤醒保护窗内，宽限期后收敛释放 pin
                 if (!featureEnabled)
                 {
-                    tracker.unplugSinceMs.reset();
-                    tracker.unplugDropFired = false;
-                    tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
                     tracker.offlineSinceMs.reset();
                     tracker.offlineEscapeSuppressedByPeer = false;
-                    if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly) && !targetKey.empty())
+                    if (avail == TargetAvailability::QueryFailed || m.inWakeGraceWindow)
                     {
-                        reconnectActions.push_back(PlannedAction{
-                            ActionKind::Reconnect,
-                            m.monitorId,
-                            targetKey,
-                            localPort,
-                            ReconnectReason::FeatureDisabled
-                        });
+                        tracker.unplugSinceMs.reset();
+                        tracker.unplugDropFired = false;
+                        tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
+                    }
+                    else if (avail == TargetAvailability::Unavailable)
+                    {
+                        bool const isDpTransport = (m.localTransportFamily == SystemDisplay::DisplayTransportFamily::Dp);
+                        uint64_t const graceMs = isDpTransport ? kDpReturnUnplugGraceMs : kUnplugGracePeriodMs;
+                        tracker.activeUnplugGraceMs = graceMs;
+                        if (!tracker.unplugSinceMs.has_value())
+                        {
+                            tracker.unplugSinceMs = nowMs;
+                        }
+                        if (!tracker.unplugDropFired
+                            && nowMs >= *tracker.unplugSinceMs
+                            && (nowMs - *tracker.unplugSinceMs) >= graceMs)
+                        {
+                            tracker.unplugDropFired = true;
+                            ResetReconnectState(tracker, !physAvailForRetry);
+                            if (!targetKey.empty())
+                            {
+                                reconnectActions.push_back(PlannedAction{
+                                    ActionKind::DropPhysicalUnplug,
+                                    m.monitorId,
+                                    targetKey,
+                                    localPort,
+                                    ReconnectReason::None
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        tracker.unplugSinceMs.reset();
+                        tracker.unplugDropFired = false;
+                        tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
+                    }
+
+                    if (!tracker.unplugDropFired)
+                    {
+                        PrepareReconnectForInput(tracker, m, avail);
+                        if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly) && !targetKey.empty())
+                        {
+                            reconnectActions.push_back(PlannedAction{
+                                ActionKind::Reconnect,
+                                m.monitorId,
+                                targetKey,
+                                localPort,
+                                ReconnectReason::FeatureDisabled
+                            });
+                        }
                     }
                     continue;
                 }
@@ -348,10 +397,7 @@ namespace OffHostDisconnect
                         {
                             tracker.unplugDropFired = true;
                             tracker.offlineEscapeSuppressedByPeer = false;
-                            tracker.reconnectStartedAtMs.reset();
-                            tracker.lastReconnectAttemptAtMs.reset();
-                            tracker.nextRetryIndex = 0;
-                            tracker.reconnectSlowOnly = false;
+                            ResetReconnectState(tracker, !physAvailForRetry);
                             if (!targetKey.empty())
                             {
                                 reconnectActions.push_back(PlannedAction{
@@ -425,14 +471,11 @@ namespace OffHostDisconnect
 
                 if (reason == ReconnectReason::None)
                 {
-                    tracker.reconnectStartedAtMs.reset();
-                    tracker.lastReconnectAttemptAtMs.reset();
-                    tracker.nextRetryIndex = 0;
-                    tracker.reconnectSlowOnly = false;
-                    tracker.wasTargetUnavailable = !physAvailForRetry;
+                    ResetReconnectState(tracker, !physAvailForRetry);
                     continue;
                 }
 
+                PrepareReconnectForInput(tracker, m, avail);
                 if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly) && !targetKey.empty())
                 {
                     reconnectActions.push_back(PlannedAction{
@@ -485,16 +528,24 @@ namespace OffHostDisconnect
 
                 ReconnectReason reason = ReconnectReason::None;
                 bool userExplicitSwitch = false;
-                if (m.pendingLocalSwitchTarget.has_value()
+                if (!m.pendingSwitchOwnedByOtherHost
+                    && m.pendingLocalSwitchTarget.has_value()
                     && BleProtocol::IsValidSourceId(*m.pendingLocalSwitchTarget))
                 {
                     if (localPort.has_value())
                     {
-                        userExplicitSwitch = (*m.pendingLocalSwitchTarget == *localPort);
+                        bool const portTrusted = m.inactiveLocalPortTrusted.value_or(true);
+                        userExplicitSwitch = portTrusted && (*m.pendingLocalSwitchTarget == *localPort);
                     }
-                    else
+                    else if (m.localTransportFamily != SystemDisplay::DisplayTransportFamily::Unknown)
                     {
-                        userExplicitSwitch = MatchesTransportOrUnknown(*m.pendingLocalSwitchTarget, m.localTransportFamily);
+                        bool const allowByTrust = m.inactiveLocalPortTrusted.has_value()
+                            ? *m.inactiveLocalPortTrusted
+                            : (m.localTransportFamily == SystemDisplay::DisplayTransportFamily::Dp);
+                        if (allowByTrust)
+                        {
+                            userExplicitSwitch = MatchesTransportOrUnknown(*m.pendingLocalSwitchTarget, m.localTransportFamily);
+                        }
                     }
                 }
 
@@ -503,23 +554,22 @@ namespace OffHostDisconnect
                     reason = ReconnectReason::DetachedTargetUserSwitch;
                 }
                 else if (localPort.has_value()
+                    && m.inactiveLocalPortTrusted.value_or(true)
                     && m.isOnline
                     && (ownership == HostOwnership::OnLocalHost)
-                    && m.inactiveDisplayActiveInDatabase)
+                    && m.inactiveDisplayActiveInDatabase
+                    && !m.inWakeGraceWindow)
                 {
                     reason = ReconnectReason::DetachedTargetTakeover;
                 }
 
                 if (reason == ReconnectReason::None)
                 {
-                    tracker.reconnectStartedAtMs.reset();
-                    tracker.lastReconnectAttemptAtMs.reset();
-                    tracker.nextRetryIndex = 0;
-                    tracker.reconnectSlowOnly = false;
-                    tracker.wasTargetUnavailable = !physAvailForRetry;
+                    ResetReconnectState(tracker, !physAvailForRetry);
                     continue;
                 }
 
+                PrepareReconnectForInput(tracker, m, avail);
                 if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly))
                 {
                     reconnectActions.push_back(PlannedAction{
@@ -563,11 +613,7 @@ namespace OffHostDisconnect
                 tracker.unplugSinceMs.reset();
                 tracker.unplugDropFired = false;
                 tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
-                tracker.reconnectStartedAtMs.reset();
-                tracker.lastReconnectAttemptAtMs.reset();
-                tracker.nextRetryIndex = 0;
-                tracker.reconnectSlowOnly = false;
-                tracker.wasTargetUnavailable = false;
+                ResetReconnectState(tracker, false);
 
                 auto const localPort = EffectiveLocalPort(m);
                 auto const ownership = ClassifyOwnership(m);
@@ -671,7 +717,7 @@ namespace OffHostDisconnect
                     {
                         considerDue(*tracker.reconnectStartedAtMs + kReconnectRetryDelaysMs[tracker.nextRetryIndex]);
                     }
-                    else
+                    else if (tracker.slowRetryCount < kMaxSlowReconnectAttempts)
                     {
                         uint64_t base = tracker.lastReconnectAttemptAtMs.value_or(*tracker.reconnectStartedAtMs);
                         considerDue(base + kPostRetrySlowIntervalMs);
@@ -707,11 +753,7 @@ namespace OffHostDisconnect
             it->second.unplugSinceMs.reset();
             it->second.unplugDropFired = false;
             it->second.activeUnplugGraceMs = kUnplugGracePeriodMs;
-            it->second.reconnectStartedAtMs.reset();
-            it->second.lastReconnectAttemptAtMs.reset();
-            it->second.nextRetryIndex = 0;
-            it->second.reconnectSlowOnly = false;
-            it->second.wasTargetUnavailable = false;
+            ResetReconnectState(it->second, false);
         }
 
         void NotifyDisconnectSucceeded(std::string const& monitorId) noexcept
@@ -742,10 +784,57 @@ namespace OffHostDisconnect
             std::optional<uint64_t> reconnectStartedAtMs;
             std::optional<uint64_t> lastReconnectAttemptAtMs;
             size_t nextRetryIndex{ 0 };
+            uint32_t slowRetryCount{ 0 };
             bool reconnectSlowOnly{ false };
             bool wasTargetUnavailable{ false };
             bool suspendedFrozen{ false };
+            std::optional<int> lastReconnectCurrentSource;
+            std::optional<int> lastReconnectPendingTarget;
+            TargetAvailability lastReconnectAvailability{ TargetAvailability::Available };
         };
+
+        static void ResetReconnectState(PerMonitorTracker& tracker, bool targetUnavailable) noexcept
+        {
+            tracker.reconnectStartedAtMs.reset();
+            tracker.lastReconnectAttemptAtMs.reset();
+            tracker.nextRetryIndex = 0;
+            tracker.slowRetryCount = 0;
+            tracker.reconnectSlowOnly = false;
+            tracker.wasTargetUnavailable = targetUnavailable;
+            tracker.lastReconnectCurrentSource.reset();
+            tracker.lastReconnectPendingTarget.reset();
+            tracker.lastReconnectAvailability = TargetAvailability::Available;
+        }
+
+        static void PrepareReconnectForInput(
+            PerMonitorTracker& tracker,
+            MonitorEvaluationInput const& m,
+            TargetAvailability avail) noexcept
+        {
+            if (tracker.reconnectStartedAtMs.has_value())
+            {
+                bool const sourceChanged = (m.currentSource != tracker.lastReconnectCurrentSource);
+                bool const pendingChanged = (m.pendingLocalSwitchTarget != tracker.lastReconnectPendingTarget);
+                bool const availRecovered =
+                    (tracker.lastReconnectAvailability != TargetAvailability::Available)
+                    && (avail == TargetAvailability::Available);
+                if (sourceChanged || pendingChanged || availRecovered)
+                {
+                    bool const wasExhausted = (tracker.slowRetryCount >= kMaxSlowReconnectAttempts)
+                        && (tracker.reconnectSlowOnly || tracker.nextRetryIndex >= kReconnectRetryDelaysMs.size());
+                    tracker.slowRetryCount = 0;
+                    if (wasExhausted)
+                    {
+                        tracker.reconnectStartedAtMs.reset();
+                        tracker.lastReconnectAttemptAtMs.reset();
+                        tracker.nextRetryIndex = 0;
+                    }
+                }
+            }
+            tracker.lastReconnectCurrentSource = m.currentSource;
+            tracker.lastReconnectPendingTarget = m.pendingLocalSwitchTarget;
+            tracker.lastReconnectAvailability = avail;
+        }
 
         static bool ShouldEmitReconnectAttempt(
             PerMonitorTracker& tracker,
@@ -763,14 +852,20 @@ namespace OffHostDisconnect
                 tracker.reconnectStartedAtMs = nowMs;
                 tracker.lastReconnectAttemptAtMs = nowMs;
                 tracker.nextRetryIndex = 0;
+                tracker.slowRetryCount = 0;
                 return true;
             }
 
             if (slowRetryOnly)
             {
+                if (tracker.slowRetryCount >= kMaxSlowReconnectAttempts)
+                {
+                    return false;
+                }
                 uint64_t const base = tracker.lastReconnectAttemptAtMs.value_or(*tracker.reconnectStartedAtMs);
                 if (nowMs >= base + kPostRetrySlowIntervalMs)
                 {
+                    ++tracker.slowRetryCount;
                     tracker.lastReconnectAttemptAtMs = nowMs;
                     return true;
                 }
@@ -801,9 +896,14 @@ namespace OffHostDisconnect
                 return false;
             }
 
+            if (tracker.slowRetryCount >= kMaxSlowReconnectAttempts)
+            {
+                return false;
+            }
             uint64_t const base = tracker.lastReconnectAttemptAtMs.value_or(*tracker.reconnectStartedAtMs);
             if (nowMs >= base + kPostRetrySlowIntervalMs)
             {
+                ++tracker.slowRetryCount;
                 tracker.lastReconnectAttemptAtMs = nowMs;
                 return true;
             }

@@ -375,7 +375,60 @@ namespace
             std::string safeRead = logger.ReadRuntimeDiagnosticSummary();
             t.Check(!Contains(safeRead, "leak_from_disk"), "read path also sanitizes");
             t.Check(Contains(safeRead, "token=[REDACTED]\n"), "read path redacts token");
-            t.Check(safeRead.size() <= 64u * 1024u + 32u, "read bounded by 64KB raw cap");
+            t.Check(safeRead.size() <= 64u * 1024u, "read bounded by strict 64KB cap");
+
+            // UTF-8 多字节 64KB 安全截断：写入侧与读取侧均不得从 2/3/4 字节字符中间截断
+            auto isValidUtf8 = [](std::string_view s) -> bool {
+                std::size_t i = 0;
+                while (i < s.size())
+                {
+                    unsigned char c = static_cast<unsigned char>(s[i]);
+                    std::size_t seqLen = 0;
+                    if ((c & 0x80u) == 0x00u) seqLen = 1;
+                    else if ((c & 0xE0u) == 0xC0u) seqLen = 2;
+                    else if ((c & 0xF0u) == 0xE0u) seqLen = 3;
+                    else if ((c & 0xF8u) == 0xF0u) seqLen = 4;
+                    else return false;
+                    if (i + seqLen > s.size()) return false;
+                    for (std::size_t k = 1; k < seqLen; ++k)
+                    {
+                        if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+                    }
+                    i += seqLen;
+                }
+                return true;
+            };
+
+            // 覆盖 2/3/4 字节多字节字符在 64KB 边界的所有对齐偏移
+            std::string const utf8Samples[] = {
+                "\xC3\xA9",         // 2B: é
+                "\xE4\xB8\xAD",     // 3B: 中
+                "\xF0\x9F\x98\x80", // 4B: 😀
+            };
+            for (auto const& ch : utf8Samples)
+            {
+                for (std::size_t pad = 0; pad < ch.size(); ++pad)
+                {
+                    std::string payload(pad, 'X');
+                    while (payload.size() < 68u * 1024u)
+                    {
+                        payload += ch;
+                    }
+                    // 1) WriteRuntimeDiagnosticSummary 写入侧安全截断
+                    t.Check(logger.WriteRuntimeDiagnosticSummary(payload), "write huge utf8 ok");
+                    std::string writtenDisk = ReadAll(logger.DiagnosticSummaryFile());
+                    t.Check(writtenDisk.size() <= 64u * 1024u, "written utf8 <= 64KB");
+                    t.Check(writtenDisk.size() > 64u * 1024u - ch.size(), "written utf8 keeps max complete chars");
+                    t.Check(isValidUtf8(writtenDisk), "written utf8 has no split multibyte char");
+
+                    // 2) ReadRuntimeDiagnosticSummary 读取侧安全截断（外部直接写入 >64KB 原文）
+                    WriteAll(logger.DiagnosticSummaryFile(), payload);
+                    std::string readUtf8 = logger.ReadRuntimeDiagnosticSummary();
+                    t.Check(readUtf8.size() <= 64u * 1024u, "read utf8 <= 64KB");
+                    t.Check(readUtf8.size() > 64u * 1024u - ch.size(), "read utf8 keeps max complete chars");
+                    t.Check(isValidUtf8(readUtf8), "read utf8 has no split multibyte char");
+                }
+            }
 
             // ClearLogs 同步清理 diag_state.txt
             logger.ClearLogs();
