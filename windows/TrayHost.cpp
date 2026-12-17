@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "AppLogger.h"
 #include "AppState.h"
 #include "Config.h"
 #include "Crash.h"
@@ -687,6 +688,9 @@ int RunTray()
         CloseHandle(instance);
         return window ? 0 : 1;
     }
+    MiDisplay::AppLogger::Shared().Info(
+        MiDisplay::AppLogger::BuildStartupFingerprintHeader(),
+        MiDisplay::LogCategory::App);
     Crash::SetEmergencyCleanup(&EmergencyRestoreDisplaysOnCrash);
     int result = TrayHost().Run();
     CloseHandle(instance);

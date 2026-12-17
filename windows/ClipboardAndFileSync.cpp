@@ -628,6 +628,9 @@ namespace ClipboardAndFileSync
             uint32_t slotId{ 0 };
             std::vector<std::filesystem::path> sourcePaths;
             std::string targetOs;
+            uint64_t startedAtTick{ 0 };
+            int dirsSent{ 0 };
+            std::string topExts{ "none" };
 
             std::atomic<bool> cancelled{ false };
             std::atomic<bool> paused{ false };
@@ -670,6 +673,7 @@ namespace ClipboardAndFileSync
 
             std::unique_ptr<ClipboardSync::FileTransferReceiver> receiver;
             uint64_t lastProgressFeedbackMs{ 0 };
+            uint64_t lastThroughputLogMs{ 0 };
             std::thread writerThread;
         };
 
@@ -1348,6 +1352,13 @@ namespace ClipboardAndFileSync
             auto failAndNotify = [&](std::string const& reason) {
                 uint64_t done = session->receiver ? session->receiver->BytesDone() : 0;
                 uint64_t tot = session->receiver ? session->receiver->TotalBytes() : 0;
+                uint64_t nowMs = NowSteadyMs();
+                uint64_t elapsedMs = (nowMs >= session->startedAtTick) ? (nowMs - session->startedAtTick) : 0;
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[XFER #" + session->transferId + "] fail dir=rx reason=" + reason
+                    + " done=" + std::to_string(done) + "/" + std::to_string(tot)
+                    + " elapsed_ms=" + std::to_string(elapsedMs),
+                    MiDisplay::LogCategory::Peer);
                 if (session->receiver)
                 {
                     session->receiver->AbortAndCleanup(reason);
@@ -1422,6 +1433,11 @@ namespace ClipboardAndFileSync
                     int totalFiles = session->receiver->TotalFiles();
                     bool mfFinal = session->receiver->ManifestFinal();
                     uint64_t now = NowSteadyMs();
+                    MiDisplay::AppLogger::Shared().Info(
+                        "[XFER #" + tid + "] manifest dir=rx final=" + std::string(mfFinal ? "1" : "0")
+                        + " files=" + std::to_string(totalFiles)
+                        + " bytes=" + std::to_string(tot),
+                        MiDisplay::LogCategory::Peer);
                     PostToTray([this, tid, now, done, tot, filesDone, totalFiles, mfFinal]() {
                         bool updated = false;
                         {
@@ -1470,6 +1486,21 @@ namespace ClipboardAndFileSync
                     }
 
                     bool const pausedNow = session->paused.load(std::memory_order_acquire);
+                    if (!pausedNow && now >= session->lastThroughputLogMs && (now - session->lastThroughputLogMs) >= 5000ull)
+                    {
+                        session->lastThroughputLogMs = now;
+                        uint64_t doneLog = session->receiver->BytesDone();
+                        uint64_t totLog = session->receiver->TotalBytes();
+                        int filesDoneLog = session->receiver->FilesDone();
+                        int totalFilesLog = session->receiver->TotalFiles();
+                        uint64_t elapsedMs = (now >= session->startedAtTick) ? (now - session->startedAtTick) : 1;
+                        MiDisplay::AppLogger::Shared().Info(
+                            "[XFER #" + tid + "] progress dir=rx done=" + std::to_string(doneLog)
+                            + "/" + std::to_string(totLog)
+                            + " files=" + std::to_string(filesDoneLog) + "/" + std::to_string(totalFilesLog)
+                            + " rate=" + ClipboardSync::FormatTransferMbps(doneLog, elapsedMs) + "MB/s",
+                            MiDisplay::LogCategory::Peer);
+                    }
                     if (pausedNow)
                     {
                         uint64_t done = session->receiver->BytesDone();
@@ -1527,6 +1558,20 @@ namespace ClipboardAndFileSync
                         uint64_t done = session->receiver->BytesDone();
                         uint64_t tot = (std::max)(session->receiver->TotalBytes(), done);
                         int filesDone = session->receiver->FilesDone();
+                        int dirsDone = session->receiver->DirsDone();
+                        int renames = session->receiver->CollisionRenameCount();
+                        std::string exts = session->receiver->TopExtensionsSummary();
+                        uint64_t endNow = NowSteadyMs();
+                        uint64_t elapsedMs = (endNow >= session->startedAtTick) ? (endNow - session->startedAtTick) : 0;
+                        MiDisplay::AppLogger::Shared().Info(
+                            "[XFER #" + tid + "] complete dir=rx files=" + std::to_string(filesDone)
+                            + " dirs=" + std::to_string(dirsDone)
+                            + " bytes=" + std::to_string(done)
+                            + " elapsed_ms=" + std::to_string(elapsedMs)
+                            + " avg=" + ClipboardSync::FormatTransferMbps(done, elapsedMs) + "MB/s"
+                            + " renames=" + std::to_string(renames)
+                            + " exts=" + exts,
+                            MiDisplay::LogCategory::Peer);
                         auto finalized = session->receiver->FinalizedPaths();
                         auto targetKind = session->targetKind;
                         bool const isDragDrop = session->isDragDrop;
@@ -1644,12 +1689,21 @@ namespace ClipboardAndFileSync
             session->destDir = destDir;
             session->startedAtTick = nowMs;
             session->lastProgressFeedbackMs = nowMs;
+            session->lastThroughputLogMs = nowMs;
             session->receiver = std::make_unique<ClipboardSync::FileTransferReceiver>(
                 transferId,
                 std::filesystem::path(destDir),
                 /*sanitizeForWindows=*/true,
                 &QueryWin32FreeDiskSpace,
                 &destRenameMutex);
+
+            MiDisplay::AppLogger::Shared().Info(
+                "[XFER #" + transferId + "] start dir=rx items=" + std::to_string((std::max)(1, initialItemCount))
+                + " bytes=" + std::to_string(knownBytes)
+                + " has_dirs=" + std::string(hasDirectories ? "1" : "0")
+                + " drag=" + std::string(isDragDrop ? "1" : "0")
+                + " ctx=" + logContext,
+                MiDisplay::LogCategory::Peer);
 
             {
                 std::lock_guard<std::mutex> lock(recvMutex);
@@ -1676,6 +1730,9 @@ namespace ClipboardAndFileSync
             }
             if (!sent)
             {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[XFER #" + transferId + "] fail dir=rx reason=send_pull_request_failed done=0/" + std::to_string(knownBytes),
+                    MiDisplay::LogCategory::Peer);
                 RetireReceiveSession(transferId, streamId);
                 SignalReceiveAborted(session, "send_pull_request_failed");
                 {
@@ -1819,6 +1876,12 @@ namespace ClipboardAndFileSync
                     snapOpt->bytesDone,
                     snapOpt->totalBytes);
             }
+            MiDisplay::AppLogger::Shared().Info(
+                "[XFER #" + transferId + "] pause dir="
+                + std::string(snapOpt->direction == ClipboardSync::TransferDirection::Sending ? "tx" : "rx")
+                + " reason=" + (reason.empty() ? "user_paused" : reason)
+                + " done=" + std::to_string(snapOpt->bytesDone) + "/" + std::to_string(snapOpt->totalBytes),
+                MiDisplay::LogCategory::Peer);
             NotifyUi();
             return true;
         }
@@ -1884,6 +1947,12 @@ namespace ClipboardAndFileSync
                     snapOpt->bytesDone,
                     snapOpt->totalBytes);
             }
+            MiDisplay::AppLogger::Shared().Info(
+                "[XFER #" + transferId + "] resume dir="
+                + std::string(snapOpt->direction == ClipboardSync::TransferDirection::Sending ? "tx" : "rx")
+                + " reason=" + (reason.empty() ? "user_resumed" : reason)
+                + " done=" + std::to_string(snapOpt->bytesDone) + "/" + std::to_string(snapOpt->totalBytes),
+                MiDisplay::LogCategory::Peer);
             NotifyUi();
             return true;
         }
@@ -1971,6 +2040,16 @@ namespace ClipboardAndFileSync
                     multiTracker.MarkCancelled(transferId, now);
                 }
             }
+
+            std::string const safeReason = reason.empty() ? "user_cancelled" : reason;
+            bool const isFailureReason = !notifyPeer && !reason.empty()
+                && reason != "user_cancelled" && reason != "peer_cancelled";
+            MiDisplay::AppLogger::Shared().Warn(
+                "[XFER #" + transferId + "] " + std::string(isFailureReason ? "fail" : "cancel")
+                + " dir=" + std::string(snapOpt->direction == ClipboardSync::TransferDirection::Sending ? "tx" : "rx")
+                + " reason=" + safeReason
+                + " done=" + std::to_string(snapOpt->bytesDone) + "/" + std::to_string(snapOpt->totalBytes),
+                MiDisplay::LogCategory::Peer);
 
             NotifyUi();
             return true;
@@ -2098,9 +2177,17 @@ namespace ClipboardAndFileSync
                 std::lock_guard<std::mutex> lock(m_impl->blobMutex);
                 m_impl->blobReceiver.Reset();
             }
+            size_t ongoingCount = 0;
             {
                 std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                ongoingCount = m_impl->multiTracker.OngoingCount();
                 (void)m_impl->multiTracker.FailAllOngoing(now, displayErr);
+            }
+            if (ongoingCount > 0)
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[XFER] disconnect reason=" + reason + " aborted_ongoing=" + std::to_string(ongoingCount),
+                    MiDisplay::LogCategory::Peer);
             }
         }
 
@@ -2553,11 +2640,17 @@ namespace ClipboardAndFileSync
             if (!m_impl->bulkConnected)
             {
                 // W2: Bulk 未连接时改由 Control 信道回发 0x2A cancel(bulk_disconnected)，绝不让对端干等 8s
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[XFER #" + req.transferId + "] fail dir=tx reason=bulk_disconnected",
+                    MiDisplay::LogCategory::Peer);
                 m_impl->SendTransferControl(req.transferId, "cancel", "bulk_disconnected", 0, 0);
                 return;
             }
             if (!pathsOpt || pathsOpt->empty())
             {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[XFER #" + req.transferId + "] fail dir=tx reason=invalid_or_expired_token",
+                    MiDisplay::LogCategory::Peer);
                 m_impl->SendTransferControl(req.transferId, "cancel", "invalid_or_expired_token", 0, 0);
                 return;
             }
@@ -2588,6 +2681,9 @@ namespace ClipboardAndFileSync
             }
             if (slotId == 0)
             {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[XFER #" + req.transferId + "] fail dir=tx reason=too_many_transfers",
+                    MiDisplay::LogCategory::Peer);
                 m_impl->SendTransferControl(req.transferId, "cancel", "too_many_transfers", 0, 0);
                 return;
             }
@@ -2598,6 +2694,14 @@ namespace ClipboardAndFileSync
             session->slotId = slotId;
             session->sourcePaths = std::move(paths);
             session->targetOs = req.targetOs;
+            session->startedAtTick = nowMs;
+
+            MiDisplay::AppLogger::Shared().Info(
+                "[XFER #" + req.transferId + "] start dir=tx items=" + std::to_string(idx.itemCount)
+                + " bytes=" + std::to_string(idx.knownBytes)
+                + " has_dirs=" + std::string(idx.hasDirectories ? "1" : "0")
+                + " target=" + req.targetOs,
+                MiDisplay::LogCategory::Peer);
 
             {
                 std::lock_guard<std::mutex> lock(m_impl->sendMutex);
@@ -2607,6 +2711,7 @@ namespace ClipboardAndFileSync
 
             session->worker = std::thread([this, session]() {
                 uint64_t lastUiNotifyMs = 0;
+                uint64_t lastThroughputLogMs = session->startedAtTick;
 
                 auto emitWithResumeDrain = [this, session](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& data) -> bool {
                     // 先把上次暂停时从 BulkFrameScheduler Purge 出来的未发帧按原 FIFO 顺序无损补发
@@ -2684,9 +2789,20 @@ namespace ClipboardAndFileSync
                         ? ClipboardSync::kSmallChunkSizeBytes
                         : ClipboardSync::kChunkSizeBytes;
                 };
-                opts.onProgress = [this, &lastUiNotifyMs, transferId = session->transferId](
+                opts.onProgress = [this, session, &lastUiNotifyMs, &lastThroughputLogMs, transferId = session->transferId](
                     uint64_t bytesSent, uint64_t totalBytes, int filesSent, int totalFiles, bool manifestFinal) {
                     uint64_t now = NowSteadyMs();
+                    if (now >= lastThroughputLogMs && (now - lastThroughputLogMs) >= 5000ull)
+                    {
+                        lastThroughputLogMs = now;
+                        uint64_t elapsedMs = (now >= session->startedAtTick) ? (now - session->startedAtTick) : 1;
+                        MiDisplay::AppLogger::Shared().Info(
+                            "[XFER #" + transferId + "] progress dir=tx done=" + std::to_string(bytesSent)
+                            + "/" + std::to_string(totalBytes)
+                            + " files=" + std::to_string(filesSent) + "/" + std::to_string(totalFiles)
+                            + " rate=" + ClipboardSync::FormatTransferMbps(bytesSent, elapsedMs) + "MB/s",
+                            MiDisplay::LogCategory::Peer);
+                    }
                     if (now - lastUiNotifyMs < 150 && bytesSent < totalBytes) return;
                     lastUiNotifyMs = now;
                     m_impl->PostToTray([this, transferId, now, bytesSent, totalBytes, filesSent, totalFiles, manifestFinal]() {
@@ -2706,6 +2822,24 @@ namespace ClipboardAndFileSync
                     session->targetOs,
                     emitWithResumeDrain,
                     opts);
+
+                {
+                    std::lock_guard<std::mutex> cl(session->ctrlMutex);
+                    session->dirsSent = res.dirsSent;
+                    session->topExts = res.topExts;
+                }
+                if (!res.ok && !res.cancelled)
+                {
+                    uint64_t failNow = NowSteadyMs();
+                    uint64_t elapsedMs = (failNow >= session->startedAtTick) ? (failNow - session->startedAtTick) : 0;
+                    MiDisplay::AppLogger::Shared().Warn(
+                        "[XFER #" + session->transferId + "] fail dir=tx reason="
+                        + (res.error.empty() ? "send_failed" : res.error)
+                        + " done=" + std::to_string(res.bytesSent)
+                        + " files=" + std::to_string(res.filesSent)
+                        + " elapsed_ms=" + std::to_string(elapsedMs),
+                        MiDisplay::LogCategory::Peer);
+                }
 
                 if (m_impl->callbacks.removeBulkStream)
                 {
@@ -2819,6 +2953,39 @@ namespace ClipboardAndFileSync
                 }
                 if (completed)
                 {
+                    uint64_t startedAt = now;
+                    int dirsSent = 0;
+                    std::string topExts = "none";
+                    uint64_t doneBytes = ctrl.totalBytes > 0 ? ctrl.totalBytes : ctrl.bytesDone;
+                    int totalFiles = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(m_impl->sendMutex);
+                        auto it = m_impl->sendSessions.find(ctrl.transferId);
+                        if (it != m_impl->sendSessions.end() && it->second)
+                        {
+                            startedAt = it->second->startedAtTick;
+                            std::lock_guard<std::mutex> cl(it->second->ctrlMutex);
+                            dirsSent = it->second->dirsSent;
+                            topExts = it->second->topExts;
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                        if (auto snapAfter = m_impl->multiTracker.FindSnapshot(ctrl.transferId))
+                        {
+                            doneBytes = (std::max)(doneBytes, snapAfter->bytesDone);
+                            totalFiles = snapAfter->totalFiles;
+                        }
+                    }
+                    uint64_t elapsedMs = (now >= startedAt) ? (now - startedAt) : 0;
+                    MiDisplay::AppLogger::Shared().Info(
+                        "[XFER #" + ctrl.transferId + "] complete dir=tx files=" + std::to_string(totalFiles)
+                        + " dirs=" + std::to_string(dirsSent)
+                        + " bytes=" + std::to_string(doneBytes)
+                        + " elapsed_ms=" + std::to_string(elapsedMs)
+                        + " avg=" + ClipboardSync::FormatTransferMbps(doneBytes, elapsedMs) + "MB/s"
+                        + " renames=0 exts=" + topExts,
+                        MiDisplay::LogCategory::Peer);
                     m_impl->RetireSendSession(ctrl.transferId);
                     m_impl->NotifyUi();
                 }

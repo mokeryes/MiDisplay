@@ -18,6 +18,7 @@ final class FileStreamEngine {
     static let defaultActiveStallTimeoutSeconds: TimeInterval = 20.0
     static let defaultWatchdogIntervalSeconds: TimeInterval = 1.0
     static let receiveWriteQueueBackpressureLimit: Int = 16
+    static let throughputLogIntervalSeconds: TimeInterval = 5.0
 
     /// 跨多路并发落盘共享的重命名原子锁，杜绝同名文件并发覆盖
     private static let destinationRenameLock = NSLock()
@@ -78,6 +79,8 @@ final class FileStreamEngine {
     private var snapshotSequences: [String: UInt64] = [:]
 
     var onProgressUpdate: ((TransferProgressSnapshot) -> Void)?
+    /// 可选脱敏 `[XFER]` 日志接收器（默认 `nil` 直接写入 `AppLogger.shared` `.peer` 分类）。
+    var onXferLog: ((AppLogLevel, String) -> Void)?
 
     // MARK: - 内部会话状态模型
 
@@ -100,8 +103,11 @@ final class FileStreamEngine {
         var isFinished = false
         var pendingSuspendCount = 0
         var lastProgressEmitTime: TimeInterval = 0
+        var lastThroughputLogTime: TimeInterval
         var lastActivityAt: TimeInterval
         var transferEndSentAt: TimeInterval?
+        var sentDirs: Int = 0
+        var extensionCounts: [String: Int] = [:]
         var estimator = TransferSpeedEstimator()
 
         /// 暂停/继续阻塞同步原语与撤回帧保序重放队列
@@ -129,6 +135,7 @@ final class FileStreamEngine {
             self.totalBytes = totalBytes
             self.manifestFinal = manifestFinal
             self.startedAt = startedAt
+            self.lastThroughputLogTime = startedAt
             self.lastActivityAt = startedAt
         }
     }
@@ -191,9 +198,15 @@ final class FileStreamEngine {
         var isPaused = false
         var isTerminated = false
         var lastProgressEmitTime: TimeInterval = 0
+        var lastThroughputLogTime: TimeInterval
         var estimator = TransferSpeedEstimator()
         var stagedRootsByName: [String: StagedRootRecord] = [:]
         var stagedRootOrder: [String] = []
+        var incomingDirMappedRel: [String: [String]] = [:]
+        var allocatedFoldedRelPaths: Set<String> = []
+        var collisionRenameCount: Int = 0
+        var receivedDirs: Int = 0
+        var extensionCounts: [String: Int] = [:]
         var openFiles: [UInt32: OpenIncomingFile] = [:]
         var onTerminal: ((TransferProgressSnapshot) -> Void)?
 
@@ -220,6 +233,7 @@ final class FileStreamEngine {
             self.totalBytes = totalBytes
             self.manifestFinal = manifestFinal
             self.startedAt = startedAt
+            self.lastThroughputLogTime = startedAt
             self.preparingAnchorAt = startedAt
             self.lastActivityAt = startedAt
             self.onTerminal = onTerminal
@@ -310,7 +324,7 @@ final class FileStreamEngine {
         let now = clockProvider()
         var timedOutReceives: [(transferId: String, reason: String)] = []
         var timedOutSends: [SendSession] = []
-        var fallbackCompletedSends: [TransferProgressSnapshot] = []
+        var fallbackCompletedSends: [(snap: TransferProgressSnapshot, logMsg: String)] = []
 
         stateLock.lock()
         for rx in receiveSessions.values {
@@ -346,7 +360,17 @@ final class FileStreamEngine {
                         speed: tx.estimator.ewmaBytesPerSec,
                         eta: 0
                     )
-                    fallbackCompletedSends.append(snap)
+                    let logMsg = Self.formatCompleteLog(
+                        transferId: tx.transferId,
+                        dir: "tx",
+                        files: tx.completedFiles,
+                        dirs: tx.sentDirs,
+                        bytes: tx.bytesDone,
+                        elapsedSeconds: now - tx.startedAt,
+                        renames: 0,
+                        extCounts: tx.extensionCounts
+                    )
+                    fallbackCompletedSends.append((snap, logMsg))
                 }
             } else if now - tx.lastActivityAt >= activeStallTimeoutSeconds {
                 tx.isCancelled = true
@@ -357,8 +381,9 @@ final class FileStreamEngine {
         }
         stateLock.unlock()
 
-        for snap in fallbackCompletedSends {
-            emitSnapshot(snap)
+        for item in fallbackCompletedSends {
+            logXfer(.info, item.logMsg)
+            emitSnapshot(item.snap)
         }
 
         for tx in timedOutSends {
@@ -378,6 +403,8 @@ final class FileStreamEngine {
                 )
             )
             stateLock.lock()
+            let done = tx.bytesDone
+            let total = tx.totalBytes
             let snap = makeSendSnapshotLocked(
                 tx,
                 phase: .failed(Self.localizedErrorReason("stall_timeout")),
@@ -385,6 +412,7 @@ final class FileStreamEngine {
                 eta: nil
             )
             stateLock.unlock()
+            logXfer(.warning, "[XFER #\(tx.transferId)] fail dir=tx reason=stall_timeout done=\(done)/\(total) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))")
             emitSnapshot(snap)
         }
 
@@ -393,7 +421,8 @@ final class FileStreamEngine {
                 transferId: item.transferId,
                 phase: .failed(Self.localizedErrorReason(item.reason)),
                 notifyPeerReason: item.reason,
-                alreadyOnWriteQueue: false
+                alreadyOnWriteQueue: false,
+                logReasonCode: item.reason
             )
         }
     }
@@ -638,6 +667,7 @@ final class FileStreamEngine {
                 isDragDrop: isDragDrop
             )
             stateLock.unlock()
+            logXfer(.warning, "[XFER #\(transferId)] fail dir=rx reason=too_many_concurrent_transfers items=\(index.itemCount) bytes=\(index.knownBytes)")
             emitSnapshot(rejectSnap)
             onTerminal?(rejectSnap)
             return nil
@@ -662,6 +692,7 @@ final class FileStreamEngine {
         let prepSnap = makeReceiveSnapshotLocked(rx, phase: .preparing, speed: 0, eta: nil, finalizedURLs: [])
         stateLock.unlock()
 
+        logXfer(.info, "[XFER #\(transferId)] start dir=rx items=\(index.itemCount) files=\(rx.totalFiles) bytes=\(rx.totalBytes) target=\(targetOs) drag=\(isDragDrop ? 1 : 0)")
         emitSnapshot(prepSnap)
 
         let req = FilePullRequestPayload(
@@ -675,7 +706,8 @@ final class FileStreamEngine {
                 transferId: transferId,
                 phase: .failed(Self.localizedErrorReason("control_send_failed")),
                 notifyPeerReason: nil,
-                alreadyOnWriteQueue: false
+                alreadyOnWriteQueue: false,
+                logReasonCode: "control_send_failed"
             )
             return nil
         }
@@ -737,18 +769,21 @@ final class FileStreamEngine {
 
     func handleTransportDisconnected() {
         let disconnectMsg = "传输通道已断开"
+        let now = clockProvider()
         stateLock.lock()
         let sends = Array(sendSessions.values)
         let receives = Array(receiveSessions.values)
-        var sendFailSnapshots: [TransferProgressSnapshot] = []
-        var recvFailPayloads: [(rx: ReceiveSession, snap: TransferProgressSnapshot, cb: ((TransferProgressSnapshot) -> Void)?)] = []
+        var sendFailSnapshots: [(snap: TransferProgressSnapshot, logMsg: String)] = []
+        var recvFailPayloads: [(rx: ReceiveSession, snap: TransferProgressSnapshot, cb: ((TransferProgressSnapshot) -> Void)?, logMsg: String)] = []
 
         for tx in sends where !tx.isCancelled && !tx.isFinished {
             tx.isCancelled = true
             tx.isFinished = true
             tx.isPaused = false
             removeSendSessionLocked(tx)
-            sendFailSnapshots.append(makeSendSnapshotLocked(tx, phase: .failed(disconnectMsg), speed: 0, eta: nil))
+            let snap = makeSendSnapshotLocked(tx, phase: .failed(disconnectMsg), speed: 0, eta: nil)
+            let logMsg = "[XFER #\(tx.transferId)] fail dir=tx reason=bulk_disconnected done=\(tx.bytesDone)/\(tx.totalBytes) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))"
+            sendFailSnapshots.append((snap, logMsg))
         }
 
         for rx in receives where !rx.isTerminated {
@@ -758,7 +793,8 @@ final class FileStreamEngine {
             let cb = rx.onTerminal
             rx.onTerminal = nil
             let snap = makeReceiveSnapshotLocked(rx, phase: .failed(disconnectMsg), speed: 0, eta: nil, finalizedURLs: [])
-            recvFailPayloads.append((rx, snap, cb))
+            let logMsg = "[XFER #\(rx.transferId)] fail dir=rx reason=bulk_disconnected done=\(rx.bytesDone)/\(rx.totalBytes) elapsed_ms=\(Self.elapsedMs(since: rx.startedAt, now: now))"
+            recvFailPayloads.append((rx, snap, cb, logMsg))
         }
         stateLock.unlock()
 
@@ -769,11 +805,13 @@ final class FileStreamEngine {
             tx.pauseCondition.unlock()
         }
 
-        for snap in sendFailSnapshots {
-            emitSnapshot(snap)
+        for item in sendFailSnapshots {
+            logXfer(.warning, item.logMsg)
+            emitSnapshot(item.snap)
         }
 
         for item in recvFailPayloads {
+            logXfer(.warning, item.logMsg)
             emitSnapshot(item.snap)
             item.cb?(item.snap)
             let rx = item.rx
@@ -857,6 +895,7 @@ final class FileStreamEngine {
                 _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ctrl)
             }
             if let snap = sendPauseSnap {
+                logXfer(.info, "[XFER #\(tx.transferId)] pause dir=tx reason=\(reason) done=\(snap.bytesDone)/\(snap.totalBytes)")
                 emitSnapshot(snap)
             }
             return true
@@ -866,6 +905,7 @@ final class FileStreamEngine {
             _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ctrl)
         }
         if let snap = recvPauseSnap {
+            logXfer(.info, "[XFER #\(snap.transferId)] pause dir=rx reason=\(reason) done=\(snap.bytesDone)/\(snap.totalBytes)")
             emitSnapshot(snap)
             return true
         }
@@ -926,6 +966,8 @@ final class FileStreamEngine {
             _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ctrl)
         }
         if let snap = emitSnap {
+            let dirTag = (snap.direction == .sending) ? "tx" : "rx"
+            logXfer(.info, "[XFER #\(snap.transferId)] resume dir=\(dirTag) reason=\(reason) done=\(snap.bytesDone)/\(snap.totalBytes)")
             emitSnapshot(snap)
             return true
         }
@@ -942,6 +984,8 @@ final class FileStreamEngine {
         var matchedSend: SendSession?
         var cancelPayload: FileTransferControlPayload?
         var cancelSnap: TransferProgressSnapshot?
+        var logLine: String?
+        let now = clockProvider()
 
         stateLock.lock()
         if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished {
@@ -961,6 +1005,9 @@ final class FileStreamEngine {
                 resolvedPhase = .failed(Self.localizedErrorReason(reason))
             }
             cancelSnap = makeSendSnapshotLocked(tx, phase: resolvedPhase, speed: 0, eta: nil)
+            let safeReason = reason.isEmpty ? "user_cancelled" : reason
+            let eventTag = (resolvedPhase == .cancelled) ? "cancel" : "fail"
+            logLine = "[XFER #\(tx.transferId)] \(eventTag) dir=tx reason=\(safeReason) done=\(tx.bytesDone)/\(tx.totalBytes) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))"
             if notifyPeer {
                 cancelPayload = FileTransferControlPayload(
                     transferId: tx.transferId,
@@ -974,6 +1021,10 @@ final class FileStreamEngine {
         stateLock.unlock()
 
         guard let tx = matchedSend else { return false }
+
+        if let logLine {
+            logXfer(.warning, logLine)
+        }
 
         // 立即从调度器撤回该流未发分片并唤醒阻塞工作线程
         transport.purgeBulkStream(streamId: tx.streamId)
@@ -1085,6 +1136,7 @@ final class FileStreamEngine {
 
         // Bulk 通道已离线时直接经 Control 回发 0x2A cancel(bulk_disconnected)，避免对端干等 8s
         guard transport.isBulkConnected else {
+            logXfer(.warning, "[XFER #\(req.transferId)] fail dir=tx reason=bulk_disconnected")
             _ = transport.sendControlJSON(
                 msgType: .fileTransferControl,
                 streamId: 0,
@@ -1136,6 +1188,7 @@ final class FileStreamEngine {
         stateLock.unlock()
 
         if let startSnap {
+            logXfer(.info, "[XFER #\(tx.transferId)] start dir=tx items=\(tx.itemCount) files=\(tx.totalFiles) bytes=\(tx.totalBytes) target=\(req.targetOs) drag=\(tx.isDragDrop ? 1 : 0)")
             emitSnapshot(startSnap)
         }
 
@@ -1166,7 +1219,7 @@ final class FileStreamEngine {
                     totalBytes: knownBytes
                 )
             )
-            finishSendWithFailure(tx, message: "数据通道未就绪", sendStreamEnd: false)
+            finishSendWithFailure(tx, message: "数据通道未就绪", reasonCode: "bulk_disconnected", sendStreamEnd: false)
             return
         }
 
@@ -1227,6 +1280,7 @@ final class FileStreamEngine {
     }
 
     private func rejectPullRequest(req: FilePullRequestPayload, error: String) {
+        logXfer(.warning, "[XFER #\(req.transferId)] fail dir=tx reason=\(error)")
         let sentBulk = transport.isBulkConnected && transport.sendBulkJSON(
             msgType: .fileStreamManifest,
             streamId: req.streamId,
@@ -1420,6 +1474,7 @@ final class FileStreamEngine {
         var streamedFiles = 0
         var streamedBytes: UInt64 = 0
         var streamFailedMessage: String?
+        var streamFailedReasonCode: String = "send_stream_failed"
 
         FileTreeWalker.walkEntries(
             roots: roots,
@@ -1451,12 +1506,21 @@ final class FileStreamEngine {
                 return false
             case .failed(let msg):
                 streamFailedMessage = msg
+                streamFailedReasonCode = "send_tree_entry_failed"
                 return false
             }
 
             if entry.isDirectory {
+                self.stateLock.lock()
+                tx.sentDirs += 1
+                self.stateLock.unlock()
                 return true
             }
+
+            let safeExt = Self.safeExtensionKey(fromRelativePath: entry.relPath)
+            self.stateLock.lock()
+            tx.extensionCounts[safeExt, default: 0] += 1
+            self.stateLock.unlock()
 
             // 流式读取文件（按并发动态选择 64KB / 256KB 分块）并边读边算 SHA-256
             let handle: FileHandle
@@ -1464,6 +1528,7 @@ final class FileStreamEngine {
                 handle = try FileHandle(forReadingFrom: entry.localURL)
             } catch {
                 streamFailedMessage = "无法读取源文件：\(entry.localURL.lastPathComponent)"
+                streamFailedReasonCode = "source_open_failed"
                 return false
             }
             defer { try? handle.close() }
@@ -1491,6 +1556,7 @@ final class FileStreamEngine {
                     }
                 } catch {
                     streamFailedMessage = "读取源文件失败：\(entry.localURL.lastPathComponent)"
+                    streamFailedReasonCode = "source_read_failed"
                     return false
                 }
 
@@ -1510,6 +1576,7 @@ final class FileStreamEngine {
                     return false
                 case .failed(let msg):
                     streamFailedMessage = msg
+                    streamFailedReasonCode = "send_chunk_failed"
                     return false
                 }
 
@@ -1519,6 +1586,7 @@ final class FileStreamEngine {
 
                 let now = self.clockProvider()
                 var snapshot: TransferProgressSnapshot?
+                var throughputLog: String?
                 self.stateLock.lock()
                 // M1 铁律：sendBulk 返回后必须在 stateLock 内复检终态与暂停态
                 if !tx.isCancelled, !tx.isFinished, self.sendSessions[tx.transferId] === tx {
@@ -1538,10 +1606,18 @@ final class FileStreamEngine {
                             tx.lastProgressEmitTime = now
                             snapshot = self.makeSendSnapshotLocked(tx, phase: .active, speed: speed, eta: eta)
                         }
+                        if now - tx.lastThroughputLogTime >= Self.throughputLogIntervalSeconds {
+                            tx.lastThroughputLogTime = now
+                            let rateStr = Self.formatMbps(bytes: tx.bytesDone, elapsedSeconds: now - tx.startedAt)
+                            throughputLog = "[XFER #\(tx.transferId)] progress dir=tx done=\(tx.bytesDone)/\(tx.totalBytes) files=\(tx.completedFiles)/\(tx.totalFiles) rate=\(rateStr)MB/s"
+                        }
                     }
                 }
                 self.stateLock.unlock()
 
+                if let throughputLog {
+                    self.logXfer(.info, throughputLog)
+                }
                 if let snapshot {
                     self.emitSnapshot(snapshot)
                 }
@@ -1570,6 +1646,7 @@ final class FileStreamEngine {
                 return false
             case .failed(let msg):
                 streamFailedMessage = msg
+                streamFailedReasonCode = "send_file_end_failed"
                 return false
             }
 
@@ -1590,7 +1667,7 @@ final class FileStreamEngine {
         }
 
         if let streamFailedMessage {
-            finishSendWithFailure(tx, message: streamFailedMessage, sendStreamEnd: true)
+            finishSendWithFailure(tx, message: streamFailedMessage, reasonCode: streamFailedReasonCode, sendStreamEnd: true)
             return
         }
 
@@ -1615,7 +1692,7 @@ final class FileStreamEngine {
         case .cancelled:
             return
         case .failed(let msg):
-            finishSendWithFailure(tx, message: msg, sendStreamEnd: false)
+            finishSendWithFailure(tx, message: msg, reasonCode: "send_transfer_end_failed", sendStreamEnd: false)
             return
         }
 
@@ -1662,7 +1739,8 @@ final class FileStreamEngine {
         }
     }
 
-    private func finishSendWithFailure(_ tx: SendSession, message: String, sendStreamEnd: Bool) {
+    private func finishSendWithFailure(_ tx: SendSession, message: String, reasonCode: String, sendStreamEnd: Bool) {
+        let now = clockProvider()
         stateLock.lock()
         guard !tx.isFinished, !tx.isCancelled else {
             stateLock.unlock()
@@ -1672,9 +1750,12 @@ final class FileStreamEngine {
         tx.isPaused = false
         removeSendSessionLocked(tx)
         let bytesDone = tx.bytesDone
+        let totalBytes = tx.totalBytes
         let completedFiles = tx.completedFiles
         let snap = makeSendSnapshotLocked(tx, phase: .failed(message), speed: 0, eta: nil)
         stateLock.unlock()
+
+        logXfer(.warning, "[XFER #\(tx.transferId)] fail dir=tx reason=\(reasonCode) done=\(bytesDone)/\(totalBytes) elapsed_ms=\(Self.elapsedMs(since: tx.startedAt, now: now))")
 
         if sendStreamEnd && transport.isBulkConnected {
             _ = transport.sendBulkJSON(
@@ -1707,16 +1788,20 @@ final class FileStreamEngine {
                 phaseOverride: nil
             )
             let recvPhase: TransferPhase
+            let recvLogReason: String
             if ctrl.reason == FileTransferControlPayload.reasonUserCancelled || ctrl.reason.isEmpty {
                 recvPhase = .cancelled
+                recvLogReason = "user_cancelled"
             } else {
                 recvPhase = .failed(Self.localizedErrorReason(ctrl.reason))
+                recvLogReason = ctrl.reason
             }
             _ = terminateReceiveSynchronously(
                 transferId: ctrl.transferId,
                 phase: recvPhase,
                 notifyPeerReason: nil,
-                alreadyOnWriteQueue: false
+                alreadyOnWriteQueue: false,
+                logReasonCode: recvLogReason
             )
 
         case FileTransferControlPayload.Action.pause.rawValue:
@@ -1758,7 +1843,9 @@ final class FileStreamEngine {
             }
 
         case FileTransferControlPayload.Action.completeAck.rawValue:
+            let now = clockProvider()
             var snap: TransferProgressSnapshot?
+            var logLine: String?
             stateLock.lock()
             guard let tx = sendSessions[ctrl.transferId], !tx.isFinished, !tx.isCancelled else {
                 stateLock.unlock()
@@ -1773,7 +1860,20 @@ final class FileStreamEngine {
             tx.manifestFinal = true
             removeSendSessionLocked(tx)
             snap = makeSendSnapshotLocked(tx, phase: .completed, speed: tx.estimator.ewmaBytesPerSec, eta: 0)
+            logLine = Self.formatCompleteLog(
+                transferId: tx.transferId,
+                dir: "tx",
+                files: tx.completedFiles,
+                dirs: tx.sentDirs,
+                bytes: tx.bytesDone,
+                elapsedSeconds: now - tx.startedAt,
+                renames: 0,
+                extCounts: tx.extensionCounts
+            )
             stateLock.unlock()
+            if let logLine {
+                logXfer(.info, logLine)
+            }
             if let snap {
                 emitSnapshot(snap)
             }
@@ -1788,11 +1888,13 @@ final class FileStreamEngine {
     private func handleIncomingManifest(_ manifest: FileStreamManifestPayload, rx: ReceiveSession) {
         guard !isReceiveTerminated(rx) else { return }
         guard manifest.ok else {
+            let errCode = manifest.error.isEmpty ? "source_rejected" : manifest.error
             terminateReceiveSynchronously(
                 transferId: rx.transferId,
-                phase: .failed(Self.localizedErrorReason(manifest.error.isEmpty ? "source_rejected" : manifest.error)),
+                phase: .failed(Self.localizedErrorReason(errCode)),
                 notifyPeerReason: nil,
-                alreadyOnWriteQueue: true
+                alreadyOnWriteQueue: true,
+                logReasonCode: errCode
             )
             return
         }
@@ -1846,15 +1948,118 @@ final class FileStreamEngine {
         stateLock.unlock()
 
         if let snap {
+            logXfer(.info, "[XFER #\(rx.transferId)] manifest dir=rx final=\(manifest.manifestFinal ? 1 : 0) files=\(manifest.totalFiles) bytes=\(manifest.totalBytes)")
             emitSnapshot(snap)
         }
+    }
+
+    private func allocateChildName(
+        preferredName: String,
+        isDirectory: Bool,
+        parentURL: URL,
+        foldedParentPrefix: String,
+        rx: ReceiveSession,
+        fileManager fm: FileManager
+    ) -> String {
+        let baseFold = "\(foldedParentPrefix)/\(SynergyPathSanitizer.caseFoldKey(preferredName))"
+        let baseCandidateURL = parentURL.appendingPathComponent(preferredName, isDirectory: isDirectory)
+        if !rx.allocatedFoldedRelPaths.contains(baseFold) && !fm.fileExists(atPath: baseCandidateURL.path) {
+            rx.allocatedFoldedRelPaths.insert(baseFold)
+            return preferredName
+        }
+
+        let (stem, ext) = SynergyPathSanitizer.splitStemAndExtension(preferredName, isDirectory: isDirectory)
+        for index in 1...100_000 {
+            let candidate = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
+            let fold = "\(foldedParentPrefix)/\(SynergyPathSanitizer.caseFoldKey(candidate))"
+            let candidateURL = parentURL.appendingPathComponent(candidate, isDirectory: isDirectory)
+            if !rx.allocatedFoldedRelPaths.contains(fold) && !fm.fileExists(atPath: candidateURL.path) {
+                rx.allocatedFoldedRelPaths.insert(fold)
+                rx.collisionRenameCount += 1
+                return candidate
+            }
+        }
+
+        let uniqueSuffix = UUID().uuidString.prefix(8)
+        let fallback = ext.isEmpty ? "\(stem) (\(uniqueSuffix))" : "\(stem) (\(uniqueSuffix)).\(ext)"
+        rx.allocatedFoldedRelPaths.insert("\(foldedParentPrefix)/\(SynergyPathSanitizer.caseFoldKey(fallback))")
+        rx.collisionRenameCount += 1
+        return fallback
+    }
+
+    private func resolveOrAllocateDirectory(
+        rawSegments: [String],
+        sanitizedSegments: [String],
+        depth: Int,
+        rx: ReceiveSession,
+        fileManager fm: FileManager
+    ) -> [String] {
+        var mapped: [String] = []
+        for level in 0..<depth {
+            let rawPrefix = rawSegments[0...level].joined(separator: "/")
+            if let existing = rx.incomingDirMappedRel[rawPrefix] {
+                mapped = existing
+                continue
+            }
+
+            if level == 0 {
+                let (allocatedRoot, renamed) = SynergyPathSanitizer.allocateUniqueName(
+                    preferredName: sanitizedSegments[0],
+                    isDirectory: true,
+                    usedFoldedNames: &rx.allocatedFoldedRelPaths
+                ) { cand in
+                    let url = SynergyPathSanitizer.stagingURL(
+                        in: rx.destinationDir,
+                        rootName: cand,
+                        transferId: rx.transferId,
+                        isDirectory: true
+                    )
+                    return fm.fileExists(atPath: url.path)
+                }
+                if renamed {
+                    rx.collisionRenameCount += 1
+                }
+                let rootKey = SynergyPathSanitizer.caseFoldKey(allocatedRoot)
+                let stagedURL = SynergyPathSanitizer.stagingURL(
+                    in: rx.destinationDir,
+                    rootName: allocatedRoot,
+                    transferId: rx.transferId,
+                    isDirectory: true
+                )
+                let created = StagedRootRecord(rootName: allocatedRoot, stagedURL: stagedURL, isDirectory: true)
+                rx.stagedRootsByName[rootKey] = created
+                rx.stagedRootOrder.append(rootKey)
+                mapped = [allocatedRoot]
+                rx.incomingDirMappedRel[rawPrefix] = mapped
+            } else {
+                let rootKey = SynergyPathSanitizer.caseFoldKey(mapped[0])
+                var parentURL = rx.stagedRootsByName[rootKey]!.stagedURL
+                for seg in mapped.dropFirst() {
+                    parentURL = parentURL.appendingPathComponent(seg, isDirectory: true)
+                }
+                let foldedParentPrefix = mapped.map(SynergyPathSanitizer.caseFoldKey).joined(separator: "/")
+                let allocatedChild = allocateChildName(
+                    preferredName: sanitizedSegments[level],
+                    isDirectory: true,
+                    parentURL: parentURL,
+                    foldedParentPrefix: foldedParentPrefix,
+                    rx: rx,
+                    fileManager: fm
+                )
+                mapped.append(allocatedChild)
+                rx.incomingDirMappedRel[rawPrefix] = mapped
+            }
+        }
+        return mapped
     }
 
     private func handleIncomingTreeEntry(_ entry: FileTreeEntryPayload, rx: ReceiveSession) {
         guard !isReceiveTerminated(rx) else { return }
 
-        guard let segments = SynergyPathSanitizer.validateAndSplitRelativePath(entry.relPath, forWindows: false),
-              let rootName = segments.first else {
+        guard let rawSegments = SynergyPathSanitizer.validateAndSplitRawSegments(entry.relPath, rejectDriveRelative: false),
+              let segments = SynergyPathSanitizer.validateAndSplitRelativePath(entry.relPath, forWindows: false),
+              rawSegments.count == segments.count,
+              !segments.isEmpty else {
             terminateReceiveSynchronously(
                 transferId: rx.transferId,
                 phase: .failed(Self.localizedErrorReason("invalid_path")),
@@ -1877,34 +2082,6 @@ final class FileStreamEngine {
             return
         }
 
-        let rootIsDir = (segments.count > 1) || (entry.kind == "dir")
-        let stagedRoot: StagedRootRecord
-        if var existing = rx.stagedRootsByName[rootName] {
-            if rootIsDir && !existing.isDirectory {
-                existing.isDirectory = true
-                rx.stagedRootsByName[rootName] = existing
-            }
-            stagedRoot = existing
-        } else {
-            let stagedURL = SynergyPathSanitizer.stagingURL(
-                in: rx.destinationDir,
-                rootName: rootName,
-                transferId: rx.transferId,
-                isDirectory: rootIsDir
-            )
-            let created = StagedRootRecord(rootName: rootName, stagedURL: stagedURL, isDirectory: rootIsDir)
-            rx.stagedRootsByName[rootName] = created
-            rx.stagedRootOrder.append(rootName)
-            stagedRoot = created
-        }
-
-        var targetURL = stagedRoot.stagedURL
-        if segments.count > 1 {
-            for seg in segments.dropFirst() {
-                targetURL = targetURL.appendingPathComponent(seg)
-            }
-        }
-
         let now = clockProvider()
         stateLock.lock()
         if !rx.isTerminated {
@@ -1913,8 +2090,21 @@ final class FileStreamEngine {
         stateLock.unlock()
 
         if entry.kind == "dir" {
+            let mapped = resolveOrAllocateDirectory(
+                rawSegments: rawSegments,
+                sanitizedSegments: segments,
+                depth: segments.count,
+                rx: rx,
+                fileManager: fm
+            )
+            let rootKey = SynergyPathSanitizer.caseFoldKey(mapped[0])
+            var targetURL = rx.stagedRootsByName[rootKey]!.stagedURL
+            for seg in mapped.dropFirst() {
+                targetURL = targetURL.appendingPathComponent(seg, isDirectory: true)
+            }
             do {
                 try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                rx.receivedDirs += 1
                 if entry.mtimeMs > 0 {
                     let date = Date(timeIntervalSince1970: Double(entry.mtimeMs) / 1000.0)
                     try? fm.setAttributes([.modificationDate: date], ofItemAtPath: targetURL.path)
@@ -1940,11 +2130,72 @@ final class FileStreamEngine {
             return
         }
 
+        let targetURL: URL
+        if segments.count == 1 {
+            let (allocatedRoot, renamed) = SynergyPathSanitizer.allocateUniqueName(
+                preferredName: segments[0],
+                isDirectory: false,
+                usedFoldedNames: &rx.allocatedFoldedRelPaths
+            ) { cand in
+                let url = SynergyPathSanitizer.stagingURL(
+                    in: rx.destinationDir,
+                    rootName: cand,
+                    transferId: rx.transferId,
+                    isDirectory: false
+                )
+                return fm.fileExists(atPath: url.path)
+            }
+            if renamed {
+                rx.collisionRenameCount += 1
+            }
+            let rootKey = SynergyPathSanitizer.caseFoldKey(allocatedRoot)
+            let stagedURL = SynergyPathSanitizer.stagingURL(
+                in: rx.destinationDir,
+                rootName: allocatedRoot,
+                transferId: rx.transferId,
+                isDirectory: false
+            )
+            let created = StagedRootRecord(rootName: allocatedRoot, stagedURL: stagedURL, isDirectory: false)
+            rx.stagedRootsByName[rootKey] = created
+            rx.stagedRootOrder.append(rootKey)
+            targetURL = stagedURL
+        } else {
+            let parentMapped = resolveOrAllocateDirectory(
+                rawSegments: rawSegments,
+                sanitizedSegments: segments,
+                depth: segments.count - 1,
+                rx: rx,
+                fileManager: fm
+            )
+            let rootKey = SynergyPathSanitizer.caseFoldKey(parentMapped[0])
+            var parentURL = rx.stagedRootsByName[rootKey]!.stagedURL
+            for seg in parentMapped.dropFirst() {
+                parentURL = parentURL.appendingPathComponent(seg, isDirectory: true)
+            }
+            let foldedParentPrefix = parentMapped.map(SynergyPathSanitizer.caseFoldKey).joined(separator: "/")
+            let allocatedLeaf = allocateChildName(
+                preferredName: segments[segments.count - 1],
+                isDirectory: false,
+                parentURL: parentURL,
+                foldedParentPrefix: foldedParentPrefix,
+                rx: rx,
+                fileManager: fm
+            )
+            targetURL = parentURL.appendingPathComponent(allocatedLeaf, isDirectory: false)
+        }
+
         do {
             let parentDir = targetURL.deletingLastPathComponent()
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            // 严禁对同批次已落盘条目执行 removeItem 覆盖
             if fm.fileExists(atPath: targetURL.path) {
-                try fm.removeItem(at: targetURL)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("file_collision_unexpected")),
+                    notifyPeerReason: "file_collision_unexpected",
+                    alreadyOnWriteQueue: true
+                )
+                return
             }
             guard fm.createFile(atPath: targetURL.path, contents: nil) else {
                 terminateReceiveSynchronously(
@@ -1956,6 +2207,8 @@ final class FileStreamEngine {
                 return
             }
             let handle = try FileHandle(forWritingTo: targetURL)
+            let safeExt = Self.safeExtensionKey(fromRelativePath: entry.relPath)
+            rx.extensionCounts[safeExt, default: 0] += 1
             rx.openFiles[entry.entryId] = OpenIncomingFile(
                 entryId: entry.entryId,
                 stagedURL: targetURL,
@@ -2005,6 +2258,7 @@ final class FileStreamEngine {
         let now = clockProvider()
         var snapshot: TransferProgressSnapshot?
         var progressCtrl: FileTransferControlPayload?
+        var throughputLog: String?
 
         stateLock.lock()
         guard !rx.isTerminated, receiveSessions[rx.transferId] === rx else {
@@ -2035,9 +2289,17 @@ final class FileStreamEngine {
                     totalBytes: rx.totalBytes
                 )
             }
+            if now - rx.lastThroughputLogTime >= Self.throughputLogIntervalSeconds {
+                rx.lastThroughputLogTime = now
+                let rateStr = Self.formatMbps(bytes: rx.bytesDone, elapsedSeconds: now - rx.startedAt)
+                throughputLog = "[XFER #\(rx.transferId)] progress dir=rx done=\(rx.bytesDone)/\(rx.totalBytes) files=\(rx.completedFiles)/\(rx.totalFiles) rate=\(rateStr)MB/s"
+            }
         }
         stateLock.unlock()
 
+        if let throughputLog {
+            logXfer(.info, throughputLog)
+        }
         if let progressCtrl {
             _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: progressCtrl)
         }
@@ -2141,9 +2403,11 @@ final class FileStreamEngine {
                 return
             }
 
+            let endNow = clockProvider()
             var snap: TransferProgressSnapshot?
             var terminalCb: ((TransferProgressSnapshot) -> Void)?
             var ackPayload: FileTransferControlPayload?
+            var completeLog: String?
 
             stateLock.lock()
             guard !rx.isTerminated, receiveSessions[rx.transferId] === rx else {
@@ -2166,6 +2430,16 @@ final class FileStreamEngine {
                 eta: 0,
                 finalizedURLs: finalizedURLs
             )
+            completeLog = Self.formatCompleteLog(
+                transferId: rx.transferId,
+                dir: "rx",
+                files: rx.completedFiles,
+                dirs: rx.receivedDirs,
+                bytes: rx.bytesDone,
+                elapsedSeconds: endNow - rx.startedAt,
+                renames: rx.collisionRenameCount,
+                extCounts: rx.extensionCounts
+            )
             terminalCb = rx.onTerminal
             rx.onTerminal = nil
             ackPayload = FileTransferControlPayload(
@@ -2177,6 +2451,9 @@ final class FileStreamEngine {
             )
             stateLock.unlock()
 
+            if let completeLog {
+                logXfer(.info, completeLog)
+            }
             if let ackPayload {
                 _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ackPayload)
             }
@@ -2224,6 +2501,8 @@ final class FileStreamEngine {
         }
         rx.stagedRootsByName.removeAll()
         rx.stagedRootOrder.removeAll()
+        rx.incomingDirMappedRel.removeAll()
+        rx.allocatedFoldedRelPaths.removeAll()
     }
 
     /// M2 铁律：接收端在 `stateLock` 内**同步**置 `isTerminated = true`、摘除活跃表与 `streamId` 映射、立刻发送 0x2A cancel 与终态快照；
@@ -2233,12 +2512,15 @@ final class FileStreamEngine {
         transferId: String,
         phase: TransferPhase,
         notifyPeerReason: String?,
-        alreadyOnWriteQueue: Bool
+        alreadyOnWriteQueue: Bool,
+        logReasonCode: String? = nil
     ) -> Bool {
         var matchedRx: ReceiveSession?
         var terminalCb: ((TransferProgressSnapshot) -> Void)?
         var terminalSnap: TransferProgressSnapshot?
         var cancelPayload: FileTransferControlPayload?
+        var logLine: String?
+        let now = clockProvider()
 
         stateLock.lock()
         if let rx = receiveSessions[transferId], !rx.isTerminated {
@@ -2249,6 +2531,9 @@ final class FileStreamEngine {
             terminalCb = rx.onTerminal
             rx.onTerminal = nil
             terminalSnap = makeReceiveSnapshotLocked(rx, phase: phase, speed: 0, eta: nil, finalizedURLs: [])
+            let reasonCode = logReasonCode ?? notifyPeerReason ?? ((phase == .cancelled) ? "user_cancelled" : "receive_failed")
+            let eventTag = (phase == .cancelled) ? "cancel" : "fail"
+            logLine = "[XFER #\(rx.transferId)] \(eventTag) dir=rx reason=\(reasonCode) done=\(rx.bytesDone)/\(rx.totalBytes) elapsed_ms=\(Self.elapsedMs(since: rx.startedAt, now: now))"
             if let notifyPeerReason {
                 cancelPayload = FileTransferControlPayload(
                     transferId: rx.transferId,
@@ -2262,6 +2547,10 @@ final class FileStreamEngine {
         stateLock.unlock()
 
         guard let rx = matchedRx else { return false }
+
+        if let logLine {
+            logXfer(.warning, logLine)
+        }
 
         if alreadyOnWriteQueue {
             cleanupStaging(for: rx)
@@ -2405,6 +2694,77 @@ final class FileStreamEngine {
 
     private func emitSnapshot(_ snapshot: TransferProgressSnapshot) {
         onProgressUpdate?(snapshot)
+    }
+
+    // MARK: - 脱敏 [XFER] 结构化日志工具（严禁输出真实文件名明文）
+
+    private func logXfer(_ level: AppLogLevel, _ message: String) {
+        if let sink = onXferLog {
+            sink(level, message)
+        } else {
+            AppLogger.shared.log(level, category: .peer, message)
+        }
+    }
+
+    static func safeExtensionKey(fromRelativePath relPath: String) -> String {
+        let leaf: Substring
+        if let slash = relPath.lastIndex(of: "/") {
+            leaf = relPath[relPath.index(after: slash)...]
+        } else {
+            leaf = Substring(relPath)
+        }
+        guard let dot = leaf.lastIndex(of: "."), dot > leaf.startIndex else {
+            return "(none)"
+        }
+        let extPart = leaf[leaf.index(after: dot)...]
+        guard !extPart.isEmpty else { return "(none)" }
+        if extPart.count > 12 {
+            return "(other)"
+        }
+        let lower = extPart.lowercased()
+        for scalar in lower.unicodeScalars {
+            let isAlphaNum = (scalar.value >= 48 && scalar.value <= 57)
+                || (scalar.value >= 97 && scalar.value <= 122)
+            if !isAlphaNum {
+                return "(other)"
+            }
+        }
+        return ".\(lower)"
+    }
+
+    static func formatTopExtensions(_ counts: [String: Int], maxItems: Int = 5) -> String {
+        guard !counts.isEmpty else { return "none" }
+        let sorted = counts.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key < rhs.key
+        }
+        return sorted.prefix(maxItems).map { "\($0.key):\($0.value)" }.joined(separator: ",")
+    }
+
+    static func elapsedMs(since start: TimeInterval, now: TimeInterval) -> Int64 {
+        max(0, Int64(((now - start) * 1000.0).rounded()))
+    }
+
+    static func formatMbps(bytes: UInt64, elapsedSeconds: TimeInterval) -> String {
+        let secs = max(0.001, elapsedSeconds)
+        let mbps = (Double(bytes) / 1_048_576.0) / secs
+        return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), mbps)
+    }
+
+    private static func formatCompleteLog(
+        transferId: String,
+        dir: String,
+        files: Int,
+        dirs: Int,
+        bytes: UInt64,
+        elapsedSeconds: TimeInterval,
+        renames: Int,
+        extCounts: [String: Int]
+    ) -> String {
+        let ms = max(0, Int64((elapsedSeconds * 1000.0).rounded()))
+        let avg = formatMbps(bytes: bytes, elapsedSeconds: elapsedSeconds)
+        let exts = formatTopExtensions(extCounts)
+        return "[XFER #\(transferId)] complete dir=\(dir) files=\(files) dirs=\(dirs) bytes=\(bytes) elapsed_ms=\(ms) avg=\(avg)MB/s renames=\(renames) exts=\(exts)"
     }
 
     static func localizedErrorReason(_ reason: String) -> String {

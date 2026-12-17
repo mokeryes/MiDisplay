@@ -69,15 +69,11 @@ enum FileTreeWalker {
 
             let rawBaseName = rawURL.lastPathComponent
             let cleanBase = SynergyPathSanitizer.sanitizeFilenameComponent(rawBaseName, forWindows: false) ?? "Item"
-            var uniqueName = cleanBase
-            if usedNames.contains(uniqueName) {
-                var idx = 1
-                while usedNames.contains("\(cleanBase) (\(idx))") {
-                    idx += 1
-                }
-                uniqueName = "\(cleanBase) (\(idx))"
-            }
-            usedNames.insert(uniqueName)
+            let (uniqueName, _) = SynergyPathSanitizer.allocateUniqueName(
+                preferredName: cleanBase,
+                isDirectory: isDir,
+                usedFoldedNames: &usedNames
+            )
 
             let sizeBytes: UInt64 = isDir ? 0 : UInt64(max(0, st.st_size))
             if isDir {
@@ -144,6 +140,8 @@ enum FileTreeWalker {
         onEntry: (WalkedFileEntry) -> Bool
     ) {
         let fm = FileManager.default
+        let forWindows = (targetOs.lowercased() != "macos")
+        var usedRootNames = Set<String>()
         for root in roots {
             if isCancelled() { return }
             var st = stat()
@@ -151,8 +149,14 @@ enum FileTreeWalker {
             let modeType = st.st_mode & S_IFMT
 
             if modeType == S_IFREG {
+                let sanitizedRoot = SynergyPathSanitizer.sanitizeFilenameComponent(root.indexName, forWindows: forWindows) ?? "Item"
+                let (uniqueRootName, _) = SynergyPathSanitizer.allocateUniqueName(
+                    preferredName: sanitizedRoot,
+                    isDirectory: false,
+                    usedFoldedNames: &usedRootNames
+                )
                 let entry = WalkedFileEntry(
-                    relPath: root.indexName,
+                    relPath: uniqueRootName,
                     localURL: root.localURL,
                     isDirectory: false,
                     sizeBytes: UInt64(max(0, st.st_size)),
@@ -162,11 +166,17 @@ enum FileTreeWalker {
                 if !onEntry(entry) { return }
             } else if modeType == S_IFDIR {
                 guard let canonicalRootPath = canonicalRealPath(root.localURL.path) else { continue }
+                let sanitizedRoot = SynergyPathSanitizer.sanitizeFilenameComponent(root.indexName, forWindows: forWindows) ?? "Folder"
+                let (uniqueRootName, _) = SynergyPathSanitizer.allocateUniqueName(
+                    preferredName: sanitizedRoot,
+                    isDirectory: true,
+                    usedFoldedNames: &usedRootNames
+                )
                 var visitedDirs = Set<PosixDirIdentity>()
                 visitedDirs.insert(PosixDirIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino)))
 
                 let rootDirEntry = WalkedFileEntry(
-                    relPath: root.indexName,
+                    relPath: uniqueRootName,
                     localURL: root.localURL,
                     isDirectory: true,
                     sizeBytes: 0,
@@ -177,7 +187,7 @@ enum FileTreeWalker {
 
                 let keepGoing = walkDirectory(
                     dirURL: root.localURL,
-                    relPrefix: root.indexName,
+                    relPrefix: uniqueRootName,
                     canonicalRootPath: canonicalRootPath,
                     targetOs: targetOs,
                     visitedDirs: &visitedDirs,
@@ -206,13 +216,15 @@ enum FileTreeWalker {
         }
         let sortedNames = childNames.sorted()
         let rootBoundaryPrefix = canonicalRootPath.hasSuffix("/") ? canonicalRootPath : (canonicalRootPath + "/")
+        let forWindows = (targetOs.lowercased() != "macos")
+        var usedChildNames = Set<String>()
 
         for childName in sortedNames {
             if isCancelled() { return false }
             if SynergyPathSanitizer.shouldSkipEntry(name: childName, targetOs: targetOs) {
                 continue
             }
-            guard let safeChildName = SynergyPathSanitizer.sanitizeFilenameComponent(childName, forWindows: false) else {
+            guard let safeChildName = SynergyPathSanitizer.sanitizeFilenameComponent(childName, forWindows: forWindows) else {
                 continue
             }
 
@@ -220,7 +232,6 @@ enum FileTreeWalker {
             var lst = stat()
             guard Darwin.lstat(childURL.path, &lst) == 0 else { continue }
             let lModeType = lst.st_mode & S_IFMT
-            let childRelPath = "\(relPrefix)/\(safeChildName)"
 
             if lModeType == S_IFLNK {
                 // 符号链接安全防护：禁止越界到授权根目录之外，禁止目录环路
@@ -238,6 +249,12 @@ enum FileTreeWalker {
                         // 检测到符号链接目录环路，跳过
                         continue
                     }
+                    let (uniqueChildName, _) = SynergyPathSanitizer.allocateUniqueName(
+                        preferredName: safeChildName,
+                        isDirectory: true,
+                        usedFoldedNames: &usedChildNames
+                    )
+                    let childRelPath = "\(relPrefix)/\(uniqueChildName)"
                     let dirEntry = WalkedFileEntry(
                         relPath: childRelPath,
                         localURL: URL(fileURLWithPath: resolvedPath, isDirectory: true),
@@ -260,6 +277,12 @@ enum FileTreeWalker {
                         return false
                     }
                 } else if tMode == S_IFREG {
+                    let (uniqueChildName, _) = SynergyPathSanitizer.allocateUniqueName(
+                        preferredName: safeChildName,
+                        isDirectory: false,
+                        usedFoldedNames: &usedChildNames
+                    )
+                    let childRelPath = "\(relPrefix)/\(uniqueChildName)"
                     let fileEntry = WalkedFileEntry(
                         relPath: childRelPath,
                         localURL: URL(fileURLWithPath: resolvedPath, isDirectory: false),
@@ -275,6 +298,12 @@ enum FileTreeWalker {
                 guard visitedDirs.insert(identity).inserted else {
                     continue
                 }
+                let (uniqueChildName, _) = SynergyPathSanitizer.allocateUniqueName(
+                    preferredName: safeChildName,
+                    isDirectory: true,
+                    usedFoldedNames: &usedChildNames
+                )
+                let childRelPath = "\(relPrefix)/\(uniqueChildName)"
                 let dirEntry = WalkedFileEntry(
                     relPath: childRelPath,
                     localURL: childURL,
@@ -297,6 +326,12 @@ enum FileTreeWalker {
                     return false
                 }
             } else if lModeType == S_IFREG {
+                let (uniqueChildName, _) = SynergyPathSanitizer.allocateUniqueName(
+                    preferredName: safeChildName,
+                    isDirectory: false,
+                    usedFoldedNames: &usedChildNames
+                )
+                let childRelPath = "\(relPrefix)/\(uniqueChildName)"
                 let fileEntry = WalkedFileEntry(
                     relPath: childRelPath,
                     localURL: childURL,

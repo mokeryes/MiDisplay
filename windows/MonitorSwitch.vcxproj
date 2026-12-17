@@ -34,6 +34,7 @@
     <CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
     <CppWinRTGenerateWindowsMetadata>false</CppWinRTGenerateWindowsMetadata>
     <MinimalCoreWin>true</MinimalCoreWin>
+    <MiDisplayGitSha Condition="'$(MiDisplayGitSha)'==''">unknown</MiDisplayGitSha>
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -247,6 +248,15 @@
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <Target Name="GenerateGitShaHeader" BeforeTargets="ClCompile">
+    <MakeDir Directories="$(ProjectDir)obj" />
+    <ItemGroup>
+      <_GitShaLines Include="#pragma once" />
+      <_GitShaLines Include="#define MIDISPLAY_GIT_SHA &quot;$(MiDisplayGitSha)&quot;" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(ProjectDir)obj\MiDisplayGitSha.h" Lines="@(_GitShaLines)" Overwrite="true" WriteOnlyWhenDifferent="true" Encoding="UTF-8" />
+  </Target>
 
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
