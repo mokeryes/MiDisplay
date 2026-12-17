@@ -1482,6 +1482,83 @@ namespace SoftKvm
         return CountActiveDisplays(*peerTopology) > 0;
     }
 
+    inline std::string_view TrimAsciiWhitespace(std::string_view sv) noexcept
+    {
+        while (!sv.empty()
+            && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+        {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty()
+            && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+        {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    }
+
+    inline bool EqualsAsciiCaseInsensitiveTrimmed(std::string_view a, std::string_view b) noexcept
+    {
+        a = TrimAsciiWhitespace(a);
+        b = TrimAsciiWhitespace(b);
+        if (a.empty() || a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+    inline bool IsSamePhysicalDisplay(
+        PeerProtocol::PeerDisplayDescriptor const& a,
+        PeerProtocol::PeerDisplayDescriptor const& b) noexcept
+    {
+        if (EqualsAsciiCaseInsensitiveTrimmed(a.smartMonitorId, b.smartMonitorId))
+        {
+            return true;
+        }
+        if (a.serialNumber != 0
+            && a.serialNumber == b.serialNumber
+            && EqualsAsciiCaseInsensitiveTrimmed(a.pnpId, b.pnpId))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    inline bool HasIndependentActivePeerDisplay(
+        PeerProtocol::PeerHostTopology const& localTopology,
+        PeerProtocol::PeerHostTopology const* peerTopology) noexcept
+    {
+        if (!HasActivePeerDisplay(peerTopology))
+        {
+            return false;
+        }
+        for (auto const& peerDisp : peerTopology->displays)
+        {
+            if (!peerDisp.isActive) continue;
+            bool ownedByLocal = false;
+            for (auto const& localDisp : localTopology.displays)
+            {
+                if (!localDisp.isActive) continue;
+                if (IsSamePhysicalDisplay(localDisp, peerDisp))
+                {
+                    ownedByLocal = true;
+                    break;
+                }
+            }
+            if (!ownedByLocal)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     inline PeerProtocol::PeerDisplayDescriptor const* FindDisplayByKey(
         PeerProtocol::PeerHostTopology const& topo,
         std::string_view displayKey,
@@ -2810,15 +2887,97 @@ namespace SoftKvm
             return fx;
         }
 
-        // 切源跟随移交：本机把显示器切给对端后，若启用了 followFocusOnInputSwitch 且已连对端，立即把键鼠移交至对端屏中央
-        StateMachineEffects OnLocalSwitchedDisplayToPeer(int64_t wallClockMs)
+        // 拓扑更新后的在途会话门禁对账：
+        // - 受控态本机 0 活跃可见屏 -> 自动结束受控态并回发 emergency_reclaim 归还主控端控制权
+        // - 主控跨出态对端无独立活跃可见屏（0 屏或全部物理屏已归属本机）-> 自动收回本机控制权（绝不因本机 0 屏退出 CrossedToPeer）
+        // - 本地 ArmedLocal 失去独立对端活跃屏或跨屏边缝 -> 降级为 BlockedNoPeerDisplay 或 Locked
+        StateMachineEffects ReconcileActiveTopology(uint64_t nowMs)
         {
             StateMachineEffects fx{};
-            if (!m_config.enabled || !m_config.followFocusOnInputSwitch) return fx;
-            if (m_config.role == KvmRole::Controlled) return fx; // 被控端严格单向：忽略切源跟随主动移交
-            if (m_state != KvmState::Locked || !m_peerConnected || !m_geometry.valid) return fx;
+            PeerProtocol::PeerHostTopology const* peerPtr = m_peerTopology ? &(*m_peerTopology) : nullptr;
 
-            auto const& target = m_geometry.peerDisplay;
+            if (m_state == KvmState::ControlledByPeer && CountActiveDisplays(m_localTopology) == 0)
+            {
+                uint32_t const oldSession = m_activeSessionId;
+                RecordOutboundSessionEnd(nowMs);
+                m_state = KvmState::Locked;
+                m_activeSessionId = 0;
+                m_crossingArmedOnRemote = false;
+                m_lastRemoteActivityMs = 0;
+                m_lastRemoteRealInputMs = 0;
+                m_bounceGuard.Reset();
+                ResetLocalDragSeamHysteresis();
+                ResetLastCursor();
+
+                fx.runLocalKeyUpSweep = true;
+                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "", "", 0 };
+                SetVisual(fx, MakeHiddenVisual());
+                return fx;
+            }
+
+            if (m_state == KvmState::CrossedToPeer
+                && m_peerConnected
+                && !HasIndependentActivePeerDisplay(m_localTopology, peerPtr))
+            {
+                uint32_t const oldSession = m_activeSessionId;
+                RecordOutboundSessionEnd(nowMs);
+                m_state = KvmState::Locked;
+                m_activeSessionId = 0;
+                m_crossingArmedOnRemote = false;
+                m_requireTriggerReleaseAfterAbort = false;
+                m_bounceGuard.Reset();
+                ResetLocalDragSeamHysteresis();
+                ResetLastCursor();
+
+                fx.setLocalCursorLocked = false;
+                fx.sendKeyUpSweep = KvmKeyUpSweepMessage{ oldSession, "peer_no_active_display" };
+                fx.sendControlSync = KvmControlSyncMessage{ oldSession, "emergency_reclaim", "", "", 0 };
+                SetVisual(fx, MakeHiddenVisual());
+                return fx;
+            }
+
+            if (m_state == KvmState::ArmedLocal
+                && (!HasIndependentActivePeerDisplay(m_localTopology, peerPtr) || m_geometries.empty()))
+            {
+                m_bounceGuard.Reset();
+                ResetLocalDragSeamHysteresis();
+                ResetLastCursor();
+                if (m_localTriggerHeld)
+                {
+                    m_state = KvmState::BlockedNoPeerDisplay;
+                    PortalVisualState blocked{};
+                    blocked.mode = PortalVisualMode::BlockedEmber;
+                    blocked.showEdgeSeam = false;
+                    SetVisual(fx, blocked);
+                }
+                else
+                {
+                    m_state = KvmState::Locked;
+                    SetVisual(fx, MakeHiddenVisual());
+                }
+                return fx;
+            }
+
+            return fx;
+        }
+
+        // 切源跟随移交：本机把显示器切给对端后，若启用了 followFocusOnInputSwitch（或本机归 0 屏 forceHandoff）且已连对端，
+        // 立即把键鼠移交至目标/默认对端活跃屏中央（不依赖 m_geometry.valid，兼容本机已 0 活跃屏场景）
+        StateMachineEffects OnLocalSwitchedDisplayToPeer(
+            int64_t wallClockMs,
+            std::string_view targetDisplayKey = {},
+            bool forceHandoff = false)
+        {
+            StateMachineEffects fx{};
+            if (!m_config.enabled) return fx;
+            if (!m_config.followFocusOnInputSwitch && !forceHandoff) return fx;
+            if (m_config.role == KvmRole::Controlled) return fx; // 被控端严格单向：忽略切源跟随主动移交
+            PeerProtocol::PeerHostTopology const* peerPtr = m_peerTopology ? &(*m_peerTopology) : nullptr;
+            if (m_state != KvmState::Locked || !m_peerConnected || !HasActivePeerDisplay(peerPtr)) return fx;
+
+            auto const* target = FindDisplayByKey(*peerPtr, targetDisplayKey, /*requireActive=*/true);
+            if (!target) return fx;
+
             m_activeSessionId = NextSessionId();
             m_state = KvmState::CrossedToPeer;
             m_crossingArmedOnRemote = EffectiveTriggerHeld();
@@ -2830,9 +2989,9 @@ namespace SoftKvm
             KvmCrossEnterMessage enter{};
             enter.sessionId = m_activeSessionId;
             enter.fromHostId = m_localHostId;
-            enter.targetDisplayKey = target.displayKey;
-            enter.entryX = target.boundsX + target.boundsW * 0.5;
-            enter.entryY = target.boundsY + target.boundsH * 0.5;
+            enter.targetDisplayKey = target->displayKey;
+            enter.entryX = target->boundsX + target->boundsW * 0.5;
+            enter.entryY = target->boundsY + target->boundsH * 0.5;
             enter.swapCmdCtrl = m_config.swapCmdCtrl;
             enter.tsMs = wallClockMs;
             fx.sendCrossEnter = std::move(enter);

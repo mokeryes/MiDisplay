@@ -3908,6 +3908,40 @@ namespace SoftKvm
             }
         }
 
+        void ReconcileActiveTopologyLocked(KvmState prev, OutboundNetworkBatch& out)
+        {
+            auto fx = sm.ReconcileActiveTopology(MonotonicNowMs());
+            KvmState const next = sm.State();
+            bool const hasEffects = (prev != next)
+                || fx.sendControlSync.has_value()
+                || fx.sendKeyUpSweep.has_value()
+                || fx.updatePortalVisual.has_value()
+                || fx.setLocalCursorLocked.has_value()
+                || fx.runLocalKeyUpSweep;
+            if (!hasEffects)
+            {
+                return;
+            }
+            if (prev == KvmState::CrossedToPeer && next != KvmState::CrossedToPeer)
+            {
+                AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
+                AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
+                QueueAsyncLogLocked(
+                    MiDisplay::LogLevel::Info,
+                    "Soft KVM 对端无活跃可见屏，自动收回本机控制权");
+            }
+            else if (prev == KvmState::ControlledByPeer && next != KvmState::ControlledByPeer)
+            {
+                AbortSuspendedReverseSourceDragLocked("no_local_display", /*deferNetworkSend=*/true);
+                QueueAsyncLogLocked(
+                    MiDisplay::LogLevel::Info,
+                    "Soft KVM 本机已无活跃可见屏，自动结束受控态并归还控制权");
+            }
+            ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+            OnSessionTransitionLocked(prev, next);
+            out = CollectOutboundPayloadsLocked(false);
+        }
+
         // 应用新配置（持有 stateMutex）。返回角色是否发生变化。
         // 角色切换时：若当前非 Locked，先安全执行 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。
         bool ApplyConfigLocked(SoftKvmConfig const& next)
@@ -4335,6 +4369,10 @@ namespace SoftKvm
                     out = m_impl->CollectOutboundPayloadsLocked(false);
                 }
             }
+            else
+            {
+                m_impl->ReconcileActiveTopologyLocked(prev, out);
+            }
             cur = m_impl->sm.State();
         }
         if (!out.Empty())
@@ -4382,6 +4420,10 @@ namespace SoftKvm
                 {
                     out = m_impl->CollectOutboundPayloadsLocked(false);
                 }
+            }
+            else
+            {
+                m_impl->ReconcileActiveTopologyLocked(prev, out);
             }
             cur = m_impl->sm.State();
         }
@@ -4876,15 +4918,37 @@ namespace SoftKvm
         m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }
 
-    void Engine::NotifyLocalSwitchedDisplayToPeer()
+    void Engine::NotifyLocalSwitchedDisplayToPeer(
+        std::string_view targetDisplayKey,
+        bool forceHandoff)
     {
         if (!m_impl) return;
-        std::lock_guard lock(m_impl->stateMutex);
-        KvmState prev = m_impl->sm.State();
-        auto fx = m_impl->sm.OnLocalSwitchedDisplayToPeer(WallClockNowMs());
-        m_impl->ExecuteEffectsLocked(fx);
-        m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
-        m_impl->NotifyStateChangedIfNeeded(prev, m_impl->sm.State());
+        Impl::OutboundNetworkBatch out{};
+        KvmState prev = KvmState::Locked;
+        KvmState cur = KvmState::Locked;
+        {
+            std::lock_guard lock(m_impl->stateMutex);
+            prev = m_impl->sm.State();
+            auto fx = m_impl->sm.OnLocalSwitchedDisplayToPeer(
+                WallClockNowMs(),
+                targetDisplayKey,
+                forceHandoff);
+            if (prev != m_impl->sm.State()
+                || fx.sendCrossEnter.has_value()
+                || fx.setLocalCursorLocked.has_value()
+                || fx.updatePortalVisual.has_value())
+            {
+                m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
+                m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+                out = m_impl->CollectOutboundPayloadsLocked(false);
+            }
+            cur = m_impl->sm.State();
+        }
+        if (!out.Empty())
+        {
+            m_impl->DispatchOutboundPayloadsUnlocked(out);
+        }
+        m_impl->NotifyStateChangedIfNeeded(prev, cur);
     }
 
     void Engine::SetCalibrationFreeCrossActive(bool active)
@@ -5048,7 +5112,7 @@ namespace SoftKvm
     void Engine::UpdateUnifiedTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     void Engine::HandleControlMessage(PeerProtocol::PeerMessageType, std::vector<uint8_t> const&) {}
     void Engine::HandleSystemSuspendOrLock() {}
-    void Engine::NotifyLocalSwitchedDisplayToPeer() {}
+    void Engine::NotifyLocalSwitchedDisplayToPeer(std::string_view, bool) {}
     void Engine::SetCalibrationFreeCrossActive(bool) {}
     void Engine::SetCalibrationSession(bool, std::optional<KvmRole>, Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&, bool) {}
     void Engine::UpdateCalibrationGeometry(Calibration::OverlayScene const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
