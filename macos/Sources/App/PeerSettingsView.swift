@@ -135,17 +135,23 @@ struct PeerSettingsView: View {
     }
 
     private func connectedPeerSection(_ p: DS.Palette, peer: TrustedPeerRecord) -> some View {
-        let osLabel = peer.peerOs.lowercased() == "windows" ? "Windows" : "macOS"
+        let peerOS: ConnectedHostOS = peer.peerOs.lowercased() == "windows" ? .win : .mac
+        let osLabel = peerOS == .win ? "Windows" : "macOS"
         let discovered = peerLink.pairedDiscoveredHost
         let diag = peerLink.linkDiagnostics
 
         return HStack(alignment: .center, spacing: 12) {
-            AirIconWell(
-                systemImage: peer.peerOs.lowercased() == "windows" ? "desktopcomputer" : "laptopcomputer",
-                size: 38,
-                iconSize: 17,
-                radius: 11
-            )
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(p.tile)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(p.hairline, lineWidth: 0.5)
+                    }
+                HostOSLogo(os: peerOS, style: .well(width: 24), tint: p.ink.opacity(0.90))
+            }
+            .frame(width: 38, height: 38)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
@@ -273,12 +279,18 @@ struct PeerSettingsView: View {
                     ForEach(peerLink.discoveredHosts) { host in
                         AirInnerTile(radius: DS.innerTileRadius, padding: 10) {
                             HStack(alignment: .center, spacing: 10) {
-                                AirIconWell(
-                                    systemImage: host.os == "windows" ? "desktopcomputer" : "laptopcomputer",
-                                    size: 32,
-                                    iconSize: 14.5,
-                                    radius: 9
-                                )
+                                let hostOS: ConnectedHostOS = host.os.lowercased() == "windows" ? .win : .mac
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(p.surface)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(p.hairline, lineWidth: 0.5)
+                                        }
+                                    HostOSLogo(os: hostOS, style: .well(width: 20), tint: p.ink.opacity(0.88))
+                                }
+                                .frame(width: 32, height: 32)
+                                .accessibilityHidden(true)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -528,7 +540,7 @@ struct UnifiedArrangementCanvasCard: View {
     }
 }
 
-/// 全局俯视多屏等比排列画布（+X 右，+Y 下；默认只读预览，校准态解锁全屏独立磁吸粗排，渲染笔记本/显示器轮廓与 mac/win 纯文字标识）
+/// 全局俯视多屏等比排列画布（+X 右，+Y 下；默认只读预览，校准态解锁全屏独立磁吸粗排，渲染笔记本/显示器轮廓与方案 A 融合式桌面布局骨架）
 private struct UnifiedArrangementCanvasView: View {
     let displays: [UnifiedDisplayPlacement]
     let isInteractive: Bool
@@ -816,7 +828,8 @@ private struct UnifiedArrangementCanvasView: View {
     }
 }
 
-/// 单个屏幕硬件轮廓块（内置屏 = 笔记本剪影 + 键盘底座；外接屏 = 显示器边框 + 支架颈 + 扁平底座；中心单色几何硬件图形 + 主机名胶囊）
+/// 单个屏幕硬件轮廓块（内置屏 = 笔记本剪影 + 键盘底座；外接屏 = 显示器边框 + 支架颈 + 扁平底座；
+/// 融合式方案 A 桌面布局骨架：macOS 顶部菜单栏 + 底部居中悬浮 Dock；Windows 顶部留空 + 底部贯穿实心任务栏）
 private struct DisplaySilhouetteTile: View {
     let display: UnifiedDisplayPlacement
     let screenSize: CGSize
@@ -825,24 +838,40 @@ private struct DisplaySilhouetteTile: View {
     let isDark: Bool
 
     var body: some View {
-        let logoTint: Color = {
+        let hostOS: ConnectedHostOS = display.hostOs.lowercased() == "windows" ? .win : .mac
+        let skeletonTint: Color = {
             if isDragging {
-                return palette.inkCapsuleText.opacity(0.92)
+                return palette.inkCapsuleText
             }
             return isDark
-                ? Color(hex: 0xF5F5F7).opacity(0.88)
-                : Color(hex: 0x111114).opacity(0.84)
+                ? Color(hex: 0xF5F5F7)
+                : Color(hex: 0x111114)
         }()
-        let bezelColor = isDragging ? palette.ink : palette.ink.opacity(isDark ? 0.52 : 0.42)
+        let bezelColor = isDragging ? palette.ink : palette.ink.opacity(isDark ? 0.54 : 0.46)
         let standColor = isDragging ? palette.ink.opacity(0.85) : palette.titanium.opacity(0.75)
+        let screenCornerRadius: CGFloat = 7.0
+        let borderWidth: CGFloat = 1.6
+        // 为底部任务栏或顶栏+Dock留出文字视觉重心呼吸空间
+        let labelBottomPadding: CGFloat = hostOS == .win
+            ? min(10.0, max(5.0, screenSize.height * 0.11))
+            : 1.0
 
         VStack(spacing: 0) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous)
                     .fill(isDragging ? palette.inkCapsuleFill : palette.surface)
                     .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(bezelColor, lineWidth: 1.5)
+                        DisplayDesktopSkeletonOverlay(
+                            os: hostOS,
+                            cornerRadius: screenCornerRadius,
+                            borderWidth: borderWidth,
+                            tint: skeletonTint,
+                            isInverted: isDragging
+                        )
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous)
+                            .strokeBorder(bezelColor, lineWidth: borderWidth)
                     }
                     .shadow(
                         color: palette.cardShadow.opacity(isDragging ? 1.8 : 0.7),
@@ -851,15 +880,11 @@ private struct DisplaySilhouetteTile: View {
                         y: isDragging ? 4 : 1.5
                     )
 
-                VStack(spacing: 3) {
-                    let osFontSize = min(15.0, max(10.0, min(screenSize.width, screenSize.height) * 0.24))
-                    let hostOS: ConnectedHostOS = display.hostOs.lowercased() == "windows" ? .win : .mac
-                    HostOSLogo(os: hostOS, style: .canvas(fontSize: osFontSize), tint: logoTint)
-
-                    if !display.hostName.isEmpty && screenSize.height >= 44 {
+                VStack(spacing: 2.5) {
+                    if !display.hostName.isEmpty && screenSize.height >= 42 {
                         Text(display.hostName)
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.92) : palette.ink)
+                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.95) : palette.ink)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .padding(.horizontal, 6)
@@ -868,21 +893,22 @@ private struct DisplaySilhouetteTile: View {
                                 Capsule().fill(
                                     isDragging
                                         ? palette.inkCapsuleText.opacity(0.18)
-                                        : palette.tile.opacity(0.92)
+                                        : palette.tile.opacity(0.94)
                                 )
                             }
                             .padding(.horizontal, 5)
                     }
 
-                    if screenSize.height >= 58 {
+                    if screenSize.height >= 64 {
                         Text(display.name)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.82) : palette.titanium)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.84) : palette.titanium)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .padding(.horizontal, 6)
                     }
                 }
+                .padding(.bottom, labelBottomPadding)
             }
             .frame(width: screenSize.width, height: screenSize.height)
 

@@ -63,28 +63,13 @@ namespace
         return line;
     }
 
-    // 主机系统纯文字胶囊徽标（mac / win，彻底规避第三方图形商标）
-    Border CreateHostOsTextBadge(TextBlock& textOut)
+    // 主机系统桌面布局剪影徽标（方案 A · 精工线框，默认隐藏，由 UpdateSourceTiles 按端口租约点亮）
+    LiquidGlass::DesktopSilhouetteElements CreateHostOsSilhouetteBadge()
     {
-        Border badge;
-        badge.CornerRadius(LiquidGlass::UniformRadius(7.0));
-        badge.BorderThickness(LiquidGlass::UniformThickness(0.75));
-        badge.Padding(Thickness{ 5.0, 0.5, 5.0, 1.5 });
-        badge.VerticalAlignment(VerticalAlignment::Center);
-        badge.IsHitTestVisible(false);
-        badge.Visibility(Visibility::Collapsed);
-
-        TextBlock text;
-        text.FontFamily(FontFamily(L"Cascadia Mono, Consolas, Courier New"));
-        text.FontSize(9.5);
-        text.FontWeight(FontWeights::SemiBold());
-        text.HorizontalAlignment(HorizontalAlignment::Center);
-        text.VerticalAlignment(VerticalAlignment::Center);
-        text.IsHitTestVisible(false);
-        badge.Child(text);
-
-        textOut = text;
-        return badge;
+        auto silhouette = LiquidGlass::CreateDesktopSilhouette(
+            22.0, false, Ui::Rgb(0x11, 0x11, 0x14));
+        silhouette.root.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+        return silhouette;
     }
 
     bool IsSuccessRepairMessage(std::wstring const& msg)
@@ -646,8 +631,8 @@ UIElement MainWindow::BuildSourceCard()
         tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
         tile.trailing.VerticalAlignment(VerticalAlignment::Center);
 
-        tile.osBadgeHost = CreateHostOsTextBadge(tile.osBadgeText);
-        tile.trailing.Children().Append(tile.osBadgeHost);
+        tile.osSilhouette = CreateHostOsSilhouetteBadge();
+        tile.trailing.Children().Append(tile.osSilhouette.root);
 
         tile.check = FontIcon();
         tile.check.FontFamily(LiquidGlass::IconFontFamily());
@@ -2451,6 +2436,12 @@ void MainWindow::UpdateSourceTiles()
 
     std::vector<size_t> visibleIndices;
     visibleIndices.reserve(m_sourceTiles.size());
+    size_t visibleCount = 0;
+    for (auto const& tile : m_sourceTiles)
+    {
+        if (BleProtocol::IsSourceSupportedByMask(tile.id, effectiveMask)) ++visibleCount;
+    }
+    double const osSilhouetteWidth = (visibleCount == 3) ? 19.0 : 22.0;
 
     for (size_t i = 0; i < m_sourceTiles.size(); ++i)
     {
@@ -2495,30 +2486,28 @@ void MainWindow::UpdateSourceTiles()
             tile.check.Visibility(Visibility::Collapsed);
         }
 
-        // 单色纯文字主机 OS 徽标（mac / win，仅在端口已知归属时显示，零第三方商标、严禁彩色/蓝色）
+        // 方案 A 桌面布局剪影主机 OS 标识（仅在端口已知归属时显示，高对比墨黑 / 选中态反白，零第三方商标）
         auto hostOs = (m_state.online && i < std::size(m_state.portHostOs))
             ? static_cast<BleProtocol::ConnectedHostOS>(m_state.portHostOs[i])
             : BleProtocol::ConnectedHostOS::None;
-        auto emblemColor = tile.selected ? m_palette.InkCapsuleText : m_palette.Titanium;
-        auto emblemBrush = Ui::Brush(emblemColor);
+        auto emblemColor = tile.selected
+            ? Ui::WithAlpha(m_palette.InkCapsuleText, 0.96)
+            : (tile.enabled ? Ui::WithAlpha(m_palette.Ink, 0.86) : m_palette.Titanium2);
 
-        if (tile.osBadgeHost && tile.osBadgeText)
+        if (tile.osSilhouette.root)
         {
             if (hostOs == BleProtocol::ConnectedHostOS::Win || hostOs == BleProtocol::ConnectedHostOS::Mac)
             {
-                bool const isWin = (hostOs == BleProtocol::ConnectedHostOS::Win);
-                tile.osBadgeText.Text(isWin ? L"win" : L"mac");
-                tile.osBadgeText.Foreground(emblemBrush);
-                tile.osBadgeHost.Background(Ui::Brush(Ui::WithAlpha(emblemColor, 0.10)));
-                tile.osBadgeHost.BorderBrush(Ui::Brush(Ui::WithAlpha(emblemColor, 0.36)));
-                tile.osBadgeHost.Visibility(Visibility::Visible);
+                bool const isMac = (hostOs == BleProtocol::ConnectedHostOS::Mac);
+                LiquidGlass::UpdateDesktopSilhouette(tile.osSilhouette, osSilhouetteWidth, isMac, emblemColor);
+                tile.osSilhouette.root.Visibility(Visibility::Visible);
                 ToolTipService::SetToolTip(
                     tile.root,
-                    box_value(std::wstring(L"切换至 ") + tile.name + (isWin ? L" · win" : L" · mac")));
+                    box_value(std::wstring(L"切换至 ") + tile.name + (isMac ? L"（已连接 macOS）" : L"（已连接 Windows）")));
             }
             else
             {
-                tile.osBadgeHost.Visibility(Visibility::Collapsed);
+                tile.osSilhouette.root.Visibility(Visibility::Collapsed);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name));
             }
         }
@@ -2551,8 +2540,6 @@ void MainWindow::UpdateSourceTiles()
                     tile.trailing.Spacing(4.0);
                     tile.trailing.Margin(Thickness{ 4.0, 0.0, 0.0, 0.0 });
                 }
-                if (tile.osBadgeHost) tile.osBadgeHost.Padding(Thickness{ 3.5, 0.5, 3.5, 1.0 });
-                if (tile.osBadgeText) tile.osBadgeText.FontSize(8.5);
                 tile.root.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
             }
         }
@@ -2571,8 +2558,6 @@ void MainWindow::UpdateSourceTiles()
                 tile.trailing.Spacing(5.0);
                 tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
             }
-            if (tile.osBadgeHost) tile.osBadgeHost.Padding(Thickness{ 5.0, 0.5, 5.0, 1.5 });
-            if (tile.osBadgeText) tile.osBadgeText.FontSize(9.5);
             tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
         }
         else
@@ -2598,8 +2583,6 @@ void MainWindow::UpdateSourceTiles()
                     tile.trailing.Spacing(5.0);
                     tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
                 }
-                if (tile.osBadgeHost) tile.osBadgeHost.Padding(Thickness{ 5.0, 0.5, 5.0, 1.5 });
-                if (tile.osBadgeText) tile.osBadgeText.FontSize(9.5);
                 tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
             }
         }

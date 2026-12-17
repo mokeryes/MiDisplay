@@ -1569,7 +1569,9 @@ private struct SourceTileButton: View {
                     HostOSLogo(
                         os: hostOS,
                         style: compact ? .micro : .badge,
-                        tint: selected ? p.inkCapsuleText.opacity(0.92) : p.titanium.opacity(0.90)
+                        tint: selected
+                            ? p.inkCapsuleText.opacity(0.96)
+                            : (isEnabled ? p.ink.opacity(0.86) : p.titanium2)
                     )
                     .accessibilityHidden(true)
                 }

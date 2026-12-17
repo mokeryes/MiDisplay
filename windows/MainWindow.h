@@ -51,8 +51,7 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::FontIcon icon{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::TextBlock label{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::StackPanel trailing{ nullptr };
-        winrt::Microsoft::UI::Xaml::Controls::Border osBadgeHost{ nullptr };
-        winrt::Microsoft::UI::Xaml::Controls::TextBlock osBadgeText{ nullptr };
+        LiquidGlass::DesktopSilhouetteElements osSilhouette{};
         winrt::Microsoft::UI::Xaml::Controls::FontIcon check{ nullptr };
         bool hovered{ false };
         bool pressed{ false };

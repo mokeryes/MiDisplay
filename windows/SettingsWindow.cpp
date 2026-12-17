@@ -44,21 +44,6 @@ namespace
     using XamlEllipse = winrt::Microsoft::UI::Xaml::Shapes::Ellipse;
     using XamlRectangle = winrt::Microsoft::UI::Xaml::Shapes::Rectangle;
 
-    // 仅在显示排列画布的屏幕矩形内部绘制纯单色等宽文字标识（mac / win，彻底规避第三方图形商标）
-    UIElement CreateOsTextWordmark(bool isMacOs, UiPalette const& palette, double fontSize)
-    {
-        TextBlock label;
-        label.Text(isMacOs ? L"mac" : L"win");
-        label.FontFamily(FontFamily(L"Cascadia Mono, Consolas, Courier New"));
-        label.FontSize(fontSize);
-        label.FontWeight(FontWeights::Bold());
-        label.Foreground(Ui::Brush(Ui::WithAlpha(palette.Ink, 0.88)));
-        label.HorizontalAlignment(HorizontalAlignment::Center);
-        label.VerticalAlignment(VerticalAlignment::Center);
-        label.IsHitTestVisible(false);
-        return label;
-    }
-
     std::wstring ExtractShortFolderName(std::wstring const& fullPath)
     {
         if (fullPath.empty()) return L"MiDisplay";
@@ -6314,9 +6299,8 @@ void SettingsWindow::RebuildSynergyPane()
         leftInfo.VerticalAlignment(VerticalAlignment::Center);
 
         bool const peerIsMac = (std::string(m_snapshot.peerOs) == "macos");
-        auto devWell = LiquidGlass::CreateAirIconWell(
-            peerIsMac ? L"\uE7F8" : L"\uE7F4", m_palette, 38.0, 17.0, 11.0);
-        devWell.VerticalAlignment(VerticalAlignment::Center);
+        auto devWell = LiquidGlass::CreateDesktopSilhouetteWell(
+            peerIsMac, m_palette, 38.0, 24.0, 11.0, false);
         leftInfo.Children().Append(devWell);
 
         StackPanel infoStack;
@@ -6492,13 +6476,9 @@ void SettingsWindow::RebuildSynergyPane()
                 left.VerticalAlignment(VerticalAlignment::Center);
 
                 bool isMac = (std::string(host.os) == "macos");
-                FontIcon icon;
-                icon.FontFamily(FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-                icon.Glyph(isMac ? L"\uE7F8" : L"\uE7F4");
-                icon.FontSize(16.0);
-                icon.Foreground(Ui::Brush(m_palette.Ink));
-                icon.VerticalAlignment(VerticalAlignment::Center);
-                left.Children().Append(icon);
+                auto hostWell = LiquidGlass::CreateDesktopSilhouetteWell(
+                    isMac, m_palette, 32.0, 20.0, 9.0, true);
+                left.Children().Append(hostWell);
 
                 std::wstring hName = host.hostName[0] != L'\0'
                     ? std::wstring(host.hostName)
@@ -7030,7 +7010,8 @@ void SettingsWindow::RenderUnifiedCanvas()
     m_canvasOriginOffsetX = (kCanvasW - scaledW) * 0.5 - minX * m_canvasScaleDipPerMm;
     m_canvasOriginOffsetY = (kCanvasH - scaledH) * 0.5 - minY * m_canvasScaleDipPerMm;
 
-    // 2. 渲染每一块屏幕（内置屏 = 笔记本轮廓，外接屏 = 台式显示器轮廓，正中 = 纯单色几何硬件标识 + hostName 胶囊）
+    // 2. 渲染每一块屏幕（内置屏 = 笔记本轮廓，外接屏 = 台式显示器轮廓，
+    // 融合式方案 A 桌面布局骨架：macOS 顶部菜单栏 + 底部悬浮 Dock；Windows 顶部留空 + 底部贯穿实心任务栏）
     m_canvasTileRoots.reserve(m_canvasDisplays.size());
     for (size_t i = 0; i < m_canvasDisplays.size(); ++i)
     {
@@ -7039,42 +7020,58 @@ void SettingsWindow::RenderUnifiedCanvas()
         double hDip = std::max(32.0, d.heightMm * m_canvasScaleDipPerMm);
         bool isMac = (std::string(d.hostOs) == "macos");
         bool hasHostName = (d.hostName[0] != L'\0');
+        double const screenCornerRadius = 7.0;
+        double const screenBorderW = 1.6;
+        double const labelBottomPad = isMac ? 1.0 : std::clamp(hDip * 0.11, 5.0, 10.0);
 
         // 屏幕矩形本体
         Border screenBox;
         screenBox.Width(wDip);
         screenBox.Height(hDip);
-        screenBox.CornerRadius(LiquidGlass::UniformRadius(6.0));
+        screenBox.CornerRadius(LiquidGlass::UniformRadius(screenCornerRadius));
         screenBox.Background(Ui::Brush(m_palette.Surface));
-        screenBox.BorderThickness(LiquidGlass::UniformThickness(1.5));
-        screenBox.BorderBrush(Ui::Brush(d.isLocal ? m_palette.Ink : m_palette.Titanium));
+        screenBox.BorderThickness(LiquidGlass::UniformThickness(screenBorderW));
+        screenBox.BorderBrush(Ui::Brush(d.isLocal
+            ? Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.62 : 0.56)
+            : Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.42 : 0.36)));
         screenBox.HorizontalAlignment(HorizontalAlignment::Center);
+
+        Grid screenContent;
+        screenContent.HorizontalAlignment(HorizontalAlignment::Stretch);
+        screenContent.VerticalAlignment(VerticalAlignment::Stretch);
+        screenContent.IsHitTestVisible(false);
+
+        auto skeletonLayer = LiquidGlass::CreateDisplayDesktopSkeletonLayer(
+            isMac,
+            wDip,
+            hDip,
+            screenCornerRadius,
+            screenBorderW,
+            m_palette.Ink,
+            false);
+        screenContent.Children().Append(skeletonLayer);
 
         StackPanel inner;
         inner.VerticalAlignment(VerticalAlignment::Center);
         inner.HorizontalAlignment(HorizontalAlignment::Center);
-        inner.Spacing(hasHostName ? 2.5 : 4.0);
+        inner.Spacing(2.5);
+        inner.Margin(Thickness{ 0.0, 0.0, 0.0, labelBottomPad });
         inner.IsHitTestVisible(false);
 
-        double osFontSize = hasHostName
-            ? std::clamp(std::min(wDip, hDip) * 0.22, 10.0, 14.0)
-            : std::clamp(std::min(wDip, hDip) * 0.26, 11.0, 16.0);
-        inner.Children().Append(CreateOsTextWordmark(isMac, m_palette, osFontSize));
-
-        if (hasHostName && hDip >= 44.0)
+        if (hasHostName && hDip >= 42.0)
         {
             Border hostPill;
             hostPill.CornerRadius(LiquidGlass::UniformRadius(6.0));
-            hostPill.Padding(Thickness{ 5.0, 1.0, 5.0, 1.0 });
+            hostPill.Padding(Thickness{ 5.5, 1.0, 5.5, 1.0 });
             hostPill.HorizontalAlignment(HorizontalAlignment::Center);
             hostPill.MaxWidth(std::max(32.0, wDip - 8.0));
             hostPill.Background(Ui::Brush(Ui::WithAlpha(
-                d.isLocal ? m_palette.Ink : m_palette.Titanium,
-                m_palette.IsDark ? 0.18 : 0.10)));
+                m_palette.Tile,
+                0.94)));
 
             TextBlock hostLabel;
             hostLabel.Text(hstring(d.hostName));
-            hostLabel.FontSize(11.0);
+            hostLabel.FontSize(10.0);
             hostLabel.FontWeight(FontWeights::SemiBold());
             hostLabel.Foreground(Ui::Brush(d.isLocal ? m_palette.Ink : m_palette.Titanium));
             hostLabel.HorizontalAlignment(HorizontalAlignment::Center);
@@ -7084,7 +7081,7 @@ void SettingsWindow::RenderUnifiedCanvas()
             inner.Children().Append(hostPill);
         }
 
-        double const titleMinH = hasHostName ? 72.0 : 58.0;
+        double const titleMinH = hasHostName ? 64.0 : 52.0;
         if (hDip >= titleMinH && d.title[0] != L'\0')
         {
             TextBlock nameLabel;
@@ -7097,7 +7094,8 @@ void SettingsWindow::RenderUnifiedCanvas()
             nameLabel.TextTrimming(TextTrimming::CharacterEllipsis);
             inner.Children().Append(nameLabel);
         }
-        screenBox.Child(inner);
+        screenContent.Children().Append(inner);
+        screenBox.Child(screenContent);
 
         StackPanel tileRoot;
         tileRoot.Orientation(Orientation::Vertical);
