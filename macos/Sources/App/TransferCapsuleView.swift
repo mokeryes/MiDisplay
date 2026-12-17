@@ -110,14 +110,6 @@ struct TransferCapsuleView: View {
     static let overflowFooterHeight: CGFloat = 24
     static let shadowInset: CGFloat = 14
 
-    private var amberAccent: Color {
-        colorScheme == .dark ? Color(hex: 0xF59E0B) : Color(hex: 0xD97706)
-    }
-
-    private var amberWash: Color {
-        amberAccent.opacity(colorScheme == .dark ? 0.18 : 0.12)
-    }
-
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let visibleSnapshots = Array(model.snapshots.prefix(Self.maxVisibleRows))
@@ -159,7 +151,7 @@ struct TransferCapsuleView: View {
                         .allowsHitTesting(false)
                 } else if hasFallbackNotice && visibleSnapshots.count == 1 {
                     shape
-                        .strokeBorder(amberAccent.opacity(0.48), lineWidth: 1.0)
+                        .strokeBorder(p.amber.opacity(0.48), lineWidth: 1.0)
                         .allowsHitTesting(false)
                 }
             }
@@ -397,11 +389,11 @@ struct TransferCapsuleView: View {
             HStack(alignment: .top, spacing: 9) {
                 ZStack {
                     Circle()
-                        .fill(amberWash)
+                        .fill(p.amberWash)
                         .frame(width: 26, height: 26)
                     Image(systemName: "folder.badge.questionmark")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(amberAccent)
+                        .foregroundStyle(p.amberText)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -463,7 +455,7 @@ struct TransferCapsuleView: View {
                     .truncationMode(.middle)
                 Text(message)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(p.ember)
+                    .foregroundStyle(p.emberText)
                     .lineLimit(2)
             }
 

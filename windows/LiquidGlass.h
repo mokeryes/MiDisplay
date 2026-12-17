@@ -1721,13 +1721,13 @@ namespace LiquidGlass
         {
             bgColor = p.EmberWash;
             dotColor = p.Ember;
-            fgColor = p.Ember;
+            fgColor = p.EmberText;
         }
         else if (isOnline)
         {
             bgColor = p.JadeWash;
             dotColor = p.Jade;
-            fgColor = p.Jade;
+            fgColor = p.JadeText;
         }
         else
         {
@@ -1737,7 +1737,7 @@ namespace LiquidGlass
         }
 
         Border pill;
-        pill.CornerRadius(UniformRadius(12.0));
+        pill.CornerRadius(UniformRadius(14.0));
         pill.Padding(Thickness{ 9.0, 4.0, 9.0, 4.0 });
         pill.Background(Ui::Brush(bgColor));
         pill.HorizontalAlignment(HorizontalAlignment::Left);

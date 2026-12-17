@@ -677,7 +677,7 @@ namespace TransferHud
         D2D1_COLOR_F const titanium = dark ? RgbaF(0x9C, 0x9C, 0xA5, 1.0f) : RgbaF(0x63, 0x63, 0x6A, 1.0f);
         D2D1_COLOR_F const jade = dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x1A, 0x9E, 0x6F, 1.0f);
         D2D1_COLOR_F const ember = dark ? RgbaF(0xF2, 0x65, 0x38, 1.0f) : RgbaF(0xD9, 0x48, 0x0F, 1.0f);
-        D2D1_COLOR_F const amber = dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xC2, 0x6A, 0x08, 1.0f);
+        D2D1_COLOR_F const amber = dark ? RgbaF(0xF5, 0x9E, 0x0B, 1.0f) : RgbaF(0xD9, 0x77, 0x06, 1.0f);
         D2D1_COLOR_F const trackBg = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.12f) : RgbaF(0x11, 0x11, 0x14, 0.09f);
         D2D1_COLOR_F const hairlineColor = dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.10f) : RgbaF(0x11, 0x11, 0x14, 0.08f);
 
@@ -883,11 +883,16 @@ namespace TransferHud
         float const rowRight = row.rowRect.right;
         float const rowBottom = row.rowRect.bottom;
 
+        // WCAG AA 语义文字色（与 UiTheme.h / macOS DesignSystem.swift 字节级对齐）
+        D2D1_COLOR_F const jadeText = dark ? RgbaF(0x2C, 0xC2, 0x8B, 1.0f) : RgbaF(0x0E, 0x6F, 0x4E, 1.0f);
+        D2D1_COLOR_F const emberText = dark ? RgbaF(0xFF, 0x7A, 0x52, 1.0f) : RgbaF(0xB3, 0x36, 0x06, 1.0f);
+        D2D1_COLOR_F const amberText = dark ? RgbaF(0xFB, 0xBF, 0x24, 1.0f) : RgbaF(0x9A, 0x52, 0x00, 1.0f);
+
         // 1. 左侧矢量图标（无 Emoji：方向箭头 / 完成勾 / 琥珀文件夹 / 失败叹号；暂停态切换静默钛灰）
         float const iconCx = rowLeft + 22.0f;
         float const iconCy = rowTop + 24.0f;
         D2D1_COLOR_F accentColor = ink;
-        if (isFallbackNotice) accentColor = amber;
+        if (isFallbackNotice) accentColor = amberText;
         else if (isCompleted) accentColor = jade;
         else if (isFailed) accentColor = ember;
         else if (isPaused) accentColor = titanium;
@@ -895,7 +900,7 @@ namespace TransferHud
         {
             ComPtr<ID2D1SolidColorBrush> wellBrush;
             D2D1_COLOR_F wellColor = isFallbackNotice
-                ? RgbaF(0xD9, 0x77, 0x06, dark ? 0.24f : 0.14f)
+                ? (dark ? RgbaF(0xF5, 0x9E, 0x0B, 0.18f) : RgbaF(0xD9, 0x77, 0x06, 0.12f))
                 : (isCompleted
                     ? RgbaF(0x1A, 0x9E, 0x6F, dark ? 0.22f : 0.12f)
                     : (isFailed
@@ -1032,10 +1037,10 @@ namespace TransferHud
         ComPtr<ID2D1SolidColorBrush> inkBrush, pctBrush, subBrush;
         rt->CreateSolidColorBrush(ink, &inkBrush);
         rt->CreateSolidColorBrush(
-            isFallbackNotice ? amber : (isCompleted ? jade : (isFailed ? ember : (isPaused ? titanium : ink))),
+            isFallbackNotice ? amberText : (isCompleted ? jadeText : (isFailed ? emberText : (isPaused ? titanium : ink))),
             &pctBrush);
         rt->CreateSolidColorBrush(
-            isFailed ? ember : (isFallbackNotice ? amber : titanium),
+            isFailed ? emberText : (isFallbackNotice ? amberText : titanium),
             &subBrush);
 
         if (inkBrush)
@@ -1113,8 +1118,8 @@ namespace TransferHud
 
             ComPtr<ID2D1SolidColorBrush> btnBgBrush;
             D2D1_COLOR_F btnBg = isFallbackNotice
-                ? (hoverAction ? RgbaF(0xD9, 0x77, 0x06, dark ? 0.34f : 0.22f)
-                               : RgbaF(0xD9, 0x77, 0x06, dark ? 0.22f : 0.13f))
+                ? (hoverAction ? (dark ? RgbaF(0xF5, 0x9E, 0x0B, 0.30f) : RgbaF(0xD9, 0x77, 0x06, 0.20f))
+                               : (dark ? RgbaF(0xF5, 0x9E, 0x0B, 0.18f) : RgbaF(0xD9, 0x77, 0x06, 0.12f)))
                 : (hoverAction ? (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.18f) : RgbaF(0x11, 0x11, 0x14, 0.11f))
                                : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.10f) : RgbaF(0x11, 0x11, 0x14, 0.06f)));
             rt->CreateSolidColorBrush(btnBg, &btnBgBrush);
@@ -1122,14 +1127,14 @@ namespace TransferHud
 
             ComPtr<ID2D1SolidColorBrush> btnStrokeBrush;
             D2D1_COLOR_F btnStroke = isFallbackNotice
-                ? RgbaF(0xD9, 0x77, 0x06, dark ? 0.50f : 0.35f)
+                ? (dark ? RgbaF(0xF5, 0x9E, 0x0B, 0.48f) : RgbaF(0xD9, 0x77, 0x06, 0.36f))
                 : (dark ? RgbaF(0xFF, 0xFF, 0xFF, 0.16f) : RgbaF(0x11, 0x11, 0x14, 0.10f));
             rt->CreateSolidColorBrush(btnStroke, &btnStrokeBrush);
             if (btnStrokeBrush) rt->DrawRoundedRectangle(btnRr, btnStrokeBrush.Get(), 0.75f);
 
             auto btnFmt = CreateFormat(m_dwriteFactory.Get(), L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
             ComPtr<ID2D1SolidColorBrush> btnTextBrush;
-            rt->CreateSolidColorBrush(isFallbackNotice ? amber : ink, &btnTextBrush);
+            rt->CreateSolidColorBrush(isFallbackNotice ? amberText : ink, &btnTextBrush);
             if (btnTextBrush)
             {
                 std::wstring label = isFallbackNotice ? L"打开定位" : L"打开目录";

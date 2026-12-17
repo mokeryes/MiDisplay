@@ -1,31 +1,16 @@
 #!/usr/bin/env swift
-// 生成 MiDisplay 应用图标与项目 Logo：
-//   - Assets/Logo.png（512×512 透明底高清项目 Logo & 图标母版）
-//   - Assets/AppIcon.icns（macOS 全尺寸高清应用图标，含 10 组标准尺寸）
-//   - windows/Assets/AppIcon.ico（传入 --source 时联动调用 windows/tools/make_icon.py 生成）
+// 100% CoreGraphics 纯矢量生成 MiDisplay 应用图标「钛曜双屏 · 翡翠光缝（Obsidian Dual-Display & Jade Seam）」：
+//   - Assets/Logo.png（1024×1024 透明底高清矢量母版，严格遵循 DESIGN.md 与 Apple HIG 824×824 安全区，零烘焙脏阴影）
+//   - Assets/AppIcon.icns（macOS 全尺寸 10 档高清应用图标）
 //
 // 用法：
-//   1. 从原始设计图抠图并导出全平台图标：
-//      swift macos/tools/make_icon.swift --source /path/to/master.jpg
-//   2. 无参数运行（直接从仓库内 Assets/Logo.png 重建 Assets/AppIcon.icns）：
-//      swift macos/tools/make_icon.swift
+//   swift macos/tools/make_icon.swift
+//   swift macos/tools/make_icon.swift --flat-master /path/to/flat.png   # 额外导出无外留白 1024×1024 矢量母版
 
-import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
-
-struct SourceCutoutSpec {
-    // 2000×2000 原图实测超椭圆几何参数（内缩 2.5px 彻底消除白底毛边）
-    let refSize: Double = 2000.0
-    let cx: Double = 999.5
-    let cy: Double = 999.5
-    let rx: Double = 602.0
-    let ry: Double = 606.0
-    let exponent: Double = 4.92
-    let featherPx: Double = 1.2
-}
 
 let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
 let repoRoot = scriptURL
@@ -36,41 +21,41 @@ let repoRoot = scriptURL
 let assetsDir = repoRoot.appendingPathComponent("Assets", isDirectory: true)
 let logoURL = assetsDir.appendingPathComponent("Logo.png")
 let icnsURL = assetsDir.appendingPathComponent("AppIcon.icns")
-let windowsIconScriptURL = repoRoot
-    .appendingPathComponent("windows", isDirectory: true)
-    .appendingPathComponent("tools", isDirectory: true)
-    .appendingPathComponent("make_icon.py")
+
+struct CLIOptions {
+    var flatMasterOutput: URL? = nil
+}
 
 func printUsage() {
     print("""
     用法:
-      swift macos/tools/make_icon.swift [--source <原图路径.jpg/.png>]
+      swift macos/tools/make_icon.swift [--flat-master <路径.png>]
 
     说明:
-      --source <path>  从白底高分辨率设计原图按超椭圆精确抠图，生成 Assets/Logo.png、
-                       Assets/AppIcon.icns，并调用 windows/tools/make_icon.py 生成 Windows .ico。
-      (无参数)          直接读取仓库内 Assets/Logo.png 重建 Assets/AppIcon.icns。
+      (无参数)                  纯 CoreGraphics 矢量渲染 Assets/Logo.png (1024×1024) 与 Assets/AppIcon.icns。
+      --flat-master <path>      额外导出无外留白的 1024×1024 满幅超椭圆矢量 PNG（供 Windows 或外部采样）。
     """)
 }
 
-func parseSourcePath() -> URL? {
+func parseOptions() -> CLIOptions {
     let args = Array(CommandLine.arguments.dropFirst())
+    var opts = CLIOptions()
     var idx = 0
-    var sourcePath: String?
     while idx < args.count {
         let arg = args[idx]
         if arg == "-h" || arg == "--help" {
             printUsage()
             exit(0)
-        } else if arg == "--source" {
+        } else if arg == "--flat-master" {
             guard idx + 1 < args.count else {
-                fputs("错误：--source 缺少文件路径参数\n", stderr)
+                fputs("错误：--flat-master 缺少输出路径参数\n", stderr)
                 exit(1)
             }
-            sourcePath = args[idx + 1]
+            opts.flatMasterOutput = URL(fileURLWithPath: args[idx + 1]).standardizedFileURL
             idx += 2
-        } else if arg.hasPrefix("--source=") {
-            sourcePath = String(arg.dropFirst("--source=".count))
+        } else if arg.hasPrefix("--flat-master=") {
+            let path = String(arg.dropFirst("--flat-master=".count))
+            opts.flatMasterOutput = URL(fileURLWithPath: path).standardizedFileURL
             idx += 1
         } else {
             fputs("错误：未知参数 \(arg)\n", stderr)
@@ -78,23 +63,355 @@ func parseSourcePath() -> URL? {
             exit(1)
         }
     }
-    if let path = sourcePath {
-        return URL(fileURLWithPath: path).standardizedFileURL
-    }
-    return nil
+    return opts
 }
 
-func loadCGImage(from url: URL) -> CGImage {
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-          let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
-    else {
-        fputs("错误：无法读取图像文件 \(url.path)\n", stderr)
-        exit(1)
+func srgbColor(_ hex: UInt32, alpha: CGFloat = 1.0, space: CGColorSpace) -> CGColor {
+    let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+    let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+    let b = CGFloat(hex & 0xFF) / 255.0
+    return CGColor(colorSpace: space, components: [r, g, b, alpha])!
+}
+
+/// 构造 Apple HIG 风格的超椭圆（连续曲率 Squircle）闭合路径
+func makeSquirclePath(in rect: CGRect, exponent n: CGFloat = 4.9, segments: Int = 256) -> CGPath {
+    let path = CGMutablePath()
+    let cx = rect.midX
+    let cy = rect.midY
+    let rx = rect.width * 0.5
+    let ry = rect.height * 0.5
+    let invN = 2.0 / n
+
+    for i in 0...segments {
+        let theta = (CGFloat(i) / CGFloat(segments)) * 2.0 * .pi
+        let cosT = cos(theta)
+        let sinT = sin(theta)
+        let x = cx + rx * copysign(pow(abs(cosT), invN), cosT)
+        let y = cy + ry * copysign(pow(abs(sinT), invN), sinT)
+        if i == 0 {
+            path.move(to: CGPoint(x: x, y: y))
+        } else {
+            path.addLine(to: CGPoint(x: x, y: y))
+        }
     }
-    return img
+    path.closeSubpath()
+    return path
+}
+
+/// 构造精密同心圆角矩形路径
+func makeRoundedRectPath(in rect: CGRect, radius: CGFloat) -> CGPath {
+    let r = min(radius, min(rect.width, rect.height) * 0.5)
+    return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+}
+
+/// 纯矢量绘制「钛曜双屏 · 翡翠光缝（Obsidian Dual-Display & Jade Seam）」
+/// - Parameters:
+///   - pixelSize: 画布边长（如 1024）
+///   - flatFullBleed: `false` 时按 macOS HIG 将主体绘制在 824/1024 居中安全区（无死烘焙阴影）；`true` 时满幅绘制
+func renderVectorIcon(pixelSize: Int = 1024, flatFullBleed: Bool = false) -> CGImage {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+
+    guard let ctx = CGContext(
+        data: nil,
+        width: pixelSize,
+        height: pixelSize,
+        bitsPerComponent: 8,
+        bytesPerRow: pixelSize * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        fatalError("无法创建 \(pixelSize)×\(pixelSize) 矢量渲染上下文")
+    }
+
+    let canvas = CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize)
+    ctx.clear(canvas)
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.interpolationQuality = .high
+
+    // 统一在 1024×1024 逻辑坐标系下绘制（原点左下角，Y 向上）
+    let scale = CGFloat(pixelSize) / 1024.0
+    ctx.scaleBy(x: scale, y: scale)
+
+    let bodyRect: CGRect = flatFullBleed
+        ? CGRect(x: 8, y: 8, width: 1008, height: 1008)
+        : CGRect(x: 100, y: 100, width: 824, height: 824)
+
+    // 内部坐标以 bodyRect 为基准归一化缩放（标准 824×824 = 1.0x）
+    let bodyScale = bodyRect.width / 824.0
+    let bodyPath = makeSquirclePath(in: bodyRect, exponent: 4.92)
+
+    // 1. 深空钛曜底板（左上 #22242B → 右下 #111215），严禁任何高饱和蓝色或橙紫渐变
+    ctx.saveGState()
+    ctx.addPath(bodyPath)
+    ctx.clip()
+
+    if let bgGradient = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            srgbColor(0x22242B, alpha: 1.0, space: colorSpace),
+            srgbColor(0x181A20, alpha: 1.0, space: colorSpace),
+            srgbColor(0x111215, alpha: 1.0, space: colorSpace),
+        ] as CFArray,
+        locations: [0.0, 0.52, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            bgGradient,
+            start: CGPoint(x: bodyRect.minX, y: bodyRect.maxY),
+            end: CGPoint(x: bodyRect.maxX, y: bodyRect.minY),
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        )
+    }
+
+    // 中心偏上极淡银雾径向微光（#E4ECF4 @ 0.08）
+    let mistCenter = CGPoint(x: bodyRect.midX - 24 * bodyScale, y: bodyRect.midY + 132 * bodyScale)
+    if let mistGradient = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            srgbColor(0xE4ECF4, alpha: 0.085, space: colorSpace),
+            srgbColor(0xE4ECF4, alpha: 0.03, space: colorSpace),
+            srgbColor(0xE4ECF4, alpha: 0.0, space: colorSpace),
+        ] as CFArray,
+        locations: [0.0, 0.48, 1.0]
+    ) {
+        ctx.drawRadialGradient(
+            mistGradient,
+            startCenter: mistCenter,
+            startRadius: 0,
+            endCenter: mistCenter,
+            endRadius: 520 * bodyScale,
+            options: []
+        )
+    }
+
+    // 2. 前景：左右错落并置的两枚精密同心圆角银钛玻璃屏幕框（零支架、零 UI 滑块）
+    // 将局部原点移至 bodyRect 左下角，按 824×824 基准坐标绘制
+    ctx.saveGState()
+    ctx.translateBy(x: bodyRect.minX, y: bodyRect.minY)
+    ctx.scaleBy(x: bodyScale, y: bodyScale)
+
+    // 左主屏（较大、略靠上）与右副屏（略紧凑、错落偏下），中间保留 28pt 光学接缝
+    let leftScreen = CGRect(x: 112, y: 214, width: 326, height: 422)
+    let rightScreen = CGRect(x: 466, y: 186, width: 246, height: 350)
+    let leftRadius: CGFloat = 46
+    let rightRadius: CGFloat = 40
+    let seamX: CGFloat = (leftScreen.maxX + rightScreen.minX) * 0.5 // 452.0
+    let seamBottom: CGFloat = max(leftScreen.minY, rightScreen.minY) + 34 // 248.0
+    let seamTop: CGFloat = min(leftScreen.maxY, rightScreen.maxY) - 34    // 502.0
+    let seamMidY: CGFloat = (seamBottom + seamTop) * 0.5                  // 375.0
+
+    // 辅助函数：绘制一枚银钛液态玻璃屏框
+    func drawGlassScreen(rect: CGRect, radius: CGFloat, fillAlpha: CGFloat, strokeAlpha: CGFloat, lineWidth: CGFloat) {
+        let screenPath = makeRoundedRectPath(in: rect, radius: radius)
+
+        // 基础半透银钛填充（#F4F4F7）
+        ctx.saveGState()
+        ctx.addPath(screenPath)
+        ctx.clip()
+
+        ctx.setFillColor(srgbColor(0xF4F4F7, alpha: fillAlpha, space: colorSpace))
+        ctx.fill(rect)
+
+        // 左上微弱斜向玻璃受光渐层，增加层次感而不过曝
+        if let sheen = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                srgbColor(0xFFFFFF, alpha: fillAlpha * 0.65, space: colorSpace),
+                srgbColor(0xFFFFFF, alpha: 0.0, space: colorSpace),
+            ] as CFArray,
+            locations: [0.0, 0.72]
+        ) {
+            ctx.drawLinearGradient(
+                sheen,
+                start: CGPoint(x: rect.minX, y: rect.maxY),
+                end: CGPoint(x: rect.maxX, y: rect.minY),
+                options: []
+            )
+        }
+
+        // 同心内嵌微光框线（内缩 16pt，内圆角 = 外圆角 - 16pt）
+        let innerRect = rect.insetBy(dx: 16, dy: 16)
+        let innerPath = makeRoundedRectPath(in: innerRect, radius: max(12, radius - 16))
+        ctx.addPath(innerPath)
+        ctx.setStrokeColor(srgbColor(0xFFFFFF, alpha: strokeAlpha * 0.22, space: colorSpace))
+        ctx.setLineWidth(2.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 顶光受光描边（顶部 strokeAlpha，底部收轻至 0.28 * strokeAlpha）
+        ctx.saveGState()
+        ctx.addPath(screenPath)
+        ctx.setLineWidth(lineWidth)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        if let rimGrad = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                srgbColor(0xFFFFFF, alpha: strokeAlpha, space: colorSpace),
+                srgbColor(0xE4ECF4, alpha: strokeAlpha * 0.55, space: colorSpace),
+                srgbColor(0xFFFFFF, alpha: strokeAlpha * 0.28, space: colorSpace),
+            ] as CFArray,
+            locations: [0.0, 0.45, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                rimGrad,
+                start: CGPoint(x: rect.midX, y: rect.maxY + lineWidth),
+                end: CGPoint(x: rect.midX, y: rect.minY - lineWidth),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+        ctx.restoreGState()
+    }
+
+    // 右副屏先绘，左主屏后绘
+    drawGlassScreen(rect: rightScreen, radius: rightRadius, fillAlpha: 0.09, strokeAlpha: 0.28, lineWidth: 4.5)
+    drawGlassScreen(rect: leftScreen, radius: leftRadius, fillAlpha: 0.14, strokeAlpha: 0.42, lineWidth: 5.2)
+
+    // 3. 点睛光学接缝（面积占比 ≤ 2%）：#2CC28B 翡翠能量轨 + #6EE7B7 中心高光 + 跨缝几何菱形微光标
+    // 3a. 极收敛翡翠局部漫反射微光（严格限定在光缝邻域）
+    if let seamGlow = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            srgbColor(0x2CC28B, alpha: 0.32, space: colorSpace),
+            srgbColor(0x2CC28B, alpha: 0.10, space: colorSpace),
+            srgbColor(0x2CC28B, alpha: 0.0, space: colorSpace),
+        ] as CFArray,
+        locations: [0.0, 0.45, 1.0]
+    ) {
+        ctx.saveGState()
+        ctx.translateBy(x: seamX, y: seamMidY)
+        ctx.scaleBy(x: 0.45, y: 1.0)
+        ctx.drawRadialGradient(
+            seamGlow,
+            startCenter: .zero,
+            startRadius: 0,
+            endCenter: .zero,
+            endRadius: (seamTop - seamBottom) * 0.65,
+            options: []
+        )
+        ctx.restoreGState()
+    }
+
+    // 3b. 翡翠主光学能量轨（两端圆头平滑渐隐）
+    let railRect = CGRect(x: seamX - 4.0, y: seamBottom, width: 8.0, height: seamTop - seamBottom)
+    let railPath = makeRoundedRectPath(in: railRect, radius: 4.0)
+    ctx.saveGState()
+    ctx.addPath(railPath)
+    ctx.clip()
+    if let railGrad = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            srgbColor(0x2CC28B, alpha: 0.0, space: colorSpace),
+            srgbColor(0x2CC28B, alpha: 0.96, space: colorSpace),
+            srgbColor(0x6EE7B7, alpha: 1.0, space: colorSpace),
+            srgbColor(0x2CC28B, alpha: 0.96, space: colorSpace),
+            srgbColor(0x2CC28B, alpha: 0.0, space: colorSpace),
+        ] as CFArray,
+        locations: [0.0, 0.18, 0.5, 0.82, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            railGrad,
+            start: CGPoint(x: seamX, y: seamBottom),
+            end: CGPoint(x: seamX, y: seamTop),
+            options: []
+        )
+    }
+    ctx.restoreGState()
+
+    // 3c. 翡翠轨中心极细高光芯（#6EE7B7）
+    let coreRect = CGRect(x: seamX - 1.5, y: seamBottom + 36, width: 3.0, height: (seamTop - seamBottom) - 72)
+    let corePath = makeRoundedRectPath(in: coreRect, radius: 1.5)
+    ctx.saveGState()
+    ctx.addPath(corePath)
+    ctx.clip()
+    if let coreGrad = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            srgbColor(0x6EE7B7, alpha: 0.0, space: colorSpace),
+            srgbColor(0xD1FAE5, alpha: 0.95, space: colorSpace),
+            srgbColor(0x6EE7B7, alpha: 0.0, space: colorSpace),
+        ] as CFArray,
+        locations: [0.0, 0.5, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            coreGrad,
+            start: CGPoint(x: seamX, y: coreRect.minY),
+            end: CGPoint(x: seamX, y: coreRect.maxY),
+            options: []
+        )
+    }
+    ctx.restoreGState()
+
+    // 3d. 跨缝几何菱形微光标（清晰表达双屏无缝穿越，16×16 小尺寸依然醒目）
+    let diamond = CGMutablePath()
+    let dRx: CGFloat = 20.0
+    let dRy: CGFloat = 26.0
+    diamond.move(to: CGPoint(x: seamX, y: seamMidY + dRy))
+    diamond.addLine(to: CGPoint(x: seamX + dRx, y: seamMidY))
+    diamond.addLine(to: CGPoint(x: seamX, y: seamMidY - dRy))
+    diamond.addLine(to: CGPoint(x: seamX - dRx, y: seamMidY))
+    diamond.closeSubpath()
+
+    ctx.saveGState()
+    ctx.setShadow(
+        offset: .zero,
+        blur: 14.0 * bodyScale,
+        color: srgbColor(0x2CC28B, alpha: 0.55, space: colorSpace)
+    )
+    ctx.addPath(diamond)
+    ctx.setFillColor(srgbColor(0x6EE7B7, alpha: 1.0, space: colorSpace))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // 菱形内芯亮白高光，增强精密光学感
+    let innerDiamond = CGMutablePath()
+    innerDiamond.move(to: CGPoint(x: seamX, y: seamMidY + 13.0))
+    innerDiamond.addLine(to: CGPoint(x: seamX + 10.0, y: seamMidY))
+    innerDiamond.addLine(to: CGPoint(x: seamX, y: seamMidY - 13.0))
+    innerDiamond.addLine(to: CGPoint(x: seamX - 10.0, y: seamMidY))
+    innerDiamond.closeSubpath()
+    ctx.addPath(innerDiamond)
+    ctx.setFillColor(srgbColor(0xF4FBF8, alpha: 0.96, space: colorSpace))
+    ctx.fillPath()
+
+    ctx.restoreGState() // 退出 824×824 局部坐标系
+
+    // 4. 外壳顶部极细受光内描边（Rim Light，保持图标边缘在深浅壁纸上都利落）
+    ctx.saveGState()
+    ctx.addPath(bodyPath)
+    ctx.setLineWidth(3.0 * bodyScale)
+    ctx.replacePathWithStrokedPath()
+    ctx.clip()
+    if let outerRim = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            srgbColor(0xFFFFFF, alpha: 0.22, space: colorSpace),
+            srgbColor(0xFFFFFF, alpha: 0.06, space: colorSpace),
+            srgbColor(0xFFFFFF, alpha: 0.03, space: colorSpace),
+        ] as CFArray,
+        locations: [0.0, 0.35, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            outerRim,
+            start: CGPoint(x: bodyRect.midX, y: bodyRect.maxY),
+            end: CGPoint(x: bodyRect.midX, y: bodyRect.minY),
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        )
+    }
+    ctx.restoreGState()
+
+    ctx.restoreGState() // 退出 bodyPath 裁切
+
+    guard let image = ctx.makeImage() else {
+        fatalError("无法导出 \(pixelSize)×\(pixelSize) 矢量图标图像")
+    }
+    return image
 }
 
 func savePNG(_ image: CGImage, to url: URL) throws {
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     guard let dest = CGImageDestinationCreateWithURL(
         url as CFURL,
         UTType.png.identifier as CFString,
@@ -109,214 +426,7 @@ func savePNG(_ image: CGImage, to url: URL) throws {
     }
 }
 
-func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
-    let t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
-    return t * t * (3.0 - 2.0 * t)
-}
-
-/// 从 2000×2000（或等比尺寸）原图精确抠出透明底圆角超椭圆图标主体（边缘 1.2px 亚像素羽化，零白边）
-func extractSquircleSubject(from source: CGImage, spec: SourceCutoutSpec = SourceCutoutSpec()) -> CGImage {
-    let width = source.width
-    let height = source.height
-    let bytesPerRow = width * 4
-    var srcPixels = [UInt8](repeating: 0, count: height * bytesPerRow)
-
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-
-    guard let decodeCtx = CGContext(
-        data: &srcPixels,
-        width: width,
-        height: height,
-        bitsPerComponent: 8,
-        bytesPerRow: bytesPerRow,
-        space: colorSpace,
-        bitmapInfo: bitmapInfo
-    ) else {
-        fatalError("无法创建源图像解码上下文")
-    }
-    decodeCtx.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-    let scaleX = Double(width) / spec.refSize
-    let scaleY = Double(height) / spec.refSize
-    let cx = spec.cx * scaleX
-    let cy = spec.cy * scaleY
-    let rx = spec.rx * scaleX
-    let ry = spec.ry * scaleY
-    let n = spec.exponent
-    let feather = spec.featherPx * 0.5 * (scaleX + scaleY)
-    let halfFeather = feather * 0.5
-
-    // 精确裁剪包围盒（含 2px 透明安全边）
-    let minX = max(0, Int(floor(cx - rx - halfFeather - 2.0)))
-    let maxX = min(width - 1, Int(ceil(cx + rx + halfFeather + 2.0)))
-    let minY = max(0, Int(floor(cy - ry - halfFeather - 2.0)))
-    let maxY = min(height - 1, Int(ceil(cy + ry + halfFeather + 2.0)))
-    let outW = maxX - minX + 1
-    let outH = maxY - minY + 1
-    let outBytesPerRow = outW * 4
-    var outPixels = [UInt8](repeating: 0, count: outH * outBytesPerRow)
-
-    for oy in 0..<outH {
-        let sy = minY + oy
-        let dy = abs(Double(sy) - cy)
-        let uy = dy / ry
-        let uyPowN = pow(uy, n)
-        let uyPowNm1 = uy > 0.0 ? pow(uy, n - 1.0) : 0.0
-
-        for ox in 0..<outW {
-            let sx = minX + ox
-            let dx = abs(Double(sx) - cx)
-            let ux = dx / rx
-            let uxPowN = pow(ux, n)
-            let sum = uxPowN + uyPowN
-
-            let alpha: Double
-            if sum <= 1e-12 {
-                alpha = 1.0
-            } else {
-                let g = pow(sum, 1.0 / n)
-                let uxPowNm1 = ux > 0.0 ? pow(ux, n - 1.0) : 0.0
-                let gPow1mN = pow(g, 1.0 - n)
-                let gx = (uxPowNm1 / rx) * gPow1mN
-                let gy = (uyPowNm1 / ry) * gPow1mN
-                let gradLen = hypot(gx, gy)
-                let signedDist = gradLen > 1e-12 ? (g - 1.0) / gradLen : (g - 1.0) * min(rx, ry)
-
-                if signedDist <= -halfFeather {
-                    alpha = 1.0
-                } else if signedDist >= halfFeather {
-                    alpha = 0.0
-                } else {
-                    alpha = 1.0 - smoothstep(-halfFeather, halfFeather, signedDist)
-                }
-            }
-
-            if alpha <= 0.0 {
-                continue
-            }
-
-            let srcIdx = sy * bytesPerRow + sx * 4
-            let dstIdx = oy * outBytesPerRow + ox * 4
-
-            // 还原非预乘 RGB 后按新 alpha 预乘，保证边缘过渡纯净无白边
-            let srcA = Double(srcPixels[srcIdx + 3]) / 255.0
-            let r: Double
-            let gCol: Double
-            let b: Double
-            if srcA > 1e-6 {
-                r = min(255.0, Double(srcPixels[srcIdx]) / srcA)
-                gCol = min(255.0, Double(srcPixels[srcIdx + 1]) / srcA)
-                b = min(255.0, Double(srcPixels[srcIdx + 2]) / srcA)
-            } else {
-                r = 0; gCol = 0; b = 0
-            }
-
-            let finalA = alpha * srcA
-            outPixels[dstIdx] = UInt8(max(0, min(255, Int((r * finalA).rounded()))))
-            outPixels[dstIdx + 1] = UInt8(max(0, min(255, Int((gCol * finalA).rounded()))))
-            outPixels[dstIdx + 2] = UInt8(max(0, min(255, Int((b * finalA).rounded()))))
-            outPixels[dstIdx + 3] = UInt8(max(0, min(255, Int((finalA * 255.0).rounded()))))
-        }
-    }
-
-    guard let outCtx = CGContext(
-        data: &outPixels,
-        width: outW,
-        height: outH,
-        bitsPerComponent: 8,
-        bytesPerRow: outBytesPerRow,
-        space: colorSpace,
-        bitmapInfo: bitmapInfo
-    ), let cropped = outCtx.makeImage() else {
-        fatalError("无法创建抠图输出图像")
-    }
-    return cropped
-}
-
-/// 在 1024×1024 透明画布上按 Apple macOS Sequoia / HIG 规范合成（824×824 主体居中 + 原生柔和黑投影）
-func composeMacOSMasterCanvas(subject: CGImage) -> CGImage {
-    let canvasSize = 1024
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-
-    guard let ctx = CGContext(
-        data: nil,
-        width: canvasSize,
-        height: canvasSize,
-        bitsPerComponent: 8,
-        bytesPerRow: canvasSize * 4,
-        space: colorSpace,
-        bitmapInfo: bitmapInfo
-    ) else {
-        fatalError("无法创建 1024×1024 合成画布")
-    }
-
-    ctx.clear(CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize))
-    ctx.setAllowsAntialiasing(true)
-    ctx.setShouldAntialias(true)
-    ctx.interpolationQuality = .high
-
-    // 主体 824×824 居中于 (100, 100)，四周 100px 标准边距
-    // 因 extractSquircleSubject 含约 2px 透明安全边，绘制矩形外扩等比 2px 以使实心主体精准落在 824×824
-    let padRatioX = 2.6 / Double(subject.width)
-    let padRatioY = 2.6 / Double(subject.height)
-    let bodySize = 824.0
-    let drawW = bodySize / (1.0 - 2.0 * padRatioX)
-    let drawH = bodySize / (1.0 - 2.0 * padRatioY)
-    let drawRect = CGRect(
-        x: (Double(canvasSize) - drawW) * 0.5,
-        y: (Double(canvasSize) - drawH) * 0.5,
-        width: drawW,
-        height: drawH
-    )
-
-    let shadowColor = CGColor(
-        colorSpace: colorSpace,
-        components: [0.0, 0.0, 0.0, 0.28]
-    )!
-
-    ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 34, color: shadowColor)
-    ctx.draw(subject, in: drawRect)
-    ctx.restoreGState()
-
-    guard let master = ctx.makeImage() else {
-        fatalError("无法导出 1024×1024 合成画布")
-    }
-    return master
-}
-
-/// 高质量缩放至目标正方形像素尺寸（保持 sRGB + 透明通道）
-func resizeImage(_ image: CGImage, pixelSize: Int) -> CGImage {
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-
-    guard let ctx = CGContext(
-        data: nil,
-        width: pixelSize,
-        height: pixelSize,
-        bitsPerComponent: 8,
-        bytesPerRow: pixelSize * 4,
-        space: colorSpace,
-        bitmapInfo: bitmapInfo
-    ) else {
-        fatalError("无法创建 \(pixelSize)×\(pixelSize) 缩放上下文")
-    }
-
-    ctx.clear(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
-    ctx.setAllowsAntialiasing(true)
-    ctx.setShouldAntialias(true)
-    ctx.interpolationQuality = .high
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
-
-    guard let resized = ctx.makeImage() else {
-        fatalError("无法导出 \(pixelSize)×\(pixelSize) 缩放图像")
-    }
-    return resized
-}
-
-func buildICNS(from master: CGImage, to outputURL: URL) throws {
+func buildICNS(to outputURL: URL) throws {
     let iconsetURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("MiDisplay-\(UUID().uuidString).iconset", isDirectory: true)
     try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
@@ -335,8 +445,14 @@ func buildICNS(from master: CGImage, to outputURL: URL) throws {
         ("icon_512x512@2x.png", 1024),
     ]
 
+    // 直接按目标像素尺寸纯矢量渲染每一档，避免小尺寸二次缩放糊边
+    var cache: [Int: CGImage] = [:]
     for (name, size) in entries {
-        let img = (master.width == size && master.height == size) ? master : resizeImage(master, pixelSize: size)
+        let img = cache[size] ?? {
+            let rendered = renderVectorIcon(pixelSize: size, flatFullBleed: false)
+            cache[size] = rendered
+            return rendered
+        }()
         try savePNG(img, to: iconsetURL.appendingPathComponent(name))
     }
 
@@ -351,43 +467,18 @@ func buildICNS(from master: CGImage, to outputURL: URL) throws {
     }
 }
 
-func runWindowsIconScript() throws {
-    guard FileManager.default.fileExists(atPath: windowsIconScriptURL.path) else {
-        fputs("警告：未找到 \(windowsIconScriptURL.path)，跳过 Windows 图标生成\n", stderr)
-        return
-    }
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["python3", windowsIconScriptURL.path]
-    try process.run()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
-        fputs("windows/tools/make_icon.py failed with exit code \(process.terminationStatus)\n", stderr)
-        exit(process.terminationStatus)
-    }
-}
-
+let options = parseOptions()
 try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
 
-if let sourceURL = parseSourcePath() {
-    let sourceImg = loadCGImage(from: sourceURL)
-    let subject = extractSquircleSubject(from: sourceImg)
-    let master1024 = composeMacOSMasterCanvas(subject: subject)
+let master1024 = renderVectorIcon(pixelSize: 1024, flatFullBleed: false)
+try savePNG(master1024, to: logoURL)
+print("✅ 已纯矢量生成 \(logoURL.path) (1024×1024)")
 
-    let logo512 = resizeImage(master1024, pixelSize: 512)
-    try savePNG(logo512, to: logoURL)
-    print("✅ 已生成 \(logoURL.path) (512×512)")
+try buildICNS(to: icnsURL)
+print("✅ 已纯矢量生成 \(icnsURL.path) (10 档全尺寸 icns)")
 
-    try buildICNS(from: master1024, to: icnsURL)
-    print("✅ 已生成 \(icnsURL.path) (1024×1024 icns)")
-
-    try runWindowsIconScript()
-} else {
-    guard FileManager.default.fileExists(atPath: logoURL.path) else {
-        fputs("错误：未找到 \(logoURL.path)，请先使用 --source <原图路径> 生成母版\n", stderr)
-        exit(1)
-    }
-    let logoImg = loadCGImage(from: logoURL)
-    try buildICNS(from: logoImg, to: icnsURL)
-    print("✅ 已从 Assets/Logo.png 重建 \(icnsURL.path)")
+if let flatURL = options.flatMasterOutput {
+    let flat1024 = renderVectorIcon(pixelSize: 1024, flatFullBleed: true)
+    try savePNG(flat1024, to: flatURL)
+    print("✅ 已导出无外留白母版 \(flatURL.path) (1024×1024)")
 }

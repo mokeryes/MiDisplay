@@ -54,7 +54,7 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::Grid osEmblemHost{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::Grid winLogoGrid{ nullptr };
         std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 4> winLogoPanes{ nullptr, nullptr, nullptr, nullptr };
-        winrt::Microsoft::UI::Xaml::Shapes::Path appleLogoPath{ nullptr };
+        winrt::Microsoft::UI::Xaml::Shapes::Path macHostGlyphPath{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::FontIcon check{ nullptr };
         bool hovered{ false };
         bool pressed{ false };

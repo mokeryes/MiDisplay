@@ -98,23 +98,18 @@ namespace
         return grid;
     }
 
-    // 单色矢量 Apple 轮廓徽标（13×13 DIP，经 XamlReader 安全加载并严格 try/catch 兜底）
-    XamlPath CreateAppleLogoPath()
+    // 单色纯几何笔记本硬件轮廓（13×13 DIP，经 XamlReader 安全加载并严格 try/catch 兜底，零商标特征）
+    XamlPath CreateMacHostGlyphPath()
     {
         try
         {
-            static constexpr wchar_t kApplePathXaml[] =
+            static constexpr wchar_t kMacHostGlyphXaml[] =
                 L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
                 L"Width=\"13\" Height=\"13\" Stretch=\"Uniform\" "
-                L"Data=\"M 18.71,19.5 c -0.83,1.24 -1.71,2.45 -3.05,2.47 -1.34,0.03 -1.77,-0.79 -3.29,-0.79 "
-                L"-1.53,0 -2,0.77 -3.27,0.82 -1.31,0.05 -2.3,-1.32 -3.14,-2.53 "
-                L"C 4.25,17 2.94,12.45 4.7,9.39 c 0.87,-1.52 2.43,-2.48 4.12,-2.51 "
-                L"1.28,-0.02 2.5,0.87 3.29,0.87 0.78,0 2.26,-1.07 3.81,-0.91 "
-                L"0.65,0.03 2.47,0.26 3.64,1.98 -0.09,0.06 -2.17,1.28 -2.15,3.81 "
-                L"0.03,3.02 2.65,4.03 2.68,4.04 -0.03,0.07 -0.42,1.44 -1.38,2.83 z "
-                L"M 13,3.5 c 0.73,-0.83 1.94,-1.46 2.94,-1.5 0.13,1.17 -0.34,2.35 -1.04,3.19 "
-                L"-0.69,0.85 -1.83,1.51 -2.95,1.42 -0.15,-1.15 0.41,-2.35 1.05,-3.11 z\" />";
-            auto loaded = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kApplePathXaml);
+                L"Data=\"F0 M 2.5,3.5 H 17.5 V 13.5 H 2.5 Z "
+                L"M 4.1,5.1 H 15.9 V 11.9 H 4.1 Z "
+                L"M 1.0,15.2 H 19.0 V 16.6 H 1.0 Z\" />";
+            auto loaded = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kMacHostGlyphXaml);
             if (auto path = loaded.try_as<XamlPath>())
             {
                 path.HorizontalAlignment(HorizontalAlignment::Center);
@@ -698,11 +693,11 @@ UIElement MainWindow::BuildSourceCard()
         tile.winLogoGrid.Visibility(Visibility::Collapsed);
         tile.osEmblemHost.Children().Append(tile.winLogoGrid);
 
-        tile.appleLogoPath = CreateAppleLogoPath();
-        if (tile.appleLogoPath)
+        tile.macHostGlyphPath = CreateMacHostGlyphPath();
+        if (tile.macHostGlyphPath)
         {
-            tile.appleLogoPath.Visibility(Visibility::Collapsed);
-            tile.osEmblemHost.Children().Append(tile.appleLogoPath);
+            tile.macHostGlyphPath.Visibility(Visibility::Collapsed);
+            tile.osEmblemHost.Children().Append(tile.macHostGlyphPath);
         }
         tile.trailing.Children().Append(tile.osEmblemHost);
 
@@ -2568,22 +2563,22 @@ void MainWindow::UpdateSourceTiles()
                 {
                     if (pane) pane.Background(emblemBrush);
                 }
-                if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
+                if (tile.macHostGlyphPath) tile.macHostGlyphPath.Visibility(Visibility::Collapsed);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · Windows"));
             }
-            else if (hostOs == BleProtocol::ConnectedHostOS::Mac && tile.appleLogoPath)
+            else if (hostOs == BleProtocol::ConnectedHostOS::Mac && tile.macHostGlyphPath)
             {
                 tile.osEmblemHost.Visibility(Visibility::Visible);
                 if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
-                tile.appleLogoPath.Fill(emblemBrush);
-                tile.appleLogoPath.Visibility(Visibility::Visible);
+                tile.macHostGlyphPath.Fill(emblemBrush);
+                tile.macHostGlyphPath.Visibility(Visibility::Visible);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · macOS"));
             }
             else
             {
                 tile.osEmblemHost.Visibility(Visibility::Collapsed);
                 if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
-                if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
+                if (tile.macHostGlyphPath) tile.macHostGlyphPath.Visibility(Visibility::Collapsed);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name));
             }
         }
