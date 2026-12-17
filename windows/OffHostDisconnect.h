@@ -26,6 +26,8 @@ namespace OffHostDisconnect
     inline constexpr uint64_t kOfflineEscapeHatchMs = 15000;
     // 物理线缆真拔线宽限期（4s）：容忍显示器切源瞬间 HPD 脉冲导致的短暂 targetAvailable=FALSE
     inline constexpr uint64_t kUnplugGracePeriodMs = 4000;
+    // DP 口从异机切回本机后的物理拔线宽限期（12s）：容忍慢速 DP Link Training 与 HPD 重新握手
+    inline constexpr uint64_t kDpReturnUnplugGraceMs = 12000;
     // HPD 切源握手重连阶梯重试偏移（相对首次 0ms 重连触发时刻：+600ms / +1400ms / +2600ms）
     inline constexpr std::array<uint64_t, 3> kReconnectRetryDelaysMs = { 600, 1400, 2600 };
     // 三轮快速 HPD 重试后若显示器仍在慢速 DP Link Training，按低频兜底重试
@@ -65,12 +67,21 @@ namespace OffHostDisconnect
         DropPhysicalUnplug = 2,
     };
 
+    enum class TargetAvailability
+    {
+        Available = 0,
+        Unavailable = 1,
+        QueryFailed = 2,
+    };
+
     enum class ReconnectReason
     {
         None = 0,
         ReturnedToLocalHost = 1,
         FeatureDisabled = 2,
         OfflineSafetyTimeout = 3,
+        DetachedTargetTakeover = 4,
+        DetachedTargetUserSwitch = 5,
     };
 
     inline char const* ReconnectReasonName(ReconnectReason reason) noexcept
@@ -83,6 +94,10 @@ namespace OffHostDisconnect
             return "feature_disabled";
         case ReconnectReason::OfflineSafetyTimeout:
             return "offline_safety_timeout";
+        case ReconnectReason::DetachedTargetTakeover:
+            return "detached_target_takeover";
+        case ReconnectReason::DetachedTargetUserSwitch:
+            return "detached_target_user_switch";
         case ReconnectReason::None:
         default:
             return "none";
@@ -105,7 +120,32 @@ namespace OffHostDisconnect
         bool targetPhysicallyAvailable{ true };
         // 对端通过实时 PeerLink 拓扑确认正在使用该物理显示器（isActive == true 且 smartMonitorId 匹配）
         bool peerConfirmedActiveOnPeer{ false };
+        // 三态物理可用性（未设时兼容旧单测，按 targetPhysicallyAvailable 映射为 Available / Unavailable）
+        std::optional<TargetAvailability> targetAvailability;
+        // 孤儿非活动物理在线屏（来自 QueryInactiveAvailableDisplays + linkedDisplayKey 精确匹配）
+        bool hasInactiveAvailableDisplay{ false };
+        std::wstring inactiveAvailableDisplayKey;
+        bool inactiveDisplayActiveInDatabase{ false };
+        // 本机已知/推测的传输协议族（Dp / Hdmi / Unknown），用于 DP 口异机 HPD 保护与双 HDMI 显式点击门禁
+        SystemDisplay::DisplayTransportFamily localTransportFamily{ SystemDisplay::DisplayTransportFamily::Unknown };
+        // 系统休眠挂起中或处于唤醒保护窗口（如 8s kWakeTopologyFreezeMs）时，冻结拔线计时避免误杀
+        bool systemSuspended{ false };
+        bool inWakeGraceWindow{ false };
     };
+
+    inline TargetAvailability ResolveTargetAvailability(MonitorEvaluationInput const& in) noexcept
+    {
+        if (in.targetAvailability.has_value())
+        {
+            return *in.targetAvailability;
+        }
+        return in.targetPhysicallyAvailable ? TargetAvailability::Available : TargetAvailability::Unavailable;
+    }
+
+    inline bool MatchesTransportOrUnknown(int source, SystemDisplay::DisplayTransportFamily family) noexcept
+    {
+        return PortHostSync::MatchesTransportFamily(source, family);
+    }
 
     struct PlannedAction
     {
@@ -236,19 +276,33 @@ namespace OffHostDisconnect
                 tracker.otherHostSinceMs.reset();
                 tracker.waitingOnTopologyForDisconnect = false;
 
+                if (m.systemSuspended)
+                {
+                    tracker.suspendedFrozen = true;
+                    tracker.unplugSinceMs.reset();
+                    tracker.unplugDropFired = false;
+                    continue;
+                }
+                tracker.suspendedFrozen = false;
+
                 std::wstring const targetKey = !m.pinnedDisplayKey.empty()
                     ? m.pinnedDisplayKey
                     : m.physicalDisplayKey;
                 auto const localPort = EffectiveLocalPort(m);
                 auto const ownership = ClassifyOwnership(m);
+                auto const avail = ResolveTargetAvailability(m);
+                bool const physAvailForRetry = (avail == TargetAvailability::Available);
+                bool const slowRetryOnly = (avail == TargetAvailability::QueryFailed);
 
                 // 1a. 功能开关被关闭：无条件立即重连恢复
                 if (!featureEnabled)
                 {
                     tracker.unplugSinceMs.reset();
+                    tracker.unplugDropFired = false;
+                    tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
                     tracker.offlineSinceMs.reset();
                     tracker.offlineEscapeSuppressedByPeer = false;
-                    if (ShouldEmitReconnectAttempt(tracker, nowMs, m.targetPhysicallyAvailable) && !targetKey.empty())
+                    if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly) && !targetKey.empty())
                     {
                         reconnectActions.push_back(PlannedAction{
                             ActionKind::Reconnect,
@@ -261,39 +315,62 @@ namespace OffHostDisconnect
                     continue;
                 }
 
-                // 1b. 软断开期间检测物理线缆真拔线（给予 4s 宽限期以跳过切源 HPD 低脉冲）
-                if (!m.targetPhysicallyAvailable)
+                // 1b. 软断开期间检测物理线缆真拔线（三态可用性 + 唤醒保护 + DP 口异机 HPD 掉电豁免与 12s 切回宽限）
+                if (avail == TargetAvailability::QueryFailed || m.inWakeGraceWindow)
                 {
-                    if (!tracker.unplugSinceMs.has_value())
+                    tracker.unplugSinceMs.reset();
+                    tracker.unplugDropFired = false;
+                    tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
+                }
+                else if (avail == TargetAvailability::Unavailable)
+                {
+                    bool const isDpTransport = (m.localTransportFamily == SystemDisplay::DisplayTransportFamily::Dp);
+                    bool const confirmedOnOtherHost =
+                        m.peerConfirmedActiveOnPeer || (m.isOnline && ownership == HostOwnership::OnOtherHost);
+                    if (isDpTransport && confirmedOnOtherHost)
                     {
-                        tracker.unplugSinceMs = nowMs;
+                        // DP 口在异机使用时显示器关闭本机 HPD 属正常现象：清空拔线计时并维持软断开账本
+                        tracker.unplugSinceMs.reset();
+                        tracker.unplugDropFired = false;
+                        tracker.activeUnplugGraceMs = kDpReturnUnplugGraceMs;
                     }
-                    if (!tracker.unplugDropFired
-                        && nowMs >= *tracker.unplugSinceMs
-                        && (nowMs - *tracker.unplugSinceMs) >= kUnplugGracePeriodMs)
+                    else
                     {
-                        tracker.unplugDropFired = true;
-                        tracker.offlineEscapeSuppressedByPeer = false;
-                        tracker.reconnectStartedAtMs.reset();
-                        tracker.lastReconnectAttemptAtMs.reset();
-                        tracker.nextRetryIndex = 0;
-                        if (!targetKey.empty())
+                        uint64_t const graceMs = isDpTransport ? kDpReturnUnplugGraceMs : kUnplugGracePeriodMs;
+                        tracker.activeUnplugGraceMs = graceMs;
+                        if (!tracker.unplugSinceMs.has_value())
                         {
-                            reconnectActions.push_back(PlannedAction{
-                                ActionKind::DropPhysicalUnplug,
-                                m.monitorId,
-                                targetKey,
-                                localPort,
-                                ReconnectReason::None
-                            });
+                            tracker.unplugSinceMs = nowMs;
                         }
-                        continue;
+                        if (!tracker.unplugDropFired
+                            && nowMs >= *tracker.unplugSinceMs
+                            && (nowMs - *tracker.unplugSinceMs) >= graceMs)
+                        {
+                            tracker.unplugDropFired = true;
+                            tracker.offlineEscapeSuppressedByPeer = false;
+                            tracker.reconnectStartedAtMs.reset();
+                            tracker.lastReconnectAttemptAtMs.reset();
+                            tracker.nextRetryIndex = 0;
+                            tracker.reconnectSlowOnly = false;
+                            if (!targetKey.empty())
+                            {
+                                reconnectActions.push_back(PlannedAction{
+                                    ActionKind::DropPhysicalUnplug,
+                                    m.monitorId,
+                                    targetKey,
+                                    localPort,
+                                    ReconnectReason::None
+                                });
+                            }
+                            continue;
+                        }
                     }
                 }
                 else
                 {
                     tracker.unplugSinceMs.reset();
                     tracker.unplugDropFired = false;
+                    tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
                 }
 
                 // 判断本机当前是否仍有至少 1 块其他可见活跃物理屏（activeDisplays 中 key != targetKey 且不在 onOtherHostDisplayKeys）
@@ -351,16 +428,104 @@ namespace OffHostDisconnect
                     tracker.reconnectStartedAtMs.reset();
                     tracker.lastReconnectAttemptAtMs.reset();
                     tracker.nextRetryIndex = 0;
-                    tracker.wasTargetUnavailable = !m.targetPhysicallyAvailable;
+                    tracker.reconnectSlowOnly = false;
+                    tracker.wasTargetUnavailable = !physAvailForRetry;
                     continue;
                 }
 
-                if (ShouldEmitReconnectAttempt(tracker, nowMs, m.targetPhysicallyAvailable) && !targetKey.empty())
+                if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly) && !targetKey.empty())
                 {
                     reconnectActions.push_back(PlannedAction{
                         ActionKind::Reconnect,
                         m.monitorId,
                         targetKey,
+                        localPort,
+                        reason
+                    });
+                }
+            }
+
+            // ================================================================
+            // 阶段 1e：孤儿非活动物理屏受控定向唤醒（严格排在阶段 2 Disconnect 之前）
+            // ================================================================
+            for (auto const& m : monitors)
+            {
+                if (m.monitorId.empty()
+                    || m.isAutoSoftDisconnected
+                    || m.hasPhysicalDisplay
+                    || !m.hasInactiveAvailableDisplay
+                    || m.inactiveAvailableDisplayKey.empty())
+                {
+                    continue;
+                }
+
+                auto& tracker = m_trackers[m.monitorId];
+                if (m.systemSuspended)
+                {
+                    tracker.suspendedFrozen = true;
+                    tracker.unplugSinceMs.reset();
+                    tracker.unplugDropFired = false;
+                    continue;
+                }
+                tracker.suspendedFrozen = false;
+
+                tracker.otherHostSinceMs.reset();
+                tracker.waitingOnTopologyForDisconnect = false;
+                tracker.unplugSinceMs.reset();
+                tracker.unplugDropFired = false;
+                tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
+                tracker.offlineSinceMs.reset();
+                tracker.offlineEscapeSuppressedByPeer = false;
+
+                auto const localPort = EffectiveLocalPort(m);
+                auto const ownership = ClassifyOwnership(m);
+                auto const avail = ResolveTargetAvailability(m);
+                bool const physAvailForRetry = (avail == TargetAvailability::Available);
+                bool const slowRetryOnly = (avail == TargetAvailability::QueryFailed);
+
+                ReconnectReason reason = ReconnectReason::None;
+                bool userExplicitSwitch = false;
+                if (m.pendingLocalSwitchTarget.has_value()
+                    && BleProtocol::IsValidSourceId(*m.pendingLocalSwitchTarget))
+                {
+                    if (localPort.has_value())
+                    {
+                        userExplicitSwitch = (*m.pendingLocalSwitchTarget == *localPort);
+                    }
+                    else
+                    {
+                        userExplicitSwitch = MatchesTransportOrUnknown(*m.pendingLocalSwitchTarget, m.localTransportFamily);
+                    }
+                }
+
+                if (userExplicitSwitch)
+                {
+                    reason = ReconnectReason::DetachedTargetUserSwitch;
+                }
+                else if (localPort.has_value()
+                    && m.isOnline
+                    && (ownership == HostOwnership::OnLocalHost)
+                    && m.inactiveDisplayActiveInDatabase)
+                {
+                    reason = ReconnectReason::DetachedTargetTakeover;
+                }
+
+                if (reason == ReconnectReason::None)
+                {
+                    tracker.reconnectStartedAtMs.reset();
+                    tracker.lastReconnectAttemptAtMs.reset();
+                    tracker.nextRetryIndex = 0;
+                    tracker.reconnectSlowOnly = false;
+                    tracker.wasTargetUnavailable = !physAvailForRetry;
+                    continue;
+                }
+
+                if (ShouldEmitReconnectAttempt(tracker, nowMs, physAvailForRetry, slowRetryOnly))
+                {
+                    reconnectActions.push_back(PlannedAction{
+                        ActionKind::Reconnect,
+                        m.monitorId,
+                        m.inactiveAvailableDisplayKey,
                         localPort,
                         reason
                     });
@@ -377,15 +542,31 @@ namespace OffHostDisconnect
                 {
                     continue;
                 }
+                if (!m.hasPhysicalDisplay && m.hasInactiveAvailableDisplay && !m.inactiveAvailableDisplayKey.empty())
+                {
+                    // 已由 Stage 1e 管理，保留其重连阶梯重试状态
+                    continue;
+                }
 
                 auto& tracker = m_trackers[m.monitorId];
+                if (m.systemSuspended)
+                {
+                    tracker.suspendedFrozen = true;
+                    tracker.unplugSinceMs.reset();
+                    tracker.unplugDropFired = false;
+                    continue;
+                }
+                tracker.suspendedFrozen = false;
+
                 tracker.offlineSinceMs.reset();
                 tracker.offlineEscapeSuppressedByPeer = false;
                 tracker.unplugSinceMs.reset();
                 tracker.unplugDropFired = false;
+                tracker.activeUnplugGraceMs = kUnplugGracePeriodMs;
                 tracker.reconnectStartedAtMs.reset();
                 tracker.lastReconnectAttemptAtMs.reset();
                 tracker.nextRetryIndex = 0;
+                tracker.reconnectSlowOnly = false;
                 tracker.wasTargetUnavailable = false;
 
                 auto const localPort = EffectiveLocalPort(m);
@@ -475,6 +656,10 @@ namespace OffHostDisconnect
             for (auto const& [id, tracker] : m_trackers)
             {
                 (void)id;
+                if (tracker.suspendedFrozen)
+                {
+                    continue;
+                }
                 if (tracker.otherHostSinceMs.has_value() && !tracker.waitingOnTopologyForDisconnect)
                 {
                     considerDue(*tracker.otherHostSinceMs + kDisconnectDebounceMs);
@@ -482,7 +667,7 @@ namespace OffHostDisconnect
 
                 if (tracker.reconnectStartedAtMs.has_value())
                 {
-                    if (tracker.nextRetryIndex < kReconnectRetryDelaysMs.size())
+                    if (!tracker.reconnectSlowOnly && tracker.nextRetryIndex < kReconnectRetryDelaysMs.size())
                     {
                         considerDue(*tracker.reconnectStartedAtMs + kReconnectRetryDelaysMs[tracker.nextRetryIndex]);
                     }
@@ -502,7 +687,7 @@ namespace OffHostDisconnect
 
                 if (tracker.unplugSinceMs.has_value() && !tracker.unplugDropFired)
                 {
-                    considerDue(*tracker.unplugSinceMs + kUnplugGracePeriodMs);
+                    considerDue(*tracker.unplugSinceMs + tracker.activeUnplugGraceMs);
                 }
             }
 
@@ -521,9 +706,11 @@ namespace OffHostDisconnect
             it->second.offlineEscapeSuppressedByPeer = false;
             it->second.unplugSinceMs.reset();
             it->second.unplugDropFired = false;
+            it->second.activeUnplugGraceMs = kUnplugGracePeriodMs;
             it->second.reconnectStartedAtMs.reset();
             it->second.lastReconnectAttemptAtMs.reset();
             it->second.nextRetryIndex = 0;
+            it->second.reconnectSlowOnly = false;
             it->second.wasTargetUnavailable = false;
         }
 
@@ -550,20 +737,25 @@ namespace OffHostDisconnect
             bool offlineEscapeSuppressedByPeer{ false };
             std::optional<uint64_t> unplugSinceMs;
             bool unplugDropFired{ false };
+            uint64_t activeUnplugGraceMs{ kUnplugGracePeriodMs };
 
             std::optional<uint64_t> reconnectStartedAtMs;
             std::optional<uint64_t> lastReconnectAttemptAtMs;
             size_t nextRetryIndex{ 0 };
+            bool reconnectSlowOnly{ false };
             bool wasTargetUnavailable{ false };
+            bool suspendedFrozen{ false };
         };
 
         static bool ShouldEmitReconnectAttempt(
             PerMonitorTracker& tracker,
             uint64_t nowMs,
-            bool targetPhysicallyAvailable) noexcept
+            bool targetPhysicallyAvailable,
+            bool slowRetryOnly = false) noexcept
         {
-            bool const hpdRecoveredEdge = tracker.wasTargetUnavailable && targetPhysicallyAvailable;
+            bool const hpdRecoveredEdge = !slowRetryOnly && tracker.wasTargetUnavailable && targetPhysicallyAvailable;
             tracker.wasTargetUnavailable = !targetPhysicallyAvailable;
+            tracker.reconnectSlowOnly = slowRetryOnly;
 
             if (!tracker.reconnectStartedAtMs.has_value())
             {
@@ -572,6 +764,17 @@ namespace OffHostDisconnect
                 tracker.lastReconnectAttemptAtMs = nowMs;
                 tracker.nextRetryIndex = 0;
                 return true;
+            }
+
+            if (slowRetryOnly)
+            {
+                uint64_t const base = tracker.lastReconnectAttemptAtMs.value_or(*tracker.reconnectStartedAtMs);
+                if (nowMs >= base + kPostRetrySlowIntervalMs)
+                {
+                    tracker.lastReconnectAttemptAtMs = nowMs;
+                    return true;
+                }
+                return false;
             }
 
             if (hpdRecoveredEdge)
