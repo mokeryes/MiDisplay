@@ -2,59 +2,119 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// MARK: - 无上限文件与递归目录流式传输引擎（0x25..0x2A，纯 Core 可回环单测）
+// MARK: - 多流并行文件与递归目录流式传输引擎（0x25..0x2A，支持双向暂停/继续、多 Token TTL、M1-M3 闭环）
 
 final class FileStreamEngine {
     typealias DiskSpaceProvider = (URL) -> UInt64?
     typealias ClockProvider = () -> TimeInterval
 
+    static let maxActiveSendSlots: Int = 4
+    static let maxActiveReceiveSlots: Int = 4
+    static let maxTotalOngoingSessions: Int = 8
+    static let maxAuthorizedTokens: Int = 16
+    static let defaultAuthorizedTokenTTLSeconds: TimeInterval = 600.0
+    static let defaultDragTokenTTLSeconds: TimeInterval = 30.0
+    static let defaultPreparingTimeoutSeconds: TimeInterval = 8.0
+    static let defaultActiveStallTimeoutSeconds: TimeInterval = 20.0
+    static let defaultWatchdogIntervalSeconds: TimeInterval = 1.0
+    static let receiveWriteQueueBackpressureLimit: Int = 16
+
+    /// 跨多路并发落盘共享的重命名原子锁，杜绝同名文件并发覆盖
+    private static let destinationRenameLock = NSLock()
+
     private let transport: SynergyTransport
     private let diskSpaceProvider: DiskSpaceProvider
     private let clockProvider: ClockProvider
+    private let smallFileFastLaneThresholdBytes: UInt64
+    private let initialBurstFastLaneBytes: UInt64
+    private let preparingTimeoutSeconds: TimeInterval
+    private let activeStallTimeoutSeconds: TimeInterval
+    private let watchdogIntervalSeconds: TimeInterval
+
     private let stateLock = NSLock()
-    private let streamQueue = DispatchQueue(label: "com.midisplay.synergy.file.stream", qos: .utility)
-    private let statQueue = DispatchQueue(label: "com.midisplay.synergy.file.stat", qos: .utility)
-    private let receiveQueue = DispatchQueue(label: "com.midisplay.synergy.file.receive", qos: .utility)
+    private let sendWorkerQueue = DispatchQueue(
+        label: "com.midisplay.synergy.file.send.workers",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private let statQueue = DispatchQueue(
+        label: "com.midisplay.synergy.file.stat",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private let watchdogQueue = DispatchQueue(
+        label: "com.midisplay.synergy.file.watchdog",
+        qos: .utility
+    )
+    private var watchdogTimer: DispatchSourceTimer?
 
-    /// 源端已授权能力令牌 -> 顶层授权路径（支持同一次复制多次粘贴到不同目录，直至被新复制覆盖）
-    private var authorizedTokens: [String: [AuthorizedFileRoot]] = [:]
+    /// 多 Token TTL + LRU 授权表（容量 16、TTL 600s；复制纯文本/图片不再清空近期文件拉取 Token）
+    private struct AuthorizedTokenSlot {
+        let token: String
+        let roots: [AuthorizedFileRoot]
+        let createdAt: TimeInterval
+        var lastUsedAt: TimeInterval
+        let expiresAt: TimeInterval
+    }
 
-    /// 跨设备拖拽专用短期一次性能力令牌槽（与常规剪贴板 `authorizedTokens` 彻底隔离，绝不互相覆盖）
+    /// 跨设备拖拽专用短期一次性能力令牌槽（与常规剪贴板 `authorizedTokens` 彻底隔离）
     private struct DragAuthorizedSlot {
         let roots: [AuthorizedFileRoot]
+        let createdAt: TimeInterval
         let expiresAt: TimeInterval
         var isConsumed: Bool
     }
 
+    private var authorizedTokens: [String: AuthorizedTokenSlot] = [:]
     private var dragAuthorizedTokens: [String: DragAuthorizedSlot] = [:]
     private var nextStreamId: UInt16 = 100
 
-    private var activeSend: ActiveSendState?
-    private var activeReceive: ActiveReceiveState?
+    /// 多槽并发会话表（按 `transferId` 索引）+ `streamId` 快速路由表
+    private var sendSessions: [String: SendSession] = [:]
+    private var receiveSessions: [String: ReceiveSession] = [:]
+    private var streamIdToSendId: [UInt16: String] = [:]
+    private var streamIdToReceiveId: [UInt16: String] = [:]
+    /// 每个 `transferId` 严格单调递增快照序列号（M1 乱序防护）
+    private var snapshotSequences: [String: UInt64] = [:]
 
     var onProgressUpdate: ((TransferProgressSnapshot) -> Void)?
 
-    private final class ActiveSendState {
+    // MARK: - 内部会话状态模型
+
+    private final class SendSession {
         let transferId: String
         let streamId: UInt16
         let title: String
         let itemCount: Int
+        let isDragDrop: Bool
         let startedAt: TimeInterval
         var totalFiles: Int
         var totalBytes: UInt64
         var manifestFinal: Bool
         var bytesDone: UInt64 = 0
+        var enqueuedChunkBytes: UInt64 = 0
+        var purgedChunkBytes: UInt64 = 0
         var completedFiles: Int = 0
+        var isPaused = false
         var isCancelled = false
         var isFinished = false
+        var pendingSuspendCount = 0
         var lastProgressEmitTime: TimeInterval = 0
+        var lastActivityAt: TimeInterval
+        var transferEndSentAt: TimeInterval?
         var estimator = TransferSpeedEstimator()
+
+        /// 暂停/继续阻塞同步原语与撤回帧保序重放队列
+        let pauseCondition = NSCondition()
+        var purgedFrames: [PeerBulkFrame] = []
+        var needsTransportResume = false
 
         init(
             transferId: String,
             streamId: UInt16,
             title: String,
             itemCount: Int,
+            isDragDrop: Bool,
             totalFiles: Int,
             totalBytes: UInt64,
             manifestFinal: Bool,
@@ -64,10 +124,12 @@ final class FileStreamEngine {
             self.streamId = streamId
             self.title = title
             self.itemCount = itemCount
+            self.isDragDrop = isDragDrop
             self.totalFiles = totalFiles
             self.totalBytes = totalBytes
             self.manifestFinal = manifestFinal
             self.startedAt = startedAt
+            self.lastActivityAt = startedAt
         }
     }
 
@@ -105,18 +167,28 @@ final class FileStreamEngine {
         var isDirectory: Bool
     }
 
-    private final class ActiveReceiveState {
+    private final class ReceiveSession {
         let transferId: String
         let streamId: UInt16
         let destinationDir: URL
         let title: String
         let itemCount: Int
+        let isDragDrop: Bool
         let startedAt: TimeInterval
+        let writeQueue: DispatchQueue
+        let writeBackpressure: DispatchSemaphore
+
+        var preparingAnchorAt: TimeInterval
+        var lastActivityAt: TimeInterval
+        var receivedManifest: Bool = false
         var totalFiles: Int
         var totalBytes: UInt64
         var manifestFinal: Bool
         var bytesDone: UInt64 = 0
+        var enqueuedChunkBytes: UInt64 = 0
+        var purgedChunkBytes: UInt64 = 0
         var completedFiles: Int = 0
+        var isPaused = false
         var isTerminated = false
         var lastProgressEmitTime: TimeInterval = 0
         var estimator = TransferSpeedEstimator()
@@ -131,6 +203,7 @@ final class FileStreamEngine {
             destinationDir: URL,
             title: String,
             itemCount: Int,
+            isDragDrop: Bool,
             totalFiles: Int,
             totalBytes: UInt64,
             manifestFinal: Bool,
@@ -142,29 +215,215 @@ final class FileStreamEngine {
             self.destinationDir = destinationDir
             self.title = title
             self.itemCount = itemCount
+            self.isDragDrop = isDragDrop
             self.totalFiles = totalFiles
             self.totalBytes = totalBytes
             self.manifestFinal = manifestFinal
             self.startedAt = startedAt
+            self.preparingAnchorAt = startedAt
+            self.lastActivityAt = startedAt
             self.onTerminal = onTerminal
+            self.writeQueue = DispatchQueue(
+                label: "com.midisplay.synergy.file.rx.\(streamId).\(transferId)",
+                qos: .utility
+            )
+            self.writeBackpressure = DispatchSemaphore(value: FileStreamEngine.receiveWriteQueueBackpressureLimit)
         }
     }
+
+    private enum SendFrameOutcome {
+        case sent
+        case cancelled
+        case failed(String)
+    }
+
+    // MARK: - 初始化与看门狗生命周期
 
     init(
         transport: SynergyTransport,
         diskSpaceProvider: @escaping DiskSpaceProvider = SynergyPathSanitizer.availableDiskSpaceBytes,
-        clockProvider: @escaping ClockProvider = { ProcessInfo.processInfo.systemUptime }
+        clockProvider: @escaping ClockProvider = { ProcessInfo.processInfo.systemUptime },
+        smallFileFastLaneThresholdBytes: UInt64 = SynergyWireConstants.smallFileFastLaneThresholdBytes,
+        initialBurstFastLaneBytes: UInt64 = SynergyWireConstants.initialBurstFastLaneBytes,
+        preparingTimeoutSeconds: TimeInterval = FileStreamEngine.defaultPreparingTimeoutSeconds,
+        activeStallTimeoutSeconds: TimeInterval = FileStreamEngine.defaultActiveStallTimeoutSeconds,
+        watchdogIntervalSeconds: TimeInterval = FileStreamEngine.defaultWatchdogIntervalSeconds
     ) {
         self.transport = transport
         self.diskSpaceProvider = diskSpaceProvider
         self.clockProvider = clockProvider
+        self.smallFileFastLaneThresholdBytes = smallFileFastLaneThresholdBytes
+        self.initialBurstFastLaneBytes = initialBurstFastLaneBytes
+        self.preparingTimeoutSeconds = preparingTimeoutSeconds
+        self.activeStallTimeoutSeconds = activeStallTimeoutSeconds
+        self.watchdogIntervalSeconds = watchdogIntervalSeconds
+        startWatchdogTimerIfNeeded()
     }
 
-    // MARK: - 令牌授权管理（源端）
-
-    func authorizeToken(_ token: String, roots: [AuthorizedFileRoot]) {
+    deinit {
+        stopWatchdogTimer()
+        // 确保析构时唤醒任何阻塞在 pauseCondition 的工作线程
         stateLock.lock()
-        authorizedTokens = [token: roots]
+        let sends = Array(sendSessions.values)
+        sendSessions.removeAll()
+        receiveSessions.removeAll()
+        streamIdToSendId.removeAll()
+        streamIdToReceiveId.removeAll()
+        stateLock.unlock()
+        for tx in sends {
+            tx.isCancelled = true
+            tx.isFinished = true
+            tx.pauseCondition.lock()
+            tx.pauseCondition.broadcast()
+            tx.pauseCondition.unlock()
+        }
+    }
+
+    private func startWatchdogTimerIfNeeded() {
+        guard watchdogIntervalSeconds > 0 else { return }
+        let intervalMs = max(50, Int((watchdogIntervalSeconds * 1000.0).rounded()))
+        watchdogQueue.sync {
+            watchdogTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+            timer.schedule(
+                deadline: .now() + .milliseconds(intervalMs),
+                repeating: .milliseconds(intervalMs),
+                leeway: .milliseconds(50)
+            )
+            timer.setEventHandler { [weak self] in
+                self?.runWatchdogTick()
+            }
+            timer.resume()
+            watchdogTimer = timer
+        }
+    }
+
+    private func stopWatchdogTimer() {
+        watchdogQueue.sync {
+            watchdogTimer?.cancel()
+            watchdogTimer = nil
+        }
+    }
+
+    /// 独立看门狗巡检（M3）：`Preparing > 8s` 判 `manifest_timeout`，`Active > 20s` 无进展判 `stall_timeout`；`.paused` 态完全豁免。
+    func runWatchdogTick() {
+        let now = clockProvider()
+        var timedOutReceives: [(transferId: String, reason: String)] = []
+        var timedOutSends: [SendSession] = []
+        var fallbackCompletedSends: [TransferProgressSnapshot] = []
+
+        stateLock.lock()
+        for rx in receiveSessions.values {
+            guard !rx.isTerminated else { continue }
+            if rx.isPaused {
+                // 暂停态豁免超时看门狗
+                continue
+            }
+            if !rx.receivedManifest {
+                if now - rx.preparingAnchorAt >= preparingTimeoutSeconds {
+                    timedOutReceives.append((rx.transferId, "manifest_timeout"))
+                }
+            } else {
+                if now - rx.lastActivityAt >= activeStallTimeoutSeconds {
+                    timedOutReceives.append((rx.transferId, "stall_timeout"))
+                }
+            }
+        }
+
+        for tx in Array(sendSessions.values) {
+            guard !tx.isCancelled, !tx.isFinished else { continue }
+            if tx.isPaused {
+                // 暂停态豁免超时看门狗
+                continue
+            }
+            if let endSentAt = tx.transferEndSentAt {
+                if now - endSentAt >= 15.0 {
+                    tx.isFinished = true
+                    removeSendSessionLocked(tx)
+                    let snap = makeSendSnapshotLocked(
+                        tx,
+                        phase: .completed,
+                        speed: tx.estimator.ewmaBytesPerSec,
+                        eta: 0
+                    )
+                    fallbackCompletedSends.append(snap)
+                }
+            } else if now - tx.lastActivityAt >= activeStallTimeoutSeconds {
+                tx.isCancelled = true
+                tx.isFinished = true
+                removeSendSessionLocked(tx)
+                timedOutSends.append(tx)
+            }
+        }
+        stateLock.unlock()
+
+        for snap in fallbackCompletedSends {
+            emitSnapshot(snap)
+        }
+
+        for tx in timedOutSends {
+            transport.purgeBulkStream(streamId: tx.streamId)
+            tx.pauseCondition.lock()
+            tx.pauseCondition.broadcast()
+            tx.pauseCondition.unlock()
+            _ = transport.sendControlJSON(
+                msgType: .fileTransferControl,
+                streamId: 0,
+                value: FileTransferControlPayload(
+                    transferId: tx.transferId,
+                    action: "cancel",
+                    reason: "stall_timeout",
+                    bytesDone: tx.bytesDone,
+                    totalBytes: tx.totalBytes
+                )
+            )
+            stateLock.lock()
+            let snap = makeSendSnapshotLocked(
+                tx,
+                phase: .failed(Self.localizedErrorReason("stall_timeout")),
+                speed: 0,
+                eta: nil
+            )
+            stateLock.unlock()
+            emitSnapshot(snap)
+        }
+
+        for item in timedOutReceives {
+            terminateReceiveSynchronously(
+                transferId: item.transferId,
+                phase: .failed(Self.localizedErrorReason(item.reason)),
+                notifyPeerReason: item.reason,
+                alreadyOnWriteQueue: false
+            )
+        }
+    }
+
+    // MARK: - 多 Token TTL 授权管理（源端：16 槽 / 10 分钟 + 独立拖拽 Token 槽）
+
+    func authorizeToken(
+        _ token: String,
+        roots: [AuthorizedFileRoot],
+        expiresInSeconds: TimeInterval = FileStreamEngine.defaultAuthorizedTokenTTLSeconds
+    ) {
+        guard !token.isEmpty, !roots.isEmpty else { return }
+        let now = clockProvider()
+        let ttl = max(expiresInSeconds, 0)
+        stateLock.lock()
+        pruneAuthorizedTokensLocked(now: now)
+        authorizedTokens[token] = AuthorizedTokenSlot(
+            token: token,
+            roots: roots,
+            createdAt: now,
+            lastUsedAt: now,
+            expiresAt: now + ttl
+        )
+        while authorizedTokens.count > Self.maxAuthorizedTokens {
+            if let oldestKey = authorizedTokens.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
+                authorizedTokens.removeValue(forKey: oldestKey)
+            } else {
+                break
+            }
+        }
         stateLock.unlock()
     }
 
@@ -177,18 +436,26 @@ final class FileStreamEngine {
     func authorizeDragToken(
         _ token: String,
         roots: [AuthorizedFileRoot],
-        expiresInSeconds: TimeInterval = 30
+        expiresInSeconds: TimeInterval = FileStreamEngine.defaultDragTokenTTLSeconds
     ) {
         guard !token.isEmpty, !roots.isEmpty else { return }
         let now = clockProvider()
         let ttl = max(expiresInSeconds, 0)
         stateLock.lock()
-        dragAuthorizedTokens = dragAuthorizedTokens.filter { !$0.value.isConsumed && $0.value.expiresAt >= now }
+        pruneDragTokensLocked(now: now)
         dragAuthorizedTokens[token] = DragAuthorizedSlot(
             roots: roots,
+            createdAt: now,
             expiresAt: now + ttl,
             isConsumed: false
         )
+        while dragAuthorizedTokens.count > Self.maxAuthorizedTokens {
+            if let oldestKey = dragAuthorizedTokens.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                dragAuthorizedTokens.removeValue(forKey: oldestKey)
+            } else {
+                break
+            }
+        }
         stateLock.unlock()
     }
 
@@ -199,29 +466,146 @@ final class FileStreamEngine {
         stateLock.unlock()
     }
 
+    private func pruneAuthorizedTokensLocked(now: TimeInterval) {
+        authorizedTokens = authorizedTokens.filter { $0.value.expiresAt >= now }
+    }
+
+    private func pruneDragTokensLocked(now: TimeInterval) {
+        dragAuthorizedTokens = dragAuthorizedTokens.filter { !$0.value.isConsumed && $0.value.expiresAt >= now }
+    }
+
+    // MARK: - 并发状态观测（兼容旧单槽属性 + 新增多槽查询 API）
+
     var hasActiveTransfer: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        let sending = activeSend != nil && !(activeSend?.isFinished ?? true) && !(activeSend?.isCancelled ?? true)
-        let receiving = activeReceive != nil && !(activeReceive?.isTerminated ?? true)
-        return sending || receiving
+        return !sendSessions.isEmpty || !receiveSessions.isEmpty
     }
 
     var activeTransferId: String? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if let rx = activeReceive, !rx.isTerminated { return rx.transferId }
-        if let tx = activeSend, !tx.isFinished, !tx.isCancelled { return tx.transferId }
+        if let rx = receiveSessions.values.sorted(by: { $0.startedAt < $1.startedAt }).first(where: { !$0.isTerminated }) {
+            return rx.transferId
+        }
+        if let tx = sendSessions.values.sorted(by: { $0.startedAt < $1.startedAt }).first(where: { !$0.isFinished && !$0.isCancelled }) {
+            return tx.transferId
+        }
         return nil
     }
 
-    // MARK: - 目标端发起拉流（发送 0x25 FilePullRequest）
+    var activeRunningSendCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeRunningSendCountLocked()
+    }
+
+    var activeRunningReceiveCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeRunningReceiveCountLocked()
+    }
+
+    var totalOngoingTransferCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return sendSessions.count + receiveSessions.count
+    }
+
+    func activeSnapshots() -> [TransferProgressSnapshot] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var result: [TransferProgressSnapshot] = []
+        result.reserveCapacity(sendSessions.count + receiveSessions.count)
+
+        for rx in receiveSessions.values where !rx.isTerminated {
+            let phase: TransferPhase
+            if rx.isPaused {
+                phase = .paused
+            } else if !rx.receivedManifest {
+                phase = .preparing
+            } else {
+                phase = .active
+            }
+            let speed = rx.isPaused ? 0 : rx.estimator.ewmaBytesPerSec
+            let eta: Double?
+            if rx.isPaused || !rx.manifestFinal || speed <= 1.0 || rx.totalBytes <= rx.bytesDone {
+                eta = nil
+            } else {
+                eta = Double(rx.totalBytes - rx.bytesDone) / speed
+            }
+            result.append(makeReceiveSnapshotPeekLocked(rx, phase: phase, speed: speed, eta: eta, finalizedURLs: []))
+        }
+
+        for tx in sendSessions.values where !tx.isCancelled && !tx.isFinished {
+            let phase: TransferPhase = tx.isPaused ? .paused : .active
+            let speed = tx.isPaused ? 0 : tx.estimator.ewmaBytesPerSec
+            let eta: Double?
+            if tx.isPaused || !tx.manifestFinal || speed <= 1.0 || tx.totalBytes <= tx.bytesDone {
+                eta = nil
+            } else {
+                eta = Double(tx.totalBytes - tx.bytesDone) / speed
+            }
+            result.append(makeSendSnapshotPeekLocked(tx, phase: phase, speed: speed, eta: eta))
+        }
+
+        return result.sorted {
+            if $0.startedAtUptime != $1.startedAtUptime {
+                return $0.startedAtUptime < $1.startedAtUptime
+            }
+            return $0.transferId < $1.transferId
+        }
+    }
+
+    private func activeRunningSendCountLocked() -> Int {
+        sendSessions.values.reduce(0) { acc, tx in
+            acc + ((!tx.isCancelled && !tx.isFinished && !tx.isPaused) ? 1 : 0)
+        }
+    }
+
+    private func activeRunningReceiveCountLocked() -> Int {
+        receiveSessions.values.reduce(0) { acc, rx in
+            acc + ((!rx.isTerminated && !rx.isPaused) ? 1 : 0)
+        }
+    }
+
+    private func allocateStreamIdLocked() -> UInt16 {
+        for _ in 0..<65_000 {
+            nextStreamId = (nextStreamId == UInt16.max) ? 100 : (nextStreamId + 1)
+            if streamIdToReceiveId[nextStreamId] == nil && streamIdToSendId[nextStreamId] == nil {
+                return nextStreamId
+            }
+        }
+        nextStreamId = (nextStreamId == UInt16.max) ? 100 : (nextStreamId + 1)
+        return nextStreamId
+    }
+
+    private func removeSendSessionLocked(_ tx: SendSession) {
+        if sendSessions[tx.transferId] === tx {
+            sendSessions.removeValue(forKey: tx.transferId)
+        }
+        if streamIdToSendId[tx.streamId] == tx.transferId {
+            streamIdToSendId.removeValue(forKey: tx.streamId)
+        }
+    }
+
+    private func removeReceiveSessionLocked(_ rx: ReceiveSession) {
+        if receiveSessions[rx.transferId] === rx {
+            receiveSessions.removeValue(forKey: rx.transferId)
+        }
+        if streamIdToReceiveId[rx.streamId] == rx.transferId {
+            streamIdToReceiveId.removeValue(forKey: rx.streamId)
+        }
+    }
+
+    // MARK: - 目标端发起拉流（发送 0x25 FilePullRequest，支持多路并行）
 
     @discardableResult
     func startPull(
         index: RemoteFileIndexPayload,
         destinationDir: URL,
         targetOs: String = "macos",
+        isDragDrop: Bool = false,
         onTerminal: ((TransferProgressSnapshot) -> Void)? = nil
     ) -> String? {
         guard !index.cleared, !index.token.isEmpty, !index.items.isEmpty else { return nil }
@@ -231,28 +615,54 @@ final class FileStreamEngine {
         let now = clockProvider()
 
         stateLock.lock()
-        if let existing = activeReceive, !existing.isTerminated {
+        let runningReceives = activeRunningReceiveCountLocked()
+        let totalOngoing = sendSessions.count + receiveSessions.count
+        if runningReceives >= Self.maxActiveReceiveSlots || totalOngoing >= Self.maxTotalOngoingSessions {
+            let rejectSnap = TransferProgressSnapshot(
+                transferId: transferId,
+                direction: .receiving,
+                title: index.primaryDisplayTitle,
+                itemCount: index.itemCount,
+                completedFiles: 0,
+                totalFiles: index.hasDirectories ? index.itemCount : index.items.count,
+                bytesDone: 0,
+                totalBytes: index.knownBytes,
+                manifestFinal: !index.hasDirectories,
+                speedBytesPerSec: 0,
+                etaSeconds: nil,
+                phase: .failed(Self.localizedErrorReason("too_many_concurrent_transfers")),
+                destinationURL: destinationDir.standardizedFileURL,
+                finalizedURLs: [],
+                startedAtUptime: now,
+                sequence: nextSequenceLocked(for: transferId),
+                isDragDrop: isDragDrop
+            )
             stateLock.unlock()
+            emitSnapshot(rejectSnap)
+            onTerminal?(rejectSnap)
             return nil
         }
-        nextStreamId = nextStreamId == UInt16.max ? 100 : (nextStreamId + 1)
-        let streamId = nextStreamId
-        let rx = ActiveReceiveState(
+
+        let streamId = allocateStreamIdLocked()
+        let rx = ReceiveSession(
             transferId: transferId,
             streamId: streamId,
             destinationDir: destinationDir.standardizedFileURL,
             title: index.primaryDisplayTitle,
             itemCount: index.itemCount,
+            isDragDrop: isDragDrop,
             totalFiles: index.hasDirectories ? index.itemCount : index.items.count,
             totalBytes: index.knownBytes,
             manifestFinal: !index.hasDirectories,
             startedAt: now,
             onTerminal: onTerminal
         )
-        activeReceive = rx
+        receiveSessions[transferId] = rx
+        streamIdToReceiveId[streamId] = transferId
+        let prepSnap = makeReceiveSnapshotLocked(rx, phase: .preparing, speed: 0, eta: nil, finalizedURLs: [])
         stateLock.unlock()
 
-        emitSnapshot(makeReceiveSnapshot(rx, phase: .preparing, speed: 0, eta: nil, finalizedURLs: []))
+        emitSnapshot(prepSnap)
 
         let req = FilePullRequestPayload(
             transferId: transferId,
@@ -261,78 +671,327 @@ final class FileStreamEngine {
             targetOs: targetOs
         )
         guard transport.sendControlJSON(msgType: .filePullRequest, streamId: 0, value: req) else {
-            receiveQueue.async { [weak self] in
-                self?.failReceive(transferId: transferId, reason: "control_send_failed", sendCancel: false)
-            }
+            terminateReceiveSynchronously(
+                transferId: transferId,
+                phase: .failed(Self.localizedErrorReason("control_send_failed")),
+                notifyPeerReason: nil,
+                alreadyOnWriteQueue: false
+            )
             return nil
         }
         return transferId
     }
 
-    // MARK: - 主动取消与断连清理
+    // MARK: - 双向单任务 暂停 / 继续 / 取消 与断连清理
 
-    func cancelActiveTransfer(reason: String = "user_cancelled") {
-        stateLock.lock()
-        let tx = activeSend
-        let rx = activeReceive
-        var cancelSendPayload: FileTransferControlPayload?
-        var cancelSendSnapshot: TransferProgressSnapshot?
-        if let tx, !tx.isFinished, !tx.isCancelled {
-            tx.isCancelled = true
-            tx.isFinished = true
-            cancelSendPayload = FileTransferControlPayload(
-                transferId: tx.transferId,
-                action: "cancel",
-                reason: reason,
-                bytesDone: tx.bytesDone,
-                totalBytes: tx.totalBytes
-            )
-            cancelSendSnapshot = makeSendSnapshot(tx, phase: .cancelled, speed: 0, eta: nil)
-            if activeSend === tx { activeSend = nil }
+    @discardableResult
+    func pauseTransfer(transferId: String, reason: String = FileTransferControlPayload.reasonUserPaused) -> Bool {
+        pauseTransferInternal(transferId: transferId, reason: reason, notifyPeer: true)
+    }
+
+    @discardableResult
+    func resumeTransfer(transferId: String, reason: String = FileTransferControlPayload.reasonUserResumed) -> Bool {
+        resumeTransferInternal(transferId: transferId, reason: reason, notifyPeer: true)
+    }
+
+    @discardableResult
+    func cancelTransfer(transferId: String, reason: String = FileTransferControlPayload.reasonUserCancelled) -> Bool {
+        var didCancel = false
+        if cancelSendInternal(transferId: transferId, reason: reason, notifyPeer: true, phaseOverride: .cancelled) {
+            didCancel = true
         }
+        if terminateReceiveSynchronously(
+            transferId: transferId,
+            phase: .cancelled,
+            notifyPeerReason: reason,
+            alreadyOnWriteQueue: false
+        ) {
+            didCancel = true
+        }
+        return didCancel
+    }
+
+    /// 兼容既有单槽取消 API：取消所有未终结发送与接收会话。
+    func cancelActiveTransfer(reason: String = FileTransferControlPayload.reasonUserCancelled) {
+        stateLock.lock()
+        let sendIds = Array(sendSessions.keys)
+        let recvIds = Array(receiveSessions.keys)
         stateLock.unlock()
 
-        if let cancelSendPayload, let cancelSendSnapshot {
-            _ = transport.sendControlJSON(
-                msgType: .fileTransferControl,
-                streamId: 0,
-                value: cancelSendPayload
+        for id in sendIds {
+            _ = cancelSendInternal(transferId: id, reason: reason, notifyPeer: true, phaseOverride: .cancelled)
+        }
+        for id in recvIds {
+            _ = terminateReceiveSynchronously(
+                transferId: id,
+                phase: .cancelled,
+                notifyPeerReason: reason,
+                alreadyOnWriteQueue: false
             )
-            emitSnapshot(cancelSendSnapshot)
         }
+    }
 
-        if let rx, !rx.isTerminated {
-            receiveQueue.async { [weak self] in
-                self?.cancelReceiveInternal(transferId: rx.transferId, reason: reason, notifyPeer: true)
-            }
-        }
+    func handleBulkDisconnected() {
+        handleTransportDisconnected()
     }
 
     func handleTransportDisconnected() {
+        let disconnectMsg = "传输通道已断开"
         stateLock.lock()
-        let tx = activeSend
-        let rx = activeReceive
-        var failedSendSnapshot: TransferProgressSnapshot?
-        if let tx, !tx.isFinished, !tx.isCancelled {
+        let sends = Array(sendSessions.values)
+        let receives = Array(receiveSessions.values)
+        var sendFailSnapshots: [TransferProgressSnapshot] = []
+        var recvFailPayloads: [(rx: ReceiveSession, snap: TransferProgressSnapshot, cb: ((TransferProgressSnapshot) -> Void)?)] = []
+
+        for tx in sends where !tx.isCancelled && !tx.isFinished {
             tx.isCancelled = true
             tx.isFinished = true
-            failedSendSnapshot = makeSendSnapshot(tx, phase: .failed("连接已断开"), speed: 0, eta: nil)
-            if activeSend === tx { activeSend = nil }
+            tx.isPaused = false
+            removeSendSessionLocked(tx)
+            sendFailSnapshots.append(makeSendSnapshotLocked(tx, phase: .failed(disconnectMsg), speed: 0, eta: nil))
+        }
+
+        for rx in receives where !rx.isTerminated {
+            rx.isTerminated = true
+            rx.isPaused = false
+            removeReceiveSessionLocked(rx)
+            let cb = rx.onTerminal
+            rx.onTerminal = nil
+            let snap = makeReceiveSnapshotLocked(rx, phase: .failed(disconnectMsg), speed: 0, eta: nil, finalizedURLs: [])
+            recvFailPayloads.append((rx, snap, cb))
         }
         stateLock.unlock()
 
-        if let failedSendSnapshot {
-            emitSnapshot(failedSendSnapshot)
+        for tx in sends {
+            transport.purgeBulkStream(streamId: tx.streamId)
+            tx.pauseCondition.lock()
+            tx.pauseCondition.broadcast()
+            tx.pauseCondition.unlock()
         }
 
-        if let rx, !rx.isTerminated {
-            receiveQueue.async { [weak self] in
-                self?.failReceive(transferId: rx.transferId, reason: "disconnected", sendCancel: false)
+        for snap in sendFailSnapshots {
+            emitSnapshot(snap)
+        }
+
+        for item in recvFailPayloads {
+            emitSnapshot(item.snap)
+            item.cb?(item.snap)
+            let rx = item.rx
+            rx.writeQueue.async { [weak self] in
+                self?.cleanupStaging(for: rx)
             }
         }
     }
 
-    // MARK: - 入站帧分发（0x25..0x2A）
+    @discardableResult
+    private func pauseTransferInternal(transferId: String, reason: String, notifyPeer: Bool) -> Bool {
+        var matchedSend: SendSession?
+        var recvPauseSnap: TransferProgressSnapshot?
+        var recvPauseCtrl: FileTransferControlPayload?
+
+        stateLock.lock()
+        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished, !tx.isPaused {
+            tx.isPaused = true
+            tx.pendingSuspendCount += 1
+            matchedSend = tx
+        } else if let rx = receiveSessions[transferId], !rx.isTerminated, !rx.isPaused {
+            rx.isPaused = true
+            recvPauseSnap = makeReceiveSnapshotLocked(rx, phase: .paused, speed: 0, eta: nil, finalizedURLs: [])
+            if notifyPeer {
+                recvPauseCtrl = FileTransferControlPayload(
+                    transferId: rx.transferId,
+                    action: FileTransferControlPayload.Action.pause.rawValue,
+                    reason: reason,
+                    bytesDone: rx.bytesDone,
+                    totalBytes: rx.totalBytes
+                )
+            }
+        }
+        stateLock.unlock()
+
+        if let tx = matchedSend {
+            // 释放带宽：在锁外原子挂起并撤回调度器中尚未写入 socket 的待发帧
+            let purged = transport.suspendBulkStream(streamId: tx.streamId)
+            let purgedChunkBytes: UInt64 = purged.reduce(0) { acc, frame in
+                guard frame.msgType == .fileChunkData else { return acc }
+                return acc &+ UInt64(max(0, frame.payload.count - FileChunkCodec.headerSize))
+            }
+
+            tx.pauseCondition.lock()
+            if !purged.isEmpty {
+                // suspendBulkStream 返回的帧严格早于工作线程尚未入队的帧，因此前置插入
+                tx.purgedFrames.insert(contentsOf: purged, at: 0)
+            }
+            tx.needsTransportResume = true
+            tx.pauseCondition.unlock()
+
+            var sendPauseSnap: TransferProgressSnapshot?
+            var sendPauseCtrl: FileTransferControlPayload?
+            stateLock.lock()
+            tx.pendingSuspendCount = max(0, tx.pendingSuspendCount - 1)
+            if purgedChunkBytes > 0 {
+                tx.purgedChunkBytes &+= purgedChunkBytes
+                tx.bytesDone = tx.enqueuedChunkBytes >= tx.purgedChunkBytes
+                    ? (tx.enqueuedChunkBytes - tx.purgedChunkBytes)
+                    : 0
+            }
+            if !tx.isCancelled && !tx.isFinished && tx.isPaused {
+                sendPauseSnap = makeSendSnapshotLocked(tx, phase: .paused, speed: 0, eta: nil)
+                if notifyPeer {
+                    sendPauseCtrl = FileTransferControlPayload(
+                        transferId: tx.transferId,
+                        action: FileTransferControlPayload.Action.pause.rawValue,
+                        reason: reason,
+                        bytesDone: tx.bytesDone,
+                        totalBytes: tx.totalBytes
+                    )
+                }
+            }
+            stateLock.unlock()
+
+            tx.pauseCondition.lock()
+            tx.pauseCondition.broadcast()
+            tx.pauseCondition.unlock()
+
+            if let ctrl = sendPauseCtrl {
+                _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ctrl)
+            }
+            if let snap = sendPauseSnap {
+                emitSnapshot(snap)
+            }
+            return true
+        }
+
+        if let ctrl = recvPauseCtrl {
+            _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ctrl)
+        }
+        if let snap = recvPauseSnap {
+            emitSnapshot(snap)
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    private func resumeTransferInternal(transferId: String, reason: String, notifyPeer: Bool) -> Bool {
+        let now = clockProvider()
+        var matchedSend: SendSession?
+        var emitSnap: TransferProgressSnapshot?
+        var resumeCtrl: FileTransferControlPayload?
+
+        stateLock.lock()
+        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished, tx.isPaused {
+            tx.isPaused = false
+            tx.estimator.reset()
+            tx.lastActivityAt = now
+            matchedSend = tx
+            emitSnap = makeSendSnapshotLocked(tx, phase: .active, speed: 0, eta: nil)
+            if notifyPeer {
+                resumeCtrl = FileTransferControlPayload(
+                    transferId: tx.transferId,
+                    action: FileTransferControlPayload.Action.resume.rawValue,
+                    reason: reason,
+                    bytesDone: tx.bytesDone,
+                    totalBytes: tx.totalBytes
+                )
+            }
+        } else if let rx = receiveSessions[transferId], !rx.isTerminated, rx.isPaused {
+            rx.isPaused = false
+            rx.estimator.reset()
+            rx.lastActivityAt = now
+            if !rx.receivedManifest {
+                rx.preparingAnchorAt = now
+            }
+            let nextPhase: TransferPhase = rx.receivedManifest ? .active : .preparing
+            emitSnap = makeReceiveSnapshotLocked(rx, phase: nextPhase, speed: 0, eta: nil, finalizedURLs: [])
+            if notifyPeer {
+                resumeCtrl = FileTransferControlPayload(
+                    transferId: rx.transferId,
+                    action: FileTransferControlPayload.Action.resume.rawValue,
+                    reason: reason,
+                    bytesDone: rx.bytesDone,
+                    totalBytes: rx.totalBytes
+                )
+            }
+        }
+        stateLock.unlock()
+
+        if let tx = matchedSend {
+            tx.pauseCondition.lock()
+            tx.pauseCondition.broadcast()
+            tx.pauseCondition.unlock()
+        }
+
+        if let ctrl = resumeCtrl {
+            _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ctrl)
+        }
+        if let snap = emitSnap {
+            emitSnapshot(snap)
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    private func cancelSendInternal(
+        transferId: String,
+        reason: String,
+        notifyPeer: Bool,
+        phaseOverride: TransferPhase?
+    ) -> Bool {
+        var matchedSend: SendSession?
+        var cancelPayload: FileTransferControlPayload?
+        var cancelSnap: TransferProgressSnapshot?
+
+        stateLock.lock()
+        if let tx = sendSessions[transferId], !tx.isCancelled, !tx.isFinished {
+            tx.isCancelled = true
+            tx.isFinished = true
+            tx.isPaused = false
+            removeSendSessionLocked(tx)
+            matchedSend = tx
+            let resolvedPhase: TransferPhase
+            if let phaseOverride {
+                resolvedPhase = phaseOverride
+            } else if reason == "insufficient_space" {
+                resolvedPhase = .failed("对端磁盘空间不足")
+            } else if reason == FileTransferControlPayload.reasonUserCancelled || reason.isEmpty {
+                resolvedPhase = .cancelled
+            } else {
+                resolvedPhase = .failed(Self.localizedErrorReason(reason))
+            }
+            cancelSnap = makeSendSnapshotLocked(tx, phase: resolvedPhase, speed: 0, eta: nil)
+            if notifyPeer {
+                cancelPayload = FileTransferControlPayload(
+                    transferId: tx.transferId,
+                    action: FileTransferControlPayload.Action.cancel.rawValue,
+                    reason: reason,
+                    bytesDone: tx.bytesDone,
+                    totalBytes: tx.totalBytes
+                )
+            }
+        }
+        stateLock.unlock()
+
+        guard let tx = matchedSend else { return false }
+
+        // 立即从调度器撤回该流未发分片并唤醒阻塞工作线程
+        transport.purgeBulkStream(streamId: tx.streamId)
+        tx.pauseCondition.lock()
+        tx.purgedFrames.removeAll()
+        tx.pauseCondition.broadcast()
+        tx.pauseCondition.unlock()
+
+        if let cancelPayload {
+            _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: cancelPayload)
+        }
+        if let cancelSnap {
+            emitSnapshot(cancelSnap)
+        }
+        return true
+    }
+
+    // MARK: - 入站帧分发（0x25..0x2A；Bulk 读回调零重盘 IO，按 streamId 路由至专属写盘队列）
 
     func handleIncomingControlFrame(msgType: PeerMessageType, payload: Data) {
         switch msgType {
@@ -352,57 +1011,88 @@ final class FileStreamEngine {
         case .filePullRequest:
             guard let req = try? JSONDecoder().decode(FilePullRequestPayload.self, from: payload) else { return }
             handleIncomingPullRequest(req)
+
         case .fileStreamManifest:
             guard let manifest = try? JSONDecoder().decode(FileStreamManifestPayload.self, from: payload) else { return }
-            receiveQueue.async { [weak self] in
-                self?.handleIncomingManifest(manifest, streamId: streamId)
+            guard let rx = activeReceiveMatching(transferId: manifest.transferId, streamId: streamId) else { return }
+            enqueueReceiveWork(for: rx) { [weak self] in
+                self?.handleIncomingManifest(manifest, rx: rx)
             }
+
         case .fileTreeEntry:
             guard let entry = try? JSONDecoder().decode(FileTreeEntryPayload.self, from: payload) else { return }
-            receiveQueue.async { [weak self] in
-                self?.handleIncomingTreeEntry(entry, streamId: streamId)
+            guard let rx = activeReceiveMatching(transferId: entry.transferId, streamId: streamId) else { return }
+            enqueueReceiveWork(for: rx) { [weak self] in
+                self?.handleIncomingTreeEntry(entry, rx: rx)
             }
+
         case .fileChunkData:
             guard let chunk = FileChunkCodec.decode(payload) else { return }
-            receiveQueue.async { [weak self] in
-                self?.handleIncomingChunk(streamId: streamId, entryId: chunk.entryId, data: chunk.bytes)
+            guard let rx = activeReceiveMatching(transferId: nil, streamId: streamId) else { return }
+            enqueueReceiveWork(for: rx) { [weak self] in
+                self?.handleIncomingChunk(rx: rx, entryId: chunk.entryId, data: chunk.bytes)
             }
+
         case .fileStreamEnd:
             guard let end = try? JSONDecoder().decode(FileStreamEndPayload.self, from: payload) else { return }
-            receiveQueue.async { [weak self] in
-                self?.handleIncomingStreamEnd(end, streamId: streamId)
+            guard let rx = activeReceiveMatching(transferId: end.transferId, streamId: streamId) else { return }
+            enqueueReceiveWork(for: rx) { [weak self] in
+                self?.handleIncomingStreamEnd(end, rx: rx)
             }
+
         default:
             break
         }
     }
 
-    // MARK: - 源端流式发送实现（0ms Manifest + 并发目录统计 + 256KB 分块 + SHA-256）
+    private func enqueueReceiveWork(for rx: ReceiveSession, _ work: @escaping () -> Void) {
+        let sem = rx.writeBackpressure
+        sem.wait()
+        rx.writeQueue.async {
+            defer { sem.signal() }
+            work()
+        }
+    }
+
+    // MARK: - 源端流式发送实现（多路并行 + 0ms Manifest + 动态 64KB/256KB 分块 + P0/P1/P2 优先级 + 暂停/继续）
 
     private func handleIncomingPullRequest(_ req: FilePullRequestPayload) {
         let pullNow = clockProvider()
+        var resolvedRoots: [AuthorizedFileRoot]?
+        var isDragToken = false
+
         stateLock.lock()
-        dragAuthorizedTokens = dragAuthorizedTokens.filter { !$0.value.isConsumed && $0.value.expiresAt >= pullNow }
-        var resolvedRoots = authorizedTokens[req.token]
-        if resolvedRoots == nil, var dragSlot = dragAuthorizedTokens[req.token] {
+        pruneAuthorizedTokensLocked(now: pullNow)
+        pruneDragTokensLocked(now: pullNow)
+        if var slot = authorizedTokens[req.token], pullNow <= slot.expiresAt {
+            slot.lastUsedAt = pullNow
+            authorizedTokens[req.token] = slot
+            resolvedRoots = slot.roots
+        } else if var dragSlot = dragAuthorizedTokens[req.token] {
             if !dragSlot.isConsumed && pullNow <= dragSlot.expiresAt {
                 dragSlot.isConsumed = true
                 dragAuthorizedTokens[req.token] = dragSlot
                 resolvedRoots = dragSlot.roots
+                isDragToken = true
             }
         }
         stateLock.unlock()
 
         guard let roots = resolvedRoots, !roots.isEmpty else {
-            _ = transport.sendBulkJSON(
-                msgType: .fileStreamManifest,
-                streamId: req.streamId,
-                value: FileStreamManifestPayload(
+            rejectPullRequest(req: req, error: "invalid_or_expired_token")
+            return
+        }
+
+        // Bulk 通道已离线时直接经 Control 回发 0x2A cancel(bulk_disconnected)，避免对端干等 8s
+        guard transport.isBulkConnected else {
+            _ = transport.sendControlJSON(
+                msgType: .fileTransferControl,
+                streamId: 0,
+                value: FileTransferControlPayload(
                     transferId: req.transferId,
-                    ok: false,
-                    error: "invalid_or_expired_token",
-                    manifestFinal: true,
-                    totalFiles: 0,
+                    action: FileTransferControlPayload.Action.cancel.rawValue,
+                    reason: "bulk_disconnected",
+                    bytesDone: 0,
                     totalBytes: 0
                 )
             )
@@ -419,27 +1109,37 @@ final class FileStreamEngine {
         }
 
         let now = clockProvider()
-        let tx = ActiveSendState(
+        let tx = SendSession(
             transferId: req.transferId,
             streamId: req.streamId,
             title: title,
             itemCount: roots.count,
+            isDragDrop: isDragToken,
             totalFiles: roots.count,
             totalBytes: knownBytes,
             manifestFinal: !hasDirectories,
             startedAt: now
         )
 
+        var startSnap: TransferProgressSnapshot?
         stateLock.lock()
-        if let prev = activeSend, !prev.isFinished {
-            prev.isCancelled = true
+        let runningSends = activeRunningSendCountLocked()
+        let totalOngoing = sendSessions.count + receiveSessions.count
+        if runningSends >= Self.maxActiveSendSlots || totalOngoing >= Self.maxTotalOngoingSessions {
+            stateLock.unlock()
+            rejectPullRequest(req: req, error: "too_many_concurrent_transfers")
+            return
         }
-        activeSend = tx
+        sendSessions[tx.transferId] = tx
+        streamIdToSendId[tx.streamId] = tx.transferId
+        startSnap = makeSendSnapshotLocked(tx, phase: .active, speed: 0, eta: nil)
         stateLock.unlock()
 
-        emitSnapshot(makeSendSnapshot(tx, phase: .active, speed: 0, eta: nil))
+        if let startSnap {
+            emitSnapshot(startSnap)
+        }
 
-        // 0ms 立即发送初始 0x26 Manifest
+        // 0ms 立即发送初始 0x26 Manifest（P0 优先级）
         let initialManifest = FileStreamManifestPayload(
             transferId: req.transferId,
             ok: true,
@@ -448,12 +1148,29 @@ final class FileStreamEngine {
             totalFiles: roots.count,
             totalBytes: knownBytes
         )
-        guard transport.sendBulkJSON(msgType: .fileStreamManifest, streamId: req.streamId, value: initialManifest) else {
-            finishSendWithFailure(tx, message: "数据通道未就绪")
+        guard transport.sendBulkJSON(
+            msgType: .fileStreamManifest,
+            streamId: req.streamId,
+            value: initialManifest,
+            priority: .p0Control
+        ) else {
+            // M3 兜底：Bulk 离线导致无法发 Manifest，通过 Control 回发 0x2A cancel(bulk_disconnected)
+            _ = transport.sendControlJSON(
+                msgType: .fileTransferControl,
+                streamId: 0,
+                value: FileTransferControlPayload(
+                    transferId: req.transferId,
+                    action: FileTransferControlPayload.Action.cancel.rawValue,
+                    reason: "bulk_disconnected",
+                    bytesDone: 0,
+                    totalBytes: knownBytes
+                )
+            )
+            finishSendWithFailure(tx, message: "数据通道未就绪", sendStreamEnd: false)
             return
         }
 
-        // 若包含目录，并发启动后台快速 stat 统计并在完成后追加 manifestFinal = true 的 0x26
+        // 若包含目录，并发启动后台快速 stat 统计并在完成后追加 manifestFinal = true 的 0x26（M1 锁内终态复检）
         if hasDirectories {
             statQueue.async { [weak self] in
                 guard let self else { return }
@@ -461,20 +1178,26 @@ final class FileStreamEngine {
                     self.isSendCancelledOrFinished(tx)
                 }
                 guard !self.isSendCancelledOrFinished(tx) else { return }
+
+                var snap: TransferProgressSnapshot?
                 self.stateLock.lock()
-                guard !tx.isCancelled, !tx.isFinished else {
+                guard self.sendSessions[tx.transferId] === tx, !tx.isCancelled, !tx.isFinished else {
                     self.stateLock.unlock()
                     return
                 }
                 tx.totalFiles = stats.totalFiles
                 tx.totalBytes = stats.totalBytes
                 tx.manifestFinal = true
-                let snap = self.makeSendSnapshot(
-                    tx,
-                    phase: .active,
-                    speed: tx.estimator.ewmaBytesPerSec,
-                    eta: nil
-                )
+                if tx.isPaused {
+                    snap = self.makeSendSnapshotLocked(tx, phase: .paused, speed: 0, eta: nil)
+                } else {
+                    snap = self.makeSendSnapshotLocked(
+                        tx,
+                        phase: .active,
+                        speed: tx.estimator.ewmaBytesPerSec,
+                        eta: nil
+                    )
+                }
                 self.stateLock.unlock()
 
                 let finalManifest = FileStreamManifestPayload(
@@ -485,24 +1208,214 @@ final class FileStreamEngine {
                     totalFiles: stats.totalFiles,
                     totalBytes: stats.totalBytes
                 )
-                _ = self.transport.sendBulkJSON(msgType: .fileStreamManifest, streamId: req.streamId, value: finalManifest)
-                self.emitSnapshot(snap)
+                _ = self.transport.sendBulkJSON(
+                    msgType: .fileStreamManifest,
+                    streamId: req.streamId,
+                    value: finalManifest,
+                    priority: .p0Control
+                )
+                if let snap {
+                    self.emitSnapshot(snap)
+                }
             }
         }
 
-        // 独立队列顺序流式遍历并发送 0x27 / 0x28 / 0x29
-        streamQueue.async { [weak self] in
+        // 每路发送使用独立并发工作线程，多路流式传输完全并行、互不阻塞
+        sendWorkerQueue.async { [weak self] in
             self?.runSourceStreaming(tx: tx, roots: roots, targetOs: req.targetOs)
         }
     }
 
-    private func isSendCancelledOrFinished(_ tx: ActiveSendState) -> Bool {
+    private func rejectPullRequest(req: FilePullRequestPayload, error: String) {
+        let sentBulk = transport.isBulkConnected && transport.sendBulkJSON(
+            msgType: .fileStreamManifest,
+            streamId: req.streamId,
+            value: FileStreamManifestPayload(
+                transferId: req.transferId,
+                ok: false,
+                error: error,
+                manifestFinal: true,
+                totalFiles: 0,
+                totalBytes: 0
+            ),
+            priority: .p0Control
+        )
+        if !sentBulk {
+            _ = transport.sendControlJSON(
+                msgType: .fileTransferControl,
+                streamId: 0,
+                value: FileTransferControlPayload(
+                    transferId: req.transferId,
+                    action: FileTransferControlPayload.Action.cancel.rawValue,
+                    reason: error,
+                    bytesDone: 0,
+                    totalBytes: 0
+                )
+            )
+        }
+    }
+
+    private func isSendCancelledOrFinished(_ tx: SendSession) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return tx.isCancelled || tx.isFinished
     }
 
-    private func runSourceStreaming(tx: ActiveSendState, roots: [AuthorizedFileRoot], targetOs: String) {
+    private func currentChunkPriority(for tx: SendSession, streamedBytes: UInt64) -> PeerBulkPriority {
+        stateLock.lock()
+        let isSmallFile = tx.manifestFinal && tx.totalBytes <= smallFileFastLaneThresholdBytes
+        stateLock.unlock()
+        if isSmallFile || streamedBytes < initialBurstFastLaneBytes {
+            return .p1FastLane
+        }
+        return .p2BulkFair
+    }
+
+    private func currentChunkSizeBytes() -> Int {
+        stateLock.lock()
+        let runningSends = activeRunningSendCountLocked()
+        stateLock.unlock()
+        if runningSends > 1
+            || transport.activeBulkFileStreamCount > 1
+            || transport.hasPendingHighPriorityBulk {
+            return SynergyWireConstants.concurrentChunkSizeBytes
+        }
+        return SynergyWireConstants.chunkSizeBytes
+    }
+
+    private func sendStreamFrame(
+        tx: SendSession,
+        msgType: PeerMessageType,
+        payload: Data,
+        priority: PeerBulkPriority,
+        failMessage: String
+    ) -> SendFrameOutcome {
+        let targetFrame = PeerBulkFrame(
+            msgType: msgType,
+            streamId: tx.streamId,
+            payload: payload,
+            priority: priority
+        )
+
+        while true {
+            tx.pauseCondition.lock()
+            while true {
+                stateLock.lock()
+                let cancelledOrDone = tx.isCancelled || tx.isFinished
+                let pausedOrSuspending = tx.isPaused || tx.pendingSuspendCount > 0
+                stateLock.unlock()
+
+                if cancelledOrDone {
+                    tx.pauseCondition.unlock()
+                    return .cancelled
+                }
+                if !pausedOrSuspending {
+                    break
+                }
+                tx.pauseCondition.wait()
+            }
+            let replayFrames = tx.purgedFrames
+            if !replayFrames.isEmpty {
+                tx.purgedFrames.removeAll()
+            }
+            let needsResume = tx.needsTransportResume
+            tx.needsTransportResume = false
+            tx.pauseCondition.unlock()
+
+            if needsResume || !replayFrames.isEmpty {
+                transport.resumeBulkStream(streamId: tx.streamId)
+            }
+
+            if !replayFrames.isEmpty {
+                var reSuspended = false
+                for (idx, replayFrame) in replayFrames.enumerated() {
+                    let res = transport.sendBulkScheduled(
+                        msgType: replayFrame.msgType,
+                        streamId: replayFrame.streamId,
+                        payload: replayFrame.payload,
+                        priority: replayFrame.priority
+                    )
+                    switch res {
+                    case .enqueued:
+                        if replayFrame.msgType == .fileChunkData {
+                            let dataLen = UInt64(max(0, replayFrame.payload.count - FileChunkCodec.headerSize))
+                            let now = clockProvider()
+                            stateLock.lock()
+                            if !tx.isCancelled && !tx.isFinished {
+                                tx.purgedChunkBytes = tx.purgedChunkBytes >= dataLen ? (tx.purgedChunkBytes - dataLen) : 0
+                                tx.bytesDone = tx.enqueuedChunkBytes >= tx.purgedChunkBytes
+                                    ? (tx.enqueuedChunkBytes - tx.purgedChunkBytes)
+                                    : 0
+                                tx.lastActivityAt = now
+                            }
+                            stateLock.unlock()
+                        }
+                    case .suspended:
+                        let remaining = Array(replayFrames[idx...])
+                        tx.pauseCondition.lock()
+                        // 尚未重放的新帧严格晚于 suspendBulkStream 撤回的已入队旧帧，因此追加到尾部
+                        tx.purgedFrames.append(contentsOf: remaining)
+                        tx.needsTransportResume = true
+                        tx.pauseCondition.unlock()
+                        reSuspended = true
+                    case .purged, .disconnected:
+                        if isSendCancelledOrFinished(tx) {
+                            return .cancelled
+                        }
+                        return .failed(failMessage)
+                    }
+                    if reSuspended {
+                        break
+                    }
+                }
+                if reSuspended {
+                    continue
+                }
+            }
+
+            let res = transport.sendBulkScheduled(
+                msgType: targetFrame.msgType,
+                streamId: targetFrame.streamId,
+                payload: targetFrame.payload,
+                priority: targetFrame.priority
+            )
+            switch res {
+            case .enqueued:
+                return .sent
+            case .suspended:
+                tx.pauseCondition.lock()
+                tx.needsTransportResume = true
+                tx.pauseCondition.unlock()
+                continue
+            case .purged, .disconnected:
+                if isSendCancelledOrFinished(tx) {
+                    return .cancelled
+                }
+                return .failed(failMessage)
+            }
+        }
+    }
+
+    private func sendStreamJSON<T: Encodable>(
+        tx: SendSession,
+        msgType: PeerMessageType,
+        value: T,
+        priority: PeerBulkPriority = .p0Control,
+        failMessage: String
+    ) -> SendFrameOutcome {
+        guard let json = try? JSONEncoder().encode(value) else {
+            return .failed(failMessage)
+        }
+        return sendStreamFrame(
+            tx: tx,
+            msgType: msgType,
+            payload: json,
+            priority: priority,
+            failMessage: failMessage
+        )
+    }
+
+    private func runSourceStreaming(tx: SendSession, roots: [AuthorizedFileRoot], targetOs: String) {
         var nextEntryId: UInt32 = 1
         var streamedFiles = 0
         var streamedBytes: UInt64 = 0
@@ -525,8 +1438,19 @@ final class FileStreamEngine {
                 posixMode: entry.posixMode,
                 mtimeMs: entry.mtimeMs
             )
-            guard self.transport.sendBulkJSON(msgType: .fileTreeEntry, streamId: tx.streamId, value: treePayload) else {
-                streamFailedMessage = "发送文件条目失败"
+            switch self.sendStreamJSON(
+                tx: tx,
+                msgType: .fileTreeEntry,
+                value: treePayload,
+                priority: .p0Control,
+                failMessage: "发送文件条目失败"
+            ) {
+            case .sent:
+                break
+            case .cancelled:
+                return false
+            case .failed(let msg):
+                streamFailedMessage = msg
                 return false
             }
 
@@ -534,7 +1458,7 @@ final class FileStreamEngine {
                 return true
             }
 
-            // 流式读取文件（256KB 分块）并边读边算 SHA-256
+            // 流式读取文件（按并发动态选择 64KB / 256KB 分块）并边读边算 SHA-256
             let handle: FileHandle
             do {
                 handle = try FileHandle(forReadingFrom: entry.localURL)
@@ -551,9 +1475,16 @@ final class FileStreamEngine {
                 if self.isSendCancelledOrFinished(tx) {
                     return false
                 }
+
+                // 在读盘前如果已暂停，先挂起在 pauseCondition（避免多读一块滞留内存）
+                if self.waitIfPausedOrCancelled(tx) {
+                    return false
+                }
+
+                let readSize = self.currentChunkSizeBytes()
                 let chunkData: Data
                 do {
-                    if let read = try handle.read(upToCount: SynergyWireConstants.chunkSizeBytes), !read.isEmpty {
+                    if let read = try handle.read(upToCount: readSize), !read.isEmpty {
                         chunkData = read
                     } else {
                         break
@@ -563,31 +1494,54 @@ final class FileStreamEngine {
                     return false
                 }
 
-                hasher.update(data: chunkData)
+                let prio = self.currentChunkPriority(for: tx, streamedBytes: streamedBytes)
                 let framePayload = FileChunkCodec.encode(entryId: entryId, data: chunkData)
-                guard self.transport.sendBulk(msgType: .fileChunkData, streamId: tx.streamId, payload: framePayload) else {
-                    streamFailedMessage = "发送文件数据块失败"
+
+                switch self.sendStreamFrame(
+                    tx: tx,
+                    msgType: .fileChunkData,
+                    payload: framePayload,
+                    priority: prio,
+                    failMessage: "发送文件数据块失败"
+                ) {
+                case .sent:
+                    break
+                case .cancelled:
+                    return false
+                case .failed(let msg):
+                    streamFailedMessage = msg
                     return false
                 }
+
+                hasher.update(data: chunkData)
                 fileBytesSent &+= UInt64(chunkData.count)
                 streamedBytes &+= UInt64(chunkData.count)
 
                 let now = self.clockProvider()
-                self.stateLock.lock()
-                tx.bytesDone = streamedBytes
-                let (speed, eta) = tx.estimator.record(
-                    bytesDone: tx.bytesDone,
-                    totalBytes: tx.totalBytes,
-                    manifestFinal: tx.manifestFinal,
-                    at: now
-                )
-                let shouldEmit = (now - tx.lastProgressEmitTime >= SynergyWireConstants.progressReportIntervalSeconds)
                 var snapshot: TransferProgressSnapshot?
-                if shouldEmit {
-                    tx.lastProgressEmitTime = now
-                    snapshot = self.makeSendSnapshot(tx, phase: .active, speed: speed, eta: eta)
+                self.stateLock.lock()
+                // M1 铁律：sendBulk 返回后必须在 stateLock 内复检终态与暂停态
+                if !tx.isCancelled, !tx.isFinished, self.sendSessions[tx.transferId] === tx {
+                    tx.enqueuedChunkBytes &+= UInt64(chunkData.count)
+                    tx.bytesDone = tx.enqueuedChunkBytes >= tx.purgedChunkBytes
+                        ? (tx.enqueuedChunkBytes - tx.purgedChunkBytes)
+                        : 0
+                    tx.lastActivityAt = now
+                    if !tx.isPaused {
+                        let (speed, eta) = tx.estimator.record(
+                            bytesDone: tx.bytesDone,
+                            totalBytes: tx.totalBytes,
+                            manifestFinal: tx.manifestFinal,
+                            at: now
+                        )
+                        if now - tx.lastProgressEmitTime >= SynergyWireConstants.progressReportIntervalSeconds {
+                            tx.lastProgressEmitTime = now
+                            snapshot = self.makeSendSnapshotLocked(tx, phase: .active, speed: speed, eta: eta)
+                        }
+                    }
                 }
                 self.stateLock.unlock()
+
                 if let snapshot {
                     self.emitSnapshot(snapshot)
                 }
@@ -603,35 +1557,40 @@ final class FileStreamEngine {
                 totalBytes: fileBytesSent,
                 totalFiles: 1
             )
-            guard self.transport.sendBulkJSON(msgType: .fileStreamEnd, streamId: tx.streamId, value: fileEnd) else {
-                streamFailedMessage = "发送文件校验尾帧失败"
+            switch self.sendStreamJSON(
+                tx: tx,
+                msgType: .fileStreamEnd,
+                value: fileEnd,
+                priority: .p0Control,
+                failMessage: "发送文件校验尾帧失败"
+            ) {
+            case .sent:
+                break
+            case .cancelled:
+                return false
+            case .failed(let msg):
+                streamFailedMessage = msg
                 return false
             }
 
             streamedFiles += 1
+            let now = self.clockProvider()
             self.stateLock.lock()
-            tx.completedFiles = streamedFiles
+            if !tx.isCancelled && !tx.isFinished {
+                tx.completedFiles = streamedFiles
+                tx.lastActivityAt = now
+            }
             self.stateLock.unlock()
             return true
         }
 
-        if let streamFailedMessage {
-            finishSendWithFailure(tx, message: streamFailedMessage)
+        // M2 铁律：主动取消严禁伪造 0x29 FileStreamEnd(ok=false)
+        if isSendCancelledOrFinished(tx) {
             return
         }
 
-        stateLock.lock()
-        let wasCancelledOrFinished = tx.isCancelled || tx.isFinished
-        if !wasCancelledOrFinished {
-            tx.manifestFinal = true
-            tx.bytesDone = max(tx.bytesDone, streamedBytes)
-            tx.totalBytes = max(tx.totalBytes, streamedBytes)
-            tx.completedFiles = streamedFiles
-            tx.totalFiles = max(tx.totalFiles, streamedFiles)
-        }
-        stateLock.unlock()
-
-        if wasCancelledOrFinished {
+        if let streamFailedMessage {
+            finishSendWithFailure(tx, message: streamFailedMessage, sendStreamEnd: true)
             return
         }
 
@@ -644,105 +1603,136 @@ final class FileStreamEngine {
             totalBytes: streamedBytes,
             totalFiles: streamedFiles
         )
-        guard transport.sendBulkJSON(msgType: .fileStreamEnd, streamId: tx.streamId, value: transferEnd) else {
-            finishSendWithFailure(tx, message: "发送传输完成帧失败")
+        switch sendStreamJSON(
+            tx: tx,
+            msgType: .fileStreamEnd,
+            value: transferEnd,
+            priority: .p0Control,
+            failMessage: "发送传输完成帧失败"
+        ) {
+        case .sent:
+            break
+        case .cancelled:
+            return
+        case .failed(let msg):
+            finishSendWithFailure(tx, message: msg, sendStreamEnd: false)
             return
         }
 
-        // 等待接收端落盘校验后回传 complete_ack 再切 .completed，保持进度胶囊常驻显示
+        // 等待接收端落盘校验后回传 complete_ack 再切 .completed（看门狗含 15s 兜底收尾）
+        let endNow = clockProvider()
+        var activeSnap: TransferProgressSnapshot?
         stateLock.lock()
-        tx.manifestFinal = true
-        tx.bytesDone = max(tx.bytesDone, streamedBytes)
-        tx.totalBytes = max(tx.totalBytes, streamedBytes)
-        tx.completedFiles = streamedFiles
-        tx.totalFiles = max(tx.totalFiles, streamedFiles)
-        let activeSnap: TransferProgressSnapshot?
-        if !tx.isFinished && !tx.isCancelled && activeSend === tx {
-            activeSnap = makeSendSnapshot(tx, phase: .active, speed: tx.estimator.ewmaBytesPerSec, eta: nil)
-        } else {
-            activeSnap = nil
+        if !tx.isFinished && !tx.isCancelled && sendSessions[tx.transferId] === tx {
+            tx.manifestFinal = true
+            tx.bytesDone = max(tx.bytesDone, streamedBytes)
+            tx.totalBytes = max(tx.totalBytes, streamedBytes)
+            tx.completedFiles = streamedFiles
+            tx.totalFiles = max(tx.totalFiles, streamedFiles)
+            tx.transferEndSentAt = endNow
+            tx.lastActivityAt = endNow
+            if !tx.isPaused {
+                activeSnap = makeSendSnapshotLocked(tx, phase: .active, speed: tx.estimator.ewmaBytesPerSec, eta: nil)
+            }
         }
         stateLock.unlock()
 
         if let activeSnap {
             emitSnapshot(activeSnap)
-            // 15 秒兜底收尾：防止旧端不回 complete_ack 导致发送端悬挂
-            streamQueue.asyncAfter(deadline: .now() + 15.0) { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                guard self.activeSend === tx, !tx.isFinished, !tx.isCancelled else {
-                    self.stateLock.unlock()
-                    return
-                }
-                tx.isFinished = true
-                let fallbackSnap = self.makeSendSnapshot(tx, phase: .completed, speed: tx.estimator.ewmaBytesPerSec, eta: 0)
-                self.activeSend = nil
-                self.stateLock.unlock()
-                self.emitSnapshot(fallbackSnap)
-            }
         }
     }
 
-    private func finishSendWithFailure(_ tx: ActiveSendState, message: String) {
+    /// 若当前处于暂停态则阻塞等待恢复或取消；返回 `true` 表示会话已取消或结束。
+    private func waitIfPausedOrCancelled(_ tx: SendSession) -> Bool {
+        tx.pauseCondition.lock()
+        defer { tx.pauseCondition.unlock() }
+        while true {
+            stateLock.lock()
+            let cancelledOrDone = tx.isCancelled || tx.isFinished
+            let pausedOrSuspending = tx.isPaused || tx.pendingSuspendCount > 0
+            stateLock.unlock()
+
+            if cancelledOrDone {
+                return true
+            }
+            if !pausedOrSuspending {
+                return false
+            }
+            tx.pauseCondition.wait()
+        }
+    }
+
+    private func finishSendWithFailure(_ tx: SendSession, message: String, sendStreamEnd: Bool) {
         stateLock.lock()
         guard !tx.isFinished, !tx.isCancelled else {
             stateLock.unlock()
             return
         }
         tx.isFinished = true
-        let snap = makeSendSnapshot(tx, phase: .failed(message), speed: 0, eta: nil)
-        if activeSend === tx { activeSend = nil }
+        tx.isPaused = false
+        removeSendSessionLocked(tx)
+        let bytesDone = tx.bytesDone
+        let completedFiles = tx.completedFiles
+        let snap = makeSendSnapshotLocked(tx, phase: .failed(message), speed: 0, eta: nil)
         stateLock.unlock()
 
-        _ = transport.sendBulkJSON(
-            msgType: .fileStreamEnd,
-            streamId: tx.streamId,
-            value: FileStreamEndPayload(
-                transferId: tx.transferId,
-                scope: "transfer",
-                entryId: 0,
-                ok: false,
-                sha256: "",
-                totalBytes: tx.bytesDone,
-                totalFiles: tx.completedFiles
+        if sendStreamEnd && transport.isBulkConnected {
+            _ = transport.sendBulkJSON(
+                msgType: .fileStreamEnd,
+                streamId: tx.streamId,
+                value: FileStreamEndPayload(
+                    transferId: tx.transferId,
+                    scope: "transfer",
+                    entryId: 0,
+                    ok: false,
+                    sha256: "",
+                    totalBytes: bytesDone,
+                    totalFiles: completedFiles
+                ),
+                priority: .p0Control
             )
-        )
+        }
         emitSnapshot(snap)
     }
 
-    // MARK: - 0x2A Control 消息处理（进度同步 / 取消 / 完成确认）
+    // MARK: - 0x2A Control 消息处理（进度同步 / 暂停 / 继续 / 取消 / 完成确认）
 
     private func handleIncomingTransferControl(_ ctrl: FileTransferControlPayload) {
         switch ctrl.action {
-        case "cancel":
-            stateLock.lock()
-            let matchingSend = (activeSend?.transferId == ctrl.transferId) ? activeSend : nil
-            let matchingRecv = (activeReceive?.transferId == ctrl.transferId) ? activeReceive : nil
-            var sendCancelSnap: TransferProgressSnapshot?
-            if let tx = matchingSend, !tx.isFinished, !tx.isCancelled {
-                tx.isCancelled = true
-                tx.isFinished = true
-                let phase: TransferPhase = (ctrl.reason == "insufficient_space")
-                    ? .failed("对端磁盘空间不足")
-                    : (ctrl.reason == "user_cancelled" ? .cancelled : .failed(Self.localizedErrorReason(ctrl.reason)))
-                sendCancelSnap = makeSendSnapshot(tx, phase: phase, speed: 0, eta: nil)
-                if activeSend === tx { activeSend = nil }
+        case FileTransferControlPayload.Action.cancel.rawValue:
+            _ = cancelSendInternal(
+                transferId: ctrl.transferId,
+                reason: ctrl.reason,
+                notifyPeer: false,
+                phaseOverride: nil
+            )
+            let recvPhase: TransferPhase
+            if ctrl.reason == FileTransferControlPayload.reasonUserCancelled || ctrl.reason.isEmpty {
+                recvPhase = .cancelled
+            } else {
+                recvPhase = .failed(Self.localizedErrorReason(ctrl.reason))
             }
-            stateLock.unlock()
+            _ = terminateReceiveSynchronously(
+                transferId: ctrl.transferId,
+                phase: recvPhase,
+                notifyPeerReason: nil,
+                alreadyOnWriteQueue: false
+            )
 
-            if let sendCancelSnap {
-                emitSnapshot(sendCancelSnap)
-            }
-            if matchingRecv != nil {
-                receiveQueue.async { [weak self] in
-                    self?.cancelReceiveInternal(transferId: ctrl.transferId, reason: ctrl.reason, notifyPeer: false)
-                }
-            }
+        case FileTransferControlPayload.Action.pause.rawValue:
+            let reason = ctrl.reason.isEmpty ? FileTransferControlPayload.reasonUserPaused : ctrl.reason
+            _ = pauseTransferInternal(transferId: ctrl.transferId, reason: reason, notifyPeer: false)
 
-        case "progress":
+        case FileTransferControlPayload.Action.resume.rawValue:
+            let reason = ctrl.reason.isEmpty ? FileTransferControlPayload.reasonUserResumed : ctrl.reason
+            _ = resumeTransferInternal(transferId: ctrl.transferId, reason: reason, notifyPeer: false)
+
+        case FileTransferControlPayload.Action.progress.rawValue:
             let now = clockProvider()
+            var snap: TransferProgressSnapshot?
             stateLock.lock()
-            guard let tx = activeSend, tx.transferId == ctrl.transferId, !tx.isFinished, !tx.isCancelled else {
+            // M1 铁律：锁内复检终态与暂停态；暂停态严禁发射 .active 覆盖 .paused
+            guard let tx = sendSessions[ctrl.transferId], !tx.isFinished, !tx.isCancelled else {
                 stateLock.unlock()
                 return
             }
@@ -752,48 +1742,62 @@ final class FileStreamEngine {
             if ctrl.totalBytes > 0 && tx.totalBytes == 0 {
                 tx.totalBytes = ctrl.totalBytes
             }
-            let (speed, eta) = tx.estimator.record(
-                bytesDone: tx.bytesDone,
-                totalBytes: tx.totalBytes,
-                manifestFinal: tx.manifestFinal,
-                at: now
-            )
-            let snap = makeSendSnapshot(tx, phase: .active, speed: speed, eta: eta)
+            tx.lastActivityAt = now
+            if !tx.isPaused {
+                let (speed, eta) = tx.estimator.record(
+                    bytesDone: tx.bytesDone,
+                    totalBytes: tx.totalBytes,
+                    manifestFinal: tx.manifestFinal,
+                    at: now
+                )
+                snap = makeSendSnapshotLocked(tx, phase: .active, speed: speed, eta: eta)
+            }
             stateLock.unlock()
-            emitSnapshot(snap)
+            if let snap {
+                emitSnapshot(snap)
+            }
 
-        case "complete_ack":
+        case FileTransferControlPayload.Action.completeAck.rawValue:
+            var snap: TransferProgressSnapshot?
             stateLock.lock()
-            guard let tx = activeSend, tx.transferId == ctrl.transferId, !tx.isFinished, !tx.isCancelled else {
+            guard let tx = sendSessions[ctrl.transferId], !tx.isFinished, !tx.isCancelled else {
                 stateLock.unlock()
                 return
             }
             tx.isFinished = true
+            tx.isPaused = false
             if ctrl.totalBytes > 0 {
                 tx.bytesDone = ctrl.totalBytes
                 tx.totalBytes = ctrl.totalBytes
             }
             tx.manifestFinal = true
-            let snap = makeSendSnapshot(tx, phase: .completed, speed: tx.estimator.ewmaBytesPerSec, eta: 0)
-            if activeSend === tx { activeSend = nil }
+            removeSendSessionLocked(tx)
+            snap = makeSendSnapshotLocked(tx, phase: .completed, speed: tx.estimator.ewmaBytesPerSec, eta: 0)
             stateLock.unlock()
-            emitSnapshot(snap)
+            if let snap {
+                emitSnapshot(snap)
+            }
 
         default:
             break
         }
     }
 
-    // MARK: - 目标端流式接收实现（0x26..0x29 + statvfs + .midisplay-part + SHA-256 + 防覆写原子落盘）
+    // MARK: - 目标端流式接收实现（每路独立写盘队列 + 同名锁 + 暂停态在途分片无损吸收）
 
-    private func handleIncomingManifest(_ manifest: FileStreamManifestPayload, streamId: UInt16) {
-        guard let rx = activeReceiveMatching(transferId: manifest.transferId, streamId: streamId) else { return }
+    private func handleIncomingManifest(_ manifest: FileStreamManifestPayload, rx: ReceiveSession) {
+        guard !isReceiveTerminated(rx) else { return }
         guard manifest.ok else {
-            failReceive(transferId: rx.transferId, reason: manifest.error.isEmpty ? "source_rejected" : manifest.error, sendCancel: false)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason(manifest.error.isEmpty ? "source_rejected" : manifest.error)),
+                notifyPeerReason: nil,
+                alreadyOnWriteQueue: true
+            )
             return
         }
 
-        // 磁盘可用空间预检（剩余所需字节 + 16MB 安全余量；初始 0ms 时 bytesDone == 0 即 totalBytes + 16MB）
+        // 磁盘可用空间预检（剩余所需字节 + 16MB 安全余量）
         stateLock.lock()
         let alreadyWritten = rx.bytesDone
         stateLock.unlock()
@@ -801,12 +1805,25 @@ final class FileStreamEngine {
             let remaining = manifest.totalBytes > alreadyWritten ? (manifest.totalBytes - alreadyWritten) : 0
             let required = remaining &+ SynergyWireConstants.diskSpaceSafetyMarginBytes
             if available < required {
-                failReceive(transferId: rx.transferId, reason: "insufficient_space", sendCancel: true)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("insufficient_space")),
+                    notifyPeerReason: "insufficient_space",
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
         }
 
+        let now = clockProvider()
+        var snap: TransferProgressSnapshot?
         stateLock.lock()
+        guard !rx.isTerminated, receiveSessions[rx.transferId] === rx else {
+            stateLock.unlock()
+            return
+        }
+        rx.receivedManifest = true
+        rx.lastActivityAt = now
         if manifest.manifestFinal {
             rx.totalFiles = manifest.totalFiles
             rx.totalBytes = manifest.totalBytes
@@ -815,25 +1832,35 @@ final class FileStreamEngine {
             rx.totalFiles = max(manifest.totalFiles, rx.totalFiles)
             rx.totalBytes = max(manifest.totalBytes, rx.totalBytes)
         }
-        let now = clockProvider()
-        let (speed, eta) = rx.estimator.record(
-            bytesDone: rx.bytesDone,
-            totalBytes: rx.totalBytes,
-            manifestFinal: rx.manifestFinal,
-            at: now
-        )
-        let snap = makeReceiveSnapshot(rx, phase: .active, speed: speed, eta: eta, finalizedURLs: [])
+        if rx.isPaused {
+            snap = makeReceiveSnapshotLocked(rx, phase: .paused, speed: 0, eta: nil, finalizedURLs: [])
+        } else {
+            let (speed, eta) = rx.estimator.record(
+                bytesDone: rx.bytesDone,
+                totalBytes: rx.totalBytes,
+                manifestFinal: rx.manifestFinal,
+                at: now
+            )
+            snap = makeReceiveSnapshotLocked(rx, phase: .active, speed: speed, eta: eta, finalizedURLs: [])
+        }
         stateLock.unlock()
 
-        emitSnapshot(snap)
+        if let snap {
+            emitSnapshot(snap)
+        }
     }
 
-    private func handleIncomingTreeEntry(_ entry: FileTreeEntryPayload, streamId: UInt16) {
-        guard let rx = activeReceiveMatching(transferId: entry.transferId, streamId: streamId) else { return }
+    private func handleIncomingTreeEntry(_ entry: FileTreeEntryPayload, rx: ReceiveSession) {
+        guard !isReceiveTerminated(rx) else { return }
 
         guard let segments = SynergyPathSanitizer.validateAndSplitRelativePath(entry.relPath, forWindows: false),
               let rootName = segments.first else {
-            failReceive(transferId: rx.transferId, reason: "invalid_path", sendCancel: true)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason("invalid_path")),
+                notifyPeerReason: "invalid_path",
+                alreadyOnWriteQueue: true
+            )
             return
         }
 
@@ -841,7 +1868,12 @@ final class FileStreamEngine {
         do {
             try fm.createDirectory(at: rx.destinationDir, withIntermediateDirectories: true)
         } catch {
-            failReceive(transferId: rx.transferId, reason: "create_destination_failed", sendCancel: true)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason("create_destination_failed")),
+                notifyPeerReason: "create_destination_failed",
+                alreadyOnWriteQueue: true
+            )
             return
         }
 
@@ -873,6 +1905,13 @@ final class FileStreamEngine {
             }
         }
 
+        let now = clockProvider()
+        stateLock.lock()
+        if !rx.isTerminated {
+            rx.lastActivityAt = now
+        }
+        stateLock.unlock()
+
         if entry.kind == "dir" {
             do {
                 try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
@@ -881,13 +1920,23 @@ final class FileStreamEngine {
                     try? fm.setAttributes([.modificationDate: date], ofItemAtPath: targetURL.path)
                 }
             } catch {
-                failReceive(transferId: rx.transferId, reason: "create_dir_failed", sendCancel: true)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("create_dir_failed")),
+                    notifyPeerReason: "create_dir_failed",
+                    alreadyOnWriteQueue: true
+                )
             }
             return
         }
 
         guard entry.kind == "file" else {
-            failReceive(transferId: rx.transferId, reason: "unknown_entry_kind", sendCancel: true)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason("unknown_entry_kind")),
+                notifyPeerReason: "unknown_entry_kind",
+                alreadyOnWriteQueue: true
+            )
             return
         }
 
@@ -898,7 +1947,12 @@ final class FileStreamEngine {
                 try fm.removeItem(at: targetURL)
             }
             guard fm.createFile(atPath: targetURL.path, contents: nil) else {
-                failReceive(transferId: rx.transferId, reason: "create_file_failed", sendCancel: true)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("create_file_failed")),
+                    notifyPeerReason: "create_file_failed",
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
             let handle = try FileHandle(forWritingTo: targetURL)
@@ -911,21 +1965,37 @@ final class FileStreamEngine {
                 fileHandle: handle
             )
         } catch {
-            failReceive(transferId: rx.transferId, reason: "open_file_failed", sendCancel: true)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason("open_file_failed")),
+                notifyPeerReason: "open_file_failed",
+                alreadyOnWriteQueue: true
+            )
         }
     }
 
-    private func handleIncomingChunk(streamId: UInt16, entryId: UInt32, data: Data) {
-        guard let rx = activeReceiveMatching(transferId: nil, streamId: streamId) else { return }
+    private func handleIncomingChunk(rx: ReceiveSession, entryId: UInt32, data: Data) {
+        guard !isReceiveTerminated(rx) else { return }
         guard let openFile = rx.openFiles[entryId] else {
-            failReceive(transferId: rx.transferId, reason: "unexpected_chunk_entry", sendCancel: true)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason("unexpected_chunk_entry")),
+                notifyPeerReason: "unexpected_chunk_entry",
+                alreadyOnWriteQueue: true
+            )
             return
         }
 
+        // 即使处于 .paused 态，对已到达的在途分片照常按序落盘并累加 SHA-256（零丢包无损吸收）
         do {
             try openFile.fileHandle.write(contentsOf: data)
         } catch {
-            failReceive(transferId: rx.transferId, reason: "write_failed", sendCancel: true)
+            terminateReceiveSynchronously(
+                transferId: rx.transferId,
+                phase: .failed(Self.localizedErrorReason("write_failed")),
+                notifyPeerReason: "write_failed",
+                alreadyOnWriteQueue: true
+            )
             return
         }
 
@@ -933,27 +2003,38 @@ final class FileStreamEngine {
         openFile.bytesWritten &+= UInt64(data.count)
 
         let now = clockProvider()
-        stateLock.lock()
-        rx.bytesDone &+= UInt64(data.count)
-        let (speed, eta) = rx.estimator.record(
-            bytesDone: rx.bytesDone,
-            totalBytes: rx.totalBytes,
-            manifestFinal: rx.manifestFinal,
-            at: now
-        )
-        let shouldEmit = (now - rx.lastProgressEmitTime >= SynergyWireConstants.progressReportIntervalSeconds)
         var snapshot: TransferProgressSnapshot?
         var progressCtrl: FileTransferControlPayload?
-        if shouldEmit {
-            rx.lastProgressEmitTime = now
-            snapshot = makeReceiveSnapshot(rx, phase: .active, speed: speed, eta: eta, finalizedURLs: [])
-            progressCtrl = FileTransferControlPayload(
-                transferId: rx.transferId,
-                action: "progress",
-                reason: "",
+
+        stateLock.lock()
+        guard !rx.isTerminated, receiveSessions[rx.transferId] === rx else {
+            stateLock.unlock()
+            return
+        }
+        rx.bytesDone &+= UInt64(data.count)
+        rx.lastActivityAt = now
+
+        if rx.isPaused {
+            // 暂停期间吸收在途分片：更新 bytesDone，但绝不切回 .active、绝不计入 EWMA 速度
+            snapshot = makeReceiveSnapshotLocked(rx, phase: .paused, speed: 0, eta: nil, finalizedURLs: [])
+        } else {
+            let (speed, eta) = rx.estimator.record(
                 bytesDone: rx.bytesDone,
-                totalBytes: rx.totalBytes
+                totalBytes: rx.totalBytes,
+                manifestFinal: rx.manifestFinal,
+                at: now
             )
+            if now - rx.lastProgressEmitTime >= SynergyWireConstants.progressReportIntervalSeconds {
+                rx.lastProgressEmitTime = now
+                snapshot = makeReceiveSnapshotLocked(rx, phase: .active, speed: speed, eta: eta, finalizedURLs: [])
+                progressCtrl = FileTransferControlPayload(
+                    transferId: rx.transferId,
+                    action: FileTransferControlPayload.Action.progress.rawValue,
+                    reason: "",
+                    bytesDone: rx.bytesDone,
+                    totalBytes: rx.totalBytes
+                )
+            }
         }
         stateLock.unlock()
 
@@ -965,28 +2046,42 @@ final class FileStreamEngine {
         }
     }
 
-    private func handleIncomingStreamEnd(_ end: FileStreamEndPayload, streamId: UInt16) {
-        guard let rx = activeReceiveMatching(transferId: end.transferId, streamId: streamId) else { return }
+    private func handleIncomingStreamEnd(_ end: FileStreamEndPayload, rx: ReceiveSession) {
+        guard !isReceiveTerminated(rx) else { return }
 
         if end.scope == "file" {
             guard let openFile = rx.openFiles.removeValue(forKey: end.entryId) else {
-                failReceive(transferId: rx.transferId, reason: "missing_open_file", sendCancel: true)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("missing_open_file")),
+                    notifyPeerReason: "missing_open_file",
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
             try? openFile.fileHandle.close()
 
             guard end.ok else {
-                failReceive(transferId: rx.transferId, reason: "source_file_error", sendCancel: true)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("source_file_error")),
+                    notifyPeerReason: "source_file_error",
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
 
             let actualSha256 = openFile.hasher.finalize().peerHexLowercased
             guard actualSha256 == end.sha256.lowercased() else {
-                failReceive(transferId: rx.transferId, reason: "sha256_mismatch", sendCancel: true)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("sha256_mismatch")),
+                    notifyPeerReason: "sha256_mismatch",
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
 
-            // 保留可执行位（+x）并恢复 mtime
             if (openFile.posixMode & 0o111) != 0 {
                 let desiredMode = mode_t((openFile.posixMode & 0o777) | 0o600)
                 _ = Darwin.chmod(openFile.stagedURL.path, desiredMode)
@@ -996,21 +2091,33 @@ final class FileStreamEngine {
                 try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: openFile.stagedURL.path)
             }
 
+            let now = clockProvider()
             stateLock.lock()
-            rx.completedFiles += 1
+            if !rx.isTerminated {
+                rx.completedFiles += 1
+                rx.lastActivityAt = now
+            }
             stateLock.unlock()
             return
         }
 
         if end.scope == "transfer" {
             guard end.ok, rx.openFiles.isEmpty else {
-                failReceive(transferId: rx.transferId, reason: "incomplete_transfer", sendCancel: false)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("incomplete_transfer")),
+                    notifyPeerReason: nil,
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
 
             let fm = FileManager.default
             var finalizedURLs: [URL] = []
             do {
+                // 使用共享重命名锁串行执行 resolveCollisionFreeURL + moveItem，杜绝并发同名覆盖
+                Self.destinationRenameLock.lock()
+                defer { Self.destinationRenameLock.unlock() }
                 try fm.createDirectory(at: rx.destinationDir, withIntermediateDirectories: true)
                 for rootName in rx.stagedRootOrder {
                     guard let staged = rx.stagedRootsByName[rootName] else { continue }
@@ -1025,56 +2132,85 @@ final class FileStreamEngine {
                     finalizedURLs.append(finalURL)
                 }
             } catch {
-                failReceive(transferId: rx.transferId, reason: "finalize_move_failed", sendCancel: false)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("finalize_move_failed")),
+                    notifyPeerReason: nil,
+                    alreadyOnWriteQueue: true
+                )
                 return
             }
 
+            var snap: TransferProgressSnapshot?
+            var terminalCb: ((TransferProgressSnapshot) -> Void)?
+            var ackPayload: FileTransferControlPayload?
+
             stateLock.lock()
+            guard !rx.isTerminated, receiveSessions[rx.transferId] === rx else {
+                stateLock.unlock()
+                return
+            }
             rx.isTerminated = true
+            rx.isPaused = false
             rx.manifestFinal = true
             if end.totalFiles > 0 { rx.totalFiles = end.totalFiles }
             if end.totalBytes > 0 {
                 rx.totalBytes = end.totalBytes
                 rx.bytesDone = end.totalBytes
             }
-            let snap = makeReceiveSnapshot(
+            removeReceiveSessionLocked(rx)
+            snap = makeReceiveSnapshotLocked(
                 rx,
                 phase: .completed,
                 speed: rx.estimator.ewmaBytesPerSec,
                 eta: 0,
                 finalizedURLs: finalizedURLs
             )
-            let terminalCb = rx.onTerminal
+            terminalCb = rx.onTerminal
             rx.onTerminal = nil
-            if activeReceive === rx { activeReceive = nil }
+            ackPayload = FileTransferControlPayload(
+                transferId: rx.transferId,
+                action: FileTransferControlPayload.Action.completeAck.rawValue,
+                reason: "",
+                bytesDone: rx.bytesDone,
+                totalBytes: rx.totalBytes
+            )
             stateLock.unlock()
 
-            _ = transport.sendControlJSON(
-                msgType: .fileTransferControl,
-                streamId: 0,
-                value: FileTransferControlPayload(
-                    transferId: rx.transferId,
-                    action: "complete_ack",
-                    reason: "",
-                    bytesDone: rx.bytesDone,
-                    totalBytes: rx.totalBytes
-                )
-            )
-            emitSnapshot(snap)
-            terminalCb?(snap)
+            if let ackPayload {
+                _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: ackPayload)
+            }
+            if let snap {
+                emitSnapshot(snap)
+                terminalCb?(snap)
+            }
         }
     }
 
-    private func activeReceiveMatching(transferId: String?, streamId: UInt16) -> ActiveReceiveState? {
+    private func isReceiveTerminated(_ rx: ReceiveSession) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard let rx = activeReceive, !rx.isTerminated else { return nil }
+        return rx.isTerminated
+    }
+
+    private func activeReceiveMatching(transferId: String?, streamId: UInt16) -> ReceiveSession? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let rx: ReceiveSession?
+        if let transferId, !transferId.isEmpty {
+            rx = receiveSessions[transferId]
+        } else if streamId != 0, let mappedId = streamIdToReceiveId[streamId] {
+            rx = receiveSessions[mappedId]
+        } else {
+            rx = nil
+        }
+        guard let rx, !rx.isTerminated else { return nil }
         if streamId != 0 && rx.streamId != streamId { return nil }
         if let transferId, !transferId.isEmpty, rx.transferId != transferId { return nil }
         return rx
     }
 
-    private func cleanupStaging(for rx: ActiveReceiveState) {
+    private func cleanupStaging(for rx: ReceiveSession) {
         for (_, openFile) in rx.openFiles {
             try? openFile.fileHandle.close()
         }
@@ -1090,82 +2226,77 @@ final class FileStreamEngine {
         rx.stagedRootOrder.removeAll()
     }
 
-    private func cancelReceiveInternal(transferId: String, reason: String, notifyPeer: Bool) {
+    /// M2 铁律：接收端在 `stateLock` 内**同步**置 `isTerminated = true`、摘除活跃表与 `streamId` 映射、立刻发送 0x2A cancel 与终态快照；
+    /// 若当前已在 `rx.writeQueue` 上则就地清理暂存，否则异步派发到 `rx.writeQueue` 关句柄与删除 `.midisplay-part`。
+    @discardableResult
+    private func terminateReceiveSynchronously(
+        transferId: String,
+        phase: TransferPhase,
+        notifyPeerReason: String?,
+        alreadyOnWriteQueue: Bool
+    ) -> Bool {
+        var matchedRx: ReceiveSession?
+        var terminalCb: ((TransferProgressSnapshot) -> Void)?
+        var terminalSnap: TransferProgressSnapshot?
+        var cancelPayload: FileTransferControlPayload?
+
         stateLock.lock()
-        guard let rx = activeReceive, rx.transferId == transferId, !rx.isTerminated else {
-            stateLock.unlock()
-            return
-        }
-        rx.isTerminated = true
-        let terminalCb = rx.onTerminal
-        rx.onTerminal = nil
-        if activeReceive === rx { activeReceive = nil }
-        stateLock.unlock()
-
-        cleanupStaging(for: rx)
-
-        if notifyPeer {
-            _ = transport.sendControlJSON(
-                msgType: .fileTransferControl,
-                streamId: 0,
-                value: FileTransferControlPayload(
+        if let rx = receiveSessions[transferId], !rx.isTerminated {
+            rx.isTerminated = true
+            rx.isPaused = false
+            removeReceiveSessionLocked(rx)
+            matchedRx = rx
+            terminalCb = rx.onTerminal
+            rx.onTerminal = nil
+            terminalSnap = makeReceiveSnapshotLocked(rx, phase: phase, speed: 0, eta: nil, finalizedURLs: [])
+            if let notifyPeerReason {
+                cancelPayload = FileTransferControlPayload(
                     transferId: rx.transferId,
-                    action: "cancel",
-                    reason: reason,
+                    action: FileTransferControlPayload.Action.cancel.rawValue,
+                    reason: notifyPeerReason,
                     bytesDone: rx.bytesDone,
                     totalBytes: rx.totalBytes
                 )
-            )
+            }
         }
-
-        let snap = makeReceiveSnapshot(rx, phase: .cancelled, speed: 0, eta: nil, finalizedURLs: [])
-        emitSnapshot(snap)
-        terminalCb?(snap)
-    }
-
-    private func failReceive(transferId: String, reason: String, sendCancel: Bool) {
-        stateLock.lock()
-        guard let rx = activeReceive, rx.transferId == transferId, !rx.isTerminated else {
-            stateLock.unlock()
-            return
-        }
-        rx.isTerminated = true
-        let terminalCb = rx.onTerminal
-        rx.onTerminal = nil
-        if activeReceive === rx { activeReceive = nil }
         stateLock.unlock()
 
-        cleanupStaging(for: rx)
+        guard let rx = matchedRx else { return false }
 
-        if sendCancel {
-            _ = transport.sendControlJSON(
-                msgType: .fileTransferControl,
-                streamId: 0,
-                value: FileTransferControlPayload(
-                    transferId: rx.transferId,
-                    action: "cancel",
-                    reason: reason,
-                    bytesDone: rx.bytesDone,
-                    totalBytes: rx.totalBytes
-                )
-            )
+        if alreadyOnWriteQueue {
+            cleanupStaging(for: rx)
+        } else {
+            rx.writeQueue.async { [weak self] in
+                self?.cleanupStaging(for: rx)
+            }
         }
 
-        let message = Self.localizedErrorReason(reason)
-        let snap = makeReceiveSnapshot(rx, phase: .failed(message), speed: 0, eta: nil, finalizedURLs: [])
-        emitSnapshot(snap)
-        terminalCb?(snap)
+        if let cancelPayload {
+            _ = transport.sendControlJSON(msgType: .fileTransferControl, streamId: 0, value: cancelPayload)
+        }
+        if let terminalSnap {
+            emitSnapshot(terminalSnap)
+            terminalCb?(terminalSnap)
+        }
+        return true
     }
 
-    // MARK: - Snapshot 构造与错误本地化
+    // MARK: - Snapshot 构造（含单调 seq 与 isDragDrop）与错误本地化
 
-    private func makeSendSnapshot(
-        _ tx: ActiveSendState,
+    private func nextSequenceLocked(for transferId: String) -> UInt64 {
+        let next = (snapshotSequences[transferId] ?? 0) &+ 1
+        snapshotSequences[transferId] = next
+        return next
+    }
+
+    private func makeSendSnapshotLocked(
+        _ tx: SendSession,
         phase: TransferPhase,
         speed: Double,
         eta: Double?
     ) -> TransferProgressSnapshot {
-        TransferProgressSnapshot(
+        let seq = nextSequenceLocked(for: tx.transferId)
+        return TransferProgressSnapshot(
             transferId: tx.transferId,
             direction: .sending,
             title: tx.title,
@@ -1180,18 +2311,49 @@ final class FileStreamEngine {
             phase: phase,
             destinationURL: nil,
             finalizedURLs: [],
-            startedAtUptime: tx.startedAt
+            startedAtUptime: tx.startedAt,
+            sequence: seq,
+            isDragDrop: tx.isDragDrop
         )
     }
 
-    private func makeReceiveSnapshot(
-        _ rx: ActiveReceiveState,
+    private func makeSendSnapshotPeekLocked(
+        _ tx: SendSession,
+        phase: TransferPhase,
+        speed: Double,
+        eta: Double?
+    ) -> TransferProgressSnapshot {
+        let seq = snapshotSequences[tx.transferId] ?? 0
+        return TransferProgressSnapshot(
+            transferId: tx.transferId,
+            direction: .sending,
+            title: tx.title,
+            itemCount: tx.itemCount,
+            completedFiles: tx.completedFiles,
+            totalFiles: tx.totalFiles,
+            bytesDone: tx.bytesDone,
+            totalBytes: tx.totalBytes,
+            manifestFinal: tx.manifestFinal,
+            speedBytesPerSec: speed,
+            etaSeconds: eta,
+            phase: phase,
+            destinationURL: nil,
+            finalizedURLs: [],
+            startedAtUptime: tx.startedAt,
+            sequence: seq,
+            isDragDrop: tx.isDragDrop
+        )
+    }
+
+    private func makeReceiveSnapshotLocked(
+        _ rx: ReceiveSession,
         phase: TransferPhase,
         speed: Double,
         eta: Double?,
         finalizedURLs: [URL]
     ) -> TransferProgressSnapshot {
-        TransferProgressSnapshot(
+        let seq = nextSequenceLocked(for: rx.transferId)
+        return TransferProgressSnapshot(
             transferId: rx.transferId,
             direction: .receiving,
             title: rx.title,
@@ -1206,7 +2368,38 @@ final class FileStreamEngine {
             phase: phase,
             destinationURL: rx.destinationDir,
             finalizedURLs: finalizedURLs,
-            startedAtUptime: rx.startedAt
+            startedAtUptime: rx.startedAt,
+            sequence: seq,
+            isDragDrop: rx.isDragDrop
+        )
+    }
+
+    private func makeReceiveSnapshotPeekLocked(
+        _ rx: ReceiveSession,
+        phase: TransferPhase,
+        speed: Double,
+        eta: Double?,
+        finalizedURLs: [URL]
+    ) -> TransferProgressSnapshot {
+        let seq = snapshotSequences[rx.transferId] ?? 0
+        return TransferProgressSnapshot(
+            transferId: rx.transferId,
+            direction: .receiving,
+            title: rx.title,
+            itemCount: rx.itemCount,
+            completedFiles: rx.completedFiles,
+            totalFiles: rx.totalFiles,
+            bytesDone: rx.bytesDone,
+            totalBytes: rx.totalBytes,
+            manifestFinal: rx.manifestFinal,
+            speedBytesPerSec: speed,
+            etaSeconds: eta,
+            phase: phase,
+            destinationURL: rx.destinationDir,
+            finalizedURLs: finalizedURLs,
+            startedAtUptime: rx.startedAt,
+            sequence: seq,
+            isDragDrop: rx.isDragDrop
         )
     }
 
@@ -1224,8 +2417,14 @@ final class FileStreamEngine {
             return "检测到不安全的相对路径，已拦截传输"
         case "invalid_or_expired_token":
             return "文件索引已过期，请在对端重新复制"
-        case "disconnected":
-            return "双机连接已断开，已清理未完成暂存"
+        case "disconnected", "bulk_disconnected":
+            return "传输通道已断开"
+        case "manifest_timeout":
+            return "等待对端文件清单超时（8 秒未响应）"
+        case "stall_timeout":
+            return "传输长时间停滞超时（20 秒无新数据）"
+        case "too_many_concurrent_transfers":
+            return "当前并发传输任务已达上限（最多 4 路活跃 / 8 路总计）"
         case "user_cancelled":
             return "已取消传输"
         default:

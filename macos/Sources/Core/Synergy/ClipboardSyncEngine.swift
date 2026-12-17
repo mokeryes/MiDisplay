@@ -318,13 +318,13 @@ final class ClipboardSyncEngine {
             return transport.sendControlJSON(msgType: .remoteFileIndex, streamId: 0, value: built.payload)
 
         case .pngImage(let pngData):
-            fileStream.revokeAllTokens()
+            // 仅清除待粘贴远程文件索引提示（上方已完成 disarm），不清空近期已签发文件 Token 与拖拽 Token
             guard !pngData.isEmpty else { return false }
             sendClipboardBlobAsync(clock: newClock, mime: "image/png", data: pngData)
             return true
 
         case .plainText(let text):
-            fileStream.revokeAllTokens()
+            // 仅清除待粘贴远程文件索引提示（上方已完成 disarm），不清空近期已签发文件 Token 与拖拽 Token
             let utf8Data = Data(text.utf8)
             if utf8Data.count <= SynergyWireConstants.inlineTextMaxBytes {
                 guard transport.isControlConnected else { return false }
@@ -360,7 +360,12 @@ final class ClipboardSyncEngine {
             while offset < data.count {
                 let end = min(offset + SynergyWireConstants.chunkSizeBytes, data.count)
                 let slice = Data(data[offset..<end])
-                guard self.transport.sendBulk(msgType: .clipboardBlobChunk, streamId: streamId, payload: slice) else {
+                guard self.transport.sendBulk(
+                    msgType: .clipboardBlobChunk,
+                    streamId: streamId,
+                    payload: slice,
+                    priority: .p0Control
+                ) else {
                     _ = self.transport.sendBulkJSON(
                         msgType: .clipboardBlobEnd,
                         streamId: streamId,
@@ -479,7 +484,6 @@ final class ClipboardSyncEngine {
         _currentState = .remoteText
         lock.unlock()
 
-        fileStream.revokeAllTokens()
         if didDisarm {
             onArmedRemoteFileIndexChanged?(nil)
         }
@@ -501,7 +505,6 @@ final class ClipboardSyncEngine {
         _currentState = (start.mime == "text/plain") ? .remoteText : .remoteImage
         lock.unlock()
 
-        fileStream.revokeAllTokens()
         if didDisarm {
             onArmedRemoteFileIndexChanged?(nil)
         }
@@ -544,7 +547,6 @@ final class ClipboardSyncEngine {
         }
         lock.unlock()
 
-        fileStream.revokeAllTokens()
         if shouldNotify {
             onArmedRemoteFileIndexChanged?(nextArmed)
         }
