@@ -444,6 +444,8 @@ private:
     void HandleCalibrationHoverChanged(std::string const& hoveredSeamId);
     void HandleCalibrationSeamDragUpdate(std::string const& seamId, double deltaMm);
     void HandleCalibrationSeamDragEnd(std::string const& seamId, double finalDeltaMm);
+    void HandleCalibrationEscExit();
+    void ClearCalibrationDragTopologyCache() noexcept;
     void CheckCalibrationIdleTimeout();
     void TouchCalibrationActivity() noexcept;
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
@@ -488,6 +490,8 @@ private:
     uint64_t m_calibrationLastActivityMs{ 0 };
     std::wstring m_calibrationInitiatorGdiDeviceName;
     std::optional<PeerProtocol::UnifiedWorkspaceLayout> m_calibrationDragBaseLayout;
+    std::optional<PeerProtocol::PeerHostTopology> m_calibrationDragCachedLocalTopo;
+    std::unordered_map<std::wstring, double> m_calibrationDragCachedDpiByDevice;
     std::string m_calibrationHoveredSeamId;
     std::string m_calibrationDraggingSeamId;
     double m_calibrationDraggingDeltaMm{ 0.0 };

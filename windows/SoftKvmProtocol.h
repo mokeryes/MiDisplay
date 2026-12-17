@@ -848,6 +848,100 @@ namespace SoftKvm
         size_t m_count{ 0 };
     };
 
+    // 校准模式单按 ESC 退出拦截器（便携纯逻辑状态机，与 macOS 1:1 同构）：
+    // 校准态按下 ESC 时立即吞掉并触发退出，随后持续吞掉 repeat 与配对 keyUp（最长 2s 超时自清）防止泄漏给前台应用。
+    enum class CalibrationEscDecision : int
+    {
+        PassThrough = 0,
+        SwallowOnly = 1,
+        SwallowAndExitCalibration = 2,
+        SwallowAndRefreshHooks = 3,
+    };
+
+    struct CalibrationEscInterceptor
+    {
+        static constexpr int64_t kTimeoutMs = 2000;
+        static constexpr uint32_t kVkEscape = 0x1Bu;
+
+        bool pendingUp{ false };
+        int64_t armedAtMs{ 0 };
+
+        CalibrationEscDecision HandleKey(
+            uint32_t vkCode,
+            bool isDown,
+            bool isUp,
+            bool isAutorepeat,
+            bool isCalibrationActive,
+            int64_t nowMs) noexcept
+        {
+            if (vkCode != kVkEscape)
+            {
+                return CalibrationEscDecision::PassThrough;
+            }
+            if (isCalibrationActive)
+            {
+                if (isDown && !isAutorepeat)
+                {
+                    if (!pendingUp)
+                    {
+                        pendingUp = true;
+                        armedAtMs = nowMs;
+                        return CalibrationEscDecision::SwallowAndExitCalibration;
+                    }
+                    return CalibrationEscDecision::SwallowOnly;
+                }
+                if (isDown && isAutorepeat)
+                {
+                    return CalibrationEscDecision::SwallowOnly;
+                }
+                if (isUp)
+                {
+                    pendingUp = false;
+                    return CalibrationEscDecision::SwallowAndRefreshHooks;
+                }
+                return CalibrationEscDecision::PassThrough;
+            }
+            if (pendingUp)
+            {
+                if (nowMs - armedAtMs > kTimeoutMs)
+                {
+                    pendingUp = false;
+                    return CalibrationEscDecision::PassThrough;
+                }
+                if (isDown)
+                {
+                    return CalibrationEscDecision::SwallowOnly;
+                }
+                if (isUp)
+                {
+                    pendingUp = false;
+                    return CalibrationEscDecision::SwallowAndRefreshHooks;
+                }
+            }
+            return CalibrationEscDecision::PassThrough;
+        }
+
+        bool IsPendingUp(int64_t nowMs) noexcept
+        {
+            if (!pendingUp)
+            {
+                return false;
+            }
+            if (nowMs - armedAtMs > kTimeoutMs)
+            {
+                pendingUp = false;
+                return false;
+            }
+            return true;
+        }
+
+        void Reset() noexcept
+        {
+            pendingUp = false;
+            armedAtMs = 0;
+        }
+    };
+
     // 按键/鼠标按压跟踪器与 450ms 看门狗：保证任意断线、切态、锁屏、看门狗超时下 0 粘键
     class KeyUpSweepTracker
     {
@@ -2034,8 +2128,21 @@ namespace SoftKvm
     enum class PortalVisualMode : int
     {
         Hidden = 0,
-        ArmedJade = 1,    // 绿玉 #1A9E6F 光环 + 2pt 引导边缝（本机准备跨出 或 受控端准备跨回）
+        ArmedJade = 1,    // 冰川青 #2AA89A / #5EEAD4 光环 + 方案 C 多缝引导边轨（本机准备跨出 或 受控端准备跨回）
         BlockedEmber = 2, // 琥珀红 #D9480F 提示点（对端离线或无活跃屏，阻止滑入黑屏）
+    };
+
+    struct PortalEdgeSeam
+    {
+        PeerLayout::AdjacencyEdge edge{ PeerLayout::AdjacencyEdge::Right };
+        int32_t displayBoundsX{ 0 };
+        int32_t displayBoundsY{ 0 };
+        int32_t displayBoundsW{ 0 };
+        int32_t displayBoundsH{ 0 };
+        double seamStartLogical{ 0.0 };
+        double seamEndLogical{ 0.0 };
+
+        bool operator==(PortalEdgeSeam const&) const = default;
     };
 
     struct PortalVisualState
@@ -2049,6 +2156,7 @@ namespace SoftKvm
         double displayBoundsH{ 0.0 };
         double seamStartLogical{ 0.0 };
         double seamEndLogical{ 0.0 };
+        std::vector<PortalEdgeSeam> seams;
 
         bool operator==(PortalVisualState const&) const = default;
     };
@@ -3027,11 +3135,10 @@ namespace SoftKvm
             return PortalVisualState{};
         }
 
-        static PortalVisualState MakeArmedSeamVisual(ResolvedCrossingGeometry const& geom) noexcept
+        PortalVisualState MakeArmedSeamVisual(ResolvedCrossingGeometry const& geom) const
         {
             PortalVisualState vis{};
             vis.mode = PortalVisualMode::ArmedJade;
-            vis.showEdgeSeam = geom.valid;
             vis.seamEdge = geom.localExitEdge;
             vis.displayBoundsX = geom.localDisplay.boundsX;
             vis.displayBoundsY = geom.localDisplay.boundsY;
@@ -3039,6 +3146,74 @@ namespace SoftKvm
             vis.displayBoundsH = geom.localDisplay.boundsH;
             vis.seamStartLogical = geom.LocalSeamStart();
             vis.seamEndLogical = geom.LocalSeamEnd();
+
+            auto appendGeom = [&](ResolvedCrossingGeometry const& g) {
+                if (!g.valid) return;
+                double const startL = g.LocalSeamStart();
+                double const endL = g.LocalSeamEnd();
+                if (endL - startL < 1.0) return;
+                PortalEdgeSeam entry{};
+                entry.edge = g.localExitEdge;
+                entry.displayBoundsX = static_cast<int32_t>(std::lround(g.localDisplay.boundsX));
+                entry.displayBoundsY = static_cast<int32_t>(std::lround(g.localDisplay.boundsY));
+                entry.displayBoundsW = static_cast<int32_t>(std::lround(g.localDisplay.boundsW));
+                entry.displayBoundsH = static_cast<int32_t>(std::lround(g.localDisplay.boundsH));
+                entry.seamStartLogical = startL;
+                entry.seamEndLogical = endL;
+                vis.seams.push_back(entry);
+            };
+
+            if (!m_geometries.empty())
+            {
+                vis.seams.reserve(m_geometries.size());
+                for (auto const& g : m_geometries)
+                {
+                    appendGeom(g);
+                }
+            }
+            else
+            {
+                appendGeom(geom);
+            }
+
+            std::sort(vis.seams.begin(), vis.seams.end(), [](PortalEdgeSeam const& a, PortalEdgeSeam const& b) noexcept {
+                if (a.displayBoundsX != b.displayBoundsX) return a.displayBoundsX < b.displayBoundsX;
+                if (a.displayBoundsY != b.displayBoundsY) return a.displayBoundsY < b.displayBoundsY;
+                if (a.displayBoundsW != b.displayBoundsW) return a.displayBoundsW < b.displayBoundsW;
+                if (a.displayBoundsH != b.displayBoundsH) return a.displayBoundsH < b.displayBoundsH;
+                if (static_cast<int>(a.edge) != static_cast<int>(b.edge))
+                {
+                    return static_cast<int>(a.edge) < static_cast<int>(b.edge);
+                }
+                if (std::fabs(a.seamStartLogical - b.seamStartLogical) > 1e-6)
+                {
+                    return a.seamStartLogical < b.seamStartLogical;
+                }
+                return a.seamEndLogical < b.seamEndLogical;
+            });
+
+            std::vector<PortalEdgeSeam> deduped;
+            deduped.reserve(vis.seams.size());
+            for (auto const& s : vis.seams)
+            {
+                if (!deduped.empty())
+                {
+                    auto const& prev = deduped.back();
+                    if (prev.displayBoundsX == s.displayBoundsX
+                        && prev.displayBoundsY == s.displayBoundsY
+                        && prev.displayBoundsW == s.displayBoundsW
+                        && prev.displayBoundsH == s.displayBoundsH
+                        && prev.edge == s.edge
+                        && std::fabs(prev.seamStartLogical - s.seamStartLogical) < 0.5
+                        && std::fabs(prev.seamEndLogical - s.seamEndLogical) < 0.5)
+                    {
+                        continue;
+                    }
+                }
+                deduped.push_back(s);
+            }
+            vis.seams = std::move(deduped);
+            vis.showEdgeSeam = geom.valid || !vis.seams.empty();
             return vis;
         }
 

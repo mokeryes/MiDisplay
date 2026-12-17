@@ -49,6 +49,7 @@ namespace SoftKvm
         std::function<void(std::string const& /*seamId*/, double /*deltaMm*/)> onCalibrationSeamDragUpdate;
         std::function<void(std::string const& /*seamId*/, double /*finalDeltaMm*/)> onCalibrationSeamDragEnd;
         std::function<void()> onCalibrationFinishRequested;
+        std::function<void()> onCalibrationEscExitRequested;
         std::function<void(std::string const& /*reason*/)> onCalibrationAbortRequested;
 
         // 方案 #2/#4 跨设备文件拖拽回调（均在释放 stateMutex 后触发，绝不阻塞钩子）
