@@ -2686,6 +2686,25 @@ struct SoftKvmContext: Equatable, Sendable {
     let peerIndependentActiveDisplayCount: Int?
     /// 校准/免快捷键自由跨屏模式是否激活（默认 false 确保向后兼容）
     var isCalibrationFreeCrossActive: Bool = false
+    let localOs: String
+    let peerOs: String?
+
+    var effectivePeerOs: String? {
+        PeerWireConstants.normalizeOsTag(peerOs ?? peerTopology?.os)
+    }
+
+    var isHomogeneousOsPeer: Bool {
+        guard let normalizedLocal = PeerWireConstants.normalizeOsTag(localOs),
+              let normalizedPeer = effectivePeerOs else {
+            return false
+        }
+        return normalizedLocal == normalizedPeer
+    }
+
+    /// 实际外发修饰键互换意图：同构 OS 配对（如 `Mac ↔ Mac`）强制关闭 `.swapCmdCtrl`。
+    var effectiveSwapCmdCtrl: Bool {
+        swapCmdCtrl && !isHomogeneousOsPeer
+    }
 
     init(
         isEnabled: Bool,
@@ -2700,7 +2719,9 @@ struct SoftKvmContext: Equatable, Sendable {
         swapCmdCtrl: Bool = true,
         portHostAllSharedDisplaysOnLocal: Bool = false,
         peerIndependentActiveDisplayCount: Int? = nil,
-        isCalibrationFreeCrossActive: Bool = false
+        isCalibrationFreeCrossActive: Bool = false,
+        localOs: String? = nil,
+        peerOs: String? = nil
     ) {
         self.isEnabled = isEnabled
         self.isPeerConnected = isPeerConnected
@@ -2715,6 +2736,8 @@ struct SoftKvmContext: Equatable, Sendable {
         self.portHostAllSharedDisplaysOnLocal = portHostAllSharedDisplaysOnLocal
         self.peerIndependentActiveDisplayCount = peerIndependentActiveDisplayCount
         self.isCalibrationFreeCrossActive = isCalibrationFreeCrossActive
+        self.localOs = PeerWireConstants.normalizeOsTag(localOs ?? localTopology?.os) ?? "macos"
+        self.peerOs = PeerWireConstants.normalizeOsTag(peerOs)
     }
 }
 
@@ -2804,6 +2827,8 @@ struct SoftKvmStateMachine: Sendable {
     /// 上一帧光标坐标（进入 `.armedLocal` / `.controlledByPeer` 时重置，用于单帧跨内接缝线段穿越检测）
     private(set) var prevCursorPoint: CGPoint?
     private(set) var remoteSwapCmdCtrl: Bool = false
+    /// 记录最近已知对端是否与本机 OS 同构，确保外发批次在未显式传入 context 时也能自动抑制 `.swapCmdCtrl`。
+    private(set) var lastKnownPeerIsHomogeneousOs: Bool = false
     private(set) var nextSessionId: UInt32 = 1
     private(set) var lastKeepaliveSentMs: Int64 = 0
     private(set) var lastControlledReturnReadyAtMs: Int64 = 0
@@ -3130,13 +3155,14 @@ struct SoftKvmStateMachine: Sendable {
         case .crossedToPeer(let sessionId):
             // 正在控制对端时，按住/松开触发键不中断对端会话，实时翻转 `isEffectiveCrossingArmedOnRemote`
             // 并立刻发送一条空保活批次帧，保证对端 <5ms 响应显隐返回门户光环（零松手沿锁存）。
+            lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
             guard changed || effectiveChanged else { return [] }
             lastKeepaliveSentMs = nowMs
             let batch = makeBatch(
                 sessionId: sessionId,
                 events: [],
                 keepalive: true,
-                swapCmdCtrl: context.swapCmdCtrl,
+                swapCmdCtrl: context.effectiveSwapCmdCtrl,
                 extraArmed: context.isCalibrationFreeCrossActive
             )
             return [.sendInputBatch(batch)]
@@ -3278,13 +3304,14 @@ struct SoftKvmStateMachine: Sendable {
             return shouldEmit ? [.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName))] : []
 
         case .crossedToPeer(let sessionId):
+            lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
             guard effectiveChanged else { return [] }
             lastKeepaliveSentMs = nowMs
             let batch = makeBatch(
                 sessionId: sessionId,
                 events: [],
                 keepalive: true,
-                swapCmdCtrl: context.swapCmdCtrl
+                swapCmdCtrl: context.effectiveSwapCmdCtrl
             )
             return [.sendInputBatch(batch)]
 
@@ -3733,7 +3760,11 @@ struct SoftKvmStateMachine: Sendable {
         for ev in batch.events {
             switch ev.kind {
             case .keyEvent:
-                let mappedHid = HidKeyMap.applyCrossOsModifierMap(ev.code)
+                let mappedHid = HidKeyMap.applyPeerModifierMap(
+                    ev.code,
+                    localOs: context.localOs,
+                    peerOs: context.effectivePeerOs
+                )
                 controlledSweepTracker.recordKey(hidUsage: mappedHid, isDown: ev.isKeyDown, atMs: nowMs)
                 transformedEvents.append(KvmInputEvent(
                     kind: .keyEvent,
@@ -4037,12 +4068,13 @@ struct SoftKvmStateMachine: Sendable {
                 return topoEffects
             }
             if nowMs - lastKeepaliveSentMs >= SoftKvmWireConstants.keepaliveIntervalMs {
+                lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
                 lastKeepaliveSentMs = nowMs
                 let batch = makeBatch(
                     sessionId: sessionId,
                     events: [],
                     keepalive: true,
-                    swapCmdCtrl: context.swapCmdCtrl,
+                    swapCmdCtrl: context.effectiveSwapCmdCtrl,
                     extraArmed: context.isCalibrationFreeCrossActive
                 )
                 return [.sendInputBatch(batch)]
@@ -4107,6 +4139,7 @@ struct SoftKvmStateMachine: Sendable {
         isTriggerHeldLocally = false
         isCrossingArmedOnRemote = false
         requireTriggerReleaseAfterAbort = false
+        lastKnownPeerIsHomogeneousOs = false
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
         prevCursorPoint = nil
@@ -4227,15 +4260,20 @@ struct SoftKvmStateMachine: Sendable {
     mutating func buildOutgoingBatch(
         events: [KvmInputEvent],
         swapCmdCtrl: Bool,
-        nowMs: Int64
+        nowMs: Int64,
+        context: SoftKvmContext? = nil
     ) -> KvmInputBatch? {
         guard case .crossedToPeer(let sessionId) = state else { return nil }
+        if let context {
+            lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+        }
         lastKeepaliveSentMs = nowMs
+        let effectiveSwap = swapCmdCtrl && !lastKnownPeerIsHomogeneousOs
         return makeBatch(
             sessionId: sessionId,
             events: events,
             keepalive: events.isEmpty,
-            swapCmdCtrl: swapCmdCtrl
+            swapCmdCtrl: effectiveSwap
         )
     }
 
@@ -4253,26 +4291,28 @@ struct SoftKvmStateMachine: Sendable {
 
         state = .crossedToPeer(sessionId: sessionId)
         requireTriggerReleaseAfterAbort = false
+        lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
         prevCursorPoint = nil
         lastKeepaliveSentMs = nowMs
         tripleEscape.reset()
 
+        let effectiveSwap = context.effectiveSwapCmdCtrl
         let enterPayload = KvmCrossEnterPayload(
             sessionId: sessionId,
             fromHostId: context.localHostId,
             targetDisplayKey: targetDisplayKey,
             entryX: Double(entryPoint.x),
             entryY: Double(entryPoint.y),
-            swapCmdCtrl: context.swapCmdCtrl,
+            swapCmdCtrl: effectiveSwap,
             tsMs: nowMs
         )
         let initialKeepalive = makeBatch(
             sessionId: sessionId,
             events: [],
             keepalive: true,
-            swapCmdCtrl: context.swapCmdCtrl,
+            swapCmdCtrl: effectiveSwap,
             extraArmed: context.isCalibrationFreeCrossActive
         )
         return [

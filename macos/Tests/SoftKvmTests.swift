@@ -4040,6 +4040,158 @@ func runSoftKvmTests() {
         ])
     }
 
+    test("P0 Mac ↔ Mac 同构配对修饰键直通（HidKeyMap.applyPeerModifierMap + 收发双向不互换 Cmd/Opt）") {
+        // 1. 纯函数 HidKeyMap.applyPeerModifierMap：同构直通、异构互换、nil 兼容回退异构
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftGui, localOs: "macos", peerOs: "macos"), HidKeyMap.Usage.leftGui)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.rightGui, localOs: "MacOS", peerOs: " macOS "), HidKeyMap.Usage.rightGui)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftAlt, localOs: "macos", peerOs: "darwin"), HidKeyMap.Usage.leftAlt)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.rightAlt, localOs: "macos", peerOs: "macos"), HidKeyMap.Usage.rightAlt)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftControl, localOs: "macos", peerOs: "macos"), HidKeyMap.Usage.leftControl)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(0x06, localOs: "macos", peerOs: "macos"), 0x06) // 'c'
+
+        // Windows ↔ Windows 同构直通
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftGui, localOs: "windows", peerOs: "Win"), HidKeyMap.Usage.leftGui)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftAlt, localOs: "windows", peerOs: "windows"), HidKeyMap.Usage.leftAlt)
+
+        // Mac ↔ Windows 异构互换
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftGui, localOs: "macos", peerOs: "windows"), HidKeyMap.Usage.leftAlt)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftAlt, localOs: "macos", peerOs: "windows"), HidKeyMap.Usage.leftGui)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.rightGui, localOs: "macos", peerOs: "windows"), HidKeyMap.Usage.rightAlt)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.rightAlt, localOs: "macos", peerOs: "windows"), HidKeyMap.Usage.rightGui)
+
+        // peerOs == nil（旧握手兼容）默认回退跨系统互换
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftGui, localOs: "macos", peerOs: nil), HidKeyMap.Usage.leftAlt)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftAlt, localOs: "macos", peerOs: nil), HidKeyMap.Usage.leftGui)
+        try kvmExpectEqual(HidKeyMap.applyPeerModifierMap(HidKeyMap.Usage.leftGui, localOs: "macos", peerOs: "  "), HidKeyMap.Usage.leftAlt)
+
+        // 2. Mac ↔ Mac 同构配对端到端：发送端不附带 .swapCmdCtrl，接收端 ⌘+C 直通为 LeftGui (0xE3) + C (0x06)
+        let macADisp = makeDisplay(key: "macA-1", name: "Mac A", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macBDisp = makeDisplay(key: "macB-1", name: "Mac B", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macATopo = PeerHostTopology(hostId: "MAC-A", hostName: "Mac A", os: "macos", activeDisplayCount: 1, displays: [macADisp])
+        let macBTopo = PeerHostTopology(hostId: "MAC-B", hostName: "Mac B", os: "macos", activeDisplayCount: 1, displays: [macBDisp])
+
+        let macACtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC-A", peerHostName: "Mac B",
+            localTopology: macATopo, peerTopology: macBTopo,
+            swapCmdCtrl: true
+        )
+        try kvmExpectEqual(macACtx.localOs, "macos")
+        try kvmExpectEqual(macACtx.effectivePeerOs, "macos")
+        try kvmExpectEqual(macACtx.isHomogeneousOsPeer, true)
+        try kvmExpectEqual(macACtx.effectiveSwapCmdCtrl, false)
+
+        var macASM = SoftKvmStateMachine()
+        _ = macASM.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: macACtx, nowMs: 1000)
+        let enterEffects = macASM.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 5, dy: 0),
+            context: macACtx,
+            nowMs: 1000
+        )
+        var crossEnter: KvmCrossEnterPayload?
+        var initialKeepalive: KvmInputBatch?
+        for fx in enterEffects {
+            if case .sendCrossEnter(let payload) = fx { crossEnter = payload }
+            if case .sendInputBatch(let batch) = fx { initialKeepalive = batch }
+        }
+        guard let enter = crossEnter, let ka = initialKeepalive else {
+            throw SoftKvmTestError(description: "expected CrossEnter and initial keepalive")
+        }
+        try kvmExpectEqual(enter.swapCmdCtrl, false, "Mac↔Mac CrossEnter must not set swapCmdCtrl")
+        try kvmExpect(!ka.flags.contains(.swapCmdCtrl), "Mac↔Mac initial keepalive must not include .swapCmdCtrl")
+
+        // 发送端 buildOutgoingBatch（不传 context，模拟 SoftKvmController 调用）仍须抑制 .swapCmdCtrl
+        guard let cmdCBatch = macASM.buildOutgoingBatch(
+            events: [
+                .key(hidUsage: HidKeyMap.Usage.leftGui, isDown: true),
+                .key(hidUsage: 0x06, isDown: true),
+                .key(hidUsage: HidKeyMap.Usage.leftAlt, isDown: true),
+            ],
+            swapCmdCtrl: true,
+            nowMs: 1020
+        ) else {
+            throw SoftKvmTestError(description: "expected outgoing batch while crossedToPeer")
+        }
+        try kvmExpect(!cmdCBatch.flags.contains(.swapCmdCtrl), "Mac↔Mac outgoing input batch must not carry .swapCmdCtrl")
+
+        // 100ms keepalive 与触发键翻转保活同样不得附带 .swapCmdCtrl
+        let tickFx = macASM.tick(nowMs: 1150, context: macACtx)
+        guard case .sendInputBatch(let tickKa) = tickFx.first else {
+            throw SoftKvmTestError(description: "expected tick keepalive")
+        }
+        try kvmExpect(!tickKa.flags.contains(.swapCmdCtrl), "Mac↔Mac tick keepalive must not carry .swapCmdCtrl")
+
+        // Mac B 接收端：注入事件保持 ⌘ (0xE3)、'c' (0x06) 与 ⌥ (0xE2) 原样直通，且 Sweep 按原码 0xE3/0xE2 准确记账
+        let macBCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled,
+            localHostId: "MAC-B", peerHostName: "Mac A",
+            localTopology: macBTopo, peerTopology: macATopo,
+            swapCmdCtrl: true
+        )
+        var macBSM = SoftKvmStateMachine()
+        _ = macBSM.handleIncomingCrossEnter(enter, context: macBCtx, nowMs: 1010)
+        let (injectedHomo, _) = macBSM.handleIncomingInputBatch(cmdCBatch, context: macBCtx, nowMs: 1025)
+        try kvmExpectEqual(injectedHomo.count, 3)
+        try kvmExpectEqual(injectedHomo[0].code, HidKeyMap.Usage.leftGui, "Mac↔Mac Left Command (0xE3) must pass through unchanged")
+        try kvmExpectEqual(injectedHomo[1].code, 0x06, "Mac↔Mac 'c' key must pass through unchanged")
+        try kvmExpectEqual(injectedHomo[2].code, HidKeyMap.Usage.leftAlt, "Mac↔Mac Left Option (0xE2) must pass through unchanged")
+
+        let sweepFx = macBSM.handleDisconnectOrSystemInterrupt(reason: "test_end", nowMs: 1050)
+        guard case .executeLocalKeyUpSweep(let sweptKeys, _) = sweepFx.first(where: {
+            if case .executeLocalKeyUpSweep = $0 { return true }
+            return false
+        }) else {
+            throw SoftKvmTestError(description: "expected key up sweep on disconnect")
+        }
+        try kvmExpect(sweptKeys.contains(HidKeyMap.Usage.leftGui), "Sweep tracker must record unswapped Left Command (0xE3)")
+        try kvmExpect(sweptKeys.contains(HidKeyMap.Usage.leftAlt), "Sweep tracker must record unswapped Left Option (0xE2)")
+
+        // 3. 对照 Mac ↔ Windows 异构配对与 legacy peerOs == nil：继续执行 Cmd ↔ Alt 互换且外发附带 .swapCmdCtrl
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let heteroCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC-A", peerHostName: "Win",
+            localTopology: macATopo, peerTopology: winTopo,
+            swapCmdCtrl: true
+        )
+        try kvmExpectEqual(heteroCtx.isHomogeneousOsPeer, false)
+        try kvmExpectEqual(heteroCtx.effectiveSwapCmdCtrl, true)
+
+        var heteroSM = SoftKvmStateMachine()
+        _ = heteroSM.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: heteroCtx, nowMs: 2000)
+        _ = heteroSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: heteroCtx, nowMs: 2000)
+        guard let heteroBatch = heteroSM.buildOutgoingBatch(
+            events: [.key(hidUsage: HidKeyMap.Usage.leftGui, isDown: true)],
+            swapCmdCtrl: true,
+            nowMs: 2020
+        ) else {
+            throw SoftKvmTestError(description: "expected hetero outgoing batch")
+        }
+        try kvmExpect(heteroBatch.flags.contains(.swapCmdCtrl), "Mac↔Win outgoing batch must keep .swapCmdCtrl")
+
+        // 旧握手（无 peerTopology 且 peerOs == nil）接收端回退异构互换
+        let legacyRecvCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled,
+            localHostId: "MAC-B", peerHostName: "Legacy Peer",
+            localTopology: macBTopo, peerTopology: nil,
+            swapCmdCtrl: true
+        )
+        var legacySM = SoftKvmStateMachine()
+        _ = legacySM.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 99, fromHostId: "LEGACY", targetDisplayKey: "macB-1", entryX: 100, entryY: 100, swapCmdCtrl: true, tsMs: 3000),
+            context: legacyRecvCtx,
+            nowMs: 3000
+        )
+        let (injectedLegacy, _) = legacySM.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 99, flags: [.swapCmdCtrl], events: [.key(hidUsage: HidKeyMap.Usage.leftGui, isDown: true)]),
+            context: legacyRecvCtx,
+            nowMs: 3010
+        )
+        try kvmExpectEqual(injectedLegacy.first?.code, HidKeyMap.Usage.leftAlt, "Legacy peer without peerOs must fall back to cross-OS modifier swap")
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
