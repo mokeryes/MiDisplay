@@ -3025,6 +3025,137 @@ func runPeerTests() {
         try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 45_000), false)
     }
 
+    // 36. M5 Guard: Unwritable DisplayWorkspaceStore Must Never Strip Layout/Origins from peer_identity.json
+    test("M5 防数据丢失：DisplayWorkspaceStore 写盘失败时 peer_identity.json 完整保留 sharedLayout、unifiedLayout 与 rememberedDisplayOrigins") {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-ws-unwritable-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 构造一个已存在的普通文件作为父目录，使 display_workspace.json 必然写盘失败
+        let blockingFile = tmpDir.appendingPathComponent("blocked_parent", isDirectory: false)
+        try Data("not-a-directory".utf8).write(to: blockingFile, options: .atomic)
+        let unwritableWorkspaceURL = blockingFile.appendingPathComponent("display_workspace.json", isDirectory: false)
+        let identityURL = tmpDir.appendingPathComponent("peer_identity.json", isDirectory: false)
+
+        let legacyShared = SharedPeerLayout(
+            revision: 7,
+            updatedByHostId: "mac-m5",
+            updatedAtMs: 1_700_000_001_000,
+            adjacency: PeerScreenAdjacency(
+                anchorHostId: "mac-m5",
+                anchorDisplayKey: "mac-builtin",
+                peerHostId: "win-m5",
+                peerDisplayKey: "win-main",
+                edgeOnAnchor: .right,
+                offsetMm: -25.0
+            )
+        )
+        let macBuiltin = UnifiedDisplayPlacement(
+            hostId: "mac-m5", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+            name: "Built-in", isBuiltin: true, isPrimary: true,
+            widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+            xMm: 0.0, yMm: 0.0
+        )
+        let macExt = UnifiedDisplayPlacement(
+            hostId: "mac-m5", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+            pnpId: "DELA1B2", serialNumber: 777, name: "DELL U2723QE",
+            widthMm: 597.3, heightMm: 336.1, logicalW: 2560, logicalH: 1440,
+            xMm: 350.0, yMm: -55.0
+        )
+        let winMain = UnifiedDisplayPlacement(
+            hostId: "win-m5", hostOs: "windows", hostName: "Win-PC", displayKey: "win-main",
+            pnpId: "XMI27B3", serialNumber: 888, name: "Redmi G Pro 27U", isPrimary: true,
+            widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: -600.0, yMm: -20.0
+        )
+        let initialLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 100_000,
+            updatedByHostId: "mac-m5",
+            applyToSystem: true,
+            displays: [macBuiltin, macExt, winMain]
+        )
+        let initialOrigins: [String: PeerRememberedOrigin] = [
+            "mac-m5#mac-builtin": PeerRememberedOrigin(xMm: 0.0, yMm: 0.0, updatedAtMs: 100_000),
+            "mac-m5#mac-ext": PeerRememberedOrigin(xMm: 350.0, yMm: -55.0, updatedAtMs: 100_000),
+            "mac-m5#mac-dock-offline": PeerRememberedOrigin(xMm: 950.0, yMm: 12.0, updatedAtMs: 99_000),
+            "win-m5#win-main": PeerRememberedOrigin(xMm: -600.0, yMm: -20.0, updatedAtMs: 100_000),
+        ]
+        let seedConfig = PeerPersistedConfig(
+            hostId: "mac-m5",
+            pairedPeer: TrustedPeerRecord(peerHostId: "win-m5", peerHostName: "Win-PC", peerOs: "windows"),
+            sharedLayout: legacyShared,
+            unifiedLayout: initialLayout,
+            lastClockBiasMs: 10,
+            rememberedDisplayOrigins: initialOrigins
+        )
+        try JSONEncoder().encode(seedConfig).write(to: identityURL, options: .atomic)
+
+        // 1) 初始化时迁移到不可写 workspace 路径失败：isPersistedOnDisk 必须为 false，save 返回 false
+        let unwritableWorkspace = DisplayWorkspaceStore(storageURL: unwritableWorkspaceURL)
+        let store = PeerIdentityStore(storageURL: identityURL, workspaceStore: unwritableWorkspace)
+        try peerExpectEqual(unwritableWorkspace.isPersistedOnDisk, false, "不可写路径下 isPersistedOnDisk 必须为 false")
+        try peerExpectEqual(unwritableWorkspace.save(unwritableWorkspace.currentWorkspace), false, "不可写路径下 save 必须返回 false")
+
+        // 2) 调用 savePairedPeer / saveClockBiasMs 后，peer_identity.json 绝不可剥离 sharedLayout / unifiedLayout / rememberedDisplayOrigins
+        store.savePairedPeer(TrustedPeerRecord(peerHostId: "win-m5", peerHostName: "Win-PC-Renamed", peerOs: "windows"))
+        store.saveClockBiasMs(42)
+        let afterMetaDisk = try JSONDecoder().decode(PeerPersistedConfig.self, from: Data(contentsOf: identityURL))
+        try peerExpectEqual(afterMetaDisk.sharedLayout, legacyShared, "savePairedPeer/saveClockBiasMs 不得丢失 sharedLayout")
+        try peerExpectEqual(afterMetaDisk.unifiedLayout, initialLayout, "工作区写盘失败时不得剥离 peer_identity.json 中的 unifiedLayout")
+        try peerExpectEqual(afterMetaDisk.rememberedDisplayOrigins?["mac-m5#mac-dock-offline"], PeerRememberedOrigin(xMm: 950.0, yMm: 12.0, updatedAtMs: 99_000))
+        try peerExpectEqual(afterMetaDisk.lastClockBiasMs, 42)
+
+        // 3) 保存更新后的布局与记忆原点时，因 workspace 写盘失败应回退落盘至 peer_identity.json，且保留 sharedLayout
+        var movedExt = macExt
+        movedExt.xMm = 412.5
+        movedExt.yMm = -88.0
+        let updatedLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 200_000,
+            updatedByHostId: "mac-m5",
+            applyToSystem: true,
+            displays: [macBuiltin, movedExt, winMain]
+        )
+        store.saveUnifiedLayout(updatedLayout)
+        store.upsertRememberedDisplayOrigins([
+            "mac-m5#mac-extra-offline": PeerRememberedOrigin(xMm: 1024.0, yMm: 33.0, updatedAtMs: 200_001),
+        ])
+        let afterLayoutDisk = try JSONDecoder().decode(PeerPersistedConfig.self, from: Data(contentsOf: identityURL))
+        try peerExpectEqual(afterLayoutDisk.sharedLayout, legacyShared, "回退写入 peer_identity.json 时必须保留 sharedLayout")
+        try peerExpectEqual(afterLayoutDisk.unifiedLayout, updatedLayout, "回退写入 peer_identity.json 时必须保留最新 unifiedLayout")
+        try peerExpectEqual(
+            afterLayoutDisk.rememberedDisplayOrigins?["mac-m5#mac-ext"],
+            PeerRememberedOrigin(xMm: 412.5, yMm: -88.0, updatedAtMs: 200_000)
+        )
+        try peerExpectEqual(
+            afterLayoutDisk.rememberedDisplayOrigins?["mac-m5#mac-extra-offline"],
+            PeerRememberedOrigin(xMm: 1024.0, yMm: 33.0, updatedAtMs: 200_001)
+        )
+
+        // 4) 解绑（clearPairedPeer）时 workspace 写盘失败，peer_identity.json 必须保留裁剪后的本机多屏校准与原点记忆
+        store.clearPairedPeer(nowMs: 300_000)
+        let afterUnpairDisk = try JSONDecoder().decode(PeerPersistedConfig.self, from: Data(contentsOf: identityURL))
+        try peerExpectEqual(afterUnpairDisk.pairedPeer, nil)
+        try peerExpectEqual(afterUnpairDisk.unifiedLayout?.displays.count, 2, "解绑写盘失败兜底时应保留 2 块本机屏")
+        try peerExpectClose(
+            afterUnpairDisk.unifiedLayout?.displays.first(where: { $0.displayKey == "mac-ext" })?.xMm ?? 0,
+            412.5,
+            tolerance: 0.001
+        )
+        try peerExpect(afterUnpairDisk.rememberedDisplayOrigins?["mac-m5#mac-extra-offline"] != nil)
+        try peerExpectEqual(afterUnpairDisk.rememberedDisplayOrigins?["win-m5#win-main"], nil)
+
+        // 5) 对照组：workspace 路径可写时，save 返回 true 且 peer_identity.json 正常精简剥离 unifiedLayout / rememberedDisplayOrigins
+        let writableWorkspaceURL = tmpDir.appendingPathComponent("display_workspace_ok.json", isDirectory: false)
+        let writableWorkspace = DisplayWorkspaceStore(storageURL: writableWorkspaceURL)
+        let healthyStore = PeerIdentityStore(storageURL: identityURL, workspaceStore: writableWorkspace)
+        try peerExpectEqual(writableWorkspace.isPersistedOnDisk, true)
+        healthyStore.saveClockBiasMs(99)
+        let healthyIdentityDisk = try JSONDecoder().decode(PeerPersistedConfig.self, from: Data(contentsOf: identityURL))
+        try peerExpectEqual(healthyIdentityDisk.unifiedLayout, nil, "工作区已安全落盘时 peer_identity.json 应剥离 unifiedLayout")
+        try peerExpectEqual(healthyIdentityDisk.rememberedDisplayOrigins, nil, "工作区已安全落盘时 peer_identity.json 应剥离 rememberedDisplayOrigins")
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

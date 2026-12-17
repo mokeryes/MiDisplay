@@ -40,6 +40,7 @@ final class DisplayWorkspaceStore {
     let storageURL: URL
     private let lock = NSLock()
     private var workspace: PersistedDisplayWorkspace
+    private var persistedOnDisk: Bool
 
     static var defaultStorageURL: URL {
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
@@ -55,9 +56,21 @@ final class DisplayWorkspaceStore {
         self.storageURL = storageURL
         if let existing = Self.readWorkspace(from: storageURL) {
             self.workspace = existing
+            self.persistedOnDisk = true
         } else {
             self.workspace = PersistedDisplayWorkspace()
+            self.persistedOnDisk = false
         }
+    }
+
+    /// 独立工作区是否已成功持久化落盘至 `storageURL`。
+    var isPersistedOnDisk: Bool {
+        lock.lock()
+        let persisted = persistedOnDisk
+        lock.unlock()
+        guard persisted else { return false }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: storageURL.path, isDirectory: &isDir) && !isDir.boolValue
     }
 
     var currentWorkspace: PersistedDisplayWorkspace {
@@ -102,6 +115,7 @@ final class DisplayWorkspaceStore {
         lock.lock()
         if let existing = Self.readWorkspace(from: storageURL) {
             workspace = existing
+            persistedOnDisk = true
             lock.unlock()
             return existing
         }
@@ -129,17 +143,36 @@ final class DisplayWorkspaceStore {
                 )
                 workspace = migrated
                 lock.unlock()
-                Self.writeWorkspaceAtomically(migrated, to: storageURL)
+                let saved = Self.writeWorkspaceAtomically(migrated, to: storageURL)
+                lock.lock()
+                persistedOnDisk = saved
+                lock.unlock()
                 return migrated
             }
         }
 
         let empty = workspace
+        persistedOnDisk = false
         lock.unlock()
         return empty
     }
 
-    func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
+    @discardableResult
+    func save(_ snapshot: PersistedDisplayWorkspace) -> Bool {
+        var normalized = snapshot
+        normalized.rememberedDisplayOrigins = Self.pruneRememberedOrigins(snapshot.rememberedDisplayOrigins)
+        lock.lock()
+        workspace = normalized
+        lock.unlock()
+        let ok = Self.writeWorkspaceAtomically(normalized, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
+    }
+
+    @discardableResult
+    func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) -> Bool {
         lock.lock()
         workspace.unifiedLayout = layout
         if let layout {
@@ -147,19 +180,29 @@ final class DisplayWorkspaceStore {
         }
         let snapshot = workspace
         lock.unlock()
-        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
     }
 
-    func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+    @discardableResult
+    func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) -> Bool {
         lock.lock()
         workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(origins)
         let snapshot = workspace
         lock.unlock()
-        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
     }
 
-    func upsertRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
-        guard !origins.isEmpty else { return }
+    @discardableResult
+    func upsertRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) -> Bool {
+        guard !origins.isEmpty else { return true }
         lock.lock()
         for (key, value) in origins {
             workspace.rememberedDisplayOrigins[key] = value
@@ -167,12 +210,17 @@ final class DisplayWorkspaceStore {
         workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(workspace.rememberedDisplayOrigins)
         let snapshot = workspace
         lock.unlock()
-        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
     }
 
-    func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
+    @discardableResult
+    func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) -> Bool {
         let trimmedKey = displayKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { return }
+        guard !trimmedKey.isEmpty else { return false }
         lock.lock()
         if let inches, inches.isFinite, inches > 0 {
             workspace.manualDiagonalInches[trimmedKey] = inches
@@ -181,20 +229,29 @@ final class DisplayWorkspaceStore {
         }
         let snapshot = workspace
         lock.unlock()
-        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
     }
 
     /// 原子更新布局与记忆原点（用于解绑时单次落盘裁剪远端条目并完整保留本机校准）。
+    @discardableResult
     func replaceWorkspaceState(
         unifiedLayout: UnifiedWorkspaceLayout?,
         rememberedDisplayOrigins: [String: PeerRememberedOrigin]
-    ) {
+    ) -> Bool {
         lock.lock()
         workspace.unifiedLayout = unifiedLayout
         workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(rememberedDisplayOrigins)
         let snapshot = workspace
         lock.unlock()
-        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
     }
 
     // MARK: - Internal Helpers
@@ -233,13 +290,30 @@ final class DisplayWorkspaceStore {
         return decoded
     }
 
-    private static func writeWorkspaceAtomically(_ workspace: PersistedDisplayWorkspace, to url: URL) {
+    @discardableResult
+    private static func writeWorkspaceAtomically(_ workspace: PersistedDisplayWorkspace, to url: URL) -> Bool {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var isDir: ObjCBool = false
+        if !fm.fileExists(atPath: dir.path, isDirectory: &isDir) {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                AppLogger.shared.warning("DisplayWorkspaceStore 创建目录失败 (\(dir.path)): \(error)", category: .peer)
+                return false
+            }
+        } else if !isDir.boolValue {
+            AppLogger.shared.warning("DisplayWorkspaceStore 目标父路径不是目录 (\(dir.path))", category: .peer)
+            return false
         }
-        guard let data = try? JSONEncoder().encode(workspace) else { return }
+
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(workspace)
+        } catch {
+            AppLogger.shared.warning("DisplayWorkspaceStore 编码工作区快照失败: \(error)", category: .peer)
+            return false
+        }
 
         let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
         do {
@@ -251,8 +325,11 @@ final class DisplayWorkspaceStore {
                 try fm.moveItem(at: tmpURL, to: url)
             }
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
         } catch {
             try? fm.removeItem(at: tmpURL)
+            AppLogger.shared.warning("DisplayWorkspaceStore 写盘失败 (\(url.path)): \(error)", category: .peer)
+            return false
         }
     }
 }

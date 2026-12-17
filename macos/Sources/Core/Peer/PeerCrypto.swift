@@ -255,8 +255,11 @@ final class PeerIdentityStore {
     func savePairedPeer(_ peer: TrustedPeerRecord) {
         lock.lock()
         config.pairedPeer = peer
-        let snapshot = Self.identityOnlySnapshot(config)
+        let fullSnapshot = config
         lock.unlock()
+        let snapshot = workspaceStore.isPersistedOnDisk
+            ? Self.identityOnlySnapshot(fullSnapshot)
+            : fullSnapshot
         Self.writeConfig(snapshot, to: storageURL)
     }
 
@@ -268,7 +271,9 @@ final class PeerIdentityStore {
         config.lastClockBiasMs = 0
 
         let currentLayout = workspaceStore.unifiedLayout ?? config.unifiedLayout
-        let currentOrigins = workspaceStore.rememberedDisplayOrigins
+        let currentOrigins = workspaceStore.rememberedDisplayOrigins.isEmpty
+            ? (config.rememberedDisplayOrigins ?? [:])
+            : workspaceStore.rememberedDisplayOrigins
         let stripped = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
             from: currentLayout,
             localHostId: localHostId,
@@ -277,41 +282,56 @@ final class PeerIdentityStore {
         )
         config.unifiedLayout = stripped.layout
         config.rememberedDisplayOrigins = stripped.rememberedOrigins.isEmpty ? nil : stripped.rememberedOrigins
-        let identitySnapshot = Self.identityOnlySnapshot(config)
+        let fullSnapshot = config
         lock.unlock()
 
-        workspaceStore.replaceWorkspaceState(
+        let workspaceSaved = workspaceStore.replaceWorkspaceState(
             unifiedLayout: stripped.layout,
             rememberedDisplayOrigins: stripped.rememberedOrigins
         )
+        let identitySnapshot = workspaceSaved
+            ? Self.identityOnlySnapshot(fullSnapshot)
+            : fullSnapshot
         Self.writeConfig(identitySnapshot, to: storageURL)
     }
 
     func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
-        workspaceStore.saveUnifiedLayout(layout)
+        let workspaceSaved = workspaceStore.saveUnifiedLayout(layout)
         let synced = workspaceStore.currentWorkspace
         lock.lock()
         config.unifiedLayout = synced.unifiedLayout
         config.rememberedDisplayOrigins = synced.rememberedDisplayOrigins.isEmpty
             ? nil
             : synced.rememberedDisplayOrigins
+        let fallbackSnapshot = workspaceSaved ? nil : config
         lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
     }
 
     func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
-        workspaceStore.saveRememberedDisplayOrigins(origins)
+        let workspaceSaved = workspaceStore.saveRememberedDisplayOrigins(origins)
         let synced = workspaceStore.rememberedDisplayOrigins
         lock.lock()
         config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        let fallbackSnapshot = workspaceSaved ? nil : config
         lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
     }
 
     func upsertRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
-        workspaceStore.upsertRememberedDisplayOrigins(origins)
+        let workspaceSaved = workspaceStore.upsertRememberedDisplayOrigins(origins)
         let synced = workspaceStore.rememberedDisplayOrigins
         lock.lock()
         config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        let fallbackSnapshot = workspaceSaved ? nil : config
         lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
     }
 
     func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
@@ -325,8 +345,11 @@ final class PeerIdentityStore {
             return
         }
         config.lastClockBiasMs = biasMs
-        let snapshot = Self.identityOnlySnapshot(config)
+        let fullSnapshot = config
         lock.unlock()
+        let snapshot = workspaceStore.isPersistedOnDisk
+            ? Self.identityOnlySnapshot(fullSnapshot)
+            : fullSnapshot
         Self.writeConfig(snapshot, to: storageURL)
     }
 
