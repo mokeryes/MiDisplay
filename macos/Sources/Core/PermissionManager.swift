@@ -89,6 +89,7 @@ final class PermissionManager {
     private let probeQueue = DispatchQueue(label: "monitorswitch.permissions.localnetwork", qos: .utility)
     private var lastProbeStartedAt: Date?
     private let minReprobeInterval: TimeInterval = 3.5
+    private(set) var hasStartedLocalNetworkProbe: Bool = false
 
     init(
         localNetwork: LocalNetworkPermissionStatus = .checking,
@@ -205,30 +206,21 @@ final class PermissionManager {
         }
     }
 
-    // MARK: - 统一预热与实时刷新
+    // MARK: - 零弹窗被动快照与按需实时刷新
 
-    /// 应用启动时一次性拉起三项系统权限预热：
-    /// 1. NWBrowser（_adb._tcp）触发 macOS 原生本地网络授权弹窗并监测结果
-    /// 2. BleManager.prewarmAuthorization() 立即初始化 CBCentralManager 触发蓝牙授权弹窗
-    /// 3. 首次冷启动时调用 AXIsProcessTrustedWithOptions(prompt: true) 触发辅助功能引导
-    func prewarmAll(bleManager: BleManager, defaults: UserDefaults = .standard) {
+    /// 冷启动零弹窗被动快照：
+    /// 1. 仅读取类属性 CBCentralManager.authorization（严禁实例化 CBCentralManager）
+    /// 2. 仅被动读取 AXIsProcessTrusted()（严禁传 prompt: true）
+    /// 3. 严禁启动 NWBrowser("_adb._tcp") 或向网关 :5555 发探测包，未探测过的本地网络保持被动待用状态
+    @discardableResult
+    func refreshPassiveAuthorizationState(defaults: UserDefaults = .standard) -> SystemPermissionSnapshot {
         Self.applyDefaultMediaKeyPreferencesIfUnset(in: defaults)
-
-        startLocalNetworkProbe(forceRestart: true)
-        bleManager.prewarmAuthorization()
-
-        let currentAX = Self.isAccessibilityTrusted(prompt: false)
-        let shouldPromptAX = Self.consumeInitialAccessibilityPromptIfNeeded(
-            accessibilityGranted: currentAX,
-            in: defaults
-        )
-        let resolvedAX = shouldPromptAX ? Self.isAccessibilityTrusted(prompt: true) : currentAX
-
         updateSnapshot(
             localNetwork: snapshot.localNetwork,
-            bluetooth: bleManager.authorizationState,
-            accessibility: resolvedAX
+            bluetooth: BleAuthorizationStatus(CBCentralManager.authorization),
+            accessibility: Self.isAccessibilityTrusted(prompt: false)
         )
+        return snapshot
     }
 
     /// 轻量刷新三项权限快照；当本地网络尚未就绪且允许重探时，按节流间隔重新拉起一次探测
@@ -274,6 +266,7 @@ final class PermissionManager {
             return
         }
         stopLocalNetworkProbe()
+        hasStartedLocalNetworkProbe = true
         lastProbeStartedAt = Date()
 
         let newBrowser = NWBrowser(for: .bonjour(type: "_adb._tcp", domain: "local."), using: .tcp)

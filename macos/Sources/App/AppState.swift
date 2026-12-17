@@ -196,6 +196,7 @@ final class AppState: ObservableObject {
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
     private var localNetworkRecoveryGate = LocalNetworkAdbRecoveryGate()
     private var isOnboardingVisible = false
+    private var isSettingsVisible = false
     private var permissionPollTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
@@ -274,11 +275,13 @@ final class AppState: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.refreshSystemPermissions(reprobeLocalNetwork: true)
-                self?.refreshVolumeKeyCapture()
-                self?.softKvm.refreshAccessibilityStatus()
-                self?.refreshSystemDisplays()
-                self?.refreshLaunchAtLoginStatus()
+                guard let self else { return }
+                let shouldReprobeLan = self.isOnboardingVisible || !self.controllers.isEmpty
+                self.refreshSystemPermissions(reprobeLocalNetwork: shouldReprobeLan)
+                self.refreshVolumeKeyCapture()
+                self.softKvm.refreshAccessibilityStatus()
+                self.refreshSystemDisplays()
+                self.refreshLaunchAtLoginStatus()
             }
         }
 
@@ -317,28 +320,14 @@ final class AppState: ObservableObject {
         peerLink.start()
         syncPeerLinkTopology()
 
-        // 启动时一次性统一预热三项所需权限（本地网络、蓝牙、首次辅助功能引导）
-        permissionManager.prewarmAll(bleManager: bleManager)
+        // 冷启动零弹窗被动快照（仅读取类属性与非提示状态，严禁触发三连系统权限弹窗）
+        permissionManager.refreshPassiveAuthorizationState()
         permissionSnapshot = permissionManager.snapshot
         accessibilityGranted = permissionManager.snapshot.accessibility
 
         applyVolumeKeyCaptureSetting(promptIfNeeded: false)
         updatePermissionPollingState()
         applyDockPolicy()
-
-        // 首次安装未配置显示器（且无外接非智能屏可即插即控）时：权限未全满弹出权限引导；三项权限已全就绪或已跳过引导则直接打开显示器设置
-        if controllers.isEmpty && externalControllers.isEmpty && !Config.onboardingCompleted {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self else { return }
-                self.refreshSystemPermissions(reprobeLocalNetwork: false)
-                if Config.onboardingCompleted || self.permissionSnapshot.allGranted {
-                    Config.onboardingCompleted = true
-                    self.openSettings(pane: .monitors)
-                } else {
-                    self.openOnboarding()
-                }
-            }
-        }
     }
 
     var selectedController: MonitorController? {
@@ -1729,14 +1718,33 @@ final class AppState: ObservableObject {
 
     private func registerWorkspaceWakeObservers() {
         let wsCenter = NSWorkspace.shared.notificationCenter
-        let names: [Notification.Name] = [
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+        ]
+        let wakeNames: [Notification.Name] = [
             NSWorkspace.didWakeNotification,
             NSWorkspace.screensDidWakeNotification,
         ]
-        workspaceWakeObservers = names.map { name in
+
+        let sleepObservers = sleepNames.map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    self.peerLink.suppressOsLayoutPush(for: 12.0)
+                    AppLogger.shared.info(
+                        "[TOPO] sleep_freeze_armed event=\(name.rawValue) duration=12.0s",
+                        category: .displayPower
+                    )
+                }
+            }
+        }
+
+        let wakeObservers = wakeNames.map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.peerLink.suppressOsLayoutPush(for: 8.0)
                     self.headlessRecoveryCooldownRetryTask?.cancel()
                     self.headlessRecoveryCooldownRetryTask = nil
                     self.headlessRecoveryCooldownUntil = nil
@@ -1755,9 +1763,17 @@ final class AppState: ObservableObject {
                             controller.refreshAfterSystemWake()
                         }
                     }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self else { return }
+                        for ext in self.externalControllers where ext.online {
+                            ext.startProbe(force: true)
+                        }
+                    }
                 }
             }
         }
+
+        workspaceWakeObservers = sleepObservers + wakeObservers
     }
 
     private func recordClamshellStateIfChanged() {
@@ -2101,12 +2117,7 @@ final class AppState: ObservableObject {
     func openMainWindowOrOnboarding() {
         MenuBarController.shared?.closePanel()
         if controllers.isEmpty && externalControllers.isEmpty {
-            if Config.onboardingCompleted || permissionSnapshot.allGranted {
-                Config.onboardingCompleted = true
-                openSettings(pane: .monitors)
-            } else {
-                openOnboarding()
-            }
+            openSettings(pane: .monitors)
         } else {
             MainWindowController.shared.show(state: self)
         }
@@ -2116,7 +2127,9 @@ final class AppState: ObservableObject {
         MenuBarController.shared?.closePanel()
         setOnboardingVisible(true)
         refreshSystemDisplays()
-        refreshAdbDevices()
+        if !controllers.isEmpty || systemDisplays.contains(where: \.isSmartMonitor) {
+            refreshAdbDevices()
+        }
         OnboardingPanelController.shared.show(state: self)
     }
 
@@ -2128,14 +2141,25 @@ final class AppState: ObservableObject {
         updatePermissionPollingState()
     }
 
+    func setSettingsVisible(_ visible: Bool) {
+        isSettingsVisible = visible
+        if visible {
+            refreshSystemPermissions(reprobeLocalNetwork: false)
+        }
+        updatePermissionPollingState()
+    }
+
     func openSettings(pane: SettingsPane? = nil) {
         MenuBarController.shared?.closePanel()
         if let pane {
             UserDefaults.standard.set(pane.rawValue, forKey: "MonitorSwitch.lastSettingsPane")
         }
+        setSettingsVisible(true)
         refreshVolumeKeyCapture()
-        refreshAdbDevices()
         refreshSystemDisplays()
+        if !controllers.isEmpty || systemDisplays.contains(where: \.isSmartMonitor) {
+            refreshAdbDevices()
+        }
         refreshLaunchAtLoginStatus()
         SettingsPanelController.shared.show(state: self)
     }
@@ -2520,7 +2544,8 @@ final class AppState: ObservableObject {
         refreshSystemDisplays()
         DisplayIdentifierOverlay.shared.showAllScreens(
             systemDisplays: systemDisplays,
-            controllers: controllers
+            controllers: controllers,
+            externalControllers: externalControllers
         )
         if let controller {
             pulseMonitorBacklight(controller)
@@ -3061,9 +3086,9 @@ final class AppState: ObservableObject {
             }
         }
 
-        // 本地网络从待定/拦截变为就绪：后台重启一次内置 adb server 并重扫局域网，
-        // 彻底解决先拉起 adb server 再点允许本地网络导致 No route to host 的问题。
-        if localNetworkRecoveryGate.shouldTriggerAdbRestart(for: snapshot.localNetwork) {
+        // 本地网络从待定/拦截变为就绪：仅当用户确实已配置智能屏时才后台重启内置 adb server 并重扫局域网，
+        // 避免通用外接屏用户触发不必要的 ADB 后台进程与局域网扫描。
+        if !controllers.isEmpty, localNetworkRecoveryGate.shouldTriggerAdbRestart(for: snapshot.localNetwork) {
             AppLogger.shared.info("本地网络权限就绪，后台重启内置 ADB server 并重新扫描局域网", category: .adb)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 Adb.restartServer()
@@ -3136,8 +3161,8 @@ final class AppState: ObservableObject {
     }
 
     private var shouldPollPermissions: Bool {
-        if isOnboardingVisible && permissionSnapshot.hasPendingItems {
-            return true
+        guard isOnboardingVisible || isSettingsVisible else {
+            return false
         }
         if permissionSnapshot.hasPendingItems {
             return true
@@ -3165,7 +3190,9 @@ final class AppState: ObservableObject {
                     self.stopPermissionPolling()
                     return
                 }
-                self.refreshSystemPermissions(reprobeLocalNetwork: self.permissionSnapshot.localNetwork != .granted)
+                self.refreshSystemPermissions(
+                    reprobeLocalNetwork: self.isOnboardingVisible && self.permissionSnapshot.localNetwork != .granted
+                )
             }
         }
     }
