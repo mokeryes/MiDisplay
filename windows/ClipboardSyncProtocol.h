@@ -2831,6 +2831,7 @@ namespace ClipboardSync
             auto& st = EnsureStreamLocked(streamId);
             st.isFileStream = true;
             st.activeFileStream = true;
+            st.removeWhenDrained = false;
             st.isSmallFile = manifestFinal && (totalBytes <= kSmallFilePriorityThresholdBytes);
         }
 
@@ -2850,9 +2851,16 @@ namespace ClipboardSync
             std::lock_guard<std::mutex> lock(m_mutex);
             auto it = m_streams.find(streamId);
             if (it == m_streams.end()) return;
+            if (!it->second.queue.empty())
+            {
+                it->second.removeWhenDrained = true;
+                it->second.activeFileStream = false;
+                ++it->second.purgeEpoch;
+                m_notFullCv.notify_all();
+                return;
+            }
             it->second.blocked = true;
             it->second.activeFileStream = false;
-            it->second.queue.clear();
             ++it->second.purgeEpoch;
             RemoveFromOrderLocked(streamId);
             m_streams.erase(it);
@@ -2904,17 +2912,31 @@ namespace ClipboardSync
         }
 
         // 通道断线时清空全部排队帧并唤醒所有阻塞入队者返回 false（不永久关闭调度器，便于 Bulk 重连后继续使用）
+        // 同时将当前活跃文件流置 blocked = true，避免通道瞬断重连后继续写入导致对端字节缺口
         void FlushAndFailWaiters()
         {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 ++m_globalFlushEpoch;
-                for (auto& [sid, st] : m_streams)
+                for (auto it = m_streams.begin(); it != m_streams.end();)
                 {
+                    auto& st = it->second;
+                    if (st.activeFileStream)
+                    {
+                        st.blocked = true;
+                    }
                     st.queue.clear();
                     st.deficitBytes = 0;
                     st.activeFileStream = false;
                     ++st.purgeEpoch;
+                    if (st.removeWhenDrained)
+                    {
+                        it = m_streams.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
                 }
                 m_rrOrder.clear();
             }
@@ -2956,24 +2978,35 @@ namespace ClipboardSync
             std::unique_lock<std::mutex> lock(m_mutex);
             if (m_shutdown) return false;
 
-            auto& st = EnsureStreamLocked(frame.streamId);
-            if (st.blocked) return false;
-
-            uint64_t const startStreamEpoch = st.purgeEpoch;
+            uint16_t const streamId = frame.streamId;
+            uint64_t startStreamEpoch = 0;
             uint64_t const startGlobalEpoch = m_globalFlushEpoch;
-
-            while (!m_shutdown
-                && !st.blocked
-                && st.purgeEpoch == startStreamEpoch
-                && m_globalFlushEpoch == startGlobalEpoch
-                && st.queue.size() >= m_maxQueuedPerStream)
             {
-                m_notFullCv.wait(lock);
-                auto it = m_streams.find(frame.streamId);
-                if (it == m_streams.end()) return false;
+                auto& initSt = EnsureStreamLocked(streamId);
+                if (initSt.blocked) return false;
+                initSt.removeWhenDrained = false;
+                startStreamEpoch = initSt.purgeEpoch;
             }
 
-            auto it = m_streams.find(frame.streamId);
+            for (;;)
+            {
+                auto it = m_streams.find(streamId);
+                if (m_shutdown
+                    || it == m_streams.end()
+                    || it->second.blocked
+                    || it->second.purgeEpoch != startStreamEpoch
+                    || m_globalFlushEpoch != startGlobalEpoch)
+                {
+                    return false;
+                }
+                if (it->second.queue.size() < m_maxQueuedPerStream)
+                {
+                    break;
+                }
+                m_notFullCv.wait(lock);
+            }
+
+            auto it = m_streams.find(streamId);
             if (m_shutdown
                 || it == m_streams.end()
                 || it->second.blocked
@@ -2984,6 +3017,7 @@ namespace ClipboardSync
             }
 
             auto& stream = it->second;
+            stream.removeWhenDrained = false;
             if (IsFileTransferBulkMessage(frame.msgType))
             {
                 stream.isFileStream = true;
@@ -3132,6 +3166,7 @@ namespace ClipboardSync
             bool activeFileStream{ false };
             bool isSmallFile{ false };
             bool blocked{ false };
+            bool removeWhenDrained{ false };
             uint64_t bytesEnqueued{ 0 };
             uint64_t purgeEpoch{ 0 };
             size_t deficitBytes{ 0 };
@@ -3198,6 +3233,10 @@ namespace ClipboardSync
             if (st.queue.empty())
             {
                 st.deficitBytes = 0;
+                if (st.removeWhenDrained)
+                {
+                    m_streams.erase(it);
+                }
             }
             else
             {

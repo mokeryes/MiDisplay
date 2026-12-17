@@ -457,6 +457,11 @@ namespace ClipboardAndFileSync
             if (!slot->tracker.MarkResumed(nowMs)) return false;
             // 恢复后重置停滞计时器，防止因暂停期间耗时触发 W1 误超时
             slot->lastDataAtMs = nowMs;
+            // 若 Manifest 尚未到达，同步刷新 createdAtMs，防止暂停超过 8s 后恢复瞬间误判 W2 Manifest 超时
+            if (!slot->manifestReceived)
+            {
+                slot->createdAtMs = nowMs;
+            }
             return true;
         }
 
