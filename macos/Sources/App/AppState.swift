@@ -781,11 +781,20 @@ final class AppState: ObservableObject {
         softKvm.onControlledSessionEnded = { [weak self] in
             self?.clipboardSync.clearInboundDragSession()
         }
+        softKvm.onReverseInboundDropCommit = { [weak self] session, dropPoint in
+            self?.clipboardSync.commitReverseInboundDragDrop(session, at: dropPoint)
+        }
         clipboardSync.onInboundDragOverlayChanged = { [weak self] state in
             self?.softKvm.setInboundRemoteDragOverlay(state)
         }
         clipboardSync.currentDropCursorProvider = { [weak self] in
             self?.softKvm.currentDropTargetCGPoint ?? CGEvent(source: nil)?.location ?? .zero
+        }
+        clipboardSync.kvmStateProvider = { [weak self] in
+            self?.softKvm.liveStateMachineState ?? .locked
+        }
+        clipboardSync.onReverseDragSyncReceived = { [weak self] payload in
+            self?.softKvm.handleIncomingReverseDragSync(payload)
         }
         peerLink.onIncomingDdcRelayRequest = { [weak self] request in
             guard let self else {
