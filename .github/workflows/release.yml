@@ -280,3 +280,10 @@ jobs:
             - `*-SHA256SUMS.txt`：校验文件。
 
             完整说明见 [README](https://github.com/${{ github.repository }}#readme)。
+
+      - name: Prune older GitHub Releases (keep latest only)
+        if: startsWith(env.RELEASE_TAG, 'v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/prune-old-releases.sh "$RELEASE_TAG"

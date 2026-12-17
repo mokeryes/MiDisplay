@@ -400,9 +400,12 @@ if [[ "$WAIT_WINDOWS" == "1" ]]; then
     echo "⏳ 正在等待云端 Windows 构建并合流上传完成 (Run #${WIN_RUN_ID})..."
     gh run watch "$WIN_RUN_ID" -R "$REPO" --exit-status
   fi
+  echo "🧹 正在检查并清理旧版 GitHub Release（仅保留 ${RELEASE_TAG}，保留全部 Git Tag）..."
+  ./scripts/prune-old-releases.sh --repo "$REPO" "$RELEASE_TAG"
   echo "🎉 双端全量发布产物核验如下："
   gh release view "$RELEASE_TAG" -R "$REPO" --json url,assets \
     --jq '"Release: \(.url)\n" + (.assets | map("  - \(.name) (\(.size) bytes)") | join("\n"))'
 else
-  echo "💡 云端 Windows 安装包构建完成后将自动追加至同一 Release（查看进度: gh run list -R ${REPO} -w 'Windows build and release' -b ${RELEASE_TAG}）。"
+  ./scripts/prune-old-releases.sh --repo "$REPO" "$RELEASE_TAG"
+  echo "💡 云端 Windows 安装包构建完成后将自动追加至同一 Release，并在双端资产齐备后自动清理旧版 Release（查看进度: gh run list -R ${REPO} -w 'Windows build and release' -b ${RELEASE_TAG}）。"
 fi

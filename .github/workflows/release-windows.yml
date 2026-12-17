@@ -233,6 +233,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts
+
       - uses: actions/download-artifact@v8
         with:
           name: MiDisplay-Windows-x64
@@ -263,3 +268,11 @@ jobs:
             - **免卸载安装 / 升级**：下载 `MiDisplay-*-Windows-x64-Setup.exe` 双击直接安装或覆盖升级（当前用户级安装，无需管理员权限，自动释放内置 `adb` 文件锁并重启新版），或下载便携版 `MiDisplay-*-Windows-x64.zip` 解压即用。已安装版本亦可在 **「设置 → 通用与快捷键 → 软件更新」** 中一键原地升级。
             - **开箱零外部依赖**：安装包与便携包均已内置 Windows App SDK、Visual C++ 运行库、官方 `adb.exe` 与多主机版 `MiDisplayBLE.apk`。
             - **全功能对齐 macOS**：Liquid Glass 单色光学界面（0ms 常驻秒开主面板与右键浮层、逐像素透明胶囊 HUD）、抗代理干扰的局域网 IP 自动扫描与拖拽绑定、自定义全局切源/亮度快捷键（含 `F1`–`F24` 单键与 3 秒软熄屏）、Mac + Windows 双主机同时连接多台显示器免互踢共存。
+
+      - name: Prune older GitHub Releases (keep latest only)
+        if: startsWith(github.ref_name, 'v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: bash ./scripts/prune-old-releases.sh "$RELEASE_TAG"

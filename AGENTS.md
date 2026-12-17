@@ -51,8 +51,10 @@
      - 等待云端 `ubuntu-latest` 约 25 秒完成 `build-apk` 后，自动拉取并校验固定密钥签名的 `MiDisplayBLE-<version>.apk` 与设备端 JAR（无需本机配置 Android SDK 或密钥，且保证与 Windows 端内置 APK 签名 100% 一致）；
      - 自动缓存并校验 Google 官方通用架构（`arm64 + x86_64`）`adb`；
      - 在本机运行 `./test.sh` → `./build.sh`（使用本机钥匙串稳定证书签名，强制校验通用架构且 DR 不含 `cdhash`）→ `./scripts/package-pkg.sh` 生成 `.pkg`、`.zip` 与 `SHA256SUMS.txt`；
-     - 自动创建或幂等合并上传 macOS 产物与说明到 GitHub Release `vX.Y.Z`，并等待云端 Windows 产物合流后输出全量 8 项资产清单。
+     - 自动创建或幂等合并上传 macOS 产物与说明到 GitHub Release `vX.Y.Z`，并等待云端 Windows 产物合流后输出全量 8 项资产清单；双端全量资产齐备后自动调用 `./scripts/prune-old-releases.sh` 仅保留最新 GitHub Release（保留全部历史 Git Tag）。
   4. 发版完成后，将 `dev` 同步对齐至 `main` 最新发布提交，并将本地工作区切回 `dev` 分支待命（若需更新本机 `/Applications/MiDisplay.app`，一并执行 `./install.sh`）。
+- **GitHub Release 仅保留最新版本**：
+  - `scripts/release-macos-local.sh`、`.github/workflows/release-windows.yml` 与 `.github/workflows/release.yml` 均在发布后幂等调用 `./scripts/prune-old-releases.sh`；仅当目标正式版 `vX.Y.Z` 已齐备双端 + APK 全量 8 项资产且不存在更高版本正式 Release 时，才自动删除旧版 GitHub Release，且严禁删除历史 Git Tag（保障版本里程碑与后续自动 Changelog 生成）。
 
 ## 5. 分支开发与测试规范（强制）
 
