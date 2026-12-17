@@ -688,7 +688,7 @@ namespace ClipboardSync
     {
         std::string dragId;
         uint32_t kvmSessionId{ 0 };
-        std::string action; // "enter" | "cancel"
+        std::string action; // "enter" | "cancel" | "resume_source" | "commit_source_cancel"
         std::string originHostId;
         std::string token;
         DragFileIconKind iconKind{ DragFileIconKind::Generic };
@@ -756,7 +756,11 @@ namespace ClipboardSync
         {
             out.itemCount = static_cast<int>(out.items.size());
         }
-        if (out.dragId.empty() || (out.action != "enter" && out.action != "cancel"))
+        bool const validAction = (out.action == "enter"
+            || out.action == "cancel"
+            || out.action == "resume_source"
+            || out.action == "commit_source_cancel");
+        if (out.dragId.empty() || !validAction)
         {
             return std::nullopt;
         }

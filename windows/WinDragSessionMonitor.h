@@ -31,15 +31,30 @@
 
 namespace SoftKvm
 {
+#ifdef _WIN32
+    // 遵循系统左右手鼠标主键交换设置（SM_SWAPBUTTON）查询逻辑主键物理按下态
+    inline bool IsPrimaryLogicalMouseButtonDown() noexcept
+    {
+        int const primaryVk = (GetSystemMetrics(SM_SWAPBUTTON) != 0) ? VK_RBUTTON : VK_LBUTTON;
+        return (GetAsyncKeyState(primaryVk) & 0x8000) != 0;
+    }
+#endif
     inline constexpr size_t kMaxDragCandidateStatItems = 64;
-    inline constexpr uint32_t kDragProbeTimeoutMs = 80;
+    inline constexpr uint32_t kDragProbeTimeoutMs = 120;
     inline constexpr uint32_t kSafeCancelGuardHoldMs = 20;
+    inline constexpr uint32_t kMaxUnconfirmedOleProbeAttempts = 4; // 首次 + 最多 3 次重试
+    inline constexpr int kDragProbeRetryMinMovePx = 16;
+    inline constexpr uint64_t kDragProbeRetryMinElapsedMs = 80;
+    inline constexpr uint64_t kReverseSourceSafetyTimeoutMs = 30000ULL;
+    inline constexpr uint64_t kReverseSourceResumeGraceMs = 1500ULL;
+    inline constexpr uint64_t kReverseInboundPendingTimeoutMs = 2000ULL;
 
     // 独立内存域候选拖拽索引（与系统剪贴板、ClipboardStateMachine 完全隔离）
     struct LocalDragCandidateIndex
     {
         uint64_t gestureId{ 0 };
         bool probeCompleted{ false };
+        bool oleCaptureConfirmed{ false }; // true 表示已确认处于 OLE DoDragDrop（CLIPBRDWNDCLASS），可终态锁存
         bool valid{ false };
         bool hasDirectories{ false };
         int itemCount{ 0 };
@@ -54,12 +69,14 @@ namespace SoftKvm
     inline LocalDragCandidateIndex BuildDragCandidateIndexFromPaths(
         uint64_t gestureId,
         std::vector<std::filesystem::path> const& rawPaths,
-        uintptr_t captureHwndValue = 0)
+        uintptr_t captureHwndValue = 0,
+        std::optional<bool> oleCaptureConfirmedOpt = std::nullopt)
     {
         LocalDragCandidateIndex out{};
         out.gestureId = gestureId;
         out.probeCompleted = true;
         out.captureHwndValue = captureHwndValue;
+        out.oleCaptureConfirmed = oleCaptureConfirmedOpt.value_or(captureHwndValue != 0 || !rawPaths.empty());
         if (gestureId == 0 || rawPaths.empty())
         {
             out.valid = false;
@@ -154,23 +171,78 @@ namespace SoftKvm
         return out;
     }
 
-    // 便携幂等缓存：同一 gestureId 下 10× 按放快捷键 O(1) 复用，0 重复探测 / 0 IO / 0 剪贴板写入
+    // 便携幂等缓存：
+    // - 一旦确认 OLE 拖拽（valid=true 或 oleCaptureConfirmed=true）永久锁存，同一 gestureId 下 10× 按放快捷键 O(1) 复用；
+    // - 若尚未进入 OLE 拖拽（!oleCaptureConfirmed && !valid），允许在「快捷键再次按下」或「继续拖动 >= 16px / >= 80ms」时
+    //   最多重试 3 次（单手势上限 kMaxUnconfirmedOleProbeAttempts=4），避免应用启动 DoDragDrop 稍晚时永久锁死。
     class DragCandidateCache
     {
     public:
-        // 返回 true 表示此 gestureId 尚未发起过探测（并原子记账为已提交，防风暴）
+        // 返回 true 表示此 gestureId 允许发起探测（首次或未确认 OLE 时的受控重试），并原子记账防并发风暴
+        bool TryBeginProbe(
+            uint64_t gestureId,
+            int curX,
+            int curY,
+            uint64_t nowMs,
+            bool triggerEdge) noexcept
+        {
+            if (gestureId == 0)
+            {
+                return false;
+            }
+            if (m_probedGestureId != gestureId)
+            {
+                m_probedGestureId = gestureId;
+                m_attemptCount = 1;
+                m_probeInFlight = true;
+                m_terminal = false;
+                m_lastSubmitMs = nowMs;
+                m_lastSubmitX = curX;
+                m_lastSubmitY = curY;
+                if (m_cached.has_value() && m_cached->gestureId != gestureId)
+                {
+                    m_cached.reset();
+                }
+                return true;
+            }
+
+            if (m_terminal || m_probeInFlight)
+            {
+                return false;
+            }
+            if (m_attemptCount >= kMaxUnconfirmedOleProbeAttempts)
+            {
+                return false;
+            }
+
+            int64_t const dx = static_cast<int64_t>(curX) - static_cast<int64_t>(m_lastSubmitX);
+            int64_t const dy = static_cast<int64_t>(curY) - static_cast<int64_t>(m_lastSubmitY);
+            bool const movedEnough = (dx * dx + dy * dy)
+                >= (static_cast<int64_t>(kDragProbeRetryMinMovePx) * static_cast<int64_t>(kDragProbeRetryMinMovePx));
+            bool const elapsedEnough = (nowMs >= m_lastSubmitMs)
+                && ((nowMs - m_lastSubmitMs) >= kDragProbeRetryMinElapsedMs);
+
+            if (!triggerEdge && !movedEnough && !elapsedEnough)
+            {
+                return false;
+            }
+
+            ++m_attemptCount;
+            m_probeInFlight = true;
+            m_lastSubmitMs = nowMs;
+            m_lastSubmitX = curX;
+            m_lastSubmitY = curY;
+            return true;
+        }
+
+        // 兼容旧接口：返回 true 表示此 gestureId 尚未发起过探测（并原子记账为已提交，防风暴）
         bool MarkProbeSubmittedIfNew(uint64_t gestureId) noexcept
         {
             if (gestureId == 0 || m_probedGestureId == gestureId)
             {
                 return false;
             }
-            m_probedGestureId = gestureId;
-            if (m_cached.has_value() && m_cached->gestureId != gestureId)
-            {
-                m_cached.reset();
-            }
-            return true;
+            return TryBeginProbe(gestureId, 0, 0, 0, false);
         }
 
         bool StoreResult(LocalDragCandidateIndex candidate)
@@ -178,6 +250,11 @@ namespace SoftKvm
             if (candidate.gestureId == 0 || candidate.gestureId != m_probedGestureId)
             {
                 return false;
+            }
+            m_probeInFlight = false;
+            if (candidate.valid || candidate.oleCaptureConfirmed)
+            {
+                m_terminal = true;
             }
             m_cached = std::move(candidate);
             return true;
@@ -201,15 +278,30 @@ namespace SoftKvm
         }
 
         uint64_t ProbedGestureId() const noexcept { return m_probedGestureId; }
+        uint32_t AttemptCount() const noexcept { return m_attemptCount; }
+        bool IsProbeInFlight() const noexcept { return m_probeInFlight; }
+        bool IsTerminal() const noexcept { return m_terminal; }
 
         void Invalidate() noexcept
         {
             m_probedGestureId = 0;
+            m_attemptCount = 0;
+            m_probeInFlight = false;
+            m_terminal = false;
+            m_lastSubmitMs = 0;
+            m_lastSubmitX = 0;
+            m_lastSubmitY = 0;
             m_cached.reset();
         }
 
     private:
         uint64_t m_probedGestureId{ 0 };
+        uint32_t m_attemptCount{ 0 };
+        bool m_probeInFlight{ false };
+        bool m_terminal{ false };
+        uint64_t m_lastSubmitMs{ 0 };
+        int m_lastSubmitX{ 0 };
+        int m_lastSubmitY{ 0 };
         std::optional<LocalDragCandidateIndex> m_cached;
     };
 
@@ -377,6 +469,445 @@ namespace SoftKvm
         bool m_consumePhysicalLeftUp{ false };
     };
 
+    // =========================================================================
+    // 反向跨设备文件拖拽状态机（ControlledByPeer -> Locked 拖出源端）
+    // 纯 C++20 零 Win32 依赖，供 SoftKvmEngine 与便携单测共用
+    // =========================================================================
+    enum class ReverseSourceDragActionKind : int
+    {
+        None = 0,
+        CommitSourceCancel = 1,       // Path C：主控投放完成，安全取消源端 DoDragDrop，严禁吊销 m_dragFileToken
+        Cancel = 2,                   // Path B / 安全取消：吊销 token + 解除停泊 + 安全取消源端 DoDragDrop
+        AwaitResumeCrossEnter = 3,    // Path A 第 1 步（收到 resume_source）：吊销 token + 启动 1500ms 保护窗口，绝不取消源端
+        ResumeOnCrossEnter = 4,       // Path A 第 2 步（紧随 0x30 CrossEnter）：解除停泊、恢复远端左键拖拽跟踪
+        SafetyTimeoutOrDisconnect = 5,// 30s 超时 / resume 1.5s 未见 0x30 / 断连 / 3×Esc / 禁用：吊销并安全取消
+    };
+
+    struct SuspendedReverseSourceDragState
+    {
+        bool active{ false };
+        std::string dragId;
+        uint32_t kvmSessionId{ 0 };
+        std::string token;
+        uint64_t gestureId{ 0 };
+        uintptr_t captureHwndValue{ 0 };
+        int parkedX{ 0 };
+        int parkedY{ 0 };
+        uint64_t deadlineMs{ 0 };
+        bool awaitingResumeCrossEnter{ false };
+        uint64_t resumeDeadlineMs{ 0 };
+    };
+
+    struct ReverseSourceDragDecision
+    {
+        ReverseSourceDragActionKind kind{ ReverseSourceDragActionKind::None };
+        bool revokeDragToken{ false };
+        bool unparkCursor{ false };
+        bool runSafeSourceCancel{ false };
+        bool restoreRemoteLeftDrag{ false };
+        bool resetRemoteDragTracking{ false };
+        std::string dragId;
+        uint32_t kvmSessionId{ 0 };
+        uint64_t gestureId{ 0 };
+        uintptr_t captureHwndValue{ 0 };
+        int parkedX{ 0 };
+        int parkedY{ 0 };
+    };
+
+    class SuspendedReverseSourceDragCoordinator
+    {
+    public:
+        bool IsActive() const noexcept { return m_state.active; }
+        bool IsAwaitingResumeCrossEnter() const noexcept { return m_state.active && m_state.awaitingResumeCrossEnter; }
+        SuspendedReverseSourceDragState const& State() const noexcept { return m_state; }
+
+        void BeginSuspended(SuspendedReverseSourceDragState state, uint64_t nowMs)
+        {
+            m_state = std::move(state);
+            m_state.active = true;
+            m_state.deadlineMs = nowMs + kReverseSourceSafetyTimeoutMs;
+            m_state.awaitingResumeCrossEnter = false;
+            m_state.resumeDeadlineMs = 0;
+        }
+
+        // Path C：收到主控发来的 0x2B(action="commit_source_cancel")
+        ReverseSourceDragDecision OnCommitSourceCancel(std::string_view dragId)
+        {
+            ReverseSourceDragDecision d{};
+            if (!MatchesActiveDrag(dragId)) return d;
+            d.kind = ReverseSourceDragActionKind::CommitSourceCancel;
+            d.revokeDragToken = false; // 严禁吊销 m_dragFileToken，保留 30s TTL 供对端 0x25 拉流
+            d.unparkCursor = true;
+            d.runSafeSourceCancel = true;
+            d.resetRemoteDragTracking = true;
+            PopulateCommonFields(d);
+            m_state = {};
+            return d;
+        }
+
+        // Path B / 安全中止：收到主控发来的 0x2B(action="cancel")
+        ReverseSourceDragDecision OnCancel(std::string_view dragId)
+        {
+            ReverseSourceDragDecision d{};
+            if (!MatchesActiveDrag(dragId)) return d;
+            d.kind = ReverseSourceDragActionKind::Cancel;
+            d.revokeDragToken = !m_state.awaitingResumeCrossEnter;
+            d.unparkCursor = true;
+            d.runSafeSourceCancel = true;
+            d.resetRemoteDragTracking = true;
+            PopulateCommonFields(d);
+            m_state = {};
+            return d;
+        }
+
+        // Path A 第 1 步：收到主控在 0x30 CrossEnter 之前发来的 0x2B(action="resume_source")
+        ReverseSourceDragDecision OnResumeSource(std::string_view dragId, uint64_t nowMs)
+        {
+            ReverseSourceDragDecision d{};
+            if (!MatchesActiveDrag(dragId)) return d;
+            d.kind = ReverseSourceDragActionKind::AwaitResumeCrossEnter;
+            d.revokeDragToken = !m_state.awaitingResumeCrossEnter;
+            d.unparkCursor = false;
+            d.runSafeSourceCancel = false;
+            d.restoreRemoteLeftDrag = false;
+            d.resetRemoteDragTracking = false;
+            PopulateCommonFields(d);
+
+            m_state.awaitingResumeCrossEnter = true;
+            m_state.deadlineMs = 0;
+            m_state.resumeDeadlineMs = nowMs + kReverseSourceResumeGraceMs;
+            return d;
+        }
+
+        // Path A 第 2 步：收到紧随其后的 0x30 KvmCrossEnter
+        ReverseSourceDragDecision OnCrossEnterAfterResume(uint32_t newSessionId)
+        {
+            ReverseSourceDragDecision d{};
+            if (!m_state.active || !m_state.awaitingResumeCrossEnter) return d;
+            d.kind = ReverseSourceDragActionKind::ResumeOnCrossEnter;
+            d.revokeDragToken = false;
+            d.unparkCursor = true;
+            d.runSafeSourceCancel = false;
+            d.restoreRemoteLeftDrag = true;
+            d.resetRemoteDragTracking = false;
+            PopulateCommonFields(d);
+            d.kvmSessionId = newSessionId;
+            m_state = {};
+            return d;
+        }
+
+        // 定时巡检：30s 安全超时或 resume_source 后 1500ms 仍未见 0x30 KvmCrossEnter
+        ReverseSourceDragDecision TickTimeout(uint64_t nowMs)
+        {
+            if (!m_state.active) return {};
+            if (m_state.awaitingResumeCrossEnter)
+            {
+                if (m_state.resumeDeadlineMs > 0 && nowMs >= m_state.resumeDeadlineMs)
+                {
+                    return OnSafetyTimeoutOrDisconnect();
+                }
+                return {};
+            }
+            if (m_state.deadlineMs > 0 && nowMs >= m_state.deadlineMs)
+            {
+                return OnSafetyTimeoutOrDisconnect();
+            }
+            return {};
+        }
+
+        // 断连 / Reset / SetEnabled(false) / 3×Esc / 超时 / 非 resume 的意外 0x30 CrossEnter
+        ReverseSourceDragDecision OnSafetyTimeoutOrDisconnect()
+        {
+            ReverseSourceDragDecision d{};
+            if (!m_state.active) return d;
+            d.kind = ReverseSourceDragActionKind::SafetyTimeoutOrDisconnect;
+            d.revokeDragToken = !m_state.awaitingResumeCrossEnter;
+            d.unparkCursor = true;
+            d.runSafeSourceCancel = true;
+            d.resetRemoteDragTracking = true;
+            PopulateCommonFields(d);
+            m_state = {};
+            return d;
+        }
+
+        void Reset() noexcept { m_state = {}; }
+
+    private:
+        bool MatchesActiveDrag(std::string_view dragId) const noexcept
+        {
+            return m_state.active && (dragId.empty() || dragId == m_state.dragId);
+        }
+
+        void PopulateCommonFields(ReverseSourceDragDecision& d) const
+        {
+            d.dragId = m_state.dragId;
+            d.kvmSessionId = m_state.kvmSessionId;
+            d.gestureId = m_state.gestureId;
+            d.captureHwndValue = m_state.captureHwndValue;
+            d.parkedX = m_state.parkedX;
+            d.parkedY = m_state.parkedY;
+        }
+
+        SuspendedReverseSourceDragState m_state{};
+    };
+
+    // 便携校验：主控端接收 0x2B(action="enter") 反向入站拖拽载荷合法性
+    inline bool IsValidReverseInboundDragEnterPayload(
+        ClipboardSync::DragSessionSyncPayload const& pkt,
+        uint32_t activeKvmSessionId) noexcept
+    {
+        if (pkt.action != "enter" || pkt.dragId.empty())
+        {
+            return false;
+        }
+        if (pkt.token.empty() || pkt.items.empty())
+        {
+            return false;
+        }
+        if (pkt.kvmSessionId != 0 && pkt.kvmSessionId != activeKvmSessionId)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // 对称主控端反向入站拖拽协调器（CrossedToPeer -> ArmedLocal 作为接收端）
+    // 纯 C++20 零 Win32 依赖，供 SoftKvmEngine 与便携单测共用
+    // =========================================================================
+    enum class ReverseInboundDragPhase : int
+    {
+        Idle = 0,
+        PendingCrossLeave = 1,
+        ActiveInArmedLocal = 2,
+    };
+
+    enum class ReverseInboundDragActionKind : int
+    {
+        None = 0,
+        Activated = 1,          // 0x31 到达且快捷键+物理左键均按住 -> 激活徽标跟随
+        AbortInFlight = 2,      // 0x31 到达时已松快捷键或左键 -> 立即回复 0x2B(cancel) + 武装吞左键抬起
+        PathAResumeSource = 3,  // 重新跨回 CrossedToPeer -> 先发 0x2B(resume_source) 再发 0x30
+        PathBTriggerCancel = 4, // 提前松开快捷键 -> 隐藏徽标 + 吞左键抬起 + 发 0x2B(cancel)
+        PathCCommitDrop = 5,    // 保持快捷键松开物理左键 -> 吞 WM_LBUTTONUP + 发 0x2B(commit_source_cancel) + 拉流
+        RemoteCanceled = 6,     // 收到对端 0x2B(cancel)
+        SafetyAbort = 7,        // 断连 / 3×Esc / 锁屏 / 禁用 / 挂起超时
+    };
+
+    struct ReverseInboundDragDecision
+    {
+        ReverseInboundDragActionKind kind{ ReverseInboundDragActionKind::None };
+        bool showDragBadge{ false };
+        bool hideDragBadge{ false };
+        bool sendDragCancel{ false };
+        bool sendResumeSource{ false };
+        bool sendCommitSourceCancel{ false };
+        bool triggerDropReceive{ false };
+        bool swallowPhysicalLeftUpNow{ false };
+        bool armConsumeSubsequentPhysicalLeftUp{ false };
+        std::optional<ClipboardSync::DragSessionSyncPayload> payload;
+        std::string dragId;
+        uint32_t kvmSessionId{ 0 };
+    };
+
+    class ReverseInboundDragCoordinator
+    {
+    public:
+        ReverseInboundDragPhase Phase() const noexcept { return m_phase; }
+        bool IsPending() const noexcept { return m_phase == ReverseInboundDragPhase::PendingCrossLeave; }
+        bool IsActive() const noexcept { return m_phase == ReverseInboundDragPhase::ActiveInArmedLocal; }
+        bool HasPendingOrActive() const noexcept { return m_phase != ReverseInboundDragPhase::Idle; }
+        bool ShouldConsumePhysicalLeftUp() const noexcept { return m_consumePhysicalLeftUp; }
+        std::optional<ClipboardSync::DragSessionSyncPayload> const& Payload() const noexcept { return m_payload; }
+
+        // 主控端在 CrossedToPeer 期间收到对端 0x2B(action="enter")
+        void OnRemoteEnterWhileCrossed(ClipboardSync::DragSessionSyncPayload payload, uint64_t nowMs)
+        {
+            m_phase = ReverseInboundDragPhase::PendingCrossLeave;
+            m_payload = std::move(payload);
+            m_pendingDeadlineMs = nowMs + kReverseInboundPendingTimeoutMs;
+            m_consumePhysicalLeftUp = false;
+        }
+
+        // 紧随其后的 0x31 KvmCrossLeave 到达
+        ReverseInboundDragDecision OnRemoteCrossLeave(bool triggerHeld, bool physicalLeftDown)
+        {
+            ReverseInboundDragDecision d{};
+            if (m_phase != ReverseInboundDragPhase::PendingCrossLeave || !m_payload.has_value())
+            {
+                return d;
+            }
+            d.dragId = m_payload->dragId;
+            d.kvmSessionId = m_payload->kvmSessionId;
+            if (triggerHeld && physicalLeftDown)
+            {
+                m_phase = ReverseInboundDragPhase::ActiveInArmedLocal;
+                m_pendingDeadlineMs = 0;
+                d.kind = ReverseInboundDragActionKind::Activated;
+                d.showDragBadge = true;
+                d.payload = m_payload;
+                return d;
+            }
+
+            d.kind = ReverseInboundDragActionKind::AbortInFlight;
+            d.hideDragBadge = true;
+            d.sendDragCancel = true;
+            d.armConsumeSubsequentPhysicalLeftUp = physicalLeftDown;
+            m_consumePhysicalLeftUp = physicalLeftDown;
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            return d;
+        }
+
+        // Path A：激活期间重新跨回 CrossedToPeer（发 resume_source 严格先于 0x30 CrossEnter）
+        ReverseInboundDragDecision OnRecrossToPeer(uint32_t newSessionId)
+        {
+            ReverseInboundDragDecision d{};
+            if (m_phase != ReverseInboundDragPhase::ActiveInArmedLocal || !m_payload.has_value())
+            {
+                return d;
+            }
+            d.kind = ReverseInboundDragActionKind::PathAResumeSource;
+            d.hideDragBadge = true;
+            d.sendResumeSource = true;
+            d.dragId = m_payload->dragId;
+            d.kvmSessionId = (newSessionId != 0) ? newSessionId : m_payload->kvmSessionId;
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            return d;
+        }
+
+        // Path B：激活期间提前松开跨屏触发键
+        ReverseInboundDragDecision OnTriggerReleased()
+        {
+            ReverseInboundDragDecision d{};
+            if (m_phase != ReverseInboundDragPhase::ActiveInArmedLocal || !m_payload.has_value())
+            {
+                return d;
+            }
+            d.kind = ReverseInboundDragActionKind::PathBTriggerCancel;
+            d.hideDragBadge = true;
+            d.sendDragCancel = true;
+            d.armConsumeSubsequentPhysicalLeftUp = true;
+            d.dragId = m_payload->dragId;
+            d.kvmSessionId = m_payload->kvmSessionId;
+            m_consumePhysicalLeftUp = true;
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            return d;
+        }
+
+        // Path C：激活期间保持触发键并松开物理左键
+        ReverseInboundDragDecision OnPhysicalLeftUp()
+        {
+            ReverseInboundDragDecision d{};
+            if (m_phase != ReverseInboundDragPhase::ActiveInArmedLocal || !m_payload.has_value())
+            {
+                return d;
+            }
+            d.kind = ReverseInboundDragActionKind::PathCCommitDrop;
+            d.hideDragBadge = true;
+            d.sendCommitSourceCancel = true;
+            d.triggerDropReceive = true;
+            d.swallowPhysicalLeftUpNow = true;
+            d.payload = *m_payload;
+            d.dragId = m_payload->dragId;
+            d.kvmSessionId = m_payload->kvmSessionId;
+            m_consumePhysicalLeftUp = false;
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            return d;
+        }
+
+        // 对端发来 0x2B(action="cancel")
+        ReverseInboundDragDecision OnRemoteCancel(std::string_view dragId)
+        {
+            ReverseInboundDragDecision d{};
+            if (m_phase == ReverseInboundDragPhase::Idle || !m_payload.has_value())
+            {
+                return d;
+            }
+            if (!dragId.empty() && dragId != m_payload->dragId)
+            {
+                return d;
+            }
+            d.kind = ReverseInboundDragActionKind::RemoteCanceled;
+            d.hideDragBadge = true;
+            d.dragId = m_payload->dragId;
+            d.kvmSessionId = m_payload->kvmSessionId;
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            return d;
+        }
+
+        // 断连 / 3×Esc / 锁屏 / 禁用 / 角色切换兜底
+        ReverseInboundDragDecision OnSafetyAbort(bool physicalLeftStillHeld)
+        {
+            ReverseInboundDragDecision d{};
+            if (m_phase == ReverseInboundDragPhase::Idle || !m_payload.has_value())
+            {
+                return d;
+            }
+            d.kind = ReverseInboundDragActionKind::SafetyAbort;
+            d.hideDragBadge = true;
+            d.sendDragCancel = true;
+            d.armConsumeSubsequentPhysicalLeftUp = physicalLeftStillHeld;
+            d.dragId = m_payload->dragId;
+            d.kvmSessionId = m_payload->kvmSessionId;
+            if (physicalLeftStillHeld)
+            {
+                m_consumePhysicalLeftUp = true;
+            }
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            return d;
+        }
+
+        // PendingCrossLeave 超时巡检（收到 0x2B(enter) 后 2s 内未收到 0x31）
+        ReverseInboundDragDecision TickPendingTimeout(uint64_t nowMs)
+        {
+            if (m_phase == ReverseInboundDragPhase::PendingCrossLeave
+                && m_pendingDeadlineMs > 0
+                && nowMs >= m_pendingDeadlineMs)
+            {
+                return OnSafetyAbort(/*physicalLeftStillHeld=*/false);
+            }
+            return {};
+        }
+
+        bool ConsumePendingPhysicalLeftUp() noexcept
+        {
+            if (!m_consumePhysicalLeftUp) return false;
+            m_consumePhysicalLeftUp = false;
+            return true;
+        }
+
+        void ClearPendingLeftUpOnNewLeftDown() noexcept
+        {
+            m_consumePhysicalLeftUp = false;
+        }
+
+        void ResetAll() noexcept
+        {
+            m_phase = ReverseInboundDragPhase::Idle;
+            m_payload.reset();
+            m_pendingDeadlineMs = 0;
+            m_consumePhysicalLeftUp = false;
+        }
+
+    private:
+        ReverseInboundDragPhase m_phase{ ReverseInboundDragPhase::Idle };
+        std::optional<ClipboardSync::DragSessionSyncPayload> m_payload;
+        uint64_t m_pendingDeadlineMs{ 0 };
+        bool m_consumePhysicalLeftUp{ false };
+    };
+
     // 常驻 STA 线程零注入拖拽探测器 + 安全源端取消辅助执行器
     class WinDragSessionMonitor
     {
@@ -395,8 +926,15 @@ namespace SoftKvm
             InjectSyntheticLeftUpCallback onInjectSyntheticLeftUp);
         void Stop();
 
-        // <5µs 零锁/免 COM 边沿提交：由 WH_MOUSE_LL 或触发态更新路径调用；同 gestureId 自动幂等去重
-        void RequestProbeAsync(uint64_t gestureId, int startX, int startY, int curX, int curY) noexcept;
+        // <5µs 零锁/免 COM 边沿提交：由 WH_MOUSE_LL 或受控态注入路径调用；按 (gestureId, probeAttempt) 幂等去重
+        void RequestProbeAsync(
+            uint64_t gestureId,
+            int startX,
+            int startY,
+            int curX,
+            int curY,
+            bool isRemote = false,
+            uint32_t probeAttempt = 1) noexcept;
 
         // 取消当前进行中探测并清空 gestureId 缓存（未跨屏 WM_LBUTTONUP 时调用）
         void CancelAndInvalidateGesture() noexcept;
@@ -406,7 +944,11 @@ namespace SoftKvm
         // 2) 向 CLIPBRDWNDCLASS 捕获窗直投 WM_KEYDOWN(VK_ESCAPE, 0x00010001) + WM_CANCELMODE
         // 3) 经 injectThread 注入带 kSelfInjectedExtraInfo 的 MOUSEEVENTF_LEFTUP
         // 4) 保持护栏窗 20ms 后销毁
-        void ExecuteSafeSourceCancelAsync(uintptr_t captureHwndValue, int parkedX, int parkedY) noexcept;
+        void ExecuteSafeSourceCancelAsync(
+            uintptr_t captureHwndValue,
+            int parkedX,
+            int parkedY,
+            bool injectSyntheticLeftUp = true) noexcept;
 
     private:
         struct Impl;

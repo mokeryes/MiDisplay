@@ -2389,6 +2389,11 @@ namespace SoftKvm
             {
                 ObserveBounceGuard(prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs);
 
+                if (!isLocalDragging)
+                {
+                    ResetLocalDragSeamHysteresis();
+                }
+
                 if (m_crossingArmedOnRemote && !m_geometries.empty())
                 {
                     if (auto const* activeSeam = FindGeometryForCursorScreen(cursorX, cursorY))
@@ -2396,13 +2401,15 @@ namespace SoftKvm
                         SetVisual(fx, MakeArmedSeamVisual(*activeSeam));
                     }
                     bool returned = false;
+                    bool keepDragHysteresis = false;
                     for (auto const& geom : m_geometries)
                     {
                         if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs))
                         {
                             continue;
                         }
-                        auto hit = CheckSeamCrossing(geom, prevPt, cursorX, cursorY, pushDx, pushDy, false);
+                        auto hit = EvaluateCrossingWithDragHysteresis(
+                            geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
                         if (!hit.has_value())
                         {
                             continue;
@@ -2433,6 +2440,10 @@ namespace SoftKvm
                     }
                     if (!returned)
                     {
+                        if (isLocalDragging && !keepDragHysteresis)
+                        {
+                            ResetLocalDragSeamHysteresis();
+                        }
                         m_hasLastCursor = true;
                         m_lastCursorX = cursorX;
                         m_lastCursorY = cursorY;
@@ -2440,6 +2451,7 @@ namespace SoftKvm
                 }
                 else
                 {
+                    ResetLocalDragSeamHysteresis();
                     m_hasLastCursor = true;
                     m_lastCursorX = cursorX;
                     m_lastCursorY = cursorY;
