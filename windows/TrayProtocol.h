@@ -29,8 +29,8 @@ namespace TrayProtocol
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
-    constexpr int MaxPeerRemoteDisplays = 4;
-    constexpr int MaxUnifiedDisplays = 8;
+    constexpr int MaxPeerRemoteDisplays = 8;
+    constexpr int MaxUnifiedDisplays = 16;
     constexpr int MaxTransferSlots = 8;
 
     enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };

@@ -377,10 +377,27 @@ namespace PeerLayout
         bool insideOverlapSeam{ false };
     };
 
-    inline double SafeMmExtent(double mm, double boundsPx) noexcept
+    inline double SafeMmExtent(double mm, double boundsPx, double dpiScale = 1.0) noexcept
     {
         if (mm > 0.0 && std::isfinite(mm)) return mm;
-        return (boundsPx > 0.0 ? boundsPx : 1080.0) / 96.0 * 25.4;
+        double const safeScale = (std::isfinite(dpiScale) && dpiScale > 1.0) ? dpiScale : 1.0;
+        return (boundsPx > 0.0 ? boundsPx : 1080.0) / (96.0 * safeScale) * 25.4;
+    }
+
+    // 根据 PeerDisplayDescriptor 的 boundsW/pixelWidth/scaleFactor 判断 bounds 是否为物理像素，
+    // 避免 Windows Per-Monitor DPI 下无 EDID 4K 150%/200% 屏回退为 40 寸巨屏，同时不对 macOS Retina 点坐标重复除。
+    inline double EffectiveBoundsDpiScale(PeerProtocol::PeerDisplayDescriptor const& d) noexcept
+    {
+        if (!std::isfinite(d.scaleFactor) || d.scaleFactor <= 1.0) return 1.0;
+        if (d.boundsW > 0.0 && d.pixelWidth > 0)
+        {
+            double const ratio = static_cast<double>(d.pixelWidth) / d.boundsW;
+            if (ratio > 1.1)
+            {
+                return std::max(1.0, d.scaleFactor / ratio);
+            }
+        }
+        return d.scaleFactor;
     }
 
     inline double ClampLogicalCoord(double value, double origin, double span) noexcept
@@ -405,8 +422,8 @@ namespace PeerLayout
         {
             double anchorSpan = std::max(1.0, anchor.boundsH);
             double peerSpan = std::max(1.0, peer.boundsH);
-            double anchorMm = SafeMmExtent(anchor.orientedHeightMm, anchorSpan);
-            double peerMm = SafeMmExtent(peer.orientedHeightMm, peerSpan);
+            double anchorMm = SafeMmExtent(anchor.orientedHeightMm, anchorSpan, EffectiveBoundsDpiScale(anchor));
+            double peerMm = SafeMmExtent(peer.orientedHeightMm, peerSpan, EffectiveBoundsDpiScale(peer));
 
             double t = std::clamp((anchorY - anchor.boundsY) / anchorSpan, 0.0, 1.0);
             double pMm = t * anchorMm;
@@ -429,8 +446,8 @@ namespace PeerLayout
         {
             double anchorSpan = std::max(1.0, anchor.boundsW);
             double peerSpan = std::max(1.0, peer.boundsW);
-            double anchorMm = SafeMmExtent(anchor.orientedWidthMm, anchorSpan);
-            double peerMm = SafeMmExtent(peer.orientedWidthMm, peerSpan);
+            double anchorMm = SafeMmExtent(anchor.orientedWidthMm, anchorSpan, EffectiveBoundsDpiScale(anchor));
+            double peerMm = SafeMmExtent(peer.orientedWidthMm, peerSpan, EffectiveBoundsDpiScale(peer));
 
             double t = std::clamp((anchorX - anchor.boundsX) / anchorSpan, 0.0, 1.0);
             double pMm = t * anchorMm;
@@ -468,8 +485,8 @@ namespace PeerLayout
         {
             double anchorSpan = std::max(1.0, anchor.boundsH);
             double peerSpan = std::max(1.0, peer.boundsH);
-            double anchorMm = SafeMmExtent(anchor.orientedHeightMm, anchorSpan);
-            double peerMm = SafeMmExtent(peer.orientedHeightMm, peerSpan);
+            double anchorMm = SafeMmExtent(anchor.orientedHeightMm, anchorSpan, EffectiveBoundsDpiScale(anchor));
+            double peerMm = SafeMmExtent(peer.orientedHeightMm, peerSpan, EffectiveBoundsDpiScale(peer));
 
             double u = std::clamp((peerY - peer.boundsY) / peerSpan, 0.0, 1.0);
             double qMm = u * peerMm;
@@ -492,8 +509,8 @@ namespace PeerLayout
         {
             double anchorSpan = std::max(1.0, anchor.boundsW);
             double peerSpan = std::max(1.0, peer.boundsW);
-            double anchorMm = SafeMmExtent(anchor.orientedWidthMm, anchorSpan);
-            double peerMm = SafeMmExtent(peer.orientedWidthMm, peerSpan);
+            double anchorMm = SafeMmExtent(anchor.orientedWidthMm, anchorSpan, EffectiveBoundsDpiScale(anchor));
+            double peerMm = SafeMmExtent(peer.orientedWidthMm, peerSpan, EffectiveBoundsDpiScale(peer));
 
             double u = std::clamp((peerX - peer.boundsX) / peerSpan, 0.0, 1.0);
             double qMm = u * peerMm;
@@ -542,8 +559,14 @@ namespace PeerLayout
         double anchorSpan = std::max(1.0, verticalSeam ? anchor.boundsH : anchor.boundsW);
         double peerOrigin = verticalSeam ? peer.boundsY : peer.boundsX;
         double peerSpan = std::max(1.0, verticalSeam ? peer.boundsH : peer.boundsW);
-        double anchorMm = SafeMmExtent(verticalSeam ? anchor.orientedHeightMm : anchor.orientedWidthMm, anchorSpan);
-        double peerMm = SafeMmExtent(verticalSeam ? peer.orientedHeightMm : peer.orientedWidthMm, peerSpan);
+        double anchorMm = SafeMmExtent(
+            verticalSeam ? anchor.orientedHeightMm : anchor.orientedWidthMm,
+            anchorSpan,
+            EffectiveBoundsDpiScale(anchor));
+        double peerMm = SafeMmExtent(
+            verticalSeam ? peer.orientedHeightMm : peer.orientedWidthMm,
+            peerSpan,
+            EffectiveBoundsDpiScale(peer));
 
         double startMm = std::max(0.0, offsetMm);
         double endMm = std::min(anchorMm, offsetMm + peerMm);
@@ -882,10 +905,11 @@ namespace PeerLayout
             p.rotationDegrees = d.rotationDegrees;
             double logicalW = d.boundsW > 0.0 ? d.boundsW : static_cast<double>(std::max(1, d.pixelWidth));
             double logicalH = d.boundsH > 0.0 ? d.boundsH : static_cast<double>(std::max(1, d.pixelHeight));
+            double dpiScale = EffectiveBoundsDpiScale(d);
             p.logicalW = logicalW;
             p.logicalH = logicalH;
-            p.widthMm = SafeMmExtent(d.orientedWidthMm, logicalW);
-            p.heightMm = SafeMmExtent(d.orientedHeightMm, logicalH);
+            p.widthMm = SafeMmExtent(d.orientedWidthMm, logicalW, dpiScale);
+            p.heightMm = SafeMmExtent(d.orientedHeightMm, logicalH, dpiScale);
             p.xMm = xMm;
             p.yMm = yMm;
             return p;
@@ -1050,8 +1074,9 @@ namespace PeerLayout
                 auto const& D = *active[i];
                 double dW = D.boundsW > 0.0 ? D.boundsW : static_cast<double>(std::max(1, D.pixelWidth));
                 double dH = D.boundsH > 0.0 ? D.boundsH : static_cast<double>(std::max(1, D.pixelHeight));
-                double dWidthMm = SafeMmExtent(D.orientedWidthMm, dW);
-                double dHeightMm = SafeMmExtent(D.orientedHeightMm, dH);
+                double dDpiScale = EffectiveBoundsDpiScale(D);
+                double dWidthMm = SafeMmExtent(D.orientedWidthMm, dW, dDpiScale);
+                double dHeightMm = SafeMmExtent(D.orientedHeightMm, dH, dDpiScale);
 
                 for (size_t pi = 0; pi < placed.size(); ++pi)
                 {
@@ -2464,8 +2489,9 @@ namespace PeerLayout
     {
         double boundsW = std::max(display.boundsW, 1.0);
         double boundsH = std::max(display.boundsH, 1.0);
-        double widthMm = placement.widthMm > 0.0 ? placement.widthMm : SafeMmExtent(display.orientedWidthMm, boundsW);
-        double heightMm = placement.heightMm > 0.0 ? placement.heightMm : SafeMmExtent(display.orientedHeightMm, boundsH);
+        double dpiScale = EffectiveBoundsDpiScale(display);
+        double widthMm = placement.widthMm > 0.0 ? placement.widthMm : SafeMmExtent(display.orientedWidthMm, boundsW, dpiScale);
+        double heightMm = placement.heightMm > 0.0 ? placement.heightMm : SafeMmExtent(display.orientedHeightMm, boundsH, dpiScale);
 
         double tx = std::clamp((point.x - display.boundsX) / boundsW, 0.0, 1.0);
         double ty = std::clamp((point.y - display.boundsY) / boundsH, 0.0, 1.0);
@@ -2483,8 +2509,9 @@ namespace PeerLayout
     {
         double boundsW = std::max(display.boundsW, 1.0);
         double boundsH = std::max(display.boundsH, 1.0);
-        double widthMm = placement.widthMm > 0.0 ? placement.widthMm : SafeMmExtent(display.orientedWidthMm, boundsW);
-        double heightMm = placement.heightMm > 0.0 ? placement.heightMm : SafeMmExtent(display.orientedHeightMm, boundsH);
+        double dpiScale = EffectiveBoundsDpiScale(display);
+        double widthMm = placement.widthMm > 0.0 ? placement.widthMm : SafeMmExtent(display.orientedWidthMm, boundsW, dpiScale);
+        double heightMm = placement.heightMm > 0.0 ? placement.heightMm : SafeMmExtent(display.orientedHeightMm, boundsH, dpiScale);
 
         double ux = std::clamp((pointMm.x - placement.xMm) / widthMm, 0.0, 1.0);
         double uy = std::clamp((pointMm.y - placement.yMm) / heightMm, 0.0, 1.0);
@@ -2492,5 +2519,117 @@ namespace PeerLayout
             ClampLogicalCoord(display.boundsX + ux * boundsW, display.boundsX, boundsW),
             ClampLogicalCoord(display.boundsY + uy * boundsH, display.boundsY, boundsH),
         };
+    }
+
+    // =========================================================================
+    // 6. 解绑保留本机校准、画布元数据回填与同构画布光缝分类（P0 v2.8.0）
+    // =========================================================================
+
+    // 本地/远端解除配对时：仅剥离对端主机屏幕与 rememberedOrigins 残留键，
+    // 100% 保留本机多屏已校准的物理毫米 (xMm, yMm, widthMm, heightMm) 坐标与本机记忆原点。
+    inline std::optional<PeerProtocol::UnifiedWorkspaceLayout> StripRemotePeerDisplaysOnUnpair(
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& existing,
+        std::string_view localHostId,
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm>& rememberedOrigins,
+        int64_t nowMs)
+    {
+        std::string const localPrefix = localHostId.empty()
+            ? std::string{}
+            : (std::string(localHostId) + "#");
+        for (auto it = rememberedOrigins.begin(); it != rememberedOrigins.end();)
+        {
+            if (localPrefix.empty() || it->first.rfind(localPrefix, 0) != 0)
+            {
+                it = rememberedOrigins.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        if (!existing.has_value() || localHostId.empty())
+        {
+            return std::nullopt;
+        }
+
+        PeerProtocol::UnifiedWorkspaceLayout out{};
+        out.v = PeerProtocol::kProtocolVersion;
+        out.updatedAtMs = nowMs;
+        out.updatedByHostId = std::string(localHostId);
+        out.applyToSystem = false;
+        out.displays.reserve(existing->displays.size());
+        for (auto const& d : existing->displays)
+        {
+            if (d.hostId == localHostId)
+            {
+                out.displays.push_back(d);
+            }
+        }
+        if (out.displays.empty())
+        {
+            return std::nullopt;
+        }
+        PeerProtocol::RecordRememberedDisplayOrigins(rememberedOrigins, out);
+        return out;
+    }
+
+    // 画布拖拽提交经由 TrayProtocol::UnifiedDisplayItem（不含 smartMonitorId 等扩展字段），
+    // 在覆盖 unifiedLayout 前按 (hostId, displayKey) 从既有布局回填保留元数据。
+    inline void BackfillDisplayMetadataFromExisting(
+        std::vector<PeerProtocol::UnifiedDisplayPlacement>& editedDisplays,
+        PeerProtocol::UnifiedWorkspaceLayout const& existing)
+    {
+        for (auto& dst : editedDisplays)
+        {
+            for (auto const& src : existing.displays)
+            {
+                if (src.hostId == dst.hostId && src.displayKey == dst.displayKey)
+                {
+                    if (dst.smartMonitorId.empty() && !src.smartMonitorId.empty())
+                    {
+                        dst.smartMonitorId = src.smartMonitorId;
+                    }
+                    if (dst.pnpId.empty() && !src.pnpId.empty())
+                    {
+                        dst.pnpId = src.pnpId;
+                    }
+                    if (dst.serialNumber == 0 && src.serialNumber != 0)
+                    {
+                        dst.serialNumber = src.serialNumber;
+                    }
+                    if (dst.hostName.empty() && !src.hostName.empty())
+                    {
+                        dst.hostName = src.hostName;
+                    }
+                    if (dst.name.empty() && !src.name.empty())
+                    {
+                        dst.name = src.name;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 画布光缝归类（严禁比较 hostOs，确保 Win↔Win / Mac↔Mac 同构双机仍正确识别跨机光缝）
+    enum class CanvasSeamKind
+    {
+        None = 0,
+        IntraHost = 1,
+        CrossHost = 2,
+    };
+
+    inline CanvasSeamKind ClassifyCanvasSeamKind(
+        std::string_view hostIdA,
+        bool isLocalA,
+        std::string_view hostIdB,
+        bool isLocalB) noexcept
+    {
+        if (!hostIdA.empty() && !hostIdB.empty())
+        {
+            return (hostIdA != hostIdB) ? CanvasSeamKind::CrossHost : CanvasSeamKind::IntraHost;
+        }
+        return (isLocalA != isLocalB) ? CanvasSeamKind::CrossHost : CanvasSeamKind::IntraHost;
     }
 } // namespace PeerLayout
