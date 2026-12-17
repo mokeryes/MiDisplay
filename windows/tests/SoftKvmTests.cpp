@@ -2393,6 +2393,378 @@ namespace
         EXPECT_EQ(sm.LastVisual().seams.size(), 2u);
         EXPECT_EQ(sm.LastVisual().seamEdge, PeerLayout::AdjacencyEdge::Right);
     }
+
+    // 32. 受控端 ControlledByPeer 开启 isLocalDragging=true 时返回接缝执行拖拽滞回（1px 墙 + 14px/150ms）
+    void TestControlledByPeerDragReturnSeamHysteresis()
+    {
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-disp";
+        winDisp.isActive = true;
+        winDisp.isPrimary = true;
+        winDisp.boundsX = 0.0; winDisp.boundsY = 0.0; winDisp.boundsW = 1920.0; winDisp.boundsH = 1080.0;
+        winDisp.orientedWidthMm = 531.0; winDisp.orientedHeightMm = 299.0;
+
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-disp";
+        macDisp.isActive = true;
+        macDisp.isPrimary = true;
+        macDisp.boundsX = 0.0; macDisp.boundsY = 0.0; macDisp.boundsW = 1920.0; macDisp.boundsH = 1080.0;
+        macDisp.orientedWidthMm = 531.0; macDisp.orientedHeightMm = 299.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.os = "windows"; winTopo.activeDisplayCount = 1; winTopo.displays = { winDisp };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1; macTopo.displays = { macDisp };
+
+        // Mac 在 Win 左侧，Win 的 Left 边 (x=0) 为返回接缝
+        PeerProtocol::SharedPeerLayout layout = PeerLayout::MakeDefaultLayout("mac-host", macDisp, "win-host", winDisp, 1000);
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateContext(true, winTopo, macTopo, layout);
+
+        sm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 55, "mac-host", "win-disp", 500.0, 540.0, true, 1000 }, 1000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        sm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 55, SoftKvm::kBatchFlagCrossingArmedOnRemote, {} }, 1010);
+        EXPECT_TRUE(sm.CrossingArmedOnRemote());
+
+        // 距离左边缘 2.5px (> 1px 墙容差) 时即便外推 20px，拖拽态绝不误触返回
+        sm.OnLocalCursorAt(30.0, 540.0, -5, 0, 1020, 1020, /*isLocalDragging=*/true);
+        auto farWall = sm.OnLocalCursorAt(2.5, 540.0, -20, 0, 1030, 1030, /*isLocalDragging=*/true);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!farWall.sendCrossLeave.has_value());
+
+        // 紧贴左边缘 (x=0.0) 外推仅 8px (< 14px 阈值) -> 阻尼拦截
+        auto push1 = sm.OnLocalCursorAt(0.0, 540.0, -8, 0, 1050, 1050, /*isLocalDragging=*/true);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!push1.sendCrossLeave.has_value());
+
+        // 超过 150ms 窗口重置后再次小推 6px -> 仍不触发
+        auto pushExpired = sm.OnLocalCursorAt(0.0, 540.0, -6, 0, 1250, 1250, /*isLocalDragging=*/true);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!pushExpired.sendCrossLeave.has_value());
+
+        // 150ms 内再推 9px（累计 6+9=15 >= 14px）-> 精准触发 edge_return
+        auto push2 = sm.OnLocalCursorAt(0.0, 540.0, -9, 0, 1300, 1300, /*isLocalDragging=*/true);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(push2.sendCrossLeave.has_value());
+        EXPECT_EQ(push2.sendCrossLeave->sessionId, 55u);
+        EXPECT_EQ(push2.sendCrossLeave->reason, std::string("edge_return"));
+    }
+
+    // 33. 反向拖拽受控源端挂起状态机：Path A / Path B / Path C / 30s 超时 / resume 1.5s 保护回退
+    void TestSuspendedReverseSourceDragCoordinator()
+    {
+        auto makeState = [](std::string id, uint32_t sid) {
+            SoftKvm::SuspendedReverseSourceDragState s{};
+            s.dragId = std::move(id);
+            s.kvmSessionId = sid;
+            s.token = "tok-" + s.dragId;
+            s.gestureId = 42;
+            s.captureHwndValue = 0xCAFEu;
+            s.parkedX = 1918;
+            s.parkedY = 1;
+            return s;
+        };
+
+        // Path A: resume_source -> 0x30 CrossEnter 无损恢复不取消
+        {
+            SoftKvm::SuspendedReverseSourceDragCoordinator coord;
+            coord.BeginSuspended(makeState("rev-a", 10), 1000);
+            EXPECT_TRUE(coord.IsActive());
+            EXPECT_TRUE(!coord.IsAwaitingResumeCrossEnter());
+
+            // 不匹配的 dragId 忽略
+            auto wrong = coord.OnResumeSource("other-id", 1100);
+            EXPECT_EQ(wrong.kind, SoftKvm::ReverseSourceDragActionKind::None);
+
+            auto d1 = coord.OnResumeSource("rev-a", 1100);
+            EXPECT_EQ(d1.kind, SoftKvm::ReverseSourceDragActionKind::AwaitResumeCrossEnter);
+            EXPECT_TRUE(d1.revokeDragToken);
+            EXPECT_TRUE(!d1.runSafeSourceCancel);
+            EXPECT_TRUE(!d1.unparkCursor);
+            EXPECT_TRUE(coord.IsActive());
+            EXPECT_TRUE(coord.IsAwaitingResumeCrossEnter());
+
+            // 1500ms 之内不超时
+            auto noTimeout = coord.TickTimeout(2599);
+            EXPECT_EQ(noTimeout.kind, SoftKvm::ReverseSourceDragActionKind::None);
+
+            auto d2 = coord.OnCrossEnterAfterResume(11);
+            EXPECT_EQ(d2.kind, SoftKvm::ReverseSourceDragActionKind::ResumeOnCrossEnter);
+            EXPECT_TRUE(!d2.revokeDragToken);
+            EXPECT_TRUE(d2.unparkCursor);
+            EXPECT_TRUE(!d2.runSafeSourceCancel);
+            EXPECT_TRUE(d2.restoreRemoteLeftDrag);
+            EXPECT_TRUE(!d2.resetRemoteDragTracking);
+            EXPECT_EQ(d2.kvmSessionId, 11u);
+            EXPECT_EQ(d2.gestureId, static_cast<uint64_t>(42));
+            EXPECT_TRUE(!coord.IsActive());
+        }
+
+        // Path A 保护回退：收到 resume_source 后 1500ms 未收到 0x30 -> 自动安全取消（不重复吊销已吊销的 token）
+        {
+            SoftKvm::SuspendedReverseSourceDragCoordinator coord;
+            coord.BeginSuspended(makeState("rev-a-timeout", 12), 2000);
+            auto d1 = coord.OnResumeSource("rev-a-timeout", 2100);
+            EXPECT_EQ(d1.kind, SoftKvm::ReverseSourceDragActionKind::AwaitResumeCrossEnter);
+            auto dTimeout = coord.TickTimeout(2100 + SoftKvm::kReverseSourceResumeGraceMs);
+            EXPECT_EQ(dTimeout.kind, SoftKvm::ReverseSourceDragActionKind::SafetyTimeoutOrDisconnect);
+            EXPECT_TRUE(!dTimeout.revokeDragToken);
+            EXPECT_TRUE(dTimeout.unparkCursor);
+            EXPECT_TRUE(dTimeout.runSafeSourceCancel);
+            EXPECT_TRUE(dTimeout.resetRemoteDragTracking);
+            EXPECT_TRUE(!coord.IsActive());
+        }
+
+        // Path B: cancel -> 吊销 token + 解除停泊 + 安全取消
+        {
+            SoftKvm::SuspendedReverseSourceDragCoordinator coord;
+            coord.BeginSuspended(makeState("rev-b", 13), 3000);
+            auto d = coord.OnCancel("rev-b");
+            EXPECT_EQ(d.kind, SoftKvm::ReverseSourceDragActionKind::Cancel);
+            EXPECT_TRUE(d.revokeDragToken);
+            EXPECT_TRUE(d.unparkCursor);
+            EXPECT_TRUE(d.runSafeSourceCancel);
+            EXPECT_TRUE(d.resetRemoteDragTracking);
+            EXPECT_EQ(d.captureHwndValue, static_cast<uintptr_t>(0xCAFEu));
+            EXPECT_TRUE(!coord.IsActive());
+        }
+
+        // Path C: commit_source_cancel -> 严禁吊销 token + 解除停泊 + 安全取消
+        {
+            SoftKvm::SuspendedReverseSourceDragCoordinator coord;
+            coord.BeginSuspended(makeState("rev-c", 14), 4000);
+            auto d = coord.OnCommitSourceCancel("rev-c");
+            EXPECT_EQ(d.kind, SoftKvm::ReverseSourceDragActionKind::CommitSourceCancel);
+            EXPECT_TRUE(!d.revokeDragToken);
+            EXPECT_TRUE(d.unparkCursor);
+            EXPECT_TRUE(d.runSafeSourceCancel);
+            EXPECT_TRUE(d.resetRemoteDragTracking);
+            EXPECT_TRUE(!coord.IsActive());
+        }
+
+        // 30s 安全超时 & 断连兜底
+        {
+            SoftKvm::SuspendedReverseSourceDragCoordinator coord;
+            coord.BeginSuspended(makeState("rev-ttl", 15), 5000);
+            EXPECT_EQ(coord.TickTimeout(5000 + SoftKvm::kReverseSourceSafetyTimeoutMs - 1).kind,
+                SoftKvm::ReverseSourceDragActionKind::None);
+            auto dExp = coord.TickTimeout(5000 + SoftKvm::kReverseSourceSafetyTimeoutMs);
+            EXPECT_EQ(dExp.kind, SoftKvm::ReverseSourceDragActionKind::SafetyTimeoutOrDisconnect);
+            EXPECT_TRUE(dExp.revokeDragToken);
+            EXPECT_TRUE(dExp.unparkCursor);
+            EXPECT_TRUE(dExp.runSafeSourceCancel);
+            EXPECT_TRUE(!coord.IsActive());
+
+            coord.BeginSuspended(makeState("rev-disc", 16), 6000);
+            auto dDisc = coord.OnSafetyTimeoutOrDisconnect();
+            EXPECT_EQ(dDisc.kind, SoftKvm::ReverseSourceDragActionKind::SafetyTimeoutOrDisconnect);
+            EXPECT_TRUE(dDisc.revokeDragToken);
+            EXPECT_TRUE(dDisc.runSafeSourceCancel);
+            EXPECT_TRUE(!coord.IsActive());
+        }
+    }
+
+    // 34. 主控端反向入站状态机：pending -> active、Path A/B/C、飞行中已松键回退与超时
+    void TestReverseInboundDragCoordinator()
+    {
+        auto makeEnter = [](std::string id, uint32_t sid) {
+            ClipboardSync::DragSessionSyncPayload p{};
+            p.dragId = std::move(id);
+            p.kvmSessionId = sid;
+            p.action = "enter";
+            p.originHostId = "mac-controlled";
+            p.token = "tok-" + p.dragId;
+            p.iconKind = ClipboardSync::DragFileIconKind::Pdf;
+            p.itemCount = 2;
+            return p;
+        };
+
+        // 1) pending -> active -> Path C (WM_LBUTTONUP 投放)
+        {
+            SoftKvm::ReverseInboundDragCoordinator coord;
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-c", 20), 1000);
+            EXPECT_TRUE(coord.IsPending());
+            EXPECT_TRUE(!coord.IsActive());
+
+            auto act = coord.OnRemoteCrossLeave(/*triggerHeld=*/true, /*physicalLeftDown=*/true);
+            EXPECT_EQ(act.kind, SoftKvm::ReverseInboundDragActionKind::Activated);
+            EXPECT_TRUE(act.showDragBadge);
+            EXPECT_TRUE(coord.IsActive());
+
+            auto commit = coord.OnPhysicalLeftUp();
+            EXPECT_EQ(commit.kind, SoftKvm::ReverseInboundDragActionKind::PathCCommitDrop);
+            EXPECT_TRUE(commit.hideDragBadge);
+            EXPECT_TRUE(commit.sendCommitSourceCancel);
+            EXPECT_TRUE(commit.triggerDropReceive);
+            EXPECT_TRUE(commit.swallowPhysicalLeftUpNow);
+            EXPECT_TRUE(commit.payload.has_value());
+            EXPECT_EQ(commit.payload->dragId, std::string("in-c"));
+            EXPECT_TRUE(!coord.HasPendingOrActive());
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
+        }
+
+        // 2) pending -> active -> Path B (提前松开触发键)
+        {
+            SoftKvm::ReverseInboundDragCoordinator coord;
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-b", 21), 2000);
+            auto act = coord.OnRemoteCrossLeave(true, true);
+            EXPECT_EQ(act.kind, SoftKvm::ReverseInboundDragActionKind::Activated);
+
+            auto cancel = coord.OnTriggerReleased();
+            EXPECT_EQ(cancel.kind, SoftKvm::ReverseInboundDragActionKind::PathBTriggerCancel);
+            EXPECT_TRUE(cancel.hideDragBadge);
+            EXPECT_TRUE(cancel.sendDragCancel);
+            EXPECT_TRUE(cancel.armConsumeSubsequentPhysicalLeftUp);
+            EXPECT_TRUE(coord.ShouldConsumePhysicalLeftUp());
+            EXPECT_TRUE(coord.ConsumePendingPhysicalLeftUp());
+            EXPECT_TRUE(!coord.ConsumePendingPhysicalLeftUp());
+        }
+
+        // 3) pending -> active -> Path A (重新跨回 CrossedToPeer，发 resume_source)
+        {
+            SoftKvm::ReverseInboundDragCoordinator coord;
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-a", 22), 3000);
+            auto act = coord.OnRemoteCrossLeave(true, true);
+            EXPECT_EQ(act.kind, SoftKvm::ReverseInboundDragActionKind::Activated);
+
+            auto resume = coord.OnRecrossToPeer(23);
+            EXPECT_EQ(resume.kind, SoftKvm::ReverseInboundDragActionKind::PathAResumeSource);
+            EXPECT_TRUE(resume.hideDragBadge);
+            EXPECT_TRUE(resume.sendResumeSource);
+            EXPECT_TRUE(!resume.sendDragCancel);
+            EXPECT_EQ(resume.kvmSessionId, 23u);
+            EXPECT_TRUE(!coord.HasPendingOrActive());
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
+        }
+
+        // 4) 飞行中已松开触发键或物理左键 -> 0x31 到达立即回发 cancel 并设 consumeNextPhysicalLeftUp
+        {
+            SoftKvm::ReverseInboundDragCoordinator coord;
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-flight-1", 24), 4000);
+            auto abort1 = coord.OnRemoteCrossLeave(/*triggerHeld=*/false, /*physicalLeftDown=*/true);
+            EXPECT_EQ(abort1.kind, SoftKvm::ReverseInboundDragActionKind::AbortInFlight);
+            EXPECT_TRUE(abort1.sendDragCancel);
+            EXPECT_TRUE(abort1.armConsumeSubsequentPhysicalLeftUp);
+            EXPECT_TRUE(coord.ShouldConsumePhysicalLeftUp());
+            coord.ClearPendingLeftUpOnNewLeftDown();
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
+
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-flight-2", 25), 4500);
+            auto abort2 = coord.OnRemoteCrossLeave(/*triggerHeld=*/true, /*physicalLeftDown=*/false);
+            EXPECT_EQ(abort2.kind, SoftKvm::ReverseInboundDragActionKind::AbortInFlight);
+            EXPECT_TRUE(abort2.sendDragCancel);
+            EXPECT_TRUE(coord.ShouldConsumePhysicalLeftUp());
+        }
+
+        // 5) Pending 超时与对端取消
+        {
+            SoftKvm::ReverseInboundDragCoordinator coord;
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-pend", 26), 5000);
+            EXPECT_EQ(coord.TickPendingTimeout(6999).kind, SoftKvm::ReverseInboundDragActionKind::None);
+            auto t = coord.TickPendingTimeout(7000);
+            EXPECT_EQ(t.kind, SoftKvm::ReverseInboundDragActionKind::SafetyAbort);
+            EXPECT_TRUE(t.sendDragCancel);
+            EXPECT_TRUE(!coord.HasPendingOrActive());
+
+            coord.OnRemoteEnterWhileCrossed(makeEnter("in-rc", 27), 8000);
+            coord.OnRemoteCrossLeave(true, true);
+            auto rc = coord.OnRemoteCancel("in-rc");
+            EXPECT_EQ(rc.kind, SoftKvm::ReverseInboundDragActionKind::RemoteCanceled);
+            EXPECT_TRUE(rc.hideDragBadge);
+            EXPECT_TRUE(!coord.HasPendingOrActive());
+        }
+    }
+
+    // 35. DragCandidateCache 未确认 OLE 允许有限重试，已确认非文件/文件永久锁存
+    void TestDragCandidateCacheUnconfirmedRetryAndTerminalLatch()
+    {
+        // 1) 未确认 OLE (!oleCaptureConfirmed && !valid)：允许最多 3 次重试（总计 4 次），受移动 >=16px / >=80ms / 触发边沿门控
+        {
+            SoftKvm::DragCandidateCache cache;
+            EXPECT_TRUE(cache.TryBeginProbe(201, 100, 100, 1000, /*triggerEdge=*/true));
+            EXPECT_EQ(cache.AttemptCount(), 1u);
+            // 探测进行中时防并发重复提交
+            EXPECT_TRUE(!cache.TryBeginProbe(201, 200, 100, 1200, true));
+
+            // 首次结果：未捕获到 CLIPBRDWNDCLASS（应用尚未进入 DoDragDrop）
+            SoftKvm::LocalDragCandidateIndex unconfirmed{};
+            unconfirmed.gestureId = 201;
+            unconfirmed.probeCompleted = true;
+            unconfirmed.oleCaptureConfirmed = false;
+            unconfirmed.valid = false;
+            EXPECT_TRUE(cache.StoreResult(unconfirmed));
+            EXPECT_TRUE(!cache.IsTerminal());
+            EXPECT_TRUE(!cache.HasValidCandidate(201));
+
+            // 位移不足 16px 且时间不足 80ms 且非触发边沿 -> 节流不重试
+            EXPECT_TRUE(!cache.TryBeginProbe(201, 105, 105, 1040, false));
+            EXPECT_EQ(cache.AttemptCount(), 1u);
+
+            // 重试 #1：位移 >= 16px 触发
+            EXPECT_TRUE(cache.TryBeginProbe(201, 120, 100, 1050, false));
+            EXPECT_EQ(cache.AttemptCount(), 2u);
+            EXPECT_TRUE(cache.StoreResult(unconfirmed));
+
+            // 重试 #2：时间 >= 80ms 触发
+            EXPECT_TRUE(cache.TryBeginProbe(201, 121, 100, 1130, false));
+            EXPECT_EQ(cache.AttemptCount(), 3u);
+            EXPECT_TRUE(cache.StoreResult(unconfirmed));
+
+            // 重试 #3：快捷键再次按下边沿触发
+            EXPECT_TRUE(cache.TryBeginProbe(201, 121, 100, 1140, true));
+            EXPECT_EQ(cache.AttemptCount(), 4u);
+            EXPECT_TRUE(cache.StoreResult(unconfirmed));
+
+            // 达到上限（1 初始 + 3 重试 = 4 次），绝不再探测
+            EXPECT_TRUE(!cache.TryBeginProbe(201, 500, 500, 5000, true));
+            EXPECT_EQ(cache.AttemptCount(), 4u);
+        }
+
+        // 2) 未确认 OLE 重试后命中有效文件 -> 永久锁存，后续 10× 按放快捷键 0 重复探测
+        {
+            SoftKvm::DragCandidateCache cache;
+            EXPECT_TRUE(cache.TryBeginProbe(202, 100, 100, 1000, true));
+            SoftKvm::LocalDragCandidateIndex unconfirmed{};
+            unconfirmed.gestureId = 202;
+            unconfirmed.probeCompleted = true;
+            unconfirmed.oleCaptureConfirmed = false;
+            unconfirmed.valid = false;
+            EXPECT_TRUE(cache.StoreResult(unconfirmed));
+
+            EXPECT_TRUE(cache.TryBeginProbe(202, 130, 100, 1030, false));
+            auto validCand = SoftKvm::BuildDragCandidateIndexFromPaths(202, { std::filesystem::path("/tmp/doc.pdf") }, 0x1111u);
+            EXPECT_TRUE(validCand.oleCaptureConfirmed);
+            EXPECT_TRUE(validCand.valid);
+            EXPECT_TRUE(cache.StoreResult(validCand));
+            EXPECT_TRUE(cache.IsTerminal());
+            EXPECT_TRUE(cache.HasValidCandidate(202));
+
+            for (int i = 0; i < 10; ++i)
+            {
+                EXPECT_TRUE(!cache.TryBeginProbe(202, 200 + i * 30, 100, 2000 + static_cast<uint64_t>(i) * 100, true));
+            }
+            EXPECT_EQ(cache.AttemptCount(), 2u);
+        }
+
+        // 3) 已确认 OLE 但无文件（如纯文本拖拽，captureHwnd != 0, paths 空）-> 永久锁存 valid=false 不再重试
+        {
+            SoftKvm::DragCandidateCache cache;
+            EXPECT_TRUE(cache.TryBeginProbe(203, 100, 100, 1000, true));
+            auto nonFileOle = SoftKvm::BuildDragCandidateIndexFromPaths(203, {}, 0x2222u);
+            EXPECT_TRUE(nonFileOle.oleCaptureConfirmed);
+            EXPECT_TRUE(!nonFileOle.valid);
+            EXPECT_TRUE(cache.StoreResult(nonFileOle));
+            EXPECT_TRUE(cache.IsTerminal());
+            EXPECT_TRUE(!cache.HasValidCandidate(203));
+            EXPECT_TRUE(!cache.TryBeginProbe(203, 400, 400, 5000, true));
+            EXPECT_EQ(cache.AttemptCount(), 1u);
+        }
+    }
 } // namespace
 
 int main()
@@ -2431,6 +2803,10 @@ int main()
     RunTest("ResolveUnifiedCrossingGeometries_PortraitNextToLandscape_PreservesExactOverlapSeam", TestResolveUnifiedCrossingGeometriesPortraitNextToLandscapePreservesExactOverlapSeam);
     RunTest("CalibrationEscInterceptor full state machine (down/repeat/up/timeout/passthrough)", TestCalibrationEscInterceptorAllStates);
     RunTest("PortalVisualState multi-seam population (ArmedLocal & ArmedRemoteReturn)", TestPortalVisualStateMultiSeamPopulation);
+    RunTest("ControlledByPeer drag return seam hysteresis (1px wall + 14px/150ms)", TestControlledByPeerDragReturnSeamHysteresis);
+    RunTest("SuspendedReverseSourceDragCoordinator (Path A/B/C, 30s TTL, 1.5s resume guard)", TestSuspendedReverseSourceDragCoordinator);
+    RunTest("ReverseInboundDragCoordinator (pending->active, Path A/B/C, in-flight abort)", TestReverseInboundDragCoordinator);
+    RunTest("DragCandidateCache unconfirmed OLE finite retry & terminal latch", TestDragCandidateCacheUnconfirmedRetryAndTerminalLatch);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

@@ -687,8 +687,40 @@ namespace
         EXPECT_TRUE(cancelParsed.has_value());
         EXPECT_TRUE(*cancelParsed == cancel);
 
+        // 0x2B DragSessionSync round-trip ("resume_source" & "commit_source_cancel", token/items 可空)
+        ClipboardSync::DragSessionSyncPayload resumeSrc{};
+        resumeSrc.dragId = "drag-rev-001";
+        resumeSrc.kvmSessionId = 99u;
+        resumeSrc.action = "resume_source";
+        resumeSrc.originHostId = "mac-ctrl";
+        auto resumeParsed = ClipboardSync::ParseDragSessionSync(ClipboardSync::SerializeDragSessionSync(resumeSrc));
+        EXPECT_TRUE(resumeParsed.has_value());
+        EXPECT_TRUE(*resumeParsed == resumeSrc);
+        auto resumeMinimal = ClipboardSync::ParseDragSessionSync(
+            R"({"dragId":"drag-rev-001","kvmSessionId":99,"action":"resume_source"})");
+        EXPECT_TRUE(resumeMinimal.has_value());
+        EXPECT_EQ(resumeMinimal->action, std::string("resume_source"));
+        EXPECT_TRUE(resumeMinimal->token.empty());
+        EXPECT_TRUE(resumeMinimal->items.empty());
+
+        ClipboardSync::DragSessionSyncPayload commitSrcCancel{};
+        commitSrcCancel.dragId = "drag-rev-002";
+        commitSrcCancel.kvmSessionId = 100u;
+        commitSrcCancel.action = "commit_source_cancel";
+        commitSrcCancel.originHostId = "mac-ctrl";
+        auto commitSrcParsed = ClipboardSync::ParseDragSessionSync(ClipboardSync::SerializeDragSessionSync(commitSrcCancel));
+        EXPECT_TRUE(commitSrcParsed.has_value());
+        EXPECT_TRUE(*commitSrcParsed == commitSrcCancel);
+        auto commitMinimal = ClipboardSync::ParseDragSessionSync(
+            R"({"dragId":"drag-rev-002","kvmSessionId":100,"action":"commit_source_cancel"})");
+        EXPECT_TRUE(commitMinimal.has_value());
+        EXPECT_EQ(commitMinimal->action, std::string("commit_source_cancel"));
+        EXPECT_TRUE(commitMinimal->token.empty());
+        EXPECT_TRUE(commitMinimal->items.empty());
+
         // 非法 action 拒绝
         EXPECT_TRUE(!ClipboardSync::ParseDragSessionSync(R"({"dragId":"d1","kvmSessionId":1,"action":"drop"})").has_value());
+        EXPECT_TRUE(!ClipboardSync::ParseDragSessionSync(R"({"dragId":"","kvmSessionId":1,"action":"resume_source"})").has_value());
 
         // 0x2C DragDropCommit round-trip
         ClipboardSync::DragDropCommitPayload commit{ "drag-a1b2c3d4", 42u };
