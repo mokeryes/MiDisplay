@@ -217,6 +217,7 @@ final class AppState: ObservableObject {
     private var offHostDisconnectWakeupWorkItem: DispatchWorkItem?
     private var isEvaluatingOffHostDisconnect = false
     private var hasPendingOffHostReevaluation = false
+    private var lastPeerVisibleOwnershipSignature: String?
 
     init() {
         // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
@@ -799,10 +800,82 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func buildPeerSmartMonitorBindings() -> [PeerSmartMonitorBinding] {
+        let mapping = displayIdentityMapping.displayIdByMonitorId
+        var bindings: [PeerSmartMonitorBinding] = []
+        bindings.reserveCapacity(controllers.count)
+        for controller in controllers {
+            guard let displayId = mapping[controller.id] else { continue }
+            let smartMonitorId = Config.normalizeDeviceId(controller.profile.bluetooth.deviceId)
+            let snapshot = OffHostMonitorSnapshot(
+                monitorId: controller.id,
+                linkedDisplayId: displayId,
+                isOnline: controller.online,
+                currentSource: controller.currentSource,
+                switchingTargetSource: controller.switchingTargetSource,
+                lockedLocalPort: controller.lockedLocalPort,
+                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort
+            )
+            let effectiveLocalPort = OffHostDisconnectPolicy.effectiveLocalPort(for: snapshot, in: offHostDisconnectState)
+            let effectiveSource = controller.switchingTargetSource ?? controller.currentSource
+            let isVisiblyOnOtherHost: Bool
+            if controller.online,
+               let localPort = effectiveLocalPort,
+               OffHostDisconnectPolicy.validPhysicalSources.contains(localPort),
+               let source = effectiveSource,
+               OffHostDisconnectPolicy.validPhysicalSources.contains(source),
+               source != localPort {
+                isVisiblyOnOtherHost = true
+            } else {
+                isVisiblyOnOtherHost = false
+            }
+            bindings.append(PeerSmartMonitorBinding(
+                displayId: displayId,
+                smartMonitorId: smartMonitorId,
+                isVisiblyOnOtherHost: isVisiblyOnOtherHost
+            ))
+        }
+        return bindings
+    }
+
+    private func buildPeerVisibleOwnershipSignature() -> String {
+        let mapping = displayIdentityMapping.displayIdByMonitorId
+        return controllers
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+            .map { controller in
+                let displayId = mapping[controller.id]
+                let snapshot = OffHostMonitorSnapshot(
+                    monitorId: controller.id,
+                    linkedDisplayId: displayId,
+                    isOnline: controller.online,
+                    currentSource: controller.currentSource,
+                    switchingTargetSource: controller.switchingTargetSource,
+                    lockedLocalPort: controller.lockedLocalPort,
+                    pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort
+                )
+                let effectiveLocalPort = OffHostDisconnectPolicy.effectiveLocalPort(for: snapshot, in: offHostDisconnectState)
+                let effectiveSource = controller.switchingTargetSource ?? controller.currentSource
+                let isVisiblyOnOtherHost: Bool
+                if controller.online,
+                   let localPort = effectiveLocalPort,
+                   OffHostDisconnectPolicy.validPhysicalSources.contains(localPort),
+                   let source = effectiveSource,
+                   OffHostDisconnectPolicy.validPhysicalSources.contains(source),
+                   source != localPort {
+                    isVisiblyOnOtherHost = true
+                } else {
+                    isVisiblyOnOtherHost = false
+                }
+                return "\(controller.id.uuidString):\(displayId ?? 0):\(isVisiblyOnOtherHost ? 1 : 0)"
+            }
+            .joined(separator: "|")
+    }
+
     func syncPeerLinkTopology(fromOsDisplayChange: Bool = false) {
         peerLink.updateLocalTopology(
             systemDisplays: systemDisplays,
             externalControllers: externalControllers,
+            smartMonitorBindings: buildPeerSmartMonitorBindings(),
             fromOsDisplayChange: fromOsDisplayChange
         )
     }
@@ -1167,7 +1240,16 @@ final class AppState: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
 
-        guard !evaluation.actions.isEmpty else { return }
+        let ownershipSignature = buildPeerVisibleOwnershipSignature()
+        let ownershipChanged = (lastPeerVisibleOwnershipSignature != ownershipSignature)
+        lastPeerVisibleOwnershipSignature = ownershipSignature
+
+        guard !evaluation.actions.isEmpty else {
+            if ownershipChanged {
+                syncPeerLinkTopology(fromOsDisplayChange: true)
+            }
+            return
+        }
 
         for action in evaluation.actions {
             switch action {

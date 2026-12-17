@@ -175,10 +175,13 @@ final class ScreenCalibrationController: ObservableObject {
         let tsMs = peerLink.canonicalNowMs()
         let localHostId = peerLink.localHostId
         let peerHostId = peerLink.peerTopology?.hostId ?? peerLink.pairedPeer?.peerHostId
+        let peerHasActiveDisplays = peerLink.isConnected
+            && ((peerLink.peerTopology?.activeDisplayCount ?? 0) > 0)
+            && (peerLink.peerTopology?.displays.contains(where: \.isActive) == true)
         let resolvedDriverHostId = SoftKvmCalibrationPolicy.resolveActiveDriverHostId(
             localHostId: localHostId,
             peerHostId: peerHostId,
-            peerConnected: peerLink.isConnected,
+            peerConnected: peerHasActiveDisplays,
             currentState: softKvm.currentState,
             isKvmEnabled: softKvm.isEnabled,
             persistentRole: softKvm.role
@@ -191,13 +194,13 @@ final class ScreenCalibrationController: ObservableObject {
         isInitiator = true
         isActive = true
         hasIntraHostOriginChanges = false
-        startedWithConnectedPeer = peerLink.isConnected
+        startedWithConnectedPeer = peerHasActiveDisplays
         activeSeamDrag = nil
         liveDraftDisplays = nil
         lastCommittedLayout = effectiveCurrentLayout()
         lastCursorSyncSentMs = 0
 
-        if peerLink.isConnected {
+        if peerHasActiveDisplays {
             let payload = CalibrationStateSyncPayload(
                 calibrationId: calibrationId,
                 active: true,
@@ -284,7 +287,7 @@ final class ScreenCalibrationController: ObservableObject {
             peerLink.commitCalibrationUnifiedLayout(layout, broadcastToPeer: peerLink.isConnected)
         }
 
-        if peerLink.isConnected {
+        if startedWithConnectedPeer && peerLink.isConnected {
             let payload = CalibrationStateSyncPayload(
                 calibrationId: finalId,
                 active: false,
@@ -305,7 +308,7 @@ final class ScreenCalibrationController: ObservableObject {
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
 
-        if notifyPeer && peerLink.isConnected {
+        if notifyPeer && startedWithConnectedPeer && peerLink.isConnected {
             let payload = CalibrationStateSyncPayload(
                 calibrationId: finalId,
                 active: false,

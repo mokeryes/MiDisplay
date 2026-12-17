@@ -654,6 +654,22 @@ struct PeerUnpairNotifyPacket: Codable, Equatable, Sendable {
     let hostId: String
 }
 
+struct PeerSmartMonitorBinding: Equatable, Sendable {
+    let displayId: CGDirectDisplayID
+    let smartMonitorId: String?
+    let isVisiblyOnOtherHost: Bool
+
+    init(
+        displayId: CGDirectDisplayID,
+        smartMonitorId: String? = nil,
+        isVisiblyOnOtherHost: Bool = false
+    ) {
+        self.displayId = displayId
+        self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
+        self.isVisiblyOnOtherHost = isVisiblyOnOtherHost
+    }
+}
+
 struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     let displayKey: String
     let name: String
@@ -675,8 +691,33 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     let isSmartMonitor: Bool
     let supportsDdcInput: Bool
     let anchoredVcp60: UInt16
+    let smartMonitorId: String?
 
     var id: String { displayKey }
+
+    enum CodingKeys: String, CodingKey {
+        case displayKey
+        case name
+        case pnpId
+        case serialNumber
+        case boundsX
+        case boundsY
+        case boundsW
+        case boundsH
+        case pixelWidth
+        case pixelHeight
+        case scaleFactor
+        case rotationDegrees
+        case orientedWidthMm
+        case orientedHeightMm
+        case isActive
+        case isBuiltin
+        case isPrimary
+        case isSmartMonitor
+        case supportsDdcInput
+        case anchoredVcp60
+        case smartMonitorId
+    }
 
     init(
         displayKey: String,
@@ -698,7 +739,8 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         isPrimary: Bool = false,
         isSmartMonitor: Bool,
         supportsDdcInput: Bool,
-        anchoredVcp60: UInt16
+        anchoredVcp60: UInt16,
+        smartMonitorId: String? = nil
     ) {
         self.displayKey = displayKey
         self.name = name
@@ -720,6 +762,7 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.isSmartMonitor = isSmartMonitor
         self.supportsDdcInput = supportsDdcInput
         self.anchoredVcp60 = anchoredVcp60
+        self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
     }
 
     init(from decoder: Decoder) throws {
@@ -744,6 +787,34 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.isSmartMonitor = try c.decodeIfPresent(Bool.self, forKey: .isSmartMonitor) ?? false
         self.supportsDdcInput = try c.decodeIfPresent(Bool.self, forKey: .supportsDdcInput) ?? false
         self.anchoredVcp60 = try c.decodeIfPresent(UInt16.self, forKey: .anchoredVcp60) ?? 0
+        self.smartMonitorId = Config.normalizeDeviceId(try c.decodeIfPresent(String.self, forKey: .smartMonitorId))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(displayKey, forKey: .displayKey)
+        try c.encode(name, forKey: .name)
+        try c.encode(pnpId, forKey: .pnpId)
+        try c.encode(serialNumber, forKey: .serialNumber)
+        try c.encode(boundsX, forKey: .boundsX)
+        try c.encode(boundsY, forKey: .boundsY)
+        try c.encode(boundsW, forKey: .boundsW)
+        try c.encode(boundsH, forKey: .boundsH)
+        try c.encode(pixelWidth, forKey: .pixelWidth)
+        try c.encode(pixelHeight, forKey: .pixelHeight)
+        try c.encode(scaleFactor, forKey: .scaleFactor)
+        try c.encode(rotationDegrees, forKey: .rotationDegrees)
+        try c.encode(orientedWidthMm, forKey: .orientedWidthMm)
+        try c.encode(orientedHeightMm, forKey: .orientedHeightMm)
+        try c.encode(isActive, forKey: .isActive)
+        try c.encode(isBuiltin, forKey: .isBuiltin)
+        try c.encode(isPrimary, forKey: .isPrimary)
+        try c.encode(isSmartMonitor, forKey: .isSmartMonitor)
+        try c.encode(supportsDdcInput, forKey: .supportsDdcInput)
+        try c.encode(anchoredVcp60, forKey: .anchoredVcp60)
+        if let normalizedSmartId = Config.normalizeDeviceId(smartMonitorId) {
+            try c.encode(normalizedSmartId, forKey: .smartMonitorId)
+        }
     }
 }
 
@@ -890,8 +961,29 @@ struct UnifiedDisplayPlacement: Codable, Equatable, Identifiable, Sendable {
     var logicalH: Double
     var xMm: Double
     var yMm: Double
+    var smartMonitorId: String?
 
     var id: String { "\(hostId)#\(displayKey)" }
+
+    enum CodingKeys: String, CodingKey {
+        case hostId
+        case hostOs
+        case hostName
+        case displayKey
+        case pnpId
+        case serialNumber
+        case name
+        case isBuiltin
+        case isPrimary
+        case rotationDegrees
+        case widthMm
+        case heightMm
+        case logicalW
+        case logicalH
+        case xMm
+        case yMm
+        case smartMonitorId
+    }
     var maxXMm: Double { xMm + widthMm }
     var maxYMm: Double { yMm + heightMm }
     var midXMm: Double { xMm + widthMm * 0.5 }
@@ -913,7 +1005,8 @@ struct UnifiedDisplayPlacement: Codable, Equatable, Identifiable, Sendable {
         logicalW: Double,
         logicalH: Double,
         xMm: Double,
-        yMm: Double
+        yMm: Double,
+        smartMonitorId: String? = nil
     ) {
         self.hostId = hostId
         self.hostOs = hostOs.lowercased()
@@ -931,6 +1024,7 @@ struct UnifiedDisplayPlacement: Codable, Equatable, Identifiable, Sendable {
         self.logicalH = logicalH
         self.xMm = xMm
         self.yMm = yMm
+        self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
     }
 
     init(from decoder: Decoder) throws {
@@ -951,6 +1045,30 @@ struct UnifiedDisplayPlacement: Codable, Equatable, Identifiable, Sendable {
         self.logicalH = try c.decodeIfPresent(Double.self, forKey: .logicalH) ?? 1080
         self.xMm = try c.decode(Double.self, forKey: .xMm)
         self.yMm = try c.decode(Double.self, forKey: .yMm)
+        self.smartMonitorId = Config.normalizeDeviceId(try c.decodeIfPresent(String.self, forKey: .smartMonitorId))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostId, forKey: .hostId)
+        try c.encode(hostOs, forKey: .hostOs)
+        try c.encode(hostName, forKey: .hostName)
+        try c.encode(displayKey, forKey: .displayKey)
+        try c.encode(pnpId, forKey: .pnpId)
+        try c.encode(serialNumber, forKey: .serialNumber)
+        try c.encode(name, forKey: .name)
+        try c.encode(isBuiltin, forKey: .isBuiltin)
+        try c.encode(isPrimary, forKey: .isPrimary)
+        try c.encode(rotationDegrees, forKey: .rotationDegrees)
+        try c.encode(widthMm, forKey: .widthMm)
+        try c.encode(heightMm, forKey: .heightMm)
+        try c.encode(logicalW, forKey: .logicalW)
+        try c.encode(logicalH, forKey: .logicalH)
+        try c.encode(xMm, forKey: .xMm)
+        try c.encode(yMm, forKey: .yMm)
+        if let normalizedSmartId = Config.normalizeDeviceId(smartMonitorId) {
+            try c.encode(normalizedSmartId, forKey: .smartMonitorId)
+        }
     }
 }
 
@@ -1378,7 +1496,8 @@ enum PeerLayoutEngine {
                 logicalW: max(desc.boundsW, 1.0),
                 logicalH: max(desc.boundsH, 1.0),
                 xMm: round1(xMm),
-                yMm: round1(yMm)
+                yMm: round1(yMm),
+                smartMonitorId: desc.smartMonitorId
             )
         }
 
@@ -1489,23 +1608,83 @@ enum PeerLayoutEngine {
     /// - 优先选用 `isPrimary == true` 且在 `existingByKey` 中存在的屏作为参考屏；
     /// - 否则选用 `raw` 中第一个在 `existingByKey` 中存在的存活屏；
     /// - 若整组屏均不在 `existingByKey` 中，回退至 `fallbackAnchor`（默认 `.zero`）。
+    /// 判定两块显示器是否对应同一物理显示器：
+    /// 1. 双方 `smartMonitorId` 均非空且大小写不敏感相等；或
+    /// 2. 双方归一化 `pnpId` 均非空、`serialNumber != 0` 且 `pnpId` 与 `serialNumber` 均相等。
+    static func isSamePhysicalDisplay(
+        smartMonitorIdA: String?,
+        pnpIdA: String,
+        serialNumberA: UInt32,
+        smartMonitorIdB: String?,
+        pnpIdB: String,
+        serialNumberB: UInt32
+    ) -> Bool {
+        if let idA = Config.normalizeDeviceId(smartMonitorIdA),
+           let idB = Config.normalizeDeviceId(smartMonitorIdB),
+           idA.caseInsensitiveCompare(idB) == .orderedSame {
+            return true
+        }
+        let pnpA = pnpIdA.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let pnpB = pnpIdB.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !pnpA.isEmpty, !pnpB.isEmpty,
+           serialNumberA != 0, serialNumberB != 0,
+           pnpA == pnpB, serialNumberA == serialNumberB {
+            return true
+        }
+        return false
+    }
+
+    static func isSamePhysicalDisplay(_ a: UnifiedDisplayPlacement, _ b: UnifiedDisplayPlacement) -> Bool {
+        isSamePhysicalDisplay(
+            smartMonitorIdA: a.smartMonitorId,
+            pnpIdA: a.pnpId,
+            serialNumberA: a.serialNumber,
+            smartMonitorIdB: b.smartMonitorId,
+            pnpIdB: b.pnpId,
+            serialNumberB: b.serialNumber
+        )
+    }
+
+    static func isSamePhysicalDisplay(_ a: PeerDisplayDescriptor, _ b: PeerDisplayDescriptor) -> Bool {
+        isSamePhysicalDisplay(
+            smartMonitorIdA: a.smartMonitorId,
+            pnpIdA: a.pnpId,
+            serialNumberA: a.serialNumber,
+            smartMonitorIdB: b.smartMonitorId,
+            pnpIdB: b.pnpId,
+            serialNumberB: b.serialNumber
+        )
+    }
+
     static func alignClusterToExistingReference(
         topology: PeerHostTopology,
         existingByKey: [String: UnifiedDisplayPlacement],
         fallbackAnchor: CGPoint? = nil,
-        preserveExistingCoordinates: Bool
+        preserveExistingCoordinates: Bool,
+        rememberedOrigins: [String: CGPoint] = [:]
     ) -> [UnifiedDisplayPlacement] {
         let raw = convertHostTopologyToMmPlacements(topology: topology, anchorOriginMm: .zero)
         guard !raw.isEmpty else { return [] }
 
-        let ref = raw.first(where: { $0.isPrimary && existingByKey[$0.displayKey] != nil })
+        func rememberedOrigin(for displayKey: String) -> CGPoint? {
+            rememberedOrigins["\(topology.hostId)#\(displayKey)"]
+        }
+
+        let existingRef = raw.first(where: { $0.isPrimary && existingByKey[$0.displayKey] != nil })
             ?? raw.first(where: { existingByKey[$0.displayKey] != nil })
+        let rememberedRef = existingRef == nil
+            ? (raw.first(where: { $0.isPrimary && rememberedOrigin(for: $0.displayKey) != nil })
+                ?? raw.first(where: { rememberedOrigin(for: $0.displayKey) != nil }))
+            : nil
 
         let dx: Double
         let dy: Double
-        if let ref, let prevRef = existingByKey[ref.displayKey] {
+        if let ref = existingRef, let prevRef = existingByKey[ref.displayKey] {
             dx = prevRef.xMm - ref.xMm
             dy = prevRef.yMm - ref.yMm
+        } else if let ref = rememberedRef, let remOrigin = rememberedOrigin(for: ref.displayKey) {
+            dx = Double(remOrigin.x) - ref.xMm
+            dy = Double(remOrigin.y) - ref.yMm
         } else if let fallbackAnchor {
             dx = Double(fallbackAnchor.x)
             dy = Double(fallbackAnchor.y)
@@ -1522,7 +1701,19 @@ enum PeerLayoutEngine {
                     name: item.name, isBuiltin: item.isBuiltin, isPrimary: item.isPrimary,
                     rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
                     logicalW: item.logicalW, logicalH: item.logicalH,
-                    xMm: prev.xMm, yMm: prev.yMm
+                    xMm: prev.xMm, yMm: prev.yMm,
+                    smartMonitorId: item.smartMonitorId
+                )
+            }
+            if preserveExistingCoordinates, let remOrigin = rememberedOrigin(for: item.displayKey) {
+                return UnifiedDisplayPlacement(
+                    hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
+                    displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
+                    name: item.name, isBuiltin: item.isBuiltin, isPrimary: item.isPrimary,
+                    rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
+                    logicalW: item.logicalW, logicalH: item.logicalH,
+                    xMm: round1(Double(remOrigin.x)), yMm: round1(Double(remOrigin.y)),
+                    smartMonitorId: item.smartMonitorId
                 )
             }
             return UnifiedDisplayPlacement(
@@ -1531,7 +1722,8 @@ enum PeerLayoutEngine {
                 name: item.name, isBuiltin: item.isBuiltin, isPrimary: item.isPrimary,
                 rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
                 logicalW: item.logicalW, logicalH: item.logicalH,
-                xMm: round1(item.xMm + dx), yMm: round1(item.yMm + dy)
+                xMm: round1(item.xMm + dx), yMm: round1(item.yMm + dy),
+                smartMonitorId: item.smartMonitorId
             )
         }
 
@@ -1541,17 +1733,18 @@ enum PeerLayoutEngine {
     /// 当双机建立连接或初次初始化时，将本机与对端活跃显示拓扑融合为单一 `UnifiedWorkspaceLayout`：
     /// - 保留已有布局中仍活跃屏幕的 `(xMm, yMm)` 并刷新其尺寸/方向/名称元数据；
     /// - 自动剔除已下线或切离的屏幕（共享双输入显示器仅保留当前活跃 OS 侧条目）；
-    /// - 若某一主机尚无已有排布，将其 OS 集群整体放置在现有外接包围盒右侧并物理毫米垂直居中。
+    /// - 若某一主机尚无已有排布，优先恢复 `rememberedOrigins` 历史坐标，否则将其 OS 集群整体放置在现有外接包围盒右侧并物理毫米垂直居中。
     static func reconcileUnifiedLayout(
         existingLayout: UnifiedWorkspaceLayout?,
         localTopology: PeerHostTopology,
         peerTopology: PeerHostTopology?,
         updatedByHostId: String,
-        updatedAtMs: Int64
+        updatedAtMs: Int64,
+        rememberedOrigins: [String: CGPoint] = [:]
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
 
-        // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则以存活参考屏平移对齐）
+        // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则以存活参考屏/历史记忆坐标平移对齐）
         let localActive = localTopology.displays.filter(\.isActive)
         let existingLocalByKey = Dictionary(
             existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
@@ -1574,7 +1767,8 @@ enum PeerLayoutEngine {
                     topology: localTopology,
                     existingByKey: existingLocalByKey,
                     fallbackAnchor: fallbackAnchor,
-                    preserveExistingCoordinates: true
+                    preserveExistingCoordinates: true,
+                    rememberedOrigins: rememberedOrigins
                 )
             }
         }
@@ -1584,14 +1778,14 @@ enum PeerLayoutEngine {
             existingDisplays: existingDisplays,
             localHostId: localTopology.hostId,
             localPlacements: localPlacements,
-            peerTopology: peerTopology
+            peerTopology: peerTopology,
+            rememberedOrigins: rememberedOrigins
         )
 
-        // 3. 共享双输入显示器去重：只保留已知活跃方（本地活跃已精确来自 localTopology；若对端离线且旧记录有同 PnP+Serial，剔除旧记录）
+        // 3. 共享物理显示器去重：无论对端拓扑是否已知，只要本机真实活跃屏中已存在同一物理屏，即剔除对端重复条目
         let deduplicatedPeers = deduplicateSharedPeerDisplays(
             localPlacements: localPlacements,
-            peerPlacements: peerPlacements,
-            peerTopologyKnown: peerTopology != nil
+            peerPlacements: peerPlacements
         )
         let shiftedPeers = pushOverlappingDisplaysOutward(
             moving: deduplicatedPeers,
@@ -1613,7 +1807,8 @@ enum PeerLayoutEngine {
         existingLayout: UnifiedWorkspaceLayout?,
         localTopology: PeerHostTopology,
         peerTopology: PeerHostTopology? = nil,
-        updatedAtMs: Int64
+        updatedAtMs: Int64,
+        rememberedOrigins: [String: CGPoint] = [:]
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
         let existingLocalByKey = Dictionary(
@@ -1628,20 +1823,21 @@ enum PeerLayoutEngine {
             topology: localTopology,
             existingByKey: existingLocalByKey,
             fallbackAnchor: fallbackAnchor,
-            preserveExistingCoordinates: false
+            preserveExistingCoordinates: false,
+            rememberedOrigins: rememberedOrigins
         )
 
         let peerPlacements = reconcilePeerCluster(
             existingDisplays: existingDisplays,
             localHostId: localTopology.hostId,
             localPlacements: updatedLocals,
-            peerTopology: peerTopology
+            peerTopology: peerTopology,
+            rememberedOrigins: rememberedOrigins
         )
 
         let dedupPeers = deduplicateSharedPeerDisplays(
             localPlacements: updatedLocals,
-            peerPlacements: peerPlacements,
-            peerTopologyKnown: peerTopology != nil
+            peerPlacements: peerPlacements
         )
         let adjustedPeers = pushOverlappingDisplaysOutward(moving: dedupPeers, fixed: updatedLocals)
 
@@ -1658,7 +1854,8 @@ enum PeerLayoutEngine {
         existingDisplays: [UnifiedDisplayPlacement],
         localHostId: String,
         localPlacements: [UnifiedDisplayPlacement],
-        peerTopology: PeerHostTopology?
+        peerTopology: PeerHostTopology?,
+        rememberedOrigins: [String: CGPoint] = [:]
     ) -> [UnifiedDisplayPlacement] {
         guard let peerTopo = peerTopology else {
             // 对端暂离线：保留旧布局中的对端条目，避免在断线重连瞬间丢失用户排布
@@ -1672,7 +1869,8 @@ enum PeerLayoutEngine {
             uniquingKeysWith: { first, _ in first }
         )
         let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
-        if anyPeerExisted {
+        let anyPeerRemembered = peerActive.contains { rememberedOrigins["\(peerTopo.hostId)#\($0.displayKey)"] != nil }
+        if anyPeerExisted || anyPeerRemembered {
             let allPeersExisted = peerActive.allSatisfy { existingPeerByKey[$0.displayKey] != nil }
             if allPeersExisted {
                 return peerActive.map { desc in
@@ -1684,10 +1882,11 @@ enum PeerLayoutEngine {
                 topology: peerTopo,
                 existingByKey: existingPeerByKey,
                 fallbackAnchor: nil,
-                preserveExistingCoordinates: true
+                preserveExistingCoordinates: true,
+                rememberedOrigins: rememberedOrigins
             )
         }
-        // 对端集群尚未出现在布局中 -> 整体放在本机集群右侧并物理毫米垂直居中
+        // 对端集群尚未出现在布局中且无历史记忆坐标 -> 整体放在本机集群右侧并物理毫米垂直居中
         let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
         return placeClusterToRight(cluster: peerCluster, existing: localPlacements)
     }
@@ -1713,7 +1912,8 @@ enum PeerLayoutEngine {
             logicalW: max(desc.boundsW, 1.0),
             logicalH: max(desc.boundsH, 1.0),
             xMm: prev.xMm,
-            yMm: prev.yMm
+            yMm: prev.yMm,
+            smartMonitorId: desc.smartMonitorId ?? prev.smartMonitorId
         )
     }
 
@@ -1738,21 +1938,13 @@ enum PeerLayoutEngine {
 
     private static func deduplicateSharedPeerDisplays(
         localPlacements: [UnifiedDisplayPlacement],
-        peerPlacements: [UnifiedDisplayPlacement],
-        peerTopologyKnown: Bool
+        peerPlacements: [UnifiedDisplayPlacement]
     ) -> [UnifiedDisplayPlacement] {
-        // 如果对端拓扑未知（或旧缓存残留），本地已激活的共享物理屏（同非空 PnP + 非零 Serial）直接归本地占有
-        guard !peerTopologyKnown else { return peerPlacements }
-        let localHardwareKeys = Set(localPlacements.compactMap { disp -> String? in
-            let pnp = disp.pnpId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            guard !pnp.isEmpty, disp.serialNumber != 0 else { return nil }
-            return "\(pnp)#\(disp.serialNumber)"
-        })
-        guard !localHardwareKeys.isEmpty else { return peerPlacements }
-        return peerPlacements.filter { disp in
-            let pnp = disp.pnpId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            guard !pnp.isEmpty, disp.serialNumber != 0 else { return true }
-            return !localHardwareKeys.contains("\(pnp)#\(disp.serialNumber)")
+        guard !localPlacements.isEmpty, !peerPlacements.isEmpty else { return peerPlacements }
+        return peerPlacements.filter { peerDisp in
+            !localPlacements.contains(where: { localDisp in
+                isSamePhysicalDisplay(localDisp, peerDisp)
+            })
         }
     }
 

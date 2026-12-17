@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // MARK: - Hex 编解码辅助（供 FileTreeWalker 等模块复用）
@@ -78,6 +79,18 @@ struct TrustedPeerRecord: Codable, Equatable, Sendable {
     }
 }
 
+struct PeerRememberedOrigin: Codable, Equatable, Sendable {
+    var xMm: Double
+    var yMm: Double
+    var updatedAtMs: Int64?
+
+    init(xMm: Double, yMm: Double, updatedAtMs: Int64? = nil) {
+        self.xMm = xMm
+        self.yMm = yMm
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
 struct PeerPersistedConfig: Codable, Equatable, Sendable {
     var hostId: String
     var identityPrivateKeyRawHex: String
@@ -86,6 +99,7 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
     var sharedLayout: SharedPeerLayout?
     var unifiedLayout: UnifiedWorkspaceLayout?
     var lastClockBiasMs: Int64
+    var rememberedDisplayOrigins: [String: PeerRememberedOrigin]?
 
     init(
         hostId: String,
@@ -93,7 +107,8 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
         pairedPeer: TrustedPeerRecord? = nil,
         sharedLayout: SharedPeerLayout? = nil,
         unifiedLayout: UnifiedWorkspaceLayout? = nil,
-        lastClockBiasMs: Int64 = 0
+        lastClockBiasMs: Int64 = 0,
+        rememberedDisplayOrigins: [String: PeerRememberedOrigin]? = nil
     ) {
         self.hostId = hostId
         self.identityPrivateKeyRawHex = identityPrivateKeyRawHex
@@ -101,6 +116,7 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
         self.sharedLayout = sharedLayout
         self.unifiedLayout = unifiedLayout
         self.lastClockBiasMs = lastClockBiasMs
+        self.rememberedDisplayOrigins = rememberedDisplayOrigins
     }
 
     init(from decoder: Decoder) throws {
@@ -111,6 +127,7 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
         self.sharedLayout = try? c.decodeIfPresent(SharedPeerLayout.self, forKey: .sharedLayout)
         self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
         self.lastClockBiasMs = try c.decodeIfPresent(Int64.self, forKey: .lastClockBiasMs) ?? 0
+        self.rememberedDisplayOrigins = try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)
     }
 }
 
@@ -172,6 +189,18 @@ final class PeerIdentityStore {
         return config.lastClockBiasMs
     }
 
+    var rememberedDisplayOrigins: [String: CGPoint] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let map = config.rememberedDisplayOrigins else { return [:] }
+        var out: [String: CGPoint] = [:]
+        out.reserveCapacity(map.count)
+        for (key, origin) in map {
+            out[key] = CGPoint(x: origin.xMm, y: origin.yMm)
+        }
+        return out
+    }
+
     func savePairedPeer(_ peer: TrustedPeerRecord) {
         lock.lock()
         config.pairedPeer = peer
@@ -186,6 +215,7 @@ final class PeerIdentityStore {
         config.sharedLayout = nil
         config.unifiedLayout = nil
         config.lastClockBiasMs = 0
+        config.rememberedDisplayOrigins = nil
         let snapshot = config
         lock.unlock()
         Self.writeConfig(snapshot, to: storageURL)
@@ -194,9 +224,36 @@ final class PeerIdentityStore {
     func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
         lock.lock()
         config.unifiedLayout = layout
+        if let layout {
+            Self.mergeRememberedOrigins(from: layout, into: &config.rememberedDisplayOrigins)
+        }
         let snapshot = config
         lock.unlock()
         Self.writeConfig(snapshot, to: storageURL)
+    }
+
+    private static let maxRememberedOriginEntries = 32
+
+    private static func mergeRememberedOrigins(
+        from layout: UnifiedWorkspaceLayout,
+        into storage: inout [String: PeerRememberedOrigin]?
+    ) {
+        guard !layout.displays.isEmpty else { return }
+        var map = storage ?? [:]
+        let stamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : PeerLayoutEngine.currentEpochMs()
+        for disp in layout.displays {
+            map[disp.id] = PeerRememberedOrigin(xMm: disp.xMm, yMm: disp.yMm, updatedAtMs: stamp)
+        }
+        if map.count > maxRememberedOriginEntries {
+            let kept = map.sorted { lhs, rhs in
+                let lt = lhs.value.updatedAtMs ?? 0
+                let rt = rhs.value.updatedAtMs ?? 0
+                if lt != rt { return lt > rt }
+                return lhs.key < rhs.key
+            }.prefix(maxRememberedOriginEntries)
+            map = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        storage = map
     }
 
     func saveClockBiasMs(_ biasMs: Int64) {

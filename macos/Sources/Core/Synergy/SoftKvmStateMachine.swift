@@ -2021,24 +2021,13 @@ enum SoftKvmTopologyGate {
             return (true, 0)
         }
 
-        let activeLocalPhysicalIds: Set<String> = Set(
-            (localTopology?.displays ?? []).compactMap { disp -> String? in
-                guard disp.isActive, !disp.pnpId.isEmpty, disp.serialNumber != 0 else { return nil }
-                return "\(disp.pnpId)#\(disp.serialNumber)"
-            }
-        )
-
+        let activeLocalDisplays = (localTopology?.displays ?? []).filter(\.isActive)
         let activePeerDisplays = peerTopology.displays.filter { peerDisp in
-            if !peerDisp.isActive {
-                if !peerDisp.pnpId.isEmpty && peerDisp.serialNumber != 0 {
-                    let physicalId = "\(peerDisp.pnpId)#\(peerDisp.serialNumber)"
-                    if activeLocalPhysicalIds.contains(physicalId) {
-                        return false
-                    }
-                }
-                return false
+            guard peerDisp.isActive else { return false }
+            let ownedByLocal = activeLocalDisplays.contains { localDisp in
+                PeerLayoutEngine.isSamePhysicalDisplay(localDisp, peerDisp)
             }
-            return true
+            return !ownedByLocal
         }
         if activePeerDisplays.isEmpty {
             return (true, 0)
