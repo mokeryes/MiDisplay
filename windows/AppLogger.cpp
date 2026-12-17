@@ -346,24 +346,34 @@ namespace MiDisplay
         if (message.empty()) return {};
         std::string text(message);
 
-        // 1) token=... / "bleToken":"..." / 'authToken': '...'
-        text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
-            std::string value = m[2].str();
-            if (AlreadyRedacted(value)) return m[0].str();
-            return m[1].str() + RedactValue(value);
-        });
+        bool hasToken = ToLowerAscii(text).find("token") != std::string::npos;
+        bool hasAuth = text.find("AUTH") != std::string::npos;
+        if (!hasToken && !hasAuth) return text;
 
-        // 2) token_hex <hex>
-        text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
-            return m[1].str() + std::string(kRedacted);
-        });
+        if (hasToken)
+        {
+            // 1) token=... / "bleToken":"..." / 'authToken': '...'
+            text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
+                std::string value = m[2].str();
+                if (AlreadyRedacted(value)) return m[0].str();
+                return m[1].str() + RedactValue(value);
+            });
 
-        // 3) AUTH <token>
-        text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
-            std::string value = m[2].str();
-            if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
-            return m[1].str() + RedactValue(value);
-        });
+            // 2) token_hex <hex>
+            text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
+                return m[1].str() + std::string(kRedacted);
+            });
+        }
+
+        if (hasAuth)
+        {
+            // 3) AUTH <token>
+            text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
+                std::string value = m[2].str();
+                if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
+                return m[1].str() + RedactValue(value);
+            });
+        }
 
         return text;
     }

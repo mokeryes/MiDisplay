@@ -329,6 +329,59 @@ namespace
             logger.Info("after-clear");
             t.Eq(logger.LogFilesOldestFirst().size(), std::size_t(1), "writable again");
         });
+
+        t.Case("RuntimeDiagnosticSummary：多行换行保留、逐行脱敏、原子覆盖、64KB上限与 ClearLogs 清理", [&] {
+            TempDir tmp("diag_summary");
+            AppLoggerOptions opts;
+            opts.directory = tmp.path / "Logs";
+            AppLogger logger(opts);
+
+            t.Eq(logger.DiagnosticSummaryFile(), opts.directory / "diag_state.txt", "diag_state.txt path");
+            t.Eq(logger.ReadRuntimeDiagnosticSummary(), std::string(""), "missing file -> empty string");
+
+            // 写入多行内容含多种敏感密钥与 CRLF，验证换行保留（不压扁）且密钥脱敏
+            std::string first =
+                "Host: WinPC (877EEAAF)\r\n"
+                "BLE: AUTH secret-pass-01\r\n"
+                "Config: {\"bleToken\":\"tok-json-99\", \"token\": \"raw-tok\"}\n"
+                "ADB: token_hex deadbeef01234567\n"
+                "Displays: 2 active";
+            t.Check(logger.WriteRuntimeDiagnosticSummary(first), "write summary ok");
+            t.Check(fs::exists(logger.DiagnosticSummaryFile()), "diag_state.txt exists");
+            t.Check(!fs::exists(opts.directory / "diag_state.txt.tmp"), "no tmp left behind");
+
+            std::string onDisk = ReadAll(logger.DiagnosticSummaryFile());
+            t.Check(!Contains(onDisk, "secret-pass-01"), "AUTH secret redacted on disk");
+            t.Check(!Contains(onDisk, "tok-json-99"), "bleToken redacted on disk");
+            t.Check(!Contains(onDisk, "raw-tok"), "token redacted on disk");
+            t.Check(!Contains(onDisk, "deadbeef01234567"), "token_hex redacted on disk");
+            t.Check(!Contains(onDisk, "\r"), "CRLF normalized to LF");
+            t.Check(!Contains(onDisk, "\xE2\x8F\x8E"), "newlines NOT flattened");
+
+            std::string readBack = logger.ReadRuntimeDiagnosticSummary();
+            t.Eq(readBack, onDisk, "read back matches sanitized disk content");
+            t.Check(Contains(readBack, "Host: WinPC (877EEAAF)\nBLE: AUTH [REDACTED]\n"), "multiline structure preserved");
+            t.Check(Contains(readBack, "Displays: 2 active"), "last line preserved");
+
+            // 原子覆盖更新
+            t.Check(logger.WriteRuntimeDiagnosticSummary("Line1\nLine2\n"), "atomic overwrite ok");
+            t.Eq(logger.ReadRuntimeDiagnosticSummary(), std::string("Line1\nLine2\n"), "overwritten content");
+            t.Check(!fs::exists(opts.directory / "diag_state.txt.tmp"), "no tmp left after overwrite");
+
+            // 即便磁盘文件被外部写入了未脱敏敏感信息或超过 64KB，读取时也会截断并脱敏
+            std::string huge(70 * 1024, 'A');
+            huge.replace(0, 22, "token=leak_from_disk\n");
+            WriteAll(logger.DiagnosticSummaryFile(), huge);
+            std::string safeRead = logger.ReadRuntimeDiagnosticSummary();
+            t.Check(!Contains(safeRead, "leak_from_disk"), "read path also sanitizes");
+            t.Check(Contains(safeRead, "token=[REDACTED]\n"), "read path redacts token");
+            t.Check(safeRead.size() <= 64u * 1024u + 32u, "read bounded by 64KB raw cap");
+
+            // ClearLogs 同步清理 diag_state.txt
+            logger.ClearLogs();
+            t.Check(!fs::exists(logger.DiagnosticSummaryFile()), "ClearLogs removes diag_state.txt");
+            t.Eq(logger.ReadRuntimeDiagnosticSummary(), std::string(""), "empty after ClearLogs");
+        });
     }
 
     // ------------------------------------------------------------------ Updater

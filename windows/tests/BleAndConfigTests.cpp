@@ -570,6 +570,58 @@ namespace
                 "Legacy profile defaults manualDisplayOverride to false and keeps linkedDisplayKey");
         });
 
+        t.Case("lastKnownLocalPort JSON 往返、非法值过滤与旧版 JSON 向后兼容", [&] {
+            BleProtocol::MonitorProfileData withDp;
+            withDp.id = "mon-dp";
+            withDp.adbEnabled = true;
+            withDp.adbAddress = "192.168.3.160:5555";
+            withDp.lastKnownLocalPort = 29;
+
+            BleProtocol::MonitorProfileData withHdmi;
+            withHdmi.id = "mon-hdmi";
+            withHdmi.adbEnabled = true;
+            withHdmi.adbAddress = "192.168.3.161:5555";
+            withHdmi.lastKnownLocalPort = 23;
+
+            BleProtocol::MonitorProfileData withoutPort;
+            withoutPort.id = "mon-none";
+            withoutPort.adbEnabled = true;
+            withoutPort.adbAddress = "192.168.3.162:5555";
+
+            BleProtocol::MonitorProfileData withInvalid;
+            withInvalid.id = "mon-invalid";
+            withInvalid.adbEnabled = true;
+            withInvalid.adbAddress = "192.168.3.163:5555";
+            withInvalid.lastKnownLocalPort = 99;
+
+            auto encoded = BleProtocol::SerializeMonitorProfilesJson({ withDp, withHdmi, withoutPort, withInvalid });
+            t.Check(encoded.find("\"lastKnownLocalPort\":29") != std::string::npos, "Valid port 29 serialized");
+            t.Check(encoded.find("\"lastKnownLocalPort\":23") != std::string::npos, "Valid port 23 serialized");
+            t.Check(encoded.find("\"lastKnownLocalPort\":99") == std::string::npos, "Invalid port 99 omitted from JSON");
+
+            auto decoded = BleProtocol::DeserializeMonitorProfilesJson(encoded);
+            t.Check(decoded.has_value() && decoded->size() == 4, "Round-trip 4 profiles with lastKnownLocalPort");
+            t.Check((*decoded)[0].lastKnownLocalPort == std::optional<int>(29), "Port 29 survives round-trip");
+            t.Check((*decoded)[1].lastKnownLocalPort == std::optional<int>(23), "Port 23 survives round-trip");
+            t.Check(!(*decoded)[2].lastKnownLocalPort.has_value(), "Missing port stays nullopt");
+            t.Check(!(*decoded)[3].lastKnownLocalPort.has_value(), "Invalid port omitted and decodes as nullopt");
+
+            // 全部合法源 23/24/29/30 往返 + 非法值/旧 JSON 缺字段兼容
+            std::string mixed =
+                "[{\"id\":\"p-24\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.10:5555\",\"lastKnownLocalPort\":24},"
+                "{\"id\":\"p-30\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.11:5555\",\"lastKnownLocalPort\":30},"
+                "{\"id\":\"p-bad\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.12:5555\",\"lastKnownLocalPort\":77},"
+                "{\"id\":\"p-str\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.13:5555\",\"lastKnownLocalPort\":\"29\"},"
+                "{\"id\":\"p-legacy\",\"adbEnabled\":true,\"adbAddress\":\"192.168.3.14:5555\"}]";
+            auto mixedDecoded = BleProtocol::DeserializeMonitorProfilesJson(mixed);
+            t.Check(mixedDecoded.has_value() && mixedDecoded->size() == 5, "Decode mixed valid/invalid/legacy lastKnownLocalPort");
+            t.Check((*mixedDecoded)[0].lastKnownLocalPort == std::optional<int>(24), "Port 24 decoded");
+            t.Check((*mixedDecoded)[1].lastKnownLocalPort == std::optional<int>(30), "Port 30 decoded");
+            t.Check(!(*mixedDecoded)[2].lastKnownLocalPort.has_value(), "Invalid int port 77 rejected to nullopt");
+            t.Check(!(*mixedDecoded)[3].lastKnownLocalPort.has_value(), "Wrong type string port rejected to nullopt");
+            t.Check(!(*mixedDecoded)[4].lastKnownLocalPort.has_value(), "Legacy JSON without lastKnownLocalPort defaults to nullopt");
+        });
+
         t.Case("ADB 一键配对蓝牙辅助纯函数（Token 沿用、Hex 编码、广播解析与无障碍防注入合并）", [&] {
             using namespace BleProtocol::Provisioner;
             t.Check(TokenToProvision("71833459", "00000000") == "71833459", "Keep existing custom token");

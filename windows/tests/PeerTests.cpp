@@ -2221,6 +2221,122 @@ namespace
             EXPECT_EQ(TrayProtocol::MaxUnifiedDisplays, 16);
         }
     }
+
+    // 25. PeerSmartPortClaim 线协议契约：往返/归一化/排序去重/非法值过滤/旧版兼容/合成 HostId 非冲突性
+    void TestPeerSmartPortClaimsContract()
+    {
+        // A. NormalizePortClaimHostOs
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("mac"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("MAC"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("MacOS"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("  macos  "), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("Windows"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("WIN"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("linux"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs(""), std::string(""));
+
+        // B. MakePeerSyntheticPortHostId：确定性、合法、长度 [9, 16] 且永不与 8 位 Hex HostId 冲突
+        auto checkSynthetic = [](std::string_view input, std::string_view expectedExact = {}) {
+            std::string id1 = PeerProtocol::MakePeerSyntheticPortHostId(input);
+            std::string id2 = PeerProtocol::MakePeerSyntheticPortHostId(input);
+            EXPECT_EQ(id1, id2);
+            EXPECT_TRUE(id1.size() >= 9 && id1.size() <= 16);
+            EXPECT_TRUE(BleProtocol::IsValidHostId(id1));
+            EXPECT_TRUE(id1.rfind("PEER_", 0) == 0);
+            EXPECT_TRUE(!BleProtocol::NormalizeDeviceId(id1).has_value()); // 永不与 8 位 Hex HostId 冲突
+            if (!expectedExact.empty())
+            {
+                EXPECT_EQ(id1, std::string(expectedExact));
+            }
+        };
+        checkSynthetic("877eeaaf", "PEER_877EEAAF");
+        checkSynthetic("123e4567-e89b-12d3-a456-426614174000", "PEER_123E4567E89");
+        checkSynthetic("", "PEER_LINK");
+        checkSynthetic("---:::***", "PEER_LINK");
+        checkSynthetic("a1"); // 短输入仍满足 [9, 16]
+
+        // C. ToJson / ParsePeerSmartPortClaim 单项编解码与非法值过滤
+        {
+            PeerProtocol::PeerSmartPortClaim raw{ "877e-eaaf", 29, "MacOS", true };
+            auto jsonVal = PeerProtocol::ToJson(raw);
+            auto parsed = PeerProtocol::ParsePeerSmartPortClaim(jsonVal);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(parsed->smartMonitorId, std::string("877EEAAF"));
+            EXPECT_EQ(parsed->port, 29);
+            EXPECT_EQ(parsed->hostOs, std::string("mac"));
+            EXPECT_TRUE(parsed->softDisconnected);
+
+            // softDisconnected 缺省为 false
+            auto noSd = PeerProtocol::Json::Parse(
+                R"({"smartMonitorId":"aabbccdd","port":23,"hostOs":"windows"})");
+            EXPECT_TRUE(noSd.has_value());
+            auto parsedNoSd = PeerProtocol::ParsePeerSmartPortClaim(*noSd);
+            EXPECT_TRUE(parsedNoSd.has_value());
+            EXPECT_EQ(parsedNoSd->smartMonitorId, std::string("AABBCCDD"));
+            EXPECT_EQ(parsedNoSd->port, 23);
+            EXPECT_EQ(parsedNoSd->hostOs, std::string("win"));
+            EXPECT_TRUE(!parsedNoSd->softDisconnected);
+
+            // 非法 smartMonitorId / 非法 port / 非法 hostOs -> nullopt
+            auto badId = PeerProtocol::Json::Parse(R"({"smartMonitorId":"ZZZZ","port":29,"hostOs":"mac"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badId).has_value());
+            auto badPort = PeerProtocol::Json::Parse(R"({"smartMonitorId":"877EEAAF","port":99,"hostOs":"mac"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badPort).has_value());
+            auto badOs = PeerProtocol::Json::Parse(R"({"smartMonitorId":"877EEAAF","port":29,"hostOs":"linux"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badOs).has_value());
+        }
+
+        // D. PeerHostTopology 往返：过滤非法项、按 (smartMonitorId, port) 稳定排序去重
+        {
+            PeerProtocol::PeerHostTopology topo{};
+            topo.hostId = "mac-host-01";
+            topo.hostName = "MacBook";
+            topo.os = "macos";
+            topo.activeDisplayCount = 2;
+            topo.smartPortClaims = {
+                { "bb22-cc33", 29, "MacOS", false },
+                { "invalid-id", 29, "mac", false },     // 应被过滤
+                { "aa11bb22", 24, "win", true },
+                { "aa11bb22", 23, "Windows", false },
+                { "AA11BB22", 24, "mac", false },       // 与前面 (AA11BB22, 24) 重复，应去重保留首个
+                { "aa11bb22", 88, "mac", false },       // 非法端口应被过滤
+                { "cc33dd44", 30, "bsd", false },       // 非法 OS 应被过滤
+            };
+
+            std::string wire = PeerProtocol::SerializePeerHostTopology(topo);
+            EXPECT_TRUE(wire.find("\"smartPortClaims\"") != std::string::npos);
+            auto decoded = PeerProtocol::ParsePeerHostTopology(wire);
+            EXPECT_TRUE(decoded.has_value());
+            EXPECT_EQ(decoded->smartPortClaims.size(), size_t(3));
+            EXPECT_EQ(decoded->smartPortClaims[0], (PeerProtocol::PeerSmartPortClaim{ "AA11BB22", 23, "win", false }));
+            EXPECT_EQ(decoded->smartPortClaims[1], (PeerProtocol::PeerSmartPortClaim{ "AA11BB22", 24, "win", true }));
+            EXPECT_EQ(decoded->smartPortClaims[2], (PeerProtocol::PeerSmartPortClaim{ "BB22CC33", 29, "mac", false }));
+        }
+
+        // E. 空 smartPortClaims（或全非法）省略字段；旧版 TopologyHello 缺字段兼容
+        {
+            PeerProtocol::PeerHostTopology emptyTopo{};
+            emptyTopo.hostId = "win-host-01";
+            emptyTopo.hostName = "DeskPC";
+            emptyTopo.os = "windows";
+            emptyTopo.activeDisplayCount = 1;
+            std::string wireEmpty = PeerProtocol::SerializePeerHostTopology(emptyTopo);
+            EXPECT_TRUE(wireEmpty.find("smartPortClaims") == std::string::npos);
+
+            PeerProtocol::PeerHostTopology allInvalid = emptyTopo;
+            allInvalid.smartPortClaims = { { "bad", 99, "bsd", false } };
+            std::string wireInvalid = PeerProtocol::SerializePeerHostTopology(allInvalid);
+            EXPECT_TRUE(wireInvalid.find("smartPortClaims") == std::string::npos);
+
+            std::string legacyJson =
+                R"({"hostId":"legacy-mac","hostName":"OldMac","os":"macos","activeDisplayCount":1,"displays":[]})";
+            auto legacy = PeerProtocol::ParsePeerHostTopology(legacyJson);
+            EXPECT_TRUE(legacy.has_value());
+            EXPECT_EQ(legacy->hostId, std::string("legacy-mac"));
+            EXPECT_TRUE(legacy->smartPortClaims.empty());
+        }
+    }
 } // namespace
 
 int main()
@@ -2250,6 +2366,7 @@ int main()
     RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);
     RunTest("OffHost Layout Guard Preserves Calibrated Peer & 3-Screen Round-Trip Seams", TestOffHostLayoutGuardPreservesCalibratedPeerAndThreeScreenRoundTrip);
     RunTest("Unpair Preserves Local Calibration, Homogeneous Seams, HiDPI SafeMmExtent & 16-Display Capacity", TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback);
+    RunTest("PeerSmartPortClaim Wire Contract, Sorting/Dedup, Legacy Compat & Synthetic PortHostId", TestPeerSmartPortClaimsContract);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
