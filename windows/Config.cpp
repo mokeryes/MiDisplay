@@ -822,6 +822,7 @@ bool Config::SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& l
 {
     auto cfg = LoadPeerLinkConfig();
     cfg.unifiedLayout = layout;
+    PeerProtocol::RecordRememberedDisplayOrigins(cfg.rememberedDisplayOrigins, layout);
     return SavePeerLinkConfig(cfg);
 }
 

@@ -455,7 +455,68 @@ int main()
     });
 
     // ========================================================================
-    // 5. Non-Windows CcdSoftDisconnectManager Safe Stubs
+    // 5. IsDisplayVisiblyOnLocalHost (OS Headless Keep-Alive vs Peer Visibility)
+    // ========================================================================
+    check("IsDisplayVisiblyOnLocalHost 测试矩阵（在线异机/在线本机/离线 fail-open/未知端口/0ms 乐观切回）", [] {
+        using namespace OffHostDisconnect;
+
+        MonitorEvaluationInput base;
+        base.monitorId = "mon-xmi";
+        base.hasPhysicalDisplay = true;
+        base.physicalDisplayKey = L"\\\\?\\DISPLAY#XMI27B3#5&1111#{guid}";
+        base.lockedLocalPort = 23; // Windows = HDMI 1
+
+        // 1) 在线且明确 OnOtherHost -> false（虽然 OS 层防无头保活，但 Peer 层真实不可见）
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = true;
+            in.currentSource = 29; // Mac = DP
+            Expect(!IsDisplayVisiblyOnLocalHost(in), "在线 OnOtherHost 必须返回 false");
+        }
+
+        // 2) 在线且 OnLocalHost -> true
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = true;
+            in.currentSource = 23;
+            Expect(IsDisplayVisiblyOnLocalHost(in), "在线 OnLocalHost 必须返回 true");
+        }
+
+        // 3) 离线（!isOnline）即便上次缓存为 OnOtherHost -> true（fail-open）
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = false;
+            in.currentSource = 29;
+            Expect(IsDisplayVisiblyOnLocalHost(in), "离线即使缓存为 OnOtherHost 也必须 fail-open 返回 true");
+        }
+
+        // 4) 未知本机端口 / 非法输入源 -> true（fail-open）
+        {
+            MonitorEvaluationInput inUnknownPort = base;
+            inUnknownPort.isOnline = true;
+            inUnknownPort.lockedLocalPort.reset();
+            inUnknownPort.pinnedLocalPort.reset();
+            inUnknownPort.currentSource = 29;
+            Expect(IsDisplayVisiblyOnLocalHost(inUnknownPort), "未知本机端口必须 fail-open 返回 true");
+
+            MonitorEvaluationInput inBadSource = base;
+            inBadSource.isOnline = true;
+            inBadSource.currentSource = -1;
+            Expect(IsDisplayVisiblyOnLocalHost(inBadSource), "非法输入源必须 fail-open 返回 true");
+        }
+
+        // 5) pendingLocalSwitchTarget == localPort -> true（0ms 切回立即恢复可见）
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = true;
+            in.currentSource = 29; // 硬件尚未回报新源
+            in.pendingLocalSwitchTarget = 23;
+            Expect(IsDisplayVisiblyOnLocalHost(in), "pendingLocalSwitchTarget 命中本机端口应 0ms 立即返回 true");
+        }
+    });
+
+    // ========================================================================
+    // 6. Non-Windows CcdSoftDisconnectManager Safe Stubs
     // ========================================================================
     check("SystemDisplay::CcdSoftDisconnectManager 非 Windows 平台空桩安全可调", [] {
 #ifndef _WIN32

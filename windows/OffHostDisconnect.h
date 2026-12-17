@@ -132,6 +132,14 @@ namespace OffHostDisconnect
         return (*source == *localPort) ? HostOwnership::OnLocalHost : HostOwnership::OnOtherHost;
     }
 
+    // 判定智能显示器当前是否真实可见于本机（拆分 OS 防无头保活与 Peer 真实可见活跃）：
+    // 仅当在线且明确判定当前输入源归属异机 (OnOtherHost) 时返回 false；
+    // 其余情况（离线、端口未知 Unknown、切回本机中 pendingLocalSwitchTarget == localPort、OnLocalHost）一律 fail-open 返回 true。
+    inline bool IsDisplayVisiblyOnLocalHost(MonitorEvaluationInput const& in) noexcept
+    {
+        return !(in.isOnline && ClassifyOwnership(in) == HostOwnership::OnOtherHost);
+    }
+
     class Coordinator
     {
     public:
