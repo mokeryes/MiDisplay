@@ -1,6 +1,7 @@
 #include "ClipboardAndFileSync.h"
 #include "ClipboardSyncProtocol.h"
 #include "TransferCapsuleHud.h"
+#include "TrayProtocol.h"
 #include "PeerProtocol.h"
 
 #include <atomic>
@@ -1521,6 +1522,178 @@ namespace
         EXPECT_EQ(tickAt20s.stallTimeoutReceives[0], std::string("recv-stall"));
         EXPECT_EQ(mt.FindSnapshot("recv-stall")->phase, ClipboardSync::TransferPhase::Failed);
     }
+
+    // 15. TrayProtocol::TransferSlotItem POD 契约、多槽数组与 Pause/Resume 命令闭区间校验
+    void TestTrayProtocolMultiTransferPodAndCommandRange()
+    {
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::TransferSlotItem>);
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::Snapshot>);
+
+        EXPECT_EQ(TrayProtocol::MaxTransferSlots, 8);
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::Refresh) < static_cast<UINT>(TrayProtocol::Command::PauseFileTransfer));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::PauseFileTransfer) < static_cast<UINT>(TrayProtocol::Command::Exit));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::Refresh) < static_cast<UINT>(TrayProtocol::Command::ResumeFileTransfer));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::ResumeFileTransfer) < static_cast<UINT>(TrayProtocol::Command::Exit));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::CancelFileTransfer) < static_cast<UINT>(TrayProtocol::Command::Exit));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::DismissTransferCapsule) < static_cast<UINT>(TrayProtocol::Command::Exit));
+
+        TrayProtocol::Snapshot src{};
+        EXPECT_EQ(src.transferCount, 0);
+        EXPECT_EQ(std::size(src.transfers), static_cast<size_t>(8));
+        EXPECT_EQ(src.transfers[0].slotId, 0u);
+        EXPECT_EQ(src.transfers[0].etaSeconds, -1);
+
+        src.transferCount = 3;
+        src.transfers[0].slotId = 11;
+        src.transfers[0].direction = 2;
+        src.transfers[0].phase = 1;
+        src.transfers[0].manifestFinal = true;
+        src.transfers[0].capsuleVisible = true;
+        src.transfers[0].percent = 45;
+        src.transfers[0].bytesDone = 4500;
+        src.transfers[0].totalBytes = 10000;
+        src.transfers[0].bytesPerSec = 1048576.0;
+        src.transfers[0].etaSeconds = 5;
+
+        src.transfers[1].slotId = 12;
+        src.transfers[1].direction = 1;
+        src.transfers[1].phase = 5; // Paused
+        src.transfers[1].manifestFinal = true;
+        src.transfers[1].capsuleVisible = true;
+        src.transfers[1].percent = 60;
+
+        src.transfers[2].slotId = 13;
+        src.transfers[2].direction = 2;
+        src.transfers[2].phase = 2; // Completed
+        src.transfers[2].isDropFallback = true;
+        src.transfers[2].capsuleVisible = true;
+
+        TrayProtocol::Snapshot dst{};
+        std::memcpy(&dst, &src, sizeof(TrayProtocol::Snapshot));
+        EXPECT_EQ(dst.transferCount, 3);
+        EXPECT_EQ(dst.transfers[0].slotId, 11u);
+        EXPECT_EQ(dst.transfers[0].phase, 1);
+        EXPECT_EQ(dst.transfers[0].percent, 45);
+        EXPECT_EQ(dst.transfers[1].slotId, 12u);
+        EXPECT_EQ(dst.transfers[1].phase, 5);
+        EXPECT_EQ(dst.transfers[2].slotId, 13u);
+        EXPECT_TRUE(dst.transfers[2].isDropFallback);
+    }
+
+    // 16. TransferCapsuleHud 多行堆叠布局、Paused(5) 与非重叠按钮命中几何单测
+    void TestTransferCapsuleStackLayoutAndHitGeometry()
+    {
+        EXPECT_EQ(static_cast<int>(TransferHud::Phase::Paused), 5);
+
+        auto makeItem = [](uint32_t slotId, TransferHud::Direction dir, TransferHud::Phase phase, bool visible = true) {
+            TransferHud::CapsuleModel m{};
+            m.visible = visible;
+            m.slotId = slotId;
+            m.direction = dir;
+            m.phase = phase;
+            m.manifestFinal = true;
+            m.percent = 50;
+            m.headline = L"Sample.bin";
+            return m;
+        };
+
+        // 16a. 空态 / 不可见 / Idle / Cancelled 均不展示
+        auto emptyLayout = TransferHud::ComputeStackLayout({
+            makeItem(1, TransferHud::Direction::Receiving, TransferHud::Phase::Idle, true),
+            makeItem(2, TransferHud::Direction::Sending, TransferHud::Phase::Cancelled, true),
+            makeItem(3, TransferHud::Direction::Receiving, TransferHud::Phase::Running, false),
+        }, 1.0);
+        EXPECT_EQ(emptyLayout.visibleCount, 0);
+        EXPECT_EQ(emptyLayout.totalCount, 0);
+        EXPECT_NEAR(emptyLayout.bodyWidthDip, 0.0f, 0.01f);
+        EXPECT_NEAR(emptyLayout.bodyHeightDip, 0.0f, 0.01f);
+        EXPECT_TRUE(emptyLayout.rows.empty());
+
+        // 16b. 1 项保持 352x64 DIP，双圆钮不重叠且位于行内，DPI 缩放正确
+        auto oneLayout = TransferHud::ComputeStackLayout({
+            makeItem(10, TransferHud::Direction::Receiving, TransferHud::Phase::Running)
+        }, 1.5);
+        EXPECT_EQ(oneLayout.totalCount, 1);
+        EXPECT_EQ(oneLayout.visibleCount, 1);
+        EXPECT_EQ(oneLayout.overflowCount, 0);
+        EXPECT_NEAR(oneLayout.bodyWidthDip, 352.0f, 0.01f);
+        EXPECT_NEAR(oneLayout.bodyHeightDip, 64.0f, 0.01f);
+        EXPECT_TRUE(oneLayout.overflowFooterRect.Empty());
+        EXPECT_EQ(oneLayout.rows.size(), 1u);
+        EXPECT_EQ(oneLayout.rows[0].slotId, 10u);
+        EXPECT_TRUE(!oneLayout.rows[0].pauseResumeBtnRect.Empty());
+        EXPECT_TRUE(!oneLayout.rows[0].cancelOrDismissBtnRect.Empty());
+        EXPECT_TRUE(oneLayout.rows[0].actionBtnRect.Empty());
+        EXPECT_TRUE(oneLayout.rows[0].pauseResumeBtnRect.right < oneLayout.rows[0].cancelOrDismissBtnRect.left);
+        EXPECT_TRUE(oneLayout.rows[0].rowRect.Contains(
+            (oneLayout.rows[0].pauseResumeBtnRect.left + oneLayout.rows[0].pauseResumeBtnRect.right) * 0.5f,
+            (oneLayout.rows[0].pauseResumeBtnRect.top + oneLayout.rows[0].pauseResumeBtnRect.bottom) * 0.5f));
+        EXPECT_TRUE(oneLayout.rows[0].rowRect.Contains(
+            (oneLayout.rows[0].cancelOrDismissBtnRect.left + oneLayout.rows[0].cancelOrDismissBtnRect.right) * 0.5f,
+            (oneLayout.rows[0].cancelOrDismissBtnRect.top + oneLayout.rows[0].cancelOrDismissBtnRect.bottom) * 0.5f));
+        EXPECT_EQ(oneLayout.pixelWidth, static_cast<int>(std::lround(static_cast<double>(oneLayout.windowWidthDip) * 1.5)));
+        EXPECT_EQ(oneLayout.pixelHeight, static_cast<int>(std::lround(static_cast<double>(oneLayout.windowHeightDip) * 1.5)));
+
+        // 16c. 2 项堆叠（352x128 DIP），优先级排序 Paused > Completed，Completed 接收态有非重叠 actionBtnRect
+        auto compRecv = makeItem(21, TransferHud::Direction::Receiving, TransferHud::Phase::Completed);
+        compRecv.isDropFallback = true;
+        auto pausedSend = makeItem(22, TransferHud::Direction::Sending, TransferHud::Phase::Paused);
+        auto twoLayout = TransferHud::ComputeStackLayout({ compRecv, pausedSend }, 1.0);
+        EXPECT_EQ(twoLayout.visibleCount, 2);
+        EXPECT_EQ(twoLayout.overflowCount, 0);
+        EXPECT_NEAR(twoLayout.bodyWidthDip, 352.0f, 0.01f);
+        EXPECT_NEAR(twoLayout.bodyHeightDip, 128.0f, 0.01f);
+        EXPECT_EQ(twoLayout.rows[0].slotId, 22u);
+        EXPECT_EQ(twoLayout.rows[0].phase, TransferHud::Phase::Paused);
+        EXPECT_TRUE(!twoLayout.rows[0].pauseResumeBtnRect.Empty());
+        EXPECT_EQ(twoLayout.rows[1].slotId, 21u);
+        EXPECT_EQ(twoLayout.rows[1].phase, TransferHud::Phase::Completed);
+        EXPECT_TRUE(twoLayout.rows[1].isDropFallback);
+        EXPECT_TRUE(twoLayout.rows[1].pauseResumeBtnRect.Empty());
+        EXPECT_TRUE(!twoLayout.rows[1].actionBtnRect.Empty());
+        EXPECT_TRUE(twoLayout.rows[1].actionBtnRect.right < twoLayout.rows[1].cancelOrDismissBtnRect.left);
+        EXPECT_NEAR(twoLayout.rows[0].rowRect.bottom, twoLayout.rows[1].rowRect.top, 0.01f);
+
+        // 16d. 3 项堆叠（352x192 DIP），优先级 Running > Failed > Completed，无溢出栏
+        auto threeLayout = TransferHud::ComputeStackLayout({
+            makeItem(31, TransferHud::Direction::Sending, TransferHud::Phase::Completed),
+            makeItem(32, TransferHud::Direction::Receiving, TransferHud::Phase::Failed),
+            makeItem(33, TransferHud::Direction::Receiving, TransferHud::Phase::Running),
+        }, 1.0);
+        EXPECT_EQ(threeLayout.visibleCount, 3);
+        EXPECT_EQ(threeLayout.overflowCount, 0);
+        EXPECT_NEAR(threeLayout.bodyHeightDip, 192.0f, 0.01f);
+        EXPECT_TRUE(threeLayout.overflowFooterRect.Empty());
+        EXPECT_EQ(threeLayout.rows[0].slotId, 33u); // Running
+        EXPECT_EQ(threeLayout.rows[1].slotId, 32u); // Failed
+        EXPECT_EQ(threeLayout.rows[2].slotId, 31u); // Completed
+        EXPECT_TRUE(threeLayout.rows[1].pauseResumeBtnRect.Empty());
+        EXPECT_TRUE(threeLayout.rows[1].actionBtnRect.Empty());
+        EXPECT_TRUE(!threeLayout.rows[1].cancelOrDismissBtnRect.Empty());
+        // Completed Sending 无本地目录，actionBtnRect 应为空
+        EXPECT_TRUE(threeLayout.rows[2].actionBtnRect.Empty());
+
+        // 16e. 5 项溢出（>3 项）：最多显示 3 行 + 24 DIP 溢出汇总栏（总高 216 DIP）
+        auto fiveLayout = TransferHud::ComputeStackLayout({
+            makeItem(41, TransferHud::Direction::Receiving, TransferHud::Phase::Completed),
+            makeItem(42, TransferHud::Direction::Sending, TransferHud::Phase::Paused),
+            makeItem(43, TransferHud::Direction::Receiving, TransferHud::Phase::Running),
+            makeItem(44, TransferHud::Direction::Sending, TransferHud::Phase::Running),
+            makeItem(45, TransferHud::Direction::Receiving, TransferHud::Phase::Failed),
+        }, 1.0);
+        EXPECT_EQ(fiveLayout.totalCount, 5);
+        EXPECT_EQ(fiveLayout.visibleCount, 3);
+        EXPECT_EQ(fiveLayout.overflowCount, 2);
+        EXPECT_NEAR(fiveLayout.bodyWidthDip, 352.0f, 0.01f);
+        EXPECT_NEAR(fiveLayout.bodyHeightDip, 216.0f, 0.01f);
+        EXPECT_EQ(fiveLayout.rows[0].slotId, 43u); // Running #1
+        EXPECT_EQ(fiveLayout.rows[1].slotId, 44u); // Running #2
+        EXPECT_EQ(fiveLayout.rows[2].slotId, 42u); // Paused #1
+        EXPECT_TRUE(!fiveLayout.overflowFooterRect.Empty());
+        EXPECT_NEAR(fiveLayout.overflowFooterRect.Height(), 24.0f, 0.01f);
+        EXPECT_NEAR(fiveLayout.overflowFooterRect.top, fiveLayout.rows[2].rowRect.bottom, 0.01f);
+        EXPECT_NEAR(fiveLayout.overflowFooterRect.bottom, fiveLayout.bodyRect.bottom, 0.01f);
+    }
 } // namespace
 
 int main()
@@ -1540,6 +1713,8 @@ int main()
     RunTest("MultiTransferTracker Concurrency(4/8), Paused Quota Exemption & Tombstone Guard", TestMultiTransferTrackerTombstoneAndConcurrency);
     RunTest("Paused In-Flight Chunk Absorption, Zero-Loss Resume SHA-256 & W3 Cancel", TestPauseInFlightAbsorptionZeroLossResumeAndCancelNoStreamEnd);
     RunTest("16-Slot FileTokenTable (10min TTL) & W1/W2 Watchdog Timeouts (Paused Exempt)", TestFileTokenTableAndWatchdogTimeouts);
+    RunTest("TrayProtocol TransferSlotItem POD Contract & Pause/Resume Command Range", TestTrayProtocolMultiTransferPodAndCommandRange);
+    RunTest("TransferCapsuleHud Multi-Row Stack Layout, Paused(5) & Non-Overlapping Hit Rects", TestTransferCapsuleStackLayoutAndHitGeometry);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

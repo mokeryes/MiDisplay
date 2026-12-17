@@ -492,18 +492,56 @@ std::wstring AppState::TrayTooltip() const
 {
     if (m_clipSync)
     {
-        auto clipSnap = m_clipSync->GetUiSnapshot();
-        if (clipSnap.transfer.phase == ClipboardSync::TransferPhase::Running)
+        auto transfers = m_clipSync->GetTransferSnapshots();
+        int runningCount = 0;
+        int pausedCount = 0;
+        uint64_t runningBytesDone = 0;
+        uint64_t runningTotalBytes = 0;
+        int runningPercentSum = 0;
+        int runningKnownCount = 0;
+        for (auto const& t : transfers)
         {
-            std::wstring verb = (clipSnap.transfer.direction == ClipboardSync::TransferDirection::Sending)
-                ? L"正在发送 "
-                : L"正在接收 ";
-            std::wstring headline = Util::Utf8ToWide(clipSnap.transfer.headline);
-            if (clipSnap.transfer.manifestFinal)
+            if (t.phase == ClipboardSync::TransferPhase::Running)
             {
-                return L"MiDisplay · " + verb + headline + L" (" + std::to_wstring(clipSnap.transfer.percent) + L"%)";
+                ++runningCount;
+                if (t.manifestFinal)
+                {
+                    ++runningKnownCount;
+                    runningPercentSum += std::clamp(t.percent, 0, 100);
+                    if (t.totalBytes > 0)
+                    {
+                        runningBytesDone += std::min(t.bytesDone, t.totalBytes);
+                        runningTotalBytes += t.totalBytes;
+                    }
+                }
             }
-            return L"MiDisplay · " + verb + headline + L" (正在计算大小…)";
+            else if (t.phase == ClipboardSync::TransferPhase::Paused)
+            {
+                ++pausedCount;
+            }
+        }
+        if (runningCount > 0 && pausedCount > 0)
+        {
+            return L"MiDisplay · " + std::to_wstring(runningCount) + L" 项传输中，"
+                + std::to_wstring(pausedCount) + L" 项已暂停";
+        }
+        if (runningCount > 0)
+        {
+            if (runningTotalBytes > 0)
+            {
+                int aggPct = std::clamp(static_cast<int>((runningBytesDone * 100ULL) / runningTotalBytes), 0, 100);
+                return L"MiDisplay · 正在传输 " + std::to_wstring(runningCount) + L" 项 · " + std::to_wstring(aggPct) + L"%";
+            }
+            if (runningKnownCount > 0)
+            {
+                int aggPct = std::clamp(runningPercentSum / runningKnownCount, 0, 100);
+                return L"MiDisplay · 正在传输 " + std::to_wstring(runningCount) + L" 项 · " + std::to_wstring(aggPct) + L"%";
+            }
+            return L"MiDisplay · 正在传输 " + std::to_wstring(runningCount) + L" 项 · 计算中…";
+        }
+        if (pausedCount > 0)
+        {
+            return L"MiDisplay · 已暂停 " + std::to_wstring(pausedCount) + L" 项传输（点击面板继续）";
         }
     }
     auto const* entry = ActiveEntry();
@@ -988,6 +1026,45 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         }
         CopyWideTruncated(snap.transferFirstPath, std::size(snap.transferFirstPath), Util::Utf8ToWide(clip.transfer.firstFinalizedPathUtf8));
         CopyWideTruncated(snap.transferDestDir, std::size(snap.transferDestDir), Util::Utf8ToWide(clip.transfer.destDirUtf8));
+
+        auto transferPhaseRank = [](ClipboardSync::TransferPhase phase) noexcept -> int {
+            switch (phase)
+            {
+            case ClipboardSync::TransferPhase::Running: return 0;
+            case ClipboardSync::TransferPhase::Paused: return 1;
+            case ClipboardSync::TransferPhase::Failed: return 2;
+            case ClipboardSync::TransferPhase::Completed: return 3;
+            default: return 4;
+            }
+        };
+        auto allTransfers = m_clipSync->GetTransferSnapshots();
+        std::stable_sort(allTransfers.begin(), allTransfers.end(), [&](auto const& a, auto const& b) {
+            return transferPhaseRank(a.phase) < transferPhaseRank(b.phase);
+        });
+        int trCount = std::min(static_cast<int>(allTransfers.size()), TrayProtocol::MaxTransferSlots);
+        snap.transferCount = trCount;
+        for (int i = 0; i < trCount; ++i)
+        {
+            auto const& src = allTransfers[static_cast<size_t>(i)];
+            auto& dst = snap.transfers[i];
+            dst.slotId = src.slotId;
+            dst.direction = static_cast<int>(src.direction);
+            dst.phase = static_cast<int>(src.phase);
+            dst.manifestFinal = src.manifestFinal;
+            dst.isDropFallback = (src.phase == ClipboardSync::TransferPhase::Completed) && src.fallbackDefaultNotice;
+            dst.capsuleVisible = src.capsuleVisible;
+            dst.filesDone = src.filesDone;
+            dst.totalFiles = src.totalFiles;
+            dst.bytesDone = src.bytesDone;
+            dst.totalBytes = src.totalBytes;
+            dst.percent = src.percent;
+            dst.bytesPerSec = src.ewmaBytesPerSec;
+            dst.etaSeconds = src.etaSeconds;
+            CopyWideTruncated(dst.headline, std::size(dst.headline), Util::Utf8ToWide(src.headline));
+            CopyWideTruncated(dst.error, std::size(dst.error), Util::Utf8ToWide(src.errorMessage));
+            CopyWideTruncated(dst.firstPath, std::size(dst.firstPath), Util::Utf8ToWide(src.firstFinalizedPathUtf8));
+            CopyWideTruncated(dst.destDir, std::size(dst.destDir), Util::Utf8ToWide(src.destDirUtf8));
+        }
     }
     else
     {
@@ -6709,14 +6786,76 @@ void AppState::DismissRemoteFileIndex()
     if (m_clipSync) m_clipSync->DismissPendingRemoteIndex();
 }
 
-void AppState::CancelFileTransfer()
+void AppState::PauseFileTransfer(uint32_t slotId)
 {
-    if (m_clipSync) m_clipSync->CancelActiveTransfer();
+    if (!m_clipSync) return;
+    if (slotId != 0)
+    {
+        (void)m_clipSync->PauseTransferBySlot(slotId);
+    }
+    else
+    {
+        auto snaps = m_clipSync->GetTransferSnapshots();
+        for (auto const& s : snaps)
+        {
+            if (s.phase == ClipboardSync::TransferPhase::Running && s.slotId != 0)
+            {
+                (void)m_clipSync->PauseTransferBySlot(s.slotId);
+                break;
+            }
+        }
+    }
+    Notify();
 }
 
-void AppState::DismissTransferCapsule()
+void AppState::ResumeFileTransfer(uint32_t slotId)
 {
-    if (m_clipSync) m_clipSync->DismissTransferCapsule();
+    if (!m_clipSync) return;
+    if (slotId != 0)
+    {
+        (void)m_clipSync->ResumeTransferBySlot(slotId);
+    }
+    else
+    {
+        auto snaps = m_clipSync->GetTransferSnapshots();
+        for (auto const& s : snaps)
+        {
+            if (s.phase == ClipboardSync::TransferPhase::Paused && s.slotId != 0)
+            {
+                (void)m_clipSync->ResumeTransferBySlot(s.slotId);
+                break;
+            }
+        }
+    }
+    Notify();
+}
+
+void AppState::CancelFileTransfer(uint32_t slotId)
+{
+    if (!m_clipSync) return;
+    if (slotId != 0)
+    {
+        (void)m_clipSync->CancelTransferBySlot(slotId);
+    }
+    else
+    {
+        m_clipSync->CancelActiveTransfer();
+    }
+    Notify();
+}
+
+void AppState::DismissTransferCapsule(uint32_t slotId)
+{
+    if (!m_clipSync) return;
+    if (slotId != 0)
+    {
+        m_clipSync->DismissTransferBySlot(slotId);
+    }
+    else
+    {
+        m_clipSync->DismissTransferCapsule();
+    }
+    Notify();
 }
 
 void AppState::HandleSystemSuspend()
