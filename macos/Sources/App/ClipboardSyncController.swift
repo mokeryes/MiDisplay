@@ -285,9 +285,38 @@ final class ClipboardSyncController: ObservableObject {
             return
         }
 
-        // B4：提交前预检 Bulk 数据通道连通性，未连通时即时报错提示，防止传输卡死在 .preparing
-        guard peerLink.isBulkConnected else {
-            surfaceBulkDisconnectedDragDropError(for: session)
+        // B4：提交前预检 Bulk 数据通道连通性；若 Control 在线但 Bulk 暂未就绪，立即触发按需自愈补连（有线 ~3ms），
+        // 避免误报「文件传输通道未连接」或让拉流卡死在 .preparing。
+        if !peerLink.isBulkConnected {
+            guard peerLink.isConnected else {
+                surfaceBulkDisconnectedDragDropError(for: session)
+                return
+            }
+            AppLogger.shared.info(
+                "跨设备文件拖拽投放：Bulk 通道暂未就绪，正在按需补连 (dragId=\(session.dragId))",
+                category: .peer
+            )
+            peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        guard ready || self.peerLink.isBulkConnected else {
+                            self.surfaceBulkDisconnectedDragDropError(for: session)
+                            return
+                        }
+                        self.resolveAndPullDragDrop(session: session, dropPoint: dropPoint)
+                    }
+                }
+            }
+            return
+        }
+
+        resolveAndPullDragDrop(session: session, dropPoint: dropPoint)
+    }
+
+    private func resolveAndPullDragDrop(session: DragSessionSyncPayload, dropPoint: CGPoint) {
+        if activeTransfer?.phase.isActive == true {
+            resurfaceCapsuleForActiveTransfer()
             return
         }
 
@@ -386,6 +415,22 @@ final class ClipboardSyncController: ObservableObject {
         }
         let destURL = defaultPasteDirectoryURL
         try? FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+        if !peerLink.isBulkConnected && peerLink.isConnected {
+            peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, ready || self.peerLink.isBulkConnected,
+                              self.activeTransfer?.phase.isActive != true,
+                              let currentIdx = self.armedRemoteFileIndex,
+                              currentIdx.token == idx.token else {
+                            return
+                        }
+                        self.startPull(index: currentIdx, destinationURL: destURL, targetKind: .finderWindow)
+                    }
+                }
+            }
+            return
+        }
         startPull(index: idx, destinationURL: destURL, targetKind: .finderWindow)
     }
 
@@ -757,6 +802,23 @@ final class ClipboardSyncController: ObservableObject {
             guard self.activeTransfer?.phase.isActive != true,
                   let currentIdx = self.armedRemoteFileIndex,
                   currentIdx.token == armedToken else {
+                return
+            }
+            if !self.peerLink.isBulkConnected && self.peerLink.isConnected {
+                AppLogger.shared.info("跨机文件粘贴：Bulk 通道暂未就绪，正在按需补连", category: .peer)
+                self.peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, ready || self.peerLink.isBulkConnected,
+                                  self.activeTransfer?.phase.isActive != true,
+                                  let latestIdx = self.armedRemoteFileIndex,
+                                  latestIdx.token == armedToken else {
+                                return
+                            }
+                            self.startPull(index: latestIdx, destinationURL: resolution.directoryURL, targetKind: resolution.kind)
+                        }
+                    }
+                }
                 return
             }
             self.startPull(index: currentIdx, destinationURL: resolution.directoryURL, targetKind: resolution.kind)

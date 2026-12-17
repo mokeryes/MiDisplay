@@ -446,6 +446,8 @@ final class PeerChannelSession {
     let localIP: String?
     let localTransportKind: PeerTransportKind
     let isLinkLocal: Bool
+    let dialedByUs: Bool
+    let connectedAtUptime: TimeInterval
     let peerRecord: TrustedPeerRecord
 
     private let fd: Int32
@@ -465,6 +467,7 @@ final class PeerChannelSession {
         remoteIP: String,
         remoteDialTarget: String? = nil,
         boundInterfaceName: String? = nil,
+        dialedByUs: Bool = false,
         fd: Int32,
         peerRecord: TrustedPeerRecord,
         initialTrailingBytes: Data = Data()
@@ -494,6 +497,8 @@ final class PeerChannelSession {
         )
         self.isLinkLocal = PeerLinkDiagnosticsEvaluator.isLinkLocalAddress(localEndpoint.localIP)
             || PeerLinkDiagnosticsEvaluator.isLinkLocalAddress(cleanRemote)
+        self.dialedByUs = dialedByUs
+        self.connectedAtUptime = ProcessInfo.processInfo.systemUptime
         self.peerRecord = peerRecord
         self.fd = fd
         self.initialTrailingBytes = initialTrailingBytes
@@ -744,6 +749,9 @@ final class PeerConnectionEngine {
     private var lastControlActivityMs: Int64 = 0
     private var lastPingTsMs: Int64 = 0
     private var lastPingSentUptime: TimeInterval = 0
+    private var bulkDialInFlight: Bool = false
+    private var lastBulkDialAttemptUptime: TimeInterval = 0
+    private var bulkReadyWaiters: [(Bool) -> Void] = []
     private var heartbeatTimer: DispatchSourceTimer?
     private let heartbeatQueue = DispatchQueue(label: "com.midisplay.peer.heartbeat", qos: .utility)
 
@@ -953,6 +961,7 @@ final class PeerConnectionEngine {
         }
         ctrl?.close()
         bulk?.close()
+        resolveBulkWaiters(false)
     }
 
     func disconnectActiveSessions() {
@@ -961,11 +970,21 @@ final class PeerConnectionEngine {
         let bulk = bulkSession
         controlSession = nil
         bulkSession = nil
+        bulkDialInFlight = false
         stateLock.unlock()
 
         ctrl?.close()
         bulk?.close()
+        resolveBulkWaiters(false)
         notifyStatusChanged()
+    }
+
+    /// 仅关闭 Bulk 信道（保持 Control 在线），用于测试 Bulk 意外断开后的自动自愈与按需补连。
+    func closeBulkSessionOnly(reason: String = "manual_drop") {
+        stateLock.lock()
+        let bulk = bulkSession
+        stateLock.unlock()
+        bulk?.close(notifyReason: reason)
     }
 
     /// 主动解除配对：若控制信道在线则先发送 `0x03 PeerUnpairNotify` 通知对端同步清除信任记录，再关闭双信道。
@@ -1121,12 +1140,7 @@ final class PeerConnectionEngine {
                 if !wasAlreadyTrusted {
                     self.onPaired?(record)
                 }
-                let bulkBoundIface = effectiveBoundIface ?? session.boundInterfaceName ?? session.localInterfaceName
-                self.dialBulkChannelAsync(
-                    ip: session.remoteDialTarget,
-                    bulkPort: bulkPort,
-                    boundInterfaceName: bulkBoundIface
-                )
+                self.maybeRedialBulkIfNeeded(forceImmediate: true)
                 completion?(.success(record))
             } catch {
                 if !suppressConnectingStatus && !self.isControlConnected {
@@ -1137,22 +1151,159 @@ final class PeerConnectionEngine {
         }
     }
 
-    private func dialBulkChannelAsync(ip: String, bulkPort: UInt16, boundInterfaceName: String? = nil) {
-        guard bulkPort > 0 else { return }
+    /// 确保 Bulk 数据通道已连通：若已连通立刻回调 `true`；若 Control 在线但 Bulk 缺失/断开则立即触发按需补连并等待就绪。
+    func ensureBulkConnected(timeoutMs: Int = 1800, completion: @escaping (Bool) -> Void) {
+        let alreadyReady: Bool
+        let ctrlAlive: Bool
+        let guardedCompletion: (Bool) -> Void
+
+        let finishLock = NSLock()
+        var didFinish = false
+        guardedCompletion = { ok in
+            finishLock.lock()
+            if didFinish {
+                finishLock.unlock()
+                return
+            }
+            didFinish = true
+            finishLock.unlock()
+            completion(ok)
+        }
+
+        stateLock.lock()
+        alreadyReady = (bulkSession != nil && !(bulkSession?.isClosed ?? true))
+        ctrlAlive = (controlSession != nil && !(controlSession?.isClosed ?? true))
+        if !alreadyReady && ctrlAlive {
+            bulkReadyWaiters.append(guardedCompletion)
+        }
+        stateLock.unlock()
+
+        if alreadyReady {
+            guardedCompletion(true)
+            return
+        }
+        if !ctrlAlive {
+            guardedCompletion(false)
+            return
+        }
+
+        maybeRedialBulkIfNeeded(forceImmediate: true)
+
+        let boundedTimeoutMs = max(250, timeoutMs)
+        ioQueue.asyncAfter(deadline: .now() + .milliseconds(boundedTimeoutMs)) { [weak self] in
+            let readyNow = self?.isBulkConnected ?? false
+            guardedCompletion(readyNow)
+        }
+    }
+
+    private func resolveBulkWaiters(_ ready: Bool) {
+        stateLock.lock()
+        let waiters = bulkReadyWaiters
+        bulkReadyWaiters.removeAll()
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter(ready)
+        }
+    }
+
+    /// 当 Control 在线但 Bulk 缺失、关闭或与升轨后的 Control 介质不一致时自动补拨 Bulk 通道。
+    private func maybeRedialBulkIfNeeded(forceImmediate: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        var dialTarget: String = ""
+        var dialPort: UInt16 = PeerWireConstants.bulkPort
+        var boundIface: String?
+        var alreadyHealthy = false
+
+        stateLock.lock()
+        guard let ctrl = controlSession, !ctrl.isClosed else {
+            stateLock.unlock()
+            resolveBulkWaiters(false)
+            return
+        }
+
+        let bulkMissing = (bulkSession == nil || (bulkSession?.isClosed ?? true))
+        let bulkMismatched: Bool
+        if let bulk = bulkSession, !bulk.isClosed {
+            let ipDiffers = (bulk.remoteIP != ctrl.remoteIP)
+            let ifaceDiffers = (ctrl.localInterfaceName != nil
+                && bulk.localInterfaceName != nil
+                && bulk.localInterfaceName != ctrl.localInterfaceName)
+            bulkMismatched = ctrl.dialedByUs && (ipDiffers || ifaceDiffers)
+        } else {
+            bulkMismatched = false
+        }
+
+        if !bulkMissing && !bulkMismatched {
+            alreadyHealthy = true
+            stateLock.unlock()
+            resolveBulkWaiters(true)
+            return
+        }
+
+        if bulkDialInFlight {
+            stateLock.unlock()
+            return
+        }
+
+        if !forceImmediate {
+            // 若 Control 由对端拨入，先给对端 3.5s 主动建 Bulk 窗口，超时未到则由本端兜底补拨
+            if !ctrl.dialedByUs && (now - ctrl.connectedAtUptime) < 3.5 {
+                stateLock.unlock()
+                return
+            }
+            if (now - lastBulkDialAttemptUptime) < 2.0 {
+                stateLock.unlock()
+                return
+            }
+        }
+
+        bulkDialInFlight = true
+        lastBulkDialAttemptUptime = now
+        dialTarget = ctrl.remoteDialTarget
+        dialPort = activeRemoteBulkPort > 0 ? activeRemoteBulkPort : PeerWireConstants.bulkPort
+        boundIface = ctrl.boundInterfaceName ?? ctrl.localInterfaceName
+        stateLock.unlock()
+
+        guard !alreadyHealthy, dialPort > 0, !dialTarget.isEmpty else {
+            stateLock.lock()
+            bulkDialInFlight = false
+            stateLock.unlock()
+            return
+        }
+
+        let connectTimeout = forceImmediate ? 1500 : 2500
+        let handshakeTimeout = forceImmediate ? 3000 : 5000
         ioQueue.async { [weak self] in
             guard let self else { return }
             do {
                 let (session, _) = try self.performClientHandshake(
-                    ip: ip,
-                    port: bulkPort,
+                    ip: dialTarget,
+                    port: dialPort,
                     channel: .bulk,
-                    boundInterfaceName: boundInterfaceName,
-                    connectTimeoutMs: 3000,
-                    handshakeTimeoutMs: 5000
+                    boundInterfaceName: boundIface,
+                    connectTimeoutMs: connectTimeout,
+                    handshakeTimeoutMs: handshakeTimeout
                 )
-                self.installSession(session, remoteBulkPort: bulkPort)
+                self.stateLock.lock()
+                self.bulkDialInFlight = false
+                self.stateLock.unlock()
+                self.installSession(session, remoteBulkPort: dialPort)
+                AppLogger.shared.info(
+                    "Peer Bulk 通道已建立: \(dialTarget):\(dialPort) (iface=\(boundIface ?? "-"))",
+                    category: .peer
+                )
             } catch {
-                AppLogger.shared.warning("Peer Bulk 通道挂载失败 (\(ip):\(bulkPort)): \(error)", category: .peer)
+                self.stateLock.lock()
+                self.bulkDialInFlight = false
+                let readyNow = (self.bulkSession != nil && !(self.bulkSession?.isClosed ?? true))
+                let hasWaiters = !self.bulkReadyWaiters.isEmpty
+                self.stateLock.unlock()
+                AppLogger.shared.warning("Peer Bulk 通道挂载失败 (\(dialTarget):\(dialPort)): \(error)", category: .peer)
+                if readyNow {
+                    self.resolveBulkWaiters(true)
+                } else if forceImmediate || hasWaiters {
+                    self.resolveBulkWaiters(false)
+                }
             }
         }
     }
@@ -1223,6 +1374,7 @@ final class PeerConnectionEngine {
                 remoteIP: cleanIP,
                 remoteDialTarget: ip,
                 boundInterfaceName: boundInterfaceName,
+                dialedByUs: true,
                 fd: fd,
                 peerRecord: record,
                 initialTrailingBytes: trailing
@@ -1536,6 +1688,9 @@ final class PeerConnectionEngine {
         oldSession?.onDisconnected = nil
         oldSession?.close()
         session.startReading()
+        if session.channel == .bulk {
+            resolveBulkWaiters(true)
+        }
         notifyStatusChanged()
     }
 
@@ -1566,10 +1721,17 @@ final class PeerConnectionEngine {
         notifyStatusChanged()
 
         if wasActiveControl {
+            resolveBulkWaiters(false)
             onControlDisconnected?(session.remoteIP, reason)
         }
         if wasActiveBulk || bulkToClose != nil {
             onBulkDisconnected?(session.remoteIP, reason)
+        }
+        // Control 仍健康但 Bulk 意外断开：300ms 后自动自愈补拨 Bulk
+        if wasActiveBulk && !wasActiveControl && isControlConnected {
+            ioQueue.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self] in
+                self?.maybeRedialBulkIfNeeded(forceImmediate: false)
+            }
         }
     }
 
@@ -1672,6 +1834,7 @@ final class PeerConnectionEngine {
         lastPingSentUptime = ProcessInfo.processInfo.systemUptime
         stateLock.unlock()
         _ = ctrl.sendJSON(msgType: .heartbeatPing, value: PeerHeartbeatPacket(tsMs: nowMs))
+        maybeRedialBulkIfNeeded(forceImmediate: false)
     }
 
     private func notifyStatusChanged() {

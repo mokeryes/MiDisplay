@@ -789,6 +789,7 @@ namespace PeerLink
         void DropChannel(bool isBulk, uint64_t expectedGen)
         {
             std::shared_ptr<ActiveChannel> dropped;
+            std::shared_ptr<ActiveChannel> companionBulk;
             std::string failedIp;
             std::string peerHostId;
             {
@@ -810,6 +811,13 @@ namespace PeerLink
                         it->second.selector.MarkEndpointFailed(failedIp);
                     }
                 }
+                // 仅在真正失去当前唯一 Control（controlChannel 已为空）时一并清理旧 Bulk，
+                // 且不误杀已为新连接建立的更新一代 Bulk 通道
+                if (!isBulk && !controlChannel && bulkChannel
+                    && (bulkChannel->peerIp == dropped->peerIp || bulkChannel->generation <= dropped->generation + 1))
+                {
+                    companionBulk = std::move(bulkChannel);
+                }
             }
             if (dropped)
             {
@@ -823,9 +831,11 @@ namespace PeerLink
                 std::lock_guard<std::mutex> sl(dropped->sendLock);
                 CloseSocketSafe(dropped->sock);
             }
-            if (!isBulk)
+            if (companionBulk)
             {
-                DropChannel(true, 0);
+                LogInfo("PeerLink bulk channel dropped with control: peer=" + companionBulk->peerIp);
+                std::lock_guard<std::mutex> sl(companionBulk->sendLock);
+                CloseSocketSafe(companionBulk->sock);
             }
             NotifyStateChanged();
         }
@@ -1430,7 +1440,15 @@ namespace PeerLink
                     scopeId = ScopeForIpLocked(config.trustedPeer->peerHostId, ip);
                 }
             }
-            return PerformClientHandshake(ip, port, "bulk", false, nullptr, scopeId, bindIp);
+            std::string err;
+            bool ok = PerformClientHandshake(ip, port, "bulk", false, &err, scopeId, bindIp);
+            if (!ok)
+            {
+                LogWarn("PeerLink bulk dial failed: peer=" + ip + ":" + std::to_string(port)
+                    + (scopeId != 0 ? ("%" + std::to_string(scopeId)) : std::string())
+                    + " err=" + (err.empty() ? std::string("unknown") : err));
+            }
+            return ok;
         }
 
         // =====================================================================
@@ -2218,6 +2236,7 @@ namespace PeerLink
             uint64_t startedAtMs = SteadyNowMs();
             bool initialScanTriggered = false;
             uint64_t lastHeartbeatSentMs = 0;
+            uint64_t lastBulkDialAttemptMs = 0;
 
             while (running.load(std::memory_order_acquire))
             {
@@ -2247,6 +2266,8 @@ namespace PeerLink
                 uint32_t desiredScope = 0;
                 bool shouldDialControl = false;
                 bool shouldDialBulk = false;
+                std::string bulkDialTargetIp;
+                uint16_t bulkDialTargetPort = PeerProtocol::kTcpBulkPort;
                 bool shouldUpgradeEndpoint = false;
                 bool shouldRunWiredUpgrade = false;
                 std::vector<PeerProtocol::PeerAdvertisedEndpoint> peerAdvCopy;
@@ -2301,19 +2322,29 @@ namespace PeerLink
                                     shouldUpgradeEndpoint = true;
                                     lastDialAttemptMs = nowMs;
                                 }
-                                else if (ctrlCopy && !bulkCopy && canInitiate && (nowMs - lastDialAttemptMs) >= 1500)
-                                {
-                                    shouldDialBulk = true;
-                                    lastDialAttemptMs = nowMs;
-                                }
-                                // 控制通道已由本机升轨到新端点而 Bulk 仍停在旧介质：本机补拨匹配控制通道物理口的 Bulk
-                                else if (ctrlCopy && bulkCopy && ctrlCopy->dialedByUs
-                                    && (bulkCopy->peerIp != ctrlCopy->peerIp || bulkCopy->peerScopeId != ctrlCopy->peerScopeId)
-                                    && (nowMs - lastDialAttemptMs) >= 5000)
-                                {
-                                    shouldDialBulk = true;
-                                    lastDialAttemptMs = nowMs;
-                                }
+                            }
+                        }
+
+                        // Bulk 自愈补连：不依赖 discovered 发现表与 canInitiate；
+                        // 只要 Control 在线但 Bulk 缺失（或本机升轨后 Bulk 仍停在旧端点），沿当前 Control 同物理口自动补拨。
+                        if (ctrlCopy && !shouldDialControl && !shouldUpgradeEndpoint)
+                        {
+                            bool const bulkMissing = !bulkCopy;
+                            bool const bulkMismatched = bulkCopy && ctrlCopy->dialedByUs
+                                && (bulkCopy->peerIp != ctrlCopy->peerIp || bulkCopy->peerScopeId != ctrlCopy->peerScopeId);
+                            bool const inboundGraceElapsed = ctrlCopy->dialedByUs
+                                || (nowMs >= ctrlCopy->connectedAtMs && (nowMs - ctrlCopy->connectedAtMs) >= 3500);
+                            uint64_t const minInterval = bulkMismatched ? 5000u : 2000u;
+                            if ((bulkMissing || bulkMismatched)
+                                && inboundGraceElapsed
+                                && (nowMs - lastBulkDialAttemptMs) >= minInterval)
+                            {
+                                shouldDialBulk = true;
+                                lastBulkDialAttemptMs = nowMs;
+                                bulkDialTargetIp = ctrlCopy->peerIp;
+                                bulkDialTargetPort = (desiredEp && desiredEp->ip == ctrlCopy->peerIp && desiredEp->bulkPort > 0)
+                                    ? desiredEp->bulkPort
+                                    : PeerProtocol::kTcpBulkPort;
                             }
                         }
 
@@ -2399,13 +2430,9 @@ namespace PeerLink
                             + (shouldUpgradeEndpoint ? " (medium upgrade; current channel kept)" : " (will try next known endpoint)"));
                     }
                 }
-                else if (shouldDialBulk && desiredEp)
+                else if (shouldDialBulk && !bulkDialTargetIp.empty())
                 {
-                    // Bulk 必须与控制通道同物理口：控制通道已在新端点时按其 peerIp + 默认 Bulk 端口补拨
-                    bool const followCtrl = ctrlCopy && ctrlCopy->peerIp != desiredEp->ip;
-                    PerformBulkHandshakeLike(
-                        followCtrl ? ctrlCopy->peerIp : desiredEp->ip,
-                        followCtrl ? PeerProtocol::kTcpBulkPort : desiredEp->bulkPort);
+                    PerformBulkHandshakeLike(bulkDialTargetIp, bulkDialTargetPort);
                 }
             }
         }

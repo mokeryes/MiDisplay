@@ -2537,6 +2537,82 @@ func runPeerTests() {
         try peerExpect(reasonCombo1 == nil, "Combo 1 must allow Soft KVM (nil block reason)")
     }
 
+    test("Bulk 通道断开后按需自愈 (ensureBulkConnected) 与心跳自动恢复") {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-bulk-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let storeA = PeerIdentityStore(storageURL: tmpDir.appendingPathComponent("hostA.json"))
+        let storeB = PeerIdentityStore(storageURL: tmpDir.appendingPathComponent("hostB.json"))
+        let engineA = PeerConnectionEngine(
+            identityStore: storeA,
+            localHostNameProvider: { "Mac-BulkTest" },
+            controlPort: 0,
+            bulkPort: 0,
+            bindAddress: "127.0.0.1",
+            trustHoldTimeoutSeconds: 5.0
+        )
+        let engineB = PeerConnectionEngine(
+            identityStore: storeB,
+            localHostNameProvider: { "Win-BulkTest" },
+            controlPort: 0,
+            bulkPort: 0,
+            bindAddress: "127.0.0.1",
+            trustHoldTimeoutSeconds: 5.0
+        )
+        try engineA.startListeners()
+        try engineB.startListeners()
+        defer {
+            engineA.stop()
+            engineB.stop()
+        }
+
+        engineB.onPendingTrustRequestChanged = { req in
+            if req != nil { engineB.approvePendingTrustRequest() }
+        }
+        let connSem = DispatchSemaphore(value: 0)
+        engineA.connect(
+            ip: "127.0.0.1",
+            ctrlPort: engineB.boundCtrlPort,
+            bulkPort: engineB.boundBulkPort,
+            expectedHostId: storeB.hostId
+        ) { _ in
+            connSem.signal()
+        }
+        try peerExpect(connSem.wait(timeout: .now() + 3.0) == .success)
+
+        // 等待首次 Bulk 通道挂载完成
+        let deadline1 = Date().addingTimeInterval(2.0)
+        while (!engineA.isBulkConnected || !engineB.isBulkConnected) && Date() < deadline1 {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        try peerExpect(engineA.isBulkConnected && engineB.isBulkConnected, "initial Bulk must connect on both peers")
+
+        // 模拟 Bulk 意外断开（Control 仍保持健康），立即通过 ensureBulkConnected 按需自愈
+        engineA.closeBulkSessionOnly(reason: "simulated_bulk_drop")
+        let dropWait = Date().addingTimeInterval(1.0)
+        while engineA.isBulkConnected && Date() < dropWait {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        try peerExpect(engineA.isControlConnected, "Control must remain connected when Bulk drops")
+        try peerExpect(!engineA.isBulkConnected, "Bulk should be closed after simulated drop")
+
+        let healSem = DispatchSemaphore(value: 0)
+        var healed = false
+        engineA.ensureBulkConnected(timeoutMs: 1800) { ok in
+            healed = ok
+            healSem.signal()
+        }
+        try peerExpect(healSem.wait(timeout: .now() + 2.5) == .success, "ensureBulkConnected must complete before timeout")
+        try peerExpect(healed && engineA.isBulkConnected, "ensureBulkConnected must self-heal Bulk while Control is alive")
+
+        let deadline2 = Date().addingTimeInterval(1.5)
+        while !engineB.isBulkConnected && Date() < deadline2 {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        try peerExpect(engineB.isBulkConnected, "peer side must accept healed Bulk session")
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

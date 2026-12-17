@@ -144,6 +144,7 @@ final class PeerLinkController: ObservableObject {
     }
 
     var isBulkConnected: Bool {
+        if connection.isBulkConnected { return true }
         if case .connected(_, _, let bulkReady) = linkStatus { return bulkReady }
         return false
     }
