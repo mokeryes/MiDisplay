@@ -3156,6 +3156,137 @@ func runPeerTests() {
         try peerExpectEqual(healthyIdentityDisk.rememberedDisplayOrigins, nil, "工作区已安全落盘时 peer_identity.json 应剥离 rememberedDisplayOrigins")
     }
 
+    test("PeerSmartPortClaim Codable 编解码、OS 归一化、旧版 JSON 兼容、确定性排序与非法值过滤") {
+        // 1) "macos"/"windows" 归一化 + smartMonitorId 归一化 + softDisconnected 缺省 false
+        let rawJson = """
+        {
+          "hostId": "win-peer-01",
+          "hostName": "Moker-PC",
+          "os": "windows",
+          "activeDisplayCount": 1,
+          "displays": [],
+          "smartPortClaims": [
+            {"smartMonitorId": "deadbeef", "port": 29, "hostOs": "Windows", "softDisconnected": true},
+            {"smartMonitorId": "01ab23cd", "port": 24, "hostOs": "macos"},
+            {"smartMonitorId": "01ab23cd", "port": 23, "hostOs": "mac", "softDisconnected": false},
+            {"smartMonitorId": "BAD_ID", "port": 23, "hostOs": "mac"},
+            {"smartMonitorId": "deadbeef", "port": 99, "hostOs": "win"},
+            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "linux"}
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(PeerHostTopology.self, from: Data(rawJson.utf8))
+        guard let claims = decoded.smartPortClaims else {
+            throw PeerTestError(description: "应保留合法的 smartPortClaims")
+        }
+        try peerExpectEqual(claims.count, 3, "应过滤非法 smartMonitorId / port / hostOs")
+        try peerExpectEqual(claims[0], PeerSmartPortClaim(smartMonitorId: "01AB23CD", port: 23, hostOs: "mac", softDisconnected: false))
+        try peerExpectEqual(claims[1], PeerSmartPortClaim(smartMonitorId: "01AB23CD", port: 24, hostOs: "mac", softDisconnected: false))
+        try peerExpectEqual(claims[2], PeerSmartPortClaim(smartMonitorId: "DEADBEEF", port: 29, hostOs: "win", softDisconnected: true))
+
+        // 编码后再解码应完全一致
+        let reEncoded = try JSONEncoder().encode(decoded)
+        let reDecoded = try JSONDecoder().decode(PeerHostTopology.self, from: reEncoded)
+        try peerExpectEqual(reDecoded, decoded)
+
+        // 2) 旧版对端不含 smartPortClaims 键的向后兼容，以及空 claims 编码时省略该键
+        let legacyJson = """
+        {
+          "hostId": "legacy-win",
+          "hostName": "Old-PC",
+          "os": "windows",
+          "activeDisplayCount": 0,
+          "displays": []
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(PeerHostTopology.self, from: Data(legacyJson.utf8))
+        try peerExpectEqual(legacyDecoded.smartPortClaims, nil)
+
+        let emptyTopo = PeerHostTopology(
+            hostId: "mac-local",
+            hostName: "Mac",
+            os: "macos",
+            activeDisplayCount: 0,
+            displays: [],
+            smartPortClaims: []
+        )
+        try peerExpectEqual(emptyTopo.smartPortClaims, nil)
+        let emptyJsonStr = String(data: try JSONEncoder().encode(emptyTopo), encoding: .utf8) ?? ""
+        try peerExpect(!emptyJsonStr.contains("smartPortClaims"), "空 smartPortClaims 编码时应省略键以兼容旧版对端")
+    }
+
+    test("PeerSmartPortClaim.makePeerSyntheticPortHostId 合法且永不与 8 位 Hex Config.hostId 冲突") {
+        let samples = [
+            "a1b2c3d4",
+            "win-1234-5678-90abcdef-extra",
+            "MAC_BOOK_PRO_2026_ULTRA",
+            "---***---",
+            "",
+            "éüñ-9f0a"
+        ]
+        let hex8Pattern = try NSRegularExpression(pattern: "^[0-9A-F]{8}$")
+        for sample in samples {
+            let token = PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: sample)
+            try peerExpect(BleProtocol.isValidHostToken(token), "token \(token) 必须通过 BleProtocol.isValidHostToken")
+            try peerExpect(token.hasPrefix("PEER_"), "token \(token) 必须以 PEER_ 开头")
+            try peerExpect(token.count <= 16, "token \(token) 长度不得超过 16")
+            let range = NSRange(location: 0, length: token.utf16.count)
+            try peerExpect(hex8Pattern.firstMatch(in: token, range: range) == nil, "合成 token \(token) 绝不可与 8 位 Hex Config.hostId 冲突")
+            try peerExpect(token != Config.hostId, "合成 token 绝不可等于本机 Config.hostId")
+        }
+        try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "win-1234-5678-90abcdef"), "PEER_WIN12345678")
+        try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "---***---"), "PEER_LINK")
+        try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: ""), "PEER_LINK")
+        try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "éüñ-9f0a"), "PEER_9F0A")
+    }
+
+    test("PortHostAttributionEngine 联合合成 PeerLink 租约 + pluggedPorts 豁免（Win 软断开 DP 与同构 Mac↔Mac）") {
+        // 场景 A：Windows 软断开 DP(29)，显示器硬件仅报 plugged=[23]，BLE 租约表因 hw.unplugged 已剪除 29
+        // Mac 侧注入合成 PeerLink 租约 + 将 peerClaimedPorts(29) 并入 effectivePlugged
+        let winPeerToken = PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "win-host-001")
+        let winClaim = PeerSmartPortClaim(smartMonitorId: "A1B2C3D4", port: 29, hostOs: "win", softDisconnected: true)
+        let winSyntheticLease = PortHostLease(port: winClaim.port, os: winClaim.connectedHostOS!, hostId: winPeerToken)
+        let macHostId = "11223344"
+
+        let hwPluggedOnlyHdmi1: Set<Int> = [23]
+        let effectivePluggedWithPeer = hwPluggedOnlyHdmi1.union([winClaim.port])
+        let outWinSoftDisc = PortHostAttributionEngine.evaluate(.init(
+            localHostId: macHostId,
+            localOS: .mac,
+            linkedTransport: .connected(.hdmi),
+            currentSource: 23,
+            lockedLocalPort: 23,
+            rawLeases: [PortHostLease(port: 23, os: .mac, hostId: macHostId), winSyntheticLease],
+            pluggedPorts: effectivePluggedWithPeer,
+            supportedPorts: [23, 24, 29],
+            allowDpToHdmiFallback: false
+        ))
+        try peerExpectEqual(outWinSoftDisc.lockedLocalPort, 23)
+        try peerExpectEqual(outWinSoftDisc.portHosts[23], .mac)
+        try peerExpectEqual(outWinSoftDisc.portHosts[29], .win, "Windows 软断开 DP(29) 时 Mac 侧应通过合成租约 + plugged 豁免继续展示 .win")
+
+        // 场景 B：同构 Mac↔Mac（Mac A 占用 HDMI 23，Mac B 通过 PeerLink 声明 DP 29 且 hostOs=="mac"）
+        // 即使 Mac A 当前未锁定端口且物理链路未知，也不得误把 Mac B 声明的 29 认领为本机端口
+        let macBPeerToken = PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "mac-b-9988")
+        let macBClaim = PeerSmartPortClaim(smartMonitorId: "A1B2C3D4", port: 29, hostOs: "mac", softDisconnected: false)
+        let macBSyntheticLease = PortHostLease(port: macBClaim.port, os: macBClaim.connectedHostOS!, hostId: macBPeerToken)
+
+        let outMacToMac = PortHostAttributionEngine.evaluate(.init(
+            localHostId: macHostId,
+            localOS: .mac,
+            linkedTransport: .connected(nil),
+            currentSource: 29,
+            lockedLocalPort: nil,
+            rawLeases: [macBSyntheticLease],
+            pluggedPorts: [23, 29],
+            supportedPorts: [23, 24, 29],
+            allowDpToHdmiFallback: false
+        ))
+        try peerExpectEqual(outMacToMac.lockedLocalPort, 23, "同构 Mac↔Mac 中对端 Mac B 声明的 29 必须被排除，Mac A 应唯一锁定剩余已插口 23")
+        try peerExpectEqual(outMacToMac.portHosts[23], .mac)
+        try peerExpectEqual(outMacToMac.portHosts[29], .mac)
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

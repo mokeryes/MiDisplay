@@ -78,6 +78,7 @@ final class PeerLinkController: ObservableObject {
     private var lastSystemDisplaysSnapshot: [SystemDisplayInfo] = []
     private var lastExternalControllersSnapshot: [ExternalDisplayController] = []
     private var lastSmartMonitorBindingsSnapshot: [PeerSmartMonitorBinding] = []
+    private var lastSmartPortClaimsSnapshot: [PeerSmartPortClaim] = []
     private var rttTracker = PeerRttTracker()
     private var lastWifiSnapshot: PeerWifiSnapshot?
     private var lastRegionCode: String? = PeerLinkSystemProbe.currentRegionCode()
@@ -342,6 +343,7 @@ final class PeerLinkController: ObservableObject {
                     systemDisplays: self.lastSystemDisplaysSnapshot,
                     externalControllers: self.lastExternalControllersSnapshot,
                     smartMonitorBindings: self.lastSmartMonitorBindingsSnapshot,
+                    smartPortClaims: self.lastSmartPortClaimsSnapshot,
                     fromOsDisplayChange: false
                 )
             }
@@ -506,18 +508,21 @@ final class PeerLinkController: ObservableObject {
 
     /// 异机分屏自动软断开/恢复及其随后异步到达的系统显示重配置回调窗口内，
     /// 禁止将自动拓扑变化误判为“用户在系统设置中主动拖动屏幕排列”，强制走增量 `reconcileUnifiedLayout` 保护已校准坐标。
-    func suppressOsLayoutPush(for duration: TimeInterval) {
+    /// 仅当 `deferPartialTopologyBroadcast == true`（如系统休眠/唤醒窗口）时才同步延长 `wakeFreezeGate` 拦截残缺拓扑广播。
+    func suppressOsLayoutPush(for duration: TimeInterval, deferPartialTopologyBroadcast: Bool = false) {
         guard duration > 0 else { return }
         let target = Date().addingTimeInterval(duration)
         if target > suppressOsLayoutPushUntil {
             suppressOsLayoutPushUntil = target
         }
-        let nowMs = PeerLayoutEngine.currentEpochMs()
-        let durationMs = Int64((duration * 1000.0).rounded())
-        wakeFreezeGate.extendSuppression(durationMs: durationMs, nowMs: nowMs)
-        let remainingMs = wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
-        if remainingMs > 0 {
-            schedulePostWakeFreezeReconcile(afterMs: remainingMs + 150)
+        if deferPartialTopologyBroadcast {
+            let nowMs = PeerLayoutEngine.currentEpochMs()
+            let durationMs = Int64((duration * 1000.0).rounded())
+            wakeFreezeGate.extendSuppression(durationMs: durationMs, nowMs: nowMs)
+            let remainingMs = wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
+            if remainingMs > 0 {
+                schedulePostWakeFreezeReconcile(afterMs: remainingMs + 150)
+            }
         }
     }
 
@@ -527,11 +532,13 @@ final class PeerLinkController: ObservableObject {
         systemDisplays: [SystemDisplayInfo],
         externalControllers: [ExternalDisplayController],
         smartMonitorBindings: [PeerSmartMonitorBinding] = [],
+        smartPortClaims: [PeerSmartPortClaim] = [],
         fromOsDisplayChange: Bool = false
     ) {
         lastSystemDisplaysSnapshot = systemDisplays
         lastExternalControllersSnapshot = externalControllers
         lastSmartMonitorBindingsSnapshot = smartMonitorBindings
+        lastSmartPortClaimsSnapshot = smartPortClaims
 
         let extByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
         let bindingByDisplayId = Dictionary(
@@ -588,7 +595,8 @@ final class PeerLinkController: ObservableObject {
             displays: descriptors,
             localTransport: isConnected ? linkDiagnostics.transport.rawValue : nil,
             localLinkLocal: isConnected ? linkDiagnostics.isLinkLocal : nil,
-            advertisedEndpoints: buildLocalAdvertisedEndpoints()
+            advertisedEndpoints: buildLocalAdvertisedEndpoints(),
+            smartPortClaims: PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims)
         )
 
         let topologyChanged = (topology != localTopology)
@@ -1204,7 +1212,8 @@ final class PeerLinkController: ObservableObject {
             displays: current.displays,
             localTransport: transportStr,
             localLinkLocal: linkLocalFlag,
-            advertisedEndpoints: endpoints
+            advertisedEndpoints: endpoints,
+            smartPortClaims: current.smartPortClaims
         )
         localTopology = updated
         if isConnected {

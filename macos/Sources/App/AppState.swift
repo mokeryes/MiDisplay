@@ -797,7 +797,11 @@ final class AppState: ObservableObject {
             return self.displayManager.applyDisplayOrigins(origins, configureOption: configureOption)
         }
         peerLink.onPeerTopologyOrLinkChanged = { [weak self] in
-            self?.evaluateOffHostDisconnect()
+            guard let self else { return }
+            for controller in self.controllers {
+                controller.reconcilePortHost()
+            }
+            self.evaluateOffHostDisconnect()
         }
     }
 
@@ -856,9 +860,30 @@ final class AppState: ObservableObject {
         return bindings
     }
 
+    private func buildPeerSmartPortClaims() -> [PeerSmartPortClaim] {
+        let mapping = displayIdentityMapping.displayIdByMonitorId
+        var claims: [PeerSmartPortClaim] = []
+        claims.reserveCapacity(controllers.count)
+        for controller in controllers {
+            guard let smartMonitorId = Config.normalizeDeviceId(controller.profile.bluetooth.deviceId),
+                  let localPort = controller.effectiveLocalPort,
+                  BleProtocol.isValidPortHostSource(localPort),
+                  mapping[controller.id] != nil || controller.isAutoSoftDisconnected else {
+                continue
+            }
+            claims.append(PeerSmartPortClaim(
+                smartMonitorId: smartMonitorId,
+                port: localPort,
+                hostOs: "mac",
+                softDisconnected: controller.isAutoSoftDisconnected
+            ))
+        }
+        return PeerSmartPortClaim.sanitizedAndSorted(claims) ?? []
+    }
+
     private func buildPeerVisibleOwnershipSignature() -> String {
         let mapping = displayIdentityMapping.displayIdByMonitorId
-        return controllers
+        let visibilitySig = controllers
             .sorted { $0.id.uuidString < $1.id.uuidString }
             .map { controller in
                 let displayId = mapping[controller.id]
@@ -879,6 +904,10 @@ final class AppState: ObservableObject {
                 return "\(controller.id.uuidString):\(displayId ?? 0):\(isVisiblyOnOtherHost ? 1 : 0)"
             }
             .joined(separator: "|")
+        let claimsSig = buildPeerSmartPortClaims()
+            .map { "\($0.smartMonitorId):\($0.port):\($0.hostOs):\($0.softDisconnected ? 1 : 0)" }
+            .joined(separator: ",")
+        return "\(visibilitySig)#\(claimsSig)"
     }
 
     func syncPeerLinkTopology(fromOsDisplayChange: Bool = false) {
@@ -886,6 +915,7 @@ final class AppState: ObservableObject {
             systemDisplays: systemDisplays,
             externalControllers: externalControllers,
             smartMonitorBindings: buildPeerSmartMonitorBindings(),
+            smartPortClaims: buildPeerSmartPortClaims(),
             fromOsDisplayChange: fromOsDisplayChange
         )
     }
@@ -1307,6 +1337,8 @@ final class AppState: ObservableObject {
         }
 
         reloadSystemDisplaysSnapshot()
+        lastPeerVisibleOwnershipSignature = buildPeerVisibleOwnershipSignature()
+        syncPeerLinkTopology(fromOsDisplayChange: false)
         objectWillChange.send()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshSystemDisplays()
@@ -1731,7 +1763,7 @@ final class AppState: ObservableObject {
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.peerLink.suppressOsLayoutPush(for: 12.0)
+                    self.peerLink.suppressOsLayoutPush(for: 12.0, deferPartialTopologyBroadcast: true)
                     AppLogger.shared.info(
                         "[TOPO] sleep_freeze_armed event=\(name.rawValue) duration=12.0s",
                         category: .displayPower
@@ -1744,7 +1776,7 @@ final class AppState: ObservableObject {
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.peerLink.suppressOsLayoutPush(for: 8.0)
+                    self.peerLink.suppressOsLayoutPush(for: 8.0, deferPartialTopologyBroadcast: true)
                     self.headlessRecoveryCooldownRetryTask?.cancel()
                     self.headlessRecoveryCooldownRetryTask = nil
                     self.headlessRecoveryCooldownUntil = nil
@@ -1848,6 +1880,17 @@ final class AppState: ObservableObject {
         controller.resolveLinkedSmartDisplay = { [weak self, weak controller] in
             guard let self, let controller else { return nil }
             return self.resolvedSystemDisplay(for: controller)
+        }
+        controller.resolvePeerSmartPortClaims = { [weak self, weak controller] in
+            guard let self, let controller,
+                  self.peerLink.isConnected,
+                  let peerTopo = self.peerLink.peerTopology,
+                  let localSmartId = Config.normalizeDeviceId(controller.profile.bluetooth.deviceId) else {
+                return nil
+            }
+            let matched = (peerTopo.smartPortClaims ?? []).filter { $0.smartMonitorId == localSmartId }
+            guard !matched.isEmpty else { return nil }
+            return (peerHostId: peerTopo.hostId, claims: matched)
         }
         return controller
     }
@@ -3253,6 +3296,23 @@ final class AppState: ObservableObject {
         return activeLocalIds.isSubset(of: switchedDisplayIds)
     }
 
+    private func isTargetPortOwnedByPeer(_ sourceId: Int, on controller: MonitorController) -> Bool {
+        if controller.isPeerClaimedPort(sourceId) {
+            return true
+        }
+        if peerLink.isConnected,
+           let peerOs = PeerWireConstants.normalizeOsTag(peerLink.peerTopology?.os),
+           peerOs == "macos" {
+            if let localPort = controller.effectiveLocalPort,
+               localPort != sourceId,
+               controller.portHosts[sourceId] == .mac {
+                return true
+            }
+            return false
+        }
+        return controller.portHosts[sourceId] == .win
+    }
+
     func setInputFromPanel(_ source: InputSource, for controller: MonitorController) {
         let targetIds = InputHotkeyResolver.resolvePanelTargets(
             syncEnabled: syncInputSwitchInPanel,
@@ -3264,7 +3324,7 @@ final class AppState: ObservableObject {
         }
         guard !targets.isEmpty else {
             controller.switchSource(source.sourceId)
-            if controller.portHosts[source.sourceId] == .win {
+            if isTargetPortOwnedByPeer(source.sourceId, on: controller) {
                 let switchedIds = Set([displayIdentityMapping.displayIdByMonitorId[controller.id]].compactMap { $0 })
                 softKvm.notifyInputSourceSwitchedToPeer(
                     forceIfLocalZeroDisplay: willSwitchingDisplaysLeaveLocalZeroActive(switchedIds)
@@ -3276,7 +3336,7 @@ final class AppState: ObservableObject {
         var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
         for target in targets {
             target.switchSource(source.sourceId)
-            if target.portHosts[source.sourceId] == .win {
+            if isTargetPortOwnedByPeer(source.sourceId, on: target) {
                 switchedAnyToPeer = true
                 if let did = displayIdentityMapping.displayIdByMonitorId[target.id] {
                     switchedToPeerDisplayIds.insert(did)
@@ -3316,7 +3376,7 @@ final class AppState: ObservableObject {
         var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
         for controller in targets {
             controller.switchSource(source.sourceId)
-            if controller.portHosts[source.sourceId] == .win {
+            if isTargetPortOwnedByPeer(source.sourceId, on: controller) {
                 switchedAnyToPeer = true
                 if let did = displayIdentityMapping.displayIdByMonitorId[controller.id] {
                     switchedToPeerDisplayIds.insert(did)
