@@ -265,4 +265,26 @@ namespace Ui
     {
         return Palette(dark, SystemHighContrast());
     }
+
+    // 显式将 EXE 内嵌的 IDI_APPICON (101) 绑定到 WinUI 3 顶层窗口（任务栏 / Alt-Tab / 标题栏同步最新图标）
+    inline void ApplyAppWindowIcon(HWND hwnd)
+    {
+        if (hwnd == nullptr) return;
+        HINSTANCE const hInst = GetModuleHandleW(nullptr);
+        constexpr WORD kAppIconResourceId = 101;
+        HICON const hBig = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+        HICON const hSmall = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (hBig != nullptr)
+        {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hBig));
+        }
+        if (hSmall != nullptr)
+        {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hSmall));
+        }
+    }
 }

@@ -53,7 +53,8 @@ if ($existingHeader -ne $normalizedHeader) {
     [System.IO.File]::WriteAllText($versionHeaderPath, $normalizedHeader, $utf8NoBom)
 }
 
-if (-not (Test-Path (Join-Path $root "Assets\AppIcon.ico"))) {
+$iconPath = Join-Path $root "Assets\AppIcon.ico"
+if (-not (Test-Path $iconPath)) {
     Write-Host "生成应用图标…"
     $python = Get-Command python -ErrorAction SilentlyContinue
     if ($python) {
@@ -61,6 +62,30 @@ if (-not (Test-Path (Join-Path $root "Assets\AppIcon.ico"))) {
     }
     else {
         throw "缺少 Assets\AppIcon.ico（可用 python tools/make_icon.py 生成）"
+    }
+}
+
+# 防止 MSBuild 增量构建复用旧 MonitorSwitch.res 导致 EXE 仍内嵌老图标（按 SHA-256 精确追踪 AppIcon.ico 变更）
+$objDir = Join-Path $root "obj"
+if (Test-Path -LiteralPath $iconPath) {
+    if (-not (Test-Path -LiteralPath $objDir)) {
+        New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+    }
+    $iconHash = (Get-FileHash -LiteralPath $iconPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $iconHashStamp = Join-Path $objDir "AppIcon.ico.sha256"
+    $prevIconHash = if (Test-Path -LiteralPath $iconHashStamp) {
+        (Get-Content -LiteralPath $iconHashStamp -Raw -Encoding UTF8).Trim()
+    } else {
+        ""
+    }
+    if ($prevIconHash -ne $iconHash) {
+        $staleRes = @(Get-ChildItem -LiteralPath $objDir -Filter "*.res" -Recurse -File -ErrorAction SilentlyContinue)
+        foreach ($resFile in $staleRes) {
+            Write-Host "检测到 AppIcon.ico 已变化，清理旧资源缓存: $($resFile.FullName)"
+            Remove-Item -LiteralPath $resFile.FullName -Force -ErrorAction SilentlyContinue
+        }
+        $utf8NoBomStamp = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($iconHashStamp, "$iconHash`n", $utf8NoBomStamp)
     }
 }
 
@@ -131,6 +156,21 @@ if (-not (Test-Path $exe)) {
 }
 
 & (Join-Path $root "scripts\fetch-bundled-tools.ps1") -TargetDir $outDir
+
+# 通知 Windows 资源管理器刷新图标缓存，避免原地覆盖编译后仍显示旧缩略图
+try {
+    if (-not ("MiDisplayShellIconRefresh" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class MiDisplayShellIconRefresh {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue | Out-Null
+    }
+    [MiDisplayShellIconRefresh]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch {}
 
 Write-Host ""
 Write-Host "构建完成: $exe" -ForegroundColor Green

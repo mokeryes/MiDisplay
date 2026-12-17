@@ -160,6 +160,7 @@ MainWindow::MainWindow(TrayProtocol::Snapshot const& state, SendCommand send)
     m_window.Title(L"MiDisplay");
     m_appWindow = m_window.AppWindow();
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
+    Ui::ApplyAppWindowIcon(m_hwnd);
     Log::Line(L"MainWindow: window created");
 
     SetupWindow();

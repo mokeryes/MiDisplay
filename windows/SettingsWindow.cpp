@@ -592,6 +592,7 @@ SettingsWindow::SettingsWindow()
     m_window = Window();
     m_window.ExtendsContentIntoTitleBar(true);
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
+    Ui::ApplyAppWindowIcon(m_hwnd);
     m_window.Title(L"MiDisplay — 显示器设置");
     m_appWindow = m_window.AppWindow();
     m_appWindow.Title(L"MiDisplay — 显示器设置");

@@ -235,7 +235,9 @@
   <ItemGroup>
     <Image Include="Assets\AppIcon.ico" />
     <Manifest Include="app.manifest" />
-    <ResourceCompile Include="MonitorSwitch.rc" />
+    <ResourceCompile Include="MonitorSwitch.rc">
+      <AdditionalInputs>Assets\AppIcon.ico;%(AdditionalInputs)</AdditionalInputs>
+    </ResourceCompile>
   </ItemGroup>
 
   <ItemGroup>

@@ -25,6 +25,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 UninstallDisplayIcon={app}\MiDisplay.exe
 SetupIconFile=..\Assets\AppIcon.ico
+ChangesAssociations=yes
 LicenseFile=..\..\LICENSE
 OutputDir={#OutputDir}
 OutputBaseFilename=MiDisplay-{#AppVersion}-Windows-x64-Setup
