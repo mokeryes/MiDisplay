@@ -1230,6 +1230,37 @@ namespace SystemDisplay
     std::optional<DisplayInfo> DisplayAtPoint(int screenX, int screenY);
     std::optional<DisplayInfo> DisplayAtCursor();
 
+    // 非活动但物理在线显示器条目（独立于 EnumerateActiveDisplays，供孤儿非活动物理屏探测与定向激活）
+    struct InactiveAvailableDisplay
+    {
+        std::wstring stableKey; // monitorDevicePath（如 \\?\DISPLAY#XMI27B3#...#UID4352#...）
+        std::wstring friendlyName;
+        bool isBuiltin{ false };
+        bool isSmartMonitor{ false };
+        DisplayTransportFamily transportFamily{ DisplayTransportFamily::Unknown };
+        bool activeInDatabase{ false }; // QDC_DATABASE_CURRENT 中是否存在对应活跃路径
+        bool operator==(InactiveAvailableDisplay const&) const = default;
+    };
+
+    std::vector<InactiveAvailableDisplay> QueryInactiveAvailableDisplays(
+        bool* outQuerySucceeded = nullptr,
+        int32_t* outLastStatus = nullptr);
+
+    // 三态物理可用性探测结果（区分物理在线、明确不可用与 CCD 查询受阻如锁屏/UAC ERROR_ACCESS_DENIED）
+    enum class TargetAvailabilityState : int
+    {
+        Available = 0,    // QDC_ALL_PATHS 成功且命中 targetAvailable != FALSE
+        Unavailable = 1,  // QDC_ALL_PATHS 成功且明确未命中 / targetAvailable == FALSE
+        QueryFailed = 2,  // QueryDisplayConfig 返回错误（如 ERROR_ACCESS_DENIED = 5）
+    };
+
+    struct TargetAvailabilityProbe
+    {
+        TargetAvailabilityState state{ TargetAvailabilityState::QueryFailed };
+        int32_t lastStatus{ 0 }; // Win32 LONG 错误码（ERROR_SUCCESS = 0）
+        bool operator==(TargetAvailabilityProbe const&) const = default;
+    };
+
     struct DisplayOriginUpdate
     {
         std::wstring gdiDeviceName;
@@ -1280,6 +1311,8 @@ namespace SystemDisplay
         int32_t lastStatus{ 0 };
         size_t activePathsBefore{ 0 };
         size_t activePathsAfter{ 0 };
+        bool targetActiveAfter{ false };
+        int32_t queryStatus{ 0 };
     };
 
     // Win32 CCD 临时软断开与无损恢复管理器（严禁附带 SDC_SAVE_TO_DATABASE，保持 Windows 多屏持久布局库原封不动）
@@ -1290,7 +1323,11 @@ namespace SystemDisplay
         // 零锁原子标记：供 Crash 紧急恢复钩子在无分配、无互斥锁上下文中快速判断
         static bool HasDisconnectedDisplaysAtomic() noexcept;
 
-        // 查询 QDC_ALL_PATHS 判断目标显示器物理线缆 / HPD 是否仍连接可用
+        // 三态物理可用性探针（区分 Available / Unavailable / QueryFailed，绝不将 ERROR_ACCESS_DENIED 误判为拔线）
+        TargetAvailabilityProbe ProbeTargetAvailability(std::wstring const& stableKey) const;
+        // 返回当前软断开账本跟踪数量
+        size_t TrackedCount() const noexcept;
+        // 查询 QDC_ALL_PATHS 判断目标显示器物理线缆 / HPD 是否仍连接可用（ProbeTargetAvailability 薄封装）
         bool IsTargetPhysicallyAvailable(std::wstring const& stableKey) const;
         bool IsSoftDisconnected(std::wstring const& stableKey) const;
 
@@ -1298,6 +1335,8 @@ namespace SystemDisplay
         bool SoftDisconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
         // 恢复已软断开的显示器（完整还原位置、分辨率、刷新率及横/竖屏旋转方向）
         bool SoftReconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
+        // 确保目标显示器处于活跃状态（已活跃返回 true；在软断开账本中走 SoftReconnect；否则定向激活孤儿非活动物理屏）
+        bool EnsureTargetActive(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
         // 软断开期间确认物理线缆已拔除时清理内部记录
         void ForgetDisconnected(std::wstring const& stableKey) noexcept;
         // 退出进程或关闭功能开关时无损恢复全部软断开显示器

@@ -1,6 +1,7 @@
 #include "LanScanner.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
+#include "PortHostSync.h"
 #include "ScreenCalibrationOverlay.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
@@ -2221,6 +2222,265 @@ namespace
             EXPECT_EQ(TrayProtocol::MaxUnifiedDisplays, 16);
         }
     }
+
+    // 25. PeerSmartPortClaim 线协议契约：往返/归一化/排序去重/非法值过滤/旧版兼容/合成 HostId 非冲突性
+    void TestPeerSmartPortClaimsContract()
+    {
+        // A. NormalizePortClaimHostOs
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("mac"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("MAC"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("MacOS"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("  macos  "), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("Windows"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("WIN"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("linux"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("darwin"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("osx"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win32"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win64"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs(""), std::string(""));
+
+        // B. MakePeerSyntheticPortHostId：确定性、合法、长度 [9, 16] 且永不与 8 位 Hex HostId 冲突（跨端字节级对齐）
+        auto checkSynthetic = [](std::string_view input, std::string_view expectedExact = {}) {
+            std::string id1 = PeerProtocol::MakePeerSyntheticPortHostId(input);
+            std::string id2 = PeerProtocol::MakePeerSyntheticPortHostId(input);
+            EXPECT_EQ(id1, id2);
+            EXPECT_TRUE(id1.size() >= 9 && id1.size() <= 16);
+            EXPECT_TRUE(BleProtocol::IsValidHostId(id1));
+            EXPECT_TRUE(id1.rfind("PEER_", 0) == 0);
+            EXPECT_TRUE(!BleProtocol::NormalizeDeviceId(id1).has_value()); // 永不与 8 位 Hex HostId 冲突
+            if (!expectedExact.empty())
+            {
+                EXPECT_EQ(id1, std::string(expectedExact));
+            }
+        };
+        checkSynthetic("877eeaaf", "PEER_877EEAAF");
+        checkSynthetic("123e4567-e89b-12d3-a456-426614174000", "PEER_123E4567E89");
+        checkSynthetic("win-1234-5678-90abcdef", "PEER_WIN12345678");
+        checkSynthetic("", "PEER_LINK");
+        checkSynthetic("---:::***", "PEER_LINK");
+        checkSynthetic("a1", "PEER_A100");
+        checkSynthetic("x", "PEER_X000");
+        checkSynthetic("\xC3\xA9\xC3\xBC\xC3\xB1-9f0a", "PEER_9F0A");
+
+        // C. ToJson / ParsePeerSmartPortClaim 单项编解码与非法值过滤
+        {
+            PeerProtocol::PeerSmartPortClaim raw{ "877e-eaaf", 29, "MacOS", true };
+            auto jsonVal = PeerProtocol::ToJson(raw);
+            auto parsed = PeerProtocol::ParsePeerSmartPortClaim(jsonVal);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(parsed->smartMonitorId, std::string("877EEAAF"));
+            EXPECT_EQ(parsed->port, 29);
+            EXPECT_EQ(parsed->hostOs, std::string("mac"));
+            EXPECT_TRUE(parsed->softDisconnected);
+
+            // softDisconnected 缺省为 false
+            auto noSd = PeerProtocol::Json::Parse(
+                R"({"smartMonitorId":"aabbccdd","port":23,"hostOs":"windows"})");
+            EXPECT_TRUE(noSd.has_value());
+            auto parsedNoSd = PeerProtocol::ParsePeerSmartPortClaim(*noSd);
+            EXPECT_TRUE(parsedNoSd.has_value());
+            EXPECT_EQ(parsedNoSd->smartMonitorId, std::string("AABBCCDD"));
+            EXPECT_EQ(parsedNoSd->port, 23);
+            EXPECT_EQ(parsedNoSd->hostOs, std::string("win"));
+            EXPECT_TRUE(!parsedNoSd->softDisconnected);
+
+            // 非法 smartMonitorId / 非法 port / 非法 hostOs -> nullopt
+            auto badId = PeerProtocol::Json::Parse(R"({"smartMonitorId":"ZZZZ","port":29,"hostOs":"mac"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badId).has_value());
+            auto badPort = PeerProtocol::Json::Parse(R"({"smartMonitorId":"877EEAAF","port":99,"hostOs":"mac"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badPort).has_value());
+            auto badOs = PeerProtocol::Json::Parse(R"({"smartMonitorId":"877EEAAF","port":29,"hostOs":"linux"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badOs).has_value());
+        }
+
+        // D. PeerHostTopology 往返：过滤非法项、按 (smartMonitorId, port) 稳定排序去重
+        {
+            PeerProtocol::PeerHostTopology topo{};
+            topo.hostId = "mac-host-01";
+            topo.hostName = "MacBook";
+            topo.os = "macos";
+            topo.activeDisplayCount = 2;
+            topo.smartPortClaims = {
+                { "bb22-cc33", 29, "MacOS", false },
+                { "invalid-id", 29, "mac", false },     // 应被过滤
+                { "aa11bb22", 24, "win", true },
+                { "aa11bb22", 23, "Windows", false },
+                { "AA11BB22", 24, "mac", false },       // 与前面 (AA11BB22, 24) 重复，应去重保留首个
+                { "aa11bb22", 88, "mac", false },       // 非法端口应被过滤
+                { "cc33dd44", 30, "bsd", false },       // 非法 OS 应被过滤
+            };
+
+            std::string wire = PeerProtocol::SerializePeerHostTopology(topo);
+            EXPECT_TRUE(wire.find("\"smartPortClaims\"") != std::string::npos);
+            auto decoded = PeerProtocol::ParsePeerHostTopology(wire);
+            EXPECT_TRUE(decoded.has_value());
+            EXPECT_EQ(decoded->smartPortClaims.size(), size_t(3));
+            EXPECT_EQ(decoded->smartPortClaims[0], (PeerProtocol::PeerSmartPortClaim{ "AA11BB22", 23, "win", false }));
+            EXPECT_EQ(decoded->smartPortClaims[1], (PeerProtocol::PeerSmartPortClaim{ "AA11BB22", 24, "win", true }));
+            EXPECT_EQ(decoded->smartPortClaims[2], (PeerProtocol::PeerSmartPortClaim{ "BB22CC33", 29, "mac", false }));
+        }
+
+        // E. 空 smartPortClaims（或全非法）省略字段；旧版 TopologyHello 缺字段兼容
+        {
+            PeerProtocol::PeerHostTopology emptyTopo{};
+            emptyTopo.hostId = "win-host-01";
+            emptyTopo.hostName = "DeskPC";
+            emptyTopo.os = "windows";
+            emptyTopo.activeDisplayCount = 1;
+            std::string wireEmpty = PeerProtocol::SerializePeerHostTopology(emptyTopo);
+            EXPECT_TRUE(wireEmpty.find("smartPortClaims") == std::string::npos);
+
+            PeerProtocol::PeerHostTopology allInvalid = emptyTopo;
+            allInvalid.smartPortClaims = { { "bad", 99, "bsd", false } };
+            std::string wireInvalid = PeerProtocol::SerializePeerHostTopology(allInvalid);
+            EXPECT_TRUE(wireInvalid.find("smartPortClaims") == std::string::npos);
+
+            std::string legacyJson =
+                R"({"hostId":"legacy-mac","hostName":"OldMac","os":"macos","activeDisplayCount":1,"displays":[]})";
+            auto legacy = PeerProtocol::ParsePeerHostTopology(legacyJson);
+            EXPECT_TRUE(legacy.has_value());
+            EXPECT_EQ(legacy->hostId, std::string("legacy-mac"));
+            EXPECT_TRUE(legacy->smartPortClaims.empty());
+        }
+    }
+
+    // 26. PortHostAttributionEngine + PeerSmartPortClaim 合成租约 + DP 孤儿屏 unplugged 豁免闭环（异构 Win↔Mac & 同构 Win↔Win）
+    void TestPortHostAttributionWithPeerSmartPortClaimsAndOrphanExempt()
+    {
+        using Engine = PortHostSync::PortHostAttributionEngine;
+
+        // A. 异构 Win↔Mac：Mac 通过 PeerLink 声明 HDMI1(23)，Windows 孤儿 DP 屏（dbActive=true，显示器报 DP=29 hw.unplugged）
+        //    通过注入合成租约 + DP 豁免进 pluggedPorts，成功锁定 29 并保留 Mac(23) + Win(29) 双徽标
+        {
+            PeerProtocol::PeerSmartPortClaim macClaim{ "877EEAAF", 23, "mac", false };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("mac-host-uuid-01");
+
+            Engine::Input in{};
+            in.localOs = BleProtocol::ConnectedHostOS::Win;
+            in.localHostId = "11223344";
+            in.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Dp; // 来自孤儿非活动物理屏
+            in.currentSource = 23; // 画面当前在 Mac
+            in.supportedPorts = { 29, 23, 24 };
+            // 原始硬件仅报 HDMI1(23) plugged，DP(29) 因显卡关停输出报 hw.unplugged；先验算未豁免前 Rule 3 会判空
+            in.pluggedPorts = std::vector<int>{ 23 };
+            in.existingLeases = {
+                PortHostSync::PortHostLease{ macClaim.port, BleProtocol::ConnectedHostOS::Mac, peerToken, 0 }
+            };
+            auto withoutExempt = Engine::Evaluate(in);
+            EXPECT_TRUE(!withoutExempt.lockedLocalPort.has_value());
+            EXPECT_EQ(withoutExempt.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+
+            // 豁免唯一 DP 候选 29 进入 pluggedPorts -> 立刻锁定 Windows=29，且不丢失 Mac(23)
+            in.pluggedPorts = std::vector<int>{ 23, 29 };
+            auto withExempt = Engine::Evaluate(in);
+            EXPECT_EQ(withExempt.action, Engine::ActionKind::Claim);
+            EXPECT_EQ(withExempt.lockedLocalPort, std::optional<int>(29));
+            EXPECT_EQ(withExempt.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(withExempt.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+            EXPECT_EQ(withExempt.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+        }
+
+        // B. 同构 Win↔Win：对端 Windows (peerHostId="AABBCCDD") 软断开 DP(29) 且显示器报 DP=29 hw.unplugged，
+        //    本机 Windows (hostId="11223344") 经 HDMI 接 HDMI1(23) -> 合成租约 PEER_AABBCCDD 绝不与本机 hostId 冲突，
+        //    同时保护对端 29 不被 plugged 剪除，双端均正确展示 Win 徽标且真实 Settings.Global 不含合成租约
+        {
+            PeerProtocol::PeerSmartPortClaim peerWinClaim{ "877EEAAF", 29, "win", true };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("AABBCCDD");
+            EXPECT_TRUE(peerToken != "11223344");
+
+            std::vector<PortHostSync::PortHostLease> realMonitorLeases = {
+                PortHostSync::PortHostLease{ 23, BleProtocol::ConnectedHostOS::Win, "11223344", 1000 }
+            };
+            std::vector<PortHostSync::PortHostLease> evalLeases = realMonitorLeases;
+            evalLeases.push_back(PortHostSync::PortHostLease{ peerWinClaim.port, BleProtocol::ConnectedHostOS::Win, peerToken, 0 });
+
+            Engine::Input in{};
+            in.localOs = BleProtocol::ConnectedHostOS::Win;
+            in.localHostId = "11223344";
+            in.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Hdmi;
+            in.currentSource = 23;
+            in.supportedPorts = { 29, 23, 24 };
+            // 对端软断开 DP(29) 已被 PeerLink 豁免进 pluggedPorts
+            in.pluggedPorts = std::vector<int>{ 23, 29 };
+            in.existingLeases = evalLeases;
+            in.previousLockedLocalPort = 23;
+
+            auto decision = Engine::Evaluate(in);
+            EXPECT_EQ(decision.action, Engine::ActionKind::Claim);
+            EXPECT_EQ(decision.lockedLocalPort, std::optional<int>(23));
+            EXPECT_EQ(decision.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(decision.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(decision.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+
+            // 验证写盘路径仅使用 realMonitorLeases：Settings.Global 序列化结果绝不含 PEER_ 合成租约
+            auto written = PortHostSync::ApplyClaimToLeases(
+                realMonitorLeases, decision.actionSource, BleProtocol::ConnectedHostOS::Win, "11223344", 1005);
+            std::string encoded = PortHostSync::SerializeSettingsGlobal(written);
+            EXPECT_TRUE(encoded.find("PEER_") == std::string::npos);
+            EXPECT_EQ(encoded, std::string("23:win:11223344:1005"));
+        }
+
+        // C. 双 HDMI 孤儿屏恢复 lastKnownLocalPort(24)：两口 HDMI(23/24) 均未占用时，通过 Rule 2 精准恢复 24
+        {
+            Engine::Input in{};
+            in.localOs = BleProtocol::ConnectedHostOS::Win;
+            in.localHostId = "11223344";
+            in.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Hdmi;
+            in.currentSource = 29; // 当前画面在 Mac DP(29)
+            in.supportedPorts = { 29, 23, 24 };
+            in.pluggedPorts = std::vector<int>{ 29, 23, 24 };
+            in.existingLeases = {
+                PortHostSync::PortHostLease{ 29, BleProtocol::ConnectedHostOS::Mac, "PEER_MAC00001", 0 }
+            };
+            in.previousLockedLocalPort = 24; // 由 lastKnownLocalPort + ResolveInactiveExemptPort 校验后注入
+
+            auto decision = Engine::Evaluate(in);
+            EXPECT_EQ(decision.action, Engine::ActionKind::Claim);
+            EXPECT_EQ(decision.lockedLocalPort, std::optional<int>(24));
+            EXPECT_EQ(decision.displayPortHosts.at(24), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(decision.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Mac);
+        }
+
+        // D. rawPortHosts 隔离回归：PeerLink 断连后不得将此前叠加的合成 Mac 徽标回灌给归属引擎，徽标 100% 即时消失
+        {
+            // 显示器原始 BLE 上报仅有本机 Win(29)（Mac 口 23 因旧 APK 或未上报不在 rawPortHosts 中）
+            std::unordered_map<int, BleProtocol::ConnectedHostOS> rawPortHosts{
+                { 29, BleProtocol::ConnectedHostOS::Win }
+            };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("mac-peer-01");
+
+            // PeerLink 在线时：叠加 Mac(23) 合成租约 -> displayPortHosts 同时展示 Win(29) 与 Mac(23)
+            Engine::Input onlineIn{};
+            onlineIn.localOs = BleProtocol::ConnectedHostOS::Win;
+            onlineIn.localHostId = "11223344";
+            onlineIn.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Dp;
+            onlineIn.currentSource = 29;
+            onlineIn.supportedPorts = { 29, 23, 24 };
+            onlineIn.pluggedPorts = std::vector<int>{ 29, 23 };
+            onlineIn.reportedPortHosts = rawPortHosts;
+            onlineIn.existingLeases = {
+                PortHostSync::PortHostLease{ 23, BleProtocol::ConnectedHostOS::Mac, peerToken, 0 }
+            };
+            onlineIn.previousLockedLocalPort = 29;
+
+            auto onlineDec = Engine::Evaluate(onlineIn);
+            EXPECT_EQ(onlineDec.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(onlineDec.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(onlineDec.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+
+            // PeerLink 断连后：existingLeases 清空；因为喂给引擎的是纯净 rawPortHosts（非 overlaid portHosts），
+            // 合成 Mac(23) 徽标必须 100% 即时消失，仅保留真实 Win(29)
+            Engine::Input offlineIn = onlineIn;
+            offlineIn.existingLeases.clear();
+            offlineIn.reportedPortHosts = rawPortHosts;
+            auto offlineDec = Engine::Evaluate(offlineIn);
+            EXPECT_EQ(offlineDec.displayPortHosts.size(), size_t(1));
+            EXPECT_EQ(offlineDec.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_TRUE(offlineDec.displayPortHosts.find(23) == offlineDec.displayPortHosts.end());
+        }
+    }
 } // namespace
 
 int main()
@@ -2250,6 +2510,8 @@ int main()
     RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);
     RunTest("OffHost Layout Guard Preserves Calibrated Peer & 3-Screen Round-Trip Seams", TestOffHostLayoutGuardPreservesCalibratedPeerAndThreeScreenRoundTrip);
     RunTest("Unpair Preserves Local Calibration, Homogeneous Seams, HiDPI SafeMmExtent & 16-Display Capacity", TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback);
+    RunTest("PeerSmartPortClaim Wire Contract, Sorting/Dedup, Legacy Compat & Synthetic PortHostId", TestPeerSmartPortClaimsContract);
+    RunTest("PortHostAttributionEngine + PeerSmartPortClaim Synthetic Lease & Orphan DP Unplug Exemption", TestPortHostAttributionWithPeerSmartPortClaimsAndOrphanExempt);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

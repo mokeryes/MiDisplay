@@ -30,6 +30,8 @@ namespace Config
         std::wstring linkedDisplayKey;
         // 用户显式「互换对应」标记：为 true 时自动自愈不得撤销
         bool manualDisplayOverride{ false };
+        // 最近一次在本机物理活跃时锁定的合法物理输入端口（23/24/29/30）；缺省为 nullopt
+        std::optional<int> lastKnownLocalPort;
 
         std::wstring DisplayName() const;
         std::optional<std::wstring> NormalizedAdbAddress() const;

@@ -1793,6 +1793,8 @@ namespace BleProtocol
         std::string linkedDisplayKey;
         // 用户显式「互换对应」后置 true，自愈逻辑绝不撤销；缺省 false，向后兼容旧版注册表 JSON
         bool manualDisplayOverride{ false };
+        // 最近一次在本机物理活跃时锁定的合法物理输入端口（23/24/29/30）；缺省为 nullopt，向后兼容旧版注册表 JSON
+        std::optional<int> lastKnownLocalPort;
 
         std::string DisplayName() const
         {
@@ -1851,6 +1853,10 @@ namespace BleProtocol
             out += ",\"linkedDisplayKey\":" + Detail::JsonEscape(p.linkedDisplayKey);
             out += ",\"manualDisplayOverride\":";
             out += p.manualDisplayOverride ? "true" : "false";
+            if (p.lastKnownLocalPort.has_value() && IsValidSourceId(*p.lastKnownLocalPort))
+            {
+                out += ",\"lastKnownLocalPort\":" + std::to_string(*p.lastKnownLocalPort);
+            }
             out.push_back('}');
         }
         out.push_back(']');
@@ -1904,6 +1910,12 @@ namespace BleProtocol
 
             if (auto const* n = item.Find("manualDisplayOverride"); n && n->type == Detail::JsonValue::Type::Bool)
                 p.manualDisplayOverride = n->boolVal;
+
+            if (auto const* n = item.Find("lastKnownLocalPort");
+                n && n->type == Detail::JsonValue::Type::Int && IsValidSourceId(n->intVal))
+            {
+                p.lastKnownLocalPort = n->intVal;
+            }
 
             result.push_back(std::move(p));
         }
