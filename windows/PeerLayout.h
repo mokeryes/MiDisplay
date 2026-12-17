@@ -1253,14 +1253,18 @@ namespace PeerLayout
         }
         UnifiedDetail::ApplyShiftRounded(rawLocals, localShiftX, localShiftY);
 
+        std::vector<bool> isNewLocal(rawLocals.size(), false);
         if (refreshLocalPositionsFromOs || !existing || existing->displays.empty() || !localRefShift.has_value())
         {
             localPlacements = std::move(rawLocals);
+            if (!refreshLocalPositionsFromOs && existing && !existing->displays.empty() && !localRefShift.has_value())
+            {
+                std::fill(isNewLocal.begin(), isNewLocal.end(), true);
+            }
         }
         else
         {
             // 增量合并模式：存活本地屏保留既有坐标，新增/回归本地屏落到平移对齐后的精确 OS 相对坐标
-            std::vector<bool> isNewLocal(rawLocals.size(), false);
             localPlacements.reserve(rawLocals.size());
             for (size_t i = 0; i < rawLocals.size(); ++i)
             {
@@ -1493,6 +1497,42 @@ namespace PeerLayout
                         if (UnifiedDetail::RectsOverlapByMoreThan(lr, pr, 1.0))
                         {
                             UnifiedDetail::PushPeerOutOfLocalOverlap(lr, pr);
+                            overlapped = true;
+                            break;
+                        }
+                    }
+                    if (!overlapped) break;
+                }
+            }
+        }
+        // 3b. 非 OS 主动重排（refreshLocalPositionsFromOs == false）时，若新增/回归本机屏与既有对端屏重叠 (> 1 mm)，
+        //     仅向外推离该新增/回归本机屏，确保既有对端校准坐标与既有本机存活屏坐标完全不动。
+        else if (!refreshLocalPositionsFromOs && !peerPlacements.empty())
+        {
+            for (size_t i = 0; i < localPlacements.size(); ++i)
+            {
+                if (i >= isNewLocal.size() || !isNewLocal[i]) continue;
+                auto& cand = localPlacements[i];
+                for (int iter = 0; iter < 16; ++iter)
+                {
+                    bool overlapped = false;
+                    for (auto const& pr : peerPlacements)
+                    {
+                        if (UnifiedDetail::RectsOverlapByMoreThan(cand, pr, 1.0))
+                        {
+                            UnifiedDetail::PushPeerOutOfLocalOverlap(cand, pr);
+                            overlapped = true;
+                            break;
+                        }
+                    }
+                    if (overlapped) continue;
+                    for (size_t j = 0; j < localPlacements.size(); ++j)
+                    {
+                        if (j == i) continue;
+                        if (j < isNewLocal.size() && isNewLocal[j] && j > i) continue;
+                        if (UnifiedDetail::RectsOverlapByMoreThan(cand, localPlacements[j], 1.0))
+                        {
+                            UnifiedDetail::PushPeerOutOfLocalOverlap(cand, localPlacements[j]);
                             overlapped = true;
                             break;
                         }

@@ -1272,6 +1272,16 @@ namespace SystemDisplay
         GammaBlanker& operator=(GammaBlanker const&) = delete;
     };
 
+    // Win32 CCD 软断开/重连轻量诊断结构（无 Win32 类型泄漏，供日志与定位耗时/回退分支）
+    struct CcdOperationDiagnostics
+    {
+        uint64_t elapsedMs{ 0 };
+        std::string branch;
+        int32_t lastStatus{ 0 };
+        size_t activePathsBefore{ 0 };
+        size_t activePathsAfter{ 0 };
+    };
+
     // Win32 CCD 临时软断开与无损恢复管理器（严禁附带 SDC_SAVE_TO_DATABASE，保持 Windows 多屏持久布局库原封不动）
     class CcdSoftDisconnectManager
     {
@@ -1285,9 +1295,9 @@ namespace SystemDisplay
         bool IsSoftDisconnected(std::wstring const& stableKey) const;
 
         // 临时软断开指定显示器（至少保留 1 块活跃物理屏，自动守护 (0,0) 主屏原点，不写系统数据库）
-        bool SoftDisconnect(std::wstring const& stableKey);
+        bool SoftDisconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
         // 恢复已软断开的显示器（完整还原位置、分辨率、刷新率及横/竖屏旋转方向）
-        bool SoftReconnect(std::wstring const& stableKey);
+        bool SoftReconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
         // 软断开期间确认物理线缆已拔除时清理内部记录
         void ForgetDisconnected(std::wstring const& stableKey) noexcept;
         // 退出进程或关闭功能开关时无损恢复全部软断开显示器

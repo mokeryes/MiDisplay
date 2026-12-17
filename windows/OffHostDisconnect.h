@@ -73,6 +73,22 @@ namespace OffHostDisconnect
         OfflineSafetyTimeout = 3,
     };
 
+    inline char const* ReconnectReasonName(ReconnectReason reason) noexcept
+    {
+        switch (reason)
+        {
+        case ReconnectReason::ReturnedToLocalHost:
+            return "returned_to_local_host";
+        case ReconnectReason::FeatureDisabled:
+            return "feature_disabled";
+        case ReconnectReason::OfflineSafetyTimeout:
+            return "offline_safety_timeout";
+        case ReconnectReason::None:
+        default:
+            return "none";
+        }
+    }
+
     struct MonitorEvaluationInput
     {
         std::string monitorId;
@@ -87,6 +103,8 @@ namespace OffHostDisconnect
         std::optional<int> pendingLocalSwitchTarget;
         // 仅当 isAutoSoftDisconnected == true 时有意义（来自 CcdSoftDisconnectManager::IsTargetPhysicallyAvailable）
         bool targetPhysicallyAvailable{ true };
+        // 对端通过实时 PeerLink 拓扑确认正在使用该物理显示器（isActive == true 且 smartMonitorId 匹配）
+        bool peerConfirmedActiveOnPeer{ false };
     };
 
     struct PlannedAction
@@ -133,11 +151,20 @@ namespace OffHostDisconnect
     }
 
     // 判定智能显示器当前是否真实可见于本机（拆分 OS 防无头保活与 Peer 真实可见活跃）：
-    // 仅当在线且明确判定当前输入源归属异机 (OnOtherHost) 时返回 false；
-    // 其余情况（离线、端口未知 Unknown、切回本机中 pendingLocalSwitchTarget == localPort、OnLocalHost）一律 fail-open 返回 true。
+    // - 在线且明确判定当前输入源归属异机 (OnOtherHost) -> false；
+    // - 离线但对端通过实时 PeerLink 确认正在使用该物理屏 (peerConfirmedActiveOnPeer == true) -> false；
+    // - 其余情况（离线且无对端佐证、端口未知 Unknown、切回本机中 pendingLocalSwitchTarget == localPort、OnLocalHost）一律 fail-open 返回 true。
     inline bool IsDisplayVisiblyOnLocalHost(MonitorEvaluationInput const& in) noexcept
     {
-        return !(in.isOnline && ClassifyOwnership(in) == HostOwnership::OnOtherHost);
+        if (in.isOnline)
+        {
+            return ClassifyOwnership(in) != HostOwnership::OnOtherHost;
+        }
+        if (in.peerConfirmedActiveOnPeer)
+        {
+            return false;
+        }
+        return true;
     }
 
     class Coordinator
@@ -175,13 +202,14 @@ namespace OffHostDisconnect
                 }
             }
 
-            // 收集当前在线且明确切至异机（OnOtherHost）的活跃物理屏 key（供最后一块可见屏守卫排除同时切走的屏幕）
+            // 收集当前真实不可见于本机（在线且明确切至异机 OnOtherHost，或离线但对端实时佐证在用）的活跃物理屏 key
+            // （供最后一块可见屏守卫与对端佐证逃生阀抑制排除非本机可见屏）
             std::unordered_set<std::wstring> onOtherHostDisplayKeys;
             for (auto const& m : monitors)
             {
                 if (m.monitorId.empty() || m.isAutoSoftDisconnected) continue;
-                if (!m.isOnline || !m.hasPhysicalDisplay || m.physicalDisplayKey.empty()) continue;
-                if (ClassifyOwnership(m) == HostOwnership::OnOtherHost)
+                if (!m.hasPhysicalDisplay || m.physicalDisplayKey.empty()) continue;
+                if (!IsDisplayVisiblyOnLocalHost(m))
                 {
                     auto normKey = Detail::NormalizeDisplayKey(m.physicalDisplayKey);
                     if (!normKey.empty())
@@ -219,6 +247,7 @@ namespace OffHostDisconnect
                 {
                     tracker.unplugSinceMs.reset();
                     tracker.offlineSinceMs.reset();
+                    tracker.offlineEscapeSuppressedByPeer = false;
                     if (ShouldEmitReconnectAttempt(tracker, nowMs, m.targetPhysicallyAvailable) && !targetKey.empty())
                     {
                         reconnectActions.push_back(PlannedAction{
@@ -244,6 +273,7 @@ namespace OffHostDisconnect
                         && (nowMs - *tracker.unplugSinceMs) >= kUnplugGracePeriodMs)
                     {
                         tracker.unplugDropFired = true;
+                        tracker.offlineEscapeSuppressedByPeer = false;
                         tracker.reconnectStartedAtMs.reset();
                         tracker.lastReconnectAttemptAtMs.reset();
                         tracker.nextRetryIndex = 0;
@@ -266,15 +296,32 @@ namespace OffHostDisconnect
                     tracker.unplugDropFired = false;
                 }
 
-                // 1c. 离线计时（用于 15s 离线安全重连逃生阀）
+                // 判断本机当前是否仍有至少 1 块其他可见活跃物理屏（activeDisplays 中 key != targetKey 且不在 onOtherHostDisplayKeys）
+                std::wstring const normTargetKey = Detail::NormalizeDisplayKey(targetKey);
+                bool hasOtherVisibleActiveDisplay = false;
+                for (auto const& disp : activeDisplays)
+                {
+                    std::wstring normOtherKey = Detail::NormalizeDisplayKey(disp.stableKey);
+                    if (normOtherKey.empty() || normOtherKey == normTargetKey) continue;
+                    if (onOtherHostDisplayKeys.contains(normOtherKey)) continue;
+                    hasOtherVisibleActiveDisplay = true;
+                    break;
+                }
+
+                // 1c. 离线计时（用于 15s 离线安全重连逃生阀；对端实时 PeerLink 确认在用且本机仍有其他可见活跃屏时暂缓触发）
                 bool offlineTimedOut = false;
+                tracker.offlineEscapeSuppressedByPeer = false;
                 if (!m.isOnline)
                 {
                     if (!tracker.offlineSinceMs.has_value())
                     {
                         tracker.offlineSinceMs = nowMs;
                     }
-                    if (nowMs >= *tracker.offlineSinceMs
+                    if (m.peerConfirmedActiveOnPeer && hasOtherVisibleActiveDisplay)
+                    {
+                        tracker.offlineEscapeSuppressedByPeer = true;
+                    }
+                    else if (nowMs >= *tracker.offlineSinceMs
                         && (nowMs - *tracker.offlineSinceMs) >= kOfflineEscapeHatchMs)
                     {
                         offlineTimedOut = true;
@@ -333,6 +380,7 @@ namespace OffHostDisconnect
 
                 auto& tracker = m_trackers[m.monitorId];
                 tracker.offlineSinceMs.reset();
+                tracker.offlineEscapeSuppressedByPeer = false;
                 tracker.unplugSinceMs.reset();
                 tracker.unplugDropFired = false;
                 tracker.reconnectStartedAtMs.reset();
@@ -445,7 +493,9 @@ namespace OffHostDisconnect
                     }
                 }
 
-                if (tracker.offlineSinceMs.has_value() && !tracker.reconnectStartedAtMs.has_value())
+                if (tracker.offlineSinceMs.has_value()
+                    && !tracker.offlineEscapeSuppressedByPeer
+                    && !tracker.reconnectStartedAtMs.has_value())
                 {
                     considerDue(*tracker.offlineSinceMs + kOfflineEscapeHatchMs);
                 }
@@ -468,6 +518,7 @@ namespace OffHostDisconnect
             auto it = m_trackers.find(monitorId);
             if (it == m_trackers.end()) return;
             it->second.offlineSinceMs.reset();
+            it->second.offlineEscapeSuppressedByPeer = false;
             it->second.unplugSinceMs.reset();
             it->second.unplugDropFired = false;
             it->second.reconnectStartedAtMs.reset();
@@ -496,6 +547,7 @@ namespace OffHostDisconnect
             bool waitingOnTopologyForDisconnect{ false };
 
             std::optional<uint64_t> offlineSinceMs;
+            bool offlineEscapeSuppressedByPeer{ false };
             std::optional<uint64_t> unplugSinceMs;
             bool unplugDropFired{ false };
 

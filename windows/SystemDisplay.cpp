@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
@@ -244,9 +245,14 @@ namespace SystemDisplay
         bool ApplySuppliedDisplayConfig(
             std::vector<DISPLAYCONFIG_PATH_INFO> const& paths,
             std::vector<DISPLAYCONFIG_MODE_INFO> const& modes,
-            bool tryExactFirst = true)
+            bool tryExactFirst = true,
+            int32_t* outLastStatus = nullptr)
         {
-            if (paths.empty()) return false;
+            if (paths.empty())
+            {
+                if (outLastStatus) *outLastStatus = static_cast<int32_t>(ERROR_INVALID_PARAMETER);
+                return false;
+            }
 
             if (tryExactFirst)
             {
@@ -258,6 +264,7 @@ namespace SystemDisplay
                     static_cast<UINT32>(modesCopy.size()),
                     modesCopy.empty() ? nullptr : modesCopy.data(),
                     SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+                if (outLastStatus) *outLastStatus = static_cast<int32_t>(exactStatus);
                 if (exactStatus == ERROR_SUCCESS)
                 {
                     return true;
@@ -272,7 +279,32 @@ namespace SystemDisplay
                 static_cast<UINT32>(modesCopy.size()),
                 modesCopy.empty() ? nullptr : modesCopy.data(),
                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            if (outLastStatus) *outLastStatus = static_cast<int32_t>(flexStatus);
             return flexStatus == ERROR_SUCCESS;
+        }
+
+        size_t CountActivePaths(std::vector<DISPLAYCONFIG_PATH_INFO> const& paths) noexcept
+        {
+            size_t count = 0;
+            for (auto const& path : paths)
+            {
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0)
+                {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        size_t QueryActivePathCountUnlocked()
+        {
+            std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
+            if (!QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, activePaths, activeModes))
+            {
+                return 0;
+            }
+            return CountActivePaths(activePaths);
         }
 
         // 确保活跃路径中始终存在 (0, 0) 主屏原点（若原主屏被临时软断开，将剩余屏幕整体平移至以首块剩余屏为 (0, 0)）
@@ -420,8 +452,11 @@ namespace SystemDisplay
             return false;
         }
 
-        bool IsTargetCurrentlyActiveUnlocked(std::wstring const& normTargetKey)
+        bool IsTargetCurrentlyActiveUnlocked(
+            std::wstring const& normTargetKey,
+            size_t* outActivePathCount = nullptr)
         {
+            if (outActivePathCount) *outActivePathCount = 0;
             if (normTargetKey.empty()) return false;
 
             std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
@@ -431,16 +466,23 @@ namespace SystemDisplay
                 return false;
             }
 
+            size_t activeCount = 0;
+            bool found = false;
             for (auto const& path : activePaths)
             {
                 if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
-                std::wstring pathKey = NormalizeDevicePathKey(ResolvePathMonitorKey(path));
-                if (!pathKey.empty() && pathKey == normTargetKey)
+                ++activeCount;
+                if (!found)
                 {
-                    return true;
+                    std::wstring pathKey = NormalizeDevicePathKey(ResolvePathMonitorKey(path));
+                    if (!pathKey.empty() && pathKey == normTargetKey)
+                    {
+                        found = true;
+                    }
                 }
             }
-            return false;
+            if (outActivePathCount) *outActivePathCount = activeCount;
+            return found;
         }
 
         int RotationFromCcd(DISPLAYCONFIG_ROTATION rot) noexcept
@@ -1114,23 +1156,54 @@ namespace SystemDisplay
         return g_disconnectedTargets.contains(normKey);
     }
 
-    bool CcdSoftDisconnectManager::SoftDisconnect(std::wstring const& stableKey)
+    bool CcdSoftDisconnectManager::SoftDisconnect(
+        std::wstring const& stableKey,
+        CcdOperationDiagnostics* outDiag)
     {
+        auto const startTime = std::chrono::steady_clock::now();
+        if (outDiag)
+        {
+            *outDiag = CcdOperationDiagnostics{};
+        }
+        auto finalizeDiag = [&](
+            std::string const& branch,
+            int32_t lastStatus,
+            size_t beforeCount,
+            std::optional<size_t> afterCount = std::nullopt) {
+            if (!outDiag) return;
+            auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - startTime).count();
+            outDiag->elapsedMs = (elapsed > 0) ? static_cast<uint64_t>(elapsed) : 0ULL;
+            outDiag->branch = branch;
+            outDiag->lastStatus = lastStatus;
+            outDiag->activePathsBefore = beforeCount;
+            outDiag->activePathsAfter = afterCount.value_or(QueryActivePathCountUnlocked());
+        };
+
         std::wstring const normTargetKey = NormalizeDevicePathKey(stableKey);
-        if (normTargetKey.empty()) return false;
+        if (normTargetKey.empty())
+        {
+            finalizeDiag("invalid_key", static_cast<int32_t>(ERROR_INVALID_PARAMETER), 0, 0);
+            return false;
+        }
 
         std::lock_guard<std::mutex> lock(g_ccdMutex);
         if (g_disconnectedTargets.contains(normTargetKey))
         {
-            return !IsTargetCurrentlyActiveUnlocked(normTargetKey);
+            size_t activeCount = 0;
+            bool const currentlyActive = IsTargetCurrentlyActiveUnlocked(normTargetKey, &activeCount);
+            finalizeDiag("already_disconnected", static_cast<int32_t>(ERROR_SUCCESS), activeCount, activeCount);
+            return !currentlyActive;
         }
 
         std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
         std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
         if (!QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, activePaths, activeModes))
         {
+            finalizeDiag("query_failed", static_cast<int32_t>(ERROR_GEN_FAILURE), 0, 0);
             return false;
         }
+        size_t const activeBefore = CountActivePaths(activePaths);
 
         // 查找目标显示器的活跃路径，同时统计排除该目标后剩余的唯一活跃物理屏数量（< 1 严禁断开！）
         std::optional<size_t> matchedPathIndex;
@@ -1155,6 +1228,7 @@ namespace SystemDisplay
 
         if (!matchedPathIndex.has_value() || remainingUniqueMonitors.size() < 1)
         {
+            finalizeDiag("headless_or_missing", static_cast<int32_t>(ERROR_INVALID_PARAMETER), activeBefore, activeBefore);
             return false;
         }
 
@@ -1186,13 +1260,17 @@ namespace SystemDisplay
         if (!BuildFilteredActiveConfig(activePaths, activeModes, excludedKeys, nextPaths, nextModes, &remainingCount)
             || remainingCount < 1)
         {
+            finalizeDiag("filter_failed", static_cast<int32_t>(ERROR_INVALID_PARAMETER), activeBefore, activeBefore);
             return false;
         }
 
-        bool applied = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/true);
+        int32_t lastStatus = static_cast<int32_t>(ERROR_SUCCESS);
+        std::string branch = "exact";
+        bool applied = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/true, &lastStatus);
         if (!applied)
         {
             // 驱动兼容兜底：基于 QDC_ALL_PATHS 显式清除目标路径 DISPLAYCONFIG_PATH_ACTIVE 与模式索引
+            branch = "all_paths_fallback";
             std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
             std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
             if (QueryCcdPathsAndModes(QDC_ALL_PATHS, allPaths, allModes))
@@ -1208,12 +1286,13 @@ namespace SystemDisplay
                     }
                 }
                 EnsurePrimaryZeroOrigin(allPaths, allModes);
-                applied = ApplySuppliedDisplayConfig(allPaths, allModes, /*tryExactFirst=*/false);
+                applied = ApplySuppliedDisplayConfig(allPaths, allModes, /*tryExactFirst=*/false, &lastStatus);
             }
         }
 
         if (!applied)
         {
+            finalizeDiag(branch, lastStatus, activeBefore);
             return false;
         }
 
@@ -1224,23 +1303,53 @@ namespace SystemDisplay
         }
         g_disconnectedTargets[normTargetKey] = std::move(saved);
         g_hasSoftDisconnectedDisplays.store(true, std::memory_order_release);
+        finalizeDiag(branch, lastStatus, activeBefore);
         return true;
     }
 
-    bool CcdSoftDisconnectManager::SoftReconnect(std::wstring const& stableKey)
+    bool CcdSoftDisconnectManager::SoftReconnect(
+        std::wstring const& stableKey,
+        CcdOperationDiagnostics* outDiag)
     {
+        auto const startTime = std::chrono::steady_clock::now();
+        if (outDiag)
+        {
+            *outDiag = CcdOperationDiagnostics{};
+        }
+        auto finalizeDiag = [&](
+            std::string const& branch,
+            int32_t lastStatus,
+            size_t beforeCount,
+            std::optional<size_t> afterCount = std::nullopt) {
+            if (!outDiag) return;
+            auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - startTime).count();
+            outDiag->elapsedMs = (elapsed > 0) ? static_cast<uint64_t>(elapsed) : 0ULL;
+            outDiag->branch = branch;
+            outDiag->lastStatus = lastStatus;
+            outDiag->activePathsBefore = beforeCount;
+            outDiag->activePathsAfter = afterCount.value_or(QueryActivePathCountUnlocked());
+        };
+
         std::wstring const normTargetKey = NormalizeDevicePathKey(stableKey);
-        if (normTargetKey.empty()) return false;
+        if (normTargetKey.empty())
+        {
+            finalizeDiag("invalid_key", static_cast<int32_t>(ERROR_INVALID_PARAMETER), 0, 0);
+            return false;
+        }
 
         std::lock_guard<std::mutex> lock(g_ccdMutex);
         auto it = g_disconnectedTargets.find(normTargetKey);
         if (it == g_disconnectedTargets.end())
         {
+            size_t activeCount = outDiag ? QueryActivePathCountUnlocked() : 0;
+            finalizeDiag("already_active", static_cast<int32_t>(ERROR_SUCCESS), activeCount, activeCount);
             return true;
         }
 
         // 若外部（例如系统显示设置 / Win+P）已提前重新点亮该屏幕，直接同步清理内部账本即可
-        if (IsTargetCurrentlyActiveUnlocked(normTargetKey))
+        size_t activeBefore = 0;
+        if (IsTargetCurrentlyActiveUnlocked(normTargetKey, &activeBefore))
         {
             g_disconnectedTargets.erase(it);
             if (g_disconnectedTargets.empty())
@@ -1249,14 +1358,19 @@ namespace SystemDisplay
                 g_baselineActiveModes.clear();
                 g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
             }
+            finalizeDiag("already_active", static_cast<int32_t>(ERROR_SUCCESS), activeBefore, activeBefore);
             return true;
         }
 
         // 检查物理 HPD 是否已就绪（切源握手脉冲低电平期间返回 false，由上层 +600/+1400/+2600ms 非阻塞重试）
         if (!IsTargetPhysicallyAvailableUnlocked(normTargetKey))
         {
+            finalizeDiag("hpd_unavailable", static_cast<int32_t>(ERROR_DEVICE_NOT_CONNECTED), activeBefore, activeBefore);
             return false;
         }
+
+        int32_t lastStatus = static_cast<int32_t>(ERROR_SUCCESS);
+        std::string branch = "baseline_exact_or_flex";
 
         // 情形 1：当前仅这一台屏幕处于软断开态（重连后 0 台软断开）-> 优先还原完整基线快照，回退未受污染的系统 CCD 数据库
         if (g_disconnectedTargets.size() == 1)
@@ -1264,18 +1378,26 @@ namespace SystemDisplay
             bool restored = false;
             if (!g_baselineActivePaths.empty())
             {
-                restored = ApplySuppliedDisplayConfig(g_baselineActivePaths, g_baselineActiveModes, /*tryExactFirst=*/true);
+                branch = "baseline_exact_or_flex";
+                restored = ApplySuppliedDisplayConfig(g_baselineActivePaths, g_baselineActiveModes, /*tryExactFirst=*/true, &lastStatus);
             }
             if (!restored)
             {
-                restored = (::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT) == ERROR_SUCCESS);
+                branch = "db_current";
+                LONG dbStatus = ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+                lastStatus = static_cast<int32_t>(dbStatus);
+                restored = (dbStatus == ERROR_SUCCESS);
             }
             if (!restored)
             {
-                restored = (::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND) == ERROR_SUCCESS);
+                branch = "topology_extend";
+                LONG extStatus = ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                lastStatus = static_cast<int32_t>(extStatus);
+                restored = (extStatus == ERROR_SUCCESS);
             }
             if (!restored)
             {
+                finalizeDiag(branch, lastStatus, activeBefore);
                 return false;
             }
 
@@ -1283,6 +1405,7 @@ namespace SystemDisplay
             g_baselineActivePaths.clear();
             g_baselineActiveModes.clear();
             g_hasSoftDisconnectedDisplays.store(false, std::memory_order_release);
+            finalizeDiag(branch, lastStatus, activeBefore);
             return true;
         }
 
@@ -1310,7 +1433,8 @@ namespace SystemDisplay
                 }
                 if (containsTarget)
                 {
-                    restored = ApplySuppliedDisplayConfig(filteredPaths, filteredModes, /*tryExactFirst=*/true);
+                    branch = "baseline_exact_or_flex";
+                    restored = ApplySuppliedDisplayConfig(filteredPaths, filteredModes, /*tryExactFirst=*/true, &lastStatus);
                 }
             }
         }
@@ -1382,6 +1506,7 @@ namespace SystemDisplay
                 {
                     // 2a. 拼接完整保存的 sourceMode / targetMode / desktopMode 与旋转方向
                     {
+                        branch = "targeted_saved";
                         auto nextPaths = curActivePaths;
                         auto nextModes = curActiveModes;
                         DISPLAYCONFIG_PATH_INFO newPath = *chosen;
@@ -1426,12 +1551,13 @@ namespace SystemDisplay
                         SetPathSourceModeIdx(newPath, newSrcIdx);
                         SetPathTargetModeIdx(newPath, newTgtIdx, newDeskIdx);
                         nextPaths.push_back(newPath);
-                        restored = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/false);
+                        restored = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/false, &lastStatus);
                     }
 
                     // 2b. 若精确模式结构体不兼容，保留 DISPLAYCONFIG_PATH_ACTIVE + rotation 并交由 CCD 自动求解最佳模式
                     if (!restored)
                     {
+                        branch = "targeted_auto";
                         auto nextPaths = curActivePaths;
                         auto nextModes = curActiveModes;
                         DISPLAYCONFIG_PATH_INFO autoPath = *chosen;
@@ -1440,7 +1566,7 @@ namespace SystemDisplay
                         SetPathSourceModeIdx(autoPath, std::nullopt);
                         SetPathTargetModeIdx(autoPath, std::nullopt, std::nullopt);
                         nextPaths.push_back(autoPath);
-                        restored = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/false);
+                        restored = ApplySuppliedDisplayConfig(nextPaths, nextModes, /*tryExactFirst=*/false, &lastStatus);
                     }
                 }
             }
@@ -1448,11 +1574,13 @@ namespace SystemDisplay
 
         if (!restored)
         {
+            finalizeDiag(branch, lastStatus, activeBefore);
             return false;
         }
 
         g_disconnectedTargets.erase(it);
         g_hasSoftDisconnectedDisplays.store(!g_disconnectedTargets.empty(), std::memory_order_release);
+        finalizeDiag(branch, lastStatus, activeBefore);
         return true;
     }
 
@@ -1747,13 +1875,27 @@ namespace SystemDisplay
         return false;
     }
 
-    bool CcdSoftDisconnectManager::SoftDisconnect(std::wstring const& /*stableKey*/)
+    bool CcdSoftDisconnectManager::SoftDisconnect(
+        std::wstring const& /*stableKey*/,
+        CcdOperationDiagnostics* outDiag)
     {
+        if (outDiag)
+        {
+            *outDiag = CcdOperationDiagnostics{};
+            outDiag->branch = "unsupported_platform";
+        }
         return false;
     }
 
-    bool CcdSoftDisconnectManager::SoftReconnect(std::wstring const& /*stableKey*/)
+    bool CcdSoftDisconnectManager::SoftReconnect(
+        std::wstring const& /*stableKey*/,
+        CcdOperationDiagnostics* outDiag)
     {
+        if (outDiag)
+        {
+            *outDiag = CcdOperationDiagnostics{};
+            outDiag->branch = "unsupported_platform";
+        }
         return false;
     }
 
