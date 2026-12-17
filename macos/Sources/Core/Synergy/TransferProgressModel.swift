@@ -3,11 +3,11 @@ import Foundation
 
 // MARK: - 传输进度模型、EWMA 测速与悬浮胶囊时序状态机（100% 纯逻辑可单测）
 
-enum TransferDirection: String, Equatable, Sendable {
+public enum TransferDirection: String, Equatable, Sendable {
     case sending
     case receiving
 
-    var verbText: String {
+    public var verbText: String {
         switch self {
         case .sending: return "正在发送"
         case .receiving: return "正在接收"
@@ -15,50 +15,74 @@ enum TransferDirection: String, Equatable, Sendable {
     }
 }
 
-enum TransferPhase: Equatable, Sendable {
+public enum TransferPhase: Equatable, Sendable {
     case preparing
     case active
+    case paused
     case completed
     case failed(String)
     case cancelled
 
-    var isTerminal: Bool {
+    public var isRunning: Bool {
         switch self {
-        case .completed, .failed, .cancelled: return true
-        case .preparing, .active: return false
+        case .preparing, .active: return true
+        case .paused, .completed, .failed, .cancelled: return false
         }
     }
 
-    var isActive: Bool {
+    public var isPaused: Bool {
+        if case .paused = self { return true }
+        return false
+    }
+
+    public var isOngoing: Bool {
+        switch self {
+        case .preparing, .active, .paused: return true
+        case .completed, .failed, .cancelled: return false
+        }
+    }
+
+    public var isTerminal: Bool {
+        switch self {
+        case .completed, .failed, .cancelled: return true
+        case .preparing, .active, .paused: return false
+        }
+    }
+
+    public var isActive: Bool {
         switch self {
         case .preparing, .active: return true
-        case .completed, .failed, .cancelled: return false
+        case .paused, .completed, .failed, .cancelled: return false
         }
     }
 }
 
-struct TransferProgressSnapshot: Equatable, Sendable {
-    let transferId: String
-    let direction: TransferDirection
-    let title: String
-    let itemCount: Int
-    let completedFiles: Int
-    let totalFiles: Int
-    let bytesDone: UInt64
-    let totalBytes: UInt64
-    let manifestFinal: Bool
-    let speedBytesPerSec: Double
-    let etaSeconds: Double?
-    let phase: TransferPhase
-    let destinationURL: URL?
-    let finalizedURLs: [URL]
-    let startedAtUptime: TimeInterval
+public struct TransferProgressSnapshot: Equatable, Sendable {
+    public let transferId: String
+    public let direction: TransferDirection
+    public let title: String
+    public let itemCount: Int
+    public let completedFiles: Int
+    public let totalFiles: Int
+    public let bytesDone: UInt64
+    public let totalBytes: UInt64
+    public let manifestFinal: Bool
+    public let speedBytesPerSec: Double
+    public let etaSeconds: Double?
+    public let phase: TransferPhase
+    public let destinationURL: URL?
+    public let finalizedURLs: [URL]
+    public let startedAtUptime: TimeInterval
     /// 跨设备拖拽落点未能识别为有效访达目录/桌面时，已自动回退保存至默认接收目录
-    let isDropFallbackToDefault: Bool
-    let fallbackNoticeTitle: String?
-    let fallbackNoticePathSummary: String?
+    public let isDropFallbackToDefault: Bool
+    public let fallbackNoticeTitle: String?
+    public let fallbackNoticePathSummary: String?
+    /// 每个 `transferId` 严格单调递增序号，供上层丢弃乱序旧帧
+    public var sequence: UInt64
+    /// 是否来源于跨屏拖拽传输（支持每路任务独立跟踪）
+    public var isDragDrop: Bool
 
-    init(
+    public init(
         transferId: String,
         direction: TransferDirection,
         title: String,
@@ -76,7 +100,9 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         startedAtUptime: TimeInterval,
         isDropFallbackToDefault: Bool = false,
         fallbackNoticeTitle: String? = nil,
-        fallbackNoticePathSummary: String? = nil
+        fallbackNoticePathSummary: String? = nil,
+        sequence: UInt64 = 0,
+        isDragDrop: Bool = false
     ) {
         self.transferId = transferId
         self.direction = direction
@@ -96,9 +122,11 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         self.isDropFallbackToDefault = isDropFallbackToDefault
         self.fallbackNoticeTitle = fallbackNoticeTitle
         self.fallbackNoticePathSummary = fallbackNoticePathSummary
+        self.sequence = sequence
+        self.isDragDrop = isDragDrop
     }
 
-    func withDropFallbackNotice(title: String, pathSummary: String) -> TransferProgressSnapshot {
+    public func withDropFallbackNotice(title: String, pathSummary: String) -> TransferProgressSnapshot {
         TransferProgressSnapshot(
             transferId: transferId,
             direction: direction,
@@ -117,7 +145,9 @@ struct TransferProgressSnapshot: Equatable, Sendable {
             startedAtUptime: startedAtUptime,
             isDropFallbackToDefault: true,
             fallbackNoticeTitle: title,
-            fallbackNoticePathSummary: pathSummary
+            fallbackNoticePathSummary: pathSummary,
+            sequence: sequence,
+            isDragDrop: isDragDrop
         )
     }
 
@@ -125,11 +155,11 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         current
     }
 
-    var fraction: Double {
+    public var fraction: Double {
         switch phase {
         case .completed:
             return 1.0
-        case .preparing, .active, .failed, .cancelled:
+        case .preparing, .active, .paused, .failed, .cancelled:
             guard manifestFinal else {
                 return totalBytes > 0 ? min(0.95, Double(bytesDone) / Double(totalBytes)) : 0
             }
@@ -140,11 +170,11 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         }
     }
 
-    var percentageInt: Int {
+    public var percentageInt: Int {
         Int((fraction * 100.0).rounded())
     }
 
-    var displayTitleWithCount: String {
+    public var displayTitleWithCount: String {
         if totalFiles > 1 || itemCount > 1 {
             let denom = max(totalFiles, itemCount)
             let done = min(completedFiles, denom)
@@ -153,7 +183,7 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         return title
     }
 
-    var sizeSummaryText: String {
+    public var sizeSummaryText: String {
         if !manifestFinal {
             if bytesDone > 0 {
                 return "\(Self.formatByteCount(bytesDone)) · 正在计算大小…"
@@ -163,17 +193,17 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         return "\(Self.formatByteCount(bytesDone)) / \(Self.formatByteCount(totalBytes))"
     }
 
-    var speedText: String? {
+    public var speedText: String? {
         guard speedBytesPerSec >= 1.0 else { return nil }
         return Self.formatSpeed(speedBytesPerSec)
     }
 
-    var etaText: String? {
+    public var etaText: String? {
         guard manifestFinal, let etaSeconds, etaSeconds.isFinite, etaSeconds >= 0.5 else { return nil }
         return Self.formatEta(etaSeconds)
     }
 
-    static func formatByteCount(_ bytes: UInt64) -> String {
+    public static func formatByteCount(_ bytes: UInt64) -> String {
         let kb: Double = 1024.0
         let mb: Double = kb * 1024.0
         let gb: Double = mb * 1024.0
@@ -190,7 +220,7 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         return "\(bytes) B"
     }
 
-    static func formatSpeed(_ bytesPerSec: Double) -> String {
+    public static func formatSpeed(_ bytesPerSec: Double) -> String {
         let kb: Double = 1024.0
         let mb: Double = kb * 1024.0
         let gb: Double = mb * 1024.0
@@ -206,7 +236,7 @@ struct TransferProgressSnapshot: Equatable, Sendable {
         return String(format: "%.0f B/s", max(0, bytesPerSec))
     }
 
-    static func formatEta(_ seconds: Double) -> String {
+    public static func formatEta(_ seconds: Double) -> String {
         let total = max(1, Int(seconds.rounded()))
         if total < 60 {
             return "剩余 \(total) 秒"

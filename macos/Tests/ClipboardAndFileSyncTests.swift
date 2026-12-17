@@ -55,6 +55,168 @@ private final class LoopbackSynergyTransport: SynergyTransport {
     }
 }
 
+/// 基于真实 `PeerBulkScheduler` 的内存回环传输器（支持可选步进/延迟以精确验证 P0/P1/P2 优先级抢占、DRR、暂停撤回与取消竞态）
+private final class ScheduledLoopbackSynergyTransport: SynergyTransport {
+    weak var peerFileStream: FileStreamEngine?
+    weak var peerClipboard: ClipboardSyncEngine?
+
+    private let stateLock = NSLock()
+    private var _isControlConnected: Bool = true
+    private var _isBulkConnected: Bool = true
+
+    var isControlConnected: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isControlConnected
+        }
+        set {
+            stateLock.lock()
+            _isControlConnected = newValue
+            stateLock.unlock()
+        }
+    }
+
+    var isBulkConnected: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isBulkConnected
+        }
+        set {
+            stateLock.lock()
+            _isBulkConnected = newValue
+            stateLock.unlock()
+            if !newValue {
+                scheduler.close()
+            }
+        }
+    }
+
+    var sentControlFrames: [(PeerMessageType, UInt16, Data)] = []
+    var sentBulkFrames: [PeerBulkFrame] = []
+    /// 每次写入 Bulk 帧前的钩子（可用于模拟网络限速或确定性门控测试）
+    var onBeforeDeliverBulkFrame: ((PeerBulkFrame) -> Void)?
+
+    private(set) var scheduler: PeerBulkScheduler!
+    private let controlDeliveryQueue = DispatchQueue(label: "com.midisplay.test.loopback.ctrl", qos: .utility)
+
+    init(maxQueuedFramesPerStream: Int = 2) {
+        self.scheduler = PeerBulkScheduler(
+            maxQueuedFramesPerStream: maxQueuedFramesPerStream,
+            autoStartWriter: true
+        ) { [weak self] frame in
+            guard let self, self.isBulkConnected else { return false }
+            self.onBeforeDeliverBulkFrame?(frame)
+            guard self.isBulkConnected else { return false }
+            self.stateLock.lock()
+            self.sentBulkFrames.append(frame)
+            self.stateLock.unlock()
+            if let clip = self.peerClipboard {
+                clip.handleIncomingBulkFrame(msgType: frame.msgType, streamId: frame.streamId, payload: frame.payload)
+            } else {
+                self.peerFileStream?.handleIncomingBulkFrame(
+                    msgType: frame.msgType,
+                    streamId: frame.streamId,
+                    payload: frame.payload
+                )
+            }
+            return true
+        }
+    }
+
+    deinit {
+        scheduler.close()
+    }
+
+    var hasPendingHighPriorityBulk: Bool {
+        scheduler.hasPendingHighPriorityBulk
+    }
+
+    var activeBulkFileStreamCount: Int {
+        scheduler.activeBulkFileStreamCount
+    }
+
+    @discardableResult
+    func sendControl(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool {
+        guard isControlConnected else { return false }
+        stateLock.lock()
+        sentControlFrames.append((msgType, streamId, payload))
+        stateLock.unlock()
+        // 异步投递 Control 帧，模拟真实网络信道解耦（避免同线程同步递归）
+        controlDeliveryQueue.async { [weak self] in
+            guard let self else { return }
+            if let clip = self.peerClipboard {
+                clip.handleIncomingControlFrame(msgType: msgType, streamId: streamId, payload: payload)
+            } else {
+                self.peerFileStream?.handleIncomingControlFrame(msgType: msgType, payload: payload)
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool {
+        sendBulk(msgType: msgType, streamId: streamId, payload: payload, priority: PeerBulkPriority.defaultPriority(for: msgType))
+    }
+
+    @discardableResult
+    func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data, priority: PeerBulkPriority) -> Bool {
+        sendBulkScheduled(msgType: msgType, streamId: streamId, payload: payload, priority: priority) == .enqueued
+    }
+
+    @discardableResult
+    func sendBulkScheduled(
+        msgType: PeerMessageType,
+        streamId: UInt16,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> PeerBulkEnqueueResult {
+        guard isBulkConnected else { return .disconnected }
+        let frame = PeerBulkFrame(
+            msgType: msgType,
+            streamId: streamId,
+            payload: payload,
+            priority: priority
+        )
+        return scheduler.enqueue(frame)
+    }
+
+    func purgeBulkStream(streamId: UInt16) {
+        scheduler.purgeBulkStream(streamId: streamId)
+    }
+
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame] {
+        scheduler.suspendBulkStream(streamId: streamId)
+    }
+
+    func resumeBulkStream(streamId: UInt16) {
+        scheduler.resumeBulkStream(streamId: streamId)
+    }
+
+    func closeScheduler() {
+        scheduler.close()
+    }
+}
+
+private func waitUntil(timeoutSeconds: TimeInterval = 5.0, pollInterval: TimeInterval = 0.005, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if condition() { return true }
+        Thread.sleep(forTimeInterval: pollInterval)
+    }
+    return condition()
+}
+
+private func makePatternData(count: Int, mul: Int, add: Int) -> Data {
+    var bytes = [UInt8](repeating: 0, count: count)
+    for i in 0..<count {
+        bytes[i] = UInt8((i &* mul &+ add) & 0xFF)
+    }
+    return Data(bytes)
+}
+
 func runClipboardAndFileSyncTests() {
     print("Clipboard & File Streaming Synergy:")
     var passed = 0
@@ -1331,6 +1493,1013 @@ func runClipboardAndFileSyncTests() {
             "跨机文件粘贴目标解析: app=com.apple.finder kind=finderWindow source=applescript_front_window items=1 cost=12.6ms pt=(-1200,346) stage=applescript_bounds"
         )
         try cfExpect(!dropSummary.contains("/Users/"), "drop summary must not leak directory paths")
+    }
+
+    // 15. PeerBulkScheduler 优先级/DRR/背压撤回 + 大小文件并发 P1 抢占 + 同名无冲突落盘
+    test("并发大小文件 + PeerBulkScheduler P0/P1/P2 抢占、DRR 公平轮询、背压撤回与同名并发无覆盖落盘") {
+        // 15a. 确定性单步验证 PeerBulkScheduler：P0 > P1 > P2 与双流 DRR
+        do {
+            let sched = PeerBulkScheduler(maxQueuedFramesPerStream: 2, drrQuantumBytes: 64 * 1024, autoStartWriter: false) { _ in true }
+            defer { sched.close() }
+
+            // 先入队两路 P2 大文件（流 101 256KB，流 102 64KB），再入队 P1 小文件（流 103）与 P0 元信息（流 104）
+            let p2Big = Data(repeating: 0xAA, count: 128 * 1024)
+            let p2Mid = Data(repeating: 0xBB, count: 64 * 1024)
+            let p1Small = Data(repeating: 0xCC, count: 32 * 1024)
+            let p0Meta = Data("manifest".utf8)
+
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 101, payload: p2Big, priority: .p2BulkFair)), .enqueued)
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 102, payload: p2Mid, priority: .p2BulkFair)), .enqueued)
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 102, payload: p2Mid, priority: .p2BulkFair)), .enqueued)
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 103, payload: p1Small, priority: .p1FastLane)), .enqueued)
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileStreamManifest, streamId: 104, payload: p0Meta, priority: .p0Control)), .enqueued)
+
+            try cfExpectEqual(sched.hasPendingHighPriorityBulk, true)
+
+            // 出队顺序严格为：P0(104) -> P1(103) -> P2 DRR（流 102 64KB 先达 deficit，随后流 101 128KB 与流 102 64KB 交替）
+            let d1 = sched.dequeueNextForTesting()
+            let d2 = sched.dequeueNextForTesting()
+            let d3 = sched.dequeueNextForTesting()
+            let d4 = sched.dequeueNextForTesting()
+            let d5 = sched.dequeueNextForTesting()
+            try cfExpectEqual(d1?.streamId, 104, "P0 manifest must dequeue first")
+            try cfExpectEqual(d2?.streamId, 103, "P1 fast-lane chunk must preempt P2")
+            try cfExpectEqual(d3?.streamId, 102, "DRR 64KB stream should qualify before 128KB stream on first 64KB quantum")
+            try cfExpect(Set([d4?.streamId, d5?.streamId]) == Set([101, 102]), "both P2 streams must complete fairly")
+
+            // 验证单流 2 帧背压阻塞 & purgeBulkStream 立即唤醒 + close() 立即返回 .disconnected
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 200, payload: p2Mid, priority: .p2BulkFair)), .enqueued)
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 200, payload: p2Mid, priority: .p2BulkFair)), .enqueued)
+            let blockedSem = DispatchSemaphore(value: 0)
+            var blockedResult: PeerBulkEnqueueResult?
+            DispatchQueue.global().async {
+                blockedResult = sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 200, payload: p2Mid, priority: .p2BulkFair))
+                blockedSem.signal()
+            }
+            // 等待后台线程进入背压阻塞，随后撤回流 200
+            Thread.sleep(forTimeInterval: 0.02)
+            sched.purgeBulkStream(streamId: 200)
+            try cfExpect(blockedSem.wait(timeout: .now() + 2.0) == .success, "purgeBulkStream must wake blocked sender")
+            try cfExpectEqual(blockedResult, .purged)
+
+            // close() 唤醒阻塞发送者返回 .disconnected
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 201, payload: p2Mid, priority: .p2BulkFair)), .enqueued)
+            try cfExpectEqual(sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 201, payload: p2Mid, priority: .p2BulkFair)), .enqueued)
+            let closeSem = DispatchSemaphore(value: 0)
+            var closeResult: PeerBulkEnqueueResult?
+            DispatchQueue.global().async {
+                closeResult = sched.enqueue(PeerBulkFrame(msgType: .fileChunkData, streamId: 201, payload: p2Mid, priority: .p2BulkFair))
+                closeSem.signal()
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+            sched.close()
+            try cfExpect(closeSem.wait(timeout: .now() + 2.0) == .success, "close() must wake blocked sender")
+            try cfExpectEqual(closeResult, .disconnected)
+        }
+
+        // 15b. 端到端大小文件并发传输：大文件进行中拉取小文件，小文件经 P1 快车道抢先完成，双方 SHA-256 100% 匹配
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("midisplay-prio-test-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmpDir.appendingPathComponent("src", isDirectory: true)
+        let dstDir = tmpDir.appendingPathComponent("dst", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 构造大文件（2.5 MB，测试中将快车道阈值设为 512KB、首段突发 128KB，使大文件迅速进入 P2）与小文件（192 KB -> 全程 P1）
+        let bigData = makePatternData(count: 2_560 * 1024, mul: 31, add: 7)
+        let smallData = makePatternData(count: 192 * 1024, mul: 17, add: 3)
+        let bigURL = srcDir.appendingPathComponent("BigArchive.bin")
+        let smallURL = srcDir.appendingPathComponent("QuickNote.bin")
+        try bigData.write(to: bigURL)
+        try smallData.write(to: smallURL)
+
+        let txA = ScheduledLoopbackSynergyTransport()
+        let txB = ScheduledLoopbackSynergyTransport()
+        let engineA = FileStreamEngine(
+            transport: txA,
+            smallFileFastLaneThresholdBytes: 512 * 1024,
+            initialBurstFastLaneBytes: 128 * 1024
+        )
+        let engineB = FileStreamEngine(
+            transport: txB,
+            smallFileFastLaneThresholdBytes: 512 * 1024,
+            initialBurstFastLaneBytes: 128 * 1024
+        )
+        txA.peerFileStream = engineB
+        txB.peerFileStream = engineA
+        defer {
+            txA.closeScheduler()
+            txB.closeScheduler()
+        }
+
+        // 对大文件的 P2 帧施加轻微限速（3ms/帧），确保测试稳定观察 P1 抢占大文件先完成
+        let bigStartedSem = DispatchSemaphore(value: 0)
+        var bigP2ChunksSeen = 0
+        let seenLock = NSLock()
+        txA.onBeforeDeliverBulkFrame = { frame in
+            if frame.msgType == .fileChunkData && frame.priority == .p2BulkFair {
+                seenLock.lock()
+                bigP2ChunksSeen += 1
+                let count = bigP2ChunksSeen
+                seenLock.unlock()
+                if count == 2 {
+                    bigStartedSem.signal()
+                }
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+        }
+
+        engineA.authorizeToken("tok-big", roots: [
+            AuthorizedFileRoot(indexName: "BigArchive.bin", localURL: bigURL, isDirectory: false, knownSizeBytes: UInt64(bigData.count))
+        ])
+        engineA.authorizeToken("tok-small", roots: [
+            AuthorizedFileRoot(indexName: "QuickNote.bin", localURL: smallURL, isDirectory: false, knownSizeBytes: UInt64(smallData.count))
+        ])
+
+        let completionLock = NSLock()
+        var completionOrder: [String] = []
+        let bigDoneSem = DispatchSemaphore(value: 0)
+        let smallDoneSem = DispatchSemaphore(value: 0)
+        var bigFinalSnap: TransferProgressSnapshot?
+        var smallFinalSnap: TransferProgressSnapshot?
+
+        let bigIdx = RemoteFileIndexPayload(
+            clock: 1, originHostId: "A", cleared: false, token: "tok-big",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(bigData.count),
+            items: [RemoteFileIndexItem(name: "BigArchive.bin", isDir: false, sizeBytes: UInt64(bigData.count))]
+        )
+        let smallIdx = RemoteFileIndexPayload(
+            clock: 2, originHostId: "A", cleared: false, token: "tok-small",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(smallData.count),
+            items: [RemoteFileIndexItem(name: "QuickNote.bin", isDir: false, sizeBytes: UInt64(smallData.count))]
+        )
+
+        let bigTid = engineB.startPull(index: bigIdx, destinationDir: dstDir) { snap in
+            completionLock.lock()
+            completionOrder.append("big")
+            bigFinalSnap = snap
+            completionLock.unlock()
+            bigDoneSem.signal()
+        }
+        try cfExpect(bigTid != nil, "big pull must start")
+        try cfExpect(bigStartedSem.wait(timeout: .now() + 3.0) == .success, "big transfer must enter P2 phase")
+
+        // 在大文件传输中途并发拉取小文件
+        let smallTid = engineB.startPull(index: smallIdx, destinationDir: dstDir) { snap in
+            completionLock.lock()
+            completionOrder.append("small")
+            smallFinalSnap = snap
+            completionLock.unlock()
+            smallDoneSem.signal()
+        }
+        try cfExpect(smallTid != nil, "concurrent small pull must start while big pull is active")
+
+        try cfExpect(smallDoneSem.wait(timeout: .now() + 5.0) == .success, "small transfer should finish rapidly via P1")
+        try cfExpect(bigDoneSem.wait(timeout: .now() + 8.0) == .success, "big transfer should also finish cleanly")
+        try cfExpectEqual(smallFinalSnap?.phase, .completed)
+        try cfExpectEqual(bigFinalSnap?.phase, .completed)
+        try cfExpectEqual(completionOrder, ["small", "big"], "P1 small file must overtake and complete before P2 big file")
+
+        // 校验双方落盘内容 100% 匹配
+        let landedBig = try Data(contentsOf: dstDir.appendingPathComponent("BigArchive.bin"))
+        let landedSmall = try Data(contentsOf: dstDir.appendingPathComponent("QuickNote.bin"))
+        try cfExpectEqual(SHA256.hash(data: landedBig).peerHexLowercased, SHA256.hash(data: bigData).peerHexLowercased)
+        try cfExpectEqual(SHA256.hash(data: landedSmall).peerHexLowercased, SHA256.hash(data: smallData).peerHexLowercased)
+
+        // 15c. 并发同名文件落盘（共享 destinationRenameLock 绝不互相覆盖）
+        let sameDst = tmpDir.appendingPathComponent("same-dst", isDirectory: true)
+        try fm.createDirectory(at: sameDst, withIntermediateDirectories: true)
+        let dup1Data = Data(repeating: 0x11, count: 64 * 1024)
+        let dup2Data = Data(repeating: 0x22, count: 64 * 1024)
+        let dup1URL = srcDir.appendingPathComponent("Same.dat")
+        let dup2Dir = srcDir.appendingPathComponent("sub", isDirectory: true)
+        try fm.createDirectory(at: dup2Dir, withIntermediateDirectories: true)
+        let dup2URL = dup2Dir.appendingPathComponent("Same.dat")
+        try dup1Data.write(to: dup1URL)
+        try dup2Data.write(to: dup2URL)
+
+        engineA.authorizeToken("tok-dup-1", roots: [
+            AuthorizedFileRoot(indexName: "Same.dat", localURL: dup1URL, isDirectory: false, knownSizeBytes: UInt64(dup1Data.count))
+        ])
+        engineA.authorizeToken("tok-dup-2", roots: [
+            AuthorizedFileRoot(indexName: "Same.dat", localURL: dup2URL, isDirectory: false, knownSizeBytes: UInt64(dup2Data.count))
+        ])
+        let dupSem1 = DispatchSemaphore(value: 0)
+        let dupSem2 = DispatchSemaphore(value: 0)
+        var dupSnap1: TransferProgressSnapshot?
+        var dupSnap2: TransferProgressSnapshot?
+        let idx1 = RemoteFileIndexPayload(
+            clock: 3, originHostId: "A", cleared: false, token: "tok-dup-1",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(dup1Data.count),
+            items: [RemoteFileIndexItem(name: "Same.dat", isDir: false, sizeBytes: UInt64(dup1Data.count))]
+        )
+        let idx2 = RemoteFileIndexPayload(
+            clock: 4, originHostId: "A", cleared: false, token: "tok-dup-2",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(dup2Data.count),
+            items: [RemoteFileIndexItem(name: "Same.dat", isDir: false, sizeBytes: UInt64(dup2Data.count))]
+        )
+        _ = engineB.startPull(index: idx1, destinationDir: sameDst) { s in dupSnap1 = s; dupSem1.signal() }
+        _ = engineB.startPull(index: idx2, destinationDir: sameDst) { s in dupSnap2 = s; dupSem2.signal() }
+        try cfExpect(dupSem1.wait(timeout: .now() + 5.0) == .success)
+        try cfExpect(dupSem2.wait(timeout: .now() + 5.0) == .success)
+        try cfExpectEqual(dupSnap1?.phase, .completed)
+        try cfExpectEqual(dupSnap2?.phase, .completed)
+        let urls = Set((dupSnap1?.finalizedURLs ?? []) + (dupSnap2?.finalizedURLs ?? []))
+        try cfExpectEqual(urls.count, 2, "concurrent same-name drops must produce 2 distinct files without overwrite")
+        let landedSet = Set(try urls.map { try Data(contentsOf: $0) })
+        try cfExpectEqual(landedSet, Set([dup1Data, dup2Data]))
+    }
+
+    // 16. 双向并发测试：A->B 与 B->A 同时流式传输互不阻塞且均完整落盘
+    test("双向并发流式传输：A->B 与 B->A 同时传输互不阻塞且 SHA-256 双双匹配") {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("midisplay-bidir-\(UUID().uuidString)", isDirectory: true)
+        let srcA = tmpDir.appendingPathComponent("srcA", isDirectory: true)
+        let srcB = tmpDir.appendingPathComponent("srcB", isDirectory: true)
+        let dstA = tmpDir.appendingPathComponent("dstA", isDirectory: true)
+        let dstB = tmpDir.appendingPathComponent("dstB", isDirectory: true)
+        for d in [srcA, srcB, dstA, dstB] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let dataAB = makePatternData(count: 1024 * 1024, mul: 13, add: 5)
+        let dataBA = makePatternData(count: 1024 * 1024, mul: 29, add: 11)
+        let fileAB = srcA.appendingPathComponent("FromA.bin")
+        let fileBA = srcB.appendingPathComponent("FromB.bin")
+        try dataAB.write(to: fileAB)
+        try dataBA.write(to: fileBA)
+
+        let txA = ScheduledLoopbackSynergyTransport()
+        let txB = ScheduledLoopbackSynergyTransport()
+        let engineA = FileStreamEngine(transport: txA)
+        let engineB = FileStreamEngine(transport: txB)
+        txA.peerFileStream = engineB
+        txB.peerFileStream = engineA
+        defer {
+            txA.closeScheduler()
+            txB.closeScheduler()
+        }
+
+        engineA.authorizeToken("tok-ab", roots: [
+            AuthorizedFileRoot(indexName: "FromA.bin", localURL: fileAB, isDirectory: false, knownSizeBytes: UInt64(dataAB.count))
+        ])
+        engineB.authorizeToken("tok-ba", roots: [
+            AuthorizedFileRoot(indexName: "FromB.bin", localURL: fileBA, isDirectory: false, knownSizeBytes: UInt64(dataBA.count))
+        ])
+
+        let idxAB = RemoteFileIndexPayload(
+            clock: 1, originHostId: "A", cleared: false, token: "tok-ab",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(dataAB.count),
+            items: [RemoteFileIndexItem(name: "FromA.bin", isDir: false, sizeBytes: UInt64(dataAB.count))]
+        )
+        let idxBA = RemoteFileIndexPayload(
+            clock: 2, originHostId: "B", cleared: false, token: "tok-ba",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(dataBA.count),
+            items: [RemoteFileIndexItem(name: "FromB.bin", isDir: false, sizeBytes: UInt64(dataBA.count))]
+        )
+
+        let semAB = DispatchSemaphore(value: 0)
+        let semBA = DispatchSemaphore(value: 0)
+        var snapAB: TransferProgressSnapshot?
+        var snapBA: TransferProgressSnapshot?
+
+        let tidAB = engineB.startPull(index: idxAB, destinationDir: dstB) { s in snapAB = s; semAB.signal() }
+        let tidBA = engineA.startPull(index: idxBA, destinationDir: dstA) { s in snapBA = s; semBA.signal() }
+        try cfExpect(tidAB != nil && tidBA != nil, "both bidirectional pulls must start concurrently")
+
+        try cfExpect(semAB.wait(timeout: .now() + 6.0) == .success, "A->B transfer timed out")
+        try cfExpect(semBA.wait(timeout: .now() + 6.0) == .success, "B->A transfer timed out")
+        try cfExpectEqual(snapAB?.phase, .completed)
+        try cfExpectEqual(snapBA?.phase, .completed)
+
+        try cfExpectEqual(try Data(contentsOf: dstB.appendingPathComponent("FromA.bin")), dataAB)
+        try cfExpectEqual(try Data(contentsOf: dstA.appendingPathComponent("FromB.bin")), dataBA)
+    }
+
+    // 17. 取消死锁回归（M1/M2）：严禁在 .cancelled 后发出任何 .active 快照、严禁伪造 0x29(ok=false)、单调 seq 且立即发起新传输成功
+    test("M1/M2 取消死锁回归：单调 seq、取消后零僵尸 .active、不伪造 0x29(ok=false) 且立即发起新传输成功") {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("midisplay-cancel-m1m2-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmpDir.appendingPathComponent("src", isDirectory: true)
+        let dstDir = tmpDir.appendingPathComponent("dst", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let largeData = makePatternData(count: 2 * 1024 * 1024, mul: 1, add: 0)
+        let freshData = Data("FRESH_TRANSFER_AFTER_CANCEL".utf8)
+        let largeURL = srcDir.appendingPathComponent("CancelMe.bin")
+        let freshURL = srcDir.appendingPathComponent("Fresh.txt")
+        try largeData.write(to: largeURL)
+        try freshData.write(to: freshURL)
+
+        let txA = ScheduledLoopbackSynergyTransport()
+        let txB = ScheduledLoopbackSynergyTransport()
+        let engineA = FileStreamEngine(transport: txA)
+        let engineB = FileStreamEngine(transport: txB)
+        txA.peerFileStream = engineB
+        txB.peerFileStream = engineA
+        defer {
+            txA.closeScheduler()
+            txB.closeScheduler()
+        }
+
+        // 在第 3 个分片时发信号并轻微节流，使我们在传输中段确定性触发取消
+        let midFlightSem = DispatchSemaphore(value: 0)
+        var chunkCount = 0
+        let countLock = NSLock()
+        var slowDownEnabled = true
+        txA.onBeforeDeliverBulkFrame = { frame in
+            if frame.msgType == .fileChunkData {
+                countLock.lock()
+                chunkCount += 1
+                let c = chunkCount
+                let slow = slowDownEnabled
+                countLock.unlock()
+                if c == 3 {
+                    midFlightSem.signal()
+                }
+                if slow {
+                    Thread.sleep(forTimeInterval: 0.015)
+                }
+            }
+        }
+
+        let snapLock = NSLock()
+        var senderSnaps: [TransferProgressSnapshot] = []
+        var receiverSnaps: [TransferProgressSnapshot] = []
+        let senderCancelledSem = DispatchSemaphore(value: 0)
+        let receiverCancelledSem = DispatchSemaphore(value: 0)
+
+        engineA.onProgressUpdate = { snap in
+            snapLock.lock()
+            senderSnaps.append(snap)
+            snapLock.unlock()
+            if snap.phase == .cancelled {
+                senderCancelledSem.signal()
+            }
+        }
+        engineB.onProgressUpdate = { snap in
+            snapLock.lock()
+            receiverSnaps.append(snap)
+            snapLock.unlock()
+            if snap.phase == .cancelled {
+                receiverCancelledSem.signal()
+            }
+        }
+
+        engineA.authorizeToken("tok-cancel", roots: [
+            AuthorizedFileRoot(indexName: "CancelMe.bin", localURL: largeURL, isDirectory: false, knownSizeBytes: UInt64(largeData.count))
+        ])
+        engineA.authorizeToken("tok-fresh", roots: [
+            AuthorizedFileRoot(indexName: "Fresh.txt", localURL: freshURL, isDirectory: false, knownSizeBytes: UInt64(freshData.count))
+        ])
+
+        let cancelIdx = RemoteFileIndexPayload(
+            clock: 1, originHostId: "A", cleared: false, token: "tok-cancel",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(largeData.count),
+            items: [RemoteFileIndexItem(name: "CancelMe.bin", isDir: false, sizeBytes: UInt64(largeData.count))]
+        )
+        guard let cancelTid = engineB.startPull(index: cancelIdx, destinationDir: dstDir) else {
+            throw ClipFileTestError(description: "startPull should succeed")
+        }
+        try cfExpect(midFlightSem.wait(timeout: .now() + 3.0) == .success, "should reach mid-flight")
+
+        // 接收端同步发起取消
+        try cfExpectEqual(engineB.cancelTransfer(transferId: cancelTid), true)
+        // M2：同步摘除后接收端立刻无活跃任务
+        try cfExpectEqual(engineB.hasActiveTransfer, false, "M2: receive slot must be freed synchronously on cancel")
+        try cfExpect(receiverCancelledSem.wait(timeout: .now() + 2.0) == .success)
+        try cfExpect(senderCancelledSem.wait(timeout: .now() + 2.0) == .success)
+
+        // 稍作短暂等待以捕获任何可能晚到的乱序僵尸快照（如果有 bug 会在这里暴露）
+        Thread.sleep(forTimeInterval: 0.08)
+
+        // 验证单调 seq 与取消后绝对零 .active/.preparing/.paused 僵尸帧
+        snapLock.lock()
+        let txList = senderSnaps.filter { $0.transferId == cancelTid }
+        let rxList = receiverSnaps.filter { $0.transferId == cancelTid }
+        snapLock.unlock()
+
+        for (label, list) in [("sender", txList), ("receiver", rxList)] {
+            var prevSeq: UInt64 = 0
+            var sawCancelled = false
+            for s in list {
+                try cfExpect(s.sequence > prevSeq, "\(label) sequence must strictly increase: \(s.sequence) <= \(prevSeq)")
+                prevSeq = s.sequence
+                if sawCancelled {
+                    throw ClipFileTestError(description: "\(label) emitted zombie snapshot \(s.phase) after .cancelled!")
+                }
+                if s.phase == .cancelled {
+                    sawCancelled = true
+                }
+            }
+            try cfExpect(sawCancelled, "\(label) must have emitted .cancelled")
+        }
+
+        // M2：严禁发送端伪造 0x29 FileStreamEnd(ok=false)
+        let forgedFailedStreamEnd = txA.sentBulkFrames.contains { frame in
+            guard frame.msgType == .fileStreamEnd,
+                  let end = try? JSONDecoder().decode(FileStreamEndPayload.self, from: frame.payload) else {
+                return false
+            }
+            return end.transferId == cancelTid && !end.ok
+        }
+        try cfExpectEqual(forgedFailedStreamEnd, false, "M2: cancelled sender must never emit 0x29 FileStreamEnd(ok=false)")
+
+        // .midisplay-part 暂存文件已被异步清理
+        let cleaned = waitUntil(timeoutSeconds: 2.0) {
+            let items = (try? fm.contentsOfDirectory(atPath: dstDir.path)) ?? []
+            return items.filter { $0.contains(".midisplay-part") }.isEmpty
+        }
+        try cfExpect(cleaned, "cancelled receive must clean up .midisplay-part")
+
+        // 取消后立即发起新传输必须 100% 正常完成（绝不锁死）
+        countLock.lock()
+        slowDownEnabled = false
+        countLock.unlock()
+        let freshSem = DispatchSemaphore(value: 0)
+        var freshSnap: TransferProgressSnapshot?
+        let freshIdx = RemoteFileIndexPayload(
+            clock: 2, originHostId: "A", cleared: false, token: "tok-fresh",
+            itemCount: 1, hasDirectories: false, knownBytes: UInt64(freshData.count),
+            items: [RemoteFileIndexItem(name: "Fresh.txt", isDir: false, sizeBytes: UInt64(freshData.count))]
+        )
+        let freshTid = engineB.startPull(index: freshIdx, destinationDir: dstDir) { s in
+            freshSnap = s
+            freshSem.signal()
+        }
+        try cfExpect(freshTid != nil, "new pull immediately after cancel must succeed")
+        try cfExpect(freshSem.wait(timeout: .now() + 3.0) == .success)
+        try cfExpectEqual(freshSnap?.phase, .completed)
+        try cfExpectEqual(try Data(contentsOf: dstDir.appendingPathComponent("Fresh.txt")), freshData)
+    }
+
+    // 18. 单任务暂停/继续 + 带宽让渡 + 接收端在途分片无损吸收 + 取消已暂停任务
+    test("双向单任务暂停/继续：带宽让渡并发传完小文件、对端触发续传零重传 SHA-256 校验、在途分片吸收与取消已暂停任务") {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("midisplay-pause-resume-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmpDir.appendingPathComponent("src", isDirectory: true)
+        let dstDir = tmpDir.appendingPathComponent("dst", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 18a. 发送端暂停 -> 对端同步 .paused -> 暂停期间并发传完小文件 -> 接收端触发恢复 -> 大文件零重传完成且 SHA-256 匹配
+        do {
+            let bigData = makePatternData(count: 1_536 * 1024, mul: 37, add: 9)
+            let smallData = makePatternData(count: 96 * 1024, mul: 19, add: 1)
+            let bigURL = srcDir.appendingPathComponent("Movie.bin")
+            let smallURL = srcDir.appendingPathComponent("Note.bin")
+            try bigData.write(to: bigURL)
+            try smallData.write(to: smallURL)
+
+            let txA = ScheduledLoopbackSynergyTransport()
+            let txB = ScheduledLoopbackSynergyTransport()
+            let engineA = FileStreamEngine(
+                transport: txA,
+                smallFileFastLaneThresholdBytes: 512 * 1024,
+                initialBurstFastLaneBytes: 128 * 1024
+            )
+            let engineB = FileStreamEngine(
+                transport: txB,
+                smallFileFastLaneThresholdBytes: 512 * 1024,
+                initialBurstFastLaneBytes: 128 * 1024
+            )
+            txA.peerFileStream = engineB
+            txB.peerFileStream = engineA
+            defer {
+                txA.closeScheduler()
+                txB.closeScheduler()
+            }
+
+            let gateLock = NSLock()
+            var bigChunksDelivered = 0
+            var paceBig = true
+            let bigReadyToPauseSem = DispatchSemaphore(value: 0)
+            txA.onBeforeDeliverBulkFrame = { frame in
+                if frame.msgType == .fileChunkData {
+                    gateLock.lock()
+                    let shouldPace = paceBig && frame.priority == .p2BulkFair
+                    if shouldPace {
+                        bigChunksDelivered += 1
+                        if bigChunksDelivered == 2 {
+                            bigReadyToPauseSem.signal()
+                        }
+                    }
+                    gateLock.unlock()
+                    if shouldPace {
+                        Thread.sleep(forTimeInterval: 0.015)
+                    }
+                }
+            }
+
+            let senderPausedSem = DispatchSemaphore(value: 0)
+            let receiverPausedSem = DispatchSemaphore(value: 0)
+            let senderResumedSem = DispatchSemaphore(value: 0)
+            let bigDoneSem = DispatchSemaphore(value: 0)
+            let senderDoneSem = DispatchSemaphore(value: 0)
+            var senderPausedSnap: TransferProgressSnapshot?
+            var receiverPausedSnap: TransferProgressSnapshot?
+            var bigFinalSnap: TransferProgressSnapshot?
+            var bigTidRef: String = ""
+
+            engineA.onProgressUpdate = { snap in
+                if snap.transferId == bigTidRef {
+                    if snap.phase == .paused {
+                        senderPausedSnap = snap
+                        senderPausedSem.signal()
+                    } else if snap.phase == .active && senderPausedSnap != nil {
+                        senderResumedSem.signal()
+                    } else if snap.phase == .completed {
+                        senderDoneSem.signal()
+                    }
+                }
+            }
+            engineB.onProgressUpdate = { snap in
+                if snap.transferId == bigTidRef && snap.phase == .paused {
+                    receiverPausedSnap = snap
+                    receiverPausedSem.signal()
+                }
+            }
+
+            engineA.authorizeToken("tok-movie", roots: [
+                AuthorizedFileRoot(indexName: "Movie.bin", localURL: bigURL, isDirectory: false, knownSizeBytes: UInt64(bigData.count))
+            ])
+            engineA.authorizeToken("tok-note", roots: [
+                AuthorizedFileRoot(indexName: "Note.bin", localURL: smallURL, isDirectory: false, knownSizeBytes: UInt64(smallData.count))
+            ])
+
+            let movieIdx = RemoteFileIndexPayload(
+                clock: 1, originHostId: "A", cleared: false, token: "tok-movie",
+                itemCount: 1, hasDirectories: false, knownBytes: UInt64(bigData.count),
+                items: [RemoteFileIndexItem(name: "Movie.bin", isDir: false, sizeBytes: UInt64(bigData.count))]
+            )
+            guard let bigTid = engineB.startPull(index: movieIdx, destinationDir: dstDir, onTerminal: { s in
+                bigFinalSnap = s
+                bigDoneSem.signal()
+            }) else {
+                throw ClipFileTestError(description: "movie pull failed to start")
+            }
+            bigTidRef = bigTid
+
+            try cfExpect(bigReadyToPauseSem.wait(timeout: .now() + 3.0) == .success, "movie transfer should be mid-stream")
+
+            // 发送端触发暂停
+            try cfExpectEqual(engineA.pauseTransfer(transferId: bigTid), true)
+            try cfExpect(senderPausedSem.wait(timeout: .now() + 2.0) == .success, "sender must enter .paused")
+            try cfExpect(receiverPausedSem.wait(timeout: .now() + 2.0) == .success, "receiver must sync to .paused")
+            try cfExpectEqual(senderPausedSnap?.speedBytesPerSec, 0)
+            try cfExpectEqual(receiverPausedSnap?.speedBytesPerSec, 0)
+            try cfExpectEqual(senderPausedSnap?.phase.isPaused, true)
+            try cfExpectEqual(senderPausedSnap?.phase.isOngoing, true)
+            try cfExpectEqual(senderPausedSnap?.phase.isRunning, false)
+            // 暂停态不计入活跃并发配额
+            try cfExpectEqual(engineA.activeRunningSendCount, 0)
+            try cfExpectEqual(engineB.activeRunningReceiveCount, 0)
+            try cfExpectEqual(engineB.activeSnapshots().first(where: { $0.transferId == bigTid })?.phase, .paused)
+
+            // 暂停期间并发传完另一个小文件（验证带宽让渡）
+            let smallDoneSem = DispatchSemaphore(value: 0)
+            var smallSnap: TransferProgressSnapshot?
+            let noteIdx = RemoteFileIndexPayload(
+                clock: 2, originHostId: "A", cleared: false, token: "tok-note",
+                itemCount: 1, hasDirectories: false, knownBytes: UInt64(smallData.count),
+                items: [RemoteFileIndexItem(name: "Note.bin", isDir: false, sizeBytes: UInt64(smallData.count))]
+            )
+            let smallTid = engineB.startPull(index: noteIdx, destinationDir: dstDir) { s in
+                smallSnap = s
+                smallDoneSem.signal()
+            }
+            try cfExpect(smallTid != nil)
+            try cfExpect(smallDoneSem.wait(timeout: .now() + 3.0) == .success, "small file must complete while big file is paused")
+            try cfExpectEqual(smallSnap?.phase, .completed)
+            try cfExpectEqual(try Data(contentsOf: dstDir.appendingPathComponent("Note.bin")), smallData)
+            // 此时大文件仍处于 .paused
+            try cfExpectEqual(engineB.activeSnapshots().first(where: { $0.transferId == bigTid })?.phase, .paused)
+
+            // 从接收端触发恢复
+            gateLock.lock()
+            paceBig = false
+            gateLock.unlock()
+            try cfExpectEqual(engineB.resumeTransfer(transferId: bigTid), true)
+            try cfExpect(senderResumedSem.wait(timeout: .now() + 2.0) == .success, "sender must resume after peer 0x2A resume")
+            try cfExpect(bigDoneSem.wait(timeout: .now() + 5.0) == .success, "resumed big file must complete")
+            try cfExpect(senderDoneSem.wait(timeout: .now() + 5.0) == .success, "sender must receive complete_ack")
+            try cfExpectEqual(bigFinalSnap?.phase, .completed)
+
+            let landedBig = try Data(contentsOf: dstDir.appendingPathComponent("Movie.bin"))
+            try cfExpectEqual(SHA256.hash(data: landedBig).peerHexLowercased, SHA256.hash(data: bigData).peerHexLowercased, "resumed file SHA-256 must match 100%")
+        }
+
+        // 18b. 接收端在 .paused 态无损吸收在途分片（落盘 + SHA-256 无损 + phase 保持 .paused）
+        do {
+            final class ManualTransport: SynergyTransport {
+                var isControlConnected: Bool = true
+                var isBulkConnected: Bool = true
+                var sentControls: [FileTransferControlPayload] = []
+                func sendControl(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool {
+                    if msgType == .fileTransferControl,
+                       let ctrl = try? JSONDecoder().decode(FileTransferControlPayload.self, from: payload) {
+                        sentControls.append(ctrl)
+                    }
+                    return true
+                }
+                func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool { true }
+            }
+
+            let manualTx = ManualTransport()
+            let rxEngine = FileStreamEngine(transport: manualTx)
+            let subDst = tmpDir.appendingPathComponent("inflight-dst", isDirectory: true)
+            try fm.createDirectory(at: subDst, withIntermediateDirectories: true)
+
+            let chunk1 = Data(repeating: 0x31, count: 4096)
+            let chunk2 = Data(repeating: 0x32, count: 4096) // 暂停期间到达的在途分片
+            let chunk3 = Data(repeating: 0x33, count: 4096)
+            var fullData = Data()
+            fullData.append(chunk1)
+            fullData.append(chunk2)
+            fullData.append(chunk3)
+            let fullSha = SHA256.hash(data: fullData).peerHexLowercased
+
+            let idx = RemoteFileIndexPayload(
+                clock: 1, originHostId: "A", cleared: false, token: "tok-inflight",
+                itemCount: 1, hasDirectories: false, knownBytes: UInt64(fullData.count),
+                items: [RemoteFileIndexItem(name: "InFlight.bin", isDir: false, sizeBytes: UInt64(fullData.count))]
+            )
+            let doneSem = DispatchSemaphore(value: 0)
+            var rxSnaps: [TransferProgressSnapshot] = []
+            let snapLock = NSLock()
+            rxEngine.onProgressUpdate = { snap in
+                snapLock.lock()
+                rxSnaps.append(snap)
+                snapLock.unlock()
+            }
+
+            guard let tid = rxEngine.startPull(index: idx, destinationDir: subDst, onTerminal: { _ in doneSem.signal() }) else {
+                throw ClipFileTestError(description: "manual startPull failed")
+            }
+            // 获取分配的 streamId：首次分配为 101
+            let streamId: UInt16 = 101
+            let enc = JSONEncoder()
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileStreamManifest,
+                streamId: streamId,
+                payload: try enc.encode(FileStreamManifestPayload(
+                    transferId: tid, ok: true, error: "", manifestFinal: true, totalFiles: 1, totalBytes: UInt64(fullData.count)
+                ))
+            )
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileTreeEntry,
+                streamId: streamId,
+                payload: try enc.encode(FileTreeEntryPayload(
+                    transferId: tid, entryId: 1, kind: "file", relPath: "InFlight.bin",
+                    sizeBytes: UInt64(fullData.count), posixMode: 0o644, mtimeMs: 0
+                ))
+            )
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileChunkData,
+                streamId: streamId,
+                payload: FileChunkCodec.encode(entryId: 1, data: chunk1)
+            )
+            try cfExpect(waitUntil { rxEngine.activeSnapshots().first?.bytesDone == UInt64(chunk1.count) }, "chunk1 should be written")
+
+            // 切入暂停态
+            try cfExpectEqual(rxEngine.pauseTransfer(transferId: tid), true)
+            try cfExpectEqual(rxEngine.activeSnapshots().first?.phase, .paused)
+
+            // 暂停态下到达在途分片 chunk2
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileChunkData,
+                streamId: streamId,
+                payload: FileChunkCodec.encode(entryId: 1, data: chunk2)
+            )
+            try cfExpect(
+                waitUntil { rxEngine.activeSnapshots().first?.bytesDone == UInt64(chunk1.count + chunk2.count) },
+                "in-flight chunk2 must be absorbed while paused"
+            )
+            let pausedSnapNow = rxEngine.activeSnapshots().first
+            try cfExpectEqual(pausedSnapNow?.phase, .paused, "phase must remain .paused after absorbing in-flight chunk")
+            try cfExpectEqual(pausedSnapNow?.speedBytesPerSec, 0, "speed must stay 0 while paused")
+
+            // 恢复并发送 chunk3 + 校验尾帧
+            try cfExpectEqual(rxEngine.resumeTransfer(transferId: tid), true)
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileChunkData,
+                streamId: streamId,
+                payload: FileChunkCodec.encode(entryId: 1, data: chunk3)
+            )
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileStreamEnd,
+                streamId: streamId,
+                payload: try enc.encode(FileStreamEndPayload(
+                    transferId: tid, scope: "file", entryId: 1, ok: true,
+                    sha256: fullSha, totalBytes: UInt64(fullData.count), totalFiles: 1
+                ))
+            )
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileStreamEnd,
+                streamId: streamId,
+                payload: try enc.encode(FileStreamEndPayload(
+                    transferId: tid, scope: "transfer", entryId: 0, ok: true,
+                    sha256: "", totalBytes: UInt64(fullData.count), totalFiles: 1
+                ))
+            )
+            try cfExpect(doneSem.wait(timeout: .now() + 3.0) == .success)
+            let landed = try Data(contentsOf: subDst.appendingPathComponent("InFlight.bin"))
+            try cfExpectEqual(landed, fullData, "in-flight absorbed bytes + resumed bytes must match byte-for-byte")
+        }
+
+        // 18c. 取消已暂停任务：立即唤醒阻塞循环、清理 .midisplay-part 并释放槽位
+        do {
+            let pausedCancelDst = tmpDir.appendingPathComponent("paused-cancel-dst", isDirectory: true)
+            try fm.createDirectory(at: pausedCancelDst, withIntermediateDirectories: true)
+            let bigData = Data(repeating: 0x55, count: 1_024 * 1024)
+            let bigURL = srcDir.appendingPathComponent("CancelPaused.bin")
+            try bigData.write(to: bigURL)
+
+            let txA = ScheduledLoopbackSynergyTransport()
+            let txB = ScheduledLoopbackSynergyTransport()
+            let engineA = FileStreamEngine(
+                transport: txA,
+                smallFileFastLaneThresholdBytes: 256 * 1024,
+                initialBurstFastLaneBytes: 64 * 1024
+            )
+            let engineB = FileStreamEngine(
+                transport: txB,
+                smallFileFastLaneThresholdBytes: 256 * 1024,
+                initialBurstFastLaneBytes: 64 * 1024
+            )
+            txA.peerFileStream = engineB
+            txB.peerFileStream = engineA
+            defer {
+                txA.closeScheduler()
+                txB.closeScheduler()
+            }
+
+            let readySem = DispatchSemaphore(value: 0)
+            var seen = 0
+            let lock = NSLock()
+            txA.onBeforeDeliverBulkFrame = { frame in
+                if frame.msgType == .fileChunkData {
+                    lock.lock()
+                    seen += 1
+                    let c = seen
+                    lock.unlock()
+                    if c == 2 { readySem.signal() }
+                    Thread.sleep(forTimeInterval: 0.015)
+                }
+            }
+
+            engineA.authorizeToken("tok-pc", roots: [
+                AuthorizedFileRoot(indexName: "CancelPaused.bin", localURL: bigURL, isDirectory: false, knownSizeBytes: UInt64(bigData.count))
+            ])
+            let idx = RemoteFileIndexPayload(
+                clock: 1, originHostId: "A", cleared: false, token: "tok-pc",
+                itemCount: 1, hasDirectories: false, knownBytes: UInt64(bigData.count),
+                items: [RemoteFileIndexItem(name: "CancelPaused.bin", isDir: false, sizeBytes: UInt64(bigData.count))]
+            )
+            let cancelledSem = DispatchSemaphore(value: 0)
+            var terminalSnap: TransferProgressSnapshot?
+            guard let tid = engineB.startPull(index: idx, destinationDir: pausedCancelDst, onTerminal: { s in
+                terminalSnap = s
+                cancelledSem.signal()
+            }) else {
+                throw ClipFileTestError(description: "startPull failed")
+            }
+
+            try cfExpect(readySem.wait(timeout: .now() + 3.0) == .success)
+            try cfExpectEqual(engineA.pauseTransfer(transferId: tid), true)
+            try cfExpect(waitUntil { engineB.activeSnapshots().first?.phase == .paused }, "receiver should enter .paused")
+
+            // 在暂停态发起取消
+            try cfExpectEqual(engineA.cancelTransfer(transferId: tid), true)
+            try cfExpect(cancelledSem.wait(timeout: .now() + 3.0) == .success, "paused transfer must wake and cancel immediately")
+            try cfExpectEqual(terminalSnap?.phase, .cancelled)
+            try cfExpectEqual(engineA.totalOngoingTransferCount, 0)
+            try cfExpectEqual(engineB.totalOngoingTransferCount, 0)
+            let cleaned = waitUntil(timeoutSeconds: 2.0) {
+                let items = (try? fm.contentsOfDirectory(atPath: pausedCancelDst.path)) ?? []
+                return items.isEmpty
+            }
+            try cfExpect(cleaned, "cancelling paused transfer must clean up .midisplay-part")
+        }
+    }
+
+    // 19. M3 看门狗超时与暂停豁免 + Bulk 离线兜底 + 断连全量清理 + 多 Token TTL 抗文本覆盖 + 并发上限 4/8
+    test("M3 看门狗（暂停豁免/8s Manifest/20s 停滞）、Bulk 离线回发 cancel、断连清理、多 Token TTL 与 4/8 并发配额") {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("midisplay-m3-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmpDir.appendingPathComponent("src", isDirectory: true)
+        let dstDir = tmpDir.appendingPathComponent("dst", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 19a. 看门狗：Preparing 8s 超时、Paused 100s 豁免、Active 20s 停滞超时
+        do {
+            final class SilentTransport: SynergyTransport {
+                var isControlConnected = true
+                var isBulkConnected = true
+                func sendControl(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool { true }
+                func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool { true }
+            }
+            let clockLock = NSLock()
+            var mockNow: TimeInterval = 1000.0
+            let nowFn: () -> TimeInterval = {
+                clockLock.lock()
+                defer { clockLock.unlock() }
+                return mockNow
+            }
+            let rxEngine = FileStreamEngine(
+                transport: SilentTransport(),
+                clockProvider: nowFn,
+                watchdogIntervalSeconds: 0 // 测试中手动调用 runWatchdogTick() 实现 0ms 确定性推进
+            )
+
+            // 1) Preparing 超 8s -> manifest_timeout
+            var prepTerminal: TransferProgressSnapshot?
+            let idx1 = RemoteFileIndexPayload(
+                clock: 1, originHostId: "A", cleared: false, token: "t1",
+                itemCount: 1, hasDirectories: false, knownBytes: 1024,
+                items: [RemoteFileIndexItem(name: "A.bin", isDir: false, sizeBytes: 1024)]
+            )
+            _ = rxEngine.startPull(index: idx1, destinationDir: dstDir) { prepTerminal = $0 }
+            clockLock.lock(); mockNow += 9.0; clockLock.unlock()
+            rxEngine.runWatchdogTick()
+            if case .failed(let msg) = prepTerminal?.phase {
+                try cfExpect(msg.contains("8 秒") || msg.contains("超时"), "expected manifest timeout error, got \(msg)")
+            } else {
+                throw ClipFileTestError(description: "expected manifest timeout .failed, got \(String(describing: prepTerminal?.phase))")
+            }
+            try cfExpectEqual(rxEngine.totalOngoingTransferCount, 0)
+
+            // 2) Active 进入 .paused 后推进 100s 绝不超时；恢复后推进 21s 无数据判 stall_timeout
+            var stallTerminal: TransferProgressSnapshot?
+            guard let tid2 = rxEngine.startPull(index: idx1, destinationDir: dstDir, onTerminal: { stallTerminal = $0 }) else {
+                throw ClipFileTestError(description: "startPull 2 failed")
+            }
+            let streamId2: UInt16 = 102
+            rxEngine.handleIncomingBulkFrame(
+                msgType: .fileStreamManifest,
+                streamId: streamId2,
+                payload: try JSONEncoder().encode(FileStreamManifestPayload(
+                    transferId: tid2, ok: true, error: "", manifestFinal: true, totalFiles: 1, totalBytes: 1024
+                ))
+            )
+            try cfExpect(waitUntil { rxEngine.activeSnapshots().first?.phase == .active })
+
+            try cfExpectEqual(rxEngine.pauseTransfer(transferId: tid2), true)
+            clockLock.lock(); mockNow += 120.0; clockLock.unlock()
+            rxEngine.runWatchdogTick()
+            try cfExpect(stallTerminal == nil, ".paused transfer must be exempt from stall watchdog")
+            try cfExpectEqual(rxEngine.activeSnapshots().first?.phase, .paused)
+
+            try cfExpectEqual(rxEngine.resumeTransfer(transferId: tid2), true)
+            clockLock.lock(); mockNow += 21.0; clockLock.unlock()
+            rxEngine.runWatchdogTick()
+            if case .failed(let msg) = stallTerminal?.phase {
+                try cfExpect(msg.contains("停滞") || msg.contains("20 秒"), "expected stall timeout, got \(msg)")
+            } else {
+                throw ClipFileTestError(description: "expected stall timeout .failed, got \(String(describing: stallTerminal?.phase))")
+            }
+            try cfExpectEqual(rxEngine.totalOngoingTransferCount, 0)
+
+            // 3) 4 路活跃接收配额与暂停态不占配额验证
+            var activeIds: [String] = []
+            for i in 0..<4 {
+                let id = rxEngine.startPull(index: idx1, destinationDir: dstDir)
+                try cfExpect(id != nil, "pull #\(i + 1) should be accepted")
+                activeIds.append(id!)
+            }
+            var rejectedSnap: TransferProgressSnapshot?
+            let fifthId = rxEngine.startPull(index: idx1, destinationDir: dstDir) { rejectedSnap = $0 }
+            try cfExpect(fifthId == nil, "5th active receive must be rejected without disrupting existing 4")
+            if case .failed = rejectedSnap?.phase {
+                // expected
+            } else {
+                throw ClipFileTestError(description: "expected rejection .failed snapshot")
+            }
+            try cfExpectEqual(rxEngine.activeRunningReceiveCount, 4)
+
+            // 暂停其中 1 路后，活跃接收变为 3 路 -> 新建第 5 路必须放行！
+            try cfExpectEqual(rxEngine.pauseTransfer(transferId: activeIds[0]), true)
+            try cfExpectEqual(rxEngine.activeRunningReceiveCount, 3)
+            let allowedAfterPause = rxEngine.startPull(index: idx1, destinationDir: dstDir)
+            try cfExpect(allowedAfterPause != nil, "paused session must not count against active 4-slot quota")
+            try cfExpectEqual(rxEngine.activeRunningReceiveCount, 4)
+            try cfExpectEqual(rxEngine.totalOngoingTransferCount, 5)
+
+            // 4) Bulk 断开时，所有活跃与已暂停会话统一转 .failed("传输通道已断开") 并释放全部槽位
+            var disconnectedErrors: [String] = []
+            rxEngine.onProgressUpdate = { snap in
+                if case .failed(let msg) = snap.phase {
+                    disconnectedErrors.append(msg)
+                }
+            }
+            rxEngine.handleBulkDisconnected()
+            try cfExpectEqual(rxEngine.totalOngoingTransferCount, 0)
+            try cfExpectEqual(disconnectedErrors.count, 5, "all 4 active + 1 paused sessions must transition to .failed")
+            try cfExpect(disconnectedErrors.allSatisfy { $0.contains("传输通道已断开") })
+        }
+
+        // 19b. Bulk 离线时发送端收到 0x25 立即经 Control 回发 0x2A cancel(bulk_disconnected)，避免对端干等 8s
+        do {
+            let sampleFile = srcDir.appendingPathComponent("Offline.txt")
+            try Data("OFFLINE".utf8).write(to: sampleFile)
+            let txA = ScheduledLoopbackSynergyTransport()
+            let txB = ScheduledLoopbackSynergyTransport()
+            txA.isBulkConnected = false // 模拟 Bulk 已离线但 Control 仍在线
+            let engineA = FileStreamEngine(transport: txA)
+            let engineB = FileStreamEngine(transport: txB)
+            txA.peerFileStream = engineB
+            txB.peerFileStream = engineA
+            defer {
+                txA.closeScheduler()
+                txB.closeScheduler()
+            }
+
+            engineA.authorizeToken("tok-offline", roots: [
+                AuthorizedFileRoot(indexName: "Offline.txt", localURL: sampleFile, isDirectory: false, knownSizeBytes: 7)
+            ])
+            let failSem = DispatchSemaphore(value: 0)
+            var terminal: TransferProgressSnapshot?
+            let idx = RemoteFileIndexPayload(
+                clock: 1, originHostId: "A", cleared: false, token: "tok-offline",
+                itemCount: 1, hasDirectories: false, knownBytes: 7,
+                items: [RemoteFileIndexItem(name: "Offline.txt", isDir: false, sizeBytes: 7)]
+            )
+            _ = engineB.startPull(index: idx, destinationDir: dstDir) { s in
+                terminal = s
+                failSem.signal()
+            }
+            try cfExpect(failSem.wait(timeout: .now() + 2.0) == .success, "receiver must fail immediately via Control 0x2A cancel(bulk_disconnected)")
+            if case .failed(let msg) = terminal?.phase {
+                try cfExpect(msg.contains("断开"), "expected disconnect error, got \(msg)")
+            } else {
+                throw ClipFileTestError(description: "expected .failed, got \(String(describing: terminal?.phase))")
+            }
+        }
+
+        // 19c. 多 Token TTL 表（16 槽 / 600s）：复制纯文本/图片不破坏既有文件拉取 Token
+        do {
+            let clipFile = srcDir.appendingPathComponent("KeepToken.txt")
+            try Data("TOKEN_SURVIVED_TEXT_COPY".utf8).write(to: clipFile)
+            let txA = LoopbackSynergyTransport()
+            let txB = LoopbackSynergyTransport()
+            let clockLock = NSLock()
+            var mockNow: TimeInterval = 500.0
+            let nowFn: () -> TimeInterval = {
+                clockLock.lock()
+                defer { clockLock.unlock() }
+                return mockNow
+            }
+            let hostA = ClipboardSyncEngine(localHostId: "host-A", transport: txA, clockProvider: nowFn)
+            let hostB = ClipboardSyncEngine(localHostId: "host-B", transport: txB, clockProvider: nowFn)
+            txA.peerEngine = hostB
+            txB.peerEngine = hostA
+
+            // 1) A 复制文件 -> B 收到文件索引并保存该索引
+            _ = hostA.handleLocalCopy(changeCount: 1, pasteboardTypes: ["public.file-url"], payload: .fileURLs([clipFile]))
+            guard let savedFileIdx = hostB.armedRemoteFileIndex else {
+                throw ClipFileTestError(description: "B should receive armedRemoteFileIndex")
+            }
+
+            // 2) A 接着复制纯文本 -> B 的待粘贴索引提示被清除，但 A 的多 Token TTL 表仍保留刚才的文件 Token！
+            _ = hostA.handleLocalCopy(changeCount: 2, pasteboardTypes: ["public.utf8-plain-text"], payload: .plainText("New text copy"))
+            try cfExpect(hostB.armedRemoteFileIndex == nil, "text copy must disarm remote file index prompt")
+
+            // 3) 用先前捕获的 savedFileIdx 发起拉流，仍能成功拉取文件
+            let tokenDst = tmpDir.appendingPathComponent("token-survive-dst", isDirectory: true)
+            try fm.createDirectory(at: tokenDst, withIntermediateDirectories: true)
+            let sem = DispatchSemaphore(value: 0)
+            var term: TransferProgressSnapshot?
+            let tid = hostB.fileStream.startPull(index: savedFileIdx, destinationDir: tokenDst) { s in
+                term = s
+                sem.signal()
+            }
+            try cfExpect(tid != nil)
+            try cfExpect(sem.wait(timeout: .now() + 3.0) == .success)
+            try cfExpectEqual(term?.phase, .completed)
+            try cfExpectEqual(try String(contentsOf: tokenDst.appendingPathComponent("KeepToken.txt"), encoding: .utf8), "TOKEN_SURVIVED_TEXT_COPY")
+
+            // 4) 超过 600s TTL 后 Token 自动过期拒绝
+            clockLock.lock(); mockNow += 605.0; clockLock.unlock()
+            let expSem = DispatchSemaphore(value: 0)
+            var expTerm: TransferProgressSnapshot?
+            _ = hostB.fileStream.startPull(index: savedFileIdx, destinationDir: tokenDst) { s in
+                expTerm = s
+                expSem.signal()
+            }
+            try cfExpect(expSem.wait(timeout: .now() + 3.0) == .success)
+            if case .failed = expTerm?.phase {
+                // expected
+            } else {
+                throw ClipFileTestError(description: "token older than 600s must expire, got \(String(describing: expTerm?.phase))")
+            }
+        }
     }
 
     if failed > 0 {
