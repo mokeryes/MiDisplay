@@ -3459,6 +3459,356 @@ namespace
             EXPECT_TRUE(!recFx.sendCrossEnter.has_value());
         }
     }
+
+    // 45. P0-A: ApplyPeerModifierMap 同构零互换 (Win<->Win, Mac<->Mac) vs 异构/未知 OS 互换 + 状态机外发 swapCmdCtrl
+    void TestApplyPeerModifierMapHomogeneousAndHeterogeneous()
+    {
+        using namespace SoftKvm::HidUsage;
+
+        // Win <-> Win 同构：Alt+Tab / Win+Tab 全部原样直通，绝不互换
+        EXPECT_TRUE(!SoftKvm::ShouldSwapPeerModifiers("windows", "windows"));
+        EXPECT_TRUE(!SoftKvm::ShouldSwapPeerModifiers("Windows", "win32"));
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftAlt, "windows", "windows"), kLeftAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kRightAlt, "windows", "windows"), kRightAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftGui, "windows", "windows"), kLeftGui);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kRightGui, "windows", "windows"), kRightGui);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftControl, "windows", "windows"), kLeftControl);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kTab, "windows", "windows"), kTab);
+
+        // Mac <-> Mac 同构：同样原样直通
+        EXPECT_TRUE(!SoftKvm::ShouldSwapPeerModifiers("macos", "macos"));
+        EXPECT_TRUE(!SoftKvm::ShouldSwapPeerModifiers("mac", "Darwin"));
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftAlt, "macos", "macos"), kLeftAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftGui, "macos", "macos"), kLeftGui);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kRightAlt, "macos", "macos"), kRightAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kRightGui, "macos", "macos"), kRightGui);
+
+        // Mac <-> Win 异构 & peerOs 未知：保持对称互换 (Alt/Option <-> Win/Cmd)
+        EXPECT_TRUE(SoftKvm::ShouldSwapPeerModifiers("windows", "macos"));
+        EXPECT_TRUE(SoftKvm::ShouldSwapPeerModifiers("macos", "windows"));
+        EXPECT_TRUE(SoftKvm::ShouldSwapPeerModifiers("windows", ""));
+        EXPECT_TRUE(SoftKvm::ShouldSwapPeerModifiers("windows", "linux"));
+
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftAlt, "windows", "macos"), kLeftGui);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftGui, "windows", "macos"), kLeftAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kRightAlt, "macos", "windows"), kRightGui);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kRightGui, "macos", "windows"), kRightAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftAlt, "windows", ""), kLeftGui);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftGui, "windows", ""), kLeftAlt);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftControl, "windows", "macos"), kLeftControl);
+        EXPECT_EQ(SoftKvm::ApplyPeerModifierMap(kLeftShift, "windows", "macos"), kLeftShift);
+
+        // 状态机外发 KvmCrossEnter::swapCmdCtrl 在 Win<->Win 同构时自动置 false，在 Win<->Mac 时置 true
+        PeerProtocol::PeerDisplayDescriptor dispA{};
+        dispA.displayKey = "win-a-disp";
+        dispA.isActive = true;
+        dispA.boundsX = 0.0;
+        dispA.boundsY = 0.0;
+        dispA.boundsW = 1920.0;
+        dispA.boundsH = 1080.0;
+        dispA.orientedWidthMm = 527.0;
+        dispA.orientedHeightMm = 296.0;
+
+        PeerProtocol::PeerDisplayDescriptor dispB = dispA;
+        dispB.displayKey = "peer-disp";
+
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-a";
+        localTopo.os = "windows";
+        localTopo.activeDisplayCount = 1;
+        localTopo.displays = { dispA };
+
+        PeerProtocol::PeerHostTopology peerWinTopo{};
+        peerWinTopo.hostId = "win-b";
+        peerWinTopo.os = "windows";
+        peerWinTopo.activeDisplayCount = 1;
+        peerWinTopo.displays = { dispB };
+
+        auto layoutWin = PeerLayout::MakeDefaultLayout("win-a", dispA, "win-b", dispB, 1000);
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.swapCmdCtrl = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
+        sm.Configure(cfg, "win-a");
+        sm.UpdateContext(true, localTopo, peerWinTopo, layoutWin);
+        EXPECT_TRUE(!sm.EffectiveOutboundSwapCmdCtrl());
+
+        sm.OnLocalTriggerHeldChanged(true, 100);
+        auto enterWinFx = sm.OnLocalCursorAt(1919.0, 540.0, 4, 0, 1000, 110);
+        EXPECT_TRUE(enterWinFx.sendCrossEnter.has_value());
+        EXPECT_TRUE(!enterWinFx.sendCrossEnter->swapCmdCtrl);
+
+        // 切换为 Mac 对端 -> EffectiveOutboundSwapCmdCtrl 自动为 true
+        PeerProtocol::PeerHostTopology peerMacTopo = peerWinTopo;
+        peerMacTopo.hostId = "mac-b";
+        peerMacTopo.os = "macos";
+        auto layoutMac = PeerLayout::MakeDefaultLayout("win-a", dispA, "mac-b", dispB, 2000);
+        sm.OnAbortOrDisconnect("switch");
+        sm.UpdateContext(true, localTopo, peerMacTopo, layoutMac);
+        EXPECT_TRUE(sm.EffectiveOutboundSwapCmdCtrl());
+        sm.OnLocalTriggerHeldChanged(true, 200);
+        auto enterMacFx = sm.OnLocalCursorAt(1919.0, 540.0, 4, 0, 2000, 210);
+        EXPECT_TRUE(enterMacFx.sendCrossEnter.has_value());
+        EXPECT_TRUE(enterMacFx.sendCrossEnter->swapCmdCtrl);
+    }
+
+    // 46. P0-B: SecureDesktopEscapeDetector 抗抖动触发 & OnControlledDesktopInaccessible 绝不产生 (0,0) 瞬移
+    void TestSecureDesktopEscapeDetectorAndSafeReclaim()
+    {
+        SoftKvm::SecureDesktopEscapeDetector det;
+
+        // 非 ControlledByPeer 绝不触发
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::Locked, false, false, 100));
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ArmedLocal, false, false, 150));
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::CrossedToPeer, false, false, 200));
+        EXPECT_EQ(det.ConsecutiveFailures(), 0u);
+
+        // UIPI 高权普通窗口（GetCursorPos 与 OpenInputDesktop 均成功）绝不误触发
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, true, true, 300));
+        EXPECT_EQ(det.ConsecutiveFailures(), 0u);
+
+        // 单帧/双帧偶发抖动后恢复 -> 清零不触发
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, false, true, 400));
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, true, false, 430));
+        EXPECT_EQ(det.ConsecutiveFailures(), 2u);
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, true, true, 440));
+        EXPECT_EQ(det.ConsecutiveFailures(), 0u);
+
+        // 连续 3 帧但跨度 <45ms 不触发；第 4 帧达到 >=45ms 触发一次并重置
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, false, false, 500));
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, false, false, 515));
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, false, false, 535));
+        EXPECT_TRUE(det.Observe(SoftKvm::KvmState::ControlledByPeer, false, false, 545));
+        EXPECT_EQ(det.ConsecutiveFailures(), 0u);
+
+        // 触发后不会在单帧再次误触发
+        EXPECT_TRUE(!det.Observe(SoftKvm::KvmState::ControlledByPeer, false, false, 560));
+        EXPECT_EQ(det.ConsecutiveFailures(), 1u);
+
+        // 状态机场景 1：存在有效接缝与跨入锚点 -> 发出精确边缘回退坐标的 0x31 KvmCrossLeave，绝非 (0,0)
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-disp";
+        macDisp.isActive = true;
+        macDisp.boundsX = 0.0;
+        macDisp.boundsY = 0.0;
+        macDisp.boundsW = 2560.0;
+        macDisp.boundsH = 1440.0;
+        macDisp.orientedWidthMm = 597.0;
+        macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-disp";
+        winDisp.isActive = true;
+        winDisp.boundsX = 0.0;
+        winDisp.boundsY = 0.0;
+        winDisp.boundsW = 1920.0;
+        winDisp.boundsH = 1080.0;
+        winDisp.orientedWidthMm = 597.0;
+        winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 1;
+        winTopo.displays = { winDisp };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macDisp };
+
+        auto layout = PeerLayout::MakeDefaultLayout("mac-host", macDisp, "win-host", winDisp, 1000);
+        SoftKvm::SoftKvmStateMachine controlledSm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        controlledSm.Configure(cfg, "win-host");
+        controlledSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        SoftKvm::KvmCrossEnterMessage enter{};
+        enter.sessionId = 77;
+        enter.fromHostId = "mac-host";
+        enter.targetDisplayKey = "win-disp";
+        enter.entryX = 6.0;
+        enter.entryY = 540.0;
+        enter.swapCmdCtrl = true;
+        enter.tsMs = 1000;
+        controlledSm.OnRemoteCrossEnter(enter, 100);
+        EXPECT_EQ(controlledSm.State(), SoftKvm::KvmState::ControlledByPeer);
+
+        auto leaveFx = controlledSm.OnControlledDesktopInaccessible(2000, 200, "secure_desktop_uac");
+        EXPECT_EQ(controlledSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(leaveFx.runLocalKeyUpSweep);
+        EXPECT_TRUE(leaveFx.sendCrossLeave.has_value());
+        EXPECT_TRUE(!leaveFx.sendControlSync.has_value());
+        EXPECT_EQ(leaveFx.sendCrossLeave->sessionId, 77u);
+        EXPECT_EQ(leaveFx.sendCrossLeave->returnDisplayKey, std::string("mac-disp"));
+        EXPECT_EQ(leaveFx.sendCrossLeave->reason, std::string("secure_desktop_uac"));
+        // 严禁 (0, 0) 左上角瞬移：应精确落在 Mac 右边缘内缩 6px (2553, ~720)
+        EXPECT_TRUE(leaveFx.sendCrossLeave->returnX > 2500.0 && leaveFx.sendCrossLeave->returnX < 2560.0);
+        EXPECT_NEAR(leaveFx.sendCrossLeave->returnY, 720.0, 5.0);
+
+        // 状态机场景 2：无有效接缝几何 -> 退回 0x34 emergency_reclaim 原地解锁，绝不发 (0,0) KvmCrossLeave
+        SoftKvm::SoftKvmStateMachine noGeomSm;
+        noGeomSm.Configure(cfg, "win-host");
+        noGeomSm.OnRemoteCrossEnter(enter, 300);
+        EXPECT_EQ(noGeomSm.State(), SoftKvm::KvmState::ControlledByPeer);
+
+        auto reclaimFx = noGeomSm.OnControlledDesktopInaccessible(3000, 350, "secure_desktop_uac");
+        EXPECT_EQ(noGeomSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(reclaimFx.runLocalKeyUpSweep);
+        EXPECT_TRUE(!reclaimFx.sendCrossLeave.has_value());
+        EXPECT_TRUE(reclaimFx.sendControlSync.has_value());
+        EXPECT_EQ(reclaimFx.sendControlSync->sessionId, 77u);
+        EXPECT_EQ(reclaimFx.sendControlSync->action, std::string("emergency_reclaim"));
+        EXPECT_EQ(reclaimFx.sendControlSync->controllerHostId, std::string("secure_desktop_uac"));
+    }
+
+    // 47. P0-C: BuildElevatedTaskXmlUtf8 电池供电标志 & 特殊路径 XML 实体转义
+    void TestBuildElevatedTaskXmlUtf8BatteriesAndEscaping()
+    {
+        auto basicXml = SoftKvm::BuildElevatedTaskXmlUtf8("C:\\Program Files\\MiDisplay\\MiDisplay.exe");
+        EXPECT_TRUE(basicXml.has_value());
+        EXPECT_TRUE(basicXml->find("encoding=\"UTF-16\"") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<LogonTrigger>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<Enabled>true</Enabled>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<LogonType>InteractiveToken</LogonType>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<RunLevel>HighestAvailable</RunLevel>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") != std::string::npos);
+        EXPECT_TRUE(basicXml->find("<Command>\"C:\\Program Files\\MiDisplay\\MiDisplay.exe\"</Command>") != std::string::npos);
+
+        // 含 & < > " ' 特殊字符路径的严格 XML 实体转义校验
+        auto specialXml = SoftKvm::BuildElevatedTaskXmlUtf8("C:\\R&D's \"Lab\" <1>\\MiDisplay.exe");
+        EXPECT_TRUE(specialXml.has_value());
+        EXPECT_TRUE(specialXml->find(
+            "<Command>\"C:\\R&amp;D&apos;s &quot;Lab&quot; &lt;1&gt;\\MiDisplay.exe\"</Command>") != std::string::npos);
+
+        // 空路径或控制字符（CR/LF/NUL）必须拒绝
+        EXPECT_TRUE(!SoftKvm::BuildElevatedTaskXmlUtf8("").has_value());
+        EXPECT_TRUE(!SoftKvm::BuildElevatedTaskXmlUtf8("C:\\MiDisplay.exe\n--bad").has_value());
+        EXPECT_TRUE(!SoftKvm::BuildElevatedTaskXmlUtf8("C:\\MiDisplay.exe\r--bad").has_value());
+
+        // /XML 参数构造器与 /Run 参数校验
+        auto xmlArgs = SoftKvm::BuildCreateElevatedTaskFromXmlArgsUtf8("C:\\Temp\\MiDisplayElevatedTask-1234.xml");
+        EXPECT_TRUE(xmlArgs.has_value());
+        EXPECT_TRUE(xmlArgs->find("/Create /TN \"MiDisplayElevated\" /XML \"C:\\Temp\\MiDisplayElevatedTask-1234.xml\" /F") != std::string::npos);
+        EXPECT_EQ(SoftKvm::BuildRunElevatedTaskArgsUtf8(), std::string("/Run /TN \"MiDisplayElevated\""));
+    }
+
+    // 48. P0-E1: ArmedLocalModifierNeutralizer 本地鼠标剥离修饰键且豁免 GetAsyncKeyState 误判松开
+    void TestArmedLocalModifierNeutralizerExemptionAndOrder()
+    {
+        SoftKvm::ArmedLocalModifierNeutralizer neut;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+
+        SoftKvm::HeldTriggerInputs held{};
+        held.leftCtrl = true;
+        held.leftAlt = true;
+
+        // 非 ArmedLocal 不生成剥离计划
+        auto lockedPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::Locked, cfg, held, 100);
+        EXPECT_TRUE(lockedPlan.Empty());
+        EXPECT_TRUE(!neut.IsActive());
+
+        // ArmedLocal 下本地点击/滚轮：生成先 Alt (0xE2) 后 Ctrl (0xE0) 的 KEYUP 序列，并将两键纳入豁免期
+        auto plan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 200);
+        EXPECT_TRUE(!plan.Empty());
+        EXPECT_EQ(plan.releaseCount, 2u);
+        EXPECT_EQ(plan.releaseHids[0], SoftKvm::HidUsage::kLeftAlt);
+        EXPECT_EQ(plan.releaseHids[1], SoftKvm::HidUsage::kLeftControl);
+        EXPECT_TRUE(neut.IsActive());
+
+        // 模拟 1ms 后下一帧 WM_MOUSEMOVE 触发 ReconcilePhysicalHeldInputsLocked：
+        // GetAsyncKeyState(LCtrl/LAlt) == 0 时因处于豁免期绝不被误判松开，未中和键（如 LShift）正常可对账
+        EXPECT_TRUE(neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl, SoftKvm::KvmState::ArmedLocal));
+        EXPECT_TRUE(neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLMenu, SoftKvm::KvmState::ArmedLocal));
+        EXPECT_TRUE(!neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLShift, SoftKvm::KvmState::ArmedLocal));
+
+        // 连续滚轮/拖拽不会重复生成冗余 KEYUP
+        auto secondPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 210);
+        EXPECT_TRUE(secondPlan.Empty());
+
+        // 物理松开 LAlt -> 解除 LAlt 豁免（返回 true 表示可吞掉冗余物理抬起），LCtrl 仍在豁免期
+        EXPECT_TRUE(neut.OnPhysicalKeyUp(SoftKvm::ArmedLocalModifierNeutralizer::kVkLMenu));
+        EXPECT_TRUE(!neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLMenu, SoftKvm::KvmState::ArmedLocal));
+        EXPECT_TRUE(neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl, SoftKvm::KvmState::ArmedLocal));
+        EXPECT_TRUE(neut.IsActive());
+
+        // 离开 ArmedLocal（例如跨入 CrossedToPeer 或退回 Locked）-> 自动清空所有豁免标记
+        EXPECT_TRUE(!neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl, SoftKvm::KvmState::Locked));
+        neut.OnStateChanged(SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(!neut.IsActive());
+        EXPECT_TRUE(!neut.IsVkNeutralized(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl));
+    }
+
+    // 49. P0-E2: 第三方慢钩子阻塞 (>=300ms) 恢复队列折叠策略：保留按键/点击/定位，丢弃陈旧位移并衰减尾部最新位移
+    void TestSlowHookRecoveryQueueCollapseStrategy()
+    {
+        SoftKvm::RemoteInjectQueue q;
+        uint64_t const t0 = 1000000ULL; // 1.0s
+
+        // 模拟 1010ms 阻塞期间入队的混合序列：
+        // 陈旧大位移 -> 按键按下 -> 陈旧大位移 -> 鼠标点击 -> 按键抬起 -> 绝对定位 -> 尾部新鲜大位移
+        SoftKvm::PendingInjectOp m1{ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 5, 420, -280, t0 + 100000ULL };
+        SoftKvm::PendingInjectOp kDown{ SoftKvm::PendingInjectKind::KeyHid, true, false, 0x0004, 5, 0, 0, t0 + 200000ULL };
+        SoftKvm::PendingInjectOp m2{ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 5, -350, 190, t0 + 500000ULL };
+        SoftKvm::PendingInjectOp btnDown{ SoftKvm::PendingInjectKind::MouseButton, true, false, static_cast<uint16_t>(SoftKvm::MouseButtonCode::Left), 5, 0, 0, t0 + 600000ULL };
+        SoftKvm::PendingInjectOp kUp{ SoftKvm::PendingInjectKind::KeyHid, false, false, 0x0004, 5, 0, 0, t0 + 700000ULL };
+        SoftKvm::PendingInjectOp warp{ SoftKvm::PendingInjectKind::WarpAbsolute, false, false, 0, 5, 800, 600, t0 + 950000ULL };
+        SoftKvm::PendingInjectOp mFresh{ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 5, 160, -80, t0 + 995000ULL };
+
+        q.Enqueue(m1);
+        q.Enqueue(kDown);
+        q.Enqueue(m2);
+        q.Enqueue(btnDown);
+        q.Enqueue(kUp);
+        q.Enqueue(warp);
+        q.Enqueue(mFresh);
+
+        uint64_t const stallEndUs = t0 + 1010000ULL; // 尾部 mFresh 距结束仅 15ms (<=50ms 窗口)
+        auto summary = q.CollapseStaleRelativeMovesAfterStall(stallEndUs);
+        EXPECT_EQ(summary.droppedMoveOps, 2u);
+        EXPECT_EQ(summary.attenuatedMoveOps, 1u);
+        EXPECT_EQ(summary.preservedNonMoveOps, 4u);
+
+        auto ops = q.DrainAll();
+        EXPECT_EQ(ops.size(), 5u);
+        EXPECT_EQ(ops[0].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_TRUE(ops[0].down && ops[0].code == 0x0004);
+        EXPECT_EQ(ops[1].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_TRUE(ops[1].down);
+        EXPECT_EQ(ops[2].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_TRUE(!ops[2].down && ops[2].code == 0x0004);
+        EXPECT_EQ(ops[3].kind, SoftKvm::PendingInjectKind::WarpAbsolute);
+        EXPECT_EQ(ops[3].x, 800);
+        EXPECT_EQ(ops[3].y, 600);
+        // 尾部新鲜位移 (160, -80) 按比例衰减至最大 48px -> (48, -24)，防止光标飞屏
+        EXPECT_EQ(ops[4].kind, SoftKvm::PendingInjectKind::MouseMoveRelative);
+        EXPECT_EQ(ops[4].x, 48);
+        EXPECT_EQ(ops[4].y, -24);
+
+        // 场景 2：所有位移都陈旧（尾部也在 >50ms 前）-> 全部相对位移丢弃，仅保留按键抬起
+        SoftKvm::RemoteInjectQueue q2;
+        q2.Enqueue(SoftKvm::PendingInjectOp{ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 9, 500, 500, t0 + 100000ULL });
+        q2.Enqueue(SoftKvm::PendingInjectOp{ SoftKvm::PendingInjectKind::KeyHid, false, false, SoftKvm::HidUsage::kLeftAlt, 0, 0, 0, t0 + 200000ULL });
+        q2.Enqueue(SoftKvm::PendingInjectOp{ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 9, 300, -300, t0 + 300000ULL });
+        auto sum2 = q2.CollapseStaleRelativeMovesAfterStall(t0 + 1010000ULL);
+        EXPECT_EQ(sum2.droppedMoveOps, 2u);
+        EXPECT_EQ(sum2.attenuatedMoveOps, 0u);
+        EXPECT_EQ(sum2.preservedNonMoveOps, 1u);
+        auto ops2 = q2.DrainAll();
+        EXPECT_EQ(ops2.size(), 1u);
+        EXPECT_EQ(ops2[0].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(ops2[0].code, SoftKvm::HidUsage::kLeftAlt);
+        EXPECT_TRUE(!ops2[0].down);
+    }
 } // namespace
 
 int main()
@@ -3509,6 +3859,11 @@ int main()
     RunTest("ReconcileActiveTopology: ArmedLocal with 0 peer active displays downgrades", TestReconcileArmedLocalZeroPeerDisplays);
     RunTest("P1-1: Entry gate blocks duplicate physical display & OnRemoteCrossLeave", TestP1_1EntryGateBlocksDuplicatePhysicalDisplay);
     RunTest("P1-2: Pending switch-focus handoff 3s window, expiry & local-recovery cancel", TestP1_2PendingSwitchFocusHandoffWindow);
+    RunTest("P0-A: ApplyPeerModifierMap Win<->Win/Mac<->Mac passthrough vs cross-OS swap", TestApplyPeerModifierMapHomogeneousAndHeterogeneous);
+    RunTest("P0-B: SecureDesktopEscapeDetector & OnControlledDesktopInaccessible (zero (0,0) warp)", TestSecureDesktopEscapeDetectorAndSafeReclaim);
+    RunTest("P0-C: BuildElevatedTaskXmlUtf8 battery flags & XML entity escaping", TestBuildElevatedTaskXmlUtf8BatteriesAndEscaping);
+    RunTest("P0-E1: ArmedLocalModifierNeutralizer Alt-before-Ctrl & GetAsyncKeyState exemption", TestArmedLocalModifierNeutralizerExemptionAndOrder);
+    RunTest("P0-E2: Slow-hook recovery queue collapse preserves keys & attenuates moves", TestSlowHookRecoveryQueueCollapseStrategy);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

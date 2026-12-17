@@ -216,6 +216,71 @@ namespace SoftKvm
         }
     }
 
+    namespace Detail
+    {
+        inline constexpr char ToLowerAscii(char c) noexcept
+        {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        }
+
+        inline constexpr bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept
+        {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                if (ToLowerAscii(a[i]) != ToLowerAscii(b[i])) return false;
+            }
+            return true;
+        }
+
+        inline constexpr std::string_view NormalizeOsCanonical(std::string_view raw) noexcept
+        {
+            if (EqualsIgnoreCaseAscii(raw, "windows")
+                || EqualsIgnoreCaseAscii(raw, "win")
+                || EqualsIgnoreCaseAscii(raw, "win32"))
+            {
+                return "windows";
+            }
+            if (EqualsIgnoreCaseAscii(raw, "macos")
+                || EqualsIgnoreCaseAscii(raw, "mac")
+                || EqualsIgnoreCaseAscii(raw, "darwin"))
+            {
+                return "macos";
+            }
+            return {};
+        }
+    } // namespace Detail
+
+    // 判定本机与对端是否需要执行跨 OS 修饰键互换：
+    // 同构配对（Win <-> Win 或 Mac <-> Mac）返回 false（修饰键原样透传）；异构或对端 OS 未知时返回 true。
+    inline constexpr bool ShouldSwapPeerModifiers(
+        std::string_view localOs,
+        std::string_view peerOs) noexcept
+    {
+        std::string_view const normLocal = Detail::NormalizeOsCanonical(localOs);
+        std::string_view const normPeer = Detail::NormalizeOsCanonical(peerOs);
+        if (!normLocal.empty() && !normPeer.empty() && normLocal == normPeer)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // 同构配对修饰键直通映射：
+    // - 当 peerOs 非空且与 localOs 同为 "windows"（或同为 "macos"）时原样返回 hidUsage；
+    // - 异构配对或 peerOs 未知时调用 ApplyCrossOsModifierMap(hidUsage)。
+    inline constexpr uint16_t ApplyPeerModifierMap(
+        uint16_t hidUsage,
+        std::string_view localOs,
+        std::string_view peerOs) noexcept
+    {
+        if (!ShouldSwapPeerModifiers(localOs, peerOs))
+        {
+            return hidUsage;
+        }
+        return ApplyCrossOsModifierMap(hidUsage);
+    }
+
     // 兼容旧调用签名：统一执行 Option ↔ Win、Cmd ↔ Alt 映射
     inline constexpr uint16_t ApplySwapCmdCtrl(uint16_t hidUsage, bool swapCmdCtrl) noexcept
     {
