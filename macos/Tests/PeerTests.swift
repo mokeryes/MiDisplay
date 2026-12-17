@@ -2108,6 +2108,435 @@ func runPeerTests() {
         try peerExpectClose(winAfterIntra.yMm, winPrimary.yMm, tolerance: 0.01, "peer display unaffected by intraHost shift")
     }
 
+    // 28. smartMonitorId JSON 编解码兼容与归一化
+    test("PeerDisplayDescriptor 与 UnifiedDisplayPlacement smartMonitorId JSON 编解码兼容") {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1) PeerDisplayDescriptor: 存在（小写带连字符）-> 归一化为大写 8 位 hex
+        let descWithId = PeerDisplayDescriptor(
+            displayKey: "mac-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: 0, boundsW: 1440, boundsH: 2560,
+            pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+            orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: " ea46-c887 "
+        )
+        try peerExpectEqual(descWithId.smartMonitorId, "EA46C887", "init should normalize smartMonitorId")
+        let descData = try encoder.encode(descWithId)
+        let descJson = String(data: descData, encoding: .utf8) ?? ""
+        try peerExpect(descJson.contains("\"smartMonitorId\":\"EA46C887\""), "encoded JSON should contain normalized smartMonitorId")
+        let decodedDesc = try decoder.decode(PeerDisplayDescriptor.self, from: descData)
+        try peerExpectEqual(decodedDesc.smartMonitorId, "EA46C887", "decoded smartMonitorId should match")
+
+        // 2) PeerDisplayDescriptor: 缺失与空串/非法串 -> 忽略不写，解码为 nil
+        let descWithoutId = PeerDisplayDescriptor(
+            displayKey: "mac-builtin", name: "Built-in", pnpId: "APP0000", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 301.2, orientedHeightMm: 195.6,
+            isActive: true, isBuiltin: true, isPrimary: true,
+            isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0,
+            smartMonitorId: "   "
+        )
+        try peerExpect(descWithoutId.smartMonitorId == nil, "blank smartMonitorId should normalize to nil")
+        let withoutData = try encoder.encode(descWithoutId)
+        let withoutJson = String(data: withoutData, encoding: .utf8) ?? ""
+        try peerExpect(!withoutJson.contains("smartMonitorId"), "nil/empty smartMonitorId must be omitted on encode")
+
+        let legacyDescJson = """
+        {"displayKey":"win-1","name":"Legacy Win","pnpId":"XMI27B3","serialNumber":0,"boundsX":0,"boundsY":0,"boundsW":2160,"boundsH":3840,"pixelWidth":2160,"pixelHeight":3840,"scaleFactor":1,"rotationDegrees":90,"orientedWidthMm":340.2,"orientedHeightMm":599.3,"isActive":true,"isSmartMonitor":true,"supportsDdcInput":false,"anchoredVcp60":0}
+        """
+        let decodedLegacy = try decoder.decode(PeerDisplayDescriptor.self, from: Data(legacyDescJson.utf8))
+        try peerExpect(decodedLegacy.smartMonitorId == nil, "missing smartMonitorId in legacy JSON should decode as nil")
+
+        let lowercaseDescJson = """
+        {"displayKey":"win-2","name":"Win 27U","pnpId":"XMI27B3","serialNumber":0,"boundsX":0,"boundsY":0,"boundsW":2160,"boundsH":3840,"pixelWidth":2160,"pixelHeight":3840,"scaleFactor":1,"rotationDegrees":90,"orientedWidthMm":340.2,"orientedHeightMm":599.3,"isActive":true,"isSmartMonitor":true,"supportsDdcInput":false,"anchoredVcp60":0,"smartMonitorId":"877e-eaaf"}
+        """
+        let decodedLower = try decoder.decode(PeerDisplayDescriptor.self, from: Data(lowercaseDescJson.utf8))
+        try peerExpectEqual(decodedLower.smartMonitorId, "877EEAAF", "hyphenated lowercase smartMonitorId should normalize on decode")
+
+        // 3) UnifiedDisplayPlacement 编解码与空串剔除
+        var placement = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-vert",
+            pnpId: "XMI27B3", serialNumber: 0, name: "Redmi G Pro 27U",
+            widthMm: 340.2, heightMm: 599.3, logicalW: 1440, logicalH: 2560,
+            xMm: -1000, yMm: -100, smartMonitorId: "ea46-c887"
+        )
+        try peerExpectEqual(placement.smartMonitorId, "EA46C887", "UnifiedDisplayPlacement should normalize smartMonitorId")
+        let plData = try encoder.encode(placement)
+        let plJson = String(data: plData, encoding: .utf8) ?? ""
+        try peerExpect(plJson.contains("\"smartMonitorId\":\"EA46C887\""), "placement JSON should contain smartMonitorId")
+        let decodedPl = try decoder.decode(UnifiedDisplayPlacement.self, from: plData)
+        try peerExpectEqual(decodedPl.smartMonitorId, "EA46C887", "decoded placement smartMonitorId should match")
+
+        placement.smartMonitorId = ""
+        let emptyPlData = try encoder.encode(placement)
+        let emptyPlJson = String(data: emptyPlData, encoding: .utf8) ?? ""
+        try peerExpect(!emptyPlJson.contains("smartMonitorId"), "empty mutated smartMonitorId must be omitted on encode")
+    }
+
+    // 29. 全 Mac 3 屏 + Windows 防无头残留 1 竖屏（双 XMI27B3 serialNumber == 0 去重）
+    test("全 Mac 3 屏 + Windows 防无头残留 1 竖屏零幽灵屏且不误删另一台 27U") {
+        let macVert = PeerDisplayDescriptor(
+            displayKey: "mac-vert", name: "Redmi G Pro 27U (Portrait)", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: -400, boundsW: 1440, boundsH: 2560,
+            pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+            orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: "EA46C887"
+        )
+        let macMain = PeerDisplayDescriptor(
+            displayKey: "mac-main", name: "Redmi G Pro 27U (Landscape)", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+            orientedWidthMm: 599.3, orientedHeightMm: 340.2,
+            isActive: true, isBuiltin: false, isPrimary: true,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: "877EEAAF"
+        )
+        let macBuiltin = PeerDisplayDescriptor(
+            displayKey: "mac-builtin", name: "Built-in Retina", pnpId: "APP0000", serialNumber: 0,
+            boundsX: 2560, boundsY: 458, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 301.2, orientedHeightMm: 195.6,
+            isActive: true, isBuiltin: true, isPrimary: false,
+            isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let localAll3 = PeerHostTopology(
+            hostId: "mac-host", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 3, displays: [macVert, macMain, macBuiltin]
+        )
+
+        // 场景 A: Windows 正确上报 activeDisplayCount == 0（竖屏 isActive == false）
+        let winZeroActive = PeerHostTopology(
+            hostId: "win-host", hostName: "WinPC", os: "windows",
+            activeDisplayCount: 0,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+                    isActive: false, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "EA46C887"
+                )
+            ]
+        )
+        let reconciledA = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: localAll3,
+            peerTopology: winZeroActive,
+            updatedByHostId: "mac-host",
+            updatedAtMs: 20000
+        )
+        try peerExpectEqual(reconciledA.displays.count, 3, "Scenario A reconcile must output only 3 Mac displays")
+        try peerExpect(reconciledA.displays.allSatisfy { $0.hostId == "mac-host" }, "Scenario A must have zero phantom peer displays")
+
+        let osChangedA = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: reconciledA,
+            localTopology: localAll3,
+            peerTopology: winZeroActive,
+            updatedAtMs: 20001
+        )
+        try peerExpectEqual(osChangedA.displays.count, 3, "Scenario A updateLocalClusterFromOsChange must output only 3 Mac displays")
+        try peerExpect(osChangedA.displays.allSatisfy { $0.hostId == "mac-host" }, "Scenario A OS change must have zero phantom peer displays")
+
+        // 场景 B: Windows 尚未更新拓扑（仍上报 activeDisplayCount == 1, isActive == true, smartMonitorId == "EA46C887"）
+        let winStaleActive = PeerHostTopology(
+            hostId: "win-host", hostName: "WinPC", os: "windows",
+            activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "ea46-c887"
+                )
+            ]
+        )
+        let reconciledB = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: localAll3,
+            peerTopology: winStaleActive,
+            updatedByHostId: "mac-host",
+            updatedAtMs: 20002
+        )
+        try peerExpectEqual(reconciledB.displays.count, 3, "Scenario B must deduplicate stale peer smartMonitorId even when peerTopologyKnown == true")
+        try peerExpect(reconciledB.displays.allSatisfy { $0.hostId == "mac-host" }, "Scenario B must remove duplicate EA46C887 from peer")
+        try peerExpect(reconciledB.displays.contains(where: { $0.smartMonitorId == "877EEAAF" }), "Scenario B must keep Mac 877EEAAF intact")
+
+        // 补充校验：Mac 仅占 877EEAAF + 内置，Win 占 EA46C887 -> 不误删 Win 的 EA46C887
+        let local2 = PeerHostTopology(
+            hostId: "mac-host", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 2, displays: [macMain, macBuiltin]
+        )
+        let reconciledSplit = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: local2,
+            peerTopology: winStaleActive,
+            updatedByHostId: "mac-host",
+            updatedAtMs: 20003
+        )
+        try peerExpectEqual(reconciledSplit.displays.count, 3, "Split ownership must keep both Mac displays and Win EA46C887")
+        try peerExpect(reconciledSplit.displays.contains(where: { $0.hostId == "win-host" && $0.smartMonitorId == "EA46C887" }), "Win EA46C887 must not be deduplicated against Mac 877EEAAF")
+    }
+
+    // 30. rememberedOrigins 暂离屏幕坐标记忆恢复
+    test("rememberedOrigins 恢复暂离竖屏 Windows 历史坐标 (-2097.5, 3.2) 而非扔到最右侧") {
+        let macMain = PeerDisplayDescriptor(
+            displayKey: "mac-main", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+            orientedWidthMm: 599.3, orientedHeightMm: 340.2,
+            isActive: true, isBuiltin: false, isPrimary: true,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: "877EEAAF"
+        )
+        let macBuiltin = PeerDisplayDescriptor(
+            displayKey: "mac-builtin", name: "Built-in", pnpId: "APP0000", serialNumber: 0,
+            boundsX: 2560, boundsY: 458, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 301.2, orientedHeightMm: 195.6,
+            isActive: true, isBuiltin: true, isPrimary: false,
+            isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let macVert = PeerDisplayDescriptor(
+            displayKey: "mac-vert", name: "Redmi G Pro 27U (Portrait)", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: -400, boundsW: 1440, boundsH: 2560,
+            pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+            orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: "EA46C887"
+        )
+        let winVertActive = PeerHostTopology(
+            hostId: "win-host", hostName: "WinPC", os: "windows",
+            activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "EA46C887"
+                )
+            ]
+        )
+        let winVertInactive = PeerHostTopology(
+            hostId: "win-host", hostName: "WinPC", os: "windows",
+            activeDisplayCount: 0,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+                    isActive: false, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "EA46C887"
+                )
+            ]
+        )
+
+        // 初始布局：Win 竖屏位于最左侧 (-2097.5, 3.2)
+        let initialLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 30000,
+            updatedByHostId: "mac-host",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "win-host", hostOs: "windows", hostName: "WinPC", displayKey: "win-vert",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "Redmi G Pro 27U",
+                    isPrimary: true, rotationDegrees: 90,
+                    widthMm: 340.2, heightMm: 599.3, logicalW: 2160, logicalH: 3840,
+                    xMm: -2097.5, yMm: 3.2, smartMonitorId: "EA46C887"
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-host", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-main",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "Redmi G Pro 27U",
+                    isPrimary: true, widthMm: 599.3, heightMm: 340.2, logicalW: 2560, logicalH: 1440,
+                    xMm: 0.0, yMm: 0.0, smartMonitorId: "877EEAAF"
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-host", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+                    pnpId: "APP0000", serialNumber: 0, name: "Built-in",
+                    isBuiltin: true, widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982,
+                    xMm: 599.3, yMm: 144.6
+                ),
+            ]
+        )
+
+        // 通过 PeerIdentityStore 持久化并验证 rememberedDisplayOrigins 自动记忆
+        let tmpUrl = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("midisplay-peer-remember-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpUrl) }
+        let store = PeerIdentityStore(storageURL: tmpUrl)
+        store.saveUnifiedLayout(initialLayout)
+        let remembered = store.rememberedDisplayOrigins
+        try peerExpect(remembered["win-host#win-vert"] != nil, "store should remember win-host#win-vert origin")
+
+        // Step 1: 全 Mac 3 屏，Win 竖屏暂离从布局中移除
+        let localAll3 = PeerHostTopology(
+            hostId: "mac-host", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 3, displays: [macVert, macMain, macBuiltin]
+        )
+        let allMacLayout = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: initialLayout,
+            localTopology: localAll3,
+            peerTopology: winVertInactive,
+            updatedByHostId: "mac-host",
+            updatedAtMs: 30010,
+            rememberedOrigins: remembered
+        )
+        try peerExpect(!allMacLayout.displays.contains(where: { $0.hostId == "win-host" }), "Win display must be removed during all-Mac 3-screen mode")
+        store.saveUnifiedLayout(allMacLayout)
+
+        // Step 2: 竖屏切回 Windows -> 从 rememberedOrigins 精确恢复 (-2097.5, 3.2)
+        let localBackTo2 = PeerHostTopology(
+            hostId: "mac-host", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 2, displays: [macMain, macBuiltin]
+        )
+        let restoredLayout = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: allMacLayout,
+            localTopology: localBackTo2,
+            peerTopology: winVertActive,
+            updatedByHostId: "mac-host",
+            updatedAtMs: 30020,
+            rememberedOrigins: store.rememberedDisplayOrigins
+        )
+        let restoredWin = restoredLayout.displays.first { $0.hostId == "win-host" && $0.displayKey == "win-vert" }
+        try peerExpect(restoredWin != nil, "Win portrait display must reappear in restored layout")
+        try peerExpectClose(restoredWin!.xMm, -2097.5, tolerance: 0.1, "Win portrait X must restore to -2097.5 instead of right side")
+        try peerExpectClose(restoredWin!.yMm, 3.2, tolerance: 0.1, "Win portrait Y must restore to 3.2")
+    }
+
+    // 31. SoftKvmTopologyGate.allSharedScreensOwnedByLocal & evaluate
+    test("SoftKvmTopologyGate 对 0 活跃屏、残留同 smartMonitorId 假活跃屏拦截，对独立屏放行") {
+        let macVert = PeerDisplayDescriptor(
+            displayKey: "mac-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: -1440, boundsY: 0, boundsW: 1440, boundsH: 2560,
+            pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+            orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+            isActive: true, isBuiltin: false, isPrimary: false,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: "EA46C887"
+        )
+        let macMain = PeerDisplayDescriptor(
+            displayKey: "mac-main", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+            orientedWidthMm: 599.3, orientedHeightMm: 340.2,
+            isActive: true, isBuiltin: false, isPrimary: true,
+            isSmartMonitor: true, supportsDdcInput: true, anchoredVcp60: 29,
+            smartMonitorId: "877EEAAF"
+        )
+        let macBuiltin = PeerDisplayDescriptor(
+            displayKey: "mac-builtin", name: "Built-in", pnpId: "APP0000", serialNumber: 0,
+            boundsX: 2560, boundsY: 458, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0, rotationDegrees: 0,
+            orientedWidthMm: 301.2, orientedHeightMm: 195.6,
+            isActive: true, isBuiltin: true, isPrimary: false,
+            isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+
+        // 1) 对端 activeDisplayCount == 0 -> .noPeerActiveDisplay
+        let peerZero = PeerHostTopology(
+            hostId: "win-host", hostName: "WinPC", os: "windows",
+            activeDisplayCount: 0,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+                    isActive: false, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "EA46C887"
+                )
+            ]
+        )
+        let localAll3 = PeerHostTopology(
+            hostId: "mac-host", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 3, displays: [macVert, macMain, macBuiltin]
+        )
+        let gateZero = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
+            localHostId: "mac-host",
+            smartMonitorPortLeases: [],
+            localActiveDisplayKeys: Set(localAll3.displays.map(\.displayKey)),
+            peerTopology: peerZero,
+            localTopology: localAll3
+        )
+        try peerExpect(gateZero.allSharedOnLocal && gateZero.peerIndependentActiveCount == 0, "0 active peer displays must report allSharedOnLocal=true, count=0")
+        let reasonZero = SoftKvmTopologyGate.evaluate(
+            isPeerConnected: true,
+            peerTopology: peerZero,
+            portHostAllSharedDisplaysOnLocal: gateZero.allSharedOnLocal,
+            peerIndependentActiveDisplayCount: gateZero.peerIndependentActiveCount
+        )
+        try peerExpectEqual(reasonZero, .noPeerActiveDisplay, "0 active peer displays must block with .noPeerActiveDisplay")
+
+        // 2) 对端残留同 smartMonitorId (serialNumber == 0) 的假活跃竖屏 -> allSharedOnLocal=true, count=0 -> .noPeerActiveDisplay
+        let peerStaleDup = PeerHostTopology(
+            hostId: "win-host", hostName: "WinPC", os: "windows",
+            activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-vert", name: "Redmi G Pro 27U", pnpId: "XMI27B3", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 2160, boundsH: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840, scaleFactor: 1.5, rotationDegrees: 90,
+                    orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "ea46-c887"
+                )
+            ]
+        )
+        let gateDup = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
+            localHostId: "mac-host",
+            smartMonitorPortLeases: [],
+            localActiveDisplayKeys: Set(localAll3.displays.map(\.displayKey)),
+            peerTopology: peerStaleDup,
+            localTopology: localAll3
+        )
+        try peerExpect(gateDup.allSharedOnLocal && gateDup.peerIndependentActiveCount == 0, "stale duplicate smartMonitorId must yield allSharedOnLocal=true, count=0")
+        let reasonDup = SoftKvmTopologyGate.evaluate(
+            isPeerConnected: true,
+            peerTopology: peerStaleDup,
+            portHostAllSharedDisplaysOnLocal: gateDup.allSharedOnLocal,
+            peerIndependentActiveDisplayCount: gateDup.peerIndependentActiveCount
+        )
+        try peerExpectEqual(reasonDup, .noPeerActiveDisplay, "stale duplicate smartMonitorId must block with .noPeerActiveDisplay")
+
+        // 3) 组合 1：Mac 占 877EEAAF + 内置，Win 占 EA46C887 -> allSharedOnLocal=false, count=1 -> 放行 (nil)
+        let localCombo1 = PeerHostTopology(
+            hostId: "mac-host", hostName: "MacBook Pro", os: "macos",
+            activeDisplayCount: 2, displays: [macMain, macBuiltin]
+        )
+        let gateCombo1 = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
+            localHostId: "mac-host",
+            smartMonitorPortLeases: [],
+            localActiveDisplayKeys: Set(localCombo1.displays.map(\.displayKey)),
+            peerTopology: peerStaleDup,
+            localTopology: localCombo1
+        )
+        try peerExpect(!gateCombo1.allSharedOnLocal && gateCombo1.peerIndependentActiveCount == 1, "Combo 1 must yield allSharedOnLocal=false, count=1")
+        let reasonCombo1 = SoftKvmTopologyGate.evaluate(
+            isPeerConnected: true,
+            peerTopology: peerStaleDup,
+            portHostAllSharedDisplaysOnLocal: gateCombo1.allSharedOnLocal,
+            peerIndependentActiveDisplayCount: gateCombo1.peerIndependentActiveCount
+        )
+        try peerExpect(reasonCombo1 == nil, "Combo 1 must allow Soft KVM (nil block reason)")
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

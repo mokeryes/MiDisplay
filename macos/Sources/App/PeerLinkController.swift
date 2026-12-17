@@ -50,6 +50,7 @@ final class PeerLinkController: ObservableObject {
     private var clockCalibrator: PeerClockCalibrator
     private var suppressOsLayoutCallbackUntilMs: Int64 = 0
     private var lastLocalOsBoundsSignature: String = ""
+    private var hasInitializedLocalOsBoundsSignature: Bool = false
 
     private var autoReconnectTimer: Timer?
     private var linkDiagTimer: Timer?
@@ -359,12 +360,17 @@ final class PeerLinkController: ObservableObject {
     func updateLocalTopology(
         systemDisplays: [SystemDisplayInfo],
         externalControllers: [ExternalDisplayController],
+        smartMonitorBindings: [PeerSmartMonitorBinding] = [],
         fromOsDisplayChange: Bool = false
     ) {
         lastSystemDisplaysSnapshot = systemDisplays
         lastExternalControllersSnapshot = externalControllers
 
         let extByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
+        let bindingByDisplayId = Dictionary(
+            smartMonitorBindings.map { ($0.displayId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let physicalDisplays = systemDisplays.filter { $0.isPhysical }
 
         var descriptors: [PeerDisplayDescriptor] = []
@@ -372,6 +378,7 @@ final class PeerLinkController: ObservableObject {
 
         for display in physicalDisplays {
             let ext = extByDisplayId[display.id]
+            let binding = bindingByDisplayId[display.id]
             let boundsW = display.bounds.width > 0 ? Double(display.bounds.width) : Double(max(display.width, 1))
             let boundsH = display.bounds.height > 0 ? Double(display.bounds.height) : Double(max(display.height, 1))
             let pixelW = display.width > 0 ? display.width : Int(boundsW.rounded())
@@ -379,6 +386,7 @@ final class PeerLinkController: ObservableObject {
             let scale = boundsW > 0 ? max(1.0, (Double(pixelW) / boundsW * 100.0).rounded() / 100.0) : 1.0
             let supportsDdc = ext.map { $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch } ?? false
             let anchoredCode = ext?.anchoredLocalInputCode ?? 0
+            let isVisiblyActive = display.isActive && !(binding?.isVisiblyOnOtherHost ?? false)
 
             descriptors.append(PeerDisplayDescriptor(
                 displayKey: display.stableSettingsKey,
@@ -395,12 +403,13 @@ final class PeerLinkController: ObservableObject {
                 rotationDegrees: display.rotationDegrees,
                 orientedWidthMm: display.orientedWidthMm,
                 orientedHeightMm: display.orientedHeightMm,
-                isActive: display.isActive,
+                isActive: isVisiblyActive,
                 isBuiltin: display.isBuiltin,
                 isPrimary: display.isMain,
                 isSmartMonitor: display.isSmartMonitor,
                 supportsDdcInput: supportsDdc,
-                anchoredVcp60: anchoredCode
+                anchoredVcp60: anchoredCode,
+                smartMonitorId: binding?.smartMonitorId
             ))
         }
 
@@ -422,8 +431,10 @@ final class PeerLinkController: ObservableObject {
         let boundsSignature = Self.activeBoundsSignature(for: descriptors)
         let nowMs = PeerLayoutEngine.currentEpochMs()
         let isSuppressed = (nowMs <= suppressOsLayoutCallbackUntilMs) || isCalibrationActiveProvider()
-        let boundsActuallyChanged = !lastLocalOsBoundsSignature.isEmpty && boundsSignature != lastLocalOsBoundsSignature
+        let boundsActuallyChanged = hasInitializedLocalOsBoundsSignature && boundsSignature != lastLocalOsBoundsSignature
+        hasInitializedLocalOsBoundsSignature = true
         lastLocalOsBoundsSignature = boundsSignature
+        let rememberedOrigins = identityStore.rememberedDisplayOrigins
 
         if fromOsDisplayChange && !isSuppressed && boundsActuallyChanged {
             // 用户在 macOS 系统设置中调整了屏幕排列或热插拔屏幕 -> 实时重建本机集群、按对端活跃拓扑裁剪离线屏、盖新时间戳并立即推送
@@ -431,7 +442,8 @@ final class PeerLinkController: ObservableObject {
                 existingLayout: unifiedLayout,
                 localTopology: topology,
                 peerTopology: peerTopology,
-                updatedAtMs: canonicalNowMs()
+                updatedAtMs: canonicalNowMs(),
+                rememberedOrigins: rememberedOrigins
             )
             unifiedLayout = updated
             identityStore.saveUnifiedLayout(updated)
@@ -448,7 +460,8 @@ final class PeerLinkController: ObservableObject {
                 localTopology: topology,
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
-                updatedAtMs: existingStamp
+                updatedAtMs: existingStamp,
+                rememberedOrigins: rememberedOrigins
             )
             if reconciled != unifiedLayout {
                 unifiedLayout = reconciled
@@ -988,7 +1001,8 @@ final class PeerLinkController: ObservableObject {
                 localTopology: localTopo,
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
-                updatedAtMs: existingStamp
+                updatedAtMs: existingStamp,
+                rememberedOrigins: identityStore.rememberedDisplayOrigins
             )
             if cleaned != unifiedLayout {
                 unifiedLayout = cleaned
@@ -1576,7 +1590,8 @@ final class PeerLinkController: ObservableObject {
                 localTopology: localTopo,
                 peerTopology: topo,
                 updatedByHostId: unifiedLayout?.updatedByHostId ?? identityStore.hostId,
-                updatedAtMs: hadPeerDisplays ? (unifiedLayout?.updatedAtMs ?? canonicalNowMs()) : canonicalNowMs()
+                updatedAtMs: hadPeerDisplays ? (unifiedLayout?.updatedAtMs ?? canonicalNowMs()) : canonicalNowMs(),
+                rememberedOrigins: identityStore.rememberedDisplayOrigins
             )
             if reconciled != unifiedLayout {
                 unifiedLayout = reconciled
@@ -1600,7 +1615,8 @@ final class PeerLinkController: ObservableObject {
                     localTopology: localTopo,
                     peerTopology: peerTopology,
                     updatedByHostId: remote.updatedByHostId,
-                    updatedAtMs: remote.updatedAtMs
+                    updatedAtMs: remote.updatedAtMs,
+                    rememberedOrigins: identityStore.rememberedDisplayOrigins
                 )
                 stored.applyToSystem = remote.applyToSystem
             } else if let peerTopo = peerTopology {
@@ -1628,7 +1644,8 @@ final class PeerLinkController: ObservableObject {
                     localTopology: localTopo,
                     peerTopology: peerTopology,
                     updatedByHostId: local.updatedByHostId,
-                    updatedAtMs: local.updatedAtMs
+                    updatedAtMs: local.updatedAtMs,
+                    rememberedOrigins: identityStore.rememberedDisplayOrigins
                 )
             } else {
                 pushCopy = local
