@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "BleClient.h"
@@ -235,6 +236,8 @@ private:
         // 端口能力掩码（默认 0x07 = DP/HDMI1/HDMI2，无幽灵 USB-C 30）与含 hostId 的 BLE 端口租约
         uint8_t supportedInputsMask{ BleProtocol::kDefaultSupportedInputsMask };
         std::vector<PortHostSync::PortHostLease> blePortLeases;
+        // 在线 PeerLink 声明归属对端的端口集合（只读内存镜像，用于 Soft KVM 同构/异构切源交接与诊断摘要）
+        std::unordered_set<int> peerClaimedPorts;
         // 同端口 Claim 9 秒节流（阻断 STATE -> claim -> STATE 乒乓）
         std::chrono::steady_clock::time_point lastPortHostClaimAt{};
         std::optional<int> lastClaimedPort;
@@ -363,6 +366,23 @@ private:
     RoutedTarget ResolveTargetMonitor(Hotkeys::ControlTargetConfig const& target, bool liveCursor) const;
 
     // 端口-主机 OS 租约同步（BLE PORT_HOST 优先，旧 APK / 无 BLE 回退 ADB Settings.Global）
+    void RefreshInactiveAvailableDisplays();
+    SystemDisplay::InactiveAvailableDisplay const* FindMatchedInactiveDisplay(MonitorEntry const& entry) const;
+    std::vector<PeerProtocol::PeerSmartPortClaim> FindPeerSmartPortClaimsForEntry(MonitorEntry const& entry) const;
+    std::string PeerSyntheticPortHostToken() const;
+    void RefreshEntryPeerClaimedPorts(MonitorEntry& entry) const;
+    std::optional<int> ResolveInactiveExemptPort(
+        MonitorEntry const& entry,
+        SystemDisplay::InactiveAvailableDisplay const& inactive,
+        std::vector<int> const& supportedPorts,
+        std::vector<PortHostSync::PortHostLease> const& existingLeases,
+        std::vector<PeerProtocol::PeerSmartPortClaim> const& peerClaims,
+        std::unordered_map<int, BleProtocol::ConnectedHostOS> const& reportedPortHosts) const;
+    std::unordered_map<int, BleProtocol::ConnectedHostOS> ApplyPeerClaimsOverlayToPortHosts(
+        MonitorEntry const& entry,
+        std::unordered_map<int, BleProtocol::ConnectedHostOS> baseMap) const;
+    void PersistLastKnownLocalPortIfChanged(MonitorEntry& entry);
+    void UpdateRuntimeDiagnosticSummary() const;
     void ReconcilePortHostForEntry(std::shared_ptr<MonitorEntry> const& entry, bool queryWhenIdle = false);
     void ReconcileAllPortHosts(bool queryWhenIdle = false);
     void SchedulePostSwitchPortHostReconcile(std::shared_ptr<MonitorEntry> const& entry);
@@ -542,11 +562,17 @@ private:
     uint64_t m_lastSoftReconnectAtMs{ 0 };
     uint64_t m_offHostOpSeq{ 0 };
     bool m_shutdownPrepared{ false };
+    bool m_systemSuspended{ false };
+    uint64_t m_wakeUnplugGraceUntilMs{ 0 };
+    std::unordered_map<std::string, bool> m_offHostQueryFailedByMonitorId;
 
     OffHostDisconnect::Coordinator m_offHostCoordinator;
     std::chrono::steady_clock::time_point m_monotonicEpoch{ std::chrono::steady_clock::now() };
 
     std::vector<SystemDisplay::DisplayInfo> m_displays;
+    std::vector<SystemDisplay::InactiveAvailableDisplay> m_inactiveAvailableDisplays;
+    bool m_lastInactiveDisplayQueryOk{ true };
+    int32_t m_lastInactiveDisplayQueryStatus{ 0 };
     SystemDisplay::DisplayIdentityMapper::Mapping m_displayMapping;
     Hotkeys::HotkeyConfig m_hotkeyConfig;
     HudPayload m_hud;
