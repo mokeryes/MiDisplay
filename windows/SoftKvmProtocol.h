@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -56,6 +57,9 @@ namespace SoftKvm
     inline constexpr double kDragSeamInnerCrossThresholdLogical = 6.0;
     inline constexpr uint64_t kControlledIdlePreemptThresholdMs = 1200;
     inline constexpr uint64_t kPendingSwitchHandoffTimeoutMs = 3000;
+    inline constexpr uint64_t kSendInputStallThresholdUs = 300000ULL;  // 300ms（第三方低级钩子超时阻塞告警与恢复阈值）
+    inline constexpr uint64_t kSlowHookFreshMoveWindowUs = 50000ULL;   // 50ms（慢钩子恢复时仅允许保留的尾部最新位移窗口）
+    inline constexpr int32_t kSlowHookMaxRecoveryMovePx = 48;          // 恢复后单帧最大保留相对位移，防光标飞屏
 
     // 0x32 KvmInputBatch batchFlags 位定义
     inline constexpr uint16_t kBatchFlagKeepalive = 0x0001u;
@@ -1080,6 +1084,84 @@ namespace SoftKvm
                 }
             }
             m_ops.push_back(op);
+        }
+
+        struct StallRecoverySummary
+        {
+            size_t droppedMoveOps{ 0 };
+            size_t attenuatedMoveOps{ 0 };
+            size_t preservedNonMoveOps{ 0 };
+        };
+
+        // 第三方低级钩子阻塞 SendInput (>=300ms) 恢复时调用：
+        // - 100% 保留全部按键（KeyHid）、鼠标按键（MouseButton）、绝对定位（WarpAbsolute）与滚轮（MouseWheel）事件；
+        // - 丢弃停顿期间积压的陈旧纯相对位移帧；仅当尾部最新位移落在 freshWindowUs 内时予以保留并按比例衰减至 maxRetainedDeltaPx 内。
+        StallRecoverySummary CollapseStaleRelativeMovesAfterStall(
+            uint64_t stallEndUs,
+            uint64_t freshWindowUs = kSlowHookFreshMoveWindowUs,
+            int32_t maxRetainedDeltaPx = kSlowHookMaxRecoveryMovePx)
+        {
+            StallRecoverySummary summary{};
+            if (m_ops.empty())
+            {
+                return summary;
+            }
+
+            size_t lastMoveIdx = m_ops.size();
+            for (size_t i = m_ops.size(); i > 0; --i)
+            {
+                if (m_ops[i - 1].kind == PendingInjectKind::MouseMoveRelative)
+                {
+                    lastMoveIdx = i - 1;
+                    break;
+                }
+            }
+
+            std::vector<PendingInjectOp> filtered;
+            filtered.reserve(m_ops.size());
+            for (size_t i = 0; i < m_ops.size(); ++i)
+            {
+                auto op = m_ops[i];
+                if (op.kind != PendingInjectKind::MouseMoveRelative)
+                {
+                    ++summary.preservedNonMoveOps;
+                    filtered.push_back(op);
+                    continue;
+                }
+
+                bool const isLastMove = (i == lastMoveIdx);
+                bool const isFresh = isLastMove
+                    && op.enqueueUs > 0
+                    && stallEndUs >= op.enqueueUs
+                    && (stallEndUs - op.enqueueUs) <= freshWindowUs;
+                if (!isFresh)
+                {
+                    ++summary.droppedMoveOps;
+                    continue;
+                }
+
+                if (maxRetainedDeltaPx > 0)
+                {
+                    int64_t const absX = std::llabs(static_cast<int64_t>(op.x));
+                    int64_t const absY = std::llabs(static_cast<int64_t>(op.y));
+                    int64_t const maxAbs = (std::max)(absX, absY);
+                    if (maxAbs > static_cast<int64_t>(maxRetainedDeltaPx))
+                    {
+                        double const scale = static_cast<double>(maxRetainedDeltaPx) / static_cast<double>(maxAbs);
+                        op.x = static_cast<int32_t>(std::lround(static_cast<double>(op.x) * scale));
+                        op.y = static_cast<int32_t>(std::lround(static_cast<double>(op.y) * scale));
+                        ++summary.attenuatedMoveOps;
+                    }
+                }
+                filtered.push_back(op);
+            }
+
+            m_ops.swap(filtered);
+            if (m_ops.empty())
+            {
+                m_pendingEnqueuedMoves = 0;
+            }
+            return summary;
         }
 
         // 退出或切换受控会话时调用：立即清除旧会话残留移动/按键包，仅保留无条件粘键释放（sessionId == 0）
@@ -2191,7 +2273,7 @@ namespace SoftKvm
     }
 
     // =========================================================================
-    // 7. Hold-to-Cross 确定性状态机
+    // 7. Hold-to-Cross 确定性状态机 & 安全桌面逃生 / ArmedLocal 修饰键中和器
     // =========================================================================
 
     enum class KvmState : int
@@ -2201,6 +2283,221 @@ namespace SoftKvm
         BlockedNoPeerDisplay = 2,
         CrossedToPeer = 3,
         ControlledByPeer = 4,
+    };
+
+    // UAC / Winlogon 安全桌面不可达自动弹回检测器（纯状态机，零 Win32 依赖）：
+    // 仅在 ControlledByPeer 状态下计数：连续 >= 3 次检测且时间跨度 >= 45ms 满足
+    // (!getCursorPosOk || !inputDesktopAccessible) 时触发一次自动弹回并重置，避免单帧抖动误触发。
+    class SecureDesktopEscapeDetector
+    {
+    public:
+        static constexpr uint32_t kRequiredConsecutiveFailures = 3;
+        static constexpr uint64_t kMinFailureSpanMs = 45;
+
+        bool Observe(
+            KvmState state,
+            bool getCursorPosOk,
+            bool inputDesktopAccessible,
+            uint64_t nowMonoMs) noexcept
+        {
+            if (state != KvmState::ControlledByPeer)
+            {
+                Reset();
+                return false;
+            }
+            bool const inaccessible = (!getCursorPosOk) || (!inputDesktopAccessible);
+            if (!inaccessible)
+            {
+                Reset();
+                return false;
+            }
+            if (m_consecutiveFailures == 0 || nowMonoMs < m_firstFailureMs)
+            {
+                m_firstFailureMs = nowMonoMs;
+                m_consecutiveFailures = 1;
+                return false;
+            }
+            ++m_consecutiveFailures;
+            if (m_consecutiveFailures >= kRequiredConsecutiveFailures
+                && (nowMonoMs - m_firstFailureMs) >= kMinFailureSpanMs)
+            {
+                Reset();
+                return true;
+            }
+            return false;
+        }
+
+        uint32_t ConsecutiveFailures() const noexcept { return m_consecutiveFailures; }
+
+        void Reset() noexcept
+        {
+            m_consecutiveFailures = 0;
+            m_firstFailureMs = 0;
+        }
+
+    private:
+        uint32_t m_consecutiveFailures{ 0 };
+        uint64_t m_firstFailureMs{ 0 };
+    };
+
+    // Windows 主控端 ArmedLocal 本地鼠标点击/起拖/滚轮触发修饰键无副作用中和器（纯状态机，零 Win32 依赖）：
+    // - 用户按住 Ctrl+Alt 处于 ArmedLocal 时发生本机点击/滚轮，规划向 injectThread 投递带 kSelfInjectedExtraInfo 的
+    //   瞬时 KEYUP（先 Alt 后 Ctrl，防止孤儿 Alt 触发窗口菜单栏）；
+    // - 同时把已中和的 VK 标为临时豁免，使 ReconcilePhysicalHeldInputsLocked 不会因 GetAsyncKeyState == 0 误踢出 ArmedLocal。
+    struct ArmedLocalModifierNeutralizer
+    {
+        struct NeutralizePlan
+        {
+            std::array<uint16_t, 8> releaseHids{};
+            size_t releaseCount{ 0 };
+            std::array<uint16_t, 8> neutralizedVks{};
+            size_t neutralizedVkCount{ 0 };
+
+            bool Empty() const noexcept { return releaseCount == 0; }
+        };
+
+        static constexpr uint16_t kVkLShift = 0xA0u;
+        static constexpr uint16_t kVkRShift = 0xA1u;
+        static constexpr uint16_t kVkLControl = 0xA2u;
+        static constexpr uint16_t kVkRControl = 0xA3u;
+        static constexpr uint16_t kVkLMenu = 0xA4u;
+        static constexpr uint16_t kVkRMenu = 0xA5u;
+        static constexpr uint16_t kVkLWin = 0x5Bu;
+        static constexpr uint16_t kVkRWin = 0x5Cu;
+
+        NeutralizePlan OnLocalMouseAction(
+            KvmState state,
+            SoftKvmConfig const& config,
+            HeldTriggerInputs const& held,
+            uint64_t nowMs) noexcept
+        {
+            NeutralizePlan plan{};
+            if (state != KvmState::ArmedLocal)
+            {
+                return plan;
+            }
+
+            auto tryNeutralize = [&](bool isHeld, uint16_t vk, uint16_t hid) noexcept {
+                if (!isHeld || vk >= 256 || m_neutralizedVk[vk])
+                {
+                    return;
+                }
+                m_neutralizedVk[vk] = true;
+                if (plan.releaseCount < plan.releaseHids.size())
+                {
+                    plan.releaseHids[plan.releaseCount++] = hid;
+                }
+                if (plan.neutralizedVkCount < plan.neutralizedVks.size())
+                {
+                    plan.neutralizedVks[plan.neutralizedVkCount++] = vk;
+                }
+            };
+
+            bool const includeCtrlAlt = (config.triggerPreset == TriggerPreset::CtrlAlt)
+                || (config.triggerPreset == TriggerPreset::Custom
+                    && (config.customModMask & (kTriggerModCtrl | kTriggerModAlt)) != 0);
+            bool const includeRightAlt = (config.triggerPreset == TriggerPreset::RightAlt);
+            bool const includeCtrlWin = (config.triggerPreset == TriggerPreset::CtrlWin)
+                || (config.triggerPreset == TriggerPreset::Custom
+                    && (config.customModMask & kTriggerModWin) != 0);
+            bool const includeShift = (config.triggerPreset == TriggerPreset::Custom
+                && (config.customModMask & kTriggerModShift) != 0);
+
+            // 严格先剥离 Alt 再剥离 Ctrl，避免 Windows 将孤儿 Alt 抬起误激活菜单栏
+            if (includeCtrlAlt)
+            {
+                tryNeutralize(held.leftAlt, kVkLMenu, HidUsage::kLeftAlt);
+                tryNeutralize(held.rightAlt, kVkRMenu, HidUsage::kRightAlt);
+                tryNeutralize(held.leftCtrl, kVkLControl, HidUsage::kLeftControl);
+                tryNeutralize(held.rightCtrl, kVkRControl, HidUsage::kRightControl);
+            }
+            else if (includeRightAlt)
+            {
+                tryNeutralize(held.rightAlt, kVkRMenu, HidUsage::kRightAlt);
+            }
+            if (includeCtrlWin)
+            {
+                tryNeutralize(held.leftWin, kVkLWin, HidUsage::kLeftGui);
+                tryNeutralize(held.rightWin, kVkRWin, HidUsage::kRightGui);
+                tryNeutralize(held.leftCtrl, kVkLControl, HidUsage::kLeftControl);
+                tryNeutralize(held.rightCtrl, kVkRControl, HidUsage::kRightControl);
+            }
+            if (includeShift)
+            {
+                tryNeutralize(held.leftShift, kVkLShift, HidUsage::kLeftShift);
+                tryNeutralize(held.rightShift, kVkRShift, HidUsage::kRightShift);
+            }
+
+            if (!plan.Empty())
+            {
+                m_active = true;
+                m_lastNeutralizedMs = nowMs;
+            }
+            return plan;
+        }
+
+        // 在 ReconcilePhysicalHeldInputsLocked 的 canReconcileVk 中调用：
+        // 处于 ArmedLocal 临时中和期的物理修饰键豁免 GetAsyncKeyState == 0 清零校验
+        bool IsVkExemptFromAsyncReconcile(uint16_t vk, KvmState currentState) const noexcept
+        {
+            if (!m_active || currentState != KvmState::ArmedLocal || vk >= 256)
+            {
+                return false;
+            }
+            return m_neutralizedVk[vk];
+        }
+
+        bool IsVkNeutralized(uint16_t vk) const noexcept
+        {
+            return vk < 256 && m_neutralizedVk[vk];
+        }
+
+        bool IsActive() const noexcept { return m_active; }
+        uint64_t LastNeutralizedMs() const noexcept { return m_lastNeutralizedMs; }
+
+        bool OnPhysicalKeyUp(uint16_t vk) noexcept
+        {
+            if (vk >= 256 || !m_neutralizedVk[vk])
+            {
+                return false;
+            }
+            m_neutralizedVk[vk] = false;
+            RecomputeActive();
+            return true;
+        }
+
+        void OnStateChanged(KvmState nextState) noexcept
+        {
+            if (nextState != KvmState::ArmedLocal)
+            {
+                Reset();
+            }
+        }
+
+        void Reset() noexcept
+        {
+            m_neutralizedVk.fill(false);
+            m_active = false;
+            m_lastNeutralizedMs = 0;
+        }
+
+    private:
+        void RecomputeActive() noexcept
+        {
+            for (bool v : m_neutralizedVk)
+            {
+                if (v)
+                {
+                    m_active = true;
+                    return;
+                }
+            }
+            m_active = false;
+        }
+
+        std::array<bool, 256> m_neutralizedVk{};
+        bool m_active{ false };
+        uint64_t m_lastNeutralizedMs{ 0 };
     };
 
     enum class PortalVisualMode : int
@@ -2328,8 +2625,22 @@ namespace SoftKvm
         bool RemoteSwapCmdCtrl() const noexcept { return m_remoteSwapCmdCtrl; }
         ResolvedCrossingGeometry const& Geometry() const noexcept { return m_geometry; }
         std::vector<ResolvedCrossingGeometry> const& Geometries() const noexcept { return m_geometries; }
+        std::optional<PeerProtocol::PeerHostTopology> const& PeerTopology() const noexcept { return m_peerTopology; }
         PortalVisualState const& LastVisual() const noexcept { return m_lastVisual; }
         bool HasPendingSwitchHandoff() const noexcept { return m_pendingSwitchHandoff.active; }
+
+        bool EffectiveOutboundSwapCmdCtrl() const noexcept
+        {
+            if (!m_config.swapCmdCtrl)
+            {
+                return false;
+            }
+            if (m_peerTopology.has_value())
+            {
+                return ShouldSwapPeerModifiers(m_localTopology.os, m_peerTopology->os);
+            }
+            return true;
+        }
 
         // 同步光标上一帧锚点（供异步 return Warp 完成 SetCursorPos 后消除伪线段）
         void SyncCursorAnchor(double x, double y) noexcept
@@ -2447,7 +2758,7 @@ namespace SoftKvm
                     enter.targetDisplayKey = geom.peerDisplay.displayKey;
                     enter.entryX = entryX;
                     enter.entryY = entryY;
-                    enter.swapCmdCtrl = m_config.swapCmdCtrl;
+                    enter.swapCmdCtrl = EffectiveOutboundSwapCmdCtrl();
                     enter.tsMs = wallClockMs;
 
                     fx.sendCrossEnter = std::move(enter);
@@ -2512,6 +2823,7 @@ namespace SoftKvm
                         m_crossingArmedOnRemote = false;
                         m_lastRemoteActivityMs = 0;
                         m_lastRemoteRealInputMs = 0;
+                        ClearLastEntryAnchor();
                         m_bounceGuard.Reset();
                         ResetLocalDragSeamHysteresis();
                         ResetLastCursor();
@@ -2595,6 +2907,10 @@ namespace SoftKvm
             }
 
             SyncCursorAnchor(entryX, entryY);
+            m_hasLastEntryAnchor = true;
+            m_lastEntryTargetDisplayKey = msg.targetDisplayKey;
+            m_lastEntryX = entryX;
+            m_lastEntryY = entryY;
             fx.warpLocalCursor = std::make_pair(entryX, entryY);
             SetVisual(fx, MakeHiddenVisual());
             return fx;
@@ -2674,6 +2990,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
+                ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -2765,6 +3082,7 @@ namespace SoftKvm
                 m_requireTriggerReleaseAfterAbort = m_localTriggerHeld;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
+                ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -2792,7 +3110,7 @@ namespace SoftKvm
                     enter.targetDisplayKey = !msg.targetDisplayKey.empty() ? msg.targetDisplayKey : target.displayKey;
                     enter.entryX = target.boundsX + target.boundsW * 0.5;
                     enter.entryY = target.boundsY + target.boundsH * 0.5;
-                    enter.swapCmdCtrl = m_config.swapCmdCtrl;
+                    enter.swapCmdCtrl = EffectiveOutboundSwapCmdCtrl();
                     enter.tsMs = static_cast<int64_t>(nowMs);
                     fx.sendCrossEnter = std::move(enter);
                     fx.setLocalCursorLocked = true;
@@ -2838,10 +3156,115 @@ namespace SoftKvm
             m_requireTriggerReleaseAfterAbort = m_localTriggerHeld;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
+            ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
+            SetVisual(fx, MakeHiddenVisual());
+            return fx;
+        }
+
+        // 受控端检测到 UAC / Winlogon 安全桌面不可达时的自动弹回逃生：
+        // - 若有有效接缝几何与上次有效跨入锚点，经 MapLocalCrossingToPeerEntry 计算精确边缘回退点发出 0x31 KvmCrossLeave；
+        // - 否则发出 0x34 emergency_reclaim 让主控端原地解锁在锚定边缘像素，严禁伪造 (0, 0) 坐标瞬移！
+        StateMachineEffects OnControlledDesktopInaccessible(
+            uint64_t nowWallMs,
+            uint64_t nowMonoMs,
+            std::string_view reason = "secure_desktop_uac")
+        {
+            (void)nowWallMs;
+            StateMachineEffects fx{};
+            if (m_state != KvmState::ControlledByPeer)
+            {
+                return fx;
+            }
+            uint32_t const oldSession = m_activeSessionId;
+            std::string const effectiveReason = reason.empty()
+                ? std::string("secure_desktop_uac")
+                : std::string(reason);
+
+            ResolvedCrossingGeometry const* seam = nullptr;
+            double anchorX = 0.0;
+            double anchorY = 0.0;
+            bool hasAnchor = false;
+            if (m_hasLastEntryAnchor)
+            {
+                anchorX = m_lastEntryX;
+                anchorY = m_lastEntryY;
+                hasAnchor = true;
+                seam = FindSeamForLanding(m_lastEntryTargetDisplayKey, anchorX, anchorY);
+            }
+            if (seam == nullptr && m_hasLastCursor)
+            {
+                anchorX = m_lastCursorX;
+                anchorY = m_lastCursorY;
+                hasAnchor = true;
+                seam = FindGeometryForCursorScreen(anchorX, anchorY);
+            }
+            if (seam != nullptr && (!seam->valid || seam->peerDisplay.boundsW <= 0.0 || seam->peerDisplay.boundsH <= 0.0))
+            {
+                seam = nullptr;
+            }
+
+            if (seam != nullptr && hasAnchor)
+            {
+                double crossX = anchorX;
+                double crossY = anchorY;
+                auto const& ld = seam->localDisplay;
+                double const seamStart = seam->LocalSeamStart();
+                double const seamEnd = seam->LocalSeamEnd();
+                switch (seam->localExitEdge)
+                {
+                case PeerLayout::AdjacencyEdge::Left:
+                    crossX = ld.boundsX;
+                    crossY = std::clamp(anchorY, seamStart, seamEnd);
+                    break;
+                case PeerLayout::AdjacencyEdge::Right:
+                    crossX = ld.boundsX + (std::max)(1.0, ld.boundsW) - 1.0;
+                    crossY = std::clamp(anchorY, seamStart, seamEnd);
+                    break;
+                case PeerLayout::AdjacencyEdge::Top:
+                    crossX = std::clamp(anchorX, seamStart, seamEnd);
+                    crossY = ld.boundsY;
+                    break;
+                case PeerLayout::AdjacencyEdge::Bottom:
+                    crossX = std::clamp(anchorX, seamStart, seamEnd);
+                    crossY = ld.boundsY + (std::max)(1.0, ld.boundsH) - 1.0;
+                    break;
+                }
+                auto [returnX, returnY] = MapLocalCrossingToPeerEntry(*seam, crossX, crossY);
+                KvmCrossLeaveMessage leave{};
+                leave.sessionId = oldSession;
+                leave.returnDisplayKey = seam->peerDisplay.displayKey;
+                leave.returnX = returnX;
+                leave.returnY = returnY;
+                leave.reason = effectiveReason;
+                fx.sendCrossLeave = std::move(leave);
+            }
+            else
+            {
+                fx.sendControlSync = KvmControlSyncMessage{
+                    oldSession,
+                    "emergency_reclaim",
+                    "",
+                    effectiveReason,
+                    0
+                };
+            }
+
+            uint64_t const effectiveEndMs = (nowMonoMs > 0) ? nowMonoMs : m_lastRemoteActivityMs;
+            RecordOutboundSessionEnd(effectiveEndMs);
+            m_state = KvmState::Locked;
+            m_activeSessionId = 0;
+            m_crossingArmedOnRemote = false;
+            m_lastRemoteActivityMs = 0;
+            m_lastRemoteRealInputMs = 0;
+            ClearLastEntryAnchor();
+            m_bounceGuard.Reset();
+            ResetLocalDragSeamHysteresis();
+            ResetLastCursor();
+            fx.runLocalKeyUpSweep = true;
             SetVisual(fx, MakeHiddenVisual());
             return fx;
         }
@@ -2866,6 +3289,7 @@ namespace SoftKvm
             m_requireTriggerReleaseAfterAbort = false;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
+            ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
@@ -2888,6 +3312,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
+                ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -2917,6 +3342,7 @@ namespace SoftKvm
                 m_crossingArmedOnRemote = false;
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
+                ClearLastEntryAnchor();
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -3083,7 +3509,7 @@ namespace SoftKvm
             enter.targetDisplayKey = target->displayKey;
             enter.entryX = target->boundsX + target->boundsW * 0.5;
             enter.entryY = target->boundsY + target->boundsH * 0.5;
-            enter.swapCmdCtrl = m_config.swapCmdCtrl;
+            enter.swapCmdCtrl = EffectiveOutboundSwapCmdCtrl();
             enter.tsMs = wallClockMs;
             fx.sendCrossEnter = std::move(enter);
             fx.setLocalCursorLocked = true;
@@ -3526,9 +3952,21 @@ namespace SoftKvm
         uint64_t m_lastRemoteRealInputMs{ 0 };
         uint64_t m_lastOutboundSessionEndMs{ 0 };
         bool m_hasOutboundSessionEnd{ false };
+        void ClearLastEntryAnchor() noexcept
+        {
+            m_hasLastEntryAnchor = false;
+            m_lastEntryTargetDisplayKey.clear();
+            m_lastEntryX = 0.0;
+            m_lastEntryY = 0.0;
+        }
+
         bool m_hasLastCursor{ false };
         double m_lastCursorX{ 0.0 };
         double m_lastCursorY{ 0.0 };
+        bool m_hasLastEntryAnchor{ false };
+        std::string m_lastEntryTargetDisplayKey;
+        double m_lastEntryX{ 0.0 };
+        double m_lastEntryY{ 0.0 };
         struct PendingSwitchFocusHandoff
         {
             bool active{ false };
@@ -3601,5 +4039,107 @@ namespace SoftKvm
         args += kElevatedTaskName;
         args += "\"";
         return args;
+    }
+
+    inline std::string BuildRunElevatedTaskArgsUtf8()
+    {
+        std::string args = "/Run /TN \"";
+        args += kElevatedTaskName;
+        args += "\"";
+        return args;
+    }
+
+    inline std::optional<std::string> BuildCreateElevatedTaskFromXmlArgsUtf8(std::string_view xmlPathUtf8)
+    {
+        if (!IsSafeExecutablePathUtf8(xmlPathUtf8))
+        {
+            return std::nullopt;
+        }
+        std::string args = "/Create /TN \"";
+        args += kElevatedTaskName;
+        args += "\" /XML \"";
+        args += xmlPathUtf8;
+        args += "\" /F";
+        return args;
+    }
+
+    inline std::string EscapeXmlTextUtf8(std::string_view raw)
+    {
+        std::string out;
+        out.reserve(raw.size() + 16);
+        for (char ch : raw)
+        {
+            switch (ch)
+            {
+            case '&':  out += "&amp;";  break;
+            case '<':  out += "&lt;";   break;
+            case '>':  out += "&gt;";   break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default:   out.push_back(ch); break;
+            }
+        }
+        return out;
+    }
+
+    // 生成电池友好、不限时、最高权限的 Windows Task Scheduler 1.2 XML（供 schtasks /Create /XML 使用）：
+    // - 显式 DisallowStartIfOnBatteries=false / StopIfGoingOnBatteries=false / ExecutionTimeLimit=PT0S
+    // - 严格对 exePathUtf8 执行 XML 实体转义 (& < > " ')，并拒绝空路径或控制字符
+    inline std::optional<std::string> BuildElevatedTaskXmlUtf8(std::string_view exePathUtf8)
+    {
+        if (exePathUtf8.empty() || exePathUtf8.size() > 1024)
+        {
+            return std::nullopt;
+        }
+        for (unsigned char ch : exePathUtf8)
+        {
+            if (ch < 0x20u || ch == 0x7Fu)
+            {
+                return std::nullopt;
+            }
+        }
+        std::string const escapedExe = EscapeXmlTextUtf8(exePathUtf8);
+        std::string xml;
+        xml.reserve(escapedExe.size() + 900);
+        xml += "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n";
+        xml += "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n";
+        xml += "  <RegistrationInfo>\r\n";
+        xml += "    <Description>MiDisplay Elevated Soft KVM Task</Description>\r\n";
+        xml += "  </RegistrationInfo>\r\n";
+        xml += "  <Triggers>\r\n";
+        xml += "    <LogonTrigger>\r\n";
+        xml += "      <Enabled>true</Enabled>\r\n";
+        xml += "    </LogonTrigger>\r\n";
+        xml += "  </Triggers>\r\n";
+        xml += "  <Principals>\r\n";
+        xml += "    <Principal id=\"Author\">\r\n";
+        xml += "      <LogonType>InteractiveToken</LogonType>\r\n";
+        xml += "      <RunLevel>HighestAvailable</RunLevel>\r\n";
+        xml += "    </Principal>\r\n";
+        xml += "  </Principals>\r\n";
+        xml += "  <Settings>\r\n";
+        xml += "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n";
+        xml += "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n";
+        xml += "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n";
+        xml += "    <AllowHardTerminate>true</AllowHardTerminate>\r\n";
+        xml += "    <StartWhenAvailable>false</StartWhenAvailable>\r\n";
+        xml += "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n";
+        xml += "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n";
+        xml += "    <Enabled>true</Enabled>\r\n";
+        xml += "    <Hidden>false</Hidden>\r\n";
+        xml += "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n";
+        xml += "    <WakeToRun>false</WakeToRun>\r\n";
+        xml += "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n";
+        xml += "    <Priority>7</Priority>\r\n";
+        xml += "  </Settings>\r\n";
+        xml += "  <Actions Context=\"Author\">\r\n";
+        xml += "    <Exec>\r\n";
+        xml += "      <Command>\"";
+        xml += escapedExe;
+        xml += "\"</Command>\r\n";
+        xml += "    </Exec>\r\n";
+        xml += "  </Actions>\r\n";
+        xml += "</Task>\r\n";
+        return xml;
     }
 } // namespace SoftKvm

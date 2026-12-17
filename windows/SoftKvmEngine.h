@@ -29,9 +29,12 @@ namespace SoftKvm
     // 查询 "MiDisplayElevated" 计划任务是否已安装（CREATE_NO_WINDOW 执行 schtasks.exe /Query）
     bool IsElevatedStartupTaskInstalled() noexcept;
 
-    // 开启/关闭 "MiDisplayElevated" (ONLOGON /RL HIGHEST) 计划任务；
-    // 启用时会通过 schtasks.exe /Create 写入，并与 HKCU Run 自启协调避免重复拉起。
+    // 开启/关闭 "MiDisplayElevated" (ONLOGON /RL HIGHEST 电池友好 XML) 计划任务；
+    // 未提权时自动经 ShellExecuteExW("runas") 弹 UAC 注册，并与 HKCU Run 自启协调避免重复拉起。
     bool SetElevatedStartupTaskEnabled(bool enabled) noexcept;
+
+    // 若 "MiDisplayElevated" 计划任务已安装且当前进程尚未提权，异步调度提权实例在当前进程优雅让位后接管运行。
+    bool RelaunchSelfElevatedIfTaskInstalled() noexcept;
 
     struct EngineCallbacks
     {
@@ -92,6 +95,9 @@ namespace SoftKvm
 
         // 立即向对端发送一次 0x34 role_sync（连接建立对账 / 用户手动切换角色后调用）
         void SendRoleSyncToPeer();
+
+        // 连接/握手建立时兜底同步已知对端身份与 OS（用于拓扑首包到达前同构修饰键直通判定）
+        void SetKnownPeerInfo(std::string_view peerHostId, std::string_view peerOs);
         void UpdateTopologyContext(
             bool peerConnected,
             PeerProtocol::PeerHostTopology const& localTopology,

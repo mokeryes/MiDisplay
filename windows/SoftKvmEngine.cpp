@@ -19,7 +19,9 @@
 #include "Util.h"
 #include "WinDragSessionMonitor.h"
 #include <windows.h>
+#include <shellapi.h>
 #include <wtsapi32.h>
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "wtsapi32.lib")
 
 namespace SoftKvm
@@ -78,13 +80,27 @@ namespace SoftKvm
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
         }
 
-        bool RunSchtasksHidden(std::wstring const& args, DWORD* outExitCode = nullptr) noexcept
+        std::wstring GetSchtasksExePath() noexcept
         {
             wchar_t sysDir[MAX_PATH]{};
             UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
-            std::wstring exe = (n > 0 && n < MAX_PATH)
+            return (n > 0 && n < MAX_PATH)
                 ? (std::wstring(sysDir, n) + L"\\schtasks.exe")
                 : L"schtasks.exe";
+        }
+
+        std::wstring GetCmdExePath() noexcept
+        {
+            wchar_t sysDir[MAX_PATH]{};
+            UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+            return (n > 0 && n < MAX_PATH)
+                ? (std::wstring(sysDir, n) + L"\\cmd.exe")
+                : L"cmd.exe";
+        }
+
+        bool RunSchtasksHidden(std::wstring const& args, DWORD* outExitCode = nullptr) noexcept
+        {
+            std::wstring const exe = GetSchtasksExePath();
             std::wstring cmdLine = L"\"" + exe + L"\" " + args;
 
             STARTUPINFOW si{};
@@ -113,6 +129,69 @@ namespace SoftKvm
             CloseHandle(pi.hProcess);
             if (outExitCode) *outExitCode = exitCode;
             return exitCode == 0;
+        }
+
+        bool RunSchtasksElevated(std::wstring const& args, DWORD* outExitCode = nullptr) noexcept
+        {
+            std::wstring const exe = GetSchtasksExePath();
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = exe.c_str();
+            sei.lpParameters = args.c_str();
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExW(&sei) == FALSE)
+            {
+                return false;
+            }
+            DWORD exitCode = 1;
+            if (sei.hProcess != nullptr)
+            {
+                DWORD const waitRes = WaitForSingleObject(sei.hProcess, 30000);
+                if (waitRes == WAIT_OBJECT_0)
+                {
+                    GetExitCodeProcess(sei.hProcess, &exitCode);
+                }
+                CloseHandle(sei.hProcess);
+            }
+            if (outExitCode) *outExitCode = exitCode;
+            return exitCode == 0;
+        }
+
+        bool WriteUtf16LeFileWithBom(std::wstring const& path, std::wstring const& content) noexcept
+        {
+            HANDLE hFile = CreateFileW(
+                path.c_str(),
+                GENERIC_WRITE,
+                0,
+                nullptr,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_TEMPORARY,
+                nullptr);
+            if (hFile == INVALID_HANDLE_VALUE)
+            {
+                return false;
+            }
+            uint16_t const bom = 0xFEFFu;
+            DWORD written = 0;
+            BOOL ok = WriteFile(hFile, &bom, sizeof(bom), &written, nullptr);
+            if (ok != FALSE && written == sizeof(bom))
+            {
+                if (!content.empty())
+                {
+                    DWORD const bytes = static_cast<DWORD>(content.size() * sizeof(wchar_t));
+                    written = 0;
+                    ok = WriteFile(hFile, content.data(), bytes, &written, nullptr);
+                    ok = (ok != FALSE && written == bytes) ? TRUE : FALSE;
+                }
+            }
+            else
+            {
+                ok = FALSE;
+            }
+            CloseHandle(hFile);
+            return ok != FALSE;
         }
 
         void NoteSendInputResult(UINT sent, char const* kind) noexcept
@@ -144,6 +223,8 @@ namespace SoftKvm
             size_t keyOps{ 0 };
             size_t warpOps{ 0 };
             uint64_t sendFailCount{ 0 };
+            uint64_t stalledSendCount{ 0 };
+            uint64_t lastStallEndUs{ 0 };
             uint64_t armedSlowPathHits{ 0 };
             uint64_t haloPosts{ 0 };
             std::array<uint64_t, 32> sendDurationsUs{};
@@ -169,6 +250,20 @@ namespace SoftKvm
             if (sent == 0)
             {
                 ++stats.sendFailCount;
+            }
+            if (dt >= kSendInputStallThresholdUs)
+            {
+                ++stats.stalledSendCount;
+                stats.lastStallEndUs = t1;
+                char stallBuf[160]{};
+                std::snprintf(
+                    stallBuf,
+                    sizeof(stallBuf),
+                    "[KVM] send_input_stalled_ms=%.1f (count=%u, sent=%u)",
+                    static_cast<double>(dt) / 1000.0,
+                    count,
+                    sent);
+                MiDisplay::AppLogger::Shared().Warn(stallBuf, MiDisplay::LogCategory::Input);
             }
             ++stats.sendBatches;
             return sent;
@@ -342,15 +437,24 @@ namespace SoftKvm
             TimedSendInput(1, &in, stats);
         }
 
-        bool IsForegroundWindowUipiInaccessibleOrLocked(HWND fg) noexcept
+        bool IsInputDesktopAccessible() noexcept
         {
-            // 1. 锁屏 / UAC 安全桌面检测：无法打开当前输入桌面
             HDESK inputDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
             if (inputDesk == nullptr)
             {
-                return true;
+                return false;
             }
             CloseDesktop(inputDesk);
+            return true;
+        }
+
+        bool IsForegroundWindowUipiInaccessibleOrLocked(HWND fg) noexcept
+        {
+            // 1. 锁屏 / UAC 安全桌面检测：无法打开当前输入桌面
+            if (!IsInputDesktopAccessible())
+            {
+                return true;
+            }
 
             // 2. UIPI 高权前台窗口检测：仅当本进程未提权且前台进程为提权进程（或无权查询）时返回 true
             if (fg == nullptr)
@@ -410,6 +514,58 @@ namespace SoftKvm
         return RunSchtasksHidden(args, &exitCode) && exitCode == 0;
     }
 
+    bool RelaunchSelfElevatedIfTaskInstalled() noexcept
+    {
+        if (IsCurrentProcessElevated())
+        {
+            return true;
+        }
+        if (!IsElevatedStartupTaskInstalled())
+        {
+            return false;
+        }
+
+        DWORD const pid = GetCurrentProcessId();
+        std::wstring const pidStr = std::to_wstring(pid);
+        std::wstring const schtasksExe = GetSchtasksExePath();
+        std::wstring const cmdExe = GetCmdExePath();
+        // 等待当前非提权进程退出释放 Local\MiDisplay.Tray.SingleInstance 互斥体（最多 ~15s），
+        // 再由提权 cmd 触发已注册的 "MiDisplayElevated" 计划任务拉起管理员实例，杜绝单实例互斥体竞态。
+        std::wstring const waitAndRunParams =
+            L"/D /C \"for /L %i in (1,1,15) do @(tasklist /FI \"PID eq " + pidStr
+            + L"\" /NH 2>nul | find \" " + pidStr
+            + L" \" >nul && (ping -n 2 127.0.0.1 >nul) || (\"" + schtasksExe
+            + L"\" /Run /TN \"MiDisplayElevated\" & exit /B 0))\"";
+
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"runas";
+        sei.lpFile = cmdExe.c_str();
+        sei.lpParameters = waitAndRunParams.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) == FALSE)
+        {
+            return false;
+        }
+
+        MiDisplay::AppLogger::Shared().Info(
+            "[KVM] 已调度管理员计划任务接管实例，当前非提权进程准备优雅让位",
+            MiDisplay::LogCategory::Input);
+
+        HWND trayHwnd = FindWindowW(L"MiDisplayTrayWindow", nullptr);
+        DWORD trayTid = trayHwnd ? GetWindowThreadProcessId(trayHwnd, nullptr) : 0;
+        if (trayTid != 0)
+        {
+            PostThreadMessageW(trayTid, WM_QUIT, 0, 0);
+        }
+        else
+        {
+            PostQuitMessage(0);
+        }
+        return true;
+    }
+
     bool SetElevatedStartupTaskEnabled(bool enabled) noexcept
     {
         if (enabled)
@@ -417,22 +573,63 @@ namespace SoftKvm
             wchar_t exePath[MAX_PATH]{};
             DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
             if (len == 0 || len >= MAX_PATH) return false;
-            std::string exeUtf8 = Util::WideToUtf8(std::wstring(exePath, len));
-            auto argsUtf8 = BuildCreateElevatedTaskArgsUtf8(exeUtf8);
-            if (!argsUtf8) return false;
-            bool ok = RunSchtasksHidden(Util::Utf8ToWide(*argsUtf8));
+            std::string const exeUtf8 = Util::WideToUtf8(std::wstring(exePath, len));
+            auto xmlUtf8 = BuildElevatedTaskXmlUtf8(exeUtf8);
+            if (!xmlUtf8) return false;
+
+            wchar_t tempDir[MAX_PATH]{};
+            DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+            if (tempLen == 0 || tempLen >= MAX_PATH) return false;
+            std::wstring xmlPath = std::wstring(tempDir, tempLen)
+                + L"MiDisplayElevatedTask-" + std::to_wstring(GetCurrentProcessId()) + L".xml";
+
+            std::wstring const xmlWide = Util::Utf8ToWide(*xmlUtf8);
+            if (!WriteUtf16LeFileWithBom(xmlPath, xmlWide))
+            {
+                DeleteFileW(xmlPath.c_str());
+                return false;
+            }
+
+            auto argsUtf8 = BuildCreateElevatedTaskFromXmlArgsUtf8(Util::WideToUtf8(xmlPath));
+            if (!argsUtf8)
+            {
+                DeleteFileW(xmlPath.c_str());
+                return false;
+            }
+            std::wstring const argsW = Util::Utf8ToWide(*argsUtf8);
+            bool const alreadyElevated = IsCurrentProcessElevated();
+            bool const ok = alreadyElevated
+                ? RunSchtasksHidden(argsW)
+                : RunSchtasksElevated(argsW);
+            DeleteFileW(xmlPath.c_str());
+
             if (ok)
             {
                 // 避免与 HKCU Run 项在登录时重复拉起两份实例
                 Startup::SetEnabled(false);
+                if (!alreadyElevated)
+                {
+                    RelaunchSelfElevatedIfTaskInstalled();
+                }
             }
             return ok;
         }
         else
         {
-            std::wstring args = Util::Utf8ToWide(BuildDeleteElevatedTaskArgsUtf8());
+            if (!IsElevatedStartupTaskInstalled())
+            {
+                return true;
+            }
+            std::wstring const args = Util::Utf8ToWide(BuildDeleteElevatedTaskArgsUtf8());
             DWORD exitCode = 0;
-            RunSchtasksHidden(args, &exitCode);
+            if (IsCurrentProcessElevated())
+            {
+                RunSchtasksHidden(args, &exitCode);
+            }
+            else
+            {
+                RunSchtasksElevated(args, &exitCode);
+            }
             // 若任务本来不存在也视作关闭成功
             return !IsElevatedStartupTaskInstalled();
         }
@@ -468,6 +665,9 @@ namespace SoftKvm
         // 校准模式单按 ESC 截停状态机（严禁被 ClearAllHeldAndDragInputsLocked 清零，以保证退出瞬间继续吞掉配对 WM_KEYUP）
         CalibrationEscInterceptor calibrationEscInterceptor{};
         KeyUpSweepTracker sweepTracker;
+        ArmedLocalModifierNeutralizer armedModifierNeutralizer{};
+        SecureDesktopEscapeDetector watchdogSecureDesktopDetector{}; // 受 stateMutex 保护（workerThread 看门狗用）
+        SecureDesktopEscapeDetector injectSecureDesktopDetector{};   // 仅在 injectThread 上访问（零锁热路径）
         EngineCallbacks callbacks{};
 
         // 钩子线程直接维护的物理按键状态
@@ -663,6 +863,8 @@ namespace SoftKvm
         std::thread workerThread;
         DWORD workerThreadId{ 0 };
         HWND workerHwnd{ nullptr };
+        HANDLE coalesceTimerHandle{ nullptr }; // 仅在 workerThread 创建、武装、等待与销毁的高精尾包定时器
+        bool coalesceTimerArmed{ false };      // 仅在 workerThread 访问
         HHOOK kbHook{ nullptr };
         HHOOK mouseHook{ nullptr };
         CursorPortalOverlay overlay;
@@ -860,11 +1062,16 @@ namespace SoftKvm
             }
         }
 
+        bool ShouldSwapModifiersWithPeerLocked() const noexcept
+        {
+            return ShouldSwapPeerModifiers("windows", PeerProtocol::NormalizeOsTag(peerOs));
+        }
+
         SoftKvmConfig ComputeEffectiveConfigLocked() const noexcept
         {
             SoftKvmConfig eff = persistedConfig;
             eff.triggerPreset = TriggerPreset::CtrlAlt;
-            eff.swapCmdCtrl = true;
+            eff.swapCmdCtrl = ShouldSwapModifiersWithPeerLocked();
             if (calibrationActiveFlag)
             {
                 eff.enabled = true;
@@ -1284,6 +1491,7 @@ namespace SoftKvm
         void ClearAllHeldAndDragInputsLocked() noexcept
         {
             heldInputs = {};
+            armedModifierNeutralizer.Reset();
             vkPassedToLocalOs.fill(false);
             vkSuppressedAsTrigger.fill(false);
             vkForwardedToRemote.fill(false);
@@ -1661,6 +1869,7 @@ namespace SoftKvm
             }
             if (cur != KvmState::ControlledByPeer)
             {
+                watchdogSecureDesktopDetector.Reset();
                 // 退出受控态瞬间立即清理所有尚未注入的旧会话排队位移/按键，仅保留 sessionId == 0 的粘键释放
                 PurgeStaleInjectOps(0);
             }
@@ -1670,6 +1879,18 @@ namespace SoftKvm
             }
             if (prev == KvmState::ArmedLocal && cur != KvmState::ArmedLocal)
             {
+                if (armedModifierNeutralizer.IsActive())
+                {
+                    for (uint16_t vk = 0; vk < 256; ++vk)
+                    {
+                        if (armedModifierNeutralizer.IsVkNeutralized(vk))
+                        {
+                            vkPassedToLocalOs[vk] = false;
+                            vkConsumedDownInRemote[vk] = true;
+                        }
+                    }
+                    armedModifierNeutralizer.OnStateChanged(cur);
+                }
                 ackedReturnWarpSeq = pendingReturnWarpSeq;
                 if (cur != KvmState::CrossedToPeer && reverseInboundCoordinator.IsActive())
                 {
@@ -1930,6 +2151,7 @@ namespace SoftKvm
             InjectStats stats{};
             bool stateChanged = false;
             KvmState nextState = KvmState::Locked;
+            bool sawCursorPosFail = false;
 
             std::array<INPUT, 8> mouseBatch{};
             UINT mouseBatchCount = 0;
@@ -1973,6 +2195,11 @@ namespace SoftKvm
                 case PendingInjectKind::MouseMoveRelative:
                 {
                     ++stats.moveOps;
+                    if (stats.stalledSendCount > 0 && !remoteSeamDrag.active && !op.checkReturnSeam)
+                    {
+                        // 本批已有 SendInput 遭遇 >=300ms 第三方慢钩子阻塞，跳过同批中陈旧的纯相对位移帧
+                        break;
+                    }
                     if (calActive && op.sessionId != 0 && remoteSeamDrag.active)
                     {
                         // 方案 #1 受控端预注入蓝带拖拽：拦截 Move（不调用 SendInput）并冻结返程 CrossLeave，
@@ -2147,6 +2374,10 @@ namespace SoftKvm
                                 }
                             }
                         }
+                        else
+                        {
+                            sawCursorPosFail = true;
+                        }
                     }
                     break;
                 }
@@ -2315,6 +2546,76 @@ namespace SoftKvm
 
             flushMouseBatch();
 
+            // UAC / Winlogon 安全桌面不可达自动弹回检测：
+            // 仅在出现 SendInput 失败或 GetCursorPos 失败时才探测 OpenInputDesktop（正常热路径 0 系统调用、0 stateMutex）；
+            // 触发时严格在 stateMutex 内调用 ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true)，严禁在 injectThread 直接发网！
+            if (!isControlledNow || activeControlledSid == 0)
+            {
+                injectSecureDesktopDetector.Reset();
+            }
+            else if (stats.sendFailCount > 0 || sawCursorPosFail)
+            {
+                POINT probePt{};
+                bool const cursorOk = (!sawCursorPosFail) && (GetCursorPos(&probePt) != FALSE);
+                bool const deskOk = IsInputDesktopAccessible();
+                if (injectSecureDesktopDetector.Observe(
+                        KvmState::ControlledByPeer,
+                        cursorOk,
+                        deskOk,
+                        MonotonicNowMs()))
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    if (sm.State() == KvmState::ControlledByPeer
+                        && sm.ActiveSessionId() == activeControlledSid)
+                    {
+                        KvmState const prev = sm.State();
+                        AbortSuspendedReverseSourceDragLocked("secure_desktop_uac", /*deferNetworkSend=*/true);
+                        auto escFx = sm.OnControlledDesktopInaccessible(
+                            static_cast<uint64_t>(WallClockNowMs()),
+                            MonotonicNowMs(),
+                            "secure_desktop_uac");
+                        QueueAsyncLogLocked(
+                            MiDisplay::LogLevel::Warn,
+                            "[KVM] 受控端检测到 UAC/Winlogon 安全桌面不可达，自动弹回控制权至主控机");
+                        ExecuteEffectsLocked(escFx, /*deferNetworkSend=*/true);
+                        OnSessionTransitionLocked(prev, sm.State());
+                        if (prev != sm.State())
+                        {
+                            stateChanged = true;
+                            nextState = sm.State();
+                            activeControlledSid = 0;
+                            armedOnRemote = false;
+                        }
+                    }
+                }
+            }
+            else if (stats.moveOps > 0 || stats.buttonOps > 0 || stats.keyOps > 0)
+            {
+                injectSecureDesktopDetector.Reset();
+            }
+
+            // 第三方慢钩子阻塞 (>=300ms) 恢复：返回 InjectLoop 前丢弃/折叠停顿期间积压在 pendingRemoteInjectQueue 的陈旧纯相对位移帧
+            if (stats.stalledSendCount > 0)
+            {
+                RemoteInjectQueue::StallRecoverySummary recovery{};
+                {
+                    std::lock_guard<std::mutex> lk(injectMutex);
+                    recovery = pendingRemoteInjectQueue.CollapseStaleRelativeMovesAfterStall(MonotonicNowUs());
+                }
+                if (recovery.droppedMoveOps > 0 || recovery.attenuatedMoveOps > 0)
+                {
+                    char recBuf[192]{};
+                    std::snprintf(
+                        recBuf,
+                        sizeof(recBuf),
+                        "[KVM] slow_hook_recovery collapsed_moves=%zu attenuated_moves=%zu preserved_ops=%zu",
+                        recovery.droppedMoveOps,
+                        recovery.attenuatedMoveOps,
+                        recovery.preservedNonMoveOps);
+                    MiDisplay::AppLogger::Shared().Warn(recBuf, MiDisplay::LogCategory::Input);
+                }
+            }
+
             // 聚合本次排空遥测数据；若 2 秒窗口到期且有活动，则通过异步 pendingLogQueue 输出（绝不在 injectThread 同步落盘）
             std::string periodicSummary;
             {
@@ -2402,7 +2703,7 @@ namespace SoftKvm
 
             uint16_t flags = 0;
             if (outboundQueue.empty() && wantKeepalive) flags |= kBatchFlagKeepalive;
-            if (config.swapCmdCtrl) flags |= kBatchFlagSwapCmdCtrl;
+            if (config.swapCmdCtrl && ShouldSwapModifiersWithPeerLocked()) flags |= kBatchFlagSwapCmdCtrl;
             if (sm.CrossingArmedOnRemote()) flags |= kBatchFlagCrossingArmedOnRemote;
 
             size_t offset = 0;
@@ -2547,6 +2848,7 @@ namespace SoftKvm
             else
             {
                 localCursorLocked = false;
+                DisarmCoalesceTimerOnWorkerThread();
                 if (!reverseSourceCursorParked)
                 {
                     g_cursorClippedByKvm.store(false, std::memory_order_release);
@@ -2603,6 +2905,12 @@ namespace SoftKvm
 
             auto canReconcileVk = [&](uint16_t vk) noexcept -> bool {
                 if (vk >= 256) return true;
+                if (armedModifierNeutralizer.IsVkExemptFromAsyncReconcile(vk, curState))
+                {
+                    // 该物理修饰键在 ArmedLocal 本地鼠标点击/滚轮期间被主动注入了瞬时 KEYUP 中和，
+                    // GetAsyncKeyState == 0 属于预期状态，绝不可据此误踢出 ArmedLocal（仅 UIPI/锁屏时兜底清理）。
+                    return isUipiOrLockedFallback();
+                }
                 if (vkPassedToLocalOs[vk]) return true;
                 if (!vkConsumedDownInRemote[vk]) return true;
                 // 该键在 CrossedToPeer 期间按下并被 WH_KEYBOARD_LL 返回 1 消费（未进 win32k gafAsyncKeyState），
@@ -2905,7 +3213,12 @@ namespace SoftKvm
                                 {
                                     if (isDown)
                                     {
-                                        if (self->vkConsumedDownInRemote[vk] && self->IsTriggerRelatedVkLocked(vk))
+                                        if (self->armedModifierNeutralizer.IsVkNeutralized(static_cast<uint16_t>(vk)))
+                                        {
+                                            // ArmedLocal 中和期间吞掉按住触发键产生的自动连发 KEYDOWN，防止修饰键重新泄漏给本地窗口
+                                            consume = true;
+                                        }
+                                        else if (self->vkConsumedDownInRemote[vk] && self->IsTriggerRelatedVkLocked(vk))
                                         {
                                             // 触发键在 CrossedToPeer 期间按下被吞掉，回到本地态后继续按住产生的自动连发 KEYDOWN
                                             // 也一并消费，避免向本地窗口泄漏孤儿 Alt 敲击
@@ -2919,6 +3232,11 @@ namespace SoftKvm
                                     }
                                     else if (isUp)
                                     {
+                                        if (self->armedModifierNeutralizer.OnPhysicalKeyUp(static_cast<uint16_t>(vk)))
+                                        {
+                                            // 该键已在 ArmedLocal 本地鼠标操作时主动向 OS 注入瞬时 KEYUP 中和，消费冗余物理抬起防孤儿 Alt 菜单
+                                            consume = true;
+                                        }
                                         if (self->vkConsumedDownInRemote[vk])
                                         {
                                             // 消费配对孤儿 WM_KEYUP / WM_SYSKEYUP，防止孤儿 Alt Up 误激活本地窗口菜单栏
@@ -2982,6 +3300,7 @@ namespace SoftKvm
                 KvmState nextState = KvmState::Locked;
                 uint64_t nowMs = MonotonicNowMs();
                 uint64_t nowUs = MonotonicNowUs();
+                std::vector<PendingInjectOp> neutralizeInjectOps;
 
                 {
                     std::lock_guard lock(self->stateMutex);
@@ -3145,7 +3464,47 @@ namespace SoftKvm
                         }
                     }
 
-                    // 1b. 本地态（Locked / ArmedLocal / BlockedNoPeerDisplay）<5µs 纯内存拖拽手势跟踪
+                    // 1b. ArmedLocal 本地鼠标点击/起拖/滚轮触发修饰键无副作用剥离：
+                    //     严禁在 hookThread 直接调用 SendInput！规划瞬时 KEYUP 交由 injectThread 释放锁后注入，
+                    //     同时将对应 VK 纳入 ArmedLocalModifierNeutralizer 豁免期，防下一帧 WM_MOUSEMOVE 误踢出 ArmedLocal。
+                    if (!calibrationHandled
+                        && curState == KvmState::ArmedLocal
+                        && (wParam == WM_LBUTTONDOWN
+                            || wParam == WM_RBUTTONDOWN
+                            || wParam == WM_MBUTTONDOWN
+                            || wParam == WM_MOUSEWHEEL
+                            || wParam == WM_MOUSEHWHEEL))
+                    {
+                        auto plan = self->armedModifierNeutralizer.OnLocalMouseAction(
+                            curState,
+                            self->config,
+                            self->heldInputs,
+                            nowMs);
+                        if (!plan.Empty())
+                        {
+                            for (size_t i = 0; i < plan.neutralizedVkCount; ++i)
+                            {
+                                uint16_t const nvk = plan.neutralizedVks[i];
+                                if (nvk < 256)
+                                {
+                                    self->vkPassedToLocalOs[nvk] = false;
+                                }
+                            }
+                            neutralizeInjectOps.reserve(plan.releaseCount);
+                            for (size_t i = 0; i < plan.releaseCount; ++i)
+                            {
+                                PendingInjectOp op{};
+                                op.kind = PendingInjectKind::KeyHid;
+                                op.down = false;
+                                op.code = plan.releaseHids[i];
+                                op.sessionId = 0;
+                                op.enqueueUs = nowUs;
+                                neutralizeInjectOps.push_back(op);
+                            }
+                        }
+                    }
+
+                    // 1c. 本地态（Locked / ArmedLocal / BlockedNoPeerDisplay）<5µs 纯内存拖拽手势跟踪
                     //     以及对称主控端反向入站拖拽 Path C 处理（WM_LBUTTONUP 吞掉并落点拉流）
                     if (!calibrationHandled
                         && (curState == KvmState::Locked
@@ -3333,6 +3692,10 @@ namespace SoftKvm
                                 {
                                     self->ScheduleAsyncFlushLocked(false);
                                 }
+                                else
+                                {
+                                    self->ArmCoalesceTimerOnWorkerThread();
+                                }
                             }
                             break;
                         }
@@ -3444,6 +3807,11 @@ namespace SoftKvm
 
                     stateChanged = (initialState != self->sm.State());
                     nextState = self->sm.State();
+                }
+
+                if (!neutralizeInjectOps.empty())
+                {
+                    self->EnqueueRemoteInjectBatch(neutralizeInjectOps);
                 }
 
                 if (stateChanged && self->callbacks.onStateChanged)
@@ -3692,6 +4060,7 @@ namespace SoftKvm
                     self->flushMessagePosted = false;
                     out = self->CollectOutboundPayloadsLocked(false);
                 }
+                self->DisarmCoalesceTimerOnWorkerThread();
                 self->DispatchOutboundPayloadsUnlocked(out);
                 return 0;
             }
@@ -3804,6 +4173,36 @@ namespace SoftKvm
                                 stateChanged = true;
                                 nextState = self->sm.State();
                             }
+                            else if (self->sm.State() == KvmState::ControlledByPeer)
+                            {
+                                // 看门狗 100ms 兜底检测 UAC / Winlogon 安全桌面：即使主控未继续移动鼠标也能自动弹回解锁
+                                POINT probePt{};
+                                bool const cursorOk = (GetCursorPos(&probePt) != FALSE);
+                                bool const deskOk = IsInputDesktopAccessible();
+                                if (self->watchdogSecureDesktopDetector.Observe(
+                                        KvmState::ControlledByPeer,
+                                        cursorOk,
+                                        deskOk,
+                                        MonotonicNowMs()))
+                                {
+                                    KvmState const prevEsc = self->sm.State();
+                                    self->AbortSuspendedReverseSourceDragLocked("secure_desktop_uac", /*deferNetworkSend=*/true);
+                                    auto escFx = self->sm.OnControlledDesktopInaccessible(
+                                        static_cast<uint64_t>(WallClockNowMs()),
+                                        MonotonicNowMs(),
+                                        "secure_desktop_uac");
+                                    self->QueueAsyncLogLocked(
+                                        MiDisplay::LogLevel::Warn,
+                                        "[KVM] 看门狗检测到受控端 UAC/Winlogon 安全桌面不可达，自动弹回控制权至主控机");
+                                    self->ExecuteEffectsLocked(escFx, /*deferNetworkSend=*/true);
+                                    self->OnSessionTransitionLocked(prevEsc, self->sm.State());
+                                    if (prevEsc != self->sm.State())
+                                    {
+                                        stateChanged = true;
+                                        nextState = self->sm.State();
+                                    }
+                                }
+                            }
                             if (!self->pendingControlJsonQueue.empty()
                                 || !self->pendingLogQueue.empty()
                                 || !self->pendingDragTokenRevokes.empty()
@@ -3899,12 +4298,56 @@ namespace SoftKvm
             }
         }
 
-        void NotePeerTopologyLocked(std::optional<PeerProtocol::PeerHostTopology> const& peerTopology)
+        void NotePeerIdentityLocked(std::string_view hostId, std::string_view os)
         {
-            if (peerTopology && !peerTopology->hostId.empty())
+            std::string const normOs = PeerProtocol::NormalizeOsTag(os);
+            if (!hostId.empty())
             {
-                peerHostId = peerTopology->hostId;
-                peerOs = peerTopology->os;
+                if (!peerHostId.empty() && peerHostId != hostId && normOs.empty())
+                {
+                    peerOs.clear();
+                }
+                peerHostId = std::string(hostId);
+            }
+            if (!normOs.empty())
+            {
+                peerOs = normOs;
+            }
+            bool const nextSwap = ShouldSwapModifiersWithPeerLocked();
+            if (config.swapCmdCtrl != nextSwap)
+            {
+                config.swapCmdCtrl = nextSwap;
+                sm.Configure(config, localHostId);
+            }
+        }
+
+        void NotePeerTopologyLocked(
+            std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+            PeerProtocol::UnifiedWorkspaceLayout const* unifiedLayout = nullptr)
+        {
+            std::string resolvedHostId;
+            std::string resolvedOs;
+            if (peerTopology)
+            {
+                resolvedHostId = peerTopology->hostId;
+                resolvedOs = PeerProtocol::NormalizeOsTag(peerTopology->os);
+            }
+            if ((resolvedOs.empty() || resolvedHostId.empty()) && unifiedLayout != nullptr)
+            {
+                for (auto const& disp : unifiedLayout->displays)
+                {
+                    if (!disp.hostId.empty() && disp.hostId != localHostId)
+                    {
+                        if (resolvedHostId.empty()) resolvedHostId = disp.hostId;
+                        std::string const dispOs = PeerProtocol::NormalizeOsTag(disp.hostOs);
+                        if (resolvedOs.empty() && !dispOs.empty()) resolvedOs = dispOs;
+                        if (!resolvedHostId.empty() && !resolvedOs.empty()) break;
+                    }
+                }
+            }
+            if (!resolvedHostId.empty() || !resolvedOs.empty())
+            {
+                NotePeerIdentityLocked(resolvedHostId, resolvedOs);
             }
         }
 
@@ -4056,6 +4499,50 @@ namespace SoftKvm
             }
         }
 
+        void ArmCoalesceTimerOnWorkerThread() noexcept
+        {
+            if (coalesceTimerHandle == nullptr || coalesceTimerArmed)
+            {
+                return;
+            }
+            LARGE_INTEGER due2500us{};
+            due2500us.QuadPart = -25000LL; // 相对 2.5ms 单次触发（100ns 单位），空闲时 0Hz CPU 唤醒
+            if (SetWaitableTimer(coalesceTimerHandle, &due2500us, 0, nullptr, nullptr, FALSE) != FALSE)
+            {
+                coalesceTimerArmed = true;
+            }
+        }
+
+        void DisarmCoalesceTimerOnWorkerThread() noexcept
+        {
+            if (coalesceTimerHandle != nullptr && coalesceTimerArmed)
+            {
+                CancelWaitableTimer(coalesceTimerHandle);
+                coalesceTimerArmed = false;
+            }
+        }
+
+        void FlushCoalescerOnTimerFire()
+        {
+            coalesceTimerArmed = false;
+            if (atomicState.load(std::memory_order_acquire) != static_cast<int>(KvmState::CrossedToPeer))
+            {
+                return;
+            }
+            OutboundNetworkBatch out{};
+            {
+                std::lock_guard lock(stateMutex);
+                if (sm.State() == KvmState::CrossedToPeer && coalescer.HasPending())
+                {
+                    out = CollectOutboundPayloadsLocked(false);
+                }
+            }
+            if (!out.Empty())
+            {
+                DispatchOutboundPayloadsUnlocked(out);
+            }
+        }
+
         void WorkerLoop()
         {
             workerThreadId = GetCurrentThreadId();
@@ -4083,11 +4570,26 @@ namespace SoftKvm
                 this);
             postTargetHwnd.store(workerHwnd, std::memory_order_release);
 
+            // 1ms 高精尾包 WaitableTimer 替换 SetTimer(2ms)，消灭 15.625ms 系统时钟节拍尾包粘滞；
+            // 仅在有未冲刷相对位移时单次武装（空闲 0Hz 唤醒），旧系统自动逐级回退普通 WaitableTimer -> SetTimer。
+            constexpr DWORD kCreateWaitableTimerHighResolution = 0x00000002u;
+            HANDLE hCoalesceTimer = CreateWaitableTimerExW(
+                nullptr, nullptr, kCreateWaitableTimerHighResolution, TIMER_ALL_ACCESS);
+            if (hCoalesceTimer == nullptr)
+            {
+                hCoalesceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+            }
+            coalesceTimerHandle = hCoalesceTimer;
+            coalesceTimerArmed = false;
+
             bool wtsRegistered = false;
             if (workerHwnd)
             {
                 wtsRegistered = (WTSRegisterSessionNotification(workerHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE);
-                SetTimer(workerHwnd, kTimerFlushCoalescer, 2, nullptr);
+                if (hCoalesceTimer == nullptr)
+                {
+                    SetTimer(workerHwnd, kTimerFlushCoalescer, 2, nullptr);
+                }
                 SetTimer(workerHwnd, kTimerKeepalive, 50, nullptr);
                 SetTimer(workerHwnd, kTimerWatchdog, 100, nullptr);
                 std::lock_guard lock(stateMutex);
@@ -4100,10 +4602,54 @@ namespace SoftKvm
             SyncHookInstallation();
 
             MSG msg{};
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+            if (hCoalesceTimer != nullptr)
             {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                bool loopRunning = true;
+                while (loopRunning)
+                {
+                    DWORD const waitRes = MsgWaitForMultipleObjectsEx(
+                        1,
+                        &hCoalesceTimer,
+                        INFINITE,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE);
+                    if (waitRes == WAIT_FAILED)
+                    {
+                        break;
+                    }
+                    if (waitRes == WAIT_OBJECT_0)
+                    {
+                        FlushCoalescerOnTimerFire();
+                    }
+                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) != FALSE)
+                    {
+                        // CRITICAL: PeekMessageW 抽到 WM_QUIT 时返回 TRUE（不同于 GetMessageW 返回 0），
+                        // 必须显式置 loopRunning = false 跳出外层循环，否则 Engine::Stop() 的 workerThread.join() 会永久死锁！
+                        if (msg.message == WM_QUIT)
+                        {
+                            loopRunning = false;
+                            break;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+            else
+            {
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            if (hCoalesceTimer != nullptr)
+            {
+                DisarmCoalesceTimerOnWorkerThread();
+                CloseHandle(hCoalesceTimer);
+                coalesceTimerHandle = nullptr;
+                hCoalesceTimer = nullptr;
             }
 
             if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
@@ -4158,6 +4704,8 @@ namespace SoftKvm
             m_impl->localHostId = std::move(localHostId);
             m_impl->callbacks = std::move(callbacks);
             m_impl->ClearAllHeldAndDragInputsLocked();
+            m_impl->watchdogSecureDesktopDetector.Reset();
+            m_impl->injectSecureDesktopDetector.Reset();
             m_impl->pendingReturnWarpSeq = 0;
             m_impl->ackedReturnWarpSeq = 0;
             m_impl->pendingWarpQueue.clear();
@@ -4337,6 +4885,13 @@ namespace SoftKvm
         }
     }
 
+    void Engine::SetKnownPeerInfo(std::string_view peerHostId, std::string_view peerOs)
+    {
+        if (!m_impl) return;
+        std::lock_guard lock(m_impl->stateMutex);
+        m_impl->NotePeerIdentityLocked(peerHostId, peerOs);
+    }
+
     void Engine::UpdateTopologyContext(
         bool peerConnected,
         PeerProtocol::PeerHostTopology const& localTopology,
@@ -4402,7 +4957,7 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             prev = m_impl->sm.State();
-            m_impl->NotePeerTopologyLocked(peerTopology);
+            m_impl->NotePeerTopologyLocked(peerTopology, &unifiedLayout);
             if (!localTopology.hostId.empty())
             {
                 m_impl->localHostId = localTopology.hostId;
@@ -4471,6 +5026,24 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmCrossEnter(json))
                 {
+                    // 会话建立兜底填充对端身份/OS：优先用已知拓扑 OS；若尚未到达且对端显式宣告 swapCmdCtrl==false 则兜底识别为同构 Windows
+                    std::string fallbackOs;
+                    if (m_impl->peerOs.empty())
+                    {
+                        if (auto const& knownTopo = m_impl->sm.PeerTopology(); knownTopo.has_value())
+                        {
+                            fallbackOs = PeerProtocol::NormalizeOsTag(knownTopo->os);
+                        }
+                        if (fallbackOs.empty() && !msg->swapCmdCtrl)
+                        {
+                            fallbackOs = "windows";
+                        }
+                    }
+                    if (!msg->fromHostId.empty() || !fallbackOs.empty())
+                    {
+                        m_impl->NotePeerIdentityLocked(msg->fromHostId, fallbackOs);
+                    }
+
                     bool const hadSuspendedReverse = m_impl->reverseSourceCoordinator.IsActive();
                     bool const wasAwaitingResume = m_impl->reverseSourceCoordinator.IsAwaitingResumeCrossEnter();
 
@@ -4675,7 +5248,10 @@ namespace SoftKvm
                     case InputEventKind::KeyEvent:
                     {
                         bool down = (rec.argU8 & kKeyArgDownBit) != 0;
-                        uint16_t mappedHid = ApplyCrossOsModifierMap(rec.code);
+                        uint16_t mappedHid = ApplyPeerModifierMap(
+                            rec.code,
+                            "windows",
+                            PeerProtocol::NormalizeOsTag(m_impl->peerOs));
                         m_impl->sweepTracker.OnKeyEvent(mappedHid, down, nowMs);
                         PendingInjectOp op{};
                         op.kind = PendingInjectKind::KeyHid;
@@ -4911,6 +5487,7 @@ namespace SoftKvm
             m_impl->AbortSuspendedReverseSourceDragLocked("system_suspend", /*deferNetworkSend=*/false);
             m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
             m_impl->ClearAllHeldAndDragInputsLocked();
+            m_impl->watchdogSecureDesktopDetector.Reset();
             auto fx = m_impl->sm.OnAbortOrDisconnect("system_suspend");
             m_impl->ExecuteEffectsLocked(fx);
             m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
@@ -5026,6 +5603,7 @@ namespace SoftKvm
                     /*deferNetworkSend=*/true);
                 m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
                 m_impl->ClearAllHeldAndDragInputsLocked();
+                m_impl->watchdogSecureDesktopDetector.Reset();
                 auto abortFx = m_impl->sm.OnAbortOrDisconnect(active ? "calibration_role_switch" : "calibration_end");
                 m_impl->ExecuteEffectsLocked(abortFx);
                 m_impl->OnSessionTransitionLocked(beforeAbort, m_impl->sm.State());
@@ -5102,6 +5680,7 @@ namespace SoftKvm
     bool IsCurrentProcessElevated() noexcept { return false; }
     bool IsElevatedStartupTaskInstalled() noexcept { return false; }
     bool SetElevatedStartupTaskEnabled(bool) noexcept { return false; }
+    bool RelaunchSelfElevatedIfTaskInstalled() noexcept { return false; }
     void Engine::EmergencyUnlockCursorAtomic() noexcept {}
 
     struct Engine::Impl
@@ -5116,6 +5695,7 @@ namespace SoftKvm
     void Engine::UpdateConfig(SoftKvmConfig const&) {}
     void Engine::SetLocalRole(KvmRole, std::string, int64_t) {}
     void Engine::SendRoleSyncToPeer() {}
+    void Engine::SetKnownPeerInfo(std::string_view, std::string_view) {}
     void Engine::UpdateTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::SharedPeerLayout const&) {}
     void Engine::UpdateUnifiedTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::UnifiedWorkspaceLayout const&) {}
     void Engine::HandleControlMessage(PeerProtocol::PeerMessageType, std::vector<uint8_t> const&) {}
