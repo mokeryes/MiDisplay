@@ -17,8 +17,10 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -37,7 +39,11 @@ namespace ClipboardSync
 {
     // —— 协议常量 ——
     inline constexpr size_t kInlineTextLimitBytes = 768u * 1024u;          // 768 KB
-    inline constexpr size_t kChunkSizeBytes = 256u * 1024u;                // 262144 B = 256 KB
+    inline constexpr size_t kSmallChunkSizeBytes = 64u * 1024u;            // 65536 B = 64 KB（多流并发/高优帧时防队头阻塞）
+    inline constexpr size_t kChunkSizeBytes = 256u * 1024u;                // 262144 B = 256 KB（单流高速分片）
+    inline constexpr uint64_t kSmallFilePriorityThresholdBytes = 32ULL * 1024ULL * 1024ULL; // 32 MB
+    inline constexpr uint64_t kStreamBurstPriorityBytes = 2ULL * 1024ULL * 1024ULL;         // 2 MB 新流突发窗口
+    inline constexpr size_t kMaxBulkQueuedFramesPerStream = 2u;            // 单流背压上限（2 帧）
     inline constexpr uint64_t kDiskSpaceSafetyMarginBytes = 16ULL * 1024ULL * 1024ULL; // 16 MB
     inline constexpr uint64_t kMaxClipboardBlobBytes = 256ULL * 1024ULL * 1024ULL;     // 256 MB 剪贴板内存安全上限
     inline constexpr uint64_t kFastTransferThresholdMs = 250;
@@ -46,6 +52,15 @@ namespace ClipboardSync
     inline constexpr uint64_t kCompleteBannerHoldMs = 3000;
     inline constexpr uint64_t kFailedBannerHoldMs = 6000;
     inline constexpr uint64_t kSenderCompleteAckTimeoutMs = 15000;
+    inline constexpr uint64_t kManifestWaitTimeoutMs = 8000;               // W2: 0x25 发出后 8s Manifest 超时
+    inline constexpr uint64_t kReceiveStallTimeoutMs = 20000;              // W1: Active 接收 20s 停滞超时（Paused 豁免）
+    inline constexpr uint64_t kTombstoneTtlMs = 60000;                     // UI 终态墓碑防复活 TTL (60s)
+    inline constexpr uint64_t kFileTokenTtlMs = 10ULL * 60ULL * 1000ULL;   // 16 槽多 Token TTL (10 min)
+    inline constexpr size_t kMaxFileTokenSlots = 16u;
+    inline constexpr size_t kMaxActiveSends = 4u;
+    inline constexpr size_t kMaxActiveReceives = 4u;
+    inline constexpr size_t kMaxTotalOngoingTransfers = 8u;
+    inline constexpr size_t kMaxReceiveWriteQueueFrames = 16u;
 
     // =========================================================================
     // 1. C++20 跨平台 UTF-8 <-> std::filesystem::path 与时间/随机数工具
@@ -252,7 +267,7 @@ namespace ClipboardSync
     struct FileTransferControlPayload
     {
         std::string transferId;
-        std::string action; // "cancel" | "progress" | "complete_ack"
+        std::string action; // "cancel" | "progress" | "complete_ack" | "pause" | "resume"
         std::string reason;
         uint64_t bytesDone{ 0 };
         uint64_t totalBytes{ 0 };
@@ -569,7 +584,12 @@ namespace ClipboardSync
         if (auto const* p = root->Get("reason")) out.reason = p->AsString();
         if (auto const* p = root->Get("bytesDone")) out.bytesDone = Detail::NonNegativeU64(p);
         if (auto const* p = root->Get("totalBytes")) out.totalBytes = Detail::NonNegativeU64(p);
-        if (out.transferId.empty() || (out.action != "cancel" && out.action != "progress" && out.action != "complete_ack"))
+        bool const validAction = (out.action == "cancel"
+            || out.action == "progress"
+            || out.action == "complete_ack"
+            || out.action == "pause"
+            || out.action == "resume");
+        if (out.transferId.empty() || !validAction)
         {
             return std::nullopt;
         }
@@ -1591,17 +1611,27 @@ namespace ClipboardSync
     using EmitFrameFn = std::function<bool(PeerProtocol::PeerMessageType, std::vector<uint8_t> const&)>;
     using SendProgressFn = std::function<void(uint64_t /*bytesSent*/, uint64_t /*totalBytes*/, int /*filesSent*/, int /*totalFiles*/, bool /*manifestFinal*/)>;
 
+    struct StreamFilesOptions
+    {
+        std::atomic<bool> const* cancelFlag{ nullptr };
+        std::function<bool()> cancelCheck;
+        std::function<bool()> pauseCheck;
+        std::function<bool()> waitWhilePaused; // 挂起等待恢复或取消；恢复返回 true，取消/中止返回 false
+        std::function<size_t()> chunkSizeProvider; // 动态分片大小（如 64KB / 256KB），钳制至 [1, kChunkSizeBytes]
+        SendProgressFn onProgress;
+    };
+
     // 源端无限大小流式发送器：
     // - 0ms 立即发送初始 0x26 FileStreamManifest（含目录时 manifestFinal=false 并并发后台统计最终总大小后补发 manifestFinal=true）
-    // - 顺序递归发送 0x27 FileTreeEntry -> 0x28 FileChunkData (<=256KB) -> 0x29 FileStreamEnd(file)
+    // - 顺序递归发送 0x27 FileTreeEntry -> 0x28 FileChunkData (动态 64KB / 256KB) -> 0x29 FileStreamEnd(file)
+    // - 支持双向暂停/继续钩子与无损续传；取消时严格禁止补发 0x29 FileStreamEnd(ok=false)（闭合 W3）
     // - 全部完成后发送 0x29 FileStreamEnd(transfer)
     inline FileSendResult StreamFilesToPeer(
         std::string const& transferId,
         std::vector<std::filesystem::path> const& topLevelPaths,
         std::string const& targetOs,
         EmitFrameFn const& emitFrame,
-        std::atomic<bool> const* cancelFlag = nullptr,
-        SendProgressFn const& onProgress = nullptr)
+        StreamFilesOptions const& opts)
     {
         FileSendResult result{};
         if (!emitFrame || topLevelPaths.empty())
@@ -1610,15 +1640,93 @@ namespace ClipboardSync
             return result;
         }
 
-        std::mutex emitMutex;
-        auto safeEmitJson = [&](PeerProtocol::PeerMessageType type, std::string const& json) -> bool {
-            std::vector<uint8_t> bytes(json.begin(), json.end());
-            std::lock_guard<std::mutex> lock(emitMutex);
-            return emitFrame(type, bytes);
+        auto isCancelled = [&]() -> bool {
+            if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return true;
+            if (opts.cancelCheck && opts.cancelCheck()) return true;
+            return false;
         };
-        auto safeEmitBinary = [&](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& bytes) -> bool {
-            std::lock_guard<std::mutex> lock(emitMutex);
-            return emitFrame(type, bytes);
+
+        auto isPaused = [&]() -> bool {
+            return opts.pauseCheck && opts.pauseCheck();
+        };
+
+        auto waitIfPaused = [&]() -> bool {
+            while (!isCancelled() && isPaused())
+            {
+                if (opts.waitWhilePaused)
+                {
+                    if (!opts.waitWhilePaused())
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            return !isCancelled();
+        };
+
+        enum class EmitStatus : uint8_t
+        {
+            Ok = 0,
+            Cancelled = 1,
+            Failed = 2,
+        };
+
+        std::mutex emitMutex;
+        std::mutex deferredManifestMutex;
+        std::optional<FileStreamManifestPayload> deferredFinalManifest;
+
+        auto emitRawWithPauseRetry = [&](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& bytes) -> EmitStatus {
+            for (;;)
+            {
+                if (isCancelled()) return EmitStatus::Cancelled;
+                if (isPaused())
+                {
+                    if (!waitIfPaused()) return EmitStatus::Cancelled;
+                    continue;
+                }
+                bool ok = false;
+                {
+                    std::lock_guard<std::mutex> lock(emitMutex);
+                    ok = emitFrame(type, bytes);
+                }
+                if (ok) return EmitStatus::Ok;
+                if (isCancelled()) return EmitStatus::Cancelled;
+                if (isPaused())
+                {
+                    // 暂停触发 PurgeStream 导致入队返回 false：等待恢复后原样重发，绝不丢片、不重复哈希
+                    if (!waitIfPaused()) return EmitStatus::Cancelled;
+                    continue;
+                }
+                return EmitStatus::Failed;
+            }
+        };
+
+        auto emitJsonWithPauseRetry = [&](PeerProtocol::PeerMessageType type, std::string const& json) -> EmitStatus {
+            std::vector<uint8_t> bytes(json.begin(), json.end());
+            return emitRawWithPauseRetry(type, bytes);
+        };
+
+        auto flushDeferredManifest = [&]() -> EmitStatus {
+            std::optional<FileStreamManifestPayload> pending;
+            {
+                std::lock_guard<std::mutex> lock(deferredManifestMutex);
+                if (deferredFinalManifest.has_value())
+                {
+                    pending = std::move(deferredFinalManifest);
+                    deferredFinalManifest.reset();
+                }
+            }
+            if (pending.has_value())
+            {
+                return emitJsonWithPauseRetry(
+                    PeerProtocol::PeerMessageType::FileStreamManifest,
+                    SerializeFileStreamManifest(*pending));
+            }
+            return EmitStatus::Ok;
         };
 
         // 0ms 顶层快速检查（不读内容，不递归子目录）
@@ -1654,14 +1762,18 @@ namespace ClipboardSync
         initManifest.totalFiles = hasDirs ? static_cast<int>(topLevelPaths.size()) : initialFiles;
         initManifest.totalBytes = initialBytes;
 
-        if (!safeEmitJson(PeerProtocol::PeerMessageType::FileStreamManifest, SerializeFileStreamManifest(initManifest)))
+        auto initStatus = emitJsonWithPauseRetry(
+            PeerProtocol::PeerMessageType::FileStreamManifest,
+            SerializeFileStreamManifest(initManifest));
+        if (initStatus != EmitStatus::Ok)
         {
-            result.error = "emit_manifest_failed";
+            result.cancelled = (initStatus == EmitStatus::Cancelled);
+            if (!result.cancelled) result.error = "emit_manifest_failed";
             return result;
         }
-        if (onProgress)
+        if (opts.onProgress)
         {
-            onProgress(0, initManifest.totalBytes, 0, initManifest.totalFiles, initManifest.manifestFinal);
+            opts.onProgress(0, initManifest.totalBytes, 0, initManifest.totalFiles, initManifest.manifestFinal);
         }
 
         // 若包含目录，并发启动快速目录 stat 统计线程，算完立即补发 manifestFinal=true 的 0x26
@@ -1670,17 +1782,14 @@ namespace ClipboardSync
         if (hasDirs)
         {
             statThread = std::thread([&]() {
-                std::atomic<bool> combinedCancel{ false };
-                // 合并外部取消与局部停止信号
                 DirectoryTotals totals{};
                 bool ok = FsWalkDetail::WalkTopLevelPaths(
                     topLevelPaths,
                     targetOs,
-                    cancelFlag ? cancelFlag : &walkerCancel,
+                    opts.cancelFlag ? opts.cancelFlag : &walkerCancel,
                     [&](FsWalkDetail::WalkedEntry const& e) {
-                        if (walkerCancel.load(std::memory_order_acquire))
+                        if (walkerCancel.load(std::memory_order_acquire) || isCancelled())
                         {
-                            combinedCancel.store(true, std::memory_order_release);
                             return false;
                         }
                         if (!e.isDir)
@@ -1690,8 +1799,7 @@ namespace ClipboardSync
                         }
                         return true;
                     });
-                if (ok && !combinedCancel.load(std::memory_order_acquire)
-                    && (!cancelFlag || !cancelFlag->load(std::memory_order_acquire)))
+                if (ok && !walkerCancel.load(std::memory_order_acquire) && !isCancelled())
                 {
                     knownTotalFiles.store(totals.totalFiles, std::memory_order_release);
                     knownTotalBytes.store(totals.totalBytes, std::memory_order_release);
@@ -1704,7 +1812,30 @@ namespace ClipboardSync
                     finalManifest.manifestFinal = true;
                     finalManifest.totalFiles = totals.totalFiles;
                     finalManifest.totalBytes = totals.totalBytes;
-                    safeEmitJson(PeerProtocol::PeerMessageType::FileStreamManifest, SerializeFileStreamManifest(finalManifest));
+
+                    if (isPaused())
+                    {
+                        std::lock_guard<std::mutex> lock(deferredManifestMutex);
+                        deferredFinalManifest = std::move(finalManifest);
+                    }
+                    else
+                    {
+                        std::string json = SerializeFileStreamManifest(finalManifest);
+                        std::vector<uint8_t> bytes(json.begin(), json.end());
+                        bool sent = false;
+                        {
+                            std::lock_guard<std::mutex> lock(emitMutex);
+                            if (!walkerCancel.load(std::memory_order_acquire) && !isCancelled())
+                            {
+                                sent = emitFrame(PeerProtocol::PeerMessageType::FileStreamManifest, bytes);
+                            }
+                        }
+                        if (!sent && isPaused() && !isCancelled())
+                        {
+                            std::lock_guard<std::mutex> lock(deferredManifestMutex);
+                            deferredFinalManifest = std::move(finalManifest);
+                        }
+                    }
                 }
             });
         }
@@ -1723,9 +1854,17 @@ namespace ClipboardSync
         bool walked = FsWalkDetail::WalkTopLevelPaths(
             topLevelPaths,
             targetOs,
-            cancelFlag,
+            opts.cancelFlag,
             [&](FsWalkDetail::WalkedEntry const& e) -> bool {
-                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+                if (!waitIfPaused()) return false;
+                auto mfSt = flushDeferredManifest();
+                if (mfSt == EmitStatus::Cancelled) return false;
+                if (mfSt == EmitStatus::Failed)
+                {
+                    failed = true;
+                    result.error = "emit_manifest_failed";
+                    return false;
+                }
 
                 uint32_t entryId = nextEntryId++;
                 FileTreeEntryPayload tree{};
@@ -1737,7 +1876,11 @@ namespace ClipboardSync
                 tree.posixMode = e.posixMode;
                 tree.mtimeMs = e.mtimeMs;
 
-                if (!safeEmitJson(PeerProtocol::PeerMessageType::FileTreeEntry, SerializeFileTreeEntry(tree)))
+                auto treeSt = emitJsonWithPauseRetry(
+                    PeerProtocol::PeerMessageType::FileTreeEntry,
+                    SerializeFileTreeEntry(tree));
+                if (treeSt == EmitStatus::Cancelled) return false;
+                if (treeSt == EmitStatus::Failed)
                 {
                     failed = true;
                     result.error = "emit_tree_entry_failed";
@@ -1762,15 +1905,36 @@ namespace ClipboardSync
 
                 while (fin)
                 {
-                    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
-                    fin.read(reinterpret_cast<char*>(readBuf.data()), static_cast<std::streamsize>(readBuf.size()));
+                    if (!waitIfPaused()) return false;
+                    auto defSt = flushDeferredManifest();
+                    if (defSt == EmitStatus::Cancelled) return false;
+                    if (defSt == EmitStatus::Failed)
+                    {
+                        failed = true;
+                        result.error = "emit_manifest_failed";
+                        return false;
+                    }
+
+                    size_t wantChunk = kChunkSizeBytes;
+                    if (opts.chunkSizeProvider)
+                    {
+                        size_t provided = opts.chunkSizeProvider();
+                        if (provided > 0)
+                        {
+                            wantChunk = std::clamp<size_t>(provided, 1u, kChunkSizeBytes);
+                        }
+                    }
+
+                    fin.read(reinterpret_cast<char*>(readBuf.data()), static_cast<std::streamsize>(wantChunk));
                     std::streamsize got = fin.gcount();
                     if (got > 0)
                     {
                         auto len = static_cast<size_t>(got);
                         sha.Update(readBuf.data(), len);
                         auto chunkFrame = EncodeFileChunkData(entryId, readBuf.data(), len);
-                        if (!safeEmitBinary(PeerProtocol::PeerMessageType::FileChunkData, chunkFrame))
+                        auto chunkSt = emitRawWithPauseRetry(PeerProtocol::PeerMessageType::FileChunkData, chunkFrame);
+                        if (chunkSt == EmitStatus::Cancelled) return false;
+                        if (chunkSt == EmitStatus::Failed)
                         {
                             failed = true;
                             result.error = "emit_chunk_failed";
@@ -1778,9 +1942,9 @@ namespace ClipboardSync
                         }
                         fileBytesSent += len;
                         result.bytesSent += len;
-                        if (onProgress)
+                        if (opts.onProgress)
                         {
-                            onProgress(
+                            opts.onProgress(
                                 result.bytesSent,
                                 knownTotalBytes.load(std::memory_order_acquire),
                                 result.filesSent,
@@ -1806,7 +1970,11 @@ namespace ClipboardSync
                 fileEnd.totalBytes = fileBytesSent;
                 fileEnd.totalFiles = 1;
 
-                if (!safeEmitJson(PeerProtocol::PeerMessageType::FileStreamEnd, SerializeFileStreamEnd(fileEnd)))
+                auto endSt = emitJsonWithPauseRetry(
+                    PeerProtocol::PeerMessageType::FileStreamEnd,
+                    SerializeFileStreamEnd(fileEnd));
+                if (endSt == EmitStatus::Cancelled) return false;
+                if (endSt == EmitStatus::Failed)
                 {
                     failed = true;
                     result.error = "emit_file_end_failed";
@@ -1814,9 +1982,9 @@ namespace ClipboardSync
                 }
 
                 ++result.filesSent;
-                if (onProgress)
+                if (opts.onProgress)
                 {
-                    onProgress(
+                    opts.onProgress(
                         result.bytesSent,
                         knownTotalBytes.load(std::memory_order_acquire),
                         result.filesSent,
@@ -1826,27 +1994,57 @@ namespace ClipboardSync
                 return true;
             });
 
-        if (failed || (cancelFlag && cancelFlag->load(std::memory_order_acquire)))
+        if (failed || isCancelled())
         {
             walkerCancel.store(true, std::memory_order_release);
         }
         joinStatThread();
+        if (!failed && !isCancelled())
+        {
+            auto defSt = flushDeferredManifest();
+            if (defSt == EmitStatus::Failed)
+            {
+                failed = true;
+                result.error = "emit_manifest_failed";
+            }
+        }
 
-        bool cancelled = (cancelFlag && cancelFlag->load(std::memory_order_acquire));
+        bool cancelled = isCancelled();
         result.cancelled = cancelled;
         result.ok = walked && !failed && !cancelled;
 
-        FileStreamEndPayload transferEnd{};
-        transferEnd.transferId = transferId;
-        transferEnd.scope = "transfer";
-        transferEnd.entryId = 0;
-        transferEnd.ok = result.ok;
-        transferEnd.sha256 = "";
-        transferEnd.totalBytes = result.bytesSent;
-        transferEnd.totalFiles = result.filesSent;
-        safeEmitJson(PeerProtocol::PeerMessageType::FileStreamEnd, SerializeFileStreamEnd(transferEnd));
+        // W3: 当流因取消提前终止时，严禁再发送 0x29 FileStreamEnd(ok=false)，防止对端将取消误判为失败
+        if (!cancelled)
+        {
+            FileStreamEndPayload transferEnd{};
+            transferEnd.transferId = transferId;
+            transferEnd.scope = "transfer";
+            transferEnd.entryId = 0;
+            transferEnd.ok = result.ok;
+            transferEnd.sha256 = "";
+            transferEnd.totalBytes = result.bytesSent;
+            transferEnd.totalFiles = result.filesSent;
+            emitJsonWithPauseRetry(
+                PeerProtocol::PeerMessageType::FileStreamEnd,
+                SerializeFileStreamEnd(transferEnd));
+        }
 
         return result;
+    }
+
+    // 兼容旧版 6 参数签名
+    inline FileSendResult StreamFilesToPeer(
+        std::string const& transferId,
+        std::vector<std::filesystem::path> const& topLevelPaths,
+        std::string const& targetOs,
+        EmitFrameFn const& emitFrame,
+        std::atomic<bool> const* cancelFlag = nullptr,
+        SendProgressFn const& onProgress = nullptr)
+    {
+        StreamFilesOptions opts{};
+        opts.cancelFlag = cancelFlag;
+        opts.onProgress = onProgress;
+        return StreamFilesToPeer(transferId, topLevelPaths, targetOs, emitFrame, opts);
     }
 
     // =========================================================================
@@ -1862,11 +2060,13 @@ namespace ClipboardSync
             std::string transferId,
             std::filesystem::path destDir,
             bool sanitizeForWindows = true,
-            FreeSpaceProvider freeSpaceProvider = nullptr)
+            FreeSpaceProvider freeSpaceProvider = nullptr,
+            std::mutex* destRenameMutex = nullptr)
             : m_transferId(std::move(transferId))
             , m_destDir(std::move(destDir))
             , m_sanitizeForWindows(sanitizeForWindows)
             , m_freeSpaceProvider(std::move(freeSpaceProvider))
+            , m_destRenameMutex(destRenameMutex)
         {
         }
 
@@ -2080,20 +2280,28 @@ namespace ClipboardSync
                     ApplyUnixMsMtimeBestEffort(it->first, it->second);
                 }
 
-                // 原子重命名每一个顶层暂存项到永不覆盖的最终路径
+                // 原子重命名每一个顶层暂存项到永不覆盖的最终路径（并发落盘同一目录时通过共享互斥锁串行化）
                 m_finalizedPaths.clear();
-                for (auto const& key : m_stagedOrder)
                 {
-                    auto const& root = m_stagedRoots.at(key);
-                    auto finalPath = ResolveCollisionFreePath(m_destDir, root.preferredName, root.isDir);
-                    std::error_code renEc;
-                    std::filesystem::rename(root.stagingPath, finalPath, renEc);
-                    if (renEc)
+                    std::unique_lock<std::mutex> renameLock;
+                    if (m_destRenameMutex)
                     {
-                        FailAndCleanup("atomic_rename_failed");
-                        return false;
+                        renameLock = std::unique_lock<std::mutex>(*m_destRenameMutex);
                     }
-                    m_finalizedPaths.push_back(std::move(finalPath));
+                    for (auto const& key : m_stagedOrder)
+                    {
+                        auto const& root = m_stagedRoots.at(key);
+                        auto finalPath = ResolveCollisionFreePath(m_destDir, root.preferredName, root.isDir);
+                        std::error_code renEc;
+                        std::filesystem::rename(root.stagingPath, finalPath, renEc);
+                        if (renEc)
+                        {
+                            if (renameLock.owns_lock()) renameLock.unlock();
+                            FailAndCleanup("atomic_rename_failed");
+                            return false;
+                        }
+                        m_finalizedPaths.push_back(std::move(finalPath));
+                    }
                 }
 
                 m_completed = true;
@@ -2181,6 +2389,7 @@ namespace ClipboardSync
         std::filesystem::path m_destDir;
         bool m_sanitizeForWindows{ true };
         FreeSpaceProvider m_freeSpaceProvider;
+        std::mutex* m_destRenameMutex{ nullptr };
 
         bool m_manifestFinal{ false };
         int m_totalFiles{ 0 };
@@ -2226,7 +2435,30 @@ namespace ClipboardSync
         Completed = 2,
         Failed = 3,
         Cancelled = 4,
+        Paused = 5,
     };
+
+    inline constexpr bool IsOngoing(TransferPhase phase) noexcept
+    {
+        return phase == TransferPhase::Running || phase == TransferPhase::Paused;
+    }
+
+    inline constexpr bool IsRunning(TransferPhase phase) noexcept
+    {
+        return phase == TransferPhase::Running;
+    }
+
+    inline constexpr bool IsPaused(TransferPhase phase) noexcept
+    {
+        return phase == TransferPhase::Paused;
+    }
+
+    inline constexpr bool IsTerminal(TransferPhase phase) noexcept
+    {
+        return phase == TransferPhase::Completed
+            || phase == TransferPhase::Failed
+            || phase == TransferPhase::Cancelled;
+    }
 
     enum class PasteTargetKind : int
     {
@@ -2238,6 +2470,8 @@ namespace ClipboardSync
     struct TransferProgressSnapshot
     {
         std::string transferId;
+        uint32_t slotId{ 0 };
+        uint64_t sequence{ 0 };
         TransferDirection direction{ TransferDirection::None };
         TransferPhase phase{ TransferPhase::Idle };
         PasteTargetKind targetKind{ PasteTargetKind::OtherApp };
@@ -2255,6 +2489,8 @@ namespace ClipboardSync
         double ewmaBytesPerSec{ 0.0 };
         int etaSeconds{ -1 };
 
+        bool isDragDrop{ false };
+        bool fallbackDefaultNotice{ false };
         bool capsuleVisible{ false };
         bool capsuleCollapsed{ false };
         bool completedUnder250ms{ false };
@@ -2266,6 +2502,8 @@ namespace ClipboardSync
             return completedUnder250ms ? kFastCompleteBannerHoldMs : kCompleteBannerHoldMs;
         }
     };
+
+    using TransferSnapshot = TransferProgressSnapshot;
 
     class TransferProgressTracker
     {
@@ -2281,10 +2519,14 @@ namespace ClipboardSync
             uint64_t nowMs,
             int initialTotalFiles,
             uint64_t initialTotalBytes,
-            bool manifestFinal)
+            bool manifestFinal,
+            uint32_t slotId = 0,
+            bool isDragDrop = false)
         {
             m_snap = {};
             m_snap.transferId = std::move(transferId);
+            m_snap.slotId = slotId;
+            m_snap.sequence = 1;
             m_snap.direction = direction;
             m_snap.phase = TransferPhase::Running;
             m_snap.targetKind = targetKind;
@@ -2293,6 +2535,7 @@ namespace ClipboardSync
             m_snap.manifestFinal = manifestFinal;
             m_snap.totalFiles = initialTotalFiles;
             m_snap.totalBytes = initialTotalBytes;
+            m_snap.isDragDrop = isDragDrop;
             m_snap.startedAtMs = nowMs;
             m_snap.capsuleVisible = true;
             m_snap.capsuleCollapsed = false;
@@ -2310,6 +2553,11 @@ namespace ClipboardSync
             int totalFiles,
             bool manifestFinal)
         {
+            if (m_snap.phase == TransferPhase::Paused)
+            {
+                UpdateWhilePaused(bytesDone, totalBytes, filesDone, totalFiles, manifestFinal);
+                return;
+            }
             if (m_snap.phase != TransferPhase::Running) return;
 
             m_snap.bytesDone = bytesDone;
@@ -2317,21 +2565,7 @@ namespace ClipboardSync
             m_snap.filesDone = filesDone;
             if (totalFiles > 0 || manifestFinal) m_snap.totalFiles = totalFiles;
             m_snap.manifestFinal = manifestFinal;
-
-            if (m_snap.manifestFinal && m_snap.totalBytes > 0)
-            {
-                double pct = (static_cast<double>(m_snap.bytesDone) * 100.0) / static_cast<double>(m_snap.totalBytes);
-                m_snap.percent = std::clamp(static_cast<int>(std::lround(pct)), 0, 100);
-            }
-            else if (m_snap.manifestFinal && m_snap.totalBytes == 0 && m_snap.totalFiles > 0)
-            {
-                double pct = (static_cast<double>(m_snap.filesDone) * 100.0) / static_cast<double>(m_snap.totalFiles);
-                m_snap.percent = std::clamp(static_cast<int>(std::lround(pct)), 0, 100);
-            }
-            else
-            {
-                m_snap.percent = 0;
-            }
+            RecomputePercent();
 
             // EWMA 速率采样（>= 50ms 才更新，避免抖动）
             if (nowMs > m_lastSampleMs && (nowMs - m_lastSampleMs) >= 50)
@@ -2362,13 +2596,65 @@ namespace ClipboardSync
                 m_snap.etaSeconds = -1;
             }
 
+            ++m_snap.sequence;
             TickCapsuleVisibility(nowMs);
+        }
+
+        // 暂停态吸收在途 1~2 个分片：更新字节与百分比，但绝不将状态改回 Running，速度保持 0
+        void UpdateWhilePaused(
+            uint64_t bytesDone,
+            uint64_t totalBytes,
+            int filesDone,
+            int totalFiles,
+            bool manifestFinal)
+        {
+            if (m_snap.phase != TransferPhase::Paused) return;
+            m_snap.bytesDone = (std::max)(m_snap.bytesDone, bytesDone);
+            if (totalBytes > 0 || manifestFinal) m_snap.totalBytes = totalBytes;
+            m_snap.filesDone = (std::max)(m_snap.filesDone, filesDone);
+            if (totalFiles > 0 || manifestFinal) m_snap.totalFiles = totalFiles;
+            m_snap.manifestFinal = manifestFinal || m_snap.manifestFinal;
+            RecomputePercent();
+            m_snap.ewmaBytesPerSec = 0.0;
+            m_snap.etaSeconds = -1;
+            m_lastSampleBytes = m_snap.bytesDone;
+            ++m_snap.sequence;
+        }
+
+        bool MarkPaused(uint64_t nowMs)
+        {
+            if (m_snap.phase != TransferPhase::Running) return false;
+            m_snap.phase = TransferPhase::Paused;
+            m_snap.ewmaBytesPerSec = 0.0;
+            m_snap.etaSeconds = -1;
+            m_snap.capsuleVisible = true;
+            m_snap.capsuleCollapsed = false;
+            m_lastSampleMs = nowMs;
+            m_lastSampleBytes = m_snap.bytesDone;
+            m_hasEwma = false;
+            ++m_snap.sequence;
+            return true;
+        }
+
+        bool MarkResumed(uint64_t nowMs)
+        {
+            if (m_snap.phase != TransferPhase::Paused) return false;
+            m_snap.phase = TransferPhase::Running;
+            m_snap.ewmaBytesPerSec = 0.0;
+            m_snap.etaSeconds = -1;
+            m_snap.capsuleVisible = true;
+            m_snap.capsuleCollapsed = false;
+            m_lastSampleMs = nowMs;
+            m_lastSampleBytes = m_snap.bytesDone;
+            m_hasEwma = false;
+            ++m_snap.sequence;
+            return true;
         }
 
         void TickCapsuleVisibility(uint64_t nowMs)
         {
-            if (m_snap.phase != TransferPhase::Running) return;
-            // 传输期间全程常驻，绝不自动隐藏或折叠
+            if (!IsOngoing(m_snap.phase)) return;
+            // 传输期间（含暂停态）全程常驻，绝不自动隐藏或折叠
             m_snap.capsuleVisible = true;
             m_snap.capsuleCollapsed = false;
             if (m_capsuleShownAtMs == 0)
@@ -2380,7 +2666,7 @@ namespace ClipboardSync
         // 传输进行中再次按下 Ctrl+V：保持胶囊常驻可见
         void RevealCapsule(uint64_t nowMs)
         {
-            if (m_snap.phase != TransferPhase::Running) return;
+            if (!IsOngoing(m_snap.phase)) return;
             m_snap.capsuleVisible = true;
             m_snap.capsuleCollapsed = false;
             m_capsuleShownAtMs = nowMs;
@@ -2388,7 +2674,7 @@ namespace ClipboardSync
 
         bool DismissTerminalCapsule()
         {
-            if (m_snap.phase == TransferPhase::Completed || m_snap.phase == TransferPhase::Failed)
+            if (IsTerminal(m_snap.phase))
             {
                 Reset();
                 return true;
@@ -2396,7 +2682,7 @@ namespace ClipboardSync
             return false;
         }
 
-        bool MarkCompleted(uint64_t nowMs, std::string firstFinalizedPathUtf8 = {})
+        bool MarkCompleted(uint64_t nowMs, std::string firstFinalizedPathUtf8 = {}, bool fallbackDefaultNotice = false)
         {
             uint64_t elapsed = (nowMs >= m_snap.startedAtMs) ? (nowMs - m_snap.startedAtMs) : 0;
             m_snap.phase = TransferPhase::Completed;
@@ -2405,6 +2691,7 @@ namespace ClipboardSync
             m_snap.etaSeconds = 0;
             m_snap.completedAtMs = nowMs;
             m_snap.completedUnder250ms = (elapsed < kFastTransferThresholdMs);
+            m_snap.fallbackDefaultNotice = fallbackDefaultNotice;
             if (!firstFinalizedPathUtf8.empty())
             {
                 m_snap.firstFinalizedPathUtf8 = std::move(firstFinalizedPathUtf8);
@@ -2413,6 +2700,7 @@ namespace ClipboardSync
             m_snap.capsuleVisible = true;
             m_snap.capsuleCollapsed = false;
             m_capsuleShownAtMs = nowMs;
+            ++m_snap.sequence;
             return m_snap.completedUnder250ms;
         }
 
@@ -2420,18 +2708,24 @@ namespace ClipboardSync
         {
             m_snap.phase = TransferPhase::Failed;
             m_snap.errorMessage = std::move(errorMessage);
+            m_snap.ewmaBytesPerSec = 0.0;
+            m_snap.etaSeconds = -1;
             m_snap.completedAtMs = nowMs;
             m_snap.capsuleVisible = true;
             m_snap.capsuleCollapsed = false;
             m_capsuleShownAtMs = nowMs;
+            ++m_snap.sequence;
         }
 
         void MarkCancelled(uint64_t nowMs)
         {
             m_snap.phase = TransferPhase::Cancelled;
+            m_snap.ewmaBytesPerSec = 0.0;
+            m_snap.etaSeconds = -1;
             m_snap.completedAtMs = nowMs;
             m_snap.capsuleVisible = false;
             m_snap.capsuleCollapsed = true;
+            ++m_snap.sequence;
         }
 
         void Reset()
@@ -2446,10 +2740,536 @@ namespace ClipboardSync
         TransferProgressSnapshot const& Snapshot() const noexcept { return m_snap; }
 
     private:
+        void RecomputePercent() noexcept
+        {
+            if (m_snap.manifestFinal && m_snap.totalBytes > 0)
+            {
+                double pct = (static_cast<double>(m_snap.bytesDone) * 100.0) / static_cast<double>(m_snap.totalBytes);
+                m_snap.percent = std::clamp(static_cast<int>(std::lround(pct)), 0, 100);
+            }
+            else if (m_snap.manifestFinal && m_snap.totalBytes == 0 && m_snap.totalFiles > 0)
+            {
+                double pct = (static_cast<double>(m_snap.filesDone) * 100.0) / static_cast<double>(m_snap.totalFiles);
+                m_snap.percent = std::clamp(static_cast<int>(std::lround(pct)), 0, 100);
+            }
+            else
+            {
+                m_snap.percent = 0;
+            }
+        }
+
         TransferProgressSnapshot m_snap{};
         uint64_t m_lastSampleMs{ 0 };
         uint64_t m_lastSampleBytes{ 0 };
         uint64_t m_capsuleShownAtMs{ 0 };
         bool m_hasEwma{ false };
+    };
+
+    // =========================================================================
+    // 9. Priority + DRR Bulk 帧调度器（跨平台零 Win32 依赖，抗队头阻塞 + 背压 + 瞬时让渡）
+    // =========================================================================
+
+    enum class BulkPriority : uint8_t
+    {
+        P0 = 0,   // 0x21..0x23 剪贴板 Blob、0x26 Manifest、0x27 TreeEntry、0x29 StreamEnd
+        P1 = 1,   // 小文件 (manifestFinal && totalBytes <= 32MB) 或任意新流前 2MB 突发
+        P2 = 2,   // 大文件常规分片（多流 DRR 字节公平交替）
+        Auto = 255,
+    };
+
+    struct BulkFrame
+    {
+        PeerProtocol::PeerMessageType msgType{ PeerProtocol::PeerMessageType::FileChunkData };
+        uint16_t streamId{ 0 };
+        BulkPriority priority{ BulkPriority::Auto };
+        std::vector<uint8_t> payload;
+    };
+
+    class BulkFrameScheduler
+    {
+    public:
+        static constexpr size_t kDrrQuantumBytes = kSmallChunkSizeBytes; // 64 KB DRR 量子
+
+        explicit BulkFrameScheduler(size_t maxQueuedPerStream = kMaxBulkQueuedFramesPerStream)
+            : m_maxQueuedPerStream(maxQueuedPerStream > 0 ? maxQueuedPerStream : 1u)
+        {
+        }
+
+        static bool IsControlOrMetaBulkMessage(PeerProtocol::PeerMessageType msgType) noexcept
+        {
+            switch (msgType)
+            {
+            case PeerProtocol::PeerMessageType::ClipboardBlobStart:
+            case PeerProtocol::PeerMessageType::ClipboardBlobChunk:
+            case PeerProtocol::PeerMessageType::ClipboardBlobEnd:
+            case PeerProtocol::PeerMessageType::FileStreamManifest:
+            case PeerProtocol::PeerMessageType::FileTreeEntry:
+            case PeerProtocol::PeerMessageType::FileStreamEnd:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        static bool IsFileTransferBulkMessage(PeerProtocol::PeerMessageType msgType) noexcept
+        {
+            switch (msgType)
+            {
+            case PeerProtocol::PeerMessageType::FileStreamManifest:
+            case PeerProtocol::PeerMessageType::FileTreeEntry:
+            case PeerProtocol::PeerMessageType::FileChunkData:
+            case PeerProtocol::PeerMessageType::FileStreamEnd:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        void SetStreamMetadata(uint16_t streamId, bool manifestFinal, uint64_t totalBytes)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto& st = EnsureStreamLocked(streamId);
+            st.isFileStream = true;
+            st.activeFileStream = true;
+            st.isSmallFile = manifestFinal && (totalBytes <= kSmallFilePriorityThresholdBytes);
+        }
+
+        void UnblockStream(uint16_t streamId)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_streams.find(streamId);
+            if (it != m_streams.end())
+            {
+                it->second.blocked = false;
+                m_notFullCv.notify_all();
+            }
+        }
+
+        void RemoveStream(uint16_t streamId)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_streams.find(streamId);
+            if (it == m_streams.end()) return;
+            it->second.blocked = true;
+            it->second.activeFileStream = false;
+            it->second.queue.clear();
+            ++it->second.purgeEpoch;
+            RemoveFromOrderLocked(streamId);
+            m_streams.erase(it);
+            m_notFullCv.notify_all();
+        }
+
+        // 暂停或取消指定流时，立即移除该流所有尚未发出的排队帧（按原 FIFO 顺序返回供暂停无损续传或取消丢弃）
+        // 并立即唤醒所有阻塞在 Enqueue 的发送线程。
+        std::vector<BulkFrame> PurgeStream(uint16_t streamId, bool rejectFutureUntilUnblocked = false)
+        {
+            std::vector<BulkFrame> purged;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                auto it = m_streams.find(streamId);
+                if (it == m_streams.end())
+                {
+                    if (rejectFutureUntilUnblocked)
+                    {
+                        auto& st = EnsureStreamLocked(streamId);
+                        st.blocked = true;
+                        ++st.purgeEpoch;
+                    }
+                    return purged;
+                }
+                auto& st = it->second;
+                if (rejectFutureUntilUnblocked)
+                {
+                    st.blocked = true;
+                }
+                ++st.purgeEpoch;
+                st.deficitBytes = 0;
+                st.activeFileStream = false;
+                purged.reserve(st.queue.size());
+                while (!st.queue.empty())
+                {
+                    BulkFrame f = std::move(st.queue.front());
+                    st.queue.pop_front();
+                    if (f.msgType == PeerProtocol::PeerMessageType::FileChunkData)
+                    {
+                        uint64_t dataBytes = f.payload.size() > 4 ? static_cast<uint64_t>(f.payload.size() - 4) : 0;
+                        st.bytesEnqueued = (st.bytesEnqueued >= dataBytes) ? (st.bytesEnqueued - dataBytes) : 0;
+                    }
+                    purged.push_back(std::move(f));
+                }
+                RemoveFromOrderLocked(streamId);
+            }
+            m_notFullCv.notify_all();
+            return purged;
+        }
+
+        // 通道断线时清空全部排队帧并唤醒所有阻塞入队者返回 false（不永久关闭调度器，便于 Bulk 重连后继续使用）
+        void FlushAndFailWaiters()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                ++m_globalFlushEpoch;
+                for (auto& [sid, st] : m_streams)
+                {
+                    st.queue.clear();
+                    st.deficitBytes = 0;
+                    st.activeFileStream = false;
+                    ++st.purgeEpoch;
+                }
+                m_rrOrder.clear();
+            }
+            m_notFullCv.notify_all();
+        }
+
+        void Shutdown()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_shutdown = true;
+                for (auto& [sid, st] : m_streams)
+                {
+                    st.queue.clear();
+                    ++st.purgeEpoch;
+                }
+                m_rrOrder.clear();
+            }
+            m_notEmptyCv.notify_all();
+            m_notFullCv.notify_all();
+        }
+
+        void ResetForRestart()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_shutdown = false;
+                m_streams.clear();
+                m_rrOrder.clear();
+            }
+            m_notEmptyCv.notify_all();
+            m_notFullCv.notify_all();
+        }
+
+        // 阻塞入队（单流最多排队 m_maxQueuedPerStream 帧）；
+        // 被 PurgeStream / FlushAndFailWaiters / Shutdown 唤醒时立即返回 false。
+        bool Enqueue(BulkFrame frame)
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (m_shutdown) return false;
+
+            auto& st = EnsureStreamLocked(frame.streamId);
+            if (st.blocked) return false;
+
+            uint64_t const startStreamEpoch = st.purgeEpoch;
+            uint64_t const startGlobalEpoch = m_globalFlushEpoch;
+
+            while (!m_shutdown
+                && !st.blocked
+                && st.purgeEpoch == startStreamEpoch
+                && m_globalFlushEpoch == startGlobalEpoch
+                && st.queue.size() >= m_maxQueuedPerStream)
+            {
+                m_notFullCv.wait(lock);
+                auto it = m_streams.find(frame.streamId);
+                if (it == m_streams.end()) return false;
+            }
+
+            auto it = m_streams.find(frame.streamId);
+            if (m_shutdown
+                || it == m_streams.end()
+                || it->second.blocked
+                || it->second.purgeEpoch != startStreamEpoch
+                || m_globalFlushEpoch != startGlobalEpoch)
+            {
+                return false;
+            }
+
+            auto& stream = it->second;
+            if (IsFileTransferBulkMessage(frame.msgType))
+            {
+                stream.isFileStream = true;
+                stream.activeFileStream = true;
+            }
+
+            // 自动探测 0x26 FileStreamManifest 的小文件特征（manifestFinal && totalBytes <= 32MB）
+            if (frame.msgType == PeerProtocol::PeerMessageType::FileStreamManifest && !frame.payload.empty())
+            {
+                std::string_view sv(reinterpret_cast<char const*>(frame.payload.data()), frame.payload.size());
+                if (auto mf = ParseFileStreamManifest(sv))
+                {
+                    stream.isSmallFile = mf->manifestFinal && (mf->totalBytes <= kSmallFilePriorityThresholdBytes);
+                }
+            }
+
+            // 解析最终调度优先级（P0 > P1 > P2）
+            BulkPriority resolved = frame.priority;
+            if (resolved == BulkPriority::Auto)
+            {
+                if (IsControlOrMetaBulkMessage(frame.msgType))
+                {
+                    resolved = BulkPriority::P0;
+                }
+                else if (frame.msgType == PeerProtocol::PeerMessageType::FileChunkData)
+                {
+                    if (stream.isSmallFile || stream.bytesEnqueued < kStreamBurstPriorityBytes)
+                    {
+                        resolved = BulkPriority::P1;
+                    }
+                    else
+                    {
+                        resolved = BulkPriority::P2;
+                    }
+                }
+                else
+                {
+                    resolved = BulkPriority::P0;
+                }
+            }
+            frame.priority = resolved;
+
+            if (frame.msgType == PeerProtocol::PeerMessageType::FileChunkData)
+            {
+                uint64_t dataBytes = frame.payload.size() > 4 ? static_cast<uint64_t>(frame.payload.size() - 4) : 0;
+                stream.bytesEnqueued += dataBytes;
+            }
+
+            bool wasEmpty = stream.queue.empty();
+            stream.queue.push_back(std::move(frame));
+            if (wasEmpty)
+            {
+                AppendOrderIfMissingLocked(stream.streamId);
+            }
+
+            lock.unlock();
+            m_notEmptyCv.notify_one();
+            return true;
+        }
+
+        // 阻塞出队：严格遵循跨流 P0 > P1 > P2 抢占、同流严格 FIFO 保序、同级 P2 DRR 字节公平交替
+        std::optional<BulkFrame> Dequeue()
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_notEmptyCv.wait(lock, [&]() {
+                return m_shutdown || !m_rrOrder.empty();
+            });
+            if (m_shutdown && m_rrOrder.empty())
+            {
+                return std::nullopt;
+            }
+            if (m_shutdown)
+            {
+                return std::nullopt;
+            }
+            auto result = PopNextLocked();
+            lock.unlock();
+            if (result.has_value())
+            {
+                m_notFullCv.notify_all();
+            }
+            return result;
+        }
+
+        // 非阻塞出队（便于单测确定性校验调度顺序）
+        std::optional<BulkFrame> TryDequeue()
+        {
+            std::optional<BulkFrame> result;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_rrOrder.empty()) return std::nullopt;
+                result = PopNextLocked();
+            }
+            if (result.has_value())
+            {
+                m_notFullCv.notify_all();
+            }
+            return result;
+        }
+
+        // 活跃文件流数 > 1 或存在 P0/P1 排队帧时返回 true（64KB 分片），否则 false（256KB 分片）
+        bool ShouldUseSmallChunks() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            size_t activeFileStreams = 0;
+            for (auto const& [sid, st] : m_streams)
+            {
+                if (st.activeFileStream && !st.blocked)
+                {
+                    ++activeFileStreams;
+                }
+                for (auto const& f : st.queue)
+                {
+                    if (f.priority == BulkPriority::P0 || f.priority == BulkPriority::P1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return activeFileStreams > 1u;
+        }
+
+        size_t QueuedCountForStream(uint16_t streamId) const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_streams.find(streamId);
+            return (it != m_streams.end()) ? it->second.queue.size() : 0u;
+        }
+
+        size_t TotalQueuedFrames() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            size_t total = 0;
+            for (auto const& [sid, st] : m_streams)
+            {
+                total += st.queue.size();
+            }
+            return total;
+        }
+
+    private:
+        struct StreamState
+        {
+            uint16_t streamId{ 0 };
+            bool isFileStream{ false };
+            bool activeFileStream{ false };
+            bool isSmallFile{ false };
+            bool blocked{ false };
+            uint64_t bytesEnqueued{ 0 };
+            uint64_t purgeEpoch{ 0 };
+            size_t deficitBytes{ 0 };
+            std::deque<BulkFrame> queue;
+        };
+
+        StreamState& EnsureStreamLocked(uint16_t streamId)
+        {
+            auto it = m_streams.find(streamId);
+            if (it != m_streams.end()) return it->second;
+            StreamState st{};
+            st.streamId = streamId;
+            return m_streams.emplace(streamId, std::move(st)).first->second;
+        }
+
+        void AppendOrderIfMissingLocked(uint16_t streamId)
+        {
+            if (std::find(m_rrOrder.begin(), m_rrOrder.end(), streamId) == m_rrOrder.end())
+            {
+                m_rrOrder.push_back(streamId);
+            }
+        }
+
+        void RemoveFromOrderLocked(uint16_t streamId)
+        {
+            m_rrOrder.erase(std::remove(m_rrOrder.begin(), m_rrOrder.end(), streamId), m_rrOrder.end());
+        }
+
+        static bool IsTransferEndFrame(BulkFrame const& frame)
+        {
+            if (frame.msgType != PeerProtocol::PeerMessageType::FileStreamEnd || frame.payload.empty())
+            {
+                return false;
+            }
+            std::string_view sv(reinterpret_cast<char const*>(frame.payload.data()), frame.payload.size());
+            auto end = ParseFileStreamEnd(sv);
+            return end.has_value() && end->scope == "transfer";
+        }
+
+        std::optional<BulkFrame> PopFromStreamLocked(size_t orderIndex, bool deductDeficit)
+        {
+            uint16_t sid = m_rrOrder[orderIndex];
+            auto it = m_streams.find(sid);
+            if (it == m_streams.end() || it->second.queue.empty())
+            {
+                m_rrOrder.erase(m_rrOrder.begin() + static_cast<ptrdiff_t>(orderIndex));
+                return std::nullopt;
+            }
+            auto& st = it->second;
+            BulkFrame out = std::move(st.queue.front());
+            st.queue.pop_front();
+
+            size_t const frameCost = (std::max)(size_t{ 1 }, out.payload.size());
+            if (deductDeficit)
+            {
+                st.deficitBytes = (st.deficitBytes >= frameCost) ? (st.deficitBytes - frameCost) : 0u;
+            }
+            if (IsTransferEndFrame(out))
+            {
+                st.activeFileStream = false;
+            }
+
+            m_rrOrder.erase(m_rrOrder.begin() + static_cast<ptrdiff_t>(orderIndex));
+            if (st.queue.empty())
+            {
+                st.deficitBytes = 0;
+            }
+            else
+            {
+                // 轮转至队尾，保证同优先级流公平交替
+                m_rrOrder.push_back(sid);
+            }
+            return out;
+        }
+
+        std::optional<BulkFrame> PopNextLocked()
+        {
+            // 清理空流项
+            m_rrOrder.erase(
+                std::remove_if(m_rrOrder.begin(), m_rrOrder.end(), [&](uint16_t sid) {
+                    auto it = m_streams.find(sid);
+                    return it == m_streams.end() || it->second.queue.empty();
+                }),
+                m_rrOrder.end());
+            if (m_rrOrder.empty()) return std::nullopt;
+
+            // 1. 严格优先扫描队头为 P0 的流（跨流抢占，同流内严格保序）
+            for (size_t i = 0; i < m_rrOrder.size(); ++i)
+            {
+                auto& st = m_streams.at(m_rrOrder[i]);
+                if (st.queue.front().priority == BulkPriority::P0)
+                {
+                    return PopFromStreamLocked(i, /*deductDeficit=*/false);
+                }
+            }
+
+            // 2. 扫描队头为 P1 的流（小文件 / 前 2MB 突发，轮询公平调度）
+            for (size_t i = 0; i < m_rrOrder.size(); ++i)
+            {
+                auto& st = m_streams.at(m_rrOrder[i]);
+                if (st.queue.front().priority == BulkPriority::P1)
+                {
+                    return PopFromStreamLocked(i, /*deductDeficit=*/false);
+                }
+            }
+
+            // 3. P2 大文件流采用 DRR（Deficit Round-Robin，量子 64KB）字节级公平交替
+            // 最多循环 8 轮（512KB > 256KB 最大分片），必定终止
+            for (int round = 0; round < 8 && !m_rrOrder.empty(); ++round)
+            {
+                size_t const n = m_rrOrder.size();
+                for (size_t step = 0; step < n; ++step)
+                {
+                    uint16_t sid = m_rrOrder.front();
+                    auto& st = m_streams.at(sid);
+                    size_t const frameCost = (std::max)(size_t{ 1 }, st.queue.front().payload.size());
+                    st.deficitBytes += kDrrQuantumBytes;
+                    if (st.deficitBytes >= frameCost)
+                    {
+                        return PopFromStreamLocked(0, /*deductDeficit=*/true);
+                    }
+                    // 本轮额度不足以发出一整帧：保留累计 deficit 并轮转到队尾
+                    m_rrOrder.pop_front();
+                    m_rrOrder.push_back(sid);
+                }
+            }
+
+            // 兜底：若存在极端异常大帧，直接弹出队头
+            return PopFromStreamLocked(0, /*deductDeficit=*/false);
+        }
+
+        size_t m_maxQueuedPerStream{ kMaxBulkQueuedFramesPerStream };
+        mutable std::mutex m_mutex;
+        std::condition_variable m_notEmptyCv;
+        std::condition_variable m_notFullCv;
+        bool m_shutdown{ false };
+        uint64_t m_globalFlushEpoch{ 0 };
+        std::unordered_map<uint16_t, StreamState> m_streams;
+        std::deque<uint16_t> m_rrOrder;
     };
 } // namespace ClipboardSync

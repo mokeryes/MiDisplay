@@ -22,11 +22,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
@@ -618,6 +621,58 @@ namespace ClipboardAndFileSync
 
     struct Manager::Impl
     {
+        struct SendSession
+        {
+            std::string transferId;
+            uint16_t streamId{ 0 };
+            uint32_t slotId{ 0 };
+            std::vector<std::filesystem::path> sourcePaths;
+            std::string targetOs;
+
+            std::atomic<bool> cancelled{ false };
+            std::atomic<bool> paused{ false };
+            std::atomic<bool> finished{ false };
+
+            std::mutex ctrlMutex;
+            std::condition_variable ctrlCv;
+            std::deque<ClipboardSync::BulkFrame> pendingOnResume;
+
+            std::thread worker;
+        };
+
+        struct ReceiveQueuedFrame
+        {
+            PeerProtocol::PeerMessageType msgType{ PeerProtocol::PeerMessageType::FileChunkData };
+            std::vector<uint8_t> payload;
+        };
+
+        struct ReceiveSession
+        {
+            std::string transferId;
+            uint16_t streamId{ 0 };
+            uint32_t slotId{ 0 };
+            ClipboardSync::PasteTargetKind targetKind{ ClipboardSync::PasteTargetKind::OtherApp };
+            bool isDragDrop{ false };
+            bool isDropFallbackToDefault{ false };
+            std::wstring destDir;
+            uint64_t startedAtTick{ 0 };
+
+            std::atomic<bool> paused{ false };
+            std::atomic<bool> aborted{ false };
+            std::atomic<bool> finished{ false };
+
+            std::mutex queueMutex;
+            std::condition_variable queueNotEmptyCv;
+            std::condition_variable queueNotFullCv;
+            std::deque<ReceiveQueuedFrame> queue;
+            bool closed{ false };
+            std::string abortReason;
+
+            std::unique_ptr<ClipboardSync::FileTransferReceiver> receiver;
+            uint64_t lastProgressFeedbackMs{ 0 };
+            std::thread writerThread;
+        };
+
         HWND listenerHwnd{ nullptr };
         bool listenerRegistered{ false };
         bool pasteHotkeyRegistered{ false };
@@ -631,34 +686,36 @@ namespace ClipboardAndFileSync
         Callbacks callbacks;
 
         ClipboardSync::ClipboardStateMachine stateMachine;
-        ClipboardSync::TransferProgressTracker progressTracker;
 
-        // 独立跨设备拖拽授权槽（叶子锁 dragTokenMutex，完全隔离于常规剪贴板 stateMachine）
-        mutable std::mutex dragTokenMutex;
+        // 多槽传输状态与终态墓碑表（叶子锁 trackerMutex，确保 UI 快照读取 100% 线程安全）
+        mutable std::mutex trackerMutex;
+        MultiTransferTracker multiTracker;
+
+        // 16 槽多 Token TTL 表（10 分钟）+ 兼容拖拽槽（叶子锁 tokenMutex）
+        mutable std::mutex tokenMutex;
+        FileTokenTable fileTokenTable;
         DragFileTokenSlot dragFileToken;
+
+        // 并发接收落盘同名冲突串行化互斥锁（叶子锁）
+        std::mutex destRenameMutex;
 
         // 目标端活跃远端拖拽会话（仅在托盘线程访问）
         std::optional<ClipboardSync::DragSessionSyncPayload> activeRemoteDrag;
-        bool completedFallbackDefaultNotice{ false };
 
-        // 并发发送状态
-        std::mutex sendMutex;
-        std::thread sendThread;
-        std::atomic<bool> sendCancelFlag{ false };
-        std::string activeSendTransferId;
-        uint64_t sendStreamEndSentAtMs{ 0 };
+        // 并发多路发送会话表（最多 4 路活跃，W6 永不在 UI 线程同步 join）
+        mutable std::mutex sendMutex;
+        std::unordered_map<std::string, std::shared_ptr<SendSession>> sendSessions;
+        std::vector<std::shared_ptr<SendSession>> retiringSendSessions;
 
-        // 并发 Bulk 接收状态（由 Bulk 读取线程写入，受 bulkMutex 保护）
-        std::mutex bulkMutex;
+        // 并发多路接收会话表（每路独立有界 16 帧串行写盘队列，绝不阻塞 Bulk 读循环）
+        mutable std::mutex recvMutex;
+        std::unordered_map<uint16_t, std::shared_ptr<ReceiveSession>> receiveSessionsByStream;
+        std::unordered_map<std::string, std::shared_ptr<ReceiveSession>> receiveSessionsByTransfer;
+        std::vector<std::shared_ptr<ReceiveSession>> retiringReceiveSessions;
+
+        // 剪贴板二进制 Blob 接收（叶子锁 blobMutex，独立于文件接收会话）
+        std::mutex blobMutex;
         ClipboardSync::ClipboardBlobReceiver blobReceiver;
-        std::unique_ptr<ClipboardSync::FileTransferReceiver> fileReceiver;
-        uint16_t activeRecvStreamId{ 0 };
-        std::string activeRecvTransferId;
-        ClipboardSync::PasteTargetKind activeRecvTargetKind{ ClipboardSync::PasteTargetKind::OtherApp };
-        bool activeRecvIsDragDrop{ false };
-        bool activeRecvFallbackDefault{ false };
-        std::wstring activeRecvDestDir;
-        uint64_t lastProgressFeedbackMs{ 0 };
 
         // 剪贴板 Blob 异步发送线程
         std::mutex blobSendMutex;
@@ -693,11 +750,22 @@ namespace ClipboardAndFileSync
         void UpdateTimerNeed()
         {
             if (!callbacks.onTransferTimerNeeded) return;
-            auto phase = progressTracker.Snapshot().phase;
-            bool need = (phase == ClipboardSync::TransferPhase::Running)
-                || (phase == ClipboardSync::TransferPhase::Completed)
-                || (phase == ClipboardSync::TransferPhase::Failed)
-                || (hotkeySuspendUntilMs > 0);
+            bool hasTrackerItems = false;
+            {
+                std::lock_guard<std::mutex> lock(trackerMutex);
+                hasTrackerItems = multiTracker.HasVisibleOrOngoing();
+            }
+            bool hasRetiring = false;
+            {
+                std::lock_guard<std::mutex> lock(sendMutex);
+                hasRetiring = !retiringSendSessions.empty();
+            }
+            if (!hasRetiring)
+            {
+                std::lock_guard<std::mutex> lock(recvMutex);
+                hasRetiring = !retiringReceiveSessions.empty();
+            }
+            bool need = hasTrackerItems || hasRetiring || (hotkeySuspendUntilMs > 0);
             callbacks.onTransferTimerNeeded(need);
         }
 
@@ -728,18 +796,180 @@ namespace ClipboardAndFileSync
             }
         }
 
-        void JoinSendThread()
+        // 非阻塞回收已经运行完毕的工作线程（W6：绝不在 UI 线程同步阻塞 join 活跃传输）
+        void ReapFinishedWorkers()
         {
-            std::thread toJoin;
+            std::vector<std::shared_ptr<SendSession>> readySends;
             {
                 std::lock_guard<std::mutex> lock(sendMutex);
-                sendCancelFlag.store(true, std::memory_order_release);
-                toJoin.swap(sendThread);
-                activeSendTransferId.clear();
+                for (auto it = retiringSendSessions.begin(); it != retiringSendSessions.end();)
+                {
+                    if ((*it)->finished.load(std::memory_order_acquire))
+                    {
+                        readySends.push_back(std::move(*it));
+                        it = retiringSendSessions.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
             }
-            if (toJoin.joinable())
+            for (auto& s : readySends)
             {
-                toJoin.join();
+                if (s->worker.joinable())
+                {
+                    if (s->worker.get_id() == std::this_thread::get_id()) s->worker.detach();
+                    else s->worker.join();
+                }
+            }
+
+            std::vector<std::shared_ptr<ReceiveSession>> readyRecvs;
+            {
+                std::lock_guard<std::mutex> lock(recvMutex);
+                for (auto it = retiringReceiveSessions.begin(); it != retiringReceiveSessions.end();)
+                {
+                    if ((*it)->finished.load(std::memory_order_acquire))
+                    {
+                        readyRecvs.push_back(std::move(*it));
+                        it = retiringReceiveSessions.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+            }
+            for (auto& r : readyRecvs)
+            {
+                if (r->writerThread.joinable())
+                {
+                    if (r->writerThread.get_id() == std::this_thread::get_id()) r->writerThread.detach();
+                    else r->writerThread.join();
+                }
+            }
+        }
+
+        void RetireSendSession(std::string const& transferId)
+        {
+            std::lock_guard<std::mutex> lock(sendMutex);
+            auto it = sendSessions.find(transferId);
+            if (it != sendSessions.end())
+            {
+                retiringSendSessions.push_back(std::move(it->second));
+                sendSessions.erase(it);
+            }
+        }
+
+        void RetireReceiveSession(std::string const& transferId, uint16_t streamId)
+        {
+            std::lock_guard<std::mutex> lock(recvMutex);
+            std::shared_ptr<ReceiveSession> sess;
+            auto itT = receiveSessionsByTransfer.find(transferId);
+            if (itT != receiveSessionsByTransfer.end())
+            {
+                sess = std::move(itT->second);
+                receiveSessionsByTransfer.erase(itT);
+            }
+            auto itS = receiveSessionsByStream.find(streamId);
+            if (itS != receiveSessionsByStream.end())
+            {
+                if (!sess) sess = std::move(itS->second);
+                receiveSessionsByStream.erase(itS);
+            }
+            if (sess)
+            {
+                retiringReceiveSessions.push_back(std::move(sess));
+            }
+        }
+
+        void SignalSendCancelled(std::shared_ptr<SendSession> const& session)
+        {
+            if (!session) return;
+            session->cancelled.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> cl(session->ctrlMutex);
+                session->pendingOnResume.clear();
+            }
+            if (callbacks.purgeBulkStream)
+            {
+                (void)callbacks.purgeBulkStream(session->streamId, /*rejectFuture=*/true);
+            }
+            session->ctrlCv.notify_all();
+        }
+
+        void SignalReceiveAborted(std::shared_ptr<ReceiveSession> const& session, std::string const& reason)
+        {
+            if (!session) return;
+            session->aborted.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> ql(session->queueMutex);
+                session->closed = true;
+                if (session->abortReason.empty()) session->abortReason = reason;
+                session->queue.clear();
+            }
+            session->queueNotEmptyCv.notify_all();
+            session->queueNotFullCv.notify_all();
+        }
+
+        void AbortAllSessionsAsync(std::string const& reason)
+        {
+            std::vector<std::shared_ptr<SendSession>> allSends;
+            {
+                std::lock_guard<std::mutex> lock(sendMutex);
+                for (auto& [tid, sess] : sendSessions)
+                {
+                    allSends.push_back(sess);
+                    retiringSendSessions.push_back(sess);
+                }
+                sendSessions.clear();
+            }
+            for (auto& s : allSends)
+            {
+                SignalSendCancelled(s);
+            }
+
+            std::vector<std::shared_ptr<ReceiveSession>> allRecvs;
+            {
+                std::lock_guard<std::mutex> lock(recvMutex);
+                for (auto& [tid, sess] : receiveSessionsByTransfer)
+                {
+                    allRecvs.push_back(sess);
+                    retiringReceiveSessions.push_back(sess);
+                }
+                receiveSessionsByTransfer.clear();
+                receiveSessionsByStream.clear();
+            }
+            for (auto& r : allRecvs)
+            {
+                SignalReceiveAborted(r, reason);
+            }
+        }
+
+        void JoinAllWorkersForShutdown()
+        {
+            AbortAllSessionsAsync("shutdown");
+
+            std::vector<std::shared_ptr<SendSession>> allSends;
+            {
+                std::lock_guard<std::mutex> lock(sendMutex);
+                allSends.swap(retiringSendSessions);
+            }
+            for (auto& s : allSends)
+            {
+                SignalSendCancelled(s);
+                if (s->worker.joinable()) s->worker.join();
+            }
+
+            std::vector<std::shared_ptr<ReceiveSession>> allRecvs;
+            {
+                std::lock_guard<std::mutex> lock(recvMutex);
+                allRecvs.swap(retiringReceiveSessions);
+            }
+            for (auto& r : allRecvs)
+            {
+                SignalReceiveAborted(r, "shutdown");
+                if (r->writerThread.joinable()) r->writerThread.join();
             }
         }
 
@@ -756,23 +986,39 @@ namespace ClipboardAndFileSync
             }
         }
 
-        void AbortReceiverLocked(std::string const& reason)
+        void SendTransferControl(
+            std::string const& transferId,
+            std::string const& action,
+            std::string const& reason,
+            uint64_t bytesDone = 0,
+            uint64_t totalBytes = 0) const
         {
-            if (fileReceiver)
-            {
-                fileReceiver->AbortAndCleanup(reason);
-                fileReceiver.reset();
-            }
-            activeRecvStreamId = 0;
-            activeRecvTransferId.clear();
-            activeRecvIsDragDrop = false;
-            activeRecvFallbackDefault = false;
+            if (!callbacks.sendControlJson || transferId.empty()) return;
+            ClipboardSync::FileTransferControlPayload ctrl{ transferId, action, reason, bytesDone, totalBytes };
+            callbacks.sendControlJson(
+                PeerProtocol::PeerMessageType::FileTransferControl,
+                ClipboardSync::SerializeFileTransferControl(ctrl),
+                0);
         }
 
-        std::optional<std::vector<std::filesystem::path>> ValidateDragToken(std::string_view token, uint64_t nowMs) const
+        std::optional<std::vector<std::filesystem::path>> ValidatePullTokenAny(std::string_view token, uint64_t nowMs) const
         {
-            std::lock_guard<std::mutex> lock(dragTokenMutex);
-            return dragFileToken.Validate(token, nowMs);
+            {
+                std::lock_guard<std::mutex> lock(tokenMutex);
+                if (auto hit = fileTokenTable.Validate(token, nowMs))
+                {
+                    return hit;
+                }
+                if (auto dragHit = dragFileToken.Validate(token, nowMs))
+                {
+                    return dragHit;
+                }
+            }
+            if (enabled)
+            {
+                return stateMachine.ValidatePullToken(token);
+            }
+            return std::nullopt;
         }
 
         void NotifyRemoteDragVisual(bool active, ClipboardSync::DragFileIconKind iconKind, int itemCount) const
@@ -906,17 +1152,34 @@ namespace ClipboardAndFileSync
             return true;
         }
 
+        bool EmitBulkRaw(
+            PeerProtocol::PeerMessageType msgType,
+            uint8_t const* data,
+            size_t len,
+            uint16_t streamId,
+            ClipboardSync::BulkPriority priority = ClipboardSync::BulkPriority::Auto) const
+        {
+            if (callbacks.sendBulkFrame)
+            {
+                return callbacks.sendBulkFrame(msgType, data, len, streamId, priority);
+            }
+            if (callbacks.sendBulkMessage)
+            {
+                return callbacks.sendBulkMessage(msgType, data, len, streamId);
+            }
+            return false;
+        }
+
         void StartBlobSendAsync(uint64_t clock, std::string mime, std::vector<uint8_t> bytes)
         {
-            if (!bulkConnected || !callbacks.sendBulkMessage || bytes.empty()) return;
+            if (!bulkConnected || (!callbacks.sendBulkFrame && !callbacks.sendBulkMessage) || bytes.empty()) return;
             JoinBlobSendThread();
 
             uint16_t streamId = AllocateStreamId();
             std::string originHostId = stateMachine.LocalHostId();
-            auto sendBulk = callbacks.sendBulkMessage;
 
             std::lock_guard<std::mutex> lock(blobSendMutex);
-            blobSendThread = std::thread([this, clock, mime = std::move(mime), bytes = std::move(bytes), streamId, originHostId, sendBulk]() {
+            blobSendThread = std::thread([this, clock, mime = std::move(mime), bytes = std::move(bytes), streamId, originHostId]() {
                 if (stopping.load(std::memory_order_acquire)) return;
 
                 ClipboardSync::ClipboardBlobStartPayload start{};
@@ -927,11 +1190,12 @@ namespace ClipboardAndFileSync
                 start.sha256 = ClipboardSync::Sha256Hex(bytes.data(), bytes.size());
 
                 std::string startJson = ClipboardSync::SerializeClipboardBlobStart(start);
-                if (!sendBulk(
+                if (!EmitBulkRaw(
                         PeerProtocol::PeerMessageType::ClipboardBlobStart,
                         reinterpret_cast<uint8_t const*>(startJson.data()),
                         startJson.size(),
-                        streamId))
+                        streamId,
+                        ClipboardSync::BulkPriority::P0))
                 {
                     return;
                 }
@@ -942,11 +1206,12 @@ namespace ClipboardAndFileSync
                 {
                     if (stopping.load(std::memory_order_acquire)) { ok = false; break; }
                     size_t chunk = (std::min)(ClipboardSync::kChunkSizeBytes, bytes.size() - offset);
-                    if (!sendBulk(
+                    if (!EmitBulkRaw(
                             PeerProtocol::PeerMessageType::ClipboardBlobChunk,
                             bytes.data() + offset,
                             chunk,
-                            streamId))
+                            streamId,
+                            ClipboardSync::BulkPriority::P0))
                     {
                         ok = false;
                         break;
@@ -956,11 +1221,16 @@ namespace ClipboardAndFileSync
 
                 ClipboardSync::ClipboardBlobEndPayload end{ clock, ok };
                 std::string endJson = ClipboardSync::SerializeClipboardBlobEnd(end);
-                sendBulk(
+                EmitBulkRaw(
                     PeerProtocol::PeerMessageType::ClipboardBlobEnd,
                     reinterpret_cast<uint8_t const*>(endJson.data()),
                     endJson.size(),
-                    streamId);
+                    streamId,
+                    ClipboardSync::BulkPriority::P0);
+                if (callbacks.removeBulkStream)
+                {
+                    callbacks.removeBulkStream(streamId);
+                }
             });
         }
 
@@ -1042,6 +1312,360 @@ namespace ClipboardAndFileSync
             return { DropTargetKind::FallbackDefault, fallback };
         }
 
+        // 每路独立串行写盘工作线程：消费 ReceiveSession 的有界 16 帧队列，绝不阻塞 PeerLink Bulk 读线程
+        void RunReceiveWriterLoop(std::shared_ptr<ReceiveSession> session)
+        {
+            auto formatDisplayErr = [](std::string const& reason) -> std::string {
+                if (reason == "insufficient_space") return "目标磁盘剩余空间不足（需预留 16 MB）";
+                if (reason == "sha256_mismatch") return "文件 SHA-256 校验失败，已自动清理";
+                return "接收失败：" + reason;
+            };
+
+            auto failAndNotify = [&](std::string const& reason) {
+                uint64_t done = session->receiver ? session->receiver->BytesDone() : 0;
+                uint64_t tot = session->receiver ? session->receiver->TotalBytes() : 0;
+                if (session->receiver)
+                {
+                    session->receiver->AbortAndCleanup(reason);
+                }
+                session->aborted.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> ql(session->queueMutex);
+                    session->closed = true;
+                    session->queue.clear();
+                }
+                session->queueNotFullCv.notify_all();
+
+                RetireReceiveSession(session->transferId, session->streamId);
+                SendTransferControl(session->transferId, "cancel", reason, done, tot);
+
+                std::string tid = session->transferId;
+                std::string displayErr = formatDisplayErr(reason);
+                PostToTray([this, tid = std::move(tid), displayErr = std::move(displayErr)]() {
+                    uint64_t now = NowSteadyMs();
+                    bool updated = false;
+                    {
+                        std::lock_guard<std::mutex> lock(trackerMutex);
+                        updated = multiTracker.MarkFailed(tid, now, displayErr);
+                    }
+                    if (updated) NotifyUi();
+                });
+            };
+
+            while (!stopping.load(std::memory_order_acquire))
+            {
+                ReceiveQueuedFrame item{};
+                {
+                    std::unique_lock<std::mutex> ql(session->queueMutex);
+                    session->queueNotEmptyCv.wait(ql, [&]() {
+                        return !session->queue.empty()
+                            || session->aborted.load(std::memory_order_acquire)
+                            || session->closed
+                            || stopping.load(std::memory_order_acquire);
+                    });
+                    if (session->aborted.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                    if (session->queue.empty())
+                    {
+                        if (session->closed) break;
+                        continue;
+                    }
+                    item = std::move(session->queue.front());
+                    session->queue.pop_front();
+                }
+                session->queueNotFullCv.notify_one();
+
+                if (!session->receiver) break;
+                std::string const& tid = session->transferId;
+
+                if (item.msgType == PeerProtocol::PeerMessageType::FileStreamManifest)
+                {
+                    std::string_view json(reinterpret_cast<char const*>(item.payload.data()), item.payload.size());
+                    auto mf = ClipboardSync::ParseFileStreamManifest(json);
+                    if (!mf) continue;
+                    if (!session->receiver->OnManifest(*mf))
+                    {
+                        std::string reason = session->receiver->ErrorReason();
+                        if (reason.empty()) reason = "manifest_failed";
+                        failAndNotify(reason);
+                        break;
+                    }
+                    uint64_t done = session->receiver->BytesDone();
+                    uint64_t tot = session->receiver->TotalBytes();
+                    int filesDone = session->receiver->FilesDone();
+                    int totalFiles = session->receiver->TotalFiles();
+                    bool mfFinal = session->receiver->ManifestFinal();
+                    uint64_t now = NowSteadyMs();
+                    PostToTray([this, tid, now, done, tot, filesDone, totalFiles, mfFinal]() {
+                        bool updated = false;
+                        {
+                            std::lock_guard<std::mutex> lock(trackerMutex);
+                            updated = multiTracker.MarkManifestReceived(tid, now, done, tot, filesDone, totalFiles, mfFinal);
+                        }
+                        if (updated) NotifyUi();
+                    });
+                    continue;
+                }
+
+                if (item.msgType == PeerProtocol::PeerMessageType::FileTreeEntry)
+                {
+                    std::string_view json(reinterpret_cast<char const*>(item.payload.data()), item.payload.size());
+                    auto te = ClipboardSync::ParseFileTreeEntry(json);
+                    if (!te || !session->receiver->OnTreeEntry(*te))
+                    {
+                        std::string reason = session->receiver->ErrorReason();
+                        if (reason.empty()) reason = "invalid_tree_entry";
+                        failAndNotify(reason);
+                        break;
+                    }
+                    uint64_t now = NowSteadyMs();
+                    {
+                        std::lock_guard<std::mutex> lock(trackerMutex);
+                        multiTracker.TouchDataActivity(tid, now);
+                    }
+                    continue;
+                }
+
+                if (item.msgType == PeerProtocol::PeerMessageType::FileChunkData)
+                {
+                    // 暂停期间到达的 1~2 个在途分片照常写入 .midisplay-part 并累加 SHA-256（绝不丢片、绝不把状态改回 Running）
+                    if (!session->receiver->OnChunkData(item.payload.data(), item.payload.size()))
+                    {
+                        std::string reason = session->receiver->ErrorReason();
+                        if (reason.empty()) reason = "chunk_write_failed";
+                        failAndNotify(reason);
+                        break;
+                    }
+
+                    uint64_t now = NowSteadyMs();
+                    {
+                        std::lock_guard<std::mutex> lock(trackerMutex);
+                        multiTracker.TouchDataActivity(tid, now);
+                    }
+
+                    bool const pausedNow = session->paused.load(std::memory_order_acquire);
+                    if (pausedNow)
+                    {
+                        uint64_t done = session->receiver->BytesDone();
+                        uint64_t tot = session->receiver->TotalBytes();
+                        int filesDone = session->receiver->FilesDone();
+                        int totalFiles = session->receiver->TotalFiles();
+                        bool mfFinal = session->receiver->ManifestFinal();
+                        PostToTray([this, tid, now, done, tot, filesDone, totalFiles, mfFinal]() {
+                            bool updated = false;
+                            {
+                                std::lock_guard<std::mutex> lock(trackerMutex);
+                                updated = multiTracker.Update(tid, now, done, tot, filesDone, totalFiles, mfFinal);
+                            }
+                            if (updated) NotifyUi();
+                        });
+                    }
+                    else if (now >= session->lastProgressFeedbackMs
+                        && (now - session->lastProgressFeedbackMs) >= ClipboardSync::kProgressFeedbackIntervalMs)
+                    {
+                        session->lastProgressFeedbackMs = now;
+                        uint64_t done = session->receiver->BytesDone();
+                        uint64_t tot = session->receiver->TotalBytes();
+                        int filesDone = session->receiver->FilesDone();
+                        int totalFiles = session->receiver->TotalFiles();
+                        bool mfFinal = session->receiver->ManifestFinal();
+
+                        SendTransferControl(tid, "progress", "", done, tot);
+
+                        PostToTray([this, tid, now, done, tot, filesDone, totalFiles, mfFinal]() {
+                            bool updated = false;
+                            {
+                                std::lock_guard<std::mutex> lock(trackerMutex);
+                                updated = multiTracker.Update(tid, now, done, tot, filesDone, totalFiles, mfFinal);
+                            }
+                            if (updated) NotifyUi();
+                        });
+                    }
+                    continue;
+                }
+
+                if (item.msgType == PeerProtocol::PeerMessageType::FileStreamEnd)
+                {
+                    std::string_view json(reinterpret_cast<char const*>(item.payload.data()), item.payload.size());
+                    auto se = ClipboardSync::ParseFileStreamEnd(json);
+                    if (!se || !session->receiver->OnStreamEnd(*se))
+                    {
+                        std::string reason = session->receiver->ErrorReason();
+                        if (reason.empty()) reason = "stream_end_failed";
+                        failAndNotify(reason);
+                        break;
+                    }
+
+                    if (se->scope == "transfer" && session->receiver->IsCompleted())
+                    {
+                        uint64_t done = session->receiver->BytesDone();
+                        uint64_t tot = (std::max)(session->receiver->TotalBytes(), done);
+                        int filesDone = session->receiver->FilesDone();
+                        auto finalized = session->receiver->FinalizedPaths();
+                        auto targetKind = session->targetKind;
+                        bool const isDragDrop = session->isDragDrop;
+                        bool const isFallbackDefault = session->isDropFallbackToDefault;
+
+                        RetireReceiveSession(tid, session->streamId);
+                        SendTransferControl(tid, "complete_ack", "", done, tot);
+
+                        std::string firstPathUtf8 = finalized.empty() ? std::string{} : ClipboardSync::FsPathToUtf8(finalized.front());
+                        PostToTray([this, tid, done, tot, filesDone, targetKind, isDragDrop, isFallbackDefault, finalized = std::move(finalized), firstPathUtf8 = std::move(firstPathUtf8)]() {
+                            uint64_t now = NowSteadyMs();
+                            bool under250 = false;
+                            bool marked = false;
+                            {
+                                std::lock_guard<std::mutex> lock(trackerMutex);
+                                // W5: 仅当槽位仍在未终结态且未进墓碑表才允许置完成
+                                if (multiTracker.IsOngoing(tid) && !multiTracker.IsTombstoned(tid, now))
+                                {
+                                    multiTracker.Update(tid, now, done, tot, filesDone, filesDone, true);
+                                    marked = multiTracker.MarkCompleted(tid, now, firstPathUtf8, isDragDrop && isFallbackDefault, &under250);
+                                }
+                            }
+                            if (marked)
+                            {
+                                // 每路独立 < 250ms 小文件直贴聊天/任意应用（仅常规 Ctrl+V；跨设备拖拽绝不篡改系统剪贴板）
+                                if (!isDragDrop && targetKind == ClipboardSync::PasteTargetKind::OtherApp && under250 && !finalized.empty())
+                                {
+                                    if (WriteFilesHdropToClipboard(finalized))
+                                    {
+                                        hotkeySuspendUntilMs = now + 180;
+                                        SyncPasteHotkey();
+                                        InjectSyntheticCtrlV();
+                                    }
+                                }
+                                NotifyUi();
+                            }
+                        });
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // 退出前确保未完成的暂存 .midisplay-part 被彻底清理
+            if (session->receiver && !session->receiver->IsCompleted())
+            {
+                std::string reason;
+                {
+                    std::lock_guard<std::mutex> ql(session->queueMutex);
+                    reason = session->abortReason.empty() ? "aborted" : session->abortReason;
+                }
+                session->receiver->AbortAndCleanup(reason);
+            }
+            RetireReceiveSession(session->transferId, session->streamId);
+            session->finished.store(true, std::memory_order_release);
+        }
+
+        bool StartReceiveSession(
+            std::string const& token,
+            std::wstring const& headlineW,
+            ClipboardSync::PasteTargetKind pasteKind,
+            std::wstring const& destDir,
+            int initialItemCount,
+            uint64_t knownBytes,
+            bool hasDirectories,
+            bool isDragDrop,
+            bool isFallbackDefault,
+            std::string const& logContext)
+        {
+            if (!controlConnected || !bulkConnected || token.empty())
+            {
+                return false;
+            }
+
+            uint64_t nowMs = NowSteadyMs();
+            std::string transferId = ClipboardSync::GenerateTransferId();
+            uint16_t streamId = AllocateStreamId();
+            uint32_t slotId = 0;
+
+            {
+                std::lock_guard<std::mutex> lock(trackerMutex);
+                if (!multiTracker.CanStartReceive())
+                {
+                    MiDisplay::AppLogger::Shared().Warn(
+                        "[TRANSFER] reject new receive (" + logContext + "): concurrency limit reached (activeRecv="
+                        + std::to_string(multiTracker.ActiveReceiveCount())
+                        + ", totalOngoing=" + std::to_string(multiTracker.OngoingCount()) + ")",
+                        MiDisplay::LogCategory::App);
+                    return false;
+                }
+                slotId = multiTracker.Begin(
+                    transferId,
+                    ClipboardSync::TransferDirection::Receiving,
+                    Util::WideToUtf8(headlineW),
+                    pasteKind,
+                    Util::WideToUtf8(destDir),
+                    nowMs,
+                    (std::max)(1, initialItemCount),
+                    knownBytes,
+                    !hasDirectories,
+                    isDragDrop);
+            }
+            if (slotId == 0) return false;
+
+            std::error_code dirEc;
+            std::filesystem::create_directories(std::filesystem::path(destDir), dirEc);
+
+            auto session = std::make_shared<ReceiveSession>();
+            session->transferId = transferId;
+            session->streamId = streamId;
+            session->slotId = slotId;
+            session->targetKind = pasteKind;
+            session->isDragDrop = isDragDrop;
+            session->isDropFallbackToDefault = isFallbackDefault;
+            session->destDir = destDir;
+            session->startedAtTick = nowMs;
+            session->lastProgressFeedbackMs = nowMs;
+            session->receiver = std::make_unique<ClipboardSync::FileTransferReceiver>(
+                transferId,
+                std::filesystem::path(destDir),
+                /*sanitizeForWindows=*/true,
+                &QueryWin32FreeDiskSpace,
+                &destRenameMutex);
+
+            {
+                std::lock_guard<std::mutex> lock(recvMutex);
+                receiveSessionsByStream[streamId] = session;
+                receiveSessionsByTransfer[transferId] = session;
+            }
+
+            session->writerThread = std::thread([this, session]() {
+                RunReceiveWriterLoop(session);
+            });
+
+            ClipboardSync::FilePullRequestPayload req{};
+            req.transferId = transferId;
+            req.token = token;
+            req.streamId = streamId;
+            req.targetOs = "windows";
+            bool sent = false;
+            if (callbacks.sendControlJson)
+            {
+                sent = callbacks.sendControlJson(
+                    PeerProtocol::PeerMessageType::FilePullRequest,
+                    ClipboardSync::SerializeFilePullRequest(req),
+                    0);
+            }
+            if (!sent)
+            {
+                RetireReceiveSession(transferId, streamId);
+                SignalReceiveAborted(session, "send_pull_request_failed");
+                {
+                    std::lock_guard<std::mutex> lock(trackerMutex);
+                    multiTracker.MarkFailed(transferId, NowSteadyMs(), "无法发送文件拉取请求");
+                }
+                NotifyUi();
+                return false;
+            }
+
+            NotifyUi();
+            return true;
+        }
+
         void TriggerDragDropReceive(
             ClipboardSync::DragSessionSyncPayload const& drag,
             DetectedDropTarget const& dropTarget)
@@ -1051,19 +1675,6 @@ namespace ClipboardAndFileSync
                 return;
             }
 
-            uint64_t nowMs = NowSteadyMs();
-            if (progressTracker.Snapshot().phase == ClipboardSync::TransferPhase::Running)
-            {
-                progressTracker.RevealCapsule(nowMs);
-                NotifyUi();
-                return;
-            }
-
-            std::error_code dirEc;
-            std::filesystem::create_directories(std::filesystem::path(dropTarget.destDir), dirEc);
-
-            std::string transferId = ClipboardSync::GenerateTransferId();
-            uint16_t streamId = AllocateStreamId();
             std::wstring headlineW = FormatDragHeadline(drag);
             ClipboardSync::PasteTargetKind pasteKind =
                 (dropTarget.kind == DropTargetKind::Desktop)
@@ -1072,62 +1683,30 @@ namespace ClipboardAndFileSync
                     ? ClipboardSync::PasteTargetKind::Explorer
                     : ClipboardSync::PasteTargetKind::OtherApp);
             bool const isFallback = (dropTarget.kind == DropTargetKind::FallbackDefault);
-
-            {
-                std::lock_guard<std::mutex> lock(bulkMutex);
-                AbortReceiverLocked("superseded");
-                fileReceiver = std::make_unique<ClipboardSync::FileTransferReceiver>(
-                    transferId,
-                    std::filesystem::path(dropTarget.destDir),
-                    /*sanitizeForWindows=*/true,
-                    &QueryWin32FreeDiskSpace);
-                activeRecvStreamId = streamId;
-                activeRecvTransferId = transferId;
-                activeRecvTargetKind = pasteKind;
-                activeRecvIsDragDrop = true;
-                activeRecvFallbackDefault = isFallback;
-                activeRecvDestDir = dropTarget.destDir;
-                lastProgressFeedbackMs = nowMs;
-            }
-
-            sendStreamEndSentAtMs = 0;
-            completedFallbackDefaultNotice = false;
-            progressTracker.Begin(
-                transferId,
-                ClipboardSync::TransferDirection::Receiving,
-                Util::WideToUtf8(headlineW),
-                pasteKind,
-                Util::WideToUtf8(dropTarget.destDir),
-                nowMs,
-                (std::max)(1, drag.itemCount),
-                drag.knownBytes,
-                !drag.hasDirectories);
-
             std::string kindTag = (dropTarget.kind == DropTargetKind::Desktop)
                 ? "desktop"
                 : ((dropTarget.kind == DropTargetKind::Explorer) ? "explorer" : "fallback_default");
-            MiDisplay::AppLogger::Shared().Info(
-                "[DRAG-DROP] pull_start dragId=" + drag.dragId
-                + " transferId=" + transferId
-                + " target=" + kindTag
-                + " dest=" + Util::WideToUtf8(dropTarget.destDir)
-                + " count=" + std::to_string((std::max)(1, drag.itemCount))
-                + " knownBytes=" + std::to_string(drag.knownBytes),
-                MiDisplay::LogCategory::App);
 
-            ClipboardSync::FilePullRequestPayload req{};
-            req.transferId = transferId;
-            req.token = drag.token;
-            req.streamId = streamId;
-            req.targetOs = "windows";
-            if (callbacks.sendControlJson)
+            if (StartReceiveSession(
+                    drag.token,
+                    headlineW,
+                    pasteKind,
+                    dropTarget.destDir,
+                    (std::max)(1, drag.itemCount),
+                    drag.knownBytes,
+                    drag.hasDirectories,
+                    /*isDragDrop=*/true,
+                    isFallback,
+                    "drag:" + drag.dragId))
             {
-                callbacks.sendControlJson(
-                    PeerProtocol::PeerMessageType::FilePullRequest,
-                    ClipboardSync::SerializeFilePullRequest(req),
-                    0);
+                MiDisplay::AppLogger::Shared().Info(
+                    "[DRAG-DROP] pull_start dragId=" + drag.dragId
+                    + " target=" + kindTag
+                    + " dest=" + Util::WideToUtf8(dropTarget.destDir)
+                    + " count=" + std::to_string((std::max)(1, drag.itemCount))
+                    + " knownBytes=" + std::to_string(drag.knownBytes),
+                    MiDisplay::LogCategory::App);
             }
-            NotifyUi();
         }
 
         void TriggerPaste(bool forceDefaultDir)
@@ -1136,66 +1715,242 @@ namespace ClipboardAndFileSync
             auto const& armedOpt = stateMachine.ArmedRemoteIndex();
             if (!armedOpt.has_value() || armedOpt->cleared || armedOpt->token.empty()) return;
 
-            uint64_t nowMs = NowSteadyMs();
-            if (progressTracker.Snapshot().phase == ClipboardSync::TransferPhase::Running)
-            {
-                // 传输已在进行中：不重复发起，保持悬浮胶囊常驻可见
-                progressTracker.RevealCapsule(nowMs);
-                NotifyUi();
-                return;
-            }
-
             auto target = DetectPasteTarget(forceDefaultDir);
-            std::error_code dirEc;
-            std::filesystem::create_directories(std::filesystem::path(target.destDir), dirEc);
-
-            std::string transferId = ClipboardSync::GenerateTransferId();
-            uint16_t streamId = AllocateStreamId();
             std::wstring headlineW = FormatIndexHeadline(*armedOpt);
-
-            {
-                std::lock_guard<std::mutex> lock(bulkMutex);
-                AbortReceiverLocked("superseded");
-                fileReceiver = std::make_unique<ClipboardSync::FileTransferReceiver>(
-                    transferId,
-                    std::filesystem::path(target.destDir),
-                    /*sanitizeForWindows=*/true,
-                    &QueryWin32FreeDiskSpace);
-                activeRecvStreamId = streamId;
-                activeRecvTransferId = transferId;
-                activeRecvTargetKind = target.kind;
-                activeRecvIsDragDrop = false;
-                activeRecvFallbackDefault = false;
-                activeRecvDestDir = target.destDir;
-                lastProgressFeedbackMs = nowMs;
-            }
-
-            sendStreamEndSentAtMs = 0;
-            completedFallbackDefaultNotice = false;
-            progressTracker.Begin(
-                transferId,
-                ClipboardSync::TransferDirection::Receiving,
-                Util::WideToUtf8(headlineW),
+            (void)StartReceiveSession(
+                armedOpt->token,
+                headlineW,
                 target.kind,
-                Util::WideToUtf8(target.destDir),
-                nowMs,
+                target.destDir,
                 armedOpt->itemCount,
                 armedOpt->knownBytes,
-                !armedOpt->hasDirectories);
+                armedOpt->hasDirectories,
+                /*isDragDrop=*/false,
+                /*isFallbackDefault=*/false,
+                "paste");
+        }
 
-            ClipboardSync::FilePullRequestPayload req{};
-            req.transferId = transferId;
-            req.token = armedOpt->token;
-            req.streamId = streamId;
-            req.targetOs = "windows";
-            if (callbacks.sendControlJson)
+        bool ApplyPause(std::string const& transferId, std::string const& reason, bool notifyPeer)
+        {
+            uint64_t now = NowSteadyMs();
+            std::optional<ClipboardSync::TransferSnapshot> snapOpt;
             {
-                callbacks.sendControlJson(
-                    PeerProtocol::PeerMessageType::FilePullRequest,
-                    ClipboardSync::SerializeFilePullRequest(req),
-                    0);
+                std::lock_guard<std::mutex> lock(trackerMutex);
+                snapOpt = multiTracker.FindSnapshot(transferId);
+                if (!snapOpt || snapOpt->phase != ClipboardSync::TransferPhase::Running)
+                {
+                    return false;
+                }
+                if (!multiTracker.Pause(transferId, now))
+                {
+                    return false;
+                }
+            }
+
+            if (snapOpt->direction == ClipboardSync::TransferDirection::Sending)
+            {
+                std::shared_ptr<SendSession> sess;
+                {
+                    std::lock_guard<std::mutex> lock(sendMutex);
+                    auto it = sendSessions.find(transferId);
+                    if (it != sendSessions.end()) sess = it->second;
+                }
+                if (sess)
+                {
+                    sess->paused.store(true, std::memory_order_release);
+                    if (callbacks.purgeBulkStream)
+                    {
+                        auto purged = callbacks.purgeBulkStream(sess->streamId, /*rejectFuture=*/true);
+                        if (!purged.empty())
+                        {
+                            std::lock_guard<std::mutex> cl(sess->ctrlMutex);
+                            for (auto& f : purged)
+                            {
+                                sess->pendingOnResume.push_back(std::move(f));
+                            }
+                        }
+                    }
+                    sess->ctrlCv.notify_all();
+                }
+            }
+            else if (snapOpt->direction == ClipboardSync::TransferDirection::Receiving)
+            {
+                std::shared_ptr<ReceiveSession> sess;
+                {
+                    std::lock_guard<std::mutex> lock(recvMutex);
+                    auto it = receiveSessionsByTransfer.find(transferId);
+                    if (it != receiveSessionsByTransfer.end()) sess = it->second;
+                }
+                if (sess)
+                {
+                    sess->paused.store(true, std::memory_order_release);
+                }
+            }
+
+            if (notifyPeer)
+            {
+                SendTransferControl(
+                    transferId,
+                    "pause",
+                    reason.empty() ? "user_paused" : reason,
+                    snapOpt->bytesDone,
+                    snapOpt->totalBytes);
             }
             NotifyUi();
+            return true;
+        }
+
+        bool ApplyResume(std::string const& transferId, std::string const& reason, bool notifyPeer)
+        {
+            uint64_t now = NowSteadyMs();
+            std::optional<ClipboardSync::TransferSnapshot> snapOpt;
+            {
+                std::lock_guard<std::mutex> lock(trackerMutex);
+                snapOpt = multiTracker.FindSnapshot(transferId);
+                if (!snapOpt || snapOpt->phase != ClipboardSync::TransferPhase::Paused)
+                {
+                    return false;
+                }
+                if (!multiTracker.Resume(transferId, now))
+                {
+                    return false;
+                }
+            }
+
+            if (snapOpt->direction == ClipboardSync::TransferDirection::Sending)
+            {
+                std::shared_ptr<SendSession> sess;
+                {
+                    std::lock_guard<std::mutex> lock(sendMutex);
+                    auto it = sendSessions.find(transferId);
+                    if (it != sendSessions.end()) sess = it->second;
+                }
+                if (sess)
+                {
+                    if (callbacks.unblockBulkStream)
+                    {
+                        callbacks.unblockBulkStream(sess->streamId);
+                    }
+                    {
+                        std::lock_guard<std::mutex> cl(sess->ctrlMutex);
+                        sess->paused.store(false, std::memory_order_release);
+                    }
+                    sess->ctrlCv.notify_all();
+                }
+            }
+            else if (snapOpt->direction == ClipboardSync::TransferDirection::Receiving)
+            {
+                std::shared_ptr<ReceiveSession> sess;
+                {
+                    std::lock_guard<std::mutex> lock(recvMutex);
+                    auto it = receiveSessionsByTransfer.find(transferId);
+                    if (it != receiveSessionsByTransfer.end()) sess = it->second;
+                }
+                if (sess)
+                {
+                    sess->paused.store(false, std::memory_order_release);
+                }
+            }
+
+            if (notifyPeer)
+            {
+                SendTransferControl(
+                    transferId,
+                    "resume",
+                    reason.empty() ? "user_resumed" : reason,
+                    snapOpt->bytesDone,
+                    snapOpt->totalBytes);
+            }
+            NotifyUi();
+            return true;
+        }
+
+        bool ApplyCancel(std::string const& transferId, std::string const& reason, bool notifyPeer)
+        {
+            uint64_t now = NowSteadyMs();
+            std::optional<ClipboardSync::TransferSnapshot> snapOpt;
+            {
+                std::lock_guard<std::mutex> lock(trackerMutex);
+                snapOpt = multiTracker.FindSnapshot(transferId);
+                if (!snapOpt || !ClipboardSync::IsOngoing(snapOpt->phase))
+                {
+                    return false;
+                }
+            }
+
+            if (notifyPeer)
+            {
+                SendTransferControl(
+                    transferId,
+                    "cancel",
+                    reason.empty() ? "user_cancelled" : reason,
+                    snapOpt->bytesDone,
+                    snapOpt->totalBytes);
+            }
+
+            if (snapOpt->direction == ClipboardSync::TransferDirection::Sending)
+            {
+                std::shared_ptr<SendSession> sess;
+                {
+                    std::lock_guard<std::mutex> lock(sendMutex);
+                    auto it = sendSessions.find(transferId);
+                    if (it != sendSessions.end())
+                    {
+                        sess = it->second;
+                        retiringSendSessions.push_back(sess);
+                        sendSessions.erase(it);
+                    }
+                }
+                // W3: 立即从 sendSessions 摘除、PurgeBulkStream、唤醒挂起线程，且绝不补发 0x29 FileStreamEnd(ok=false)
+                SignalSendCancelled(sess);
+            }
+            else if (snapOpt->direction == ClipboardSync::TransferDirection::Receiving)
+            {
+                std::shared_ptr<ReceiveSession> sess;
+                {
+                    std::lock_guard<std::mutex> lock(recvMutex);
+                    auto it = receiveSessionsByTransfer.find(transferId);
+                    if (it != receiveSessionsByTransfer.end())
+                    {
+                        sess = it->second;
+                        receiveSessionsByStream.erase(sess->streamId);
+                        receiveSessionsByTransfer.erase(it);
+                        retiringReceiveSessions.push_back(sess);
+                    }
+                }
+                SignalReceiveAborted(sess, reason.empty() ? "user_cancelled" : reason);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(trackerMutex);
+                if (!notifyPeer && reason == "insufficient_space")
+                {
+                    multiTracker.MarkFailed(transferId, now, "对端磁盘空间不足");
+                }
+                else if (!notifyPeer && reason == "bulk_disconnected")
+                {
+                    multiTracker.MarkFailed(transferId, now, "传输通道已断开");
+                }
+                else if (!notifyPeer && reason == "invalid_or_expired_token")
+                {
+                    multiTracker.MarkFailed(transferId, now, "文件拉取令牌已过期");
+                }
+                else if (!notifyPeer && reason == "too_many_transfers")
+                {
+                    multiTracker.MarkFailed(transferId, now, "并发传输数量已达上限");
+                }
+                else if (!notifyPeer && !reason.empty() && reason != "user_cancelled" && reason != "peer_cancelled")
+                {
+                    multiTracker.MarkFailed(transferId, now, "传输已取消");
+                }
+                else
+                {
+                    multiTracker.MarkCancelled(transferId, now);
+                }
+            }
+
+            NotifyUi();
+            return true;
         }
     };
 
@@ -1236,24 +1991,26 @@ namespace ClipboardAndFileSync
     {
         if (!m_impl) return;
         m_impl->stopping.store(true, std::memory_order_release);
-        m_impl->sendStreamEndSentAtMs = 0;
-        m_impl->JoinSendThread();
+        m_impl->JoinAllWorkersForShutdown();
         m_impl->JoinBlobSendThread();
         {
-            std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
-            m_impl->AbortReceiverLocked("shutdown");
+            std::lock_guard<std::mutex> lock(m_impl->blobMutex);
             m_impl->blobReceiver.Reset();
         }
         {
-            std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+            std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
+            m_impl->fileTokenTable.RevokeAll();
             m_impl->dragFileToken.Revoke();
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            m_impl->multiTracker.ClearAll();
         }
         if (m_impl->activeRemoteDrag.has_value())
         {
             m_impl->activeRemoteDrag.reset();
             m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
         }
-        m_impl->completedFallbackDefaultNotice = false;
         if (m_impl->listenerHwnd)
         {
             if (m_impl->pasteHotkeyRegistered)
@@ -1277,7 +2034,14 @@ namespace ClipboardAndFileSync
         if (!enabled)
         {
             m_impl->stateMachine.DisarmRemoteIndex();
-            CancelActiveTransfer();
+            auto snaps = GetTransferSnapshots();
+            for (auto const& s : snaps)
+            {
+                if (ClipboardSync::IsOngoing(s.phase))
+                {
+                    CancelTransfer(s.transferId, "user_cancelled");
+                }
+            }
         }
         m_impl->SyncPasteHotkey();
         m_impl->NotifyUi();
@@ -1290,29 +2054,40 @@ namespace ClipboardAndFileSync
 
     void Manager::SetPeerConnectionState(bool controlConnected, bool bulkConnected, std::string peerOs)
     {
-        bool wasConnected = m_impl->controlConnected;
+        bool const wasControlConnected = m_impl->controlConnected;
+        bool const wasBulkConnected = m_impl->bulkConnected;
         m_impl->controlConnected = controlConnected;
         m_impl->bulkConnected = bulkConnected;
         if (!peerOs.empty()) m_impl->peerOs = std::move(peerOs);
 
-        if (wasConnected && !controlConnected)
+        // W1: 只要 bulkConnected 变为 false（即使 Control 仍在线）或 Control 断连，
+        // 立即中止所有活跃与已暂停的收发会话、清理 .midisplay-part 并转入 Failed
+        bool const bulkDropped = (wasBulkConnected && !bulkConnected);
+        bool const ctrlDropped = (wasControlConnected && !controlConnected);
+        if (bulkDropped || ctrlDropped)
         {
-            // 对端断线：立即清理暂存 .midisplay-part 并解除 Ctrl+V 拦截
-            m_impl->sendStreamEndSentAtMs = 0;
-            m_impl->JoinSendThread();
+            uint64_t now = NowSteadyMs();
+            std::string const reason = ctrlDropped ? "peer_disconnected" : "bulk_disconnected";
+            std::string const displayErr = ctrlDropped ? "对端连接已断开" : "传输通道已断开";
+
+            m_impl->AbortAllSessionsAsync(reason);
             {
-                std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
-                m_impl->AbortReceiverLocked("peer_disconnected");
+                std::lock_guard<std::mutex> lock(m_impl->blobMutex);
                 m_impl->blobReceiver.Reset();
             }
-            if (m_impl->progressTracker.Snapshot().phase == ClipboardSync::TransferPhase::Running)
             {
-                m_impl->progressTracker.MarkFailed(NowSteadyMs(), "对端连接已断开");
+                std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                (void)m_impl->multiTracker.FailAllOngoing(now, displayErr);
             }
+        }
+
+        if (ctrlDropped)
+        {
             m_impl->stateMachine.DisarmRemoteIndex();
             {
-                std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+                std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
                 m_impl->dragFileToken.Revoke();
+                m_impl->fileTokenTable.RevokeDrag();
             }
             if (m_impl->activeRemoteDrag.has_value())
             {
@@ -1330,9 +2105,12 @@ namespace ClipboardAndFileSync
         std::vector<std::filesystem::path> const& paths)
     {
         if (!m_impl || m_impl->stopping.load(std::memory_order_acquire)) return;
+        uint64_t now = NowSteadyMs();
         {
-            std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
-            m_impl->dragFileToken.Authorize(token, dragId, paths, NowSteadyMs(), kDragFileTokenTtlMs);
+            std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
+            m_impl->dragFileToken.Authorize(token, dragId, paths, now, kDragFileTokenTtlMs);
+            m_impl->fileTokenTable.Authorize(
+                token, paths, now, FileTokenKind::Drag, dragId, ClipboardSync::kFileTokenTtlMs);
         }
         MiDisplay::AppLogger::Shared().Info(
             "[DRAG-TOKEN] authorize dragId=" + dragId + " items=" + std::to_string(paths.size()),
@@ -1343,8 +2121,9 @@ namespace ClipboardAndFileSync
     {
         if (!m_impl) return;
         {
-            std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+            std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
             m_impl->dragFileToken.Revoke(dragId);
+            m_impl->fileTokenTable.RevokeDrag(dragId);
         }
         MiDisplay::AppLogger::Shared().Info(
             "[DRAG-TOKEN] revoke dragId=" + (dragId.empty() ? std::string("*") : dragId),
@@ -1386,7 +2165,7 @@ namespace ClipboardAndFileSync
             return;
         }
 
-        // 本机发生真实复制行为：无论同步开关或连线状态，首先立即失效 RemoteFileIndex 归还原生 Ctrl+V
+        // 本机发生真实复制行为：仅清空「待粘贴剪贴板索引提示」，绝不销毁 16 槽多 Token 表中的拖拽或近期文件拉取 Token
         bool hadArmed = m_impl->stateMachine.IsRemoteFileIndexArmed();
         if (!m_impl->enabled || !m_impl->controlConnected)
         {
@@ -1437,7 +2216,7 @@ namespace ClipboardAndFileSync
             }
         }
 
-        // 分类 1：CF_HDROP（1..N 个任意大小文件/文件夹，仅顶层 stat，<0.2ms 广播 0x24 索引）
+        // 分类 1：CF_HDROP（1..N 个任意大小文件/文件夹，仅顶层 stat，<0.2ms 广播 0x24 索引并登记 16 槽多 Token 表）
         if (IsClipboardFormatAvailable(CF_HDROP) != FALSE)
         {
             std::vector<std::filesystem::path> paths;
@@ -1479,6 +2258,11 @@ namespace ClipboardAndFileSync
 
             std::string token = ClipboardSync::GenerateCapabilityToken();
             uint64_t clock = m_impl->stateMachine.OnLocalCopyFiles(token, paths);
+            {
+                std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
+                m_impl->fileTokenTable.Authorize(
+                    token, paths, NowSteadyMs(), FileTokenKind::Clipboard, {}, ClipboardSync::kFileTokenTtlMs);
+            }
             m_impl->SyncPasteHotkey();
 
             auto idx = ClipboardSync::BuildRemoteFileIndex(paths, clock, m_impl->stateMachine.LocalHostId(), token);
@@ -1631,7 +2415,7 @@ namespace ClipboardAndFileSync
     void Manager::Tick()
     {
         uint64_t nowMs = NowSteadyMs();
-        bool changed = false;
+        m_impl->ReapFinishedWorkers();
 
         // 聊天应用 <250ms 直贴回放短暂挂起热键结束 -> 恢复动态注册
         if (m_impl->hotkeySuspendUntilMs > 0 && nowMs >= m_impl->hotkeySuspendUntilMs)
@@ -1640,59 +2424,57 @@ namespace ClipboardAndFileSync
             m_impl->SyncPasteHotkey();
         }
 
-        auto prev = m_impl->progressTracker.Snapshot();
-        if (prev.phase == ClipboardSync::TransferPhase::Running)
+        MultiTransferTracker::TickOutcome outcome{};
         {
-            m_impl->progressTracker.TickCapsuleVisibility(nowMs);
-            if (prev.direction == ClipboardSync::TransferDirection::Sending
-                && m_impl->sendStreamEndSentAtMs > 0
-                && nowMs >= m_impl->sendStreamEndSentAtMs
-                && (nowMs - m_impl->sendStreamEndSentAtMs) >= ClipboardSync::kSenderCompleteAckTimeoutMs)
-            {
-                m_impl->sendStreamEndSentAtMs = 0;
-                {
-                    std::lock_guard<std::mutex> lock(m_impl->sendMutex);
-                    if (m_impl->activeSendTransferId == prev.transferId)
-                    {
-                        m_impl->activeSendTransferId.clear();
-                    }
-                }
-                m_impl->progressTracker.MarkCompleted(nowMs);
-                changed = true;
-            }
-            auto cur = m_impl->progressTracker.Snapshot();
-            if (cur.capsuleVisible != prev.capsuleVisible || cur.capsuleCollapsed != prev.capsuleCollapsed)
-            {
-                changed = true;
-            }
-        }
-        else if (prev.phase == ClipboardSync::TransferPhase::Completed)
-        {
-            // 默认目录回退提示停留 6.0 秒；常规完成态小文件 (<250ms) 停留 1 秒，普通/大文件停留 3 秒
-            uint64_t holdMs = m_impl->completedFallbackDefaultNotice
-                ? kFallbackDefaultBannerHoldMs
-                : prev.CompleteBannerHoldMs();
-            if (prev.completedAtMs > 0 && nowMs >= prev.completedAtMs
-                && (nowMs - prev.completedAtMs) >= holdMs)
-            {
-                m_impl->completedFallbackDefaultNotice = false;
-                m_impl->progressTracker.Reset();
-                changed = true;
-            }
-        }
-        else if (prev.phase == ClipboardSync::TransferPhase::Failed)
-        {
-            // 告警态保留 6 秒后收起胶囊
-            if (prev.completedAtMs > 0 && nowMs >= prev.completedAtMs
-                && (nowMs - prev.completedAtMs) >= ClipboardSync::kFailedBannerHoldMs)
-            {
-                m_impl->completedFallbackDefaultNotice = false;
-                m_impl->progressTracker.Reset();
-                changed = true;
-            }
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            outcome = m_impl->multiTracker.Tick(nowMs);
         }
 
-        if (changed)
+        // W2: 8s Manifest 超时 -> 清理对应 ReceiveSession 并发 0x2A cancel
+        for (auto const& tid : outcome.manifestTimeoutReceives)
+        {
+            std::shared_ptr<Impl::ReceiveSession> sess;
+            {
+                std::lock_guard<std::mutex> lock(m_impl->recvMutex);
+                auto it = m_impl->receiveSessionsByTransfer.find(tid);
+                if (it != m_impl->receiveSessionsByTransfer.end())
+                {
+                    sess = it->second;
+                    m_impl->receiveSessionsByStream.erase(sess->streamId);
+                    m_impl->receiveSessionsByTransfer.erase(it);
+                    m_impl->retiringReceiveSessions.push_back(sess);
+                }
+            }
+            m_impl->SignalReceiveAborted(sess, "manifest_timeout");
+            m_impl->SendTransferControl(tid, "cancel", "manifest_timeout", 0, 0);
+        }
+
+        // W1: Active 接收 20s 停滞超时（Paused 已豁免）-> 清理对应 ReceiveSession 并发 0x2A cancel
+        for (auto const& tid : outcome.stallTimeoutReceives)
+        {
+            std::shared_ptr<Impl::ReceiveSession> sess;
+            {
+                std::lock_guard<std::mutex> lock(m_impl->recvMutex);
+                auto it = m_impl->receiveSessionsByTransfer.find(tid);
+                if (it != m_impl->receiveSessionsByTransfer.end())
+                {
+                    sess = it->second;
+                    m_impl->receiveSessionsByStream.erase(sess->streamId);
+                    m_impl->receiveSessionsByTransfer.erase(it);
+                    m_impl->retiringReceiveSessions.push_back(sess);
+                }
+            }
+            m_impl->SignalReceiveAborted(sess, "receive_timeout");
+            m_impl->SendTransferControl(tid, "cancel", "receive_timeout", 0, 0);
+        }
+
+        // 发送端 15s complete_ack 保底超时 -> 从 sendSessions 摘除
+        for (auto const& tid : outcome.ackTimeoutSends)
+        {
+            m_impl->RetireSendSession(tid);
+        }
+
+        if (outcome.changed)
         {
             m_impl->NotifyUi();
         }
@@ -1741,105 +2523,209 @@ namespace ClipboardAndFileSync
             auto reqOpt = ClipboardSync::ParseFilePullRequest(json);
             if (!reqOpt) return;
             auto const& req = *reqOpt;
+            uint64_t nowMs = NowSteadyMs();
 
-            // 先查常规剪贴板槽，未命中则查独立 m_dragFileToken（零剪贴板污染、不覆写既有 Ctrl+V 索引）
-            auto pathsOpt = m_impl->enabled ? m_impl->stateMachine.ValidatePullToken(req.token) : std::nullopt;
-            if (!pathsOpt)
+            // 16 槽多 Token TTL 表 + 常规剪贴板槽 + 拖拽槽联合校验（快照源路径列表）
+            auto pathsOpt = m_impl->ValidatePullTokenAny(req.token, nowMs);
+            if (!m_impl->bulkConnected)
             {
-                pathsOpt = m_impl->ValidateDragToken(req.token, NowSteadyMs());
+                // W2: Bulk 未连接时改由 Control 信道回发 0x2A cancel(bulk_disconnected)，绝不让对端干等 8s
+                m_impl->SendTransferControl(req.transferId, "cancel", "bulk_disconnected", 0, 0);
+                return;
             }
-            if (!pathsOpt || pathsOpt->empty() || !m_impl->bulkConnected)
+            if (!pathsOpt || pathsOpt->empty())
             {
-                ClipboardSync::FileStreamManifestPayload errMf{};
-                errMf.transferId = req.transferId;
-                errMf.ok = false;
-                errMf.error = !m_impl->bulkConnected ? "bulk_disconnected" : "invalid_or_expired_token";
-                errMf.manifestFinal = true;
-                std::string errJson = ClipboardSync::SerializeFileStreamManifest(errMf);
-                if (m_impl->callbacks.sendBulkMessage)
-                {
-                    m_impl->callbacks.sendBulkMessage(
-                        PeerProtocol::PeerMessageType::FileStreamManifest,
-                        reinterpret_cast<uint8_t const*>(errJson.data()),
-                        errJson.size(),
-                        req.streamId);
-                }
+                m_impl->SendTransferControl(req.transferId, "cancel", "invalid_or_expired_token", 0, 0);
                 return;
             }
 
-            // 源端立即（0ms）启动并发流式发送，并在本机也投影发送进度！
-            m_impl->JoinSendThread();
-            m_impl->completedFallbackDefaultNotice = false;
+            // W6: 严禁在 UI/托盘线程同步 join 任何已有发送线程，严禁杀掉已有并发发送
             auto paths = std::move(*pathsOpt);
-            auto idx = ClipboardSync::BuildRemoteFileIndex(paths, m_impl->stateMachine.CurrentClock(), m_impl->stateMachine.LocalHostId(), req.token);
+            auto idx = ClipboardSync::BuildRemoteFileIndex(
+                paths, m_impl->stateMachine.CurrentClock(), m_impl->stateMachine.LocalHostId(), req.token);
             std::wstring headlineW = FormatIndexHeadline(idx);
-            uint64_t nowMs = NowSteadyMs();
 
-            m_impl->sendStreamEndSentAtMs = 0;
-            m_impl->progressTracker.Begin(
-                req.transferId,
-                ClipboardSync::TransferDirection::Sending,
-                Util::WideToUtf8(headlineW),
-                ClipboardSync::PasteTargetKind::OtherApp,
-                "",
-                nowMs,
-                idx.itemCount,
-                idx.knownBytes,
-                !idx.hasDirectories);
+            uint32_t slotId = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                if (m_impl->multiTracker.CanStartSend())
+                {
+                    slotId = m_impl->multiTracker.Begin(
+                        req.transferId,
+                        ClipboardSync::TransferDirection::Sending,
+                        Util::WideToUtf8(headlineW),
+                        ClipboardSync::PasteTargetKind::OtherApp,
+                        "",
+                        nowMs,
+                        idx.itemCount,
+                        idx.knownBytes,
+                        !idx.hasDirectories,
+                        /*isDragDrop=*/false);
+                }
+            }
+            if (slotId == 0)
+            {
+                m_impl->SendTransferControl(req.transferId, "cancel", "too_many_transfers", 0, 0);
+                return;
+            }
+
+            auto session = std::make_shared<Impl::SendSession>();
+            session->transferId = req.transferId;
+            session->streamId = req.streamId;
+            session->slotId = slotId;
+            session->sourcePaths = std::move(paths);
+            session->targetOs = req.targetOs;
+
+            {
+                std::lock_guard<std::mutex> lock(m_impl->sendMutex);
+                m_impl->sendSessions[req.transferId] = session;
+            }
             m_impl->NotifyUi();
 
-            std::lock_guard<std::mutex> lock(m_impl->sendMutex);
-            m_impl->sendCancelFlag.store(false, std::memory_order_release);
-            m_impl->activeSendTransferId = req.transferId;
-            auto sendBulk = m_impl->callbacks.sendBulkMessage;
-
-            m_impl->sendThread = std::thread([this, req, paths = std::move(paths), sendBulk]() {
+            session->worker = std::thread([this, session]() {
                 uint64_t lastUiNotifyMs = 0;
-                auto res = ClipboardSync::StreamFilesToPeer(
-                    req.transferId,
-                    paths,
-                    req.targetOs,
-                    [sendBulk, streamId = req.streamId](PeerProtocol::PeerMessageType t, std::vector<uint8_t> const& data) -> bool {
-                        return sendBulk && sendBulk(t, data.data(), data.size(), streamId);
-                    },
-                    &m_impl->sendCancelFlag,
-                    [this, &lastUiNotifyMs, transferId = req.transferId](
-                        uint64_t bytesSent, uint64_t totalBytes, int filesSent, int totalFiles, bool manifestFinal) {
-                        uint64_t now = NowSteadyMs();
-                        if (now - lastUiNotifyMs < 150 && bytesSent < totalBytes) return;
-                        lastUiNotifyMs = now;
-                        m_impl->PostToTray([this, transferId, now, bytesSent, totalBytes, filesSent, totalFiles, manifestFinal]() {
-                            if (m_impl->progressTracker.Snapshot().transferId == transferId
-                                && m_impl->progressTracker.Snapshot().phase == ClipboardSync::TransferPhase::Running)
-                            {
-                                m_impl->progressTracker.Update(now, bytesSent, totalBytes, filesSent, totalFiles, manifestFinal);
-                                m_impl->NotifyUi();
-                            }
-                        });
-                    });
 
-                m_impl->PostToTray([this, req, res]() {
-                    if (m_impl->progressTracker.Snapshot().transferId != req.transferId) return;
-                    if (m_impl->progressTracker.Snapshot().phase != ClipboardSync::TransferPhase::Running) return;
+                auto emitWithResumeDrain = [this, session](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& data) -> bool {
+                    // 先把上次暂停时从 BulkFrameScheduler Purge 出来的未发帧按原 FIFO 顺序无损补发
+                    for (;;)
+                    {
+                        if (session->cancelled.load(std::memory_order_acquire)
+                            || m_impl->stopping.load(std::memory_order_acquire))
+                        {
+                            return false;
+                        }
+                        std::optional<ClipboardSync::BulkFrame> pendingFrame;
+                        {
+                            std::lock_guard<std::mutex> cl(session->ctrlMutex);
+                            if (!session->pendingOnResume.empty())
+                            {
+                                pendingFrame = std::move(session->pendingOnResume.front());
+                                session->pendingOnResume.pop_front();
+                            }
+                        }
+                        if (!pendingFrame.has_value()) break;
+
+                        if (!m_impl->EmitBulkRaw(
+                                pendingFrame->msgType,
+                                pendingFrame->payload.data(),
+                                pendingFrame->payload.size(),
+                                session->streamId,
+                                pendingFrame->priority))
+                        {
+                            if (session->paused.load(std::memory_order_acquire)
+                                && !session->cancelled.load(std::memory_order_acquire))
+                            {
+                                std::lock_guard<std::mutex> cl(session->ctrlMutex);
+                                session->pendingOnResume.push_front(std::move(*pendingFrame));
+                            }
+                            return false;
+                        }
+                    }
+
+                    return m_impl->EmitBulkRaw(
+                        type,
+                        data.data(),
+                        data.size(),
+                        session->streamId,
+                        ClipboardSync::BulkPriority::Auto);
+                };
+
+                ClipboardSync::StreamFilesOptions opts{};
+                opts.cancelFlag = &session->cancelled;
+                opts.cancelCheck = [this, session]() {
+                    return session->cancelled.load(std::memory_order_acquire)
+                        || m_impl->stopping.load(std::memory_order_acquire);
+                };
+                opts.pauseCheck = [session]() {
+                    return session->paused.load(std::memory_order_acquire);
+                };
+                opts.waitWhilePaused = [this, session]() -> bool {
+                    std::unique_lock<std::mutex> ul(session->ctrlMutex);
+                    session->ctrlCv.wait(ul, [&]() {
+                        return !session->paused.load(std::memory_order_acquire)
+                            || session->cancelled.load(std::memory_order_acquire)
+                            || m_impl->stopping.load(std::memory_order_acquire);
+                    });
+                    return !session->cancelled.load(std::memory_order_acquire)
+                        && !m_impl->stopping.load(std::memory_order_acquire);
+                };
+                opts.chunkSizeProvider = [this]() -> size_t {
+                    if (m_impl->callbacks.shouldUseSmallBulkChunks)
+                    {
+                        return m_impl->callbacks.shouldUseSmallBulkChunks()
+                            ? ClipboardSync::kSmallChunkSizeBytes
+                            : ClipboardSync::kChunkSizeBytes;
+                    }
+                    std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                    return (m_impl->multiTracker.ActiveSendCount() > 1u)
+                        ? ClipboardSync::kSmallChunkSizeBytes
+                        : ClipboardSync::kChunkSizeBytes;
+                };
+                opts.onProgress = [this, &lastUiNotifyMs, transferId = session->transferId](
+                    uint64_t bytesSent, uint64_t totalBytes, int filesSent, int totalFiles, bool manifestFinal) {
                     uint64_t now = NowSteadyMs();
-                    if (res.ok)
+                    if (now - lastUiNotifyMs < 150 && bytesSent < totalBytes) return;
+                    lastUiNotifyMs = now;
+                    m_impl->PostToTray([this, transferId, now, bytesSent, totalBytes, filesSent, totalFiles, manifestFinal]() {
+                        bool updated = false;
+                        {
+                            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                            updated = m_impl->multiTracker.Update(
+                                transferId, now, bytesSent, totalBytes, filesSent, totalFiles, manifestFinal);
+                        }
+                        if (updated) m_impl->NotifyUi();
+                    });
+                };
+
+                auto res = ClipboardSync::StreamFilesToPeer(
+                    session->transferId,
+                    session->sourcePaths,
+                    session->targetOs,
+                    emitWithResumeDrain,
+                    opts);
+
+                if (m_impl->callbacks.removeBulkStream)
+                {
+                    m_impl->callbacks.removeBulkStream(session->streamId);
+                }
+
+                // W2: 若 Manifest 发送失败，改由 Control 回发 0x2A cancel(bulk_disconnected) 避免对端干等 8s
+                if (!res.ok && !res.cancelled && res.error == "emit_manifest_failed")
+                {
+                    m_impl->SendTransferControl(session->transferId, "cancel", "bulk_disconnected", 0, 0);
+                }
+
+                std::string tid = session->transferId;
+                m_impl->PostToTray([this, tid, res]() {
+                    uint64_t now = NowSteadyMs();
+                    bool updated = false;
                     {
-                        // 等待接收端校验原子落盘后发回 complete_ack 再切 Completed（附 15s 保底超时）
-                        m_impl->progressTracker.Update(now, res.bytesSent, res.bytesSent, res.filesSent, res.filesSent, true);
-                        m_impl->sendStreamEndSentAtMs = now;
+                        std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                        // W5: 仅当目标会话仍为未终结且不在墓碑表中才更新
+                        if (m_impl->multiTracker.IsOngoing(tid) && !m_impl->multiTracker.IsTombstoned(tid, now))
+                        {
+                            if (res.ok)
+                            {
+                                updated = m_impl->multiTracker.MarkSendStreamEndSent(tid, now, res.bytesSent, res.filesSent);
+                            }
+                            else if (res.cancelled)
+                            {
+                                updated = m_impl->multiTracker.MarkCancelled(tid, now);
+                            }
+                            else
+                            {
+                                updated = m_impl->multiTracker.MarkFailed(tid, now, res.error.empty() ? "发送失败" : res.error);
+                            }
+                        }
                     }
-                    else if (res.cancelled)
+                    if (!res.ok)
                     {
-                        m_impl->sendStreamEndSentAtMs = 0;
-                        m_impl->progressTracker.MarkCancelled(now);
+                        m_impl->RetireSendSession(tid);
                     }
-                    else
-                    {
-                        m_impl->sendStreamEndSentAtMs = 0;
-                        m_impl->progressTracker.MarkFailed(now, res.error.empty() ? "发送失败" : res.error);
-                    }
-                    m_impl->NotifyUi();
+                    if (updated) m_impl->NotifyUi();
                 });
+
+                session->finished.store(true, std::memory_order_release);
             });
             break;
         }
@@ -1851,83 +2737,66 @@ namespace ClipboardAndFileSync
 
             if (ctrl.action == "cancel")
             {
-                bool matchedSend = false;
-                {
-                    std::lock_guard<std::mutex> lock(m_impl->sendMutex);
-                    if (m_impl->activeSendTransferId == ctrl.transferId)
-                    {
-                        m_impl->sendCancelFlag.store(true, std::memory_order_release);
-                        matchedSend = true;
-                    }
-                }
-                if (matchedSend)
-                {
-                    m_impl->sendStreamEndSentAtMs = 0;
-                    std::string errMsg = (ctrl.reason == "insufficient_space")
-                        ? "对端磁盘空间不足"
-                        : (ctrl.reason == "user_cancelled" ? "" : "传输已取消");
-                    if (errMsg.empty()) m_impl->progressTracker.MarkCancelled(NowSteadyMs());
-                    else m_impl->progressTracker.MarkFailed(NowSteadyMs(), errMsg);
-                    m_impl->NotifyUi();
-                }
-
-                bool matchedRecv = false;
-                {
-                    std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
-                    if (m_impl->activeRecvTransferId == ctrl.transferId)
-                    {
-                        m_impl->AbortReceiverLocked(ctrl.reason.empty() ? "peer_cancelled" : ctrl.reason);
-                        matchedRecv = true;
-                    }
-                }
-                if (matchedRecv)
-                {
-                    m_impl->progressTracker.MarkCancelled(NowSteadyMs());
-                    m_impl->NotifyUi();
-                }
+                // W3: 严格按 transferId 匹配且仅影响未终结会话，绝不误伤其他并发或新建传输
+                (void)m_impl->ApplyCancel(ctrl.transferId, ctrl.reason, /*notifyPeer=*/false);
+            }
+            else if (ctrl.action == "pause")
+            {
+                (void)m_impl->ApplyPause(ctrl.transferId, ctrl.reason, /*notifyPeer=*/false);
+            }
+            else if (ctrl.action == "resume")
+            {
+                (void)m_impl->ApplyResume(ctrl.transferId, ctrl.reason, /*notifyPeer=*/false);
             }
             else if (ctrl.action == "progress")
             {
-                auto const& snap = m_impl->progressTracker.Snapshot();
-                if (snap.transferId == ctrl.transferId
-                    && snap.direction == ClipboardSync::TransferDirection::Sending
-                    && snap.phase == ClipboardSync::TransferPhase::Running)
+                uint64_t now = NowSteadyMs();
+                bool updated = false;
                 {
-                    uint64_t mergedBytes = (std::max)(snap.bytesDone, ctrl.bytesDone);
-                    uint64_t mergedTotal = ctrl.totalBytes > 0 ? ctrl.totalBytes : snap.totalBytes;
-                    m_impl->progressTracker.Update(
-                        NowSteadyMs(),
-                        mergedBytes,
-                        mergedTotal,
-                        snap.filesDone,
-                        snap.totalFiles,
-                        snap.manifestFinal);
-                    m_impl->NotifyUi();
+                    std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                    auto snapOpt = m_impl->multiTracker.FindSnapshot(ctrl.transferId);
+                    if (snapOpt
+                        && snapOpt->direction == ClipboardSync::TransferDirection::Sending
+                        && snapOpt->phase == ClipboardSync::TransferPhase::Running)
+                    {
+                        uint64_t mergedBytes = (std::max)(snapOpt->bytesDone, ctrl.bytesDone);
+                        uint64_t mergedTotal = ctrl.totalBytes > 0 ? ctrl.totalBytes : snapOpt->totalBytes;
+                        updated = m_impl->multiTracker.Update(
+                            ctrl.transferId,
+                            now,
+                            mergedBytes,
+                            mergedTotal,
+                            snapOpt->filesDone,
+                            snapOpt->totalFiles,
+                            snapOpt->manifestFinal);
+                    }
                 }
+                if (updated) m_impl->NotifyUi();
             }
             else if (ctrl.action == "complete_ack")
             {
-                auto const snap = m_impl->progressTracker.Snapshot();
-                if (snap.transferId == ctrl.transferId
-                    && snap.direction == ClipboardSync::TransferDirection::Sending
-                    && snap.phase == ClipboardSync::TransferPhase::Running)
+                uint64_t now = NowSteadyMs();
+                bool completed = false;
                 {
-                    uint64_t now = NowSteadyMs();
-                    m_impl->sendStreamEndSentAtMs = 0;
+                    std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+                    auto snapOpt = m_impl->multiTracker.FindSnapshot(ctrl.transferId);
+                    if (snapOpt
+                        && snapOpt->direction == ClipboardSync::TransferDirection::Sending
+                        && ClipboardSync::IsOngoing(snapOpt->phase))
                     {
-                        std::lock_guard<std::mutex> lock(m_impl->sendMutex);
-                        if (m_impl->activeSendTransferId == ctrl.transferId)
+                        if (ctrl.totalBytes > 0 || ctrl.bytesDone > 0)
                         {
-                            m_impl->activeSendTransferId.clear();
+                            uint64_t doneBytes = (std::max)(snapOpt->bytesDone, (std::max)(ctrl.bytesDone, ctrl.totalBytes));
+                            uint64_t totalBytes = (std::max)(doneBytes, ctrl.totalBytes > 0 ? ctrl.totalBytes : snapOpt->totalBytes);
+                            m_impl->multiTracker.Update(
+                                ctrl.transferId, now, doneBytes, totalBytes, snapOpt->totalFiles, snapOpt->totalFiles, true);
                         }
+                        completed = m_impl->multiTracker.MarkCompleted(ctrl.transferId, now);
                     }
-                    if (ctrl.totalBytes > 0 || ctrl.bytesDone > 0)
-                    {
-                        uint64_t doneBytes = (std::max)(snap.bytesDone, (std::max)(ctrl.bytesDone, ctrl.totalBytes));
-                        uint64_t totalBytes = (std::max)(doneBytes, ctrl.totalBytes > 0 ? ctrl.totalBytes : snap.totalBytes);
-                        m_impl->progressTracker.Update(now, doneBytes, totalBytes, snap.totalFiles, snap.totalFiles, true);
-                    }
-                    m_impl->progressTracker.MarkCompleted(now);
+                }
+                if (completed)
+                {
+                    m_impl->RetireSendSession(ctrl.transferId);
                     m_impl->NotifyUi();
                 }
             }
@@ -1960,7 +2829,6 @@ namespace ClipboardAndFileSync
                     m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
                 }
             }
-            // resume_source / commit_source_cancel 由 SoftKvm::Engine 反向拖拽通道同步消费，此处不改动 activeRemoteDrag 或 dragFileToken
             break;
         }
         case PeerProtocol::PeerMessageType::DragDropCommit:
@@ -2015,13 +2883,13 @@ namespace ClipboardAndFileSync
             std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
             auto meta = ClipboardSync::ParseClipboardBlobStart(json);
             if (!meta) return;
-            std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
+            std::lock_guard<std::mutex> lock(m_impl->blobMutex);
             m_impl->blobReceiver.Start(streamId, *meta);
             return;
         }
         if (msgType == PeerProtocol::PeerMessageType::ClipboardBlobChunk)
         {
-            std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
+            std::lock_guard<std::mutex> lock(m_impl->blobMutex);
             m_impl->blobReceiver.AppendChunk(streamId, payload.data(), payload.size());
             return;
         }
@@ -2032,7 +2900,7 @@ namespace ClipboardAndFileSync
             if (!end) return;
             std::optional<ClipboardSync::ClipboardBlobReceiver::CompletedBlob> completed;
             {
-                std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
+                std::lock_guard<std::mutex> lock(m_impl->blobMutex);
                 completed = m_impl->blobReceiver.Finish(streamId, *end);
             }
             if (completed)
@@ -2057,7 +2925,6 @@ namespace ClipboardAndFileSync
             return;
         }
 
-        // 文件/文件夹流式传输（0x26..0x29）
         if (msgType == PeerProtocol::PeerMessageType::FilePullRequest)
         {
             // 兼容对端经 Bulk 通道发来 0x25 FilePullRequest
@@ -2067,194 +2934,41 @@ namespace ClipboardAndFileSync
             return;
         }
 
-        auto sendCancelToSource = [this](std::string const& transferId, std::string const& reason, uint64_t bytesDone, uint64_t totalBytes) {
-            ClipboardSync::FileTransferControlPayload ctrl{ transferId, "cancel", reason, bytesDone, totalBytes };
-            if (m_impl->callbacks.sendControlJson)
-            {
-                m_impl->callbacks.sendControlJson(
-                    PeerProtocol::PeerMessageType::FileTransferControl,
-                    ClipboardSync::SerializeFileTransferControl(ctrl),
-                    0);
-            }
-        };
+        // 文件/文件夹流式传输（0x26..0x29）：按 streamId O(1) 投递至对应 ReceiveSession 的有界 16 帧串行写盘队列，绝不阻塞 Bulk 读循环
+        if (msgType != PeerProtocol::PeerMessageType::FileStreamManifest
+            && msgType != PeerProtocol::PeerMessageType::FileTreeEntry
+            && msgType != PeerProtocol::PeerMessageType::FileChunkData
+            && msgType != PeerProtocol::PeerMessageType::FileStreamEnd)
+        {
+            return;
+        }
 
-        auto failOnTray = [this](std::string transferId, std::string reason) {
-            std::string displayErr = (reason == "insufficient_space")
-                ? "目标磁盘剩余空间不足（需预留 16 MB）"
-                : (reason == "sha256_mismatch" ? "文件 SHA-256 校验失败，已自动清理" : ("接收失败：" + reason));
-            m_impl->PostToTray([this, transferId = std::move(transferId), displayErr = std::move(displayErr)]() {
-                if (m_impl->progressTracker.Snapshot().transferId == transferId)
-                {
-                    m_impl->progressTracker.MarkFailed(NowSteadyMs(), displayErr);
-                    m_impl->NotifyUi();
-                }
+        std::shared_ptr<Impl::ReceiveSession> session;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->recvMutex);
+            auto it = m_impl->receiveSessionsByStream.find(streamId);
+            if (it == m_impl->receiveSessionsByStream.end()) return;
+            session = it->second;
+        }
+        if (!session || session->aborted.load(std::memory_order_acquire)) return;
+
+        {
+            std::unique_lock<std::mutex> ql(session->queueMutex);
+            session->queueNotFullCv.wait(ql, [&]() {
+                return session->queue.size() < ClipboardSync::kMaxReceiveWriteQueueFrames
+                    || session->aborted.load(std::memory_order_acquire)
+                    || session->closed
+                    || m_impl->stopping.load(std::memory_order_acquire);
             });
-        };
-
-        std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
-        if (!m_impl->fileReceiver || streamId != m_impl->activeRecvStreamId) return;
-
-        std::string const tid = m_impl->activeRecvTransferId;
-
-        if (msgType == PeerProtocol::PeerMessageType::FileStreamManifest)
-        {
-            std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
-            auto mf = ClipboardSync::ParseFileStreamManifest(json);
-            if (!mf) return;
-            if (!m_impl->fileReceiver->OnManifest(*mf))
+            if (session->aborted.load(std::memory_order_acquire)
+                || session->closed
+                || m_impl->stopping.load(std::memory_order_acquire))
             {
-                std::string reason = m_impl->fileReceiver->ErrorReason();
-                uint64_t done = m_impl->fileReceiver->BytesDone();
-                uint64_t tot = m_impl->fileReceiver->TotalBytes();
-                m_impl->AbortReceiverLocked(reason);
-                sendCancelToSource(tid, reason, done, tot);
-                failOnTray(tid, reason);
                 return;
             }
-            uint64_t done = m_impl->fileReceiver->BytesDone();
-            uint64_t tot = m_impl->fileReceiver->TotalBytes();
-            int filesDone = m_impl->fileReceiver->FilesDone();
-            int totalFiles = m_impl->fileReceiver->TotalFiles();
-            bool mfFinal = m_impl->fileReceiver->ManifestFinal();
-            uint64_t now = NowSteadyMs();
-            m_impl->PostToTray([this, tid, now, done, tot, filesDone, totalFiles, mfFinal]() {
-                if (m_impl->progressTracker.Snapshot().transferId == tid)
-                {
-                    m_impl->progressTracker.Update(now, done, tot, filesDone, totalFiles, mfFinal);
-                    m_impl->NotifyUi();
-                }
-            });
-            return;
+            session->queue.push_back(Impl::ReceiveQueuedFrame{ msgType, payload });
         }
-
-        if (msgType == PeerProtocol::PeerMessageType::FileTreeEntry)
-        {
-            std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
-            auto te = ClipboardSync::ParseFileTreeEntry(json);
-            if (!te || !m_impl->fileReceiver->OnTreeEntry(*te))
-            {
-                std::string reason = m_impl->fileReceiver->ErrorReason();
-                if (reason.empty()) reason = "invalid_tree_entry";
-                uint64_t done = m_impl->fileReceiver->BytesDone();
-                uint64_t tot = m_impl->fileReceiver->TotalBytes();
-                m_impl->AbortReceiverLocked(reason);
-                sendCancelToSource(tid, reason, done, tot);
-                failOnTray(tid, reason);
-            }
-            return;
-        }
-
-        if (msgType == PeerProtocol::PeerMessageType::FileChunkData)
-        {
-            if (!m_impl->fileReceiver->OnChunkData(payload.data(), payload.size()))
-            {
-                std::string reason = m_impl->fileReceiver->ErrorReason();
-                if (reason.empty()) reason = "chunk_write_failed";
-                uint64_t done = m_impl->fileReceiver->BytesDone();
-                uint64_t tot = m_impl->fileReceiver->TotalBytes();
-                m_impl->AbortReceiverLocked(reason);
-                sendCancelToSource(tid, reason, done, tot);
-                failOnTray(tid, reason);
-                return;
-            }
-
-            uint64_t now = NowSteadyMs();
-            if (now >= m_impl->lastProgressFeedbackMs
-                && (now - m_impl->lastProgressFeedbackMs) >= ClipboardSync::kProgressFeedbackIntervalMs)
-            {
-                m_impl->lastProgressFeedbackMs = now;
-                uint64_t done = m_impl->fileReceiver->BytesDone();
-                uint64_t tot = m_impl->fileReceiver->TotalBytes();
-                int filesDone = m_impl->fileReceiver->FilesDone();
-                int totalFiles = m_impl->fileReceiver->TotalFiles();
-                bool mfFinal = m_impl->fileReceiver->ManifestFinal();
-
-                ClipboardSync::FileTransferControlPayload prog{ tid, "progress", "", done, tot };
-                if (m_impl->callbacks.sendControlJson)
-                {
-                    m_impl->callbacks.sendControlJson(
-                        PeerProtocol::PeerMessageType::FileTransferControl,
-                        ClipboardSync::SerializeFileTransferControl(prog),
-                        0);
-                }
-
-                m_impl->PostToTray([this, tid, now, done, tot, filesDone, totalFiles, mfFinal]() {
-                    if (m_impl->progressTracker.Snapshot().transferId == tid)
-                    {
-                        m_impl->progressTracker.Update(now, done, tot, filesDone, totalFiles, mfFinal);
-                        m_impl->NotifyUi();
-                    }
-                });
-            }
-            return;
-        }
-
-        if (msgType == PeerProtocol::PeerMessageType::FileStreamEnd)
-        {
-            std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
-            auto se = ClipboardSync::ParseFileStreamEnd(json);
-            if (!se || !m_impl->fileReceiver->OnStreamEnd(*se))
-            {
-                std::string reason = m_impl->fileReceiver->ErrorReason();
-                if (reason.empty()) reason = "stream_end_failed";
-                uint64_t done = m_impl->fileReceiver->BytesDone();
-                uint64_t tot = m_impl->fileReceiver->TotalBytes();
-                m_impl->AbortReceiverLocked(reason);
-                sendCancelToSource(tid, reason, done, tot);
-                failOnTray(tid, reason);
-                return;
-            }
-
-            if (se->scope == "transfer" && m_impl->fileReceiver->IsCompleted())
-            {
-                uint64_t done = m_impl->fileReceiver->BytesDone();
-                uint64_t tot = (std::max)(m_impl->fileReceiver->TotalBytes(), done);
-                int filesDone = m_impl->fileReceiver->FilesDone();
-                auto finalized = m_impl->fileReceiver->FinalizedPaths();
-                auto targetKind = m_impl->activeRecvTargetKind;
-                bool const isDragDrop = m_impl->activeRecvIsDragDrop;
-                bool const isFallbackDefault = m_impl->activeRecvFallbackDefault;
-                m_impl->fileReceiver.reset();
-                m_impl->activeRecvStreamId = 0;
-                m_impl->activeRecvTransferId.clear();
-                m_impl->activeRecvIsDragDrop = false;
-                m_impl->activeRecvFallbackDefault = false;
-
-                ClipboardSync::FileTransferControlPayload ack{ tid, "complete_ack", "", done, tot };
-                if (m_impl->callbacks.sendControlJson)
-                {
-                    m_impl->callbacks.sendControlJson(
-                        PeerProtocol::PeerMessageType::FileTransferControl,
-                        ClipboardSync::SerializeFileTransferControl(ack),
-                        0);
-                }
-
-                std::string firstPathUtf8 = finalized.empty() ? std::string{} : ClipboardSync::FsPathToUtf8(finalized.front());
-                m_impl->PostToTray([this, tid, done, tot, filesDone, targetKind, isDragDrop, isFallbackDefault, finalized = std::move(finalized), firstPathUtf8 = std::move(firstPathUtf8)]() {
-                    uint64_t now = NowSteadyMs();
-                    bool under250 = false;
-                    if (m_impl->progressTracker.Snapshot().transferId == tid)
-                    {
-                        m_impl->progressTracker.Update(now, done, tot, filesDone, filesDone, true);
-                        under250 = m_impl->progressTracker.MarkCompleted(now, firstPathUtf8);
-                        m_impl->completedFallbackDefaultNotice = isDragDrop && isFallbackDefault;
-                    }
-
-                    // < 250ms 小文件直贴聊天/任意应用（仅常规 Ctrl+V 粘贴触发；跨设备拖拽落盘绝不篡改系统剪贴板）
-                    if (!isDragDrop && targetKind == ClipboardSync::PasteTargetKind::OtherApp && under250 && !finalized.empty())
-                    {
-                        if (m_impl->WriteFilesHdropToClipboard(finalized))
-                        {
-                            m_impl->hotkeySuspendUntilMs = now + 180;
-                            m_impl->SyncPasteHotkey();
-                            InjectSyntheticCtrlV();
-                        }
-                    }
-                    m_impl->NotifyUi();
-                });
-            }
-            return;
-        }
+        session->queueNotEmptyCv.notify_one();
     }
 
     void Manager::TriggerPasteToDefaultFolder()
@@ -2271,45 +2985,98 @@ namespace ClipboardAndFileSync
 
     void Manager::CancelActiveTransfer()
     {
-        m_impl->sendStreamEndSentAtMs = 0;
-        auto snap = m_impl->progressTracker.Snapshot();
-        if (snap.phase != ClipboardSync::TransferPhase::Running)
+        auto primary = GetTransferSnapshot();
+        if (ClipboardSync::IsOngoing(primary.phase) && !primary.transferId.empty())
         {
-            m_impl->progressTracker.Reset();
-            m_impl->NotifyUi();
+            (void)CancelTransfer(primary.transferId, "user_cancelled");
             return;
         }
-
-        if (m_impl->callbacks.sendControlJson && !snap.transferId.empty())
-        {
-            ClipboardSync::FileTransferControlPayload ctrl{
-                snap.transferId, "cancel", "user_cancelled", snap.bytesDone, snap.totalBytes
-            };
-            m_impl->callbacks.sendControlJson(
-                PeerProtocol::PeerMessageType::FileTransferControl,
-                ClipboardSync::SerializeFileTransferControl(ctrl),
-                0);
-        }
-
-        if (snap.direction == ClipboardSync::TransferDirection::Sending)
-        {
-            m_impl->sendCancelFlag.store(true, std::memory_order_release);
-        }
-        else if (snap.direction == ClipboardSync::TransferDirection::Receiving)
-        {
-            std::lock_guard<std::mutex> lock(m_impl->bulkMutex);
-            m_impl->AbortReceiverLocked("user_cancelled");
-        }
-
-        m_impl->progressTracker.MarkCancelled(NowSteadyMs());
-        m_impl->NotifyUi();
+        DismissTransferCapsule();
     }
 
     void Manager::DismissTransferCapsule()
     {
-        if (m_impl->progressTracker.DismissTerminalCapsule())
+        bool changed = false;
         {
-            m_impl->completedFallbackDefaultNotice = false;
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            changed = m_impl->multiTracker.DismissAnyTerminal();
+        }
+        if (changed)
+        {
+            m_impl->NotifyUi();
+        }
+    }
+
+    ClipboardSync::TransferSnapshot Manager::GetTransferSnapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+        return m_impl->multiTracker.PrimarySnapshot();
+    }
+
+    std::vector<ClipboardSync::TransferSnapshot> Manager::GetTransferSnapshots() const
+    {
+        std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+        return m_impl->multiTracker.GetSnapshots();
+    }
+
+    bool Manager::PauseTransfer(std::string const& transferId, std::string const& reason)
+    {
+        return m_impl && m_impl->ApplyPause(transferId, reason, /*notifyPeer=*/true);
+    }
+
+    bool Manager::ResumeTransfer(std::string const& transferId, std::string const& reason)
+    {
+        return m_impl && m_impl->ApplyResume(transferId, reason, /*notifyPeer=*/true);
+    }
+
+    bool Manager::CancelTransfer(std::string const& transferId, std::string const& reason)
+    {
+        return m_impl && m_impl->ApplyCancel(transferId, reason, /*notifyPeer=*/true);
+    }
+
+    bool Manager::PauseTransferBySlot(uint32_t slotId, std::string const& reason)
+    {
+        if (!m_impl) return false;
+        std::optional<std::string> tid;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            tid = m_impl->multiTracker.FindTransferIdBySlot(slotId);
+        }
+        return tid.has_value() && PauseTransfer(*tid, reason);
+    }
+
+    bool Manager::ResumeTransferBySlot(uint32_t slotId, std::string const& reason)
+    {
+        if (!m_impl) return false;
+        std::optional<std::string> tid;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            tid = m_impl->multiTracker.FindTransferIdBySlot(slotId);
+        }
+        return tid.has_value() && ResumeTransfer(*tid, reason);
+    }
+
+    bool Manager::CancelTransferBySlot(uint32_t slotId, std::string const& reason)
+    {
+        if (!m_impl) return false;
+        std::optional<std::string> tid;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            tid = m_impl->multiTracker.FindTransferIdBySlot(slotId);
+        }
+        return tid.has_value() && CancelTransfer(*tid, reason);
+    }
+
+    void Manager::DismissTransferBySlot(uint32_t slotId)
+    {
+        if (!m_impl) return;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            changed = m_impl->multiTracker.DismissBySlot(slotId);
+        }
+        if (changed)
+        {
             m_impl->NotifyUi();
         }
     }
@@ -2327,9 +3094,12 @@ namespace ClipboardAndFileSync
             out.pendingRemote.knownBytes = idx.knownBytes;
             out.pendingRemote.displayName = FormatIndexHeadline(idx);
         }
-        out.transfer = m_impl->progressTracker.Snapshot();
+        {
+            std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
+            out.transfer = m_impl->multiTracker.PrimarySnapshot();
+        }
         out.transferFallbackDefaultNotice = (out.transfer.phase == ClipboardSync::TransferPhase::Completed)
-            && m_impl->completedFallbackDefaultNotice;
+            && out.transfer.fallbackDefaultNotice;
         return out;
     }
 } // namespace ClipboardAndFileSync
@@ -2358,6 +3128,15 @@ namespace ClipboardAndFileSync
     void Manager::DismissPendingRemoteIndex() {}
     void Manager::CancelActiveTransfer() {}
     void Manager::DismissTransferCapsule() {}
+    ClipboardSync::TransferSnapshot Manager::GetTransferSnapshot() const { return {}; }
+    std::vector<ClipboardSync::TransferSnapshot> Manager::GetTransferSnapshots() const { return {}; }
+    bool Manager::PauseTransfer(std::string const&, std::string const&) { return false; }
+    bool Manager::ResumeTransfer(std::string const&, std::string const&) { return false; }
+    bool Manager::CancelTransfer(std::string const&, std::string const&) { return false; }
+    bool Manager::PauseTransferBySlot(uint32_t, std::string const&) { return false; }
+    bool Manager::ResumeTransferBySlot(uint32_t, std::string const&) { return false; }
+    bool Manager::CancelTransferBySlot(uint32_t, std::string const&) { return false; }
+    void Manager::DismissTransferBySlot(uint32_t) {}
     UiSnapshot Manager::GetUiSnapshot() const { return {}; }
     void OpenFolderAndSelectPath(std::wstring const&, std::wstring const&) {}
     std::optional<std::wstring> PickFolderDialog(void*, std::wstring const&) { return std::nullopt; }

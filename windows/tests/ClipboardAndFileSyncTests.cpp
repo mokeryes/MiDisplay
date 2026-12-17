@@ -3,13 +3,18 @@
 #include "TransferCapsuleHud.h"
 #include "PeerProtocol.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -814,6 +819,708 @@ namespace
         EXPECT_TRUE(summary.size() <= 26);
         EXPECT_TRUE(summary.find(L"Downloads\\MiDisplay") != std::wstring::npos);
     }
+
+    // 10. 0x2A pause/resume 编解码往返与 TransferPhase::Paused == 5 状态枚举辅助函数校验
+    void TestPauseResumeControlCodecAndPhaseEnum()
+    {
+        EXPECT_EQ(static_cast<int>(ClipboardSync::TransferPhase::Idle), 0);
+        EXPECT_EQ(static_cast<int>(ClipboardSync::TransferPhase::Running), 1);
+        EXPECT_EQ(static_cast<int>(ClipboardSync::TransferPhase::Completed), 2);
+        EXPECT_EQ(static_cast<int>(ClipboardSync::TransferPhase::Failed), 3);
+        EXPECT_EQ(static_cast<int>(ClipboardSync::TransferPhase::Cancelled), 4);
+        EXPECT_EQ(static_cast<int>(ClipboardSync::TransferPhase::Paused), 5);
+
+        EXPECT_TRUE(!ClipboardSync::IsOngoing(ClipboardSync::TransferPhase::Idle));
+        EXPECT_TRUE(ClipboardSync::IsOngoing(ClipboardSync::TransferPhase::Running));
+        EXPECT_TRUE(ClipboardSync::IsOngoing(ClipboardSync::TransferPhase::Paused));
+        EXPECT_TRUE(!ClipboardSync::IsOngoing(ClipboardSync::TransferPhase::Completed));
+        EXPECT_TRUE(!ClipboardSync::IsOngoing(ClipboardSync::TransferPhase::Failed));
+        EXPECT_TRUE(!ClipboardSync::IsOngoing(ClipboardSync::TransferPhase::Cancelled));
+
+        EXPECT_TRUE(ClipboardSync::IsRunning(ClipboardSync::TransferPhase::Running));
+        EXPECT_TRUE(!ClipboardSync::IsRunning(ClipboardSync::TransferPhase::Paused));
+        EXPECT_TRUE(ClipboardSync::IsPaused(ClipboardSync::TransferPhase::Paused));
+        EXPECT_TRUE(!ClipboardSync::IsPaused(ClipboardSync::TransferPhase::Running));
+
+        EXPECT_TRUE(!ClipboardSync::IsTerminal(ClipboardSync::TransferPhase::Idle));
+        EXPECT_TRUE(!ClipboardSync::IsTerminal(ClipboardSync::TransferPhase::Running));
+        EXPECT_TRUE(!ClipboardSync::IsTerminal(ClipboardSync::TransferPhase::Paused));
+        EXPECT_TRUE(ClipboardSync::IsTerminal(ClipboardSync::TransferPhase::Completed));
+        EXPECT_TRUE(ClipboardSync::IsTerminal(ClipboardSync::TransferPhase::Failed));
+        EXPECT_TRUE(ClipboardSync::IsTerminal(ClipboardSync::TransferPhase::Cancelled));
+
+        // 0x2A pause round-trip
+        ClipboardSync::FileTransferControlPayload pausePkt{
+            "tr-pause-01", "pause", "user_paused", 1048576ULL, 10485760ULL
+        };
+        auto pauseJson = ClipboardSync::SerializeFileTransferControl(pausePkt);
+        auto pauseParsed = ClipboardSync::ParseFileTransferControl(pauseJson);
+        EXPECT_TRUE(pauseParsed.has_value());
+        EXPECT_EQ(*pauseParsed, pausePkt);
+
+        // 0x2A resume round-trip
+        ClipboardSync::FileTransferControlPayload resumePkt{
+            "tr-pause-01", "resume", "user_resumed", 1048576ULL, 10485760ULL
+        };
+        auto resumeJson = ClipboardSync::SerializeFileTransferControl(resumePkt);
+        auto resumeParsed = ClipboardSync::ParseFileTransferControl(resumeJson);
+        EXPECT_TRUE(resumeParsed.has_value());
+        EXPECT_EQ(*resumeParsed, resumePkt);
+
+        // 非法 action 拒绝
+        EXPECT_TRUE(!ClipboardSync::ParseFileTransferControl(
+            R"({"transferId":"tr-1","action":"hold","reason":"","bytesDone":0,"totalBytes":0})").has_value());
+        EXPECT_TRUE(!ClipboardSync::ParseFileTransferControl(
+            R"({"transferId":"","action":"pause","reason":"user_paused","bytesDone":0,"totalBytes":0})").has_value());
+    }
+
+    // 11. BulkFrameScheduler Priority(P0>P1>P2) + DRR + 64KB/256KB 动态切片 + 2 帧额度 + PurgeStream
+    void TestBulkFrameSchedulerPriorityDrrAndPurge()
+    {
+        ClipboardSync::BulkFrameScheduler sched(2);
+
+        auto makeChunk = [](uint16_t sid, uint32_t entryId, size_t dataLen, uint8_t fill) {
+            std::vector<uint8_t> raw(dataLen, fill);
+            ClipboardSync::BulkFrame f{};
+            f.msgType = PeerProtocol::PeerMessageType::FileChunkData;
+            f.streamId = sid;
+            f.priority = ClipboardSync::BulkPriority::Auto;
+            f.payload = ClipboardSync::EncodeFileChunkData(entryId, raw.data(), raw.size());
+            return f;
+        };
+
+        auto makeManifest = [](uint16_t sid, std::string const& tid, bool mfFinal, uint64_t totalBytes) {
+            ClipboardSync::FileStreamManifestPayload mf{ tid, true, "", mfFinal, 1, totalBytes };
+            std::string json = ClipboardSync::SerializeFileStreamManifest(mf);
+            ClipboardSync::BulkFrame f{};
+            f.msgType = PeerProtocol::PeerMessageType::FileStreamManifest;
+            f.streamId = sid;
+            f.priority = ClipboardSync::BulkPriority::Auto;
+            f.payload.assign(json.begin(), json.end());
+            return f;
+        };
+
+        // 11a. 大文件流（stream 10, 100MB）：先推进越过 2MB 突发窗口进入 P2
+        EXPECT_TRUE(sched.Enqueue(makeManifest(10, "tr-big1", true, 100ULL * 1024ULL * 1024ULL)));
+        EXPECT_TRUE(sched.ShouldUseSmallChunks()); // P0 队列非空 -> 64KB
+        auto d0 = sched.TryDequeue();
+        EXPECT_TRUE(d0.has_value());
+        EXPECT_EQ(d0->priority, ClipboardSync::BulkPriority::P0);
+
+        for (int i = 0; i < 8; ++i)
+        {
+            // 8 * 256KB = 2MB 突发窗口，全部应自动归为 P1
+            EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, ClipboardSync::kChunkSizeBytes, static_cast<uint8_t>(i))));
+            auto f = sched.TryDequeue();
+            EXPECT_TRUE(f.has_value());
+            EXPECT_EQ(f->priority, ClipboardSync::BulkPriority::P1);
+        }
+
+        // 第 9 块起超过 2MB，单流 P2 且 P0/P1 空 -> 应归为 P2 且 ShouldUseSmallChunks() == false (256KB)
+        EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0xA1)));
+        EXPECT_TRUE(!sched.ShouldUseSmallChunks());
+
+        // 11b. 此时并发加入小文件流（stream 20, 4MB <= 32MB）和剪贴板大块（stream 30, P0）
+        // 验证：ShouldUseSmallChunks() 变 true；出队顺序严格 P0 -> P1 -> P2
+        ClipboardSync::BulkFrame clipBlob{};
+        clipBlob.msgType = PeerProtocol::PeerMessageType::ClipboardBlobChunk;
+        clipBlob.streamId = 30;
+        clipBlob.priority = ClipboardSync::BulkPriority::Auto;
+        clipBlob.payload.assign(4096, 0xCC);
+
+        EXPECT_TRUE(sched.Enqueue(makeManifest(20, "tr-small", true, 4ULL * 1024ULL * 1024ULL)));
+        EXPECT_TRUE(sched.Enqueue(clipBlob));
+        EXPECT_TRUE(sched.ShouldUseSmallChunks());
+
+        // 两个 P0（stream 20 manifest 与 stream 30 blob）必须严格抢占 stream 10 的 P2
+        auto p0a = sched.TryDequeue();
+        auto p0b = sched.TryDequeue();
+        EXPECT_TRUE(p0a.has_value() && p0b.has_value());
+        EXPECT_EQ(p0a->priority, ClipboardSync::BulkPriority::P0);
+        EXPECT_EQ(p0b->priority, ClipboardSync::BulkPriority::P0);
+
+        // stream 20 小文件分片（P1）抢占 stream 10 大文件分片（P2）
+        EXPECT_TRUE(sched.Enqueue(makeChunk(20, 1, 64 * 1024, 0xB1)));
+        auto p1 = sched.TryDequeue();
+        EXPECT_TRUE(p1.has_value());
+        EXPECT_EQ(p1->streamId, static_cast<uint16_t>(20));
+        EXPECT_EQ(p1->priority, ClipboardSync::BulkPriority::P1);
+
+        // 然后才轮到 stream 10 的 P2
+        auto p2 = sched.TryDequeue();
+        EXPECT_TRUE(p2.has_value());
+        EXPECT_EQ(p2->streamId, static_cast<uint16_t>(10));
+        EXPECT_EQ(p2->priority, ClipboardSync::BulkPriority::P2);
+
+        // 11c. 同流严格 FIFO 保序验证：stream 10 先入 0x28(P2) 再入 0x29(P0)，0x29 绝不可超车 0x28
+        ClipboardSync::FileStreamEndPayload fend{ "tr-big1", "file", 1, true, "", 64 * 1024, 1 };
+        std::string fendJson = ClipboardSync::SerializeFileStreamEnd(fend);
+        ClipboardSync::BulkFrame endFrame{};
+        endFrame.msgType = PeerProtocol::PeerMessageType::FileStreamEnd;
+        endFrame.streamId = 10;
+        endFrame.priority = ClipboardSync::BulkPriority::Auto;
+        endFrame.payload.assign(fendJson.begin(), fendJson.end());
+
+        EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0xA2)));
+        EXPECT_TRUE(sched.Enqueue(endFrame));
+        auto firstOf10 = sched.TryDequeue();
+        auto secondOf10 = sched.TryDequeue();
+        EXPECT_TRUE(firstOf10.has_value() && secondOf10.has_value());
+        EXPECT_EQ(firstOf10->msgType, PeerProtocol::PeerMessageType::FileChunkData);
+        EXPECT_EQ(secondOf10->msgType, PeerProtocol::PeerMessageType::FileStreamEnd);
+
+        // 11d. 双路 P2 大文件流 DRR 公平交替验证（stream 10 与 stream 11）
+        sched.RemoveStream(20);
+        sched.RemoveStream(30);
+        sched.SetStreamMetadata(11, true, 100ULL * 1024ULL * 1024ULL);
+        for (int i = 0; i < 8; ++i)
+        {
+            EXPECT_TRUE(sched.Enqueue(makeChunk(11, 1, ClipboardSync::kChunkSizeBytes, 0xD0)));
+            (void)sched.TryDequeue();
+        }
+        // 此时 stream 10 与 stream 11 均处于 P2
+        EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0x10)));
+        EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0x11)));
+        EXPECT_TRUE(sched.Enqueue(makeChunk(11, 1, 64 * 1024, 0x20)));
+        EXPECT_TRUE(sched.Enqueue(makeChunk(11, 1, 64 * 1024, 0x21)));
+
+        std::vector<uint16_t> drrSeq;
+        for (int i = 0; i < 4; ++i)
+        {
+            auto f = sched.TryDequeue();
+            EXPECT_TRUE(f.has_value());
+            EXPECT_EQ(f->priority, ClipboardSync::BulkPriority::P2);
+            drrSeq.push_back(f->streamId);
+        }
+        EXPECT_EQ(drrSeq.size(), 4u);
+        EXPECT_TRUE(drrSeq[0] != drrSeq[1]);
+        EXPECT_TRUE(drrSeq[1] != drrSeq[2]);
+        EXPECT_TRUE(drrSeq[2] != drrSeq[3]);
+
+        // 11e. 单流 2 帧背压阻塞 + PurgeStream 瞬时清空并唤醒阻塞 Enqueue 返回 false
+        EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0x31)));
+        EXPECT_TRUE(sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0x32)));
+        EXPECT_EQ(sched.QueuedCountForStream(10), 2u);
+
+        std::atomic<bool> thirdStarted{ false };
+        std::atomic<bool> thirdReturned{ false };
+        std::atomic<bool> thirdResult{ true };
+        std::thread blockedProducer([&]() {
+            thirdStarted.store(true, std::memory_order_release);
+            bool ok = sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0x33));
+            thirdResult.store(ok, std::memory_order_release);
+            thirdReturned.store(true, std::memory_order_release);
+        });
+        while (!thirdStarted.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        EXPECT_TRUE(!thirdReturned.load(std::memory_order_acquire)); // 必须被 2 帧额度背压阻塞
+
+        auto purged = sched.PurgeStream(10, /*rejectFutureUntilUnblocked=*/true);
+        blockedProducer.join();
+
+        EXPECT_EQ(purged.size(), 2u);
+        EXPECT_EQ(purged[0].payload[4], 0x31u);
+        EXPECT_EQ(purged[1].payload[4], 0x32u);
+        EXPECT_TRUE(thirdReturned.load(std::memory_order_acquire));
+        EXPECT_TRUE(!thirdResult.load(std::memory_order_acquire));
+        EXPECT_EQ(sched.QueuedCountForStream(10), 0u);
+
+        // 拒绝阻塞中的 stream 10 新帧，但不影响 stream 11
+        EXPECT_TRUE(!sched.Enqueue(makeChunk(10, 1, 64 * 1024, 0x34)));
+        EXPECT_TRUE(sched.Enqueue(makeChunk(11, 1, 64 * 1024, 0x44)));
+        auto f11 = sched.TryDequeue();
+        EXPECT_TRUE(f11.has_value());
+        EXPECT_EQ(f11->streamId, static_cast<uint16_t>(11));
+
+        // Unblock 后 stream 10 可无损恢复入队
+        sched.UnblockStream(10);
+        EXPECT_TRUE(sched.Enqueue(std::move(purged[0])));
+        EXPECT_EQ(sched.QueuedCountForStream(10), 1u);
+    }
+
+    // 12. 多槽 MultiTransferTracker：独立 slotId、单调 seq、4 活跃+暂停豁免+8 总上限、墓碑防复活、W1 全中止
+    void TestMultiTransferTrackerTombstoneAndConcurrency()
+    {
+        ClipboardAndFileSync::MultiTransferTracker mt;
+        uint64_t t = 10000;
+
+        // 4 路活跃发送均可启动，slotId 单调非零
+        std::vector<uint32_t> sendSlots;
+        for (int i = 1; i <= 4; ++i)
+        {
+            uint32_t sid = mt.Begin(
+                "send-" + std::to_string(i),
+                ClipboardSync::TransferDirection::Sending,
+                "Big" + std::to_string(i) + ".iso",
+                ClipboardSync::PasteTargetKind::OtherApp,
+                "",
+                t, 1, 100ULL * 1024ULL * 1024ULL, true);
+            EXPECT_TRUE(sid > 0);
+            if (!sendSlots.empty()) EXPECT_TRUE(sid > sendSlots.back());
+            sendSlots.push_back(sid);
+        }
+        EXPECT_EQ(mt.ActiveSendCount(), 4u);
+        EXPECT_TRUE(!mt.CanStartSend());
+
+        // 第 5 路活跃发送被拒绝
+        EXPECT_EQ(mt.Begin("send-5", ClipboardSync::TransferDirection::Sending, "Extra.iso",
+            ClipboardSync::PasteTargetKind::OtherApp, "", t, 1, 1024, true), 0u);
+
+        // 暂停 send-1 后，暂停态不占活跃并发额度 -> ActiveSendCount 降为 3，允许启动 send-5！
+        EXPECT_TRUE(mt.Pause("send-1", t + 100));
+        EXPECT_EQ(mt.ActiveSendCount(), 3u);
+        EXPECT_EQ(mt.OngoingCount(), 4u);
+        auto pausedSnap = mt.FindSnapshot("send-1");
+        EXPECT_TRUE(pausedSnap.has_value());
+        EXPECT_EQ(pausedSnap->phase, ClipboardSync::TransferPhase::Paused);
+        EXPECT_NEAR(pausedSnap->ewmaBytesPerSec, 0.0, 0.001);
+        uint64_t seqAfterPause = pausedSnap->sequence;
+        EXPECT_TRUE(seqAfterPause >= 2u);
+
+        uint32_t send5Slot = mt.Begin("send-5", ClipboardSync::TransferDirection::Sending, "Big5.iso",
+            ClipboardSync::PasteTargetKind::OtherApp, "", t + 150, 1, 1024, true);
+        EXPECT_TRUE(send5Slot > sendSlots.back());
+        EXPECT_EQ(mt.ActiveSendCount(), 4u);
+        EXPECT_EQ(mt.OngoingCount(), 5u);
+
+        // 并发启动 3 路接收 -> 总未终结达到 8（上限），第 9 路被拒
+        for (int i = 1; i <= 3; ++i)
+        {
+            uint32_t rid = mt.Begin(
+                "recv-" + std::to_string(i),
+                ClipboardSync::TransferDirection::Receiving,
+                "File" + std::to_string(i) + ".zip",
+                ClipboardSync::PasteTargetKind::Desktop,
+                "/tmp",
+                t + 200, 1, 2048, true);
+            EXPECT_TRUE(rid > 0);
+        }
+        EXPECT_EQ(mt.OngoingCount(), 8u);
+        EXPECT_TRUE(!mt.CanStartReceive());
+        EXPECT_EQ(mt.Begin("recv-4", ClipboardSync::TransferDirection::Receiving, "Overflow.zip",
+            ClipboardSync::PasteTargetKind::Desktop, "/tmp", t + 210, 1, 2048, true), 0u);
+
+        // 取消 send-2 -> 进入终态墓碑表（TTL 60s），任何迟到的 Running/Pause/Complete 更新一律丢弃防复活
+        EXPECT_TRUE(mt.MarkCancelled("send-2", t + 300));
+        EXPECT_TRUE(mt.IsTombstoned("send-2", t + 300));
+        EXPECT_TRUE(!mt.FindSnapshot("send-2").has_value());
+        EXPECT_TRUE(!mt.Update("send-2", t + 350, 500, 1000, 0, 1, true));
+        EXPECT_TRUE(!mt.Pause("send-2", t + 360));
+        EXPECT_TRUE(!mt.Resume("send-2", t + 370));
+        EXPECT_TRUE(!mt.MarkCompleted("send-2", t + 380));
+        EXPECT_TRUE(!mt.FindSnapshot("send-2").has_value());
+        // 60s 内同 transferId 也不允许复活
+        EXPECT_EQ(mt.Begin("send-2", ClipboardSync::TransferDirection::Sending, "Zombie.iso",
+            ClipboardSync::PasteTargetKind::OtherApp, "", t + 5000, 1, 100, true), 0u);
+
+        // 单调递增 sequence 验证
+        EXPECT_TRUE(mt.Update("send-3", t + 400, 4096, 100ULL * 1024ULL * 1024ULL, 0, 1, true));
+        auto s3a = mt.FindSnapshot("send-3");
+        EXPECT_TRUE(mt.Update("send-3", t + 500, 8192, 100ULL * 1024ULL * 1024ULL, 0, 1, true));
+        auto s3b = mt.FindSnapshot("send-3");
+        EXPECT_TRUE(s3a.has_value() && s3b.has_value());
+        EXPECT_TRUE(s3b->sequence > s3a->sequence);
+
+        // W1: FailAllOngoing 同时中止 Running 与 Paused 的全部会话并写入墓碑
+        auto failedIds = mt.FailAllOngoing(t + 600, "传输通道已断开");
+        EXPECT_EQ(failedIds.size(), 7u);
+        EXPECT_EQ(mt.OngoingCount(), 0u);
+        auto pausedNowFailed = mt.FindSnapshot("send-1");
+        EXPECT_TRUE(pausedNowFailed.has_value());
+        EXPECT_EQ(pausedNowFailed->phase, ClipboardSync::TransferPhase::Failed);
+        EXPECT_EQ(pausedNowFailed->errorMessage, std::string("传输通道已断开"));
+    }
+
+    // 13. 暂停在途分片无损吸收 + 并发小文件抢占完成 + 零重传续传 SHA-256 100% 匹配 + 取消已暂停任务不发 0x29(ok=false)
+    void TestPauseInFlightAbsorptionZeroLossResumeAndCancelNoStreamEnd()
+    {
+        ScopedTempDir srcDir("pause_src");
+        ScopedTempDir dstDir("pause_dst");
+
+        // 构造 1 MB 大文件与 96 KB 小文件
+        std::vector<uint8_t> largeData(1024 * 1024 + 333);
+        for (size_t i = 0; i < largeData.size(); ++i)
+        {
+            largeData[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xFFu);
+        }
+        std::vector<uint8_t> smallData(96 * 1024 + 17);
+        for (size_t i = 0; i < smallData.size(); ++i)
+        {
+            smallData[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+        }
+        auto largePath = srcDir.path / "LargeMovie.bin";
+        auto smallPath = srcDir.path / "QuickNote.bin";
+        WriteFileBytes(largePath, largeData);
+        WriteFileBytes(smallPath, smallData);
+
+        std::string const expectedLargeSha = ClipboardSync::Sha256Hex(largeData.data(), largeData.size());
+        std::string const expectedSmallSha = ClipboardSync::Sha256Hex(smallData.data(), smallData.size());
+
+        ClipboardSync::BulkFrameScheduler sched(2);
+        std::mutex renameMutex;
+        ClipboardSync::FileTransferReceiver largeRx("tr-large", dstDir.path, true, nullptr, &renameMutex);
+        ClipboardSync::FileTransferReceiver smallRx("tr-small", dstDir.path, true, nullptr, &renameMutex);
+        ClipboardAndFileSync::MultiTransferTracker recvTracker;
+
+        uint64_t t = 50000;
+        EXPECT_TRUE(recvTracker.Begin("tr-large", ClipboardSync::TransferDirection::Receiving, "LargeMovie.bin",
+            ClipboardSync::PasteTargetKind::OtherApp, ClipboardSync::FsPathToUtf8(dstDir.path), t, 1, largeData.size(), true) > 0);
+
+        std::atomic<bool> largePaused{ false };
+        std::atomic<bool> largeCancelled{ false };
+        std::mutex pauseMtx;
+        std::condition_variable pauseCv;
+        std::deque<ClipboardSync::BulkFrame> purgedOnPause;
+        std::atomic<int> largeChunksEmitted{ 0 };
+
+        // 后台大文件发送线程（64KB 切片，使用 BulkFrameScheduler）
+        ClipboardSync::FileSendResult largeRes{};
+        std::thread largeSender([&]() {
+            ClipboardSync::StreamFilesOptions opts{};
+            opts.cancelFlag = &largeCancelled;
+            opts.pauseCheck = [&]() { return largePaused.load(std::memory_order_acquire); };
+            opts.waitWhilePaused = [&]() -> bool {
+                std::unique_lock<std::mutex> ul(pauseMtx);
+                pauseCv.wait(ul, [&]() {
+                    return !largePaused.load(std::memory_order_acquire)
+                        || largeCancelled.load(std::memory_order_acquire);
+                });
+                return !largeCancelled.load(std::memory_order_acquire);
+            };
+            opts.chunkSizeProvider = []() -> size_t { return ClipboardSync::kSmallChunkSizeBytes; };
+
+            largeRes = ClipboardSync::StreamFilesToPeer(
+                "tr-large",
+                { largePath },
+                "windows",
+                [&](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& data) -> bool {
+                    // 先补发上次暂停时从调度器 Purge 出的未发帧
+                    for (;;)
+                    {
+                        std::optional<ClipboardSync::BulkFrame> pending;
+                        {
+                            std::lock_guard<std::mutex> lk(pauseMtx);
+                            if (!purgedOnPause.empty())
+                            {
+                                pending = std::move(purgedOnPause.front());
+                                purgedOnPause.pop_front();
+                            }
+                        }
+                        if (!pending.has_value()) break;
+                        if (!sched.Enqueue(std::move(*pending)))
+                        {
+                            if (largePaused.load(std::memory_order_acquire) && !largeCancelled.load(std::memory_order_acquire))
+                            {
+                                std::lock_guard<std::mutex> lk(pauseMtx);
+                                purgedOnPause.push_front(std::move(*pending));
+                            }
+                            return false;
+                        }
+                    }
+
+                    ClipboardSync::BulkFrame f{ type, 100, ClipboardSync::BulkPriority::Auto, data };
+                    bool ok = sched.Enqueue(std::move(f));
+                    if (ok && type == PeerProtocol::PeerMessageType::FileChunkData)
+                    {
+                        largeChunksEmitted.fetch_add(1, std::memory_order_release);
+                    }
+                    return ok;
+                },
+                opts);
+        });
+
+        auto deliverToReceiver = [&](ClipboardSync::BulkFrame const& f, ClipboardSync::FileTransferReceiver& rx, std::string const& tid, uint64_t ts) -> bool {
+            std::string_view sv(reinterpret_cast<char const*>(f.payload.data()), f.payload.size());
+            switch (f.msgType)
+            {
+            case PeerProtocol::PeerMessageType::FileStreamManifest:
+            {
+                auto mf = ClipboardSync::ParseFileStreamManifest(sv);
+                if (!mf || !rx.OnManifest(*mf)) return false;
+                recvTracker.MarkManifestReceived(tid, ts, rx.BytesDone(), rx.TotalBytes(), rx.FilesDone(), rx.TotalFiles(), rx.ManifestFinal());
+                return true;
+            }
+            case PeerProtocol::PeerMessageType::FileTreeEntry:
+            {
+                auto te = ClipboardSync::ParseFileTreeEntry(sv);
+                return te && rx.OnTreeEntry(*te);
+            }
+            case PeerProtocol::PeerMessageType::FileChunkData:
+            {
+                if (!rx.OnChunkData(f.payload.data(), f.payload.size())) return false;
+                recvTracker.Update(tid, ts, rx.BytesDone(), rx.TotalBytes(), rx.FilesDone(), rx.TotalFiles(), rx.ManifestFinal());
+                return true;
+            }
+            case PeerProtocol::PeerMessageType::FileStreamEnd:
+            {
+                auto se = ClipboardSync::ParseFileStreamEnd(sv);
+                if (!se || !rx.OnStreamEnd(*se)) return false;
+                if (se->scope == "transfer" && rx.IsCompleted())
+                {
+                    recvTracker.MarkCompleted(tid, ts);
+                }
+                return true;
+            }
+            default:
+                return false;
+            }
+        };
+
+        // 先消费大文件的 Manifest + TreeEntry + 3 个分片，再留 1 个“在途分片”在通道里
+        int largeChunksDelivered = 0;
+        std::optional<ClipboardSync::BulkFrame> inFlightChunk;
+        while (largeChunksDelivered < 3)
+        {
+            auto f = sched.Dequeue();
+            EXPECT_TRUE(f.has_value());
+            EXPECT_TRUE(deliverToReceiver(*f, largeRx, "tr-large", t + 100));
+            if (f->msgType == PeerProtocol::PeerMessageType::FileChunkData)
+            {
+                ++largeChunksDelivered;
+            }
+        }
+        // 取走 1 个已在途的分片（尚未送达接收端），然后立刻暂停大文件！
+        inFlightChunk = sched.Dequeue();
+        EXPECT_TRUE(inFlightChunk.has_value());
+
+        // 暂停大文件：发送端 PurgeStream + 接收端切 Paused
+        largePaused.store(true, std::memory_order_release);
+        auto purged = sched.PurgeStream(100, /*rejectFutureUntilUnblocked=*/true);
+        {
+            std::lock_guard<std::mutex> lk(pauseMtx);
+            for (auto& pf : purged) purgedOnPause.push_back(std::move(pf));
+        }
+        EXPECT_TRUE(recvTracker.Pause("tr-large", t + 200));
+
+        // 验证：暂停期间在途分片到达 -> 照常写入 .midisplay-part 并累加 SHA-256，绝不把状态改回 Running，速度仍为 0
+        uint64_t bytesBeforeInFlight = largeRx.BytesDone();
+        EXPECT_TRUE(deliverToReceiver(*inFlightChunk, largeRx, "tr-large", t + 250));
+        EXPECT_TRUE(largeRx.BytesDone() > bytesBeforeInFlight);
+        auto pausedSnap = recvTracker.FindSnapshot("tr-large");
+        EXPECT_TRUE(pausedSnap.has_value());
+        EXPECT_EQ(pausedSnap->phase, ClipboardSync::TransferPhase::Paused);
+        EXPECT_EQ(pausedSnap->bytesDone, largeRx.BytesDone());
+        EXPECT_NEAR(pausedSnap->ewmaBytesPerSec, 0.0, 0.001);
+
+        // 此时大文件暂停着，并发发送并完整接收小文件 QuickNote.bin
+        EXPECT_TRUE(recvTracker.Begin("tr-small", ClipboardSync::TransferDirection::Receiving, "QuickNote.bin",
+            ClipboardSync::PasteTargetKind::OtherApp, ClipboardSync::FsPathToUtf8(dstDir.path), t + 300, 1, smallData.size(), true) > 0);
+        ClipboardSync::FileSendResult smallRes{};
+        std::thread smallSender([&]() {
+            smallRes = ClipboardSync::StreamFilesToPeer(
+                "tr-small",
+                { smallPath },
+                "windows",
+                [&](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& data) -> bool {
+                    return sched.Enqueue(ClipboardSync::BulkFrame{ type, 200, ClipboardSync::BulkPriority::Auto, data });
+                });
+        });
+        while (!smallRx.IsCompleted())
+        {
+            auto f = sched.Dequeue();
+            EXPECT_TRUE(f.has_value());
+            EXPECT_EQ(f->streamId, static_cast<uint16_t>(200)); // 暂停的大文件 0 占用链路
+            EXPECT_TRUE(deliverToReceiver(*f, smallRx, "tr-small", t + 350));
+        }
+        smallSender.join();
+        EXPECT_TRUE(smallRes.ok);
+        EXPECT_TRUE(smallRx.IsCompleted());
+        auto smallBytes = ReadFileBytes(dstDir.path / "QuickNote.bin");
+        EXPECT_EQ(ClipboardSync::Sha256Hex(smallBytes.data(), smallBytes.size()), expectedSmallSha);
+
+        // 恢复大文件无损续传至结束
+        EXPECT_TRUE(recvTracker.Resume("tr-large", t + 500));
+        sched.UnblockStream(100);
+        {
+            std::lock_guard<std::mutex> lk(pauseMtx);
+            largePaused.store(false, std::memory_order_release);
+        }
+        pauseCv.notify_all();
+
+        while (!largeRx.IsCompleted())
+        {
+            auto f = sched.Dequeue();
+            EXPECT_TRUE(f.has_value());
+            EXPECT_EQ(f->streamId, static_cast<uint16_t>(100));
+            EXPECT_TRUE(deliverToReceiver(*f, largeRx, "tr-large", t + 600));
+        }
+        largeSender.join();
+
+        EXPECT_TRUE(largeRes.ok);
+        EXPECT_TRUE(largeRx.IsCompleted());
+        auto receivedLargeBytes = ReadFileBytes(dstDir.path / "LargeMovie.bin");
+        EXPECT_EQ(receivedLargeBytes.size(), largeData.size());
+        EXPECT_EQ(ClipboardSync::Sha256Hex(receivedLargeBytes.data(), receivedLargeBytes.size()), expectedLargeSha);
+
+        // 13b. 取消已暂停任务：即时唤醒、清理 .midisplay-part，且严禁发送 0x29 FileStreamEnd(ok=false)（W3）
+        ScopedTempDir cancelDst("cancel_paused_dst");
+        ClipboardSync::FileTransferReceiver cancelRx("tr-cancel-paused", cancelDst.path, true);
+        std::atomic<bool> cPaused{ false };
+        std::atomic<bool> cCancelled{ false };
+        std::mutex cMtx;
+        std::condition_variable cCv;
+        std::atomic<bool> sawStreamEndOnCancel{ false };
+        std::atomic<int> cChunks{ 0 };
+
+        ClipboardSync::FileSendResult cancelRes{};
+        std::thread cancelSender([&]() {
+            ClipboardSync::StreamFilesOptions opts{};
+            opts.cancelFlag = &cCancelled;
+            opts.pauseCheck = [&]() { return cPaused.load(std::memory_order_acquire); };
+            opts.waitWhilePaused = [&]() -> bool {
+                std::unique_lock<std::mutex> ul(cMtx);
+                cCv.wait(ul, [&]() {
+                    return !cPaused.load(std::memory_order_acquire)
+                        || cCancelled.load(std::memory_order_acquire);
+                });
+                return !cCancelled.load(std::memory_order_acquire);
+            };
+            opts.chunkSizeProvider = []() -> size_t { return ClipboardSync::kSmallChunkSizeBytes; };
+
+            cancelRes = ClipboardSync::StreamFilesToPeer(
+                "tr-cancel-paused",
+                { largePath },
+                "windows",
+                [&](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& data) -> bool {
+                    std::string_view sv(reinterpret_cast<char const*>(data.data()), data.size());
+                    if (type == PeerProtocol::PeerMessageType::FileStreamEnd)
+                    {
+                        auto se = ClipboardSync::ParseFileStreamEnd(sv);
+                        if (se && se->scope == "transfer" && !se->ok)
+                        {
+                            sawStreamEndOnCancel.store(true, std::memory_order_release);
+                        }
+                        return true;
+                    }
+                    if (type == PeerProtocol::PeerMessageType::FileStreamManifest)
+                    {
+                        auto mf = ClipboardSync::ParseFileStreamManifest(sv);
+                        return mf && cancelRx.OnManifest(*mf);
+                    }
+                    if (type == PeerProtocol::PeerMessageType::FileTreeEntry)
+                    {
+                        auto te = ClipboardSync::ParseFileTreeEntry(sv);
+                        return te && cancelRx.OnTreeEntry(*te);
+                    }
+                    if (type == PeerProtocol::PeerMessageType::FileChunkData)
+                    {
+                        bool ok = cancelRx.OnChunkData(data.data(), data.size());
+                        if (cChunks.fetch_add(1, std::memory_order_acq_rel) == 1)
+                        {
+                            cPaused.store(true, std::memory_order_release);
+                        }
+                        return ok;
+                    }
+                    return true;
+                },
+                opts);
+        });
+
+        // 等待进入暂停态
+        while (!cPaused.load(std::memory_order_acquire))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        // 在暂停态直接取消
+        {
+            std::lock_guard<std::mutex> lk(cMtx);
+            cCancelled.store(true, std::memory_order_release);
+        }
+        cCv.notify_all();
+        cancelSender.join();
+
+        cancelRx.AbortAndCleanup("user_cancelled");
+        EXPECT_TRUE(cancelRes.cancelled);
+        EXPECT_TRUE(!cancelRes.ok);
+        EXPECT_TRUE(!sawStreamEndOnCancel.load(std::memory_order_acquire)); // W3 铁律
+        EXPECT_TRUE(std::filesystem::is_empty(cancelDst.path));            // .midisplay-part 已彻底清除
+    }
+
+    // 14. 16 槽多 Token TTL 表（10 分钟）与 W1/W2 看门狗超时测试（Paused 豁免 20s 停滞超时）
+    void TestFileTokenTableAndWatchdogTimeouts()
+    {
+        // 14a. 16 槽多 Token 表：复制纯文本/图片只清待粘贴剪贴板索引，不破坏文件与拖拽 Token
+        ClipboardSync::ClipboardStateMachine clipSm("win-host");
+        ClipboardAndFileSync::FileTokenTable tokenTable;
+        uint64_t t0 = 100000;
+
+        std::vector<std::filesystem::path> filePaths = { std::filesystem::path("/tmp/Deck.pptx") };
+        std::vector<std::filesystem::path> dragPaths = { std::filesystem::path("/tmp/Archive.tar.gz") };
+        clipSm.OnLocalCopyFiles("clip-tok-01", filePaths);
+        tokenTable.Authorize("clip-tok-01", filePaths, t0, ClipboardAndFileSync::FileTokenKind::Clipboard);
+        tokenTable.Authorize("drag-tok-01", dragPaths, t0, ClipboardAndFileSync::FileTokenKind::Drag, "drag-1");
+
+        // 复制纯文本与图片：clipSm 清空剪贴板文件状态，但 tokenTable 仍保留两个有效 Token
+        clipSm.OnLocalCopyText();
+        clipSm.OnLocalCopyBlob();
+        EXPECT_TRUE(!clipSm.ValidatePullToken("clip-tok-01").has_value());
+        auto hitClip = tokenTable.Validate("clip-tok-01", t0 + 60000);
+        auto hitDrag = tokenTable.Validate("drag-tok-01", t0 + 60000);
+        EXPECT_TRUE(hitClip.has_value() && hitClip->front() == filePaths.front());
+        EXPECT_TRUE(hitDrag.has_value() && hitDrag->front() == dragPaths.front());
+
+        // 10 分钟边界测试
+        EXPECT_TRUE(tokenTable.Validate("clip-tok-01", t0 + ClipboardSync::kFileTokenTtlMs).has_value());
+        EXPECT_TRUE(!tokenTable.Validate("clip-tok-01", t0 + ClipboardSync::kFileTokenTtlMs + 1).has_value());
+
+        // 16 槽上限淘汰最老项
+        ClipboardAndFileSync::FileTokenTable capTable;
+        for (int i = 1; i <= 18; ++i)
+        {
+            capTable.Authorize(
+                "tok-" + std::to_string(i),
+                { std::filesystem::path("/tmp/f" + std::to_string(i)) },
+                t0 + static_cast<uint64_t>(i));
+        }
+        EXPECT_EQ(capTable.Size(t0 + 100), ClipboardAndFileSync::FileTokenTable::kMaxSlots);
+        EXPECT_TRUE(!capTable.Validate("tok-1", t0 + 100).has_value());
+        EXPECT_TRUE(!capTable.Validate("tok-2", t0 + 100).has_value());
+        EXPECT_TRUE(capTable.Validate("tok-3", t0 + 100).has_value());
+        EXPECT_TRUE(capTable.Validate("tok-18", t0 + 100).has_value());
+
+        // 14b. W2: 8s Manifest 超时测试
+        ClipboardAndFileSync::MultiTransferTracker mt;
+        EXPECT_TRUE(mt.Begin("recv-no-mf", ClipboardSync::TransferDirection::Receiving, "Wait.bin",
+            ClipboardSync::PasteTargetKind::OtherApp, "/tmp", 1000, 1, 1024, true) > 0);
+
+        auto tickBefore8s = mt.Tick(8999);
+        EXPECT_TRUE(tickBefore8s.manifestTimeoutReceives.empty());
+        EXPECT_EQ(mt.FindSnapshot("recv-no-mf")->phase, ClipboardSync::TransferPhase::Running);
+
+        auto tickAt8s = mt.Tick(9000);
+        EXPECT_EQ(tickAt8s.manifestTimeoutReceives.size(), 1u);
+        EXPECT_EQ(tickAt8s.manifestTimeoutReceives[0], std::string("recv-no-mf"));
+        EXPECT_EQ(mt.FindSnapshot("recv-no-mf")->phase, ClipboardSync::TransferPhase::Failed);
+        EXPECT_TRUE(mt.IsTombstoned("recv-no-mf", 9000));
+
+        // 14c. W1: Active 20s 停滞超时 + Paused 态完全豁免测试
+        EXPECT_TRUE(mt.Begin("recv-stall", ClipboardSync::TransferDirection::Receiving, "Movie.mkv",
+            ClipboardSync::PasteTargetKind::OtherApp, "/tmp", 10000, 1, 100ULL * 1024ULL * 1024ULL, true) > 0);
+        EXPECT_TRUE(mt.MarkManifestReceived("recv-stall", 10500, 0, 100ULL * 1024ULL * 1024ULL, 0, 1, true));
+
+        // t=15000 暂停，保持暂停 90 秒（远超 20s 阈值）绝不触发停滞超时！
+        EXPECT_TRUE(mt.Pause("recv-stall", 15000));
+        auto tickWhilePaused = mt.Tick(105000);
+        EXPECT_TRUE(tickWhilePaused.stallTimeoutReceives.empty());
+        EXPECT_TRUE(tickWhilePaused.manifestTimeoutReceives.empty());
+        EXPECT_EQ(mt.FindSnapshot("recv-stall")->phase, ClipboardSync::TransferPhase::Paused);
+
+        // t=105000 恢复（重置停滞计时器）：t=124999 仍 Running，t=125000 (+20s) 精确触发停滞超时！
+        EXPECT_TRUE(mt.Resume("recv-stall", 105000));
+        auto tickBefore20s = mt.Tick(124999);
+        EXPECT_TRUE(tickBefore20s.stallTimeoutReceives.empty());
+        EXPECT_EQ(mt.FindSnapshot("recv-stall")->phase, ClipboardSync::TransferPhase::Running);
+
+        auto tickAt20s = mt.Tick(125000);
+        EXPECT_EQ(tickAt20s.stallTimeoutReceives.size(), 1u);
+        EXPECT_EQ(tickAt20s.stallTimeoutReceives[0], std::string("recv-stall"));
+        EXPECT_EQ(mt.FindSnapshot("recv-stall")->phase, ClipboardSync::TransferPhase::Failed);
+    }
 } // namespace
 
 int main()
@@ -828,6 +1535,11 @@ int main()
     RunTest("0x2B/0x2C Cross-Device Drag Payloads & 10-Category DragFileIconKind Coverage", TestDragSessionPayloadsAndIconKinds);
     RunTest("Isolated DragFileTokenSlot (30s TTL) & Zero Clipboard Pollution", TestIsolatedDragFileTokenSlotAndZeroClipboardPollution);
     RunTest("Fallback-Default 6.0s Amber Capsule Notice & Path Summary", TestFallbackDefaultCapsuleNoticeAndPathSummary);
+    RunTest("0x2A Pause/Resume Codec Round-Trip & TransferPhase::Paused(5) Helpers", TestPauseResumeControlCodecAndPhaseEnum);
+    RunTest("BulkFrameScheduler P0/P1/P2 + DRR + 64KB/256KB + 2-Frame Quota + PurgeStream", TestBulkFrameSchedulerPriorityDrrAndPurge);
+    RunTest("MultiTransferTracker Concurrency(4/8), Paused Quota Exemption & Tombstone Guard", TestMultiTransferTrackerTombstoneAndConcurrency);
+    RunTest("Paused In-Flight Chunk Absorption, Zero-Loss Resume SHA-256 & W3 Cancel", TestPauseInFlightAbsorptionZeroLossResumeAndCancelNoStreamEnd);
+    RunTest("16-Slot FileTokenTable (10min TTL) & W1/W2 Watchdog Timeouts (Paused Exempt)", TestFileTokenTableAndWatchdogTimeouts);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
