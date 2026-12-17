@@ -334,7 +334,9 @@ final class ClipboardSyncController: ObservableObject {
                 targetKindLabel: resolution.kind.logLabel,
                 source: resolution.source,
                 elapsedMs: elapsedMs,
-                itemCount: itemCount
+                itemCount: itemCount,
+                dropPoint: dropPoint,
+                resolutionStage: resolution.resolutionStage
             )
             AppLogger.shared.info("跨设备拖拽落点解析 -> \(summary)", category: .peer)
 
