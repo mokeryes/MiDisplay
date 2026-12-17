@@ -226,6 +226,8 @@ private:
         bool apkUpgradeAttempted{ false };
         std::unordered_map<int, BleProtocol::ConnectedHostOS> portHosts;
         std::optional<std::vector<int>> pluggedPorts;
+        // 显示器真实上报的硬件插拔端口列表（在本地人工补回 pinnedLocalPort 之前保存）
+        std::optional<std::vector<int>> rawHardwarePluggedPorts;
         std::atomic<bool> portHostAdbSyncing{ false };
 
         // 端口能力掩码（默认 0x07 = DP/HDMI1/HDMI2，无幽灵 USB-C 30）与含 hostId 的 BLE 端口租约
@@ -364,6 +366,7 @@ private:
     void SchedulePostSwitchPortHostReconcile(std::shared_ptr<MonitorEntry> const& entry);
     void SyncPortHostViaAdb(std::shared_ptr<MonitorEntry> const& entry);
     void TryBackgroundUpgradeMonitorApk(std::shared_ptr<MonitorEntry> const& entry);
+    bool IsSmartMonitorConfirmedActiveOnPeer(MonitorEntry const& entry) const;
     void ReconcileOffHostDisconnect();
     static void ClearEntrySoftDisconnectPin(MonitorEntry& entry) noexcept;
     uint64_t MonotonicNowMs() const noexcept;
@@ -417,7 +420,9 @@ private:
     int64_t CanonicalNowMs() const;
     void SendPeerTopologyIfConnected();
     void SendPeerLayoutIfConnected(bool applyToSystem = false);
-    void SyncLocalOsLayoutChangeToUnified();
+    void SyncLocalOsLayoutChangeToUnified(
+        bool refreshLocalPositionsFromOs = true,
+        char const* reasonTag = "os_change");
     // 以当前真实本机活跃拓扑清洗 m_peerConfig.unifiedLayout 中陈旧的本机屏（保留 updatedAtMs / 作者）；返回是否发生改动
     bool SanitizeUnifiedLayoutAgainstLocalTopology();
     bool ApplyUnifiedLayoutToLocalSystem(
@@ -519,6 +524,7 @@ private:
     uint64_t m_ddcRelayReqSeq{ 0 };
     bool m_wasPeerControlConnected{ false };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
+    uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
     std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };
@@ -531,6 +537,7 @@ private:
     bool m_offHostAutoDisconnectEnabled{ true };
     bool m_reconcilingOffHost{ false };
     uint64_t m_lastSoftReconnectAtMs{ 0 };
+    uint64_t m_offHostOpSeq{ 0 };
     bool m_shutdownPrepared{ false };
 
     OffHostDisconnect::Coordinator m_offHostCoordinator;
