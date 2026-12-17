@@ -542,9 +542,54 @@ namespace Calibration
             bool bitmapUploaded{ false };
         };
 
+        struct EdgeStripRenderSnapshot
+        {
+            bool valid{ false };
+            ScreenRectPx boundsPx{};
+            double dpiScale{ 0.0 };
+            std::vector<PeerLayout::DisplayEdgeSegment> segments;
+            std::string hoveredSeamId;
+            std::string draggingSeamId;
+            double worldOriginMm{ 0.0 };
+            double mmPerDip{ 0.0 };
+
+            bool Matches(EdgeStripRenderSnapshot const& other) const noexcept
+            {
+                return valid && other.valid
+                    && boundsPx == other.boundsPx
+                    && std::fabs(dpiScale - other.dpiScale) <= 1e-4
+                    && segments == other.segments
+                    && hoveredSeamId == other.hoveredSeamId
+                    && draggingSeamId == other.draggingSeamId
+                    && std::fabs(worldOriginMm - other.worldOriginMm) <= 1e-4
+                    && std::fabs(mmPerDip - other.mmPerDip) <= 1e-6;
+            }
+        };
+
+        struct DonePillRenderSnapshot
+        {
+            bool valid{ false };
+            bool showDonePill{ false };
+            ScreenRectPx donePillRect{};
+            bool doneHovered{ false };
+            bool donePressed{ false };
+            double dpiScale{ 0.0 };
+
+            bool Matches(DonePillRenderSnapshot const& other) const noexcept
+            {
+                return valid && other.valid
+                    && showDonePill == other.showDonePill
+                    && donePillRect == other.donePillRect
+                    && doneHovered == other.doneHovered
+                    && donePressed == other.donePressed
+                    && std::fabs(dpiScale - other.dpiScale) <= 1e-4;
+            }
+        };
+
         struct DisplaySurfacePool
         {
             std::array<LayeredSurface, 4> edges{}; // 0=Left, 1=Right, 2=Top, 3=Bottom
+            std::array<EdgeStripRenderSnapshot, 4> edgeSnapshots{};
             LayeredSurface horizGuide{};
             LayeredSurface vertGuide{};
             int lastGuideW{ 0 };
@@ -578,6 +623,7 @@ namespace Calibration
 
         void RenderEdgeStripOnUiThread(
             LayeredSurface& surface,
+            EdgeStripRenderSnapshot& snapshot,
             LocalDisplayCalibrationSurfaceSpec const& disp,
             PeerLayout::AdjacencyEdge edge,
             OverlayScene const& scene);
@@ -635,6 +681,7 @@ namespace Calibration
         OverlayScene m_activeScene{};
         std::unordered_map<std::wstring, DisplaySurfacePool> m_screenPool;
         LayeredSurface m_donePill{};
+        DonePillRenderSnapshot m_donePillSnapshot{};
         LayeredSurface m_dragBadge{};
         double m_donePillScale{ 1.0 };
         D2D1_RECT_F m_donePillBodyDip{};

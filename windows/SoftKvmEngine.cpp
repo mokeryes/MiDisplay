@@ -277,17 +277,19 @@ namespace SoftKvm
             return sent;
         }
 
-        // 将蓝边拖动时的光标坐标钳位到对应屏内侧 2px 滑轨（切向钳位至 [boundsMin + 1, boundsMax - 1]）
+        // 将蓝边拖动时的光标坐标钳位到对应屏内侧 insetPx 像素滑轨（拖动中默认 2px，松手安全内缩 6px；切向钳位至 [boundsMin + 1, boundsMax - 1]）
         POINT ComputeCalibrationSeamRailPoint(
             Calibration::ScreenRectPx const& bounds,
             PeerLayout::AdjacencyEdge edge,
             int targetX,
-            int targetY) noexcept
+            int targetY,
+            int insetPx = 2) noexcept
         {
             if (bounds.IsEmpty())
             {
                 return POINT{ targetX, targetY };
             }
+            int const safeInset = (std::max)(0, insetPx);
             int const maxXInclusive = (std::max)(bounds.left, bounds.right - 1);
             int const maxYInclusive = (std::max)(bounds.top, bounds.bottom - 1);
             int const clampMinX = (std::min)(bounds.left + 1, maxXInclusive);
@@ -299,23 +301,23 @@ namespace SoftKvm
             {
             case PeerLayout::AdjacencyEdge::Left:
                 return POINT{
-                    std::clamp(bounds.left + 2, bounds.left, maxXInclusive),
+                    std::clamp(bounds.left + safeInset, bounds.left, maxXInclusive),
                     std::clamp(targetY, clampMinY, clampMaxY)
                 };
             case PeerLayout::AdjacencyEdge::Right:
                 return POINT{
-                    std::clamp(maxXInclusive - 2, bounds.left, maxXInclusive),
+                    std::clamp(maxXInclusive - safeInset, bounds.left, maxXInclusive),
                     std::clamp(targetY, clampMinY, clampMaxY)
                 };
             case PeerLayout::AdjacencyEdge::Top:
                 return POINT{
                     std::clamp(targetX, clampMinX, clampMaxX),
-                    std::clamp(bounds.top + 2, bounds.top, maxYInclusive)
+                    std::clamp(bounds.top + safeInset, bounds.top, maxYInclusive)
                 };
             case PeerLayout::AdjacencyEdge::Bottom:
                 return POINT{
                     std::clamp(targetX, clampMinX, clampMaxX),
-                    std::clamp(maxYInclusive - 2, bounds.top, maxYInclusive)
+                    std::clamp(maxYInclusive - safeInset, bounds.top, maxYInclusive)
                 };
             }
             return POINT{ targetX, targetY };
@@ -463,6 +465,8 @@ namespace SoftKvm
         WheelAccumulator wheelAcc{ 30, 1.0 };         // 连续触控板滚动：1/4 格 (30/120) 步进，兼顾平滑与低队列开销
         WheelAccumulator discreteWheelAcc{ 120, 1.0 }; // 离散物理鼠标滚轮：严格按 Windows 原生 WHEEL_DELTA(120) 标准刻度注入
         EmergencyEscDetector escDetector;
+        // 校准模式单按 ESC 截停状态机（严禁被 ClearAllHeldAndDragInputsLocked 清零，以保证退出瞬间继续吞掉配对 WM_KEYUP）
+        CalibrationEscInterceptor calibrationEscInterceptor{};
         KeyUpSweepTracker sweepTracker;
         EngineCallbacks callbacks{};
 
@@ -556,6 +560,7 @@ namespace SoftKvm
         std::atomic<bool> haloVisibleHint{ false };                           // injectThread 零锁判断是否需要通知 hookThread 移动光环
         std::atomic<HWND> postTargetHwnd{ nullptr };                          // injectThread 向 hookThread 投递消息的目标窗口
         std::atomic<bool> atomicCalibrationActive{ false };                   // 校准模式零锁镜像
+        std::atomic<bool> atomicCalibrationEscPendingUp{ false };             // 校准 ESC 退出后等待配对 WM_KEYUP 保活钩子镜像
         std::atomic<uint64_t> atomicCalibrationGen{ 0 };                      // 校准代次（用于 injectThread 失效陈旧蓝带拖拽）
         std::string peerHostId;                                               // 最近一次已知的对端 hostId / os（role_sync 裁决用）
         std::string peerOs;
@@ -599,6 +604,7 @@ namespace SoftKvm
             double dragUpdateDeltaMm{ 0.0 };
             std::vector<std::pair<std::string, double>> dragEnds;
             bool finishRequested{ false };
+            bool escExitRequested{ false };
             std::vector<std::string> aborts;
             bool postPending{ false };
         };
@@ -753,6 +759,13 @@ namespace SoftKvm
             PostCalibrationFlushLocked();
         }
 
+        void QueueCalibrationEscExit()
+        {
+            std::lock_guard<std::mutex> lk(calibrationEventMutex);
+            calEvents.escExitRequested = true;
+            PostCalibrationFlushLocked();
+        }
+
         void QueueCalibrationAbort(std::string const& reason)
         {
             std::lock_guard<std::mutex> lk(calibrationEventMutex);
@@ -776,12 +789,14 @@ namespace SoftKvm
                 batch.dragUpdateDeltaMm = calEvents.dragUpdateDeltaMm;
                 batch.dragEnds.swap(calEvents.dragEnds);
                 batch.finishRequested = calEvents.finishRequested;
+                batch.escExitRequested = calEvents.escExitRequested;
                 batch.aborts.swap(calEvents.aborts);
 
                 calEvents.hasCursor = false;
                 calEvents.hasHover = false;
                 calEvents.hasDragUpdate = false;
                 calEvents.finishRequested = false;
+                calEvents.escExitRequested = false;
                 calEvents.postPending = false;
             }
 
@@ -807,6 +822,10 @@ namespace SoftKvm
             if (batch.finishRequested && callbacks.onCalibrationFinishRequested)
             {
                 callbacks.onCalibrationFinishRequested();
+            }
+            if (batch.escExitRequested && callbacks.onCalibrationEscExitRequested)
+            {
+                callbacks.onCalibrationEscExitRequested();
             }
             for (auto const& reason : batch.aborts)
             {
@@ -1806,7 +1825,19 @@ namespace SoftKvm
                         {
                             double const finalDeltaMm = remoteSeamDrag.accumTangentPx * remoteSeamDrag.mmPerPixel * remoteSeamDrag.tangentSign;
                             std::string finishedSeamId = remoteSeamDrag.seamId;
+                            POINT const releasePt = ComputeCalibrationSeamRailPoint(
+                                remoteSeamDrag.boundsPx,
+                                remoteSeamDrag.edge,
+                                remoteSeamDrag.currentRailPt.x,
+                                remoteSeamDrag.currentRailPt.y,
+                                /*insetPx=*/6);
                             remoteSeamDrag = {};
+                            SetCursorPos(releasePt.x, releasePt.y);
+                            {
+                                std::lock_guard<std::mutex> lock(stateMutex);
+                                sm.SyncCursorAnchor(static_cast<double>(releasePt.x), static_cast<double>(releasePt.y));
+                            }
+                            QueueCalibrationCursor(releasePt.x, releasePt.y, false);
                             QueueCalibrationDragEnd(finishedSeamId, finalDeltaMm);
                             break;
                         }
@@ -1869,6 +1900,11 @@ namespace SoftKvm
                 case PendingInjectKind::KeyHid:
                 {
                     flushMouseBatch();
+                    if (atomicCalibrationActive.load(std::memory_order_acquire)
+                        && op.code == HidUsage::kEscape)
+                    {
+                        break;
+                    }
                     ++stats.keyOps;
                     InjectKeyHid(op.code, op.down, stats);
                     break;
@@ -2242,9 +2278,13 @@ namespace SoftKvm
                 {
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
-                // 被控端极轻量键盘钩子：仅兜底 3×Esc 紧急收回，其余按键零锁立即放行
+                // 被控端极轻量键盘钩子：仅兜底 3×Esc 紧急收回与校准态/挂起配对 WM_KEYUP 的单按 ESC 截停，其余按键零锁立即放行
+                bool const calEscBypass = (kb.vkCode == VK_ESCAPE)
+                    && (self->atomicCalibrationActive.load(std::memory_order_acquire)
+                        || self->atomicCalibrationEscPendingUp.load(std::memory_order_acquire));
                 if (self->atomicRole.load(std::memory_order_acquire) == static_cast<int>(KvmRole::Controlled)
-                    && kb.vkCode != VK_ESCAPE)
+                    && kb.vkCode != VK_ESCAPE
+                    && !calEscBypass)
                 {
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
@@ -2286,25 +2326,49 @@ namespace SoftKvm
                             break;
                         }
 
-                        // 2. 检测 3× Esc (800ms) 紧急强制收回（忽略按住自动连发 repeat，在 CrossedToPeer / ControlledByPeer 下均生效）
+                        // 2a. 校准模式单按 ESC 前置拦截（优先于 CrossedToPeer 转发与 3×Esc）：
+                        //     100% 吞掉按下、repeat 与退出后配对 WM_KEYUP，不转发远程 HID 0x29，不调用 OnEmergencyReclaim 保持会话
                         bool isEscRepeat = (vk == VK_ESCAPE && isDown && self->escKeyHeld);
                         if (vk == VK_ESCAPE)
                         {
                             self->escKeyHeld = isDown;
                         }
+                        bool const calActiveNow = self->calibrationActiveFlag
+                            || self->atomicCalibrationActive.load(std::memory_order_acquire);
+                        CalibrationEscDecision const calEscDecision = self->calibrationEscInterceptor.HandleKey(
+                            static_cast<uint32_t>(vk),
+                            isDown,
+                            isUp,
+                            isEscRepeat,
+                            calActiveNow,
+                            static_cast<int64_t>(nowMs));
+                        self->atomicCalibrationEscPendingUp.store(
+                            self->calibrationEscInterceptor.pendingUp,
+                            std::memory_order_release);
+                        if (calEscDecision != CalibrationEscDecision::PassThrough)
+                        {
+                            if (calEscDecision == CalibrationEscDecision::SwallowAndExitCalibration)
+                            {
+                                self->localSeamDrag = {};
+                                self->QueueCalibrationEscExit();
+                            }
+                            else if (calEscDecision == CalibrationEscDecision::SwallowAndRefreshHooks)
+                            {
+                                HWND target = self->postTargetHwnd.load(std::memory_order_acquire);
+                                if (target)
+                                {
+                                    PostMessageW(target, kMsgRefreshHooks, 0, 0);
+                                }
+                            }
+                            return 1;
+                        }
+
+                        // 2b. 非校准态：检测 3× Esc (800ms) 紧急强制收回（忽略按住自动连发 repeat，在 CrossedToPeer / ControlledByPeer 下均生效）
                         bool reclaimed = false;
                         if (isDown && vk == VK_ESCAPE)
                         {
                             if (self->escDetector.RecordEscPress(nowMs, isEscRepeat))
                             {
-                                if (self->atomicCalibrationActive.load(std::memory_order_acquire))
-                                {
-                                    self->localSeamDrag = {};
-                                    self->vkConsumedDownInRemote[VK_ESCAPE] = true;
-                                    self->QueueCalibrationAbort("user_cancel");
-                                    reclaimed = true;
-                                    consume = true;
-                                }
                                 KvmState prev = self->sm.State();
                                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer)
                                 {
@@ -2582,7 +2646,16 @@ namespace SoftKvm
                                     * self->localSeamDrag.mmPerPixel
                                     * self->localSeamDrag.tangentSign;
                                 std::string finishedSeamId = self->localSeamDrag.seamId;
+                                POINT const releasePt = ComputeCalibrationSeamRailPoint(
+                                    self->localSeamDrag.boundsPx,
+                                    self->localSeamDrag.edge,
+                                    self->localSeamDrag.currentRailPt.x,
+                                    self->localSeamDrag.currentRailPt.y,
+                                    /*insetPx=*/6);
                                 self->localSeamDrag = {};
+                                SetCursorPos(releasePt.x, releasePt.y);
+                                self->sm.SyncCursorAnchor(static_cast<double>(releasePt.x), static_cast<double>(releasePt.y));
+                                self->QueueCalibrationCursor(releasePt.x, releasePt.y, false);
                                 self->QueueCalibrationDragEnd(finishedSeamId, finalDeltaMm);
                                 consume = true;
                                 calibrationHandled = true;
@@ -3129,6 +3202,15 @@ namespace SoftKvm
                     else if (wParam == kTimerKeepalive)
                     {
                         uint64_t nowMs = MonotonicNowMs();
+                        if (self->atomicCalibrationEscPendingUp.load(std::memory_order_acquire)
+                            && !self->calibrationEscInterceptor.IsPendingUp(static_cast<int64_t>(nowMs)))
+                        {
+                            self->atomicCalibrationEscPendingUp.store(false, std::memory_order_release);
+                            if (self->workerHwnd)
+                            {
+                                PostMessageW(self->workerHwnd, kMsgRefreshHooks, 0, 0);
+                            }
+                        }
                         KvmState prev = self->sm.State();
                         if (prev != KvmState::Locked || self->HeldInputsHasAny())
                         {
@@ -3335,9 +3417,11 @@ namespace SoftKvm
                 std::lock_guard<std::mutex> lock(stateMutex);
                 enabled = config.enabled;
                 calActive = calibrationActiveFlag;
+                bool const escPending = calibrationEscInterceptor.IsPendingUp(static_cast<int64_t>(MonotonicNowMs()));
+                atomicCalibrationEscPendingUp.store(escPending, std::memory_order_release);
                 bool const isController = (config.role == KvmRole::Controller);
                 wantMouse = calActive || (enabled && isController);
-                wantKeyboard = calActive || (enabled && (isController || sm.State() == KvmState::ControlledByPeer));
+                wantKeyboard = calActive || escPending || (enabled && (isController || sm.State() == KvmState::ControlledByPeer));
             }
 
             HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -3598,6 +3682,11 @@ namespace SoftKvm
             m_impl->injectThread.join();
         }
         EmergencyUnlockCursorAtomic();
+        {
+            std::lock_guard lock(m_impl->stateMutex);
+            m_impl->calibrationEscInterceptor.Reset();
+            m_impl->atomicCalibrationEscPendingUp.store(false, std::memory_order_release);
+        }
         m_impl->running.store(false);
     }
 

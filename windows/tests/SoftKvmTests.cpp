@@ -2195,6 +2195,204 @@ namespace
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
         EXPECT_TRUE(!leaveBotMiss.sendCrossLeave.has_value());
     }
+
+    void TestCalibrationEscInterceptorAllStates()
+    {
+        using SoftKvm::CalibrationEscDecision;
+        using SoftKvm::CalibrationEscInterceptor;
+
+        CalibrationEscInterceptor interceptor{};
+        EXPECT_TRUE(!interceptor.IsPendingUp(1000));
+
+        // 1. 非校准态：ESC 与非 ESC 均放行
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, false, 1000), CalibrationEscDecision::PassThrough);
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, false, true, false, false, 1050), CalibrationEscDecision::PassThrough);
+        EXPECT_EQ(interceptor.HandleKey(0x41u, true, false, false, false, 1060), CalibrationEscDecision::PassThrough);
+        EXPECT_TRUE(!interceptor.IsPendingUp(1060));
+
+        // 2. 校准态：非 ESC 放行
+        EXPECT_EQ(interceptor.HandleKey(0x41u, true, false, false, true, 1100), CalibrationEscDecision::PassThrough);
+        EXPECT_EQ(interceptor.HandleKey(0x41u, false, true, false, true, 1120), CalibrationEscDecision::PassThrough);
+        EXPECT_TRUE(!interceptor.IsPendingUp(1120));
+
+        // 3. 校准态按下 ESC：触发退出并置 pendingUp；随后 repeat / 重复按下均仅吞掉
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, true, 2000), CalibrationEscDecision::SwallowAndExitCalibration);
+        EXPECT_TRUE(interceptor.IsPendingUp(2000));
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, true, true, 2040), CalibrationEscDecision::SwallowOnly);
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, true, 2060), CalibrationEscDecision::SwallowOnly);
+
+        // 4. 校准已退出（isCalibrationActive=false）但 pendingUp 仍激活：repeat 吞掉、非 ESC 放行、配对 keyUp 吞掉并刷新 Hook
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, true, false, 2100), CalibrationEscDecision::SwallowOnly);
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, false, 2120), CalibrationEscDecision::SwallowOnly);
+        EXPECT_EQ(interceptor.HandleKey(0x41u, true, false, false, false, 2130), CalibrationEscDecision::PassThrough);
+        EXPECT_TRUE(interceptor.IsPendingUp(2130));
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, false, true, false, false, 2200), CalibrationEscDecision::SwallowAndRefreshHooks);
+        EXPECT_TRUE(!interceptor.IsPendingUp(2200));
+
+        // 5. 配对 keyUp 消费完毕后，再次按 ESC 恢复放行
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, false, 2300), CalibrationEscDecision::PassThrough);
+
+        // 6. 2000ms 超时自清：刚好 2000ms 仍有效，2001ms 自动失效放行
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, true, 5000), CalibrationEscDecision::SwallowAndExitCalibration);
+        EXPECT_TRUE(interceptor.IsPendingUp(7000));
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, false, 7001), CalibrationEscDecision::PassThrough);
+        EXPECT_TRUE(!interceptor.IsPendingUp(7001));
+
+        // 7. IsPendingUp 超时自动清零 + Reset()
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, true, 9000), CalibrationEscDecision::SwallowAndExitCalibration);
+        EXPECT_TRUE(interceptor.IsPendingUp(11000));
+        EXPECT_TRUE(!interceptor.IsPendingUp(11001));
+        EXPECT_TRUE(!interceptor.pendingUp);
+
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, true, 12000), CalibrationEscDecision::SwallowAndExitCalibration);
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, false, true, false, true, 12050), CalibrationEscDecision::SwallowAndRefreshHooks);
+        EXPECT_TRUE(!interceptor.IsPendingUp(12050));
+
+        EXPECT_EQ(interceptor.HandleKey(0x1Bu, true, false, false, true, 13000), CalibrationEscDecision::SwallowAndExitCalibration);
+        interceptor.Reset();
+        EXPECT_TRUE(!interceptor.pendingUp);
+        EXPECT_EQ(interceptor.armedAtMs, 0);
+    }
+
+    void TestPortalVisualStateMultiSeamPopulation()
+    {
+        // 本机 2 屏（左右并排）+ 对端 2 屏：
+        // - mac-top 位于 win-left 正上方（Top 边横缝）
+        // - mac-side 位于 win-right 右侧（Right 边竖缝）
+        PeerProtocol::PeerDisplayDescriptor winLeft{};
+        winLeft.displayKey = "win-left";
+        winLeft.isActive = true;
+        winLeft.isPrimary = true;
+        winLeft.boundsX = 0.0;
+        winLeft.boundsY = 0.0;
+        winLeft.boundsW = 1920.0;
+        winLeft.boundsH = 1080.0;
+        winLeft.pixelWidth = 1920;
+        winLeft.pixelHeight = 1080;
+        winLeft.orientedWidthMm = 527.0;
+        winLeft.orientedHeightMm = 296.0;
+
+        PeerProtocol::PeerDisplayDescriptor winRight{};
+        winRight.displayKey = "win-right";
+        winRight.isActive = true;
+        winRight.isPrimary = false;
+        winRight.boundsX = 1920.0;
+        winRight.boundsY = 0.0;
+        winRight.boundsW = 1920.0;
+        winRight.boundsH = 1080.0;
+        winRight.pixelWidth = 1920;
+        winRight.pixelHeight = 1080;
+        winRight.orientedWidthMm = 527.0;
+        winRight.orientedHeightMm = 296.0;
+
+        PeerProtocol::PeerDisplayDescriptor macTop{};
+        macTop.displayKey = "mac-top";
+        macTop.isActive = true;
+        macTop.isPrimary = true;
+        macTop.boundsX = 0.0;
+        macTop.boundsY = 0.0;
+        macTop.boundsW = 1920.0;
+        macTop.boundsH = 1080.0;
+        macTop.pixelWidth = 1920;
+        macTop.pixelHeight = 1080;
+        macTop.orientedWidthMm = 527.0;
+        macTop.orientedHeightMm = 296.0;
+
+        PeerProtocol::PeerDisplayDescriptor macSide{};
+        macSide.displayKey = "mac-side";
+        macSide.isActive = true;
+        macSide.isPrimary = false;
+        macSide.boundsX = 1920.0;
+        macSide.boundsY = 0.0;
+        macSide.boundsW = 1920.0;
+        macSide.boundsH = 1080.0;
+        macSide.pixelWidth = 1920;
+        macSide.pixelHeight = 1080;
+        macSide.orientedWidthMm = 527.0;
+        macSide.orientedHeightMm = 296.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2;
+        winTopo.displays = { winLeft, winRight };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 2;
+        macTopo.displays = { macTop, macSide };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2;
+        unified.updatedAtMs = 99999;
+        unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-left",  "XMI1", 1, "Win Left",  false, true,  0, 527.0, 296.0, 1920.0, 1080.0,    0.0,    0.0 },
+            { "win-host", "windows", "Win", "win-right", "XMI2", 2, "Win Right", false, false, 0, 527.0, 296.0, 1920.0, 1080.0,  527.0,    0.0 },
+            { "mac-host", "macos",   "Mac", "mac-top",   "APP1", 3, "Mac Top",   false, true,  0, 527.0, 296.0, 1920.0, 1080.0,    0.0, -296.0 },
+            { "mac-host", "macos",   "Mac", "mac-side",  "APP2", 4, "Mac Side",  false, false, 0, 527.0, 296.0, 1920.0, 1080.0, 1054.0,    0.0 },
+        };
+
+        // 1. 跨出（ArmedLocal）：seams 必须同时包含全部 2 条跨机可穿越缝，且主兼容字段指向光标所在屏
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+
+        auto armFx = sm.OnLocalTriggerHeldChanged(true, 1000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(armFx.updatePortalVisual.has_value());
+        EXPECT_EQ(armFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+        EXPECT_TRUE(armFx.updatePortalVisual->showEdgeSeam);
+        EXPECT_EQ(armFx.updatePortalVisual->seams.size(), 2u);
+        // 确定性排序：win-left (x=0) 的 Top 缝在前，win-right (x=1920) 的 Right 缝在后
+        EXPECT_EQ(armFx.updatePortalVisual->seams[0].displayBoundsX, 0);
+        EXPECT_EQ(armFx.updatePortalVisual->seams[0].edge, PeerLayout::AdjacencyEdge::Top);
+        EXPECT_NEAR(armFx.updatePortalVisual->seams[0].seamStartLogical, 0.0, 0.5);
+        EXPECT_NEAR(armFx.updatePortalVisual->seams[0].seamEndLogical, 1920.0, 0.5);
+        EXPECT_EQ(armFx.updatePortalVisual->seams[1].displayBoundsX, 1920);
+        EXPECT_EQ(armFx.updatePortalVisual->seams[1].edge, PeerLayout::AdjacencyEdge::Right);
+        EXPECT_NEAR(armFx.updatePortalVisual->seams[1].seamStartLogical, 0.0, 0.5);
+        EXPECT_NEAR(armFx.updatePortalVisual->seams[1].seamEndLogical, 1080.0, 0.5);
+
+        // 光标移动到右屏：单缝兼容主字段切至右屏，seams 仍完整保留全部 2 条缝
+        auto moveRightFx = sm.OnLocalCursorAt(2500.0, 540.0, 10, 0, 1020, 1020);
+        if (moveRightFx.updatePortalVisual.has_value())
+        {
+            EXPECT_EQ(moveRightFx.updatePortalVisual->seams.size(), 2u);
+            EXPECT_EQ(moveRightFx.updatePortalVisual->seamEdge, PeerLayout::AdjacencyEdge::Right);
+            EXPECT_NEAR(moveRightFx.updatePortalVisual->displayBoundsX, 1920.0, 0.5);
+        }
+        EXPECT_EQ(sm.LastVisual().seams.size(), 2u);
+        EXPECT_EQ(sm.LastVisual().seamEdge, PeerLayout::AdjacencyEdge::Right);
+
+        // 2. 跨回（ControlledByPeer + CrossingArmedOnRemote）：seams 同样必须同时填充全部 2 条跨机返回缝
+        sm.OnAbortOrDisconnect("test_reset");
+        cfg.role = SoftKvm::KvmRole::Controlled;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        sm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 88, "mac-host", "win-left", 960.0, 200.0, true, 2000 }, 2000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::ControlledByPeer);
+
+        SoftKvm::KvmInputBatch armedBatch{};
+        armedBatch.sessionId = 88;
+        armedBatch.batchFlags = SoftKvm::kBatchFlagKeepalive | SoftKvm::kBatchFlagCrossingArmedOnRemote;
+        auto remoteArmFx = sm.OnRemoteInputBatch(armedBatch, 2050);
+        EXPECT_TRUE(remoteArmFx.updatePortalVisual.has_value());
+        EXPECT_EQ(remoteArmFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
+        EXPECT_TRUE(remoteArmFx.updatePortalVisual->showEdgeSeam);
+        EXPECT_EQ(remoteArmFx.updatePortalVisual->seams.size(), 2u);
+        EXPECT_EQ(remoteArmFx.updatePortalVisual->seams[0].edge, PeerLayout::AdjacencyEdge::Top);
+        EXPECT_EQ(remoteArmFx.updatePortalVisual->seams[1].edge, PeerLayout::AdjacencyEdge::Right);
+
+        auto moveReturnFx = sm.OnLocalCursorAt(2400.0, 540.0, 5, 0, 2060, 2060);
+        (void)moveReturnFx;
+        EXPECT_EQ(sm.LastVisual().seams.size(), 2u);
+        EXPECT_EQ(sm.LastVisual().seamEdge, PeerLayout::AdjacencyEdge::Right);
+    }
 } // namespace
 
 int main()
@@ -2231,6 +2429,8 @@ int main()
     RunTest("V10: Armed drag badge top-right placement, edge flip & >=12 DIP clearance", TestV10DragBadgeTopRightPlacementAnd12DipClearance);
     RunTest("V11: Deferred source-drag cancellation (Path A/B/C & safety abort)", TestV11DeferredSourceDragCancellationThreePathsAndSafetyAbort);
     RunTest("ResolveUnifiedCrossingGeometries_PortraitNextToLandscape_PreservesExactOverlapSeam", TestResolveUnifiedCrossingGeometriesPortraitNextToLandscapePreservesExactOverlapSeam);
+    RunTest("CalibrationEscInterceptor full state machine (down/repeat/up/timeout/passthrough)", TestCalibrationEscInterceptorAllStates);
+    RunTest("PortalVisualState multi-seam population (ArmedLocal & ArmedRemoteReturn)", TestPortalVisualStateMultiSeamPopulation);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

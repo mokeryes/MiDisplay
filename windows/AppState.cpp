@@ -3720,6 +3720,10 @@ void AppState::RefreshPhysicalDisplays()
         m_ddcManager->InvalidateTopology();
     }
     m_displays = std::move(displays);
+    if (displaysChanged)
+    {
+        ClearCalibrationDragTopologyCache();
+    }
     bool const mappingChanged = ApplyDisplayMapping();
     if (displaysChanged || mappingChanged || !(m_displayMapping == previousMapping))
     {
@@ -5035,6 +5039,7 @@ void AppState::ReconcileOffHostDisconnect()
                 if (!liveDisplays.empty())
                 {
                     m_displays = std::move(liveDisplays);
+                    ClearCalibrationDragTopologyCache();
                     ApplyDisplayMapping();
                 }
                 refreshedAfterReconnects = true;
@@ -5092,6 +5097,7 @@ void AppState::ReconcileOffHostDisconnect()
         if (!liveDisplays.empty())
         {
             m_displays = std::move(liveDisplays);
+            ClearCalibrationDragTopologyCache();
             ApplyDisplayMapping();
         }
         // 此处已抢先刷新 m_displays，300ms 后的 WM_DISPLAYCHANGE -> RefreshPhysicalDisplays 将算出
@@ -6491,6 +6497,17 @@ void AppState::StartSoftKvm()
             });
         }
     };
+    cbs.onCalibrationEscExitRequested = [weakSelf, dispatch]() {
+        if (dispatch)
+        {
+            dispatch([weakSelf]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleCalibrationEscExit();
+                }
+            });
+        }
+    };
     cbs.onCalibrationAbortRequested = [weakSelf, dispatch](std::string const& reason) {
         if (dispatch)
         {
@@ -6711,7 +6728,12 @@ Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
         return scene;
     }
 
-    auto localTopo = BuildLocalPeerTopology();
+    bool const useDragCache = !m_calibrationDraggingSeamId.empty()
+        && m_calibrationDragCachedLocalTopo.has_value();
+    PeerProtocol::PeerHostTopology localTopoStorage{};
+    PeerProtocol::PeerHostTopology const& localTopo = useDragCache
+        ? *m_calibrationDragCachedLocalTopo
+        : (localTopoStorage = BuildLocalPeerTopology());
     auto resolution = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, m_peerTopology);
     scene.seams = resolution.seams;
     for (auto const& seam : resolution.seams)
@@ -6738,7 +6760,16 @@ Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
         spec.hostId = m_peerConfig.localHostId;
         spec.boundsPx = Calibration::ScreenRectPx{ disp.bounds.left, disp.bounds.top, disp.bounds.right, disp.bounds.bottom };
         spec.workAreaPx = Calibration::ScreenRectPx{ disp.workArea.left, disp.workArea.top, disp.workArea.right, disp.workArea.bottom };
-        spec.dpiScale = QueryDpiScaleForDisplayRect(disp.bounds);
+        double cachedDpi = 0.0;
+        if (useDragCache)
+        {
+            auto itDpi = m_calibrationDragCachedDpiByDevice.find(disp.gdiDeviceName);
+            if (itDpi != m_calibrationDragCachedDpiByDevice.end() && itDpi->second > 0.1)
+            {
+                cachedDpi = itDpi->second;
+            }
+        }
+        spec.dpiScale = (cachedDpi > 0.1) ? cachedDpi : QueryDpiScaleForDisplayRect(disp.bounds);
         spec.isPrimary = disp.isPrimary;
 
         for (auto const& d : localTopo.displays)
@@ -6993,6 +7024,7 @@ void AppState::SetScreenCalibration(bool active)
     m_calibrationTsMs = CanonicalNowMs();
     m_calibrationHasIntraHostOriginChanges = false;
     m_calibrationDragBaseLayout.reset();
+    ClearCalibrationDragTopologyCache();
     m_calibrationHoveredSeamId.clear();
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
@@ -7025,6 +7057,27 @@ void AppState::SetScreenCalibration(bool active)
     Notify();
 }
 
+void AppState::ClearCalibrationDragTopologyCache() noexcept
+{
+    m_calibrationDragCachedLocalTopo.reset();
+    m_calibrationDragCachedDpiByDevice.clear();
+}
+
+void AppState::HandleCalibrationEscExit()
+{
+    if (!m_calibrationActive)
+    {
+        return;
+    }
+    // 若存在未松手的蓝缝拖拽草稿，先清空草稿（不提交半成品位移，保留历次松手已提交布局）
+    m_calibrationDragBaseLayout.reset();
+    ClearCalibrationDragTopologyCache();
+    m_calibrationHoveredSeamId.clear();
+    m_calibrationDraggingSeamId.clear();
+    m_calibrationDraggingDeltaMm = 0.0;
+    FinishScreenCalibration();
+}
+
 void AppState::FinishScreenCalibration()
 {
     if (!m_calibrationActive)
@@ -7033,6 +7086,7 @@ void AppState::FinishScreenCalibration()
     }
 
     m_calibrationDragBaseLayout.reset();
+    ClearCalibrationDragTopologyCache();
     m_calibrationHoveredSeamId.clear();
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
@@ -7091,6 +7145,7 @@ void AppState::AbortScreenCalibration(std::string const& reason, bool notifyPeer
     m_calibrationActive = false;
     m_calibrationHasIntraHostOriginChanges = false;
     m_calibrationDragBaseLayout.reset();
+    ClearCalibrationDragTopologyCache();
     m_calibrationHoveredSeamId.clear();
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
@@ -7152,6 +7207,7 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
         m_calibrationTsMs = pkt.tsMs;
         m_calibrationHasIntraHostOriginChanges = false;
         m_calibrationDragBaseLayout.reset();
+        ClearCalibrationDragTopologyCache();
         m_calibrationHoveredSeamId.clear();
         m_calibrationDraggingSeamId.clear();
         m_calibrationDraggingDeltaMm = 0.0;
@@ -7322,6 +7378,16 @@ void AppState::HandleCalibrationSeamDragUpdate(std::string const& seamId, double
         m_calibrationDragBaseLayout = m_peerConfig.unifiedLayout;
         m_calibrationDraggingSeamId = seamId;
         m_calibrationHoveredSeamId = seamId;
+        m_calibrationDragCachedLocalTopo = BuildLocalPeerTopology();
+        m_calibrationDragCachedDpiByDevice.clear();
+        m_calibrationDragCachedDpiByDevice.reserve(m_displays.size());
+        for (auto const& disp : m_displays)
+        {
+            if (!disp.gdiDeviceName.empty())
+            {
+                m_calibrationDragCachedDpiByDevice[disp.gdiDeviceName] = QueryDpiScaleForDisplayRect(disp.bounds);
+            }
+        }
     }
     m_calibrationDraggingDeltaMm = deltaMm;
 
@@ -7368,6 +7434,7 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
         ? *m_calibrationDragBaseLayout
         : m_peerConfig.unifiedLayout;
     m_calibrationDragBaseLayout.reset();
+    ClearCalibrationDragTopologyCache();
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
 

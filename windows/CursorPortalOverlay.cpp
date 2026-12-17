@@ -32,10 +32,15 @@ namespace SoftKvm
         constexpr float kDragBaseBodyWidthDip = 68.0f;
         constexpr float kDragIconSizeDip = 16.0f;
 
-        // 2pt Jade Edge Portal Seam 厚度与柔和辉光留白（DIP）
-        constexpr float kSeamCoreDip = 2.0f;
-        constexpr float kSeamGlowDip = 6.0f;
-        constexpr float kSeamTotalThicknessDip = kSeamCoreDip + kSeamGlowDip;
+        // 方案 C 常态冰川青多缝边轨尺寸常量（DIP，无刻度、无滑块、无赤陶边）
+        constexpr float kSeamTotalThicknessDip = 46.0f; // 容纳 38 DIP 4-stop 内晕 + 19 DIP T-stops 零裁切
+        constexpr float kSeamGlowReachDip = 38.0f;
+        constexpr float kSeamRailWidthDip = 5.0f;
+        constexpr float kSeamCoreWidthDip = 1.5f;
+        constexpr float kSeamCoreInsetDip = 1.75f;      // (5.0 - 1.5) * 0.5 居中于主轨内
+        constexpr float kSeamTStopStemDip = 14.0f;      // 5.0 + 14.0 = 19.0 DIP
+        constexpr float kSeamTStopCapHalfDip = 3.5f;
+        constexpr float kSeamEndPadDip = 6.0f;          // 切向两端预留留白，确保 ±3.5 DIP T-stop 短横帽零裁切
 
         D2D1_COLOR_F RgbaF(uint8_t r, uint8_t g, uint8_t b, float a) noexcept
         {
@@ -46,11 +51,14 @@ namespace SoftKvm
                 std::clamp(a, 0.0f, 1.0f));
         }
 
-        // DESIGN.md 严格单色 + 绿玉 #1A9E6F + 琥珀红 #D9480F（禁止任何蓝色与 Emoji）
+        // DESIGN.md 严格单色 + 方案 C 冰川青 (#2AA89A / #5EEAD4 / #ECFEFF) + 琥珀红 (#D9480F)（禁止任何蓝色与 Emoji）
         D2D1_COLOR_F ColorInk(float a) noexcept { return RgbaF(0x11, 0x11, 0x14, a); }
         D2D1_COLOR_F ColorAir(float a) noexcept { return RgbaF(0xF3, 0xF4, 0xF6, a); }
         D2D1_COLOR_F ColorWhite(float a) noexcept { return RgbaF(0xFF, 0xFF, 0xFF, a); }
-        D2D1_COLOR_F ColorJade(float a) noexcept { return RgbaF(0x1A, 0x9E, 0x6F, a); }
+        D2D1_COLOR_F ColorGlacierTeal(float a) noexcept { return RgbaF(0x2A, 0xA8, 0x9A, a); }
+        D2D1_COLOR_F ColorGlacierBright(float a) noexcept { return RgbaF(0x5E, 0xEA, 0xD4, a); }
+        D2D1_COLOR_F ColorIceCore(float a) noexcept { return RgbaF(0xEC, 0xFE, 0xFF, a); }
+        D2D1_COLOR_F ColorTStopShadow(float a) noexcept { return RgbaF(0x0C, 0x0E, 0x12, a); }
         D2D1_COLOR_F ColorEmber(float a) noexcept { return RgbaF(0xD9, 0x48, 0x0F, a); }
 
         std::wstring FormatDragCountBadgeW(int itemCount)
@@ -66,7 +74,11 @@ namespace SoftKvm
     CursorPortalOverlay::~CursorPortalOverlay()
     {
         DestroySurface(m_halo);
-        DestroySurface(m_seam);
+        for (auto& slot : m_seams)
+        {
+            DestroySurface(slot.surface);
+        }
+        m_seams.clear();
         m_dcTarget.Reset();
         m_dwriteFactory.Reset();
         m_d2dFactory.Reset();
@@ -74,7 +86,18 @@ namespace SoftKvm
 
     bool CursorPortalOverlay::IsVisible() const noexcept
     {
-        return m_halo.visible || m_seam.visible;
+        if (m_halo.visible)
+        {
+            return true;
+        }
+        for (auto const& slot : m_seams)
+        {
+            if (slot.surface.visible)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool CursorPortalOverlay::IsDragBadgeActive() const noexcept
@@ -616,10 +639,10 @@ namespace SoftKvm
             m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), strokePx);
         }
 
-        // 4. 左侧信号圆点（Jade #1A9E6F 或 Blocked Ember #D9480F）
+        // 4. 左侧信号圆点（方案 C 冰川青 #5EEAD4 / #2AA89A 或 Blocked Ember #D9480F）
         bool blocked = (mode == PortalVisualMode::BlockedEmber);
-        D2D1_COLOR_F accentGlow = blocked ? ColorEmber(0.28f) : ColorJade(0.28f);
-        D2D1_COLOR_F accentCore = blocked ? ColorEmber(1.0f) : ColorJade(1.0f);
+        D2D1_COLOR_F accentGlow = blocked ? ColorEmber(0.28f) : ColorGlacierTeal(0.32f);
+        D2D1_COLOR_F accentCore = blocked ? ColorEmber(1.0f) : ColorGlacierBright(1.0f);
         D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.5f, (body.top + body.bottom) * 0.5f);
 
         ComPtr<ID2D1SolidColorBrush> glowBrush;
@@ -770,15 +793,15 @@ namespace SoftKvm
             m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), rimStroke);
         }
 
-        // 4. 左侧 Jade #1A9E6F 信号圆点
+        // 4. 左侧方案 C 冰川青 #5EEAD4 / #2AA89A 信号圆点
         D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.0f, cy);
         ComPtr<ID2D1SolidColorBrush> glowBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorJade(0.28f), &glowBrush)))
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierTeal(0.32f), &glowBrush)))
         {
             m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 5.0f, 5.0f), glowBrush.Get());
         }
         ComPtr<ID2D1SolidColorBrush> dotBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorJade(1.0f), &dotBrush)))
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.0f), &dotBrush)))
         {
             m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 2.9f, 2.9f), dotBrush.Get());
         }
@@ -884,146 +907,338 @@ namespace SoftKvm
     }
 
     bool CursorPortalOverlay::RenderSeamBitmap(
-        PortalVisualState const& visual,
+        LayeredSurface& surface,
+        PortalEdgeSeam const& seam,
         double scale,
         int& outX,
         int& outY,
         int& outW,
         int& outH)
     {
-        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(m_seam, kSeamWindowClass))
+        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(surface, kSeamWindowClass))
         {
             return false;
         }
 
-        bool vertical = (visual.seamEdge == PeerLayout::AdjacencyEdge::Left
-            || visual.seamEdge == PeerLayout::AdjacencyEdge::Right);
-        int thickPx = (std::max)(2, static_cast<int>(std::ceil(kSeamTotalThicknessDip * scale)));
-        int spanPx = (std::max)(8, static_cast<int>(std::lround(visual.seamEndLogical - visual.seamStartLogical)));
+        double const s = (scale > 0.1) ? scale : 1.0;
+        float const fScale = static_cast<float>(s);
+        bool const vertical = (seam.edge == PeerLayout::AdjacencyEdge::Left
+            || seam.edge == PeerLayout::AdjacencyEdge::Right);
+
+        int const thickPx = (std::max)(2, static_cast<int>(std::ceil(kSeamTotalThicknessDip * s)));
+        int const padPx = static_cast<int>(std::ceil(kSeamEndPadDip * s));
+        double const rawStart = (std::min)(seam.seamStartLogical, seam.seamEndLogical);
+        double const rawEnd = (std::max)(seam.seamStartLogical, seam.seamEndLogical);
+        if (rawEnd - rawStart < 1.0)
+        {
+            return false;
+        }
+
+        int const dispMin = vertical ? seam.displayBoundsY : seam.displayBoundsX;
+        int const dispMax = vertical
+            ? (seam.displayBoundsY + seam.displayBoundsH)
+            : (seam.displayBoundsX + seam.displayBoundsW);
+
+        int winSpanStart = static_cast<int>(std::floor(rawStart)) - padPx;
+        int winSpanEnd = static_cast<int>(std::ceil(rawEnd)) + padPx;
+        if (dispMax > dispMin)
+        {
+            winSpanStart = std::clamp(winSpanStart, dispMin, dispMax);
+            winSpanEnd = std::clamp(winSpanEnd, winSpanStart, dispMax);
+        }
+        int const spanPx = (std::max)(8, winSpanEnd - winSpanStart);
 
         if (vertical)
         {
             outW = thickPx;
             outH = spanPx;
-            outY = static_cast<int>(std::lround(visual.seamStartLogical));
-            if (visual.seamEdge == PeerLayout::AdjacencyEdge::Right)
+            outY = winSpanStart;
+            if (seam.edge == PeerLayout::AdjacencyEdge::Right)
             {
-                outX = static_cast<int>(std::lround(visual.displayBoundsX + visual.displayBoundsW)) - thickPx;
+                outX = seam.displayBoundsX + seam.displayBoundsW - thickPx;
             }
             else
             {
-                outX = static_cast<int>(std::lround(visual.displayBoundsX));
+                outX = seam.displayBoundsX;
             }
         }
         else
         {
             outW = spanPx;
             outH = thickPx;
-            outX = static_cast<int>(std::lround(visual.seamStartLogical));
-            if (visual.seamEdge == PeerLayout::AdjacencyEdge::Bottom)
+            outX = winSpanStart;
+            if (seam.edge == PeerLayout::AdjacencyEdge::Bottom)
             {
-                outY = static_cast<int>(std::lround(visual.displayBoundsY + visual.displayBoundsH)) - thickPx;
+                outY = seam.displayBoundsY + seam.displayBoundsH - thickPx;
             }
             else
             {
-                outY = static_cast<int>(std::lround(visual.displayBoundsY));
+                outY = seam.displayBoundsY;
             }
         }
 
-        if (!EnsureSurfaceBitmap(m_seam, outW, outH))
+        if (!EnsureSurfaceBitmap(surface, outW, outH))
         {
             return false;
         }
-        std::memset(m_seam.bits, 0, static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+        std::memset(surface.bits, 0, static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
 
         RECT bindRect{ 0, 0, outW, outH };
-        if (FAILED(m_dcTarget->BindDC(m_seam.memDc, &bindRect)))
+        if (FAILED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
         {
             return false;
         }
 
-        m_dcTarget->BeginDraw();
-        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
-        m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-        float wF = static_cast<float>(outW);
-        float hF = static_cast<float>(outH);
-        float corePx = (std::max)(2.0f, static_cast<float>(kSeamCoreDip * scale));
-
-        // 1. 向屏内柔和衰减的 Jade 辉光渐变
-        D2D1_GRADIENT_STOP stops[2]{};
-        stops[0].position = 0.0f;
-        stops[0].color = ColorJade(0.42f);
-        stops[1].position = 1.0f;
-        stops[1].color = ColorJade(0.0f);
-
-        ComPtr<ID2D1GradientStopCollection> stopColl;
-        if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 2, &stopColl)) && stopColl)
+        float const thickDip = static_cast<float>(thickPx) / fScale;
+        float const winSpanDip = static_cast<float>(spanPx) / fScale;
+        float const sDip = std::clamp(static_cast<float>((rawStart - static_cast<double>(winSpanStart)) / s), 0.0f, winSpanDip);
+        float const eDip = std::clamp(static_cast<float>((rawEnd - static_cast<double>(winSpanStart)) / s), sDip, winSpanDip);
+        if (eDip - sDip < 0.5f)
         {
-            D2D1_POINT_2F startPt{};
-            D2D1_POINT_2F endPt{};
-            switch (visual.seamEdge)
+            return false;
+        }
+
+        auto drawSeam = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            D2D1_RECT_F glowRect{};
+            D2D1_RECT_F railRect{};
+            D2D1_RECT_F coreRect{};
+            D2D1_POINT_2F gradStart{};
+            D2D1_POINT_2F gradEnd{};
+
+            switch (seam.edge)
             {
-            case PeerLayout::AdjacencyEdge::Right:
-                startPt = D2D1::Point2F(wF, 0.0f);
-                endPt = D2D1::Point2F(0.0f, 0.0f);
-                break;
             case PeerLayout::AdjacencyEdge::Left:
-                startPt = D2D1::Point2F(0.0f, 0.0f);
-                endPt = D2D1::Point2F(wF, 0.0f);
+                glowRect = D2D1::RectF(0.0f, sDip, kSeamGlowReachDip, eDip);
+                railRect = D2D1::RectF(0.0f, sDip, kSeamRailWidthDip, eDip);
+                coreRect = D2D1::RectF(kSeamCoreInsetDip, sDip, kSeamCoreInsetDip + kSeamCoreWidthDip, eDip);
+                gradStart = D2D1::Point2F(0.0f, sDip);
+                gradEnd = D2D1::Point2F(kSeamGlowReachDip, sDip);
                 break;
-            case PeerLayout::AdjacencyEdge::Bottom:
-                startPt = D2D1::Point2F(0.0f, hF);
-                endPt = D2D1::Point2F(0.0f, 0.0f);
+            case PeerLayout::AdjacencyEdge::Right:
+                glowRect = D2D1::RectF(thickDip - kSeamGlowReachDip, sDip, thickDip, eDip);
+                railRect = D2D1::RectF(thickDip - kSeamRailWidthDip, sDip, thickDip, eDip);
+                coreRect = D2D1::RectF(
+                    thickDip - kSeamCoreInsetDip - kSeamCoreWidthDip,
+                    sDip,
+                    thickDip - kSeamCoreInsetDip,
+                    eDip);
+                gradStart = D2D1::Point2F(thickDip, sDip);
+                gradEnd = D2D1::Point2F(thickDip - kSeamGlowReachDip, sDip);
                 break;
             case PeerLayout::AdjacencyEdge::Top:
-                startPt = D2D1::Point2F(0.0f, 0.0f);
-                endPt = D2D1::Point2F(0.0f, hF);
+                glowRect = D2D1::RectF(sDip, 0.0f, eDip, kSeamGlowReachDip);
+                railRect = D2D1::RectF(sDip, 0.0f, eDip, kSeamRailWidthDip);
+                coreRect = D2D1::RectF(sDip, kSeamCoreInsetDip, eDip, kSeamCoreInsetDip + kSeamCoreWidthDip);
+                gradStart = D2D1::Point2F(sDip, 0.0f);
+                gradEnd = D2D1::Point2F(sDip, kSeamGlowReachDip);
+                break;
+            case PeerLayout::AdjacencyEdge::Bottom:
+                glowRect = D2D1::RectF(sDip, thickDip - kSeamGlowReachDip, eDip, thickDip);
+                railRect = D2D1::RectF(sDip, thickDip - kSeamRailWidthDip, eDip, thickDip);
+                coreRect = D2D1::RectF(
+                    sDip,
+                    thickDip - kSeamCoreInsetDip - kSeamCoreWidthDip,
+                    eDip,
+                    thickDip - kSeamCoreInsetDip);
+                gradStart = D2D1::Point2F(sDip, thickDip);
+                gradEnd = D2D1::Point2F(sDip, thickDip - kSeamGlowReachDip);
                 break;
             }
+
+            // 1. 4-stop 指数感高斯内晕（深度 38 DIP，#2AA89A）
+            D2D1_GRADIENT_STOP const stops[4] = {
+                { 0.00f, ColorGlacierTeal(0.46f) },
+                { 0.32f, ColorGlacierTeal(0.14f) },
+                { 0.70f, ColorGlacierTeal(0.035f) },
+                { 1.00f, ColorGlacierTeal(0.00f) },
+            };
+            ComPtr<ID2D1GradientStopCollection> stopColl;
             ComPtr<ID2D1LinearGradientBrush> gradBrush;
-            if (SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(startPt, endPt),
+            if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 4, &stopColl)) && stopColl
+                && SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(gradStart, gradEnd),
                     stopColl.Get(),
                     &gradBrush)) && gradBrush)
             {
-                m_dcTarget->FillRectangle(D2D1::RectF(0.0f, 0.0f, wF, hF), gradBrush.Get());
+                m_dcTarget->FillRectangle(glowRect, gradBrush.Get());
             }
-        }
 
-        // 2. 紧贴物理边界的 2pt 核心 Jade 亮轨 (#1A9E6F @ 95%)
-        D2D1_RECT_F coreRect{};
-        switch (visual.seamEdge)
-        {
-        case PeerLayout::AdjacencyEdge::Right:
-            coreRect = D2D1::RectF(wF - corePx, 0.0f, wF, hF);
-            break;
-        case PeerLayout::AdjacencyEdge::Left:
-            coreRect = D2D1::RectF(0.0f, 0.0f, corePx, hF);
-            break;
-        case PeerLayout::AdjacencyEdge::Bottom:
-            coreRect = D2D1::RectF(0.0f, hF - corePx, wF, hF);
-            break;
-        case PeerLayout::AdjacencyEdge::Top:
-            coreRect = D2D1::RectF(0.0f, 0.0f, wF, corePx);
-            break;
-        }
-        ComPtr<ID2D1SolidColorBrush> coreBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorJade(0.95f), &coreBrush)))
-        {
-            m_dcTarget->FillRectangle(coreRect, coreBrush.Get());
-        }
-
-        HRESULT hr = m_dcTarget->EndDraw();
-        if (FAILED(hr))
-        {
-            if (hr == D2DERR_RECREATE_TARGET)
+            // 2. 冰川青主轨（深度 5.0 DIP，#2AA89A @ 0.96）
+            ComPtr<ID2D1SolidColorBrush> railBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierTeal(0.96f), &railBrush)) && railBrush)
             {
-                m_dcTarget.Reset();
+                m_dcTarget->FillRectangle(railRect, railBrush.Get());
             }
-            return false;
+
+            // 3. 中央光学冰白亮芯（深度 1.5 DIP，inset 1.75 DIP，#ECFEFF @ 0.94）
+            ComPtr<ID2D1SolidColorBrush> coreBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorIceCore(0.94f), &coreBrush)) && coreBrush)
+            {
+                m_dcTarget->FillRectangle(coreRect, coreBrush.Get());
+            }
+
+            // 4. 建筑制图 T 形端点止点（5.0 + 14.0 = 19.0 DIP 主干 + 内端 ±3.5 DIP 短横帽，无刻度/滑块/赤陶边）
+            float const tReach = kSeamRailWidthDip + kSeamTStopStemDip;
+            ComPtr<ID2D1SolidColorBrush> tStopShadowBrush;
+            ComPtr<ID2D1SolidColorBrush> tStopFgBrush;
+            m_dcTarget->CreateSolidColorBrush(ColorTStopShadow(0.55f), &tStopShadowBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.00f), &tStopFgBrush);
+
+            std::array<float, 2> const endPositions = {
+                std::clamp(sDip, 1.5f, (std::max)(1.5f, winSpanDip - 1.5f)),
+                std::clamp(eDip, 1.5f, (std::max)(1.5f, winSpanDip - 1.5f)),
+            };
+            for (float const endPos : endPositions)
+            {
+                float const capMin = (std::max)(1.0f, endPos - kSeamTStopCapHalfDip);
+                float const capMax = (std::min)(winSpanDip - 1.0f, endPos + kSeamTStopCapHalfDip);
+                D2D1_POINT_2F stem0{};
+                D2D1_POINT_2F stem1{};
+                D2D1_POINT_2F cap0{};
+                D2D1_POINT_2F cap1{};
+                switch (seam.edge)
+                {
+                case PeerLayout::AdjacencyEdge::Left:
+                    stem0 = D2D1::Point2F(0.0f, endPos);
+                    stem1 = D2D1::Point2F(tReach, endPos);
+                    cap0 = D2D1::Point2F(tReach, capMin);
+                    cap1 = D2D1::Point2F(tReach, capMax);
+                    break;
+                case PeerLayout::AdjacencyEdge::Right:
+                    stem0 = D2D1::Point2F(thickDip, endPos);
+                    stem1 = D2D1::Point2F(thickDip - tReach, endPos);
+                    cap0 = D2D1::Point2F(thickDip - tReach, capMin);
+                    cap1 = D2D1::Point2F(thickDip - tReach, capMax);
+                    break;
+                case PeerLayout::AdjacencyEdge::Top:
+                    stem0 = D2D1::Point2F(endPos, 0.0f);
+                    stem1 = D2D1::Point2F(endPos, tReach);
+                    cap0 = D2D1::Point2F(capMin, tReach);
+                    cap1 = D2D1::Point2F(capMax, tReach);
+                    break;
+                case PeerLayout::AdjacencyEdge::Bottom:
+                    stem0 = D2D1::Point2F(endPos, thickDip);
+                    stem1 = D2D1::Point2F(endPos, thickDip - tReach);
+                    cap0 = D2D1::Point2F(capMin, thickDip - tReach);
+                    cap1 = D2D1::Point2F(capMax, thickDip - tReach);
+                    break;
+                }
+                if (tStopShadowBrush)
+                {
+                    m_dcTarget->DrawLine(stem0, stem1, tStopShadowBrush.Get(), 3.2f);
+                    m_dcTarget->DrawLine(cap0, cap1, tStopShadowBrush.Get(), 3.2f);
+                }
+                if (tStopFgBrush)
+                {
+                    m_dcTarget->DrawLine(stem0, stem1, tStopFgBrush.Get(), 1.5f);
+                    m_dcTarget->DrawLine(cap0, cap1, tStopFgBrush.Get(), 1.5f);
+                }
+            }
+
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        };
+
+        drawSeam();
+        HRESULT hr = m_dcTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+            {
+                drawSeam();
+                hr = m_dcTarget->EndDraw();
+            }
         }
-        return true;
+        return SUCCEEDED(hr);
+    }
+
+    void CursorPortalOverlay::HideAllSeams()
+    {
+        for (auto& slot : m_seams)
+        {
+            HideSurface(slot.surface);
+            slot.hasRenderedSnapshot = false;
+        }
+    }
+
+    void CursorPortalOverlay::SyncSeamSurfaces(PortalVisualState const& visual)
+    {
+        if (visual.mode != PortalVisualMode::ArmedJade || !visual.showEdgeSeam)
+        {
+            HideAllSeams();
+            return;
+        }
+
+        std::vector<PortalEdgeSeam> fallbackSeams;
+        std::vector<PortalEdgeSeam> const* targetSeams = &visual.seams;
+        if (visual.seams.empty() && (visual.seamEndLogical - visual.seamStartLogical) >= 1.0)
+        {
+            PortalEdgeSeam single{};
+            single.edge = visual.seamEdge;
+            single.displayBoundsX = static_cast<int32_t>(std::lround(visual.displayBoundsX));
+            single.displayBoundsY = static_cast<int32_t>(std::lround(visual.displayBoundsY));
+            single.displayBoundsW = static_cast<int32_t>(std::lround(visual.displayBoundsW));
+            single.displayBoundsH = static_cast<int32_t>(std::lround(visual.displayBoundsH));
+            single.seamStartLogical = visual.seamStartLogical;
+            single.seamEndLogical = visual.seamEndLogical;
+            fallbackSeams.push_back(single);
+            targetSeams = &fallbackSeams;
+        }
+
+        if (targetSeams->empty())
+        {
+            HideAllSeams();
+            return;
+        }
+
+        if (m_seams.size() < targetSeams->size())
+        {
+            m_seams.resize(targetSeams->size());
+        }
+
+        for (size_t i = 0; i < targetSeams->size(); ++i)
+        {
+            auto const& seam = (*targetSeams)[i];
+            auto& slot = m_seams[i];
+            double const seamScale = static_cast<double>(QueryDpiAtPoint(
+                seam.displayBoundsX + seam.displayBoundsW / 2,
+                seam.displayBoundsY + seam.displayBoundsH / 2)) / 96.0;
+
+            if (slot.hasRenderedSnapshot
+                && slot.surface.visible
+                && slot.surface.hwnd
+                && IsWindowVisible(slot.surface.hwnd) != FALSE
+                && slot.renderedSeam == seam
+                && std::fabs(slot.renderedScale - seamScale) <= 0.02)
+            {
+                continue;
+            }
+
+            int sx = 0, sy = 0, sw = 0, sh = 0;
+            if (RenderSeamBitmap(slot.surface, seam, seamScale, sx, sy, sw, sh)
+                && PresentSurface(slot.surface, sx, sy, 255))
+            {
+                slot.renderedSeam = seam;
+                slot.renderedScale = seamScale;
+                slot.hasRenderedSnapshot = true;
+            }
+            else
+            {
+                HideSurface(slot.surface);
+                slot.hasRenderedSnapshot = false;
+            }
+        }
+
+        for (size_t i = targetSeams->size(); i < m_seams.size(); ++i)
+        {
+            HideSurface(m_seams[i].surface);
+            m_seams[i].hasRenderedSnapshot = false;
+        }
     }
 
     void CursorPortalOverlay::UpdateVisual(PortalVisualState const& visual, int cursorX, int cursorY)
@@ -1053,21 +1268,7 @@ namespace SoftKvm
         m_lastHaloY = hy;
         PresentSurface(m_halo, hx, hy, 255);
 
-        if (visual.mode == PortalVisualMode::ArmedJade && visual.showEdgeSeam)
-        {
-            int sx = 0, sy = 0, sw = 0, sh = 0;
-            double seamScale = static_cast<double>(QueryDpiAtPoint(
-                static_cast<int>(visual.displayBoundsX + visual.displayBoundsW * 0.5),
-                static_cast<int>(visual.displayBoundsY + visual.displayBoundsH * 0.5))) / 96.0;
-            if (RenderSeamBitmap(visual, seamScale, sx, sy, sw, sh))
-            {
-                PresentSurface(m_seam, sx, sy, 255);
-            }
-        }
-        else
-        {
-            HideSurface(m_seam);
-        }
+        SyncSeamSurfaces(visual);
     }
 
     void CursorPortalOverlay::ShowArmedDrag(
@@ -1115,21 +1316,7 @@ namespace SoftKvm
         m_lastHaloY = hy;
         PresentSurface(m_halo, hx, hy, 255);
 
-        if (seamVisual.mode == PortalVisualMode::ArmedJade && seamVisual.showEdgeSeam)
-        {
-            int sx = 0, sy = 0, sw = 0, sh = 0;
-            double seamScale = static_cast<double>(QueryDpiAtPoint(
-                static_cast<int>(seamVisual.displayBoundsX + seamVisual.displayBoundsW * 0.5),
-                static_cast<int>(seamVisual.displayBoundsY + seamVisual.displayBoundsH * 0.5))) / 96.0;
-            if (RenderSeamBitmap(seamVisual, seamScale, sx, sy, sw, sh))
-            {
-                PresentSurface(m_seam, sx, sy, 255);
-            }
-        }
-        else
-        {
-            HideSurface(m_seam);
-        }
+        SyncSeamSurfaces(seamVisual);
     }
 
     void CursorPortalOverlay::MoveHaloToCursor(int cursorX, int cursorY)
@@ -1166,7 +1353,7 @@ namespace SoftKvm
         m_visual = PortalVisualState{};
         m_dragBadgeActive = false;
         HideSurface(m_halo);
-        HideSurface(m_seam);
+        HideAllSeams();
     }
 } // namespace SoftKvm
 

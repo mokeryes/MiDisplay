@@ -73,6 +73,28 @@ namespace Calibration
             return 0;
         }
 
+        // 拖动单轴蓝缝时聚焦对应校准轴辅助线（横缝→仅显示竖直铅垂线，竖缝→仅显示水平准线）；非拖动保持原样
+        void ResolveActiveGuideAxes(
+            OverlayScene const& scene,
+            bool& showHorizGuide,
+            bool& showVertGuide) noexcept
+        {
+            showHorizGuide = scene.hasVerticalBlueSeam;
+            showVertGuide = scene.hasHorizontalBlueSeam;
+            if (!scene.draggingSeamId.empty())
+            {
+                for (auto const& seam : scene.seams)
+                {
+                    if (seam.seamId == scene.draggingSeamId)
+                    {
+                        showHorizGuide = (seam.axis == PeerLayout::WorkspaceSeamAxis::Vertical);
+                        showVertGuide = (seam.axis == PeerLayout::WorkspaceSeamAxis::Horizontal);
+                        break;
+                    }
+                }
+            }
+        }
+
         ComPtr<IDWriteTextFormat> CreateTextFormat(
             IDWriteFactory* dw,
             float sizeDip,
@@ -868,6 +890,7 @@ namespace Calibration
             SetWindowLongPtrW(m_donePill.hwnd, GWLP_USERDATA, 0);
         }
         DestroySurface(m_donePill);
+        m_donePillSnapshot = {};
         DestroySurface(m_dragBadge);
         m_dcTarget.Reset();
         m_dwriteFactory.Reset();
@@ -1087,6 +1110,7 @@ namespace Calibration
         for (auto& kv : m_screenPool)
         {
             for (auto& e : kv.second.edges) HideSurface(e);
+            for (auto& snap : kv.second.edgeSnapshots) snap = {};
             HideSurface(kv.second.horizGuide);
             HideSurface(kv.second.vertGuide);
         }
@@ -1094,6 +1118,7 @@ namespace Calibration
         m_donePressed = false;
         m_doneTrackingMouse = false;
         HideSurface(m_donePill);
+        m_donePillSnapshot = {};
         HideSurface(m_dragBadge);
         PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
     }
@@ -1121,12 +1146,13 @@ namespace Calibration
             if (activeKeys.count(kv.first) == 0)
             {
                 for (auto& e : kv.second.edges) HideSurface(e);
+                for (auto& snap : kv.second.edgeSnapshots) snap = {};
                 HideSurface(kv.second.horizGuide);
                 HideSurface(kv.second.vertGuide);
             }
         }
 
-        // 2. 为每块活跃屏渲染 4 条 16 DIP 红/蓝光晕窄条 + 预生成 3 DIP 辅助线位图池
+        // 2. 为每块活跃屏渲染 4 条 76 DIP 红/蓝光晕窄条（逐边脏检查跳过未变化边）+ 预生成 4 DIP 辅助线位图池
         constexpr std::array<PeerLayout::AdjacencyEdge, 4> kEdges = {
             PeerLayout::AdjacencyEdge::Left,
             PeerLayout::AdjacencyEdge::Right,
@@ -1142,7 +1168,8 @@ namespace Calibration
             auto& pool = m_screenPool[disp.gdiDeviceName];
             for (auto edge : kEdges)
             {
-                RenderEdgeStripOnUiThread(pool.edges[EdgeToIndex(edge)], disp, edge, scene);
+                size_t const idx = EdgeToIndex(edge);
+                RenderEdgeStripOnUiThread(pool.edges[idx], pool.edgeSnapshots[idx], disp, edge, scene);
             }
             EnsureGuideBitmapsOnUiThread(pool, disp);
         }
@@ -1158,6 +1185,7 @@ namespace Calibration
         else
         {
             HideSurface(m_donePill);
+            m_donePillSnapshot = {};
             PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
         }
 
@@ -1167,6 +1195,7 @@ namespace Calibration
 
     void ScreenCalibrationOverlay::RenderEdgeStripOnUiThread(
         LayeredSurface& surface,
+        EdgeStripRenderSnapshot& snapshot,
         LocalDisplayCalibrationSurfaceSpec const& disp,
         PeerLayout::AdjacencyEdge edge,
         OverlayScene const& scene)
@@ -1188,8 +1217,57 @@ namespace Calibration
         if (pxW <= 0 || pxH <= 0)
         {
             HideSurface(surface);
+            snapshot = {};
             return;
         }
+
+        auto const& segments = disp.border.SegmentsFor(edge);
+        bool const hasValidMm = (disp.placement.widthMm > 0.0 && disp.placement.heightMm > 0.0
+            && std::isfinite(disp.placement.widthMm) && std::isfinite(disp.placement.heightMm)
+            && std::isfinite(disp.placement.xMm) && std::isfinite(disp.placement.yMm));
+        double const displaySpanDip = isVertical
+            ? (static_cast<double>(disp.boundsPx.Height()) / scale)
+            : (static_cast<double>(disp.boundsPx.Width()) / scale);
+        double const worldOriginMm = hasValidMm
+            ? (isVertical ? disp.placement.yMm : disp.placement.xMm)
+            : 0.0;
+        double const mmPerDip = hasValidMm
+            ? ((isVertical ? disp.placement.heightMm : disp.placement.widthMm) / (std::max)(1.0, displaySpanDip))
+            : 0.0;
+
+        // 逐边增量脏检查：仅关心本边段上出现的 hover / drag 缝，未变化且窗口已可见时直接跳过 memset、D2D 重绘与 UpdateLayeredWindow
+        std::string edgeHoveredSeamId;
+        std::string edgeDraggingSeamId;
+        for (auto const& seg : segments)
+        {
+            if (!seg.isBlueSeam || !seg.seamId.has_value()) continue;
+            if (!scene.hoveredSeamId.empty() && *seg.seamId == scene.hoveredSeamId)
+            {
+                edgeHoveredSeamId = scene.hoveredSeamId;
+            }
+            if (!scene.draggingSeamId.empty() && *seg.seamId == scene.draggingSeamId)
+            {
+                edgeDraggingSeamId = scene.draggingSeamId;
+            }
+        }
+        EdgeStripRenderSnapshot nextSnap{};
+        nextSnap.valid = true;
+        nextSnap.boundsPx = disp.boundsPx;
+        nextSnap.dpiScale = scale;
+        nextSnap.segments = segments;
+        nextSnap.hoveredSeamId = std::move(edgeHoveredSeamId);
+        nextSnap.draggingSeamId = std::move(edgeDraggingSeamId);
+        nextSnap.worldOriginMm = worldOriginMm;
+        nextSnap.mmPerDip = mmPerDip;
+
+        if (surface.visible && surface.bitmapUploaded && surface.hwnd
+            && IsWindowVisible(surface.hwnd) != FALSE
+            && surface.width == pxW && surface.height == pxH
+            && snapshot.Matches(nextSnap))
+        {
+            return;
+        }
+
         if (!EnsureSurfaceBitmap(surface, pxW, pxH))
         {
             return;
@@ -1205,7 +1283,6 @@ namespace Calibration
         float const fScale = static_cast<float>(scale);
         float const thickDip = static_cast<float>(kEdgeStripThicknessDip);
         float const spanDip = static_cast<float>(isVertical ? pxH : pxW) / fScale;
-        auto const& segments = disp.border.SegmentsFor(edge);
 
         auto drawAll = [&]() {
             m_dcTarget->BeginDraw();
@@ -1388,17 +1465,7 @@ namespace Calibration
                 }
             }
 
-            // 2.2 物理世界单向对齐毫米刻度尺 + 2.3 建筑制图 T 形端点止点
-            bool const hasValidMm = (disp.placement.widthMm > 0.0 && disp.placement.heightMm > 0.0
-                && std::isfinite(disp.placement.widthMm) && std::isfinite(disp.placement.heightMm)
-                && std::isfinite(disp.placement.xMm) && std::isfinite(disp.placement.yMm));
-            double const displaySpanDip = isVertical
-                ? (static_cast<double>(disp.boundsPx.Height()) / scale)
-                : (static_cast<double>(disp.boundsPx.Width()) / scale);
-            double const worldOriginMm = isVertical ? disp.placement.yMm : disp.placement.xMm;
-            double const mmPerDip = hasValidMm
-                ? ((isVertical ? disp.placement.heightMm : disp.placement.widthMm) / (std::max)(1.0, displaySpanDip))
-                : 0.0;
+            // 2.2 物理世界单向对齐毫米刻度尺 + 2.3 建筑制图 T 形端点止点（复用前置脏检查已计算的 hasValidMm / worldOriginMm / mmPerDip）
 
             ComPtr<ID2D1SolidColorBrush> tickShadowBrush;
             ComPtr<ID2D1SolidColorBrush> labelShadowBrush;
@@ -1661,7 +1728,10 @@ namespace Calibration
         {
             posY = disp.boundsPx.bottom - pxH;
         }
-        PresentSurface(surface, posX, posY, 255);
+        if (PresentSurface(surface, posX, posY, 255))
+        {
+            snapshot = std::move(nextSnap);
+        }
     }
 
     void ScreenCalibrationOverlay::EnsureGuideBitmapsOnUiThread(
@@ -1674,12 +1744,16 @@ namespace Calibration
         int const dispH = disp.boundsPx.Height();
         if (dispW <= 0 || dispH <= 0) return;
 
+        bool showHorizGuide = false;
+        bool showVertGuide = false;
+        ResolveActiveGuideAxes(m_activeScene, showHorizGuide, showVertGuide);
+
         bool const emphasized = !m_activeScene.draggingSeamId.empty();
         bool const dimsChanged = (pool.lastGuideW != dispW || pool.lastGuideH != dispH
             || pool.lastGuideThicknessPx != guidePx || std::fabs(pool.lastScale - scale) > 1e-3
             || pool.lastGuideEmphasized != emphasized);
 
-        if (m_activeScene.hasVerticalBlueSeam)
+        if (showHorizGuide)
         {
             if (EnsureSurfaceWindow(pool.horizGuide, kPassiveWindowClass, /*interactive=*/false, nullptr)
                 && (dimsChanged || !pool.horizGuide.bitmapUploaded))
@@ -1692,7 +1766,7 @@ namespace Calibration
             HideSurface(pool.horizGuide);
         }
 
-        if (m_activeScene.hasHorizontalBlueSeam)
+        if (showVertGuide)
         {
             if (EnsureSurfaceWindow(pool.vertGuide, kPassiveWindowClass, /*interactive=*/false, nullptr)
                 && (dimsChanged || !pool.vertGuide.bitmapUploaded))
@@ -1836,6 +1910,10 @@ namespace Calibration
             visible = m_cursorVisible;
         }
 
+        bool showHorizGuide = false;
+        bool showVertGuide = false;
+        ResolveActiveGuideAxes(m_activeScene, showHorizGuide, showVertGuide);
+
         PeerLayout::Point2D cursorMm{ curXMm, curYMm };
         for (auto const& disp : m_activeScene.displays)
         {
@@ -1844,7 +1922,7 @@ namespace Calibration
             auto& pool = it->second;
             int const guidePx = (std::max)(4, pool.lastGuideThicknessPx > 0 ? pool.lastGuideThicknessPx : 4);
 
-            if (visible && m_activeScene.hasVerticalBlueSeam)
+            if (visible && showHorizGuide)
             {
                 auto targetY = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Vertical);
                 if (targetY.has_value())
@@ -1861,7 +1939,7 @@ namespace Calibration
                 HideSurface(pool.horizGuide);
             }
 
-            if (visible && m_activeScene.hasHorizontalBlueSeam)
+            if (visible && showVertGuide)
             {
                 auto targetX = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Horizontal);
                 if (targetX.has_value())
@@ -2109,11 +2187,42 @@ namespace Calibration
         if (!hostDisp || !EnsureSurfaceWindow(m_donePill, kDonePillWindowClass, /*interactive=*/true, this))
         {
             HideSurface(m_donePill);
+            m_donePillSnapshot = {};
             PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
             return;
         }
 
         double const scale = (hostDisp->dpiScale > 0.1) ? hostDisp->dpiScale : 1.0;
+
+        // 预计算定位矩形用于 Done Pill 增量脏检查：未变化且已可见时直接跳过重绘与 SetWindowPos
+        ScreenRectPx const work = !hostDisp->workAreaPx.IsEmpty() ? hostDisp->workAreaPx : hostDisp->boundsPx;
+        int const padPx = static_cast<int>(std::lround(kDonePillShadowPadDip * scale));
+        int const bodyPxW = static_cast<int>(std::lround(kDonePillWidthDip * scale));
+        int const bodyPxH = static_cast<int>(std::lround(kDonePillHeightDip * scale));
+        int const physTopMinY = hostDisp->boundsPx.top + static_cast<int>(std::lround(kDonePillTopMarginDip * scale));
+        int const workTopMinY = work.top + static_cast<int>(std::lround(kDonePillWorkAreaMinTopMarginDip * scale));
+
+        int const bodyLeft = work.left + (work.Width() - bodyPxW) / 2;
+        int const bodyTop = (std::max)(physTopMinY, workTopMinY);
+        int const winX = bodyLeft - padPx;
+        int const winY = bodyTop - padPx;
+        ScreenRectPx const screenBodyRect{ bodyLeft, bodyTop, bodyLeft + bodyPxW, bodyTop + bodyPxH };
+
+        DonePillRenderSnapshot nextPillSnap{};
+        nextPillSnap.valid = true;
+        nextPillSnap.showDonePill = true;
+        nextPillSnap.donePillRect = screenBodyRect;
+        nextPillSnap.doneHovered = m_doneHover;
+        nextPillSnap.donePressed = m_donePressed;
+        nextPillSnap.dpiScale = scale;
+
+        if (m_donePill.visible && m_donePill.bitmapUploaded && m_donePill.hwnd
+            && IsWindowVisible(m_donePill.hwnd) != FALSE
+            && m_donePillSnapshot.Matches(nextPillSnap))
+        {
+            return;
+        }
+
         m_donePillScale = scale;
 
         float const totalW = kDonePillWidthDip + kDonePillShadowPadDip * 2.0f;
@@ -2310,24 +2419,13 @@ namespace Calibration
             }
         }
 
-        // 置于发起屏水平居中：严格满足距屏幕物理顶边 >= 84 DIP（避让 76 DIP 顶部蓝带与手柄）且距工作区顶边 >= 24 DIP
-        ScreenRectPx const work = !hostDisp->workAreaPx.IsEmpty() ? hostDisp->workAreaPx : hostDisp->boundsPx;
-        int const padPx = static_cast<int>(std::lround(kDonePillShadowPadDip * scale));
-        int const bodyPxW = static_cast<int>(std::lround(kDonePillWidthDip * scale));
-        int const bodyPxH = static_cast<int>(std::lround(kDonePillHeightDip * scale));
-        int const physTopMinY = hostDisp->boundsPx.top + static_cast<int>(std::lround(kDonePillTopMarginDip * scale));
-        int const workTopMinY = work.top + static_cast<int>(std::lround(kDonePillWorkAreaMinTopMarginDip * scale));
+        if (PresentSurface(m_donePill, winX, winY, 255))
+        {
+            // 保证顶部「完成」轻浮层位于所有边带/辅助线之上
+            SetWindowPos(m_donePill.hwnd, HWND_TOPMOST, winX, winY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+            m_donePillSnapshot = nextPillSnap;
+        }
 
-        int const bodyLeft = work.left + (work.Width() - bodyPxW) / 2;
-        int const bodyTop = (std::max)(physTopMinY, workTopMinY);
-        int const winX = bodyLeft - padPx;
-        int const winY = bodyTop - padPx;
-
-        PresentSurface(m_donePill, winX, winY, 255);
-        // 保证顶部「完成」轻浮层位于所有边带/辅助线之上
-        SetWindowPos(m_donePill.hwnd, HWND_TOPMOST, winX, winY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
-
-        ScreenRectPx screenBodyRect{ bodyLeft, bodyTop, bodyLeft + bodyPxW, bodyTop + bodyPxH };
         ScreenRectPx screenBtnRect{
             bodyLeft + static_cast<int>(std::lround((m_doneButtonDip.left - m_donePillBodyDip.left - 3.0f) * scale)),
             bodyTop + static_cast<int>(std::lround((m_doneButtonDip.top - m_donePillBodyDip.top - 3.0f) * scale)),
