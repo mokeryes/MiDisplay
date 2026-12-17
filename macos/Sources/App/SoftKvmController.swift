@@ -62,7 +62,7 @@ final class SoftKvmController: ObservableObject {
     /// 设置页正在录制自定义跨屏快捷键时置 true，暂停本控制器拦截避免互相冲突
     var isRecordingCustomTrigger: Bool = false {
         didSet {
-            if isRecordingCustomTrigger && currentState != .locked {
+            if isRecordingCustomTrigger && (currentState != .locked || hasActiveSessionOrReverseDragState) {
                 emergencyReleaseAndReset(reason: "recording_shortcut")
             }
         }
@@ -87,6 +87,12 @@ final class SoftKvmController: ObservableObject {
 
     private var effectiveRole: SoftKvmRole { calibrationRoleOverride ?? role }
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
+    private var hasActiveSessionOrReverseDragState: Bool {
+        stateMachine.state != .locked
+            || suspendedReverseSourceDragSM.isSuspended
+            || reverseInboundDragSM.isActive
+            || reverseInboundDragSM.hasPendingSession
+    }
     var liveStateMachineState: SoftKvmState { stateMachine.state }
     var currentInjectedCursorPos: CGPoint { injectedCursorPos }
     var currentDropTargetCGPoint: CGPoint {
@@ -585,7 +591,7 @@ final class SoftKvmController: ObservableObject {
     /// 显式切换本机 Soft KVM 角色（主控 / 被控），原子落盘、向对端发送 `0x34 role_sync` 并重建最小化 CGEventTap。
     func setRole(_ newRole: SoftKvmRole) {
         guard newRole != role else { return }
-        if stateMachine.state != .locked {
+        if hasActiveSessionOrReverseDragState {
             emergencyReleaseAndReset(reason: "role_changed")
         }
         let nowEpochMs = PeerLayoutEngine.currentEpochMs()
@@ -676,7 +682,7 @@ final class SoftKvmController: ObservableObject {
         isCalibrationSessionActive = false
         calibrationRoleOverride = nil
         calibrationDonePillMouseDownActive = false
-        if !shouldPreserve && stateMachine.state != .locked {
+        if !shouldPreserve && hasActiveSessionOrReverseDragState {
             emergencyReleaseAndReset(reason: "calibration_end")
         }
         setCalibrationFreeCrossActive(false)
@@ -845,7 +851,7 @@ final class SoftKvmController: ObservableObject {
                     }
                 } else {
                     self.wasPeerConnected = false
-                    if self.stateMachine.state != .locked {
+                    if self.hasActiveSessionOrReverseDragState {
                         self.emergencyReleaseAndReset(reason: "peer_disconnected")
                     }
                     self.reconcileEventTap()
@@ -1081,7 +1087,9 @@ final class SoftKvmController: ObservableObject {
         case .controller:
             return .controllerFull
         case .controlled:
-            return stateMachine.state.isControlledByPeer ? .controlledEscapeOnly : .none
+            return (stateMachine.state.isControlledByPeer || suspendedReverseSourceDragSM.isSuspended)
+                ? .controlledEscapeOnly
+                : .none
         }
     }
 
@@ -1381,6 +1389,20 @@ final class SoftKvmController: ObservableObject {
 
             default:
                 break
+            }
+        }
+
+        // 受控端挂起反向拖出（已退回 .locked 但 Finder 拖拽仍停泊在菜单栏）时，响应本机 3×Esc 紧急中止并同步关闭 Esc Tap
+        if !isCalibrationSessionActive && suspendedReverseSourceDragSM.isSuspended && type == .keyDown {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            if keyCode == UInt16(kVK_Escape) {
+                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                let reclaimEffects = stateMachine.handleLocalEscapePress(isRepeat: isRepeat, nowMs: currentUptimeMs())
+                if !reclaimEffects.isEmpty {
+                    abortSuspendedReverseSourceDragIfNeeded(fromEventTap: true, synchronous: false)
+                    applyEffects(reclaimEffects, fromEventTap: true)
+                    return nil
+                }
             }
         }
 
@@ -1745,7 +1767,13 @@ final class SoftKvmController: ObservableObject {
                 if triggerConfig.consumesMouseButton(button) {
                     return nil
                 }
+                if button == .left && isDown {
+                    reverseInboundDragSM.handlePhysicalLeftMouseDown()
+                }
                 if button == .left && !isDown {
+                    if reverseInboundDragSM.consumePhysicalLeftMouseUpWhileCrossed() {
+                        return nil
+                    }
                     if deferredDragSM.hasActiveSession || deferredDragSM.consumeNextPhysicalLeftUp {
                         // 路径 C 投放前先冲刷在途微位移，确保目标端光标精准停在最终落点坐标
                         if deferredDragSM.hasActiveSession,
@@ -2213,7 +2241,7 @@ final class SoftKvmController: ObservableObject {
         let roleChanged = (resolution.nextLocalRole != role)
         let metaChanged = (resolution.nextControllerHostId != controllerHostId || resolution.nextUpdatedAtMs != roleUpdatedAtMs)
 
-        if roleChanged && stateMachine.state != .locked {
+        if roleChanged && hasActiveSessionOrReverseDragState {
             emergencyReleaseAndReset(reason: "role_sync")
         }
 
@@ -3091,8 +3119,14 @@ final class SoftKvmController: ObservableObject {
                 break
             }
         }
-        if !fromEventTap {
+        if fromEventTap {
+            DispatchQueue.main.async { [weak self] in
+                self?.reconcileActiveSessionTimers()
+                self?.reconcileEventTap()
+            }
+        } else {
             reconcileActiveSessionTimers()
+            reconcileEventTap()
         }
     }
 

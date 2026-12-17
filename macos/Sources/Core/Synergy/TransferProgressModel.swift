@@ -1085,6 +1085,14 @@ struct ReverseInboundDragStateMachine: Equatable, Sendable {
         consumeNextPhysicalLeftUp = false
     }
 
+    /// 若 Path B / 异常中止武装了 `consumeNextPhysicalLeftUp` 后，用户未松左键又重新按快捷键跨入 `CrossedToPeer`
+    /// 并在对端松开物理左键，则消费该孤立抬起并清零标记，避免向对端发送无配对的 `MouseButton(Left, up)` 与状态残留。
+    mutating func consumePhysicalLeftMouseUpWhileCrossed() -> Bool {
+        guard consumeNextPhysicalLeftUp else { return false }
+        consumeNextPhysicalLeftUp = false
+        return true
+    }
+
     /// 清理超期未配对 `0x31` 的陈旧 `pendingSession`。
     @discardableResult
     mutating func expirePendingIfNeeded(nowMs: Int64) -> Bool {

@@ -3208,6 +3208,27 @@ func runSoftKvmTests() {
             try kvmExpect(!sm.consumeNextPhysicalLeftUp)
         }
 
+        // 3b) Path B 后未松左键又重新跨入 CrossedToPeer：在跨屏态消费孤立 leftMouseUp，或遇新 leftMouseDown 清零防残留
+        do {
+            var sm = ReverseInboundDragStateMachine()
+            _ = sm.stagePending(enter, expectedSessionId: 7, nowMs: 1000)
+            _ = sm.activateOnCrossLeave(leavingSessionId: 7, triggerStillHeld: true, physicalLeftDown: true, localHostId: "mac-host")
+            _ = sm.handleTriggerReleased(physicalLeftDown: true, localHostId: "mac-host")
+            try kvmExpect(sm.consumeNextPhysicalLeftUp)
+            try kvmExpect(sm.consumePhysicalLeftMouseUpWhileCrossed())
+            try kvmExpect(!sm.consumeNextPhysicalLeftUp)
+            try kvmExpect(!sm.consumePhysicalLeftMouseUpWhileCrossed())
+
+            // 若在跨屏态收到新的物理 leftMouseDown，同样必须清零 consumeNextPhysicalLeftUp
+            _ = sm.stagePending(enter, expectedSessionId: 7, nowMs: 2000)
+            _ = sm.activateOnCrossLeave(leavingSessionId: 7, triggerStillHeld: true, physicalLeftDown: true, localHostId: "mac-host")
+            _ = sm.handleTriggerReleased(physicalLeftDown: true, localHostId: "mac-host")
+            try kvmExpect(sm.consumeNextPhysicalLeftUp)
+            sm.handlePhysicalLeftMouseDown()
+            try kvmExpect(!sm.consumeNextPhysicalLeftUp)
+            try kvmExpect(!sm.consumePhysicalLeftMouseUpWhileCrossed())
+        }
+
         // 4) 飞行中提前松快捷键（左键仍按下）与飞行中提前松左键
         do {
             var sm1 = ReverseInboundDragStateMachine()
@@ -3328,6 +3349,17 @@ func runSoftKvmTests() {
             let timeoutEff = sm.checkTimeout(nowMs: 35_000)
             try kvmExpect(!sm.isSuspended)
             try kvmExpectEqual(timeoutEff, [.revokeDragToken("tok-30s"), .performAtomicSourceCancelSequence])
+        }
+
+        // 6) .locked 挂起期间遭遇断连 / 角色切换 / 3×Esc 紧急中止：立即吊销 token 并执行源端安全取消（幂等）
+        do {
+            var sm = SuspendedReverseSourceDragStateMachine()
+            _ = sm.beginSuspended(sessionId: 11, dragId: "d-6", token: "tok-abort", startedAtMs: 6000)
+            try kvmExpect(sm.isSuspended)
+            let abortEff = sm.handleAbort()
+            try kvmExpect(!sm.isSuspended)
+            try kvmExpectEqual(abortEff, [.revokeDragToken("tok-abort"), .performAtomicSourceCancelSequence])
+            try kvmExpect(sm.handleAbort().isEmpty)
         }
     }
 
