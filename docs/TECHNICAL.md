@@ -212,6 +212,14 @@ Windows 版为原生 C++/WinRT + WinUI 3 桌面托盘程序，同时支持**蓝�
 - **双向事件驱动闭环重握手（`HpdDirectTool.jar` + `TopologyRebuildEngine`）**：仅在用户手动点击「重建显示拓扑」时触发（零后台自动猜测）；通过 APK 自解压至 `/data/data/mitv.service/cache/HpdDirectTool.jar` 的带租约看门狗工具翻转当前占锁屏的 MTK EDID 版本寄存器（`hdmi_edid_version` 或 `dp_edid_version`）触发物理 HPD 脉冲释放双管道锁，待 `IOKit` + `CoreGraphics` 闭环观测到挂起屏幕上线稳态后立即归还租约，促使两台显示器收敛为各自 `single pipe`（双 4K 120Hz HiDPI），异常断连由设备端租约看门狗兜底回滚。
 - **会话级软关闭防全黑自愈**：监听 `CGDisplayReconfigurationCallBack`、`NSWorkspace` 唤醒与 `IOPMrootDomain`（`AppleClamshellState`）开合盖事件，当全机活跃屏幕归零且不处于手动拓扑重建窗口时自动恢复软关闭的内置屏。
 
+### 通用 DDC/CI、光学屏幕校准与多机协同架构（v2.8+）
+
+- **通用外接屏 DDC/CI 与 JIT 权限模型**：macOS 通过原生 IOKit / DDC 通道、Windows 通过 `dxva2` Monitor Configuration API 实现任意外接显示器亮度、音量与信号源硬件控制；冷启动废除全量权限预热与后台局域网/蓝牙枚举，仅在用户触发对应功能时按需申请单项系统权限。
+- **独立工作区与免 TCC 光学屏幕校准**：本机多屏物理毫米偏移独立落盘至 `display_workspace.json`（macOS）与注册表 `HKCU\Software\Wuhan\MiDisplay` 独立工作区（Windows），解绑双机时调用 `stripRemotePeerDisplaysOnUnpair` / `StripRemotePeerDisplaysOnUnpair` 仅移除远端屏并 100% 保留本机校准数据；macOS 单机校准基于非激活窗口与全局/本地只读事件监听实现零辅助功能（Zero-TCC）标尺直拖与 iPad Sidecar 纳管；系统休眠与唤醒阶段挂载 12s / 8s 拓扑冻结窗口（`WakeTopologyFreezeGate`）防瞬时残缺拓扑冲毁排列。
+- **Soft KVM 引擎与跨机状态加固**：支持 `Mac ↔ Windows` 异构修饰键映射与 `Mac ↔ Mac` / `Windows ↔ Windows` 同构键位直通；Windows 端采用专用钩子线程（2.5ms 高精度 `CreateWaitableTimerExW` + `MsgWaitForMultipleObjectsEx`）与独立 `SendInput` 注入线程，内置 `OpenInputDesktop` UAC 安全桌面自动逃生、`.armedLocal` 首帧鼠标点击/滚轮 FIFO 修饰键中和，以及基于单次 UAC `schtasks /Create /XML`（兼容电池供电）的提权自启。
+- **双向并行文件传输引擎**：基于 16 槽并发令牌表、多流公平调度与 `0x2A` 单任务暂停/继续/取消协议；接收端维护大小写折叠相对路径集合防子目录与同批撞名覆盖，落盘分别使用原生无覆盖原子重命名（Windows `::MoveFileExW(..., 0)` / macOS `renamex_np(..., RENAME_EXCL)`），并输出脱敏 `[XFER]` 生命周期日志。
+- **Windows 异机分屏会话态 CCD 软断开**：双主机共享显示器且切至对端时，通过会话级 CCD 软断开逻辑隐藏本机不可见屏幕，不覆写系统持久化多屏配置数据库，支持三态重连探测与进程退出/异常自动恢复。
+
 ---
 
 ## 从源码构建、测试与发布
@@ -256,10 +264,10 @@ cd windows
 .\package.ps1               # 生成安装程序、便携 ZIP 与 SHA-256 校验文件（产物位于 windows\dist\）
 ```
 
-### 版本与自动发布
+### 版本与双端混合自动发布
 
-- macOS 与 Android 版本号统一由根目录 `VERSION.txt` 管理；推送 `macos-v<版本>` 标签（须与 `VERSION.txt` 一致）触发 `.github/workflows/release.yml` 自动构建发布 `MiDisplay-*-macOS.zip`、`MiDisplayBLE-*.apk` 与 `SHA256SUMS`。
-- Windows 版本号由 `windows/VERSION.txt` 管理；推送 `windows-v<版本>` 标签触发 `.github/workflows/release-windows.yml` 构建、执行安装/卸载与内存冒烟测试并发布安装包。
+- 双端及 Android 伴侣服务版本号统一由 `VERSION.txt`、`windows/Version.h` 与 `windows/installer/MonitorSwitch.iss` 保持一致。
+- 正式发版采用 **Mac 本地构建上传 + Windows/APK 云端自动构建** 混合工作流：在 `main` 分支运行 `./scripts/release-macos-local.sh --push-tag --wait-windows` 推送 `vX.Y.Z` 标签后，云端 `ubuntu-latest` 与 `windows-2022` 自动签名构建 APK 与 Windows 安装包/便携包，本机拉取同源签名 APK 并完成 macOS 通用架构构建、稳定签名（不含 `cdhash`）与 `.pkg`/`.zip` 上传，双端全量 8 项资产合流后自动清理旧版 GitHub Release（保留全部历史 Git Tag）。
 
 ---
 
