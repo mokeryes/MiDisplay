@@ -3910,9 +3910,10 @@ namespace SoftKvm
 
         void ReconcileActiveTopologyLocked(KvmState prev, OutboundNetworkBatch& out)
         {
-            auto fx = sm.ReconcileActiveTopology(MonotonicNowMs());
+            auto fx = sm.ReconcileActiveTopology(MonotonicNowMs(), WallClockNowMs());
             KvmState const next = sm.State();
             bool const hasEffects = (prev != next)
+                || fx.sendCrossEnter.has_value()
                 || fx.sendControlSync.has_value()
                 || fx.sendKeyUpSweep.has_value()
                 || fx.updatePortalVisual.has_value()
@@ -3936,6 +3937,12 @@ namespace SoftKvm
                 QueueAsyncLogLocked(
                     MiDisplay::LogLevel::Info,
                     "Soft KVM 本机已无活跃可见屏，自动结束受控态并归还控制权");
+            }
+            else if (prev == KvmState::Locked && next == KvmState::CrossedToPeer)
+            {
+                QueueAsyncLogLocked(
+                    MiDisplay::LogLevel::Info,
+                    "Soft KVM 对端活跃屏上线，完成待决切源焦点移交");
             }
             ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
             OnSessionTransitionLocked(prev, next);
@@ -4932,7 +4939,8 @@ namespace SoftKvm
             auto fx = m_impl->sm.OnLocalSwitchedDisplayToPeer(
                 WallClockNowMs(),
                 targetDisplayKey,
-                forceHandoff);
+                forceHandoff,
+                MonotonicNowMs());
             if (prev != m_impl->sm.State()
                 || fx.sendCrossEnter.has_value()
                 || fx.setLocalCursorLocked.has_value()

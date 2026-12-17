@@ -2170,13 +2170,15 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
     uint32_t serialNum = 0;
     if (auto const* d = FindCachedDisplay(key)) serialNum = d->edidSerialNumber;
 
+    uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
     m_ddcManager->SetInputSourceAsync(key, gdi, inputCode,
-        [weakSelf, dispatch, entry, pnpId, serialNum, inputCode](bool ok, uint8_t, uint32_t) {
-            dispatch([weakSelf, entry, pnpId, serialNum, inputCode, ok]() {
+        [weakSelf, dispatch, entry, pnpId, serialNum, inputCode, switchGen](bool ok, uint8_t, uint32_t) {
+            dispatch([weakSelf, entry, pnpId, serialNum, inputCode, switchGen, ok]() {
                 if (auto self = weakSelf.lock())
                 {
+                    if (entry->sourceSwitchGeneration != switchGen) return;
                     if (ok)
                     {
                         self->MaybeNotifySoftKvmAfterSwitchAway(
@@ -7155,16 +7157,16 @@ void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int 
 
     if (!isDdcSwitch)
     {
-        if (entry.lockedLocalPort.has_value() && *entry.lockedLocalPort != sourceId)
+        if (auto itHost = entry.portHosts.find(sourceId); itHost != entry.portHosts.end())
+        {
+            // portHosts 已明确标注目标端口所属主机：仅确认为对端 Mac 时移交，防止切到第三方设备误触发
+            switchingAway = (itHost->second == BleProtocol::ConnectedHostOS::Mac);
+        }
+        else if (entry.lockedLocalPort.has_value() && *entry.lockedLocalPort != sourceId)
         {
             switchingAway = true;
         }
         else if (entry.pinnedLocalPort.has_value() && *entry.pinnedLocalPort != sourceId)
-        {
-            switchingAway = true;
-        }
-        auto itHost = entry.portHosts.find(sourceId);
-        if (itHost != entry.portHosts.end() && itHost->second == BleProtocol::ConnectedHostOS::Mac)
         {
             switchingAway = true;
         }
@@ -7267,12 +7269,24 @@ void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int 
         return;
     }
 
-    int const localActiveCount = BuildLocalPeerTopology().activeDisplayCount;
-    if (m_softKvmConfig.followFocusOnInputSwitch || localActiveCount == 0)
+    auto const localTopo = BuildLocalPeerTopology();
+    int remainingLocalActiveCount = 0;
+    for (auto const& d : localTopo.displays)
+    {
+        if (!d.isActive) continue;
+        if (!entry.physicalDisplayKey.empty()
+            && OffHostDisconnect::Detail::DisplayKeysEqual(Util::Utf8ToWide(d.displayKey), entry.physicalDisplayKey))
+        {
+            continue;
+        }
+        ++remainingLocalActiveCount;
+    }
+    bool const willLeaveLocalZero = (remainingLocalActiveCount == 0);
+    if (m_softKvmConfig.followFocusOnInputSwitch || willLeaveLocalZero)
     {
         m_softKvm->NotifyLocalSwitchedDisplayToPeer(
             targetPeerDisplayKey,
-            /*forceHandoff=*/(localActiveCount == 0));
+            /*forceHandoff=*/willLeaveLocalZero);
     }
 }
 

@@ -55,6 +55,7 @@ namespace SoftKvm
     inline constexpr double kDragSeamOutwardThresholdLogical = 14.0;
     inline constexpr double kDragSeamInnerCrossThresholdLogical = 6.0;
     inline constexpr uint64_t kControlledIdlePreemptThresholdMs = 1200;
+    inline constexpr uint64_t kPendingSwitchHandoffTimeoutMs = 3000;
 
     // 0x32 KvmInputBatch batchFlags 位定义
     inline constexpr uint16_t kBatchFlagKeepalive = 0x0001u;
@@ -2260,6 +2261,10 @@ namespace SoftKvm
         {
             m_config = config;
             m_localHostId = std::move(localHostId);
+            if (!m_config.enabled || m_config.role != KvmRole::Controller)
+            {
+                m_pendingSwitchHandoff.Reset();
+            }
         }
 
         void UpdateContext(
@@ -2324,6 +2329,7 @@ namespace SoftKvm
         ResolvedCrossingGeometry const& Geometry() const noexcept { return m_geometry; }
         std::vector<ResolvedCrossingGeometry> const& Geometries() const noexcept { return m_geometries; }
         PortalVisualState const& LastVisual() const noexcept { return m_lastVisual; }
+        bool HasPendingSwitchHandoff() const noexcept { return m_pendingSwitchHandoff.active; }
 
         // 同步光标上一帧锚点（供异步 return Warp 完成 SetCursorPos 后消除伪线段）
         void SyncCursorAnchor(double x, double y) noexcept
@@ -2430,6 +2436,7 @@ namespace SoftKvm
                     // 零锁存：快捷键/校准态持续保持可跨回
                     m_crossingArmedOnRemote = EffectiveTriggerHeld();
                     m_requireTriggerReleaseAfterAbort = false;
+                    m_pendingSwitchHandoff.Reset();
                     m_bounceGuard.Reset();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
@@ -2568,6 +2575,7 @@ namespace SoftKvm
             m_requireTriggerReleaseAfterAbort = false;
             m_lastRemoteActivityMs = nowMs;
             m_lastRemoteRealInputMs = nowMs;
+            m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
 
@@ -2622,7 +2630,7 @@ namespace SoftKvm
 
                 bool const topologyValid = m_config.enabled
                     && m_peerConnected
-                    && HasActivePeerDisplay(m_peerTopology ? &(*m_peerTopology) : nullptr)
+                    && HasIndependentActivePeerDisplay(m_localTopology, m_peerTopology ? &(*m_peerTopology) : nullptr)
                     && !m_geometries.empty()
                     && m_geometry.valid;
 
@@ -2774,6 +2782,7 @@ namespace SoftKvm
                     m_state = KvmState::CrossedToPeer;
                     m_crossingArmedOnRemote = EffectiveTriggerHeld();
                     m_requireTriggerReleaseAfterAbort = false;
+                    m_pendingSwitchHandoff.Reset();
                     m_bounceGuard.Reset();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
@@ -2829,6 +2838,7 @@ namespace SoftKvm
             m_requireTriggerReleaseAfterAbort = m_localTriggerHeld;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
+            m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
@@ -2856,6 +2866,7 @@ namespace SoftKvm
             m_requireTriggerReleaseAfterAbort = false;
             m_lastRemoteActivityMs = 0;
             m_lastRemoteRealInputMs = 0;
+            m_pendingSwitchHandoff.Reset();
             m_bounceGuard.Reset();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
@@ -2891,7 +2902,8 @@ namespace SoftKvm
         // - 受控态本机 0 活跃可见屏 -> 自动结束受控态并回发 emergency_reclaim 归还主控端控制权
         // - 主控跨出态对端无独立活跃可见屏（0 屏或全部物理屏已归属本机）-> 自动收回本机控制权（绝不因本机 0 屏退出 CrossedToPeer）
         // - 本地 ArmedLocal 失去独立对端活跃屏或跨屏边缝 -> 降级为 BlockedNoPeerDisplay 或 Locked
-        StateMachineEffects ReconcileActiveTopology(uint64_t nowMs)
+        // - 存在 3s 内待决切源焦点移交且对端独立活跃屏已上线 -> 自动触发 CrossedToPeer
+        StateMachineEffects ReconcileActiveTopology(uint64_t nowMs, int64_t wallClockMs = 0)
         {
             StateMachineEffects fx{};
             PeerProtocol::PeerHostTopology const* peerPtr = m_peerTopology ? &(*m_peerTopology) : nullptr;
@@ -2958,26 +2970,105 @@ namespace SoftKvm
                 return fx;
             }
 
+            if (m_pendingSwitchHandoff.active)
+            {
+                bool const expired = (nowMs > m_pendingSwitchHandoff.expiresAtMs);
+                bool const invalidState = !m_config.enabled
+                    || m_config.role != KvmRole::Controller
+                    || !m_peerConnected
+                    || m_state != KvmState::Locked;
+                bool const localRecoveredWithoutFollow = m_pendingSwitchHandoff.forceHandoff
+                    && !m_config.followFocusOnInputSwitch
+                    && CountActiveDisplays(m_localTopology) > 0;
+                if (expired || invalidState || localRecoveredWithoutFollow)
+                {
+                    m_pendingSwitchHandoff.Reset();
+                }
+                else if (HasIndependentActivePeerDisplay(m_localTopology, peerPtr))
+                {
+                    std::string pendingKey = std::move(m_pendingSwitchHandoff.targetDisplayKey);
+                    bool const pendingForce = m_pendingSwitchHandoff.forceHandoff;
+                    m_pendingSwitchHandoff.Reset();
+                    int64_t const effectiveWallMs = (wallClockMs > 0)
+                        ? wallClockMs
+                        : static_cast<int64_t>(nowMs);
+                    return OnLocalSwitchedDisplayToPeer(effectiveWallMs, pendingKey, pendingForce, nowMs);
+                }
+            }
+
             return fx;
         }
 
         // 切源跟随移交：本机把显示器切给对端后，若启用了 followFocusOnInputSwitch（或本机归 0 屏 forceHandoff）且已连对端，
-        // 立即把键鼠移交至目标/默认对端活跃屏中央（不依赖 m_geometry.valid，兼容本机已 0 活跃屏场景）
+        // 立即把键鼠移交至目标/默认独立对端活跃屏中央（不依赖 m_geometry.valid，兼容本机已 0 活跃屏场景）；
+        // 若单屏共享瞬间对端尚未上报活跃屏，暂存 3s 待决移交待对端拓扑到达后由 ReconcileActiveTopology 自动补发。
         StateMachineEffects OnLocalSwitchedDisplayToPeer(
             int64_t wallClockMs,
             std::string_view targetDisplayKey = {},
-            bool forceHandoff = false)
+            bool forceHandoff = false,
+            uint64_t nowMs = 0)
         {
             StateMachineEffects fx{};
             if (!m_config.enabled) return fx;
             if (!m_config.followFocusOnInputSwitch && !forceHandoff) return fx;
             if (m_config.role == KvmRole::Controlled) return fx; // 被控端严格单向：忽略切源跟随主动移交
-            PeerProtocol::PeerHostTopology const* peerPtr = m_peerTopology ? &(*m_peerTopology) : nullptr;
-            if (m_state != KvmState::Locked || !m_peerConnected || !HasActivePeerDisplay(peerPtr)) return fx;
+            if (m_state != KvmState::Locked || !m_peerConnected) return fx;
 
-            auto const* target = FindDisplayByKey(*peerPtr, targetDisplayKey, /*requireActive=*/true);
+            uint64_t const effectiveNowMs = (nowMs > 0)
+                ? nowMs
+                : (wallClockMs > 0 ? static_cast<uint64_t>(wallClockMs) : 0ULL);
+
+            PeerProtocol::PeerHostTopology const* peerPtr = m_peerTopology ? &(*m_peerTopology) : nullptr;
+            if (!HasIndependentActivePeerDisplay(m_localTopology, peerPtr))
+            {
+                m_pendingSwitchHandoff.active = true;
+                m_pendingSwitchHandoff.targetDisplayKey = std::string(targetDisplayKey);
+                m_pendingSwitchHandoff.forceHandoff = forceHandoff;
+                m_pendingSwitchHandoff.expiresAtMs = effectiveNowMs + kPendingSwitchHandoffTimeoutMs;
+                return fx;
+            }
+
+            auto isOwnedByLocal = [this](PeerProtocol::PeerDisplayDescriptor const& d) noexcept -> bool {
+                for (auto const& ld : m_localTopology.displays)
+                {
+                    if (ld.isActive && IsSamePhysicalDisplay(ld, d))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            PeerProtocol::PeerDisplayDescriptor const* target = nullptr;
+            if (!targetDisplayKey.empty())
+            {
+                for (auto const& d : peerPtr->displays)
+                {
+                    if (d.isActive && d.displayKey == targetDisplayKey && !isOwnedByLocal(d))
+                    {
+                        target = &d;
+                        break;
+                    }
+                }
+            }
+            if (!target)
+            {
+                for (auto const& d : peerPtr->displays)
+                {
+                    if (d.isActive && !isOwnedByLocal(d))
+                    {
+                        target = &d;
+                        break;
+                    }
+                }
+            }
+            if (!target)
+            {
+                target = FindDisplayByKey(*peerPtr, targetDisplayKey, /*requireActive=*/true);
+            }
             if (!target) return fx;
 
+            m_pendingSwitchHandoff.Reset();
             m_activeSessionId = NextSessionId();
             m_state = KvmState::CrossedToPeer;
             m_crossingArmedOnRemote = EffectiveTriggerHeld();
@@ -3057,8 +3148,10 @@ namespace SoftKvm
                 return fx;
             }
 
-            // 触发键/校准生效：校验对端在线 && 对端有活跃显示器 && 重叠边缝有效
-            if (!m_peerConnected || !HasActivePeerDisplay(m_peerTopology ? &(*m_peerTopology) : nullptr) || !m_geometry.valid)
+            // 触发键/校准生效：校验对端在线 && 对端有独立活跃显示器 && 重叠边缝有效
+            if (!m_peerConnected
+                || !HasIndependentActivePeerDisplay(m_localTopology, m_peerTopology ? &(*m_peerTopology) : nullptr)
+                || !m_geometry.valid)
             {
                 if (m_state != KvmState::BlockedNoPeerDisplay)
                 {
@@ -3436,8 +3529,25 @@ namespace SoftKvm
         bool m_hasLastCursor{ false };
         double m_lastCursorX{ 0.0 };
         double m_lastCursorY{ 0.0 };
+        struct PendingSwitchFocusHandoff
+        {
+            bool active{ false };
+            std::string targetDisplayKey;
+            bool forceHandoff{ false };
+            uint64_t expiresAtMs{ 0 };
+
+            void Reset() noexcept
+            {
+                active = false;
+                targetDisplayKey.clear();
+                forceHandoff = false;
+                expiresAtMs = 0;
+            }
+        };
+
         EntryBounceGuard m_bounceGuard{};
         DragSeamHysteresisState m_dragSeamHysteresis{};
+        PendingSwitchFocusHandoff m_pendingSwitchHandoff{};
         PortalVisualState m_lastVisual{};
     };
 

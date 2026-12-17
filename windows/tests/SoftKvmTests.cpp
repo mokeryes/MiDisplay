@@ -3264,6 +3264,201 @@ namespace
             EXPECT_EQ(fx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::Hidden);
         }
     }
+
+    // 43. P1-1 回归：同物理屏（smartMonitorId 或 pnpId+serialNumber）双边均报 isActive=true 时，触发键拦截为 BlockedNoPeerDisplay，且 OnRemoteCrossLeave 不重入 ArmedLocal
+    void TestP1_1EntryGateBlocksDuplicatePhysicalDisplay()
+    {
+        // Case A: 同 smartMonitorId
+        {
+            ZeroDisplayScenarioFixture fix{};
+            PeerProtocol::PeerDisplayDescriptor dupPeer = fix.macLandscape;
+            dupPeer.smartMonitorId = "ea46c887"; // 与 winPortrait "EA46C887" 相同
+            PeerProtocol::PeerHostTopology dupPeerTopo{};
+            dupPeerTopo.hostId = "mac-host";
+            dupPeerTopo.os = "macos";
+            dupPeerTopo.activeDisplayCount = 1;
+            dupPeerTopo.displays = { dupPeer };
+
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, fix.winTopo, dupPeerTopo, fix.unified);
+            // 即便统一布局里残留了相切边缝（m_geometry.valid == true），门禁仍必须拦截
+            EXPECT_TRUE(sm.Geometry().valid);
+
+            auto fx = sm.OnLocalTriggerHeldChanged(true, 1000);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
+            EXPECT_TRUE(fx.updatePortalVisual.has_value());
+            EXPECT_EQ(fx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::BlockedEmber);
+        }
+
+        // Case B: 同 pnpId + 非零 serialNumber（非智能 DDC/DP 屏），含 OnRemoteCrossLeave 门禁校验
+        {
+            ZeroDisplayScenarioFixture fix{};
+            fix.winTopo.displays[0].smartMonitorId.clear();
+            fix.winTopo.displays[0].pnpId = "DELA1C2";
+            fix.winTopo.displays[0].serialNumber = 778899u;
+
+            PeerProtocol::PeerDisplayDescriptor dupPeer = fix.macLandscape;
+            dupPeer.smartMonitorId.clear();
+            dupPeer.pnpId = "dela1c2";
+            dupPeer.serialNumber = 778899u;
+            PeerProtocol::PeerHostTopology dupPeerTopo{};
+            dupPeerTopo.hostId = "mac-host";
+            dupPeerTopo.os = "macos";
+            dupPeerTopo.activeDisplayCount = 1;
+            dupPeerTopo.displays = { dupPeer };
+
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host");
+
+            // 先以独立屏进入 CrossedToPeer，随后对端拓扑变为仅含重复物理屏，再收到 CrossLeave：绝不能重入 ArmedLocal
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+            sm.OnLocalTriggerHeldChanged(true, 1000);
+            sm.OnLocalCursorAt(2159.0, 1920.0, 20, 0, 1050, 1050, false);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+            uint32_t const sid = sm.ActiveSessionId();
+
+            sm.UpdateUnifiedContext(true, fix.winTopo, dupPeerTopo, fix.unified);
+            SoftKvm::KvmCrossLeaveMessage leave{};
+            leave.sessionId = sid;
+            leave.returnDisplayKey = fix.winPortrait.displayKey;
+            leave.returnX = 2150.0;
+            leave.returnY = 1920.0;
+            leave.reason = "edge_return";
+            auto leaveFx = sm.OnRemoteCrossLeave(leave, 1100);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(leaveFx.setLocalCursorLocked.has_value() && !(*leaveFx.setLocalCursorLocked));
+
+            // 松开后再次按住触发键 -> 立即被门禁拦截为 BlockedNoPeerDisplay
+            sm.OnLocalTriggerHeldChanged(false, 1150);
+            auto trigFx = sm.OnLocalTriggerHeldChanged(true, 1200);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
+            EXPECT_TRUE(trigFx.updatePortalVisual.has_value());
+            EXPECT_EQ(trigFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::BlockedEmber);
+        }
+    }
+
+    // 44. P1-2 回归：单共享屏切源时对端暂为 0 屏 -> 3s 待决移交窗口 -> 对端上线自动 CrossedToPeer，超时或切回本地不误触
+    void TestP1_2PendingSwitchFocusHandoffWindow()
+    {
+        // 44a. 单共享屏切源：切源瞬间对端 0 屏暂存待决 -> 800ms 后对端上线 1 屏 -> ReconcileActiveTopology 自动进入 CrossedToPeer
+        {
+            ZeroDisplayScenarioFixture fix{};
+            fix.winTopo.displays[0].isActive = false;
+            fix.winTopo.activeDisplayCount = 0;
+
+            PeerProtocol::PeerHostTopology emptyPeer{};
+            emptyPeer.hostId = "mac-host";
+            emptyPeer.os = "macos";
+            emptyPeer.activeDisplayCount = 0;
+
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            cfg.followFocusOnInputSwitch = false; // 零本地屏通过 forceHandoff 触发
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, fix.winTopo, emptyPeer, fix.unified);
+
+            auto firstFx = sm.OnLocalSwitchedDisplayToPeer(1700000001000LL, "mac-shared-portrait", true, 1000);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(!firstFx.sendCrossEnter.has_value());
+            EXPECT_TRUE(sm.HasPendingSwitchHandoff());
+
+            // 800ms 后对端枚举到该共享屏并上报活跃
+            PeerProtocol::PeerDisplayDescriptor peerShared = fix.winPortrait;
+            peerShared.displayKey = "mac-shared-portrait";
+            peerShared.isActive = true;
+            peerShared.boundsX = 0.0;
+            peerShared.boundsY = 0.0;
+            peerShared.boundsW = 1440.0;
+            peerShared.boundsH = 2560.0;
+            PeerProtocol::PeerHostTopology peerOnline{};
+            peerOnline.hostId = "mac-host";
+            peerOnline.os = "macos";
+            peerOnline.activeDisplayCount = 1;
+            peerOnline.displays = { peerShared };
+
+            sm.UpdateUnifiedContext(true, fix.winTopo, peerOnline, fix.unified);
+            auto recFx = sm.ReconcileActiveTopology(1800, 1700000001800LL);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
+            EXPECT_TRUE(!sm.HasPendingSwitchHandoff());
+            EXPECT_TRUE(recFx.setLocalCursorLocked.has_value() && *recFx.setLocalCursorLocked);
+            EXPECT_TRUE(recFx.sendCrossEnter.has_value());
+            EXPECT_EQ(recFx.sendCrossEnter->targetDisplayKey, std::string("mac-shared-portrait"));
+            EXPECT_NEAR(recFx.sendCrossEnter->entryX, 720.0, 0.01);
+            EXPECT_NEAR(recFx.sendCrossEnter->entryY, 1280.0, 0.01);
+            EXPECT_EQ(recFx.sendCrossEnter->tsMs, 1700000001800LL);
+        }
+
+        // 44b. 超过 3000ms 超时窗口 -> 丢弃待决移交，不误触 CrossedToPeer
+        {
+            ZeroDisplayScenarioFixture fix{};
+            fix.winTopo.displays[0].isActive = false;
+            fix.winTopo.activeDisplayCount = 0;
+
+            PeerProtocol::PeerHostTopology emptyPeer{};
+            emptyPeer.hostId = "mac-host";
+            emptyPeer.os = "macos";
+            emptyPeer.activeDisplayCount = 0;
+
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            cfg.followFocusOnInputSwitch = true;
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, fix.winTopo, emptyPeer, fix.unified);
+
+            sm.OnLocalSwitchedDisplayToPeer(1700000001000LL, "mac-landscape", true, 1000);
+            EXPECT_TRUE(sm.HasPendingSwitchHandoff());
+
+            // 3001ms 后对端才上线 -> 已超时必须丢弃
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+            auto recFx = sm.ReconcileActiveTopology(4001, 1700000004001LL);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(!sm.HasPendingSwitchHandoff());
+            EXPECT_TRUE(!recFx.sendCrossEnter.has_value());
+        }
+
+        // 44c. followFocusOnInputSwitch == false 时，若在待决期间本机已有活跃屏（如用户切回），清空待决不强制移交
+        {
+            ZeroDisplayScenarioFixture fix{};
+            fix.winTopo.displays[0].isActive = false;
+            fix.winTopo.activeDisplayCount = 0;
+
+            PeerProtocol::PeerHostTopology emptyPeer{};
+            emptyPeer.hostId = "mac-host";
+            emptyPeer.os = "macos";
+            emptyPeer.activeDisplayCount = 0;
+
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            cfg.followFocusOnInputSwitch = false;
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, fix.winTopo, emptyPeer, fix.unified);
+
+            sm.OnLocalSwitchedDisplayToPeer(1700000001000LL, "mac-landscape", true, 1000);
+            EXPECT_TRUE(sm.HasPendingSwitchHandoff());
+
+            // 本机恢复活跃屏且对端同时有独立活跃屏 -> 因未开启切源跟随，取消 forceHandoff 待决
+            fix.winTopo.displays[0].isActive = true;
+            fix.winTopo.activeDisplayCount = 1;
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+            auto recFx = sm.ReconcileActiveTopology(1500, 1700000001500LL);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(!sm.HasPendingSwitchHandoff());
+            EXPECT_TRUE(!recFx.sendCrossEnter.has_value());
+        }
+    }
 } // namespace
 
 int main()
@@ -3312,6 +3507,8 @@ int main()
     RunTest("ReconcileActiveTopology: CrossedToPeer with 0 local displays stays crossed", TestReconcileCrossedToPeerZeroLocalDisplayStaysCrossed);
     RunTest("OnLocalSwitchedDisplayToPeer with 0 local active displays & forceHandoff", TestOnLocalSwitchedDisplayToPeerZeroLocalDisplay);
     RunTest("ReconcileActiveTopology: ArmedLocal with 0 peer active displays downgrades", TestReconcileArmedLocalZeroPeerDisplays);
+    RunTest("P1-1: Entry gate blocks duplicate physical display & OnRemoteCrossLeave", TestP1_1EntryGateBlocksDuplicatePhysicalDisplay);
+    RunTest("P1-2: Pending switch-focus handoff 3s window, expiry & local-recovery cancel", TestP1_2PendingSwitchFocusHandoffWindow);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
