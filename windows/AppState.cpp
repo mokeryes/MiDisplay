@@ -2136,6 +2136,13 @@ void AppState::DeviceChanged()
 
 void AppState::HandleSystemWake()
 {
+    m_suppressOsLayoutPushUntilMs = std::max(
+        m_suppressOsLayoutPushUntilMs,
+        MonotonicNowMs() + PeerProtocol::kWakeTopologyFreezeMs);
+    MiDisplay::AppLogger::Shared().Info(
+        "[TOPO] wake_freeze_armed_ms=8000",
+        MiDisplay::LogCategory::Topology);
+
     if (!m_initialized) return;
 
     // 睡眠唤醒：打破全部非 Ready BLE 会话的 15s 指数退避，立即重新扫描 / 直连；同时失效旧 DDC 句柄
@@ -5145,7 +5152,7 @@ void AppState::ReloadOffHostAutoDisconnectSetting()
         {
             uint64_t const nowMs = MonotonicNowMs();
             m_lastSoftReconnectAtMs = nowMs;
-            m_suppressOsLayoutPushUntilMs = nowMs + 2500ULL;
+            m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, nowMs + 2500ULL);
             MiDisplay::AppLogger::Shared().Info(
                 "Off-host auto-disconnect disabled; restored all soft-disconnected displays",
                 MiDisplay::LogCategory::Topology);
@@ -5426,7 +5433,7 @@ void AppState::ReconcileOffHostDisconnect()
 
     if (topologyMutated)
     {
-        m_suppressOsLayoutPushUntilMs = MonotonicNowMs() + 2500ULL;
+        m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, MonotonicNowMs() + 2500ULL);
         auto liveDisplays = EnumerateSortedDisplays();
         if (!liveDisplays.empty())
         {
@@ -5873,13 +5880,23 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         d.boundsH = static_cast<double>(std::max(1, disp.bounds.Height()));
         d.pixelWidth = disp.pixelWidth > 0 ? disp.pixelWidth : std::max(1, disp.bounds.Width());
         d.pixelHeight = disp.pixelHeight > 0 ? disp.pixelHeight : std::max(1, disp.bounds.Height());
-        d.scaleFactor = (d.boundsW > 0.0 && d.pixelWidth > 0)
+        double const ratioScale = (d.boundsW > 0.0 && d.pixelWidth > 0)
             ? std::max(1.0, static_cast<double>(d.pixelWidth) / d.boundsW)
             : 1.0;
+        double const monitorDpiScale = QueryDpiScaleForDisplayRect(disp.bounds);
+        d.scaleFactor = std::max(ratioScale, monitorDpiScale);
         d.rotationDegrees = SystemDisplay::NormalizeRotation(disp.rotationDegrees);
-        auto [owMm, ohMm] = disp.EffectiveOrientedSizeMm();
-        d.orientedWidthMm = owMm;
-        d.orientedHeightMm = ohMm;
+        if (disp.orientedWidthMm > 0.0 || disp.widthMm > 0.0)
+        {
+            auto [owMm, ohMm] = disp.EffectiveOrientedSizeMm();
+            d.orientedWidthMm = owMm;
+            d.orientedHeightMm = ohMm;
+        }
+        else
+        {
+            d.orientedWidthMm = PeerLayout::SafeMmExtent(0.0, d.boundsW, d.scaleFactor);
+            d.orientedHeightMm = PeerLayout::SafeMmExtent(0.0, d.boundsH, d.scaleFactor);
+        }
         d.isActive = true;
         d.isBuiltin = disp.isBuiltin;
         d.isPrimary = disp.isPrimary;
@@ -6253,6 +6270,32 @@ void AppState::HandlePeerRemoteUnpaired()
     m_peerTopology.reset();
     m_peerLearnedInputByDisplayKey.clear();
     m_peerRelayStatus.clear();
+    {
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingLayout =
+            m_peerConfig.unifiedLayout.IsEmpty()
+                ? std::nullopt
+                : std::make_optional(m_peerConfig.unifiedLayout);
+        auto stripped = PeerLayout::StripRemotePeerDisplaysOnUnpair(
+            existingLayout,
+            m_peerConfig.localHostId,
+            m_peerConfig.rememberedDisplayOrigins,
+            CanonicalNowMs());
+        if (stripped.has_value())
+        {
+            m_peerConfig.unifiedLayout = std::move(*stripped);
+        }
+        else if (!m_displays.empty())
+        {
+            auto localTopo = BuildLocalPeerTopology();
+            m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), false, &m_peerConfig.rememberedDisplayOrigins);
+            PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+        }
+        else
+        {
+            m_peerConfig.unifiedLayout = PeerProtocol::UnifiedWorkspaceLayout{};
+        }
+    }
     Config::SavePeerLinkConfig(m_peerConfig);
     if (m_initialized)
     {
@@ -6590,17 +6633,32 @@ void AppState::UnpairPeer()
     m_peerTopology.reset();
     m_peerLearnedInputByDisplayKey.clear();
     m_peerRelayStatus.clear();
-    // 解除配对后仅保留本机活跃屏布局
-    if (!m_displays.empty())
+    // 解除配对后剥离对端屏与远端记忆键，100% 保留本机多屏已校准物理毫米坐标
     {
-        auto localTopo = BuildLocalPeerTopology();
-        m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-            std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), true, &m_peerConfig.rememberedDisplayOrigins);
-        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-    }
-    else
-    {
-        m_peerConfig.unifiedLayout = PeerProtocol::UnifiedWorkspaceLayout{};
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingLayout =
+            m_peerConfig.unifiedLayout.IsEmpty()
+                ? std::nullopt
+                : std::make_optional(m_peerConfig.unifiedLayout);
+        auto stripped = PeerLayout::StripRemotePeerDisplaysOnUnpair(
+            existingLayout,
+            m_peerConfig.localHostId,
+            m_peerConfig.rememberedDisplayOrigins,
+            CanonicalNowMs());
+        if (stripped.has_value())
+        {
+            m_peerConfig.unifiedLayout = std::move(*stripped);
+        }
+        else if (!m_displays.empty())
+        {
+            auto localTopo = BuildLocalPeerTopology();
+            m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), false, &m_peerConfig.rememberedDisplayOrigins);
+            PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+        }
+        else
+        {
+            m_peerConfig.unifiedLayout = PeerProtocol::UnifiedWorkspaceLayout{};
+        }
     }
     Config::SavePeerLinkConfig(m_peerConfig);
     SyncSoftKvmContext();
@@ -6618,6 +6676,8 @@ void AppState::ApplyCanvasUnifiedLayout(
     next.updatedByHostId = m_peerConfig.localHostId;
     next.applyToSystem = false;
     next.displays = editedDisplays;
+    // TrayProtocol::UnifiedDisplayItem 不含 smartMonitorId 等扩展字段，覆盖前按 (hostId, displayKey) 回填保留
+    PeerLayout::BackfillDisplayMetadataFromExisting(next.displays, m_peerConfig.unifiedLayout);
 
     PeerProtocol::UnifiedWorkspaceLayout const prevLayout = m_peerConfig.unifiedLayout;
     m_peerConfig.unifiedLayout = std::move(next);
@@ -6908,6 +6968,9 @@ void AppState::DismissTransferCapsule(uint32_t slotId)
 
 void AppState::HandleSystemSuspend()
 {
+    m_suppressOsLayoutPushUntilMs = std::max(
+        m_suppressOsLayoutPushUntilMs,
+        MonotonicNowMs() + PeerProtocol::kSuspendTopologyFreezeMs);
     if (m_calibrationActive)
     {
         AbortScreenCalibration("abort_safety", /*notifyPeer=*/true);

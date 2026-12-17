@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 #include <commctrl.h>
 #include <microsoft.ui.xaml.window.h>
 #include <winrt/Windows.System.h>
@@ -39,6 +40,68 @@ namespace
         ColumnDefinition definition;
         definition.Width(GridLength{ value, type });
         grid.ColumnDefinitions().Append(definition);
+    }
+
+    struct ContextMenuExtras
+    {
+        Border extraCard{ nullptr };
+        Border calibrationRow{ nullptr };
+        Border calibrationIconHost{ nullptr };
+        TextBlock calibrationTitle{ nullptr };
+        TextBlock calibrationSubtitle{ nullptr };
+        bool calibrationHovered{ false };
+        bool canCalibrate{ false };
+
+        Border extraDivider{ nullptr };
+
+        Border synergyRow{ nullptr };
+        Border synergyIconHost{ nullptr };
+        TextBlock synergyTitle{ nullptr };
+        FontIcon synergyChevron{ nullptr };
+        bool synergyHovered{ false };
+    };
+
+    std::unordered_map<ContextMenuWindow const*, ContextMenuExtras>& ExtraWidgetsMap()
+    {
+        static std::unordered_map<ContextMenuWindow const*, ContextMenuExtras> s_map;
+        return s_map;
+    }
+
+    bool HasConfiguredSmartMonitor(TrayProtocol::Snapshot const& snap) noexcept
+    {
+        int const count = std::clamp(snap.monitorCount, 0, TrayProtocol::MaxMonitors);
+        for (int i = 0; i < count; ++i)
+        {
+            if (snap.monitors[i].backend == TrayProtocol::DisplayBackend::Smart)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void PostOpenSynergySettings(std::function<void()> const& fallbackOpenSettings)
+    {
+        HWND ep = nullptr;
+        DWORD const selfPid = GetCurrentProcessId();
+        while ((ep = FindWindowExW(HWND_MESSAGE, ep, L"MiDisplayUiMessages", nullptr)) != nullptr)
+        {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(ep, &pid);
+            if (pid == selfPid)
+            {
+                PostMessageW(
+                    ep,
+                    TrayProtocol::Present,
+                    static_cast<WPARAM>(TrayProtocol::View::SettingsSynergy),
+                    0);
+                return;
+            }
+        }
+        if (fallbackOpenSettings)
+        {
+            fallbackOpenSettings();
+        }
     }
 
     void BindInteractiveBorder(
@@ -126,6 +189,7 @@ ContextMenuWindow::ContextMenuWindow(TrayProtocol::Snapshot const& state, SendCo
 ContextMenuWindow::~ContextMenuWindow()
 {
     *m_alive = false;
+    ExtraWidgetsMap().erase(this);
     if (m_hwnd) RemoveWindowSubclass(m_hwnd, &ContextMenuWindow::FrameSubclassProc, 1);
 }
 
@@ -324,6 +388,127 @@ void ContextMenuWindow::BuildUi()
 
     m_moduleCard = LiquidGlass::CreateAirCard(moduleRows, m_palette, innerCardRadius, 0.0);
     m_contentStack.Children().Append(m_moduleCard);
+
+    // 2b. Level 1 · 实屏标尺校准与多机协同入口 AirCard
+    auto& extras = ExtraWidgetsMap()[this];
+    StackPanel extraRows;
+    extraRows.Spacing(0.0);
+
+    {
+        extras.calibrationRow = Border();
+        extras.calibrationRow.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+        extras.calibrationRow.CornerRadius(CornerRadius{ innerCardRadius - 1.0, innerCardRadius - 1.0, 0.0, 0.0 });
+        extras.calibrationRow.Padding(Thickness{ 12.0, 10.0, 12.0, 10.0 });
+
+        Grid row;
+        row.ColumnSpacing(10.0);
+        row.IsHitTestVisible(false);
+        AddColumn(row, GridUnitType::Auto, 0.0);
+        AddColumn(row, GridUnitType::Star, 1.0);
+        AddColumn(row, GridUnitType::Auto, 0.0);
+
+        extras.calibrationIconHost = Border();
+        extras.calibrationIconHost.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(extras.calibrationIconHost, 0);
+        row.Children().Append(extras.calibrationIconHost);
+
+        extras.calibrationTitle = TextBlock();
+        extras.calibrationTitle.Text(L"实屏标尺校准");
+        extras.calibrationTitle.FontSize(13.5);
+        extras.calibrationTitle.FontWeight(FontWeights::SemiBold());
+        extras.calibrationTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(extras.calibrationTitle, 1);
+        row.Children().Append(extras.calibrationTitle);
+
+        extras.calibrationSubtitle = TextBlock();
+        extras.calibrationSubtitle.FontSize(11.5);
+        extras.calibrationSubtitle.FontWeight(FontWeights::Medium());
+        extras.calibrationSubtitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(extras.calibrationSubtitle, 2);
+        row.Children().Append(extras.calibrationSubtitle);
+
+        extras.calibrationRow.Child(row);
+        Automation::AutomationProperties::SetName(extras.calibrationRow, L"实屏标尺校准");
+
+        BindInteractiveBorder(
+            extras.calibrationRow,
+            m_alive,
+            [this](bool hovered, bool) {
+                auto it = ExtraWidgetsMap().find(this);
+                if (it == ExtraWidgetsMap().end()) return;
+                it->second.calibrationHovered = hovered && it->second.canCalibrate;
+                UpdateRowVisuals();
+            },
+            [this] {
+                auto it = ExtraWidgetsMap().find(this);
+                if (it == ExtraWidgetsMap().end() || !it->second.canCalibrate) return;
+                HideMenu();
+                m_send(TrayProtocol::Command::SetScreenCalibration, m_state.screenCalibrationActive ? 0 : 1);
+            });
+        extraRows.Children().Append(extras.calibrationRow);
+    }
+
+    extras.extraDivider = Border();
+    extras.extraDivider.Height(1.0);
+    extras.extraDivider.Margin(Thickness{ 52.0, 0.0, 12.0, 0.0 });
+    extras.extraDivider.HorizontalAlignment(HorizontalAlignment::Stretch);
+    extraRows.Children().Append(extras.extraDivider);
+
+    {
+        extras.synergyRow = Border();
+        extras.synergyRow.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+        extras.synergyRow.CornerRadius(CornerRadius{ 0.0, 0.0, innerCardRadius - 1.0, innerCardRadius - 1.0 });
+        extras.synergyRow.Padding(Thickness{ 12.0, 10.0, 12.0, 10.0 });
+
+        Grid row;
+        row.ColumnSpacing(10.0);
+        row.IsHitTestVisible(false);
+        AddColumn(row, GridUnitType::Auto, 0.0);
+        AddColumn(row, GridUnitType::Star, 1.0);
+        AddColumn(row, GridUnitType::Auto, 0.0);
+
+        extras.synergyIconHost = Border();
+        extras.synergyIconHost.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(extras.synergyIconHost, 0);
+        row.Children().Append(extras.synergyIconHost);
+
+        extras.synergyTitle = TextBlock();
+        extras.synergyTitle.Text(L"多机协同设置…");
+        extras.synergyTitle.FontSize(13.5);
+        extras.synergyTitle.FontWeight(FontWeights::SemiBold());
+        extras.synergyTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(extras.synergyTitle, 1);
+        row.Children().Append(extras.synergyTitle);
+
+        extras.synergyChevron = FontIcon();
+        extras.synergyChevron.FontFamily(LiquidGlass::IconFontFamily());
+        extras.synergyChevron.Glyph(L"\uE76C");
+        extras.synergyChevron.FontSize(11.0);
+        extras.synergyChevron.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(extras.synergyChevron, 2);
+        row.Children().Append(extras.synergyChevron);
+
+        extras.synergyRow.Child(row);
+        Automation::AutomationProperties::SetName(extras.synergyRow, L"多机协同设置");
+
+        BindInteractiveBorder(
+            extras.synergyRow,
+            m_alive,
+            [this](bool hovered, bool) {
+                auto it = ExtraWidgetsMap().find(this);
+                if (it == ExtraWidgetsMap().end()) return;
+                it->second.synergyHovered = hovered;
+                UpdateRowVisuals();
+            },
+            [this] {
+                HideMenu();
+                PostOpenSynergySettings(OnOpenSettings);
+            });
+        extraRows.Children().Append(extras.synergyRow);
+    }
+
+    extras.extraCard = LiquidGlass::CreateAirCard(extraRows, m_palette, innerCardRadius, 0.0);
+    m_contentStack.Children().Append(extras.extraCard);
 
     // 3. Level 2 · 快捷双玻璃胶囊按钮行（刷新 / 设置）
     Grid actionRow;
@@ -528,6 +713,29 @@ void ContextMenuWindow::ApplyPalette()
     m_pictureToggle.ApplyPalette(m_palette);
     m_displayToggle.ApplyPalette(m_palette);
 
+    if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
+    {
+        auto& extras = it->second;
+        LiquidGlass::ApplyAirCardPalette(extras.extraCard, m_palette);
+        if (extras.calibrationIconHost)
+        {
+            extras.calibrationIconHost.Child(LiquidGlass::CreateAirIconWell(L"\uE740", m_palette, 30.0, 13.5, 8.0));
+        }
+        if (extras.synergyIconHost)
+        {
+            extras.synergyIconHost.Child(LiquidGlass::CreateAirIconWell(L"\uE7F8", m_palette, 30.0, 13.5, 8.0));
+        }
+        if (extras.calibrationTitle) extras.calibrationTitle.Foreground(Ui::Brush(m_palette.Ink));
+        if (extras.calibrationSubtitle)
+        {
+            extras.calibrationSubtitle.Foreground(Ui::Brush(
+                m_state.screenCalibrationActive ? m_palette.JadeText : m_palette.Titanium2));
+        }
+        if (extras.extraDivider) extras.extraDivider.Background(Ui::Brush(m_palette.Hairline));
+        if (extras.synergyTitle) extras.synergyTitle.Foreground(Ui::Brush(m_palette.Ink));
+        if (extras.synergyChevron) extras.synergyChevron.Foreground(Ui::Brush(m_palette.Titanium));
+    }
+
     UpdateRowVisuals();
     UpdateActionCapsulesVisual();
     UpdateQuitButtonVisual();
@@ -544,6 +752,19 @@ void ContextMenuWindow::UpdateRowVisuals()
     if (m_displayRow)
     {
         m_displayRow.Background(Ui::Brush(m_displayRowHovered ? hoverBg : transparent));
+    }
+    if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
+    {
+        auto const& extras = it->second;
+        if (extras.calibrationRow)
+        {
+            extras.calibrationRow.Background(Ui::Brush(
+                (extras.calibrationHovered && extras.canCalibrate) ? hoverBg : transparent));
+        }
+        if (extras.synergyRow)
+        {
+            extras.synergyRow.Background(Ui::Brush(extras.synergyHovered ? hoverBg : transparent));
+        }
     }
 }
 
@@ -586,15 +807,84 @@ void ContextMenuWindow::UpdateEnabledCountText(bool pictureOn, bool displayOn)
     {
         return;
     }
-    int count = (pictureOn ? 1 : 0) + (displayOn ? 1 : 0);
-    m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 2"));
+    bool const hasSmart = HasConfiguredSmartMonitor(m_state);
+    if (hasSmart)
+    {
+        int count = (pictureOn ? 1 : 0) + (displayOn ? 1 : 0);
+        m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 2"));
+    }
+    else
+    {
+        int count = displayOn ? 1 : 0;
+        m_enabledCountText.Text(hstring(std::to_wstring(count) + L" / 1"));
+    }
 }
 
 void ContextMenuWindow::ApplyState()
 {
+    bool const hasSmart = HasConfiguredSmartMonitor(m_state);
+    double const innerCardRadius = Ui::ConcentricRadius(Ui::kCardRadius, 10.0);
+    if (m_pictureRow)
+    {
+        m_pictureRow.Visibility(hasSmart ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_rowDivider)
+    {
+        m_rowDivider.Visibility(hasSmart ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_displayRow)
+    {
+        m_displayRow.CornerRadius(hasSmart
+            ? CornerRadius{ 0.0, 0.0, innerCardRadius - 1.0, innerCardRadius - 1.0 }
+            : LiquidGlass::UniformRadius(innerCardRadius - 1.0));
+    }
+
     m_pictureToggle.SetIsOn(m_state.showPictureControls, false);
     m_displayToggle.SetIsOn(m_state.showDisplayCard, false);
     UpdateEnabledCountText(m_state.showPictureControls, m_state.showDisplayCard);
+
+    if (auto it = ExtraWidgetsMap().find(this); it != ExtraWidgetsMap().end())
+    {
+        auto& extras = it->second;
+        int const totalDisplays = std::max(m_state.unifiedDisplayCount, m_state.physicalDisplayCount);
+        extras.canCalibrate = (totalDisplays >= 2) || m_state.screenCalibrationActive;
+        if (!extras.canCalibrate)
+        {
+            extras.calibrationHovered = false;
+        }
+        if (extras.calibrationRow)
+        {
+            extras.calibrationRow.Opacity(extras.canCalibrate ? 1.0 : 0.45);
+            extras.calibrationRow.IsHitTestVisible(extras.canCalibrate);
+        }
+        if (extras.calibrationTitle)
+        {
+            extras.calibrationTitle.Text(m_state.screenCalibrationActive ? L"退出实屏标尺校准" : L"实屏标尺校准");
+        }
+        if (extras.calibrationSubtitle)
+        {
+            if (m_state.screenCalibrationActive)
+            {
+                extras.calibrationSubtitle.Text(L"进行中");
+                extras.calibrationSubtitle.Foreground(Ui::Brush(m_palette.JadeText));
+            }
+            else if (!extras.canCalibrate)
+            {
+                extras.calibrationSubtitle.Text(L"需 ≥2 屏");
+                extras.calibrationSubtitle.Foreground(Ui::Brush(m_palette.Titanium2));
+            }
+            else
+            {
+                extras.calibrationSubtitle.Text(L"");
+            }
+        }
+    }
+
+    UpdateRowVisuals();
+    if (IsVisible())
+    {
+        ResizeToFitContent();
+    }
 }
 
 double ContextMenuWindow::ScaleFactor() const

@@ -487,13 +487,13 @@ UIElement MainWindow::BuildEmptyStateCard()
     textCol.VerticalAlignment(VerticalAlignment::Center);
 
     m_emptyTitleText = TextBlock();
-    m_emptyTitleText.Text(L"尚未配置显示器");
+    m_emptyTitleText.Text(L"尚未检测到外接显示器");
     m_emptyTitleText.FontSize(16.0);
     m_emptyTitleText.FontWeight(FontWeights::SemiBold());
     textCol.Children().Append(m_emptyTitleText);
 
     m_emptyDescText = TextBlock();
-    m_emptyDescText.Text(L"每台显示器可独立或同时启用蓝牙与无线 ADB，自动走延迟更低的通道。");
+    m_emptyDescText.Text(L"接入支持 DDC/CI 的外接显示器即可直接控制亮度与信号源，也可在设置中配对多台电脑开启跨屏协同。");
     m_emptyDescText.FontSize(12.5);
     m_emptyDescText.TextWrapping(TextWrapping::Wrap);
     textCol.Children().Append(m_emptyDescText);
@@ -523,7 +523,7 @@ void MainWindow::RebuildEmptyCardAction()
     {
         auto alive = m_alive;
         m_emptyActionHost.Child(LiquidGlass::CreateInkCapsuleButton(
-            L"去设置显示器 →",
+            L"打开设置 →",
             m_palette,
             [this, alive] {
                 if (!*alive) return;
