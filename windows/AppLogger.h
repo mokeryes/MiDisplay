@@ -97,6 +97,9 @@ namespace MiDisplay
         // 诊断操作
         std::filesystem::path LogDirectory() const { return m_directory; }
         std::filesystem::path ActiveLogFile() const { return m_activeFile; }
+        std::filesystem::path DiagnosticSummaryFile() const;
+        bool WriteRuntimeDiagnosticSummary(std::string_view summary);
+        std::string ReadRuntimeDiagnosticSummary() const;
         std::vector<std::filesystem::path> LogFilesOldestFirst() const;
         std::uint64_t TotalLogSizeBytes() const;
         std::vector<std::string> ReadRecentLines(std::size_t maxLines = 200) const;

@@ -1696,6 +1696,16 @@ namespace PeerProtocol
         bool operator==(PeerAdvertisedEndpoint const&) const = default;
     };
 
+    struct PeerSmartPortClaim
+    {
+        std::string smartMonitorId; // 归一化 8 位大写 hex（如 "877EEAAF"）
+        int port{ 0 };              // 合法物理输入源：23 / 24 / 29 / 30
+        std::string hostOs;         // "mac" | "win"
+        bool softDisconnected{ false };
+
+        bool operator==(PeerSmartPortClaim const&) const = default;
+    };
+
     struct PeerHostTopology
     {
         std::string hostId;
@@ -1709,9 +1719,126 @@ namespace PeerProtocol
         bool localLinkLocal{ false };
         // 向后兼容扩展：本机活跃物理网卡端点列表（有线优先、IPv6 fe80:: 在前；缺失=旧版未上报）
         std::vector<PeerAdvertisedEndpoint> advertisedEndpoints;
+        // 向后兼容扩展：本机物理连接/软断开的智能显示器端口认领声明（缺失=旧版未上报）
+        std::vector<PeerSmartPortClaim> smartPortClaims;
 
         bool operator==(PeerHostTopology const&) const = default;
     };
+
+    // 归一化端口认领 OS 标签：仅允许 "mac" / "win"（大小写不敏感，兼容 "macos" / "windows"，其它值返回空串）
+    inline std::string NormalizePortClaimHostOs(std::string_view raw)
+    {
+        auto trimmed = BleProtocol::Detail::TrimAscii(raw);
+        std::string lower;
+        lower.reserve(trimmed.size());
+        for (char ch : trimmed)
+        {
+            lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+        }
+        if (lower == "mac" || lower == "macos") return "mac";
+        if (lower == "win" || lower == "windows") return "win";
+        return {};
+    }
+
+    // 生成确定性、合法的对端合成 PortHost ID（"PEER_" + 至多 11 位大写字母数字，无字母数字则 "PEER_LINK"），
+    // 保证长度在 [9, 16]、通过 BleProtocol::IsValidHostId 且永不与本机 8 位 Hex HostId 冲突。
+    inline std::string MakePeerSyntheticPortHostId(std::string_view peerHostId)
+    {
+        std::string suffix;
+        suffix.reserve(11);
+        for (char ch : peerHostId)
+        {
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
+            {
+                suffix.push_back(ch);
+                if (suffix.size() == 11) break;
+            }
+        }
+        if (suffix.empty())
+        {
+            return "PEER_LINK";
+        }
+        while (suffix.size() < 4)
+        {
+            suffix.push_back('0');
+        }
+        return "PEER_" + suffix;
+    }
+
+    inline Json::Value ToJson(PeerSmartPortClaim const& c)
+    {
+        Json::Object obj;
+        auto normId = BleProtocol::NormalizeDeviceId(c.smartMonitorId);
+        obj["smartMonitorId"] = normId ? *normId : c.smartMonitorId;
+        obj["port"] = c.port;
+        auto normOs = NormalizePortClaimHostOs(c.hostOs);
+        obj["hostOs"] = normOs.empty() ? c.hostOs : normOs;
+        obj["softDisconnected"] = c.softDisconnected;
+        return Json::Value(std::move(obj));
+    }
+
+    inline std::optional<PeerSmartPortClaim> ParsePeerSmartPortClaim(Json::Value const& v)
+    {
+        if (!v.IsObject()) return std::nullopt;
+        auto const* idVal = v.Get("smartMonitorId");
+        auto const* portVal = v.Get("port");
+        auto const* osVal = v.Get("hostOs");
+        if (!idVal || !idVal->IsString() || !portVal || !portVal->IsInt() || !osVal || !osVal->IsString())
+        {
+            return std::nullopt;
+        }
+        auto normId = BleProtocol::NormalizeDeviceId(idVal->AsString());
+        if (!normId) return std::nullopt;
+        int64_t rawPort = portVal->AsInt64(0);
+        if (rawPort < 0 || rawPort > 999 || !BleProtocol::IsValidSourceId(static_cast<int>(rawPort)))
+        {
+            return std::nullopt;
+        }
+        std::string normOs = NormalizePortClaimHostOs(osVal->AsString());
+        if (normOs.empty()) return std::nullopt;
+
+        PeerSmartPortClaim out{};
+        out.smartMonitorId = std::move(*normId);
+        out.port = static_cast<int>(rawPort);
+        out.hostOs = std::move(normOs);
+        if (auto const* sdVal = v.Get("softDisconnected"); sdVal && sdVal->IsBool())
+        {
+            out.softDisconnected = sdVal->AsBool(false);
+        }
+        return out;
+    }
+
+    inline std::vector<PeerSmartPortClaim> CanonicalizeSmartPortClaims(
+        std::vector<PeerSmartPortClaim> const& rawClaims)
+    {
+        std::vector<PeerSmartPortClaim> normalized;
+        normalized.reserve(rawClaims.size());
+        for (auto const& claim : rawClaims)
+        {
+            auto normId = BleProtocol::NormalizeDeviceId(claim.smartMonitorId);
+            if (!normId || !BleProtocol::IsValidSourceId(claim.port)) continue;
+            auto normOs = NormalizePortClaimHostOs(claim.hostOs);
+            if (normOs.empty()) continue;
+            normalized.push_back(PeerSmartPortClaim{
+                std::move(*normId),
+                claim.port,
+                std::move(normOs),
+                claim.softDisconnected,
+            });
+        }
+        std::stable_sort(normalized.begin(), normalized.end(),
+            [](PeerSmartPortClaim const& a, PeerSmartPortClaim const& b) {
+                if (a.smartMonitorId != b.smartMonitorId) return a.smartMonitorId < b.smartMonitorId;
+                return a.port < b.port;
+            });
+        auto last = std::unique(normalized.begin(), normalized.end(),
+            [](PeerSmartPortClaim const& a, PeerSmartPortClaim const& b) {
+                return a.smartMonitorId == b.smartMonitorId && a.port == b.port;
+            });
+        normalized.erase(last, normalized.end());
+        return normalized;
+    }
 
     // 归一化连接介质标签：仅允许 "wired" / "wifi" / "unknown"（大小写不敏感，其它值一律 "unknown"）
     inline std::string NormalizeTransportTag(std::string_view raw)
@@ -1853,6 +1980,20 @@ namespace PeerProtocol
             }
             obj["advertisedEndpoints"] = std::move(eps);
         }
+        if (!topo.smartPortClaims.empty())
+        {
+            auto canonical = CanonicalizeSmartPortClaims(topo.smartPortClaims);
+            if (!canonical.empty())
+            {
+                Json::Array claims;
+                claims.reserve(canonical.size());
+                for (auto const& c : canonical)
+                {
+                    claims.push_back(ToJson(c));
+                }
+                obj["smartPortClaims"] = std::move(claims);
+            }
+        }
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -1886,6 +2027,19 @@ namespace PeerProtocol
                     topo.advertisedEndpoints.push_back(std::move(*parsed));
                 }
             }
+        }
+        if (auto const* p = root->Get("smartPortClaims"); p && p->AsArray())
+        {
+            std::vector<PeerSmartPortClaim> rawClaims;
+            rawClaims.reserve(p->AsArray()->size());
+            for (auto const& item : *p->AsArray())
+            {
+                if (auto parsed = ParsePeerSmartPortClaim(item))
+                {
+                    rawClaims.push_back(std::move(*parsed));
+                }
+            }
+            topo.smartPortClaims = CanonicalizeSmartPortClaims(rawClaims);
         }
         if (topo.hostId.empty()) return std::nullopt;
         return topo;
