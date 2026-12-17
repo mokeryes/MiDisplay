@@ -42,80 +42,21 @@ namespace
 {
     // 严格隔离 wingdi.h 的 Rectangle / Ellipse 宏与全局函数，严禁 using namespace Shapes！
     using XamlEllipse = winrt::Microsoft::UI::Xaml::Shapes::Ellipse;
-    using XamlPath = winrt::Microsoft::UI::Xaml::Shapes::Path;
     using XamlRectangle = winrt::Microsoft::UI::Xaml::Shapes::Rectangle;
 
-    // 仅在显示排列画布的屏幕矩形内部绘制纯单色几何硬件标识（零商标特征）
-    UIElement CreateOsVectorLogo(bool isMacOs, UiPalette const& palette, double logoDim)
+    // 仅在显示排列画布的屏幕矩形内部绘制纯单色等宽文字标识（mac / win，彻底规避第三方图形商标）
+    UIElement CreateOsTextWordmark(bool isMacOs, UiPalette const& palette, double fontSize)
     {
-        auto logoColor = Ui::WithAlpha(palette.Ink, 0.85);
-        auto brush = Ui::Brush(logoColor);
-        if (isMacOs)
-        {
-            try
-            {
-                static constexpr wchar_t const* kLaptopHardwarePathXaml =
-                    L"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' "
-                    L"Data='F0 M 2.5,3.5 H 17.5 V 13.5 H 2.5 Z "
-                    L"M 4.1,5.1 H 15.9 V 11.9 H 4.1 Z "
-                    L"M 1.0,15.2 H 19.0 V 16.6 H 1.0 Z' "
-                    L"Stretch='Uniform'/>";
-                auto obj = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kLaptopHardwarePathXaml);
-                if (auto path = obj.try_as<XamlPath>())
-                {
-                    path.Fill(brush);
-                    path.Width(logoDim);
-                    path.Height(logoDim);
-                    path.HorizontalAlignment(HorizontalAlignment::Center);
-                    path.VerticalAlignment(VerticalAlignment::Center);
-                    path.IsHitTestVisible(false);
-                    return path;
-                }
-            }
-            catch (...)
-            {
-            }
-            Border fallback;
-            fallback.Width(logoDim);
-            fallback.Height(logoDim * 0.72);
-            fallback.CornerRadius(LiquidGlass::UniformRadius(2.0));
-            fallback.BorderThickness(LiquidGlass::UniformThickness(1.5));
-            fallback.BorderBrush(brush);
-            fallback.HorizontalAlignment(HorizontalAlignment::Center);
-            fallback.VerticalAlignment(VerticalAlignment::Center);
-            fallback.IsHitTestVisible(false);
-            return fallback;
-        }
-
-        double pane = std::max(5.0, (logoDim - 2.0) * 0.5);
-        Grid winGrid;
-        winGrid.Width(pane * 2.0 + 2.0);
-        winGrid.Height(pane * 2.0 + 2.0);
-        winGrid.ColumnSpacing(2.0);
-        winGrid.RowSpacing(2.0);
-        winGrid.HorizontalAlignment(HorizontalAlignment::Center);
-        winGrid.VerticalAlignment(VerticalAlignment::Center);
-        winGrid.IsHitTestVisible(false);
-        for (int k = 0; k < 2; ++k)
-        {
-            ColumnDefinition cd; cd.Width(GridLength{ 1.0, GridUnitType::Star });
-            RowDefinition rd; rd.Height(GridLength{ 1.0, GridUnitType::Star });
-            winGrid.ColumnDefinitions().Append(cd);
-            winGrid.RowDefinitions().Append(rd);
-        }
-        for (int r = 0; r < 2; ++r)
-        {
-            for (int c = 0; c < 2; ++c)
-            {
-                Border cell;
-                cell.Background(brush);
-                cell.CornerRadius(LiquidGlass::UniformRadius(1.0));
-                Grid::SetRow(cell, r);
-                Grid::SetColumn(cell, c);
-                winGrid.Children().Append(cell);
-            }
-        }
-        return winGrid;
+        TextBlock label;
+        label.Text(isMacOs ? L"mac" : L"win");
+        label.FontFamily(FontFamily(L"Cascadia Mono, Consolas, Courier New"));
+        label.FontSize(fontSize);
+        label.FontWeight(FontWeights::Bold());
+        label.Foreground(Ui::Brush(Ui::WithAlpha(palette.Ink, 0.88)));
+        label.HorizontalAlignment(HorizontalAlignment::Center);
+        label.VerticalAlignment(VerticalAlignment::Center);
+        label.IsHitTestVisible(false);
+        return label;
     }
 
     std::wstring ExtractShortFolderName(std::wstring const& fullPath)
@@ -6987,10 +6928,10 @@ void SettingsWindow::RenderUnifiedCanvas()
         inner.Spacing(hasHostName ? 2.5 : 4.0);
         inner.IsHitTestVisible(false);
 
-        double logoDim = hasHostName
-            ? std::clamp(std::min(wDip, hDip) * 0.30, 12.0, 20.0)
-            : std::clamp(std::min(wDip, hDip) * 0.36, 14.0, 24.0);
-        inner.Children().Append(CreateOsVectorLogo(isMac, m_palette, logoDim));
+        double osFontSize = hasHostName
+            ? std::clamp(std::min(wDip, hDip) * 0.22, 10.0, 14.0)
+            : std::clamp(std::min(wDip, hDip) * 0.26, 11.0, 16.0);
+        inner.Children().Append(CreateOsTextWordmark(isMac, m_palette, osFontSize));
 
         if (hasHostName && hDip >= 44.0)
         {

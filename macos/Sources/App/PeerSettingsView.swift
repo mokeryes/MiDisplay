@@ -528,33 +528,7 @@ struct UnifiedArrangementCanvasCard: View {
     }
 }
 
-/// 纯单色矢量 4 格 Windows 图标（2×2 均等方格 + 2pt 十字缝隙）
-struct WindowsVectorLogoShape: Shape {
-    var gapPt: CGFloat = 2.0
-
-    func path(in rect: CGRect) -> Path {
-        let side = min(rect.width, rect.height)
-        let gap = min(gapPt, side * 0.16)
-        let pane = max(1.0, (side - gap) / 2.0)
-        let ox = rect.midX - side / 2.0
-        let oy = rect.midY - side / 2.0
-        var path = Path()
-        for row in 0..<2 {
-            for col in 0..<2 {
-                let r = CGRect(
-                    x: ox + CGFloat(col) * (pane + gap),
-                    y: oy + CGFloat(row) * (pane + gap),
-                    width: pane,
-                    height: pane
-                )
-                path.addRoundedRect(in: r, cornerSize: CGSize(width: 1.0, height: 1.0))
-            }
-        }
-        return path
-    }
-}
-
-/// 全局俯视多屏等比排列画布（+X 右，+Y 下；默认只读预览，校准态解锁全屏独立磁吸粗排，渲染笔记本/显示器轮廓与 Mac/Windows 矢量标识）
+/// 全局俯视多屏等比排列画布（+X 右，+Y 下；默认只读预览，校准态解锁全屏独立磁吸粗排，渲染笔记本/显示器轮廓与 mac/win 纯文字标识）
 private struct UnifiedArrangementCanvasView: View {
     let displays: [UnifiedDisplayPlacement]
     let isInteractive: Bool
@@ -878,12 +852,9 @@ private struct DisplaySilhouetteTile: View {
                     )
 
                 VStack(spacing: 3) {
-                    let logoSide = min(20.0, min(screenSize.width, screenSize.height) * 0.36)
+                    let osFontSize = min(15.0, max(10.0, min(screenSize.width, screenSize.height) * 0.24))
                     let hostOS: ConnectedHostOS = display.hostOs.lowercased() == "windows" ? .win : .mac
-                    HostOSLogo(os: hostOS)
-                        .foregroundStyle(logoTint)
-                        .scaleEffect(max(0.75, logoSide / 13.0))
-                        .frame(width: logoSide, height: logoSide)
+                    HostOSLogo(os: hostOS, style: .canvas(fontSize: osFontSize), tint: logoTint)
 
                     if !display.hostName.isEmpty && screenSize.height >= 44 {
                         Text(display.hostName)

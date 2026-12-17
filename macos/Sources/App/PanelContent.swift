@@ -1566,10 +1566,12 @@ private struct SourceTileButton: View {
                     .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
                 if let hostOS {
-                    HostOSLogo(os: hostOS)
-                        .frame(width: compact ? 12 : 13, height: compact ? 12 : 13)
-                        .foregroundStyle(selected ? p.inkCapsuleText.opacity(0.92) : p.titanium.opacity(0.88))
-                        .accessibilityHidden(true)
+                    HostOSLogo(
+                        os: hostOS,
+                        style: compact ? .micro : .badge,
+                        tint: selected ? p.inkCapsuleText.opacity(0.92) : p.titanium.opacity(0.90)
+                    )
+                    .accessibilityHidden(true)
                 }
                 if isSwitching {
                     MonochromeMiniSpinner(

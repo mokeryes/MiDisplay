@@ -7,7 +7,6 @@
 #include <limits>
 #include <commctrl.h>
 #include <microsoft.ui.xaml.window.h>
-#include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Windows.System.h>
 
 #include "BleProtocol.h"
@@ -27,9 +26,6 @@ using winrt::Windows::UI::Text::FontWeights;
 
 namespace
 {
-    // 严禁 using namespace winrt::Microsoft::UI::Xaml::Shapes（避免与 wingdi.h 的 Rectangle / Ellipse 冲突）
-    using XamlPath = winrt::Microsoft::UI::Xaml::Shapes::Path;
-
     constexpr double kPanelWidthDip = 376.0;
     constexpr double kDefaultMaxHeightDip = 760.0;
     constexpr double kPanelMarginDip = 8.0;
@@ -67,61 +63,28 @@ namespace
         return line;
     }
 
-    // 2×2 单色精密 Windows 四格徽标（13×13 DIP，每格约 5.75×5.75 DIP + 1.5 DIP 间距，全 DPI 像素级锐利）
-    Grid CreateWindowsLogoGrid(std::array<Border, 4>& panesOut)
+    // 主机系统纯文字胶囊徽标（mac / win，彻底规避第三方图形商标）
+    Border CreateHostOsTextBadge(TextBlock& textOut)
     {
-        Grid grid;
-        grid.Width(13.0);
-        grid.Height(13.0);
-        grid.ColumnSpacing(1.5);
-        grid.RowSpacing(1.5);
-        grid.HorizontalAlignment(HorizontalAlignment::Center);
-        grid.VerticalAlignment(VerticalAlignment::Center);
-        grid.IsHitTestVisible(false);
-        AddColumn(grid, GridUnitType::Star, 1.0);
-        AddColumn(grid, GridUnitType::Star, 1.0);
-        AddRow(grid, GridUnitType::Star, 1.0);
-        AddRow(grid, GridUnitType::Star, 1.0);
+        Border badge;
+        badge.CornerRadius(LiquidGlass::UniformRadius(7.0));
+        badge.BorderThickness(LiquidGlass::UniformThickness(0.75));
+        badge.Padding(Thickness{ 5.0, 0.5, 5.0, 1.5 });
+        badge.VerticalAlignment(VerticalAlignment::Center);
+        badge.IsHitTestVisible(false);
+        badge.Visibility(Visibility::Collapsed);
 
-        for (size_t i = 0; i < 4; ++i)
-        {
-            Border pane;
-            pane.CornerRadius(LiquidGlass::UniformRadius(0.5));
-            pane.HorizontalAlignment(HorizontalAlignment::Stretch);
-            pane.VerticalAlignment(VerticalAlignment::Stretch);
-            pane.IsHitTestVisible(false);
-            Grid::SetRow(pane, static_cast<int>(i / 2));
-            Grid::SetColumn(pane, static_cast<int>(i % 2));
-            grid.Children().Append(pane);
-            panesOut[i] = pane;
-        }
-        return grid;
-    }
+        TextBlock text;
+        text.FontFamily(FontFamily(L"Cascadia Mono, Consolas, Courier New"));
+        text.FontSize(9.5);
+        text.FontWeight(FontWeights::SemiBold());
+        text.HorizontalAlignment(HorizontalAlignment::Center);
+        text.VerticalAlignment(VerticalAlignment::Center);
+        text.IsHitTestVisible(false);
+        badge.Child(text);
 
-    // 单色纯几何笔记本硬件轮廓（13×13 DIP，经 XamlReader 安全加载并严格 try/catch 兜底，零商标特征）
-    XamlPath CreateMacHostGlyphPath()
-    {
-        try
-        {
-            static constexpr wchar_t kMacHostGlyphXaml[] =
-                L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
-                L"Width=\"13\" Height=\"13\" Stretch=\"Uniform\" "
-                L"Data=\"F0 M 2.5,3.5 H 17.5 V 13.5 H 2.5 Z "
-                L"M 4.1,5.1 H 15.9 V 11.9 H 4.1 Z "
-                L"M 1.0,15.2 H 19.0 V 16.6 H 1.0 Z\" />";
-            auto loaded = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kMacHostGlyphXaml);
-            if (auto path = loaded.try_as<XamlPath>())
-            {
-                path.HorizontalAlignment(HorizontalAlignment::Center);
-                path.VerticalAlignment(VerticalAlignment::Center);
-                path.IsHitTestVisible(false);
-                return path;
-            }
-        }
-        catch (...)
-        {
-        }
-        return nullptr;
+        textOut = text;
+        return badge;
     }
 
     bool IsSuccessRepairMessage(std::wstring const& msg)
@@ -683,23 +646,8 @@ UIElement MainWindow::BuildSourceCard()
         tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
         tile.trailing.VerticalAlignment(VerticalAlignment::Center);
 
-        tile.osEmblemHost = Grid();
-        tile.osEmblemHost.Width(13.0);
-        tile.osEmblemHost.Height(13.0);
-        tile.osEmblemHost.VerticalAlignment(VerticalAlignment::Center);
-        tile.osEmblemHost.Visibility(Visibility::Collapsed);
-
-        tile.winLogoGrid = CreateWindowsLogoGrid(tile.winLogoPanes);
-        tile.winLogoGrid.Visibility(Visibility::Collapsed);
-        tile.osEmblemHost.Children().Append(tile.winLogoGrid);
-
-        tile.macHostGlyphPath = CreateMacHostGlyphPath();
-        if (tile.macHostGlyphPath)
-        {
-            tile.macHostGlyphPath.Visibility(Visibility::Collapsed);
-            tile.osEmblemHost.Children().Append(tile.macHostGlyphPath);
-        }
-        tile.trailing.Children().Append(tile.osEmblemHost);
+        tile.osBadgeHost = CreateHostOsTextBadge(tile.osBadgeText);
+        tile.trailing.Children().Append(tile.osBadgeHost);
 
         tile.check = FontIcon();
         tile.check.FontFamily(LiquidGlass::IconFontFamily());
@@ -2547,38 +2495,30 @@ void MainWindow::UpdateSourceTiles()
             tile.check.Visibility(Visibility::Collapsed);
         }
 
-        // 单色矢量主机 OS 徽标（仅在端口已知归属 macOS / Windows 时显示，严禁彩色/蓝色）
+        // 单色纯文字主机 OS 徽标（mac / win，仅在端口已知归属时显示，零第三方商标、严禁彩色/蓝色）
         auto hostOs = (m_state.online && i < std::size(m_state.portHostOs))
             ? static_cast<BleProtocol::ConnectedHostOS>(m_state.portHostOs[i])
             : BleProtocol::ConnectedHostOS::None;
-        auto emblemBrush = Ui::Brush(tile.selected ? m_palette.InkCapsuleText : m_palette.Titanium);
+        auto emblemColor = tile.selected ? m_palette.InkCapsuleText : m_palette.Titanium;
+        auto emblemBrush = Ui::Brush(emblemColor);
 
-        if (tile.osEmblemHost)
+        if (tile.osBadgeHost && tile.osBadgeText)
         {
-            if (hostOs == BleProtocol::ConnectedHostOS::Win && tile.winLogoGrid)
+            if (hostOs == BleProtocol::ConnectedHostOS::Win || hostOs == BleProtocol::ConnectedHostOS::Mac)
             {
-                tile.osEmblemHost.Visibility(Visibility::Visible);
-                tile.winLogoGrid.Visibility(Visibility::Visible);
-                for (auto& pane : tile.winLogoPanes)
-                {
-                    if (pane) pane.Background(emblemBrush);
-                }
-                if (tile.macHostGlyphPath) tile.macHostGlyphPath.Visibility(Visibility::Collapsed);
-                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · Windows"));
-            }
-            else if (hostOs == BleProtocol::ConnectedHostOS::Mac && tile.macHostGlyphPath)
-            {
-                tile.osEmblemHost.Visibility(Visibility::Visible);
-                if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
-                tile.macHostGlyphPath.Fill(emblemBrush);
-                tile.macHostGlyphPath.Visibility(Visibility::Visible);
-                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · macOS"));
+                bool const isWin = (hostOs == BleProtocol::ConnectedHostOS::Win);
+                tile.osBadgeText.Text(isWin ? L"win" : L"mac");
+                tile.osBadgeText.Foreground(emblemBrush);
+                tile.osBadgeHost.Background(Ui::Brush(Ui::WithAlpha(emblemColor, 0.10)));
+                tile.osBadgeHost.BorderBrush(Ui::Brush(Ui::WithAlpha(emblemColor, 0.36)));
+                tile.osBadgeHost.Visibility(Visibility::Visible);
+                ToolTipService::SetToolTip(
+                    tile.root,
+                    box_value(std::wstring(L"切换至 ") + tile.name + (isWin ? L" · win" : L" · mac")));
             }
             else
             {
-                tile.osEmblemHost.Visibility(Visibility::Collapsed);
-                if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
-                if (tile.macHostGlyphPath) tile.macHostGlyphPath.Visibility(Visibility::Collapsed);
+                tile.osBadgeHost.Visibility(Visibility::Collapsed);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name));
             }
         }
@@ -2611,6 +2551,8 @@ void MainWindow::UpdateSourceTiles()
                     tile.trailing.Spacing(4.0);
                     tile.trailing.Margin(Thickness{ 4.0, 0.0, 0.0, 0.0 });
                 }
+                if (tile.osBadgeHost) tile.osBadgeHost.Padding(Thickness{ 3.5, 0.5, 3.5, 1.0 });
+                if (tile.osBadgeText) tile.osBadgeText.FontSize(8.5);
                 tile.root.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
             }
         }
@@ -2629,6 +2571,8 @@ void MainWindow::UpdateSourceTiles()
                 tile.trailing.Spacing(5.0);
                 tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
             }
+            if (tile.osBadgeHost) tile.osBadgeHost.Padding(Thickness{ 5.0, 0.5, 5.0, 1.5 });
+            if (tile.osBadgeText) tile.osBadgeText.FontSize(9.5);
             tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
         }
         else
@@ -2654,6 +2598,8 @@ void MainWindow::UpdateSourceTiles()
                     tile.trailing.Spacing(5.0);
                     tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
                 }
+                if (tile.osBadgeHost) tile.osBadgeHost.Padding(Thickness{ 5.0, 0.5, 5.0, 1.5 });
+                if (tile.osBadgeText) tile.osBadgeText.FontSize(9.5);
                 tile.root.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
             }
         }
