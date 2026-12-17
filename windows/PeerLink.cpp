@@ -120,23 +120,38 @@ namespace PeerLink
             ::setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<char const*>(&keepalive), sizeof(keepalive));
         }
 
-        bool SendAll(SOCKET s, uint8_t const* data, size_t len) noexcept
+        struct SendAllResult
         {
-            size_t sent = 0;
-            while (sent < len)
+            bool ok{ false };
+            size_t bytesSent{ 0 };
+            int wsaError{ 0 };
+        };
+
+        SendAllResult SendAllDetailed(SOCKET s, uint8_t const* data, size_t len) noexcept
+        {
+            SendAllResult res{};
+            while (res.bytesSent < len)
             {
                 int n = ::send(
                     s,
-                    reinterpret_cast<char const*>(data + sent),
-                    static_cast<int>(std::min<size_t>(len - sent, 65536)),
+                    reinterpret_cast<char const*>(data + res.bytesSent),
+                    static_cast<int>(std::min<size_t>(len - res.bytesSent, 65536)),
                     0);
                 if (n <= 0)
                 {
-                    return false;
+                    res.wsaError = (n == SOCKET_ERROR) ? ::WSAGetLastError() : 0;
+                    res.ok = false;
+                    return res;
                 }
-                sent += static_cast<size_t>(n);
+                res.bytesSent += static_cast<size_t>(n);
             }
-            return true;
+            res.ok = true;
+            return res;
+        }
+
+        bool SendAll(SOCKET s, uint8_t const* data, size_t len) noexcept
+        {
+            return SendAllDetailed(s, data, len).ok;
         }
 
         bool RecvExact(SOCKET s, uint8_t* out, size_t len) noexcept
@@ -509,6 +524,7 @@ namespace PeerLink
         struct ActiveChannel
         {
             SOCKET sock{ INVALID_SOCKET };
+            bool isBulk{ false };
             std::string peerIp;          // 无 scope 的干净对端地址
             uint32_t peerScopeId{ 0 };   // IPv6 Link-Local 的 scope_id（Bulk 通道复用同一物理口）
             std::string bindLocalIpv4;   // 出站 IPv4 绑定的物理有线口源 IP（Bulk 通道复用）
@@ -575,7 +591,11 @@ namespace PeerLink
         std::thread supervisorThread;
         std::thread ctrlReadThread;
         std::thread bulkReadThread;
+        std::thread bulkSendThread;
         std::thread wiredUpgradeThread;
+
+        // Bulk Priority + DRR 发送调度器（P0 > P1 > P2，单流背压 2 帧，支持暂停/取消 PurgeStream）
+        ClipboardSync::BulkFrameScheduler bulkScheduler;
 
         // IPv6 链路本地组播发现（ff02::1:49527）
         SOCKET udp6Sock{ INVALID_SOCKET };
@@ -837,6 +857,10 @@ namespace PeerLink
                 std::lock_guard<std::mutex> sl(companionBulk->sendLock);
                 CloseSocketSafe(companionBulk->sock);
             }
+            if ((isBulk && dropped) || companionBulk)
+            {
+                bulkScheduler.FlushAndFailWaiters();
+            }
             NotifyStateChanged();
         }
 
@@ -850,6 +874,7 @@ namespace PeerLink
         {
             auto ch = std::make_shared<ActiveChannel>();
             ch->sock = sock;
+            ch->isBulk = isBulk;
             ch->peerIp = peerIp;
             ch->peerScopeId = peerScopeId;
             ch->bindLocalIpv4 = std::move(bindLocalIpv4);
@@ -893,6 +918,10 @@ namespace PeerLink
                 std::lock_guard<std::mutex> sl(oldChannel->sendLock);
                 CloseSocketSafe(oldChannel->sock);
             }
+            if (isBulk && oldChannel)
+            {
+                bulkScheduler.FlushAndFailWaiters();
+            }
             if (oldThread.joinable())
             {
                 if (oldThread.get_id() == std::this_thread::get_id()) oldThread.detach();
@@ -907,6 +936,7 @@ namespace PeerLink
         }
 
         // Synergy v2 握手后 12B 大端明文二进制帧发送（无密文、无 GCM Tag）
+        // 闭合 W4：遇到任意写错误或半帧写超时（WSAETIMEDOUT）立即拆除损坏 TCP 通道，避免后续复用帧头错位
         bool SendFrameOnChannel(
             std::shared_ptr<ActiveChannel> const& ch,
             PeerProtocol::PeerMessageType msgType,
@@ -915,12 +945,60 @@ namespace PeerLink
             uint16_t streamId)
         {
             if (!ch) return false;
-            std::lock_guard<std::mutex> lock(ch->sendLock);
-            if (ch->sock == INVALID_SOCKET) return false;
-            uint32_t seq = ch->sendSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
-            auto wire = PeerProtocol::EncodePlainFrame(msgType, payload, payloadLen, streamId, seq, 0);
-            if (!wire) return false;
-            return SendAll(ch->sock, wire->data(), wire->size());
+            SendAllResult sendRes{};
+            uint64_t chGen = 0;
+            bool chIsBulk = false;
+            bool attempted = false;
+            {
+                std::lock_guard<std::mutex> lock(ch->sendLock);
+                if (ch->sock == INVALID_SOCKET) return false;
+                chGen = ch->generation;
+                chIsBulk = ch->isBulk;
+                uint32_t seq = ch->sendSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+                auto wire = PeerProtocol::EncodePlainFrame(msgType, payload, payloadLen, streamId, seq, 0);
+                if (!wire) return false;
+                attempted = true;
+                sendRes = SendAllDetailed(ch->sock, wire->data(), wire->size());
+            }
+            if (attempted && !sendRes.ok)
+            {
+                LogWarn(std::string("PeerLink ") + (chIsBulk ? "bulk" : "control")
+                    + " send failed (bytesSent=" + std::to_string(sendRes.bytesSent)
+                    + " wsa=" + std::to_string(sendRes.wsaError)
+                    + "); dropping channel to prevent half-frame framing desync");
+                DropChannel(chIsBulk, chGen);
+                return false;
+            }
+            return sendRes.ok;
+        }
+
+        // Bulk 专用调度发送线程：按 P0 > P1 > P2(DRR) 从 bulkScheduler 出队并写出，彻底解除多流队头阻塞
+        void BulkSendLoop()
+        {
+            while (running.load(std::memory_order_acquire))
+            {
+                auto frameOpt = bulkScheduler.Dequeue();
+                if (!frameOpt.has_value())
+                {
+                    break;
+                }
+                std::shared_ptr<ActiveChannel> ch;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ch = bulkChannel;
+                }
+                if (!ch || ch->sock == INVALID_SOCKET)
+                {
+                    bulkScheduler.FlushAndFailWaiters();
+                    continue;
+                }
+                (void)SendFrameOnChannel(
+                    ch,
+                    frameOpt->msgType,
+                    frameOpt->payload.data(),
+                    frameOpt->payload.size(),
+                    frameOpt->streamId);
+            }
         }
 
         void ChannelReadLoop(bool isBulk, std::shared_ptr<ActiveChannel> ch)
@@ -2529,6 +2607,7 @@ namespace PeerLink
             }
         }
 
+        m_impl->bulkScheduler.ResetForRestart();
         m_impl->running.store(true, std::memory_order_release);
         if (m_impl->udpSock != INVALID_SOCKET || m_impl->udp6Sock != INVALID_SOCKET)
         {
@@ -2542,6 +2621,7 @@ namespace PeerLink
         {
             m_impl->bulkAcceptThread = std::thread([this] { m_impl->AcceptLoop(true); });
         }
+        m_impl->bulkSendThread = std::thread([this] { m_impl->BulkSendLoop(); });
         m_impl->supervisorThread = std::thread([this] { m_impl->SupervisorLoop(); });
         m_impl->NotifyStateChanged();
         return true;
@@ -2551,6 +2631,7 @@ namespace PeerLink
     {
         if (!m_impl) return;
         m_impl->running.store(false, std::memory_order_release);
+        m_impl->bulkScheduler.Shutdown();
 
         {
             std::lock_guard<std::mutex> lock(m_impl->mutex);
@@ -2581,6 +2662,7 @@ namespace PeerLink
         joinSafe(m_impl->udpThread);
         joinSafe(m_impl->ctrlAcceptThread);
         joinSafe(m_impl->bulkAcceptThread);
+        joinSafe(m_impl->bulkSendThread);
         joinSafe(m_impl->supervisorThread);
         joinSafe(m_impl->wiredUpgradeThread);
         joinSafe(m_impl->ctrlReadThread);
@@ -2820,12 +2902,65 @@ namespace PeerLink
         size_t payloadLen,
         uint16_t streamId)
     {
-        std::shared_ptr<Impl::ActiveChannel> ch;
+        return EnqueueBulkFrame(msgType, payload, payloadLen, streamId, ClipboardSync::BulkPriority::Auto);
+    }
+
+    bool Manager::EnqueueBulkFrame(
+        PeerProtocol::PeerMessageType msgType,
+        uint8_t const* payload,
+        size_t payloadLen,
+        uint16_t streamId,
+        ClipboardSync::BulkPriority priority)
+    {
+        if (!m_impl || !m_impl->running.load(std::memory_order_acquire)) return false;
         {
             std::lock_guard<std::mutex> lock(m_impl->mutex);
-            ch = m_impl->bulkChannel;
+            if (!m_impl->bulkChannel || m_impl->bulkChannel->sock == INVALID_SOCKET)
+            {
+                return false;
+            }
         }
-        return m_impl->SendFrameOnChannel(ch, msgType, payload, payloadLen, streamId);
+        ClipboardSync::BulkFrame frame{};
+        frame.msgType = msgType;
+        frame.streamId = streamId;
+        frame.priority = priority;
+        if (payload && payloadLen > 0)
+        {
+            frame.payload.assign(payload, payload + payloadLen);
+        }
+        return m_impl->bulkScheduler.Enqueue(std::move(frame));
+    }
+
+    std::vector<ClipboardSync::BulkFrame> Manager::PurgeBulkStream(
+        uint16_t streamId,
+        bool rejectFutureUntilUnblocked)
+    {
+        if (!m_impl) return {};
+        return m_impl->bulkScheduler.PurgeStream(streamId, rejectFutureUntilUnblocked);
+    }
+
+    void Manager::UnblockBulkStream(uint16_t streamId)
+    {
+        if (!m_impl) return;
+        m_impl->bulkScheduler.UnblockStream(streamId);
+    }
+
+    void Manager::RemoveBulkStream(uint16_t streamId)
+    {
+        if (!m_impl) return;
+        m_impl->bulkScheduler.RemoveStream(streamId);
+    }
+
+    void Manager::SetBulkStreamMetadata(uint16_t streamId, bool manifestFinal, uint64_t totalBytes)
+    {
+        if (!m_impl) return;
+        m_impl->bulkScheduler.SetStreamMetadata(streamId, manifestFinal, totalBytes);
+    }
+
+    bool Manager::ShouldUseSmallBulkChunks() const
+    {
+        if (!m_impl) return false;
+        return m_impl->bulkScheduler.ShouldUseSmallChunks();
     }
 
     void Manager::SetPeerAdvertisedEndpoints(
@@ -2904,6 +3039,12 @@ namespace PeerLink
     bool Manager::SendControlMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::SendControlJson(PeerProtocol::PeerMessageType, std::string_view, uint16_t) { return false; }
     bool Manager::SendBulkMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
+    bool Manager::EnqueueBulkFrame(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t, ClipboardSync::BulkPriority) { return false; }
+    std::vector<ClipboardSync::BulkFrame> Manager::PurgeBulkStream(uint16_t, bool) { return {}; }
+    void Manager::UnblockBulkStream(uint16_t) {}
+    void Manager::RemoveBulkStream(uint16_t) {}
+    void Manager::SetBulkStreamMetadata(uint16_t, bool, uint64_t) {}
+    bool Manager::ShouldUseSmallBulkChunks() const { return false; }
     void Manager::SetPeerAdvertisedEndpoints(std::string const&, std::vector<PeerProtocol::PeerAdvertisedEndpoint> const&) {}
     StateSnapshot Manager::GetStateSnapshot() const { return m_impl->snapshot; }
 } // namespace PeerLink

@@ -7,6 +7,7 @@
 // - 握手后 12B 大端明文二进制帧收发（无密文、无 GCM Tag），100% 兼容 Wave 3 剪贴板/大文件与 Wave 4 Soft KVM
 // - 握手 + 心跳双向时间戳校准 CanonicalClock，保障跨机 LWW 布局同步不受系统时钟偏差影响
 
+#include "ClipboardSyncProtocol.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 
@@ -148,6 +149,23 @@ namespace PeerLink
             uint8_t const* payload,
             size_t payloadLen,
             uint16_t streamId = 0);
+
+        // Priority + DRR Bulk 帧调度接口（供多流并发文件传输、暂停/继续即时让渡带宽与 64KB/256KB 动态切片使用）
+        bool EnqueueBulkFrame(
+            PeerProtocol::PeerMessageType msgType,
+            uint8_t const* payload,
+            size_t payloadLen,
+            uint16_t streamId,
+            ClipboardSync::BulkPriority priority = ClipboardSync::BulkPriority::Auto);
+
+        std::vector<ClipboardSync::BulkFrame> PurgeBulkStream(
+            uint16_t streamId,
+            bool rejectFutureUntilUnblocked = false);
+
+        void UnblockBulkStream(uint16_t streamId);
+        void RemoveBulkStream(uint16_t streamId);
+        void SetBulkStreamMetadata(uint16_t streamId, bool manifestFinal, uint64_t totalBytes);
+        bool ShouldUseSmallBulkChunks() const;
 
         // 记录对端带内通告的物理网卡端点（TopologyHello.advertisedEndpoints）。
         // 端点集合发生变化时立即清零有线升轨退避，下一监督周期即尝试 Windows -> 对端 有线主动出站升轨。
