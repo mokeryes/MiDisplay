@@ -203,6 +203,47 @@ namespace MiDisplay
 
         constexpr std::size_t kMaxRuntimeDiagSummaryBytes = 64u * 1024u;
 
+        std::size_t Utf8ExpectedSequenceLength(unsigned char lead) noexcept
+        {
+            if ((lead & 0x80u) == 0x00u) return 1; // 0xxxxxxx (ASCII)
+            if ((lead & 0xE0u) == 0xC0u) return 2; // 110xxxxx
+            if ((lead & 0xF0u) == 0xE0u) return 3; // 1110xxxx
+            if ((lead & 0xF8u) == 0xF0u) return 4; // 11110xxx
+            return 0; // continuation byte (10xxxxxx) or invalid 0xF8..0xFF
+        }
+
+        // UTF-8 安全字节截断：确保返回切片严格 <= maxBytes 且绝不从多字节字符延续字节 (0x80..0xBF) 中间截断
+        std::string_view TruncateUtf8Safe(std::string_view text, std::size_t maxBytes) noexcept
+        {
+            if (maxBytes == 0 || text.empty()) return {};
+            if (text.size() <= maxBytes) return text;
+
+            std::size_t len = maxBytes;
+            std::size_t leadPos = len;
+            std::size_t scanned = 0;
+            while (leadPos > 0
+                && scanned < 3
+                && (static_cast<unsigned char>(text[leadPos - 1]) & 0xC0u) == 0x80u)
+            {
+                --leadPos;
+                ++scanned;
+            }
+            if (leadPos == 0)
+            {
+                return {};
+            }
+
+            std::size_t const start = leadPos - 1;
+            unsigned char const lead = static_cast<unsigned char>(text[start]);
+            std::size_t const expected = Utf8ExpectedSequenceLength(lead);
+            std::size_t const have = len - start;
+            if (expected == 0 || have < expected)
+            {
+                return text.substr(0, start);
+            }
+            return text.substr(0, len);
+        }
+
         std::string SanitizeMultiline(std::string_view text)
         {
             if (text.empty()) return {};
@@ -518,6 +559,7 @@ namespace MiDisplay
     bool AppLogger::WriteRuntimeDiagnosticSummary(std::string_view summary)
     {
         std::string sanitized = SanitizeMultiline(summary);
+        std::string_view const bounded = TruncateUtf8Safe(sanitized, kMaxRuntimeDiagSummaryBytes);
 
         std::lock_guard<std::mutex> lock(m_mutex);
         std::error_code ec;
@@ -529,9 +571,9 @@ namespace MiDisplay
         {
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             if (!out) return false;
-            if (!sanitized.empty())
+            if (!bounded.empty())
             {
-                out.write(sanitized.data(), static_cast<std::streamsize>(sanitized.size()));
+                out.write(bounded.data(), static_cast<std::streamsize>(bounded.size()));
             }
             out.flush();
             if (!out)
@@ -566,12 +608,20 @@ namespace MiDisplay
         std::ifstream in(target, std::ios::binary);
         if (!in) return {};
 
-        std::string raw(kMaxRuntimeDiagSummaryBytes, '\0');
+        // 多读 1 字节用于探测文件是否超出 64KB，从而在边界处安全回退不截断多字节 UTF-8 字符
+        std::string raw(kMaxRuntimeDiagSummaryBytes + 1u, '\0');
         in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
         auto bytesRead = static_cast<std::size_t>(in.gcount());
         raw.resize(bytesRead);
         if (raw.empty()) return {};
-        return SanitizeMultiline(raw);
+
+        std::string_view const boundedRaw = TruncateUtf8Safe(raw, kMaxRuntimeDiagSummaryBytes);
+        std::string sanitized = SanitizeMultiline(boundedRaw);
+        if (sanitized.size() > kMaxRuntimeDiagSummaryBytes)
+        {
+            sanitized.resize(TruncateUtf8Safe(sanitized, kMaxRuntimeDiagSummaryBytes).size());
+        }
+        return sanitized;
     }
 
     std::vector<fs::path> AppLogger::LogFilesOldestFirstLocked() const

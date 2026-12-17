@@ -2235,9 +2235,13 @@ namespace
         EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("Windows"), std::string("win"));
         EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("WIN"), std::string("win"));
         EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("linux"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("darwin"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("osx"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win32"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win64"), std::string(""));
         EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs(""), std::string(""));
 
-        // B. MakePeerSyntheticPortHostId：确定性、合法、长度 [9, 16] 且永不与 8 位 Hex HostId 冲突
+        // B. MakePeerSyntheticPortHostId：确定性、合法、长度 [9, 16] 且永不与 8 位 Hex HostId 冲突（跨端字节级对齐）
         auto checkSynthetic = [](std::string_view input, std::string_view expectedExact = {}) {
             std::string id1 = PeerProtocol::MakePeerSyntheticPortHostId(input);
             std::string id2 = PeerProtocol::MakePeerSyntheticPortHostId(input);
@@ -2253,9 +2257,12 @@ namespace
         };
         checkSynthetic("877eeaaf", "PEER_877EEAAF");
         checkSynthetic("123e4567-e89b-12d3-a456-426614174000", "PEER_123E4567E89");
+        checkSynthetic("win-1234-5678-90abcdef", "PEER_WIN12345678");
         checkSynthetic("", "PEER_LINK");
         checkSynthetic("---:::***", "PEER_LINK");
-        checkSynthetic("a1"); // 短输入仍满足 [9, 16]
+        checkSynthetic("a1", "PEER_A100");
+        checkSynthetic("x", "PEER_X000");
+        checkSynthetic("\xC3\xA9\xC3\xBC\xC3\xB1-9f0a", "PEER_9F0A");
 
         // C. ToJson / ParsePeerSmartPortClaim 单项编解码与非法值过滤
         {
@@ -2434,6 +2441,44 @@ namespace
             EXPECT_EQ(decision.lockedLocalPort, std::optional<int>(24));
             EXPECT_EQ(decision.displayPortHosts.at(24), BleProtocol::ConnectedHostOS::Win);
             EXPECT_EQ(decision.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Mac);
+        }
+
+        // D. rawPortHosts 隔离回归：PeerLink 断连后不得将此前叠加的合成 Mac 徽标回灌给归属引擎，徽标 100% 即时消失
+        {
+            // 显示器原始 BLE 上报仅有本机 Win(29)（Mac 口 23 因旧 APK 或未上报不在 rawPortHosts 中）
+            std::unordered_map<int, BleProtocol::ConnectedHostOS> rawPortHosts{
+                { 29, BleProtocol::ConnectedHostOS::Win }
+            };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("mac-peer-01");
+
+            // PeerLink 在线时：叠加 Mac(23) 合成租约 -> displayPortHosts 同时展示 Win(29) 与 Mac(23)
+            Engine::Input onlineIn{};
+            onlineIn.localOs = BleProtocol::ConnectedHostOS::Win;
+            onlineIn.localHostId = "11223344";
+            onlineIn.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Dp;
+            onlineIn.currentSource = 29;
+            onlineIn.supportedPorts = { 29, 23, 24 };
+            onlineIn.pluggedPorts = std::vector<int>{ 29, 23 };
+            onlineIn.reportedPortHosts = rawPortHosts;
+            onlineIn.existingLeases = {
+                PortHostSync::PortHostLease{ 23, BleProtocol::ConnectedHostOS::Mac, peerToken, 0 }
+            };
+            onlineIn.previousLockedLocalPort = 29;
+
+            auto onlineDec = Engine::Evaluate(onlineIn);
+            EXPECT_EQ(onlineDec.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(onlineDec.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(onlineDec.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+
+            // PeerLink 断连后：existingLeases 清空；因为喂给引擎的是纯净 rawPortHosts（非 overlaid portHosts），
+            // 合成 Mac(23) 徽标必须 100% 即时消失，仅保留真实 Win(29)
+            Engine::Input offlineIn = onlineIn;
+            offlineIn.existingLeases.clear();
+            offlineIn.reportedPortHosts = rawPortHosts;
+            auto offlineDec = Engine::Evaluate(offlineIn);
+            EXPECT_EQ(offlineDec.displayPortHosts.size(), size_t(1));
+            EXPECT_EQ(offlineDec.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_TRUE(offlineDec.displayPortHosts.find(23) == offlineDec.displayPortHosts.end());
         }
     }
 } // namespace
