@@ -2375,9 +2375,11 @@ func runPeerTests() {
         )
 
         // 通过 PeerIdentityStore 持久化并验证 rememberedDisplayOrigins 自动记忆
-        let tmpUrl = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("midisplay-peer-remember-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tmpUrl) }
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-peer-remember-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let tmpUrl = tmpDir.appendingPathComponent("peer_identity.json", isDirectory: false)
         let store = PeerIdentityStore(storageURL: tmpUrl)
         store.saveUnifiedLayout(initialLayout)
         let remembered = store.rememberedDisplayOrigins
@@ -2763,6 +2765,264 @@ func runPeerTests() {
         try peerExpectClose(rExt.xMm, 970.0, tolerance: 0.1, "自动恢复期间本机右屏 X 不可漂移")
         try peerExpectClose(rExt.yMm, -50.0, tolerance: 0.1, "自动恢复期间本机右屏 Y 不可漂移")
         try peerExpectClose(rShared.xMm, -599.3, tolerance: 0.1, "恢复的共享屏应回到左侧已校准位置")
+    }
+
+    // 33. DisplayWorkspaceStore: Lossless Idempotent Migration from Legacy peer_identity.json & Workspace APIs
+    test("独立工作区 DisplayWorkspaceStore：旧版 peer_identity.json 无损幂等迁移与手动英寸校准读写") {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-ws-migrate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let identityURL = tmpDir.appendingPathComponent("peer_identity.json", isDirectory: false)
+        let workspaceURL = tmpDir.appendingPathComponent("display_workspace.json", isDirectory: false)
+
+        let legacyLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 123_456,
+            updatedByHostId: "mac-legacy",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-legacy", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+                    name: "Built-in", isBuiltin: true, isPrimary: true,
+                    widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+                    xMm: 0.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-legacy", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+                    pnpId: "DEL2723", serialNumber: 88, name: "DELL 27",
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 352.5, yMm: -64.2
+                ),
+            ]
+        )
+        let legacyOrigins: [String: PeerRememberedOrigin] = [
+            "mac-legacy#mac-builtin": PeerRememberedOrigin(xMm: 0.0, yMm: 0.0, updatedAtMs: 123_456),
+            "mac-legacy#mac-ext": PeerRememberedOrigin(xMm: 352.5, yMm: -64.2, updatedAtMs: 123_456),
+            "mac-legacy#mac-dock-offline": PeerRememberedOrigin(xMm: -605.0, yMm: -30.0, updatedAtMs: 123_000),
+        ]
+        let legacyConfig = PeerPersistedConfig(
+            hostId: "mac-legacy",
+            pairedPeer: TrustedPeerRecord(peerHostId: "win-old", peerHostName: "Win-Old", peerOs: "windows"),
+            unifiedLayout: legacyLayout,
+            lastClockBiasMs: 15,
+            rememberedDisplayOrigins: legacyOrigins
+        )
+        let encodedLegacy = try JSONEncoder().encode(legacyConfig)
+        try encodedLegacy.write(to: identityURL, options: .atomic)
+        try peerExpect(!FileManager.default.fileExists(atPath: workspaceURL.path), "迁移前不应存在 display_workspace.json")
+
+        // 启动 PeerIdentityStore 自动无损迁移至 display_workspace.json 并回填内存视图
+        let store = PeerIdentityStore(storageURL: identityURL)
+        try peerExpect(FileManager.default.fileExists(atPath: workspaceURL.path), "应自动生成 display_workspace.json")
+        try peerExpectEqual(store.unifiedLayout, legacyLayout, "内存视图应无损保留旧版毫米校准布局")
+        try peerExpectEqual(store.rememberedDisplayOrigins["mac-legacy#mac-dock-offline"], CGPoint(x: -605.0, y: -30.0))
+
+        // 验证手动英寸校准与 upsertRememberedDisplayOrigins / saveRememberedDisplayOrigins
+        store.setManualDiagonalInches(27.0, forDisplayKey: "mac-ext")
+        store.upsertRememberedDisplayOrigins([
+            "mac-legacy#mac-ext": PeerRememberedOrigin(xMm: 360.0, yMm: -70.0, updatedAtMs: 200_000),
+            "mac-legacy#mac-extra": PeerRememberedOrigin(xMm: 960.0, yMm: 10.0, updatedAtMs: 200_001),
+        ])
+        try peerExpectEqual(store.manualDiagonalInches["mac-ext"], 27.0)
+        try peerExpectEqual(store.rememberedDisplayOrigins["mac-legacy#mac-ext"], CGPoint(x: 360.0, y: -70.0))
+        try peerExpectEqual(store.rememberedDisplayOrigins["mac-legacy#mac-extra"], CGPoint(x: 960.0, y: 10.0))
+
+        // 幂等性校验：再次构造 DisplayWorkspaceStore 并传入陈旧 legacyConfig，不得覆盖已落盘的 display_workspace.json
+        let wsReloaded = DisplayWorkspaceStore(storageURL: workspaceURL)
+        let loaded = wsReloaded.loadWorkspace(legacyConfig: legacyConfig)
+        try peerExpectEqual(loaded.version, 1)
+        try peerExpectEqual(loaded.manualDiagonalInches["mac-ext"], 27.0)
+        try peerExpectClose(loaded.rememberedDisplayOrigins["mac-legacy#mac-ext"]?.xMm ?? 0, 360.0, tolerance: 0.01)
+
+        // 验证传入 nil 移除手动英寸覆盖
+        wsReloaded.setManualDiagonalInches(nil, forDisplayKey: "mac-ext")
+        try peerExpectEqual(wsReloaded.manualDiagonalInches["mac-ext"], nil)
+
+        // 验证独立无参 loadWorkspace() 能从同目录 peer_identity.json 自动迁移
+        let tmpDir2 = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-ws-sibling-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir2, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir2) }
+        try encodedLegacy.write(to: tmpDir2.appendingPathComponent("peer_identity.json"), options: .atomic)
+        let directWs = DisplayWorkspaceStore(storageURL: tmpDir2.appendingPathComponent("display_workspace.json"))
+        let migratedDirect = directWs.loadWorkspace()
+        try peerExpectEqual(migratedDirect.unifiedLayout, legacyLayout, "无参 loadWorkspace 应自动从同目录 peer_identity.json 迁移")
+        try peerExpect(FileManager.default.fileExists(atPath: directWs.storageURL.path))
+    }
+
+    // 34. Unpair Preserves Local Multi-Screen Millimeter Calibration & Strips Only Remote Peer Entries
+    test("解除双机配对（stripRemotePeerDisplaysOnUnpair + clearPairedPeer）保留本机多屏毫米校准并仅清除远端条目") {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-unpair-preserve-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let identityURL = tmpDir.appendingPathComponent("peer_identity.json", isDirectory: false)
+        let store = PeerIdentityStore(storageURL: identityURL)
+        let localHostId = store.hostId
+
+        store.savePairedPeer(TrustedPeerRecord(peerHostId: "win-peer-1", peerHostName: "Win-PC", peerOs: "windows"))
+
+        let macBuiltin = UnifiedDisplayPlacement(
+            hostId: localHostId, hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+            name: "Built-in", isBuiltin: true, isPrimary: true,
+            widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+            xMm: 12.5, yMm: 88.3
+        )
+        let macExternal = UnifiedDisplayPlacement(
+            hostId: localHostId, hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+            pnpId: "DELA1B2", serialNumber: 101, name: "DELL U2723QE",
+            widthMm: 597.3, heightMm: 336.1, logicalW: 2560, logicalH: 1440,
+            xMm: 365.4, yMm: -42.8
+        )
+        let winPrimary = UnifiedDisplayPlacement(
+            hostId: "win-peer-1", hostOs: "windows", hostName: "Win-PC", displayKey: "win-main",
+            pnpId: "XMI27B3", serialNumber: 202, name: "Redmi G Pro 27U", isPrimary: true,
+            widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: -600.0, yMm: -40.0
+        )
+        let dualLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 500_000,
+            updatedByHostId: localHostId,
+            applyToSystem: true,
+            displays: [winPrimary, macBuiltin, macExternal]
+        )
+        store.saveUnifiedLayout(dualLayout)
+        store.upsertRememberedDisplayOrigins([
+            "\(localHostId)#mac-offline-dock": PeerRememberedOrigin(xMm: 980.0, yMm: 15.0, updatedAtMs: 499_000),
+            "win-peer-1#win-offline-vert": PeerRememberedOrigin(xMm: -940.0, yMm: -120.0, updatedAtMs: 499_500),
+        ])
+
+        // 解绑后：pairedPeer 清空，但本机两块屏的精确毫米坐标/尺寸与本机离线记忆原点必须 100% 保留，远端条目全部清除
+        store.clearPairedPeer(nowMs: 600_000)
+        try peerExpectEqual(store.pairedPeer, nil, "解绑后 pairedPeer 应为 nil")
+        try peerExpectEqual(store.lastClockBiasMs, 0)
+
+        guard let postLayout = store.unifiedLayout else {
+            throw PeerTestError(description: "解绑后本机多屏校准布局不得被清空")
+        }
+        try peerExpectEqual(postLayout.updatedAtMs, 600_000)
+        try peerExpectEqual(postLayout.updatedByHostId, localHostId)
+        try peerExpectEqual(postLayout.displays.count, 2, "应仅保留 2 块本机屏幕")
+        try peerExpect(!postLayout.displays.contains(where: { $0.hostId != localHostId }), "远端屏幕必须被剥离")
+
+        let keptBuiltin = postLayout.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        let keptExt = postLayout.displays.first(where: { $0.displayKey == "mac-ext" })!
+        try peerExpectClose(keptBuiltin.xMm, 12.5, tolerance: 0.001)
+        try peerExpectClose(keptBuiltin.yMm, 88.3, tolerance: 0.001)
+        try peerExpectClose(keptBuiltin.widthMm, 344.7, tolerance: 0.001)
+        try peerExpectClose(keptBuiltin.heightMm, 223.4, tolerance: 0.001)
+        try peerExpectClose(keptExt.xMm, 365.4, tolerance: 0.001)
+        try peerExpectClose(keptExt.yMm, -42.8, tolerance: 0.001)
+        try peerExpectClose(keptExt.widthMm, 597.3, tolerance: 0.001)
+        try peerExpectClose(keptExt.heightMm, 336.1, tolerance: 0.001)
+
+        let postOrigins = store.rememberedDisplayOriginRecords
+        try peerExpect(postOrigins["\(localHostId)#mac-builtin"] != nil)
+        try peerExpect(postOrigins["\(localHostId)#mac-ext"] != nil)
+        try peerExpect(postOrigins["\(localHostId)#mac-offline-dock"] != nil, "本机离线记忆原点必须保留")
+        try peerExpectEqual(postOrigins["win-peer-1#win-main"], nil, "远端活跃原点记录必须清除")
+        try peerExpectEqual(postOrigins["win-peer-1#win-offline-vert"], nil, "远端离线原点记录必须清除")
+
+        // 重启重载校验：从磁盘重新加载 PeerIdentityStore，本机校准布局依然完整存在
+        let restarted = PeerIdentityStore(storageURL: identityURL)
+        try peerExpectEqual(restarted.pairedPeer, nil)
+        try peerExpectEqual(restarted.unifiedLayout?.displays.count, 2)
+        try peerExpectClose(restarted.unifiedLayout?.displays.first(where: { $0.displayKey == "mac-ext" })?.xMm ?? 0, 365.4, tolerance: 0.001)
+
+        // 纯函数边界条件：若现有布局中无任何本机屏幕，剥离后 layout 应返回 nil
+        let remoteOnlyLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 500_000,
+            updatedByHostId: "win-peer-1",
+            displays: [winPrimary]
+        )
+        let strippedEmpty = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
+            from: remoteOnlyLayout,
+            localHostId: localHostId,
+            rememberedOrigins: ["win-peer-1#win-main": PeerRememberedOrigin(xMm: 0, yMm: 0)],
+            nowMs: 700_000
+        )
+        try peerExpectEqual(strippedEmpty.layout, nil, "无本机屏幕时 stripRemotePeerDisplaysOnUnpair 必须返回 nil")
+        try peerExpect(strippedEmpty.rememberedOrigins.isEmpty)
+    }
+
+    // 35. WakeTopologyFreezeGate: 8.0s Wake Freeze Window & Partial Topology Broadcast Deferral
+    test("休眠唤醒 8.0s 拓扑冻结门控器（WakeTopologyFreezeGate）：拦截临时 OS 坐标覆盖与残缺拓扑广播") {
+        var gate = WakeTopologyFreezeGate()
+        let rememberedLocal: Set<String> = ["builtin", "hdmi-1", "dp-1"]
+
+        // 初始清醒态：不拦截
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 10_000), false)
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["builtin", "hdmi-1"],
+                rememberedLocalDisplayKeys: rememberedLocal,
+                nowMs: 10_000
+            ),
+            false
+        )
+
+        // 进入休眠：全程拦截破坏性 OS 重建与残缺广播
+        gate.enterSleep(nowMs: 20_000)
+        try peerExpectEqual(gate.isSleeping, true)
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 25_000), true)
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["builtin"],
+                rememberedLocalDisplayKeys: rememberedLocal,
+                nowMs: 25_000
+            ),
+            true
+        )
+
+        // 唤醒进入默认 8000ms 冻结窗 [30_000, 38_000)
+        gate.handleWake(nowMs: 30_000)
+        try peerExpectEqual(gate.isSleeping, false)
+        try peerExpectEqual(gate.freezeUntilMs, 38_000)
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 30_000), true)
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 37_999), true)
+
+        // 唤醒 2 秒时：HDMI 已醒、DP 慢醒未上线（真子集）-> 必须延迟残缺拓扑广播
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["builtin", "hdmi-1"],
+                rememberedLocalDisplayKeys: rememberedLocal,
+                nowMs: 32_000
+            ),
+            true,
+            "DP 慢醒尚未上线时必须拦截残缺拓扑广播"
+        )
+
+        // 唤醒 3.5 秒时：全部记忆屏到齐 -> 即使仍在 8s 窗口内，立即放行广播收敛！
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["builtin", "hdmi-1", "dp-1"],
+                rememberedLocalDisplayKeys: rememberedLocal,
+                nowMs: 33_500
+            ),
+            false,
+            "全部记忆屏到齐后必须立即放行收敛"
+        )
+
+        // 8.0s 窗口到期（nowMs == 38_000）：即使 DP 真的被拔掉未再上线，也立即放行收敛
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 38_000), false)
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["builtin", "hdmi-1"],
+                rememberedLocalDisplayKeys: rememberedLocal,
+                nowMs: 38_000
+            ),
+            false,
+            "8 秒窗口到期后必须放行收敛"
+        )
+
+        // extendSuppression 单调延长且不缩短已有冻结截止时间
+        gate.extendSuppression(durationMs: 5_000, nowMs: 40_000)
+        try peerExpectEqual(gate.freezeUntilMs, 45_000)
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 44_999), true)
+        gate.extendSuppression(durationMs: 1_000, nowMs: 41_000) // 42_000 < 45_000，不缩短
+        try peerExpectEqual(gate.freezeUntilMs, 45_000)
+        try peerExpectEqual(gate.shouldSuppressDestructiveOsResynthesis(nowMs: 45_000), false)
     }
 
     if failed > 0 {

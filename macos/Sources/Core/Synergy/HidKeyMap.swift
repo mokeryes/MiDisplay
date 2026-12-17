@@ -320,6 +320,19 @@ enum HidKeyMap {
         }
     }
 
+    /// 按双端 OS 同构/异构关系决定修饰键直通或跨系统互换：
+    /// - 当 `peerOs` 非空且经 `PeerWireConstants.normalizeOsTag` 归一化后与 `localOs` 相同（如 `Mac ↔ Mac` 或 `Windows ↔ Windows`），
+    ///   原样直通 `hidUsage`（零键位互换，避免 `⌘+C` 误变 `⌥+C`）；
+    /// - 当异构（`Mac ↔ Windows`）或 `peerOs == nil`（兼容未携带拓扑的旧握手默认异构回退）时，调用 `applyCrossOsModifierMap`。
+    static func applyPeerModifierMap(_ hidUsage: UInt16, localOs: String, peerOs: String?) -> UInt16 {
+        if let normalizedLocal = PeerWireConstants.normalizeOsTag(localOs),
+           let normalizedPeer = PeerWireConstants.normalizeOsTag(peerOs),
+           normalizedLocal == normalizedPeer {
+            return hidUsage
+        }
+        return applyCrossOsModifierMap(hidUsage)
+    }
+
     /// 兼容旧调用签名：统一执行 `Option ↔ Win`、`Cmd ↔ Alt` 映射
     static func applySwapCmdCtrl(_ hidUsage: UInt16, swap: Bool) -> UInt16 {
         guard swap else { return hidUsage }

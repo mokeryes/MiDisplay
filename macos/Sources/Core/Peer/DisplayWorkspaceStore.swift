@@ -1,0 +1,331 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - 独立物理工作区持久化模型（display_workspace.json）
+
+struct PersistedDisplayWorkspace: Codable, Equatable, Sendable {
+    var version: Int
+    var unifiedLayout: UnifiedWorkspaceLayout?
+    var rememberedDisplayOrigins: [String: PeerRememberedOrigin]
+    var manualDiagonalInches: [String: Double]
+
+    init(
+        version: Int = 1,
+        unifiedLayout: UnifiedWorkspaceLayout? = nil,
+        rememberedDisplayOrigins: [String: PeerRememberedOrigin] = [:],
+        manualDiagonalInches: [String: Double] = [:]
+    ) {
+        self.version = version
+        self.unifiedLayout = unifiedLayout
+        self.rememberedDisplayOrigins = rememberedDisplayOrigins
+        self.manualDiagonalInches = manualDiagonalInches
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
+        self.rememberedDisplayOrigins = (try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)) ?? [:]
+        self.manualDiagonalInches = (try? c.decodeIfPresent([String: Double].self, forKey: .manualDiagonalInches)) ?? [:]
+    }
+}
+
+/// 独立物理工作区存储（与双机配对身份 `peer_identity.json` 解耦）：
+/// - 持久化单机/双机多屏毫米校准布局、历史屏幕原点记忆与手动英寸校准覆盖；
+/// - 首次升级时支持从旧版 `peer_identity.json` 无损、幂等自动迁移至 `display_workspace.json`。
+final class DisplayWorkspaceStore {
+    static let defaultFilename = "display_workspace.json"
+    static let maxRememberedOriginEntries = 32
+
+    let storageURL: URL
+    private let lock = NSLock()
+    private var workspace: PersistedDisplayWorkspace
+
+    static var defaultStorageURL: URL {
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return appSupport
+                .appendingPathComponent("MiDisplay", isDirectory: true)
+                .appendingPathComponent(defaultFilename, isDirectory: false)
+        }
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("MiDisplay-\(defaultFilename)", isDirectory: false)
+    }
+
+    init(storageURL: URL = DisplayWorkspaceStore.defaultStorageURL) {
+        self.storageURL = storageURL
+        if let existing = Self.readWorkspace(from: storageURL) {
+            self.workspace = existing
+        } else {
+            self.workspace = PersistedDisplayWorkspace()
+        }
+    }
+
+    var currentWorkspace: PersistedDisplayWorkspace {
+        lock.lock()
+        defer { lock.unlock() }
+        return workspace
+    }
+
+    var unifiedLayout: UnifiedWorkspaceLayout? {
+        lock.lock()
+        defer { lock.unlock() }
+        return workspace.unifiedLayout
+    }
+
+    var rememberedDisplayOrigins: [String: PeerRememberedOrigin] {
+        lock.lock()
+        defer { lock.unlock() }
+        return workspace.rememberedDisplayOrigins
+    }
+
+    var rememberedDisplayOriginPoints: [String: CGPoint] {
+        lock.lock()
+        defer { lock.unlock() }
+        var out: [String: CGPoint] = [:]
+        out.reserveCapacity(workspace.rememberedDisplayOrigins.count)
+        for (key, origin) in workspace.rememberedDisplayOrigins {
+            out[key] = CGPoint(x: origin.xMm, y: origin.yMm)
+        }
+        return out
+    }
+
+    var manualDiagonalInches: [String: Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        return workspace.manualDiagonalInches
+    }
+
+    /// 加载独立工作区；若 `display_workspace.json` 尚不存在且旧版 `peer_identity.json`（或传入的 `legacyConfig`）
+    /// 中包含非空的 `unifiedLayout` 或 `rememberedDisplayOrigins`，则无损幂等自动迁移并原子落盘。
+    @discardableResult
+    func loadWorkspace(legacyConfig: PeerPersistedConfig? = nil) -> PersistedDisplayWorkspace {
+        lock.lock()
+        if let existing = Self.readWorkspace(from: storageURL) {
+            workspace = existing
+            lock.unlock()
+            return existing
+        }
+
+        let resolvedLegacy: PeerPersistedConfig? = {
+            if let legacyConfig {
+                return legacyConfig
+            }
+            let siblingIdentityURL = storageURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("peer_identity.json", isDirectory: false)
+            guard let data = try? Data(contentsOf: siblingIdentityURL) else { return nil }
+            return try? JSONDecoder().decode(PeerPersistedConfig.self, from: data)
+        }()
+
+        if let legacy = resolvedLegacy {
+            let legacyLayout = legacy.unifiedLayout
+            let legacyOrigins = legacy.rememberedDisplayOrigins ?? [:]
+            if legacyLayout != nil || !legacyOrigins.isEmpty {
+                let migrated = PersistedDisplayWorkspace(
+                    version: 1,
+                    unifiedLayout: legacyLayout,
+                    rememberedDisplayOrigins: Self.pruneRememberedOrigins(legacyOrigins),
+                    manualDiagonalInches: [:]
+                )
+                workspace = migrated
+                lock.unlock()
+                Self.writeWorkspaceAtomically(migrated, to: storageURL)
+                return migrated
+            }
+        }
+
+        let empty = workspace
+        lock.unlock()
+        return empty
+    }
+
+    func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
+        lock.lock()
+        workspace.unifiedLayout = layout
+        if let layout {
+            Self.mergeRememberedOrigins(from: layout, into: &workspace.rememberedDisplayOrigins)
+        }
+        let snapshot = workspace
+        lock.unlock()
+        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+    }
+
+    func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+        lock.lock()
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(origins)
+        let snapshot = workspace
+        lock.unlock()
+        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+    }
+
+    func upsertRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+        guard !origins.isEmpty else { return }
+        lock.lock()
+        for (key, value) in origins {
+            workspace.rememberedDisplayOrigins[key] = value
+        }
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(workspace.rememberedDisplayOrigins)
+        let snapshot = workspace
+        lock.unlock()
+        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+    }
+
+    func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
+        let trimmedKey = displayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+        lock.lock()
+        if let inches, inches.isFinite, inches > 0 {
+            workspace.manualDiagonalInches[trimmedKey] = inches
+        } else {
+            workspace.manualDiagonalInches.removeValue(forKey: trimmedKey)
+        }
+        let snapshot = workspace
+        lock.unlock()
+        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+    }
+
+    /// 原子更新布局与记忆原点（用于解绑时单次落盘裁剪远端条目并完整保留本机校准）。
+    func replaceWorkspaceState(
+        unifiedLayout: UnifiedWorkspaceLayout?,
+        rememberedDisplayOrigins: [String: PeerRememberedOrigin]
+    ) {
+        lock.lock()
+        workspace.unifiedLayout = unifiedLayout
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(rememberedDisplayOrigins)
+        let snapshot = workspace
+        lock.unlock()
+        Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+    }
+
+    // MARK: - Internal Helpers
+
+    private static func mergeRememberedOrigins(
+        from layout: UnifiedWorkspaceLayout,
+        into storage: inout [String: PeerRememberedOrigin]
+    ) {
+        guard !layout.displays.isEmpty else { return }
+        let stamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : PeerLayoutEngine.currentEpochMs()
+        for disp in layout.displays {
+            storage[disp.id] = PeerRememberedOrigin(xMm: disp.xMm, yMm: disp.yMm, updatedAtMs: stamp)
+        }
+        storage = pruneRememberedOrigins(storage)
+    }
+
+    private static func pruneRememberedOrigins(
+        _ map: [String: PeerRememberedOrigin]
+    ) -> [String: PeerRememberedOrigin] {
+        guard map.count > maxRememberedOriginEntries else { return map }
+        let kept = map.sorted { lhs, rhs in
+            let lt = lhs.value.updatedAtMs ?? 0
+            let rt = rhs.value.updatedAtMs ?? 0
+            if lt != rt { return lt > rt }
+            return lhs.key < rhs.key
+        }.prefix(maxRememberedOriginEntries)
+        return Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+    }
+
+    private static func readWorkspace(from url: URL) -> PersistedDisplayWorkspace? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(PersistedDisplayWorkspace.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    private static func writeWorkspaceAtomically(_ workspace: PersistedDisplayWorkspace, to url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        guard let data = try? JSONEncoder().encode(workspace) else { return }
+
+        let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
+        do {
+            try data.write(to: tmpURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: tmpURL, backupItemName: nil, options: [])
+            } else {
+                try fm.moveItem(at: tmpURL, to: url)
+            }
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+        }
+    }
+}
+
+// MARK: - 休眠唤醒 8.0s 拓扑冻结门控器
+
+/// 休眠与唤醒阶段保护已校准毫米布局的纯值类型状态机：
+/// - 睡眠期间及唤醒后默认 `8000ms` 窗口内，禁止用 OS 临时坐标破坏性重建毫米布局；
+/// - 冻结窗内若当前在线本机屏仅为历史已记忆本机屏的真子集（例如 HDMI 先醒、DP 慢醒未上线），
+///   延迟广播残缺拓扑至对端；一旦全部记忆屏到齐或冻结窗到期，立即放行收敛。
+struct WakeTopologyFreezeGate: Equatable, Sendable {
+    static let defaultWakeWindowMs: Int64 = 8000
+
+    private(set) var isSleeping: Bool
+    private(set) var sleepStartedAtMs: Int64?
+    private(set) var freezeUntilMs: Int64
+
+    init(
+        isSleeping: Bool = false,
+        sleepStartedAtMs: Int64? = nil,
+        freezeUntilMs: Int64 = 0
+    ) {
+        self.isSleeping = isSleeping
+        self.sleepStartedAtMs = sleepStartedAtMs
+        self.freezeUntilMs = freezeUntilMs
+    }
+
+    mutating func enterSleep(nowMs: Int64) {
+        isSleeping = true
+        sleepStartedAtMs = nowMs
+    }
+
+    mutating func handleWake(nowMs: Int64, windowMs: Int64 = WakeTopologyFreezeGate.defaultWakeWindowMs) {
+        isSleeping = false
+        sleepStartedAtMs = nil
+        let effectiveWindow = max(0, windowMs)
+        let target = nowMs + effectiveWindow
+        if target > freezeUntilMs {
+            freezeUntilMs = target
+        }
+    }
+
+    mutating func extendSuppression(durationMs: Int64, nowMs: Int64) {
+        guard durationMs > 0 else { return }
+        let target = nowMs + durationMs
+        if target > freezeUntilMs {
+            freezeUntilMs = target
+        }
+    }
+
+    /// 睡眠中或尚处于冻结窗口（`nowMs < freezeUntilMs`）时返回 `true`，
+    /// 阻止 `updateLocalClusterFromOsChange` 用半残的临时 OS 坐标冲毁已校准物理布局。
+    func shouldSuppressDestructiveOsResynthesis(nowMs: Int64) -> Bool {
+        isSleeping || nowMs < freezeUntilMs
+    }
+
+    /// 处于冻结窗口内且当前在线本机屏仅为历史已记忆本机屏的真子集时返回 `true`，
+    /// 延迟广播残缺拓扑；当全部记忆屏上线或冻结窗到期时立即返回 `false` 放行收敛。
+    func shouldDeferPartialTopologyBroadcast(
+        activeLocalDisplayKeys: Set<String>,
+        rememberedLocalDisplayKeys: Set<String>,
+        nowMs: Int64
+    ) -> Bool {
+        guard shouldSuppressDestructiveOsResynthesis(nowMs: nowMs) else {
+            return false
+        }
+        guard !rememberedLocalDisplayKeys.isEmpty else {
+            return false
+        }
+        return activeLocalDisplayKeys.isStrictSubset(of: rememberedLocalDisplayKeys)
+    }
+
+    func remainingFreezeMs(nowMs: Int64) -> Int64 {
+        max(0, freezeUntilMs - nowMs)
+    }
+}

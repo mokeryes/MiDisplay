@@ -16,6 +16,21 @@ enum PeerWireConstants {
     static let maxHandshakeJsonBytes: Int = 16384
     static let maxPayloadBytes: Int = 1_048_576
     static let frameHeaderSize: Int = 12
+
+    /// 将任意对端或本机 OS 标识归一化为 `"macos"` / `"windows"`（无法识别时返回去空白小写字符串，空串返回 `nil`）。
+    static func normalizeOsTag(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        switch trimmed {
+        case "macos", "mac", "darwin", "osx", "os x":
+            return "macos"
+        case "windows", "win", "win32", "win64":
+            return "windows"
+        default:
+            return trimmed
+        }
+    }
 }
 
 enum PeerChannelKind: String, Codable, Equatable, Sendable {
@@ -1848,6 +1863,36 @@ enum PeerLayoutEngine {
             applyToSystem: false,
             displays: updatedLocals + adjustedPeers
         )
+    }
+
+    static func makeRememberedOriginKey(hostId: String, displayKey: String) -> String {
+        "\(hostId)#\(displayKey)"
+    }
+
+    /// 解除双机配对时，仅剥离远端对端屏幕与远端历史原点记忆，
+    /// 100% 保留本机全部屏幕的已校准 `(xMm, yMm, widthMm, heightMm)` 物理毫米相对排布与本机记忆原点。
+    static func stripRemotePeerDisplaysOnUnpair(
+        from existing: UnifiedWorkspaceLayout?,
+        localHostId: String,
+        rememberedOrigins: [String: PeerRememberedOrigin],
+        nowMs: Int64
+    ) -> (layout: UnifiedWorkspaceLayout?, rememberedOrigins: [String: PeerRememberedOrigin]) {
+        let localPrefix = "\(localHostId)#"
+        let keptOrigins = rememberedOrigins.filter { $0.key.hasPrefix(localPrefix) }
+
+        let localDisplays = (existing?.displays ?? []).filter { $0.hostId == localHostId }
+        guard !localDisplays.isEmpty else {
+            return (layout: nil, rememberedOrigins: keptOrigins)
+        }
+
+        let strippedLayout = UnifiedWorkspaceLayout(
+            v: existing?.v ?? PeerWireConstants.protocolVersion,
+            updatedAtMs: nowMs,
+            updatedByHostId: localHostId,
+            applyToSystem: false,
+            displays: localDisplays
+        )
+        return (layout: strippedLayout, rememberedOrigins: keptOrigins)
     }
 
     private static func reconcilePeerCluster(
