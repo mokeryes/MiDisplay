@@ -1508,7 +1508,9 @@ final class SoftKvmController: ObservableObject {
 
     private func handleEventWhileLocal(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         // 实屏校准期（含本机为被控端 `.locked` 态）：优先处理 Done Pill 放行、蓝边拖拽及本地触控板辅助线/悬停
-        if isCalibrationSessionActive {
+        // 当校准处于 Zero-TCC AppKit 原生直通模式（`usesDirectAppKitCapture == true`）时，禁止同帧二次把本地鼠标事件喂给校准控制器
+        let calibrationUsesDirectAppKit = calibrationController?.usesDirectAppKitCapture ?? false
+        if isCalibrationSessionActive && !calibrationUsesDirectAppKit {
             switch type {
             case .leftMouseDown:
                 let loc = event.location
@@ -1776,14 +1778,14 @@ final class SoftKvmController: ObservableObject {
                 // 仅使用 HID 层纯硬件鼠标事件自带的 `event.flags` 清洗遗漏抬起的修饰键，不依赖 `.hidSystemState`
                 reconcileModifiersFromHardwareMouseEvent(event, cursor: lastLocalCursorPoint, fromEventTap: true)
             }
-            if !isPreWarpStaleFrame && isCalibrationSessionActive {
+            if !isPreWarpStaleFrame && isCalibrationSessionActive && !calibrationUsesDirectAppKit {
                 calibrationController?.handleCursorMoved(cgPoint: loc, isRemoteInjected: false)
             }
             if !isPreWarpStaleFrame && !isCalibrationSessionActive && (stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay || overlay.hasActiveRemoteDragOverlay) {
                 // 同步更新 120/160Hz 光标门户光环或反向拖拽文件徽标位置
                 overlay.updateCursorPosition(cgPoint: loc)
             }
-            if !isPreWarpStaleFrame && (stateMachine.state == .armedLocal || (stateMachine.state == .locked && isCalibrationSessionActive)) {
+            if !isPreWarpStaleFrame && (stateMachine.state == .armedLocal || (stateMachine.state == .locked && isCalibrationSessionActive && !calibrationUsesDirectAppKit)) {
                 let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
                 let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
                 let isLocalDragging = ((type == .leftMouseDragged) && localDragThresholdMet) || isActiveReverseDrag
