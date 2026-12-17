@@ -722,12 +722,36 @@ namespace ClipboardAndFileSync
         std::thread blobSendThread;
         std::atomic<bool> stopping{ false };
         std::atomic<uint16_t> nextStreamId{ 100 };
+        std::atomic<uint16_t> nextBlobStreamId{ 1 };
 
+        // 文件传输流专用号段：100..65535 循环分配，绝不与剪贴板 Blob 号段 1..99 冲突
         uint16_t AllocateStreamId() noexcept
         {
-            uint16_t id = nextStreamId.fetch_add(1, std::memory_order_relaxed);
-            if (id == 0) id = nextStreamId.fetch_add(1, std::memory_order_relaxed);
-            return id;
+            uint16_t cur = nextStreamId.load(std::memory_order_relaxed);
+            for (;;)
+            {
+                uint16_t id = (cur < 100u) ? static_cast<uint16_t>(100u) : cur;
+                uint16_t next = (id == 65535u) ? static_cast<uint16_t>(100u) : static_cast<uint16_t>(id + 1u);
+                if (nextStreamId.compare_exchange_weak(cur, next, std::memory_order_relaxed))
+                {
+                    return id;
+                }
+            }
+        }
+
+        // 剪贴板 Blob 专用循环号段：1..99，彻底避免与对端文件传输 100..65535 在同一调度器内撞号
+        uint16_t AllocateBlobStreamId() noexcept
+        {
+            uint16_t cur = nextBlobStreamId.load(std::memory_order_relaxed);
+            for (;;)
+            {
+                uint16_t id = (cur < 1u || cur > 99u) ? static_cast<uint16_t>(1u) : cur;
+                uint16_t next = (id >= 99u) ? static_cast<uint16_t>(1u) : static_cast<uint16_t>(id + 1u);
+                if (nextBlobStreamId.compare_exchange_weak(cur, next, std::memory_order_relaxed))
+                {
+                    return id;
+                }
+            }
         }
 
         void PostToTray(std::function<void()> fn)
@@ -1175,7 +1199,7 @@ namespace ClipboardAndFileSync
             if (!bulkConnected || (!callbacks.sendBulkFrame && !callbacks.sendBulkMessage) || bytes.empty()) return;
             JoinBlobSendThread();
 
-            uint16_t streamId = AllocateStreamId();
+            uint16_t streamId = AllocateBlobStreamId();
             std::string originHostId = stateMachine.LocalHostId();
 
             std::lock_guard<std::mutex> lock(blobSendMutex);
@@ -1757,13 +1781,12 @@ namespace ClipboardAndFileSync
                 }
                 if (sess)
                 {
-                    sess->paused.store(true, std::memory_order_release);
-                    if (callbacks.purgeBulkStream)
                     {
-                        auto purged = callbacks.purgeBulkStream(sess->streamId, /*rejectFuture=*/true);
-                        if (!purged.empty())
+                        std::lock_guard<std::mutex> cl(sess->ctrlMutex);
+                        sess->paused.store(true, std::memory_order_release);
+                        if (callbacks.purgeBulkStream)
                         {
-                            std::lock_guard<std::mutex> cl(sess->ctrlMutex);
+                            auto purged = callbacks.purgeBulkStream(sess->streamId, /*rejectFuture=*/true);
                             for (auto& f : purged)
                             {
                                 sess->pendingOnResume.push_back(std::move(f));
@@ -1827,12 +1850,12 @@ namespace ClipboardAndFileSync
                 }
                 if (sess)
                 {
-                    if (callbacks.unblockBulkStream)
-                    {
-                        callbacks.unblockBulkStream(sess->streamId);
-                    }
                     {
                         std::lock_guard<std::mutex> cl(sess->ctrlMutex);
+                        if (callbacks.unblockBulkStream)
+                        {
+                            callbacks.unblockBulkStream(sess->streamId);
+                        }
                         sess->paused.store(false, std::memory_order_release);
                     }
                     sess->ctrlCv.notify_all();

@@ -1694,6 +1694,158 @@ namespace
         EXPECT_NEAR(fiveLayout.overflowFooterRect.top, fiveLayout.rows[2].rowRect.bottom, 0.01f);
         EXPECT_NEAR(fiveLayout.overflowFooterRect.bottom, fiveLayout.bodyRect.bottom, 0.01f);
     }
+
+    // 17. P1-2 回归：RemoveStream 排空后再删除（绝不截尾丢弃尾帧），且取消路径先 PurgeStream 再 RemoveStream 立即清空
+    void TestBulkSchedulerRemoveStreamDrainsBeforeErase()
+    {
+        ClipboardSync::BulkFrameScheduler sched(2);
+
+        auto makeEndFrame = [](uint16_t sid, std::string const& scope, uint32_t entryId) {
+            ClipboardSync::FileStreamEndPayload p{ "tr-tail", scope, entryId, true, "", 1024, 1 };
+            std::string json = ClipboardSync::SerializeFileStreamEnd(p);
+            ClipboardSync::BulkFrame f{};
+            f.msgType = PeerProtocol::PeerMessageType::FileStreamEnd;
+            f.streamId = sid;
+            f.priority = ClipboardSync::BulkPriority::Auto;
+            f.payload.assign(json.begin(), json.end());
+            return f;
+        };
+
+        // 17a. 流 100 队列内有 2 帧（0x29 file + 0x29 transfer），此时调用 RemoveStream(100) 绝不可截尾
+        EXPECT_TRUE(sched.Enqueue(makeEndFrame(100, "file", 1)));
+        EXPECT_TRUE(sched.Enqueue(makeEndFrame(100, "transfer", 0)));
+        EXPECT_EQ(sched.QueuedCountForStream(100), 2u);
+
+        sched.RemoveStream(100);
+        // 仍保留 2 帧待排空
+        EXPECT_EQ(sched.QueuedCountForStream(100), 2u);
+
+        auto f1 = sched.Dequeue();
+        EXPECT_TRUE(f1.has_value());
+        EXPECT_EQ(f1->streamId, static_cast<uint16_t>(100));
+        auto end1 = ClipboardSync::ParseFileStreamEnd(
+            std::string_view(reinterpret_cast<char const*>(f1->payload.data()), f1->payload.size()));
+        EXPECT_TRUE(end1.has_value());
+        EXPECT_EQ(end1->scope, std::string("file"));
+        EXPECT_EQ(sched.QueuedCountForStream(100), 1u);
+
+        auto f2 = sched.Dequeue();
+        EXPECT_TRUE(f2.has_value());
+        EXPECT_EQ(f2->streamId, static_cast<uint16_t>(100));
+        auto end2 = ClipboardSync::ParseFileStreamEnd(
+            std::string_view(reinterpret_cast<char const*>(f2->payload.data()), f2->payload.size()));
+        EXPECT_TRUE(end2.has_value());
+        EXPECT_EQ(end2->scope, std::string("transfer"));
+
+        // 2 帧排空后流被自动清理，TotalQueuedFrames == 0 且 TryDequeue 为空
+        EXPECT_EQ(sched.QueuedCountForStream(100), 0u);
+        EXPECT_EQ(sched.TotalQueuedFrames(), 0u);
+        EXPECT_TRUE(!sched.TryDequeue().has_value());
+
+        // 同 streamId 后续可安全复用且不会因旧标记被误删
+        EXPECT_TRUE(sched.Enqueue(makeEndFrame(100, "file", 2)));
+        EXPECT_EQ(sched.QueuedCountForStream(100), 1u);
+        auto reused = sched.TryDequeue();
+        EXPECT_TRUE(reused.has_value());
+        EXPECT_EQ(reused->streamId, static_cast<uint16_t>(100));
+
+        // 17b. 取消路径：先 PurgeStream(sid, true) 再 RemoveStream(sid) 立即清空且流被立即删除
+        EXPECT_TRUE(sched.Enqueue(makeEndFrame(101, "file", 1)));
+        EXPECT_TRUE(sched.Enqueue(makeEndFrame(101, "transfer", 0)));
+        EXPECT_EQ(sched.QueuedCountForStream(101), 2u);
+
+        auto purged = sched.PurgeStream(101, /*rejectFutureUntilUnblocked=*/true);
+        EXPECT_EQ(purged.size(), 2u);
+        sched.RemoveStream(101);
+        EXPECT_EQ(sched.QueuedCountForStream(101), 0u);
+        EXPECT_EQ(sched.TotalQueuedFrames(), 0u);
+        EXPECT_TRUE(!sched.TryDequeue().has_value());
+    }
+
+    // 18. P2-3 回归：FlushAndFailWaiters 封禁活跃文件流避免通道瞬断产生字节缺口，UnblockStream / ResetForRestart 后恢复
+    void TestBulkSchedulerFlushBlocksActiveFileStreams()
+    {
+        ClipboardSync::BulkFrameScheduler sched(2);
+
+        auto makeChunk = [](uint16_t sid, uint8_t fill) {
+            ClipboardSync::BulkFrame f{};
+            f.msgType = PeerProtocol::PeerMessageType::FileChunkData;
+            f.streamId = sid;
+            f.priority = ClipboardSync::BulkPriority::Auto;
+            f.payload.resize(4 + 1024, fill);
+            return f;
+        };
+
+        // 活跃文件流 102 入队一帧
+        sched.SetStreamMetadata(102, true, 10ULL * 1024ULL * 1024ULL);
+        EXPECT_TRUE(sched.Enqueue(makeChunk(102, 0x11)));
+        EXPECT_EQ(sched.QueuedCountForStream(102), 1u);
+
+        // 通道断线触发 FlushAndFailWaiters：队列清空且活跃文件流 102 被封禁
+        sched.FlushAndFailWaiters();
+        EXPECT_EQ(sched.TotalQueuedFrames(), 0u);
+        EXPECT_TRUE(!sched.Enqueue(makeChunk(102, 0x22)));
+
+        // UnblockStream 后恢复可入队
+        sched.UnblockStream(102);
+        EXPECT_TRUE(sched.Enqueue(makeChunk(102, 0x33)));
+        EXPECT_EQ(sched.QueuedCountForStream(102), 1u);
+
+        // 再次 FlushAndFailWaiters 封禁，验证 ResetForRestart 后恢复正常
+        sched.FlushAndFailWaiters();
+        EXPECT_TRUE(!sched.Enqueue(makeChunk(102, 0x44)));
+        sched.ResetForRestart();
+        EXPECT_TRUE(sched.Enqueue(makeChunk(102, 0x55)));
+        auto popped = sched.TryDequeue();
+        EXPECT_TRUE(popped.has_value());
+        EXPECT_EQ(popped->streamId, static_cast<uint16_t>(102));
+        EXPECT_EQ(popped->payload[4], 0x55u);
+    }
+
+    // 19. P2-6 回归：Manifest 未到达前暂停超过 8s 后恢复，不误判 Manifest 超时，直到恢复满 8s 后才超时
+    void TestMultiTransferTrackerResumeBeforeManifestResetsCreatedAt()
+    {
+        ClipboardAndFileSync::MultiTransferTracker mt;
+        uint64_t const t0 = 100000;
+
+        // 开始接收，manifestReceived = false, createdAtMs = t0
+        uint32_t slotId = mt.Begin(
+            "tr-pre-manifest-pause",
+            ClipboardSync::TransferDirection::Receiving,
+            "Pending.zip",
+            ClipboardSync::PasteTargetKind::Desktop,
+            "/tmp",
+            t0,
+            1,
+            0,
+            false);
+        EXPECT_TRUE(slotId > 0);
+
+        // t0 + 1s 暂停
+        EXPECT_TRUE(mt.Pause("tr-pre-manifest-pause", t0 + 1000));
+
+        // 暂停期间超过 8s（t0 + 12s）不应触发超时
+        auto tickPaused = mt.Tick(t0 + 12000);
+        EXPECT_TRUE(tickPaused.manifestTimeoutReceives.empty());
+
+        // t0 + 15s 恢复：此时应刷新 createdAtMs = t0 + 15000
+        EXPECT_TRUE(mt.Resume("tr-pre-manifest-pause", t0 + 15000));
+
+        // t0 + 16s（恢复仅 1s，但距初始 t0 已 16s）绝不可误判 Manifest 超时
+        auto tickAfterResume = mt.Tick(t0 + 16000);
+        EXPECT_TRUE(tickAfterResume.manifestTimeoutReceives.empty());
+        auto snapOk = mt.FindSnapshot("tr-pre-manifest-pause");
+        EXPECT_TRUE(snapOk.has_value());
+        EXPECT_EQ(snapOk->phase, ClipboardSync::TransferPhase::Running);
+
+        // t0 + 24s（距恢复已 9s >= 8s）才应触发 Manifest 超时
+        auto tickTimedOut = mt.Tick(t0 + 24000);
+        EXPECT_EQ(tickTimedOut.manifestTimeoutReceives.size(), 1u);
+        EXPECT_EQ(tickTimedOut.manifestTimeoutReceives[0], std::string("tr-pre-manifest-pause"));
+        auto snapFailed = mt.FindSnapshot("tr-pre-manifest-pause");
+        EXPECT_TRUE(snapFailed.has_value());
+        EXPECT_EQ(snapFailed->phase, ClipboardSync::TransferPhase::Failed);
+    }
 } // namespace
 
 int main()
@@ -1715,6 +1867,9 @@ int main()
     RunTest("16-Slot FileTokenTable (10min TTL) & W1/W2 Watchdog Timeouts (Paused Exempt)", TestFileTokenTableAndWatchdogTimeouts);
     RunTest("TrayProtocol TransferSlotItem POD Contract & Pause/Resume Command Range", TestTrayProtocolMultiTransferPodAndCommandRange);
     RunTest("TransferCapsuleHud Multi-Row Stack Layout, Paused(5) & Non-Overlapping Hit Rects", TestTransferCapsuleStackLayoutAndHitGeometry);
+    RunTest("BulkFrameScheduler RemoveStream Drains Tail Frames Before Erase & Cancel Purge", TestBulkSchedulerRemoveStreamDrainsBeforeErase);
+    RunTest("BulkFrameScheduler FlushAndFailWaiters Blocks Active File Streams Until Unblock/Reset", TestBulkSchedulerFlushBlocksActiveFileStreams);
+    RunTest("MultiTransferTracker Resume Before Manifest Resets createdAtMs (No False 8s Timeout)", TestMultiTransferTrackerResumeBeforeManifestResetsCreatedAt);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

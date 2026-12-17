@@ -980,7 +980,11 @@ namespace PeerLink
                 auto frameOpt = bulkScheduler.Dequeue();
                 if (!frameOpt.has_value())
                 {
-                    break;
+                    if (!running.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                    continue;
                 }
                 std::shared_ptr<ActiveChannel> ch;
                 {

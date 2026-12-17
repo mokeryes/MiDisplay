@@ -6709,6 +6709,48 @@ void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
         }
         return false;
     };
+    cbs.sendBulkFrame = [weakSelf](PeerProtocol::PeerMessageType type, uint8_t const* data, size_t len, uint16_t streamId, ClipboardSync::BulkPriority priority) -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->EnqueueBulkFrame(type, data, len, streamId, priority);
+        }
+        return false;
+    };
+    cbs.purgeBulkStream = [weakSelf](uint16_t streamId, bool rejectFuture) -> std::vector<ClipboardSync::BulkFrame> {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_peerLink)
+            {
+                return self->m_peerLink->PurgeBulkStream(streamId, rejectFuture);
+            }
+        }
+        return {};
+    };
+    cbs.unblockBulkStream = [weakSelf](uint16_t streamId) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_peerLink)
+            {
+                self->m_peerLink->UnblockBulkStream(streamId);
+            }
+        }
+    };
+    cbs.removeBulkStream = [weakSelf](uint16_t streamId) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_peerLink)
+            {
+                self->m_peerLink->RemoveBulkStream(streamId);
+            }
+        }
+    };
+    cbs.shouldUseSmallBulkChunks = [weakSelf]() -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->ShouldUseSmallBulkChunks();
+        }
+        return false;
+    };
     cbs.onStateChanged = [weakSelf]() {
         if (auto self = weakSelf.lock())
         {
