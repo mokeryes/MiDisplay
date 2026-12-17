@@ -1846,6 +1846,78 @@ namespace
         EXPECT_TRUE(snapFailed.has_value());
         EXPECT_EQ(snapFailed->phase, ClipboardSync::TransferPhase::Failed);
     }
+
+    // 20. FileTransferReceiver 防子目录清洗撞名、大小写撞名、同批顶层撞名与文件/目录撞名静默覆盖
+    void TestReceiverSubdirAndTopLevelCollisionSafety()
+    {
+        ScopedTempDir dst("rx_collision");
+        std::string const tid = "tr-col-001";
+        ClipboardSync::FileTransferReceiver rx(tid, dst.path, /*sanitizeForWindows=*/true);
+
+        ClipboardSync::FileStreamManifestPayload mf{ tid, true, "", true, 10, 0 };
+        EXPECT_TRUE(rx.OnManifest(mf));
+
+        auto feedFile = [&](uint32_t entryId, std::string const& relPath, std::string const& content) {
+            std::vector<uint8_t> bytes(content.begin(), content.end());
+            ClipboardSync::FileTreeEntryPayload te{ tid, entryId, "file", relPath, bytes.size(), 0644, 0 };
+            EXPECT_TRUE(rx.OnTreeEntry(te));
+            auto chunk = ClipboardSync::EncodeFileChunkData(entryId, bytes.data(), bytes.size());
+            EXPECT_TRUE(rx.OnChunkData(chunk.data(), chunk.size()));
+            ClipboardSync::FileStreamEndPayload fe{
+                tid, "file", entryId, true, ClipboardSync::Sha256Hex(bytes.data(), bytes.size()), bytes.size(), 1
+            };
+            EXPECT_TRUE(rx.OnStreamEnd(fe));
+        };
+
+        auto feedDir = [&](uint32_t entryId, std::string const& relPath) {
+            ClipboardSync::FileTreeEntryPayload te{ tid, entryId, "dir", relPath, 0, 0755, 0 };
+            EXPECT_TRUE(rx.OnTreeEntry(te));
+        };
+
+        // 1) 同批顶层大小写撞名：Report.txt vs report.txt
+        feedFile(1, "Report.txt", "TOP_A");
+        feedFile(2, "report.txt", "TOP_B");
+
+        // 2) 同批顶层文件与目录撞名：Docs (file) vs docs (dir) + docs/inside.txt
+        feedFile(3, "Docs", "DOCS_FILE");
+        feedDir(4, "docs");
+        feedFile(5, "docs/inside.txt", "DOCS_DIR_FILE");
+
+        // 3) 子目录清洗后撞名（a:1.txt + a?1.txt）+ 大小写撞名（ReadMe.md + readme.md）
+        feedDir(6, "Project");
+        feedFile(7, "Project/a:1.txt", "COLON_1");
+        feedFile(8, "Project/a?1.txt", "QUEST_1");
+        feedFile(9, "Project/ReadMe.md", "README_MIXED");
+        feedFile(10, "Project/readme.md", "README_LOWER");
+
+        // 4) 兄弟子目录清洗后撞名：Project/dir:a/x.txt + Project/dir?a/y.txt
+        feedDir(11, "Project/dir:a");
+        feedFile(12, "Project/dir:a/x.txt", "DIR_A_X");
+        feedDir(13, "Project/dir?a");
+        feedFile(14, "Project/dir?a/y.txt", "DIR_B_Y");
+
+        ClipboardSync::FileStreamEndPayload tend{ tid, "transfer", 0, true, "", 0, 10 };
+        EXPECT_TRUE(rx.OnStreamEnd(tend));
+        EXPECT_TRUE(rx.IsCompleted());
+        EXPECT_EQ(rx.FilesDone(), 10);
+        EXPECT_TRUE(rx.CollisionRenameCount() >= 5);
+
+        auto readText = [](std::filesystem::path const& p) {
+            auto bytes = ReadFileBytes(p);
+            return std::string(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+        };
+
+        EXPECT_EQ(readText(dst.path / "Report.txt"), "TOP_A");
+        EXPECT_EQ(readText(dst.path / "report (1).txt"), "TOP_B");
+        EXPECT_EQ(readText(dst.path / "Docs"), "DOCS_FILE");
+        EXPECT_EQ(readText(dst.path / "docs (1)" / "inside.txt"), "DOCS_DIR_FILE");
+        EXPECT_EQ(readText(dst.path / "Project" / "a_1.txt"), "COLON_1");
+        EXPECT_EQ(readText(dst.path / "Project" / "a_1 (1).txt"), "QUEST_1");
+        EXPECT_EQ(readText(dst.path / "Project" / "ReadMe.md"), "README_MIXED");
+        EXPECT_EQ(readText(dst.path / "Project" / "readme (1).md"), "README_LOWER");
+        EXPECT_EQ(readText(dst.path / "Project" / "dir_a" / "x.txt"), "DIR_A_X");
+        EXPECT_EQ(readText(dst.path / "Project" / "dir_a (1)" / "y.txt"), "DIR_B_Y");
+    }
 } // namespace
 
 int main()
@@ -1870,6 +1942,7 @@ int main()
     RunTest("BulkFrameScheduler RemoveStream Drains Tail Frames Before Erase & Cancel Purge", TestBulkSchedulerRemoveStreamDrainsBeforeErase);
     RunTest("BulkFrameScheduler FlushAndFailWaiters Blocks Active File Streams Until Unblock/Reset", TestBulkSchedulerFlushBlocksActiveFileStreams);
     RunTest("MultiTransferTracker Resume Before Manifest Resets createdAtMs (No False 8s Timeout)", TestMultiTransferTrackerResumeBeforeManifestResetsCreatedAt);
+    RunTest("FileTransferReceiver Subdir/Case-Folded/Top-Level Collision Safety (No Overwrite)", TestReceiverSubdirAndTopLevelCollisionSafety);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

@@ -2502,6 +2502,185 @@ func runClipboardAndFileSyncTests() {
         }
     }
 
+    // 14. Mac->Mac 合法文件名无损保留 + FileTreeWalker 同目录去重 + 接收端大小写/子目录/顶层同批防静默覆盖
+    test("Mac->Mac 无损保留 APFS 合法字符、Mac->Win 子目录清洗去重，以及接收端大小写/同批撞名零删除覆盖") {
+        // 14a. SynergyPathSanitizer: forWindows == false 保留 APFS 合法字符 : * ? " < > |
+        try cfExpectEqual(
+            SynergyPathSanitizer.sanitizeFilenameComponent("Q1:Draft*2026?\"<>|.pdf", forWindows: false),
+            "Q1:Draft*2026?\"<>|.pdf"
+        )
+        try cfExpectEqual(
+            SynergyPathSanitizer.validateAndSplitRelativePath("Reports/a:b.txt", forWindows: false),
+            ["Reports", "a:b.txt"]
+        )
+        try cfExpectEqual(
+            SynergyPathSanitizer.validateAndSplitRelativePath("a:b.txt", forWindows: false),
+            ["a:b.txt"]
+        )
+        try cfExpect(
+            SynergyPathSanitizer.validateAndSplitRelativePath("C:/foo", forWindows: false) == nil,
+            "must still reject C:/foo"
+        )
+        try cfExpect(
+            SynergyPathSanitizer.validateAndSplitRelativePath("C:evil.txt", forWindows: true) == nil,
+            "must reject drive-relative path for Windows"
+        )
+        try cfExpectEqual(
+            SynergyPathSanitizer.sanitizeFilenameComponent("a:b.txt", forWindows: true),
+            "a_b.txt"
+        )
+
+        let fm = FileManager.default
+        let rootTmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-collision-test-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = rootTmp.appendingPathComponent("src", isDirectory: true)
+        let folder = srcDir.appendingPathComponent("CollisionFolder", isDirectory: true)
+        let dstMac = rootTmp.appendingPathComponent("dst-mac", isDirectory: true)
+        let dstRx = rootTmp.appendingPathComponent("dst-rx", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstMac, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstRx, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rootTmp) }
+
+        // 14b. 源目录构造 a:b.txt 与 a?b.txt（Mac->Mac 保留原名，Mac->Win 清洗后自动去重为 a_b.txt 与 a_b (1).txt）
+        let colonFile = folder.appendingPathComponent("a:b.txt")
+        let questFile = folder.appendingPathComponent("a?b.txt")
+        try Data("COLON_CONTENT".utf8).write(to: colonFile)
+        try Data("QUEST_CONTENT".utf8).write(to: questFile)
+
+        let built = FileTreeWalker.buildTopLevelIndex(urls: [folder], clock: 1, originHostId: "host-A")!
+
+        var macWalked: [String] = []
+        FileTreeWalker.walkEntries(roots: built.roots, targetOs: "macos") { entry in
+            macWalked.append(entry.relPath)
+            return true
+        }
+        try cfExpect(macWalked.contains("CollisionFolder/a:b.txt"), "Mac->Mac walk must preserve colon: \(macWalked)")
+        try cfExpect(macWalked.contains("CollisionFolder/a?b.txt"), "Mac->Mac walk must preserve question mark: \(macWalked)")
+
+        var winWalked: [String] = []
+        FileTreeWalker.walkEntries(roots: built.roots, targetOs: "windows") { entry in
+            winWalked.append(entry.relPath)
+            return true
+        }
+        try cfExpect(winWalked.contains("CollisionFolder/a_b.txt"), "Mac->Win walk must sanitize first sibling: \(winWalked)")
+        try cfExpect(winWalked.contains("CollisionFolder/a_b (1).txt"), "Mac->Win walk must deduplicate second sibling: \(winWalked)")
+
+        // 14c. Mac->Mac 回环传输验证 : 与 ? 无损落盘
+        do {
+            let txA = LoopbackSynergyTransport()
+            let txB = LoopbackSynergyTransport()
+            let hostA = ClipboardSyncEngine(localHostId: "host-A", transport: txA)
+            let hostB = ClipboardSyncEngine(localHostId: "host-B", transport: txB)
+            txA.peerEngine = hostB
+            txB.peerEngine = hostA
+
+            let sem = DispatchSemaphore(value: 0)
+            var snap: TransferProgressSnapshot?
+            hostB.fileStream.onProgressUpdate = { s in
+                if s.phase.isTerminal { snap = s; sem.signal() }
+            }
+            _ = hostA.handleLocalCopy(changeCount: 1, pasteboardTypes: ["public.file-url"], payload: .fileURLs([folder]))
+            _ = hostB.pullArmedRemoteFiles(to: dstMac, targetOs: "macos")
+            try cfExpect(sem.wait(timeout: .now() + 5.0) == .success)
+            try cfExpectEqual(snap?.phase, .completed)
+
+            let outFolder = dstMac.appendingPathComponent("CollisionFolder", isDirectory: true)
+            try cfExpectEqual(try String(contentsOf: outFolder.appendingPathComponent("a:b.txt"), encoding: .utf8), "COLON_CONTENT")
+            try cfExpectEqual(try String(contentsOf: outFolder.appendingPathComponent("a?b.txt"), encoding: .utf8), "QUEST_CONTENT")
+        }
+
+        // 14d. 接收端直接接收大小写撞名（子目录 README.md vs Readme.md、同批顶层 Report.txt vs report.txt、兄弟子目录 Sub vs sub）
+        do {
+            let txRx = LoopbackSynergyTransport()
+            let engine = FileStreamEngine(transport: txRx, watchdogIntervalSeconds: 0)
+            let idx = RemoteFileIndexPayload(
+                clock: 1,
+                originHostId: "peer-linux",
+                cleared: false,
+                token: String(repeating: "c", count: 64),
+                itemCount: 3,
+                hasDirectories: true,
+                knownBytes: 0,
+                items: [
+                    RemoteFileIndexItem(name: "Report.txt", isDir: false, sizeBytes: 5),
+                    RemoteFileIndexItem(name: "report.txt", isDir: false, sizeBytes: 5),
+                    RemoteFileIndexItem(name: "Docs", isDir: true, sizeBytes: 0),
+                ]
+            )
+            let doneSem = DispatchSemaphore(value: 0)
+            var finalSnap: TransferProgressSnapshot?
+            guard let tid = engine.startPull(index: idx, destinationDir: dstRx, targetOs: "macos", onTerminal: { snap in
+                finalSnap = snap
+                doneSem.signal()
+            }) else {
+                throw ClipFileTestError(description: "startPull failed")
+            }
+
+            // 获取 startPull 分配的 streamId
+            let pullFrame = txRx.sentControlFrames.first { $0.0 == .filePullRequest }
+            guard let pullPayload = pullFrame?.2,
+                  let pullReq = try? JSONDecoder().decode(FilePullRequestPayload.self, from: pullPayload) else {
+                throw ClipFileTestError(description: "missing FilePullRequest")
+            }
+            let sid = pullReq.streamId
+
+            func sendJSON<T: Encodable>(_ type: PeerMessageType, _ val: T) throws {
+                let data = try JSONEncoder().encode(val)
+                engine.handleIncomingBulkFrame(msgType: type, streamId: sid, payload: data)
+            }
+            func sendFile(entryId: UInt32, relPath: String, content: String) throws {
+                let bytes = Data(content.utf8)
+                try sendJSON(.fileTreeEntry, FileTreeEntryPayload(
+                    transferId: tid, entryId: entryId, kind: "file", relPath: relPath,
+                    sizeBytes: UInt64(bytes.count), posixMode: 0o644, mtimeMs: 0
+                ))
+                engine.handleIncomingBulkFrame(msgType: .fileChunkData, streamId: sid, payload: FileChunkCodec.encode(entryId: entryId, data: bytes))
+                let sha = SHA256.hash(data: bytes).peerHexLowercased
+                try sendJSON(.fileStreamEnd, FileStreamEndPayload(
+                    transferId: tid, scope: "file", entryId: entryId, ok: true, sha256: sha,
+                    totalBytes: UInt64(bytes.count), totalFiles: 1
+                ))
+            }
+
+            try sendJSON(.fileStreamManifest, FileStreamManifestPayload(
+                transferId: tid, ok: true, error: "", manifestFinal: true, totalFiles: 6, totalBytes: 60
+            ))
+            // 同批顶层大小写撞名
+            try sendFile(entryId: 1, relPath: "Report.txt", content: "TOP_UPPER")
+            try sendFile(entryId: 2, relPath: "report.txt", content: "TOP_LOWER")
+            // 目录内文件大小写撞名 + 兄弟目录大小写撞名
+            try sendJSON(.fileTreeEntry, FileTreeEntryPayload(
+                transferId: tid, entryId: 3, kind: "dir", relPath: "Docs", sizeBytes: 0, posixMode: 0o755, mtimeMs: 0
+            ))
+            try sendFile(entryId: 4, relPath: "Docs/README.md", content: "DOC_UPPER")
+            try sendFile(entryId: 5, relPath: "Docs/Readme.md", content: "DOC_MIXED")
+            try sendJSON(.fileTreeEntry, FileTreeEntryPayload(
+                transferId: tid, entryId: 6, kind: "dir", relPath: "Docs/Sub", sizeBytes: 0, posixMode: 0o755, mtimeMs: 0
+            ))
+            try sendFile(entryId: 7, relPath: "Docs/Sub/one.txt", content: "SUB_ONE")
+            try sendJSON(.fileTreeEntry, FileTreeEntryPayload(
+                transferId: tid, entryId: 8, kind: "dir", relPath: "Docs/sub", sizeBytes: 0, posixMode: 0o755, mtimeMs: 0
+            ))
+            try sendFile(entryId: 9, relPath: "Docs/sub/two.txt", content: "SUB_TWO")
+            try sendJSON(.fileStreamEnd, FileStreamEndPayload(
+                transferId: tid, scope: "transfer", entryId: 0, ok: true, sha256: "", totalBytes: 54, totalFiles: 6
+            ))
+
+            try cfExpect(doneSem.wait(timeout: .now() + 5.0) == .success, "rx collision test must finish")
+            try cfExpectEqual(finalSnap?.phase, .completed)
+
+            // 全部 6 个文件必须无一丢失、内容完全独立保留！
+            try cfExpectEqual(try String(contentsOf: dstRx.appendingPathComponent("Report.txt"), encoding: .utf8), "TOP_UPPER")
+            try cfExpectEqual(try String(contentsOf: dstRx.appendingPathComponent("report (1).txt"), encoding: .utf8), "TOP_LOWER")
+            let docsDir = dstRx.appendingPathComponent("Docs", isDirectory: true)
+            try cfExpectEqual(try String(contentsOf: docsDir.appendingPathComponent("README.md"), encoding: .utf8), "DOC_UPPER")
+            try cfExpectEqual(try String(contentsOf: docsDir.appendingPathComponent("Readme (1).md"), encoding: .utf8), "DOC_MIXED")
+            try cfExpectEqual(try String(contentsOf: docsDir.appendingPathComponent("Sub/one.txt"), encoding: .utf8), "SUB_ONE")
+            try cfExpectEqual(try String(contentsOf: docsDir.appendingPathComponent("sub (1)/two.txt"), encoding: .utf8), "SUB_TWO")
+        }
+    }
+
     if failed > 0 {
         fputs("❌ Clipboard & File Sync 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

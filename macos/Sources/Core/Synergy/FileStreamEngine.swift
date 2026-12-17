@@ -194,6 +194,10 @@ final class FileStreamEngine {
         var estimator = TransferSpeedEstimator()
         var stagedRootsByName: [String: StagedRootRecord] = [:]
         var stagedRootOrder: [String] = []
+        var incomingDirMappedRel: [String: [String]] = [:]
+        var allocatedFoldedRelPaths: Set<String> = []
+        var collisionRenameCount: Int = 0
+        var receivedDirs: Int = 0
         var openFiles: [UInt32: OpenIncomingFile] = [:]
         var onTerminal: ((TransferProgressSnapshot) -> Void)?
 
@@ -1850,11 +1854,113 @@ final class FileStreamEngine {
         }
     }
 
+    private func allocateChildName(
+        preferredName: String,
+        isDirectory: Bool,
+        parentURL: URL,
+        foldedParentPrefix: String,
+        rx: ReceiveSession,
+        fileManager fm: FileManager
+    ) -> String {
+        let baseFold = "\(foldedParentPrefix)/\(SynergyPathSanitizer.caseFoldKey(preferredName))"
+        let baseCandidateURL = parentURL.appendingPathComponent(preferredName, isDirectory: isDirectory)
+        if !rx.allocatedFoldedRelPaths.contains(baseFold) && !fm.fileExists(atPath: baseCandidateURL.path) {
+            rx.allocatedFoldedRelPaths.insert(baseFold)
+            return preferredName
+        }
+
+        let (stem, ext) = SynergyPathSanitizer.splitStemAndExtension(preferredName, isDirectory: isDirectory)
+        for index in 1...100_000 {
+            let candidate = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
+            let fold = "\(foldedParentPrefix)/\(SynergyPathSanitizer.caseFoldKey(candidate))"
+            let candidateURL = parentURL.appendingPathComponent(candidate, isDirectory: isDirectory)
+            if !rx.allocatedFoldedRelPaths.contains(fold) && !fm.fileExists(atPath: candidateURL.path) {
+                rx.allocatedFoldedRelPaths.insert(fold)
+                rx.collisionRenameCount += 1
+                return candidate
+            }
+        }
+
+        let uniqueSuffix = UUID().uuidString.prefix(8)
+        let fallback = ext.isEmpty ? "\(stem) (\(uniqueSuffix))" : "\(stem) (\(uniqueSuffix)).\(ext)"
+        rx.allocatedFoldedRelPaths.insert("\(foldedParentPrefix)/\(SynergyPathSanitizer.caseFoldKey(fallback))")
+        rx.collisionRenameCount += 1
+        return fallback
+    }
+
+    private func resolveOrAllocateDirectory(
+        rawSegments: [String],
+        sanitizedSegments: [String],
+        depth: Int,
+        rx: ReceiveSession,
+        fileManager fm: FileManager
+    ) -> [String] {
+        var mapped: [String] = []
+        for level in 0..<depth {
+            let rawPrefix = rawSegments[0...level].joined(separator: "/")
+            if let existing = rx.incomingDirMappedRel[rawPrefix] {
+                mapped = existing
+                continue
+            }
+
+            if level == 0 {
+                let (allocatedRoot, renamed) = SynergyPathSanitizer.allocateUniqueName(
+                    preferredName: sanitizedSegments[0],
+                    isDirectory: true,
+                    usedFoldedNames: &rx.allocatedFoldedRelPaths
+                ) { cand in
+                    let url = SynergyPathSanitizer.stagingURL(
+                        in: rx.destinationDir,
+                        rootName: cand,
+                        transferId: rx.transferId,
+                        isDirectory: true
+                    )
+                    return fm.fileExists(atPath: url.path)
+                }
+                if renamed {
+                    rx.collisionRenameCount += 1
+                }
+                let rootKey = SynergyPathSanitizer.caseFoldKey(allocatedRoot)
+                let stagedURL = SynergyPathSanitizer.stagingURL(
+                    in: rx.destinationDir,
+                    rootName: allocatedRoot,
+                    transferId: rx.transferId,
+                    isDirectory: true
+                )
+                let created = StagedRootRecord(rootName: allocatedRoot, stagedURL: stagedURL, isDirectory: true)
+                rx.stagedRootsByName[rootKey] = created
+                rx.stagedRootOrder.append(rootKey)
+                mapped = [allocatedRoot]
+                rx.incomingDirMappedRel[rawPrefix] = mapped
+            } else {
+                let rootKey = SynergyPathSanitizer.caseFoldKey(mapped[0])
+                var parentURL = rx.stagedRootsByName[rootKey]!.stagedURL
+                for seg in mapped.dropFirst() {
+                    parentURL = parentURL.appendingPathComponent(seg, isDirectory: true)
+                }
+                let foldedParentPrefix = mapped.map(SynergyPathSanitizer.caseFoldKey).joined(separator: "/")
+                let allocatedChild = allocateChildName(
+                    preferredName: sanitizedSegments[level],
+                    isDirectory: true,
+                    parentURL: parentURL,
+                    foldedParentPrefix: foldedParentPrefix,
+                    rx: rx,
+                    fileManager: fm
+                )
+                mapped.append(allocatedChild)
+                rx.incomingDirMappedRel[rawPrefix] = mapped
+            }
+        }
+        return mapped
+    }
+
     private func handleIncomingTreeEntry(_ entry: FileTreeEntryPayload, rx: ReceiveSession) {
         guard !isReceiveTerminated(rx) else { return }
 
-        guard let segments = SynergyPathSanitizer.validateAndSplitRelativePath(entry.relPath, forWindows: false),
-              let rootName = segments.first else {
+        guard let rawSegments = SynergyPathSanitizer.validateAndSplitRawSegments(entry.relPath, rejectDriveRelative: false),
+              let segments = SynergyPathSanitizer.validateAndSplitRelativePath(entry.relPath, forWindows: false),
+              rawSegments.count == segments.count,
+              !segments.isEmpty else {
             terminateReceiveSynchronously(
                 transferId: rx.transferId,
                 phase: .failed(Self.localizedErrorReason("invalid_path")),
@@ -1877,34 +1983,6 @@ final class FileStreamEngine {
             return
         }
 
-        let rootIsDir = (segments.count > 1) || (entry.kind == "dir")
-        let stagedRoot: StagedRootRecord
-        if var existing = rx.stagedRootsByName[rootName] {
-            if rootIsDir && !existing.isDirectory {
-                existing.isDirectory = true
-                rx.stagedRootsByName[rootName] = existing
-            }
-            stagedRoot = existing
-        } else {
-            let stagedURL = SynergyPathSanitizer.stagingURL(
-                in: rx.destinationDir,
-                rootName: rootName,
-                transferId: rx.transferId,
-                isDirectory: rootIsDir
-            )
-            let created = StagedRootRecord(rootName: rootName, stagedURL: stagedURL, isDirectory: rootIsDir)
-            rx.stagedRootsByName[rootName] = created
-            rx.stagedRootOrder.append(rootName)
-            stagedRoot = created
-        }
-
-        var targetURL = stagedRoot.stagedURL
-        if segments.count > 1 {
-            for seg in segments.dropFirst() {
-                targetURL = targetURL.appendingPathComponent(seg)
-            }
-        }
-
         let now = clockProvider()
         stateLock.lock()
         if !rx.isTerminated {
@@ -1913,8 +1991,21 @@ final class FileStreamEngine {
         stateLock.unlock()
 
         if entry.kind == "dir" {
+            let mapped = resolveOrAllocateDirectory(
+                rawSegments: rawSegments,
+                sanitizedSegments: segments,
+                depth: segments.count,
+                rx: rx,
+                fileManager: fm
+            )
+            let rootKey = SynergyPathSanitizer.caseFoldKey(mapped[0])
+            var targetURL = rx.stagedRootsByName[rootKey]!.stagedURL
+            for seg in mapped.dropFirst() {
+                targetURL = targetURL.appendingPathComponent(seg, isDirectory: true)
+            }
             do {
                 try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                rx.receivedDirs += 1
                 if entry.mtimeMs > 0 {
                     let date = Date(timeIntervalSince1970: Double(entry.mtimeMs) / 1000.0)
                     try? fm.setAttributes([.modificationDate: date], ofItemAtPath: targetURL.path)
@@ -1940,11 +2031,72 @@ final class FileStreamEngine {
             return
         }
 
+        let targetURL: URL
+        if segments.count == 1 {
+            let (allocatedRoot, renamed) = SynergyPathSanitizer.allocateUniqueName(
+                preferredName: segments[0],
+                isDirectory: false,
+                usedFoldedNames: &rx.allocatedFoldedRelPaths
+            ) { cand in
+                let url = SynergyPathSanitizer.stagingURL(
+                    in: rx.destinationDir,
+                    rootName: cand,
+                    transferId: rx.transferId,
+                    isDirectory: false
+                )
+                return fm.fileExists(atPath: url.path)
+            }
+            if renamed {
+                rx.collisionRenameCount += 1
+            }
+            let rootKey = SynergyPathSanitizer.caseFoldKey(allocatedRoot)
+            let stagedURL = SynergyPathSanitizer.stagingURL(
+                in: rx.destinationDir,
+                rootName: allocatedRoot,
+                transferId: rx.transferId,
+                isDirectory: false
+            )
+            let created = StagedRootRecord(rootName: allocatedRoot, stagedURL: stagedURL, isDirectory: false)
+            rx.stagedRootsByName[rootKey] = created
+            rx.stagedRootOrder.append(rootKey)
+            targetURL = stagedURL
+        } else {
+            let parentMapped = resolveOrAllocateDirectory(
+                rawSegments: rawSegments,
+                sanitizedSegments: segments,
+                depth: segments.count - 1,
+                rx: rx,
+                fileManager: fm
+            )
+            let rootKey = SynergyPathSanitizer.caseFoldKey(parentMapped[0])
+            var parentURL = rx.stagedRootsByName[rootKey]!.stagedURL
+            for seg in parentMapped.dropFirst() {
+                parentURL = parentURL.appendingPathComponent(seg, isDirectory: true)
+            }
+            let foldedParentPrefix = parentMapped.map(SynergyPathSanitizer.caseFoldKey).joined(separator: "/")
+            let allocatedLeaf = allocateChildName(
+                preferredName: segments[segments.count - 1],
+                isDirectory: false,
+                parentURL: parentURL,
+                foldedParentPrefix: foldedParentPrefix,
+                rx: rx,
+                fileManager: fm
+            )
+            targetURL = parentURL.appendingPathComponent(allocatedLeaf, isDirectory: false)
+        }
+
         do {
             let parentDir = targetURL.deletingLastPathComponent()
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            // 严禁对同批次已落盘条目执行 removeItem 覆盖
             if fm.fileExists(atPath: targetURL.path) {
-                try fm.removeItem(at: targetURL)
+                terminateReceiveSynchronously(
+                    transferId: rx.transferId,
+                    phase: .failed(Self.localizedErrorReason("file_collision_unexpected")),
+                    notifyPeerReason: "file_collision_unexpected",
+                    alreadyOnWriteQueue: true
+                )
+                return
             }
             guard fm.createFile(atPath: targetURL.path, contents: nil) else {
                 terminateReceiveSynchronously(
@@ -2224,6 +2376,8 @@ final class FileStreamEngine {
         }
         rx.stagedRootsByName.removeAll()
         rx.stagedRootOrder.removeAll()
+        rx.incomingDirMappedRel.removeAll()
+        rx.allocatedFoldedRelPaths.removeAll()
     }
 
     /// M2 铁律：接收端在 `stateLock` 内**同步**置 `isTerminated = true`、摘除活跃表与 `streamId` 映射、立刻发送 0x2A cancel 与终态快照；

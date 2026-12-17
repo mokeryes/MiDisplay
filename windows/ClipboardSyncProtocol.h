@@ -1243,6 +1243,44 @@ namespace ClipboardSync
         return segments;
     }
 
+    inline std::string CaseFoldPathSegment(std::string_view segment)
+    {
+        std::string out;
+        out.reserve(segment.size());
+        for (unsigned char ch : segment)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                out.push_back(static_cast<char>(ch + ('a' - 'A')));
+            }
+            else
+            {
+                out.push_back(static_cast<char>(ch));
+            }
+        }
+        return out;
+    }
+
+    inline std::pair<std::string, std::string> SplitStemAndExtension(
+        std::string_view preferredUtf8Name,
+        bool isDir)
+    {
+        if (isDir)
+        {
+            return { std::string(preferredUtf8Name), std::string() };
+        }
+        size_t dot = preferredUtf8Name.rfind('.');
+        // 隐藏点文件（如 ".gitignore"）无扩展名，整体作为 stem
+        if (dot != std::string_view::npos && dot > 0)
+        {
+            return {
+                std::string(preferredUtf8Name.substr(0, dot)),
+                std::string(preferredUtf8Name.substr(dot))
+            };
+        }
+        return { std::string(preferredUtf8Name), std::string() };
+    }
+
     inline std::filesystem::path ResolveCollisionFreePath(
         std::filesystem::path const& destDir,
         std::string_view preferredUtf8Name,
@@ -1260,26 +1298,7 @@ namespace ClipboardSync
             return candidate;
         }
 
-        std::string stem;
-        std::string ext;
-        if (isDir)
-        {
-            stem = std::string(preferredUtf8Name);
-        }
-        else
-        {
-            size_t dot = preferredUtf8Name.rfind('.');
-            // 隐藏点文件（如 ".gitignore"）无扩展名，整体作为 stem
-            if (dot != std::string_view::npos && dot > 0)
-            {
-                stem = std::string(preferredUtf8Name.substr(0, dot));
-                ext = std::string(preferredUtf8Name.substr(dot));
-            }
-            else
-            {
-                stem = std::string(preferredUtf8Name);
-            }
-        }
+        auto [stem, ext] = SplitStemAndExtension(preferredUtf8Name, isDir);
 
         for (uint64_t idx = 1; idx < 1000000; ++idx)
         {
@@ -2130,6 +2149,12 @@ namespace ClipboardSync
                 return false;
             }
             auto const& segs = *segsOpt;
+            auto rawSegs = SplitRawValidatedSegments(entry.relPath);
+            if (rawSegs.size() != segs.size())
+            {
+                FailAndCleanup("invalid_rel_path");
+                return false;
+            }
 
             std::error_code dirEc;
             std::filesystem::create_directories(m_destDir, dirEc);
@@ -2139,18 +2164,10 @@ namespace ClipboardSync
                 return false;
             }
 
-            std::string const& topName = segs[0];
-            bool topIsDir = (entry.kind == "dir") || (segs.size() > 1);
-            auto& stagedRoot = EnsureStagedRoot(topName, topIsDir);
-
-            std::filesystem::path targetPath = stagedRoot.stagingPath;
-            for (size_t i = 1; i < segs.size(); ++i)
-            {
-                targetPath /= Utf8ToFsPath(segs[i]);
-            }
-
             if (entry.kind == "dir")
             {
+                auto mapped = ResolveOrAllocateDirectory(rawSegs, segs, segs.size());
+                auto targetPath = BuildStagedTargetPath(mapped);
                 std::error_code ec;
                 std::filesystem::create_directories(targetPath, ec);
                 if (ec)
@@ -2158,6 +2175,7 @@ namespace ClipboardSync
                     FailAndCleanup("create_staged_dir_failed");
                     return false;
                 }
+                ++m_dirsDone;
                 if (entry.mtimeMs > 0)
                 {
                     m_dirMtimes.emplace_back(targetPath, entry.mtimeMs);
@@ -2165,7 +2183,29 @@ namespace ClipboardSync
                 return true;
             }
 
-            // 普通文件
+            if (entry.kind != "file")
+            {
+                FailAndCleanup("unknown_entry_kind");
+                return false;
+            }
+
+            // 普通文件（防顶层及任意深度子目录同名/大小写/清洗撞名静默截断覆盖）
+            std::filesystem::path targetPath;
+            if (segs.size() == 1)
+            {
+                auto allocatedRoot = AllocateTopLevelStagedName(segs[0], /*isDir=*/false);
+                auto const& root = CreateStagedRoot(allocatedRoot, /*isDir=*/false);
+                targetPath = root.stagingPath;
+            }
+            else
+            {
+                auto parentMapped = ResolveOrAllocateDirectory(rawSegs, segs, segs.size() - 1);
+                auto parentPath = BuildStagedTargetPath(parentMapped);
+                auto foldedParentPrefix = JoinFoldedSegments(parentMapped);
+                auto allocatedLeaf = AllocateChildName(segs.back(), /*isDir=*/false, parentPath, foldedParentPrefix);
+                targetPath = parentPath / Utf8ToFsPath(allocatedLeaf);
+            }
+
             if (targetPath.has_parent_path())
             {
                 std::error_code ec;
@@ -2175,6 +2215,12 @@ namespace ClipboardSync
                     FailAndCleanup("create_parent_dir_failed");
                     return false;
                 }
+            }
+
+            if (ExistsOnDisk(targetPath))
+            {
+                FailAndCleanup("file_collision_unexpected");
+                return false;
             }
 
             m_openFile.open(targetPath, std::ios::binary | std::ios::trunc);
@@ -2323,6 +2369,8 @@ namespace ClipboardSync
         bool ManifestFinal() const noexcept { return m_manifestFinal; }
         int TotalFiles() const noexcept { return m_totalFiles; }
         int FilesDone() const noexcept { return m_filesDone; }
+        int DirsDone() const noexcept { return m_dirsDone; }
+        int CollisionRenameCount() const noexcept { return m_collisionRenameCount; }
         uint64_t TotalBytes() const noexcept { return m_totalBytes; }
         uint64_t BytesDone() const noexcept { return m_bytesDone; }
         std::vector<std::filesystem::path> const& FinalizedPaths() const noexcept { return m_finalizedPaths; }
@@ -2335,21 +2383,168 @@ namespace ClipboardSync
             bool isDir{ false };
         };
 
-        StagedRoot& EnsureStagedRoot(std::string const& topName, bool isDir)
+        static bool ExistsOnDisk(std::filesystem::path const& p)
         {
-            auto it = m_stagedRoots.find(topName);
-            if (it != m_stagedRoots.end())
+            std::error_code ec;
+            auto st = std::filesystem::symlink_status(p, ec);
+            return !ec && std::filesystem::exists(st);
+        }
+
+        static std::vector<std::string> SplitRawValidatedSegments(std::string_view relPath)
+        {
+            std::vector<std::string> result;
+            size_t pos = 0;
+            while (pos <= relPath.size())
             {
-                if (isDir) it->second.isDir = true;
-                return it->second;
+                size_t slash = relPath.find('/', pos);
+                if (slash == std::string_view::npos)
+                {
+                    result.emplace_back(relPath.substr(pos));
+                    break;
+                }
+                result.emplace_back(relPath.substr(pos, slash - pos));
+                pos = slash + 1;
             }
-            std::string stageName = "." + topName + "." + m_transferId + ".midisplay-part";
+            return result;
+        }
+
+        static std::string JoinFoldedSegments(std::vector<std::string> const& segs)
+        {
+            std::string out;
+            for (size_t i = 0; i < segs.size(); ++i)
+            {
+                if (i > 0) out.push_back('/');
+                out += CaseFoldPathSegment(segs[i]);
+            }
+            return out;
+        }
+
+        std::filesystem::path MakeStagingPath(std::string const& rootName) const
+        {
+            std::string stageName = "." + rootName + "." + m_transferId + ".midisplay-part";
+            return m_destDir / Utf8ToFsPath(stageName);
+        }
+
+        std::filesystem::path BuildStagedTargetPath(std::vector<std::string> const& mappedSegs) const
+        {
+            auto rootKey = CaseFoldPathSegment(mappedSegs[0]);
+            std::filesystem::path target = m_stagedRoots.at(rootKey).stagingPath;
+            for (size_t i = 1; i < mappedSegs.size(); ++i)
+            {
+                target /= Utf8ToFsPath(mappedSegs[i]);
+            }
+            return target;
+        }
+
+        StagedRoot& CreateStagedRoot(std::string const& allocatedName, bool isDir)
+        {
+            std::string foldedKey = CaseFoldPathSegment(allocatedName);
             StagedRoot root{};
-            root.preferredName = topName;
-            root.stagingPath = m_destDir / Utf8ToFsPath(stageName);
+            root.preferredName = allocatedName;
+            root.stagingPath = MakeStagingPath(allocatedName);
             root.isDir = isDir;
-            m_stagedOrder.push_back(topName);
-            return m_stagedRoots.emplace(topName, std::move(root)).first->second;
+            m_stagedOrder.push_back(foldedKey);
+            return m_stagedRoots.emplace(std::move(foldedKey), std::move(root)).first->second;
+        }
+
+        std::string AllocateTopLevelStagedName(std::string const& preferredName, bool isDir)
+        {
+            std::string baseFold = CaseFoldPathSegment(preferredName);
+            if (m_allocatedFoldedRelPaths.find(baseFold) == m_allocatedFoldedRelPaths.end()
+                && !ExistsOnDisk(MakeStagingPath(preferredName)))
+            {
+                m_allocatedFoldedRelPaths.insert(std::move(baseFold));
+                return preferredName;
+            }
+
+            auto [stem, ext] = SplitStemAndExtension(preferredName, isDir);
+            for (uint64_t idx = 1; idx < 1000000; ++idx)
+            {
+                std::string cand = stem + " (" + std::to_string(idx) + ")" + ext;
+                std::string fold = CaseFoldPathSegment(cand);
+                if (m_allocatedFoldedRelPaths.find(fold) == m_allocatedFoldedRelPaths.end()
+                    && !ExistsOnDisk(MakeStagingPath(cand)))
+                {
+                    m_allocatedFoldedRelPaths.insert(std::move(fold));
+                    ++m_collisionRenameCount;
+                    return cand;
+                }
+            }
+            std::string fallback = stem + " (" + GenerateRandomHex(4) + ")" + ext;
+            m_allocatedFoldedRelPaths.insert(CaseFoldPathSegment(fallback));
+            ++m_collisionRenameCount;
+            return fallback;
+        }
+
+        std::string AllocateChildName(
+            std::string const& preferredName,
+            bool isDir,
+            std::filesystem::path const& parentDiskPath,
+            std::string const& foldedParentPrefix)
+        {
+            std::string baseFold = foldedParentPrefix + "/" + CaseFoldPathSegment(preferredName);
+            if (m_allocatedFoldedRelPaths.find(baseFold) == m_allocatedFoldedRelPaths.end()
+                && !ExistsOnDisk(parentDiskPath / Utf8ToFsPath(preferredName)))
+            {
+                m_allocatedFoldedRelPaths.insert(std::move(baseFold));
+                return preferredName;
+            }
+
+            auto [stem, ext] = SplitStemAndExtension(preferredName, isDir);
+            for (uint64_t idx = 1; idx < 1000000; ++idx)
+            {
+                std::string cand = stem + " (" + std::to_string(idx) + ")" + ext;
+                std::string fold = foldedParentPrefix + "/" + CaseFoldPathSegment(cand);
+                if (m_allocatedFoldedRelPaths.find(fold) == m_allocatedFoldedRelPaths.end()
+                    && !ExistsOnDisk(parentDiskPath / Utf8ToFsPath(cand)))
+                {
+                    m_allocatedFoldedRelPaths.insert(std::move(fold));
+                    ++m_collisionRenameCount;
+                    return cand;
+                }
+            }
+            std::string fallback = stem + " (" + GenerateRandomHex(4) + ")" + ext;
+            m_allocatedFoldedRelPaths.insert(foldedParentPrefix + "/" + CaseFoldPathSegment(fallback));
+            ++m_collisionRenameCount;
+            return fallback;
+        }
+
+        std::vector<std::string> ResolveOrAllocateDirectory(
+            std::vector<std::string> const& rawSegs,
+            std::vector<std::string> const& sanSegs,
+            size_t depth)
+        {
+            std::vector<std::string> mapped;
+            std::string rawPrefix;
+            for (size_t level = 0; level < depth; ++level)
+            {
+                if (level > 0) rawPrefix.push_back('/');
+                rawPrefix += rawSegs[level];
+
+                auto it = m_incomingDirMappedRel.find(rawPrefix);
+                if (it != m_incomingDirMappedRel.end())
+                {
+                    mapped = it->second;
+                    continue;
+                }
+
+                if (level == 0)
+                {
+                    auto allocatedRoot = AllocateTopLevelStagedName(sanSegs[0], /*isDir=*/true);
+                    CreateStagedRoot(allocatedRoot, /*isDir=*/true);
+                    mapped = { std::move(allocatedRoot) };
+                    m_incomingDirMappedRel.emplace(rawPrefix, mapped);
+                }
+                else
+                {
+                    auto parentDiskPath = BuildStagedTargetPath(mapped);
+                    auto foldedParentPrefix = JoinFoldedSegments(mapped);
+                    auto allocatedChild = AllocateChildName(sanSegs[level], /*isDir=*/true, parentDiskPath, foldedParentPrefix);
+                    mapped.push_back(std::move(allocatedChild));
+                    m_incomingDirMappedRel.emplace(rawPrefix, mapped);
+                }
+            }
+            return mapped;
         }
 
         std::optional<uint64_t> QueryFreeSpace(std::filesystem::path const& dir) const
@@ -2394,6 +2589,8 @@ namespace ClipboardSync
         bool m_manifestFinal{ false };
         int m_totalFiles{ 0 };
         int m_filesDone{ 0 };
+        int m_dirsDone{ 0 };
+        int m_collisionRenameCount{ 0 };
         uint64_t m_totalBytes{ 0 };
         uint64_t m_bytesDone{ 0 };
 
@@ -2409,6 +2606,8 @@ namespace ClipboardSync
 
         std::vector<std::string> m_stagedOrder;
         std::unordered_map<std::string, StagedRoot> m_stagedRoots;
+        std::unordered_map<std::string, std::vector<std::string>> m_incomingDirMappedRel;
+        std::unordered_set<std::string> m_allocatedFoldedRelPaths;
         std::vector<std::pair<std::filesystem::path, int64_t>> m_dirMtimes;
         std::vector<std::filesystem::path> m_finalizedPaths;
 

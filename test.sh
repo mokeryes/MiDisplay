@@ -16,17 +16,42 @@ swiftc -Onone -swift-version 5 \
 
 "$TEST_BIN"
 
-# 独立运行拆分出的测试套件（无需改动 macos/Tests/main.swift，避免多分支合并冲突）
-RUNNER_DIR="build/bundled_adb_runner"
+# 自动发现尚未在 macos/Tests/main.swift 中注册的 *Tests.swift 套件（零合并冲突）
+RUNNER_DIR="build/extra_tests_runner"
 mkdir -p "$RUNNER_DIR"
-printf 'runBundledAdbTests()\n' > "$RUNNER_DIR/main.swift"
-BUNDLED_ADB_TEST_BIN="build/BundledAdbTests"
+EXTRA_MAIN="$RUNNER_DIR/main.swift"
+: > "$EXTRA_MAIN"
 
-swiftc -Onone -swift-version 5 \
-  -target "${ARCH}-apple-macos13.0" \
-  "${CORE_SOURCES[@]}" \
-  macos/Tests/BundledAdbTests.swift \
-  "$RUNNER_DIR/main.swift" \
-  -o "$BUNDLED_ADB_TEST_BIN"
+EXTRA_TEST_FILES=()
+EXTRA_TEST_FUNCS=()
+typeset -A SEEN_EXTRA_FUNCS
 
-"$BUNDLED_ADB_TEST_BIN"
+for test_file in macos/Tests/*Tests.swift(N); do
+  file_added=0
+  while IFS= read -r fn_name; do
+    [[ -z "$fn_name" ]] && continue
+    [[ -n "${SEEN_EXTRA_FUNCS[$fn_name]-}" ]] && continue
+    if ! grep -v '^[[:space:]]*//' macos/Tests/main.swift | grep -Eq "(^|[^A-Za-z0-9_])${fn_name}[[:space:]]*\("; then
+      SEEN_EXTRA_FUNCS[$fn_name]=1
+      EXTRA_TEST_FUNCS+=("$fn_name")
+      if (( file_added == 0 )); then
+        EXTRA_TEST_FILES+=("$test_file")
+        file_added=1
+      fi
+    fi
+  done < <(sed -nE 's/^[[:space:]]*((public|internal)[[:space:]]+)?func[[:space:]]+(run[A-Za-z0-9_]+Tests)[[:space:]]*\(\).*/\3/p' "$test_file")
+done
+
+if (( ${#EXTRA_TEST_FUNCS[@]} > 0 )); then
+  for fn_name in "${EXTRA_TEST_FUNCS[@]}"; do
+    printf '%s()\n' "$fn_name" >> "$EXTRA_MAIN"
+  done
+  EXTRA_TEST_BIN="build/ExtraCoreTests"
+  swiftc -Onone -swift-version 5 \
+    -target "${ARCH}-apple-macos13.0" \
+    "${CORE_SOURCES[@]}" \
+    "${EXTRA_TEST_FILES[@]}" \
+    "$EXTRA_MAIN" \
+    -o "$EXTRA_TEST_BIN"
+  "$EXTRA_TEST_BIN"
+fi
