@@ -808,13 +808,16 @@ final class CursorPortalOverlayController {
         remoteDragOverlay != .none
     }
 
-    /// 源端本地拖拽文件探测完成后设置/清理拖拽浮标覆盖（仅在 `.armedLocal` 态点亮，不干扰常规跨屏或远端拖拽浮标）。
+    /// 源端本地拖拽文件探测完成后设置/清理拖拽浮标覆盖（在 `.armedLocal` 与受控端 `.armedRemoteReturn` 态点亮，不干扰常规跨屏或远端入站拖拽浮标）。
     func setLocalDragOverlay(_ state: DragOverlayState, cursorCGPoint: CGPoint? = nil) {
         guard localDragOverlay != state else { return }
         localDragOverlay = state
         guard remoteDragOverlay == .none else { return }
-        if case .armedLocal = currentMode {
+        switch currentMode {
+        case .armedLocal, .armedRemoteReturn:
             renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+        case .hidden, .blockedNoPeerDisplay:
+            break
         }
     }
 
@@ -886,7 +889,14 @@ final class CursorPortalOverlayController {
 
         case .armedRemoteReturn(let seams, let peerHostName):
             ensureHaloPanel()
-            haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
+            switch localDragOverlay {
+            case .fileDrag(let iconKind, let itemCount):
+                haloView?.style = .armedDrag(iconKind: iconKind, itemCount: itemCount)
+            case .unsupportedPromise:
+                haloView?.style = .armedDragUnsupported
+            case .none:
+                haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
+            }
             resizeHaloPanel()
             if let pt = cursorCGPoint ?? currentCursorCGPoint() {
                 positionHalo(atCursorCGPoint: pt)

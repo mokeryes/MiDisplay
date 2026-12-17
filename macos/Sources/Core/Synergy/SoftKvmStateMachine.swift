@@ -3656,15 +3656,31 @@ struct SoftKvmStateMachine: Sendable {
         return (transformedEvents, effects)
     }
 
+    /// 在受控态 Path A 恢复挂起的反向拖拽时重新记账 `.left` 鼠标按下态，确保后续看门狗/断连 Sweep 准确释放。
+    mutating func restoreHeldControlledMouseButton(_ buttonCode: UInt16, atMs nowMs: Int64) {
+        guard case .controlledByPeer = state else { return }
+        controlledSweepTracker.recordMouseButton(buttonCode, isDown: true, atMs: nowMs)
+    }
+
     /// 受控态下移动光标后调用：当远端用户按住解锁键（`isCrossingArmedOnRemote == true`）且通过同屏同边防反弹门控后
     /// 将光标推至返回重叠接缝，立即执行 `Key-Up Sweep`、隐藏门户浮层、发送 `0x31` `KvmCrossLeave` 并切回 `.locked`。
+    /// - Parameters:
+    ///   - isLocalDragging: 为 `true` 时启用 `SoftKvmDragSeamHysteresis` 拖拽贴边阻尼，防止受控端拖文件贴边时误触返回；为 `false` 时保持现有即时穿越行为。
+    ///   - preserveLeftButtonInSweep: 为 `true` 时在 `Key-Up Sweep` 中跳过左键（保留受控端原生拖拽会话挂起供反向跨设备文件拖拽）。
     mutating func handleControlledCursorAt(
         _ cursor: CGPoint,
         from explicitPrev: CGPoint? = nil,
         delta: CGVector,
         context: SoftKvmContext,
-        nowMs: Int64
+        nowMs: Int64,
+        isLocalDragging: Bool = false,
+        preserveLeftButtonInSweep: Bool = false
     ) -> [SoftKvmEffect] {
+        if !isLocalDragging && wasLocalDragging {
+            dragSeamHysteresis.reset()
+        }
+        wasLocalDragging = isLocalDragging
+
         guard case .controlledByPeer(let sessionId) = state else {
             return []
         }
@@ -3686,22 +3702,41 @@ struct SoftKvmStateMachine: Sendable {
         }
 
         guard isCrossingArmedOnRemote else {
+            dragSeamHysteresis.reset()
             prevCursorPoint = cursor
             return []
         }
 
-        var matched: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
-        for seam in seams {
-            if blockGuardedSeam,
-               let guardState = entryBounceGuard,
-               seam.localDisplay.displayKey == guardState.displayKey,
-               seam.localEdge == guardState.enteredEdge {
-                continue
+        let blockedGuardSnapshot = blockGuardedSeam ? entryBounceGuard : nil
+        let isBlockedByBounceGuard: (SoftKvmResolvedSeam) -> Bool = { seam in
+            guard let guardState = blockedGuardSnapshot else {
+                return false
             }
-            if let hit = seam.crossingHitPoint(from: prev, to: cursor, delta: delta) {
-                matched = (seam, hit)
-                break
+            return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
+        }
+
+        let matched: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+        if isLocalDragging {
+            matched = dragSeamHysteresis.evaluate(
+                seams: seams,
+                blockedSeamFilter: isBlockedByBounceGuard,
+                from: prev,
+                to: cursor,
+                delta: delta,
+                nowMs: nowMs
+            )
+        } else {
+            var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+            for seam in seams {
+                if isBlockedByBounceGuard(seam) {
+                    continue
+                }
+                if let hit = seam.crossingHitPoint(from: prev, to: cursor, delta: delta) {
+                    hitPair = (seam, hit)
+                    break
+                }
             }
+            matched = hitPair
         }
         guard let (seam, crossPt) = matched else {
             prevCursorPoint = cursor
@@ -3710,16 +3745,20 @@ struct SoftKvmStateMachine: Sendable {
 
         let returnPoint = seam.mapControlledLocalToMasterReturn(cursorPoint: crossPt)
         let swept = controlledSweepTracker.drainSweep()
+        let sweepButtons = preserveLeftButtonInSweep
+            ? swept.buttons.filter { $0 != KvmMouseButton.left.rawValue }
+            : swept.buttons
 
         state = .locked
         isCrossingArmedOnRemote = false
         entryBounceGuard = nil
+        resetLocalDragSeamHysteresis()
         prevCursorPoint = nil
         lastOutboundSessionEndMs = nowMs
 
         var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
-        if !swept.keys.isEmpty || !swept.buttons.isEmpty {
-            effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+        if !swept.keys.isEmpty || !sweepButtons.isEmpty {
+            effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: sweepButtons))
         }
         effects.append(.sendCrossLeave(KvmCrossLeavePayload(
             sessionId: sessionId,

@@ -218,9 +218,19 @@ func resolveDragFileIconKind(items: [RemoteFileTopEntry]) -> DragFileIconKind {
 }
 
 struct DragSessionSyncPayload: Codable, Equatable, Sendable {
+    static let actionEnter = "enter"
+    static let actionCancel = "cancel"
+    static let actionResumeSource = "resume_source"
+    static let actionCommitSourceCancel = "commit_source_cancel"
+
     let dragId: String
     let kvmSessionId: UInt32
-    let action: String // "enter" | "cancel"
+    /// 支持 4 种跨设备拖拽协同动作：
+    /// - `"enter"`：拖出源端跨过接缝时发出（正向在 `0x30` 之后；反向由受控端严格在 `0x31` 之前发出）
+    /// - `"cancel"`：取消跨设备拖拽（正向由源端发出；反向由主控接收端 Path B 或安全中止发出，受控源端吊销 token 并安全取消）
+    /// - `"resume_source"`：反向 Path A 主控接收端拖回受控源端时严格在 `0x30` 之前发出（吊销 token、保留挂起的源端拖拽）
+    /// - `"commit_source_cancel"`：反向 Path C 主控接收端落点提交时发出（受控源端安全取消拖拽但保留 30s token 供 `0x25` 拉流）
+    let action: String // "enter" | "cancel" | "resume_source" | "commit_source_cancel"
     let originHostId: String
     let token: String
     let iconKind: DragFileIconKind
@@ -228,6 +238,26 @@ struct DragSessionSyncPayload: Codable, Equatable, Sendable {
     let hasDirectories: Bool
     let knownBytes: UInt64
     let items: [RemoteFileTopEntry]
+
+    static func makeControlAction(
+        dragId: String,
+        kvmSessionId: UInt32,
+        action: String,
+        originHostId: String = ""
+    ) -> DragSessionSyncPayload {
+        DragSessionSyncPayload(
+            dragId: dragId,
+            kvmSessionId: kvmSessionId,
+            action: action,
+            originHostId: originHostId,
+            token: "",
+            iconKind: .generic,
+            itemCount: 0,
+            hasDirectories: false,
+            knownBytes: 0,
+            items: []
+        )
+    }
 
     init(
         dragId: String,
@@ -255,7 +285,7 @@ struct DragSessionSyncPayload: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.dragId = try c.decode(String.self, forKey: .dragId)
+        self.dragId = try c.decodeIfPresent(String.self, forKey: .dragId) ?? ""
         self.kvmSessionId = try c.decodeIfPresent(UInt32.self, forKey: .kvmSessionId) ?? 0
         self.action = try c.decode(String.self, forKey: .action)
         self.originHostId = try c.decodeIfPresent(String.self, forKey: .originHostId) ?? ""

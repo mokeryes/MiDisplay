@@ -37,6 +37,8 @@ final class ClipboardSyncController: ObservableObject {
     /// 跨设备拖拽回调（由 `AppState` 与 `SoftKvmController` 双向接线，与常规剪贴板状态机 100% 物理隔离）
     var onInboundDragOverlayChanged: (@MainActor (CursorPortalOverlayController.DragOverlayState) -> Void)?
     var currentDropCursorProvider: (@MainActor () -> CGPoint)?
+    var kvmStateProvider: (@MainActor () -> SoftKvmState)?
+    var onReverseDragSyncReceived: (@MainActor (DragSessionSyncPayload) -> Void)?
 
     let engine: ClipboardSyncEngine
     private unowned let peerLink: PeerLinkController
@@ -164,12 +166,16 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func wireCrossDeviceDragHandlers() {
+        // 严格 FIFO 主线程派发（B1）：与 SoftKvmController 的 0x30/0x31/0x32 同走 DispatchQueue.main.async，
+        // 杜绝非结构化 Task { @MainActor } 导致的 0x2B/0x31、0x2B/0x30、0x32/0x2C 乱序竞态。
         peerLink.connection.registerControlHandler(for: .dragSessionSync) { [weak self] _, payload in
             guard let decoded = try? JSONDecoder().decode(DragSessionSyncPayload.self, from: payload) else {
                 return
             }
-            Task { @MainActor [weak self] in
-                self?.handleIncomingDragSessionSync(decoded)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleIncomingDragSessionSync(decoded)
+                }
             }
         }
 
@@ -177,28 +183,45 @@ final class ClipboardSyncController: ObservableObject {
             guard let decoded = try? JSONDecoder().decode(DragDropCommitPayload.self, from: payload) else {
                 return
             }
-            Task { @MainActor [weak self] in
-                self?.handleIncomingDragDropCommit(decoded)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleIncomingDragDropCommit(decoded)
+                }
             }
         }
     }
 
     private func handleIncomingDragSessionSync(_ payload: DragSessionSyncPayload) {
+        let kvmState = kvmStateProvider?() ?? .locked
         switch payload.action {
-        case "enter":
+        case DragSessionSyncPayload.actionEnter:
             guard !payload.dragId.isEmpty, !payload.token.isEmpty, !payload.items.isEmpty else {
                 return
             }
-            activeInboundDragSession = payload
-            let count = max(payload.itemCount, payload.items.count)
-            onInboundDragOverlayChanged?(.fileDrag(iconKind: payload.iconKind, itemCount: count))
-            AppLogger.shared.info(
-                "跨设备文件拖拽入站开始: dragId=\(payload.dragId), session=#\(payload.kvmSessionId), icon=\(payload.iconKind.rawValue), items=\(count)",
-                category: .peer
-            )
+            if case .controlledByPeer(let currentSessionId) = kvmState {
+                // B2：正向入站校验当前受控会话 ID，阻断过期或跨会话幽灵浮标
+                if payload.kvmSessionId != 0 && payload.kvmSessionId != currentSessionId {
+                    AppLogger.shared.warning(
+                        "忽略会话不匹配的跨设备文件拖拽入站: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
+                        category: .peer
+                    )
+                    return
+                }
+                activeInboundDragSession = payload
+                let count = max(payload.itemCount, payload.items.count)
+                onInboundDragOverlayChanged?(.fileDrag(iconKind: payload.iconKind, itemCount: count))
+                AppLogger.shared.info(
+                    "跨设备文件拖拽入站开始: dragId=\(payload.dragId), session=#\(payload.kvmSessionId), icon=\(payload.iconKind.rawValue), items=\(count)",
+                    category: .peer
+                )
+            } else {
+                // 非 ControlledByPeer 态：转交 SoftKvmController 判定是否为反向拖入（CrossedToPeer 暂存或 500ms 迟到窗口），其余状态严禁点亮幽灵浮标
+                onReverseDragSyncReceived?(payload)
+            }
 
-        case "cancel":
-            if activeInboundDragSession == nil || payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId {
+        case DragSessionSyncPayload.actionCancel:
+            if activeInboundDragSession != nil,
+               payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId {
                 activeInboundDragSession = nil
                 onInboundDragOverlayChanged?(.none)
                 AppLogger.shared.info(
@@ -206,6 +229,11 @@ final class ClipboardSyncController: ObservableObject {
                     category: .peer
                 )
             }
+            onReverseDragSyncReceived?(payload)
+
+        case DragSessionSyncPayload.actionResumeSource,
+             DragSessionSyncPayload.actionCommitSourceCancel:
+            onReverseDragSyncReceived?(payload)
 
         default:
             break
@@ -217,18 +245,52 @@ final class ClipboardSyncController: ObservableObject {
         guard let session = activeInboundDragSession, session.dragId == payload.dragId else {
             return
         }
+        // B5：校验 kvmSessionId（非 0 时须与当前入站会话及受控态一致）
+        if payload.kvmSessionId != 0 {
+            if session.kvmSessionId != 0 && session.kvmSessionId != payload.kvmSessionId {
+                AppLogger.shared.warning(
+                    "忽略会话不匹配的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), expected=#\(session.kvmSessionId)",
+                    category: .peer
+                )
+                return
+            }
+            if let kvmState = kvmStateProvider?(),
+               case .controlledByPeer(let currentSessionId) = kvmState,
+               currentSessionId != payload.kvmSessionId {
+                AppLogger.shared.warning(
+                    "忽略过期受控会话的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
+                    category: .peer
+                )
+                return
+            }
+        }
         activeInboundDragSession = nil
 
+        let dropPoint = currentDropCursorProvider?() ?? CGEvent(source: nil)?.location ?? .zero
+        executeDragDropPull(session: session, dropPoint: dropPoint)
+    }
+
+    /// 主控端反向接收拖拽 Path C 提交入口（绝不触碰 `ClipboardSyncEngine` 逻辑时钟与 `NSPasteboard.general`）。
+    func commitReverseInboundDragDrop(_ session: DragSessionSyncPayload, at dropPoint: CGPoint) {
+        executeDragDropPull(session: session, dropPoint: dropPoint)
+    }
+
+    private func executeDragDropPull(session: DragSessionSyncPayload, dropPoint: CGPoint) {
         if activeTransfer?.phase.isActive == true {
             resurfaceCapsuleForActiveTransfer()
             AppLogger.shared.warning(
-                "跨设备文件拖拽投放时已有进行中的文件传输，已忽略本次投放: dragId=\(payload.dragId)",
+                "跨设备文件拖拽投放时已有进行中的文件传输，已忽略本次投放: dragId=\(session.dragId)",
                 category: .peer
             )
             return
         }
 
-        let dropPoint = currentDropCursorProvider?() ?? CGEvent(source: nil)?.location ?? .zero
+        // B4：提交前预检 Bulk 数据通道连通性，未连通时即时报错提示，防止传输卡死在 .preparing
+        guard peerLink.isBulkConnected else {
+            surfaceBulkDisconnectedDragDropError(for: session)
+            return
+        }
+
         let resolveStart = ProcessInfo.processInfo.systemUptime
         let itemCount = max(session.itemCount, session.items.count)
 
@@ -249,6 +311,10 @@ final class ClipboardSyncController: ObservableObject {
 
             guard self.activeTransfer?.phase.isActive != true else {
                 self.resurfaceCapsuleForActiveTransfer()
+                return
+            }
+            guard self.peerLink.isBulkConnected else {
+                self.surfaceBulkDisconnectedDragDropError(for: session)
                 return
             }
 
@@ -275,6 +341,39 @@ final class ClipboardSyncController: ObservableObject {
                 fallbackPathSummary: fallbackPathSummary
             )
         }
+    }
+
+    private func surfaceBulkDisconnectedDragDropError(for session: DragSessionSyncPayload) {
+        let itemCount = max(session.itemCount, session.items.count)
+        let title: String
+        if let first = session.items.first {
+            title = itemCount <= 1 ? first.name : "\(first.name) 等 \(itemCount) 个项目"
+        } else {
+            title = "\(itemCount) 个项目"
+        }
+        AppLogger.shared.warning(
+            "跨设备文件拖拽投放失败：Bulk 文件通道未连通，已中止拉流避免卡死 (dragId=\(session.dragId))",
+            category: .peer
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+        let failedSnapshot = TransferProgressSnapshot(
+            transferId: "drag-err-\(session.dragId)",
+            direction: .receiving,
+            title: title,
+            itemCount: itemCount,
+            completedFiles: 0,
+            totalFiles: itemCount,
+            bytesDone: 0,
+            totalBytes: session.knownBytes,
+            manifestFinal: true,
+            speedBytesPerSec: 0,
+            etaSeconds: nil,
+            phase: .failed("文件传输通道未连接，请稍后重试"),
+            destinationURL: nil,
+            finalizedURLs: [],
+            startedAtUptime: now
+        )
+        handleTransferProgress(failedSnapshot)
     }
 
     // MARK: - 用户操作 API（供 PanelContent / PeerSettingsView / MenuBarController 调用）
