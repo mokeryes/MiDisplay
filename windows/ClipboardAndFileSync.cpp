@@ -1103,6 +1103,18 @@ namespace ClipboardAndFileSync
                 drag.knownBytes,
                 !drag.hasDirectories);
 
+            std::string kindTag = (dropTarget.kind == DropTargetKind::Desktop)
+                ? "desktop"
+                : ((dropTarget.kind == DropTargetKind::Explorer) ? "explorer" : "fallback_default");
+            MiDisplay::AppLogger::Shared().Info(
+                "[DRAG-DROP] pull_start dragId=" + drag.dragId
+                + " transferId=" + transferId
+                + " target=" + kindTag
+                + " dest=" + Util::WideToUtf8(dropTarget.destDir)
+                + " count=" + std::to_string((std::max)(1, drag.itemCount))
+                + " knownBytes=" + std::to_string(drag.knownBytes),
+                MiDisplay::LogCategory::App);
+
             ClipboardSync::FilePullRequestPayload req{};
             req.transferId = transferId;
             req.token = drag.token;
@@ -1318,15 +1330,25 @@ namespace ClipboardAndFileSync
         std::vector<std::filesystem::path> const& paths)
     {
         if (!m_impl || m_impl->stopping.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
-        m_impl->dragFileToken.Authorize(token, dragId, paths, NowSteadyMs(), kDragFileTokenTtlMs);
+        {
+            std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+            m_impl->dragFileToken.Authorize(token, dragId, paths, NowSteadyMs(), kDragFileTokenTtlMs);
+        }
+        MiDisplay::AppLogger::Shared().Info(
+            "[DRAG-TOKEN] authorize dragId=" + dragId + " items=" + std::to_string(paths.size()),
+            MiDisplay::LogCategory::App);
     }
 
     void Manager::RevokeDragToken(std::string const& dragId)
     {
         if (!m_impl) return;
-        std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
-        m_impl->dragFileToken.Revoke(dragId);
+        {
+            std::lock_guard<std::mutex> lock(m_impl->dragTokenMutex);
+            m_impl->dragFileToken.Revoke(dragId);
+        }
+        MiDisplay::AppLogger::Shared().Info(
+            "[DRAG-TOKEN] revoke dragId=" + (dragId.empty() ? std::string("*") : dragId),
+            MiDisplay::LogCategory::App);
     }
 
     void Manager::ClearRemoteDragSession()
@@ -1337,6 +1359,23 @@ namespace ClipboardAndFileSync
             m_impl->activeRemoteDrag.reset();
             m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
         }
+    }
+
+    void Manager::TriggerReverseDragDropReceive(
+        ClipboardSync::DragSessionSyncPayload const& drag,
+        int dropX,
+        int dropY)
+    {
+        if (!m_impl || m_impl->stopping.load(std::memory_order_acquire)) return;
+        POINT pt{ dropX, dropY };
+        auto dropTarget = m_impl->DetectDropTargetAtPoint(pt);
+        MiDisplay::AppLogger::Shared().Info(
+            "[DRAG-REV] ctrl_commit_drop dragId=" + drag.dragId
+            + " pt=(" + std::to_string(dropX) + "," + std::to_string(dropY) + ")"
+            + " kind=" + std::to_string(static_cast<int>(dropTarget.kind))
+            + " dest=" + Util::WideToUtf8(dropTarget.destDir),
+            MiDisplay::LogCategory::App);
+        m_impl->TriggerDragDropReceive(drag, dropTarget);
     }
 
     void Manager::HandleClipboardUpdate()
@@ -1899,6 +1938,13 @@ namespace ClipboardAndFileSync
             auto pktOpt = ClipboardSync::ParseDragSessionSync(json);
             if (!pktOpt) return;
             auto const& pkt = *pktOpt;
+            MiDisplay::AppLogger::Shared().Info(
+                "[DRAG-SYNC] clip_recv_0x2B action=" + pkt.action
+                + " dragId=" + pkt.dragId
+                + " sid=#" + std::to_string(pkt.kvmSessionId)
+                + " count=" + std::to_string(pkt.itemCount)
+                + " icon=" + ClipboardSync::DragFileIconKindToString(pkt.iconKind),
+                MiDisplay::LogCategory::App);
             if (pkt.action == "enter")
             {
                 m_impl->activeRemoteDrag = pkt;
@@ -1914,6 +1960,7 @@ namespace ClipboardAndFileSync
                     m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
                 }
             }
+            // resume_source / commit_source_cancel 由 SoftKvm::Engine 反向拖拽通道同步消费，此处不改动 activeRemoteDrag 或 dragFileToken
             break;
         }
         case PeerProtocol::PeerMessageType::DragDropCommit:
@@ -1921,10 +1968,17 @@ namespace ClipboardAndFileSync
             auto commitOpt = ClipboardSync::ParseDragDropCommit(json);
             if (!commitOpt) return;
             auto const& commit = *commitOpt;
+            MiDisplay::AppLogger::Shared().Info(
+                "[DRAG-SYNC] clip_recv_0x2C dragId=" + commit.dragId
+                + " sid=#" + std::to_string(commit.kvmSessionId),
+                MiDisplay::LogCategory::App);
             m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
             if (!m_impl->activeRemoteDrag.has_value()
                 || m_impl->activeRemoteDrag->dragId != commit.dragId)
             {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[DRAG-SYNC] clip_recv_0x2C_ignored no_matching_active_drag dragId=" + commit.dragId,
+                    MiDisplay::LogCategory::App);
                 return;
             }
             auto drag = std::move(*m_impl->activeRemoteDrag);
@@ -2294,6 +2348,7 @@ namespace ClipboardAndFileSync
     void Manager::AuthorizeDragToken(std::string const&, std::string const&, std::vector<std::filesystem::path> const&) {}
     void Manager::RevokeDragToken(std::string const&) {}
     void Manager::ClearRemoteDragSession() {}
+    void Manager::TriggerReverseDragDropReceive(ClipboardSync::DragSessionSyncPayload const&, int, int) {}
     void Manager::HandleClipboardUpdate() {}
     bool Manager::HandleHotkey(int) { return false; }
     void Manager::Tick() {}

@@ -147,6 +147,36 @@ namespace SoftKvm
             return rootHwnd ? FindWindowExW(rootHwnd, nullptr, L"ShellTabWindowClass", nullptr) : nullptr;
         }
 
+        // 校验起始点是否位于 Explorer 文件列表视图（SHELLDLL_DefView 及其后代 DirectUIHWND / SysListView32），
+        // 避免在地址栏、搜索框或导航栏拖选文本时误取文件列表选中项
+        bool IsInsideExplorerFileView(HWND hitHwnd, HWND rootHwnd) noexcept
+        {
+            HWND cur = hitHwnd;
+            for (int depth = 0; cur && cur != rootHwnd && depth < 16; ++depth)
+            {
+                if (WindowHasClassName(cur, L"SHELLDLL_DefView"))
+                {
+                    return true;
+                }
+                cur = GetParent(cur);
+            }
+            return false;
+        }
+
+        bool QueryCurrentProcessElevated() noexcept
+        {
+            HANDLE token = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE || !token)
+            {
+                return false;
+            }
+            TOKEN_ELEVATION elevation{};
+            DWORD retLen = 0;
+            bool const ok = (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &retLen) != FALSE);
+            CloseHandle(token);
+            return ok && elevation.TokenIsElevated != 0;
+        }
+
         std::vector<std::filesystem::path> ExtractHdropPathsFromDataObject(IDataObject* dataObj)
         {
             std::vector<std::filesystem::path> out;
@@ -267,7 +297,12 @@ namespace SoftKvm
                 return ExtractHdropPathsFromDataObject(dataObj.Get());
             }
 
-            // Explorer（含 Windows 11 多标签页）
+            // Explorer（含 Windows 11 多标签页）：仅当起拖点位于文件视图区（SHELLDLL_DefView 后代）才走 Layer 1 快路径
+            if (!IsInsideExplorerFileView(hitHwnd, rootHwnd))
+            {
+                return {};
+            }
+
             HWND targetTabHwnd = FindShellTabAncestor(hitHwnd, rootHwnd);
             long count = 0;
             if (FAILED(shellWindows->get_Count(&count)) || count <= 0)
@@ -306,10 +341,25 @@ namespace SoftKvm
                 bool const matchesTab = (targetTabHwnd != nullptr && browserHwnd == targetTabHwnd);
 
                 ComPtr<IShellView> shellView;
-                if (FAILED(browser->QueryActiveShellView(&shellView)) || !shellView) continue;
+                if (FAILED(browser->QueryActiveShellView(&shellView)) || !shellView)
+                {
+                    if (matchesTab)
+                    {
+                        return {};
+                    }
+                    continue;
+                }
 
                 ComPtr<IDataObject> dataObj;
-                if (FAILED(shellView->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&dataObj))) || !dataObj) continue;
+                if (FAILED(shellView->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&dataObj))) || !dataObj)
+                {
+                    if (matchesTab)
+                    {
+                        // 精确命中活动标签页但无选中项：立即返回空落入层 2 探针，绝不 continue 误读后台标签页
+                        return {};
+                    }
+                    continue;
+                }
 
                 auto paths = ExtractHdropPathsFromDataObject(dataObj.Get());
                 if (!paths.empty())
@@ -449,6 +499,8 @@ namespace SoftKvm
             int startY{ 0 };
             int curX{ 0 };
             int curY{ 0 };
+            bool isRemote{ false };
+            uint32_t probeAttempt{ 1 };
         };
 
         struct SafeCancelRequest
@@ -464,9 +516,10 @@ namespace SoftKvm
         std::mutex queueMutex; // 严格叶子锁：仅拷贝 POD 请求，绝不在持锁时调用 COM/Win32 IO
         std::optional<ProbeRequest> pendingProbe;
         std::deque<SafeCancelRequest> pendingCancels;
+        uint64_t lastSubmittedGestureId{ 0 };
+        uint32_t lastSubmittedAttempt{ 0 };
 
         std::atomic<uint64_t> activeGestureId{ 0 };
-        std::atomic<uint64_t> lastSubmittedGestureId{ 0 };
         std::atomic<bool> stopping{ false };
         HANDLE wakeEvent{ nullptr };
         std::thread staThread;
@@ -501,9 +554,17 @@ namespace SoftKvm
             PumpPendingStaMessages();
         }
 
-        // 层 2 通用兜底：光标下短暂置顶 2×2px alpha=1/255 官方 COM RegisterDragDrop 探针窗
-        std::vector<std::filesystem::path> ProbeViaComDropTarget(uint64_t gestureId, uint64_t deadlineMs)
+        // 层 2 通用兜底：光标下短暂置顶 24×24px alpha=1/255 官方 COM RegisterDragDrop 探针窗 + (+1,0)/(-1,0) 往返微移
+        std::vector<std::filesystem::path> ProbeViaComDropTarget(
+            uint64_t gestureId,
+            uint64_t deadlineMs,
+            bool& outEntered,
+            uint64_t& outElapsedMs)
         {
+            outEntered = false;
+            outElapsedMs = 0;
+            uint64_t const layer2StartMs = SteadyNowMs();
+
             if (!EnsureSilentWindowClass(kProbeWindowClass))
             {
                 return {};
@@ -515,6 +576,9 @@ namespace SoftKvm
                 return {};
             }
 
+            constexpr int kProbeWinSize = 24;
+            constexpr int kProbeHalf = kProbeWinSize / 2;
+
             HINSTANCE inst = GetModuleHandleW(nullptr);
             DWORD const exStyle = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
             HWND probeHwnd = CreateWindowExW(
@@ -522,10 +586,10 @@ namespace SoftKvm
                 kProbeWindowClass,
                 L"",
                 WS_POPUP,
-                cur.x - 1,
-                cur.y - 1,
-                2,
-                2,
+                cur.x - kProbeHalf,
+                cur.y - kProbeHalf,
+                kProbeWinSize,
+                kProbeWinSize,
                 nullptr,
                 nullptr,
                 inst,
@@ -556,6 +620,7 @@ namespace SoftKvm
             if (FAILED(RegisterDragDrop(probeHwnd, dropTarget.Get())))
             {
                 cleanup();
+                outElapsedMs = SteadyNowMs() - layer2StartMs;
                 return {};
             }
             registered = true;
@@ -563,20 +628,25 @@ namespace SoftKvm
             SetWindowPos(
                 probeHwnd,
                 HWND_TOPMOST,
-                cur.x - 1,
-                cur.y - 1,
-                2,
-                2,
+                cur.x - kProbeHalf,
+                cur.y - kProbeHalf,
+                kProbeWinSize,
+                kProbeWinSize,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
-            // 注入 (+0, +0) 自标移动，驱动 DoDragDrop 重新命中探针窗并回调 IDropTarget::DragEnter
-            INPUT nudge{};
-            nudge.type = INPUT_MOUSE;
-            nudge.mi.dx = 0;
-            nudge.mi.dy = 0;
-            nudge.mi.dwFlags = MOUSEEVENTF_MOVE;
-            nudge.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
-            SendInput(1, &nudge, sizeof(nudge));
+            // 注入 (+1, 0) + (-1, 0) 往返微移，切实驱动 ole32!CDragOperation::UpdateTarget 命中探针窗并回调 DragEnter
+            INPUT nudges[2]{};
+            nudges[0].type = INPUT_MOUSE;
+            nudges[0].mi.dx = 1;
+            nudges[0].mi.dy = 0;
+            nudges[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+            nudges[0].mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+            nudges[1].type = INPUT_MOUSE;
+            nudges[1].mi.dx = -1;
+            nudges[1].mi.dy = 0;
+            nudges[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+            nudges[1].mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+            SendInput(2, nudges, sizeof(INPUT));
 
             uint64_t const now = SteadyNowMs();
             if (now < deadlineMs)
@@ -587,6 +657,8 @@ namespace SoftKvm
                 });
             }
 
+            outEntered = captureState->entered;
+            outElapsedMs = SteadyNowMs() - layer2StartMs;
             std::vector<std::filesystem::path> paths = std::move(captureState->paths);
             cleanup();
             return paths;
@@ -602,14 +674,16 @@ namespace SoftKvm
             uint64_t const startMs = SteadyNowMs();
             uint64_t const deadlineMs = startMs + kDragProbeTimeoutMs;
             POINT const startPt{ req.startX, req.startY };
+            bool const elevated = QueryCurrentProcessElevated();
+            char const* const srcLabel = req.isRemote ? "remote" : "local";
 
-            // 步骤 1：零误判起拖确认 —— 校验 CLIPBRDWNDCLASS（允许 ≤15ms 短暂等待 Explorer 进入 DoDragDrop）
+            // 步骤 1：零误判起拖确认 —— 校验 CLIPBRDWNDCLASS（最多 12×5ms = 60ms 等待应用进入 DoDragDrop）
             HWND captureHwnd = QueryActiveOleCaptureHwndOnce(startPt);
-            for (int attempt = 0; !captureHwnd && attempt < 3; ++attempt)
+            for (int attempt = 0; !captureHwnd && attempt < 12; ++attempt)
             {
                 if (stopping.load(std::memory_order_acquire)
                     || activeGestureId.load(std::memory_order_acquire) != req.gestureId
-                    || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+                    || !IsPrimaryLogicalMouseButtonDown())
                 {
                     return;
                 }
@@ -626,11 +700,20 @@ namespace SoftKvm
 
             if (!captureHwnd)
             {
-                // 非 OLE 拖拽（橡皮筋框选 / 窗口标题栏拖动 / 滑块拖动等）-> 100% 零误判返回无效
+                // 尚未检测到 OLE 捕获（可能未进入 DoDragDrop，或是框选/标题栏拖动）-> 标记 oleCaptureConfirmed=false 允许受控重试
                 LocalDragCandidateIndex emptyRes{};
                 emptyRes.gestureId = req.gestureId;
                 emptyRes.probeCompleted = true;
+                emptyRes.oleCaptureConfirmed = false;
                 emptyRes.valid = false;
+                uint64_t const elapsedMs = SteadyNowMs() - startMs;
+                MiDisplay::AppLogger::Shared().Info(
+                    "[DRAG-PROBE] gesture=" + std::to_string(req.gestureId)
+                    + " source=" + srcLabel
+                    + " attempt=" + std::to_string(req.probeAttempt)
+                    + " oleCapture=0 layer1=0 layer2=0 elapsedMs=" + std::to_string(elapsedMs)
+                    + " elevated=" + (elevated ? "1" : "0"),
+                    MiDisplay::LogCategory::Input);
                 if (onProbeCompleted)
                 {
                     onProbeCompleted(emptyRes);
@@ -640,6 +723,11 @@ namespace SoftKvm
 
             // 步骤 2：层 1 快路径（Explorer 含 Win11 多标签 / 桌面 < 4ms）
             std::vector<std::filesystem::path> paths = ProbeShellWindowsFastPath(startPt);
+            size_t const layer1Count = paths.size();
+            size_t layer2Count = 0;
+            bool layer2Used = false;
+            bool layer2Entered = false;
+            uint64_t layer2ElapsedMs = 0;
 
             // 步骤 3：层 2 通用兜底（第三方文件管理器 / Everything / 微信等，官方 COM RegisterDragDrop）
             if (paths.empty()
@@ -647,7 +735,9 @@ namespace SoftKvm
                 && activeGestureId.load(std::memory_order_acquire) == req.gestureId
                 && SteadyNowMs() < deadlineMs)
             {
-                paths = ProbeViaComDropTarget(req.gestureId, deadlineMs);
+                layer2Used = true;
+                paths = ProbeViaComDropTarget(req.gestureId, deadlineMs, layer2Entered, layer2ElapsedMs);
+                layer2Count = paths.size();
             }
 
             if (activeGestureId.load(std::memory_order_acquire) != req.gestureId)
@@ -658,7 +748,29 @@ namespace SoftKvm
             LocalDragCandidateIndex candidate = BuildDragCandidateIndexFromPaths(
                 req.gestureId,
                 paths,
-                reinterpret_cast<uintptr_t>(captureHwnd));
+                reinterpret_cast<uintptr_t>(captureHwnd),
+                /*oleCaptureConfirmedOpt=*/true);
+
+            uint64_t const elapsedMs = SteadyNowMs() - startMs;
+            std::string logLine = "[DRAG-PROBE] gesture=" + std::to_string(req.gestureId)
+                + " source=" + srcLabel
+                + " attempt=" + std::to_string(req.probeAttempt)
+                + " oleCapture=1 layer1=" + std::to_string(layer1Count)
+                + " layer2=" + std::to_string(layer2Count)
+                + " layer2Entered=" + (layer2Entered ? "1" : "0")
+                + " icon=" + ClipboardSync::DragFileIconKindToString(candidate.iconKind)
+                + " valid=" + (candidate.valid ? "1" : "0")
+                + " elapsedMs=" + std::to_string(elapsedMs)
+                + " elevated=" + (elevated ? "1" : "0");
+            if (layer2Used && !layer2Entered)
+            {
+                logLine += " layer2ElapsedMs=" + std::to_string(layer2ElapsedMs) + " note=uipi_or_non_drop_target";
+                MiDisplay::AppLogger::Shared().Warn(logLine, MiDisplay::LogCategory::Input);
+            }
+            else
+            {
+                MiDisplay::AppLogger::Shared().Info(logLine, MiDisplay::LogCategory::Input);
+            }
 
             if (onProbeCompleted)
             {
@@ -714,6 +826,12 @@ namespace SoftKvm
                 PostMessageW(captureHwnd, WM_KEYDOWN, VK_ESCAPE, static_cast<LPARAM>(0x00010001));
                 PostMessageW(captureHwnd, WM_CANCELMODE, 0, 0);
             }
+            MiDisplay::AppLogger::Shared().Info(
+                "[DRAG-CANCEL] safe_source_cancel captureHwnd="
+                + std::to_string(reinterpret_cast<uintptr_t>(captureHwnd))
+                + " parked=(" + std::to_string(req.parkedX) + "," + std::to_string(req.parkedY) + ")"
+                + " guard=" + (guardHwnd ? "1" : "0"),
+                MiDisplay::LogCategory::Input);
 
             // 短暂泵消息，确保 DoDragDrop 优先消费 VK_ESCAPE/WM_CANCELMODE
             PumpWaitMs(4, nullptr);
@@ -825,9 +943,10 @@ namespace SoftKvm
         Stop();
         m_impl->stopping.store(false, std::memory_order_release);
         m_impl->activeGestureId.store(0, std::memory_order_release);
-        m_impl->lastSubmittedGestureId.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(m_impl->queueMutex);
+            m_impl->lastSubmittedGestureId = 0;
+            m_impl->lastSubmittedAttempt = 0;
             m_impl->pendingProbe.reset();
             m_impl->pendingCancels.clear();
         }
@@ -856,7 +975,6 @@ namespace SoftKvm
         if (!m_impl) return;
         m_impl->stopping.store(true, std::memory_order_release);
         m_impl->activeGestureId.store(0, std::memory_order_release);
-        m_impl->lastSubmittedGestureId.store(0, std::memory_order_release);
         if (m_impl->wakeEvent)
         {
             SetEvent(m_impl->wakeEvent);
@@ -872,6 +990,8 @@ namespace SoftKvm
         }
         {
             std::lock_guard<std::mutex> lk(m_impl->queueMutex);
+            m_impl->lastSubmittedGestureId = 0;
+            m_impl->lastSubmittedAttempt = 0;
             m_impl->pendingProbe.reset();
             m_impl->pendingCancels.clear();
         }
@@ -882,31 +1002,33 @@ namespace SoftKvm
         int startX,
         int startY,
         int curX,
-        int curY) noexcept
+        int curY,
+        bool isRemote,
+        uint32_t probeAttempt) noexcept
     {
         if (!m_impl || gestureId == 0 || m_impl->stopping.load(std::memory_order_acquire))
         {
             return;
         }
-        // 严格幂等去重：同 gestureId 绝不重复提交或唤醒 STA 线程（10× 按放快捷键 0 额外探测）
-        uint64_t prevSubmitted = m_impl->lastSubmittedGestureId.load(std::memory_order_acquire);
-        if (prevSubmitted == gestureId)
+        uint32_t const normalizedAttempt = (probeAttempt == 0) ? 1u : probeAttempt;
         {
-            return;
-        }
-        if (!m_impl->lastSubmittedGestureId.compare_exchange_strong(prevSubmitted, gestureId, std::memory_order_acq_rel))
-        {
-            if (prevSubmitted == gestureId)
+            std::lock_guard<std::mutex> lk(m_impl->queueMutex);
+            if (m_impl->lastSubmittedGestureId == gestureId && m_impl->lastSubmittedAttempt == normalizedAttempt)
             {
                 return;
             }
-            m_impl->lastSubmittedGestureId.store(gestureId, std::memory_order_release);
-        }
-
-        m_impl->activeGestureId.store(gestureId, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(m_impl->queueMutex);
-            m_impl->pendingProbe = Impl::ProbeRequest{ gestureId, startX, startY, curX, curY };
+            m_impl->lastSubmittedGestureId = gestureId;
+            m_impl->lastSubmittedAttempt = normalizedAttempt;
+            m_impl->activeGestureId.store(gestureId, std::memory_order_release);
+            m_impl->pendingProbe = Impl::ProbeRequest{
+                gestureId,
+                startX,
+                startY,
+                curX,
+                curY,
+                isRemote,
+                normalizedAttempt
+            };
         }
         if (m_impl->wakeEvent)
         {
@@ -918,9 +1040,10 @@ namespace SoftKvm
     {
         if (!m_impl) return;
         m_impl->activeGestureId.store(0, std::memory_order_release);
-        m_impl->lastSubmittedGestureId.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(m_impl->queueMutex);
+            m_impl->lastSubmittedGestureId = 0;
+            m_impl->lastSubmittedAttempt = 0;
             m_impl->pendingProbe.reset();
         }
         if (m_impl->wakeEvent)
@@ -958,7 +1081,7 @@ namespace SoftKvm
     WinDragSessionMonitor::~WinDragSessionMonitor() = default;
     bool WinDragSessionMonitor::Start(ProbeCompletedCallback, InjectSyntheticLeftUpCallback) { return true; }
     void WinDragSessionMonitor::Stop() {}
-    void WinDragSessionMonitor::RequestProbeAsync(uint64_t, int, int, int, int) noexcept {}
+    void WinDragSessionMonitor::RequestProbeAsync(uint64_t, int, int, int, int, bool, uint32_t) noexcept {}
     void WinDragSessionMonitor::CancelAndInvalidateGesture() noexcept {}
     void WinDragSessionMonitor::ExecuteSafeSourceCancelAsync(uintptr_t, int, int) noexcept {}
 } // namespace SoftKvm

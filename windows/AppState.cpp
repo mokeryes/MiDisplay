@@ -5381,6 +5381,24 @@ void AppState::StartPeerLink()
             }
             return;
         }
+        // 双向跨设备文件拖拽 0x2B DragSessionSync：在 PeerLink Control 读线程直通先交给 SoftKvm::Engine，
+        // 保证与紧随其后的 0x30 KvmCrossEnter / 0x31 KvmCrossLeave 严格 FIFO 保序（无竞态）；
+        // 若非反向拖拽动作（正向受控端入站拖拽），继续派发至托盘线程交由 ClipboardAndFileSync 处理。
+        if (msgType == PeerProtocol::PeerMessageType::DragSessionSync)
+        {
+            bool handledByKvm = false;
+            if (auto self = weakSelf.lock())
+            {
+                if (self->m_softKvm)
+                {
+                    handledByKvm = self->m_softKvm->HandleDragSessionSync(payload);
+                }
+            }
+            if (handledByKvm)
+            {
+                return;
+            }
+        }
         // 方案 #1 实屏校准 0x15 CalibrationCursorSync（16B 二进制 60Hz）：直通低延迟浮层线程，零托盘排队抖动
         if (msgType == PeerProtocol::PeerMessageType::CalibrationCursorSync)
         {
@@ -6549,6 +6567,23 @@ void AppState::StartSoftKvm()
                     if (self->m_clipSync)
                     {
                         self->m_clipSync->ClearRemoteDragSession();
+                    }
+                }
+            });
+        }
+    };
+    cbs.onCommitReverseInboundDrag = [weakSelf, dispatch](
+        ClipboardSync::DragSessionSyncPayload const& drag,
+        int dropX,
+        int dropY) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, drag, dropX, dropY]() {
+                if (auto self = weakSelf.lock())
+                {
+                    if (self->m_clipSync)
+                    {
+                        self->m_clipSync->TriggerReverseDragDropReceive(drag, dropX, dropY);
                     }
                 }
             });

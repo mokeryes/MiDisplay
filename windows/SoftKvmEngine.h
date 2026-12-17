@@ -59,6 +59,11 @@ namespace SoftKvm
             std::vector<std::filesystem::path> const& /*paths*/)> onAuthorizeDragToken;
         std::function<void(std::string const& /*dragId*/)> onRevokeDragToken;
         std::function<void()> onClearRemoteDragSession;
+        // 对称主控端接收对端反向拖拽 Path C 投放回调（交由 ClipboardAndFileSync 解析落点目录并拉流）
+        std::function<void(
+            ClipboardSync::DragSessionSyncPayload const& /*drag*/,
+            int /*dropX*/,
+            int /*dropY*/)> onCommitReverseInboundDrag;
     };
 
     class Engine
@@ -118,6 +123,11 @@ namespace SoftKvm
         void UpdateCalibrationGeometry(
             Calibration::OverlayScene const& scene,
             PeerProtocol::UnifiedWorkspaceLayout const& layout);
+
+        // 方案 #2/#4 双向跨设备文件拖拽：由 PeerLink Control 读线程直通同步处理 0x2B DragSessionSync，
+        // 严格保证与 0x30 KvmCrossEnter / 0x31 KvmCrossLeave 的 FIFO 顺序。
+        // 返回 true 表示已由 SoftKvm 反向拖拽通道消费；false 表示应继续派发至 ClipboardAndFileSync 处理正向入站拖拽。
+        bool HandleDragSessionSync(std::vector<uint8_t> const& payload);
 
         // 方案 #2/#4 目标端收到 0x2B(enter/cancel) 或 0x2C 后点亮/熄灭对端光标旁 10 类 Direct2D 文件浮标
         void SetRemoteDragVisual(

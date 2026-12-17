@@ -189,6 +189,12 @@ namespace ClipboardAndFileSync
         void RevokeDragToken(std::string const& dragId = {});
         void ClearRemoteDragSession();
 
+        // 对称主控端接收对端反向拖拽 Path C 落点投放（托盘线程调用）：解析落点目录并启动 0x25 FilePullRequest
+        void TriggerReverseDragDropReceive(
+            ClipboardSync::DragSessionSyncPayload const& drag,
+            int dropX,
+            int dropY);
+
         // 在托盘线程调用（响应 TrayHost 的 WM_CLIPBOARDUPDATE / WM_HOTKEY / 定时器）
         void HandleClipboardUpdate();
         bool HandleHotkey(int hotkeyId);

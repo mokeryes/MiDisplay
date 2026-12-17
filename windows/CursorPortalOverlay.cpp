@@ -283,7 +283,7 @@ namespace SoftKvm
         ReleaseSurfaceBitmap(surface);
     }
 
-    bool CursorPortalOverlay::PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha)
+    bool CursorPortalOverlay::PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha, bool forceTopmost)
     {
         if (!surface.hwnd || !surface.memDc || surface.width <= 0 || surface.height <= 0)
         {
@@ -309,9 +309,13 @@ namespace SoftKvm
             ULW_ALPHA);
         if (!ok) return false;
 
-        if (!surface.visible || IsWindowVisible(surface.hwnd) == FALSE)
+        bool const needShow = (!surface.visible || IsWindowVisible(surface.hwnd) == FALSE);
+        if (needShow || forceTopmost)
         {
-            ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
+            if (needShow)
+            {
+                ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
+            }
             SetWindowPos(
                 surface.hwnd,
                 HWND_TOPMOST,
@@ -745,152 +749,166 @@ namespace SoftKvm
             return false;
         }
 
-        m_dcTarget->BeginDraw();
-        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(scale), static_cast<float>(scale)));
-        m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        auto drawBadge = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(scale), static_cast<float>(scale)));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-        D2D1_RECT_F body = D2D1::RectF(
-            kHaloShadowPadDip,
-            kHaloShadowPadDip,
-            kHaloShadowPadDip + bodyW,
-            kHaloShadowPadDip + bodyH);
-        float const radius = bodyH * 0.5f;
-        float const cy = (body.top + body.bottom) * 0.5f;
+            D2D1_RECT_F body = D2D1::RectF(
+                kHaloShadowPadDip,
+                kHaloShadowPadDip,
+                kHaloShadowPadDip + bodyW,
+                kHaloShadowPadDip + bodyH);
+            float const radius = bodyH * 0.5f;
+            float const cy = (body.top + body.bottom) * 0.5f;
 
-        // 1. 双层接触阴影
-        for (int i = 0; i < 2; ++i)
-        {
-            float spread = (i == 0) ? 3.5f : 1.5f;
-            float alpha = (i == 0) ? 0.14f : 0.22f;
-            D2D1_ROUNDED_RECT shadowRr = D2D1::RoundedRect(
-                D2D1::RectF(body.left - spread, body.top - spread + 1.5f, body.right + spread, body.bottom + spread + 1.5f),
-                radius + spread,
-                radius + spread);
-            ComPtr<ID2D1SolidColorBrush> shBrush;
-            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(alpha), &shBrush)))
+            // 1. 双层接触阴影
+            for (int i = 0; i < 2; ++i)
             {
-                m_dcTarget->FillRoundedRectangle(shadowRr, shBrush.Get());
-            }
-        }
-
-        // 2. Smoked Obsidian Liquid Glass 胶囊主体 (#111114 @ 86%)
-        D2D1_ROUNDED_RECT bodyRr = D2D1::RoundedRect(body, radius, radius);
-        ComPtr<ID2D1SolidColorBrush> bodyBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(0.86f), &bodyBrush)))
-        {
-            m_dcTarget->FillRoundedRectangle(bodyRr, bodyBrush.Get());
-        }
-
-        // 3. 1DIP 高光描边 (#FFFFFF @ 18%)
-        float const rimStroke = 1.0f;
-        D2D1_ROUNDED_RECT rimRr = D2D1::RoundedRect(
-            D2D1::RectF(body.left + 0.5f, body.top + 0.5f, body.right - 0.5f, body.bottom - 0.5f),
-            radius,
-            radius);
-        ComPtr<ID2D1SolidColorBrush> rimBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush)))
-        {
-            m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), rimStroke);
-        }
-
-        // 4. 左侧方案 C 冰川青 #5EEAD4 / #2AA89A 信号圆点
-        D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.0f, cy);
-        ComPtr<ID2D1SolidColorBrush> glowBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierTeal(0.32f), &glowBrush)))
-        {
-            m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 5.0f, 5.0f), glowBrush.Get());
-        }
-        ComPtr<ID2D1SolidColorBrush> dotBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.0f), &dotBrush)))
-        {
-            m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 2.9f, 2.9f), dotBrush.Get());
-        }
-
-        // 5. 单色 ⇄ 跨屏矢量箭头
-        ComPtr<ID2D1SolidColorBrush> glyphBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorAir(0.94f), &glyphBrush)) && glyphBrush)
-        {
-            float const gx0 = body.left + 21.0f;
-            float const gx1 = body.left + 33.5f;
-            float const topY = cy - 2.8f;
-            float const botY = cy + 2.8f;
-            float const sw = 1.35f;
-
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0, topY), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 2.7f, topY - 2.3f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 2.7f, topY + 2.3f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
-
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0, botY), D2D1::Point2F(gx1, botY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 2.7f, botY - 2.3f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 2.7f, botY + 2.3f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
-
-            // 微发丝分隔线
-            ComPtr<ID2D1SolidColorBrush> divBrush;
-            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.16f), &divBrush)) && divBrush)
-            {
-                float const divX = body.left + 38.0f;
-                m_dcTarget->DrawLine(
-                    D2D1::Point2F(divX, body.top + 7.0f),
-                    D2D1::Point2F(divX, body.bottom - 7.0f),
-                    divBrush.Get(),
-                    0.75f);
-            }
-
-            // 6. 10 类 16×16 纯 Direct2D 几何矢量文件图标
-            float const iconLeft = body.left + 42.5f;
-            float const iconTop = cy - kDragIconSizeDip * 0.5f;
-            DrawDragFileVectorIcon(m_dcTarget.Get(), iconKind, iconLeft, iconTop, glyphBrush.Get());
-
-            // 7. Multi 等宽数字 ×N 角标
-            if (!countBadge.empty() && m_dwriteFactory)
-            {
-                ComPtr<IDWriteTextFormat> fmt;
-                if (SUCCEEDED(m_dwriteFactory->CreateTextFormat(
-                        L"Segoe UI Variable Text",
-                        nullptr,
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        11.5f,
-                        L"en-US",
-                        &fmt)) && fmt)
+                float spread = (i == 0) ? 3.5f : 1.5f;
+                float alpha = (i == 0) ? 0.14f : 0.22f;
+                D2D1_ROUNDED_RECT shadowRr = D2D1::RoundedRect(
+                    D2D1::RectF(body.left - spread, body.top - spread + 1.5f, body.right + spread, body.bottom + spread + 1.5f),
+                    radius + spread,
+                    radius + spread);
+                ComPtr<ID2D1SolidColorBrush> shBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(alpha), &shBrush)))
                 {
-                    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    m_dcTarget->FillRoundedRectangle(shadowRr, shBrush.Get());
+                }
+            }
 
-                    ComPtr<IDWriteTextLayout> layout;
-                    float const badgeX = iconLeft + kDragIconSizeDip + 3.5f;
-                    float const badgeW = (std::max)(12.0f, body.right - badgeX - 6.0f);
-                    if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
-                            countBadge.c_str(),
-                            static_cast<UINT32>(countBadge.size()),
-                            fmt.Get(),
-                            badgeW,
-                            bodyH,
-                            &layout)) && layout)
+            // 2. Smoked Obsidian Liquid Glass 胶囊主体 (#111114 @ 86%)
+            D2D1_ROUNDED_RECT bodyRr = D2D1::RoundedRect(body, radius, radius);
+            ComPtr<ID2D1SolidColorBrush> bodyBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(0.86f), &bodyBrush)))
+            {
+                m_dcTarget->FillRoundedRectangle(bodyRr, bodyBrush.Get());
+            }
+
+            // 3. 1DIP 高光描边 (#FFFFFF @ 18%)
+            float const rimStroke = 1.0f;
+            D2D1_ROUNDED_RECT rimRr = D2D1::RoundedRect(
+                D2D1::RectF(body.left + 0.5f, body.top + 0.5f, body.right - 0.5f, body.bottom - 0.5f),
+                radius,
+                radius);
+            ComPtr<ID2D1SolidColorBrush> rimBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush)))
+            {
+                m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), rimStroke);
+            }
+
+            // 4. 左侧方案 C 冰川青 #5EEAD4 / #2AA89A 信号圆点
+            D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.0f, cy);
+            ComPtr<ID2D1SolidColorBrush> glowBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierTeal(0.32f), &glowBrush)))
+            {
+                m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 5.0f, 5.0f), glowBrush.Get());
+            }
+            ComPtr<ID2D1SolidColorBrush> dotBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.0f), &dotBrush)))
+            {
+                m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 2.9f, 2.9f), dotBrush.Get());
+            }
+
+            // 5. 单色 ⇄ 跨屏矢量箭头
+            ComPtr<ID2D1SolidColorBrush> glyphBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorAir(0.94f), &glyphBrush)) && glyphBrush)
+            {
+                float const gx0 = body.left + 21.0f;
+                float const gx1 = body.left + 33.5f;
+                float const topY = cy - 2.8f;
+                float const botY = cy + 2.8f;
+                float const sw = 1.35f;
+
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0, topY), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 2.7f, topY - 2.3f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 2.7f, topY + 2.3f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0, botY), D2D1::Point2F(gx1, botY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 2.7f, botY - 2.3f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 2.7f, botY + 2.3f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
+
+                // 微发丝分隔线
+                ComPtr<ID2D1SolidColorBrush> divBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.16f), &divBrush)) && divBrush)
+                {
+                    float const divX = body.left + 38.0f;
+                    m_dcTarget->DrawLine(
+                        D2D1::Point2F(divX, body.top + 7.0f),
+                        D2D1::Point2F(divX, body.bottom - 7.0f),
+                        divBrush.Get(),
+                        0.75f);
+                }
+
+                // 6. 10 类 16×16 纯 Direct2D 几何矢量文件图标
+                float const iconLeft = body.left + 42.5f;
+                float const iconTop = cy - kDragIconSizeDip * 0.5f;
+                DrawDragFileVectorIcon(m_dcTarget.Get(), iconKind, iconLeft, iconTop, glyphBrush.Get());
+
+                // 7. Multi 等宽数字 ×N 角标
+                if (!countBadge.empty() && m_dwriteFactory)
+                {
+                    ComPtr<IDWriteTextFormat> fmt;
+                    if (SUCCEEDED(m_dwriteFactory->CreateTextFormat(
+                            L"Segoe UI Variable Text",
+                            nullptr,
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            11.5f,
+                            L"en-US",
+                            &fmt)) && fmt)
                     {
-                        ComPtr<IDWriteTypography> typo;
-                        if (SUCCEEDED(m_dwriteFactory->CreateTypography(&typo)) && typo)
+                        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+                        ComPtr<IDWriteTextLayout> layout;
+                        float const badgeX = iconLeft + kDragIconSizeDip + 3.5f;
+                        float const badgeW = (std::max)(12.0f, body.right - badgeX - 6.0f);
+                        if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
+                                countBadge.c_str(),
+                                static_cast<UINT32>(countBadge.size()),
+                                fmt.Get(),
+                                badgeW,
+                                bodyH,
+                                &layout)) && layout)
                         {
-                            DWRITE_FONT_FEATURE feat{};
-                            feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
-                            feat.parameter = 1;
-                            typo->AddFontFeature(feat);
-                            DWRITE_TEXT_RANGE range{ 0, static_cast<UINT32>(countBadge.size()) };
-                            layout->SetTypography(typo.Get(), range);
+                            ComPtr<IDWriteTypography> typo;
+                            if (SUCCEEDED(m_dwriteFactory->CreateTypography(&typo)) && typo)
+                            {
+                                DWRITE_FONT_FEATURE feat{};
+                                feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
+                                feat.parameter = 1;
+                                typo->AddFontFeature(feat);
+                                DWRITE_TEXT_RANGE range{ 0, static_cast<UINT32>(countBadge.size()) };
+                                layout->SetTypography(typo.Get(), range);
+                            }
+                            m_dcTarget->DrawTextLayout(
+                                D2D1::Point2F(badgeX, body.top),
+                                layout.Get(),
+                                glyphBrush.Get());
                         }
-                        m_dcTarget->DrawTextLayout(
-                            D2D1::Point2F(badgeX, body.top),
-                            layout.Get(),
-                            glyphBrush.Get());
                     }
                 }
             }
-        }
 
-        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        };
+
+        drawBadge();
         HRESULT hr = m_dcTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(m_halo.memDc, &bindRect)))
+            {
+                std::memset(m_halo.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+                drawBadge();
+                hr = m_dcTarget->EndDraw();
+            }
+        }
         if (FAILED(hr))
         {
             if (hr == D2DERR_RECREATE_TARGET)
@@ -1259,7 +1277,11 @@ namespace SoftKvm
 
         if (needRerenderHalo)
         {
-            RenderHaloBitmap(visual.mode, scale);
+            if (!RenderHaloBitmap(visual.mode, scale))
+            {
+                SyncSeamSurfaces(visual);
+                return;
+            }
         }
 
         int hx = 0, hy = 0;
@@ -1290,6 +1312,8 @@ namespace SoftKvm
         ClipboardSync::DragFileIconKind iconKind,
         int itemCount)
     {
+        bool const wasDragBadge = m_dragBadgeActive;
+        bool const wasVisible = m_halo.visible;
         m_visual = seamVisual;
         if (m_visual.mode == PortalVisualMode::Hidden)
         {
@@ -1307,14 +1331,20 @@ namespace SoftKvm
 
         if (needRerender)
         {
-            RenderDragBadgeBitmap(iconKind, clampedCount, scale);
+            if (!RenderDragBadgeBitmap(iconKind, clampedCount, scale))
+            {
+                SyncSeamSurfaces(seamVisual);
+                return;
+            }
         }
 
         int hx = 0, hy = 0;
         ComputeHaloOrigin(cursorX, cursorY, hx, hy);
         m_lastHaloX = hx;
         m_lastHaloY = hy;
-        PresentSurface(m_halo, hx, hy, 255);
+        // 切入拖拽徽标或重绘徽标时重申 HWND_TOPMOST，确保压过 Explorer 的 SysDragImage 窗口
+        bool const forceTopmost = !wasDragBadge || !wasVisible || needRerender;
+        PresentSurface(m_halo, hx, hy, 255, forceTopmost);
 
         SyncSeamSurfaces(seamVisual);
     }

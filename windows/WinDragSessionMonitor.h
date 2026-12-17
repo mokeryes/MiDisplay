@@ -31,6 +31,14 @@
 
 namespace SoftKvm
 {
+#ifdef _WIN32
+    // 遵循系统左右手鼠标主键交换设置（SM_SWAPBUTTON）查询逻辑主键物理按下态
+    inline bool IsPrimaryLogicalMouseButtonDown() noexcept
+    {
+        int const primaryVk = (GetSystemMetrics(SM_SWAPBUTTON) != 0) ? VK_RBUTTON : VK_LBUTTON;
+        return (GetAsyncKeyState(primaryVk) & 0x8000) != 0;
+    }
+#endif
     inline constexpr size_t kMaxDragCandidateStatItems = 64;
     inline constexpr uint32_t kDragProbeTimeoutMs = 120;
     inline constexpr uint32_t kSafeCancelGuardHoldMs = 20;
@@ -898,8 +906,15 @@ namespace SoftKvm
             InjectSyntheticLeftUpCallback onInjectSyntheticLeftUp);
         void Stop();
 
-        // <5µs 零锁/免 COM 边沿提交：由 WH_MOUSE_LL 或触发态更新路径调用；同 gestureId 自动幂等去重
-        void RequestProbeAsync(uint64_t gestureId, int startX, int startY, int curX, int curY) noexcept;
+        // <5µs 零锁/免 COM 边沿提交：由 WH_MOUSE_LL 或受控态注入路径调用；按 (gestureId, probeAttempt) 幂等去重
+        void RequestProbeAsync(
+            uint64_t gestureId,
+            int startX,
+            int startY,
+            int curX,
+            int curY,
+            bool isRemote = false,
+            uint32_t probeAttempt = 1) noexcept;
 
         // 取消当前进行中探测并清空 gestureId 缓存（未跨屏 WM_LBUTTONUP 时调用）
         void CancelAndInvalidateGesture() noexcept;

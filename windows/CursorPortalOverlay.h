@@ -203,7 +203,7 @@ namespace SoftKvm
             int& outH);
         void SyncSeamSurfaces(PortalVisualState const& visual);
         void HideAllSeams();
-        bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255);
+        bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255, bool forceTopmost = false);
         void HideSurface(LayeredSurface& surface);
 
         static UINT QueryDpiAtPoint(int x, int y) noexcept;
