@@ -28,7 +28,11 @@ struct PeerSettingsView: View {
 
                 connectionCard(p)
                 UnifiedArrangementCanvasCard(peerLink: peerLink, calibration: state.screenCalibration)
-                SynergyControlsCard(softKvm: state.softKvm, clipboardSync: state.clipboardSync)
+                SynergyControlsCard(
+                    softKvm: state.softKvm,
+                    clipboardSync: state.clipboardSync,
+                    peerOs: peerLink.pairedPeer?.peerOs
+                )
 
                 if peerLink.pairedPeer != nil && !peerLink.matchedDdcMonitors.isEmpty {
                     sharedDdcMonitorsCard(p)
@@ -293,8 +297,8 @@ struct PeerSettingsView: View {
 
                                         let linkLabel = host.isDirectLinkLocal ? "有线直连" : (host.isWired ? "有线" : "无线")
                                         Text("\(linkLabel) · \(LanScanner.formatCompactDisplayIP(host.activeEndpoint.ip))")
-                                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                            .foregroundStyle(p.titanium2)
+                                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(p.titanium)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                     }
@@ -524,44 +528,6 @@ struct UnifiedArrangementCanvasCard: View {
     }
 }
 
-/// 纯单色矢量 Apple 轮廓 + 叶片（严禁使用 U+F8FF 字体字符）
-struct AppleVectorLogoShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        // 设计坐标系：20 × 24，按等比居中缩放至 rect
-        let scale = min(rect.width / 20.0, rect.height / 24.0)
-        let ox = rect.midX - 10.0 * scale
-        let oy = rect.midY - 12.0 * scale
-
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: ox + x * scale, y: oy + y * scale)
-        }
-
-        var path = Path()
-
-        // 顶部倾斜叶片
-        path.move(to: pt(10.4, 5.1))
-        path.addCurve(to: pt(14.3, 0.8), control1: pt(10.6, 2.7), control2: pt(12.2, 1.1))
-        path.addCurve(to: pt(10.4, 5.1), control1: pt(14.4, 3.2), control2: pt(12.6, 4.9))
-        path.closeSubpath()
-
-        // 苹果主体轮廓（含右侧经典咬口）
-        path.move(to: pt(15.6, 13.0))
-        path.addCurve(to: pt(18.6, 8.8), control1: pt(15.6, 10.7), control2: pt(16.8, 9.4))
-        path.addCurve(to: pt(14.4, 6.2), control1: pt(17.7, 7.2), control2: pt(16.1, 6.2))
-        path.addCurve(to: pt(10.4, 7.3), control1: pt(12.8, 6.2), control2: pt(11.6, 7.3))
-        path.addCurve(to: pt(6.5, 6.2), control1: pt(9.2, 7.3), control2: pt(8.0, 6.2))
-        path.addCurve(to: pt(1.5, 13.4), control1: pt(3.7, 6.2), control2: pt(1.5, 9.2))
-        path.addCurve(to: pt(5.3, 22.8), control1: pt(1.5, 18.0), control2: pt(3.4, 22.8))
-        path.addCurve(to: pt(10.4, 21.6), control1: pt(6.9, 22.8), control2: pt(8.1, 21.6))
-        path.addCurve(to: pt(15.2, 22.8), control1: pt(12.7, 21.6), control2: pt(13.6, 22.8))
-        path.addCurve(to: pt(18.9, 16.5), control1: pt(17.1, 22.8), control2: pt(18.3, 19.6))
-        path.addCurve(to: pt(15.6, 13.0), control1: pt(16.9, 15.6), control2: pt(15.6, 14.5))
-        path.closeSubpath()
-
-        return path
-    }
-}
-
 /// 纯单色矢量 4 格 Windows 图标（2×2 均等方格 + 2pt 十字缝隙）
 struct WindowsVectorLogoShape: Shape {
     var gapPt: CGFloat = 2.0
@@ -615,7 +581,7 @@ private struct UnifiedArrangementCanvasView: View {
             let activeScale = frozenLayoutScale ?? transform.scale
             let activeOffset = frozenWorldOrigin ?? transform.offset
 
-            let crossHostSeams = computeCrossHostSeams(scale: activeScale, offset: activeOffset)
+            let seams = computeSeamSegments(scale: activeScale, offset: activeOffset)
 
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: DS.innerTileRadius, style: .continuous)
@@ -702,20 +668,30 @@ private struct UnifiedArrangementCanvasView: View {
                     )
                 }
 
-                // 跨 OS 接触接缝高亮（2pt Jade #1A9E6F）
-                ForEach(Array(crossHostSeams.enumerated()), id: \.offset) { _, seg in
+                // 同机相邻屏磁吸缝（柔和单色）
+                ForEach(Array(seams.intraHost.enumerated()), id: \.offset) { _, seg in
                     Path { path in
                         path.move(to: seg.start)
                         path.addLine(to: seg.end)
                     }
-                    .stroke(p.jade.opacity(0.24), style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .stroke(p.seamIntraHost, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .allowsHitTesting(false)
+                }
+
+                // 跨机接触光学翡翠缝（支持 Mac ↔ Win 与 Mac ↔ Mac 同构双机）
+                ForEach(Array(seams.crossHost.enumerated()), id: \.offset) { _, seg in
+                    Path { path in
+                        path.move(to: seg.start)
+                        path.addLine(to: seg.end)
+                    }
+                    .stroke(p.seamCrossHost.opacity(0.24), style: StrokeStyle(lineWidth: 6, lineCap: .round))
                     .allowsHitTesting(false)
 
                     Path { path in
                         path.move(to: seg.start)
                         path.addLine(to: seg.end)
                     }
-                    .stroke(p.jade, style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    .stroke(p.seamCrossHost, style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
                     .allowsHitTesting(false)
                 }
             }
@@ -806,8 +782,12 @@ private struct UnifiedArrangementCanvasView: View {
         return pushed.first ?? moving
     }
 
-    private func computeCrossHostSeams(scale: CGFloat, offset: CGPoint) -> [(start: CGPoint, end: CGPoint)] {
-        var segments: [(start: CGPoint, end: CGPoint)] = []
+    private func computeSeamSegments(
+        scale: CGFloat,
+        offset: CGPoint
+    ) -> (crossHost: [(start: CGPoint, end: CGPoint)], intraHost: [(start: CGPoint, end: CGPoint)]) {
+        var crossHost: [(start: CGPoint, end: CGPoint)] = []
+        var intraHost: [(start: CGPoint, end: CGPoint)] = []
         let maxGapMm = 15.0
         let minOverlapMm = 20.0
 
@@ -815,23 +795,25 @@ private struct UnifiedArrangementCanvasView: View {
             for j in (i + 1)..<displays.count {
                 let a = displays[i]
                 let b = displays[j]
-                guard a.hostOs != b.hostOs else { continue }
+                let isCrossHost = a.hostId != b.hostId
 
                 let vStart = max(a.yMm, b.yMm)
                 let vEnd = min(a.maxYMm, b.maxYMm)
                 if vEnd - vStart >= minOverlapMm {
                     if abs(b.xMm - a.maxXMm) <= maxGapMm {
                         let xMm = (a.maxXMm + b.xMm) * 0.5
-                        segments.append((
+                        let seg = (
                             CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vStart) * scale + offset.y),
                             CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vEnd) * scale + offset.y)
-                        ))
+                        )
+                        if isCrossHost { crossHost.append(seg) } else { intraHost.append(seg) }
                     } else if abs(a.xMm - b.maxXMm) <= maxGapMm {
                         let xMm = (b.maxXMm + a.xMm) * 0.5
-                        segments.append((
+                        let seg = (
                             CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vStart) * scale + offset.y),
                             CGPoint(x: CGFloat(xMm) * scale + offset.x, y: CGFloat(vEnd) * scale + offset.y)
-                        ))
+                        )
+                        if isCrossHost { crossHost.append(seg) } else { intraHost.append(seg) }
                     }
                 }
 
@@ -840,25 +822,27 @@ private struct UnifiedArrangementCanvasView: View {
                 if hEnd - hStart >= minOverlapMm {
                     if abs(b.yMm - a.maxYMm) <= maxGapMm {
                         let yMm = (a.maxYMm + b.yMm) * 0.5
-                        segments.append((
+                        let seg = (
                             CGPoint(x: CGFloat(hStart) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y),
                             CGPoint(x: CGFloat(hEnd) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y)
-                        ))
+                        )
+                        if isCrossHost { crossHost.append(seg) } else { intraHost.append(seg) }
                     } else if abs(a.yMm - b.maxYMm) <= maxGapMm {
                         let yMm = (b.maxYMm + a.yMm) * 0.5
-                        segments.append((
+                        let seg = (
                             CGPoint(x: CGFloat(hStart) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y),
                             CGPoint(x: CGFloat(hEnd) * scale + offset.x, y: CGFloat(yMm) * scale + offset.y)
-                        ))
+                        )
+                        if isCrossHost { crossHost.append(seg) } else { intraHost.append(seg) }
                     }
                 }
             }
         }
-        return segments
+        return (crossHost, intraHost)
     }
 }
 
-/// 单个屏幕硬件轮廓块（内置屏 = 笔记本剪影 + 键盘底座；外接屏 = 显示器边框 + 支架颈 + 扁平底座；中心单色矢量 Apple / Windows Logo）
+/// 单个屏幕硬件轮廓块（内置屏 = 笔记本剪影 + 键盘底座；外接屏 = 显示器边框 + 支架颈 + 扁平底座；中心单色几何硬件图形 + 主机名胶囊）
 private struct DisplaySilhouetteTile: View {
     let display: UnifiedDisplayPlacement
     let screenSize: CGSize
@@ -894,21 +878,35 @@ private struct DisplaySilhouetteTile: View {
                     )
 
                 VStack(spacing: 3) {
-                    let logoSide = min(22.0, min(screenSize.width, screenSize.height) * 0.42)
-                    if display.hostOs.lowercased() == "windows" {
-                        WindowsVectorLogoShape(gapPt: max(1.4, logoSide * 0.1))
-                            .fill(logoTint)
-                            .frame(width: logoSide, height: logoSide)
-                    } else {
-                        AppleVectorLogoShape()
-                            .fill(logoTint)
-                            .frame(width: logoSide * (20.0 / 24.0), height: logoSide)
+                    let logoSide = min(20.0, min(screenSize.width, screenSize.height) * 0.36)
+                    let hostOS: ConnectedHostOS = display.hostOs.lowercased() == "windows" ? .win : .mac
+                    HostOSLogo(os: hostOS)
+                        .foregroundStyle(logoTint)
+                        .scaleEffect(max(0.75, logoSide / 13.0))
+                        .frame(width: logoSide, height: logoSide)
+
+                    if !display.hostName.isEmpty && screenSize.height >= 44 {
+                        Text(display.hostName)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.92) : palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background {
+                                Capsule().fill(
+                                    isDragging
+                                        ? palette.inkCapsuleText.opacity(0.18)
+                                        : palette.tile.opacity(0.92)
+                                )
+                            }
+                            .padding(.horizontal, 5)
                     }
 
                     if screenSize.height >= 58 {
                         Text(display.name)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.78) : palette.titanium)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(isDragging ? palette.inkCapsuleText.opacity(0.82) : palette.titanium)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .padding(.horizontal, 6)
@@ -962,6 +960,7 @@ private struct LaptopBaseLipShape: Shape {
 private struct SynergyControlsCard: View {
     @ObservedObject var softKvm: SoftKvmController
     @ObservedObject var clipboardSync: ClipboardSyncController
+    let peerOs: String?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
@@ -1031,9 +1030,13 @@ private struct SynergyControlsCard: View {
 
                 rowDivider(p)
 
-                // Row 4: 修饰键映射（固定 Option → Win，Cmd → Alt）
+                // Row 4: 修饰键映射（同构 Mac ↔ Mac 原生直通；跨系统 Option → Win，Cmd → Alt）
                 controlRow(p, icon: "arrow.left.arrow.right", title: "按键映射") {
-                    staticSpecBadge(p, text: "⌥ → Win · ⌘ → Alt")
+                    let isHomogeneousMac = peerOs?.lowercased() == "macos"
+                    staticSpecBadge(
+                        p,
+                        text: isHomogeneousMac ? "同构直通（⌘ / ⌥ 原生保持）" : "⌥ → Win · ⌘ → Alt"
+                    )
                 }
 
                 rowDivider(p)

@@ -662,8 +662,16 @@ private struct ContextPopoverContent: View {
         DS.concentricRadius(outer: DS.cardRadius, inset: ContextPopoverMetrics.outerPadding)
     }
 
+    private var hasSmartControllers: Bool {
+        !state.controllers.isEmpty
+    }
+
+    private var totalModuleCount: Int {
+        hasSmartControllers ? 3 : 2
+    }
+
     private var enabledCount: Int {
-        (state.showPictureControlsInPanel ? 1 : 0)
+        (hasSmartControllers && state.showPictureControlsInPanel ? 1 : 0)
             + (state.showDisplayPowerInPanel ? 1 : 0)
             + ((state.showTopologyRebuildControl && state.showTopologyRebuildInPanel) ? 1 : 0)
     }
@@ -672,6 +680,7 @@ private struct ContextPopoverContent: View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
         let supportsTopology = state.showTopologyRebuildControl
         let showPowerHint = !state.showDisplayPowerInPanel && state.hasTrackedDisabledSystemDisplay
+        let canCalibrate = state.screenCalibration.canStartCalibration
 
         VStack(alignment: .leading, spacing: 10) {
             // 单行安静页眉（Air 上，无 eyebrow）
@@ -679,7 +688,7 @@ private struct ContextPopoverContent: View {
                 Text("面板功能")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(p.ink)
-                Text("\(enabledCount) / 3")
+                Text("\(enabledCount) / \(totalModuleCount)")
                     .font(.system(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(p.titanium)
                 Spacer(minLength: 0)
@@ -690,18 +699,20 @@ private struct ContextPopoverContent: View {
             // Level 1 · 模块卡片（16 pt 同心圆角）
             AirCard(radius: innerCardRadius, padding: 0) {
                 VStack(spacing: 0) {
-                    ContextModuleRow(
-                        icon: "slider.horizontal.3",
-                        title: "画面与控光",
-                        hint: nil,
-                        hintIsEmber: false,
-                        hintHelp: nil,
-                        isOn: state.showPictureControlsInPanel,
-                        isDisabled: false
-                    ) {
-                        state.showPictureControlsInPanel.toggle()
+                    if hasSmartControllers {
+                        ContextModuleRow(
+                            icon: "slider.horizontal.3",
+                            title: "画面与控光",
+                            hint: nil,
+                            hintIsEmber: false,
+                            hintHelp: nil,
+                            isOn: state.showPictureControlsInPanel,
+                            isDisabled: false
+                        ) {
+                            state.showPictureControlsInPanel.toggle()
+                        }
+                        rowDivider(p)
                     }
-                    rowDivider(p)
                     ContextModuleRow(
                         icon: "rectangle.on.rectangle",
                         title: "屏幕开关",
@@ -730,15 +741,34 @@ private struct ContextPopoverContent: View {
             }
 
             // Level 2 · 悬浮胶囊快捷操作
-            GlassControlGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    ContextActionCapsule(icon: "arrow.clockwise", title: "刷新") {
-                        onDismiss()
-                        state.refreshAll()
+            VStack(spacing: 8) {
+                GlassControlGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ContextActionCapsule(
+                            icon: "ruler",
+                            title: "实屏标尺校准",
+                            isDisabled: !canCalibrate
+                        ) {
+                            onDismiss()
+                            state.screenCalibration.startCalibrationFromLocal()
+                        }
+                        ContextActionCapsule(icon: "rectangle.connected.to.line.below", title: "多机协同设置…") {
+                            onDismiss()
+                            state.openSettings(pane: .synergy)
+                        }
                     }
-                    ContextActionCapsule(icon: "gearshape", title: "设置") {
-                        onDismiss()
-                        state.openSettings()
+                }
+
+                GlassControlGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ContextActionCapsule(icon: "arrow.clockwise", title: "刷新") {
+                            onDismiss()
+                            state.refreshAll()
+                        }
+                        ContextActionCapsule(icon: "gearshape", title: "设置") {
+                            onDismiss()
+                            state.openSettings()
+                        }
                     }
                 }
             }
@@ -847,6 +877,7 @@ private struct ContextCapsuleButtonStyle: ButtonStyle {
 private struct ContextActionCapsule: View {
     let icon: String
     let title: String
+    var isDisabled: Bool = false
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -861,21 +892,26 @@ private struct ContextActionCapsule: View {
                 Image(systemName: icon)
                     .font(.system(size: 12.5, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
-            .foregroundStyle(p.ink)
+            .foregroundStyle(isDisabled ? p.titanium2 : p.ink)
             .frame(maxWidth: .infinity)
             .frame(height: 36)
+            .padding(.horizontal, 6)
             .background {
                 // macOS 26 的交互玻璃自带悬停 / 按压光效；旧系统补一层极淡悬停提亮
                 if #unavailable(macOS 26.0) {
-                    Capsule().fill(p.tileHover.opacity(isHovering ? 0.5 : 0))
+                    Capsule().fill(p.tileHover.opacity(!isDisabled && isHovering ? 0.5 : 0))
                 }
             }
             .contentShape(Capsule())
         }
         .buttonStyle(ContextCapsuleButtonStyle())
-        .floatingGlassCapsuleSurface(interactive: true)
+        .floatingGlassCapsuleSurface(interactive: !isDisabled)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.55 : 1.0)
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovering = hovering

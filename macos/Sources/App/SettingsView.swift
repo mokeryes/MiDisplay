@@ -66,6 +66,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        boundState?.setSettingsVisible(false)
         boundState?.stopBleDiscovery()
         boundState?.applyDockPolicy()
     }
@@ -132,6 +133,7 @@ struct SettingsView: View {
     @State private var dropTargetedDisplayId: CGDirectDisplayID?
     @State private var showBleMenu = false
     @State private var confirmDeleteOfflineId: UUID?
+    @State private var showSmartMonitorConnectSection = false
 
     private var mergedDiscoveredAdbAddresses: [String] {
         var seen = Set<String>()
@@ -223,12 +225,15 @@ struct SettingsView: View {
         .onAppear {
             onPaneChange(activePane)
             state.refreshVolumeKeyCapture()
-            state.refreshAdbDevices()
             state.refreshSystemDisplays()
             state.refreshLaunchAtLoginStatus()
             syncDraftsAndSelection(reconcileDiscovered: true)
-            if state.lanDiscoveredAddresses.isEmpty {
-                state.scanLanForAdbMonitors()
+            let hasSmartMonitor = !state.controllers.isEmpty || state.systemDisplays.contains(where: \.isSmartMonitor)
+            if hasSmartMonitor {
+                state.refreshAdbDevices()
+                if state.lanDiscoveredAddresses.isEmpty {
+                    state.scanLanForAdbMonitors()
+                }
             }
         }
         .onChange(of: state.systemDisplays) { _ in
@@ -379,6 +384,7 @@ struct SettingsView: View {
         let p = palette
         let offlineMonitors = state.offlineControllers
         let externalCount = configurableExternalDisplays.count + ddcConfigurableExternalDisplays.count
+        let hasSmartMonitor = !state.controllers.isEmpty || state.systemDisplays.contains(where: \.isSmartMonitor)
         return AirCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
@@ -391,13 +397,15 @@ struct SettingsView: View {
 
                     Spacer(minLength: 4)
 
-                    Button(state.isScanningLan ? "扫描中…" : "扫描 IP") {
-                        reconcileDiscoveredIpsIntoDrafts()
-                        state.refreshAdbDevices()
-                        state.scanLanForAdbMonitors()
+                    if hasSmartMonitor || showSmartMonitorConnectSection {
+                        Button(state.isScanningLan ? "扫描中…" : "扫描 IP") {
+                            reconcileDiscoveredIpsIntoDrafts()
+                            state.refreshAdbDevices()
+                            state.scanLanForAdbMonitors()
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
+                        .disabled(state.isScanningLan)
                     }
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
-                    .disabled(state.isScanningLan)
                 }
 
                 Button("识别屏幕") {
@@ -435,6 +443,51 @@ struct SettingsView: View {
                 }
                 .softTopScrollEdge()
 
+                if !hasSmartMonitor {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 0.5)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showSmartMonitorConnectSection.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("＋ 连接小米 / 红米无线智能显示器…")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(p.titanium)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                Image(systemName: showSmartMonitorConnectSection ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(p.titanium2)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if showSmartMonitorConnectSection {
+                            HStack(spacing: 8) {
+                                Text("扫描局域网无线 ADB 智能屏")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(p.titanium2)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Button(state.isScanningLan ? "扫描中…" : "扫描 IP") {
+                                    reconcileDiscoveredIpsIntoDrafts()
+                                    state.refreshAdbDevices()
+                                    state.scanLanForAdbMonitors()
+                                }
+                                .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                                .disabled(state.isScanningLan)
+                            }
+                        }
+                    }
+                }
+
                 if !unassignedIps.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Rectangle()
@@ -471,7 +524,10 @@ struct SettingsView: View {
 
     /// 只读灰显行：MacBook 内置屏与非白名单的普通外接屏（如 Redmi 2K `0x27B2`）共用——虚线描边、整体降亮、不可选中、不接收 IP 拖放。
     private func readOnlyScreenRow(display: SystemDisplayInfo, p: DS.Palette) -> some View {
-        HStack(spacing: 10) {
+        let statusText = display.isBuiltin
+            ? "内置屏幕"
+            : (display.isAirPlay ? "随航 / 无线扩展" : "虚拟扩展屏")
+        return HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: DS.iconWellRadius, style: .continuous)
                     .fill(p.surface)
@@ -504,7 +560,7 @@ struct SettingsView: View {
 
             Spacer(minLength: 4)
 
-            Text("不可设置")
+            Text(statusText)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.titanium)
                 .fixedSize()
@@ -520,7 +576,7 @@ struct SettingsView: View {
         }
         .opacity(0.65)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(display.name)，不可设置")
+        .accessibilityLabel("\(display.name)，\(statusText)")
     }
 
     /// 非智能物理外接屏行（Tier 2 DDC/CI 或 Tier 3 软件调光）：可选中进入专属设置，不参与智能屏 IP 拖放
@@ -2736,7 +2792,7 @@ struct SettingsView: View {
         private var targetDescription: String {
             switch state.inputHotkeyTarget {
             case .allOnline:
-                return "一键将所有已连接红米显示器联动切换至同一信号源"
+                return "一键将所有已连接外接显示器联动切换至同一信号源"
             case .cursor:
                 return "切换鼠标所在屏幕对应的显示器，内置屏自动回退当前选中"
             case .selected:
