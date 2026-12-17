@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
@@ -1214,6 +1215,122 @@ func runClipboardAndFileSyncTests() {
         try cfExpectEqual(engineB.logicalClock, 1)
         try cfExpectEqual(engineB.currentState, .remoteText)
         try cfExpect(engineB.armedRemoteFileIndex == nil)
+    }
+
+    // 14. Drop Target Resolution Policy: window layers, Desktop AX subroles, MenuBar chrome roles, Finder bounds matching & privacy-safe drop logging
+    test("PasteTargetPolicy 跨设备拖拽落点策略：窗口层级过滤、桌面 subrole、菜单栏角色、访达 bounds 匹配与脱敏诊断") {
+        let dockLevel = 20
+
+        // 14a. isInteractiveAppWindowLayer
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(0, dockWindowLevel: dockLevel), true)   // normal
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(3, dockWindowLevel: dockLevel), true)   // floating
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(8, dockWindowLevel: dockLevel), true)   // modal
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(19, dockWindowLevel: dockLevel), true)  // utility
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(-2_147_483_623, dockWindowLevel: dockLevel), false) // desktop
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(-20, dockWindowLevel: dockLevel), false)            // backstop
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(20, dockWindowLevel: dockLevel), false)             // dock
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(24, dockWindowLevel: dockLevel), false)             // mainMenu / screencaptureui
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(25, dockWindowLevel: dockLevel), false)             // status
+        try cfExpectEqual(PasteTargetPolicy.isInteractiveAppWindowLayer(500, dockWindowLevel: dockLevel), false)            // dragging
+
+        // 14b. isDesktopAXSubrole
+        try cfExpectEqual(PasteTargetPolicy.isDesktopAXSubrole("AXDesktop"), true)
+        try cfExpectEqual(PasteTargetPolicy.isDesktopAXSubrole("AXDesktopWindow"), true)
+        try cfExpectEqual(PasteTargetPolicy.isDesktopAXSubrole("AXStandardWindow"), false)
+        try cfExpectEqual(PasteTargetPolicy.isDesktopAXSubrole(nil), false)
+
+        // 14c. isMenuChromeAXRole
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole("AXMenuBar"), true)
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole("AXMenuBarItem"), true)
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole("AXMenu"), true)
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole("AXMenuItem"), true)
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole("AXWindow"), false)
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole("AXGroup"), false)
+        try cfExpectEqual(PasteTargetPolicy.isMenuChromeAXRole(nil), false)
+
+        // 14d. parseFinderBoundsAppleScriptOutput & matchFinderWindowBounds
+        let sampleOutput = """
+        100,120,900,720|virtual:
+        100,120,900,720|path:/Users/test/Downloads/
+        -2560,-535,-1000,400|path:/Users/test/Projects/
+        malformed-line-without-pipe
+        1,2,3|path:/bad
+        """
+        let parsed = PasteTargetPolicy.parseFinderBoundsAppleScriptOutput(sampleOutput)
+        try cfExpectEqual(parsed.count, 3)
+        try cfExpectEqual(parsed[0].rect, CGRect(x: 100, y: 120, width: 800, height: 600))
+        try cfExpectEqual(parsed[0].path, nil)
+        try cfExpectEqual(parsed[1].path, "/Users/test/Downloads/")
+        try cfExpectEqual(parsed[2].rect, CGRect(x: -2560, y: -535, width: 1560, height: 935))
+        try cfExpectEqual(parsed[2].path, "/Users/test/Projects/")
+
+        // 前层虚拟视图与后层普通窗重叠时，bounds 精确命中前层虚拟视图 -> 返回 .virtualView，绝不穿透到后层普通窗
+        let frontVirtualMatch = PasteTargetPolicy.matchFinderWindowBounds(
+            windows: parsed,
+            targetWindowBounds: CGRect(x: 100, y: 120, width: 800, height: 600),
+            dropCGPoint: CGPoint(x: 300, y: 300)
+        )
+        try cfExpectEqual(frontVirtualMatch, .virtualView)
+
+        // Z-order 回退（targetWindowBounds == nil）：同样优先命中排在前面的虚拟视图，绝不穿透到后层
+        let zOrderVirtualMatch = PasteTargetPolicy.matchFinderWindowBounds(
+            windows: parsed,
+            targetWindowBounds: nil,
+            dropCGPoint: CGPoint(x: 300, y: 300)
+        )
+        try cfExpectEqual(zOrderVirtualMatch, .virtualView)
+
+        // 多显示器负坐标精确匹配（容差 <= 16pt 内）
+        let negDisplayMatch = PasteTargetPolicy.matchFinderWindowBounds(
+            windows: parsed,
+            targetWindowBounds: CGRect(x: -2555, y: -530, width: 1550, height: 930),
+            dropCGPoint: CGPoint(x: -1800, y: -100)
+        )
+        try cfExpectEqual(negDisplayMatch, .matchedPath("/Users/test/Projects/"))
+
+        // Z-order 点包含回退命中多显示器负坐标实体访达窗口
+        let zOrderNegMatch = PasteTargetPolicy.matchFinderWindowBounds(
+            windows: parsed,
+            targetWindowBounds: nil,
+            dropCGPoint: CGPoint(x: -1800, y: -100)
+        )
+        try cfExpectEqual(zOrderNegMatch, .matchedPath("/Users/test/Projects/"))
+
+        // 坐标不在任何访达窗口内 -> .noMatch
+        let outsideMatch = PasteTargetPolicy.matchFinderWindowBounds(
+            windows: parsed,
+            targetWindowBounds: nil,
+            dropCGPoint: CGPoint(x: 1400, y: 900)
+        )
+        try cfExpectEqual(outsideMatch, .noMatch)
+
+        // 14e. formatPrivacySafeDiagnosticSummary with & without dropPoint / resolutionStage
+        let baseSummary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+            frontmostBundleId: "com.apple.finder",
+            targetKindLabel: "desktop",
+            source: .axDesktop,
+            elapsedMs: 1.25,
+            itemCount: 2
+        )
+        try cfExpectEqual(
+            baseSummary,
+            "跨机文件粘贴目标解析: app=com.apple.finder kind=desktop source=ax_desktop items=2 cost=1.2ms"
+        )
+
+        let dropSummary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+            frontmostBundleId: "com.apple.finder",
+            targetKindLabel: "finderWindow",
+            source: .appleScriptFrontWindow,
+            elapsedMs: 12.6,
+            itemCount: 1,
+            dropPoint: CGPoint(x: -1200.4, y: 345.7),
+            resolutionStage: "applescript_bounds"
+        )
+        try cfExpectEqual(
+            dropSummary,
+            "跨机文件粘贴目标解析: app=com.apple.finder kind=finderWindow source=applescript_front_window items=1 cost=12.6ms pt=(-1200,346) stage=applescript_bounds"
+        )
+        try cfExpect(!dropSummary.contains("/Users/"), "drop summary must not leak directory paths")
     }
 
     if failed > 0 {
