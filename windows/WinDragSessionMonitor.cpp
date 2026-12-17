@@ -508,6 +508,7 @@ namespace SoftKvm
             uintptr_t captureHwndValue{ 0 };
             int parkedX{ 0 };
             int parkedY{ 0 };
+            bool injectSyntheticLeftUp{ true };
         };
 
         ProbeCompletedCallback onProbeCompleted;
@@ -836,8 +837,9 @@ namespace SoftKvm
             // 短暂泵消息，确保 DoDragDrop 优先消费 VK_ESCAPE/WM_CANCELMODE
             PumpWaitMs(4, nullptr);
 
-            // 3. 经 injectThread 注入带 kSelfInjectedExtraInfo 的 MOUSEEVENTF_LEFTUP 干净收尾按键状态
-            if (onInjectSyntheticLeftUp)
+            // 3. 按需经 injectThread 注入带 kSelfInjectedExtraInfo 的 MOUSEEVENTF_LEFTUP 干净收尾按键状态
+            //    （若已在新 ControlledByPeer 会话前同步排入左键抬起，则跳过延迟注入防止污染新会话）
+            if (req.injectSyntheticLeftUp && onInjectSyntheticLeftUp)
             {
                 onInjectSyntheticLeftUp();
             }
@@ -1055,7 +1057,8 @@ namespace SoftKvm
     void WinDragSessionMonitor::ExecuteSafeSourceCancelAsync(
         uintptr_t captureHwndValue,
         int parkedX,
-        int parkedY) noexcept
+        int parkedY,
+        bool injectSyntheticLeftUp) noexcept
     {
         if (!m_impl || m_impl->stopping.load(std::memory_order_acquire))
         {
@@ -1063,7 +1066,12 @@ namespace SoftKvm
         }
         {
             std::lock_guard<std::mutex> lk(m_impl->queueMutex);
-            m_impl->pendingCancels.push_back(Impl::SafeCancelRequest{ captureHwndValue, parkedX, parkedY });
+            m_impl->pendingCancels.push_back(Impl::SafeCancelRequest{
+                captureHwndValue,
+                parkedX,
+                parkedY,
+                injectSyntheticLeftUp
+            });
         }
         if (m_impl->wakeEvent)
         {
@@ -1083,7 +1091,7 @@ namespace SoftKvm
     void WinDragSessionMonitor::Stop() {}
     void WinDragSessionMonitor::RequestProbeAsync(uint64_t, int, int, int, int, bool, uint32_t) noexcept {}
     void WinDragSessionMonitor::CancelAndInvalidateGesture() noexcept {}
-    void WinDragSessionMonitor::ExecuteSafeSourceCancelAsync(uintptr_t, int, int) noexcept {}
+    void WinDragSessionMonitor::ExecuteSafeSourceCancelAsync(uintptr_t, int, int, bool) noexcept {}
 } // namespace SoftKvm
 
 #endif

@@ -2505,7 +2505,7 @@ namespace
             EXPECT_TRUE(!coord.IsActive());
         }
 
-        // Path A 保护回退：收到 resume_source 后 1500ms 未收到 0x30 -> 自动安全取消（不重复吊销已吊销的 token）
+        // Path A 保护回退：收到 resume_source 后 1500ms 未收到 0x30 或 0x30 被状态机拒绝 -> 自动安全取消（不重复吊销已吊销的 token）
         {
             SoftKvm::SuspendedReverseSourceDragCoordinator coord;
             coord.BeginSuspended(makeState("rev-a-timeout", 12), 2000);
@@ -2517,6 +2517,19 @@ namespace
             EXPECT_TRUE(dTimeout.unparkCursor);
             EXPECT_TRUE(dTimeout.runSafeSourceCancel);
             EXPECT_TRUE(dTimeout.resetRemoteDragTracking);
+            EXPECT_TRUE(!coord.IsActive());
+
+            // 模拟 0x30 KvmCrossEnter 到达但 OnRemoteCrossEnter 拒绝进入 ControlledByPeer（如角色已切或禁用）
+            coord.BeginSuspended(makeState("rev-a-reject", 12), 2200);
+            auto d2 = coord.OnResumeSource("rev-a-reject", 2250);
+            EXPECT_EQ(d2.kind, SoftKvm::ReverseSourceDragActionKind::AwaitResumeCrossEnter);
+            EXPECT_TRUE(coord.IsAwaitingResumeCrossEnter());
+            auto dRej = coord.OnSafetyTimeoutOrDisconnect();
+            EXPECT_EQ(dRej.kind, SoftKvm::ReverseSourceDragActionKind::SafetyTimeoutOrDisconnect);
+            EXPECT_TRUE(!dRej.revokeDragToken);
+            EXPECT_TRUE(dRej.unparkCursor);
+            EXPECT_TRUE(dRej.runSafeSourceCancel);
+            EXPECT_TRUE(dRej.resetRemoteDragTracking);
             EXPECT_TRUE(!coord.IsActive());
         }
 
@@ -2581,8 +2594,34 @@ namespace
             p.token = "tok-" + p.dragId;
             p.iconKind = ClipboardSync::DragFileIconKind::Pdf;
             p.itemCount = 2;
+            p.items = { ClipboardSync::RemoteFileTopEntry{ "Doc.pdf", false, 1024 } };
             return p;
         };
+
+        // 0) IsValidReverseInboundDragEnterPayload 边界校验：空 token / 空 items / 过期 sessionId 必须拒绝
+        {
+            auto good = makeEnter("in-valid", 20);
+            EXPECT_TRUE(SoftKvm::IsValidReverseInboundDragEnterPayload(good, 20));
+            auto goodZeroSid = good;
+            goodZeroSid.kvmSessionId = 0;
+            EXPECT_TRUE(SoftKvm::IsValidReverseInboundDragEnterPayload(goodZeroSid, 20));
+
+            auto staleSid = good;
+            staleSid.kvmSessionId = 19;
+            EXPECT_TRUE(!SoftKvm::IsValidReverseInboundDragEnterPayload(staleSid, 20));
+
+            auto noToken = good;
+            noToken.token.clear();
+            EXPECT_TRUE(!SoftKvm::IsValidReverseInboundDragEnterPayload(noToken, 20));
+
+            auto noItems = good;
+            noItems.items.clear();
+            EXPECT_TRUE(!SoftKvm::IsValidReverseInboundDragEnterPayload(noItems, 20));
+
+            auto wrongAction = good;
+            wrongAction.action = "cancel";
+            EXPECT_TRUE(!SoftKvm::IsValidReverseInboundDragEnterPayload(wrongAction, 20));
+        }
 
         // 1) pending -> active -> Path C (WM_LBUTTONUP 投放)
         {
@@ -2642,7 +2681,7 @@ namespace
             EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
         }
 
-        // 4) 飞行中已松开触发键或物理左键 -> 0x31 到达立即回发 cancel 并设 consumeNextPhysicalLeftUp
+        // 4) 飞行中已松开触发键或物理左键（或 0x31 退回 Locked 非 ArmedLocal）-> 立即回发 cancel；仅左键仍按住时才武装吞左键抬起
         {
             SoftKvm::ReverseInboundDragCoordinator coord;
             coord.OnRemoteEnterWhileCrossed(makeEnter("in-flight-1", 24), 4000);
@@ -2658,7 +2697,8 @@ namespace
             auto abort2 = coord.OnRemoteCrossLeave(/*triggerHeld=*/true, /*physicalLeftDown=*/false);
             EXPECT_EQ(abort2.kind, SoftKvm::ReverseInboundDragActionKind::AbortInFlight);
             EXPECT_TRUE(abort2.sendDragCancel);
-            EXPECT_TRUE(coord.ShouldConsumePhysicalLeftUp());
+            EXPECT_TRUE(!abort2.armConsumeSubsequentPhysicalLeftUp);
+            EXPECT_TRUE(!coord.ShouldConsumePhysicalLeftUp());
         }
 
         // 5) Pending 超时与对端取消

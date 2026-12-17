@@ -651,6 +651,26 @@ namespace SoftKvm
         SuspendedReverseSourceDragState m_state{};
     };
 
+    // 便携校验：主控端接收 0x2B(action="enter") 反向入站拖拽载荷合法性
+    inline bool IsValidReverseInboundDragEnterPayload(
+        ClipboardSync::DragSessionSyncPayload const& pkt,
+        uint32_t activeKvmSessionId) noexcept
+    {
+        if (pkt.action != "enter" || pkt.dragId.empty())
+        {
+            return false;
+        }
+        if (pkt.token.empty() || pkt.items.empty())
+        {
+            return false;
+        }
+        if (pkt.kvmSessionId != 0 && pkt.kvmSessionId != activeKvmSessionId)
+        {
+            return false;
+        }
+        return true;
+    }
+
     // =========================================================================
     // 对称主控端反向入站拖拽协调器（CrossedToPeer -> ArmedLocal 作为接收端）
     // 纯 C++20 零 Win32 依赖，供 SoftKvmEngine 与便携单测共用
@@ -732,8 +752,8 @@ namespace SoftKvm
             d.kind = ReverseInboundDragActionKind::AbortInFlight;
             d.hideDragBadge = true;
             d.sendDragCancel = true;
-            d.armConsumeSubsequentPhysicalLeftUp = true;
-            m_consumePhysicalLeftUp = true;
+            d.armConsumeSubsequentPhysicalLeftUp = physicalLeftDown;
+            m_consumePhysicalLeftUp = physicalLeftDown;
             m_phase = ReverseInboundDragPhase::Idle;
             m_payload.reset();
             m_pendingDeadlineMs = 0;
@@ -924,7 +944,11 @@ namespace SoftKvm
         // 2) 向 CLIPBRDWNDCLASS 捕获窗直投 WM_KEYDOWN(VK_ESCAPE, 0x00010001) + WM_CANCELMODE
         // 3) 经 injectThread 注入带 kSelfInjectedExtraInfo 的 MOUSEEVENTF_LEFTUP
         // 4) 保持护栏窗 20ms 后销毁
-        void ExecuteSafeSourceCancelAsync(uintptr_t captureHwndValue, int parkedX, int parkedY) noexcept;
+        void ExecuteSafeSourceCancelAsync(
+            uintptr_t captureHwndValue,
+            int parkedX,
+            int parkedY,
+            bool injectSyntheticLeftUp = true) noexcept;
 
     private:
         struct Impl;

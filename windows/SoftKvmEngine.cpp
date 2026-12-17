@@ -527,6 +527,7 @@ namespace SoftKvm
             uintptr_t captureHwndValue{ 0 };
             int parkedX{ 0 };
             int parkedY{ 0 };
+            bool injectSyntheticLeftUp{ true };
         };
         struct PendingReverseInboundCommit
         {
@@ -1077,7 +1078,8 @@ namespace SoftKvm
         void ApplyReverseSourceDecisionLocked(
             ReverseSourceDragDecision const& d,
             char const* reasonTag,
-            bool deferNetworkSend)
+            bool deferNetworkSend,
+            bool injectLeftUpInSta = true)
         {
             if (d.kind == ReverseSourceDragActionKind::None) return;
             QueueAsyncLogLocked(
@@ -1088,6 +1090,7 @@ namespace SoftKvm
                 + " revokeToken=" + (d.revokeDragToken ? "1" : "0")
                 + " unpark=" + (d.unparkCursor ? "1" : "0")
                 + " safeCancel=" + (d.runSafeSourceCancel ? "1" : "0")
+                + " staLeftUp=" + (injectLeftUpInSta ? "1" : "0")
                 + " restoreLeft=" + (d.restoreRemoteLeftDrag ? "1" : "0"));
             if (d.revokeDragToken)
             {
@@ -1099,7 +1102,12 @@ namespace SoftKvm
             }
             if (d.runSafeSourceCancel)
             {
-                pendingSafeCancels.push_back(PendingSafeCancel{ d.captureHwndValue, d.parkedX, d.parkedY });
+                pendingSafeCancels.push_back(PendingSafeCancel{
+                    d.captureHwndValue,
+                    d.parkedX,
+                    d.parkedY,
+                    injectLeftUpInSta
+                });
             }
             if (d.resetRemoteDragTracking)
             {
@@ -1111,11 +1119,14 @@ namespace SoftKvm
             }
         }
 
-        void AbortSuspendedReverseSourceDragLocked(char const* reasonTag, bool deferNetworkSend)
+        void AbortSuspendedReverseSourceDragLocked(
+            char const* reasonTag,
+            bool deferNetworkSend,
+            bool injectLeftUpInSta = true)
         {
             if (!reverseSourceCoordinator.IsActive()) return;
             auto d = reverseSourceCoordinator.OnSafetyTimeoutOrDisconnect();
-            ApplyReverseSourceDecisionLocked(d, reasonTag, deferNetworkSend);
+            ApplyReverseSourceDecisionLocked(d, reasonTag, deferNetworkSend, injectLeftUpInSta);
         }
 
         void ApplyReverseInboundDecisionLocked(
@@ -2446,7 +2457,11 @@ namespace SoftKvm
             }
             for (auto const& sc : out.safeCancels)
             {
-                dragMonitor.ExecuteSafeSourceCancelAsync(sc.captureHwndValue, sc.parkedX, sc.parkedY);
+                dragMonitor.ExecuteSafeSourceCancelAsync(
+                    sc.captureHwndValue,
+                    sc.parkedX,
+                    sc.parkedY,
+                    sc.injectSyntheticLeftUp);
             }
             if (callbacks.sendControlJson)
             {
@@ -4150,6 +4165,14 @@ namespace SoftKvm
                 }
             },
             [impl = m_impl.get()]() {
+                // 若当前已进入新的 ControlledByPeer 受控会话，跳过迟到的旧拖拽异步 LEFTUP 防止污染新会话
+                if (impl->atomicState.load(std::memory_order_acquire) == static_cast<int>(KvmState::ControlledByPeer))
+                {
+                    MiDisplay::AppLogger::Shared().Info(
+                        "[DRAG-CANCEL] skip_delayed_leftup_in_active_controlled_session",
+                        MiDisplay::LogCategory::Input);
+                    return;
+                }
                 // 在 injectThread 上发送带 kSelfInjectedExtraInfo 的 MOUSEEVENTF_LEFTUP 收尾源端左键状态
                 PendingInjectOp upOp{};
                 upOp.kind = PendingInjectKind::MouseButton;
@@ -4399,34 +4422,61 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmCrossEnter(json))
                 {
-                    bool resumedReverseSource = false;
-                    if (m_impl->reverseSourceCoordinator.IsActive())
-                    {
-                        if (m_impl->reverseSourceCoordinator.IsAwaitingResumeCrossEnter())
-                        {
-                            auto resDec = m_impl->reverseSourceCoordinator.OnCrossEnterAfterResume(msg->sessionId);
-                            m_impl->ApplyReverseSourceDecisionLocked(resDec, "resume_cross_enter", /*deferNetworkSend=*/true);
-                            resumedReverseSource = resDec.restoreRemoteLeftDrag;
-                        }
-                        else
-                        {
-                            // 未经 resume_source 的意外 0x30 CrossEnter：先安全取消旧的挂起拖拽
-                            m_impl->AbortSuspendedReverseSourceDragLocked("unexpected_cross_enter", /*deferNetworkSend=*/true);
-                        }
-                    }
+                    bool const hadSuspendedReverse = m_impl->reverseSourceCoordinator.IsActive();
+                    bool const wasAwaitingResume = m_impl->reverseSourceCoordinator.IsAwaitingResumeCrossEnter();
 
                     m_impl->PurgeStaleInjectOps(0);
                     auto fx = m_impl->sm.OnRemoteCrossEnter(*msg, nowMs);
-                    if (resumedReverseSource && m_impl->sm.State() == KvmState::ControlledByPeer)
+                    bool const enteredControlled = (m_impl->sm.State() == KvmState::ControlledByPeer);
+
+                    if (hadSuspendedReverse)
                     {
-                        // Path A 无损恢复挂起的 DoDragDrop：保留 Left 不扫起，重新纳管 sweepTracker 并恢复远端拖拽态（保留 dragCache）
-                        fx.runLocalKeyUpSweep = false;
-                        m_impl->RunLocalKeyUpSweepLocked(/*preserveLeftButton=*/true);
-                        m_impl->sweepTracker.OnMouseButtonEvent(MouseButtonCode::Left, true, nowMs);
-                        m_impl->remoteInjectedLeftDown = true;
-                        m_impl->remoteDragThresholdMet = true;
-                        m_impl->atomicRemoteDragNeedsThreshold.store(false, std::memory_order_release);
+                        if (wasAwaitingResume && enteredControlled)
+                        {
+                            // Path A 无损恢复挂起的 DoDragDrop：先解除停泊、保留 Left 不扫起，重新纳管 sweepTracker 并恢复远端拖拽态
+                            auto resDec = m_impl->reverseSourceCoordinator.OnCrossEnterAfterResume(msg->sessionId);
+                            m_impl->ApplyReverseSourceDecisionLocked(resDec, "resume_cross_enter", /*deferNetworkSend=*/true);
+                            fx.runLocalKeyUpSweep = false;
+                            m_impl->RunLocalKeyUpSweepLocked(/*preserveLeftButton=*/true);
+                            m_impl->sweepTracker.OnMouseButtonEvent(MouseButtonCode::Left, true, nowMs);
+                            m_impl->remoteInjectedLeftDown = true;
+                            m_impl->remoteDragThresholdMet = true;
+                            m_impl->atomicRemoteDragNeedsThreshold.store(false, std::memory_order_release);
+                        }
+                        else if (wasAwaitingResume)
+                        {
+                            // OnRemoteCrossEnter 拒绝进入 ControlledByPeer：立即解除停泊并安全取消挂起拖拽，绝不遗留僵死 DoDragDrop
+                            m_impl->AbortSuspendedReverseSourceDragLocked(
+                                "resume_cross_enter_rejected",
+                                /*deferNetworkSend=*/true,
+                                /*injectLeftUpInSta=*/true);
+                        }
+                        else if (enteredControlled)
+                        {
+                            // 未经 resume_source 的意外 0x30 CrossEnter 且已接受新会话：
+                            // 先解除停泊、在 WarpAbsolute 之前按 FIFO 同步排入 sessionId=0 的 LeftUp 干净结束旧拖拽，
+                            // 同时禁止 STA 线程延迟再注入异步 LEFTUP 污染新会话
+                            m_impl->AbortSuspendedReverseSourceDragLocked(
+                                "unexpected_cross_enter",
+                                /*deferNetworkSend=*/true,
+                                /*injectLeftUpInSta=*/false);
+                            PendingInjectOp preWarpLeftUp{};
+                            preWarpLeftUp.kind = PendingInjectKind::MouseButton;
+                            preWarpLeftUp.down = false;
+                            preWarpLeftUp.code = static_cast<uint16_t>(MouseButtonCode::Left);
+                            preWarpLeftUp.sessionId = 0;
+                            preWarpLeftUp.enqueueUs = MonotonicNowUs();
+                            m_impl->EnqueueRemoteInject(preWarpLeftUp);
+                        }
+                        else
+                        {
+                            m_impl->AbortSuspendedReverseSourceDragLocked(
+                                "unexpected_cross_enter_rejected",
+                                /*deferNetworkSend=*/true,
+                                /*injectLeftUpInSta=*/true);
+                        }
                     }
+
                     m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                 }
                 break;
@@ -4450,9 +4500,11 @@ namespace SoftKvm
                         && m_impl->sm.State() != KvmState::CrossedToPeer
                         && m_impl->reverseInboundCoordinator.IsPending())
                     {
-                        // 对称主控端接收对端反向拖拽：校验触发键与物理左键是否均仍按住
-                        bool const triggerHeld = IsTriggerHeld(m_impl->config, m_impl->heldInputs)
-                            || m_impl->sm.CalibrationFreeCross();
+                        // 对称主控端接收对端反向拖拽：严格要求已落入 ArmedLocal 且触发键与物理左键均按住；
+                        // 若 OnRemoteCrossLeave 因中止锁存/拓扑丢失/禁用退回 Locked，则必须回退 AbortInFlight 防止隐形僵尸拖拽
+                        bool const triggerHeld = (m_impl->sm.State() == KvmState::ArmedLocal)
+                            && (IsTriggerHeld(m_impl->config, m_impl->heldInputs)
+                                || m_impl->sm.CalibrationFreeCross());
                         bool const physicalLeftDown = m_impl->physicalLeftDownInRemote
                             || m_impl->mouseLeftPassedToLocalOs
                             || IsPrimaryLogicalMouseButtonDown();
@@ -4749,15 +4801,32 @@ namespace SoftKvm
             }
             else if (pkt.action == "enter")
             {
-                if (m_impl->sm.State() == KvmState::CrossedToPeer && m_impl->config.role == KvmRole::Controller)
+                if (m_impl->config.role == KvmRole::Controller)
                 {
-                    m_impl->reverseInboundCoordinator.OnRemoteEnterWhileCrossed(pkt, nowMs);
-                    m_impl->QueueAsyncLogLocked(
-                        MiDisplay::LogLevel::Info,
-                        "[DRAG-REV] ctrl_recv_enter_pending dragId=" + pkt.dragId
-                        + " sid=#" + std::to_string(pkt.kvmSessionId)
-                        + " count=" + std::to_string(pkt.itemCount)
-                        + " icon=" + ClipboardSync::DragFileIconKindToString(pkt.iconKind));
+                    uint32_t const activeSid = m_impl->sm.ActiveSessionId();
+                    if (m_impl->sm.State() == KvmState::CrossedToPeer
+                        && IsValidReverseInboundDragEnterPayload(pkt, activeSid))
+                    {
+                        m_impl->reverseInboundCoordinator.OnRemoteEnterWhileCrossed(pkt, nowMs);
+                        m_impl->QueueAsyncLogLocked(
+                            MiDisplay::LogLevel::Info,
+                            "[DRAG-REV] ctrl_recv_enter_pending dragId=" + pkt.dragId
+                            + " sid=#" + std::to_string(pkt.kvmSessionId)
+                            + " count=" + std::to_string(pkt.itemCount)
+                            + " icon=" + ClipboardSync::DragFileIconKindToString(pkt.iconKind));
+                    }
+                    else
+                    {
+                        m_impl->QueueAsyncLogLocked(
+                            MiDisplay::LogLevel::Warn,
+                            "[DRAG-REV] ctrl_drop_invalid_enter dragId=" + pkt.dragId
+                            + " state=" + std::to_string(static_cast<int>(m_impl->sm.State()))
+                            + " pktSid=#" + std::to_string(pkt.kvmSessionId)
+                            + " activeSid=#" + std::to_string(activeSid)
+                            + " tokenEmpty=" + (pkt.token.empty() ? "1" : "0")
+                            + " items=" + std::to_string(pkt.items.size()));
+                    }
+                    // Controller 角色下所有入站 0x2B(enter)（含过期或非法载荷）一律消费，严禁透传到 ClipboardAndFileSync 污染 activeRemoteDrag
                     handled = true;
                 }
             }
