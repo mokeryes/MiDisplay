@@ -2819,6 +2819,248 @@ func runSoftKvmTests() {
         try kvmExpect(!fInPlace.isArmed, "in-place parking (<4pt) must not arm filter")
     }
 
+    // 39. KvmCalibrationEscInterceptor full state coverage
+    test("KvmCalibrationEscInterceptor 校准态单按 ESC 100% 截停、吞完配对 keyUp 与 2s 超时自清") {
+        var esc = KvmCalibrationEscInterceptor()
+        let escCode = UInt16(kVK_Escape)
+        let aCode = UInt16(kVK_ANSI_A)
+
+        // 非校准态正常放行
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: false, nowMs: 1000),
+            .passThrough
+        )
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: false, isAutorepeat: false, isCalibrationActive: false, nowMs: 1050),
+            .passThrough
+        )
+        try kvmExpect(!esc.isPendingUp)
+
+        // 校准态非 ESC 键放行
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: aCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: true, nowMs: 2000),
+            .passThrough
+        )
+
+        // 校准态首次 ESC keyDown -> 吞掉并触发退出，置 isPendingUp = true
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: true, nowMs: 3000),
+            .swallowAndExitCalibration
+        )
+        try kvmExpect(esc.isPendingUp)
+        try kvmExpectEqual(esc.armedAtMs, 3000)
+
+        // 长按 autorepeat（仍在校准态或已退出校准态）均吞掉不重复触发
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: true, isCalibrationActive: true, nowMs: 3200),
+            .swallowOnly
+        )
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: true, isCalibrationActive: false, nowMs: 3400),
+            .swallowOnly
+        )
+        // 待抬起期间非 ESC 键仍放行
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: aCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: false, nowMs: 3450),
+            .passThrough
+        )
+
+        // 退出校准后配对 ESC keyUp 吞掉并触发刷新 Tap，清 isPendingUp
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: false, isAutorepeat: false, isCalibrationActive: false, nowMs: 3500),
+            .swallowAndRefreshTap
+        )
+        try kvmExpect(!esc.isPendingUp)
+
+        // 完成后后续 ESC 恢复正常放行
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: false, nowMs: 3600),
+            .passThrough
+        )
+
+        // 丢 keyUp 2000ms 超时自清（边界 2000ms 仍有效，2001ms 自清放行）
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: true, nowMs: 5000),
+            .swallowAndExitCalibration
+        )
+        try kvmExpectEqual(esc.expireIfNeeded(nowMs: 7000), false)
+        try kvmExpect(esc.isPendingUp)
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: false, nowMs: 7001),
+            .passThrough
+        )
+        try kvmExpect(!esc.isPendingUp)
+
+        // expireIfNeeded 主动清理与 reset
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: true, nowMs: 9000),
+            .swallowAndExitCalibration
+        )
+        try kvmExpectEqual(esc.expireIfNeeded(nowMs: 11001), true)
+        try kvmExpect(!esc.isPendingUp)
+        try kvmExpectEqual(esc.expireIfNeeded(nowMs: 11500), false)
+
+        try kvmExpectEqual(
+            esc.handleKeyEvent(keyCode: escCode, isKeyDown: true, isAutorepeat: false, isCalibrationActive: true, nowMs: 12000),
+            .swallowAndExitCalibration
+        )
+        esc.reset()
+        try kvmExpect(!esc.isPendingUp)
+        try kvmExpectEqual(esc.armedAtMs, 0)
+    }
+
+    // 40. Blue seam unclamped tangent accumulation, zero-delta zero-snapback, 6pt release inset & strict display matching
+    test("蓝缝拖拽无截断切向累加、delta=0 零回弹、6pt 安全松手落点与同机上下屏严格命中") {
+        let macDisp = makeDisplay(
+            key: "mac-main",
+            name: "Studio Display",
+            boundsX: 0,
+            boundsY: 0,
+            boundsW: 2560,
+            boundsH: 1440,
+            widthMm: 600.0,
+            heightMm: 337.5
+        )
+        let ipadDisp = makeDisplay(
+            key: "ipad-sidecar",
+            name: "iPad Pro",
+            boundsX: 700,
+            boundsY: 1440,
+            boundsW: 1149,
+            boundsH: 800,
+            widthMm: 268.0,
+            heightMm: 186.6
+        )
+        let ipadPlacement = UnifiedDisplayPlacement(
+            hostId: "mac-1",
+            hostOs: "macos",
+            hostName: "Mac",
+            displayKey: "ipad-sidecar",
+            name: "iPad Pro",
+            isPrimary: false,
+            rotationDegrees: 0,
+            widthMm: 268.0,
+            heightMm: 186.6,
+            logicalW: 1149,
+            logicalH: 800,
+            xMm: 166.0,
+            yMm: 337.5
+        )
+
+        // 1) 同机上下紧邻屏：iPad 顶边下方 0.5pt 必须严格匹配 iPad，绝不被上方 Mac 的 -1.5pt 容差抢走
+        let matchedIpad = SoftKvmCalibrationPolicy.matchDisplay(
+            at: CGPoint(x: 1000.0, y: 1440.5),
+            in: [macDisp, ipadDisp]
+        )
+        try kvmExpectEqual(matchedIpad?.displayKey, "ipad-sidecar")
+        // 仅当无屏幕严格包含时才退回 -1.5pt 容差
+        let matchedEdgeFallback = SoftKvmCalibrationPolicy.matchDisplay(
+            at: CGPoint(x: 1000.0, y: -1.0),
+            in: [macDisp, ipadDisp]
+        )
+        try kvmExpectEqual(matchedEdgeFallback?.displayKey, "mac-main")
+
+        // 2) 横缝无截断切向累加（窄屏 iPad 1149pt 上从靠近右端起步，一次累加 +1500pt 不截断）
+        let ipadRect = CGRect(x: ipadDisp.boundsX, y: ipadDisp.boundsY, width: ipadDisp.boundsW, height: ipadDisp.boundsH)
+        let startPt = CGPoint(x: 1750.0, y: 1442.0)
+        var accum = 0.0
+        var visPt = startPt
+
+        // 先拖 +200pt（超出 iPad 右边 1849pt，视觉点钳位在 1848pt，但累加位移保持精确 +200pt）
+        let step1 = SoftKvmCalibrationPolicy.accumulateSeamDrag(
+            axis: .horizontal,
+            edge: .top,
+            displayBounds: ipadRect,
+            startCursorCGPoint: startPt,
+            currentAccumulatedTangentPt: accum,
+            currentVisualPoint: visPt,
+            deltaX: 200.0,
+            deltaY: 18.0
+        )
+        try kvmExpect(step1.moved)
+        try kvmExpectNear(step1.accumulatedTangentPt, 200.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(step1.visualPoint.x), 1848.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(step1.visualPoint.y), 1442.0, tolerance: 1e-6)
+        accum = step1.accumulatedTangentPt
+        visPt = step1.visualPoint
+
+        // deltaX == 0 伴随法向抖动 deltaY == -25：零回弹、零移动
+        let stepZero = SoftKvmCalibrationPolicy.accumulateSeamDrag(
+            axis: .horizontal,
+            edge: .top,
+            displayBounds: ipadRect,
+            startCursorCGPoint: startPt,
+            currentAccumulatedTangentPt: accum,
+            currentVisualPoint: visPt,
+            deltaX: 0.0,
+            deltaY: -25.0
+        )
+        try kvmExpect(!stepZero.moved)
+        try kvmExpectNear(stepZero.accumulatedTangentPt, 200.0, tolerance: 1e-6)
+        try kvmExpectEqual(stepZero.visualPoint, visPt)
+
+        // 继续拖 +1300pt（总计 +1500pt，远超 1149pt 窄屏宽度，mm 偏移线性无截断）
+        let step2 = SoftKvmCalibrationPolicy.accumulateSeamDrag(
+            axis: .horizontal,
+            edge: .top,
+            displayBounds: ipadRect,
+            startCursorCGPoint: startPt,
+            currentAccumulatedTangentPt: accum,
+            currentVisualPoint: visPt,
+            deltaX: 1300.0,
+            deltaY: 0.0
+        )
+        try kvmExpect(step2.moved)
+        try kvmExpectNear(step2.accumulatedTangentPt, 1500.0, tolerance: 1e-6)
+        let mmDelta = SoftKvmCalibrationPolicy.pointerDeltaMm(
+            accumulatedTangentPt: step2.accumulatedTangentPt,
+            axis: .horizontal,
+            display: ipadDisp,
+            placement: ipadPlacement
+        )
+        try kvmExpectNear(mmDelta, 1500.0 * (268.0 / 1149.0), tolerance: 1e-4)
+
+        // 3) 竖缝累加 deltaY 且 deltaY == 0 时忽略 deltaX
+        let macRect = CGRect(x: macDisp.boundsX, y: macDisp.boundsY, width: macDisp.boundsW, height: macDisp.boundsH)
+        let vStart = CGPoint(x: 2558.0, y: 700.0)
+        let vZero = SoftKvmCalibrationPolicy.accumulateSeamDrag(
+            axis: .vertical,
+            edge: .right,
+            displayBounds: macRect,
+            startCursorCGPoint: vStart,
+            currentAccumulatedTangentPt: 0.0,
+            currentVisualPoint: vStart,
+            deltaX: -40.0,
+            deltaY: 0.0
+        )
+        try kvmExpect(!vZero.moved)
+        try kvmExpectEqual(vZero.visualPoint, vStart)
+        let vMove = SoftKvmCalibrationPolicy.accumulateSeamDrag(
+            axis: .vertical,
+            edge: .right,
+            displayBounds: macRect,
+            startCursorCGPoint: vStart,
+            currentAccumulatedTangentPt: 0.0,
+            currentVisualPoint: vStart,
+            deltaX: -40.0,
+            deltaY: 120.0
+        )
+        try kvmExpect(vMove.moved)
+        try kvmExpectNear(vMove.accumulatedTangentPt, 120.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(vMove.visualPoint.x), 2558.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(vMove.visualPoint.y), 820.0, tolerance: 1e-6)
+
+        // 4) 松手安全落点距物理屏边内缩 6.0pt（安全避开 edgeHitTolerancePt = 3.0pt）
+        let relTop = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 1200, y: 1442), display: ipadDisp, edge: .top)
+        try kvmExpectNear(Double(relTop.y), ipadDisp.boundsY + 6.0, tolerance: 1e-6)
+        let relBottom = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 1200, y: 1438), display: macDisp, edge: .bottom)
+        try kvmExpectNear(Double(relBottom.y), macDisp.boundsY + macDisp.boundsH - 6.0, tolerance: 1e-6)
+        let relLeft = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 2, y: 500), display: macDisp, edge: .left)
+        try kvmExpectNear(Double(relLeft.x), macDisp.boundsX + 6.0, tolerance: 1e-6)
+        let relRight = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 2558, y: 500), display: macDisp, edge: .right)
+        try kvmExpectNear(Double(relRight.x), macDisp.boundsX + macDisp.boundsW - 6.0, tolerance: 1e-6)
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

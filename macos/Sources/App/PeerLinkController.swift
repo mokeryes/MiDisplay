@@ -70,7 +70,21 @@ final class PeerLinkController: ObservableObject {
     private var lastWifiSnapshot: PeerWifiSnapshot?
     private var lastRegionCode: String? = PeerLinkSystemProbe.currentRegionCode()
     private var lastLoggedAdvisoryTag: String = ""
+    private final class CalibrationCursorSyncSenderBox: @unchecked Sendable {
+        weak var connection: PeerConnectionEngine?
+
+        init(connection: PeerConnectionEngine) {
+            self.connection = connection
+        }
+
+        func send(_ payload: Data) {
+            _ = connection?.sendControl(msgType: .calibrationCursorSync, payload: payload)
+        }
+    }
+
     private let wifiProbeQueue = DispatchQueue(label: "com.midisplay.peer.wifiprobe", qos: .utility)
+    private let calibrationCursorSyncQueue = DispatchQueue(label: "com.midisplay.calibration.cursorsync", qos: .userInteractive)
+    private var calibrationCursorSyncBox: CalibrationCursorSyncSenderBox?
 
     // Scheme B: OS 网卡插拔监听 + 带内 advertisedEndpoints 双向无感有线升轨 + 阶梯退避
     private var pathMonitor: NWPathMonitor?
@@ -100,6 +114,7 @@ final class PeerLinkController: ObservableObject {
             controlPort: PeerWireConstants.controlPort,
             bulkPort: PeerWireConstants.bulkPort
         )
+        self.calibrationCursorSyncBox = CalibrationCursorSyncSenderBox(connection: self.connection)
         let connRef = self.connection
         self.discovery = PeerDiscoveryService(
             localHostId: identityStore.hostId,
@@ -480,8 +495,11 @@ final class PeerLinkController: ObservableObject {
     }
 
     func sendCalibrationCursorSync(_ payload: CalibrationCursorSyncPayload) {
-        guard isConnected else { return }
-        _ = connection.sendControl(msgType: .calibrationCursorSync, payload: payload.encode())
+        guard isConnected, let box = calibrationCursorSyncBox else { return }
+        let encoded = payload.encode()
+        calibrationCursorSyncQueue.async {
+            box.send(encoded)
+        }
     }
 
     /// 将多屏布局严格过滤为仅本机 macOS 活跃屏幕，闭合跨机夹心缝隙并写入系统排列（默认 2500ms / 校准期 4000ms 防回环守卫）。

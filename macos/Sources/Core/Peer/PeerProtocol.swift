@@ -2441,12 +2441,19 @@ enum PeerLayoutEngine {
         layout: UnifiedWorkspaceLayout,
         seamId: String,
         deltaMm: Double,
-        anchorHostId: String
+        anchorHostId: String,
+        preResolvedSeam: WorkspaceSeamDescriptor? = nil
     ) -> UnifiedWorkspaceLayout {
         guard deltaMm.isFinite, abs(deltaMm) > 1e-9 else { return layout }
-        let resolution = resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
-        guard let seam = resolution.seams.first(where: { $0.seamId == seamId }) else {
-            return layout
+        let seam: WorkspaceSeamDescriptor
+        if let preResolvedSeam, preResolvedSeam.seamId == seamId {
+            seam = preResolvedSeam
+        } else {
+            let resolution = resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
+            guard let resolved = resolution.seams.first(where: { $0.seamId == seamId }) else {
+                return layout
+            }
+            seam = resolved
         }
 
         guard let anchorIdx = layout.displays.firstIndex(where: {

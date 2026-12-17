@@ -1622,6 +1622,186 @@ enum SoftKvmCalibrationPolicy {
         return inwardDistPt >= -2.0 && inwardDistPt <= handleDepth
             && tangentPt >= mid - halfSpan && tangentPt <= mid + halfSpan
     }
+
+    /// 蓝缝拖拽无截断切向累加器（纯函数）：
+    /// - 竖缝仅累加 `deltaY`，横缝仅累加 `deltaX`；切向增量为 `0` 时保持原位绝不回跳；
+    /// - `accumulatedTangentPt` 无上限截断（窄屏如 iPad Sidecar 也能单次拖完整条宽屏区间）；
+    /// - `visualRailPoint` 仅用于读数胶囊/轨道指示，钳位在所拖屏幕边内 `2.0pt` 轨道上。
+    static func accumulateSeamDrag(
+        axis: WorkspaceSeamAxis,
+        edge: PeerScreenEdge,
+        displayBounds: CGRect,
+        startCursorCGPoint: CGPoint,
+        currentAccumulatedTangentPt: Double,
+        currentVisualPoint: CGPoint,
+        deltaX: Double,
+        deltaY: Double
+    ) -> (accumulatedTangentPt: Double, visualPoint: CGPoint, moved: Bool) {
+        let tangentDelta: Double = (axis == .vertical) ? deltaY : deltaX
+        guard abs(tangentDelta) > 1e-9 else {
+            return (currentAccumulatedTangentPt, currentVisualPoint, false)
+        }
+        let nextAccum = currentAccumulatedTangentPt + tangentDelta
+        var nextVisual = currentVisualPoint
+        let minX = Double(displayBounds.minX) + 1.0
+        let maxX = Double(displayBounds.minX) + max(Double(displayBounds.width) - 1.0, 1.0)
+        let minY = Double(displayBounds.minY) + 1.0
+        let maxY = Double(displayBounds.minY) + max(Double(displayBounds.height) - 1.0, 1.0)
+        switch axis {
+        case .vertical:
+            let rawY = Double(startCursorCGPoint.y) + nextAccum
+            nextVisual.y = CGFloat(PeerLayoutEngine.clamp(rawY, min: minY, max: maxY))
+            nextVisual.x = CGFloat(
+                edge == .left
+                    ? (Double(displayBounds.minX) + 2.0)
+                    : (Double(displayBounds.minX) + max(Double(displayBounds.width) - 2.0, 0.0))
+            )
+        case .horizontal:
+            let rawX = Double(startCursorCGPoint.x) + nextAccum
+            nextVisual.x = CGFloat(PeerLayoutEngine.clamp(rawX, min: minX, max: maxX))
+            nextVisual.y = CGFloat(
+                edge == .top
+                    ? (Double(displayBounds.minY) + 2.0)
+                    : (Double(displayBounds.minY) + max(Double(displayBounds.height) - 2.0, 0.0))
+            )
+        }
+        return (nextAccum, nextVisual, true)
+    }
+
+    /// 根据无截断切向累加位移换算物理毫米偏移（mm）
+    static func pointerDeltaMm(
+        accumulatedTangentPt: Double,
+        axis: WorkspaceSeamAxis,
+        display: PeerDisplayDescriptor,
+        placement: UnifiedDisplayPlacement
+    ) -> Double {
+        switch axis {
+        case .vertical:
+            let mmPerPt = placement.heightMm / max(display.boundsH, 1.0)
+            return accumulatedTangentPt * mmPerPt
+        case .horizontal:
+            let mmPerPt = placement.widthMm / max(display.boundsW, 1.0)
+            return accumulatedTangentPt * mmPerPt
+        }
+    }
+
+    /// 蓝缝拖拽松手时的安全落点：距物理屏边内缩 `6.0pt`（避开 `edgeHitTolerancePt = 3.0pt` 防止松手瞬间误跨屏）
+    static func safeReleasePoint(
+        dragCursorCGPoint: CGPoint,
+        display: PeerDisplayDescriptor,
+        edge: PeerScreenEdge,
+        insetPt: Double = SoftKvmWireConstants.edgeEntryInsetPt
+    ) -> CGPoint {
+        let minX = display.boundsX + 1.0
+        let maxX = display.boundsX + max(display.boundsW - 1.0, 1.0)
+        let minY = display.boundsY + 1.0
+        let maxY = display.boundsY + max(display.boundsH - 1.0, 1.0)
+        let clampedX = PeerLayoutEngine.clamp(Double(dragCursorCGPoint.x), min: minX, max: maxX)
+        let clampedY = PeerLayoutEngine.clamp(Double(dragCursorCGPoint.y), min: minY, max: maxY)
+        switch edge {
+        case .left:
+            return CGPoint(x: PeerLayoutEngine.clamp(display.boundsX + insetPt, min: minX, max: maxX), y: clampedY)
+        case .right:
+            return CGPoint(x: PeerLayoutEngine.clamp(display.boundsX + display.boundsW - insetPt, min: minX, max: maxX), y: clampedY)
+        case .top:
+            return CGPoint(x: clampedX, y: PeerLayoutEngine.clamp(display.boundsY + insetPt, min: minY, max: maxY))
+        case .bottom:
+            return CGPoint(x: clampedX, y: PeerLayoutEngine.clamp(display.boundsY + display.boundsH - insetPt, min: minY, max: maxY))
+        }
+    }
+
+    /// 屏幕命中解析：优先严格无外扩矩形匹配（杜绝上下/左右紧邻同机屏前 1.5pt 被邻屏误抢），仅无精确命中时退回 `-1.5pt` 容差。
+    static func matchDisplay(
+        at cgPoint: CGPoint,
+        in displays: [PeerDisplayDescriptor],
+        tolerancePt: Double = 1.5
+    ) -> PeerDisplayDescriptor? {
+        if let exact = displays.first(where: { d in
+            CGRect(x: d.boundsX, y: d.boundsY, width: d.boundsW, height: d.boundsH).contains(cgPoint)
+        }) {
+            return exact
+        }
+        return displays.first(where: { d in
+            CGRect(x: d.boundsX, y: d.boundsY, width: d.boundsW, height: d.boundsH)
+                .insetBy(dx: -tolerancePt, dy: -tolerancePt)
+                .contains(cgPoint)
+        })
+    }
+}
+
+// MARK: - 校准模式单按 ESC 截停状态机（100% 吞掉 keyDown + autorepeat + 退出后配对 keyUp，2s 超时自清兜底）
+
+enum KvmCalibrationEscDecision: Equatable, Sendable {
+    case passThrough
+    case swallowOnly
+    case swallowAndExitCalibration
+    case swallowAndRefreshTap
+}
+
+struct KvmCalibrationEscInterceptor: Equatable, Sendable {
+    static let pendingUpTimeoutMs: Int64 = 2000
+
+    private(set) var isPendingUp: Bool = false
+    private(set) var armedAtMs: Int64 = 0
+
+    mutating func handleKeyEvent(
+        keyCode: UInt16,
+        isKeyDown: Bool,
+        isAutorepeat: Bool,
+        isCalibrationActive: Bool,
+        nowMs: Int64
+    ) -> KvmCalibrationEscDecision {
+        guard keyCode == UInt16(kVK_Escape) else {
+            return .passThrough
+        }
+
+        if isCalibrationActive {
+            if isKeyDown {
+                if !isAutorepeat && !isPendingUp {
+                    isPendingUp = true
+                    armedAtMs = nowMs
+                    return .swallowAndExitCalibration
+                }
+                return .swallowOnly
+            } else {
+                isPendingUp = false
+                armedAtMs = 0
+                return .swallowAndRefreshTap
+            }
+        }
+
+        if isPendingUp {
+            if nowMs - armedAtMs > Self.pendingUpTimeoutMs {
+                isPendingUp = false
+                armedAtMs = 0
+                return .passThrough
+            }
+            if isKeyDown {
+                return .swallowOnly
+            } else {
+                isPendingUp = false
+                armedAtMs = 0
+                return .swallowAndRefreshTap
+            }
+        }
+
+        return .passThrough
+    }
+
+    @discardableResult
+    mutating func expireIfNeeded(nowMs: Int64) -> Bool {
+        guard isPendingUp, nowMs - armedAtMs > Self.pendingUpTimeoutMs else {
+            return false
+        }
+        isPendingUp = false
+        armedAtMs = 0
+        return true
+    }
+
+    mutating func reset() {
+        isPendingUp = false
+        armedAtMs = 0
+    }
 }
 
 // MARK: - 滚轮归一化与亚格小数累加器（120 单位 = 1 标准格，防高精度触控板吞零）
@@ -3204,7 +3384,11 @@ struct SoftKvmStateMachine: Sendable {
         )
     }
 
-    // MARK: - 3. 紧急收回（800ms 内连按 3 次 Esc）
+    // MARK: - 3. 紧急收回（800ms 内连按 3 次 Esc）与外部光标位置同步
+
+    mutating func syncLocalCursorPosition(_ point: CGPoint) {
+        prevCursorPoint = point
+    }
 
     mutating func handleLocalEscapePress(isRepeat: Bool, nowMs: Int64) -> [SoftKvmEffect] {
         guard tripleEscape.recordEscapeDown(atMs: nowMs, isRepeat: isRepeat) else {
