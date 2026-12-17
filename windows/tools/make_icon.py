@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""从 Assets/Logo.png 生成 MiDisplay Windows 应用图标 windows/Assets/AppIcon.ico。
+"""从纯矢量母版 Assets/Logo.png 生成 MiDisplay Windows 应用图标 windows/Assets/AppIcon.ico。
 
 特性：
-  - 零第三方依赖，纯 Python 标准库解码 PNG、执行预乘 Alpha 可分离面积加权超采样缩放，并封装 PNG-in-ICO。
-  - 自动将 macOS 80.5% 画布占比的图标主体等比放大至 Windows 任务栏/桌面更饱满的 ~91% 占比。
+  - 零第三方依赖，纯 Python 标准库解码 1024×1024 纯矢量透明底 PNG，执行预乘 Alpha 可分离面积加权超采样缩放，并封装 PNG-in-ICO。
+  - 无任何外烘焙浓黑阴影残留，自动将 macOS 824/1024 安全区主体等比裁切放大至 Windows 任务栏/桌面饱满锐利的 ~91% 占比。
 
 用法：
-  python3 windows/tools/make_icon.py [--source Assets/Logo.png] [--output windows/Assets/AppIcon.ico]
+  python3 windows/tools/make_icon.py [--source Assets/Logo.png] [--output windows/Assets/AppIcon.ico] [--crop-fraction 0.8843]
 """
 
 from __future__ import annotations
@@ -284,18 +284,25 @@ def write_ico(path: str, frames: list[tuple[int, bytes]]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="从 Assets/Logo.png 生成 Windows 多尺寸透明 PNG-in-ICO 应用图标"
+        description="从纯矢量母版 Assets/Logo.png 生成 Windows 多尺寸透明 PNG-in-ICO 应用图标"
     )
     parser.add_argument("--source", default=DEFAULT_SOURCE, help="源透明底 PNG 路径（默认 Assets/Logo.png）")
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="输出 ICO 路径（默认 windows/Assets/AppIcon.ico）")
+    parser.add_argument(
+        "--crop-fraction",
+        type=float,
+        default=CROP_FRACTION,
+        help="居中裁切窗口占比（默认 ~0.8843，将 824/1024 主体放大至 ~91%%；若输入为满幅母版可传 1.0）",
+    )
     args = parser.parse_args()
 
+    crop_fraction = max(0.5, min(1.0, args.crop_fraction))
     src_w, src_h, rgba = decode_png_rgba(args.source)
     src_f = to_premultiplied_float(src_w, src_h, rgba)
 
     frames: list[tuple[int, bytes]] = []
     for sz in SIZES:
-        scaled_rgba = resample_premultiplied(src_f, src_w, src_h, sz)
+        scaled_rgba = resample_premultiplied(src_f, src_w, src_h, sz, crop_fraction=crop_fraction)
         frames.append((sz, encode_png_rgba(sz, sz, scaled_rgba)))
 
     write_ico(args.output, frames)

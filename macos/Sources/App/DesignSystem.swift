@@ -33,7 +33,8 @@ enum DS {
         // Ink / Titanium 文字与线条体系（绝不使用纯黑 #000000）
         var ink: Color { isDark ? Color(hex: 0xF4F4F7) : Color(hex: 0x111114) }
         var titanium: Color { isDark ? Color(hex: 0x9C9CA5) : Color(hex: 0x63636A) }
-        var titanium2: Color { isDark ? Color(hex: 0x6E6E76) : Color(hex: 0x9C9CA3) }
+        var titanium2: Color { isDark ? Color(hex: 0x8E8E98) : Color(hex: 0x6E6E77) }
+        var titaniumMuted: Color { isDark ? Color(hex: 0x6E6E76) : Color(hex: 0x9C9CA3) }
 
         // 主按钮 / 选中胶囊（墨黑胶囊，绝不使用饱和蓝）
         var inkCapsuleFill: Color {
@@ -62,11 +63,20 @@ enum DS {
             isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.05)
         }
 
-        // 语义信号色：Jade 仅用于在线/健康低延迟（≤ 2% 面积），Ember 仅用于报错/删除
+        // 语义信号色：Jade 仅用于在线/健康低延迟（≤ 2% 面积），Ember 仅用于报错/删除，Amber 用于路径回退提醒
         var jade: Color { isDark ? Color(hex: 0x2CC28B) : Color(hex: 0x1A9E6F) }
+        var jadeText: Color { isDark ? Color(hex: 0x2CC28B) : Color(hex: 0x0E6F4E) }
         var jadeWash: Color { jade.opacity(isDark ? 0.16 : 0.11) }
         var ember: Color { isDark ? Color(hex: 0xF26538) : Color(hex: 0xD9480F) }
+        var emberText: Color { isDark ? Color(hex: 0xFF7A52) : Color(hex: 0xB33606) }
         var emberWash: Color { ember.opacity(isDark ? 0.16 : 0.10) }
+        var amber: Color { isDark ? Color(hex: 0xF59E0B) : Color(hex: 0xD97706) }
+        var amberText: Color { isDark ? Color(hex: 0xFBBF24) : Color(hex: 0x9A5200) }
+        var amberWash: Color { amber.opacity(isDark ? 0.18 : 0.12) }
+
+        // 双屏接缝语义色（跨机翡翠通道 / 本机单色微缝）
+        var seamCrossHost: Color { isDark ? Color(hex: 0x2CC28B) : Color(hex: 0x1A9E6F) }
+        var seamIntraHost: Color { ink.opacity(isDark ? 0.34 : 0.24) }
 
         // 烟熏墨黑 Liquid Glass 主操作着色（macOS 26 `.glassEffect(.regular.tint(...))`；深色模式反相为浅钛）
         var inkGlassTint: Color {
@@ -560,10 +570,11 @@ struct FloatingHudSurface<Content: View>: View {
             content
                 .glassEffect(.regular, in: shape)
         } else {
+            let hudOuterStroke = p.isDark ? p.glassOuterStroke : Color(hex: 0x111114).opacity(0.12)
             content
                 .background { shape.fill(.ultraThinMaterial) }
                 .overlay { shape.innerStroke(p.glassBorder, lineWidth: 0.85) }
-                .overlay { shape.innerStroke(p.glassOuterStroke, lineWidth: 0.5) }
+                .overlay { shape.innerStroke(hudOuterStroke, lineWidth: 0.5) }
                 .shadow(color: p.cardShadow, radius: 12, x: 0, y: 4)
         }
     }
@@ -574,26 +585,30 @@ struct FloatingHudSurface<Content: View>: View {
 struct StatusPill: View {
     let text: String
     let isOnline: Bool
+    var isError: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let dotColor: Color = isError ? p.ember : (isOnline ? p.jade : p.titanium2)
+        let textColor: Color = isError ? p.emberText : (isOnline ? p.jadeText : p.titanium)
+        let bgColor: Color = isError ? p.emberWash : (isOnline ? p.jadeWash : p.tile)
         HStack(spacing: 5) {
-            Image(systemName: isOnline ? "circle.fill" : "circle.dashed")
+            Image(systemName: (isOnline || isError) ? "circle.fill" : "circle.dashed")
                 .font(.system(size: 6.5, weight: .bold))
-                .foregroundStyle(isOnline ? p.jade : p.titanium2)
+                .foregroundStyle(dotColor)
             Text(text)
                 .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                .foregroundStyle(isOnline ? p.jade : p.titanium)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background {
             Capsule()
-                .fill(isOnline ? p.jadeWash : p.tile)
+                .fill(bgColor)
         }
         .fixedSize()
     }
