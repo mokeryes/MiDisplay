@@ -1177,7 +1177,7 @@ namespace SystemDisplay
             outDiag->branch = branch;
             outDiag->lastStatus = lastStatus;
             outDiag->activePathsBefore = beforeCount;
-            outDiag->activePathsAfter = afterCount.value_or(QueryActivePathCountUnlocked());
+            outDiag->activePathsAfter = afterCount.has_value() ? *afterCount : QueryActivePathCountUnlocked();
         };
 
         std::wstring const normTargetKey = NormalizeDevicePathKey(stableKey);
@@ -1328,7 +1328,7 @@ namespace SystemDisplay
             outDiag->branch = branch;
             outDiag->lastStatus = lastStatus;
             outDiag->activePathsBefore = beforeCount;
-            outDiag->activePathsAfter = afterCount.value_or(QueryActivePathCountUnlocked());
+            outDiag->activePathsAfter = afterCount.has_value() ? *afterCount : QueryActivePathCountUnlocked();
         };
 
         std::wstring const normTargetKey = NormalizeDevicePathKey(stableKey);

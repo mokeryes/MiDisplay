@@ -513,19 +513,137 @@ int main()
             in.pendingLocalSwitchTarget = 23;
             Expect(IsDisplayVisiblyOnLocalHost(in), "pendingLocalSwitchTarget 命中本机端口应 0ms 立即返回 true");
         }
+
+        // 6) 离线 + peerConfirmedActiveOnPeer == true -> false；离线 + false -> fail-open true
+        {
+            MonitorEvaluationInput inPeerConfirmed = base;
+            inPeerConfirmed.isOnline = false;
+            inPeerConfirmed.currentSource = 29;
+            inPeerConfirmed.peerConfirmedActiveOnPeer = true;
+            Expect(!IsDisplayVisiblyOnLocalHost(inPeerConfirmed),
+                "离线且对端实时 PeerLink 确认在用时必须返回 false（不把离线残影当活跃屏）");
+
+            MonitorEvaluationInput inPeerUnconfirmed = base;
+            inPeerUnconfirmed.isOnline = false;
+            inPeerUnconfirmed.currentSource = 29;
+            inPeerUnconfirmed.peerConfirmedActiveOnPeer = false;
+            Expect(IsDisplayVisiblyOnLocalHost(inPeerUnconfirmed),
+                "离线且无对端佐证时必须保持 fail-open 返回 true");
+        }
+
+        // 7) ReconnectReasonName 辅助函数覆盖全部枚举值
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::None)), std::string("none"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::ReturnedToLocalHost)), std::string("returned_to_local_host"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::FeatureDisabled)), std::string("feature_disabled"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::OfflineSafetyTimeout)), std::string("offline_safety_timeout"));
+    });
+
+    // ========================================================================
+    // 5b. Peer-Corroborated OfflineSafetyTimeout Suppression & Escape Paths
+    // ========================================================================
+    check("对端佐证抑制 OfflineSafetyTimeout（20s 离线零误重连与零空转）及全安全逃生路径", [] {
+        using namespace OffHostDisconnect;
+
+        auto winPortrait = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&PORTRAIT#{guid}", L"\\\\.\\DISPLAY1", false, true, 2160, 3840, 90);
+        auto winLandscape = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&LANDSCAPE#{guid}", L"\\\\.\\DISPLAY2", false, false, 3840, 2160, 0);
+
+        MonitorEvaluationInput monLand;
+        monLand.monitorId = "mon-landscape";
+        monLand.isOnline = false; // BLE/ADB 暂时离线
+        monLand.isAutoSoftDisconnected = true;
+        monLand.pinnedDisplayKey = winLandscape.stableKey;
+        monLand.pinnedLocalPort = 23;
+        monLand.currentSource = 29;
+        monLand.peerConfirmedActiveOnPeer = true;
+
+        // 1) peerConfirmedActiveOnPeer == true 且本机有另一活跃屏 (winPortrait) -> 连续离线 20s 仍不触发 OfflineSafetyTimeout 且无唤醒空转
+        {
+            Coordinator coord;
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monLand }).empty(), "t=10s 离线起点不重连");
+            Expect(!coord.NextWakeupDelayMs(10000).has_value(), "对端佐证抑制期间 NextWakeupDelayMs 必须返回 nullopt（避免空转）");
+            Expect(coord.Evaluate(25000, true, { winPortrait }, { monLand }).empty(), "离线满 15s 仍由对端佐证抑制");
+            Expect(coord.Evaluate(30000, true, { winPortrait }, { monLand }).empty(), "离线满 20s 仍不得盲目触发 OfflineSafetyTimeout");
+            Expect(!coord.NextWakeupDelayMs(30000).has_value(), "离线 20s 仍保持 nullopt（零空转）");
+
+            // 2) 同一场景当 peerConfirmedActiveOnPeer 变为 false（PeerLink 断开或对端释放该屏）-> 立即触发 OfflineSafetyTimeout
+            MonitorEvaluationInput monPeerLost = monLand;
+            monPeerLost.peerConfirmedActiveOnPeer = false;
+            auto escapeOnPeerLost = coord.Evaluate(30100, true, { winPortrait }, { monPeerLost });
+            ExpectEqual(escapeOnPeerLost.size(), size_t(1), "对端佐证消失后因已离线 >= 15s 必须立即触发逃生阀");
+            Expect(escapeOnPeerLost[0].kind == ActionKind::Reconnect);
+            Expect(escapeOnPeerLost[0].reconnectReason == ReconnectReason::OfflineSafetyTimeout);
+        }
+
+        // 3) 同一场景当本机失去其他活跃屏（无头风险：activeDisplays 为空，或仅剩另一块同样切往异机的屏）-> 不再抑制，立即触发 OfflineSafetyTimeout
+        {
+            Coordinator coord;
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monLand }).empty(), "t=10s 建立离线起点");
+            Expect(coord.Evaluate(26000, true, { winPortrait }, { monLand }).empty(), "t=26s 仍有 winPortrait 抑制");
+
+            auto escapeNoOtherDisplay = coord.Evaluate(26100, true, {}, { monLand });
+            ExpectEqual(escapeNoOtherDisplay.size(), size_t(1), "本机失去其他活跃屏（无头风险）必须立即释放逃生阀");
+            Expect(escapeNoOtherDisplay[0].kind == ActionKind::Reconnect);
+            Expect(escapeNoOtherDisplay[0].reconnectReason == ReconnectReason::OfflineSafetyTimeout);
+        }
+
+        // 3b) 另一块活跃屏也已切往异机（OnOtherHost）-> 本机无可见活跃屏 -> 同样不再抑制
+        {
+            Coordinator coord;
+            MonitorEvaluationInput monPort;
+            monPort.monitorId = "mon-portrait";
+            monPort.isOnline = true;
+            monPort.hasPhysicalDisplay = true;
+            monPort.physicalDisplayKey = winPortrait.stableKey;
+            monPort.lockedLocalPort = 23;
+            monPort.currentSource = 23;
+
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monPort, monLand }).empty(), "t=10s");
+            monPort.currentSource = 29; // 竖屏也切去 Mac
+            auto escapeAllAway = coord.Evaluate(26000, true, { winPortrait }, { monPort, monLand });
+            ExpectEqual(escapeAllAway.size(), size_t(1), "另一活跃屏也已切往异机时不得继续抑制逃生阀");
+            Expect(escapeAllAway[0].kind == ActionKind::Reconnect && escapeAllAway[0].monitorId == "mon-landscape");
+            Expect(escapeAllAway[0].reconnectReason == ReconnectReason::OfflineSafetyTimeout);
+        }
+
+        // 4) 同一场景当用户本机切回（pendingLocalSwitchTarget == pinnedLocalPort 或 currentSource == pinnedLocalPort）-> 依然 0ms 立即触发 ReturnedToLocalHost
+        {
+            Coordinator coord;
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monLand }).empty(), "t=10s");
+            MonitorEvaluationInput monPendingReturn = monLand;
+            monPendingReturn.pendingLocalSwitchTarget = 23;
+            auto retPending = coord.Evaluate(12000, true, { winPortrait }, { monPendingReturn });
+            ExpectEqual(retPending.size(), size_t(1), "pendingLocalSwitchTarget 命中本机端口必须 0ms 立即重连");
+            Expect(retPending[0].kind == ActionKind::Reconnect);
+            Expect(retPending[0].reconnectReason == ReconnectReason::ReturnedToLocalHost);
+
+            coord.NotifyReconnectSucceeded("mon-landscape");
+
+            MonitorEvaluationInput monSourceReturn = monLand;
+            monSourceReturn.isOnline = true;
+            monSourceReturn.currentSource = 23;
+            auto retSource = coord.Evaluate(13000, true, { winPortrait }, { monSourceReturn });
+            ExpectEqual(retSource.size(), size_t(1), "在线 currentSource == pinnedLocalPort 必须 0ms 立即重连");
+            Expect(retSource[0].kind == ActionKind::Reconnect);
+            Expect(retSource[0].reconnectReason == ReconnectReason::ReturnedToLocalHost);
+        }
     });
 
     // ========================================================================
     // 6. Non-Windows CcdSoftDisconnectManager Safe Stubs
     // ========================================================================
-    check("SystemDisplay::CcdSoftDisconnectManager 非 Windows 平台空桩安全可调", [] {
+    check("SystemDisplay::CcdSoftDisconnectManager 非 Windows 平台空桩与诊断输出参数安全可调", [] {
 #ifndef _WIN32
         auto& mgr = SystemDisplay::CcdSoftDisconnectManager::Instance();
         Expect(!SystemDisplay::CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic(), "原子标记默认 false");
         Expect(!mgr.IsTargetPhysicallyAvailable(L"EDID_1"), "非 Win32 IsTargetPhysicallyAvailable 返回 false");
         Expect(!mgr.IsSoftDisconnected(L"EDID_1"), "非 Win32 IsSoftDisconnected 返回 false");
-        Expect(!mgr.SoftDisconnect(L"EDID_1"), "非 Win32 SoftDisconnect 返回 false");
-        Expect(!mgr.SoftReconnect(L"EDID_1"), "非 Win32 SoftReconnect 返回 false");
+        Expect(!mgr.SoftDisconnect(L"EDID_1"), "非 Win32 1 参 SoftDisconnect 返回 false");
+        Expect(!mgr.SoftReconnect(L"EDID_1"), "非 Win32 1 参 SoftReconnect 返回 false");
+        SystemDisplay::CcdOperationDiagnostics diag{};
+        Expect(!mgr.SoftDisconnect(L"EDID_1", &diag), "非 Win32 2 参 SoftDisconnect 返回 false");
+        ExpectEqual(diag.branch, std::string("unsupported_platform"));
+        Expect(!mgr.SoftReconnect(L"EDID_1", &diag), "非 Win32 2 参 SoftReconnect 返回 false");
+        ExpectEqual(diag.branch, std::string("unsupported_platform"));
         mgr.ForgetDisconnected(L"EDID_1");
         mgr.RestoreAll();
 #endif
