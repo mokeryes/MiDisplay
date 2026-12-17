@@ -84,6 +84,8 @@ PLIST
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
+GIT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
+/usr/libexec/PlistBuddy -c "Add :MiDisplayGitCommit string $GIT_SHA" "$APP/Contents/Info.plist"
 
 # 图标（如缺失则自动用零依赖脚本重新生成 Assets/AppIcon.icns）
 if [ ! -f Assets/AppIcon.icns ] && [ -f macos/tools/make_icon.swift ]; then

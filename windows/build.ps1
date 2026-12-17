@@ -93,8 +93,34 @@ if (Test-Path -LiteralPath $outDir) {
     }
 }
 
-Write-Host "MSBuild: $msbuild"
-& $msbuild $project /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" /v:minimal
+$gitSha = "unknown"
+try {
+    $shaOut = (& git -C $repoRoot rev-parse --short=7 HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shaOut)) {
+        $gitSha = $shaOut.Trim()
+    }
+} catch {}
+if ($gitSha -notmatch '^[0-9A-Za-z._-]+$') {
+    $gitSha = "unknown"
+}
+$gitShaDir = Join-Path $root "obj"
+if (-not (Test-Path -LiteralPath $gitShaDir)) {
+    New-Item -ItemType Directory -Path $gitShaDir -Force | Out-Null
+}
+$gitShaHeaderPath = Join-Path $gitShaDir "MiDisplayGitSha.h"
+$gitShaHeaderContent = "#pragma once`n#define MIDISPLAY_GIT_SHA `"$gitSha`"`n"
+$existingGitShaHeader = if (Test-Path -LiteralPath $gitShaHeaderPath) {
+    (Get-Content -LiteralPath $gitShaHeaderPath -Raw -Encoding UTF8) -replace "`r`n", "`n"
+} else {
+    $null
+}
+if ($existingGitShaHeader -ne $gitShaHeaderContent) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($gitShaHeaderPath, $gitShaHeaderContent, $utf8NoBom)
+}
+
+Write-Host "MSBuild: $msbuild (git=$gitSha)"
+& $msbuild $project /restore /m /nologo "/p:Configuration=$Configuration" "/p:Platform=$Platform" "/p:MiDisplayGitSha=$gitSha" /v:minimal
 if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }

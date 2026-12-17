@@ -200,6 +200,16 @@ namespace
             t.Check(logger.ActiveLogFile() == tmp.path / "MiDisplay" / "Logs" / "midisplay.log", "default file name");
             t.Eq(LogLevelTag(LogLevel::Warn), std::string_view("WARN"), "tag");
             t.Eq(LogCategoryName(LogCategory::Adb), std::string_view("ADB"), "category");
+            t.Eq(LogCategoryName(LogCategory::Peer), std::string_view("Peer"), "peer category");
+        });
+
+        t.Case("BuildStartupFingerprintHeader：输出版本 + git + arch + os 指纹头", [&] {
+            auto header = AppLogger::BuildStartupFingerprintHeader();
+            t.Check(header.rfind("[BUILD] MiDisplay v", 0) == 0, "starts with [BUILD] MiDisplay v: " + header);
+            t.Check(Contains(header, "git="), "contains git=: " + header);
+            t.Check(Contains(header, "arch="), "contains arch=: " + header);
+            t.Check(Contains(header, "os="), "contains os=: " + header);
+            t.Check(!AppLogger::BuildGitCommit().empty(), "git commit non-empty");
         });
     }
 

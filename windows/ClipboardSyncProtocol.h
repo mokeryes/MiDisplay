@@ -1618,12 +1618,80 @@ namespace ClipboardSync
         return out;
     }
 
+    inline std::string ExtractSafeExtension(std::string_view relPath)
+    {
+        size_t slash = relPath.rfind('/');
+        std::string_view leaf = (slash == std::string_view::npos) ? relPath : relPath.substr(slash + 1);
+        size_t dot = leaf.rfind('.');
+        if (dot == std::string_view::npos || dot == 0 || dot + 1 >= leaf.size())
+        {
+            return "(none)";
+        }
+        std::string_view ext = leaf.substr(dot + 1);
+        if (ext.size() > 12)
+        {
+            return "(other)";
+        }
+        std::string out;
+        out.reserve(ext.size() + 1);
+        out.push_back('.');
+        for (unsigned char ch : ext)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                out.push_back(static_cast<char>(ch + ('a' - 'A')));
+            }
+            else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            {
+                out.push_back(static_cast<char>(ch));
+            }
+            else
+            {
+                return "(other)";
+            }
+        }
+        return out;
+    }
+
+    inline std::string FormatTopExtensions(
+        std::unordered_map<std::string, int> const& counts,
+        size_t maxEntries = 5)
+    {
+        if (counts.empty()) return "none";
+        std::vector<std::pair<std::string, int>> items(counts.begin(), counts.end());
+        std::sort(items.begin(), items.end(), [](auto const& a, auto const& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+        });
+        std::string out;
+        size_t limit = (std::min)(items.size(), maxEntries);
+        for (size_t i = 0; i < limit; ++i)
+        {
+            if (i > 0) out.push_back(',');
+            out += items[i].first;
+            out.push_back(':');
+            out += std::to_string(items[i].second);
+        }
+        return out;
+    }
+
+    inline std::string FormatTransferMbps(uint64_t bytes, uint64_t elapsedMs)
+    {
+        double secs = static_cast<double>((std::max<uint64_t>)(elapsedMs, 1u)) / 1000.0;
+        double mbps = (static_cast<double>(bytes) / 1048576.0) / secs;
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "%.2f", mbps);
+        return std::string(buf);
+    }
+
     struct FileSendResult
     {
         bool ok{ false };
         bool cancelled{ false };
         int filesSent{ 0 };
+        int dirsSent{ 0 };
         uint64_t bytesSent{ 0 };
+        std::string topExts{ "none" };
         std::string error;
     };
 
@@ -1868,6 +1936,7 @@ namespace ClipboardSync
 
         uint32_t nextEntryId = 1;
         std::vector<uint8_t> readBuf(kChunkSizeBytes);
+        std::unordered_map<std::string, int> extCounts;
         bool failed = false;
 
         bool walked = FsWalkDetail::WalkTopLevelPaths(
@@ -1908,8 +1977,10 @@ namespace ClipboardSync
 
                 if (e.isDir)
                 {
+                    ++result.dirsSent;
                     return true;
                 }
+                ++extCounts[ExtractSafeExtension(e.relPath)];
 
                 std::ifstream fin(e.sourcePath, std::ios::binary);
                 if (!fin.is_open())
@@ -2031,6 +2102,7 @@ namespace ClipboardSync
         bool cancelled = isCancelled();
         result.cancelled = cancelled;
         result.ok = walked && !failed && !cancelled;
+        result.topExts = FormatTopExtensions(extCounts);
 
         // W3: 当流因取消提前终止时，严禁再发送 0x29 FileStreamEnd(ok=false)，防止对端将取消误判为失败
         if (!cancelled)
@@ -2074,19 +2146,27 @@ namespace ClipboardSync
     {
     public:
         using FreeSpaceProvider = std::function<std::optional<uint64_t>(std::filesystem::path const&)>;
+        using LogCallback = std::function<void(std::string const&)>;
 
         FileTransferReceiver(
             std::string transferId,
             std::filesystem::path destDir,
             bool sanitizeForWindows = true,
             FreeSpaceProvider freeSpaceProvider = nullptr,
-            std::mutex* destRenameMutex = nullptr)
+            std::mutex* destRenameMutex = nullptr,
+            LogCallback onLog = nullptr)
             : m_transferId(std::move(transferId))
             , m_destDir(std::move(destDir))
             , m_sanitizeForWindows(sanitizeForWindows)
             , m_freeSpaceProvider(std::move(freeSpaceProvider))
             , m_destRenameMutex(destRenameMutex)
+            , m_onLog(std::move(onLog))
         {
+        }
+
+        void SetLogCallback(LogCallback cb)
+        {
+            m_onLog = std::move(cb);
         }
 
         ~FileTransferReceiver()
@@ -2238,6 +2318,7 @@ namespace ClipboardSync
             m_activePosixMode = entry.posixMode;
             m_activeMtimeMs = entry.mtimeMs;
             m_activeSha.Reset();
+            ++m_extCounts[ExtractSafeExtension(entry.relPath)];
             return true;
         }
 
@@ -2371,6 +2452,7 @@ namespace ClipboardSync
         int FilesDone() const noexcept { return m_filesDone; }
         int DirsDone() const noexcept { return m_dirsDone; }
         int CollisionRenameCount() const noexcept { return m_collisionRenameCount; }
+        std::string TopExtensionsSummary(size_t maxEntries = 5) const { return FormatTopExtensions(m_extCounts, maxEntries); }
         uint64_t TotalBytes() const noexcept { return m_totalBytes; }
         uint64_t BytesDone() const noexcept { return m_bytesDone; }
         std::vector<std::filesystem::path> const& FinalizedPaths() const noexcept { return m_finalizedPaths; }
@@ -2559,10 +2641,24 @@ namespace ClipboardSync
             return static_cast<uint64_t>(info.available);
         }
 
+        void EmitLog(std::string const& line) const
+        {
+            if (m_onLog)
+            {
+                m_onLog(line);
+            }
+        }
+
         void FailAndCleanup(std::string reason)
         {
+            bool wasAborted = m_aborted;
             m_aborted = true;
             if (m_errorReason.empty()) m_errorReason = std::move(reason);
+            if (!wasAborted)
+            {
+                EmitLog("[XFER #" + m_transferId + "] fail dir=rx reason=" + m_errorReason
+                    + " done=" + std::to_string(m_bytesDone) + "/" + std::to_string(m_totalBytes));
+            }
             CleanupStaging();
         }
 
@@ -2585,6 +2681,7 @@ namespace ClipboardSync
         bool m_sanitizeForWindows{ true };
         FreeSpaceProvider m_freeSpaceProvider;
         std::mutex* m_destRenameMutex{ nullptr };
+        LogCallback m_onLog;
 
         bool m_manifestFinal{ false };
         int m_totalFiles{ 0 };
@@ -2608,6 +2705,7 @@ namespace ClipboardSync
         std::unordered_map<std::string, StagedRoot> m_stagedRoots;
         std::unordered_map<std::string, std::vector<std::string>> m_incomingDirMappedRel;
         std::unordered_set<std::string> m_allocatedFoldedRelPaths;
+        std::unordered_map<std::string, int> m_extCounts;
         std::vector<std::pair<std::filesystem::path, int64_t>> m_dirMtimes;
         std::vector<std::filesystem::path> m_finalizedPaths;
 

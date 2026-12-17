@@ -1918,6 +1918,87 @@ namespace
         EXPECT_EQ(readText(dst.path / "Project" / "dir_a" / "x.txt"), "DIR_A_X");
         EXPECT_EQ(readText(dst.path / "Project" / "dir_a (1)" / "y.txt"), "DIR_B_Y");
     }
+
+    // 21. 脱敏 [XFER] 扩展名统计、速率格式化与 FileTransferReceiver 回调日志零文件名泄露
+    void TestXferLogPrivacyAndExtensionStats()
+    {
+        EXPECT_EQ(ClipboardSync::ExtractSafeExtension("SecretFolder/Salary2026.PDF"), ".pdf");
+        EXPECT_EQ(ClipboardSync::ExtractSafeExtension("README"), "(none)");
+        EXPECT_EQ(ClipboardSync::ExtractSafeExtension("a.verylongextensionname"), "(other)");
+
+        std::unordered_map<std::string, int> counts{ { ".json", 15 }, { ".ts", 120 }, { ".md", 15 } };
+        EXPECT_EQ(ClipboardSync::FormatTopExtensions(counts), ".ts:120,.json:15,.md:15");
+        EXPECT_EQ(ClipboardSync::FormatTransferMbps(1048576ULL * 20ULL, 2000ULL), "10.00");
+
+        ScopedTempDir src("xfer_log_src");
+        ScopedTempDir dst("xfer_log_dst");
+        auto secretDir = src.path / "ConfidentialClientDir";
+        WriteFileString(secretDir / "SecretPayroll2026.pdf", "PDF_DATA");
+        WriteFileString(secretDir / "PrivateKeyNotes.ts", "TS_DATA");
+
+        std::vector<std::string> rxLogs;
+        std::string const tid = "tr-xferlog01";
+        ClipboardSync::FileTransferReceiver rx(
+            tid,
+            dst.path,
+            /*sanitizeForWindows=*/true,
+            nullptr,
+            nullptr,
+            [&](std::string const& line) { rxLogs.push_back(line); });
+
+        auto sendRes = ClipboardSync::StreamFilesToPeer(
+            tid,
+            { secretDir },
+            "windows",
+            [&](PeerProtocol::PeerMessageType type, std::vector<uint8_t> const& payload) -> bool {
+                std::string_view sv(reinterpret_cast<char const*>(payload.data()), payload.size());
+                switch (type)
+                {
+                case PeerProtocol::PeerMessageType::FileStreamManifest:
+                {
+                    auto mf = ClipboardSync::ParseFileStreamManifest(sv);
+                    return mf && rx.OnManifest(*mf);
+                }
+                case PeerProtocol::PeerMessageType::FileTreeEntry:
+                {
+                    auto te = ClipboardSync::ParseFileTreeEntry(sv);
+                    return te && rx.OnTreeEntry(*te);
+                }
+                case PeerProtocol::PeerMessageType::FileChunkData:
+                    return rx.OnChunkData(payload.data(), payload.size());
+                case PeerProtocol::PeerMessageType::FileStreamEnd:
+                {
+                    auto se = ClipboardSync::ParseFileStreamEnd(sv);
+                    return se && rx.OnStreamEnd(*se);
+                }
+                default:
+                    return false;
+                }
+            });
+
+        EXPECT_TRUE(sendRes.ok);
+        EXPECT_EQ(sendRes.filesSent, 2);
+        EXPECT_EQ(sendRes.dirsSent, 1);
+        EXPECT_EQ(sendRes.topExts, ".pdf:1,.ts:1");
+        EXPECT_TRUE(rx.IsCompleted());
+        EXPECT_EQ(rx.DirsDone(), 1);
+        EXPECT_EQ(rx.TopExtensionsSummary(), ".pdf:1,.ts:1");
+
+        // 验证接收端失败回调日志脱敏（严禁含敏感文件名）
+        ScopedTempDir dstBad("xfer_log_bad");
+        std::vector<std::string> badLogs;
+        ClipboardSync::FileTransferReceiver badRx(
+            "tr-bad01",
+            dstBad.path,
+            true,
+            nullptr,
+            nullptr,
+            [&](std::string const& line) { badLogs.push_back(line); });
+        EXPECT_TRUE(!badRx.OnTreeEntry({ "tr-bad01", 1, "file", "../SuperSecretFile.pdf", 10, 0644, 0 }));
+        EXPECT_TRUE(!badLogs.empty());
+        EXPECT_TRUE(badLogs[0].find("[XFER #tr-bad01] fail dir=rx reason=invalid_rel_path") != std::string::npos);
+        EXPECT_TRUE(badLogs[0].find("SuperSecretFile") == std::string::npos);
+    }
 } // namespace
 
 int main()
@@ -1943,6 +2024,7 @@ int main()
     RunTest("BulkFrameScheduler FlushAndFailWaiters Blocks Active File Streams Until Unblock/Reset", TestBulkSchedulerFlushBlocksActiveFileStreams);
     RunTest("MultiTransferTracker Resume Before Manifest Resets createdAtMs (No False 8s Timeout)", TestMultiTransferTrackerResumeBeforeManifestResetsCreatedAt);
     RunTest("FileTransferReceiver Subdir/Case-Folded/Top-Level Collision Safety (No Overwrite)", TestReceiverSubdirAndTopLevelCollisionSafety);
+    RunTest("Desensitized [XFER] Extension Stats, Rate Format & Zero-Filename-Leak Logs", TestXferLogPrivacyAndExtensionStats);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

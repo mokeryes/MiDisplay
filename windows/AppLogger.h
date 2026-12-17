@@ -35,6 +35,7 @@ namespace MiDisplay
         Input,
         Hotkey,
         Updater,
+        Peer,
     };
 
     std::string_view LogLevelTag(LogLevel level) noexcept;
@@ -75,6 +76,10 @@ namespace MiDisplay
 
         // 0 -> "0 KB"；<1 MB -> "N KB"；否则 "X.Y MB"
         static std::string FormatByteSize(std::uint64_t bytes);
+
+        // 启动构建指纹头（Version + Git Short SHA + Arch + OS Build）
+        static std::string BuildGitCommit();
+        static std::string BuildStartupFingerprintHeader();
 
         bool IsDebugEnabled() const noexcept { return m_debugEnabled.load(); }
         void SetDebugEnabled(bool enabled) noexcept { m_debugEnabled.store(enabled); }

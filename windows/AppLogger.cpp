@@ -1,4 +1,14 @@
 #include "AppLogger.h"
+#include "Version.h"
+
+#if defined(__has_include)
+#if __has_include("obj/MiDisplayGitSha.h")
+#include "obj/MiDisplayGitSha.h"
+#endif
+#endif
+#ifndef MIDISPLAY_GIT_SHA
+#define MIDISPLAY_GIT_SHA "unknown"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -49,6 +59,7 @@ namespace MiDisplay
         case LogCategory::Input: return "Input";
         case LogCategory::Hotkey: return "Hotkey";
         case LogCategory::Updater: return "Updater";
+        case LogCategory::Peer: return "Peer";
         }
         return "App";
     }
@@ -189,6 +200,61 @@ namespace MiDisplay
             out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             return true;
         }
+
+        char const* BuildArchitectureName() noexcept
+        {
+#if defined(_M_ARM64) || defined(__aarch64__)
+            return "arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+            return "x64";
+#elif defined(_M_IX86) || defined(__i386__)
+            return "x86";
+#else
+            return "unknown";
+#endif
+        }
+
+        std::string QueryOsBuildDescription()
+        {
+#ifdef _WIN32
+            struct RtlOsVersionInfoExW
+            {
+                ULONG dwOSVersionInfoSize;
+                ULONG dwMajorVersion;
+                ULONG dwMinorVersion;
+                ULONG dwBuildNumber;
+                ULONG dwPlatformId;
+                WCHAR szCSDVersion[128];
+                USHORT wServicePackMajor;
+                USHORT wServicePackMinor;
+                USHORT wSuiteMask;
+                UCHAR wProductType;
+                UCHAR wReserved;
+            };
+            using RtlGetVersionFn = LONG(WINAPI*)(RtlOsVersionInfoExW*);
+            if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
+            {
+                auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+                if (fn)
+                {
+                    RtlOsVersionInfoExW vi{};
+                    vi.dwOSVersionInfoSize = sizeof(vi);
+                    if (fn(&vi) == 0)
+                    {
+                        char buf[96]{};
+                        std::snprintf(buf, sizeof(buf), "Windows %lu.%lu (Build %lu)",
+                            static_cast<unsigned long>(vi.dwMajorVersion),
+                            static_cast<unsigned long>(vi.dwMinorVersion),
+                            static_cast<unsigned long>(vi.dwBuildNumber));
+                        return buf;
+                    }
+                }
+            }
+            return "Windows (Build unknown)";
+#else
+            return "POSIX (test-stub)";
+#endif
+        }
     }
 
     // ------------------------------------------------------------------ 构造 / 目录
@@ -285,6 +351,21 @@ namespace MiDisplay
         }
         std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / static_cast<double>(oneMB));
         return buf;
+    }
+
+    std::string AppLogger::BuildGitCommit()
+    {
+        std::string sha(MIDISPLAY_GIT_SHA);
+        if (sha.empty()) return "unknown";
+        return sha;
+    }
+
+    std::string AppLogger::BuildStartupFingerprintHeader()
+    {
+        return std::string("[BUILD] MiDisplay v") + MIDISPLAY_VERSION_STR
+            + " (git=" + BuildGitCommit()
+            + ", arch=" + BuildArchitectureName()
+            + ", os=" + QueryOsBuildDescription() + ")";
     }
 
     std::string AppLogger::FormatLine(LogLevel level, LogCategory category, std::string_view sanitized)

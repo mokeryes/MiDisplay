@@ -2681,6 +2681,118 @@ func runClipboardAndFileSyncTests() {
         }
     }
 
+    // 15. 脱敏 [XFER #<id>] 全生命周期日志（零明文文件名、5s 周期吞吐、暂停/继续、扩展名统计、撞名计数与失败原因码）
+    test("脱敏 [XFER #<id>] 全生命周期日志：严禁明文文件名，覆盖 start/manifest/progress/pause/resume/complete/fail") {
+        // 15a. 扩展名脱敏提取与 Top 统计
+        try cfExpectEqual(FileStreamEngine.safeExtensionKey(fromRelativePath: "SecretDir/Payroll_2026.PDF"), ".pdf")
+        try cfExpectEqual(FileStreamEngine.safeExtensionKey(fromRelativePath: "Makefile"), "(none)")
+        try cfExpectEqual(FileStreamEngine.safeExtensionKey(fromRelativePath: "weird.thisextensioniswaytoolong"), "(other)")
+        try cfExpectEqual(
+            FileStreamEngine.formatTopExtensions([".json": 15, ".ts": 120, ".md": 15]),
+            ".ts:120,.json:15,.md:15"
+        )
+
+        let fm = FileManager.default
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-xfer-log-test-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmp.appendingPathComponent("src", isDirectory: true)
+        let secretFolder = srcDir.appendingPathComponent("SecretClientFolder", isDirectory: true)
+        let dstDir = tmp.appendingPathComponent("dst", isDirectory: true)
+        try fm.createDirectory(at: secretFolder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // 构造包含敏感文件名且跨多 chunk 的测试文件（>512KB）
+        let secretPdf = secretFolder.appendingPathComponent("TopSecretSalary2026.pdf")
+        let secretTs = secretFolder.appendingPathComponent("PrivateCredentialsMap.ts")
+        try Data(repeating: 0x5A, count: 600_000).write(to: secretPdf)
+        try Data("export const ok = true;\n".utf8).write(to: secretTs)
+
+        let logLock = NSLock()
+        var capturedLogs: [(AppLogLevel, String)] = []
+        let clockLock = NSLock()
+        var mockNow: TimeInterval = 1000.0
+        let nowProvider: () -> TimeInterval = {
+            clockLock.lock()
+            defer { clockLock.unlock() }
+            return mockNow
+        }
+
+        let txA = LoopbackSynergyTransport()
+        let txB = LoopbackSynergyTransport()
+        let hostA = ClipboardSyncEngine(localHostId: "host-A", transport: txA, clockProvider: nowProvider)
+        let hostB = ClipboardSyncEngine(localHostId: "host-B", transport: txB, clockProvider: nowProvider)
+        txA.peerEngine = hostB
+        txB.peerEngine = hostA
+
+        // 每次发送 chunk 时推进虚拟时钟 +3s，确保触发 >= 5s 周期吞吐快照
+        txA.bulkPayloadInterceptor = { msgType, _, payload in
+            if msgType == .fileChunkData {
+                clockLock.lock()
+                mockNow += 3.0
+                clockLock.unlock()
+            }
+            return payload
+        }
+
+        hostA.fileStream.onXferLog = { level, msg in
+            logLock.lock(); capturedLogs.append((level, msg)); logLock.unlock()
+        }
+        hostB.fileStream.onXferLog = { level, msg in
+            logLock.lock(); capturedLogs.append((level, msg)); logLock.unlock()
+        }
+
+        let doneSem = DispatchSemaphore(value: 0)
+        let senderSem = DispatchSemaphore(value: 0)
+        hostB.fileStream.onProgressUpdate = { s in if s.phase.isTerminal { doneSem.signal() } }
+        hostA.fileStream.onProgressUpdate = { s in if s.phase.isTerminal { senderSem.signal() } }
+
+        _ = hostA.handleLocalCopy(changeCount: 1, pasteboardTypes: ["public.file-url"], payload: .fileURLs([secretFolder]))
+        guard let tid = hostB.pullArmedRemoteFiles(to: dstDir, targetOs: "macos") else {
+            throw ClipFileTestError(description: "pull failed to start")
+        }
+        try cfExpect(doneSem.wait(timeout: .now() + 5.0) == .success)
+        try cfExpect(senderSem.wait(timeout: .now() + 5.0) == .success)
+
+        // 再触发一次失败（过期/非法 token）验证 fail 原因码日志
+        let badIdx = RemoteFileIndexPayload(
+            clock: 99, originHostId: "host-A", cleared: false, token: "invalid-token-999",
+            itemCount: 1, hasDirectories: false, knownBytes: 10,
+            items: [RemoteFileIndexItem(name: "NeverLogThisFilename.docx", isDir: false, sizeBytes: 10)]
+        )
+        let failSem = DispatchSemaphore(value: 0)
+        _ = hostB.fileStream.startPull(index: badIdx, destinationDir: dstDir) { _ in failSem.signal() }
+        try cfExpect(failSem.wait(timeout: .now() + 3.0) == .success)
+
+        logLock.lock()
+        let logs = capturedLogs.map(\.1)
+        logLock.unlock()
+
+        let joined = logs.joined(separator: "\n")
+        // 严禁泄露任何用户真实文件名/目录名明文！
+        for forbidden in ["SecretClientFolder", "TopSecretSalary2026", "PrivateCredentialsMap", "NeverLogThisFilename"] {
+            try cfExpect(!joined.contains(forbidden), "XFER log MUST NOT contain plaintext filename '\(forbidden)':\n\(joined)")
+        }
+
+        try cfExpect(logs.contains(where: { $0.contains("[XFER #\(tid)] start dir=rx") }), "missing rx start log")
+        try cfExpect(logs.contains(where: { $0.contains("[XFER #\(tid)] start dir=tx") }), "missing tx start log")
+        try cfExpect(logs.contains(where: { $0.contains("[XFER #\(tid)] manifest dir=rx") }), "missing rx manifest log")
+        try cfExpect(logs.contains(where: { $0.contains("[XFER #\(tid)] progress dir=tx") && $0.contains("MB/s") }), "missing 5s tx progress log")
+        try cfExpect(logs.contains(where: { $0.contains("[XFER #\(tid)] progress dir=rx") && $0.contains("MB/s") }), "missing 5s rx progress log")
+        try cfExpect(
+            logs.contains(where: { $0.contains("[XFER #\(tid)] complete dir=rx") && $0.contains("elapsed_ms=") && $0.contains("avg=") && $0.contains("renames=0") && $0.contains(".pdf:1") && $0.contains(".ts:1") }),
+            "missing rx complete summary log:\n\(joined)"
+        )
+        try cfExpect(
+            logs.contains(where: { $0.contains("[XFER #\(tid)] complete dir=tx") && $0.contains("elapsed_ms=") && $0.contains(".pdf:1") }),
+            "missing tx complete summary log:\n\(joined)"
+        )
+        try cfExpect(
+            logs.contains(where: { $0.contains("fail dir=tx reason=invalid_or_expired_token") }),
+            "missing fail reason code log:\n\(joined)"
+        )
+    }
+
     if failed > 0 {
         fputs("❌ Clipboard & File Sync 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
