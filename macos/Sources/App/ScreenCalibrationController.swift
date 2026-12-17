@@ -16,6 +16,7 @@ struct CalibrationOriginCompensation: Equatable {
 @MainActor
 final class ScreenCalibrationController: ObservableObject {
     static let seamHotzonePt: Double = SoftKvmCalibrationPolicy.blueSeamCoreHotzonePt
+    static let directSeamHitSlopPt: Double = 38.0
     static let seamHandleHotzoneDepthPt: Double = SoftKvmCalibrationPolicy.blueSeamHandleDepthPt
     static let seamHandleHotzoneHalfLengthPt: Double = SoftKvmCalibrationPolicy.blueSeamHandleHalfLengthPt
     static let cursorSyncIntervalMs: Int64 = 16 // 60Hz (16ms 节流)
@@ -60,7 +61,8 @@ final class ScreenCalibrationController: ObservableObject {
     private var pendingRefreshGuidePoint: CGPoint?
     private var pendingRefreshHoveredSeamId: String??
 
-    // 无辅助功能权限（!AXIsProcessTrusted()）时应用内单按 ESC 兜底监视器
+    // 免辅助功能（Zero-TCC）全局鼠标光学辅助线监视器 + 应用内鼠标/单按 ESC 监视器
+    private var globalMouseMonitor: Any?
     private var localEscMonitor: Any?
     private var localEscInterceptor = KvmCalibrationEscInterceptor()
     private var localEscMonitorFallbackWorkItem: DispatchWorkItem?
@@ -107,6 +109,22 @@ final class ScreenCalibrationController: ObservableObject {
                 self?.commitAndFinishCalibration()
             }
         }
+        overlay.onDirectMouseMoved = { [weak self] cgPoint in
+            guard let self, self.isActive, self.usesDirectAppKitCapture, !self.isSeamDragging else { return }
+            self.handleCursorMoved(cgPoint: cgPoint, isRemoteInjected: false)
+        }
+        overlay.onDirectMouseDown = { [weak self] cgPoint in
+            guard let self, self.isActive, self.usesDirectAppKitCapture else { return false }
+            return self.handleLeftMouseDown(at: cgPoint, isRemoteInjected: false) != nil
+        }
+        overlay.onDirectMouseDragged = { [weak self] dx, dy in
+            guard let self, self.isActive, self.usesDirectAppKitCapture else { return }
+            _ = self.handleLeftMouseDragged(deltaX: dx, deltaY: dy, isRemoteInjected: false)
+        }
+        overlay.onDirectMouseUp = { [weak self] in
+            guard let self, self.isActive, self.usesDirectAppKitCapture else { return }
+            _ = self.handleLeftMouseUp(isRemoteInjected: false)
+        }
 
         wirePeerCallbacks()
         wireObservers()
@@ -116,6 +134,9 @@ final class ScreenCalibrationController: ObservableObject {
         inactivityTimer?.invalidate()
         dragRenderTimer?.cancel()
         localEscMonitorFallbackWorkItem?.cancel()
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
         if let monitor = localEscMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -151,6 +172,13 @@ final class ScreenCalibrationController: ObservableObject {
 
     var isSeamDragging: Bool {
         activeSeamDrag != nil
+    }
+
+    /// 是否启用免辅助功能（Zero-TCC）AppKit 原生直拖与全局光学辅助线模式：
+    /// - 未授辅助功能权限（`!AXIsProcessTrusted()`），或纯单机校准（`!startedWithConnectedPeer`）时为 `true`；
+    /// - 双机联调且已授辅助功能权限时仍走原有 `CGEventTap` 跨机接管，两边零回归。
+    var usesDirectAppKitCapture: Bool {
+        isActive && (!AXIsProcessTrusted() || !startedWithConnectedPeer)
     }
 
     /// 发起端顶部 Liquid Glass「完成」轻浮层在 CG 全局坐标系中的热区矩形
@@ -213,7 +241,7 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         softKvm.enterCalibrationSession(asDriver: activeDriverHostId == localHostId)
-        installLocalEscMonitorIfNeeded()
+        installDirectEventMonitorsIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: currentCursorCGPoint())
         if let cursorPt = currentCursorCGPoint() {
             updateGuidesAndBroadcastCursor(cgPoint: cursorPt, dragging: false, forceSend: true)
@@ -221,7 +249,7 @@ final class ScreenCalibrationController: ObservableObject {
         resetInactivityTimer()
 
         AppLogger.shared.info(
-            "实屏校准已启动 (id=#\(calibrationId), dualHost=\(startedWithConnectedPeer), driver=\(activeDriverHostId == localHostId ? "local" : "peer"), localRoleBefore=\(softKvm.role.rawValue))",
+            "实屏校准已启动 (id=#\(calibrationId), dualHost=\(startedWithConnectedPeer), directAppKit=\(usesDirectAppKitCapture), driver=\(activeDriverHostId == localHostId ? "local" : "peer"), localRoleBefore=\(softKvm.role.rawValue))",
             category: .peer
         )
     }
@@ -243,6 +271,7 @@ final class ScreenCalibrationController: ObservableObject {
 
     func commitAndFinishCalibration(logReason: String = "user_commit") {
         guard isActive else { return }
+        removeGlobalMouseMonitor()
         let finalId = calibrationId
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
@@ -324,6 +353,7 @@ final class ScreenCalibrationController: ObservableObject {
     }
 
     func stop() {
+        removeGlobalMouseMonitor()
         removeLocalEscMonitor(resetInterceptor: true)
         stopDragRenderTimer()
         if isActive {
@@ -656,7 +686,7 @@ final class ScreenCalibrationController: ObservableObject {
         lastCursorSyncSentMs = 0
 
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
-        installLocalEscMonitorIfNeeded()
+        installDirectEventMonitorsIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: localIsInitiator ? currentCursorCGPoint() : nil)
         resetInactivityTimer()
 
@@ -738,6 +768,7 @@ final class ScreenCalibrationController: ObservableObject {
         hasIntraHostOriginChanges = false
         startedWithConnectedPeer = false
 
+        removeGlobalMouseMonitor()
         if !localEscInterceptor.isPendingUp {
             removeLocalEscMonitor(resetInterceptor: false)
         }
@@ -895,14 +926,48 @@ final class ScreenCalibrationController: ObservableObject {
         }
     }
 
-    private func installLocalEscMonitorIfNeeded() {
-        guard !AXIsProcessTrusted() else {
-            removeLocalEscMonitor(resetInterceptor: true)
-            return
-        }
+    private func installDirectEventMonitorsIfNeeded() {
+        removeGlobalMouseMonitor()
         removeLocalEscMonitor(resetInterceptor: true)
-        localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+
+        let directMode = usesDirectAppKitCapture
+        let axTrusted = AXIsProcessTrusted()
+        guard directMode || !axTrusted else { return }
+
+        // 免辅助功能全局鼠标监听：仅监听 mouseMoved / leftMouseDragged（macOS 无需 TCC 权限），驱动跨屏光学辅助线丝滑跟手
+        if directMode {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive, self.usesDirectAppKitCapture, !self.isSeamDragging else { return }
+                    let cgPt = self.currentCocoaMouseLocationInCG()
+                    self.handleCursorMoved(cgPoint: cgPt, isRemoteInjected: false)
+                }
+            }
+        }
+
+        // 应用内事件监视：同步支持免权限光学辅助线实时跟踪 + 单按 ESC 优雅退出
+        var localMask: NSEvent.EventTypeMask = []
+        if directMode {
+            localMask.formUnion([.mouseMoved, .leftMouseDragged])
+        }
+        if !axTrusted || directMode {
+            localMask.formUnion([.keyDown, .keyUp])
+        }
+        guard !localMask.isEmpty else { return }
+
+        localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: localMask) { [weak self] event in
             guard let self else { return event }
+            if event.type == .mouseMoved || event.type == .leftMouseDragged {
+                if self.isActive && self.usesDirectAppKitCapture && !self.isSeamDragging {
+                    let cgPt = self.currentCocoaMouseLocationInCG()
+                    self.handleCursorMoved(cgPoint: cgPt, isRemoteInjected: false)
+                }
+                return event
+            }
+            // 若 CGEventTap 处于激活态，则交由 SoftKvmController 的全局 ESC 拦截器处理，避免重复吞键
+            guard !AXIsProcessTrusted() || !self.softKvm.isTapActive else {
+                return event
+            }
             let isKeyDown = (event.type == .keyDown)
             let isAutorepeat = isKeyDown && event.isARepeat
             let decision = self.localEscInterceptor.handleKeyEvent(
@@ -927,6 +992,13 @@ final class ScreenCalibrationController: ObservableObject {
                 self.removeLocalEscMonitor(resetInterceptor: true)
                 return nil
             }
+        }
+    }
+
+    private func removeGlobalMouseMonitor() {
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
         }
     }
 
@@ -999,7 +1071,8 @@ final class ScreenCalibrationController: ObservableObject {
             showDonePill: isInitiator,
             preferredInitiatorScreenPoint: preferredInitiatorScreenPoint,
             hoveredSeamId: hoveredSeamId,
-            draggingSeamId: draggingSeamId
+            draggingSeamId: draggingSeamId,
+            directCaptureEnabled: usesDirectAppKitCapture
         )
     }
 
@@ -1105,12 +1178,16 @@ final class ScreenCalibrationController: ObservableObject {
 
             for seg in border.segments(for: edge) where seg.isBlueSeam {
                 guard let seamId = seg.seamId else { continue }
-                guard SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(
+                let inStandardHotzone = SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(
                     inwardDistPt: inwardDist,
                     tangentPt: tangentPt,
                     segmentStartPt: seg.startLogical,
                     segmentEndPt: seg.endLogical
-                ) else { continue }
+                )
+                let inDirectSlop = usesDirectAppKitCapture
+                    && inwardDist >= -2.0 && inwardDist <= Self.directSeamHitSlopPt
+                    && tangentPt >= seg.startLogical - 2.0 && tangentPt <= seg.endLogical + 2.0
+                guard inStandardHotzone || inDirectSlop else { continue }
                 guard let seam = currentResolution.seams.first(where: { $0.seamId == seamId }) else { continue }
 
                 let absDist = max(0.0, inwardDist)
@@ -1340,7 +1417,28 @@ final class ScreenCalibrationController: ObservableObject {
     }
 
     private func currentCursorCGPoint() -> CGPoint? {
-        CGEvent(source: nil)?.location
+        if usesDirectAppKitCapture {
+            return currentCocoaMouseLocationInCG()
+        }
+        return CGEvent(source: nil)?.location ?? currentCocoaMouseLocationInCG()
+    }
+
+    private func currentCocoaMouseLocationInCG() -> CGPoint {
+        CalibrationCoordinateTransform.cocoaScreenPointToCG(
+            NSEvent.mouseLocation,
+            primaryScreenHeight: Self.primaryScreenHeight()
+        )
+    }
+
+    private static func primaryScreenHeight() -> CGFloat {
+        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }), primary.frame.height > 0 {
+            return primary.frame.height
+        }
+        let cgBounds = CGDisplayBounds(CGMainDisplayID())
+        if cgBounds.height > 0 {
+            return cgBounds.height
+        }
+        return NSScreen.main?.frame.height ?? 1080.0
     }
 
     private func currentUptimeMs() -> Int64 {

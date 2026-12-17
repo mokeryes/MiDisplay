@@ -49,9 +49,15 @@ final class PeerLinkController: ObservableObject {
     private let discovery: PeerDiscoveryService
     private let trustPromptPanel = IncomingTrustPromptPanelController()
 
+    static let lanDiscoveryAuthorizedKey = "peerLink.lanDiscoveryAuthorizedByUser"
+
     private var clockCalibrator: PeerClockCalibrator
     private var suppressOsLayoutCallbackUntilMs: Int64 = 0
     private var suppressOsLayoutPushUntil: Date = .distantPast
+    private var wakeFreezeGate = WakeTopologyFreezeGate()
+    private var wakeFreezeReconcileWorkItem: DispatchWorkItem?
+    private var hasDeferredPartialTopologyBroadcast: Bool = false
+    private var workspaceSleepWakeObservers: [NSObjectProtocol] = []
     private var lastLocalOsBoundsSignature: String = ""
     private var hasInitializedLocalOsBoundsSignature: Bool = false
 
@@ -67,9 +73,11 @@ final class PeerLinkController: ObservableObject {
     private var peerReportedLinkLocal: Bool = false
     private var lastSentTransportKey: String?
     private var isStarted = false
+    private var isLanDiscoveryActivated = false
     private var lastLocalMonitorsSnapshot: [LocalDdcMonitorIdentity] = []
     private var lastSystemDisplaysSnapshot: [SystemDisplayInfo] = []
     private var lastExternalControllersSnapshot: [ExternalDisplayController] = []
+    private var lastSmartMonitorBindingsSnapshot: [PeerSmartMonitorBinding] = []
     private var rttTracker = PeerRttTracker()
     private var lastWifiSnapshot: PeerWifiSnapshot?
     private var lastRegionCode: String? = PeerLinkSystemProbe.currentRegionCode()
@@ -134,6 +142,13 @@ final class PeerLinkController: ObservableObject {
         wireCallbacks()
     }
 
+    deinit {
+        wakeFreezeReconcileWorkItem?.cancel()
+        for obs in workspaceSleepWakeObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
     var localHostId: String { identityStore.hostId }
     var localHostName: String {
         let localized = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -191,27 +206,27 @@ final class PeerLinkController: ObservableObject {
     func start() {
         guard !isStarted else { return }
         isStarted = true
-        do {
-            try connection.startListeners()
-        } catch {
-            AppLogger.shared.warning("PeerLink 默认端口监听失败 (\(error))，仍保持发现服务运行", category: .peer)
-        }
-        discovery.start()
-        startNetworkPathMonitor()
-        startAutoReconnectTimer()
+        registerWorkspaceSleepWakeObservers()
 
-        // 启动 500ms 后自动触发一次主动子网扫描与 UDP discover 查询
-        startupScanWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.scanNow()
+        let lanAuthorized = UserDefaults.standard.bool(forKey: Self.lanDiscoveryAuthorizedKey)
+        if pairedPeer != nil || lanAuthorized {
+            activateLanNetworkingIfNeeded(authorizeUserFlag: false, triggerInitialScan: true)
+        } else {
+            AppLogger.shared.info(
+                "PeerLink 冷启动静默就绪（未配对且尚未进入多机协同，暂不启动监听与局域网扫描）",
+                category: .peer
+            )
         }
-        startupScanWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        isLanDiscoveryActivated = false
+        unregisterWorkspaceSleepWakeObservers()
+        wakeFreezeReconcileWorkItem?.cancel()
+        wakeFreezeReconcileWorkItem = nil
+        hasDeferredPartialTopologyBroadcast = false
         startupScanWorkItem?.cancel()
         startupScanWorkItem = nil
         stopNetworkPathMonitor()
@@ -227,16 +242,122 @@ final class PeerLinkController: ObservableObject {
     }
 
     func broadcastBeaconNow() {
+        guard isLanDiscoveryActivated else { return }
         discovery.broadcastBeaconNow()
     }
 
     func scanNow() {
+        if !isStarted {
+            isStarted = true
+            registerWorkspaceSleepWakeObservers()
+        }
+        activateLanNetworkingIfNeeded(authorizeUserFlag: true, triggerInitialScan: false)
         discovery.scanNow()
+    }
+
+    private func activateLanNetworkingIfNeeded(authorizeUserFlag: Bool, triggerInitialScan: Bool) {
+        if authorizeUserFlag && !UserDefaults.standard.bool(forKey: Self.lanDiscoveryAuthorizedKey) {
+            UserDefaults.standard.set(true, forKey: Self.lanDiscoveryAuthorizedKey)
+        }
+        guard isStarted, !isLanDiscoveryActivated else { return }
+        isLanDiscoveryActivated = true
+        do {
+            try connection.startListeners()
+        } catch {
+            AppLogger.shared.warning("PeerLink 默认端口监听失败 (\(error))，仍保持发现服务运行", category: .peer)
+        }
+        discovery.start()
+        startNetworkPathMonitor()
+        startAutoReconnectTimer()
+
+        if triggerInitialScan {
+            // 启动 500ms 后自动触发一次主动子网扫描与 UDP discover 查询
+            startupScanWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.scanNow()
+            }
+            startupScanWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        }
+    }
+
+    private func registerWorkspaceSleepWakeObservers() {
+        unregisterWorkspaceSleepWakeObservers()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepNames: [NSNotification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+        ]
+        for name in sleepNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let nowMs = PeerLayoutEngine.currentEpochMs()
+                    self.wakeFreezeGate.enterSleep(nowMs: nowMs)
+                    self.wakeFreezeReconcileWorkItem?.cancel()
+                    self.wakeFreezeReconcileWorkItem = nil
+                    AppLogger.shared.info("PeerLink 进入休眠拓扑冻结态 (\(name.rawValue))，保护已校准布局", category: .peer)
+                }
+            }
+            workspaceSleepWakeObservers.append(obs)
+        }
+
+        let wakeNames: [NSNotification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+        ]
+        for name in wakeNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let nowMs = PeerLayoutEngine.currentEpochMs()
+                    self.wakeFreezeGate.handleWake(nowMs: nowMs)
+                    let remainingMs = self.wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
+                    AppLogger.shared.info("PeerLink 收到系统唤醒事件 (\(name.rawValue))，启用 \(remainingMs)ms 拓扑冻结保护窗", category: .peer)
+                    self.schedulePostWakeFreezeReconcile(afterMs: remainingMs + 150)
+                }
+            }
+            workspaceSleepWakeObservers.append(obs)
+        }
+    }
+
+    private func unregisterWorkspaceSleepWakeObservers() {
+        for obs in workspaceSleepWakeObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceSleepWakeObservers.removeAll()
+    }
+
+    private func schedulePostWakeFreezeReconcile(afterMs: Int64) {
+        wakeFreezeReconcileWorkItem?.cancel()
+        let clampedDelaySec = max(0.15, Double(afterMs) / 1000.0)
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.wakeFreezeReconcileWorkItem = nil
+                guard self.hasDeferredPartialTopologyBroadcast, !self.lastSystemDisplaysSnapshot.isEmpty else {
+                    return
+                }
+                self.updateLocalTopology(
+                    systemDisplays: self.lastSystemDisplaysSnapshot,
+                    externalControllers: self.lastExternalControllersSnapshot,
+                    smartMonitorBindings: self.lastSmartMonitorBindingsSnapshot,
+                    fromOsDisplayChange: false
+                )
+            }
+        }
+        wakeFreezeReconcileWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + clampedDelaySec, execute: work)
     }
 
     // MARK: - 无码一键连接、手动 IP 连接与入站审批
 
     func connect(to host: PeerDiscoveredHost) {
+        if !isStarted {
+            isStarted = true
+            registerWorkspaceSleepWakeObservers()
+        }
+        activateLanNetworkingIfNeeded(authorizeUserFlag: true, triggerInitialScan: false)
         connectionError = nil
         isConnecting = true
         connection.connect(
@@ -266,6 +387,11 @@ final class PeerLinkController: ObservableObject {
             connectionError = "请输入有效的 IPv4 或 IPv6 地址"
             return
         }
+        if !isStarted {
+            isStarted = true
+            registerWorkspaceSleepWakeObservers()
+        }
+        activateLanNetworkingIfNeeded(authorizeUserFlag: true, triggerInitialScan: false)
         let (bare, scope) = LanScanner.splitScopedIP(trimmedIP)
         var boundIface: String? = scope
         if boundIface == nil && LanScanner.isIPv6LinkLocal(bare) {
@@ -328,7 +454,14 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func clearLocalPairedState() {
-        identityStore.clearPairedPeer()
+        let nowMs = canonicalNowMs()
+        let stripped = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
+            from: unifiedLayout ?? identityStore.unifiedLayout,
+            localHostId: identityStore.hostId,
+            rememberedOrigins: identityStore.rememberedDisplayOriginRecords,
+            nowMs: nowMs
+        )
+        identityStore.clearPairedPeer(nowMs: nowMs)
         clockCalibrator = PeerClockCalibrator(initialBiasMs: 0)
         pairedPeer = nil
         peerTopology = nil
@@ -345,16 +478,27 @@ final class PeerLinkController: ObservableObject {
         wiredUpgradeFailureCount = 0
         nextWiredUpgradeAllowedAt = .distantPast
         recomputeLinkDiagnostics()
-        if let localTopo = localTopology {
-            let localOnly = PeerLayoutEngine.convertHostTopologyToMmPlacements(topology: localTopo, anchorOriginMm: .zero)
-            unifiedLayout = UnifiedWorkspaceLayout(
-                v: PeerWireConstants.protocolVersion,
-                updatedAtMs: canonicalNowMs(),
+
+        // 100% 保留本机多屏已校准的物理毫米坐标并同步落盘至独立 DisplayWorkspaceStore
+        if let preservedLayout = stripped.layout {
+            identityStore.saveRememberedDisplayOrigins(stripped.rememberedOrigins)
+            identityStore.saveUnifiedLayout(preservedLayout)
+            unifiedLayout = preservedLayout
+        } else if let localTopo = localTopology {
+            identityStore.saveRememberedDisplayOrigins(stripped.rememberedOrigins)
+            let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: nil,
+                localTopology: localTopo,
+                peerTopology: nil,
                 updatedByHostId: identityStore.hostId,
-                applyToSystem: false,
-                displays: localOnly
+                updatedAtMs: nowMs,
+                rememberedOrigins: identityStore.rememberedDisplayOrigins
             )
+            identityStore.saveUnifiedLayout(reconciled)
+            unifiedLayout = reconciled
         } else {
+            identityStore.saveRememberedDisplayOrigins(stripped.rememberedOrigins)
+            identityStore.saveUnifiedLayout(nil)
             unifiedLayout = nil
         }
         onPeerTopologyOrLinkChanged?()
@@ -368,6 +512,13 @@ final class PeerLinkController: ObservableObject {
         if target > suppressOsLayoutPushUntil {
             suppressOsLayoutPushUntil = target
         }
+        let nowMs = PeerLayoutEngine.currentEpochMs()
+        let durationMs = Int64((duration * 1000.0).rounded())
+        wakeFreezeGate.extendSuppression(durationMs: durationMs, nowMs: nowMs)
+        let remainingMs = wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
+        if remainingMs > 0 {
+            schedulePostWakeFreezeReconcile(afterMs: remainingMs + 150)
+        }
     }
 
     // MARK: - 拓扑构建、多屏统一布局同步与 macOS 系统排列写回
@@ -380,18 +531,19 @@ final class PeerLinkController: ObservableObject {
     ) {
         lastSystemDisplaysSnapshot = systemDisplays
         lastExternalControllersSnapshot = externalControllers
+        lastSmartMonitorBindingsSnapshot = smartMonitorBindings
 
         let extByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
         let bindingByDisplayId = Dictionary(
             smartMonitorBindings.map { ($0.displayId, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let physicalDisplays = systemDisplays.filter { $0.isPhysical }
+        let workspaceDisplays = systemDisplays.filter { $0.isWorkspaceCalibratable }
 
         var descriptors: [PeerDisplayDescriptor] = []
-        descriptors.reserveCapacity(physicalDisplays.count)
+        descriptors.reserveCapacity(workspaceDisplays.count)
 
-        for display in physicalDisplays {
+        for display in workspaceDisplays {
             let ext = extByDisplayId[display.id]
             let binding = bindingByDisplayId[display.id]
             let boundsW = display.bounds.width > 0 ? Double(display.bounds.width) : Double(max(display.width, 1))
@@ -446,15 +598,37 @@ final class PeerLinkController: ObservableObject {
         let boundsSignature = Self.activeBoundsSignature(for: descriptors)
         let nowMs = PeerLayoutEngine.currentEpochMs()
         let isOffHostLayoutPushSuppressed = Date() < suppressOsLayoutPushUntil
+        let isWakeFrozen = wakeFreezeGate.shouldSuppressDestructiveOsResynthesis(nowMs: nowMs)
         let isSuppressed = (nowMs <= suppressOsLayoutCallbackUntilMs)
             || isCalibrationActiveProvider()
             || isOffHostLayoutPushSuppressed
+            || isWakeFrozen
         let boundsActuallyChanged = hasInitializedLocalOsBoundsSignature && boundsSignature != lastLocalOsBoundsSignature
         hasInitializedLocalOsBoundsSignature = true
         lastLocalOsBoundsSignature = boundsSignature
         let rememberedOrigins = identityStore.rememberedDisplayOrigins
 
+        let activeLocalDisplayKeys = Set(descriptors.filter(\.isActive).map(\.displayKey))
+        let localPrefix = "\(identityStore.hostId)#"
+        var rememberedLocalDisplayKeys = Set(
+            identityStore.rememberedDisplayOriginRecords.keys.compactMap { key -> String? in
+                guard key.hasPrefix(localPrefix) else { return nil }
+                return String(key.dropFirst(localPrefix.count))
+            }
+        )
+        if let existing = unifiedLayout {
+            for disp in existing.displays where disp.hostId == identityStore.hostId {
+                rememberedLocalDisplayKeys.insert(disp.displayKey)
+            }
+        }
+        let shouldDeferPartialBroadcast = wakeFreezeGate.shouldDeferPartialTopologyBroadcast(
+            activeLocalDisplayKeys: activeLocalDisplayKeys,
+            rememberedLocalDisplayKeys: rememberedLocalDisplayKeys,
+            nowMs: nowMs
+        )
+
         if fromOsDisplayChange && !isSuppressed && boundsActuallyChanged {
+            hasDeferredPartialTopologyBroadcast = false
             // 用户在 macOS 系统设置中调整了屏幕排列或热插拔屏幕 -> 实时重建本机集群、按对端活跃拓扑裁剪离线屏、盖新时间戳并立即推送
             let updated = PeerLayoutEngine.updateLocalClusterFromOsChange(
                 existingLayout: unifiedLayout,
@@ -470,9 +644,25 @@ final class PeerLinkController: ObservableObject {
                 _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: updated)
             }
         } else {
-            if fromOsDisplayChange && isOffHostLayoutPushSuppressed && boundsActuallyChanged {
+            if shouldDeferPartialBroadcast {
+                hasDeferredPartialTopologyBroadcast = true
+                let remainingMs = wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
+                if remainingMs > 0 {
+                    schedulePostWakeFreezeReconcile(afterMs: remainingMs + 150)
+                }
                 AppLogger.shared.info(
-                    "PeerLink 处于异机自动软断开/恢复保护窗口，跳过 OS 布局重排覆盖，改走增量 reconcileUnifiedLayout 保护已校准坐标",
+                    "PeerLink 处于冻结保护窗口且在线本机屏为记忆屏真子集 (\(activeLocalDisplayKeys.count)/\(rememberedLocalDisplayKeys.count))，拦截残缺拓扑广播并静候全部屏幕上线",
+                    category: .peer
+                )
+                return
+            }
+
+            let wasDeferredPartial = hasDeferredPartialTopologyBroadcast
+            hasDeferredPartialTopologyBroadcast = false
+
+            if fromOsDisplayChange && (isOffHostLayoutPushSuppressed || isWakeFrozen) && boundsActuallyChanged {
+                AppLogger.shared.info(
+                    "PeerLink 处于休眠唤醒/异机软断开保护窗口，跳过 OS 布局重排覆盖，改走增量 reconcileUnifiedLayout 保护已校准坐标",
                     category: .peer
                 )
             }
@@ -490,15 +680,14 @@ final class PeerLinkController: ObservableObject {
             let reconciledChanged = (reconciled != unifiedLayout)
             if reconciledChanged {
                 unifiedLayout = reconciled
-                if pairedPeer != nil {
-                    identityStore.saveUnifiedLayout(reconciled)
-                }
+                // 无论是否配对，单机/双机多屏拓扑收敛一律永久落盘至独立 DisplayWorkspaceStore
+                identityStore.saveUnifiedLayout(reconciled)
             }
             if isConnected {
-                if topologyChanged {
+                if topologyChanged || wasDeferredPartial {
                     sendLocalTopologyWithCurrentTransport()
                 }
-                if isOffHostLayoutPushSuppressed && reconciledChanged {
+                if (isOffHostLayoutPushSuppressed || wasDeferredPartial) && reconciledChanged {
                     var syncCopy = reconciled
                     syncCopy.applyToSystem = false
                     _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: syncCopy)
@@ -555,19 +744,19 @@ final class PeerLinkController: ObservableObject {
         suppressWindowMs: Int64 = 2500,
         forceApplyEvenIfUnchanged: Bool = false
     ) -> [CalibrationOriginCompensation]? {
-        let activePhysical = lastSystemDisplaysSnapshot.filter { $0.isPhysical && $0.isActive }
-        guard activePhysical.count >= 2 else { return nil }
+        let activeWorkspaceDisplays = lastSystemDisplaysSnapshot.filter { $0.isWorkspaceCalibratable && $0.isActive }
+        guard activeWorkspaceDisplays.count >= 2 else { return nil }
 
         var localDisplaySizes: [String: CGSize] = [:]
         var displayByKey: [String: SystemDisplayInfo] = [:]
-        for disp in activePhysical {
+        for disp in activeWorkspaceDisplays {
             let w = disp.bounds.width > 0 ? disp.bounds.width : CGFloat(max(disp.width, 1))
             let h = disp.bounds.height > 0 ? disp.bounds.height : CGFloat(max(disp.height, 1))
             localDisplaySizes[disp.stableSettingsKey] = CGSize(width: w, height: h)
             displayByKey[disp.stableSettingsKey] = disp
         }
 
-        let primaryKey = activePhysical.first(where: \.isMain)?.stableSettingsKey
+        let primaryKey = activeWorkspaceDisplays.first(where: \.isMain)?.stableSettingsKey
         let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
             layout: layout,
             hostId: identityStore.hostId,
@@ -1041,9 +1230,7 @@ final class PeerLinkController: ObservableObject {
             )
             if cleaned != unifiedLayout {
                 unifiedLayout = cleaned
-                if pairedPeer != nil {
-                    identityStore.saveUnifiedLayout(cleaned)
-                }
+                identityStore.saveUnifiedLayout(cleaned)
             }
         }
 

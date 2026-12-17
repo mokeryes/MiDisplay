@@ -80,8 +80,166 @@ private final class CalibrationEdgeStripView: NSView {
         }
     }
 
+    /// 免辅助功能（Zero-TCC）原生直拖开关：仅当面板存在可通行蓝缝且处于直通模式时为 true
+    var directCaptureEnabled: Bool = false {
+        didSet {
+            if directCaptureEnabled != oldValue {
+                if !directCaptureEnabled {
+                    isDirectDragging = false
+                    lastDragCocoaPoint = nil
+                }
+                updateTrackingAreas()
+            }
+        }
+    }
+
+    var primaryScreenHeightProvider: (() -> CGFloat)?
+    var onDirectMouseMoved: ((CGPoint) -> Void)?
+    var onDirectMouseDown: ((CGPoint) -> Bool)?
+    var onDirectMouseDragged: ((Double, Double) -> Void)?
+    var onDirectMouseUp: (() -> Void)?
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var isDirectDragging: Bool = false
+    private var lastDragCocoaPoint: CGPoint?
+
+    static let seamHitSlopPt: CGFloat = 38.0
+
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { directCaptureEnabled }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+            trackingAreaRef = nil
+        }
+        guard directCaptureEnabled else { return }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard directCaptureEnabled else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if isDirectDragging {
+            return self
+        }
+        return isLocalPointInPassableSeam(local) ? self : nil
+    }
+
+    private func isLocalPointInPassableSeam(_ local: NSPoint) -> Bool {
+        let edge = renderState.edge
+        let inwardDist: Double
+        let tangentPt: Double
+        switch edge {
+        case .left:
+            inwardDist = Double(local.x)
+            tangentPt = Double(local.y)
+        case .right:
+            inwardDist = Double(bounds.width - local.x)
+            tangentPt = Double(local.y)
+        case .top:
+            inwardDist = Double(local.y)
+            tangentPt = Double(local.x)
+        case .bottom:
+            inwardDist = Double(bounds.height - local.y)
+            tangentPt = Double(local.x)
+        }
+
+        for seg in renderState.segments where seg.isBlueSeam {
+            if SoftKvmCalibrationPolicy.isPointInBlueSeamHotzone(
+                inwardDistPt: inwardDist,
+                tangentPt: tangentPt,
+                segmentStartPt: seg.startLogical,
+                segmentEndPt: seg.endLogical
+            ) {
+                return true
+            }
+            if inwardDist >= -2.0 && inwardDist <= Double(Self.seamHitSlopPt)
+                && tangentPt >= seg.startLogical - 2.0 && tangentPt <= seg.endLogical + 2.0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func cgScreenPoint(for event: NSEvent) -> CGPoint {
+        let cocoaPt: NSPoint
+        if let win = window {
+            cocoaPt = win.convertPoint(toScreen: event.locationInWindow)
+        } else {
+            cocoaPt = NSEvent.mouseLocation
+        }
+        let primaryH = primaryScreenHeightProvider?()
+            ?? NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height
+            ?? 1080.0
+        return CalibrationCoordinateTransform.cocoaScreenPointToCG(cocoaPt, primaryScreenHeight: primaryH)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard directCaptureEnabled else {
+            super.mouseMoved(with: event)
+            return
+        }
+        onDirectMouseMoved?(cgScreenPoint(for: event))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard directCaptureEnabled else {
+            super.mouseExited(with: event)
+            return
+        }
+        onDirectMouseMoved?(cgScreenPoint(for: event))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard directCaptureEnabled else {
+            super.mouseDown(with: event)
+            return
+        }
+        let cgPt = cgScreenPoint(for: event)
+        lastDragCocoaPoint = NSEvent.mouseLocation
+        isDirectDragging = (onDirectMouseDown?(cgPt) == true)
+        if !isDirectDragging {
+            lastDragCocoaPoint = nil
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard directCaptureEnabled && isDirectDragging else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let currentCocoa = NSEvent.mouseLocation
+        let delta = CalibrationCoordinateTransform.appKitDragDeltaToCG(
+            eventDeltaX: event.deltaX,
+            eventDeltaY: event.deltaY,
+            previousCocoaPoint: lastDragCocoaPoint,
+            currentCocoaPoint: currentCocoa
+        )
+        lastDragCocoaPoint = currentCocoa
+        onDirectMouseDragged?(delta.dx, delta.dy)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isDirectDragging {
+            isDirectDragging = false
+            lastDragCocoaPoint = nil
+            onDirectMouseUp?()
+        } else {
+            super.mouseUp(with: event)
+        }
+    }
 
     // 方案 C 与 Windows 端逐数值 1:1 对齐的几何常量（1 pt ≡ 1 DIP）
     private static let terracottaEdgeThickness: CGFloat = 3.0
@@ -92,6 +250,7 @@ private final class CalibrationEdgeStripView: NSView {
 
     private static let tealRailThickness: CGFloat = 5.0
     private static let tealCoreThickness: CGFloat = 1.5
+    private static let tealHaloKeylineThickness: CGFloat = 1.5
     private static let tealGlowDepth: CGFloat = 38.0
 
     private static let tealActiveRailThickness: CGFloat = 7.0
@@ -111,6 +270,7 @@ private final class CalibrationEdgeStripView: NSView {
 
     private static let tealRailNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.96)
     private static let tealRailActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let tealHaloKeyline = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.45)
     private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94)
     private static let iceCoreActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.98)
 
@@ -145,7 +305,7 @@ private final class CalibrationEdgeStripView: NSView {
     private static let handleKnurlNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 1.0)
     private static let handleKnurlActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
 
-    private static let rulerFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
+    private static let rulerFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -198,6 +358,17 @@ private final class CalibrationEdgeStripView: NSView {
                         ctx.restoreGState()
                     }
                 }
+
+                // 1.5. 青绿可通行光轨外侧 1.5pt 光学暗衬边（Halo Keyline: #080A0E @ 0.45），防止在纯青高饱和壁纸上融色
+                let haloKeylineRect = railOuterHaloKeylineRect(
+                    edge: edge,
+                    start: start,
+                    length: length,
+                    railDepth: railDepth,
+                    keylineDepth: Self.tealHaloKeylineThickness
+                )
+                ctx.setFillColor(Self.tealHaloKeyline.cgColor)
+                ctx.fill(haloKeylineRect)
 
                 // 2. 冰川青主轨（常态 5.0pt / 悬停拖动 7.0pt）
                 ctx.setFillColor((isActive ? Self.tealRailActive : Self.tealRailNormal).cgColor)
@@ -343,6 +514,25 @@ private final class CalibrationEdgeStripView: NSView {
             return CGRect(x: start, y: 0, width: length, height: clampedDepth)
         case .bottom:
             return CGRect(x: start, y: bounds.height - clampedDepth, width: length, height: clampedDepth)
+        }
+    }
+
+    private func railOuterHaloKeylineRect(
+        edge: PeerScreenEdge,
+        start: CGFloat,
+        length: CGFloat,
+        railDepth: CGFloat,
+        keylineDepth: CGFloat
+    ) -> CGRect {
+        switch edge {
+        case .left:
+            return CGRect(x: railDepth, y: start, width: keylineDepth, height: length)
+        case .right:
+            return CGRect(x: bounds.width - railDepth - keylineDepth, y: start, width: keylineDepth, height: length)
+        case .top:
+            return CGRect(x: start, y: railDepth, width: length, height: keylineDepth)
+        case .bottom:
+            return CGRect(x: start, y: bounds.height - railDepth - keylineDepth, width: length, height: keylineDepth)
         }
     }
 
@@ -949,7 +1139,7 @@ private final class CalibrationDonePillView: NSView {
 
     // 方案 C 熏黑曜石 + 双色图例色板
     private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88)
-    private static let outerIceBorder = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.16)
+    private static let outerIceBorder = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.28)
     private static let topSpecularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
     private static let legendTerracotta = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.85)
     private static let legendTeal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
@@ -1073,7 +1263,7 @@ private final class CalibrationDonePillView: NSView {
         ctx.fillPath()
         ctx.restoreGState()
 
-        // 2. 1.0pt 冰白柔边（#ECFEFF @ 0.16）
+        // 2. 1.0pt 冰白柔边（#ECFEFF @ 0.28，暗壁纸下高可见度）
         ctx.addPath(pillPath)
         ctx.setStrokeColor(Self.outerIceBorder.cgColor)
         ctx.setLineWidth(1.0)
@@ -1188,8 +1378,13 @@ final class ScreenCalibrationOverlayController {
         }
 
         func hideAll() {
-            for (_, pair) in panels where pair.panel.isVisible {
-                pair.panel.orderOut(nil)
+            for (_, pair) in panels {
+                pair.view.directCaptureEnabled = false
+                pair.panel.ignoresMouseEvents = true
+                pair.panel.acceptsMouseMovedEvents = false
+                if pair.panel.isVisible {
+                    pair.panel.orderOut(nil)
+                }
             }
         }
     }
@@ -1246,6 +1441,7 @@ final class ScreenCalibrationOverlayController {
     private var cachedMainDisplayHeight: CGFloat = 1080
     private var isVisible = false
     private var showDonePill = false
+    private var directCaptureEnabled = false
     private var hasVerticalBlueSeam = false
     private var hasHorizontalBlueSeam = false
     private var currentLocalHostId: String = ""
@@ -1264,6 +1460,12 @@ final class ScreenCalibrationOverlayController {
         }
     }
 
+    /// 免辅助功能（Zero-TCC）原生 AppKit 边缘直拖回调（参数已统一转换至 CoreGraphics 全局坐标系）
+    var onDirectMouseMoved: ((CGPoint) -> Void)?
+    var onDirectMouseDown: ((CGPoint) -> Bool)?
+    var onDirectMouseDragged: ((Double, Double) -> Void)?
+    var onDirectMouseUp: (() -> Void)?
+
     /// 展示或原地刷新全部活跃屏的红/蓝光晕边框、辅助线几何与发起端「完成」轻浮层（0 销毁重建）
     func render(
         localHostId: String,
@@ -1273,13 +1475,15 @@ final class ScreenCalibrationOverlayController {
         showDonePill: Bool,
         preferredInitiatorScreenPoint: CGPoint? = nil,
         hoveredSeamId: String? = nil,
-        draggingSeamId: String? = nil
+        draggingSeamId: String? = nil,
+        directCaptureEnabled: Bool = false
     ) {
         if draggingSeamId == nil || !isVisible || cachedMainDisplayHeight <= 0 {
             refreshMainDisplayHeight()
         }
         self.isVisible = true
         self.showDonePill = showDonePill
+        self.directCaptureEnabled = directCaptureEnabled
         self.currentLocalHostId = localHostId
         self.currentLocalDisplays = localDisplays.filter(\.isActive)
         self.currentResolution = resolution
@@ -1348,6 +1552,29 @@ final class ScreenCalibrationOverlayController {
                     worldOriginMm: worldOriginMm,
                     mmPerLogicalPt: mmPerLogicalPt
                 )
+
+                // Zero-TCC 直拖模式：仅含可通行蓝缝的面板按需开启鼠标捕获，红边面板保持完全点击穿透
+                let hasPassableSeam = segments.contains(where: \.isBlueSeam)
+                let panelInteractive = directCaptureEnabled && hasPassableSeam
+                entry.view.primaryScreenHeightProvider = { [weak self] in
+                    self?.cachedMainDisplayHeight ?? 1080.0
+                }
+                entry.view.onDirectMouseMoved = { [weak self] cgPt in
+                    self?.onDirectMouseMoved?(cgPt)
+                }
+                entry.view.onDirectMouseDown = { [weak self] cgPt in
+                    self?.onDirectMouseDown?(cgPt) ?? false
+                }
+                entry.view.onDirectMouseDragged = { [weak self] dx, dy in
+                    self?.onDirectMouseDragged?(dx, dy)
+                }
+                entry.view.onDirectMouseUp = { [weak self] in
+                    self?.onDirectMouseUp?()
+                }
+                entry.view.directCaptureEnabled = panelInteractive
+                entry.panel.ignoresMouseEvents = !panelInteractive
+                entry.panel.acceptsMouseMovedEvents = panelInteractive
+
                 if !entry.panel.isVisible {
                     entry.panel.orderFrontRegardless()
                 }
@@ -1580,6 +1807,7 @@ final class ScreenCalibrationOverlayController {
     func hideAll() {
         isVisible = false
         showDonePill = false
+        directCaptureEnabled = false
         hoveredSeamId = nil
         draggingSeamId = nil
         donePillScreenId = nil
@@ -1683,34 +1911,28 @@ final class ScreenCalibrationOverlayController {
     }
 
     private func refreshMainDisplayHeight() {
+        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }), primary.frame.height > 0 {
+            cachedMainDisplayHeight = primary.frame.height
+            return
+        }
         let bounds = CGDisplayBounds(CGMainDisplayID())
         if bounds.height > 0 {
             cachedMainDisplayHeight = bounds.height
         } else {
-            cachedMainDisplayHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? 1080
+            cachedMainDisplayHeight = NSScreen.main?.frame.height ?? 1080
         }
     }
 
     private func cgPointToCocoa(_ pt: CGPoint) -> NSPoint {
-        NSPoint(x: pt.x, y: cachedMainDisplayHeight - pt.y)
+        CalibrationCoordinateTransform.cgPointToCocoaScreen(pt, primaryScreenHeight: cachedMainDisplayHeight)
     }
 
     private func cgRectToCocoa(_ rect: CGRect) -> NSRect {
-        NSRect(
-            x: rect.origin.x,
-            y: cachedMainDisplayHeight - (rect.origin.y + rect.size.height),
-            width: rect.size.width,
-            height: rect.size.height
-        )
+        CalibrationCoordinateTransform.cgRectToCocoaScreen(rect, primaryScreenHeight: cachedMainDisplayHeight)
     }
 
     private func cocoaRectToCG(_ rect: NSRect) -> CGRect {
-        CGRect(
-            x: rect.origin.x,
-            y: cachedMainDisplayHeight - (rect.origin.y + rect.size.height),
-            width: rect.size.width,
-            height: rect.size.height
-        )
+        CalibrationCoordinateTransform.cocoaScreenRectToCG(rect, primaryScreenHeight: cachedMainDisplayHeight)
     }
 
     private func screenContaining(cocoaPoint: NSPoint) -> NSScreen? {
