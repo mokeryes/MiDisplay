@@ -6187,6 +6187,17 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
 
     if (justConnected)
     {
+        if (m_softKvm)
+        {
+            std::string peerHostId = snap.peerHostId;
+            std::string peerOs = snap.peerOs;
+            if (m_peerConfig.trustedPeer.has_value())
+            {
+                if (peerHostId.empty()) peerHostId = m_peerConfig.trustedPeer->peerHostId;
+                if (peerOs.empty()) peerOs = m_peerConfig.trustedPeer->peerOs;
+            }
+            m_softKvm->SetKnownPeerInfo(peerHostId, peerOs);
+        }
         MiDisplay::AppLogger::Shared().Info(
             "PeerLink connected to " + snap.peerHostName + " (" + snap.activePeerIp + ")",
             MiDisplay::LogCategory::Topology);
@@ -6223,6 +6234,10 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
             MiDisplay::LogCategory::Topology);
         m_peerTopology.reset();
         m_peerLearnedInputByDisplayKey.clear();
+        if (m_softKvm)
+        {
+            m_softKvm->SetKnownPeerInfo("", "");
+        }
         if (m_calibrationActive)
         {
             AbortScreenCalibration("abort_safety", /*notifyPeer=*/false);
@@ -6246,6 +6261,10 @@ void AppState::HandlePeerPairingSucceeded(PeerProtocol::TrustedPeerRecord const&
     m_peerConfig.trustedPeer = peer;
     Config::SavePeerLinkConfig(m_peerConfig);
     m_peerRelayStatus.clear();
+    if (m_softKvm)
+    {
+        m_softKvm->SetKnownPeerInfo(peer.peerHostId, peer.peerOs);
+    }
     MiDisplay::AppLogger::Shared().Info(
         "PeerLink trusted " + peer.peerHostName + " (" + peer.peerOs + ")",
         MiDisplay::LogCategory::Topology);
@@ -6270,6 +6289,10 @@ void AppState::HandlePeerRemoteUnpaired()
     m_peerTopology.reset();
     m_peerLearnedInputByDisplayKey.clear();
     m_peerRelayStatus.clear();
+    if (m_softKvm)
+    {
+        m_softKvm->SetKnownPeerInfo("", "");
+    }
     {
         std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingLayout =
             m_peerConfig.unifiedLayout.IsEmpty()
@@ -6633,6 +6656,10 @@ void AppState::UnpairPeer()
     m_peerTopology.reset();
     m_peerLearnedInputByDisplayKey.clear();
     m_peerRelayStatus.clear();
+    if (m_softKvm)
+    {
+        m_softKvm->SetKnownPeerInfo("", "");
+    }
     // 解除配对后剥离对端屏与远端记忆键，100% 保留本机多屏已校准物理毫米坐标
     {
         std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingLayout =
@@ -7200,6 +7227,23 @@ void AppState::StartSoftKvm()
 void AppState::SyncSoftKvmContext()
 {
     if (!m_softKvm) return;
+    if (m_peerState.controlConnected)
+    {
+        std::string peerHostId = m_peerTopology.has_value() ? m_peerTopology->hostId : std::string{};
+        std::string peerOs = m_peerTopology.has_value() ? m_peerTopology->os : std::string{};
+        if (peerHostId.empty()) peerHostId = m_peerState.peerHostId;
+        if (peerOs.empty()) peerOs = m_peerState.peerOs;
+        if (m_peerConfig.trustedPeer.has_value())
+        {
+            if (peerHostId.empty()) peerHostId = m_peerConfig.trustedPeer->peerHostId;
+            if (peerOs.empty()) peerOs = m_peerConfig.trustedPeer->peerOs;
+        }
+        m_softKvm->SetKnownPeerInfo(peerHostId, peerOs);
+    }
+    else
+    {
+        m_softKvm->SetKnownPeerInfo("", "");
+    }
     auto localTopo = BuildLocalPeerTopology();
     m_softKvm->UpdateUnifiedTopologyContext(
         m_peerState.controlConnected,

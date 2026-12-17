@@ -491,6 +491,19 @@ namespace SoftKvm
             CloseHandle(proc);
             return elevatedFg && !IsCurrentProcessElevated();
         }
+        void PostGracefulTrayQuit() noexcept
+        {
+            HWND trayHwnd = FindWindowW(L"MiDisplayTrayWindow", nullptr);
+            DWORD trayTid = trayHwnd ? GetWindowThreadProcessId(trayHwnd, nullptr) : 0;
+            if (trayTid != 0)
+            {
+                PostThreadMessageW(trayTid, WM_QUIT, 0, 0);
+            }
+            else
+            {
+                PostQuitMessage(0);
+            }
+        }
     } // namespace
 
     bool IsCurrentProcessElevated() noexcept
@@ -553,16 +566,7 @@ namespace SoftKvm
             "[KVM] 已调度管理员计划任务接管实例，当前非提权进程准备优雅让位",
             MiDisplay::LogCategory::Input);
 
-        HWND trayHwnd = FindWindowW(L"MiDisplayTrayWindow", nullptr);
-        DWORD trayTid = trayHwnd ? GetWindowThreadProcessId(trayHwnd, nullptr) : 0;
-        if (trayTid != 0)
-        {
-            PostThreadMessageW(trayTid, WM_QUIT, 0, 0);
-        }
-        else
-        {
-            PostQuitMessage(0);
-        }
+        PostGracefulTrayQuit();
         return true;
     }
 
@@ -579,9 +583,13 @@ namespace SoftKvm
 
             wchar_t tempDir[MAX_PATH]{};
             DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
-            if (tempLen == 0 || tempLen >= MAX_PATH) return false;
-            std::wstring xmlPath = std::wstring(tempDir, tempLen)
-                + L"MiDisplayElevatedTask-" + std::to_wstring(GetCurrentProcessId()) + L".xml";
+            if (tempLen == 0 || tempLen > MAX_PATH - 14) return false;
+            wchar_t tempXmlPath[MAX_PATH]{};
+            if (GetTempFileNameW(tempDir, L"MDT", 0, tempXmlPath) == 0)
+            {
+                return false;
+            }
+            std::wstring const xmlPath(tempXmlPath);
 
             std::wstring const xmlWide = Util::Utf8ToWide(*xmlUtf8);
             if (!WriteUtf16LeFileWithBom(xmlPath, xmlWide))
@@ -598,19 +606,106 @@ namespace SoftKvm
             }
             std::wstring const argsW = Util::Utf8ToWide(*argsUtf8);
             bool const alreadyElevated = IsCurrentProcessElevated();
-            bool const ok = alreadyElevated
-                ? RunSchtasksHidden(argsW)
-                : RunSchtasksElevated(argsW);
-            DeleteFileW(xmlPath.c_str());
+            if (alreadyElevated)
+            {
+                bool const ok = RunSchtasksHidden(argsW);
+                DeleteFileW(xmlPath.c_str());
+                if (ok)
+                {
+                    // 避免与 HKCU Run 项在登录时重复拉起两份实例
+                    Startup::SetEnabled(false);
+                }
+                return ok;
+            }
 
+            // 未提权态：合并为单次 UAC（同一提权 cmd.exe 先 /Create 再删除临时 XML，并等待本进程让位后 /Run），
+            // 既避免双次 UAC 弹窗，又确保标准用户不会因无提权 /Run HighestAvailable 任务遇到 ACCESS_DENIED。
+            if (xmlPath.find(L'%') == std::wstring::npos)
+            {
+                std::wstring const pidStr = std::to_wstring(GetCurrentProcessId());
+                std::wstring const schtasksExe = GetSchtasksExePath();
+                std::wstring const cmdExe = GetCmdExePath();
+                std::wstring const createAndWaitRunParams =
+                    L"/D /C \"\"" + schtasksExe + L"\" " + argsW
+                    + L" && (del /F /Q \"" + xmlPath + L"\" >nul 2>nul"
+                    + L" & for /L %i in (1,1,15) do @(tasklist /FI \"PID eq " + pidStr
+                    + L"\" /NH 2>nul | find \" " + pidStr
+                    + L" \" >nul && (ping -n 2 127.0.0.1 >nul) || (\"" + schtasksExe
+                    + L"\" /Run /TN \"MiDisplayElevated\" & exit /B 0)))\"";
+
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(sei);
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                sei.lpVerb = L"runas";
+                sei.lpFile = cmdExe.c_str();
+                sei.lpParameters = createAndWaitRunParams.c_str();
+                sei.nShow = SW_HIDE;
+                if (ShellExecuteExW(&sei) == FALSE)
+                {
+                    DeleteFileW(xmlPath.c_str());
+                    return false;
+                }
+
+                bool createConfirmed = false;
+                bool alreadyExitedOk = false;
+                if (sei.hProcess != nullptr)
+                {
+                    uint64_t const pollStartMs = MonotonicNowMs();
+                    for (;;)
+                    {
+                        DWORD const waitRes = WaitForSingleObject(sei.hProcess, 50);
+                        if (waitRes == WAIT_OBJECT_0)
+                        {
+                            DWORD exitCode = 1;
+                            GetExitCodeProcess(sei.hProcess, &exitCode);
+                            alreadyExitedOk = (exitCode == 0);
+                            createConfirmed = alreadyExitedOk;
+                            break;
+                        }
+                        if (GetFileAttributesW(xmlPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+                        {
+                            // && del 已执行，证明 schtasks /Create 已成功且提权助手已进入等待本进程让位循环
+                            createConfirmed = true;
+                            break;
+                        }
+                        uint64_t const elapsedMs = MonotonicNowMs() - pollStartMs;
+                        if (elapsedMs >= 3000 && IsElevatedStartupTaskInstalled())
+                        {
+                            createConfirmed = true;
+                            break;
+                        }
+                        if (elapsedMs >= 15000)
+                        {
+                            break;
+                        }
+                    }
+                    CloseHandle(sei.hProcess);
+                }
+
+                DeleteFileW(xmlPath.c_str());
+                if (!createConfirmed)
+                {
+                    return false;
+                }
+
+                Startup::SetEnabled(false);
+                if (!alreadyExitedOk)
+                {
+                    MiDisplay::AppLogger::Shared().Info(
+                        "[KVM] 已通过单次 UAC 注册并调度管理员计划任务接管实例，当前非提权进程准备优雅让位",
+                        MiDisplay::LogCategory::Input);
+                    PostGracefulTrayQuit();
+                }
+                return true;
+            }
+
+            // 路径含 % 字符的极少数环境兜底：保持两段式提权路径
+            bool const ok = RunSchtasksElevated(argsW);
+            DeleteFileW(xmlPath.c_str());
             if (ok)
             {
-                // 避免与 HKCU Run 项在登录时重复拉起两份实例
                 Startup::SetEnabled(false);
-                if (!alreadyElevated)
-                {
-                    RelaunchSelfElevatedIfTaskInstalled();
-                }
+                RelaunchSelfElevatedIfTaskInstalled();
             }
             return ok;
         }
@@ -3465,41 +3560,79 @@ namespace SoftKvm
                     }
 
                     // 1b. ArmedLocal 本地鼠标点击/起拖/滚轮触发修饰键无副作用剥离：
-                    //     严禁在 hookThread 直接调用 SendInput！规划瞬时 KEYUP 交由 injectThread 释放锁后注入，
-                    //     同时将对应 VK 纳入 ArmedLocalModifierNeutralizer 豁免期，防下一帧 WM_MOUSEMOVE 误踢出 ArmedLocal。
+                    //     严禁在 hookThread 直接调用 SendInput！当 !plan.Empty() 时吞掉本次携带脏修饰键的原始鼠标事件，
+                    //     并按严格 FIFO 顺序向 injectThread 投递 [修饰键 KEYUP..., 重放该鼠标点击/滚轮]（全部 sessionId = 0 且带 kSelfInjectedExtraInfo），
+                    //     彻底消除首次点击/首次滚轮仍携带 Ctrl+Alt 到达前台应用的时序竞态；同时纳入豁免期防下一帧误踢出 ArmedLocal。
                     if (!calibrationHandled
                         && curState == KvmState::ArmedLocal
-                        && (wParam == WM_LBUTTONDOWN
-                            || wParam == WM_RBUTTONDOWN
-                            || wParam == WM_MBUTTONDOWN
-                            || wParam == WM_MOUSEWHEEL
-                            || wParam == WM_MOUSEHWHEEL))
+                        && !(self->reverseInboundCoordinator.IsActive() && wParam == WM_LBUTTONDOWN))
                     {
-                        auto plan = self->armedModifierNeutralizer.OnLocalMouseAction(
-                            curState,
-                            self->config,
-                            self->heldInputs,
-                            nowMs);
-                        if (!plan.Empty())
+                        std::optional<ArmedLocalMouseReplaySpec> replaySpec;
+                        switch (wParam)
                         {
-                            for (size_t i = 0; i < plan.neutralizedVkCount; ++i)
+                        case WM_LBUTTONDOWN:
+                            replaySpec = ArmedLocalMouseReplaySpec::MakeButtonDown(MouseButtonCode::Left);
+                            break;
+                        case WM_RBUTTONDOWN:
+                            replaySpec = ArmedLocalMouseReplaySpec::MakeButtonDown(MouseButtonCode::Right);
+                            break;
+                        case WM_MBUTTONDOWN:
+                            replaySpec = ArmedLocalMouseReplaySpec::MakeButtonDown(MouseButtonCode::Middle);
+                            break;
+                        case WM_XBUTTONDOWN:
+                        {
+                            WORD const xbtn = HIWORD(ms.mouseData);
+                            if (xbtn == XBUTTON1)
                             {
-                                uint16_t const nvk = plan.neutralizedVks[i];
-                                if (nvk < 256)
-                                {
-                                    self->vkPassedToLocalOs[nvk] = false;
-                                }
+                                replaySpec = ArmedLocalMouseReplaySpec::MakeButtonDown(MouseButtonCode::Back);
                             }
-                            neutralizeInjectOps.reserve(plan.releaseCount);
-                            for (size_t i = 0; i < plan.releaseCount; ++i)
+                            else if (xbtn == XBUTTON2)
                             {
-                                PendingInjectOp op{};
-                                op.kind = PendingInjectKind::KeyHid;
-                                op.down = false;
-                                op.code = plan.releaseHids[i];
-                                op.sessionId = 0;
-                                op.enqueueUs = nowUs;
-                                neutralizeInjectOps.push_back(op);
+                                replaySpec = ArmedLocalMouseReplaySpec::MakeButtonDown(MouseButtonCode::Forward);
+                            }
+                            break;
+                        }
+                        case WM_MOUSEWHEEL:
+                        {
+                            int32_t const delta = static_cast<int32_t>(static_cast<int16_t>(HIWORD(ms.mouseData)));
+                            if (delta != 0)
+                            {
+                                replaySpec = ArmedLocalMouseReplaySpec::MakeWheel(0, delta);
+                            }
+                            break;
+                        }
+                        case WM_MOUSEHWHEEL:
+                        {
+                            int32_t const delta = static_cast<int32_t>(static_cast<int16_t>(HIWORD(ms.mouseData)));
+                            if (delta != 0)
+                            {
+                                replaySpec = ArmedLocalMouseReplaySpec::MakeWheel(delta, 0);
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                        }
+
+                        if (replaySpec.has_value())
+                        {
+                            auto plan = self->armedModifierNeutralizer.OnLocalMouseAction(
+                                curState,
+                                self->config,
+                                self->heldInputs,
+                                nowMs);
+                            if (!plan.Empty())
+                            {
+                                for (size_t i = 0; i < plan.neutralizedVkCount; ++i)
+                                {
+                                    uint16_t const nvk = plan.neutralizedVks[i];
+                                    if (nvk < 256)
+                                    {
+                                        self->vkPassedToLocalOs[nvk] = false;
+                                    }
+                                }
+                                neutralizeInjectOps = BuildArmedLocalNeutralizeAndReplayOps(plan, *replaySpec, nowUs);
+                                consume = true;
                             }
                         }
                     }
@@ -4889,6 +5022,18 @@ namespace SoftKvm
     {
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
+        if (peerHostId.empty() && peerOs.empty())
+        {
+            m_impl->peerHostId.clear();
+            m_impl->peerOs.clear();
+            bool const nextSwap = m_impl->ShouldSwapModifiersWithPeerLocked();
+            if (m_impl->config.swapCmdCtrl != nextSwap)
+            {
+                m_impl->config.swapCmdCtrl = nextSwap;
+                m_impl->sm.Configure(m_impl->config, m_impl->localHostId);
+            }
+            return;
+        }
         m_impl->NotePeerIdentityLocked(peerHostId, peerOs);
     }
 
@@ -4905,7 +5050,10 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             prev = m_impl->sm.State();
-            m_impl->NotePeerTopologyLocked(peerTopology);
+            if (peerConnected)
+            {
+                m_impl->NotePeerTopologyLocked(peerTopology);
+            }
             if (!localTopology.hostId.empty())
             {
                 m_impl->localHostId = localTopology.hostId;
@@ -4957,7 +5105,10 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             prev = m_impl->sm.State();
-            m_impl->NotePeerTopologyLocked(peerTopology, &unifiedLayout);
+            if (peerConnected)
+            {
+                m_impl->NotePeerTopologyLocked(peerTopology, &unifiedLayout);
+            }
             if (!localTopology.hostId.empty())
             {
                 m_impl->localHostId = localTopology.hostId;
@@ -5026,17 +5177,13 @@ namespace SoftKvm
                 std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
                 if (auto msg = ParseKvmCrossEnter(json))
                 {
-                    // 会话建立兜底填充对端身份/OS：优先用已知拓扑 OS；若尚未到达且对端显式宣告 swapCmdCtrl==false 则兜底识别为同构 Windows
+                    // 会话建立兜底填充对端身份/OS：统一依赖显式 SetKnownPeerInfo 与已知拓扑 OS，严禁根据 swapCmdCtrl 启发式猜测对端 OS
                     std::string fallbackOs;
                     if (m_impl->peerOs.empty())
                     {
                         if (auto const& knownTopo = m_impl->sm.PeerTopology(); knownTopo.has_value())
                         {
                             fallbackOs = PeerProtocol::NormalizeOsTag(knownTopo->os);
-                        }
-                        if (fallbackOs.empty() && !msg->swapCmdCtrl)
-                        {
-                            fallbackOs = "windows";
                         }
                     }
                     if (!msg->fromHostId.empty() || !fallbackOs.empty())

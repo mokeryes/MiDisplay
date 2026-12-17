@@ -1999,6 +1999,147 @@ namespace
         EXPECT_TRUE(badLogs[0].find("[XFER #tr-bad01] fail dir=rx reason=invalid_rel_path") != std::string::npos);
         EXPECT_TRUE(badLogs[0].find("SuperSecretFile") == std::string::npos);
     }
+
+    // 22. M8: 落盘零覆盖原子提交（并发抢注撞名有界重试最多 16 次、其他错误立即中止、文件/目录原生零覆盖）
+    void TestAtomicRenameNoOverwriteCollisionRetryAndBounds()
+    {
+        auto readText = [](std::filesystem::path const& p) {
+            auto bytes = ReadFileBytes(p);
+            return std::string(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+        };
+
+        // 1) 模拟提交窗口内第三方进程连续两次抢注同名文件：前两次报 TargetAlreadyExists 并落盘抢注文件，第 3 次成功落盘 report (2).txt
+        {
+            ScopedTempDir dir("m8_race_retry");
+            auto staging = dir.path / ".midisplay-part-race";
+            WriteFileString(staging, "STAGED_NEW_DATA");
+
+            int callCount = 0;
+            int retryCount = -1;
+            std::vector<std::string> triedNames;
+            auto committed = ClipboardSync::CommitStagedRootNoOverwriteWithRetry(
+                staging,
+                dir.path,
+                "report.txt",
+                /*isDir=*/false,
+                [&](std::filesystem::path const& src, std::filesystem::path const& dst) -> ClipboardSync::AtomicRenameAttemptResult {
+                    ++callCount;
+                    triedNames.push_back(ClipboardSync::FsPathToUtf8(dst.filename()));
+                    if (callCount == 1)
+                    {
+                        WriteFileString(dst, "RACER_0");
+                        return ClipboardSync::AtomicRenameAttemptResult::TargetAlreadyExists;
+                    }
+                    if (callCount == 2)
+                    {
+                        WriteFileString(dst, "RACER_1");
+                        return ClipboardSync::AtomicRenameAttemptResult::TargetAlreadyExists;
+                    }
+                    return ClipboardSync::TryAtomicRenameNoOverwrite(src, dst);
+                },
+                &retryCount,
+                ClipboardSync::kMaxAtomicRenameCollisionRetries);
+
+            EXPECT_TRUE(committed.has_value());
+            EXPECT_EQ(callCount, 3);
+            EXPECT_EQ(retryCount, 2);
+            EXPECT_EQ(triedNames.size(), 3u);
+            EXPECT_EQ(triedNames[0], "report.txt");
+            EXPECT_EQ(triedNames[1], "report (1).txt");
+            EXPECT_EQ(triedNames[2], "report (2).txt");
+            EXPECT_EQ(*committed, dir.path / "report (2).txt");
+            EXPECT_EQ(readText(dir.path / "report.txt"), "RACER_0");
+            EXPECT_EQ(readText(dir.path / "report (1).txt"), "RACER_1");
+            EXPECT_EQ(readText(dir.path / "report (2).txt"), "STAGED_NEW_DATA");
+            EXPECT_TRUE(!std::filesystem::exists(staging));
+        }
+
+        // 2) 持续撞名时严格受 16 次上界约束，绝不死循环
+        {
+            ScopedTempDir dir("m8_bounded_16");
+            auto staging = dir.path / ".midisplay-part-cap";
+            WriteFileString(staging, "KEEP_STAGED");
+
+            int callCount = 0;
+            int retryCount = -1;
+            auto committed = ClipboardSync::CommitStagedRootNoOverwriteWithRetry(
+                staging,
+                dir.path,
+                "busy.txt",
+                /*isDir=*/false,
+                [&](std::filesystem::path const&, std::filesystem::path const& dst) {
+                    ++callCount;
+                    WriteFileString(dst, "OCCUPIED_" + std::to_string(callCount));
+                    return ClipboardSync::AtomicRenameAttemptResult::TargetAlreadyExists;
+                },
+                &retryCount,
+                ClipboardSync::kMaxAtomicRenameCollisionRetries);
+
+            EXPECT_TRUE(!committed.has_value());
+            EXPECT_EQ(callCount, 16);
+            EXPECT_EQ(retryCount, 16);
+            EXPECT_TRUE(std::filesystem::exists(staging));
+        }
+
+        // 3) 非撞名错误（如权限/IO 失败）立刻中止，不做冗余重试
+        {
+            ScopedTempDir dir("m8_fail_fast");
+            auto staging = dir.path / ".midisplay-part-io";
+            WriteFileString(staging, "IO_ERR");
+
+            int callCount = 0;
+            int retryCount = -1;
+            auto committed = ClipboardSync::CommitStagedRootNoOverwriteWithRetry(
+                staging,
+                dir.path,
+                "io.txt",
+                /*isDir=*/false,
+                [&](std::filesystem::path const&, std::filesystem::path const&) {
+                    ++callCount;
+                    return ClipboardSync::AtomicRenameAttemptResult::FailedOther;
+                },
+                &retryCount,
+                ClipboardSync::kMaxAtomicRenameCollisionRetries);
+
+            EXPECT_TRUE(!committed.has_value());
+            EXPECT_EQ(callCount, 1);
+            EXPECT_EQ(retryCount, 0);
+        }
+
+        // 4) 平台原生 TryAtomicRenameNoOverwrite 拒绝覆盖已存在文件与目录
+        {
+            ScopedTempDir dir("m8_native_no_overwrite");
+            auto existingFile = dir.path / "keep.txt";
+            auto stagedFile = dir.path / ".staged-file";
+            WriteFileString(existingFile, "ORIGINAL_FILE");
+            WriteFileString(stagedFile, "NEW_FILE");
+
+            auto fileRes = ClipboardSync::TryAtomicRenameNoOverwrite(stagedFile, existingFile);
+            EXPECT_EQ(static_cast<int>(fileRes), static_cast<int>(ClipboardSync::AtomicRenameAttemptResult::TargetAlreadyExists));
+            EXPECT_EQ(readText(existingFile), "ORIGINAL_FILE");
+            EXPECT_TRUE(std::filesystem::exists(stagedFile));
+
+            auto freshFile = dir.path / "keep (1).txt";
+            auto okFileRes = ClipboardSync::TryAtomicRenameNoOverwrite(stagedFile, freshFile);
+            EXPECT_EQ(static_cast<int>(okFileRes), static_cast<int>(ClipboardSync::AtomicRenameAttemptResult::Succeeded));
+            EXPECT_EQ(readText(freshFile), "NEW_FILE");
+
+            auto existingDir = dir.path / "Folder";
+            auto stagedDir = dir.path / ".staged-dir";
+            WriteFileString(existingDir / "orig.txt", "ORIG_DIR");
+            WriteFileString(stagedDir / "new.txt", "NEW_DIR");
+
+            auto dirRes = ClipboardSync::TryAtomicRenameNoOverwrite(stagedDir, existingDir);
+            EXPECT_EQ(static_cast<int>(dirRes), static_cast<int>(ClipboardSync::AtomicRenameAttemptResult::TargetAlreadyExists));
+            EXPECT_EQ(readText(existingDir / "orig.txt"), "ORIG_DIR");
+            EXPECT_TRUE(std::filesystem::exists(stagedDir / "new.txt"));
+
+            auto freshDir = dir.path / "Folder (1)";
+            auto okDirRes = ClipboardSync::TryAtomicRenameNoOverwrite(stagedDir, freshDir);
+            EXPECT_EQ(static_cast<int>(okDirRes), static_cast<int>(ClipboardSync::AtomicRenameAttemptResult::Succeeded));
+            EXPECT_EQ(readText(freshDir / "new.txt"), "NEW_DIR");
+        }
+    }
 } // namespace
 
 int main()
@@ -2025,6 +2166,7 @@ int main()
     RunTest("MultiTransferTracker Resume Before Manifest Resets createdAtMs (No False 8s Timeout)", TestMultiTransferTrackerResumeBeforeManifestResetsCreatedAt);
     RunTest("FileTransferReceiver Subdir/Case-Folded/Top-Level Collision Safety (No Overwrite)", TestReceiverSubdirAndTopLevelCollisionSafety);
     RunTest("Desensitized [XFER] Extension Stats, Rate Format & Zero-Filename-Leak Logs", TestXferLogPrivacyAndExtensionStats);
+    RunTest("M8: Atomic No-Overwrite Rename Collision Bounded Retry (16x) & Native Guard", TestAtomicRenameNoOverwriteCollisionRetryAndBounds);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

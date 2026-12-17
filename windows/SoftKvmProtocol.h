@@ -2500,6 +2500,80 @@ namespace SoftKvm
         uint64_t m_lastNeutralizedMs{ 0 };
     };
 
+    // ArmedLocal 首次本地鼠标按下/滚轮的纯逻辑重放规格（与 KEYUP 中和序列严格 FIFO 保序）
+    struct ArmedLocalMouseReplaySpec
+    {
+        PendingInjectKind kind{ PendingInjectKind::MouseButton };
+        MouseButtonCode button{ MouseButtonCode::Left };
+        int32_t wheelX{ 0 };
+        int32_t wheelY{ 0 };
+
+        static constexpr ArmedLocalMouseReplaySpec MakeButtonDown(MouseButtonCode btn) noexcept
+        {
+            ArmedLocalMouseReplaySpec spec{};
+            spec.kind = PendingInjectKind::MouseButton;
+            spec.button = btn;
+            return spec;
+        }
+
+        static constexpr ArmedLocalMouseReplaySpec MakeWheel(int32_t dx, int32_t dy) noexcept
+        {
+            ArmedLocalMouseReplaySpec spec{};
+            spec.kind = PendingInjectKind::MouseWheel;
+            spec.wheelX = dx;
+            spec.wheelY = dy;
+            return spec;
+        }
+    };
+
+    // 当 ArmedLocalModifierNeutralizer 生成非空剥离计划时，构造严格 FIFO 的无条件注入批次（sessionId = 0）：
+    // [修饰键 KEYUP (先 Alt 后 Ctrl)..., 重放的原始鼠标按下/滚轮]，消除 hookThread 放行原始鼠标事件与
+    // injectThread 异步 KEYUP 之间的时序竞态（如浏览器误触发 Ctrl+滚轮缩放 / Alt+左键）。
+    inline std::vector<PendingInjectOp> BuildArmedLocalNeutralizeAndReplayOps(
+        ArmedLocalModifierNeutralizer::NeutralizePlan const& plan,
+        ArmedLocalMouseReplaySpec const& replay,
+        uint64_t enqueueUs)
+    {
+        std::vector<PendingInjectOp> ops;
+        if (plan.Empty())
+        {
+            return ops;
+        }
+        ops.reserve(plan.releaseCount + 1);
+        for (size_t i = 0; i < plan.releaseCount; ++i)
+        {
+            PendingInjectOp keyUp{};
+            keyUp.kind = PendingInjectKind::KeyHid;
+            keyUp.down = false;
+            keyUp.code = plan.releaseHids[i];
+            keyUp.sessionId = 0;
+            keyUp.enqueueUs = enqueueUs;
+            ops.push_back(keyUp);
+        }
+        if (replay.kind == PendingInjectKind::MouseButton)
+        {
+            PendingInjectOp btnOp{};
+            btnOp.kind = PendingInjectKind::MouseButton;
+            btnOp.down = true;
+            btnOp.code = static_cast<uint16_t>(replay.button);
+            btnOp.sessionId = 0;
+            btnOp.enqueueUs = enqueueUs;
+            ops.push_back(btnOp);
+        }
+        else if (replay.kind == PendingInjectKind::MouseWheel && (replay.wheelX != 0 || replay.wheelY != 0))
+        {
+            PendingInjectOp wheelOp{};
+            wheelOp.kind = PendingInjectKind::MouseWheel;
+            wheelOp.down = false;
+            wheelOp.x = replay.wheelX;
+            wheelOp.y = replay.wheelY;
+            wheelOp.sessionId = 0;
+            wheelOp.enqueueUs = enqueueUs;
+            ops.push_back(wheelOp);
+        }
+        return ops;
+    }
+
     enum class PortalVisualMode : int
     {
         Hidden = 0,
@@ -3244,13 +3318,13 @@ namespace SoftKvm
             }
             else
             {
-                fx.sendControlSync = KvmControlSyncMessage{
-                    oldSession,
-                    "emergency_reclaim",
-                    "",
-                    effectiveReason,
-                    0
-                };
+                KvmControlSyncMessage msg{};
+                msg.sessionId = oldSession;
+                msg.action = "emergency_reclaim";
+                msg.targetDisplayKey.clear();
+                msg.controllerHostId.clear();
+                msg.roleUpdatedAtMs = 0;
+                fx.sendControlSync = std::move(msg);
             }
 
             uint64_t const effectiveEndMs = (nowMonoMs > 0) ? nowMonoMs : m_lastRemoteActivityMs;

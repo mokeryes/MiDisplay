@@ -15,10 +15,12 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -34,6 +36,16 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace ClipboardSync
 {
@@ -1312,6 +1324,108 @@ namespace ClipboardSync
         return destDir / Utf8ToFsPath(stem + " (" + GenerateRandomHex(3) + ")" + ext);
     }
 
+    enum class AtomicRenameAttemptResult : uint8_t
+    {
+        Succeeded = 0,
+        TargetAlreadyExists = 1,
+        FailedOther = 2,
+    };
+
+    inline constexpr int kMaxAtomicRenameCollisionRetries = 16;
+
+    // 零覆盖原子提交辅助函数：每轮重新解析无撞名目标路径，仅在目标被并发抢注时有界重试（最多 maxRetries 次）。
+    template <typename RenameAttemptFn>
+    inline std::optional<std::filesystem::path> CommitStagedRootNoOverwriteWithRetry(
+        std::filesystem::path const& stagingPath,
+        std::filesystem::path const& destDir,
+        std::string_view preferredUtf8Name,
+        bool isDir,
+        RenameAttemptFn&& attemptRename,
+        int* outRetryCount = nullptr,
+        int maxRetries = kMaxAtomicRenameCollisionRetries)
+    {
+        int const boundedMax = (std::max)(1, maxRetries);
+        int retries = 0;
+        for (int attempt = 0; attempt < boundedMax; ++attempt)
+        {
+            auto finalPath = ResolveCollisionFreePath(destDir, preferredUtf8Name, isDir);
+            AtomicRenameAttemptResult const res = attemptRename(stagingPath, finalPath);
+            if (res == AtomicRenameAttemptResult::Succeeded)
+            {
+                if (outRetryCount != nullptr)
+                {
+                    *outRetryCount = retries;
+                }
+                return finalPath;
+            }
+            if (res == AtomicRenameAttemptResult::TargetAlreadyExists)
+            {
+                ++retries;
+                continue;
+            }
+            if (outRetryCount != nullptr)
+            {
+                *outRetryCount = retries;
+            }
+            return std::nullopt;
+        }
+        if (outRetryCount != nullptr)
+        {
+            *outRetryCount = retries;
+        }
+        return std::nullopt;
+    }
+
+    // 平台原生零覆盖原子移动：
+    // - Windows: ::MoveFileExW(..., 0) 绝不传 MOVEFILE_REPLACE_EXISTING，撞名返回 TargetAlreadyExists；
+    // - macOS:   ::renamex_np(..., RENAME_EXCL) 内核级零覆盖原子移动，EEXIST 返回 TargetAlreadyExists；
+    // - 其他平台: 落盘前复检 symlink_status 并保护性 rename。
+    inline AtomicRenameAttemptResult TryAtomicRenameNoOverwrite(
+        std::filesystem::path const& stagingPath,
+        std::filesystem::path const& finalPath)
+    {
+#ifdef _WIN32
+        if (::MoveFileExW(stagingPath.c_str(), finalPath.c_str(), 0) != FALSE)
+        {
+            return AtomicRenameAttemptResult::Succeeded;
+        }
+        DWORD const err = ::GetLastError();
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)
+        {
+            return AtomicRenameAttemptResult::TargetAlreadyExists;
+        }
+        return AtomicRenameAttemptResult::FailedOther;
+#elif defined(__APPLE__)
+        if (::renamex_np(stagingPath.c_str(), finalPath.c_str(), RENAME_EXCL) == 0)
+        {
+            return AtomicRenameAttemptResult::Succeeded;
+        }
+        if (errno == EEXIST)
+        {
+            return AtomicRenameAttemptResult::TargetAlreadyExists;
+        }
+        return AtomicRenameAttemptResult::FailedOther;
+#else
+        std::error_code stEc;
+        auto st = std::filesystem::symlink_status(finalPath, stEc);
+        if (!stEc && std::filesystem::exists(st))
+        {
+            return AtomicRenameAttemptResult::TargetAlreadyExists;
+        }
+        std::error_code renEc;
+        std::filesystem::rename(stagingPath, finalPath, renEc);
+        if (!renEc)
+        {
+            return AtomicRenameAttemptResult::Succeeded;
+        }
+        if (renEc == std::errc::file_exists)
+        {
+            return AtomicRenameAttemptResult::TargetAlreadyExists;
+        }
+        return AtomicRenameAttemptResult::FailedOther;
+#endif
+    }
+
     // =========================================================================
     // 6. <0.2ms 顶层索引构建、防环目录统计与源端递归流式发送器
     // =========================================================================
@@ -2418,16 +2532,28 @@ namespace ClipboardSync
                     for (auto const& key : m_stagedOrder)
                     {
                         auto const& root = m_stagedRoots.at(key);
-                        auto finalPath = ResolveCollisionFreePath(m_destDir, root.preferredName, root.isDir);
-                        std::error_code renEc;
-                        std::filesystem::rename(root.stagingPath, finalPath, renEc);
-                        if (renEc)
+                        int retryCount = 0;
+                        auto committedPath = CommitStagedRootNoOverwriteWithRetry(
+                            root.stagingPath,
+                            m_destDir,
+                            root.preferredName,
+                            root.isDir,
+                            [](std::filesystem::path const& src, std::filesystem::path const& dst) {
+                                return TryAtomicRenameNoOverwrite(src, dst);
+                            },
+                            &retryCount,
+                            kMaxAtomicRenameCollisionRetries);
+                        if (!committedPath.has_value())
                         {
                             if (renameLock.owns_lock()) renameLock.unlock();
                             FailAndCleanup("atomic_rename_failed");
                             return false;
                         }
-                        m_finalizedPaths.push_back(std::move(finalPath));
+                        if (retryCount > 0)
+                        {
+                            m_collisionRenameCount += retryCount;
+                        }
+                        m_finalizedPaths.push_back(std::move(*committedPath));
                     }
                 }
 
