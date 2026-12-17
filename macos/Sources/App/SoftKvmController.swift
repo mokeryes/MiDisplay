@@ -1480,6 +1480,9 @@ final class SoftKvmController: ObservableObject {
         case .leftMouseDown:
             let loc = event.location
             lastLocalCursorPoint = loc
+            if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
+                reconcileModifiersFromHardwareMouseEvent(event, cursor: loc, fromEventTap: true)
+            }
             localHeldMouseButtons.insert(.left)
             if reverseInboundDragSM.isActive {
                 abortActiveReverseInboundDragIfNeeded(fromEventTap: true)
@@ -1495,11 +1498,15 @@ final class SoftKvmController: ObservableObject {
             if !isCalibrationSessionActive {
                 dragMonitor.onLocalMouseDown(gestureId: activeDragGestureId)
             }
+            stripTriggerModifiersForLocalMouseEventIfArmed(event)
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
             let loc = event.location
             lastLocalCursorPoint = loc
+            if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
+                reconcileModifiersFromHardwareMouseEvent(event, cursor: loc, fromEventTap: true)
+            }
             localHeldMouseButtons.remove(.left)
             let endedGestureId = activeDragGestureId
             mouseLeftPassedToLocalOs = false
@@ -1524,6 +1531,7 @@ final class SoftKvmController: ObservableObject {
             }
             // 未跨屏零干预：仅静默清空独立内存索引与浮标，不发任何 0x24/0x2B/0x2C，100% 保持 OS 原生拖拽结果
             dragMonitor.onLocalMouseUpWithoutCross(gestureId: endedGestureId)
+            stripTriggerModifiersForLocalMouseEventIfArmed(event)
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -1621,10 +1629,29 @@ final class SoftKvmController: ObservableObject {
                     pendingCrossOriginCursor = nil
                 }
             }
+            stripTriggerModifiersForLocalMouseEventIfArmed(event)
+            return Unmanaged.passUnretained(event)
+
+        case .rightMouseDown, .rightMouseUp, .scrollWheel:
+            if stateMachine.state == .armedLocal || stateMachine.state == .blockedNoPeerDisplay {
+                reconcileModifiersFromHardwareMouseEvent(event, cursor: event.location, fromEventTap: true)
+            }
+            stripTriggerModifiersForLocalMouseEventIfArmed(event)
             return Unmanaged.passUnretained(event)
 
         default:
             return Unmanaged.passUnretained(event)
+        }
+    }
+
+    /// 跨屏态（`.armedLocal`）下放行本地鼠标/滚轮事件前，剥离当前跨屏触发键占用的修饰位（如 `⌃ + ⌘`），
+    /// 避免在源设备内点击/拖动文件时因携带 `Control` 误弹出右键菜单或改变 Finder 拖拽语义。
+    /// - Important: 必须在 MiDisplay 内部读取/对账原始 `event.flags` 之后调用，严禁早于 `reconcileModifiersFromHardwareMouseEvent`。
+    private func stripTriggerModifiersForLocalMouseEventIfArmed(_ event: CGEvent) {
+        guard !isCalibrationSessionActive, stateMachine.state == .armedLocal else { return }
+        let stripped = triggerConfig.strippedLocalMouseEventFlags(from: event.flags)
+        if stripped != event.flags {
+            event.flags = stripped
         }
     }
 

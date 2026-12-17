@@ -520,7 +520,14 @@ struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
     static let mouseSide4Preset = HoldToCrossTriggerConfig(preset: .mouseSide4, customModifierFlagsRaw: 0, customKeyCode: nil)
     static let mouseSide5Preset = HoldToCrossTriggerConfig(preset: .mouseSide5, customModifierFlagsRaw: 0, customKeyCode: nil)
 
+    private static let nxDeviceLCtlMask: UInt64 = 0x0000_0001
+    private static let nxDeviceLShiftMask: UInt64 = 0x0000_0002
+    private static let nxDeviceRShiftMask: UInt64 = 0x0000_0004
+    private static let nxDeviceLCmdMask: UInt64 = 0x0000_0008
+    private static let nxDeviceRCmdMask: UInt64 = 0x0000_0010
+    private static let nxDeviceLOptionMask: UInt64 = 0x0000_0020
     private static let nxDeviceROptionMask: UInt64 = 0x0000_0040
+    private static let nxDeviceRCtlMask: UInt64 = 0x0000_2000
     private static let standardModifierMask: UInt64 =
         CGEventFlags.maskControl.rawValue
         | CGEventFlags.maskAlternate.rawValue
@@ -625,6 +632,50 @@ struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
             }
         }
         return codes
+    }
+
+    /// 跨屏态激活（`.armedLocal`）期间，在本地鼠标事件放行给 macOS 前剥离当前触发快捷键自身占用的修饰位
+    /// （含通用 `CGEventFlags` 与 IOKit 左右设备低位），防止 `⌃ + 左键` 误触发 Finder 右键菜单、
+    /// `⌘/⌥ + 拖拽` 改变 Finder 原生文件移动/复制语义；同时完整保留用户额外按住的其他非触发修饰键（如 `Shift`）。
+    func strippedLocalMouseEventFlags(from rawFlags: CGEventFlags) -> CGEventFlags {
+        var clearMask: UInt64 = 0
+        switch preset {
+        case .controlCommand:
+            clearMask =
+                CGEventFlags.maskControl.rawValue | Self.nxDeviceLCtlMask | Self.nxDeviceRCtlMask
+                | CGEventFlags.maskCommand.rawValue | Self.nxDeviceLCmdMask | Self.nxDeviceRCmdMask
+
+        case .controlOption:
+            clearMask =
+                CGEventFlags.maskControl.rawValue | Self.nxDeviceLCtlMask | Self.nxDeviceRCtlMask
+                | CGEventFlags.maskAlternate.rawValue | Self.nxDeviceLOptionMask | Self.nxDeviceROptionMask
+
+        case .rightOption:
+            clearMask = Self.nxDeviceROptionMask
+            if (rawFlags.rawValue & Self.nxDeviceLOptionMask) == 0 {
+                clearMask |= CGEventFlags.maskAlternate.rawValue
+            }
+
+        case .mouseSide4, .mouseSide5:
+            return rawFlags
+
+        case .custom:
+            let custom = CGEventFlags(rawValue: customModifierFlagsRaw)
+            if custom.contains(.maskControl) {
+                clearMask |= CGEventFlags.maskControl.rawValue | Self.nxDeviceLCtlMask | Self.nxDeviceRCtlMask
+            }
+            if custom.contains(.maskAlternate) {
+                clearMask |= CGEventFlags.maskAlternate.rawValue | Self.nxDeviceLOptionMask | Self.nxDeviceROptionMask
+            }
+            if custom.contains(.maskShift) {
+                clearMask |= CGEventFlags.maskShift.rawValue | Self.nxDeviceLShiftMask | Self.nxDeviceRShiftMask
+            }
+            if custom.contains(.maskCommand) {
+                clearMask |= CGEventFlags.maskCommand.rawValue | Self.nxDeviceLCmdMask | Self.nxDeviceRCmdMask
+            }
+        }
+        guard clearMask != 0 else { return rawFlags }
+        return CGEventFlags(rawValue: rawFlags.rawValue & ~clearMask)
     }
 
     var displayLabel: String {

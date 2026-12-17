@@ -3508,6 +3508,66 @@ func runSoftKvmTests() {
         try kvmExpect(sweptLeftOnDisc, "Path A 恢复的左键记账应在断连 Sweep 时正确释放")
     }
 
+    test("跨屏态源设备本地鼠标事件剥离触发键修饰位（防 ⌃+左键误弹右键菜单且保留额外修饰键）") {
+        let nonCoalesced: UInt64 = CGEventFlags.maskNonCoalesced.rawValue
+        let lCtl: UInt64 = 0x0000_0001
+        let rCtl: UInt64 = 0x0000_2000
+        let lShift: UInt64 = 0x0000_0002
+        let lCmd: UInt64 = 0x0000_0008
+        let lAlt: UInt64 = 0x0000_0020
+        let rAlt: UInt64 = 0x0000_0040
+
+        // 1. ⌃ + ⌘ 预设：剥离 Control/Command 及左右设备低位，保留额外按住的 Shift 与非修饰位
+        let ctrlCmdRaw = CGEventFlags(rawValue:
+            CGEventFlags.maskControl.rawValue | lCtl | rCtl
+            | CGEventFlags.maskCommand.rawValue | lCmd
+            | CGEventFlags.maskShift.rawValue | lShift
+            | nonCoalesced
+        )
+        let ctrlCmdStripped = HoldToCrossTriggerConfig.controlCommandPreset.strippedLocalMouseEventFlags(from: ctrlCmdRaw)
+        try kvmExpect(!ctrlCmdStripped.contains(.maskControl), "⌃+⌘ 剥离后不得含 maskControl")
+        try kvmExpect(!ctrlCmdStripped.contains(.maskCommand), "⌃+⌘ 剥离后不得含 maskCommand")
+        try kvmExpect((ctrlCmdStripped.rawValue & (lCtl | rCtl | lCmd)) == 0, "⌃+⌘ 对应设备低位必须一并清零")
+        try kvmExpect(ctrlCmdStripped.contains(.maskShift), "额外按住的 Shift 必须保留")
+        try kvmExpect((ctrlCmdStripped.rawValue & lShift) != 0 && (ctrlCmdStripped.rawValue & nonCoalesced) != 0)
+
+        // 2. ⌃ + ⌥ 预设：剥离 Control + Option 及其设备低位
+        let ctrlOptCfg = HoldToCrossTriggerConfig(preset: .controlOption)
+        let ctrlOptRaw = CGEventFlags(rawValue:
+            CGEventFlags.maskControl.rawValue | lCtl
+            | CGEventFlags.maskAlternate.rawValue | lAlt
+            | nonCoalesced
+        )
+        let ctrlOptStripped = ctrlOptCfg.strippedLocalMouseEventFlags(from: ctrlOptRaw)
+        try kvmExpect(!ctrlOptStripped.contains(.maskControl) && !ctrlOptStripped.contains(.maskAlternate))
+        try kvmExpect(ctrlOptStripped.rawValue == nonCoalesced)
+
+        // 3. 右侧 ⌥ 预设：仅按右 Option 时清 maskAlternate；若同时按左 Option 则保留左 Option + maskAlternate
+        let rOptOnlyRaw = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | rAlt | nonCoalesced)
+        let rOptOnlyStripped = HoldToCrossTriggerConfig.rightOptionPreset.strippedLocalMouseEventFlags(from: rOptOnlyRaw)
+        try kvmExpect(!rOptOnlyStripped.contains(.maskAlternate))
+        try kvmExpect((rOptOnlyStripped.rawValue & rAlt) == 0)
+
+        let bothOptRaw = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | lAlt | rAlt | nonCoalesced)
+        let bothOptStripped = HoldToCrossTriggerConfig.rightOptionPreset.strippedLocalMouseEventFlags(from: bothOptRaw)
+        try kvmExpect(bothOptStripped.contains(.maskAlternate), "左 Option 同时按下时应保留 maskAlternate")
+        try kvmExpect((bothOptStripped.rawValue & lAlt) != 0 && (bothOptStripped.rawValue & rAlt) == 0)
+
+        // 4. 鼠标侧键预设：绝不剥离任何键盘修饰键
+        let side4Stripped = HoldToCrossTriggerConfig.mouseSide4Preset.strippedLocalMouseEventFlags(from: ctrlCmdRaw)
+        try kvmExpect(side4Stripped == ctrlCmdRaw)
+
+        // 5. 自定义修饰键组合（如 ⌃ + Shift）：只剥离自定义修饰位，保留 Command
+        let customCfg = HoldToCrossTriggerConfig(
+            preset: .custom,
+            customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue,
+            customKeyCode: nil
+        )
+        let customStripped = customCfg.strippedLocalMouseEventFlags(from: ctrlCmdRaw)
+        try kvmExpect(!customStripped.contains(.maskControl) && !customStripped.contains(.maskShift))
+        try kvmExpect(customStripped.contains(.maskCommand) && (customStripped.rawValue & lCmd) != 0)
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
