@@ -885,28 +885,35 @@ struct PeerSmartPortClaim: Codable, Equatable, Sendable {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch trimmed {
-        case "mac", "macos", "darwin", "osx", "os x":
+        case "mac", "macos":
             return "mac"
-        case "win", "windows", "win32", "win64":
+        case "win", "windows":
             return "win"
         default:
             return nil
         }
     }
 
-    /// 提取 `peerHostId` 中至多前 11 位 ASCII 大写字母数字拼接 `"PEER_"`（无字母数字则 `"PEER_LINK"`），
+    /// 提取 `peerHostId` 中至多前 11 位 ASCII 大写字母数字拼接 `"PEER_"`（无字母数字则 `"PEER_LINK"`，
+    /// 不足 4 位末尾补 `'0'` 至 4 位，总长 `[9, 16]`），
     /// 保证通过 `BleProtocol.isValidHostToken` 且永不与本机 8 位 Hex `Config.hostId` 冲突。
     static func makePeerSyntheticPortHostId(peerHostId: String) -> String {
         var alnum = ""
         alnum.reserveCapacity(11)
-        for scalar in peerHostId.uppercased().unicodeScalars {
+        for scalar in peerHostId.unicodeScalars {
             guard alnum.count < 11 else { break }
-            if (48...57).contains(scalar.value) || (65...90).contains(scalar.value) {
+            let v = scalar.value
+            if (97...122).contains(v) {
+                alnum.unicodeScalars.append(UnicodeScalar(v - 32)!)
+            } else if (48...57).contains(v) || (65...90).contains(v) {
                 alnum.unicodeScalars.append(scalar)
             }
         }
         if alnum.isEmpty {
             return "PEER_LINK"
+        }
+        while alnum.count < 4 {
+            alnum.append("0")
         }
         return "PEER_\(alnum)"
     }
@@ -944,34 +951,7 @@ struct PeerSmartPortClaim: Codable, Equatable, Sendable {
     }
 
     static func sanitizedAndSorted(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
-        guard let claims, !claims.isEmpty else { return nil }
-        let valid = claims
-            .compactMap { claim -> PeerSmartPortClaim? in
-                guard let normalizedId = Config.normalizeDeviceId(claim.smartMonitorId),
-                      BleProtocol.isValidPortHostSource(claim.port),
-                      let normalizedOs = Self.normalizeHostOs(claim.hostOs) else {
-                    return nil
-                }
-                return PeerSmartPortClaim(
-                    smartMonitorId: normalizedId,
-                    port: claim.port,
-                    hostOs: normalizedOs,
-                    softDisconnected: claim.softDisconnected
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.smartMonitorId != rhs.smartMonitorId {
-                    return lhs.smartMonitorId < rhs.smartMonitorId
-                }
-                if lhs.port != rhs.port {
-                    return lhs.port < rhs.port
-                }
-                if lhs.hostOs != rhs.hostOs {
-                    return lhs.hostOs < rhs.hostOs
-                }
-                return !lhs.softDisconnected && rhs.softDisconnected
-            }
-        return valid.isEmpty ? nil : valid
+        PeerHostTopology.canonicalizeSmartPortClaims(claims)
     }
 }
 
@@ -985,6 +965,38 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     let localLinkLocal: Bool?
     let advertisedEndpoints: [PeerAdvertisedEndpoint]?
     let smartPortClaims: [PeerSmartPortClaim]?
+
+    /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
+    static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
+        guard let claims, !claims.isEmpty else { return nil }
+        struct ClaimKey: Hashable {
+            let smartMonitorId: String
+            let port: Int
+        }
+        var deduped: [ClaimKey: PeerSmartPortClaim] = [:]
+        deduped.reserveCapacity(claims.count)
+        for claim in claims {
+            guard let normalizedId = Config.normalizeDeviceId(claim.smartMonitorId),
+                  BleProtocol.isValidPortHostSource(claim.port),
+                  let normalizedOs = PeerSmartPortClaim.normalizeHostOs(claim.hostOs) else {
+                continue
+            }
+            let normalized = PeerSmartPortClaim(
+                smartMonitorId: normalizedId,
+                port: claim.port,
+                hostOs: normalizedOs,
+                softDisconnected: claim.softDisconnected
+            )
+            deduped[ClaimKey(smartMonitorId: normalizedId, port: claim.port)] = normalized
+        }
+        guard !deduped.isEmpty else { return nil }
+        return deduped.values.sorted { lhs, rhs in
+            if lhs.smartMonitorId != rhs.smartMonitorId {
+                return lhs.smartMonitorId < rhs.smartMonitorId
+            }
+            return lhs.port < rhs.port
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case hostId
@@ -1017,7 +1029,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.localTransport = localTransport
         self.localLinkLocal = localLinkLocal
         self.advertisedEndpoints = advertisedEndpoints
-        self.smartPortClaims = PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims)
+        self.smartPortClaims = Self.canonicalizeSmartPortClaims(smartPortClaims)
     }
 
     init(from decoder: Decoder) throws {
@@ -1031,7 +1043,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.localLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .localLinkLocal)
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
-        self.smartPortClaims = PeerSmartPortClaim.sanitizedAndSorted(rawClaims)
+        self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1044,7 +1056,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encodeIfPresent(localTransport, forKey: .localTransport)
         try c.encodeIfPresent(localLinkLocal, forKey: .localLinkLocal)
         try c.encodeIfPresent(advertisedEndpoints, forKey: .advertisedEndpoints)
-        if let validClaims = PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims) {
+        if let validClaims = Self.canonicalizeSmartPortClaims(smartPortClaims) {
             try c.encode(validClaims, forKey: .smartPortClaims)
         }
     }

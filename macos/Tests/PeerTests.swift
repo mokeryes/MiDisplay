@@ -3166,12 +3166,17 @@ func runPeerTests() {
           "activeDisplayCount": 1,
           "displays": [],
           "smartPortClaims": [
+            {"smartMonitorId": "deadbeef", "port": 29, "hostOs": "win", "softDisconnected": false},
             {"smartMonitorId": "deadbeef", "port": 29, "hostOs": "Windows", "softDisconnected": true},
             {"smartMonitorId": "01ab23cd", "port": 24, "hostOs": "macos"},
             {"smartMonitorId": "01ab23cd", "port": 23, "hostOs": "mac", "softDisconnected": false},
             {"smartMonitorId": "BAD_ID", "port": 23, "hostOs": "mac"},
             {"smartMonitorId": "deadbeef", "port": 99, "hostOs": "win"},
-            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "linux"}
+            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "linux"},
+            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "darwin"},
+            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "osx"},
+            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "win32"},
+            {"smartMonitorId": "deadbeef", "port": 23, "hostOs": "win64"}
           ]
         }
         """
@@ -3179,10 +3184,34 @@ func runPeerTests() {
         guard let claims = decoded.smartPortClaims else {
             throw PeerTestError(description: "应保留合法的 smartPortClaims")
         }
-        try peerExpectEqual(claims.count, 3, "应过滤非法 smartMonitorId / port / hostOs")
+        try peerExpectEqual(claims.count, 3, "应过滤非法 smartMonitorId / port / hostOs 并按 (smartMonitorId, port) 去重保留最后一条")
         try peerExpectEqual(claims[0], PeerSmartPortClaim(smartMonitorId: "01AB23CD", port: 23, hostOs: "mac", softDisconnected: false))
         try peerExpectEqual(claims[1], PeerSmartPortClaim(smartMonitorId: "01AB23CD", port: 24, hostOs: "mac", softDisconnected: false))
         try peerExpectEqual(claims[2], PeerSmartPortClaim(smartMonitorId: "DEADBEEF", port: 29, hostOs: "win", softDisconnected: true))
+
+        // 验证 normalizeHostOs 严格匹配 C++ 契约（仅接受 mac/macos 与 win/windows）
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("mac"), "mac")
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("MacOS"), "mac")
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("win"), "win")
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("WINDOWS"), "win")
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("darwin"), nil)
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("osx"), nil)
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("win32"), nil)
+        try peerExpectEqual(PeerSmartPortClaim.normalizeHostOs("win64"), nil)
+
+        // 验证 PeerHostTopology.canonicalizeSmartPortClaims 去重保留最后一条 + 升序排序
+        let canonical = PeerHostTopology.canonicalizeSmartPortClaims([
+            PeerSmartPortClaim(smartMonitorId: "ffff0001", port: 30, hostOs: "win", softDisconnected: false),
+            PeerSmartPortClaim(smartMonitorId: "0000aaaa", port: 24, hostOs: "mac", softDisconnected: false),
+            PeerSmartPortClaim(smartMonitorId: "ffff0001", port: 30, hostOs: "windows", softDisconnected: true),
+            PeerSmartPortClaim(smartMonitorId: "0000aaaa", port: 23, hostOs: "macos", softDisconnected: false),
+            PeerSmartPortClaim(smartMonitorId: "0000aaaa", port: 23, hostOs: "darwin", softDisconnected: true),
+        ])
+        try peerExpectEqual(canonical, [
+            PeerSmartPortClaim(smartMonitorId: "0000AAAA", port: 23, hostOs: "mac", softDisconnected: false),
+            PeerSmartPortClaim(smartMonitorId: "0000AAAA", port: 24, hostOs: "mac", softDisconnected: false),
+            PeerSmartPortClaim(smartMonitorId: "FFFF0001", port: 30, hostOs: "win", softDisconnected: true),
+        ])
 
         // 编码后再解码应完全一致
         let reEncoded = try JSONEncoder().encode(decoded)
@@ -3218,6 +3247,8 @@ func runPeerTests() {
     test("PeerSmartPortClaim.makePeerSyntheticPortHostId 合法且永不与 8 位 Hex Config.hostId 冲突") {
         let samples = [
             "a1b2c3d4",
+            "AB",
+            "x",
             "win-1234-5678-90abcdef-extra",
             "MAC_BOOK_PRO_2026_ULTRA",
             "---***---",
@@ -3229,11 +3260,13 @@ func runPeerTests() {
             let token = PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: sample)
             try peerExpect(BleProtocol.isValidHostToken(token), "token \(token) 必须通过 BleProtocol.isValidHostToken")
             try peerExpect(token.hasPrefix("PEER_"), "token \(token) 必须以 PEER_ 开头")
-            try peerExpect(token.count <= 16, "token \(token) 长度不得超过 16")
+            try peerExpect(token.count >= 9 && token.count <= 16, "token \(token) 长度必须在 [9, 16]")
             let range = NSRange(location: 0, length: token.utf16.count)
             try peerExpect(hex8Pattern.firstMatch(in: token, range: range) == nil, "合成 token \(token) 绝不可与 8 位 Hex Config.hostId 冲突")
             try peerExpect(token != Config.hostId, "合成 token 绝不可等于本机 Config.hostId")
         }
+        try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "AB"), "PEER_AB00")
+        try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "x"), "PEER_X000")
         try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "win-1234-5678-90abcdef"), "PEER_WIN12345678")
         try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: "---***---"), "PEER_LINK")
         try peerExpectEqual(PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: ""), "PEER_LINK")

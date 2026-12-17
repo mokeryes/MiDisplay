@@ -3297,6 +3297,9 @@ final class AppState: ObservableObject {
     }
 
     private func isTargetPortOwnedByPeer(_ sourceId: Int, on controller: MonitorController) -> Bool {
+        if let localPort = controller.effectiveLocalPort, localPort == sourceId {
+            return false
+        }
         if controller.isPeerClaimedPort(sourceId) {
             return true
         }
