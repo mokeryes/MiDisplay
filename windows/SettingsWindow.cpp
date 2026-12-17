@@ -5943,6 +5943,134 @@ void SettingsWindow::ExportDiagnosticLog()
     header << "ConfiguredMonitors: " << m_bindableProfiles.size() << "\n";
     header << "BoundHotkeys: " << m_hotkeyConfig.BoundCount() << "\n";
 
+    auto transportTag = [](SystemDisplay::DisplayTransportFamily family) -> char const*
+    {
+        switch (family)
+        {
+        case SystemDisplay::DisplayTransportFamily::Dp:
+            return "dp";
+        case SystemDisplay::DisplayTransportFamily::Hdmi:
+            return "hdmi";
+        case SystemDisplay::DisplayTransportFamily::Unknown:
+        default:
+            return "unknown";
+        }
+    };
+
+    auto formatShortUid = [](std::wstring_view stableKey) -> std::string
+    {
+        std::string utf8 = Util::WideToUtf8(stableKey);
+        if (utf8.empty())
+        {
+            return "<none>";
+        }
+        for (size_t i = 0; i + 3 <= utf8.size(); ++i)
+        {
+            char c0 = utf8[i];
+            char c1 = utf8[i + 1];
+            char c2 = utf8[i + 2];
+            if ((c0 == 'U' || c0 == 'u')
+                && (c1 == 'I' || c1 == 'i')
+                && (c2 == 'D' || c2 == 'd'))
+            {
+                size_t end = i + 3;
+                while (end < utf8.size()
+                    && utf8[end] != '#'
+                    && utf8[end] != '\\'
+                    && utf8[end] != '/'
+                    && utf8[end] != '&'
+                    && utf8[end] != ' ')
+                {
+                    ++end;
+                }
+                if (end > i + 3)
+                {
+                    return utf8.substr(i, end - i);
+                }
+            }
+        }
+        constexpr size_t kMaxKeyLen = 48;
+        if (utf8.size() > kMaxKeyLen)
+        {
+            size_t cut = kMaxKeyLen;
+            while (cut > 0 && (static_cast<unsigned char>(utf8[cut]) & 0xC0u) == 0x80u)
+            {
+                --cut;
+            }
+            return utf8.substr(0, cut) + "...";
+        }
+        return utf8;
+    };
+
+    auto formatName = [](std::wstring_view primary, std::wstring_view fallback = {}) -> std::string
+    {
+        std::string name = Util::WideToUtf8(primary);
+        if (name.empty() && !fallback.empty())
+        {
+            name = Util::WideToUtf8(fallback);
+        }
+        if (name.empty())
+        {
+            return "<unnamed>";
+        }
+        for (char& ch : name)
+        {
+            if (ch == '\r' || ch == '\n')
+            {
+                ch = ' ';
+            }
+        }
+        return name;
+    };
+
+    auto activeDisplays = SystemDisplay::EnumerateActiveDisplays();
+    auto const& effectiveActiveDisplays = activeDisplays.empty() ? m_physicalDisplays : activeDisplays;
+    header << "ActiveDisplays: " << effectiveActiveDisplays.size() << "\n";
+    for (size_t i = 0; i < effectiveActiveDisplays.size(); ++i)
+    {
+        auto const& d = effectiveActiveDisplays[i];
+        header << "  - #" << i
+               << " name=" << formatName(d.friendlyName, d.gdiDeviceName)
+               << " uid=" << formatShortUid(d.stableKey)
+               << " transport=" << transportTag(d.transportFamily)
+               << " smart=" << (d.isSmartMonitor ? 1 : 0)
+               << " builtin=" << (d.isBuiltin ? 1 : 0)
+               << " primary=" << (d.isPrimary ? 1 : 0)
+               << " rect=(" << d.bounds.left << "," << d.bounds.top
+               << "," << d.bounds.Width() << "x" << d.bounds.Height() << ")"
+               << " rot=" << d.rotationDegrees
+               << "\n";
+    }
+
+    bool inactiveQueryOk = false;
+    int32_t inactiveQueryStatus = 0;
+    auto inactiveDisplays = SystemDisplay::QueryInactiveAvailableDisplays(
+        &inactiveQueryOk, &inactiveQueryStatus);
+    header << "InactiveAvailableDisplays: " << inactiveDisplays.size()
+           << " (queryOk=" << (inactiveQueryOk ? 1 : 0)
+           << ", status=" << inactiveQueryStatus << ")\n";
+    for (auto const& d : inactiveDisplays)
+    {
+        header << "  - name=" << formatName(d.friendlyName)
+               << " uid=" << formatShortUid(d.stableKey)
+               << " transport=" << transportTag(d.transportFamily)
+               << " smart=" << (d.isSmartMonitor ? 1 : 0)
+               << " builtin=" << (d.isBuiltin ? 1 : 0)
+               << " dbActive=" << (d.activeInDatabase ? 1 : 0)
+               << "\n";
+    }
+
+    std::string runtimeSummary = MiDisplay::AppLogger::Shared().ReadRuntimeDiagnosticSummary();
+    if (!runtimeSummary.empty())
+    {
+        header << "--- TrayRuntimeState ---\n";
+        header << runtimeSummary;
+        if (runtimeSummary.back() != '\n')
+        {
+            header << "\n";
+        }
+    }
+
     bool ok = MiDisplay::AppLogger::Shared().ExportCombinedLog(
         std::filesystem::path(fileBuf),
         header.str());
