@@ -201,6 +201,37 @@ namespace MiDisplay
             return true;
         }
 
+        constexpr std::size_t kMaxRuntimeDiagSummaryBytes = 64u * 1024u;
+
+        std::string SanitizeMultiline(std::string_view text)
+        {
+            if (text.empty()) return {};
+            std::string out;
+            out.reserve(text.size());
+            std::size_t pos = 0;
+            while (pos < text.size())
+            {
+                auto nl = text.find('\n', pos);
+                bool hasNl = (nl != std::string_view::npos);
+                std::string_view line = hasNl ? text.substr(pos, nl - pos) : text.substr(pos);
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.remove_suffix(1);
+                }
+                out += AppLogger::Sanitize(line);
+                if (hasNl)
+                {
+                    out.push_back('\n');
+                    pos = nl + 1;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return out;
+        }
+
         char const* BuildArchitectureName() noexcept
         {
 #if defined(_M_ARM64) || defined(__aarch64__)
@@ -315,24 +346,34 @@ namespace MiDisplay
         if (message.empty()) return {};
         std::string text(message);
 
-        // 1) token=... / "bleToken":"..." / 'authToken': '...'
-        text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
-            std::string value = m[2].str();
-            if (AlreadyRedacted(value)) return m[0].str();
-            return m[1].str() + RedactValue(value);
-        });
+        bool hasToken = ToLowerAscii(text).find("token") != std::string::npos;
+        bool hasAuth = text.find("AUTH") != std::string::npos;
+        if (!hasToken && !hasAuth) return text;
 
-        // 2) token_hex <hex>
-        text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
-            return m[1].str() + std::string(kRedacted);
-        });
+        if (hasToken)
+        {
+            // 1) token=... / "bleToken":"..." / 'authToken': '...'
+            text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
+                std::string value = m[2].str();
+                if (AlreadyRedacted(value)) return m[0].str();
+                return m[1].str() + RedactValue(value);
+            });
 
-        // 3) AUTH <token>
-        text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
-            std::string value = m[2].str();
-            if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
-            return m[1].str() + RedactValue(value);
-        });
+            // 2) token_hex <hex>
+            text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
+                return m[1].str() + std::string(kRedacted);
+            });
+        }
+
+        if (hasAuth)
+        {
+            // 3) AUTH <token>
+            text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
+                std::string value = m[2].str();
+                if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
+                return m[1].str() + RedactValue(value);
+            });
+        }
 
         return text;
     }
@@ -469,6 +510,70 @@ namespace MiDisplay
 
     // ------------------------------------------------------------------ 查询 / 导出 / 清理
 
+    fs::path AppLogger::DiagnosticSummaryFile() const
+    {
+        return m_directory / "diag_state.txt";
+    }
+
+    bool AppLogger::WriteRuntimeDiagnosticSummary(std::string_view summary)
+    {
+        std::string sanitized = SanitizeMultiline(summary);
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::error_code ec;
+        fs::create_directories(m_directory, ec);
+        if (ec) return false;
+
+        fs::path target = DiagnosticSummaryFile();
+        fs::path tmp = m_directory / "diag_state.txt.tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            if (!sanitized.empty())
+            {
+                out.write(sanitized.data(), static_cast<std::streamsize>(sanitized.size()));
+            }
+            out.flush();
+            if (!out)
+            {
+                out.close();
+                fs::remove(tmp, ec);
+                return false;
+            }
+        }
+
+#ifdef _WIN32
+        if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            fs::remove(tmp, ec);
+            return false;
+        }
+#else
+        fs::rename(tmp, target, ec);
+        if (ec)
+        {
+            fs::remove(tmp, ec);
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    std::string AppLogger::ReadRuntimeDiagnosticSummary() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fs::path target = DiagnosticSummaryFile();
+        std::ifstream in(target, std::ios::binary);
+        if (!in) return {};
+
+        std::string raw(kMaxRuntimeDiagSummaryBytes, '\0');
+        in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+        auto bytesRead = static_cast<std::size_t>(in.gcount());
+        raw.resize(bytesRead);
+        if (raw.empty()) return {};
+        return SanitizeMultiline(raw);
+    }
+
     std::vector<fs::path> AppLogger::LogFilesOldestFirstLocked() const
     {
         std::vector<fs::path> files;
@@ -589,6 +694,8 @@ namespace MiDisplay
         {
             fs::remove(BackupFile(index), ec);
         }
+        fs::remove(DiagnosticSummaryFile(), ec);
+        fs::remove(m_directory / "diag_state.txt.tmp", ec);
         fs::create_directories(m_directory, ec);
     }
 }

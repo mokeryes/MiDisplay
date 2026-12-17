@@ -202,6 +202,10 @@ BleProtocol::MonitorProfileData Config::MonitorProfile::ToData() const
     data.adbEnabled = adbEnabled;
     data.linkedDisplayKey = Util::WideToUtf8(Util::Trim(linkedDisplayKey));
     data.manualDisplayOverride = manualDisplayOverride;
+    if (lastKnownLocalPort.has_value() && BleProtocol::IsValidSourceId(*lastKnownLocalPort))
+    {
+        data.lastKnownLocalPort = *lastKnownLocalPort;
+    }
     auto trimmedAdb = Util::Trim(adbAddress);
     if (auto norm = Config::Normalize(trimmedAdb))
     {
@@ -227,6 +231,10 @@ Config::MonitorProfile Config::MonitorProfile::FromData(BleProtocol::MonitorProf
     profile.adbAddress = Util::Utf8ToWide(data.adbAddress);
     profile.linkedDisplayKey = Util::Utf8ToWide(data.linkedDisplayKey);
     profile.manualDisplayOverride = data.manualDisplayOverride;
+    if (data.lastKnownLocalPort.has_value() && BleProtocol::IsValidSourceId(*data.lastKnownLocalPort))
+    {
+        profile.lastKnownLocalPort = *data.lastKnownLocalPort;
+    }
     return profile;
 }
 
