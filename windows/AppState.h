@@ -434,6 +434,7 @@ private:
         uint64_t suppressMs = PeerProtocol::kOsLayoutSuppressionMs,
         bool forcePersist = false);
     void SyncSoftKvmContext();
+    void MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch = false);
 
     // 方案 #1 实屏校准内部协调
     bool DidPeerIntraHostOriginsChange(

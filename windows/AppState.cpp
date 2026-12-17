@@ -2170,16 +2170,27 @@ void AppState::SwitchDdcInput(uint8_t inputCode)
     uint32_t serialNum = 0;
     if (auto const* d = FindCachedDisplay(key)) serialNum = d->edidSerialNumber;
 
+    uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
     m_ddcManager->SetInputSourceAsync(key, gdi, inputCode,
-        [weakSelf, dispatch, pnpId, serialNum, inputCode](bool ok, uint8_t, uint32_t) {
-            if (ok) return;
-            dispatch([weakSelf, pnpId, serialNum, inputCode]() {
+        [weakSelf, dispatch, entry, pnpId, serialNum, inputCode, switchGen](bool ok, uint8_t, uint32_t) {
+            dispatch([weakSelf, entry, pnpId, serialNum, inputCode, switchGen, ok]() {
                 if (auto self = weakSelf.lock())
                 {
-                    // 本地 DXVA2 写入失败时，若对端协同通道在线则自动通过 DdcRelayRequest 中继切源
-                    self->SendDdcRelayToPeer(pnpId, serialNum, "", inputCode);
+                    if (entry->sourceSwitchGeneration != switchGen) return;
+                    if (ok)
+                    {
+                        self->MaybeNotifySoftKvmAfterSwitchAway(
+                            *entry,
+                            static_cast<int>(inputCode),
+                            /*isDdcSwitch=*/true);
+                    }
+                    else
+                    {
+                        // 本地 DXVA2 写入失败时，若对端协同通道在线则自动通过 DdcRelayRequest 中继切源
+                        self->SendDdcRelayToPeer(pnpId, serialNum, "", inputCode);
+                    }
                 }
             });
         });
@@ -2344,19 +2355,10 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                             entry->pendingLocalSwitchExpiresAt = {};
                             self->SchedulePostSwitchPortHostReconcile(entry);
                             self->ReconcileOffHostDisconnect();
-                            if (self->m_softKvm && self->m_softKvmConfig.followFocusOnInputSwitch)
-                            {
-                                bool switchingAway = (entry->lockedLocalPort.has_value() && *entry->lockedLocalPort != sourceId);
-                                auto itHost = entry->portHosts.find(sourceId);
-                                if (itHost != entry->portHosts.end() && itHost->second == BleProtocol::ConnectedHostOS::Mac)
-                                {
-                                    switchingAway = true;
-                                }
-                                if (switchingAway)
-                                {
-                                    self->m_softKvm->NotifyLocalSwitchedDisplayToPeer();
-                                }
-                            }
+                            self->MaybeNotifySoftKvmAfterSwitchAway(
+                                *entry,
+                                entry->currentSource.value_or(sourceId),
+                                /*isDdcSwitch=*/false);
                         }
                         else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
                         {
@@ -2471,6 +2473,10 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                     {
                         self->SchedulePostSwitchPortHostReconcile(entry);
                         self->ReconcileOffHostDisconnect();
+                        self->MaybeNotifySoftKvmAfterSwitchAway(
+                            *entry,
+                            entry->currentSource.value_or(sourceId),
+                            /*isDdcSwitch=*/false);
                     }
                     self->Notify();
                 });
@@ -7137,6 +7143,151 @@ void AppState::SyncSoftKvmContext()
         localTopo,
         m_peerTopology,
         m_peerConfig.unifiedLayout);
+}
+
+void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch)
+{
+    if (!m_softKvm || !m_softKvmConfig.enabled || m_softKvmConfig.role != SoftKvm::KvmRole::Controller)
+    {
+        return;
+    }
+
+    bool switchingAway = false;
+    std::string targetPeerDisplayKey;
+
+    if (!isDdcSwitch)
+    {
+        if (auto itHost = entry.portHosts.find(sourceId); itHost != entry.portHosts.end())
+        {
+            // portHosts 已明确标注目标端口所属主机：仅确认为对端 Mac 时移交，防止切到第三方设备误触发
+            switchingAway = (itHost->second == BleProtocol::ConnectedHostOS::Mac);
+        }
+        else if (entry.lockedLocalPort.has_value() && *entry.lockedLocalPort != sourceId)
+        {
+            switchingAway = true;
+        }
+        else if (entry.pinnedLocalPort.has_value() && *entry.pinnedLocalPort != sourceId)
+        {
+            switchingAway = true;
+        }
+
+        if (switchingAway && m_peerTopology.has_value())
+        {
+            auto normLocalSmartId = BleProtocol::NormalizeDeviceId(entry.profile.bleDeviceId);
+            if (normLocalSmartId.has_value() && !normLocalSmartId->empty())
+            {
+                for (auto const& pd : m_peerTopology->displays)
+                {
+                    if (!pd.isActive) continue;
+                    auto normPeerSmartId = BleProtocol::NormalizeDeviceId(pd.smartMonitorId);
+                    if (normPeerSmartId.has_value() && *normPeerSmartId == *normLocalSmartId)
+                    {
+                        targetPeerDisplayKey = pd.displayKey;
+                        break;
+                    }
+                }
+            }
+            if (targetPeerDisplayKey.empty() && entry.hasPhysicalDisplay && !entry.physicalDisplayKey.empty())
+            {
+                std::wstring edidWide = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(entry.physicalDisplayKey);
+                std::string localPnp = PeerLayout::NormalizePnpId(Util::WideToUtf8(edidWide));
+                uint32_t localSerial = 0;
+                if (auto const* cachedDisp = FindCachedDisplay(entry.physicalDisplayKey))
+                {
+                    localSerial = cachedDisp->edidSerialNumber;
+                    if (localPnp.empty())
+                    {
+                        localPnp = PeerLayout::NormalizePnpId(Util::WideToUtf8(cachedDisp->EdidHardwareId()));
+                    }
+                }
+                if (!localPnp.empty() && localSerial != 0)
+                {
+                    for (auto const& pd : m_peerTopology->displays)
+                    {
+                        if (!pd.isActive) continue;
+                        if (pd.serialNumber == localSerial && PeerLayout::NormalizePnpId(pd.pnpId) == localPnp)
+                        {
+                            targetPeerDisplayKey = pd.displayKey;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        if (entry.extPref.anchoredLocalInputCode.has_value()
+            && *entry.extPref.anchoredLocalInputCode != 0
+            && static_cast<int>(*entry.extPref.anchoredLocalInputCode) != sourceId)
+        {
+            switchingAway = true;
+        }
+        auto itLearned = m_peerLearnedInputByDisplayKey.find(entry.physicalDisplayKey);
+        if (itLearned != m_peerLearnedInputByDisplayKey.end()
+            && itLearned->second != 0
+            && static_cast<int>(itLearned->second) == sourceId)
+        {
+            switchingAway = true;
+        }
+
+        if (m_peerTopology.has_value() && !entry.physicalDisplayKey.empty())
+        {
+            std::wstring edidWide = SystemDisplay::SmartMonitorCatalog::ExtractEdidHardwareId(entry.physicalDisplayKey);
+            std::string localPnp = PeerLayout::NormalizePnpId(Util::WideToUtf8(edidWide));
+            uint32_t localSerial = 0;
+            if (auto const* cachedDisp = FindCachedDisplay(entry.physicalDisplayKey))
+            {
+                localSerial = cachedDisp->edidSerialNumber;
+                if (localPnp.empty())
+                {
+                    localPnp = PeerLayout::NormalizePnpId(Util::WideToUtf8(cachedDisp->EdidHardwareId()));
+                }
+            }
+            if (!localPnp.empty() && localSerial != 0)
+            {
+                for (auto const& pd : m_peerTopology->displays)
+                {
+                    if (pd.serialNumber == localSerial && PeerLayout::NormalizePnpId(pd.pnpId) == localPnp)
+                    {
+                        if (pd.anchoredVcp60 > 0 && pd.anchoredVcp60 == sourceId)
+                        {
+                            switchingAway = true;
+                        }
+                        if (pd.isActive && targetPeerDisplayKey.empty())
+                        {
+                            targetPeerDisplayKey = pd.displayKey;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!switchingAway)
+    {
+        return;
+    }
+
+    auto const localTopo = BuildLocalPeerTopology();
+    int remainingLocalActiveCount = 0;
+    for (auto const& d : localTopo.displays)
+    {
+        if (!d.isActive) continue;
+        if (!entry.physicalDisplayKey.empty()
+            && OffHostDisconnect::Detail::DisplayKeysEqual(Util::Utf8ToWide(d.displayKey), entry.physicalDisplayKey))
+        {
+            continue;
+        }
+        ++remainingLocalActiveCount;
+    }
+    bool const willLeaveLocalZero = (remainingLocalActiveCount == 0);
+    if (m_softKvmConfig.followFocusOnInputSwitch || willLeaveLocalZero)
+    {
+        m_softKvm->NotifyLocalSwitchedDisplayToPeer(
+            targetPeerDisplayKey,
+            /*forceHandoff=*/willLeaveLocalZero);
+    }
 }
 
 void AppState::ReloadSoftKvmConfig()

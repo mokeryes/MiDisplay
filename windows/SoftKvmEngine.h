@@ -110,7 +110,9 @@ namespace SoftKvm
 
         // 系统休眠/锁屏或热键切源跟随通知
         void HandleSystemSuspendOrLock();
-        void NotifyLocalSwitchedDisplayToPeer();
+        void NotifyLocalSwitchedDisplayToPeer(
+            std::string_view targetDisplayKey = {},
+            bool forceHandoff = false);
 
         // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关与完整蓝带仲裁会话控制
         void SetCalibrationFreeCrossActive(bool active);
