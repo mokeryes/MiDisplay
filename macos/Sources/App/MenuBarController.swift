@@ -42,6 +42,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private struct IconRenderKey: Equatable {
         let state: MenuBarVisualState
         let transferBucket: Int?
+        let runningCount: Int
+        let pausedCount: Int
+        let tooltip: String
     }
 
     init(state: AppState) {
@@ -80,6 +83,13 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         panel?.isVisible == true
     }
 
+    func openMainPanel() {
+        if isPanelVisible, activeMode == .main {
+            return
+        }
+        openPopover(.main)
+    }
+
     func closePanel(recordAutoClose: Bool = false) {
         guard let panel, panel.isVisible else { return }
         if recordAutoClose {
@@ -106,20 +116,36 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     private func updateIcon(force: Bool) {
-        let transferProgress: Double? = state.clipboardSync.isMenuBarTransferIndicatorActive
-            ? (state.clipboardSync.menuBarTransferProgress ?? 0.1)
-            : nil
+        let sync = state.clipboardSync
+        let runningCount = sync.runningTransferCount
+        let pausedCount = sync.pausedTransferCount
+        let transferProgress: Double?
+        if sync.isMenuBarTransferIndicatorActive {
+            if runningCount > 0 {
+                transferProgress = sync.menuBarTransferProgress ?? 0.1
+            } else if pausedCount > 0 {
+                // 仅剩已暂停任务时展示静态暂停进度，不误报正在传输
+                transferProgress = sync.menuBarTransferProgress ?? 0.08
+            } else {
+                transferProgress = nil
+            }
+        } else {
+            transferProgress = nil
+        }
+
         let bucket = transferProgress.map { Int(($0 * 10.0).rounded()) }
-        let key = IconRenderKey(state: state.menuBarVisualState, transferBucket: bucket)
+        let tooltip = sync.menuBarTransferTooltip ?? "MiDisplay（左键打开控制面板，右键开关面板模块）"
+        let key = IconRenderKey(
+            state: state.menuBarVisualState,
+            transferBucket: bucket,
+            runningCount: runningCount,
+            pausedCount: pausedCount,
+            tooltip: tooltip
+        )
         guard force || key != lastRenderedIconKey else { return }
         lastRenderedIconKey = key
         statusItem.button?.image = MenuBarIcon.image(for: key.state, transferProgress: transferProgress)
-        if let active = state.clipboardSync.activeTransfer, state.clipboardSync.isMenuBarTransferIndicatorActive {
-            let pct = active.manifestFinal ? " \(active.percentageInt)%" : ""
-            statusItem.button?.toolTip = "MiDisplay · \(active.direction.verbText) \(active.title)\(pct)"
-        } else {
-            statusItem.button?.toolTip = "MiDisplay（左键打开控制面板，右键开关面板模块）"
-        }
+        statusItem.button?.toolTip = tooltip
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {

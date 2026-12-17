@@ -10,6 +10,10 @@ import Foundation
 final class ClipboardSyncController: ObservableObject {
     private static let cmdVHotKeySignature: OSType = 0x4D53_4356 // 'MSCV'
     private static let cmdVHotKeyId: UInt32 = 1
+    private static let tombstoneTTLSeconds: TimeInterval = 60.0
+    private static let maxActiveReceiveSlots: Int = 4
+    private static let maxTotalOngoingTransfers: Int = 8
+    private static let failedTransferFadeSeconds: TimeInterval = 4.5
 
     @Published var isEnabled: Bool {
         didSet {
@@ -30,9 +34,41 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     @Published private(set) var armedRemoteFileIndex: RemoteFileIndexPayload?
+    @Published private(set) var transfers: [TransferProgressSnapshot] = []
     @Published private(set) var activeTransfer: TransferProgressSnapshot?
     @Published private(set) var isMenuBarTransferIndicatorActive: Bool = false
     @Published private(set) var menuBarTransferProgress: Double?
+
+    var runningTransferCount: Int {
+        transfers.filter { $0.phase.isRunning }.count
+    }
+
+    var pausedTransferCount: Int {
+        transfers.filter { $0.phase.isPaused }.count
+    }
+
+    var menuBarTransferTooltip: String? {
+        let running = transfers.filter { $0.phase.isRunning }
+        let paused = transfers.filter { $0.phase.isPaused }
+
+        if !running.isEmpty && !paused.isEmpty {
+            return "MiDisplay · \(running.count) 项传输中，\(paused.count) 项已暂停"
+        }
+        if running.count > 1 {
+            if let pct = Self.weightedPercentageInt(for: running) {
+                return "MiDisplay · 正在传输 \(running.count) 项 · \(pct)%"
+            }
+            return "MiDisplay · 正在传输 \(running.count) 项"
+        }
+        if let only = running.first {
+            let pct = only.manifestFinal ? " · \(only.percentageInt)%" : ""
+            return "MiDisplay · \(only.direction.verbText) \(only.title)\(pct)"
+        }
+        if !paused.isEmpty {
+            return "MiDisplay · 已暂停 \(paused.count) 项传输（点击面板继续）"
+        }
+        return nil
+    }
 
     /// 跨设备拖拽回调（由 `AppState` 与 `SoftKvmController` 双向接线，与常规剪贴板状态机 100% 物理隔离）
     var onInboundDragOverlayChanged: (@MainActor (CursorPortalOverlayController.DragOverlayState) -> Void)?
@@ -43,11 +79,9 @@ final class ClipboardSyncController: ObservableObject {
     let engine: ClipboardSyncEngine
     private unowned let peerLink: PeerLinkController
     private let capsuleController = TransferCapsuleController()
-    private var visibilitySM = TransferCapsuleVisibilityStateMachine()
     private var activeInboundDragSession: DragSessionSyncPayload?
 
     private var pasteboardTimer: Timer?
-    private var capsuleTickTimer: Timer?
     private var peerLinkCancellable: AnyCancellable?
     private var lastObservedChangeCount: Int
     private var isResolvingPasteTarget = false
@@ -57,7 +91,14 @@ final class ClipboardSyncController: ObservableObject {
     private var cmdVHotKeyRef: EventHotKeyRef?
     private var isReplayDisarmed = false
     private var replayRearmWorkItem: DispatchWorkItem?
-    private var panelCompletionClearWorkItem: DispatchWorkItem?
+
+    // 多路并行传输状态、FIFO 序号防乱序、60s 终态墓碑防复活、独立淡出定时器
+    private var transfersById: [String: TransferProgressSnapshot] = [:]
+    private var transferOrderById: [String: UInt64] = [:]
+    private var nextTransferOrder: UInt64 = 0
+    private var lastSequenceByTransferId: [String: UInt64] = [:]
+    private var terminatedTransferIds: [String: TimeInterval] = [:]
+    private var autoFadeWorkItems: [String: DispatchWorkItem] = [:]
 
     private struct PendingPullContext {
         let transferId: String
@@ -67,7 +108,7 @@ final class ClipboardSyncController: ObservableObject {
         let isDropFallbackToDefault: Bool
         let fallbackPathSummary: String?
     }
-    private var pendingPullContext: PendingPullContext?
+    private var pendingPullContexts: [String: PendingPullContext] = [:]
 
     init(peerLink: PeerLinkController) {
         self.peerLink = peerLink
@@ -114,12 +155,12 @@ final class ClipboardSyncController: ObservableObject {
     func stop() {
         pasteboardTimer?.invalidate()
         pasteboardTimer = nil
-        capsuleTickTimer?.invalidate()
-        capsuleTickTimer = nil
         replayRearmWorkItem?.cancel()
         replayRearmWorkItem = nil
-        panelCompletionClearWorkItem?.cancel()
-        panelCompletionClearWorkItem = nil
+        for (_, work) in autoFadeWorkItems {
+            work.cancel()
+        }
+        autoFadeWorkItems.removeAll()
         unregisterCmdVHotKey()
         if let handler = cmdVEventHandlerRef {
             RemoveEventHandler(handler)
@@ -276,10 +317,10 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func executeDragDropPull(session: DragSessionSyncPayload, dropPoint: CGPoint) {
-        if activeTransfer?.phase.isActive == true {
-            resurfaceCapsuleForActiveTransfer()
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
             AppLogger.shared.warning(
-                "跨设备文件拖拽投放时已有进行中的文件传输，已忽略本次投放: dragId=\(session.dragId)",
+                "跨设备文件拖拽投放时并发传输已达上限，已忽略本次投放: dragId=\(session.dragId)",
                 category: .peer
             )
             return
@@ -315,8 +356,8 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func resolveAndPullDragDrop(session: DragSessionSyncPayload, dropPoint: CGPoint) {
-        if activeTransfer?.phase.isActive == true {
-            resurfaceCapsuleForActiveTransfer()
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
             return
         }
 
@@ -340,8 +381,8 @@ final class ClipboardSyncController: ObservableObject {
             )
             AppLogger.shared.info("跨设备拖拽落点解析 -> \(summary)", category: .peer)
 
-            guard self.activeTransfer?.phase.isActive != true else {
-                self.resurfaceCapsuleForActiveTransfer()
+            guard self.canAcceptNewReceiveTransfer() else {
+                self.resurfaceCapsuleForCapacityLimit()
                 return
             }
             guard self.peerLink.isBulkConnected else {
@@ -411,8 +452,8 @@ final class ClipboardSyncController: ObservableObject {
 
     func pasteArmedFilesToDefaultDirectory() {
         guard let idx = armedRemoteFileIndex else { return }
-        if activeTransfer?.phase.isActive == true {
-            resurfaceCapsuleForActiveTransfer()
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
             return
         }
         let destURL = defaultPasteDirectoryURL
@@ -422,7 +463,7 @@ final class ClipboardSyncController: ObservableObject {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self, ready || self.peerLink.isBulkConnected,
-                              self.activeTransfer?.phase.isActive != true,
+                              self.canAcceptNewReceiveTransfer(),
                               let currentIdx = self.armedRemoteFileIndex,
                               currentIdx.token == idx.token else {
                             return
@@ -440,27 +481,75 @@ final class ClipboardSyncController: ObservableObject {
         engine.clearArmedRemoteFileIndex()
     }
 
+    func pauseTransfer(transferId: String) {
+        _ = engine.fileStream.pauseTransfer(transferId: transferId)
+    }
+
+    func resumeTransfer(transferId: String) {
+        _ = engine.fileStream.resumeTransfer(transferId: transferId)
+    }
+
+    func cancelTransfer(transferId: String) {
+        let didCancel = engine.fileStream.cancelTransfer(
+            transferId: transferId,
+            reason: FileTransferControlPayload.reasonUserCancelled
+        )
+        if !didCancel {
+            // 防御性兜底：底层已无该会话，立即写入墓碑并从 UI 列表移除，绝不留下关不掉的僵尸卡片
+            let now = ProcessInfo.processInfo.systemUptime
+            terminatedTransferIds[transferId] = now
+            pendingPullContexts.removeValue(forKey: transferId)
+            removeTransferFromUI(transferId: transferId)
+        }
+    }
+
     func cancelActiveTransfer() {
-        engine.fileStream.cancelActiveTransfer(reason: "user_cancelled")
+        let ongoingIds = transfers.filter { $0.phase.isOngoing }.map(\.transferId)
+        if ongoingIds.isEmpty {
+            engine.fileStream.cancelActiveTransfer(reason: FileTransferControlPayload.reasonUserCancelled)
+            return
+        }
+        for id in ongoingIds {
+            cancelTransfer(transferId: id)
+        }
+    }
+
+    func dismissTransfer(transferId: String) {
+        removeTransferFromUI(transferId: transferId)
     }
 
     func dismissFinishedTransfer() {
-        panelCompletionClearWorkItem?.cancel()
-        panelCompletionClearWorkItem = nil
-        visibilitySM.dismiss()
-        capsuleController.hide()
-        if activeTransfer?.phase.isTerminal == true {
-            activeTransfer = nil
+        let terminalIds = transfers.filter { $0.phase.isTerminal }.map(\.transferId)
+        if terminalIds.isEmpty {
+            if transfers.isEmpty {
+                capsuleController.hide()
+            }
+            return
         }
-        syncCapsuleStateToUI()
+        for id in terminalIds {
+            autoFadeWorkItems.removeValue(forKey: id)?.cancel()
+            transfersById.removeValue(forKey: id)
+            transferOrderById.removeValue(forKey: id)
+        }
+        rebuildPublishedTransfersAndSyncUI()
     }
 
-    func revealCompletedFilesInFinder() {
-        guard let snap = activeTransfer else { return }
+    func revealCompletedFilesInFinder(transferId: String) {
+        guard let snap = transfersById[transferId] ?? transfers.first(where: { $0.transferId == transferId }) else {
+            return
+        }
         if !snap.finalizedURLs.isEmpty {
             NSWorkspace.shared.activateFileViewerSelecting(snap.finalizedURLs)
         } else if let dir = snap.destinationURL {
             NSWorkspace.shared.open(dir)
+        }
+    }
+
+    func revealCompletedFilesInFinder() {
+        if let activeId = activeTransfer?.transferId {
+            revealCompletedFilesInFinder(transferId: activeId)
+        } else if let completed = transfers.first(where: { $0.phase == .completed }) {
+            revealCompletedFilesInFinder(transferId: completed.transferId)
         }
     }
 
@@ -509,22 +598,34 @@ final class ClipboardSyncController: ObservableObject {
             }
         }
 
+        // 严格 FIFO 主线程派发（铁律 3）：杜绝非结构化 Task { @MainActor } 导致的 .cancelled / .paused / .active 乱序竞态
         engine.fileStream.onProgressUpdate = { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                self?.handleTransferProgress(snapshot)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleTransferProgress(snapshot)
+                }
             }
         }
     }
 
     private func wireCapsuleCallbacks() {
-        capsuleController.onCancel = { [weak self] in
-            self?.cancelActiveTransfer()
+        capsuleController.onPause = { [weak self] transferId in
+            self?.pauseTransfer(transferId: transferId)
         }
-        capsuleController.onRevealInFinder = { [weak self] in
-            self?.revealCompletedFilesInFinder()
+        capsuleController.onResume = { [weak self] transferId in
+            self?.resumeTransfer(transferId: transferId)
         }
-        capsuleController.onDismiss = { [weak self] in
-            self?.dismissFinishedTransfer()
+        capsuleController.onCancel = { [weak self] transferId in
+            self?.cancelTransfer(transferId: transferId)
+        }
+        capsuleController.onReveal = { [weak self] transferId in
+            self?.revealCompletedFilesInFinder(transferId: transferId)
+        }
+        capsuleController.onDismiss = { [weak self] transferId in
+            self?.dismissTransfer(transferId: transferId)
+        }
+        capsuleController.onOpenPanel = {
+            MenuBarController.shared?.openMainPanel()
         }
     }
 
@@ -770,8 +871,8 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func handleCmdVHotKeyPressed() {
-        if activeTransfer?.phase.isActive == true {
-            resurfaceCapsuleForActiveTransfer()
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
             return
         }
         guard !isResolvingPasteTarget else { return }
@@ -801,8 +902,11 @@ final class ClipboardSyncController: ObservableObject {
                     category: .peer
                 )
             }
-            guard self.activeTransfer?.phase.isActive != true,
-                  let currentIdx = self.armedRemoteFileIndex,
+            guard self.canAcceptNewReceiveTransfer() else {
+                self.resurfaceCapsuleForCapacityLimit()
+                return
+            }
+            guard let currentIdx = self.armedRemoteFileIndex,
                   currentIdx.token == armedToken else {
                 return
             }
@@ -812,7 +916,7 @@ final class ClipboardSyncController: ObservableObject {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, ready || self.peerLink.isBulkConnected,
-                                  self.activeTransfer?.phase.isActive != true,
+                                  self.canAcceptNewReceiveTransfer(),
                                   let latestIdx = self.armedRemoteFileIndex,
                                   latestIdx.token == armedToken else {
                                 return
@@ -836,10 +940,15 @@ final class ClipboardSyncController: ObservableObject {
         fallbackPathSummary: String? = nil
     ) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard let transferId = engine.fileStream.startPull(index: index, destinationDir: destinationURL, targetOs: "macos") else {
+        guard let transferId = engine.fileStream.startPull(
+            index: index,
+            destinationDir: destinationURL,
+            targetOs: "macos",
+            isDragDrop: isDragDrop
+        ) else {
             return
         }
-        pendingPullContext = PendingPullContext(
+        pendingPullContexts[transferId] = PendingPullContext(
             transferId: transferId,
             targetKind: targetKind,
             startedAtUptime: now,
@@ -849,15 +958,47 @@ final class ClipboardSyncController: ObservableObject {
         )
     }
 
-    // MARK: - 传输进度协调、250ms 小文件直贴回放与胶囊状态机
+    // MARK: - 并发容量、FIFO 序号防乱序、60s 终态墓碑与多任务进度协调
+
+    private func canAcceptNewReceiveTransfer() -> Bool {
+        let activeReceives = transfersById.values.filter { $0.direction == .receiving && $0.phase.isRunning }.count
+        let totalOngoing = transfersById.values.filter { $0.phase.isOngoing }.count
+        return activeReceives < Self.maxActiveReceiveSlots && totalOngoing < Self.maxTotalOngoingTransfers
+    }
+
+    private func pruneExpiredTombstones(now: TimeInterval) {
+        guard !terminatedTransferIds.isEmpty else { return }
+        terminatedTransferIds = terminatedTransferIds.filter { now - $0.value < Self.tombstoneTTLSeconds }
+    }
 
     private func handleTransferProgress(_ snapshot: TransferProgressSnapshot) {
         let now = ProcessInfo.processInfo.systemUptime
-        let prevTransferId = activeTransfer?.transferId
-        let matchingContext = (pendingPullContext?.transferId == snapshot.transferId) ? pendingPullContext : nil
-        let isDropFallback = matchingContext?.isDropFallbackToDefault ?? false
+        let id = snapshot.transferId
+        pruneExpiredTombstones(now: now)
+
+        // 1. 每 transferId 严格单调序号守卫：旧序号乱序帧一律丢弃
+        if snapshot.sequence > 0, let lastSeq = lastSequenceByTransferId[id], snapshot.sequence < lastSeq {
+            return
+        }
+        if snapshot.sequence > 0 {
+            lastSequenceByTransferId[id] = snapshot.sequence
+        }
+
+        // 2. 60s 终态墓碑防复活守卫：已终结任务后续任何非终态（或重复终态）帧一律无条件丢弃
+        if let terminatedAt = terminatedTransferIds[id], now - terminatedAt < Self.tombstoneTTLSeconds {
+            if !snapshot.phase.isTerminal {
+                return
+            }
+            // 已取消或已从 UI 移除的终态不再复活
+            if snapshot.phase == .cancelled || transfersById[id] == nil {
+                return
+            }
+        }
+
+        let matchingContext = pendingPullContexts[id]
+        let isDropFallback = matchingContext?.isDropFallbackToDefault ?? snapshot.isDropFallbackToDefault
         let effectiveSnapshot: TransferProgressSnapshot
-        if isDropFallback {
+        if isDropFallback && !snapshot.isDropFallbackToDefault {
             let pathSummary = matchingContext?.fallbackPathSummary
                 ?? snapshot.destinationURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }
                 ?? displayDefaultPasteDirectoryPath
@@ -869,78 +1010,177 @@ final class ClipboardSyncController: ObservableObject {
             effectiveSnapshot = snapshot
         }
 
-        activeTransfer = effectiveSnapshot
-
         switch effectiveSnapshot.phase {
         case .preparing, .active:
-            panelCompletionClearWorkItem?.cancel()
-            panelCompletionClearWorkItem = nil
-            if prevTransferId != effectiveSnapshot.transferId {
-                visibilitySM.onTransferStarted(transferId: effectiveSnapshot.transferId, at: now)
-                ensureCapsuleTickTimer()
+            autoFadeWorkItems.removeValue(forKey: id)?.cancel()
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
             }
-            if visibilitySM.presentation.isCapsuleVisible {
-                capsuleController.show(snapshot: effectiveSnapshot)
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+
+        case .paused:
+            // 已暂停任务永不自动隐藏
+            autoFadeWorkItems.removeValue(forKey: id)?.cancel()
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
             }
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
 
         case .completed:
+            terminatedTransferIds[id] = now
             let elapsed = now - effectiveSnapshot.startedAtUptime
             let isFast = elapsed <= TransferCapsuleVisibilityStateMachine.fastTransferThresholdSeconds
 
             if effectiveSnapshot.direction == .receiving,
-               let ctx = matchingContext {
-                pendingPullContext = nil
+               let ctx = pendingPullContexts.removeValue(forKey: id) {
                 // 仅常规剪贴板 Cmd+V 在非访达应用中触发 250ms 直贴回放；跨设备拖拽绝不触碰剪贴板！
                 if !ctx.isDragDrop && ctx.targetKind == .otherApp && isFast && !effectiveSnapshot.finalizedURLs.isEmpty {
                     performSmallFileDirectAppPasteReplay(urls: effectiveSnapshot.finalizedURLs)
                 }
             }
 
-            let holdDuration = visibilitySM.onTransferCompleted(
-                transferId: effectiveSnapshot.transferId,
-                at: now,
-                isFastTransfer: isFast,
-                isDropFallbackToDefault: isDropFallback
-            )
-            capsuleController.show(snapshot: effectiveSnapshot)
-            ensureCapsuleTickTimer()
-
-            // 面板常驻完成卡停留时长与胶囊保持一致（极速小文件 1.0s / 普通文件 3.0s / 拖拽回退默认目录 6.0s）
-            panelCompletionClearWorkItem?.cancel()
-            let completedId = effectiveSnapshot.transferId
-            let clearWork = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.activeTransfer?.transferId == completedId, self.activeTransfer?.phase == .completed {
-                        self.activeTransfer = nil
-                        self.syncCapsuleStateToUI()
-                    }
-                }
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
             }
-            panelCompletionClearWorkItem = clearWork
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + holdDuration,
-                execute: clearWork
-            )
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+
+            let holdDuration: TimeInterval
+            if isDropFallback {
+                holdDuration = TransferCapsuleVisibilityStateMachine.fallbackCompletionFadeSeconds
+            } else {
+                holdDuration = isFast
+                    ? TransferCapsuleVisibilityStateMachine.fastCompletionFadeSeconds
+                    : TransferCapsuleVisibilityStateMachine.completionFadeSeconds
+            }
+            scheduleIndependentAutoFade(for: id, after: holdDuration)
 
         case .failed:
-            if pendingPullContext?.transferId == effectiveSnapshot.transferId {
-                pendingPullContext = nil
+            terminatedTransferIds[id] = now
+            pendingPullContexts.removeValue(forKey: id)
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
             }
-            visibilitySM.onTransferFailed(transferId: effectiveSnapshot.transferId, at: now)
-            capsuleController.show(snapshot: effectiveSnapshot)
-            ensureCapsuleTickTimer()
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+            scheduleIndependentAutoFade(for: id, after: Self.failedTransferFadeSeconds)
 
         case .cancelled:
-            if pendingPullContext?.transferId == effectiveSnapshot.transferId {
-                pendingPullContext = nil
+            terminatedTransferIds[id] = now
+            pendingPullContexts.removeValue(forKey: id)
+            removeTransferFromUI(transferId: id)
+        }
+    }
+
+    private func scheduleIndependentAutoFade(for transferId: String, after delay: TimeInterval) {
+        autoFadeWorkItems.removeValue(forKey: transferId)?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.autoFadeWorkItems.removeValue(forKey: transferId)
+                // 仅在仍为终态时淡出，绝不误删已恢复或其它条目
+                if self.transfersById[transferId]?.phase.isTerminal == true {
+                    self.transfersById.removeValue(forKey: transferId)
+                    self.transferOrderById.removeValue(forKey: transferId)
+                    self.rebuildPublishedTransfersAndSyncUI()
+                }
             }
-            visibilitySM.onTransferCancelled()
-            capsuleController.hide()
-            activeTransfer = nil
+        }
+        autoFadeWorkItems[transferId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func removeTransferFromUI(transferId: String) {
+        autoFadeWorkItems.removeValue(forKey: transferId)?.cancel()
+        transfersById.removeValue(forKey: transferId)
+        transferOrderById.removeValue(forKey: transferId)
+        rebuildPublishedTransfersAndSyncUI()
+    }
+
+    private static func priorityRank(for phase: TransferPhase) -> Int {
+        switch phase {
+        case .preparing, .active: return 0
+        case .paused: return 1
+        case .completed, .failed: return 2
+        case .cancelled: return 3
+        }
+    }
+
+    private static func weightedProgress(for list: [TransferProgressSnapshot]) -> Double? {
+        guard !list.isEmpty else { return nil }
+        var totalBytesSum: UInt64 = 0
+        var doneBytesSum: UInt64 = 0
+        for item in list {
+            totalBytesSum &+= item.totalBytes
+            doneBytesSum &+= min(item.bytesDone, item.totalBytes > 0 ? item.totalBytes : item.bytesDone)
+        }
+        if totalBytesSum > 0 {
+            return min(1.0, max(0.0, Double(doneBytesSum) / Double(totalBytesSum)))
+        }
+        let avg = list.reduce(0.0) { $0 + $1.fraction } / Double(list.count)
+        return min(1.0, max(0.0, avg))
+    }
+
+    private static func weightedPercentageInt(for list: [TransferProgressSnapshot]) -> Int? {
+        guard list.contains(where: { $0.manifestFinal || $0.totalBytes > 0 }) else { return nil }
+        guard let frac = weightedProgress(for: list) else { return nil }
+        return Int((frac * 100.0).rounded())
+    }
+
+    private func rebuildPublishedTransfersAndSyncUI() {
+        let sorted = transfersById.values.sorted { lhs, rhs in
+            let lRank = Self.priorityRank(for: lhs.phase)
+            let rRank = Self.priorityRank(for: rhs.phase)
+            if lRank != rRank {
+                return lRank < rRank
+            }
+            let lOrder = transferOrderById[lhs.transferId] ?? 0
+            let rOrder = transferOrderById[rhs.transferId] ?? 0
+            if lOrder != rOrder {
+                return lOrder < rOrder
+            }
+            return lhs.startedAtUptime < rhs.startedAtUptime
         }
 
-        syncCapsuleStateToUI()
+        transfers = sorted
+        activeTransfer = sorted.first
+
+        if sorted.isEmpty {
+            capsuleController.hide()
+        } else {
+            capsuleController.show(snapshots: sorted)
+        }
+
+        syncMenuBarTransferMetrics(sorted)
+    }
+
+    private func syncMenuBarTransferMetrics(_ sorted: [TransferProgressSnapshot]) {
+        let running = sorted.filter { $0.phase.isRunning }
+        let paused = sorted.filter { $0.phase.isPaused }
+        let indicatorActive = !running.isEmpty || !paused.isEmpty
+
+        if isMenuBarTransferIndicatorActive != indicatorActive {
+            isMenuBarTransferIndicatorActive = indicatorActive
+        }
+
+        let progress: Double?
+        if !running.isEmpty {
+            progress = Self.weightedProgress(for: running)
+        } else if !paused.isEmpty {
+            progress = Self.weightedProgress(for: paused)
+        } else {
+            progress = nil
+        }
+
+        if menuBarTransferProgress != progress {
+            menuBarTransferProgress = progress
+        }
     }
 
     /// `< 250ms` 在微信 / 飞书 / Slack / 浏览器等非访达应用中完成粘贴时：
@@ -981,65 +1221,12 @@ final class ClipboardSyncController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
     }
 
-    private func resurfaceCapsuleForActiveTransfer() {
-        guard let snap = activeTransfer, snap.phase.isActive else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        visibilitySM.onRepeatPasteWhileActive(transferId: snap.transferId, at: now)
-        capsuleController.flash(snapshot: snap)
-        syncCapsuleStateToUI()
-        ensureCapsuleTickTimer()
-    }
-
-    private func ensureCapsuleTickTimer() {
-        guard capsuleTickTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.tickCapsuleVisibility()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        capsuleTickTimer = timer
-    }
-
-    private func tickCapsuleVisibility() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let prev = visibilitySM.presentation
-        let next = visibilitySM.onTick(at: now)
-
-        if prev != next {
-            switch next {
-            case .expanded:
-                if let snap = activeTransfer {
-                    capsuleController.show(snapshot: snap)
-                }
-            case .hidden:
-                capsuleController.hide()
-                if activeTransfer?.phase.isTerminal == true {
-                    activeTransfer = nil
-                }
-            case .completedToast, .errorToast:
-                if let snap = activeTransfer {
-                    capsuleController.show(snapshot: snap)
-                }
-            }
-        }
-
-        syncCapsuleStateToUI()
-
-        if next == .hidden || (activeTransfer == nil && !next.isCapsuleVisible) {
-            capsuleTickTimer?.invalidate()
-            capsuleTickTimer = nil
-        }
-    }
-
-    private func syncCapsuleStateToUI() {
-        let active = visibilitySM.presentation.isMenuBarIndicatorActive && (activeTransfer?.phase.isActive == true)
-        if isMenuBarTransferIndicatorActive != active {
-            isMenuBarTransferIndicatorActive = active
-        }
-        let progress = active ? activeTransfer?.fraction : nil
-        if menuBarTransferProgress != progress {
-            menuBarTransferProgress = progress
-        }
+    private func resurfaceCapsuleForCapacityLimit() {
+        guard !transfers.isEmpty else { return }
+        AppLogger.shared.warning(
+            "并发传输已达上限（活跃接收 >= \(Self.maxActiveReceiveSlots) 或未终结任务 >= \(Self.maxTotalOngoingTransfers)），请等待或暂停现有任务",
+            category: .peer
+        )
+        capsuleController.flash(snapshots: transfers)
     }
 }
