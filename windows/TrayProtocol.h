@@ -31,6 +31,7 @@ namespace TrayProtocol
     constexpr int MaxPeerDiscoveredHosts = 6;
     constexpr int MaxPeerRemoteDisplays = 4;
     constexpr int MaxUnifiedDisplays = 8;
+    constexpr int MaxTransferSlots = 8;
 
     enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };
 
@@ -82,8 +83,10 @@ namespace TrayProtocol
         ReloadClipboardSyncPrefs,   // 设置页修改默认粘贴接收目录后重载
         PasteRemoteFilesToDefault,  // 主面板点击「粘贴至默认目录」触发跨机拉取
         DismissRemoteFileIndex,     // 主面板点击 × 忽略当前待粘贴跨机文件索引
-        CancelFileTransfer,         // 悬浮胶囊或主面板点击 × 取消当前发送/接收传输
-        DismissTransferCapsule,     // 关闭已完成/失败状态的右下角传输悬浮胶囊
+        PauseFileTransfer,          // LPARAM = static_cast<LPARAM>(slotId)（0 兜底首条运行中任务）
+        ResumeFileTransfer,         // LPARAM = static_cast<LPARAM>(slotId)（0 兜底首条已暂停任务）
+        CancelFileTransfer,         // LPARAM = static_cast<LPARAM>(slotId)（0 兜底主任务）
+        DismissTransferCapsule,     // LPARAM = static_cast<LPARAM>(slotId)（0 兜底清空终态）
         ReloadSoftKvmConfig,        // 设置页更新跨屏键鼠配置（开关/热键/互换CmdCtrl/切源跟随）后重载
         SetElevatedStartupTask,     // value: 0/1（免 UAC HighestAvailable 计划任务自启开关）
         SetScreenCalibration,       // value: 1=开启实屏校准, 0=完成并退出校准
@@ -242,6 +245,28 @@ namespace TrayProtocol
         double orientedHeightMm{ 0.0 };
     };
 
+    // 单条跨机文件传输多槽摘要（严格定长 POD，零动态容器）
+    struct TransferSlotItem
+    {
+        uint32_t slotId{ 0 };
+        int direction{ 0 };         // 0=None, 1=Sending, 2=Receiving
+        int phase{ 0 };             // 0=Idle, 1=Running, 2=Completed, 3=Failed, 4=Cancelled, 5=Paused
+        bool manifestFinal{ false };
+        bool isDropFallback{ false };
+        bool capsuleVisible{ false };
+        int filesDone{ 0 };
+        int totalFiles{ 0 };
+        uint64_t bytesDone{ 0 };
+        uint64_t totalBytes{ 0 };
+        int percent{ 0 };
+        double bytesPerSec{ 0.0 };
+        int etaSeconds{ -1 };
+        wchar_t headline[96]{};
+        wchar_t error[96]{};
+        wchar_t firstPath[260]{};
+        wchar_t destDir[260]{};
+    };
+
     struct Snapshot
     {
         int source{ -1 };
@@ -375,7 +400,7 @@ namespace TrayProtocol
         wchar_t remoteFileName[96]{};
 
         int transferDirection{ 0 };     // 0=None, 1=Sending, 2=Receiving
-        int transferPhase{ 0 };         // 0=Idle, 1=Running, 2=Completed, 3=Failed, 4=Cancelled
+        int transferPhase{ 0 };         // 0=Idle, 1=Running, 2=Completed, 3=Failed, 4=Cancelled, 5=Paused
         bool transferManifestFinal{ false };
         int transferFilesDone{ 0 };
         int transferTotalFiles{ 0 };
@@ -390,6 +415,10 @@ namespace TrayProtocol
         wchar_t transferFirstPath[260]{};
         wchar_t transferDestDir[260]{};
 
+        // 多槽并发传输全量投影（最多 MaxTransferSlots = 8 项，兼容顶层单槽镜像字段）
+        int transferCount{ 0 };
+        TransferSlotItem transfers[MaxTransferSlots]{};
+
         // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 状态快照（严格 POD）——
         bool kvmEnabled{ true };
         int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
@@ -401,6 +430,7 @@ namespace TrayProtocol
         bool screenCalibrationIsInitiator{ false };
     };
 
+    static_assert(std::is_trivially_copyable_v<TransferSlotItem>);
     static_assert(std::is_trivially_copyable_v<Snapshot>);
     static_assert(std::is_trivially_copyable_v<PeerConnectIpPayload>);
     static_assert(std::is_trivially_copyable_v<PeerApplyLayoutPayload>);

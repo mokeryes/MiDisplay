@@ -405,13 +405,14 @@ namespace
                     GetWindowThreadProcessId(sender, &senderPid);
                     authorized = (senderPid != 0 && senderPid == GetProcessId(host.child.get()));
                 }
-                return authorized ? host.CommandFromUi(Command(msg), static_cast<int>(l)) : 0;
+                return authorized ? host.CommandFromUi(Command(msg), l) : 0;
             }
             return DefSubclassProc(hwnd, msg, w, l);
         }
 
-        LRESULT CommandFromUi(Command command, int value)
+        LRESULT CommandFromUi(Command command, LPARAM lParam)
         {
+            int const value = static_cast<int>(lParam);
             switch (command)
             {
             case Command::Refresh: state->Refresh(); break;
@@ -467,8 +468,10 @@ namespace
             case Command::ReloadClipboardSyncPrefs: state->ReloadClipboardSyncPrefs(); break;
             case Command::PasteRemoteFilesToDefault: state->PasteRemoteFilesToDefault(); break;
             case Command::DismissRemoteFileIndex: state->DismissRemoteFileIndex(); break;
-            case Command::CancelFileTransfer: state->CancelFileTransfer(); break;
-            case Command::DismissTransferCapsule: state->DismissTransferCapsule(); break;
+            case Command::PauseFileTransfer: state->PauseFileTransfer(static_cast<uint32_t>(lParam)); break;
+            case Command::ResumeFileTransfer: state->ResumeFileTransfer(static_cast<uint32_t>(lParam)); break;
+            case Command::CancelFileTransfer: state->CancelFileTransfer(static_cast<uint32_t>(lParam)); break;
+            case Command::DismissTransferCapsule: state->DismissTransferCapsule(static_cast<uint32_t>(lParam)); break;
             case Command::ReloadSoftKvmConfig: state->ReloadSoftKvmConfig(); break;
             case Command::SetElevatedStartupTask: state->SetElevatedStartupTaskEnabled(value != 0); break;
             case Command::SetScreenCalibration: state->SetScreenCalibration(value != 0); break;

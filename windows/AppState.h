@@ -157,8 +157,10 @@ public:
     void ReloadClipboardSyncPrefs();
     void PasteRemoteFilesToDefault();
     void DismissRemoteFileIndex();
-    void CancelFileTransfer();
-    void DismissTransferCapsule();
+    void PauseFileTransfer(uint32_t slotId = 0);
+    void ResumeFileTransfer(uint32_t slotId = 0);
+    void CancelFileTransfer(uint32_t slotId = 0);
+    void DismissTransferCapsule(uint32_t slotId = 0);
 
     // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) ——
     void StartSoftKvm();

@@ -273,9 +273,64 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 
 void App::SyncTransferCapsule()
 {
-    bool wantVisible = m_state.transferCapsuleVisible
-        && (m_state.transferPhase == 1 || m_state.transferPhase == 2 || m_state.transferPhase == 3);
-    if (!wantVisible)
+    std::vector<TransferHud::CapsuleModel> items;
+    int const count = std::clamp(m_state.transferCount, 0, MaxTransferSlots);
+    items.reserve(static_cast<size_t>(count));
+
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& slot = m_state.transfers[i];
+        if (!slot.capsuleVisible) continue;
+        if (slot.phase != 1 && slot.phase != 2 && slot.phase != 3 && slot.phase != 5) continue;
+
+        TransferHud::CapsuleModel model{};
+        model.visible = true;
+        model.slotId = slot.slotId;
+        model.direction = static_cast<TransferHud::Direction>(slot.direction);
+        model.phase = static_cast<TransferHud::Phase>(slot.phase);
+        model.manifestFinal = slot.manifestFinal;
+        model.isDropFallback = slot.isDropFallback;
+        model.fallbackDefaultNotice = slot.isDropFallback;
+        model.filesDone = slot.filesDone;
+        model.totalFiles = slot.totalFiles;
+        model.bytesDone = slot.bytesDone;
+        model.totalBytes = slot.totalBytes;
+        model.percent = slot.percent;
+        model.ewmaBytesPerSec = slot.bytesPerSec;
+        model.etaSeconds = slot.etaSeconds;
+        model.headline = slot.headline;
+        model.errorMessage = slot.error;
+        model.firstPath = slot.firstPath;
+        model.destDir = slot.destDir;
+        items.push_back(std::move(model));
+    }
+
+    // 兼容旧单槽投影兜底（transferCount == 0 但顶层镜像仍有可见任务时）
+    if (items.empty()
+        && m_state.transferCapsuleVisible
+        && (m_state.transferPhase == 1 || m_state.transferPhase == 2 || m_state.transferPhase == 3 || m_state.transferPhase == 5))
+    {
+        TransferHud::CapsuleModel model{};
+        model.visible = true;
+        model.slotId = 0;
+        model.direction = static_cast<TransferHud::Direction>(m_state.transferDirection);
+        model.phase = static_cast<TransferHud::Phase>(m_state.transferPhase);
+        model.manifestFinal = m_state.transferManifestFinal;
+        model.filesDone = m_state.transferFilesDone;
+        model.totalFiles = m_state.transferTotalFiles;
+        model.bytesDone = m_state.transferBytesDone;
+        model.totalBytes = m_state.transferTotalBytes;
+        model.percent = m_state.transferPercent;
+        model.ewmaBytesPerSec = m_state.transferBytesPerSec;
+        model.etaSeconds = m_state.transferEtaSeconds;
+        model.headline = m_state.transferHeadline;
+        model.errorMessage = m_state.transferError;
+        model.firstPath = m_state.transferFirstPath;
+        model.destDir = m_state.transferDestDir;
+        items.push_back(std::move(model));
+    }
+
+    if (items.empty())
     {
         if (m_transferCapsule && m_transferCapsule->IsVisible())
         {
@@ -287,30 +342,27 @@ void App::SyncTransferCapsule()
     if (!m_transferCapsule)
     {
         m_transferCapsule = std::make_unique<TransferHud::TransferCapsuleHud>();
-        m_transferCapsule->OnCancel = [this] { PostCommand(Command::CancelFileTransfer, 0); };
-        m_transferCapsule->OnDismiss = [this] { PostCommand(Command::DismissTransferCapsule, 0); };
-        m_transferCapsule->OnOpenFolder = [](std::wstring const& firstPath, std::wstring const& destDir) {
+        m_transferCapsule->OnPause = [this](uint32_t slotId) {
+            PostCommand(Command::PauseFileTransfer, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnResume = [this](uint32_t slotId) {
+            PostCommand(Command::ResumeFileTransfer, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnCancel = [this](uint32_t slotId) {
+            PostCommand(Command::CancelFileTransfer, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnDismiss = [this](uint32_t slotId) {
+            PostCommand(Command::DismissTransferCapsule, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnOpenFolder = [](uint32_t /*slotId*/, std::wstring const& firstPath, std::wstring const& destDir) {
             ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
+        };
+        m_transferCapsule->OnOpenMainWindow = [this] {
+            Show(View::Panel);
         };
     }
 
-    TransferHud::CapsuleModel model{};
-    model.visible = true;
-    model.direction = static_cast<TransferHud::Direction>(m_state.transferDirection);
-    model.phase = static_cast<TransferHud::Phase>(m_state.transferPhase);
-    model.manifestFinal = m_state.transferManifestFinal;
-    model.filesDone = m_state.transferFilesDone;
-    model.totalFiles = m_state.transferTotalFiles;
-    model.bytesDone = m_state.transferBytesDone;
-    model.totalBytes = m_state.transferTotalBytes;
-    model.percent = m_state.transferPercent;
-    model.ewmaBytesPerSec = m_state.transferBytesPerSec;
-    model.etaSeconds = m_state.transferEtaSeconds;
-    model.headline = m_state.transferHeadline;
-    model.errorMessage = m_state.transferError;
-    model.firstPath = m_state.transferFirstPath;
-    model.destDir = m_state.transferDestDir;
-    m_transferCapsule->Update(model);
+    m_transferCapsule->UpdateStack(items);
 }
 
 void App::ShowHud()
