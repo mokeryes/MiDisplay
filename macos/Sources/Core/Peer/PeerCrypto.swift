@@ -133,6 +133,7 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
 
 final class PeerIdentityStore {
     let storageURL: URL
+    let workspaceStore: DisplayWorkspaceStore
     private let lock = NSLock()
     private var config: PeerPersistedConfig
 
@@ -146,23 +147,63 @@ final class PeerIdentityStore {
             .appendingPathComponent("MiDisplay-peer_identity.json", isDirectory: false)
     }
 
-    init(storageURL: URL = PeerIdentityStore.defaultStorageURL) {
+    init(
+        storageURL: URL = PeerIdentityStore.defaultStorageURL,
+        workspaceStore: DisplayWorkspaceStore? = nil
+    ) {
         self.storageURL = storageURL
+        let resolvedWorkspaceStore = workspaceStore ?? DisplayWorkspaceStore(
+            storageURL: storageURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(DisplayWorkspaceStore.defaultFilename, isDirectory: false)
+        )
+        self.workspaceStore = resolvedWorkspaceStore
+        self.config = Self.loadOrCreatePersistedConfig(
+            from: storageURL,
+            workspaceStore: resolvedWorkspaceStore
+        )
+    }
+
+    /// 重新加载（或初始化）身份配置，触发旧版 `peer_identity.json` 向独立 `display_workspace.json`
+    /// 的无损幂等迁移，并将 `workspaceStore` 的最新物理布局与原点记忆回填至内存视图。
+    @discardableResult
+    func loadOrCreateConfig() -> PeerPersistedConfig {
+        let loaded = Self.loadOrCreatePersistedConfig(
+            from: storageURL,
+            workspaceStore: workspaceStore
+        )
+        lock.lock()
+        config = loaded
+        lock.unlock()
+        return loaded
+    }
+
+    private static func loadOrCreatePersistedConfig(
+        from storageURL: URL,
+        workspaceStore: DisplayWorkspaceStore
+    ) -> PeerPersistedConfig {
+        var loadedConfig: PeerPersistedConfig
         if let data = try? Data(contentsOf: storageURL),
            let decoded = try? JSONDecoder().decode(PeerPersistedConfig.self, from: data),
            !decoded.hostId.isEmpty {
-            self.config = decoded
+            loadedConfig = decoded
         } else {
-            let freshConfig = PeerPersistedConfig(
+            loadedConfig = PeerPersistedConfig(
                 hostId: UUID().uuidString.lowercased(),
                 pairedPeer: nil,
                 sharedLayout: nil,
                 unifiedLayout: nil,
                 lastClockBiasMs: 0
             )
-            self.config = freshConfig
-            Self.writeConfig(freshConfig, to: storageURL)
+            writeConfig(identityOnlySnapshot(loadedConfig), to: storageURL)
         }
+
+        let workspace = workspaceStore.loadWorkspace(legacyConfig: loadedConfig)
+        loadedConfig.unifiedLayout = workspace.unifiedLayout
+        loadedConfig.rememberedDisplayOrigins = workspace.rememberedDisplayOrigins.isEmpty
+            ? nil
+            : workspace.rememberedDisplayOrigins
+        return loadedConfig
     }
 
     var hostId: String {
@@ -201,59 +242,80 @@ final class PeerIdentityStore {
         return out
     }
 
+    var rememberedDisplayOriginRecords: [String: PeerRememberedOrigin] {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.rememberedDisplayOrigins ?? [:]
+    }
+
+    var manualDiagonalInches: [String: Double] {
+        workspaceStore.manualDiagonalInches
+    }
+
     func savePairedPeer(_ peer: TrustedPeerRecord) {
         lock.lock()
         config.pairedPeer = peer
-        let snapshot = config
+        let snapshot = Self.identityOnlySnapshot(config)
         lock.unlock()
         Self.writeConfig(snapshot, to: storageURL)
     }
 
-    func clearPairedPeer() {
+    func clearPairedPeer(nowMs: Int64 = PeerLayoutEngine.currentEpochMs()) {
         lock.lock()
+        let localHostId = config.hostId
         config.pairedPeer = nil
         config.sharedLayout = nil
-        config.unifiedLayout = nil
         config.lastClockBiasMs = 0
-        config.rememberedDisplayOrigins = nil
-        let snapshot = config
+
+        let currentLayout = workspaceStore.unifiedLayout ?? config.unifiedLayout
+        let currentOrigins = workspaceStore.rememberedDisplayOrigins
+        let stripped = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
+            from: currentLayout,
+            localHostId: localHostId,
+            rememberedOrigins: currentOrigins,
+            nowMs: nowMs
+        )
+        config.unifiedLayout = stripped.layout
+        config.rememberedDisplayOrigins = stripped.rememberedOrigins.isEmpty ? nil : stripped.rememberedOrigins
+        let identitySnapshot = Self.identityOnlySnapshot(config)
         lock.unlock()
-        Self.writeConfig(snapshot, to: storageURL)
+
+        workspaceStore.replaceWorkspaceState(
+            unifiedLayout: stripped.layout,
+            rememberedDisplayOrigins: stripped.rememberedOrigins
+        )
+        Self.writeConfig(identitySnapshot, to: storageURL)
     }
 
     func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
+        workspaceStore.saveUnifiedLayout(layout)
+        let synced = workspaceStore.currentWorkspace
         lock.lock()
-        config.unifiedLayout = layout
-        if let layout {
-            Self.mergeRememberedOrigins(from: layout, into: &config.rememberedDisplayOrigins)
-        }
-        let snapshot = config
+        config.unifiedLayout = synced.unifiedLayout
+        config.rememberedDisplayOrigins = synced.rememberedDisplayOrigins.isEmpty
+            ? nil
+            : synced.rememberedDisplayOrigins
         lock.unlock()
-        Self.writeConfig(snapshot, to: storageURL)
     }
 
-    private static let maxRememberedOriginEntries = 32
+    func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+        workspaceStore.saveRememberedDisplayOrigins(origins)
+        let synced = workspaceStore.rememberedDisplayOrigins
+        lock.lock()
+        config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        lock.unlock()
+    }
 
-    private static func mergeRememberedOrigins(
-        from layout: UnifiedWorkspaceLayout,
-        into storage: inout [String: PeerRememberedOrigin]?
-    ) {
-        guard !layout.displays.isEmpty else { return }
-        var map = storage ?? [:]
-        let stamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : PeerLayoutEngine.currentEpochMs()
-        for disp in layout.displays {
-            map[disp.id] = PeerRememberedOrigin(xMm: disp.xMm, yMm: disp.yMm, updatedAtMs: stamp)
-        }
-        if map.count > maxRememberedOriginEntries {
-            let kept = map.sorted { lhs, rhs in
-                let lt = lhs.value.updatedAtMs ?? 0
-                let rt = rhs.value.updatedAtMs ?? 0
-                if lt != rt { return lt > rt }
-                return lhs.key < rhs.key
-            }.prefix(maxRememberedOriginEntries)
-            map = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
-        }
-        storage = map
+    func upsertRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+        workspaceStore.upsertRememberedDisplayOrigins(origins)
+        let synced = workspaceStore.rememberedDisplayOrigins
+        lock.lock()
+        config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        lock.unlock()
+    }
+
+    func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
+        workspaceStore.setManualDiagonalInches(inches, forDisplayKey: displayKey)
     }
 
     func saveClockBiasMs(_ biasMs: Int64) {
@@ -263,9 +325,21 @@ final class PeerIdentityStore {
             return
         }
         config.lastClockBiasMs = biasMs
-        let snapshot = config
+        let snapshot = Self.identityOnlySnapshot(config)
         lock.unlock()
         Self.writeConfig(snapshot, to: storageURL)
+    }
+
+    private static func identityOnlySnapshot(_ cfg: PeerPersistedConfig) -> PeerPersistedConfig {
+        PeerPersistedConfig(
+            hostId: cfg.hostId,
+            identityPrivateKeyRawHex: cfg.identityPrivateKeyRawHex,
+            pairedPeer: cfg.pairedPeer,
+            sharedLayout: cfg.sharedLayout,
+            unifiedLayout: nil,
+            lastClockBiasMs: cfg.lastClockBiasMs,
+            rememberedDisplayOrigins: nil
+        )
     }
 
     private static func writeConfig(_ cfg: PeerPersistedConfig, to url: URL) {
