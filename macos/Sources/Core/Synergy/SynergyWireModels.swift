@@ -12,8 +12,14 @@ extension SHA256.Digest {
 enum SynergyWireConstants {
     /// 超过 768 KB 的纯文本自动改走 Bulk 通道（0x21..0x23, mime = "text/plain"）
     static let inlineTextMaxBytes: Int = 768 * 1024
-    /// Bulk 通道单帧最大分块（256 KB = 262,144 字节）
+    /// Bulk 通道单流无并发时单帧分块（256 KB = 262,144 字节）
     static let chunkSizeBytes: Int = 256 * 1024
+    /// 多流并发或存在高优先级排队时抗队头阻塞分块（64 KB = 65,536 字节）
+    static let concurrentChunkSizeBytes: Int = 64 * 1024
+    /// 小文件快车道（P1）总字节阈值（32 MB）
+    static let smallFileFastLaneThresholdBytes: UInt64 = 32 * 1024 * 1024
+    /// 任意新传输首段突发快车道（P1）字节额度（2 MB）
+    static let initialBurstFastLaneBytes: UInt64 = 2 * 1024 * 1024
     /// 磁盘空间预检安全余量（16 MB）
     static let diskSpaceSafetyMarginBytes: UInt64 = 16 * 1024 * 1024
     /// 双机同步进度上报节流间隔（约 200ms）
@@ -126,11 +132,51 @@ struct FileStreamEndPayload: Codable, Equatable, Sendable {
 }
 
 struct FileTransferControlPayload: Codable, Equatable, Sendable {
+    enum Action: String, CaseIterable, Equatable, Sendable {
+        case cancel
+        case progress
+        case completeAck = "complete_ack"
+        case pause
+        case resume
+    }
+
+    static let validActions: Set<String> = Set(Action.allCases.map(\.rawValue))
+    static let reasonUserPaused = "user_paused"
+    static let reasonUserResumed = "user_resumed"
+    static let reasonUserCancelled = "user_cancelled"
+
     let transferId: String
-    let action: String // "cancel" | "progress" | "complete_ack"
+    let action: String // "cancel" | "progress" | "complete_ack" | "pause" | "resume"
     let reason: String
     let bytesDone: UInt64
     let totalBytes: UInt64
+
+    var parsedAction: Action? {
+        Action(rawValue: action)
+    }
+
+    init(
+        transferId: String,
+        action: String,
+        reason: String = "",
+        bytesDone: UInt64 = 0,
+        totalBytes: UInt64 = 0
+    ) {
+        self.transferId = transferId
+        self.action = action
+        self.reason = reason
+        self.bytesDone = bytesDone
+        self.totalBytes = totalBytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.transferId = try c.decode(String.self, forKey: .transferId)
+        self.action = try c.decode(String.self, forKey: .action)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        self.bytesDone = try c.decodeIfPresent(UInt64.self, forKey: .bytesDone) ?? 0
+        self.totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+    }
 }
 
 // MARK: - 0x2B..0x2C 跨设备拖拽文件传输模型与 10 类统一图标分类
@@ -338,7 +384,63 @@ enum FileChunkCodec {
     }
 }
 
-// MARK: - 传输抽象（隔离底层 PeerConnectionEngine 与内存回环测试）
+// MARK: - Bulk 调度优先级、可撤回帧与传输抽象（隔离底层 PeerConnectionEngine 与内存回环测试）
+
+enum PeerBulkPriority: Int, Comparable, Equatable, Sendable {
+    /// 即时控制/元信息：0x21..0x23 剪贴板 Blob、0x26 FileManifest、0x27 FileTreeEntry、0x29 FileStreamEnd
+    case p0Control = 0
+    /// 小文件快车道（manifestFinal && totalBytes <= 32MB）或任意新传输前 2MB 突发阶段
+    case p1FastLane = 1
+    /// 大文件常规分片（多路 DRR 公平轮询）
+    case p2BulkFair = 2
+
+    static func < (lhs: PeerBulkPriority, rhs: PeerBulkPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    static func defaultPriority(for msgType: PeerMessageType) -> PeerBulkPriority {
+        switch msgType {
+        case .clipboardBlobStart, .clipboardBlobChunk, .clipboardBlobEnd,
+             .fileStreamManifest, .fileTreeEntry, .fileStreamEnd:
+            return .p0Control
+        case .fileChunkData:
+            return .p2BulkFair
+        default:
+            return .p0Control
+        }
+    }
+}
+
+struct PeerBulkFrame: Equatable, Sendable {
+    let msgType: PeerMessageType
+    let rawMsgType: UInt8
+    let flags: UInt8
+    let streamId: UInt16
+    let payload: Data
+    let priority: PeerBulkPriority
+
+    init(
+        msgType: PeerMessageType,
+        flags: UInt8 = 0,
+        streamId: UInt16,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) {
+        self.msgType = msgType
+        self.rawMsgType = msgType.rawValue
+        self.flags = flags
+        self.streamId = streamId
+        self.payload = payload
+        self.priority = priority
+    }
+}
+
+enum PeerBulkEnqueueResult: Equatable, Sendable {
+    case enqueued
+    case suspended
+    case purged
+    case disconnected
+}
 
 protocol SynergyTransport: AnyObject {
     var isControlConnected: Bool { get }
@@ -349,9 +451,58 @@ protocol SynergyTransport: AnyObject {
 
     @discardableResult
     func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool
+
+    @discardableResult
+    func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data, priority: PeerBulkPriority) -> Bool
+
+    @discardableResult
+    func sendBulkScheduled(
+        msgType: PeerMessageType,
+        streamId: UInt16,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> PeerBulkEnqueueResult
+
+    func purgeBulkStream(streamId: UInt16)
+
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame]
+
+    func resumeBulkStream(streamId: UInt16)
+
+    var hasPendingHighPriorityBulk: Bool { get }
+    var activeBulkFileStreamCount: Int { get }
 }
 
 extension SynergyTransport {
+    @discardableResult
+    func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data, priority: PeerBulkPriority) -> Bool {
+        sendBulk(msgType: msgType, streamId: streamId, payload: payload)
+    }
+
+    @discardableResult
+    func sendBulkScheduled(
+        msgType: PeerMessageType,
+        streamId: UInt16,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> PeerBulkEnqueueResult {
+        sendBulk(msgType: msgType, streamId: streamId, payload: payload, priority: priority) ? .enqueued : .disconnected
+    }
+
+    func purgeBulkStream(streamId: UInt16) {}
+
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame] {
+        purgeBulkStream(streamId: streamId)
+        return []
+    }
+
+    func resumeBulkStream(streamId: UInt16) {}
+
+    var hasPendingHighPriorityBulk: Bool { false }
+    var activeBulkFileStreamCount: Int { 0 }
+
     @discardableResult
     func sendControlJSON<T: Encodable>(msgType: PeerMessageType, streamId: UInt16 = 0, value: T) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else { return false }
@@ -359,9 +510,14 @@ extension SynergyTransport {
     }
 
     @discardableResult
-    func sendBulkJSON<T: Encodable>(msgType: PeerMessageType, streamId: UInt16, value: T) -> Bool {
+    func sendBulkJSON<T: Encodable>(
+        msgType: PeerMessageType,
+        streamId: UInt16,
+        value: T,
+        priority: PeerBulkPriority = .p0Control
+    ) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else { return false }
-        return sendBulk(msgType: msgType, streamId: streamId, payload: data)
+        return sendBulk(msgType: msgType, streamId: streamId, payload: data, priority: priority)
     }
 }
 
@@ -380,6 +536,14 @@ final class PeerConnectionSynergyTransport: SynergyTransport {
         engine?.isBulkConnected ?? false
     }
 
+    var hasPendingHighPriorityBulk: Bool {
+        engine?.hasPendingHighPriorityBulk ?? false
+    }
+
+    var activeBulkFileStreamCount: Int {
+        engine?.activeBulkFileStreamCount ?? 0
+    }
+
     @discardableResult
     func sendControl(msgType: PeerMessageType, streamId: UInt16 = 0, payload: Data) -> Bool {
         engine?.sendControl(msgType: msgType, streamId: streamId, payload: payload) ?? false
@@ -388,5 +552,33 @@ final class PeerConnectionSynergyTransport: SynergyTransport {
     @discardableResult
     func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data) -> Bool {
         engine?.sendBulk(msgType: msgType, streamId: streamId, payload: payload) ?? false
+    }
+
+    @discardableResult
+    func sendBulk(msgType: PeerMessageType, streamId: UInt16, payload: Data, priority: PeerBulkPriority) -> Bool {
+        engine?.sendBulk(msgType: msgType, streamId: streamId, payload: payload, priority: priority) ?? false
+    }
+
+    @discardableResult
+    func sendBulkScheduled(
+        msgType: PeerMessageType,
+        streamId: UInt16,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> PeerBulkEnqueueResult {
+        engine?.sendBulkScheduled(msgType: msgType, streamId: streamId, payload: payload, priority: priority) ?? .disconnected
+    }
+
+    func purgeBulkStream(streamId: UInt16) {
+        engine?.purgeBulkStream(streamId: streamId)
+    }
+
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame] {
+        engine?.suspendBulkStream(streamId: streamId) ?? []
+    }
+
+    func resumeBulkStream(streamId: UInt16) {
+        engine?.resumeBulkStream(streamId: streamId)
     }
 }

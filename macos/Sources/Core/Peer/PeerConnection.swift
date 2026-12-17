@@ -435,6 +435,407 @@ enum PeerSocketHelpers {
     }
 }
 
+// MARK: - 1.5 Bulk 优先级 + DRR 加权公平调度器（P0 > P1 > P2，单流有界额度，支持即时撤回/暂停）
+
+final class PeerBulkScheduler {
+    static let defaultMaxQueuedFramesPerStream: Int = 2
+    static let defaultClipboardBlobMaxQueuedFrames: Int = 4
+    static let defaultDrrQuantumBytes: Int = 64 * 1024
+    static let fileStreamIdThreshold: UInt16 = 100
+
+    private struct StreamQueueState {
+        var frames: [PeerBulkFrame] = []
+        var deficit: Int = 0
+        var isSuspended: Bool = false
+        var purgeGeneration: UInt64 = 0
+        var lastActivityUptime: TimeInterval = 0
+    }
+
+    private let maxQueuedFramesPerStream: Int
+    private let drrQuantumBytes: Int
+    private let writeHandler: (PeerBulkFrame) -> Bool
+
+    private let condition = NSCondition()
+    private var isClosed = false
+    private var writerStarted = false
+    private var expressP0Queue: [PeerBulkFrame] = []
+    private var streamQueues: [UInt16: StreamQueueState] = [:]
+    private var rrOrder: [UInt16] = []
+    private var rrCursorP0: Int = 0
+    private var rrCursorP1: Int = 0
+    private var rrCursorP2: Int = 0
+    private var inFlightPriority: PeerBulkPriority?
+    private var inFlightStreamId: UInt16?
+
+    init(
+        maxQueuedFramesPerStream: Int = PeerBulkScheduler.defaultMaxQueuedFramesPerStream,
+        drrQuantumBytes: Int = PeerBulkScheduler.defaultDrrQuantumBytes,
+        autoStartWriter: Bool = true,
+        writeHandler: @escaping (PeerBulkFrame) -> Bool
+    ) {
+        self.maxQueuedFramesPerStream = max(1, maxQueuedFramesPerStream)
+        self.drrQuantumBytes = max(4096, drrQuantumBytes)
+        self.writeHandler = writeHandler
+        if autoStartWriter {
+            startWriterThreadIfNeeded()
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    var closed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return isClosed
+    }
+
+    var hasPendingHighPriorityBulk: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !isClosed else { return false }
+        if !expressP0Queue.isEmpty { return true }
+        if let p = inFlightPriority, p <= .p1FastLane { return true }
+        for sid in rrOrder {
+            if let state = streamQueues[sid],
+               !state.isSuspended,
+               state.frames.contains(where: { $0.priority <= .p1FastLane }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    var activeBulkFileStreamCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !isClosed else { return 0 }
+        let now = ProcessInfo.processInfo.systemUptime
+        var activeStreams = Set<UInt16>()
+        if let inFlightSid = inFlightStreamId, inFlightSid >= Self.fileStreamIdThreshold {
+            activeStreams.insert(inFlightSid)
+        }
+        for (sid, state) in streamQueues where sid >= Self.fileStreamIdThreshold {
+            guard !state.isSuspended else { continue }
+            if !state.frames.isEmpty || (state.lastActivityUptime > 0 && now - state.lastActivityUptime <= 0.75) {
+                activeStreams.insert(sid)
+            }
+        }
+        return activeStreams.count
+    }
+
+    @discardableResult
+    func enqueue(_ frame: PeerBulkFrame) -> PeerBulkEnqueueResult {
+        condition.lock()
+        guard !isClosed else {
+            condition.unlock()
+            return .disconnected
+        }
+
+        // 0x26 FileStreamManifest 为独立元信息帧，无 chunk 顺序依赖，直接走 P0 快轨防阻塞 statQueue
+        if frame.msgType == .fileStreamManifest {
+            expressP0Queue.append(frame)
+            condition.broadcast()
+            condition.unlock()
+            return .enqueued
+        }
+
+        let sid = frame.streamId
+        var state = streamQueues[sid] ?? StreamQueueState()
+        if state.isSuspended {
+            condition.unlock()
+            return .suspended
+        }
+
+        let startGen = state.purgeGeneration
+        let limit: Int?
+        if sid >= Self.fileStreamIdThreshold && frame.msgType == .fileChunkData {
+            limit = maxQueuedFramesPerStream
+        } else if sid > 0 && sid < Self.fileStreamIdThreshold && frame.msgType == .clipboardBlobChunk {
+            limit = Self.defaultClipboardBlobMaxQueuedFrames
+        } else {
+            limit = nil
+        }
+
+        if let limit {
+            while !isClosed {
+                let current = streamQueues[sid] ?? state
+                if current.isSuspended {
+                    condition.unlock()
+                    return .suspended
+                }
+                if current.purgeGeneration != startGen {
+                    condition.unlock()
+                    return .purged
+                }
+                if current.frames.count < limit {
+                    break
+                }
+                condition.wait()
+            }
+            guard !isClosed else {
+                condition.unlock()
+                return .disconnected
+            }
+            state = streamQueues[sid] ?? state
+            if state.isSuspended {
+                condition.unlock()
+                return .suspended
+            }
+            if state.purgeGeneration != startGen {
+                condition.unlock()
+                return .purged
+            }
+        }
+
+        state.frames.append(frame)
+        if sid >= Self.fileStreamIdThreshold {
+            state.lastActivityUptime = ProcessInfo.processInfo.systemUptime
+        }
+        streamQueues[sid] = state
+        if !rrOrder.contains(sid) {
+            rrOrder.append(sid)
+        }
+        condition.broadcast()
+        condition.unlock()
+        return .enqueued
+    }
+
+    /// 取消或清理流：立即撤回该流所有尚未写入 socket 的待发帧并唤醒等待额度的发送者。
+    func purgeBulkStream(streamId: UInt16) {
+        condition.lock()
+        expressP0Queue.removeAll { $0.streamId == streamId }
+        if var state = streamQueues[streamId] {
+            state.frames.removeAll()
+            state.deficit = 0
+            state.isSuspended = false
+            state.purgeGeneration &+= 1
+            state.lastActivityUptime = 0
+            streamQueues[streamId] = state
+        }
+        rrOrder.removeAll { $0 == streamId }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 暂停流：原子挂起该流、撤回并返回尚未写入 socket 的所有待发帧（按原 FIFO 顺序），并唤醒等待额度的发送者。
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame] {
+        condition.lock()
+        var state = streamQueues[streamId] ?? StreamQueueState()
+        let removed = state.frames
+        state.frames.removeAll()
+        state.deficit = 0
+        state.isSuspended = true
+        state.purgeGeneration &+= 1
+        state.lastActivityUptime = 0
+        streamQueues[streamId] = state
+        rrOrder.removeAll { $0 == streamId }
+        condition.broadcast()
+        condition.unlock()
+        return removed
+    }
+
+    /// 恢复被暂停的流，允许继续入队发送。
+    func resumeBulkStream(streamId: UInt16) {
+        condition.lock()
+        if var state = streamQueues[streamId] {
+            state.isSuspended = false
+            state.deficit = 0
+            streamQueues[streamId] = state
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 通道断开时清空所有队列并立即唤醒全部等待者返回 `.disconnected`，绝不死锁。
+    func close() {
+        condition.lock()
+        if isClosed {
+            condition.unlock()
+            return
+        }
+        isClosed = true
+        expressP0Queue.removeAll()
+        streamQueues.removeAll()
+        rrOrder.removeAll()
+        inFlightPriority = nil
+        inFlightStreamId = nil
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 仅供单元测试在 `autoStartWriter == false` 模式下确定性单步出队验证调度顺序。
+    func dequeueNextForTesting() -> PeerBulkFrame? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !isClosed else { return nil }
+        let frame = dequeueNextLocked()
+        if frame != nil {
+            condition.broadcast()
+        }
+        return frame
+    }
+
+    private func startWriterThreadIfNeeded() {
+        condition.lock()
+        guard !writerStarted, !isClosed else {
+            condition.unlock()
+            return
+        }
+        writerStarted = true
+        condition.unlock()
+
+        let thread = Thread { [weak self] in
+            self?.runWriterLoop()
+        }
+        thread.name = "com.midisplay.peer.bulk.scheduler"
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+
+    private func runWriterLoop() {
+        while true {
+            condition.lock()
+            var nextFrame: PeerBulkFrame?
+            while !isClosed {
+                if let candidate = dequeueNextLocked() {
+                    nextFrame = candidate
+                    inFlightPriority = candidate.priority
+                    inFlightStreamId = candidate.streamId
+                    // 出队释放了单流额度，立即唤醒可能等待背压的发送者
+                    condition.broadcast()
+                    break
+                }
+                condition.wait()
+            }
+            if isClosed {
+                condition.unlock()
+                return
+            }
+            condition.unlock()
+
+            guard let frame = nextFrame else { continue }
+            let ok = writeHandler(frame)
+
+            condition.lock()
+            inFlightPriority = nil
+            inFlightStreamId = nil
+            if !ok {
+                isClosed = true
+                expressP0Queue.removeAll()
+                streamQueues.removeAll()
+                rrOrder.removeAll()
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    private func dequeueNextLocked() -> PeerBulkFrame? {
+        if !expressP0Queue.isEmpty {
+            return expressP0Queue.removeFirst()
+        }
+
+        // 严格优先级：P0 > P1 > P2；同级内 P0 轮询，P1/P2 使用 DRR 加权公平轮询
+        if let p0 = dequeueFromTierLocked(.p0Control, useDRR: false) {
+            return p0
+        }
+        if let p1 = dequeueFromTierLocked(.p1FastLane, useDRR: true) {
+            return p1
+        }
+        if let p2 = dequeueFromTierLocked(.p2BulkFair, useDRR: true) {
+            return p2
+        }
+        return nil
+    }
+
+    private func dequeueFromTierLocked(_ tier: PeerBulkPriority, useDRR: Bool) -> PeerBulkFrame? {
+        let eligible = rrOrder.filter { sid in
+            guard let st = streamQueues[sid], !st.isSuspended, let head = st.frames.first else {
+                return false
+            }
+            return head.priority == tier
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        let startCursor: Int
+        switch tier {
+        case .p0Control: startCursor = rrCursorP0 % eligible.count
+        case .p1FastLane: startCursor = rrCursorP1 % eligible.count
+        case .p2BulkFair: startCursor = rrCursorP2 % eligible.count
+        }
+
+        let selectedIndex: Int
+        if !useDRR || eligible.count == 1 {
+            selectedIndex = startCursor
+            if useDRR, let sid = eligible.first, var st = streamQueues[sid] {
+                st.deficit = 0
+                streamQueues[sid] = st
+            }
+        } else {
+            // 真实 DRR：先检查是否已有足够 deficit 的流，否则按轮询为各流补充 quantum 直到某流满足队头帧长度
+            var chosen: Int?
+            for offset in 0..<eligible.count {
+                let idx = (startCursor + offset) % eligible.count
+                let sid = eligible[idx]
+                guard let st = streamQueues[sid], let head = st.frames.first else { continue }
+                let cost = max(1, head.payload.count)
+                if st.deficit >= cost {
+                    chosen = idx
+                    break
+                }
+            }
+            var rounds = 0
+            while chosen == nil && rounds < 32 {
+                rounds += 1
+                for offset in 0..<eligible.count {
+                    let idx = (startCursor + offset) % eligible.count
+                    let sid = eligible[idx]
+                    guard var st = streamQueues[sid], let head = st.frames.first else { continue }
+                    let cost = max(1, head.payload.count)
+                    let maxCap = max(drrQuantumBytes * 4, cost)
+                    st.deficit = min(maxCap, st.deficit + drrQuantumBytes)
+                    streamQueues[sid] = st
+                    if st.deficit >= cost {
+                        chosen = idx
+                        break
+                    }
+                }
+            }
+            selectedIndex = chosen ?? startCursor
+        }
+
+        let chosenSid = eligible[selectedIndex]
+        guard var st = streamQueues[chosenSid], !st.frames.isEmpty else { return nil }
+        let frame = st.frames.removeFirst()
+        if useDRR {
+            let cost = max(1, frame.payload.count)
+            st.deficit = max(0, st.deficit - cost)
+        }
+        if st.frames.isEmpty {
+            st.deficit = 0
+            if frame.msgType == .fileStreamEnd {
+                st.lastActivityUptime = 0
+            }
+            rrOrder.removeAll { $0 == chosenSid }
+        }
+        streamQueues[chosenSid] = st
+
+        let nextCursor = selectedIndex + 1
+        switch tier {
+        case .p0Control: rrCursorP0 = nextCursor
+        case .p1FastLane: rrCursorP1 = nextCursor
+        case .p2BulkFair: rrCursorP2 = nextCursor
+        }
+        return frame
+    }
+}
+
 // MARK: - 2. 握手后 12B 明文二进制帧信道会话（Control / Bulk 复用，兼容 Wave 3 & Wave 4）
 
 final class PeerChannelSession {
@@ -458,6 +859,7 @@ final class PeerChannelSession {
     private var _isClosed = false
     private var _hasStartedReading = false
     private var readThread: Thread?
+    private var bulkScheduler: PeerBulkScheduler?
 
     var onFrame: ((PeerFrameHeader, Data) -> Void)?
     var onDisconnected: ((String?) -> Void)?
@@ -502,6 +904,17 @@ final class PeerChannelSession {
         self.peerRecord = peerRecord
         self.fd = fd
         self.initialTrailingBytes = initialTrailingBytes
+        if channel == .bulk {
+            self.bulkScheduler = PeerBulkScheduler(autoStartWriter: true) { [weak self] frame in
+                guard let self else { return false }
+                return self.writeRawFrameDirect(
+                    rawMsgType: frame.rawMsgType,
+                    flags: frame.flags,
+                    streamId: frame.streamId,
+                    payload: frame.payload
+                )
+            }
+        }
     }
 
     func startReading() {
@@ -526,6 +939,14 @@ final class PeerChannelSession {
         return _isClosed
     }
 
+    var hasPendingHighPriorityBulk: Bool {
+        bulkScheduler?.hasPendingHighPriorityBulk ?? false
+    }
+
+    var activeBulkFileStreamCount: Int {
+        bulkScheduler?.activeBulkFileStreamCount ?? 0
+    }
+
     @discardableResult
     func send(
         msgType: PeerMessageType,
@@ -533,7 +954,54 @@ final class PeerChannelSession {
         streamId: UInt16 = 0,
         payload: Data
     ) -> Bool {
-        send(rawMsgType: msgType.rawValue, flags: flags, streamId: streamId, payload: payload)
+        if channel == .bulk, let scheduler = bulkScheduler {
+            let prio = PeerBulkPriority.defaultPriority(for: msgType)
+            let frame = PeerBulkFrame(
+                msgType: msgType,
+                flags: flags,
+                streamId: streamId,
+                payload: payload,
+                priority: prio
+            )
+            return scheduler.enqueue(frame) == .enqueued
+        }
+        return writeRawFrameDirect(rawMsgType: msgType.rawValue, flags: flags, streamId: streamId, payload: payload)
+    }
+
+    @discardableResult
+    func sendBulkScheduled(
+        msgType: PeerMessageType,
+        flags: UInt8 = 0,
+        streamId: UInt16 = 0,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> PeerBulkEnqueueResult {
+        guard !isClosed else { return .disconnected }
+        if channel == .bulk, let scheduler = bulkScheduler {
+            let frame = PeerBulkFrame(
+                msgType: msgType,
+                flags: flags,
+                streamId: streamId,
+                payload: payload,
+                priority: priority
+            )
+            return scheduler.enqueue(frame)
+        }
+        let ok = writeRawFrameDirect(rawMsgType: msgType.rawValue, flags: flags, streamId: streamId, payload: payload)
+        return ok ? .enqueued : .disconnected
+    }
+
+    func purgeBulkStream(streamId: UInt16) {
+        bulkScheduler?.purgeBulkStream(streamId: streamId)
+    }
+
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame] {
+        bulkScheduler?.suspendBulkStream(streamId: streamId) ?? []
+    }
+
+    func resumeBulkStream(streamId: UInt16) {
+        bulkScheduler?.resumeBulkStream(streamId: streamId)
     }
 
     @discardableResult
@@ -541,6 +1009,28 @@ final class PeerChannelSession {
         rawMsgType: UInt8,
         flags: UInt8 = 0,
         streamId: UInt16 = 0,
+        payload: Data
+    ) -> Bool {
+        if channel == .bulk,
+           let scheduler = bulkScheduler,
+           let knownType = PeerMessageType(rawValue: rawMsgType) {
+            let frame = PeerBulkFrame(
+                msgType: knownType,
+                flags: flags,
+                streamId: streamId,
+                payload: payload,
+                priority: PeerBulkPriority.defaultPriority(for: knownType)
+            )
+            return scheduler.enqueue(frame) == .enqueued
+        }
+        return writeRawFrameDirect(rawMsgType: rawMsgType, flags: flags, streamId: streamId, payload: payload)
+    }
+
+    @discardableResult
+    private func writeRawFrameDirect(
+        rawMsgType: UInt8,
+        flags: UInt8,
+        streamId: UInt16,
         payload: Data
     ) -> Bool {
         guard !isClosed else { return false }
@@ -585,6 +1075,7 @@ final class PeerChannelSession {
         _isClosed = true
         stateLock.unlock()
 
+        bulkScheduler?.close()
         _ = Darwin.shutdown(fd, SHUT_RDWR)
         Darwin.close(fd)
         if let reason = notifyReason {
@@ -1063,11 +1554,51 @@ final class PeerConnectionEngine {
         streamId: UInt16 = 0,
         payload: Data
     ) -> Bool {
+        sendBulk(
+            msgType: msgType,
+            flags: flags,
+            streamId: streamId,
+            payload: payload,
+            priority: PeerBulkPriority.defaultPriority(for: msgType)
+        )
+    }
+
+    @discardableResult
+    func sendBulk(
+        msgType: PeerMessageType,
+        flags: UInt8 = 0,
+        streamId: UInt16 = 0,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> Bool {
+        sendBulkScheduled(
+            msgType: msgType,
+            flags: flags,
+            streamId: streamId,
+            payload: payload,
+            priority: priority
+        ) == .enqueued
+    }
+
+    @discardableResult
+    func sendBulkScheduled(
+        msgType: PeerMessageType,
+        flags: UInt8 = 0,
+        streamId: UInt16 = 0,
+        payload: Data,
+        priority: PeerBulkPriority
+    ) -> PeerBulkEnqueueResult {
         stateLock.lock()
         let session = bulkSession
         stateLock.unlock()
-        guard let session else { return false }
-        return session.send(msgType: msgType, flags: flags, streamId: streamId, payload: payload)
+        guard let session else { return .disconnected }
+        return session.sendBulkScheduled(
+            msgType: msgType,
+            flags: flags,
+            streamId: streamId,
+            payload: payload,
+            priority: priority
+        )
     }
 
     @discardableResult
@@ -1075,13 +1606,47 @@ final class PeerConnectionEngine {
         msgType: PeerMessageType,
         flags: UInt8 = 0,
         streamId: UInt16 = 0,
-        value: T
+        value: T,
+        priority: PeerBulkPriority = .p0Control
     ) -> Bool {
+        guard let json = try? JSONEncoder().encode(value) else { return false }
+        return sendBulk(msgType: msgType, flags: flags, streamId: streamId, payload: json, priority: priority)
+    }
+
+    func purgeBulkStream(streamId: UInt16) {
         stateLock.lock()
         let session = bulkSession
         stateLock.unlock()
-        guard let session else { return false }
-        return session.sendJSON(msgType: msgType, flags: flags, streamId: streamId, value: value)
+        session?.purgeBulkStream(streamId: streamId)
+    }
+
+    @discardableResult
+    func suspendBulkStream(streamId: UInt16) -> [PeerBulkFrame] {
+        stateLock.lock()
+        let session = bulkSession
+        stateLock.unlock()
+        return session?.suspendBulkStream(streamId: streamId) ?? []
+    }
+
+    func resumeBulkStream(streamId: UInt16) {
+        stateLock.lock()
+        let session = bulkSession
+        stateLock.unlock()
+        session?.resumeBulkStream(streamId: streamId)
+    }
+
+    var hasPendingHighPriorityBulk: Bool {
+        stateLock.lock()
+        let session = bulkSession
+        stateLock.unlock()
+        return session?.hasPendingHighPriorityBulk ?? false
+    }
+
+    var activeBulkFileStreamCount: Int {
+        stateLock.lock()
+        let session = bulkSession
+        stateLock.unlock()
+        return session?.activeBulkFileStreamCount ?? 0
     }
 
     // MARK: - 无码一键连接 / 自动重连（"MDH2" `client_hello` -> `server_hello`）
