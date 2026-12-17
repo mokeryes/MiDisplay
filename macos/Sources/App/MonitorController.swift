@@ -66,6 +66,8 @@ final class MonitorController: ObservableObject, Identifiable {
     var resolveLinkedDisplayId: (() -> CGDirectDisplayID?)?
     /// 当前真实映射到本机的白名单智能屏；nil = 此显示器未通过视频线连接到本机（仍可经 Wi-Fi ADB / BLE 无线控制）
     var resolveLinkedSmartDisplay: (() -> SystemDisplayInfo?)?
+    /// 从在线 PeerLink 解析对端声明给本智能屏的端口归属（PeerLink 断连或无匹配时返回 nil）
+    var resolvePeerSmartPortClaims: (() -> (peerHostId: String, claims: [PeerSmartPortClaim])?)?
 
     /// 异机自动软断开期间钉住的本机端口与物理链路身份，防止软关闭 DP/HDMI 输出期间误触发 Rule 1 清空端口租约
     struct AutoSoftDisconnectPin: Equatable {
@@ -83,6 +85,18 @@ final class MonitorController: ObservableObject, Identifiable {
             if portHosts != oldValue {
                 onOwnershipStateChange?()
             }
+        }
+    }
+    /// 当前由在线 PeerLink 对端声明占用的物理输入口集合（含对端软断开的 DP 口）
+    @Published private(set) var peerClaimedPorts: Set<Int> = []
+
+    func isPeerClaimedPort(_ sourceId: Int) -> Bool {
+        peerClaimedPorts.contains(sourceId)
+    }
+
+    func updatePeerClaimedPorts(_ ports: Set<Int>) {
+        if peerClaimedPorts != ports {
+            peerClaimedPorts = ports
         }
     }
     var portHostLockedPort: Int? {
