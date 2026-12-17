@@ -2731,6 +2731,63 @@ enum SoftKvmEffect: Equatable, Sendable {
     case executeLocalKeyUpSweep(keys: [UInt16], buttons: [UInt16])
 }
 
+struct PendingSwitchFocusHandoff: Equatable, Sendable {
+    static let defaultWindowMs: Int64 = 3_000
+
+    let targetDisplayKey: String
+    let forceIfLocalZeroDisplay: Bool
+    let expiresAtMs: Int64
+
+    enum Resolution: Equatable, Sendable {
+        case keepWaiting
+        case clear
+        case execute
+    }
+
+    func isExpired(atMs nowMs: Int64) -> Bool {
+        nowMs > expiresAtMs
+    }
+
+    /// 评估短时待决切源移交在当前拓扑与状态下的动作：
+    /// - 超时、禁用、非主控、断连或状态机不在 `.locked` -> `.clear`；
+    /// - 对端尚未上报有效活跃屏（或仍与本机物理同屏冲突）-> `.keepWaiting`；
+    /// - 对端已具备活跃屏时：若开启 `switchFocusFollow` 直接 `.execute`；
+    ///   若仅由 `forceIfLocalZeroDisplay` 触发，则需本机 `localTopology` 已归零活跃屏才 `.execute`，否则继续 `.keepWaiting` 直至归零或 3s 超时清空。
+    func evaluate(
+        state: SoftKvmState,
+        context: SoftKvmContext,
+        switchFocusFollow: Bool,
+        nowMs: Int64
+    ) -> Resolution {
+        guard !isExpired(atMs: nowMs),
+              context.isEnabled,
+              context.role == .controller,
+              context.isPeerConnected,
+              state == .locked else {
+            return .clear
+        }
+        guard SoftKvmTopologyGate.evaluate(
+            isPeerConnected: context.isPeerConnected,
+            peerTopology: context.peerTopology,
+            portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+            peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+        ) == nil else {
+            return .keepWaiting
+        }
+        if switchFocusFollow {
+            return .execute
+        }
+        if forceIfLocalZeroDisplay {
+            let localHasZeroActiveDisplays: Bool = {
+                guard let localTopo = context.localTopology else { return false }
+                return localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive)
+            }()
+            return localHasZeroActiveDisplays ? .execute : .keepWaiting
+        }
+        return .clear
+    }
+}
+
 struct SoftKvmStateMachine: Sendable {
     private(set) var state: SoftKvmState = .locked
     private(set) var isTriggerHeldLocally: Bool = false
@@ -3820,7 +3877,8 @@ struct SoftKvmStateMachine: Sendable {
     mutating func handleIncomingControlSync(
         _ payload: KvmControlSyncPayload,
         context: SoftKvmContext,
-        nowMs: Int64
+        nowMs: Int64,
+        preferredReturnPoint: CGPoint? = nil
     ) -> [SoftKvmEffect] {
         switch payload.action {
         case KvmControlSyncPayload.actionEmergencyReclaim:
@@ -3829,7 +3887,7 @@ struct SoftKvmStateMachine: Sendable {
             }
             var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
             if state.isCrossedToPeer {
-                effects.append(.releaseLocalInput(warpTo: nil))
+                effects.append(.releaseLocalInput(warpTo: preferredReturnPoint))
             }
             if state.isControlledByPeer {
                 let swept = controlledSweepTracker.drainSweep()
@@ -3858,13 +3916,125 @@ struct SoftKvmStateMachine: Sendable {
         }
     }
 
-    // MARK: - 5. 定时心跳（100ms）与防粘键看门狗（>1500ms）
+    // MARK: - 5. 在途拓扑门禁对账、定时心跳（100ms）与防粘键看门狗（>1500ms）
+
+    /// 在途拓扑变更或 100ms 心跳兜底对账：
+    /// 1. 主控 `.crossedToPeer` 下若对端已无任何活跃可见屏（含 DDC/假活跃同物理屏均已归本机），立即收回控制权并释放本机光标；
+    ///    绝不因本机 `localTopology` 为 0 屏而退出 `.crossedToPeer`（保护 0 屏主控合法场景）。
+    /// 2. 受控 `.controlledByPeer` 下若本机已失去全部活跃屏，立即排空按键并发送 `emergency_reclaim` 对称退让。
+    /// 3. `.armedLocal` 下若门禁阻塞或无有效重叠接缝，立即降级为 `.blockedNoPeerDisplay`（按住触发键）或 `.locked`。
+    mutating func reconcileTopology(
+        context: SoftKvmContext,
+        preferredReturnPoint: CGPoint? = nil,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        switch state {
+        case .crossedToPeer(let sessionId):
+            // 断连由现有断连路径处理；绝不因为本机 localTopology 为 0 活跃屏而退出（反向 0 屏主控合法）
+            guard context.isPeerConnected else {
+                return []
+            }
+            guard SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) == .noPeerActiveDisplay else {
+                return []
+            }
+
+            state = .locked
+            isCrossingArmedOnRemote = false
+            requireTriggerReleaseAfterAbort = false
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            prevCursorPoint = nil
+            tripleEscape.reset()
+            lastOutboundSessionEndMs = nowMs
+
+            return [
+                .updateOverlay(.hidden),
+                .releaseLocalInput(warpTo: preferredReturnPoint),
+                .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sessionId, reason: "peer_no_active_display")),
+                .sendControlSync(KvmControlSyncPayload(
+                    sessionId: sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )),
+            ]
+
+        case .controlledByPeer(let sessionId):
+            guard let localTopo = context.localTopology,
+                  localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive) else {
+                return []
+            }
+
+            let swept = controlledSweepTracker.drainSweep()
+            state = .locked
+            isCrossingArmedOnRemote = false
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            prevCursorPoint = nil
+            lastControlledRealInputMs = 0
+            lastOutboundSessionEndMs = nowMs
+            tripleEscape.reset()
+
+            var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+            if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            }
+            effects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: sessionId,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )))
+            return effects
+
+        case .armedLocal:
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                    state = .blockedNoPeerDisplay
+                    return [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))]
+                }
+                state = .locked
+                return [.updateOverlay(.hidden)]
+            }
+            if Self.resolveActiveSeams(context: context).isEmpty {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    state = .blockedNoPeerDisplay
+                    return [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))]
+                }
+                state = .locked
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+
+        case .locked, .blockedNoPeerDisplay:
+            return []
+        }
+    }
 
     mutating func tick(nowMs: Int64, context: SoftKvmContext) -> [SoftKvmEffect] {
         switch state {
         case .crossedToPeer(let sessionId):
             if !context.isPeerConnected || !context.isEnabled || context.role != .controller {
                 return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
+            }
+            let topoEffects = reconcileTopology(context: context, preferredReturnPoint: nil, nowMs: nowMs)
+            if !topoEffects.isEmpty {
+                return topoEffects
             }
             if nowMs - lastKeepaliveSentMs >= SoftKvmWireConstants.keepaliveIntervalMs {
                 lastKeepaliveSentMs = nowMs
@@ -3882,6 +4052,10 @@ struct SoftKvmStateMachine: Sendable {
         case .controlledByPeer(let sessionId):
             if !context.isPeerConnected || !context.isEnabled || context.role != .controlled {
                 return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
+            }
+            let topoEffects = reconcileTopology(context: context, preferredReturnPoint: nil, nowMs: nowMs)
+            if !topoEffects.isEmpty {
+                return topoEffects
             }
             if controlledSweepTracker.isWatchdogExpired(nowMs: nowMs) {
                 let swept = controlledSweepTracker.drainSweep()
@@ -3914,7 +4088,7 @@ struct SoftKvmStateMachine: Sendable {
                 prevCursorPoint = nil
                 return [.updateOverlay(.hidden)]
             }
-            return []
+            return reconcileTopology(context: context, preferredReturnPoint: nil, nowMs: nowMs)
 
         case .locked, .blockedNoPeerDisplay:
             return []
@@ -4012,6 +4186,40 @@ struct SoftKvmStateMachine: Sendable {
             )))
         }
         return effects
+    }
+
+    /// 在拓扑刷新时消费短时待决切源移交：就绪则补发移交并清空，超时/失配则清空，尚未就绪则继续等待。
+    mutating func consumePendingSwitchFocusHandoff(
+        _ pending: inout PendingSwitchFocusHandoff?,
+        localCursor: CGPoint? = nil,
+        context: SoftKvmContext,
+        switchFocusFollow: Bool,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard let activePending = pending else { return [] }
+        switch activePending.evaluate(
+            state: state,
+            context: context,
+            switchFocusFollow: switchFocusFollow,
+            nowMs: nowMs
+        ) {
+        case .keepWaiting:
+            return []
+        case .clear:
+            pending = nil
+            return []
+        case .execute:
+            let effects = triggerSwitchFocusHandoff(
+                targetDisplayKey: activePending.targetDisplayKey,
+                localCursor: localCursor,
+                context: context,
+                nowMs: nowMs
+            )
+            if state.isCrossedToPeer {
+                pending = nil
+            }
+            return effects
+        }
     }
 
     // MARK: - 8. 构造 0x32 输入批次帧

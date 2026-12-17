@@ -937,7 +937,11 @@ final class AppState: ObservableObject {
         let peerMatch = peerLink.peerMatch(forDisplayKey: controller.displayKey)
         if controller.display.isActive, controller.switchInputSource(to: code) {
             if let peerMatch, peerMatch.peerAnchoredVcp60 == code {
-                softKvm.notifyInputSourceSwitchedToPeer(targetDisplayKey: peerMatch.peerDisplay.displayKey)
+                let leavesLocalZero = willSwitchingDisplaysLeaveLocalZeroActive([controller.display.id])
+                softKvm.notifyInputSourceSwitchedToPeer(
+                    targetDisplayKey: peerMatch.peerDisplay.displayKey,
+                    forceIfLocalZeroDisplay: leavesLocalZero
+                )
             }
             return
         }
@@ -3215,6 +3219,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func willSwitchingDisplaysLeaveLocalZeroActive(_ switchedDisplayIds: Set<CGDirectDisplayID>) -> Bool {
+        guard !switchedDisplayIds.isEmpty else { return false }
+        let activeLocalIds = Set(systemDisplays.filter { $0.isActive && !$0.isVirtual }.map(\.id))
+        guard !activeLocalIds.isEmpty else { return true }
+        return activeLocalIds.isSubset(of: switchedDisplayIds)
+    }
+
     func setInputFromPanel(_ source: InputSource, for controller: MonitorController) {
         let targetIds = InputHotkeyResolver.resolvePanelTargets(
             syncEnabled: syncInputSwitchInPanel,
@@ -3227,19 +3238,28 @@ final class AppState: ObservableObject {
         guard !targets.isEmpty else {
             controller.switchSource(source.sourceId)
             if controller.portHosts[source.sourceId] == .win {
-                softKvm.notifyInputSourceSwitchedToPeer()
+                let switchedIds = Set([displayIdentityMapping.displayIdByMonitorId[controller.id]].compactMap { $0 })
+                softKvm.notifyInputSourceSwitchedToPeer(
+                    forceIfLocalZeroDisplay: willSwitchingDisplaysLeaveLocalZeroActive(switchedIds)
+                )
             }
             return
         }
         var switchedAnyToPeer = false
+        var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
         for target in targets {
             target.switchSource(source.sourceId)
             if target.portHosts[source.sourceId] == .win {
                 switchedAnyToPeer = true
+                if let did = displayIdentityMapping.displayIdByMonitorId[target.id] {
+                    switchedToPeerDisplayIds.insert(did)
+                }
             }
         }
         if switchedAnyToPeer {
-            softKvm.notifyInputSourceSwitchedToPeer()
+            softKvm.notifyInputSourceSwitchedToPeer(
+                forceIfLocalZeroDisplay: willSwitchingDisplaysLeaveLocalZeroActive(switchedToPeerDisplayIds)
+            )
         }
     }
 
@@ -3266,14 +3286,20 @@ final class AppState: ObservableObject {
         }
 
         var switchedAnyToPeer = false
+        var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
         for controller in targets {
             controller.switchSource(source.sourceId)
             if controller.portHosts[source.sourceId] == .win {
                 switchedAnyToPeer = true
+                if let did = displayIdentityMapping.displayIdByMonitorId[controller.id] {
+                    switchedToPeerDisplayIds.insert(did)
+                }
             }
         }
         if switchedAnyToPeer {
-            softKvm.notifyInputSourceSwitchedToPeer()
+            softKvm.notifyInputSourceSwitchedToPeer(
+                forceIfLocalZeroDisplay: willSwitchingDisplaysLeaveLocalZeroActive(switchedToPeerDisplayIds)
+            )
         }
 
         if targets.count >= 2 {

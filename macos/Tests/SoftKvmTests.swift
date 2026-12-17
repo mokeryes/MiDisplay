@@ -3568,6 +3568,478 @@ func runSoftKvmTests() {
         try kvmExpect(customStripped.contains(.maskCommand) && (customStripped.rawValue & lCmd) != 0)
     }
 
+    // MARK: - 0 活跃屏在途拓扑门禁与对称退让测试
+
+    test("主控 .crossedToPeer 遇到对端 0 活跃屏：reconcileTopology 立即收回、释放光标且不锁存触发键") {
+        let macLandscape = makeDisplay(
+            key: "mac-land", name: "Mac Landscape", pnpId: "XMI27B3", serialNumber: 1001,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336
+        )
+        let winPortrait = makeDisplay(
+            key: "win-port", name: "Win Portrait", pnpId: "DEL2723", serialNumber: 2002,
+            boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597
+        )
+        let macTopoBefore = PeerHostTopology(
+            hostId: "MAC", hostName: "Mac", os: "macos",
+            activeDisplayCount: 1, displays: [macLandscape]
+        )
+        let winTopoBefore = PeerHostTopology(
+            hostId: "WIN", hostName: "Win", os: "windows",
+            activeDisplayCount: 1, displays: [winPortrait]
+        )
+        let initialCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopoBefore, peerTopology: winTopoBefore
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: initialCtx, nowMs: 1000)
+        _ = sm.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 6, dy: 0),
+            context: initialCtx,
+            nowMs: 1010
+        )
+        guard case .crossedToPeer(let sid) = sm.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer state, got \(sm.state)")
+        }
+
+        // 竖屏切回 Mac 后，Windows 上报 activeDisplayCount == 0
+        let macPortrait = makeDisplay(
+            key: "mac-port", name: "Mac Portrait", pnpId: "DEL2723", serialNumber: 2002,
+            boundsX: -1440, boundsY: -500, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597
+        )
+        let macTopoAfter = PeerHostTopology(
+            hostId: "MAC", hostName: "Mac", os: "macos",
+            activeDisplayCount: 2, displays: [macLandscape, macPortrait]
+        )
+        let winTopoZero = PeerHostTopology(
+            hostId: "WIN", hostName: "Win", os: "windows",
+            activeDisplayCount: 0, displays: []
+        )
+        let zeroPeerCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopoAfter, peerTopology: winTopoZero
+        )
+        let preferredPt = CGPoint(x: -720, y: 780)
+        let effects = sm.reconcileTopology(context: zeroPeerCtx, preferredReturnPoint: preferredPt, nowMs: 1500)
+
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false, "对端 0 屏自动收回不得锁存 requireTriggerReleaseAfterAbort")
+        try kvmExpectEqual(effects, [
+            .updateOverlay(.hidden),
+            .releaseLocalInput(warpTo: preferredPt),
+            .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display")),
+            .sendControlSync(KvmControlSyncPayload(
+                sessionId: sid,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )),
+        ])
+    }
+
+    test("主控 .crossedToPeer 遇到 DDC/假活跃同物理屏（对端仍报 activeDisplayCount == 1 但已全部归本机）：reconcileTopology 立即收回") {
+        let macLandscape = makeDisplay(
+            key: "mac-land", name: "Mac Landscape", pnpId: "XMI27B3", serialNumber: 1001,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336
+        )
+        let winPortrait = makeDisplay(
+            key: "win-port", name: "Win Portrait", pnpId: "DEL2723", serialNumber: 2002,
+            boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597
+        )
+        let macTopoBefore = PeerHostTopology(
+            hostId: "MAC", hostName: "Mac", os: "macos",
+            activeDisplayCount: 1, displays: [macLandscape]
+        )
+        let winTopoStaleActive = PeerHostTopology(
+            hostId: "WIN", hostName: "Win", os: "windows",
+            activeDisplayCount: 1, displays: [winPortrait]
+        )
+        let initialCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopoBefore, peerTopology: winTopoStaleActive
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: initialCtx, nowMs: 2000)
+        _ = sm.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 6, dy: 0),
+            context: initialCtx,
+            nowMs: 2010
+        )
+        guard case .crossedToPeer(let sid) = sm.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+
+        // 竖屏物理上已切回 Mac，但 Windows 因 DDC/HDMI 假活跃仍报 activeDisplayCount == 1
+        let macPortrait = makeDisplay(
+            key: "mac-port", name: "Mac Portrait", pnpId: "DEL2723", serialNumber: 2002,
+            boundsX: -1440, boundsY: 0, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597
+        )
+        let macTopoAfter = PeerHostTopology(
+            hostId: "MAC", hostName: "Mac", os: "macos",
+            activeDisplayCount: 2, displays: [macLandscape, macPortrait]
+        )
+        let sharedEval = SoftKvmTopologyGate.allSharedScreensOwnedByLocal(
+            localHostId: "MAC",
+            smartMonitorPortLeases: [],
+            localActiveDisplayKeys: ["mac-land", "mac-port"],
+            peerTopology: winTopoStaleActive,
+            localTopology: macTopoAfter
+        )
+        try kvmExpectEqual(sharedEval.allSharedOnLocal, true)
+        try kvmExpectEqual(sharedEval.peerIndependentActiveCount, 0)
+
+        let stalePeerCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopoAfter, peerTopology: winTopoStaleActive,
+            portHostAllSharedDisplaysOnLocal: sharedEval.allSharedOnLocal,
+            peerIndependentActiveDisplayCount: sharedEval.peerIndependentActiveCount
+        )
+        let effects = sm.reconcileTopology(context: stalePeerCtx, preferredReturnPoint: CGPoint(x: -720, y: 1280), nowMs: 2200)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
+        try kvmExpect(effects.contains(.releaseLocalInput(warpTo: CGPoint(x: -720, y: 1280))))
+        try kvmExpect(effects.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display"))))
+        try kvmExpect(effects.contains(.sendControlSync(KvmControlSyncPayload(
+            sessionId: sid,
+            action: KvmControlSyncPayload.actionEmergencyReclaim,
+            targetDisplayKey: ""
+        ))))
+    }
+
+    test("主控 .crossedToPeer 在 tick 100ms 兜底路径：对端 0 屏时直接收回且不再发送 keepalive") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 3000)
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 3000)
+        guard case .crossedToPeer(let sid) = sm.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+
+        // 到 3150ms（已满足 >= 100ms keepalive 间隔），但此时对端已无活跃屏 -> 必须优先收回，禁止发送 keepalive
+        let winZeroTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [])
+        let zeroCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winZeroTopo
+        )
+        let tickEffects = sm.tick(nowMs: 3150, context: zeroCtx)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpect(!tickEffects.contains {
+            if case .sendInputBatch = $0 { return true }
+            return false
+        }, "对端 0 屏时 tick 不得继续发送 keepalive 批次")
+        try kvmExpectEqual(tickEffects, [
+            .updateOverlay(.hidden),
+            .releaseLocalInput(warpTo: nil),
+            .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display")),
+            .sendControlSync(KvmControlSyncPayload(
+                sessionId: sid,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )),
+        ])
+    }
+
+    test("主控 .crossedToPeer 本机 0 活跃屏但对端仍有活跃屏：reconcileTopology 返回空、不误退出") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 4000)
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 4000)
+        guard case .crossedToPeer(let sid) = sm.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+
+        // 本机 Mac 失去全部活跃屏（如合盖或唯一外接屏切给 Win），但 Win 仍有 1 块活跃屏 -> 合法 0 屏主控，绝不退出
+        let macZeroTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 0, displays: [])
+        let headlessMasterCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macZeroTopo, peerTopology: winTopo
+        )
+        let effects = sm.reconcileTopology(context: headlessMasterCtx, preferredReturnPoint: nil, nowMs: 4050)
+        try kvmExpect(effects.isEmpty, "本机 0 屏但对端有屏时不得退出 crossedToPeer")
+        try kvmExpectEqual(sm.state, .crossedToPeer(sessionId: sid))
+
+        // tick 仍正常发 keepalive
+        let kaEffects = sm.tick(nowMs: 4120, context: headlessMasterCtx)
+        try kvmExpectEqual(sm.state, .crossedToPeer(sessionId: sid))
+        try kvmExpect(kaEffects.contains {
+            if case .sendInputBatch(let b) = $0 { return b.flags.contains(.keepalive) }
+            return false
+        })
+    }
+
+    test("受控 .controlledByPeer 本机失去全部活跃屏：reconcileTopology 排空按住键并发送 emergency_reclaim 对称退让") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let slaveCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(
+                sessionId: 19,
+                fromHostId: "WIN",
+                targetDisplayKey: "mac-1",
+                entryX: 200,
+                entryY: 300,
+                swapCmdCtrl: true,
+                tsMs: 5000
+            ),
+            context: slaveCtx,
+            nowMs: 5000
+        )
+        _ = sm.handleIncomingInputBatch(
+            KvmInputBatch(
+                sessionId: 19,
+                flags: [.swapCmdCtrl],
+                events: [
+                    .key(hidUsage: 0x04, isDown: true), // 'A'
+                    .mouseButton(.left, isDown: true),
+                ]
+            ),
+            context: slaveCtx,
+            nowMs: 5020
+        )
+        try kvmExpectEqual(sm.state, .controlledByPeer(sessionId: 19))
+
+        // 本机 Mac 失去最后一块活跃屏 -> 立即排空按住键 + 发送 emergency_reclaim + 退回 locked
+        let macZeroTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 0, displays: [])
+        let zeroLocalCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled,
+            localHostId: "MAC", localTopology: macZeroTopo, peerTopology: winTopo
+        )
+        let yieldEffects = sm.reconcileTopology(context: zeroLocalCtx, nowMs: 5100)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(yieldEffects, [
+            .updateOverlay(.hidden),
+            .executeLocalKeyUpSweep(keys: [0x04], buttons: [KvmMouseButton.left.rawValue]),
+            .sendControlSync(KvmControlSyncPayload(
+                sessionId: 19,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )),
+        ])
+    }
+
+    test(".armedLocal 遇到对端 0 活跃屏：按住触发键降级 .blockedNoPeerDisplay，未按住触发键退回 .locked") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let winZeroTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [])
+
+        let activeCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo
+        )
+        let zeroPeerCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winZeroTopo
+        )
+
+        // 场景 A：本地按住触发键进入 .armedLocal，对端变为 0 活跃屏 -> 降级 .blockedNoPeerDisplay("无活跃屏")
+        var heldSM = SoftKvmStateMachine()
+        _ = heldSM.setTriggerHeld(true, cursor: CGPoint(x: 1200, y: 720), context: activeCtx, nowMs: 6000)
+        try kvmExpectEqual(heldSM.state, .armedLocal)
+        let heldEffects = heldSM.reconcileTopology(context: zeroPeerCtx, nowMs: 6050)
+        try kvmExpectEqual(heldSM.state, .blockedNoPeerDisplay)
+        try kvmExpectEqual(heldEffects, [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无活跃屏"))])
+
+        // 场景 B：免快捷键自由跨屏进入 .armedLocal（isTriggerHeldLocally == false），对端变为 0 活跃屏 -> 退回 .locked + hidden
+        var freeCrossSM = SoftKvmStateMachine()
+        _ = freeCrossSM.setCalibrationFreeCrossActive(true, context: activeCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 7000)
+        try kvmExpectEqual(freeCrossSM.state, .armedLocal)
+        let freeEffects = freeCrossSM.reconcileTopology(context: zeroPeerCtx, nowMs: 7050)
+        try kvmExpectEqual(freeCrossSM.state, .locked)
+        try kvmExpectEqual(freeEffects, [.updateOverlay(.hidden)])
+    }
+
+    test("P1-2 单共享屏待决切源移交：3s 内对端上线自动补发消费，超时 3s 后丢弃不误触") {
+        let sharedMacDisp = makeDisplay(
+            key: "mac-shared", name: "Shared 27\"", pnpId: "XMI27B3", serialNumber: 9001,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336
+        )
+        let sharedWinDisp = makeDisplay(
+            key: "win-shared", name: "Shared 27\"", pnpId: "XMI27B3", serialNumber: 9001,
+            boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336
+        )
+        let macOneTopo = PeerHostTopology(
+            hostId: "MAC", hostName: "Mac", os: "macos",
+            activeDisplayCount: 1, displays: [sharedMacDisp]
+        )
+        let macZeroTopo = PeerHostTopology(
+            hostId: "MAC", hostName: "Mac", os: "macos",
+            activeDisplayCount: 0, displays: []
+        )
+        let winZeroTopo = PeerHostTopology(
+            hostId: "WIN", hostName: "Win", os: "windows",
+            activeDisplayCount: 0, displays: []
+        )
+        let winOneTopo = PeerHostTopology(
+            hostId: "WIN", hostName: "Win", os: "windows",
+            activeDisplayCount: 1, displays: [sharedWinDisp]
+        )
+
+        // 1. 切源瞬间（t=1000ms）：对端仍报 0 屏，首次直接移交失败，暂存 3s 待决
+        var sm = SoftKvmStateMachine()
+        let initialCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macOneTopo, peerTopology: winZeroTopo
+        )
+        let immediateEffects = sm.triggerSwitchFocusHandoff(
+            targetDisplayKey: "win-shared",
+            localCursor: CGPoint(x: 1280, y: 720),
+            context: initialCtx,
+            nowMs: 1000
+        )
+        try kvmExpect(immediateEffects.isEmpty)
+        try kvmExpectEqual(sm.state, .locked)
+
+        var pending: PendingSwitchFocusHandoff? = PendingSwitchFocusHandoff(
+            targetDisplayKey: "win-shared",
+            forceIfLocalZeroDisplay: true,
+            expiresAtMs: 1000 + PendingSwitchFocusHandoff.defaultWindowMs
+        )
+
+        // 2. t=1600ms：对端已上报同物理屏，但 Mac 本地尚未归零（switchFocusFollow == false）-> 继续等待，不清空、不误移交
+        let overlappingCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macOneTopo, peerTopology: winOneTopo,
+            portHostAllSharedDisplaysOnLocal: true,
+            peerIndependentActiveDisplayCount: 0
+        )
+        let waitEffects1 = sm.consumePendingSwitchFocusHandoff(
+            &pending,
+            localCursor: CGPoint(x: 1280, y: 720),
+            context: overlappingCtx,
+            switchFocusFollow: false,
+            nowMs: 1600
+        )
+        try kvmExpect(waitEffects1.isEmpty)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpect(pending != nil, "对端尚处重叠过渡态时应保留 pending 等待本地归零")
+
+        // 3. t=2200ms（仍在 3s 窗口内）：Mac 本地已归零，对端独占活跃屏 -> 自动补发移交成功并清空 pending
+        let readyCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macZeroTopo, peerTopology: winOneTopo,
+            portHostAllSharedDisplaysOnLocal: false,
+            peerIndependentActiveDisplayCount: 1
+        )
+        let handoffEffects = sm.consumePendingSwitchFocusHandoff(
+            &pending,
+            localCursor: CGPoint(x: 1280, y: 720),
+            context: readyCtx,
+            switchFocusFollow: false,
+            nowMs: 2200
+        )
+        try kvmExpect(sm.state.isCrossedToPeer, "3s 内条件就绪应自动进入 crossedToPeer")
+        try kvmExpect(pending == nil, "补发成功后必须清空 pending")
+        try kvmExpect(handoffEffects.contains {
+            if case .sendCrossEnter(let enter) = $0 { return enter.targetDisplayKey == "win-shared" }
+            return false
+        })
+        try kvmExpect(handoffEffects.contains {
+            if case .sendControlSync(let sync) = $0 {
+                return sync.action == KvmControlSyncPayload.actionSwitchFocusHandoff && sync.targetDisplayKey == "win-shared"
+            }
+            return false
+        })
+
+        // 4. 超时场景：t=4001ms（超过 1000 + 3000 = 4000ms）后即便对端已就绪也必须丢弃清空，绝不误触
+        var expiredSM = SoftKvmStateMachine()
+        var expiredPending: PendingSwitchFocusHandoff? = PendingSwitchFocusHandoff(
+            targetDisplayKey: "win-shared",
+            forceIfLocalZeroDisplay: true,
+            expiresAtMs: 4000
+        )
+        let expiredEffects = expiredSM.consumePendingSwitchFocusHandoff(
+            &expiredPending,
+            localCursor: CGPoint(x: 1280, y: 720),
+            context: readyCtx,
+            switchFocusFollow: true,
+            nowMs: 4001
+        )
+        try kvmExpect(expiredEffects.isEmpty, "超过 3s 窗口后绝不可误触补发移交")
+        try kvmExpectEqual(expiredSM.state, .locked)
+        try kvmExpect(expiredPending == nil, "超时后必须自动清空 pending")
+    }
+
+    test("P2-4 handleIncomingControlSync(actionEmergencyReclaim) 复用新出现本地屏中心落点且默认 nil 保持原行为") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo
+        )
+
+        // 1. 指定 preferredReturnPoint（例如刚切回本机的竖屏中心）
+        var smWithPoint = SoftKvmStateMachine()
+        _ = smWithPoint.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 8000)
+        _ = smWithPoint.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 8000)
+        guard case .crossedToPeer(let sid1) = smWithPoint.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+        let newScreenCenter = CGPoint(x: -720, y: 1280)
+        let effectsWithPoint = smWithPoint.handleIncomingControlSync(
+            KvmControlSyncPayload(sessionId: sid1, action: KvmControlSyncPayload.actionEmergencyReclaim, targetDisplayKey: ""),
+            context: ctx,
+            nowMs: 8100,
+            preferredReturnPoint: newScreenCenter
+        )
+        try kvmExpectEqual(smWithPoint.state, .locked)
+        try kvmExpectEqual(effectsWithPoint, [
+            .updateOverlay(.hidden),
+            .releaseLocalInput(warpTo: newScreenCenter),
+        ])
+
+        // 2. 缺省 preferredReturnPoint（默认 nil）保持原有 .releaseLocalInput(warpTo: nil) 行为
+        var smDefault = SoftKvmStateMachine()
+        _ = smDefault.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 9000)
+        _ = smDefault.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 9000)
+        guard case .crossedToPeer(let sid2) = smDefault.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+        let effectsDefault = smDefault.handleIncomingControlSync(
+            KvmControlSyncPayload(sessionId: sid2, action: KvmControlSyncPayload.actionEmergencyReclaim, targetDisplayKey: ""),
+            context: ctx,
+            nowMs: 9100
+        )
+        try kvmExpectEqual(smDefault.state, .locked)
+        try kvmExpectEqual(effectsDefault, [
+            .updateOverlay(.hidden),
+            .releaseLocalInput(warpTo: nil),
+        ])
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

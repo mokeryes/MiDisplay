@@ -251,6 +251,11 @@ final class SoftKvmController: ObservableObject {
     private var permissionPollTimer: Timer?
     private var peerLinkCancellable: AnyCancellable?
     private var localTopologyCancellable: AnyCancellable?
+    private var peerTopologyCancellable: AnyCancellable?
+    private var lastKnownActiveLocalDisplayKeys: Set<String> = []
+    private var hasInitializedLocalDisplayKeys: Bool = false
+    private var recentlyAppearedLocalDisplayKeyInCrossed: String?
+    private var pendingSwitchFocusHandoff: PendingSwitchFocusHandoff?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var screenParametersObserver: NSObjectProtocol?
@@ -359,6 +364,10 @@ final class SoftKvmController: ObservableObject {
             MainActor.assumeIsolated {
                 self?.cachedNaturalScrolling = Self.queryNaturalScrollingSetting()
             }
+        }
+        if let localTopo = peerLink.localTopology {
+            lastKnownActiveLocalDisplayKeys = Set(localTopo.displays.filter(\.isActive).map(\.displayKey))
+            hasInitializedLocalDisplayKeys = true
         }
         wirePeerControlHandlers()
         wirePeerLinkObservers()
@@ -591,6 +600,7 @@ final class SoftKvmController: ObservableObject {
     /// 显式切换本机 Soft KVM 角色（主控 / 被控），原子落盘、向对端发送 `0x34 role_sync` 并重建最小化 CGEventTap。
     func setRole(_ newRole: SoftKvmRole) {
         guard newRole != role else { return }
+        pendingSwitchFocusHandoff = nil
         if hasActiveSessionOrReverseDragState {
             emergencyReleaseAndReset(reason: "role_changed")
         }
@@ -620,16 +630,43 @@ final class SoftKvmController: ObservableObject {
         reconcileEventTap()
     }
 
-    /// 供 `AppState` 在主动将某块显示器切往对端时调用（若开启「切源时自动跟随移交键鼠焦点」）
-    func notifyInputSourceSwitchedToPeer(targetDisplayKey: String = "") {
-        guard isEnabled, role == .controller, switchFocusFollow, peerLink.isConnected, !isRecordingCustomTrigger else { return }
+    /// 供 `AppState` 在主动将某块显示器切往对端时调用（开启「切源时自动跟随移交键鼠焦点」或切走本机全部可见屏导致本地 0 活跃屏时放行；
+    /// 若切源瞬间对端拓扑尚未刷新出活跃屏，则暂存 3s 短时待决移交，待拓扑上线后自动补发）
+    func notifyInputSourceSwitchedToPeer(targetDisplayKey: String = "", forceIfLocalZeroDisplay: Bool = false) {
+        let localHasZeroActiveDisplays: Bool = {
+            if let localTopo = peerLink.localTopology {
+                return localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive)
+            }
+            return activeLocalDisplayRects().isEmpty
+        }()
+        let effectiveForceZero = forceIfLocalZeroDisplay || localHasZeroActiveDisplays
+        guard isEnabled,
+              effectiveRole == .controller,
+              peerLink.isConnected,
+              !isRecordingCustomTrigger,
+              switchFocusFollow || effectiveForceZero,
+              stateMachine.state == .locked else {
+            return
+        }
+        let nowMs = currentUptimeMs()
         let effects = stateMachine.triggerSwitchFocusHandoff(
             targetDisplayKey: targetDisplayKey,
             localCursor: currentCursorCGPoint(),
             context: buildContext(),
-            nowMs: currentUptimeMs()
+            nowMs: nowMs
         )
-        applyEffects(effects)
+        if !effects.isEmpty {
+            applyEffects(effects)
+        }
+        if stateMachine.state.isCrossedToPeer {
+            pendingSwitchFocusHandoff = nil
+        } else if stateMachine.state == .locked {
+            pendingSwitchFocusHandoff = PendingSwitchFocusHandoff(
+                targetDisplayKey: targetDisplayKey,
+                forceIfLocalZeroDisplay: effectiveForceZero,
+                expiresAtMs: nowMs + PendingSwitchFocusHandoff.defaultWindowMs
+            )
+        }
     }
 
     /// 供校准流程 / 免快捷键跨屏模式开启或关闭免按键自由跨屏（Wave 2 方案 #1 钩子）。
@@ -760,6 +797,7 @@ final class SoftKvmController: ObservableObject {
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem = nil
         calibrationEscInterceptor.reset()
+        pendingSwitchFocusHandoff = nil
         finishCalibrationSeamDragVisualIfNeeded(warpTo: nil)
         emergencyReleaseAndReset(reason: "app_terminate")
         stopEventTap()
@@ -770,6 +808,8 @@ final class SoftKvmController: ObservableObject {
         peerLinkCancellable = nil
         localTopologyCancellable?.cancel()
         localTopologyCancellable = nil
+        peerTopologyCancellable?.cancel()
+        peerTopologyCancellable = nil
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
             screenParametersObserver = nil
@@ -861,6 +901,11 @@ final class SoftKvmController: ObservableObject {
         localTopologyCancellable = peerLink.$localTopology.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleLocalDisplayTopologyChanged(trigger: "local_topology")
+            }
+        }
+        peerTopologyCancellable = peerLink.$peerTopology.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                _ = self?.reconcileActiveSessionForTopologyChange(trigger: "peer_topology")
             }
         }
     }
@@ -978,10 +1023,127 @@ final class SoftKvmController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: workItem)
     }
 
+    private func trackAndResolvePreferredReturnPoint(
+        localTopology: PeerHostTopology?,
+        isCrossedToPeer: Bool
+    ) -> CGPoint? {
+        let activeLocalDisplays = (localTopology?.displays ?? []).filter(\.isActive)
+        let currentLocalKeys = Set(activeLocalDisplays.map(\.displayKey))
+        let newlyAppearedKeys: Set<String>
+        if hasInitializedLocalDisplayKeys {
+            newlyAppearedKeys = currentLocalKeys.subtracting(lastKnownActiveLocalDisplayKeys)
+        } else {
+            newlyAppearedKeys = []
+            hasInitializedLocalDisplayKeys = true
+        }
+        lastKnownActiveLocalDisplayKeys = currentLocalKeys
+
+        guard isCrossedToPeer else {
+            recentlyAppearedLocalDisplayKeyInCrossed = nil
+            return nil
+        }
+        if let addedDisp = activeLocalDisplays.first(where: { newlyAppearedKeys.contains($0.displayKey) }) {
+            recentlyAppearedLocalDisplayKeyInCrossed = addedDisp.displayKey
+        }
+        guard let targetKey = recentlyAppearedLocalDisplayKeyInCrossed,
+              let targetDisp = activeLocalDisplays.first(where: { $0.displayKey == targetKey }) else {
+            return nil
+        }
+        return CGPoint(
+            x: (targetDisp.boundsX + targetDisp.boundsW / 2.0).rounded(),
+            y: (targetDisp.boundsY + targetDisp.boundsH / 2.0).rounded()
+        )
+    }
+
+    @discardableResult
+    private func reconcileActiveSessionForTopologyChange(
+        trigger: String,
+        refreshDisplayRects: Bool = true
+    ) -> Bool {
+        if refreshDisplayRects {
+            refreshCachedDisplayRects()
+        }
+        let ctx = buildContext()
+        let oldState = stateMachine.state
+        let preferredReturnPoint = trackAndResolvePreferredReturnPoint(
+            localTopology: ctx.localTopology,
+            isCrossedToPeer: oldState.isCrossedToPeer
+        )
+        let nowMs = currentUptimeMs()
+
+        let effects = stateMachine.reconcileTopology(
+            context: ctx,
+            preferredReturnPoint: preferredReturnPoint,
+            nowMs: nowMs
+        )
+        if !effects.isEmpty {
+            let newState = stateMachine.state
+            let exitedActiveSession = (oldState.isCrossedToPeer || oldState.isControlledByPeer)
+                && !newState.isCrossedToPeer
+                && !newState.isControlledByPeer
+            if exitedActiveSession {
+                cursorReassertWorkItem?.cancel()
+                cursorReassertWorkItem = nil
+                recentlyAppearedLocalDisplayKeyInCrossed = nil
+                abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: false)
+                abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
+                abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: false)
+            }
+
+            applyEffects(effects)
+
+            let reason: String
+            if oldState.isCrossedToPeer {
+                reason = "peer_no_active_display"
+            } else if oldState.isControlledByPeer {
+                reason = "local_no_active_display"
+            } else {
+                reason = "topology_gate_blocked"
+            }
+            AppLogger.shared.info(
+                "Soft KVM 在途拓扑门禁触发(\(trigger)): \(oldState.logLabel) -> \(newState.logLabel), reason=\(reason)",
+                category: .peer
+            )
+            return true
+        }
+
+        if let pendingSnapshot = pendingSwitchFocusHandoff {
+            if !effectiveEnabled || effectiveRole != .controller || !peerLink.isConnected || stateMachine.state != .locked || isRecordingCustomTrigger {
+                pendingSwitchFocusHandoff = nil
+            } else {
+                let handoffEffects = stateMachine.consumePendingSwitchFocusHandoff(
+                    &pendingSwitchFocusHandoff,
+                    localCursor: currentCursorCGPoint(),
+                    context: ctx,
+                    switchFocusFollow: switchFocusFollow,
+                    nowMs: nowMs
+                )
+                if !handoffEffects.isEmpty {
+                    applyEffects(handoffEffects)
+                    if stateMachine.state.isCrossedToPeer {
+                        pendingSwitchFocusHandoff = nil
+                        let targetLabel = pendingSnapshot.targetDisplayKey.isEmpty ? "<auto>" : pendingSnapshot.targetDisplayKey
+                        AppLogger.shared.info(
+                            "Soft KVM 待决切源移交补发成功(\(trigger)): target=\(targetLabel), state=\(stateMachine.state.logLabel)",
+                            category: .peer
+                        )
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
     private func handleLocalDisplayTopologyChanged(trigger: String) {
         refreshCachedDisplayRects()
         if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
+        }
+
+        if reconcileActiveSessionForTopologyChange(trigger: trigger, refreshDisplayRects: false) {
+            return
         }
 
         if case .crossedToPeer(let sessionId) = stateMachine.state {
@@ -1017,6 +1179,14 @@ final class SoftKvmController: ObservableObject {
                         return
                     }
                     self.refreshCachedDisplayRects()
+                    if self.reconcileActiveSessionForTopologyChange(trigger: "\(trigger)_delayed", refreshDisplayRects: false) {
+                        return
+                    }
+                    guard case .crossedToPeer(let stillSessionId) = self.stateMachine.state,
+                          stillSessionId == sessionId,
+                          self.isMouseDissociated else {
+                        return
+                    }
                     self.capturedAnchorCenter = self.clampToActiveLocalDisplays(self.capturedAnchorCenter)
                     self.lastLocalCursorPoint = self.capturedAnchorCenter
                     if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
@@ -2211,15 +2381,26 @@ final class SoftKvmController: ObservableObject {
             handleIncomingRoleSync(payload)
             return
         }
+        let ctx = buildContext()
+        var preferredReturnPoint: CGPoint?
         if payload.action == KvmControlSyncPayload.actionEmergencyReclaim {
+            if stateMachine.state.isCrossedToPeer,
+               let center = trackAndResolvePreferredReturnPoint(
+                   localTopology: ctx.localTopology,
+                   isCrossedToPeer: true
+               ) {
+                refreshCachedDisplayRects()
+                preferredReturnPoint = center
+            }
             abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: false)
             abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
             abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: false)
         }
         let effects = stateMachine.handleIncomingControlSync(
             payload,
-            context: buildContext(),
-            nowMs: currentUptimeMs()
+            context: ctx,
+            nowMs: currentUptimeMs(),
+            preferredReturnPoint: preferredReturnPoint
         )
         applyEffects(effects)
     }
@@ -2657,6 +2838,13 @@ final class SoftKvmController: ObservableObject {
         let enteredCrossed = !oldState.isCrossedToPeer && newState.isCrossedToPeer
         let exitedCrossed = oldState.isCrossedToPeer && !newState.isCrossedToPeer
 
+        if enteredCrossed || exitedCrossed {
+            recentlyAppearedLocalDisplayKeyInCrossed = nil
+        }
+        if newState != .locked {
+            pendingSwitchFocusHandoff = nil
+        }
+
         if stateChanged {
             lastObservedState = newState
             if oldState.isControlledByPeer && !newState.isControlledByPeer {
@@ -3041,6 +3229,7 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func emergencyReleaseAndReset(reason: String) {
+        pendingSwitchFocusHandoff = nil
         abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
         abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
         abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
@@ -3454,8 +3643,20 @@ final class SoftKvmController: ObservableObject {
 
     private func handleSessionHeartbeatTick() {
         let nowMs = currentUptimeMs()
+        let prevState = stateMachine.state
         let effects = stateMachine.tick(nowMs: nowMs, context: buildContext())
         if !effects.isEmpty {
+            let newState = stateMachine.state
+            if (prevState.isCrossedToPeer || prevState.isControlledByPeer)
+                && !newState.isCrossedToPeer
+                && !newState.isControlledByPeer {
+                cursorReassertWorkItem?.cancel()
+                cursorReassertWorkItem = nil
+                recentlyAppearedLocalDisplayKeyInCrossed = nil
+                abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: false)
+                abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
+                abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: false)
+            }
             applyEffects(effects)
         }
         if suspendedReverseSourceDragSM.isSuspended {
