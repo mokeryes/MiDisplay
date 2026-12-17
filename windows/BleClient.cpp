@@ -2,6 +2,7 @@
 
 #include "BleClient.h"
 #include "Adb.h"
+#include "AppLogger.h"
 #include "Config.h"
 #include "Device.h"
 #include "Log.h"
@@ -298,6 +299,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
     std::unordered_map<uint64_t, std::string> claimedAddresses; // bluetoothAddress -> monitorId
     std::unordered_map<uint64_t, BleProtocol::DiscoveredBleDevice> discovered;
     std::unordered_set<uint64_t> knownServiceAddresses;
+    uint64_t lastDiscoveredPruneMs{ 0 };
 
     bool userDiscovering{ false };
     int activeScanWaiters{ 0 };
@@ -601,17 +603,25 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 return;
             }
 
+            uint64_t const nowMs = static_cast<uint64_t>(GetTickCount64());
             BleProtocol::DiscoveredBleDevice incoming;
             incoming.bluetoothAddress = address;
             incoming.deviceId = advDeviceId;
             incoming.name = std::move(localName);
             incoming.rssi = rssi;
-            incoming.lastSeenMs = static_cast<uint64_t>(GetTickCount64());
+            incoming.lastSeenMs = nowMs;
 
             auto it = discovered.find(address);
             BleProtocol::DiscoveredBleDevice merged =
                 incoming.MergedOver(it != discovered.end() ? &it->second : nullptr);
             discovered[address] = std::move(merged);
+
+            if (lastDiscoveredPruneMs == 0 ||
+                (nowMs > lastDiscoveredPruneMs && (nowMs - lastDiscoveredPruneMs) >= 10000ULL))
+            {
+                lastDiscoveredPruneMs = nowMs;
+                BleProtocol::PruneStaleDiscoveredDevices(discovered, nowMs);
+            }
 
             scanCv.notify_all();
             if (userDiscovering)
@@ -650,56 +660,26 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
 
     std::optional<uint64_t> MatchDiscoveredForSessionLocked(
         BleTarget const& target,
-        std::unordered_set<uint64_t> const& rejected) const
+        uint64_t minLastSeenMs,
+        std::unordered_set<uint64_t> const& rejected,
+        std::unordered_map<uint64_t, uint64_t> const& recentlyFailedAddresses,
+        uint64_t nowMs) const
     {
         auto preferredAddr = BleProtocol::ParseBluetoothAddress(target.bleAddress);
-
-        // 1. 优先精确匹配持久化 8 位设备短 ID
-        if (!target.deviceId.empty())
-        {
-            std::optional<uint64_t> best;
-            int bestRssi = -999;
-            for (auto const& kv : discovered)
-            {
-                auto const& item = kv.second;
-                if (rejected.count(item.bluetoothAddress) > 0) continue;
-                if (IsAddressClaimedByOtherLocked(item.bluetoothAddress, target.monitorId)) continue;
-                if (item.deviceId && *item.deviceId == target.deviceId)
-                {
-                    if (!best || item.rssi > bestRssi)
-                    {
-                        best = item.bluetoothAddress;
-                        bestRssi = item.rssi;
-                    }
-                }
-            }
-            return best;
-        }
-
-        // 2. 未指定短 ID 时优先匹配记住的蓝牙地址
-        if (preferredAddr && rejected.count(*preferredAddr) == 0 &&
-            !IsAddressClaimedByOtherLocked(*preferredAddr, target.monitorId) &&
-            discovered.find(*preferredAddr) != discovered.end())
-        {
-            return *preferredAddr;
-        }
-
-        // 3. 兼容旧版无短 ID APK：选择信号最强且未被其他会话预留的设备
-        std::optional<uint64_t> fallback;
-        int bestRssi = -999;
-        for (auto const& kv : discovered)
-        {
-            auto const& item = kv.second;
-            if (rejected.count(item.bluetoothAddress) > 0) continue;
-            if (IsAddressClaimedByOtherLocked(item.bluetoothAddress, target.monitorId)) continue;
-            if (item.deviceId && IsDeviceIdReservedByOtherLocked(*item.deviceId, target.monitorId)) continue;
-            if (!fallback || item.rssi > bestRssi)
-            {
-                fallback = item.bluetoothAddress;
-                bestRssi = item.rssi;
-            }
-        }
-        return fallback;
+        return BleProtocol::SelectDiscoveredBleAddress(
+            discovered,
+            target.deviceId,
+            preferredAddr,
+            minLastSeenMs,
+            rejected,
+            [this, &target](uint64_t addr) {
+                return IsAddressClaimedByOtherLocked(addr, target.monitorId);
+            },
+            [this, &target](std::string const& devId) {
+                return IsDeviceIdReservedByOtherLocked(devId, target.monitorId);
+            },
+            recentlyFailedAddresses,
+            nowMs);
     }
 
     static bool WriteCommandChunks(
@@ -836,15 +816,21 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         int currentBackoffMs = BleProtocol::kInitialRetryBackoffMs;
         bool triedPreferredDirect = false;
         std::unordered_set<uint64_t> rejectedAddresses;
+        std::unordered_map<uint64_t, uint64_t> failedAddressDeprioritizeUntil;
 
         while (!session->stopped.load())
         {
-            // 睡眠 / 扫描期间收到手动重连或系统唤醒：重置指数退避、允许重新直连记住的地址并清空临时黑名单
+            // 睡眠 / 扫描期间收到手动重连或系统唤醒：重置指数退避、清空临时黑名单与失败降权表；
+            // 已知设备短 ID 时不盲连可能已轮换的旧 RPA，直接走新鲜广播扫描；旧版无短 ID APK 保留直连。
             if (session->resetBackoffRequested.exchange(false))
             {
                 currentBackoffMs = BleProtocol::kInitialRetryBackoffMs;
-                triedPreferredDirect = false;
                 rejectedAddresses.clear();
+                failedAddressDeprioritizeUntil.clear();
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    triedPreferredDirect = !session->target.deviceId.empty();
+                }
             }
 
             // 1. 检查本机蓝牙适配器与开关状态
@@ -881,6 +867,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
             if (!targetAddress)
             {
                 EmitStatus(session, BleStatus::Scanning, std::nullopt);
+                uint64_t const scanStartedMs = static_cast<uint64_t>(GetTickCount64());
                 auto scanDeadline = std::chrono::steady_clock::now() + kScanTimeout;
                 DetachedWatcher staleOnEnter;
                 DetachedWatcher staleOnExit;
@@ -896,7 +883,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                     }
                     while (!session->stopped.load())
                     {
-                        targetAddress = MatchDiscoveredForSessionLocked(session->target, rejectedAddresses);
+                        uint64_t const nowMs = static_cast<uint64_t>(GetTickCount64());
+                        targetAddress = MatchDiscoveredForSessionLocked(
+                            session->target,
+                            scanStartedMs,
+                            rejectedAddresses,
+                            failedAddressDeprioritizeUntil,
+                            nowMs);
                         if (targetAddress)
                         {
                             break;
@@ -924,6 +917,16 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 {
                     auto backoff = BleProtocol::ComputeRetryBackoffMs(currentBackoffMs);
                     currentBackoffMs = backoff.nextBackoffMs;
+                    std::string targetDevId;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        targetDevId = session->target.deviceId;
+                    }
+                    MiDisplay::AppLogger::Shared().Warn(
+                        "BLE scan timeout: monitorId=" + session->monitorId +
+                        " deviceId=" + (targetDevId.empty() ? std::string("<none>") : targetDevId) +
+                        " backoffMs=" + std::to_string(backoff.waitMs),
+                        MiDisplay::LogCategory::Ble);
                     EmitStatus(session, BleStatus::Retrying, std::nullopt);
                     if (!InterruptibleSleep(session, std::chrono::milliseconds(backoff.waitMs)))
                     {
@@ -945,7 +948,10 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
 
             bool immediateRetry = false;
             bool suspendAuthFailed = false;
+            bool reachedReady = false;
             std::optional<std::string> backoffErrorCode;
+            char const* failStage = nullptr;
+            std::string const formattedConnectAddr = BleProtocol::FormatBluetoothAddress(connectAddr);
 
             // 3. 建立免配对 GATT 连接、订阅 Notify 并完成 AUTH 握手
             {
@@ -973,6 +979,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                     }
                     if (gattSession)
                     {
+                        try { gattSession.MaintainConnection(false); } catch (...) {}
                         try { gattSession.Close(); } catch (...) {}
                         gattSession = nullptr;
                     }
@@ -1008,8 +1015,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                     {
                         bleDevice = *devOpt;
                     }
+                    else if (!session->stopped.load())
+                    {
+                        failStage = "from_addr";
+                    }
 
                     size_t maxChunkSize = 20;
+                    uint16_t negotiatedMtu = 23;
                     if (bleDevice && !session->stopped.load())
                     {
                         std::weak_ptr<ConnectionNotifyBridge> weakBridge = bridge;
@@ -1047,9 +1059,17 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                             if (*sessOpt)
                             {
                                 gattSession = *sessOpt;
+                                try
+                                {
+                                    gattSession.MaintainConnection(true);
+                                }
+                                catch (...)
+                                {
+                                }
                                 uint16_t pdu = gattSession.MaxPduSize();
                                 if (pdu > 23)
                                 {
+                                    negotiatedMtu = pdu;
                                     maxChunkSize = static_cast<size_t>(pdu - 3);
                                 }
                             }
@@ -1062,6 +1082,10 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                         if (svcOpt && svcOpt->Status() == GattCommunicationStatus::Success && svcOpt->Services().Size() > 0)
                         {
                             gattService = svcOpt->Services().GetAt(0);
+                        }
+                        else if (!session->stopped.load())
+                        {
+                            failStage = "service";
                         }
                     }
 
@@ -1091,6 +1115,10 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                 commandChar = candCmd;
                                 responseChar = candRsp;
                             }
+                        }
+                        if ((!commandChar || !responseChar) && !session->stopped.load())
+                        {
+                            failStage = "chars";
                         }
                     }
 
@@ -1160,6 +1188,10 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                             kCommandTimeout,
                             session->stopped);
                         cccdReady = cccdStatus && *cccdStatus == GattCommunicationStatus::Success;
+                        if (!cccdReady && !session->stopped.load())
+                        {
+                            failStage = "cccd";
+                        }
                     }
 
                     if (cccdReady && !session->stopped.load())
@@ -1173,11 +1205,19 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                             session->authPayload,
                             maxChunkSize);
 
-                        if (authRoundTrip)
+                        if (!authRoundTrip)
+                        {
+                            if (!session->stopped.load())
+                            {
+                                failStage = "auth_timeout";
+                            }
+                        }
+                        else
                         {
                             auto const& [authResp, authRtt] = *authRoundTrip;
                             if (!authResp.ok)
                             {
+                                failStage = "auth_rejected";
                                 if (authResp.err && *authResp.err == BleProtocol::kRateLimitedError)
                                 {
                                     backoffErrorCode = std::string(BleProtocol::kRateLimitedError);
@@ -1192,12 +1232,14 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                      *authResp.deviceId != session->target.deviceId)
                             {
                                 // 连接到了错误的同型号显示器，拉黑该地址立即重新扫描
+                                failStage = "wrong_device_id";
                                 rejectedAddresses.insert(connectAddr);
                                 immediateRetry = true;
                             }
                             else
                             {
                                 // 鉴权通过！重置退避并立即同步 STATE + 采样 PING RTT
+                                reachedReady = true;
                                 currentBackoffMs = BleProtocol::kInitialRetryBackoffMs;
                                 std::optional<std::string> resolvedId = authResp.deviceId;
                                 if (!resolvedId && !session->target.deviceId.empty())
@@ -1219,6 +1261,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                     session->ready.store(true);
                                 }
                                 EmitStatus(session, BleStatus::Ready, authRtt);
+                                MiDisplay::AppLogger::Shared().Info(
+                                    "BLE connected: monitorId=" + session->monitorId +
+                                    " deviceId=" + (resolvedId ? *resolvedId : std::string("<none>")) +
+                                    " addr=" + formattedAddr +
+                                    " mtu=" + std::to_string(negotiatedMtu) +
+                                    " authRttMs=" + std::to_string(authRtt),
+                                    MiDisplay::LogCategory::Ble);
 
                                 // 立即同步一次完整状态（STATE\n）
                                 if (auto stateSync = BleProtocol::Command::State().Encode())
@@ -1251,6 +1300,15 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                 }
 
                                 auto nextPingAt = std::chrono::steady_clock::now() + kPeriodicPingInterval;
+                                char const* readyExitReason = "stopped";
+
+                                auto classifyBridgeOrFallback = [&](char const* fallbackReason) -> char const* {
+                                    if (session->stopped.load()) return "stopped";
+                                    std::lock_guard<std::mutex> lock(bridge->mutex);
+                                    if (bridge->disconnected) return "disconnected";
+                                    if (bridge->protocolFailed) return "protocol_failed";
+                                    return fallbackReason;
+                                };
 
                                 // 4. Ready 命令与状态推送主循环
                                 while (!session->stopped.load())
@@ -1258,11 +1316,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                     // 先处理后台收到的主动 STATE 推送或断线标记
                                     std::vector<BleProtocol::Response> pushes;
                                     bool linkBroken = false;
+                                    bool isDisconnected = false;
                                     {
                                         std::lock_guard<std::mutex> lock(bridge->mutex);
                                         if (bridge->disconnected || bridge->protocolFailed)
                                         {
                                             linkBroken = true;
+                                            isDisconnected = bridge->disconnected;
                                         }
                                         else
                                         {
@@ -1283,6 +1343,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                     }
                                     if (linkBroken)
                                     {
+                                        readyExitReason = isDisconnected ? "disconnected" : "protocol_failed";
                                         break;
                                     }
 
@@ -1300,11 +1361,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                         }
                                         if (session->stopped.load())
                                         {
+                                            readyExitReason = "stopped";
                                             break;
                                         }
                                         if (session->wakeRequested)
                                         {
                                             session->wakeRequested = false;
+                                            readyExitReason = "wake";
                                             break;
                                         }
                                         if (!session->queue.empty())
@@ -1329,6 +1392,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                             {
                                                 nextCmd->completion(std::nullopt, std::nullopt);
                                             }
+                                            readyExitReason = classifyBridgeOrFallback("cmd_timeout");
                                             break;
                                         }
                                         if (nextCmd->command.name == BleProtocol::CommandName::Ping && rt->first.ok)
@@ -1346,6 +1410,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                         auto pingEncoded = BleProtocol::Command::Ping().Encode();
                                         if (!pingEncoded)
                                         {
+                                            readyExitReason = "protocol_failed";
                                             break;
                                         }
                                         auto rt = ExecuteRoundTrip(
@@ -1357,11 +1422,26 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                             maxChunkSize);
                                         if (!rt || !rt->first.ok)
                                         {
+                                            readyExitReason = classifyBridgeOrFallback("ping_timeout");
                                             break;
                                         }
                                         EmitStatus(session, BleStatus::Ready, rt->second);
                                         nextPingAt = std::chrono::steady_clock::now() + kPeriodicPingInterval;
                                     }
+                                }
+
+                                std::string const exitMsg =
+                                    "BLE ready exited: monitorId=" + session->monitorId +
+                                    " deviceId=" + (resolvedId ? *resolvedId : std::string("<none>")) +
+                                    " reason=" + readyExitReason;
+                                if (std::string_view(readyExitReason) == "stopped" ||
+                                    std::string_view(readyExitReason) == "wake")
+                                {
+                                    MiDisplay::AppLogger::Shared().Info(exitMsg, MiDisplay::LogCategory::Ble);
+                                }
+                                else
+                                {
+                                    MiDisplay::AppLogger::Shared().Warn(exitMsg, MiDisplay::LogCategory::Ble);
                                 }
                             }
                         }
@@ -1369,6 +1449,13 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 }
                 catch (...)
                 {
+                    if (!reachedReady && !failStage && !session->stopped.load())
+                    {
+                        failStage = !bleDevice ? "from_addr"
+                            : !gattService ? "service"
+                            : (!commandChar || !responseChar) ? "chars"
+                            : "cccd";
+                    }
                 }
 
                 session->ready.store(false);
@@ -1381,8 +1468,31 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 break;
             }
 
+            // 断线或建连失败后从扫描缓存与已知服务集合中剔除该地址，防止下次扫描命中死缓存；
+            // 已知设备短 ID 时不再盲连可能已轮换的旧 preferredAddress，直接走新鲜广播扫描。
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                discovered.erase(connectAddr);
+                knownServiceAddresses.erase(connectAddr);
+                if (!session->target.deviceId.empty())
+                {
+                    triedPreferredDirect = true;
+                }
+            }
+            if (!reachedReady)
+            {
+                uint64_t const failNowMs = static_cast<uint64_t>(GetTickCount64());
+                failedAddressDeprioritizeUntil[connectAddr] = failNowMs + BleProtocol::kFailedAddressDeprioritizeMs;
+            }
+
             if (suspendAuthFailed)
             {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "BLE handshake failed: monitorId=" + session->monitorId +
+                    " addr=" + formattedConnectAddr +
+                    " stage=" + (failStage ? failStage : "auth_rejected") +
+                    " backoffMs=0",
+                    MiDisplay::LogCategory::Ble);
                 EmitStatus(session, BleStatus::AuthFailed, std::nullopt);
                 std::unique_lock<std::mutex> lock(session->mutex);
                 session->cv.wait(lock, [&session] {
@@ -1395,6 +1505,12 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
 
             if (immediateRetry)
             {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "BLE handshake failed: monitorId=" + session->monitorId +
+                    " addr=" + formattedConnectAddr +
+                    " stage=" + (failStage ? failStage : "wrong_device_id") +
+                    " backoffMs=0",
+                    MiDisplay::LogCategory::Ble);
                 continue;
             }
 
@@ -1402,6 +1518,15 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                 currentBackoffMs,
                 backoffErrorCode ? std::optional<std::string_view>(*backoffErrorCode) : std::nullopt);
             currentBackoffMs = backoff.nextBackoffMs;
+            if (!reachedReady)
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "BLE handshake failed: monitorId=" + session->monitorId +
+                    " addr=" + formattedConnectAddr +
+                    " stage=" + (failStage ? failStage : "from_addr") +
+                    " backoffMs=" + std::to_string(backoff.waitMs),
+                    MiDisplay::LogCategory::Ble);
+            }
             EmitStatus(session, BleStatus::Retrying, std::nullopt);
             if (!InterruptibleSleep(session, std::chrono::milliseconds(backoff.waitMs)))
             {

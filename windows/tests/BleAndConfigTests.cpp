@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -924,6 +926,110 @@ namespace
                 "Fallback HDMI lock stays sticky under DP transport");
         });
     }
+
+    void TestBleDiscoveryFreshnessAndSelection(TestRunner& t)
+    {
+        using namespace BleProtocol;
+
+        auto neverClaimed = [](uint64_t) { return false; };
+        auto neverReserved = [](std::string const&) { return false; };
+
+        t.Case("过期缓存免疫：旧 RPA 高 RSSI 不劫持本次扫描，收到新 RPA 立即命中", [&] {
+            uint64_t const oldRpa = 0xAA1122334455ULL;
+            uint64_t const newRpa = 0xBB6677889900ULL;
+            uint64_t const scanStartedMs = 600000ULL;
+
+            std::unordered_map<uint64_t, DiscoveredBleDevice> discovered;
+            discovered[oldRpa] = DiscoveredBleDevice{ oldRpa, "A3F91C02", "Redmi G Pro 27U", -45, 1000ULL };
+
+            std::unordered_set<uint64_t> rejected;
+            std::unordered_map<uint64_t, uint64_t> failedUntil;
+
+            // 未收到 scanStartedMs 之后的新广播前，必须忽略陈旧缓存
+            auto beforeNewAdv = SelectDiscoveredBleAddress(
+                discovered, "A3F91C02", oldRpa, scanStartedMs, rejected,
+                neverClaimed, neverReserved, failedUntil, scanStartedMs + 50);
+            t.Check(!beforeNewAdv.has_value(), "Stale high-RSSI RPA must not be selected before live advertisement");
+
+            // 收到新 RPA 广播（即便 RSSI 低于旧 RPA），必须命中新 RPA
+            discovered[newRpa] = DiscoveredBleDevice{ newRpa, "A3F91C02", "Redmi G Pro 27U", -62, 600200ULL };
+            auto afterNewAdv = SelectDiscoveredBleAddress(
+                discovered, "A3F91C02", oldRpa, scanStartedMs, rejected,
+                neverClaimed, neverReserved, failedUntil, 600250ULL);
+            t.Check(afterNewAdv.has_value() && *afterNewAdv == newRpa,
+                "Fresh lower-RSSI RPA must win over stale high-RSSI RPA");
+
+            // 无 deviceId 的旧版 APK 匹配 preferredAddress 同样校验新鲜度
+            auto stalePreferred = SelectDiscoveredBleAddress(
+                discovered, "", oldRpa, scanStartedMs, rejected,
+                neverClaimed, neverReserved, failedUntil, 600250ULL);
+            t.Check(stalePreferred.has_value() && *stalePreferred == newRpa,
+                "Stale preferredAddress is skipped in favor of fresh fallback candidate");
+        });
+
+        t.Case("同地址存活重连：唯一活跃候选即便处于短期失败降权期也立即选中", [&] {
+            uint64_t const liveAddr = 0xCC1122334455ULL;
+            uint64_t const scanStartedMs = 700000ULL;
+
+            std::unordered_map<uint64_t, DiscoveredBleDevice> discovered;
+            discovered[liveAddr] = DiscoveredBleDevice{ liveAddr, "CB4E64FF", "Redmi G Pro 27U", -58, 700150ULL };
+
+            std::unordered_set<uint64_t> rejected;
+            std::unordered_map<uint64_t, uint64_t> failedUntil;
+            failedUntil[liveAddr] = scanStartedMs + kFailedAddressDeprioritizeMs;
+
+            auto selected = SelectDiscoveredBleAddress(
+                discovered, "CB4E64FF", liveAddr, scanStartedMs, rejected,
+                neverClaimed, neverReserved, failedUntil, 700200ULL);
+            t.Check(selected.has_value() && *selected == liveAddr,
+                "Sole active deprioritized candidate must still be selected immediately");
+        });
+
+        t.Case("双活跃候选降权优先：优先选择未处于近期失败降权期的候选，过期后恢复按 RSSI 排序", [&] {
+            uint64_t const deprioritizedAddr = 0xDD1122334455ULL;
+            uint64_t const healthyAddr = 0xEE6677889900ULL;
+            uint64_t const scanStartedMs = 800000ULL;
+
+            std::unordered_map<uint64_t, DiscoveredBleDevice> discovered;
+            discovered[deprioritizedAddr] = DiscoveredBleDevice{ deprioritizedAddr, "6834A8E9", "Mon", -48, 800100ULL };
+            discovered[healthyAddr] = DiscoveredBleDevice{ healthyAddr, "6834A8E9", "Mon", -65, 800120ULL };
+
+            std::unordered_set<uint64_t> rejected;
+            std::unordered_map<uint64_t, uint64_t> failedUntil;
+            failedUntil[deprioritizedAddr] = 800000ULL + kFailedAddressDeprioritizeMs;
+
+            // 降权期内：即便 deprioritizedAddr 信号更强，也必须优先选 healthyAddr
+            auto duringWindow = SelectDiscoveredBleAddress(
+                discovered, "6834A8E9", std::nullopt, scanStartedMs, rejected,
+                neverClaimed, neverReserved, failedUntil, 805000ULL);
+            t.Check(duringWindow.has_value() && *duringWindow == healthyAddr,
+                "Non-deprioritized active candidate must beat stronger recently-failed candidate");
+
+            // 降权期满（nowMs >= until）后恢复按 RSSI 择优
+            auto afterWindow = SelectDiscoveredBleAddress(
+                discovered, "6834A8E9", std::nullopt, scanStartedMs, rejected,
+                neverClaimed, neverReserved, failedUntil, 800000ULL + kFailedAddressDeprioritizeMs);
+            t.Check(afterWindow.has_value() && *afterWindow == deprioritizedAddr,
+                "After deprioritization expires, stronger RSSI candidate wins again");
+        });
+
+        t.Case("过期清理：PruneStaleDiscoveredDevices 精确清理超时条目并保留边界与新鲜条目", [&] {
+            std::unordered_map<uint64_t, DiscoveredBleDevice> discovered;
+            discovered[0x111111111111ULL] = DiscoveredBleDevice{ 0x111111111111ULL, "AAAAAAAA", "Stale", -50, 10000ULL };
+            discovered[0x222222222222ULL] = DiscoveredBleDevice{ 0x222222222222ULL, "BBBBBBBB", "Boundary", -55, 40000ULL };
+            discovered[0x333333333333ULL] = DiscoveredBleDevice{ 0x333333333333ULL, "CCCCCCCC", "Fresh", -60, 95000ULL };
+
+            // nowMs = 100000, maxAgeMs = 60000:
+            // - 10000 (age 90000 > 60000) -> 清除
+            // - 40000 (age 60000 == 60000) -> 保留
+            // - 95000 (age 5000 < 60000) -> 保留
+            size_t removed = PruneStaleDiscoveredDevices(discovered, 100000ULL, kDiscoveredPruneAgeMs);
+            t.Check(removed == 1, "Exactly one stale entry removed");
+            t.Check(discovered.find(0x111111111111ULL) == discovered.end(), "Stale entry pruned");
+            t.Check(discovered.find(0x222222222222ULL) != discovered.end(), "Exact boundary entry kept");
+            t.Check(discovered.find(0x333333333333ULL) != discovered.end(), "Fresh entry kept");
+        });
+    }
 }
 
 int RunBleAndConfigTests(bool verbose = true)
@@ -936,6 +1042,7 @@ int RunBleAndConfigTests(bool verbose = true)
     TestPictureAndDimming(runner);
     TestTransportRouterAndConfig(runner);
     TestPortHostProtocolAndAttribution(runner);
+    TestBleDiscoveryFreshnessAndSelection(runner);
     return runner.passed;
 }
 
