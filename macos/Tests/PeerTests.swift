@@ -2613,6 +2613,158 @@ func runPeerTests() {
         try peerExpect(engineB.isBulkConnected, "peer side must accept healed Bulk session")
     }
 
+    // 32. Off-Host Soft Disconnect / Reconnect Layout Guard (Incremental Reconcile Preserves Calibrated Peer Coordinates)
+    test("异机自动软断开/恢复保护窗口：增量 reconcileUnifiedLayout 不推偏已校准的对端屏幕坐标") {
+        // 用户已实屏校准的双机四屏布局：
+        // - mac-shared（双机共享智能屏）在最左 (-599.3, 0.0)
+        // - mac-builtin 在中左 (0.0, 0.0)
+        // - win-fixed（对端 Windows 屏）夹在中间 (360.0, -50.0)
+        // - mac-ext 在最右 (970.0, -50.0)
+        // 注意：在 macOS OS 坐标系中 mac-ext 直接紧邻 mac-builtin（boundsX = 1728），
+        // 若软断开误走 updateLocalClusterFromOsChange 会按 OS 边界把 mac-ext 拉回 xMm=344.7 并推飞 win-fixed！
+        let calibratedLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 5000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-shared",
+                    pnpId: "XMI27B3", serialNumber: 3003, name: "共享智能屏", isBuiltin: false, isPrimary: false,
+                    widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: -599.3, yMm: 0.0,
+                    smartMonitorId: "SM-SHARED-01"
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-builtin",
+                    name: "Mac 内置屏", isBuiltin: true, isPrimary: true,
+                    widthMm: 344.7, heightMm: 223.4, logicalW: 1728, logicalH: 1117,
+                    xMm: 0.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "win-1", hostOs: "windows", hostName: "Win-PC", displayKey: "win-fixed",
+                    pnpId: "DEL1001", serialNumber: 1001, name: "Win 中屏", isBuiltin: false, isPrimary: true,
+                    widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 360.0, yMm: -50.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "mac-1", hostOs: "macos", hostName: "MacBook Pro", displayKey: "mac-ext",
+                    pnpId: "DEL2002", serialNumber: 2002, name: "Mac 右屏", isBuiltin: false, isPrimary: false,
+                    widthMm: 599.3, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 970.0, yMm: -50.0
+                ),
+            ]
+        )
+
+        // 阶段 1：mac-shared 切去 Windows 并触发自动软断开（isActive=false），Mac 仍保留 mac-builtin + mac-ext
+        let macAfterSoftDisconnect = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "mac-builtin", name: "Mac 内置屏", pnpId: "", serialNumber: 0,
+                    boundsX: 0, boundsY: 0, boundsW: 1728, boundsH: 1117,
+                    pixelWidth: 3456, pixelHeight: 2234, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 344.7, orientedHeightMm: 223.4,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "mac-ext", name: "Mac 右屏", pnpId: "DEL2002", serialNumber: 2002,
+                    boundsX: 1728, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 15
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "mac-shared", name: "共享智能屏", pnpId: "XMI27B3", serialNumber: 3003,
+                    boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: false, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "SM-SHARED-01"
+                ),
+            ]
+        )
+        let winTopo = PeerHostTopology(
+            hostId: "win-1", hostName: "Win-PC", os: "windows", activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "win-fixed", name: "Win 中屏", pnpId: "DEL1001", serialNumber: 1001,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+
+        // 对照：若未受保护而误走 updateLocalClusterFromOsChange，会重建本机集群并推飞 win-fixed
+        let unguarded = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: calibratedLayout,
+            localTopology: macAfterSoftDisconnect,
+            peerTopology: winTopo,
+            updatedAtMs: 5500
+        )
+        let unguardedWin = unguarded.displays.first(where: { $0.displayKey == "win-fixed" })!
+        try peerExpect(abs(unguardedWin.xMm - 360.0) > 10.0 || abs(unguardedWin.yMm - (-50.0)) > 10.0, "对照场景下 updateLocalClusterFromOsChange 确实会推偏对端屏")
+
+        // 保护窗口内走增量 reconcileUnifiedLayout：所有已校准坐标保持 0 漂移，对端 win-fixed 绝不被推飞
+        let afterDisconnect = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: calibratedLayout,
+            localTopology: macAfterSoftDisconnect,
+            peerTopology: winTopo,
+            updatedByHostId: calibratedLayout.updatedByHostId,
+            updatedAtMs: calibratedLayout.updatedAtMs
+        )
+        try peerExpectEqual(afterDisconnect.displays.count, 3)
+        try peerExpectEqual(afterDisconnect.updatedAtMs, 5000, "保护窗口增量合并不得虚抬布局时间戳")
+        let dWin = afterDisconnect.displays.first(where: { $0.displayKey == "win-fixed" })!
+        let dExt = afterDisconnect.displays.first(where: { $0.displayKey == "mac-ext" })!
+        let dBuiltin = afterDisconnect.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        try peerExpectClose(dWin.xMm, 360.0, tolerance: 0.1, "自动软断开期间对端已校准屏 X 不可被推偏")
+        try peerExpectClose(dWin.yMm, -50.0, tolerance: 0.1, "自动软断开期间对端已校准屏 Y 不可被推偏")
+        try peerExpectClose(dExt.xMm, 970.0, tolerance: 0.1, "自动软断开期间本机保留屏 X 不可漂移")
+        try peerExpectClose(dExt.yMm, -50.0, tolerance: 0.1, "自动软断开期间本机保留屏 Y 不可漂移")
+        try peerExpectClose(dBuiltin.xMm, 0.0, tolerance: 0.1)
+        try peerExpectClose(dBuiltin.yMm, 0.0, tolerance: 0.1)
+
+        // 阶段 2：mac-shared 自动恢复重连（isActive=true）同样走增量 reconcileUnifiedLayout：
+        // 已校准的 win-fixed 与 mac-ext 坐标仍保持 0 漂移，mac-shared 精准复位到左侧
+        let macAfterReconnect = PeerHostTopology(
+            hostId: "mac-1", hostName: "MacBook Pro", os: "macos", activeDisplayCount: 3,
+            displays: [
+                macAfterSoftDisconnect.displays[0],
+                macAfterSoftDisconnect.displays[1],
+                PeerDisplayDescriptor(
+                    displayKey: "mac-shared", name: "共享智能屏", pnpId: "XMI27B3", serialNumber: 3003,
+                    boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 5120, pixelHeight: 2880, scaleFactor: 2.0, rotationDegrees: 0,
+                    orientedWidthMm: 599.3, orientedHeightMm: 336.0,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0,
+                    smartMonitorId: "SM-SHARED-01"
+                ),
+            ]
+        )
+        let afterReconnect = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: afterDisconnect,
+            localTopology: macAfterReconnect,
+            peerTopology: winTopo,
+            updatedByHostId: afterDisconnect.updatedByHostId,
+            updatedAtMs: afterDisconnect.updatedAtMs
+        )
+        try peerExpectEqual(afterReconnect.displays.count, 4)
+        let rWin = afterReconnect.displays.first(where: { $0.displayKey == "win-fixed" })!
+        let rExt = afterReconnect.displays.first(where: { $0.displayKey == "mac-ext" })!
+        let rShared = afterReconnect.displays.first(where: { $0.displayKey == "mac-shared" })!
+        try peerExpectClose(rWin.xMm, 360.0, tolerance: 0.1, "自动恢复期间对端已校准屏 X 不可被推偏")
+        try peerExpectClose(rWin.yMm, -50.0, tolerance: 0.1, "自动恢复期间对端已校准屏 Y 不可被推偏")
+        try peerExpectClose(rExt.xMm, 970.0, tolerance: 0.1, "自动恢复期间本机右屏 X 不可漂移")
+        try peerExpectClose(rExt.yMm, -50.0, tolerance: 0.1, "自动恢复期间本机右屏 Y 不可漂移")
+        try peerExpectClose(rShared.xMm, -599.3, tolerance: 0.1, "恢复的共享屏应回到左侧已校准位置")
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

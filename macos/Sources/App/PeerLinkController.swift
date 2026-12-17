@@ -41,6 +41,8 @@ final class PeerLinkController: ObservableObject {
     var onIncomingCalibrationCursorSync: ((CalibrationCursorSyncPayload) -> Void)?
     /// 校准期间收到对端 `0x11 SharedLayoutSync` 胜出布局后的专用回调（由校准控制器按 `.forSession` 分级提交）
     var onIncomingCalibrationLayoutApplied: ((UnifiedWorkspaceLayout, Bool) -> Void)?
+    /// 对端拓扑更新或连接状态变化时回调（供 `AppState` 立即复评被对端佐证暂缓的异机离线逃生阀）
+    var onPeerTopologyOrLinkChanged: (() -> Void)?
 
     let identityStore: PeerIdentityStore
     let connection: PeerConnectionEngine
@@ -49,6 +51,7 @@ final class PeerLinkController: ObservableObject {
 
     private var clockCalibrator: PeerClockCalibrator
     private var suppressOsLayoutCallbackUntilMs: Int64 = 0
+    private var suppressOsLayoutPushUntil: Date = .distantPast
     private var lastLocalOsBoundsSignature: String = ""
     private var hasInitializedLocalOsBoundsSignature: Bool = false
 
@@ -354,6 +357,17 @@ final class PeerLinkController: ObservableObject {
         } else {
             unifiedLayout = nil
         }
+        onPeerTopologyOrLinkChanged?()
+    }
+
+    /// 异机分屏自动软断开/恢复及其随后异步到达的系统显示重配置回调窗口内，
+    /// 禁止将自动拓扑变化误判为“用户在系统设置中主动拖动屏幕排列”，强制走增量 `reconcileUnifiedLayout` 保护已校准坐标。
+    func suppressOsLayoutPush(for duration: TimeInterval) {
+        guard duration > 0 else { return }
+        let target = Date().addingTimeInterval(duration)
+        if target > suppressOsLayoutPushUntil {
+            suppressOsLayoutPushUntil = target
+        }
     }
 
     // MARK: - 拓扑构建、多屏统一布局同步与 macOS 系统排列写回
@@ -431,7 +445,10 @@ final class PeerLinkController: ObservableObject {
 
         let boundsSignature = Self.activeBoundsSignature(for: descriptors)
         let nowMs = PeerLayoutEngine.currentEpochMs()
-        let isSuppressed = (nowMs <= suppressOsLayoutCallbackUntilMs) || isCalibrationActiveProvider()
+        let isOffHostLayoutPushSuppressed = Date() < suppressOsLayoutPushUntil
+        let isSuppressed = (nowMs <= suppressOsLayoutCallbackUntilMs)
+            || isCalibrationActiveProvider()
+            || isOffHostLayoutPushSuppressed
         let boundsActuallyChanged = hasInitializedLocalOsBoundsSignature && boundsSignature != lastLocalOsBoundsSignature
         hasInitializedLocalOsBoundsSignature = true
         lastLocalOsBoundsSignature = boundsSignature
@@ -453,6 +470,12 @@ final class PeerLinkController: ObservableObject {
                 _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: updated)
             }
         } else {
+            if fromOsDisplayChange && isOffHostLayoutPushSuppressed && boundsActuallyChanged {
+                AppLogger.shared.info(
+                    "PeerLink 处于异机自动软断开/恢复保护窗口，跳过 OS 布局重排覆盖，改走增量 reconcileUnifiedLayout 保护已校准坐标",
+                    category: .peer
+                )
+            }
             // 防回环窗口内或常规刷新：仅刷新元数据与补齐缺失屏幕，不覆盖用户布局坐标也不虚抬时间戳
             let existingStamp = unifiedLayout?.updatedAtMs ?? canonicalNowMs()
             let existingBy = unifiedLayout?.updatedByHostId ?? identityStore.hostId
@@ -464,14 +487,22 @@ final class PeerLinkController: ObservableObject {
                 updatedAtMs: existingStamp,
                 rememberedOrigins: rememberedOrigins
             )
-            if reconciled != unifiedLayout {
+            let reconciledChanged = (reconciled != unifiedLayout)
+            if reconciledChanged {
                 unifiedLayout = reconciled
                 if pairedPeer != nil {
                     identityStore.saveUnifiedLayout(reconciled)
                 }
             }
-            if topologyChanged && isConnected {
-                sendLocalTopologyWithCurrentTransport()
+            if isConnected {
+                if topologyChanged {
+                    sendLocalTopologyWithCurrentTransport()
+                }
+                if isOffHostLayoutPushSuppressed && reconciledChanged {
+                    var syncCopy = reconciled
+                    syncCopy.applyToSystem = false
+                    _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: syncCopy)
+                }
             }
         }
     }
@@ -830,6 +861,9 @@ final class PeerLinkController: ObservableObject {
             linkDiagTimer?.invalidate()
             linkDiagTimer = nil
             recomputeLinkDiagnostics()
+        }
+        if isConnected != wasConnected {
+            onPeerTopologyOrLinkChanged?()
         }
     }
 
@@ -1602,6 +1636,7 @@ final class PeerLinkController: ObservableObject {
                 }
             }
         }
+        onPeerTopologyOrLinkChanged?()
     }
 
     private func handleIncomingUnifiedLayout(_ remote: UnifiedWorkspaceLayout) {

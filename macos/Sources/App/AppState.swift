@@ -807,6 +807,34 @@ final class AppState: ObservableObject {
             guard let self else { return false }
             return self.displayManager.applyDisplayOrigins(origins, configureOption: configureOption)
         }
+        peerLink.onPeerTopologyOrLinkChanged = { [weak self] in
+            self?.evaluateOffHostDisconnect()
+        }
+    }
+
+    /// 判断某台智能屏是否在在线 PeerLink 的对端拓扑中存在同 `smartMonitorId` 且 `isActive == true` 的活跃屏
+    private func isMonitorConfirmedActiveOnPeer(_ controller: MonitorController) -> Bool {
+        guard peerLink.isConnected,
+              let peerTopology = peerLink.peerTopology,
+              let localSmartMonitorId = Config.normalizeDeviceId(controller.profile.bluetooth.deviceId) else {
+            return false
+        }
+        return peerTopology.displays.contains { display in
+            guard display.isActive,
+                  let peerSmartId = Config.normalizeDeviceId(display.smartMonitorId) else {
+                return false
+            }
+            return peerSmartId == localSmartMonitorId
+        }
+    }
+
+    private func offHostLogContext(for controller: MonitorController?, peerConfirmed: Bool) -> String {
+        guard let controller else {
+            return "(online=false, ble=false, adb=false, src=-, lockedPort=-, peerConfirmed=\(peerConfirmed))"
+        }
+        let srcText = controller.currentSource.map(String.init) ?? "-"
+        let lockedText = controller.lockedLocalPort.map(String.init) ?? "-"
+        return "(online=\(controller.online), ble=\(controller.bluetoothHealth.online), adb=\(controller.adbHealth.online), src=\(srcText), lockedPort=\(lockedText), peerConfirmed=\(peerConfirmed))"
     }
 
     private func buildPeerSmartMonitorBindings() -> [PeerSmartMonitorBinding] {
@@ -823,21 +851,13 @@ final class AppState: ObservableObject {
                 currentSource: controller.currentSource,
                 switchingTargetSource: controller.switchingTargetSource,
                 lockedLocalPort: controller.lockedLocalPort,
-                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort
+                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
+                peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller)
             )
-            let effectiveLocalPort = OffHostDisconnectPolicy.effectiveLocalPort(for: snapshot, in: offHostDisconnectState)
-            let effectiveSource = controller.switchingTargetSource ?? controller.currentSource
-            let isVisiblyOnOtherHost: Bool
-            if controller.online,
-               let localPort = effectiveLocalPort,
-               OffHostDisconnectPolicy.validPhysicalSources.contains(localPort),
-               let source = effectiveSource,
-               OffHostDisconnectPolicy.validPhysicalSources.contains(source),
-               source != localPort {
-                isVisiblyOnOtherHost = true
-            } else {
-                isVisiblyOnOtherHost = false
-            }
+            let isVisiblyOnOtherHost = OffHostDisconnectPolicy.isVisiblyOnOtherHost(
+                for: snapshot,
+                in: offHostDisconnectState
+            )
             bindings.append(PeerSmartMonitorBinding(
                 displayId: displayId,
                 smartMonitorId: smartMonitorId,
@@ -860,21 +880,13 @@ final class AppState: ObservableObject {
                     currentSource: controller.currentSource,
                     switchingTargetSource: controller.switchingTargetSource,
                     lockedLocalPort: controller.lockedLocalPort,
-                    pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort
+                    pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
+                    peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller)
                 )
-                let effectiveLocalPort = OffHostDisconnectPolicy.effectiveLocalPort(for: snapshot, in: offHostDisconnectState)
-                let effectiveSource = controller.switchingTargetSource ?? controller.currentSource
-                let isVisiblyOnOtherHost: Bool
-                if controller.online,
-                   let localPort = effectiveLocalPort,
-                   OffHostDisconnectPolicy.validPhysicalSources.contains(localPort),
-                   let source = effectiveSource,
-                   OffHostDisconnectPolicy.validPhysicalSources.contains(source),
-                   source != localPort {
-                    isVisiblyOnOtherHost = true
-                } else {
-                    isVisiblyOnOtherHost = false
-                }
+                let isVisiblyOnOtherHost = OffHostDisconnectPolicy.isVisiblyOnOtherHost(
+                    for: snapshot,
+                    in: offHostDisconnectState
+                )
                 return "\(controller.id.uuidString):\(displayId ?? 0):\(isVisiblyOnOtherHost ? 1 : 0)"
             }
             .joined(separator: "|")
@@ -1213,7 +1225,8 @@ final class AppState: ObservableObject {
                 currentSource: controller.currentSource,
                 switchingTargetSource: controller.switchingTargetSource,
                 lockedLocalPort: controller.lockedLocalPort,
-                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort
+                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
+                peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller)
             )
         }
 
@@ -1255,10 +1268,13 @@ final class AppState: ObservableObject {
 
         guard !evaluation.actions.isEmpty else {
             if ownershipChanged {
-                syncPeerLinkTopology(fromOsDisplayChange: true)
+                peerLink.suppressOsLayoutPush(for: 2.5)
+                syncPeerLinkTopology(fromOsDisplayChange: false)
             }
             return
         }
+
+        peerLink.suppressOsLayoutPush(for: 2.5)
 
         for action in evaluation.actions {
             switch action {
@@ -1274,8 +1290,10 @@ final class AppState: ObservableObject {
                     controller.reconcilePortHost()
                 }
                 let monitorName = controller.map { resolvedMonitorName(for: $0) } ?? monitorId.uuidString
+                let peerConfirmed = controller.map { isMonitorConfirmedActiveOnPeer($0) } ?? false
+                let context = offHostLogContext(for: controller, peerConfirmed: peerConfirmed)
                 AppLogger.shared.info(
-                    "异机分屏自动软断开拓扑: [\(monitorName)] displayId=\(displayId) localPort=\(localPort) -> remoteSource=\(remoteSource)",
+                    "异机分屏自动软断开拓扑: [\(monitorName)] displayId=\(displayId) reason=onOtherHost localPort=\(localPort) -> remoteSource=\(remoteSource) \(context)",
                     category: .displayPower
                 )
 
@@ -1286,8 +1304,10 @@ final class AppState: ObservableObject {
                     controller.reconcilePortHost()
                 }
                 let monitorName = controller.map { resolvedMonitorName(for: $0) } ?? monitorId.uuidString
+                let peerConfirmed = controller.map { isMonitorConfirmedActiveOnPeer($0) } ?? false
+                let context = offHostLogContext(for: controller, peerConfirmed: peerConfirmed)
                 AppLogger.shared.info(
-                    "异机分屏自动重连恢复拓扑: [\(monitorName)] displayId=\(displayId) reason=\(reason)",
+                    "异机分屏自动重连恢复拓扑: [\(monitorName)] displayId=\(displayId) reason=\(reason) \(context)",
                     category: .displayPower
                 )
             }
