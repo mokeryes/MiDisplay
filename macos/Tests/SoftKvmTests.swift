@@ -3061,6 +3061,421 @@ func runSoftKvmTests() {
         try kvmExpectNear(Double(relRight.x), macDisp.boundsX + macDisp.boundsW - 6.0, tolerance: 1e-6)
     }
 
+    test("双向跨设备拖拽线协议 0x2B 四种 action 编解码与空字段容错") {
+        let items = [RemoteFileTopEntry(name: "design.pdf", isDir: false, sizeBytes: 4096)]
+        let enterPayload = DragSessionSyncPayload(
+            dragId: "drag-rev-001",
+            kvmSessionId: 42,
+            action: DragSessionSyncPayload.actionEnter,
+            originHostId: "win-peer",
+            token: "aabbccdd",
+            iconKind: .pdf,
+            itemCount: 1,
+            hasDirectories: false,
+            knownBytes: 4096,
+            items: items
+        )
+        let enterDecoded = try JSONDecoder().decode(DragSessionSyncPayload.self, from: try JSONEncoder().encode(enterPayload))
+        try kvmExpectEqual(enterDecoded, enterPayload)
+        try kvmExpectEqual(enterDecoded.action, "enter")
+
+        for action in [
+            DragSessionSyncPayload.actionCancel,
+            DragSessionSyncPayload.actionResumeSource,
+            DragSessionSyncPayload.actionCommitSourceCancel,
+        ] {
+            let p = DragSessionSyncPayload.makeControlAction(
+                dragId: "drag-rev-001",
+                kvmSessionId: 42,
+                action: action,
+                originHostId: "mac-host"
+            )
+            let decoded = try JSONDecoder().decode(DragSessionSyncPayload.self, from: try JSONEncoder().encode(p))
+            try kvmExpectEqual(decoded, p)
+            try kvmExpectEqual(decoded.action, action)
+        }
+
+        // 最小载荷空字段容错（省略可选字段与未知 iconKind 回退 .generic）
+        let minimalJSON = #"{"action":"resume_source"}"#.data(using: .utf8)!
+        let minimalDecoded = try JSONDecoder().decode(DragSessionSyncPayload.self, from: minimalJSON)
+        try kvmExpectEqual(minimalDecoded.dragId, "")
+        try kvmExpectEqual(minimalDecoded.kvmSessionId, 0)
+        try kvmExpectEqual(minimalDecoded.action, "resume_source")
+        try kvmExpectEqual(minimalDecoded.originHostId, "")
+        try kvmExpectEqual(minimalDecoded.token, "")
+        try kvmExpectEqual(minimalDecoded.iconKind, .generic)
+        try kvmExpectEqual(minimalDecoded.itemCount, 0)
+        try kvmExpectEqual(minimalDecoded.hasDirectories, false)
+        try kvmExpectEqual(minimalDecoded.knownBytes, 0)
+        try kvmExpect(minimalDecoded.items.isEmpty)
+
+        let unknownKindJSON = #"{"dragId":"d-x","action":"commit_source_cancel","iconKind":"future_type","items":[{"name":"a.txt","isDir":false,"sizeBytes":10}]}"#.data(using: .utf8)!
+        let unknownDecoded = try JSONDecoder().decode(DragSessionSyncPayload.self, from: unknownKindJSON)
+        try kvmExpectEqual(unknownDecoded.iconKind, .generic)
+        try kvmExpectEqual(unknownDecoded.itemCount, 1)
+    }
+
+    test("ReverseInboundDragStateMachine 主控反向接收全路径（Path A/B/C、飞行中松键、延迟兜底与安全中止）") {
+        let enter = DragSessionSyncPayload(
+            dragId: "rev-drag-1",
+            kvmSessionId: 7,
+            action: DragSessionSyncPayload.actionEnter,
+            originHostId: "win-peer",
+            token: "tok-123456",
+            iconKind: .folder,
+            itemCount: 3,
+            hasDirectories: true,
+            knownBytes: 8192,
+            items: [RemoteFileTopEntry(name: "Projects", isDir: true, sizeBytes: 0)]
+        )
+
+        // 1) 会话不匹配拒绝暂存；匹配后在 CrossLeave 激活 -> Path C 松物理左键提交
+        do {
+            var sm = ReverseInboundDragStateMachine()
+            try kvmExpect(!sm.stagePending(enter, expectedSessionId: 99, nowMs: 1000))
+            try kvmExpect(!sm.hasPendingSession)
+
+            try kvmExpect(sm.stagePending(enter, expectedSessionId: 7, nowMs: 1000))
+            try kvmExpect(sm.hasPendingSession)
+            try kvmExpect(!sm.isActive)
+
+            let actEffects = sm.activateOnCrossLeave(
+                leavingSessionId: 7,
+                triggerStillHeld: true,
+                physicalLeftDown: true,
+                localHostId: "mac-host"
+            )
+            try kvmExpectEqual(actEffects, [.showInboundDragOverlay(iconKind: .folder, itemCount: 3)])
+            try kvmExpect(sm.isActive)
+            try kvmExpect(sm.shouldInterceptLocalLeftDrag)
+
+            let (consumed, upEffects) = sm.handlePhysicalLeftMouseUp(triggerStillHeld: true, localHostId: "mac-host")
+            try kvmExpect(consumed)
+            try kvmExpect(!sm.isActive)
+            try kvmExpect(!sm.consumeNextPhysicalLeftUp)
+            try kvmExpectEqual(upEffects.count, 3)
+            try kvmExpectEqual(upEffects[0], .clearInboundDragOverlay)
+            if case .sendDragSyncCommitSourceCancel(let p) = upEffects[1] {
+                try kvmExpectEqual(p.action, "commit_source_cancel")
+                try kvmExpectEqual(p.dragId, "rev-drag-1")
+                try kvmExpectEqual(p.kvmSessionId, 7)
+            } else {
+                throw SoftKvmTestError(description: "Path C 缺少 commit_source_cancel")
+            }
+            try kvmExpectEqual(upEffects[2], .commitLocalDrop(enter))
+        }
+
+        // 2) Path A：保持按住左键与快捷键拖回受控端 -> resume_source 且不吞后续左键抬起
+        do {
+            var sm = ReverseInboundDragStateMachine()
+            _ = sm.stagePending(enter, expectedSessionId: 7, nowMs: 1000)
+            _ = sm.activateOnCrossLeave(leavingSessionId: 7, triggerStillHeld: true, physicalLeftDown: true, localHostId: "mac-host")
+            let recrossEffects = sm.handleRecrossToPeer(newSessionId: 8, localHostId: "mac-host")
+            try kvmExpect(!sm.isActive)
+            try kvmExpect(!sm.consumeNextPhysicalLeftUp)
+            try kvmExpectEqual(recrossEffects.count, 2)
+            try kvmExpectEqual(recrossEffects[0], .clearInboundDragOverlay)
+            if case .sendDragSyncResumeSource(let p) = recrossEffects[1] {
+                try kvmExpectEqual(p.action, "resume_source")
+                try kvmExpectEqual(p.dragId, "rev-drag-1")
+                try kvmExpectEqual(p.kvmSessionId, 8)
+            } else {
+                throw SoftKvmTestError(description: "Path A 缺少 resume_source")
+            }
+        }
+
+        // 3) Path B：先松快捷键 -> 发 cancel + 武装 consumeNextPhysicalLeftUp，随后物理左键松开被静默吞并
+        do {
+            var sm = ReverseInboundDragStateMachine()
+            _ = sm.stagePending(enter, expectedSessionId: 7, nowMs: 1000)
+            _ = sm.activateOnCrossLeave(leavingSessionId: 7, triggerStillHeld: true, physicalLeftDown: true, localHostId: "mac-host")
+            let releaseEffects = sm.handleTriggerReleased(physicalLeftDown: true, localHostId: "mac-host")
+            try kvmExpect(!sm.isActive)
+            try kvmExpect(sm.consumeNextPhysicalLeftUp)
+            try kvmExpect(sm.shouldInterceptLocalLeftDrag)
+            try kvmExpectEqual(releaseEffects.count, 2)
+            try kvmExpectEqual(releaseEffects[0], .clearInboundDragOverlay)
+            if case .sendDragSyncCancel(let p) = releaseEffects[1] {
+                try kvmExpectEqual(p.action, "cancel")
+                try kvmExpectEqual(p.dragId, "rev-drag-1")
+            } else {
+                throw SoftKvmTestError(description: "Path B 缺少 cancel")
+            }
+
+            let (consumed, upEffects) = sm.handlePhysicalLeftMouseUp(triggerStillHeld: false, localHostId: "mac-host")
+            try kvmExpect(consumed)
+            try kvmExpect(upEffects.isEmpty)
+            try kvmExpect(!sm.consumeNextPhysicalLeftUp)
+        }
+
+        // 4) 飞行中提前松快捷键（左键仍按下）与飞行中提前松左键
+        do {
+            var sm1 = ReverseInboundDragStateMachine()
+            _ = sm1.stagePending(enter, expectedSessionId: 7, nowMs: 1000)
+            let eff1 = sm1.activateOnCrossLeave(leavingSessionId: 7, triggerStillHeld: false, physicalLeftDown: true, localHostId: "mac-host")
+            try kvmExpect(!sm1.isActive)
+            try kvmExpect(sm1.consumeNextPhysicalLeftUp)
+            try kvmExpectEqual(eff1.count, 2)
+            if case .sendDragSyncCancel(let p) = eff1[1] {
+                try kvmExpectEqual(p.action, "cancel")
+            } else {
+                throw SoftKvmTestError(description: "飞行中松快捷键未发 cancel")
+            }
+
+            var sm2 = ReverseInboundDragStateMachine()
+            _ = sm2.stagePending(enter, expectedSessionId: 7, nowMs: 1000)
+            let eff2 = sm2.activateOnCrossLeave(leavingSessionId: 7, triggerStillHeld: true, physicalLeftDown: false, localHostId: "mac-host")
+            try kvmExpect(!sm2.isActive)
+            try kvmExpect(!sm2.consumeNextPhysicalLeftUp)
+            try kvmExpectEqual(eff2.count, 2)
+        }
+
+        // 5) 迟到容错窗口（<=500ms 激活，>500ms 丢弃）与安全中止
+        do {
+            var sm = ReverseInboundDragStateMachine()
+            let tooLate = sm.activateLateIfEligible(
+                enter,
+                recentLeftSessionId: 7,
+                recentCrossLeaveAtMs: 1000,
+                nowMs: 1501,
+                triggerStillHeld: true,
+                physicalLeftDown: true
+            )
+            try kvmExpect(tooLate.isEmpty)
+            try kvmExpect(!sm.isActive)
+
+            let onTime = sm.activateLateIfEligible(
+                enter,
+                recentLeftSessionId: 7,
+                recentCrossLeaveAtMs: 1000,
+                nowMs: 1450,
+                triggerStillHeld: true,
+                physicalLeftDown: true
+            )
+            try kvmExpectEqual(onTime, [.showInboundDragOverlay(iconKind: .folder, itemCount: 3)])
+            try kvmExpect(sm.isActive)
+
+            let abortEffects = sm.handleSafetyAbort(physicalLeftDown: true, localHostId: "mac-host")
+            try kvmExpect(!sm.isActive)
+            try kvmExpect(sm.consumeNextPhysicalLeftUp)
+            try kvmExpectEqual(abortEffects.count, 2)
+            try kvmExpectEqual(abortEffects[0], .clearInboundDragOverlay)
+            if case .sendDragSyncCancel(let p) = abortEffects[1] {
+                try kvmExpectEqual(p.action, "cancel")
+                try kvmExpectEqual(p.dragId, "rev-drag-1")
+            } else {
+                throw SoftKvmTestError(description: "安全中止未发 cancel")
+            }
+        }
+    }
+
+    test("SuspendedReverseSourceDragStateMachine 受控端拖出全路径（Path A/B/C、30s 与 1.5s 超时保护）") {
+        // 1) Path C：commit_source_cancel -> 仅安全取消、严禁吊销 token
+        do {
+            var sm = SuspendedReverseSourceDragStateMachine()
+            try kvmExpect(sm.beginSuspended(sessionId: 10, dragId: "d-1", token: "tok-keep", startedAtMs: 1000))
+            try kvmExpect(sm.isSuspended)
+            // 不匹配 dragId 忽略
+            try kvmExpect(sm.handleCommitSourceCancel(dragId: "other").isEmpty)
+            try kvmExpect(sm.isSuspended)
+
+            let eff = sm.handleCommitSourceCancel(dragId: "d-1")
+            try kvmExpect(!sm.isSuspended)
+            try kvmExpectEqual(eff, [.performAtomicSourceCancelSequence])
+        }
+
+        // 2) Path B：cancel -> 吊销 token + 安全取消
+        do {
+            var sm = SuspendedReverseSourceDragStateMachine()
+            _ = sm.beginSuspended(sessionId: 10, dragId: "d-2", token: "tok-revoke", startedAtMs: 1000)
+            let eff = sm.handleCancel(dragId: "d-2")
+            try kvmExpect(!sm.isSuspended)
+            try kvmExpectEqual(eff, [.revokeDragToken("tok-revoke"), .performAtomicSourceCancelSequence])
+        }
+
+        // 3) Path A：resume_source -> 吊销 token 不取消，随后 0x30 到达恢复拖拽
+        do {
+            var sm = SuspendedReverseSourceDragStateMachine()
+            _ = sm.beginSuspended(sessionId: 10, dragId: "d-3", token: "tok-a", startedAtMs: 1000)
+            let resumeEff = sm.handleResumeSource(dragId: "d-3", nowMs: 2000)
+            try kvmExpectEqual(resumeEff, [.revokeDragToken("tok-a")])
+            try kvmExpect(sm.isSuspended)
+            try kvmExpect(sm.isAwaitingCrossEnterForResume)
+
+            // 1499ms 内不超时
+            try kvmExpect(sm.checkTimeout(nowMs: 3499).isEmpty)
+
+            let enterEff = sm.handleCrossEnterArrived()
+            try kvmExpect(!sm.isSuspended)
+            try kvmExpectEqual(enterEff, [.resumeSuspendedSourceDrag])
+        }
+
+        // 4) Path A 保护：收到 resume_source 后 1500ms 未收到 0x30 -> 自动安全取消防卡死
+        do {
+            var sm = SuspendedReverseSourceDragStateMachine()
+            _ = sm.beginSuspended(sessionId: 10, dragId: "d-4", token: "tok-a-timeout", startedAtMs: 1000)
+            _ = sm.handleResumeSource(dragId: "d-4", nowMs: 2000)
+            let timeoutEff = sm.checkTimeout(nowMs: 3500)
+            try kvmExpect(!sm.isSuspended)
+            try kvmExpectEqual(timeoutEff, [.revokeDragToken("tok-a-timeout"), .performAtomicSourceCancelSequence])
+        }
+
+        // 5) 30s 总挂起超时保护
+        do {
+            var sm = SuspendedReverseSourceDragStateMachine()
+            _ = sm.beginSuspended(sessionId: 10, dragId: "d-5", token: "tok-30s", startedAtMs: 5000)
+            try kvmExpect(sm.checkTimeout(nowMs: 34_999).isEmpty)
+            let timeoutEff = sm.checkTimeout(nowMs: 35_000)
+            try kvmExpect(!sm.isSuspended)
+            try kvmExpectEqual(timeoutEff, [.revokeDragToken("tok-30s"), .performAtomicSourceCancelSequence])
+        }
+    }
+
+    test("SoftKvmStateMachine.handleControlledCursorAt 拖拽接缝滞回与 preserveLeftButtonInSweep") {
+        let localDisp = makeDisplay(
+            key: "mac-local",
+            name: "Mac 27",
+            boundsW: 1920,
+            boundsH: 1080,
+            widthMm: 597,
+            heightMm: 336
+        )
+        let peerDisp = makeDisplay(
+            key: "win-peer",
+            name: "Win 27",
+            boundsW: 1920,
+            boundsH: 1080,
+            widthMm: 597,
+            heightMm: 336
+        )
+        let localTopo = PeerHostTopology(hostId: "mac", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [localDisp])
+        let peerTopo = PeerHostTopology(hostId: "win", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [peerDisp])
+        let layout = PeerLayoutEngine.defaultLayout(
+            anchorHostId: "mac",
+            anchorDisplay: localDisp,
+            peerHostId: "win",
+            peerDisplay: peerDisp,
+            updatedAtMs: 100
+        )
+        let ctx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            role: .controlled,
+            localHostId: "mac",
+            peerHostName: "Win",
+            localTopology: localTopo,
+            peerTopology: peerTopo,
+            sharedLayout: layout,
+            swapCmdCtrl: true
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(
+                sessionId: 5,
+                fromHostId: "win",
+                targetDisplayKey: "mac-local",
+                entryX: 1900,
+                entryY: 500,
+                swapCmdCtrl: true,
+                tsMs: 1000
+            ),
+            context: ctx,
+            nowMs: 1000
+        )
+
+        // 先向屏内移动脱离防反弹护栏，再按下左键 + 右键 + 普通键并开启 crossingArmedOnRemote
+        _ = sm.handleControlledCursorAt(CGPoint(x: 1850, y: 500), delta: CGVector(dx: -50, dy: 0), context: ctx, nowMs: 1050)
+        let batch = KvmInputBatch(
+            sessionId: 5,
+            flags: [.crossingArmedOnRemote],
+            events: [
+                .mouseButton(.left, isDown: true),
+                .mouseButton(.right, isDown: true),
+                .key(hidUsage: 0x04, isDown: true, isRepeat: false),
+            ]
+        )
+        _ = sm.handleIncomingInputBatch(batch, context: ctx, nowMs: 1100)
+
+        // 拖拽态轻触外物理右边缘（1918.5pt 距边 1.5pt > 0.5pt）：应被滞回阻尼挡住，不误返回
+        let blockedLightTouch = sm.handleControlledCursorAt(
+            CGPoint(x: 1918.5, y: 500),
+            delta: CGVector(dx: 5, dy: 0),
+            context: ctx,
+            nowMs: 1120,
+            isLocalDragging: true,
+            preserveLeftButtonInSweep: true
+        )
+        try kvmExpect(blockedLightTouch.isEmpty)
+        try kvmExpect(sm.state.isControlledByPeer)
+
+        // 紧贴右边（1919.8pt, dPerp=0.2 <= 0.5pt）单次小推 6pt (< 14pt)：仍被阻尼拦截
+        let blockedSmallPush = sm.handleControlledCursorAt(
+            CGPoint(x: 1919.8, y: 500),
+            delta: CGVector(dx: 6, dy: 0),
+            context: ctx,
+            nowMs: 1140,
+            isLocalDragging: true,
+            preserveLeftButtonInSweep: true
+        )
+        try kvmExpect(blockedSmallPush.isEmpty)
+        try kvmExpect(sm.state.isControlledByPeer)
+
+        // 150ms 窗口内再推 10pt（累计 16pt >= 14pt）：放行返回，且 Sweep 必须跳过 .left 仅释放 .right 与 A 键
+        let crossedEffects = sm.handleControlledCursorAt(
+            CGPoint(x: 1920.0, y: 500),
+            delta: CGVector(dx: 10, dy: 0),
+            context: ctx,
+            nowMs: 1160,
+            isLocalDragging: true,
+            preserveLeftButtonInSweep: true
+        )
+        try kvmExpectEqual(sm.state, .locked)
+        var foundSweep = false
+        var foundCrossLeave = false
+        for effect in crossedEffects {
+            switch effect {
+            case .executeLocalKeyUpSweep(let keys, let buttons):
+                foundSweep = true
+                try kvmExpect(!buttons.contains(KvmMouseButton.left.rawValue))
+                try kvmExpect(buttons.contains(KvmMouseButton.right.rawValue))
+                try kvmExpect(keys.contains(0x04))
+            case .sendCrossLeave(let leave):
+                foundCrossLeave = true
+                try kvmExpectEqual(leave.sessionId, 5)
+                try kvmExpectEqual(leave.reason, "edge_return")
+            default:
+                break
+            }
+        }
+        try kvmExpect(foundSweep)
+        try kvmExpect(foundCrossLeave)
+
+        // 验证 Path A 重入恢复 .left 记账后，断连 Sweep 会准确补发 .left 释放
+        _ = sm.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(
+                sessionId: 6,
+                fromHostId: "win",
+                targetDisplayKey: "mac-local",
+                entryX: 1900,
+                entryY: 500,
+                swapCmdCtrl: true,
+                tsMs: 1300
+            ),
+            context: ctx,
+            nowMs: 1300
+        )
+        sm.restoreHeldControlledMouseButton(KvmMouseButton.left.rawValue, atMs: 1300)
+        let discEffects = sm.handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: 1400)
+        let sweptLeftOnDisc = discEffects.contains { effect in
+            if case .executeLocalKeyUpSweep(_, let buttons) = effect {
+                return buttons.contains(KvmMouseButton.left.rawValue)
+            }
+            return false
+        }
+        try kvmExpect(sweptLeftOnDisc, "Path A 恢复的左键记账应在断连 Sweep 时正确释放")
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

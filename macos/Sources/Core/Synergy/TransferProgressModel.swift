@@ -835,3 +835,413 @@ enum DragHaloPlacementPolicy {
         return hypot(dx, dy)
     }
 }
+
+// MARK: - 双向跨设备文件拖拽状态机（主控端反向接收 + 受控端对称反向拖出，100% 纯逻辑可单测）
+
+/// 主控端作为反向跨设备拖拽接收方（`CrossedToPeer -> ArmedLocal`）的纯逻辑状态机：
+/// - 在 `CrossedToPeer` 收到受控端发来的 `0x2B(enter)` 时暂存 `pendingSession`；
+/// - 紧随其后的 `0x31 KvmCrossLeave` 到达时决定激活（点亮文件徽标）或因飞行中已松键/松左键立即发 `0x2B(cancel)`；
+/// - 容错兜底：若 `0x2B(enter)` 晚于 `0x31` 到达且在 500ms 窗口内，允许延迟激活；
+/// - 完整驱动延迟取消三路径：Path A（拖回对端 `resume_source`）、Path B（松快捷键 `cancel` + 吞下一次物理左键抬起）、Path C（按住快捷键松物理左键落点提交 + `commit_source_cancel`）。
+struct ReverseInboundDragStateMachine: Equatable, Sendable {
+    static let lateArrivalWindowMs: Int64 = 500
+    static let pendingExpiryMs: Int64 = 5_000
+
+    struct PendingSession: Equatable, Sendable {
+        let payload: DragSessionSyncPayload
+        let stagedAtMs: Int64
+    }
+
+    enum Effect: Equatable, Sendable {
+        case showInboundDragOverlay(iconKind: DragFileIconKind, itemCount: Int)
+        case clearInboundDragOverlay
+        case sendDragSyncCancel(DragSessionSyncPayload)
+        case sendDragSyncResumeSource(DragSessionSyncPayload)
+        case sendDragSyncCommitSourceCancel(DragSessionSyncPayload)
+        case commitLocalDrop(DragSessionSyncPayload)
+    }
+
+    private(set) var pendingSession: PendingSession?
+    private(set) var activeSession: DragSessionSyncPayload?
+    /// 路径 B 或异常中止时物理左键仍按住：置 `true` 以在本地态持续改写 `.leftMouseDragged -> .mouseMoved` 并吞掉孤立 `.leftMouseUp`
+    private(set) var consumeNextPhysicalLeftUp: Bool = false
+
+    var hasPendingSession: Bool { pendingSession != nil }
+    var isActive: Bool { activeSession != nil }
+    var shouldInterceptLocalLeftDrag: Bool { isActive || consumeNextPhysicalLeftUp }
+
+    /// 在 `CrossedToPeer` 态收到对端受控端发来的 `0x2B(enter)` 时暂存，等待紧随其后的 `0x31 KvmCrossLeave` 激活。
+    @discardableResult
+    mutating func stagePending(
+        _ payload: DragSessionSyncPayload,
+        expectedSessionId: UInt32,
+        nowMs: Int64 = 0
+    ) -> Bool {
+        guard payload.action == DragSessionSyncPayload.actionEnter,
+              !payload.dragId.isEmpty,
+              !payload.token.isEmpty,
+              !payload.items.isEmpty else {
+            return false
+        }
+        if expectedSessionId != 0 && payload.kvmSessionId != 0 && payload.kvmSessionId != expectedSessionId {
+            return false
+        }
+        pendingSession = PendingSession(payload: payload, stagedAtMs: nowMs)
+        return true
+    }
+
+    /// 收到 `0x31 KvmCrossLeave` 跨回本地态时结算暂存会话：
+    /// - 若快捷键与物理左键均仍按住 -> 激活反向入站拖拽并点亮文件浮标；
+    /// - 否则（飞行中松快捷键或松左键）-> 立即发 `0x2B(cancel)` 通知受控源端取消，并按物理左键状态决定是否吞掉后续孤立抬起。
+    mutating func activateOnCrossLeave(
+        leavingSessionId: UInt32,
+        triggerStillHeld: Bool,
+        physicalLeftDown: Bool,
+        localHostId: String = ""
+    ) -> [Effect] {
+        guard let pending = pendingSession else { return [] }
+        pendingSession = nil
+
+        if leavingSessionId != 0 && pending.payload.kvmSessionId != 0 && pending.payload.kvmSessionId != leavingSessionId {
+            return []
+        }
+
+        return activateOrReject(
+            pending.payload,
+            sessionId: leavingSessionId != 0 ? leavingSessionId : pending.payload.kvmSessionId,
+            triggerStillHeld: triggerStillHeld,
+            physicalLeftDown: physicalLeftDown,
+            localHostId: localHostId
+        )
+    }
+
+    /// 兜底：若 `0x2B(enter)` 晚于 `0x31 KvmCrossLeave` 到达且在 500ms 窗口内、会话匹配，则立即激活或发取消。
+    mutating func activateLateIfEligible(
+        _ payload: DragSessionSyncPayload,
+        recentLeftSessionId: UInt32,
+        recentCrossLeaveAtMs: Int64,
+        nowMs: Int64,
+        triggerStillHeld: Bool,
+        physicalLeftDown: Bool,
+        localHostId: String = ""
+    ) -> [Effect] {
+        guard !isActive,
+              payload.action == DragSessionSyncPayload.actionEnter,
+              !payload.dragId.isEmpty,
+              !payload.token.isEmpty,
+              !payload.items.isEmpty,
+              recentLeftSessionId != 0 else {
+            return []
+        }
+        let elapsed = nowMs - recentCrossLeaveAtMs
+        guard elapsed >= 0 && elapsed <= Self.lateArrivalWindowMs else {
+            return []
+        }
+        if payload.kvmSessionId != 0 && payload.kvmSessionId != recentLeftSessionId {
+            return []
+        }
+
+        return activateOrReject(
+            payload,
+            sessionId: recentLeftSessionId,
+            triggerStillHeld: triggerStillHeld,
+            physicalLeftDown: physicalLeftDown,
+            localHostId: localHostId
+        )
+    }
+
+    /// 收到对端主动发来的 `0x2B(cancel)`（例如受控端 30s 超时或源端异常中止）。
+    mutating func handleRemoteCancel(
+        _ payload: DragSessionSyncPayload,
+        physicalLeftDown: Bool
+    ) -> [Effect] {
+        if let pending = pendingSession,
+           payload.dragId.isEmpty || pending.payload.dragId == payload.dragId {
+            pendingSession = nil
+        }
+        guard let active = activeSession,
+              payload.dragId.isEmpty || active.dragId == payload.dragId else {
+            return []
+        }
+        activeSession = nil
+        if physicalLeftDown {
+            consumeNextPhysicalLeftUp = true
+        }
+        return [.clearInboundDragOverlay]
+    }
+
+    /// 本地态收到物理 `.leftMouseUp`：
+    /// - 若处于 `consumeNextPhysicalLeftUp` -> 静默吞并；
+    /// - 若处于激活态且快捷键仍按住 -> **Path C**：清理状态 + 发 `0x2B(commit_source_cancel)` + 本地落点拉流提交；
+    /// - 若处于激活态但快捷键已松开 -> **Path B 兜底**：清理状态 + 发 `0x2B(cancel)`。
+    mutating func handlePhysicalLeftMouseUp(
+        triggerStillHeld: Bool,
+        localHostId: String = ""
+    ) -> (consumeEvent: Bool, effects: [Effect]) {
+        if consumeNextPhysicalLeftUp {
+            consumeNextPhysicalLeftUp = false
+            return (true, [])
+        }
+        guard let session = activeSession else {
+            return (false, [])
+        }
+        activeSession = nil
+        consumeNextPhysicalLeftUp = false
+
+        if triggerStillHeld {
+            let cancelSource = DragSessionSyncPayload.makeControlAction(
+                dragId: session.dragId,
+                kvmSessionId: session.kvmSessionId,
+                action: DragSessionSyncPayload.actionCommitSourceCancel,
+                originHostId: localHostId
+            )
+            return (true, [
+                .clearInboundDragOverlay,
+                .sendDragSyncCommitSourceCancel(cancelSource),
+                .commitLocalDrop(session),
+            ])
+        } else {
+            let cancel = DragSessionSyncPayload.makeControlAction(
+                dragId: session.dragId,
+                kvmSessionId: session.kvmSessionId,
+                action: DragSessionSyncPayload.actionCancel,
+                originHostId: localHostId
+            )
+            return (true, [
+                .clearInboundDragOverlay,
+                .sendDragSyncCancel(cancel),
+            ])
+        }
+    }
+
+    /// **Path B**：主控接收端在松开物理左键前松开跨屏快捷键（`ArmedLocal -> Locked`）。
+    mutating func handleTriggerReleased(
+        physicalLeftDown: Bool,
+        localHostId: String = ""
+    ) -> [Effect] {
+        guard let session = activeSession else { return [] }
+        activeSession = nil
+        consumeNextPhysicalLeftUp = physicalLeftDown
+        let cancel = DragSessionSyncPayload.makeControlAction(
+            dragId: session.dragId,
+            kvmSessionId: session.kvmSessionId,
+            action: DragSessionSyncPayload.actionCancel,
+            originHostId: localHostId
+        )
+        return [
+            .clearInboundDragOverlay,
+            .sendDragSyncCancel(cancel),
+        ]
+    }
+
+    /// **Path A**：主控接收端保持按住快捷键与物理左键再次跨回受控端（`ArmedLocal -> CrossedToPeer(newSessionId)`）。
+    /// 必须在 `0x30 KvmCrossEnter` 之前发送 `0x2B(resume_source)`，并保持物理左键按住供对端续接。
+    mutating func handleRecrossToPeer(
+        newSessionId: UInt32,
+        localHostId: String = ""
+    ) -> [Effect] {
+        guard let session = activeSession else { return [] }
+        activeSession = nil
+        consumeNextPhysicalLeftUp = false
+        let resume = DragSessionSyncPayload.makeControlAction(
+            dragId: session.dragId,
+            kvmSessionId: newSessionId,
+            action: DragSessionSyncPayload.actionResumeSource,
+            originHostId: localHostId
+        )
+        return [
+            .clearInboundDragOverlay,
+            .sendDragSyncResumeSource(resume),
+        ]
+    }
+
+    /// 断连 / 睡眠 / `setEnabled(false)` / `3×Esc` / 角色切换等安全中止。
+    mutating func handleSafetyAbort(
+        physicalLeftDown: Bool,
+        localHostId: String = ""
+    ) -> [Effect] {
+        let aborted = activeSession ?? pendingSession?.payload
+        activeSession = nil
+        pendingSession = nil
+        guard let session = aborted else {
+            consumeNextPhysicalLeftUp = false
+            return []
+        }
+        consumeNextPhysicalLeftUp = physicalLeftDown
+        let cancel = DragSessionSyncPayload.makeControlAction(
+            dragId: session.dragId,
+            kvmSessionId: session.kvmSessionId,
+            action: DragSessionSyncPayload.actionCancel,
+            originHostId: localHostId
+        )
+        return [
+            .clearInboundDragOverlay,
+            .sendDragSyncCancel(cancel),
+        ]
+    }
+
+    /// 新的物理左键按下总是清理历史吞并标记，避免陈旧状态残留。
+    mutating func handlePhysicalLeftMouseDown() {
+        consumeNextPhysicalLeftUp = false
+    }
+
+    /// 清理超期未配对 `0x31` 的陈旧 `pendingSession`。
+    @discardableResult
+    mutating func expirePendingIfNeeded(nowMs: Int64) -> Bool {
+        guard let pending = pendingSession else { return false }
+        if nowMs - pending.stagedAtMs >= Self.pendingExpiryMs {
+            pendingSession = nil
+            return true
+        }
+        return false
+    }
+
+    private mutating func activateOrReject(
+        _ payload: DragSessionSyncPayload,
+        sessionId: UInt32,
+        triggerStillHeld: Bool,
+        physicalLeftDown: Bool,
+        localHostId: String
+    ) -> [Effect] {
+        if triggerStillHeld && physicalLeftDown {
+            activeSession = payload
+            consumeNextPhysicalLeftUp = false
+            let count = max(payload.itemCount, payload.items.count)
+            return [.showInboundDragOverlay(iconKind: payload.iconKind, itemCount: count)]
+        } else {
+            activeSession = nil
+            consumeNextPhysicalLeftUp = physicalLeftDown
+            let cancel = DragSessionSyncPayload.makeControlAction(
+                dragId: payload.dragId,
+                kvmSessionId: sessionId,
+                action: DragSessionSyncPayload.actionCancel,
+                originHostId: localHostId
+            )
+            return [
+                .clearInboundDragOverlay,
+                .sendDragSyncCancel(cancel),
+            ]
+        }
+    }
+}
+
+/// 受控端作为反向跨设备拖拽拖出源（`ControlledByPeer -> Locked`，对称支持 Windows 当主控时从 Mac 拖回）的纯逻辑挂起状态机：
+/// - 跨出时保持源端 `NSDraggingSession` 挂起于菜单栏安全停泊点，启动 30s 超时守卫；
+/// - 收到 `commit_source_cancel`（Path C）-> 执行源端安全取消、**严禁吊销 token**；
+/// - 收到 `cancel`（Path B / 安全中止）-> 吊销 token + 执行源端安全取消；
+/// - 收到 `resume_source`（Path A）-> 吊销 token、切入 1.5s 等待 `0x30` 保护态、**不取消源端拖拽**；
+/// - 收到 `0x30` -> 清除等待态并指示无缝恢复左键与拖拽；若 1.5s 内未收到 `0x30` 或总时长超过 30s -> 吊销 token + 执行安全取消防卡死。
+struct SuspendedReverseSourceDragStateMachine: Equatable, Sendable {
+    static let defaultSuspendTimeoutMs: Int64 = 30_000
+    static let resumeCrossEnterGraceMs: Int64 = 1_500
+
+    struct Session: Equatable, Sendable {
+        let kvmSessionId: UInt32
+        let dragId: String
+        let token: String
+        let startedAtMs: Int64
+        var awaitingCrossEnterSinceMs: Int64?
+    }
+
+    enum Effect: Equatable, Sendable {
+        case revokeDragToken(String)
+        case performAtomicSourceCancelSequence
+        case resumeSuspendedSourceDrag
+    }
+
+    private(set) var session: Session?
+
+    var isSuspended: Bool { session != nil }
+    var isAwaitingCrossEnterForResume: Bool { session?.awaitingCrossEnterSinceMs != nil }
+
+    @discardableResult
+    mutating func beginSuspended(
+        sessionId: UInt32,
+        dragId: String,
+        token: String,
+        startedAtMs: Int64
+    ) -> Bool {
+        guard !dragId.isEmpty, !token.isEmpty else { return false }
+        session = Session(
+            kvmSessionId: sessionId,
+            dragId: dragId,
+            token: token,
+            startedAtMs: startedAtMs,
+            awaitingCrossEnterSinceMs: nil
+        )
+        return true
+    }
+
+    /// **Path C**：对端主控已落点提交，受控源端执行安全取消并**保留 token**（30s TTL 供 `0x25` 拉流）。
+    mutating func handleCommitSourceCancel(dragId: String) -> [Effect] {
+        guard let current = session else { return [] }
+        guard dragId.isEmpty || current.dragId == dragId else { return [] }
+        session = nil
+        return [.performAtomicSourceCancelSequence]
+    }
+
+    /// **Path B / 异常取消**：吊销 token 并执行源端安全取消。
+    mutating func handleCancel(dragId: String) -> [Effect] {
+        guard let current = session else { return [] }
+        guard dragId.isEmpty || current.dragId == dragId else { return [] }
+        session = nil
+        return [
+            .revokeDragToken(current.token),
+            .performAtomicSourceCancelSequence,
+        ]
+    }
+
+    /// **Path A**：对端主控拖回本机，在 `0x30` 之前收到 `resume_source`：
+    /// 吊销 token、启动 1500ms 等待 `0x30` 保护窗口、**不取消**挂起的源端拖拽。
+    mutating func handleResumeSource(dragId: String, nowMs: Int64) -> [Effect] {
+        guard var current = session else { return [] }
+        guard dragId.isEmpty || current.dragId == dragId else { return [] }
+        current.awaitingCrossEnterSinceMs = nowMs
+        session = current
+        return [.revokeDragToken(current.token)]
+    }
+
+    /// 收到 `0x30 KvmCrossEnter`：
+    /// - 若正等待 Path A 恢复 -> 清除挂起态并指示恢复左键与拖拽；
+    /// - 若此前挂起但未收到 `resume_source` -> 安全兜底吊销 token 并结束旧挂起拖拽，避免残留。
+    mutating func handleCrossEnterArrived() -> [Effect] {
+        guard let current = session else { return [] }
+        session = nil
+        if current.awaitingCrossEnterSinceMs != nil {
+            return [.resumeSuspendedSourceDrag]
+        }
+        return [
+            .revokeDragToken(current.token),
+            .performAtomicSourceCancelSequence,
+        ]
+    }
+
+    /// 心跳定时巡检：挂起总时长 `>= 30s` 或等待 `0x30` `>= 1500ms` 自动吊销 token 并安全取消，防止源端拖拽永久卡死。
+    mutating func checkTimeout(nowMs: Int64) -> [Effect] {
+        guard let current = session else { return [] }
+        if let resumeAt = current.awaitingCrossEnterSinceMs {
+            guard nowMs - resumeAt >= Self.resumeCrossEnterGraceMs else { return [] }
+            session = nil
+            return [
+                .revokeDragToken(current.token),
+                .performAtomicSourceCancelSequence,
+            ]
+        }
+        guard nowMs - current.startedAtMs >= Self.defaultSuspendTimeoutMs else { return [] }
+        session = nil
+        return [
+            .revokeDragToken(current.token),
+            .performAtomicSourceCancelSequence,
+        ]
+    }
+
+    /// 断连 / 退出 / 禁用 / `3×Esc` / 角色切换安全中止。
+    mutating func handleAbort() -> [Effect] {
+        guard let current = session else { return [] }
+        session = nil
+        return [
+            .revokeDragToken(current.token),
+            .performAtomicSourceCancelSequence,
+        ]
+    }
+}
