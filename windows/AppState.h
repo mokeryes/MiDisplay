@@ -513,6 +513,7 @@ private:
     PeerProtocol::PeerLinkConfig m_peerConfig{};
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
+    std::string m_lastPublishedPeerTopologySig;
     std::unordered_map<std::wstring, uint8_t> m_peerLearnedInputByDisplayKey;
     std::wstring m_peerRelayStatus;
     uint64_t m_ddcRelayReqSeq{ 0 };

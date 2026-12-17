@@ -86,6 +86,24 @@ namespace
         }
     }
 
+    // 汇总本机 Peer 拓扑的真实可见签名（displayKey|isActive|smartMonitorId），
+    // 用于防无头护栏保活导致 CCD 未变更时依然即时触发对端拓扑与画布同步。
+    std::string BuildPeerTopologyVisibilitySignature(PeerProtocol::PeerHostTopology const& topo)
+    {
+        std::string sig;
+        sig.reserve(topo.displays.size() * 48);
+        for (auto const& d : topo.displays)
+        {
+            sig.append(d.displayKey);
+            sig.push_back('|');
+            sig.push_back(d.isActive ? '1' : '0');
+            sig.push_back('|');
+            sig.append(d.smartMonitorId);
+            sig.push_back(';');
+        }
+        return sig;
+    }
+
     // 本机活跃物理网卡端点（TopologyHello.advertisedEndpoints）：GetAdaptersAddresses 有一定开销，
     // 而 BuildLocalPeerTopology 在布局计算中被频繁调用，故带 1s TTL 缓存；网卡变化回调会主动失效。
     std::mutex g_advertisedEndpointsMutex;
@@ -842,7 +860,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     {
         auto localTopo = BuildLocalPeerTopology();
         effectiveUnified = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-            std::nullopt, localTopo, m_peerTopology, 0, true);
+            std::nullopt, localTopo, m_peerTopology, 0, true, &m_peerConfig.rememberedDisplayOrigins);
     }
     snap.unifiedLayoutUpdatedAtMs = effectiveUnified.updatedAtMs;
     int uCount = std::min(static_cast<int>(effectiveUnified.displays.size()), TrayProtocol::MaxUnifiedDisplays);
@@ -5106,6 +5124,28 @@ void AppState::ReconcileOffHostDisconnect()
         {
             SyncLocalOsLayoutChangeToUnified();
             SyncSoftKvmContext();
+            if (m_calibrationActive)
+            {
+                RefreshCalibrationOverlayAndKvm();
+            }
+            stateChanged = true;
+        }
+    }
+    else if (m_initialized)
+    {
+        // 即便因防无头护栏拦截未发生 CCD 变更（topologyMutated == false），只要 Peer 真实可见拓扑签名变化
+        // （如最后一块物理屏切往 Mac 或从 Mac 切回），仍须立即同步对端拓扑/布局、刷新 Soft KVM 与本地画布。
+        auto const currentTopo = BuildLocalPeerTopology();
+        auto const currentSig = BuildPeerTopologyVisibilitySignature(currentTopo);
+        if (currentSig != m_lastPublishedPeerTopologySig)
+        {
+            m_lastPublishedPeerTopologySig = currentSig;
+            SyncLocalOsLayoutChangeToUnified();
+            SyncSoftKvmContext();
+            if (m_calibrationActive)
+            {
+                RefreshCalibrationOverlayAndKvm();
+            }
             stateChanged = true;
         }
     }
@@ -5335,7 +5375,8 @@ void AppState::StartPeerLink()
     {
         auto localTopo = BuildLocalPeerTopology();
         m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-            std::nullopt, localTopo, std::nullopt, 0, true);
+            std::nullopt, localTopo, std::nullopt, 0, true, &m_peerConfig.rememberedDisplayOrigins);
+        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
         needSave = true;
     }
     else if (!m_displays.empty() && SanitizeUnifiedLayoutAgainstLocalTopology())
@@ -5473,7 +5514,6 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         ? Config::LocalComputerNameUtf8()
         : m_peerState.localHostName;
     topo.os = "windows";
-    topo.activeDisplayCount = static_cast<int>(m_displays.size());
     // 上报本机控制 socket 的真实连接介质，供对端展示「本机有线/对端无线」等异构文案
     topo.localTransport = TransportTag(m_peerState.controlConnected
         ? m_peerState.activeLocalTransport
@@ -5483,6 +5523,7 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
     // 带内交换本机活跃物理网卡地址（有线优先、IPv6 fe80:: 在前），供对端发起有线主动升轨
     topo.advertisedEndpoints = LocalAdvertisedEndpoints();
 
+    int activeCount = 0;
     std::unordered_set<std::string> emittedKeys;
     for (auto const& disp : m_displays)
     {
@@ -5509,18 +5550,53 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
         d.isPrimary = disp.isPrimary;
         d.isSmartMonitor = disp.isSmartMonitor;
 
+        bool matchedSmartMonitor = false;
         for (auto const& mon : m_monitors)
         {
-            if (mon->isSyntheticExternal && mon->physicalDisplayKey == disp.stableKey)
+            if (!mon->isSyntheticExternal
+                && mon->hasPhysicalDisplay
+                && OffHostDisconnect::Detail::DisplayKeysEqual(mon->physicalDisplayKey, disp.stableKey))
             {
-                d.supportsDdcInput = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcInputSupported);
-                d.anchoredVcp60 = static_cast<int>(mon->extPref.anchoredLocalInputCode.value_or(0));
+                matchedSmartMonitor = true;
+                d.isSmartMonitor = true;
+                d.smartMonitorId = BleProtocol::NormalizeDeviceId(mon->profile.bleDeviceId).value_or("");
+
+                OffHostDisconnect::MonitorEvaluationInput evalIn{};
+                evalIn.monitorId = mon->profile.id;
+                evalIn.isOnline = mon->selection.IsOnline();
+                evalIn.hasPhysicalDisplay = mon->hasPhysicalDisplay;
+                evalIn.physicalDisplayKey = mon->physicalDisplayKey;
+                evalIn.isAutoSoftDisconnected = mon->isAutoSoftDisconnected;
+                evalIn.pinnedDisplayKey = mon->pinnedDisplayKey;
+                evalIn.lockedLocalPort = mon->lockedLocalPort;
+                evalIn.pinnedLocalPort = mon->pinnedLocalPort;
+                evalIn.currentSource = mon->currentSource;
+                evalIn.pendingLocalSwitchTarget = mon->pendingLocalSwitchTarget;
+                // 拆分「OS 防无头保活」与「Peer 真实可见活跃」：被切往异机时标记 isActive = false
+                d.isActive = OffHostDisconnect::IsDisplayVisiblyOnLocalHost(evalIn);
                 break;
             }
+        }
+        if (!matchedSmartMonitor)
+        {
+            for (auto const& mon : m_monitors)
+            {
+                if (mon->isSyntheticExternal && mon->physicalDisplayKey == disp.stableKey)
+                {
+                    d.supportsDdcInput = (mon->backendKind == SystemDisplay::DisplayBackendKind::Ddc && mon->ddcInputSupported);
+                    d.anchoredVcp60 = static_cast<int>(mon->extPref.anchoredLocalInputCode.value_or(0));
+                    break;
+                }
+            }
+        }
+        if (d.isActive)
+        {
+            ++activeCount;
         }
         emittedKeys.insert(d.displayKey);
         topo.displays.push_back(std::move(d));
     }
+    topo.activeDisplayCount = activeCount;
 
     // 附带已记忆但当前切走（离线）的外接 DDC 显示器锚定端口，便于对端自动学习本机端口码
     for (auto const& pref : Config::LoadExternalDisplayPrefs())
@@ -5542,8 +5618,9 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
 void AppState::SendPeerTopologyIfConnected()
 {
     SyncSoftKvmContext();
-    if (!m_peerLink || !m_peerState.controlConnected) return;
     auto topo = BuildLocalPeerTopology();
+    m_lastPublishedPeerTopologySig = BuildPeerTopologyVisibilitySignature(topo);
+    if (!m_peerLink || !m_peerState.controlConnected) return;
     std::string json = PeerProtocol::SerializePeerHostTopology(topo);
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::TopologyHello, json);
 }
@@ -5560,24 +5637,20 @@ void AppState::SendPeerLayoutIfConnected(bool applyToSystem)
 
 bool AppState::SanitizeUnifiedLayoutAgainstLocalTopology()
 {
-    if (m_displays.empty() || m_peerConfig.unifiedLayout.IsEmpty()) return false;
+    if ((m_displays.empty() && !m_peerTopology.has_value()) || m_peerConfig.unifiedLayout.IsEmpty()) return false;
     auto localTopo = BuildLocalPeerTopology();
-    bool anyActive = false;
-    for (auto const& d : localTopo.displays)
-    {
-        if (d.isActive) { anyActive = true; break; }
-    }
-    if (!anyActive) return false;
 
     auto const& current = m_peerConfig.unifiedLayout;
-    // 保留已有活跃屏坐标，裁掉本机已软断开/拔出的陈旧屏；保留原 updatedAtMs / updatedByHostId，避免覆盖对端更新的布局
+    // 保留已有活跃屏坐标，裁掉本机已软断开/切往异机/拔出的陈旧屏（含本机 0 活跃屏场景）；
+    // 保留原 updatedAtMs / updatedByHostId，避免覆盖对端更新的布局。
     auto cleaned = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-        current, localTopo, m_peerTopology, current.updatedAtMs, false);
+        current, localTopo, m_peerTopology, current.updatedAtMs, false, &m_peerConfig.rememberedDisplayOrigins);
     cleaned.updatedByHostId = current.updatedByHostId;
     cleaned.applyToSystem = false;
     if (cleaned.displays == current.displays) return false;
 
     m_peerConfig.unifiedLayout = std::move(cleaned);
+    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
     Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
     return true;
 }
@@ -5585,7 +5658,7 @@ bool AppState::SanitizeUnifiedLayoutAgainstLocalTopology()
 void AppState::SyncLocalOsLayoutChangeToUnified()
 {
     auto localTopo = BuildLocalPeerTopology();
-    if (localTopo.displays.empty()) return;
+    if (localTopo.displays.empty() && !m_peerTopology.has_value()) return;
     std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingOpt =
         m_peerConfig.unifiedLayout.IsEmpty()
             ? std::nullopt
@@ -5593,8 +5666,10 @@ void AppState::SyncLocalOsLayoutChangeToUnified()
 
     int64_t nextTs = CanonicalNowMs();
     m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-        existingOpt, localTopo, m_peerTopology, nextTs, /*refreshLocalPositionsFromOs=*/true);
+        existingOpt, localTopo, m_peerTopology, nextTs, /*refreshLocalPositionsFromOs=*/true,
+        &m_peerConfig.rememberedDisplayOrigins);
     m_peerConfig.unifiedLayout.applyToSystem = false;
+    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
     Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
     SendPeerTopologyIfConnected();
     SendPeerLayoutIfConnected(false);
@@ -5858,10 +5933,11 @@ void AppState::HandlePeerControlMessage(
                     : std::optional<PeerProtocol::UnifiedWorkspaceLayout>(m_peerConfig.unifiedLayout);
             int64_t preservedTs = m_peerConfig.unifiedLayout.updatedAtMs;
             auto merged = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-                existingOpt, localTopo, m_peerTopology, preservedTs, false);
+                existingOpt, localTopo, m_peerTopology, preservedTs, false, &m_peerConfig.rememberedDisplayOrigins);
             if (!(merged.displays == m_peerConfig.unifiedLayout.displays))
             {
                 m_peerConfig.unifiedLayout = std::move(merged);
+                PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
             }
             SyncSoftKvmContext();
@@ -5890,18 +5966,14 @@ void AppState::HandlePeerControlMessage(
             {
                 bool shouldApplyToSystem = remote->applyToSystem;
                 // 严禁原样全盘覆写：以远端坐标为基础，结合真实本机拓扑与对端拓扑裁掉幽灵屏
-                // （本机已软断开 / 拔出的屏、对端已下线的屏），同时保留远端对仍活跃屏的排布。
+                // （含本机 activeDisplayCount == 0 时已切往异机的本机屏、对端已下线的屏），同时保留远端对仍活跃屏的排布。
                 auto localTopo = BuildLocalPeerTopology();
-                bool anyLocalActive = false;
-                for (auto const& d : localTopo.displays)
-                {
-                    if (d.isActive) { anyLocalActive = true; break; }
-                }
-                if (anyLocalActive)
+                if (!localTopo.displays.empty() || m_peerTopology.has_value())
                 {
                     std::optional<PeerProtocol::UnifiedWorkspaceLayout> remoteOpt = *remote;
                     auto pruned = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-                        remoteOpt, localTopo, m_peerTopology, remote->updatedAtMs, false);
+                        remoteOpt, localTopo, m_peerTopology, remote->updatedAtMs, false,
+                        &m_peerConfig.rememberedDisplayOrigins);
                     pruned.updatedByHostId = remote->updatedByHostId;
                     m_peerConfig.unifiedLayout = std::move(pruned);
                 }
@@ -5910,6 +5982,7 @@ void AppState::HandlePeerControlMessage(
                     m_peerConfig.unifiedLayout = *remote;
                 }
                 m_peerConfig.unifiedLayout.applyToSystem = false;
+                PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
                 Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
                 SyncSoftKvmContext();
                 if (m_calibrationActive)
@@ -6160,7 +6233,8 @@ void AppState::UnpairPeer()
     {
         auto localTopo = BuildLocalPeerTopology();
         m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-            std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), true);
+            std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), true, &m_peerConfig.rememberedDisplayOrigins);
+        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
     }
     else
     {
@@ -6185,6 +6259,7 @@ void AppState::ApplyCanvasUnifiedLayout(
 
     PeerProtocol::UnifiedWorkspaceLayout const prevLayout = m_peerConfig.unifiedLayout;
     m_peerConfig.unifiedLayout = std::move(next);
+    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
     Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
     if (m_calibrationActive)
     {
@@ -6225,6 +6300,7 @@ void AppState::ReloadAndSyncPeerLayout()
         && PeerLayout::IsRemoteUnifiedLayoutNewer(curOpt, fresh.unifiedLayout))
     {
         m_peerConfig.unifiedLayout = fresh.unifiedLayout;
+        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
     }
     SendPeerLayoutIfConnected(false);
     Notify();
@@ -6734,6 +6810,10 @@ Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
     PeerProtocol::PeerHostTopology const& localTopo = useDragCache
         ? *m_calibrationDragCachedLocalTopo
         : (localTopoStorage = BuildLocalPeerTopology());
+    if (localTopo.activeDisplayCount <= 0)
+    {
+        return scene;
+    }
     auto resolution = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, m_peerTopology);
     scene.seams = resolution.seams;
     for (auto const& seam : resolution.seams)
@@ -6754,6 +6834,20 @@ Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
         if (disp.gdiDeviceName.empty()) continue;
         std::string const dispKey = Util::WideToUtf8(disp.stableKey);
 
+        PeerProtocol::PeerDisplayDescriptor const* activeDesc = nullptr;
+        for (auto const& d : localTopo.displays)
+        {
+            if (d.displayKey == dispKey)
+            {
+                if (d.isActive)
+                {
+                    activeDesc = &d;
+                }
+                break;
+            }
+        }
+        if (!activeDesc) continue;
+
         Calibration::LocalDisplayCalibrationSurfaceSpec spec{};
         spec.gdiDeviceName = disp.gdiDeviceName;
         spec.displayKey = dispKey;
@@ -6771,15 +6865,7 @@ Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
         }
         spec.dpiScale = (cachedDpi > 0.1) ? cachedDpi : QueryDpiScaleForDisplayRect(disp.bounds);
         spec.isPrimary = disp.isPrimary;
-
-        for (auto const& d : localTopo.displays)
-        {
-            if (d.displayKey == dispKey)
-            {
-                spec.descriptor = d;
-                break;
-            }
-        }
+        spec.descriptor = *activeDesc;
         bool foundPlacement = false;
         for (auto const& p : layout.displays)
         {
@@ -6941,7 +7027,8 @@ void AppState::SetScreenCalibration(bool active)
     if (m_peerConfig.unifiedLayout.IsEmpty() && !localTopo.displays.empty())
     {
         m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-            std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true);
+            std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true, &m_peerConfig.rememberedDisplayOrigins);
+        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
         Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
     }
 
@@ -7197,7 +7284,8 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
         if (m_peerConfig.unifiedLayout.IsEmpty() && !localTopo.displays.empty())
         {
             m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
-                std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true);
+                std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true, &m_peerConfig.rememberedDisplayOrigins);
+            PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
         }
 
         m_calibrationActive = true;
@@ -7452,6 +7540,7 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
         nextLayout.applyToSystem = false;
 
         m_peerConfig.unifiedLayout = std::move(nextLayout);
+        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
         Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
         layoutCommitted = true;
 

@@ -20,9 +20,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include "BleProtocol.h"
 
 namespace PeerProtocol
 {
@@ -1672,6 +1676,7 @@ namespace PeerProtocol
         bool isSmartMonitor{ false };
         bool supportsDdcInput{ false };
         int anchoredVcp60{ 0 }; // 0 表示未锚定
+        std::string smartMonitorId; // 可选：归一化 8 位大写 hex 蓝牙短 ID（如 "EA46C887"），缺失/非智能屏为空（置于末尾保持聚合初始化兼容）
 
         bool operator==(PeerDisplayDescriptor const&) const = default;
     };
@@ -1741,6 +1746,10 @@ namespace PeerProtocol
         obj["isBuiltin"] = d.isBuiltin;
         obj["isPrimary"] = d.isPrimary;
         obj["isSmartMonitor"] = d.isSmartMonitor;
+        if (auto normSmartId = BleProtocol::NormalizeDeviceId(d.smartMonitorId))
+        {
+            obj["smartMonitorId"] = *normSmartId;
+        }
         obj["supportsDdcInput"] = d.supportsDdcInput;
         obj["anchoredVcp60"] = d.anchoredVcp60;
         return Json::Value(std::move(obj));
@@ -1768,6 +1777,7 @@ namespace PeerProtocol
         if (auto const* p = v.Get("isBuiltin")) d.isBuiltin = p->AsBool(false);
         if (auto const* p = v.Get("isPrimary")) d.isPrimary = p->AsBool(false);
         if (auto const* p = v.Get("isSmartMonitor")) d.isSmartMonitor = p->AsBool();
+        if (auto const* p = v.Get("smartMonitorId")) d.smartMonitorId = BleProtocol::NormalizeDeviceId(p->AsString()).value_or("");
         if (auto const* p = v.Get("supportsDdcInput")) d.supportsDdcInput = p->AsBool();
         if (auto const* p = v.Get("anchoredVcp60")) d.anchoredVcp60 = static_cast<int>(p->AsInt64());
         return d;
@@ -1899,6 +1909,7 @@ namespace PeerProtocol
         double logicalH{ 1080.0 };
         double xMm{ 0.0 };
         double yMm{ 0.0 };
+        std::string smartMonitorId; // 可选：归一化 8 位大写 hex 蓝牙短 ID（如 "EA46C887"），置于末尾保持聚合初始化兼容
 
         double RightMm() const noexcept { return xMm + widthMm; }
         double BottomMm() const noexcept { return yMm + heightMm; }
@@ -1930,6 +1941,10 @@ namespace PeerProtocol
         obj["displayKey"] = d.displayKey;
         obj["pnpId"] = d.pnpId;
         obj["serialNumber"] = static_cast<int64_t>(d.serialNumber);
+        if (auto normSmartId = BleProtocol::NormalizeDeviceId(d.smartMonitorId))
+        {
+            obj["smartMonitorId"] = *normSmartId;
+        }
         obj["name"] = d.name;
         obj["isBuiltin"] = d.isBuiltin;
         obj["isPrimary"] = d.isPrimary;
@@ -1953,6 +1968,7 @@ namespace PeerProtocol
         if (auto const* p = v.Get("displayKey")) d.displayKey = p->AsString();
         if (auto const* p = v.Get("pnpId")) d.pnpId = p->AsString();
         if (auto const* p = v.Get("serialNumber")) d.serialNumber = static_cast<uint32_t>(p->AsInt64());
+        if (auto const* p = v.Get("smartMonitorId")) d.smartMonitorId = BleProtocol::NormalizeDeviceId(p->AsString()).value_or("");
         if (auto const* p = v.Get("name")) d.name = p->AsString();
         if (auto const* p = v.Get("isBuiltin")) d.isBuiltin = p->AsBool(false);
         if (auto const* p = v.Get("isPrimary")) d.isPrimary = p->AsBool(false);
@@ -2359,6 +2375,65 @@ namespace PeerProtocol
         bool operator==(TrustedPeerRecord const&) const = default;
     };
 
+    struct UnifiedDisplayOriginMm
+    {
+        double xMm{ 0.0 };
+        double yMm{ 0.0 };
+
+        bool operator==(UnifiedDisplayOriginMm const&) const = default;
+    };
+
+    inline constexpr size_t kMaxRememberedDisplayOrigins = 32;
+
+    inline std::string MakeRememberedDisplayOriginKey(std::string_view hostId, std::string_view displayKey)
+    {
+        std::string key;
+        key.reserve(hostId.size() + 1 + displayKey.size());
+        key.append(hostId);
+        key.push_back('#');
+        key.append(displayKey);
+        return key;
+    }
+
+    inline void RecordRememberedDisplayOrigins(
+        std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
+        UnifiedWorkspaceLayout const& layout)
+    {
+        for (auto const& d : layout.displays)
+        {
+            if (d.hostId.empty() || d.displayKey.empty()) continue;
+            if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
+            origins[MakeRememberedDisplayOriginKey(d.hostId, d.displayKey)] = UnifiedDisplayOriginMm{ d.xMm, d.yMm };
+        }
+        if (origins.size() > kMaxRememberedDisplayOrigins)
+        {
+            std::unordered_set<std::string> activeKeys;
+            activeKeys.reserve(layout.displays.size());
+            for (auto const& d : layout.displays)
+            {
+                if (!d.hostId.empty() && !d.displayKey.empty())
+                {
+                    activeKeys.insert(MakeRememberedDisplayOriginKey(d.hostId, d.displayKey));
+                }
+            }
+            for (auto it = origins.begin(); it != origins.end() && origins.size() > kMaxRememberedDisplayOrigins;)
+            {
+                if (activeKeys.find(it->first) == activeKeys.end())
+                {
+                    it = origins.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            while (origins.size() > kMaxRememberedDisplayOrigins)
+            {
+                origins.erase(origins.begin());
+            }
+        }
+    }
+
     struct PeerLinkConfig
     {
         std::string localHostId;
@@ -2367,6 +2442,8 @@ namespace PeerProtocol
         std::optional<TrustedPeerRecord> trustedPeer;
         UnifiedWorkspaceLayout unifiedLayout{};
         SharedPeerLayout sharedLayout{}; // 可选兼容旧版字段
+        // 暂离屏幕坐标记忆：key = hostId + "#" + displayKey，最多持久化 32 条
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> rememberedDisplayOrigins;
 
         bool HasLocalIdentity() const noexcept
         {
@@ -2400,6 +2477,25 @@ namespace PeerProtocol
         }
         obj["unifiedLayout"] = ToJson(cfg.unifiedLayout);
         obj["sharedLayout"] = ToJson(cfg.sharedLayout);
+        if (!cfg.rememberedDisplayOrigins.empty())
+        {
+            Json::Object origins;
+            size_t count = 0;
+            for (auto const& [k, v] : cfg.rememberedDisplayOrigins)
+            {
+                if (k.empty() || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
+                if (count >= kMaxRememberedDisplayOrigins) break;
+                Json::Object pt;
+                pt["xMm"] = v.xMm;
+                pt["yMm"] = v.yMm;
+                origins[k] = std::move(pt);
+                ++count;
+            }
+            if (!origins.empty())
+            {
+                obj["rememberedDisplayOrigins"] = std::move(origins);
+            }
+        }
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
@@ -2436,6 +2532,26 @@ namespace PeerProtocol
             if (auto parsed = ParseSharedPeerLayoutValue(*sl))
             {
                 cfg.sharedLayout = std::move(*parsed);
+            }
+        }
+        if (auto const* ro = root->Get("rememberedDisplayOrigins"); ro && ro->IsObject())
+        {
+            if (auto const* mapObj = ro->AsObject())
+            {
+                size_t count = 0;
+                for (auto const& [k, val] : *mapObj)
+                {
+                    if (count >= kMaxRememberedDisplayOrigins) break;
+                    if (k.empty() || !val.IsObject()) continue;
+                    auto const* xVal = val.Get("xMm");
+                    auto const* yVal = val.Get("yMm");
+                    if (!xVal || !yVal || !xVal->IsNumber() || !yVal->IsNumber()) continue;
+                    double x = xVal->AsDouble(0.0);
+                    double y = yVal->AsDouble(0.0);
+                    if (!std::isfinite(x) || !std::isfinite(y)) continue;
+                    cfg.rememberedDisplayOrigins[k] = UnifiedDisplayOriginMm{ x, y };
+                    ++count;
+                }
             }
         }
         return cfg;

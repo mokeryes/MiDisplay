@@ -1678,6 +1678,208 @@ namespace
         auto tinyOuterMiss = Calibration::HitTestBlueSeamHotzone(tinyScene, layout, 2399 - 45, 600, Calibration::ScreenRectPx{});
         EXPECT_TRUE(!tinyOuterMiss.has_value());
     }
+
+    // 20. smartMonitorId JSON 编解码（含归一化与旧版无该字段向后兼容）& rememberedDisplayOrigins 持久化
+    void TestSmartMonitorIdAndRememberedOriginsCodec()
+    {
+        // 1) PeerDisplayDescriptor smartMonitorId 归一化与往返
+        PeerProtocol::PeerDisplayDescriptor desc{};
+        desc.displayKey = "win-xmi-1";
+        desc.name = "Redmi G Pro 27U";
+        desc.pnpId = "XMI27B3";
+        desc.serialNumber = 0;
+        desc.isSmartMonitor = true;
+        desc.smartMonitorId = "ea46-c887";
+
+        auto descJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(desc));
+        EXPECT_TRUE(descJson.find("\"smartMonitorId\":\"EA46C887\"") != std::string::npos);
+        auto parsedDesc = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(descJson));
+        EXPECT_TRUE(parsedDesc.has_value());
+        EXPECT_EQ(parsedDesc->smartMonitorId, std::string("EA46C887"));
+
+        // 空 smartMonitorId 不得写入 JSON，旧版缺失该字段解析为空串
+        PeerProtocol::PeerDisplayDescriptor plainDesc{};
+        plainDesc.displayKey = "win-plain";
+        plainDesc.name = "Generic";
+        auto plainJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(plainDesc));
+        EXPECT_TRUE(plainJson.find("smartMonitorId") == std::string::npos);
+        auto parsedPlain = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(plainJson));
+        EXPECT_TRUE(parsedPlain.has_value());
+        EXPECT_EQ(parsedPlain->smartMonitorId, std::string(""));
+
+        // 2) UnifiedDisplayPlacement smartMonitorId 归一化与往返
+        PeerProtocol::UnifiedDisplayPlacement pl{};
+        pl.hostId = "win-1";
+        pl.hostOs = "windows";
+        pl.displayKey = "win-xmi-1";
+        pl.pnpId = "XMI27B3";
+        pl.serialNumber = 0;
+        pl.smartMonitorId = " 1122:33aa ";
+        auto plJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(pl));
+        EXPECT_TRUE(plJson.find("\"smartMonitorId\":\"112233AA\"") != std::string::npos);
+        auto parsedPl = PeerProtocol::ParseUnifiedDisplayPlacement(*PeerProtocol::Json::Parse(plJson));
+        EXPECT_TRUE(parsedPl.has_value());
+        EXPECT_EQ(parsedPl->smartMonitorId, std::string("112233AA"));
+
+        // 旧版 UnifiedDisplayPlacement JSON（无 smartMonitorId）
+        std::string legacyPlJson = R"({"hostId":"mac-1","hostOs":"macos","displayKey":"mac-1","pnpId":"XMI27B3","serialNumber":0,"name":"Redmi"})";
+        auto parsedLegacyPl = PeerProtocol::ParseUnifiedDisplayPlacement(*PeerProtocol::Json::Parse(legacyPlJson));
+        EXPECT_TRUE(parsedLegacyPl.has_value());
+        EXPECT_EQ(parsedLegacyPl->smartMonitorId, std::string(""));
+
+        // 3) PeerLinkConfig rememberedDisplayOrigins 往返与 32 条上限
+        PeerProtocol::PeerLinkConfig cfg{};
+        cfg.localHostId = "win-1";
+        cfg.rememberedDisplayOrigins["win-1#win-portrait"] = PeerProtocol::UnifiedDisplayOriginMm{ -336.0, 20.5 };
+        cfg.rememberedDisplayOrigins["mac-1#mac-main"] = PeerProtocol::UnifiedDisplayOriginMm{ 0.0, 0.0 };
+        auto cfgJson = PeerProtocol::SerializePeerLinkConfig(cfg);
+        auto parsedCfg = PeerProtocol::ParsePeerLinkConfig(cfgJson);
+        EXPECT_TRUE(parsedCfg.has_value());
+        EXPECT_EQ(parsedCfg->rememberedDisplayOrigins.size(), size_t(2));
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").xMm, -336.0, 0.01);
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").yMm, 20.5, 0.01);
+
+        // 旧版 PeerLinkConfig JSON（无 rememberedDisplayOrigins）向后兼容
+        auto legacyCfg = PeerProtocol::ParsePeerLinkConfig(R"({"v":2,"localHostId":"win-1"})");
+        EXPECT_TRUE(legacyCfg.has_value());
+        EXPECT_TRUE(legacyCfg->rememberedDisplayOrigins.empty());
+    }
+
+    // 21. Windows 0 活跃屏（防无头保活 isActive=false）彻底裁剪幽灵屏 + XMI27B3 serial 0 按 smartMonitorId 精准去重 + rememberedOrigins 恢复
+    void TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins()
+    {
+        auto makeDesc = [](
+            std::string key,
+            std::string pnp,
+            uint32_t serial,
+            std::string smartId,
+            double bx, double by, double bw, double bh,
+            double wMm, double hMm,
+            bool active, bool primary, int rot = 0) {
+            PeerProtocol::PeerDisplayDescriptor d{};
+            d.displayKey = std::move(key);
+            d.name = d.displayKey;
+            d.pnpId = std::move(pnp);
+            d.serialNumber = serial;
+            d.smartMonitorId = std::move(smartId);
+            d.isSmartMonitor = !d.smartMonitorId.empty();
+            d.boundsX = bx;
+            d.boundsY = by;
+            d.boundsW = bw;
+            d.boundsH = bh;
+            d.pixelWidth = static_cast<int>(bw);
+            d.pixelHeight = static_cast<int>(bh);
+            d.orientedWidthMm = wMm;
+            d.orientedHeightMm = hMm;
+            d.isActive = active;
+            d.isPrimary = primary;
+            d.rotationDegrees = rot;
+            return d;
+        };
+
+        // ---- 场景 A：本机（Windows）activeDisplayCount == 0（竖屏被防无头保活但 isActive == false）+ 对端（Mac）3 屏活跃 ----
+        PeerProtocol::PeerHostTopology winZeroActive{};
+        winZeroActive.hostId = "win-host";
+        winZeroActive.hostName = "WinPC";
+        winZeroActive.os = "windows";
+        winZeroActive.activeDisplayCount = 0;
+        winZeroActive.displays = {
+            makeDesc("win-portrait", "XMI27B3", 0, "EA46C887", 0, 0, 2160, 3840, 336.0, 597.0, /*active=*/false, true, 90),
+        };
+
+        PeerProtocol::PeerHostTopology macThreeActive{};
+        macThreeActive.hostId = "mac-host";
+        macThreeActive.hostName = "MacBook";
+        macThreeActive.os = "macos";
+        macThreeActive.activeDisplayCount = 3;
+        macThreeActive.displays = {
+            makeDesc("mac-builtin", "APP0001", 1001, "", 0, 0, 1512, 982, 302.0, 196.0, true, true),
+            makeDesc("mac-ext-1", "XMI27B3", 0, "11223344", 1512, 0, 2560, 1440, 597.0, 336.0, true, false),
+            makeDesc("mac-ext-2", "XMI27B3", 0, "EA46C887", 4072, 0, 1440, 2560, 336.0, 597.0, true, false, 90),
+        };
+
+        // 已有旧布局中还残留着 win-portrait 在左侧 (-336, 0)
+        PeerProtocol::UnifiedWorkspaceLayout existingWithWin{};
+        existingWithWin.updatedAtMs = 1000;
+        existingWithWin.displays = {
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winZeroActive, winZeroActive.displays[0], -336.0, 15.0),
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macThreeActive, macThreeActive.displays[0], 0.0, 0.0),
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macThreeActive, macThreeActive.displays[1], 302.0, 0.0),
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macThreeActive, macThreeActive.displays[2], 899.0, 0.0),
+        };
+
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> remembered;
+        PeerProtocol::RecordRememberedDisplayOrigins(remembered, existingWithWin);
+
+        auto pruned = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            existingWithWin, winZeroActive, macThreeActive, 2000, false, &remembered);
+        EXPECT_EQ(pruned.displays.size(), size_t(3));
+        for (auto const& p : pruned.displays)
+        {
+            EXPECT_EQ(p.hostId, std::string("mac-host"));
+        }
+
+        // ---- 场景 B：SamePhysicalMonitor 针对 serialNumber == 0 的双 XMI27B3 通过 smartMonitorId 精准去重 ----
+        EXPECT_TRUE(PeerLayout::UnifiedDetail::SamePhysicalMonitor("ea46-c887", "XMI27B3", 0, "EA46C887", "XMI27B3", 0));
+        EXPECT_TRUE(!PeerLayout::UnifiedDetail::SamePhysicalMonitor("EA46C887", "XMI27B3", 0, "11223344", "XMI27B3", 0));
+        // 若某侧无 smartMonitorId 且 serial == 0，不误判为同屏；有合法非零 serial + 同 pnpId 仍回退匹配
+        EXPECT_TRUE(!PeerLayout::UnifiedDetail::SamePhysicalMonitor("", "XMI27B3", 0, "EA46C887", "XMI27B3", 0));
+        EXPECT_TRUE(PeerLayout::UnifiedDetail::SamePhysicalMonitor("", "DEL4001", 98765, "", "DEL4001", 98765));
+
+        // Windows 活跃着 EA46C887，Mac 拓扑中同时含 11223344 和 EA46C887（假设瞬态重复上报）：
+        // 仅去重 EA46C887，绝不误删另一台同型号 XMI27B3 (11223344)！
+        PeerProtocol::PeerHostTopology winOneActive = winZeroActive;
+        winOneActive.activeDisplayCount = 1;
+        winOneActive.displays[0].isActive = true;
+
+        auto deduped = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            pruned, winOneActive, macThreeActive, 3000, false, &remembered);
+        // 应包含: win-portrait (EA46C887) + mac-builtin + mac-ext-1 (11223344) = 3 块屏（mac-ext-2 EA46C887 被去重）
+        EXPECT_EQ(deduped.displays.size(), size_t(3));
+        bool foundWinPortrait = false;
+        bool foundMacExt1 = false;
+        bool foundMacExt2 = false;
+        double restoredWinX = 0.0;
+        double restoredWinY = 0.0;
+        for (auto const& p : deduped.displays)
+        {
+            if (p.hostId == "win-host" && p.displayKey == "win-portrait")
+            {
+                foundWinPortrait = true;
+                restoredWinX = p.xMm;
+                restoredWinY = p.yMm;
+            }
+            if (p.hostId == "mac-host" && p.displayKey == "mac-ext-1") foundMacExt1 = true;
+            if (p.hostId == "mac-host" && p.displayKey == "mac-ext-2") foundMacExt2 = true;
+        }
+        EXPECT_TRUE(foundWinPortrait);
+        EXPECT_TRUE(foundMacExt1);
+        EXPECT_TRUE(!foundMacExt2);
+
+        // ---- 场景 C：rememberedOrigins 恢复验证（Windows 竖屏从 0 屏切回 1 屏恢复至历史 (-336, 15)）----
+        EXPECT_NEAR(restoredWinX, -336.0, 0.1);
+        EXPECT_NEAR(restoredWinY, 15.0, 0.1);
+
+        // 对称验证（Mac 作为 local，Windows 作为 peer 从 0 屏恢复 1 屏，同样恢复至 (-336, 15) 而非落到最右侧）
+        PeerProtocol::PeerHostTopology macTwoActive = macThreeActive;
+        macTwoActive.activeDisplayCount = 2;
+        macTwoActive.displays.pop_back(); // mac-ext-2 已切回 Windows
+
+        auto peerRestored = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            pruned, macTwoActive, winOneActive, 4000, false, &remembered);
+        EXPECT_EQ(peerRestored.displays.size(), size_t(3));
+        bool foundPeerWin = false;
+        for (auto const& p : peerRestored.displays)
+        {
+            if (p.hostId == "win-host" && p.displayKey == "win-portrait")
+            {
+                foundPeerWin = true;
+                EXPECT_NEAR(p.xMm, -336.0, 0.1);
+                EXPECT_NEAR(p.yMm, 15.0, 0.1);
+            }
+        }
+        EXPECT_TRUE(foundPeerWin);
+    }
 } // namespace
 
 int main()
@@ -1703,6 +1905,8 @@ int main()
     RunTest("ProjectHostDisplaysToOsOrigins_CrossPpiMatchesMacEngine", TestProjectHostDisplaysToOsOriginsCrossPpiMatchesMacEngine);
     RunTest("ApplySeamTangentDelta_CrossHostRigidBodyPreservesIntraHostSpacing", TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing);
     RunTest("ScreenCalibrationHotzone_CompositeCoreRailAndHandle", TestScreenCalibrationHotzoneCompositeCoreRailAndHandle);
+    RunTest("SmartMonitorId JSON Codec & RememberedDisplayOrigins Persistence", TestSmartMonitorIdAndRememberedOriginsCodec);
+    RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
