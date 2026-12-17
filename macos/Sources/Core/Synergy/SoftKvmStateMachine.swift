@@ -2731,6 +2731,63 @@ enum SoftKvmEffect: Equatable, Sendable {
     case executeLocalKeyUpSweep(keys: [UInt16], buttons: [UInt16])
 }
 
+struct PendingSwitchFocusHandoff: Equatable, Sendable {
+    static let defaultWindowMs: Int64 = 3_000
+
+    let targetDisplayKey: String
+    let forceIfLocalZeroDisplay: Bool
+    let expiresAtMs: Int64
+
+    enum Resolution: Equatable, Sendable {
+        case keepWaiting
+        case clear
+        case execute
+    }
+
+    func isExpired(atMs nowMs: Int64) -> Bool {
+        nowMs > expiresAtMs
+    }
+
+    /// 评估短时待决切源移交在当前拓扑与状态下的动作：
+    /// - 超时、禁用、非主控、断连或状态机不在 `.locked` -> `.clear`；
+    /// - 对端尚未上报有效活跃屏（或仍与本机物理同屏冲突）-> `.keepWaiting`；
+    /// - 对端已具备活跃屏时：若开启 `switchFocusFollow` 直接 `.execute`；
+    ///   若仅由 `forceIfLocalZeroDisplay` 触发，则需本机 `localTopology` 已归零活跃屏才 `.execute`，否则继续 `.keepWaiting` 直至归零或 3s 超时清空。
+    func evaluate(
+        state: SoftKvmState,
+        context: SoftKvmContext,
+        switchFocusFollow: Bool,
+        nowMs: Int64
+    ) -> Resolution {
+        guard !isExpired(atMs: nowMs),
+              context.isEnabled,
+              context.role == .controller,
+              context.isPeerConnected,
+              state == .locked else {
+            return .clear
+        }
+        guard SoftKvmTopologyGate.evaluate(
+            isPeerConnected: context.isPeerConnected,
+            peerTopology: context.peerTopology,
+            portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+            peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+        ) == nil else {
+            return .keepWaiting
+        }
+        if switchFocusFollow {
+            return .execute
+        }
+        if forceIfLocalZeroDisplay {
+            let localHasZeroActiveDisplays: Bool = {
+                guard let localTopo = context.localTopology else { return false }
+                return localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive)
+            }()
+            return localHasZeroActiveDisplays ? .execute : .keepWaiting
+        }
+        return .clear
+    }
+}
+
 struct SoftKvmStateMachine: Sendable {
     private(set) var state: SoftKvmState = .locked
     private(set) var isTriggerHeldLocally: Bool = false
@@ -3820,7 +3877,8 @@ struct SoftKvmStateMachine: Sendable {
     mutating func handleIncomingControlSync(
         _ payload: KvmControlSyncPayload,
         context: SoftKvmContext,
-        nowMs: Int64
+        nowMs: Int64,
+        preferredReturnPoint: CGPoint? = nil
     ) -> [SoftKvmEffect] {
         switch payload.action {
         case KvmControlSyncPayload.actionEmergencyReclaim:
@@ -3829,7 +3887,7 @@ struct SoftKvmStateMachine: Sendable {
             }
             var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
             if state.isCrossedToPeer {
-                effects.append(.releaseLocalInput(warpTo: nil))
+                effects.append(.releaseLocalInput(warpTo: preferredReturnPoint))
             }
             if state.isControlledByPeer {
                 let swept = controlledSweepTracker.drainSweep()
@@ -4080,10 +4138,8 @@ struct SoftKvmStateMachine: Sendable {
         targetDisplayKey: String,
         localCursor: CGPoint? = nil,
         context: SoftKvmContext,
-        nowMs: Int64,
-        forceHandoff: Bool = false
+        nowMs: Int64
     ) -> [SoftKvmEffect] {
-        _ = forceHandoff
         guard context.isEnabled,
               context.role == .controller,
               SoftKvmTopologyGate.evaluate(
@@ -4130,6 +4186,40 @@ struct SoftKvmStateMachine: Sendable {
             )))
         }
         return effects
+    }
+
+    /// 在拓扑刷新时消费短时待决切源移交：就绪则补发移交并清空，超时/失配则清空，尚未就绪则继续等待。
+    mutating func consumePendingSwitchFocusHandoff(
+        _ pending: inout PendingSwitchFocusHandoff?,
+        localCursor: CGPoint? = nil,
+        context: SoftKvmContext,
+        switchFocusFollow: Bool,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard let activePending = pending else { return [] }
+        switch activePending.evaluate(
+            state: state,
+            context: context,
+            switchFocusFollow: switchFocusFollow,
+            nowMs: nowMs
+        ) {
+        case .keepWaiting:
+            return []
+        case .clear:
+            pending = nil
+            return []
+        case .execute:
+            let effects = triggerSwitchFocusHandoff(
+                targetDisplayKey: activePending.targetDisplayKey,
+                localCursor: localCursor,
+                context: context,
+                nowMs: nowMs
+            )
+            if state.isCrossedToPeer {
+                pending = nil
+            }
+            return effects
+        }
     }
 
     // MARK: - 8. 构造 0x32 输入批次帧
