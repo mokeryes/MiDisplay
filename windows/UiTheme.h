@@ -46,6 +46,7 @@ struct UiPalette
     winrt::Windows::UI::Color Ink{};
     winrt::Windows::UI::Color Titanium{};
     winrt::Windows::UI::Color Titanium2{};
+    winrt::Windows::UI::Color TitaniumMuted{};
     winrt::Windows::UI::Color InkCapsuleFill{};
     winrt::Windows::UI::Color InkCapsuleText{};
 
@@ -55,11 +56,20 @@ struct UiPalette
     winrt::Windows::UI::Color RimBottom{};
     winrt::Windows::UI::Color CardShadow{};
 
-    // 语义信号色（严格 ≤ 2% 面积：Jade 仅用于在线/健康信号，Ember 仅用于告警/删除）
+    // 语义信号色（严格 ≤ 2% 面积：Jade 仅用于在线/健康信号，Ember 仅用于告警/删除，Amber 用于路径回退提醒）
     winrt::Windows::UI::Color Jade{};
+    winrt::Windows::UI::Color JadeText{};
     winrt::Windows::UI::Color JadeWash{};
     winrt::Windows::UI::Color Ember{};
+    winrt::Windows::UI::Color EmberText{};
     winrt::Windows::UI::Color EmberWash{};
+    winrt::Windows::UI::Color Amber{};
+    winrt::Windows::UI::Color AmberText{};
+    winrt::Windows::UI::Color AmberWash{};
+
+    // 双屏接缝语义色（跨机翡翠通道 / 本机单色微缝）
+    winrt::Windows::UI::Color SeamCrossHost{};
+    winrt::Windows::UI::Color SeamIntraHost{};
 
     // Level 2 · 悬浮光学玻璃层（顶部圆钮、分段胶囊、HUD 胶囊）
     winrt::Windows::UI::Color GlassFill{};
@@ -153,7 +163,8 @@ namespace Ui
             // 文字与墨黑主色（禁用 #000000 与蓝色）
             p.Ink = Rgb(0x11, 0x11, 0x14);
             p.Titanium = Rgb(0x63, 0x63, 0x6A);
-            p.Titanium2 = Rgb(0x9C, 0x9C, 0xA3);
+            p.Titanium2 = Rgb(0x6E, 0x6E, 0x77);
+            p.TitaniumMuted = Rgb(0x9C, 0x9C, 0xA3);
             p.InkCapsuleFill = WithAlpha(p.Ink, highContrast ? 0.98 : 0.92);
             p.InkCapsuleText = Rgb(0xFF, 0xFF, 0xFF);
 
@@ -165,9 +176,18 @@ namespace Ui
 
             // 语义色
             p.Jade = Rgb(0x1A, 0x9E, 0x6F);
+            p.JadeText = Rgb(0x0E, 0x6F, 0x4E);
             p.JadeWash = WithAlpha(p.Jade, 0.11);
             p.Ember = Rgb(0xD9, 0x48, 0x0F);
+            p.EmberText = Rgb(0xB3, 0x36, 0x06);
             p.EmberWash = WithAlpha(p.Ember, 0.10);
+            p.Amber = Rgb(0xD9, 0x77, 0x06);
+            p.AmberText = Rgb(0x9A, 0x52, 0x00);
+            p.AmberWash = WithAlpha(p.Amber, 0.12);
+
+            // 双屏接缝语义色
+            p.SeamCrossHost = Rgb(0x1A, 0x9E, 0x6F);
+            p.SeamIntraHost = WithAlpha(p.Ink, 0.24);
 
             // Level 2 · 悬浮玻璃层
             p.GlassFill = WithAlpha(Rgb(0xFF, 0xFF, 0xFF), highContrast ? 0.92 : 0.76);
@@ -191,7 +211,8 @@ namespace Ui
             // 文字与反相墨黑胶囊
             p.Ink = Rgb(0xF4, 0xF4, 0xF7);
             p.Titanium = Rgb(0x9C, 0x9C, 0xA5);
-            p.Titanium2 = Rgb(0x6E, 0x6E, 0x76);
+            p.Titanium2 = Rgb(0x8E, 0x8E, 0x98);
+            p.TitaniumMuted = Rgb(0x6E, 0x6E, 0x76);
             p.InkCapsuleFill = WithAlpha(p.Ink, highContrast ? 0.98 : 0.95);
             p.InkCapsuleText = Rgb(0x11, 0x11, 0x14);
 
@@ -203,9 +224,18 @@ namespace Ui
 
             // 语义色
             p.Jade = Rgb(0x2C, 0xC2, 0x8B);
+            p.JadeText = Rgb(0x2C, 0xC2, 0x8B);
             p.JadeWash = WithAlpha(p.Jade, 0.16);
             p.Ember = Rgb(0xF2, 0x65, 0x38);
+            p.EmberText = Rgb(0xFF, 0x7A, 0x52);
             p.EmberWash = WithAlpha(p.Ember, 0.16);
+            p.Amber = Rgb(0xF5, 0x9E, 0x0B);
+            p.AmberText = Rgb(0xFB, 0xBF, 0x24);
+            p.AmberWash = WithAlpha(p.Amber, 0.18);
+
+            // 双屏接缝语义色
+            p.SeamCrossHost = Rgb(0x2C, 0xC2, 0x8B);
+            p.SeamIntraHost = WithAlpha(p.Ink, 0.34);
 
             // Level 2 · 悬浮玻璃层
             p.GlassFill = WithAlpha(Rgb(0x23, 0x25, 0x2C), highContrast ? 0.95 : 0.84);
@@ -234,5 +264,27 @@ namespace Ui
     inline UiPalette Palette(bool dark)
     {
         return Palette(dark, SystemHighContrast());
+    }
+
+    // 显式将 EXE 内嵌的 IDI_APPICON (101) 绑定到 WinUI 3 顶层窗口（任务栏 / Alt-Tab / 标题栏同步最新图标）
+    inline void ApplyAppWindowIcon(HWND hwnd)
+    {
+        if (hwnd == nullptr) return;
+        HINSTANCE const hInst = GetModuleHandleW(nullptr);
+        constexpr WORD kAppIconResourceId = 101;
+        HICON const hBig = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+        HICON const hSmall = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(kAppIconResourceId), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (hBig != nullptr)
+        {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hBig));
+        }
+        if (hSmall != nullptr)
+        {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hSmall));
+        }
     }
 }

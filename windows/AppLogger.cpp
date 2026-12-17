@@ -1,4 +1,14 @@
 #include "AppLogger.h"
+#include "Version.h"
+
+#if defined(__has_include)
+#if __has_include("obj/MiDisplayGitSha.h")
+#include "obj/MiDisplayGitSha.h"
+#endif
+#endif
+#ifndef MIDISPLAY_GIT_SHA
+#define MIDISPLAY_GIT_SHA "unknown"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -49,6 +59,7 @@ namespace MiDisplay
         case LogCategory::Input: return "Input";
         case LogCategory::Hotkey: return "Hotkey";
         case LogCategory::Updater: return "Updater";
+        case LogCategory::Peer: return "Peer";
         }
         return "App";
     }
@@ -189,6 +200,133 @@ namespace MiDisplay
             out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             return true;
         }
+
+        constexpr std::size_t kMaxRuntimeDiagSummaryBytes = 64u * 1024u;
+
+        std::size_t Utf8ExpectedSequenceLength(unsigned char lead) noexcept
+        {
+            if ((lead & 0x80u) == 0x00u) return 1; // 0xxxxxxx (ASCII)
+            if ((lead & 0xE0u) == 0xC0u) return 2; // 110xxxxx
+            if ((lead & 0xF0u) == 0xE0u) return 3; // 1110xxxx
+            if ((lead & 0xF8u) == 0xF0u) return 4; // 11110xxx
+            return 0; // continuation byte (10xxxxxx) or invalid 0xF8..0xFF
+        }
+
+        // UTF-8 安全字节截断：确保返回切片严格 <= maxBytes 且绝不从多字节字符延续字节 (0x80..0xBF) 中间截断
+        std::string_view TruncateUtf8Safe(std::string_view text, std::size_t maxBytes) noexcept
+        {
+            if (maxBytes == 0 || text.empty()) return {};
+            if (text.size() <= maxBytes) return text;
+
+            std::size_t len = maxBytes;
+            std::size_t leadPos = len;
+            std::size_t scanned = 0;
+            while (leadPos > 0
+                && scanned < 3
+                && (static_cast<unsigned char>(text[leadPos - 1]) & 0xC0u) == 0x80u)
+            {
+                --leadPos;
+                ++scanned;
+            }
+            if (leadPos == 0)
+            {
+                return {};
+            }
+
+            std::size_t const start = leadPos - 1;
+            unsigned char const lead = static_cast<unsigned char>(text[start]);
+            std::size_t const expected = Utf8ExpectedSequenceLength(lead);
+            std::size_t const have = len - start;
+            if (expected == 0 || have < expected)
+            {
+                return text.substr(0, start);
+            }
+            return text.substr(0, len);
+        }
+
+        std::string SanitizeMultiline(std::string_view text)
+        {
+            if (text.empty()) return {};
+            std::string out;
+            out.reserve(text.size());
+            std::size_t pos = 0;
+            while (pos < text.size())
+            {
+                auto nl = text.find('\n', pos);
+                bool hasNl = (nl != std::string_view::npos);
+                std::string_view line = hasNl ? text.substr(pos, nl - pos) : text.substr(pos);
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.remove_suffix(1);
+                }
+                out += AppLogger::Sanitize(line);
+                if (hasNl)
+                {
+                    out.push_back('\n');
+                    pos = nl + 1;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return out;
+        }
+
+        char const* BuildArchitectureName() noexcept
+        {
+#if defined(_M_ARM64) || defined(__aarch64__)
+            return "arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+            return "x64";
+#elif defined(_M_IX86) || defined(__i386__)
+            return "x86";
+#else
+            return "unknown";
+#endif
+        }
+
+        std::string QueryOsBuildDescription()
+        {
+#ifdef _WIN32
+            struct RtlOsVersionInfoExW
+            {
+                ULONG dwOSVersionInfoSize;
+                ULONG dwMajorVersion;
+                ULONG dwMinorVersion;
+                ULONG dwBuildNumber;
+                ULONG dwPlatformId;
+                WCHAR szCSDVersion[128];
+                USHORT wServicePackMajor;
+                USHORT wServicePackMinor;
+                USHORT wSuiteMask;
+                UCHAR wProductType;
+                UCHAR wReserved;
+            };
+            using RtlGetVersionFn = LONG(WINAPI*)(RtlOsVersionInfoExW*);
+            if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
+            {
+                auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+                if (fn)
+                {
+                    RtlOsVersionInfoExW vi{};
+                    vi.dwOSVersionInfoSize = sizeof(vi);
+                    if (fn(&vi) == 0)
+                    {
+                        char buf[96]{};
+                        std::snprintf(buf, sizeof(buf), "Windows %lu.%lu (Build %lu)",
+                            static_cast<unsigned long>(vi.dwMajorVersion),
+                            static_cast<unsigned long>(vi.dwMinorVersion),
+                            static_cast<unsigned long>(vi.dwBuildNumber));
+                        return buf;
+                    }
+                }
+            }
+            return "Windows (Build unknown)";
+#else
+            return "POSIX (test-stub)";
+#endif
+        }
     }
 
     // ------------------------------------------------------------------ 构造 / 目录
@@ -249,24 +387,34 @@ namespace MiDisplay
         if (message.empty()) return {};
         std::string text(message);
 
-        // 1) token=... / "bleToken":"..." / 'authToken': '...'
-        text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
-            std::string value = m[2].str();
-            if (AlreadyRedacted(value)) return m[0].str();
-            return m[1].str() + RedactValue(value);
-        });
+        bool hasToken = ToLowerAscii(text).find("token") != std::string::npos;
+        bool hasAuth = text.find("AUTH") != std::string::npos;
+        if (!hasToken && !hasAuth) return text;
 
-        // 2) token_hex <hex>
-        text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
-            return m[1].str() + std::string(kRedacted);
-        });
+        if (hasToken)
+        {
+            // 1) token=... / "bleToken":"..." / 'authToken': '...'
+            text = ReplaceAll(text, KeyTokenRegex(), [](std::smatch const& m) {
+                std::string value = m[2].str();
+                if (AlreadyRedacted(value)) return m[0].str();
+                return m[1].str() + RedactValue(value);
+            });
 
-        // 3) AUTH <token>
-        text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
-            std::string value = m[2].str();
-            if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
-            return m[1].str() + RedactValue(value);
-        });
+            // 2) token_hex <hex>
+            text = ReplaceAll(text, TokenHexRegex(), [](std::smatch const& m) {
+                return m[1].str() + std::string(kRedacted);
+            });
+        }
+
+        if (hasAuth)
+        {
+            // 3) AUTH <token>
+            text = ReplaceAll(text, AuthRegex(), [](std::smatch const& m) {
+                std::string value = m[2].str();
+                if (AlreadyRedacted(value) || IsAuthStatusWord(value)) return m[0].str();
+                return m[1].str() + RedactValue(value);
+            });
+        }
 
         return text;
     }
@@ -285,6 +433,21 @@ namespace MiDisplay
         }
         std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / static_cast<double>(oneMB));
         return buf;
+    }
+
+    std::string AppLogger::BuildGitCommit()
+    {
+        std::string sha(MIDISPLAY_GIT_SHA);
+        if (sha.empty()) return "unknown";
+        return sha;
+    }
+
+    std::string AppLogger::BuildStartupFingerprintHeader()
+    {
+        return std::string("[BUILD] MiDisplay v") + MIDISPLAY_VERSION_STR
+            + " (git=" + BuildGitCommit()
+            + ", arch=" + BuildArchitectureName()
+            + ", os=" + QueryOsBuildDescription() + ")";
     }
 
     std::string AppLogger::FormatLine(LogLevel level, LogCategory category, std::string_view sanitized)
@@ -387,6 +550,79 @@ namespace MiDisplay
     }
 
     // ------------------------------------------------------------------ 查询 / 导出 / 清理
+
+    fs::path AppLogger::DiagnosticSummaryFile() const
+    {
+        return m_directory / "diag_state.txt";
+    }
+
+    bool AppLogger::WriteRuntimeDiagnosticSummary(std::string_view summary)
+    {
+        std::string sanitized = SanitizeMultiline(summary);
+        std::string_view const bounded = TruncateUtf8Safe(sanitized, kMaxRuntimeDiagSummaryBytes);
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::error_code ec;
+        fs::create_directories(m_directory, ec);
+        if (ec) return false;
+
+        fs::path target = DiagnosticSummaryFile();
+        fs::path tmp = m_directory / "diag_state.txt.tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            if (!bounded.empty())
+            {
+                out.write(bounded.data(), static_cast<std::streamsize>(bounded.size()));
+            }
+            out.flush();
+            if (!out)
+            {
+                out.close();
+                fs::remove(tmp, ec);
+                return false;
+            }
+        }
+
+#ifdef _WIN32
+        if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            fs::remove(tmp, ec);
+            return false;
+        }
+#else
+        fs::rename(tmp, target, ec);
+        if (ec)
+        {
+            fs::remove(tmp, ec);
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    std::string AppLogger::ReadRuntimeDiagnosticSummary() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fs::path target = DiagnosticSummaryFile();
+        std::ifstream in(target, std::ios::binary);
+        if (!in) return {};
+
+        // 多读 1 字节用于探测文件是否超出 64KB，从而在边界处安全回退不截断多字节 UTF-8 字符
+        std::string raw(kMaxRuntimeDiagSummaryBytes + 1u, '\0');
+        in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+        auto bytesRead = static_cast<std::size_t>(in.gcount());
+        raw.resize(bytesRead);
+        if (raw.empty()) return {};
+
+        std::string_view const boundedRaw = TruncateUtf8Safe(raw, kMaxRuntimeDiagSummaryBytes);
+        std::string sanitized = SanitizeMultiline(boundedRaw);
+        if (sanitized.size() > kMaxRuntimeDiagSummaryBytes)
+        {
+            sanitized.resize(TruncateUtf8Safe(sanitized, kMaxRuntimeDiagSummaryBytes).size());
+        }
+        return sanitized;
+    }
 
     std::vector<fs::path> AppLogger::LogFilesOldestFirstLocked() const
     {
@@ -508,6 +744,8 @@ namespace MiDisplay
         {
             fs::remove(BackupFile(index), ec);
         }
+        fs::remove(DiagnosticSummaryFile(), ec);
+        fs::remove(m_directory / "diag_state.txt.tmp", ec);
         fs::create_directories(m_directory, ec);
     }
 }

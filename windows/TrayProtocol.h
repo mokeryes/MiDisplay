@@ -1,6 +1,17 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdint>
+#ifndef WM_APP
+#define WM_APP 0x8000u
+#endif
+using UINT = unsigned int;
+using ULONG_PTR = uintptr_t;
+struct RECT { long left; long top; long right; long bottom; };
+#endif
+
 #include <cstdint>
 #include <type_traits>
 
@@ -13,9 +24,16 @@ namespace TrayProtocol
     constexpr UINT Present = WM_APP + 112;
     constexpr UINT StateChanged = WM_APP + 113;
     constexpr ULONG_PTR SnapshotId = 1;
+    constexpr ULONG_PTR PeerConnectIpId = 2;
+    constexpr ULONG_PTR PeerApplyLayoutId = 3;
     constexpr int MaxMonitors = 8;
+    constexpr int MaxDdcInputs = 8;
+    constexpr int MaxPeerDiscoveredHosts = 6;
+    constexpr int MaxPeerRemoteDisplays = 8;
+    constexpr int MaxUnifiedDisplays = 16;
+    constexpr int MaxTransferSlots = 8;
 
-    enum class View { TogglePanel, Panel, ContextMenu, Settings, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };
 
     // HUD 多模态载荷类型（音量 / 亮度 / 3 秒长按软熄屏倒计时 / 热键切源 / 屏幕识别）
     enum class HudMode : int
@@ -52,6 +70,26 @@ namespace TrayProtocol
         ReloadHotkeys,          // 设置页保存热键 / 控制目标后通知托盘重新加载
         SetDebugLogging,        // value: 0/1
         ReloadOffHostAutoDisconnect, // 设置页切换「异机分屏自动软断开拓扑」后通知托盘立即对账/恢复
+        SwitchDdcInput,         // value: VCP 0x60 单向输入源码 (1..254)
+        ReprobeDdc,             // value: 显示器索引或 -1（重新探测全部外接屏 DDC/CI 能力）
+        ReloadExternalDisplayPrefs, // 设置页更新非智能外接屏偏好（音量键接管 / 软件调光 / 自定义端口）后重载
+        PeerScanNow,            // 触发 PeerLink 主动子网 TCP 49528 + UDP discover 扫描
+        PeerConnectDiscovered,  // value: 发现列表索引 (0..MaxPeerDiscoveredHosts-1) 一键直连
+        PeerRespondTrust,       // value: 1=允许首次来连, 0=拒绝
+        PeerUnpair,             // 解除已配对主机并发送 0x03 PeerUnpairNotify
+        PeerSyncLayout,         // 设置页更新布局后通知托盘重载同步
+        PeerDdcRelayBack,       // value: 显示器索引或 -1（经由对端中继 VCP 0x60 切回本机）
+        SetClipboardSyncEnabled,    // value: 0/1（剪贴板与跨机文件粘贴同步总开关）
+        ReloadClipboardSyncPrefs,   // 设置页修改默认粘贴接收目录后重载
+        PasteRemoteFilesToDefault,  // 主面板点击「粘贴至默认目录」触发跨机拉取
+        DismissRemoteFileIndex,     // 主面板点击 × 忽略当前待粘贴跨机文件索引
+        PauseFileTransfer,          // LPARAM = static_cast<LPARAM>(slotId)（0 兜底首条运行中任务）
+        ResumeFileTransfer,         // LPARAM = static_cast<LPARAM>(slotId)（0 兜底首条已暂停任务）
+        CancelFileTransfer,         // LPARAM = static_cast<LPARAM>(slotId)（0 兜底主任务）
+        DismissTransferCapsule,     // LPARAM = static_cast<LPARAM>(slotId)（0 兜底清空终态）
+        ReloadSoftKvmConfig,        // 设置页更新跨屏键鼠配置（开关/热键/互换CmdCtrl/切源跟随）后重载
+        SetElevatedStartupTask,     // value: 0/1（免 UAC HighestAvailable 计划任务自启开关）
+        SetScreenCalibration,       // value: 1=开启实屏校准, 0=完成并退出校准
         Exit
     };
 
@@ -60,6 +98,112 @@ namespace TrayProtocol
         None = 0,
         Bluetooth = 1,
         Adb = 2,
+        Ddc = 3,
+        SoftwareGamma = 4,
+    };
+
+    // 三级显示器控制后端（与 SystemDisplay::DisplayBackendKind 对齐，POD 传输）
+    enum class DisplayBackend : int
+    {
+        Smart = 0,
+        Ddc = 1,
+        SoftwareGamma = 2,
+    };
+
+    struct DdcInputItem
+    {
+        uint8_t code{ 0 };
+        bool isCustom{ false };
+        bool isLocalAnchored{ false };
+        bool isPeerAnchored{ false };
+        wchar_t label[24]{};
+    };
+
+    enum class PeerLinkStatus : int
+    {
+        Unpaired = 0,
+        Disconnected = 1,
+        Connecting = 2,
+        Connected = 3,
+    };
+
+    // 连接介质（与 PeerLink::TransportKind 对齐，POD 传输）
+    enum class PeerTransportKind : uint8_t
+    {
+        Unknown = 0,
+        Wired = 1,
+        Wifi = 2,
+    };
+
+    enum class PeerLayoutEdge : int
+    {
+        Right = 0,
+        Left = 1,
+        Top = 2,
+        Bottom = 3,
+    };
+
+    struct PeerDiscoveredHostItem
+    {
+        char hostId[48]{};
+        wchar_t hostName[48]{};
+        char os[16]{};
+        char ip[24]{};
+        uint16_t ctrlPort{ 49528 };
+        bool isLinkLocal{ false };
+        bool isWiredHint{ false };
+        int rttMs{ -1 };
+    };
+
+    struct UnifiedDisplayItem
+    {
+        char hostId[48]{};
+        char hostOs[16]{};
+        wchar_t hostName[48]{};
+        char displayKey[96]{};
+        char pnpId[16]{};
+        uint32_t serialNumber{ 0 };
+        wchar_t title[48]{};
+        bool isBuiltin{ false };
+        bool isPrimary{ false };
+        bool isLocal{ false };
+        int rotationDegrees{ 0 };
+        double widthMm{ 597.0 };
+        double heightMm{ 336.0 };
+        double logicalW{ 1920.0 };
+        double logicalH{ 1080.0 };
+        double xMm{ 0.0 };
+        double yMm{ 0.0 };
+    };
+
+    // UI -> Tray WM_COPYDATA 载荷：手动输入 IP 直连 (dwData = PeerConnectIpId)
+    struct PeerConnectIpPayload
+    {
+        char ip[64]{};
+        uint16_t ctrlPort{ 49528 };
+    };
+
+    // UI -> Tray WM_COPYDATA 载荷：提交画布多屏物理毫米布局并应用至系统 (dwData = PeerApplyLayoutId)
+    struct PeerApplyLayoutPayload
+    {
+        bool applyToSystem{ true };
+        int displayCount{ 0 };
+        UnifiedDisplayItem displays[MaxUnifiedDisplays]{};
+    };
+
+    struct PeerDisplayItem
+    {
+        wchar_t name[48]{};
+        char displayKey[96]{};
+        char pnpId[16]{};
+        uint32_t serialNumber{ 0 };
+        double orientedWidthMm{ 597.0 };
+        double orientedHeightMm{ 336.0 };
+        int pixelWidth{ 1920 };
+        int pixelHeight{ 1080 };
+        bool isActive{ true };
+        bool supportsDdcInput{ false };
+        uint8_t anchoredVcp60{ 0 };
     };
 
     struct MonitorTabItem
@@ -72,6 +216,12 @@ namespace TrayProtocol
         bool adbOnline{};
         uint8_t supportedInputsMask{ 0x07 }; // bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)
         bool isAutoSoftDisconnected{ false };
+        // —— 三级控制后端元数据（POD）——
+        DisplayBackend backend{ DisplayBackend::Smart };
+        bool supportsDdcVolume{ false };
+        bool supportsDdcInput{ false };
+        bool captureVolumeKeys{ true };
+        wchar_t stableKey[96]{};
     };
 
     // 单块物理屏幕摘要（供主面板显示屏幕状态与「⇄ 互换对应」）
@@ -86,6 +236,35 @@ namespace TrayProtocol
         bool isPrimary{};
         bool isPortrait{};
         bool isSmartMonitor{ true };
+        DisplayBackend backend{ DisplayBackend::Smart };
+        bool ddcProbed{ false };
+        bool ddcHardwareSupported{ false };
+        bool ddcVolumeSupported{ false };
+        uint8_t anchoredLocalInputCode{ 0 };
+        double orientedWidthMm{ 0.0 };
+        double orientedHeightMm{ 0.0 };
+    };
+
+    // 单条跨机文件传输多槽摘要（严格定长 POD，零动态容器）
+    struct TransferSlotItem
+    {
+        uint32_t slotId{ 0 };
+        int direction{ 0 };         // 0=None, 1=Sending, 2=Receiving
+        int phase{ 0 };             // 0=Idle, 1=Running, 2=Completed, 3=Failed, 4=Cancelled, 5=Paused
+        bool manifestFinal{ false };
+        bool isDropFallback{ false };
+        bool capsuleVisible{ false };
+        int filesDone{ 0 };
+        int totalFiles{ 0 };
+        uint64_t bytesDone{ 0 };
+        uint64_t totalBytes{ 0 };
+        int percent{ 0 };
+        double bytesPerSec{ 0.0 };
+        int etaSeconds{ -1 };
+        wchar_t headline[96]{};
+        wchar_t error[96]{};
+        wchar_t firstPath[260]{};
+        wchar_t destDir[260]{};
     };
 
     struct Snapshot
@@ -135,6 +314,15 @@ namespace TrayProtocol
         // 当前选中显示器的有效输入源掩码（bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)）
         uint8_t supportedInputsMask{ 0x07 };
 
+        // —— 当前选中显示器的 3 级后端能力与 DDC 单向输入源列表（POD）——
+        DisplayBackend selectedBackend{ DisplayBackend::Smart };
+        bool selectedSupportsVolume{ true };
+        bool selectedSupportsInput{ true };
+        bool selectedDdcBlindWrite{ false };
+        uint8_t selectedAnchoredInputCode{ 0 };
+        int ddcInputCount{ 0 };
+        DdcInputItem ddcInputs[MaxDdcInputs]{};
+
         // —— 多模态 HUD 载荷（每次触发音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别时更新并请求 View::Hud）——
         HudMode hudMode{ HudMode::Volume };
         int hudValue{ 0 };
@@ -149,7 +337,101 @@ namespace TrayProtocol
         wchar_t hudHeadline[64]{};
         wchar_t hudSubtitle[64]{};
         wchar_t hudBadge[48]{};
+
+        // —— Peer Link 双机协同与全局多屏布局快照（Synergy v2，严格 POD）——
+        PeerLinkStatus peerStatus{ PeerLinkStatus::Unpaired };
+        bool peerPaired{ false };
+        bool peerControlConnected{ false };
+        bool peerBulkConnected{ false };
+        bool peerIsLinkLocal{ false };
+        bool peerIsWired{ false };
+        bool peerIsScanning{ false };
+        int peerRttMs{ -1 };
+        wchar_t peerLocalHostName[48]{};
+        char peerLocalHostId[48]{};
+        wchar_t peerHostName[48]{};
+        char peerHostId[48]{};
+        char peerOs[16]{};
+        char peerActiveIp[24]{};
+        // 本机出站 socket 所在网卡 / 对端上报的连接介质（用于「本机有线/对端无线」等异构展示）
+        PeerTransportKind peerLocalTransport{ PeerTransportKind::Unknown };
+        PeerTransportKind peerRemoteTransport{ PeerTransportKind::Unknown };
+        bool peerRemoteIsLinkLocal{ false };
+        char peerLocalIp[24]{};
+        wchar_t peerErrorMessage[96]{};
+        int peerDiscoveredCount{ 0 };
+        PeerDiscoveredHostItem peerDiscovered[MaxPeerDiscoveredHosts]{};
+
+        // 首次来连信任请求（false -> true 触发自动置顶 SettingsWindow -> Pane::Synergy）
+        bool hasPendingTrust{ false };
+        char pendingTrustHostId[48]{};
+        wchar_t pendingTrustHostName[48]{};
+        char pendingTrustOs[16]{};
+        char pendingTrustIp[24]{};
+
+        int peerRemoteDisplayCount{ 0 };
+        PeerDisplayItem peerRemoteDisplays[MaxPeerRemoteDisplays]{};
+
+        // UnifiedWorkspaceLayout 全屏列表（含本机内置/外接与对端内置/外接）
+        int64_t unifiedLayoutUpdatedAtMs{ 0 };
+        int unifiedDisplayCount{ 0 };
+        UnifiedDisplayItem unifiedDisplays[MaxUnifiedDisplays]{};
+
+        int64_t peerLayoutRevision{ 0 };
+        PeerLayoutEdge peerLayoutEdge{ PeerLayoutEdge::Right };
+        double peerLayoutOffsetMm{ 0.0 };
+        char peerLayoutAnchorHostId[48]{};
+        char peerLayoutAnchorDisplayKey[96]{};
+        char peerLayoutPeerDisplayKey[96]{};
+
+        // —— 双向 DDC 中继状态（POD）——
+        bool selectedHasPeerDdcMatch{ false };
+        uint8_t selectedPeerAnchoredInputCode{ 0 };
+        bool canRelayPullBackToLocal{ false };
+        wchar_t relayPullBackMonitorName[48]{};
+        wchar_t relayStatusMessage[96]{};
+
+        // —— 剪贴板与跨机文件粘贴同步 / 双层进度投影（严格 POD）——
+        bool clipboardSyncEnabled{ true };
+        bool remoteFileArmed{ false };
+        int remoteFileItemCount{ 0 };
+        bool remoteFileHasDirs{ false };
+        uint64_t remoteFileKnownBytes{ 0 };
+        wchar_t remoteFileName[96]{};
+
+        int transferDirection{ 0 };     // 0=None, 1=Sending, 2=Receiving
+        int transferPhase{ 0 };         // 0=Idle, 1=Running, 2=Completed, 3=Failed, 4=Cancelled, 5=Paused
+        bool transferManifestFinal{ false };
+        int transferFilesDone{ 0 };
+        int transferTotalFiles{ 0 };
+        uint64_t transferBytesDone{ 0 };
+        uint64_t transferTotalBytes{ 0 };
+        int transferPercent{ 0 };
+        double transferBytesPerSec{ 0.0 };
+        int transferEtaSeconds{ -1 };
+        bool transferCapsuleVisible{ false };
+        wchar_t transferHeadline[96]{};
+        wchar_t transferError[96]{};
+        wchar_t transferFirstPath[260]{};
+        wchar_t transferDestDir[260]{};
+
+        // 多槽并发传输全量投影（最多 MaxTransferSlots = 8 项，兼容顶层单槽镜像字段）
+        int transferCount{ 0 };
+        TransferSlotItem transfers[MaxTransferSlots]{};
+
+        // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 状态快照（严格 POD）——
+        bool kvmEnabled{ true };
+        int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
+        bool kvmProcessElevated{ false };
+        bool kvmElevatedTaskInstalled{ false };
+
+        // —— 方案 #1 实屏红/蓝光晕校准会话状态（严格 POD）——
+        bool screenCalibrationActive{ false };
+        bool screenCalibrationIsInitiator{ false };
     };
 
+    static_assert(std::is_trivially_copyable_v<TransferSlotItem>);
     static_assert(std::is_trivially_copyable_v<Snapshot>);
+    static_assert(std::is_trivially_copyable_v<PeerConnectIpPayload>);
+    static_assert(std::is_trivially_copyable_v<PeerApplyLayoutPayload>);
 }

@@ -5,7 +5,10 @@
 #include <vector>
 
 #include "BleProtocol.h"
+#include "DdcProtocol.h"
 #include "HotkeyConfig.h"
+#include "PeerProtocol.h"
+#include "SoftKvmProtocol.h"
 
 // 多显示器配置与旧版注册表无损迁移。
 // 存储在 HKCU\Software\Wuhan\MiDisplay（Monitors JSON + SelectedMonitorId），
@@ -27,6 +30,8 @@ namespace Config
         std::wstring linkedDisplayKey;
         // 用户显式「互换对应」标记：为 true 时自动自愈不得撤销
         bool manualDisplayOverride{ false };
+        // 最近一次在本机物理活跃时锁定的合法物理输入端口（23/24/29/30）；缺省为 nullopt
+        std::optional<int> lastKnownLocalPort;
 
         std::wstring DisplayName() const;
         std::optional<std::wstring> NormalizedAdbAddress() const;
@@ -102,6 +107,31 @@ namespace Config
     // 异机分屏自动软断开拓扑开关（注册表 OffHostAutoDisconnectEnabled REG_DWORD，缺省 true）
     bool OffHostAutoDisconnectEnabled();
     bool SetOffHostAutoDisconnectEnabled(bool enabled);
+
+    // 非智能外接显示器（DDC/CI 与 SoftwareGamma）持久化偏好（注册表 ExternalDisplaysJson）
+    std::vector<DdcProtocol::ExternalDisplayPref> LoadExternalDisplayPrefs();
+    bool SaveExternalDisplayPrefs(std::vector<DdcProtocol::ExternalDisplayPref> const& prefs);
+    DdcProtocol::ExternalDisplayPref LoadExternalDisplayPref(
+        std::wstring const& displayKey,
+        std::wstring const& edidHardwareId = {});
+    bool UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& pref);
+
+    // Peer Link 双机协同持久化配置（本机 hostId / 已信主机 / 全局多屏物理毫米布局）
+    PeerProtocol::PeerLinkConfig LoadPeerLinkConfig();
+    bool SavePeerLinkConfig(PeerProtocol::PeerLinkConfig const& config);
+    bool SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout);
+    bool SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& layout);
+    std::string LocalComputerNameUtf8();
+
+    // 剪贴板与跨机文件粘贴同步偏好（默认开启，默认目录 %USERPROFILE%\Downloads\MiDisplay）
+    bool ClipboardSyncEnabled();
+    bool SetClipboardSyncEnabled(bool enabled);
+    std::wstring DefaultPasteDirectory();
+    bool SetDefaultPasteDirectory(std::wstring const& directory);
+
+    // 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 偏好（注册表 SoftKvmJson）
+    SoftKvm::SoftKvmConfig LoadSoftKvmConfig();
+    bool SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config);
 
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);

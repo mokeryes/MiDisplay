@@ -1,14 +1,17 @@
 #include "pch.h"
 
+#include "AppLogger.h"
 #include "AppState.h"
 #include "Config.h"
 #include "Crash.h"
 #include "Device.h"
 #include "GlobalHotkeys.h"
 #include "Log.h"
+#include "SoftKvmEngine.h"
 #include "SystemDisplay.h"
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
+#include "Util.h"
 #include "VolumeKeys.h"
 #include <commctrl.h>
 
@@ -24,11 +27,14 @@ namespace
     constexpr UINT_PTR CursorGateTimer = 5;
     constexpr UINT_PTR DisplayChangeTimer = 6;
     constexpr UINT_PTR OffHostDisconnectTimer = 7;
+    constexpr UINT_PTR TransferTickTimer = 8;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
 
-    // 崩溃紧急拓扑恢复（仅托盘主进程注册：零堆内存分配、零互斥锁，仅当存在软断开屏幕时回滚至系统持久 CCD 数据库）
+    // 崩溃紧急拓扑与 Gamma 恢复（仅托盘主进程注册：零堆内存分配、零互斥锁）
     void EmergencyRestoreDisplaysOnCrash() noexcept
     {
+        SoftKvm::Engine::EmergencyUnlockCursorAtomic();
+        SystemDisplay::GammaBlanker::EmergencyRestoreAllAtomic();
         if (SystemDisplay::CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic())
         {
             ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
@@ -105,6 +111,25 @@ namespace
                     KillTimer(tray.Window(), OffHostDisconnectTimer);
                 }
             };
+            state->OnTransferTimerNeeded = [this](bool active) {
+                if (!tray.Window()) return;
+                if (active)
+                {
+                    if (!transferTimerActive)
+                    {
+                        SetTimer(tray.Window(), TransferTickTimer, 150, nullptr);
+                        transferTimerActive = true;
+                    }
+                }
+                else if (transferTimerActive)
+                {
+                    KillTimer(tray.Window(), TransferTickTimer);
+                    transferTimerActive = false;
+                }
+            };
+            state->StartPeerLink();
+            state->StartClipboardAndFileSync(tray.Window());
+            state->StartSoftKvm();
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
             // 全新安装默认接管音量键；老用户显式关闭（写过 0）则尊重
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
@@ -113,7 +138,7 @@ namespace
             StartHotkeys();
             Changed();
             SetTimer(tray.Window(), PollTimer, 10000, nullptr);
-            if (!Config::HasConfiguredMonitor()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
+            if (!state->Configured()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
             state->Refresh();
             Log::Line(L"tray installed");
             // 常驻隐藏预启动 WinUI 进程：之后任何时候点击托盘都是 0ms 瞬时弹出
@@ -196,6 +221,14 @@ namespace
                 host.CollectUi();
                 return 0;
             }
+            if (msg == WM_POWERBROADCAST && w == PBT_APMSUSPEND)
+            {
+                if (host.state)
+                {
+                    host.state->HandleSystemSuspend();
+                }
+                return TRUE;
+            }
             if (msg == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND))
             {
                 // 睡眠唤醒：立即打破 BLE 15s 指数退避并刷新显示器拓扑 / 状态（自动唤醒与用户唤醒通知可能先后到达，重复调用幂等）
@@ -228,6 +261,29 @@ namespace
                 }
                 return 0;
             }
+            if (msg == WM_TIMER && w == TransferTickTimer)
+            {
+                if (host.state)
+                {
+                    host.state->TickClipboardTransfer();
+                }
+                return 0;
+            }
+            if (msg == WM_CLIPBOARDUPDATE)
+            {
+                if (host.state)
+                {
+                    host.state->HandleClipboardUpdate();
+                }
+                return 0;
+            }
+            if (msg == WM_HOTKEY)
+            {
+                if (host.state && host.state->HandleClipboardHotkey(static_cast<int>(w)))
+                {
+                    return 0;
+                }
+            }
             if (msg == WM_TIMER && w == CursorGateTimer)
             {
                 host.keys.SetCapture(host.capture && host.state->CanCaptureVolumeKeysForTarget());
@@ -249,7 +305,7 @@ namespace
             if (msg == WM_TIMER && w == FirstRunTimer)
             {
                 KillTimer(hwnd, FirstRunTimer);
-                if (!Config::HasConfiguredMonitor()) host.Show(View::Settings);
+                if (!host.state->Configured()) host.Show(View::Settings);
                 return 0;
             }
             if (msg == WM_TIMER && w == PublishRetryTimer)
@@ -275,6 +331,72 @@ namespace
                 // UI 常驻隐藏：忽略回收请求，永不强杀 UI 子进程（仅托盘退出 / 子进程意外崩溃时才清理或按需重拉）
                 return 0;
             }
+            if (msg == WM_COPYDATA)
+            {
+                HWND senderHwnd = reinterpret_cast<HWND>(w);
+                auto const* cds = reinterpret_cast<COPYDATASTRUCT const*>(l);
+                if (!senderHwnd || senderHwnd != host.endpoint || !cds || !cds->lpData || !host.state)
+                {
+                    return FALSE;
+                }
+                if (cds->dwData == PeerConnectIpId && cds->cbData == sizeof(PeerConnectIpPayload))
+                {
+                    PeerConnectIpPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    payload.ip[std::size(payload.ip) - 1] = '\0';
+                    std::string ip(payload.ip);
+                    if (!ip.empty())
+                    {
+                        host.state->ConnectPeerByIp(ip);
+                    }
+                    return TRUE;
+                }
+                if (cds->dwData == PeerApplyLayoutId && cds->cbData == sizeof(PeerApplyLayoutPayload))
+                {
+                    PeerApplyLayoutPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    int count = std::clamp(payload.displayCount, 0, MaxUnifiedDisplays);
+                    std::vector<PeerProtocol::UnifiedDisplayPlacement> displays;
+                    displays.reserve(static_cast<size_t>(count));
+                    for (int i = 0; i < count; ++i)
+                    {
+                        auto& src = payload.displays[i];
+                        src.hostId[std::size(src.hostId) - 1] = '\0';
+                        src.hostOs[std::size(src.hostOs) - 1] = '\0';
+                        src.hostName[std::size(src.hostName) - 1] = L'\0';
+                        src.displayKey[std::size(src.displayKey) - 1] = '\0';
+                        src.pnpId[std::size(src.pnpId) - 1] = '\0';
+                        src.title[std::size(src.title) - 1] = L'\0';
+                        PeerProtocol::UnifiedDisplayPlacement d{};
+                        d.hostId = src.hostId;
+                        d.hostOs = PeerProtocol::NormalizeOsTag(src.hostOs);
+                        d.hostName = Util::WideToUtf8(src.hostName);
+                        d.displayKey = src.displayKey;
+                        d.pnpId = src.pnpId;
+                        d.serialNumber = src.serialNumber;
+                        d.name = Util::WideToUtf8(src.title);
+                        d.isBuiltin = src.isBuiltin;
+                        d.isPrimary = src.isPrimary;
+                        d.rotationDegrees = src.rotationDegrees;
+                        d.widthMm = src.widthMm;
+                        d.heightMm = src.heightMm;
+                        d.logicalW = src.logicalW;
+                        d.logicalH = src.logicalH;
+                        d.xMm = src.xMm;
+                        d.yMm = src.yMm;
+                        if (!d.hostId.empty() && !d.displayKey.empty())
+                        {
+                            displays.push_back(std::move(d));
+                        }
+                    }
+                    if (!displays.empty())
+                    {
+                        host.state->ApplyCanvasUnifiedLayout(displays, payload.applyToSystem);
+                    }
+                    return TRUE;
+                }
+                return FALSE;
+            }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
             {
                 bool authorized = (sender && sender == host.endpoint);
@@ -284,13 +406,14 @@ namespace
                     GetWindowThreadProcessId(sender, &senderPid);
                     authorized = (senderPid != 0 && senderPid == GetProcessId(host.child.get()));
                 }
-                return authorized ? host.CommandFromUi(Command(msg), static_cast<int>(l)) : 0;
+                return authorized ? host.CommandFromUi(Command(msg), l) : 0;
             }
             return DefSubclassProc(hwnd, msg, w, l);
         }
 
-        LRESULT CommandFromUi(Command command, int value)
+        LRESULT CommandFromUi(Command command, LPARAM lParam)
         {
+            int const value = static_cast<int>(lParam);
             switch (command)
             {
             case Command::Refresh: state->Refresh(); break;
@@ -327,6 +450,32 @@ namespace
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
             case Command::ReloadOffHostAutoDisconnect: state->ReloadOffHostAutoDisconnectSetting(); break;
+            case Command::SwitchDdcInput:
+                if (value > 0 && value < 255) state->SwitchDdcInput(static_cast<uint8_t>(value));
+                break;
+            case Command::ReprobeDdc: state->ReprobeDdc(value); break;
+            case Command::ReloadExternalDisplayPrefs:
+                state->ReloadExternalDisplayPrefs();
+                ConfigureCursorGate();
+                keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
+                break;
+            case Command::PeerScanNow: state->ScanPeersNow(); break;
+            case Command::PeerConnectDiscovered: state->ConnectPeerByDiscoveredIndex(value); break;
+            case Command::PeerRespondTrust: state->RespondPendingPeerTrust(value != 0); break;
+            case Command::PeerUnpair: state->UnpairPeer(); break;
+            case Command::PeerSyncLayout: state->ReloadAndSyncPeerLayout(); break;
+            case Command::PeerDdcRelayBack: state->RelayDdcBackToLocal(value); break;
+            case Command::SetClipboardSyncEnabled: state->SetClipboardSyncEnabled(value != 0); break;
+            case Command::ReloadClipboardSyncPrefs: state->ReloadClipboardSyncPrefs(); break;
+            case Command::PasteRemoteFilesToDefault: state->PasteRemoteFilesToDefault(); break;
+            case Command::DismissRemoteFileIndex: state->DismissRemoteFileIndex(); break;
+            case Command::PauseFileTransfer: state->PauseFileTransfer(static_cast<uint32_t>(lParam)); break;
+            case Command::ResumeFileTransfer: state->ResumeFileTransfer(static_cast<uint32_t>(lParam)); break;
+            case Command::CancelFileTransfer: state->CancelFileTransfer(static_cast<uint32_t>(lParam)); break;
+            case Command::DismissTransferCapsule: state->DismissTransferCapsule(static_cast<uint32_t>(lParam)); break;
+            case Command::ReloadSoftKvmConfig: state->ReloadSoftKvmConfig(); break;
+            case Command::SetElevatedStartupTask: state->SetElevatedStartupTaskEnabled(value != 0); break;
+            case Command::SetScreenCalibration: state->SetScreenCalibration(value != 0); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -414,6 +563,11 @@ namespace
         bool SendSnapshot()
         {
             auto snapshot = state->Snapshot();
+            if (snapshot.hasPendingTrust && !lastSnapshotPendingTrust && child)
+            {
+                AllowSetForegroundWindow(GetProcessId(child.get()));
+            }
+            lastSnapshotPendingTrust = snapshot.hasPendingTrust;
             COPYDATASTRUCT data{ SnapshotId, sizeof(snapshot), &snapshot };
             // The receiving procedure only copies this POD, then posts its XAML
             // update. A stuck renderer must not hold the keyboard or device queue.
@@ -499,6 +653,7 @@ namespace
         GlobalHotkeys hotkeys;
         bool capture{};
         bool cursorGateActive{};
+        bool transferTimerActive{};
         bool childReady{};
         winrt::handle child;
         HWND endpoint{};
@@ -506,6 +661,7 @@ namespace
         ULONGLONG uiStartedAt{};
         bool publishQueued{};
         bool retiring{};
+        bool lastSnapshotPendingTrust{};
         std::vector<View> pendingViews;
     };
 }
@@ -532,6 +688,9 @@ int RunTray()
         CloseHandle(instance);
         return window ? 0 : 1;
     }
+    MiDisplay::AppLogger::Shared().Info(
+        MiDisplay::AppLogger::BuildStartupFingerprintHeader(),
+        MiDisplay::LogCategory::App);
     Crash::SetEmergencyCleanup(&EmergencyRestoreDisplaysOnCrash);
     int result = TrayHost().Run();
     CloseHandle(instance);

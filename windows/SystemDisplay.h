@@ -80,6 +80,32 @@ namespace SystemDisplay
         {
             return (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
         }
+
+        inline bool EqualsAsciiIgnoreCase(std::wstring_view lhs, std::wstring_view rhs) noexcept
+        {
+            if (lhs.size() != rhs.size()) return false;
+            for (size_t i = 0; i < lhs.size(); ++i)
+            {
+                if (ToAsciiUpper(lhs[i]) != ToAsciiUpper(rhs[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        inline bool StartsWithAsciiIgnoreCase(std::wstring_view text, std::wstring_view prefix) noexcept
+        {
+            if (text.size() < prefix.size()) return false;
+            for (size_t i = 0; i < prefix.size(); ++i)
+            {
+                if (ToAsciiUpper(text[i]) != ToAsciiUpper(prefix[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
     } // namespace Detail
 
     // 显示器物理视频传输协议族（供端口归属引擎筛选候选端口：HDMI -> {23,24}, DP -> {29,30}）
@@ -88,6 +114,19 @@ namespace SystemDisplay
         Unknown = 0,
         Hdmi = 1,
         Dp = 2,
+    };
+
+    // 三级显示器控制后端分级：
+    // - None: 笔记本内置屏幕（始终放行给系统，绝不劫持）
+    // - Smart: 白名单智能显示器（如 XMI27B3，沿用 BLE + ADB 双通道）
+    // - Ddc: 通用外接显示器，支持 DDC/CI 硬件控制（VCP 0x10/0x62/0x8D/0x60）
+    // - SoftwareGamma: 通用外接显示器降级至 GDI Gamma LUT 软件调光（0..100）
+    enum class DisplayBackendKind : int
+    {
+        None = 0,
+        Smart = 1,
+        Ddc = 2,
+        SoftwareGamma = 3,
     };
 
     // 智能显示器 EDID 白名单目录（仅白名单内的智能显示器允许配置/接管/消隐，普通外接屏一律只读隔离）
@@ -192,6 +231,164 @@ namespace SystemDisplay
         }
     };
 
+    struct EdidPhysicalInfo
+    {
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
+        uint32_t serialNumber{ 0 };
+    };
+
+    // 解析标准 128B+ EDID 二进制块，提取 32-bit 小端序列号（bytes[12..15]）与物理尺寸（mm）。
+    // 优先读取 DTD1 12-bit 精确毫米尺寸（bytes[66..68]），若无效回退基本参数厘米值（bytes[21..22] * 10）。
+    inline EdidPhysicalInfo ParseEdidPhysicalInfo(uint8_t const* edid, size_t len) noexcept
+    {
+        EdidPhysicalInfo out{};
+        if (!edid || len < 72)
+        {
+            return out;
+        }
+        // 标准 EDID 8 字节魔数头：00 FF FF FF FF FF FF 00
+        static constexpr std::array<uint8_t, 8> kEdidMagic = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+        bool headerOk = true;
+        for (size_t i = 0; i < 8; ++i)
+        {
+            if (edid[i] != kEdidMagic[i])
+            {
+                headerOk = false;
+                break;
+            }
+        }
+        if (!headerOk)
+        {
+            return out;
+        }
+
+        out.serialNumber =
+            static_cast<uint32_t>(edid[12])
+            | (static_cast<uint32_t>(edid[13]) << 8)
+            | (static_cast<uint32_t>(edid[14]) << 16)
+            | (static_cast<uint32_t>(edid[15]) << 24);
+
+        // DTD #1 (bytes 54..71): pixel clock != 0 表示有效详细时序描述符
+        uint16_t pixelClock = static_cast<uint16_t>(edid[54]) | (static_cast<uint16_t>(edid[55]) << 8);
+        if (pixelClock != 0)
+        {
+            uint32_t hMm = (static_cast<uint32_t>(edid[68] & 0xF0u) << 4) | static_cast<uint32_t>(edid[66]);
+            uint32_t vMm = (static_cast<uint32_t>(edid[68] & 0x0Fu) << 8) | static_cast<uint32_t>(edid[67]);
+            if (hMm >= 50u && vMm >= 50u && hMm <= 5000u && vMm <= 5000u)
+            {
+                out.widthMm = static_cast<double>(hMm);
+                out.heightMm = static_cast<double>(vMm);
+                return out;
+            }
+        }
+
+        // 回退基本显示参数（cm -> mm）
+        if (edid[21] > 0 && edid[22] > 0)
+        {
+            out.widthMm = static_cast<double>(edid[21]) * 10.0;
+            out.heightMm = static_cast<double>(edid[22]) * 10.0;
+        }
+        return out;
+    }
+
+    // 无 EDID / GDI 毫米尺寸时，结合显示器有效 DPI（默认 96）将物理像素边界换算为毫米尺寸
+    inline std::pair<double, double> ComputeFallbackSizeMmFromDpi(
+        int boundsW,
+        int boundsH,
+        unsigned int dpiX,
+        unsigned int dpiY) noexcept
+    {
+        double effW = (boundsW > 0) ? static_cast<double>(boundsW) : 1920.0;
+        double effH = (boundsH > 0) ? static_cast<double>(boundsH) : 1080.0;
+        double effDpiX = (dpiX > 0u) ? static_cast<double>(dpiX) : 96.0;
+        double effDpiY = (dpiY > 0u) ? static_cast<double>(dpiY) : 96.0;
+        return { (effW / effDpiX) * 25.4, (effH / effDpiY) * 25.4 };
+    }
+
+    // 规范化旋转后的物理尺寸（mm）：
+    // - 若硬件尺寸无效（<= 0），回退到 bounds / 96.0 * 25.4；
+    // - 根据当前桌面逻辑边界（或旋转角度）确保竖屏满足 orientedW <= orientedH，横屏满足 orientedW >= orientedH。
+    inline std::pair<double, double> NormalizeOrientedSizeMm(
+        double rawWidthMm,
+        double rawHeightMm,
+        int boundsW,
+        int boundsH,
+        int rotationDegrees) noexcept
+    {
+        double w = rawWidthMm;
+        double h = rawHeightMm;
+        if (!(w > 0.0 && h > 0.0 && std::isfinite(w) && std::isfinite(h)))
+        {
+            double effW = (boundsW > 0) ? static_cast<double>(boundsW) : 1920.0;
+            double effH = (boundsH > 0) ? static_cast<double>(boundsH) : 1080.0;
+            w = effW / 96.0 * 25.4;
+            h = effH / 96.0 * 25.4;
+        }
+
+        bool isPortrait = false;
+        if (boundsW > 0 && boundsH > 0 && boundsW != boundsH)
+        {
+            isPortrait = (boundsH > boundsW);
+        }
+        else
+        {
+            int rot = NormalizeRotation(rotationDegrees);
+            isPortrait = (rot == 90 || rot == 270);
+        }
+
+        if (isPortrait)
+        {
+            return { std::min(w, h), std::max(w, h) };
+        }
+        return { std::max(w, h), std::min(w, h) };
+    }
+
+    // 从 Windows PnP monitorDevicePath 提取注册表 Enum\DISPLAY\<HardwareId>\<InstanceId> 两段键名。
+    // 例：L"\\\\?\\DISPLAY#DELA1B2#5&1a2b3c&0&UID4352#{e6f07b5f-...}" -> { L"DELA1B2", L"5&1a2b3c&0&UID4352" }
+    inline std::optional<std::pair<std::wstring, std::wstring>> ExtractDisplayRegistryPathParts(
+        std::wstring_view stableKey)
+    {
+        static constexpr std::wstring_view kDisplay = L"DISPLAY";
+        size_t const n = stableKey.size();
+        for (size_t i = 0; i + kDisplay.size() + 2 < n; ++i)
+        {
+            if (i > 0)
+            {
+                wchar_t prev = stableKey[i - 1];
+                if (prev != L'\\' && prev != L'/' && prev != L'?' && prev != L'#') continue;
+            }
+            bool matched = true;
+            for (size_t k = 0; k < kDisplay.size(); ++k)
+            {
+                if (Detail::ToAsciiUpper(stableKey[i + k]) != kDisplay[k])
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if (!matched) continue;
+
+            wchar_t sep1 = stableKey[i + kDisplay.size()];
+            if (sep1 != L'#' && sep1 != L'\\') continue;
+
+            size_t hwStart = i + kDisplay.size() + 1;
+            size_t hwEnd = hwStart;
+            while (hwEnd < n && stableKey[hwEnd] != L'#' && stableKey[hwEnd] != L'\\') ++hwEnd;
+            if (hwEnd <= hwStart || hwEnd + 1 >= n) continue;
+
+            size_t instStart = hwEnd + 1;
+            size_t instEnd = instStart;
+            while (instEnd < n && stableKey[instEnd] != L'#' && stableKey[instEnd] != L'\\') ++instEnd;
+            if (instEnd <= instStart) continue;
+
+            return std::make_pair(
+                std::wstring(stableKey.substr(hwStart, hwEnd - hwStart)),
+                std::wstring(stableKey.substr(instStart, instEnd - instStart)));
+        }
+        return std::nullopt;
+    }
+
     struct DisplayInfo
     {
         std::wstring stableKey;      // EDID monitorDevicePath 或 GDI deviceName 兜底
@@ -208,10 +405,36 @@ namespace SystemDisplay
         Rect bounds{};
         Rect workArea{};
         std::wstring spatialTag;     // L"左屏" / L"右屏" / L"上屏" / L"下屏" / L"中屏" / L""
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
+        double orientedWidthMm{ 0.0 };
+        double orientedHeightMm{ 0.0 };
+        uint32_t edidSerialNumber{ 0 };
+
+        std::pair<double, double> EffectiveOrientedSizeMm() const noexcept
+        {
+            if (orientedWidthMm > 0.0 && orientedHeightMm > 0.0)
+            {
+                return NormalizeOrientedSizeMm(
+                    orientedWidthMm, orientedHeightMm, bounds.Width(), bounds.Height(), rotationDegrees);
+            }
+            return NormalizeOrientedSizeMm(
+                widthMm, heightMm, bounds.Width(), bounds.Height(), rotationDegrees);
+        }
 
         bool IsConfigurableSmartMonitor() const noexcept
         {
             return !isBuiltin && isSmartMonitor && !stableKey.empty();
+        }
+
+        bool IsExternalDisplay() const noexcept
+        {
+            return !isBuiltin && !stableKey.empty();
+        }
+
+        std::wstring EdidHardwareId() const
+        {
+            return SmartMonitorCatalog::ExtractEdidHardwareId(stableKey);
         }
 
         static DisplayInfo FromHardware(
@@ -876,21 +1099,198 @@ namespace SystemDisplay
         }
     };
 
+    // 三级控制后端纯逻辑判定：内置屏 -> None，白名单智能屏 -> Smart，外接屏按 DDC 能力与强制开关分流至 Ddc / SoftwareGamma
+    inline DisplayBackendKind ClassifyDisplayBackend(
+        DisplayInfo const& display,
+        bool ddcSupported,
+        bool forceSoftwareGamma = false) noexcept
+    {
+        if (display.isBuiltin || display.stableKey.empty())
+        {
+            return DisplayBackendKind::None;
+        }
+        if (display.IsConfigurableSmartMonitor())
+        {
+            return DisplayBackendKind::Smart;
+        }
+        if (!forceSoftwareGamma && ddcSupported)
+        {
+            return DisplayBackendKind::Ddc;
+        }
+        return DisplayBackendKind::SoftwareGamma;
+    }
+
+    // 判断 stableKey 是否属于无 EDID PnP 路径的 GDI 设备名兜底键（例如 CCD 软重连/唤醒窗口期瞬态返回的 \\.\DISPLAYx）。
+    inline bool IsGdiFallbackDisplayKey(
+        std::wstring_view stableKey,
+        std::wstring_view gdiDeviceName = {})
+    {
+        if (stableKey.empty())
+        {
+            return false;
+        }
+        if (!SmartMonitorCatalog::ExtractEdidHardwareId(stableKey).empty())
+        {
+            return false;
+        }
+        if (!gdiDeviceName.empty() && Detail::EqualsAsciiIgnoreCase(stableKey, gdiDeviceName))
+        {
+            return true;
+        }
+        static constexpr std::wstring_view kGdiDisplayPrefix = L"\\\\.\\DISPLAY";
+        return Detail::StartsWithAsciiIgnoreCase(stableKey, kGdiDisplayPrefix);
+    }
+
+    // 决定是否抑制将某块物理屏幕合成为通用外接屏条目（Tier 2 DDC / Tier 3 SoftwareGamma）：
+    // - 非外接屏或已识别的智能显示器本身不进入通用外接屏合成；
+    // - 当存在未匹配到物理屏的已配置智能显示器，或刚执行完 CCD 软重连处于拓扑稳定宽限期时，
+    //   抑制无 EDID 的 GDI 兜底键（\\.\DISPLAYx）合成，避免将唤醒中的智能显示器误判为幽灵通用屏并触发无效 DDC 探测；
+    // - 具备真实 EDID PnP 路径的通用外接屏（如 \\?\DISPLAY#DELA1B2#...）永不抑制；
+    //   无未匹配智能屏且不在软重连宽限期时，GDI 兜底屏仍允许正常合成。
+    inline bool ShouldSuppressSyntheticExternalDisplay(
+        DisplayInfo const& display,
+        bool hasUnmatchedConfiguredSmartMonitor,
+        bool withinSoftReconnectSettlingWindow)
+    {
+        if (!display.IsExternalDisplay() || display.IsConfigurableSmartMonitor())
+        {
+            return true;
+        }
+        if (IsGdiFallbackDisplayKey(display.stableKey, display.gdiDeviceName)
+            && (hasUnmatchedConfiguredSmartMonitor || withinSoftReconnectSettlingWindow))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // GDI 256 级 3 通道 Gamma LUT 原始数据结构（与 Win32 WORD[3][256] 内存布局 1:1 一致）
+    using GammaRampData = std::array<std::array<uint16_t, 256>, 3>;
+
+    // 标准线性单位 Gamma LUT（0..65535 均匀分布）
+    inline GammaRampData BuildIdentityGammaRamp() noexcept
+    {
+        GammaRampData ramp{};
+        for (size_t i = 0; i < 256; ++i)
+        {
+            uint16_t val = static_cast<uint16_t>(i * 257u);
+            ramp[0][i] = val;
+            ramp[1][i] = val;
+            ramp[2][i] = val;
+        }
+        return ramp;
+    }
+
+    // SoftwareGamma 0..100 亮度曲线缩放因子：
+    // - 100% 精确返回 1.0（原样还原基线 ICC/OS 曲线，零色偏）；
+    // - 0% 保留 0.15 安全最低可见亮度（与 3 秒长按软熄屏纯黑消隐分离，防止误拖至 0% 看不清恢复）。
+    inline double SoftwareGammaScaleFactor(int brightnessPercent) noexcept
+    {
+        int clamped = std::clamp(brightnessPercent, 0, 100);
+        if (clamped >= 100) return 1.0;
+        constexpr double kMinVisibleFactor = 0.15;
+        double normalized = static_cast<double>(clamped) / 100.0;
+        // 轻微感知平滑曲线（gamma ~ 1.15），兼顾低亮度微调手感与单调递增
+        double curved = std::pow(normalized, 1.15);
+        return kMinVisibleFactor + (1.0 - kMinVisibleFactor) * curved;
+    }
+
+    // 基于已捕获的系统基线 Gamma LUT 生成目标亮度（或纯黑软熄屏）Gamma 曲线。
+    // brightnessPercent == 100 && !blanked 时精确逐元素返回 baseline。
+    inline GammaRampData ScaleGammaRamp(
+        GammaRampData const& baseline,
+        int brightnessPercent,
+        bool blanked) noexcept
+    {
+        if (blanked)
+        {
+            return GammaRampData{};
+        }
+        int clamped = std::clamp(brightnessPercent, 0, 100);
+        if (clamped >= 100)
+        {
+            return baseline;
+        }
+
+        double const factor = SoftwareGammaScaleFactor(clamped);
+        GammaRampData scaled{};
+        for (size_t c = 0; c < 3; ++c)
+        {
+            for (size_t i = 0; i < 256; ++i)
+            {
+                long v = std::lround(static_cast<double>(baseline[c][i]) * factor);
+                scaled[c][i] = static_cast<uint16_t>(std::clamp<long>(v, 0L, 65535L));
+            }
+        }
+        return scaled;
+    }
+
     // 平台实现接口（Windows 使用 QueryDisplayConfig + EnumDisplayMonitors，非 Windows 提供安全空桩）
     std::vector<DisplayInfo> EnumerateActiveDisplays();
     std::optional<DisplayInfo> DisplayAtPoint(int screenX, int screenY);
     std::optional<DisplayInfo> DisplayAtCursor();
 
-    // Gamma 纯黑消隐与可靠还原器（配合硬件背光 0 实现不断开拓扑的软熄屏）
+    // 非活动但物理在线显示器条目（独立于 EnumerateActiveDisplays，供孤儿非活动物理屏探测与定向激活）
+    struct InactiveAvailableDisplay
+    {
+        std::wstring stableKey; // monitorDevicePath（如 \\?\DISPLAY#XMI27B3#...#UID4352#...）
+        std::wstring friendlyName;
+        bool isBuiltin{ false };
+        bool isSmartMonitor{ false };
+        DisplayTransportFamily transportFamily{ DisplayTransportFamily::Unknown };
+        bool activeInDatabase{ false }; // QDC_DATABASE_CURRENT 中是否存在对应活跃路径
+        bool operator==(InactiveAvailableDisplay const&) const = default;
+    };
+
+    std::vector<InactiveAvailableDisplay> QueryInactiveAvailableDisplays(
+        bool* outQuerySucceeded = nullptr,
+        int32_t* outLastStatus = nullptr);
+
+    // 三态物理可用性探测结果（区分物理在线、明确不可用与 CCD 查询受阻如锁屏/UAC ERROR_ACCESS_DENIED）
+    enum class TargetAvailabilityState : int
+    {
+        Available = 0,    // QDC_ALL_PATHS 成功且命中 targetAvailable != FALSE
+        Unavailable = 1,  // QDC_ALL_PATHS 成功且明确未命中 / targetAvailable == FALSE
+        QueryFailed = 2,  // QueryDisplayConfig 返回错误（如 ERROR_ACCESS_DENIED = 5）
+    };
+
+    struct TargetAvailabilityProbe
+    {
+        TargetAvailabilityState state{ TargetAvailabilityState::QueryFailed };
+        int32_t lastStatus{ 0 }; // Win32 LONG 错误码（ERROR_SUCCESS = 0）
+        bool operator==(TargetAvailabilityProbe const&) const = default;
+    };
+
+    struct DisplayOriginUpdate
+    {
+        std::wstring gdiDeviceName;
+        int osX{ 0 };
+        int osY{ 0 };
+    };
+
+    // 使用 Win32 ChangeDisplaySettingsExW (CDS_UPDATEREGISTRY | CDS_NORESET + 最终原子提交) 批量写入本机多屏坐标
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates);
+
+    // 使用 Win32 CCD (QueryDisplayConfig + SetDisplayConfig) 仅修改源模式原点，避免 ChangeDisplaySettingsExW 长黑屏；
+    // saveToDatabase == false 时仅会话生效，true 时附加 SDC_SAVE_TO_DATABASE；CCD 失败时自动回退 ApplyDisplayOrigins。
+    bool ApplyDisplayOriginsCcd(std::vector<DisplayOriginUpdate> const& updates, bool saveToDatabase);
+
+    // Gamma 纯黑消隐、连续 SoftwareGamma 调光（0..100）与可靠基线还原器
     class GammaBlanker
     {
     public:
         static GammaBlanker& Instance() noexcept;
+        // 零锁、零堆分配紧急恢复接口（供 Crash.cpp / TrayHost 崩溃钩子安全还原所有已修改屏幕的 Gamma 基线）
+        static bool HasModifiedGammaAtomic() noexcept;
+        static void EmergencyRestoreAllAtomic() noexcept;
 
         bool Blank(std::wstring const& gdiDeviceName);
+        bool SetBrightness(std::wstring const& gdiDeviceName, int brightnessPercent);
+        int CurrentBrightness(std::wstring const& gdiDeviceName) const;
         bool Restore(std::wstring const& gdiDeviceName);
         void RestoreAll();
         bool IsBlanked(std::wstring const& gdiDeviceName) const;
+        bool IsModified(std::wstring const& gdiDeviceName) const;
 
         // 便捷别名
         bool BlankDisplay(std::wstring const& gdiDeviceName) { return Blank(gdiDeviceName); }
@@ -903,6 +1303,18 @@ namespace SystemDisplay
         GammaBlanker& operator=(GammaBlanker const&) = delete;
     };
 
+    // Win32 CCD 软断开/重连轻量诊断结构（无 Win32 类型泄漏，供日志与定位耗时/回退分支）
+    struct CcdOperationDiagnostics
+    {
+        uint64_t elapsedMs{ 0 };
+        std::string branch;
+        int32_t lastStatus{ 0 };
+        size_t activePathsBefore{ 0 };
+        size_t activePathsAfter{ 0 };
+        bool targetActiveAfter{ false };
+        int32_t queryStatus{ 0 };
+    };
+
     // Win32 CCD 临时软断开与无损恢复管理器（严禁附带 SDC_SAVE_TO_DATABASE，保持 Windows 多屏持久布局库原封不动）
     class CcdSoftDisconnectManager
     {
@@ -911,14 +1323,20 @@ namespace SystemDisplay
         // 零锁原子标记：供 Crash 紧急恢复钩子在无分配、无互斥锁上下文中快速判断
         static bool HasDisconnectedDisplaysAtomic() noexcept;
 
-        // 查询 QDC_ALL_PATHS 判断目标显示器物理线缆 / HPD 是否仍连接可用
+        // 三态物理可用性探针（区分 Available / Unavailable / QueryFailed，绝不将 ERROR_ACCESS_DENIED 误判为拔线）
+        TargetAvailabilityProbe ProbeTargetAvailability(std::wstring const& stableKey) const;
+        // 返回当前软断开账本跟踪数量
+        size_t TrackedCount() const noexcept;
+        // 查询 QDC_ALL_PATHS 判断目标显示器物理线缆 / HPD 是否仍连接可用（ProbeTargetAvailability 薄封装）
         bool IsTargetPhysicallyAvailable(std::wstring const& stableKey) const;
         bool IsSoftDisconnected(std::wstring const& stableKey) const;
 
         // 临时软断开指定显示器（至少保留 1 块活跃物理屏，自动守护 (0,0) 主屏原点，不写系统数据库）
-        bool SoftDisconnect(std::wstring const& stableKey);
+        bool SoftDisconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
         // 恢复已软断开的显示器（完整还原位置、分辨率、刷新率及横/竖屏旋转方向）
-        bool SoftReconnect(std::wstring const& stableKey);
+        bool SoftReconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
+        // 确保目标显示器处于活跃状态（已活跃返回 true；在软断开账本中走 SoftReconnect；否则定向激活孤儿非活动物理屏）
+        bool EnsureTargetActive(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
         // 软断开期间确认物理线缆已拔除时清理内部记录
         void ForgetDisconnected(std::wstring const& stableKey) noexcept;
         // 退出进程或关闭功能开关时无损恢复全部软断开显示器

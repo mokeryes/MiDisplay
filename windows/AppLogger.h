@@ -35,6 +35,7 @@ namespace MiDisplay
         Input,
         Hotkey,
         Updater,
+        Peer,
     };
 
     std::string_view LogLevelTag(LogLevel level) noexcept;
@@ -76,6 +77,10 @@ namespace MiDisplay
         // 0 -> "0 KB"；<1 MB -> "N KB"；否则 "X.Y MB"
         static std::string FormatByteSize(std::uint64_t bytes);
 
+        // 启动构建指纹头（Version + Git Short SHA + Arch + OS Build）
+        static std::string BuildGitCommit();
+        static std::string BuildStartupFingerprintHeader();
+
         bool IsDebugEnabled() const noexcept { return m_debugEnabled.load(); }
         void SetDebugEnabled(bool enabled) noexcept { m_debugEnabled.store(enabled); }
 
@@ -92,6 +97,9 @@ namespace MiDisplay
         // 诊断操作
         std::filesystem::path LogDirectory() const { return m_directory; }
         std::filesystem::path ActiveLogFile() const { return m_activeFile; }
+        std::filesystem::path DiagnosticSummaryFile() const;
+        bool WriteRuntimeDiagnosticSummary(std::string_view summary);
+        std::string ReadRuntimeDiagnosticSummary() const;
         std::vector<std::filesystem::path> LogFilesOldestFirst() const;
         std::uint64_t TotalLogSizeBytes() const;
         std::vector<std::string> ReadRecentLines(std::size_t maxLines = 200) const;

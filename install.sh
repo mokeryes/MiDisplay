@@ -55,6 +55,16 @@ else
   exit 1
 fi
 
+# 若开启了开机自启（SMAppService），launchd 可能在 mv 窗口内从已删除的 .backup inode 抢跑拉起实例导致 TCC -67068；
+# 替换落盘后清理任何抢跑进程，确保最终实例 100% 从新 /Applications/MiDisplay.app 启动。
+if pgrep -x MiDisplay >/dev/null 2>&1; then
+  pkill -TERM -x MiDisplay 2>/dev/null || true
+  for _ in {1..15}; do
+    pgrep -x MiDisplay >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+fi
+
 open "$DEST"
 
 if codesign -dr - "$DEST" 2>&1 | grep -Fq 'cdhash'; then

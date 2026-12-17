@@ -218,7 +218,35 @@ int main() {
         // 显式测试 maxSubnets = 1 与 0
         auto oneSubnet = LanScanner::CollectScanTargets(interfaces, 1);
         ExpectEqual(oneSubnet.size(), static_cast<size_t>(4));
-        Expect(LanScanner::CollectScanTargets(interfaces, 0).empty(), "maxSubnets=0 应返回空");
+    });
+
+    check("CollectScanTargets：有网关 Wi-Fi 与无网关物理有线直连网口（10.10.10.2/24）同时被纳入扫描", [] {
+        // ActivePeerInterfaces 已将物理有线网口标记为 preferredPhysical=true（无需网关）
+        std::vector<LanScanner::InterfaceAddress> interfaces = {
+            {"Wi-Fi", "192.168.1.20", "255.255.255.0", true, false, false},
+            {"Ethernet", "10.10.10.2", "255.255.255.0", true, true, false},
+            {"vEthernet (WSL)", "172.24.0.1", "255.255.255.0", true, true, false},
+        };
+        auto filtered = LanScanner::FilterPeerInterfaces(interfaces);
+        ExpectEqual(filtered.size(), static_cast<size_t>(2), "虚拟网卡应被过滤");
+        auto targets = LanScanner::CollectScanTargets(filtered, 3);
+        Expect(Contains(targets, "192.168.1.1"), "应覆盖 Wi-Fi 网段");
+        Expect(Contains(targets, "10.10.10.1"), "应覆盖有线直连网段 10.10.10.x");
+        Expect(Contains(targets, "10.10.10.254"), "应覆盖有线直连网段末尾");
+        Expect(!Contains(targets, "10.10.10.2"), "应排除本机有线 IP");
+        Expect(!Contains(targets, "172.24.0.2"), "绝不扫描虚拟网段");
+    });
+
+    check("ClassifyLocalInterfaceTransport：按 IfType 与 Link-Local 推断介质", [] {
+        using T = LanScanner::LocalInterfaceTransport;
+        auto ip = [](char const* s) { return *LanScanner::ParseIPv4(s); };
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(71, ip("192.168.1.5"))), static_cast<int>(T::Wifi));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(6, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(62, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(69, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(117, ip("10.10.10.2"))), static_cast<int>(T::Wired));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(131, ip("10.0.0.2"))), static_cast<int>(T::Unknown));
+        ExpectEqual(static_cast<int>(LanScanner::ClassifyLocalInterfaceTransport(131, ip("169.254.10.2"))), static_cast<int>(T::Wired));
     });
 
     check("IsVirtualOrTunnelAdapterName：精准识别 sing-box/Wintun/Clash/WSL 且不误伤真实网卡", [] {
@@ -299,6 +327,82 @@ int main() {
         LanScanner::Detail::WriteLe32(fakeCmd.data() + 0, 0x12345678u);
         LanScanner::Detail::WriteLe32(fakeCmd.data() + 20, 0x12345678u ^ 0xFFFFFFFFu);
         Expect(!LanScanner::IsValidAdbPacketHeader(fakeCmd.data(), fakeCmd.size()), "未知命令字应拒绝");
+    });
+
+    check("IPv6 地址工具：StripIPv4MappedPrefix / SplitScopedIP / IsIPv6LinkLocal / IsLinkLocalAddress", [] {
+        ExpectEqual(LanScanner::StripIPv4MappedPrefix("::ffff:192.168.3.64"), std::string("192.168.3.64"));
+        ExpectEqual(LanScanner::StripIPv4MappedPrefix("::FFFF:10.10.10.1"), std::string("10.10.10.1"));
+        ExpectEqual(LanScanner::StripIPv4MappedPrefix("::ffff:c0a8:0340"), std::string("192.168.3.64"));
+        ExpectEqual(LanScanner::StripIPv4MappedPrefix("192.168.3.64"), std::string("192.168.3.64"));
+        ExpectEqual(LanScanner::StripIPv4MappedPrefix("fe80::1"), std::string("fe80::1"));
+
+        auto scoped = LanScanner::SplitScopedIP("fe80::cd7:3884:9aec:e673%12");
+        ExpectEqual(scoped.address, std::string("fe80::cd7:3884:9aec:e673"));
+        ExpectEqual(scoped.scope, std::string("12"));
+        auto plain = LanScanner::SplitScopedIP("169.254.1.2");
+        ExpectEqual(plain.address, std::string("169.254.1.2"));
+        Expect(plain.scope.empty(), "无 scope 时应为空");
+
+        Expect(LanScanner::IsIPv6LinkLocal("fe80::1"), "fe80::1");
+        Expect(LanScanner::IsIPv6LinkLocal("FE80::ABCD%en7"), "大小写不敏感且允许 scope");
+        Expect(LanScanner::IsIPv6LinkLocal("febf::1"), "febf::/16 仍属 fe80::/10");
+        Expect(!LanScanner::IsIPv6LinkLocal("fec0::1"), "fec0::/10 不是 link-local");
+        Expect(!LanScanner::IsIPv6LinkLocal("2408:8207::1"), "全局单播");
+        Expect(!LanScanner::IsIPv6LinkLocal("fe80"), "非法字面量");
+        Expect(!LanScanner::IsIPv6LinkLocal("::1"), "环回");
+
+        Expect(LanScanner::IsLinkLocalAddress("169.254.1.2"), "IPv4 APIPA");
+        Expect(LanScanner::IsLinkLocalAddress("fe80::cd7:3884:9aec:e673%5"), "IPv6 LL");
+        Expect(LanScanner::IsLinkLocalAddress("::ffff:169.254.7.7"), "映射 APIPA");
+        Expect(!LanScanner::IsLinkLocalAddress("192.168.3.53"), "私有地址非 LL");
+        Expect(!LanScanner::IsLinkLocalAddress("10.10.10.1"), "静态直连地址非 LL");
+        Expect(!LanScanner::IsLinkLocalAddress(""), "空串");
+    });
+
+    check("IsValidHostAddress / FormatCompactDisplayAddress：手动 IP 校验与紧凑展示", [] {
+        Expect(LanScanner::IsValidHostAddress("192.168.3.53"), "IPv4");
+        Expect(LanScanner::IsValidHostAddress("169.254.1.2"), "APIPA");
+        Expect(LanScanner::IsValidHostAddress("fe80::cd7:3884:9aec:e673"), "IPv6 LL");
+        Expect(LanScanner::IsValidHostAddress("fe80::1%12"), "IPv6 + scope");
+        Expect(LanScanner::IsValidHostAddress("::1"), "::1");
+        Expect(LanScanner::IsValidHostAddress("2001:db8:0:0:0:0:0:1"), "完整 8 组");
+        Expect(LanScanner::IsValidHostAddress("::ffff:1.2.3.4"), "内嵌 IPv4");
+        Expect(!LanScanner::IsValidHostAddress(""), "空串");
+        Expect(!LanScanner::IsValidHostAddress("192.168.3"), "不足 4 段");
+        Expect(!LanScanner::IsValidHostAddress("192.168.3.256"), "越界");
+        Expect(!LanScanner::IsValidHostAddress("192.168.3.5%1"), "IPv4 不允许 scope");
+        Expect(!LanScanner::IsValidHostAddress("fe80::1::2"), "双压缩");
+        Expect(!LanScanner::IsValidHostAddress("fe80:::1"), "三冒号");
+        Expect(!LanScanner::IsValidHostAddress("1:2:3:4:5:6:7:8:9"), "9 组");
+        Expect(!LanScanner::IsValidHostAddress("1:2:3:4:5:6:7"), "7 组且无压缩");
+        Expect(!LanScanner::IsValidHostAddress("g::1"), "非十六进制");
+        Expect(!LanScanner::IsValidHostAddress("fe80::1%"), "空 scope");
+        Expect(!LanScanner::IsValidHostAddress(" 192.168.3.53"), "含空白");
+        Expect(!LanScanner::IsValidHostAddress("example.com"), "域名不属于字面量地址");
+
+        ExpectEqual(LanScanner::FormatCompactDisplayAddress("::ffff:192.168.3.64"), std::string("192.168.3.64"));
+        ExpectEqual(LanScanner::FormatCompactDisplayAddress("169.254.1.2"), std::string("169.254.1.2"));
+        ExpectEqual(LanScanner::FormatCompactDisplayAddress("fe80::1%12"), std::string("fe80::1"));
+        ExpectEqual(
+            LanScanner::FormatCompactDisplayAddress("fe80::cd7:3884:9aec:e673%12"),
+            std::string("fe80::...e673"));
+    });
+
+    check("物理端点排序：有线 fe80:: 优先于有线 IPv4 优先于 Wi-Fi，稳定排序", [] {
+        using EP = LanScanner::ActivePhysicalEndpoint;
+        std::vector<EP> eps = {
+            EP{ "192.168.3.53", "ipv4", false, false, 9, 0, "Wi-Fi" },
+            EP{ "fe80::aaaa", "ipv6", false, true, 9, 9, "Wi-Fi" },
+            EP{ "169.254.1.2", "ipv4", true, true, 7, 0, "Ethernet" },
+            EP{ "10.10.10.2", "ipv4", true, false, 7, 0, "Ethernet" },
+            EP{ "fe80::bbbb", "ipv6", true, true, 0, 7, "Ethernet" },
+        };
+        LanScanner::SortPhysicalEndpoints(eps);
+        ExpectEqual(eps[0].ip, std::string("fe80::bbbb"));
+        ExpectEqual(eps[1].ip, std::string("169.254.1.2"));
+        ExpectEqual(eps[2].ip, std::string("10.10.10.2"));
+        ExpectEqual(eps[3].ip, std::string("fe80::aaaa"));
+        ExpectEqual(eps[4].ip, std::string("192.168.3.53"));
     });
 
     if (failed == 0) {

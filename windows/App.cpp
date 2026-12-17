@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "App.h"
+#include "ClipboardAndFileSync.h"
 #include "Log.h"
 #include "TrayIcon.h"
 
@@ -109,6 +110,24 @@ void App::PostCommand(Command cmd, int value)
     PostMessageW(m_tray, UINT(cmd), reinterpret_cast<WPARAM>(m_endpoint), value);
 }
 
+bool App::SendCopyData(ULONG_PTR dataId, void const* payload, size_t size)
+{
+    if (!m_tray || !m_endpoint || !payload || size == 0) return false;
+    COPYDATASTRUCT cds{};
+    cds.dwData = dataId;
+    cds.cbData = static_cast<DWORD>(size);
+    cds.lpData = const_cast<void*>(payload);
+    DWORD_PTR result{};
+    return SendMessageTimeoutW(
+        m_tray,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(m_endpoint),
+        reinterpret_cast<LPARAM>(&cds),
+        SMTO_ABORTIFHUNG,
+        1000,
+        &result) != FALSE && result != 0;
+}
+
 void App::RequestExit()
 {
     Log::Line(L"UI requested application exit");
@@ -117,6 +136,7 @@ void App::RequestExit()
     if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
     if (m_settings) m_settings->Hide();
     if (m_hud) m_hud->HideImmediately();
+    if (m_transferCapsule) m_transferCapsule->HideImmediately();
 
     // 2. 双重投递退出指令：既投递异步队列消息（不受 SMTO_ABORTIFHUNG 丢包影响，且 WM_CLOSE 不依赖 endpoint 匹配），
     //    又尽力执行一次短超时同步通知，确保托盘宿主 100% 收到退出信号。
@@ -166,6 +186,37 @@ void App::EnsureContextMenu()
     Log::Line(L"context menu created");
 }
 
+void App::EnsureSettings()
+{
+    if (m_settings)
+    {
+        return;
+    }
+    m_settings = std::make_unique<SettingsWindow>();
+    m_settings->OnCaptureChanged = [this](bool enabled) {
+        return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
+    };
+    m_settings->OnSaved = [this] { Request(UINT(Command::DeviceChanged)); };
+    m_settings->OnCommand = [this](Command cmd, int value) {
+        PostCommand(cmd, value);
+    };
+    m_settings->OnSyncCommand = [this](Command cmd, int value) {
+        return Request(UINT(cmd), value) != 0;
+    };
+    m_settings->OnConnectPeerIp = [this](std::string const& ip) {
+        PeerConnectIpPayload payload{};
+        size_t n = std::min(ip.size(), std::size(payload.ip) - 1);
+        std::memcpy(payload.ip, ip.data(), n);
+        payload.ip[n] = '\0';
+        payload.ctrlPort = 49528;
+        SendCopyData(PeerConnectIpId, &payload, sizeof(payload));
+    };
+    m_settings->OnApplyUnifiedLayout = [this](PeerApplyLayoutPayload const& payload) {
+        SendCopyData(PeerApplyLayoutId, &payload, sizeof(payload));
+    };
+    m_settings->OnExitForUpgrade = [this] { RequestExit(); };
+}
+
 void App::PrewarmResidentViews()
 {
     if (m_prewarmed)
@@ -204,11 +255,114 @@ LRESULT CALLBACK App::MessageProc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
             if (self->m_panel) self->m_panel->ApplyState();
             if (self->m_contextMenu) self->m_contextMenu->ApplyState();
             if (self->m_settings) self->m_settings->ApplySnapshot(self->m_state);
+            self->SyncTransferCapsule();
+
+            // 首次来连信任请求自动置顶 SettingsWindow -> Pane::Synergy，避免用户停在托盘漏看确认横幅
+            bool becamePendingTrust = (!self->m_wasPendingTrust && self->m_state.hasPendingTrust);
+            self->m_wasPendingTrust = self->m_state.hasPendingTrust;
+            if (becamePendingTrust)
+            {
+                self->Show(View::SettingsSynergy);
+            }
             return 0;
         }
     }
     catch (hresult_error const& error) { Log::Line(L"WinUI window error: " + std::wstring(error.message())); }
     return DefWindowProcW(hwnd, message, w, l);
+}
+
+void App::SyncTransferCapsule()
+{
+    std::vector<TransferHud::CapsuleModel> items;
+    int const count = std::clamp(m_state.transferCount, 0, MaxTransferSlots);
+    items.reserve(static_cast<size_t>(count));
+
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& slot = m_state.transfers[i];
+        if (!slot.capsuleVisible) continue;
+        if (slot.phase != 1 && slot.phase != 2 && slot.phase != 3 && slot.phase != 5) continue;
+
+        TransferHud::CapsuleModel model{};
+        model.visible = true;
+        model.slotId = slot.slotId;
+        model.direction = static_cast<TransferHud::Direction>(slot.direction);
+        model.phase = static_cast<TransferHud::Phase>(slot.phase);
+        model.manifestFinal = slot.manifestFinal;
+        model.isDropFallback = slot.isDropFallback;
+        model.fallbackDefaultNotice = slot.isDropFallback;
+        model.filesDone = slot.filesDone;
+        model.totalFiles = slot.totalFiles;
+        model.bytesDone = slot.bytesDone;
+        model.totalBytes = slot.totalBytes;
+        model.percent = slot.percent;
+        model.ewmaBytesPerSec = slot.bytesPerSec;
+        model.etaSeconds = slot.etaSeconds;
+        model.headline = slot.headline;
+        model.errorMessage = slot.error;
+        model.firstPath = slot.firstPath;
+        model.destDir = slot.destDir;
+        items.push_back(std::move(model));
+    }
+
+    // 兼容旧单槽投影兜底（transferCount == 0 但顶层镜像仍有可见任务时）
+    if (items.empty()
+        && m_state.transferCapsuleVisible
+        && (m_state.transferPhase == 1 || m_state.transferPhase == 2 || m_state.transferPhase == 3 || m_state.transferPhase == 5))
+    {
+        TransferHud::CapsuleModel model{};
+        model.visible = true;
+        model.slotId = 0;
+        model.direction = static_cast<TransferHud::Direction>(m_state.transferDirection);
+        model.phase = static_cast<TransferHud::Phase>(m_state.transferPhase);
+        model.manifestFinal = m_state.transferManifestFinal;
+        model.filesDone = m_state.transferFilesDone;
+        model.totalFiles = m_state.transferTotalFiles;
+        model.bytesDone = m_state.transferBytesDone;
+        model.totalBytes = m_state.transferTotalBytes;
+        model.percent = m_state.transferPercent;
+        model.ewmaBytesPerSec = m_state.transferBytesPerSec;
+        model.etaSeconds = m_state.transferEtaSeconds;
+        model.headline = m_state.transferHeadline;
+        model.errorMessage = m_state.transferError;
+        model.firstPath = m_state.transferFirstPath;
+        model.destDir = m_state.transferDestDir;
+        items.push_back(std::move(model));
+    }
+
+    if (items.empty())
+    {
+        if (m_transferCapsule && m_transferCapsule->IsVisible())
+        {
+            m_transferCapsule->HideImmediately();
+        }
+        return;
+    }
+
+    if (!m_transferCapsule)
+    {
+        m_transferCapsule = std::make_unique<TransferHud::TransferCapsuleHud>();
+        m_transferCapsule->OnPause = [this](uint32_t slotId) {
+            PostCommand(Command::PauseFileTransfer, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnResume = [this](uint32_t slotId) {
+            PostCommand(Command::ResumeFileTransfer, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnCancel = [this](uint32_t slotId) {
+            PostCommand(Command::CancelFileTransfer, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnDismiss = [this](uint32_t slotId) {
+            PostCommand(Command::DismissTransferCapsule, static_cast<int>(slotId));
+        };
+        m_transferCapsule->OnOpenFolder = [](uint32_t /*slotId*/, std::wstring const& firstPath, std::wstring const& destDir) {
+            ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
+        };
+        m_transferCapsule->OnOpenMainWindow = [this] {
+            Show(View::Panel);
+        };
+    }
+
+    m_transferCapsule->UpdateStack(items);
 }
 
 void App::ShowHud()
@@ -285,25 +439,19 @@ void App::Show(View view)
         break;
 
     case View::Settings:
+    case View::SettingsSynergy:
         if (m_panel && m_panel->IsVisible()) m_panel->HidePanel();
         if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->HideMenu();
-        if (!m_settings)
-        {
-            m_settings = std::make_unique<SettingsWindow>();
-            m_settings->OnCaptureChanged = [this](bool enabled) {
-                return Request(UINT(Command::SetCapture), enabled ? 1 : 0) != 0;
-            };
-            m_settings->OnSaved = [this] { Request(UINT(Command::DeviceChanged)); };
-            m_settings->OnCommand = [this](Command cmd, int value) {
-                PostCommand(cmd, value);
-            };
-            m_settings->OnSyncCommand = [this](Command cmd, int value) {
-                return Request(UINT(cmd), value) != 0;
-            };
-            m_settings->OnExitForUpgrade = [this] { RequestExit(); };
-        }
+        EnsureSettings();
         m_settings->ApplySnapshot(m_state);
-        m_settings->Show();
+        if (view == View::SettingsSynergy)
+        {
+            m_settings->ShowOnSynergyPane();
+        }
+        else
+        {
+            m_settings->Show();
+        }
         break;
 
     case View::Hud:

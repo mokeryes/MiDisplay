@@ -455,16 +455,727 @@ int main()
     });
 
     // ========================================================================
-    // 5. Non-Windows CcdSoftDisconnectManager Safe Stubs
+    // 5. IsDisplayVisiblyOnLocalHost (OS Headless Keep-Alive vs Peer Visibility)
     // ========================================================================
-    check("SystemDisplay::CcdSoftDisconnectManager 非 Windows 平台空桩安全可调", [] {
+    check("IsDisplayVisiblyOnLocalHost 测试矩阵（在线异机/在线本机/离线 fail-open/未知端口/0ms 乐观切回）", [] {
+        using namespace OffHostDisconnect;
+
+        MonitorEvaluationInput base;
+        base.monitorId = "mon-xmi";
+        base.hasPhysicalDisplay = true;
+        base.physicalDisplayKey = L"\\\\?\\DISPLAY#XMI27B3#5&1111#{guid}";
+        base.lockedLocalPort = 23; // Windows = HDMI 1
+
+        // 1) 在线且明确 OnOtherHost -> false（虽然 OS 层防无头保活，但 Peer 层真实不可见）
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = true;
+            in.currentSource = 29; // Mac = DP
+            Expect(!IsDisplayVisiblyOnLocalHost(in), "在线 OnOtherHost 必须返回 false");
+        }
+
+        // 2) 在线且 OnLocalHost -> true
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = true;
+            in.currentSource = 23;
+            Expect(IsDisplayVisiblyOnLocalHost(in), "在线 OnLocalHost 必须返回 true");
+        }
+
+        // 3) 离线（!isOnline）即便上次缓存为 OnOtherHost -> true（fail-open）
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = false;
+            in.currentSource = 29;
+            Expect(IsDisplayVisiblyOnLocalHost(in), "离线即使缓存为 OnOtherHost 也必须 fail-open 返回 true");
+        }
+
+        // 4) 未知本机端口 / 非法输入源 -> true（fail-open）
+        {
+            MonitorEvaluationInput inUnknownPort = base;
+            inUnknownPort.isOnline = true;
+            inUnknownPort.lockedLocalPort.reset();
+            inUnknownPort.pinnedLocalPort.reset();
+            inUnknownPort.currentSource = 29;
+            Expect(IsDisplayVisiblyOnLocalHost(inUnknownPort), "未知本机端口必须 fail-open 返回 true");
+
+            MonitorEvaluationInput inBadSource = base;
+            inBadSource.isOnline = true;
+            inBadSource.currentSource = -1;
+            Expect(IsDisplayVisiblyOnLocalHost(inBadSource), "非法输入源必须 fail-open 返回 true");
+        }
+
+        // 5) pendingLocalSwitchTarget == localPort -> true（0ms 切回立即恢复可见）
+        {
+            MonitorEvaluationInput in = base;
+            in.isOnline = true;
+            in.currentSource = 29; // 硬件尚未回报新源
+            in.pendingLocalSwitchTarget = 23;
+            Expect(IsDisplayVisiblyOnLocalHost(in), "pendingLocalSwitchTarget 命中本机端口应 0ms 立即返回 true");
+        }
+
+        // 6) 离线 + peerConfirmedActiveOnPeer == true -> false；离线 + false -> fail-open true
+        {
+            MonitorEvaluationInput inPeerConfirmed = base;
+            inPeerConfirmed.isOnline = false;
+            inPeerConfirmed.currentSource = 29;
+            inPeerConfirmed.peerConfirmedActiveOnPeer = true;
+            Expect(!IsDisplayVisiblyOnLocalHost(inPeerConfirmed),
+                "离线且对端实时 PeerLink 确认在用时必须返回 false（不把离线残影当活跃屏）");
+
+            MonitorEvaluationInput inPeerUnconfirmed = base;
+            inPeerUnconfirmed.isOnline = false;
+            inPeerUnconfirmed.currentSource = 29;
+            inPeerUnconfirmed.peerConfirmedActiveOnPeer = false;
+            Expect(IsDisplayVisiblyOnLocalHost(inPeerUnconfirmed),
+                "离线且无对端佐证时必须保持 fail-open 返回 true");
+        }
+
+        // 7) ReconnectReasonName 辅助函数覆盖全部枚举值
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::None)), std::string("none"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::ReturnedToLocalHost)), std::string("returned_to_local_host"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::FeatureDisabled)), std::string("feature_disabled"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::OfflineSafetyTimeout)), std::string("offline_safety_timeout"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::DetachedTargetTakeover)), std::string("detached_target_takeover"));
+        ExpectEqual(std::string(ReconnectReasonName(ReconnectReason::DetachedTargetUserSwitch)), std::string("detached_target_user_switch"));
+    });
+
+    // ========================================================================
+    // 5b. Peer-Corroborated OfflineSafetyTimeout Suppression & Escape Paths
+    // ========================================================================
+    check("对端佐证抑制 OfflineSafetyTimeout（20s 离线零误重连与零空转）及全安全逃生路径", [] {
+        using namespace OffHostDisconnect;
+
+        auto winPortrait = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&PORTRAIT#{guid}", L"\\\\.\\DISPLAY1", false, true, 2160, 3840, 90);
+        auto winLandscape = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&LANDSCAPE#{guid}", L"\\\\.\\DISPLAY2", false, false, 3840, 2160, 0);
+
+        MonitorEvaluationInput monLand;
+        monLand.monitorId = "mon-landscape";
+        monLand.isOnline = false; // BLE/ADB 暂时离线
+        monLand.isAutoSoftDisconnected = true;
+        monLand.pinnedDisplayKey = winLandscape.stableKey;
+        monLand.pinnedLocalPort = 23;
+        monLand.currentSource = 29;
+        monLand.peerConfirmedActiveOnPeer = true;
+
+        // 1) peerConfirmedActiveOnPeer == true 且本机有另一活跃屏 (winPortrait) -> 连续离线 20s 仍不触发 OfflineSafetyTimeout 且无唤醒空转
+        {
+            Coordinator coord;
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monLand }).empty(), "t=10s 离线起点不重连");
+            Expect(!coord.NextWakeupDelayMs(10000).has_value(), "对端佐证抑制期间 NextWakeupDelayMs 必须返回 nullopt（避免空转）");
+            Expect(coord.Evaluate(25000, true, { winPortrait }, { monLand }).empty(), "离线满 15s 仍由对端佐证抑制");
+            Expect(coord.Evaluate(30000, true, { winPortrait }, { monLand }).empty(), "离线满 20s 仍不得盲目触发 OfflineSafetyTimeout");
+            Expect(!coord.NextWakeupDelayMs(30000).has_value(), "离线 20s 仍保持 nullopt（零空转）");
+
+            // 2) 同一场景当 peerConfirmedActiveOnPeer 变为 false（PeerLink 断开或对端释放该屏）-> 立即触发 OfflineSafetyTimeout
+            MonitorEvaluationInput monPeerLost = monLand;
+            monPeerLost.peerConfirmedActiveOnPeer = false;
+            auto escapeOnPeerLost = coord.Evaluate(30100, true, { winPortrait }, { monPeerLost });
+            ExpectEqual(escapeOnPeerLost.size(), size_t(1), "对端佐证消失后因已离线 >= 15s 必须立即触发逃生阀");
+            Expect(escapeOnPeerLost[0].kind == ActionKind::Reconnect);
+            Expect(escapeOnPeerLost[0].reconnectReason == ReconnectReason::OfflineSafetyTimeout);
+        }
+
+        // 3) 同一场景当本机失去其他活跃屏（无头风险：activeDisplays 为空，或仅剩另一块同样切往异机的屏）-> 不再抑制，立即触发 OfflineSafetyTimeout
+        {
+            Coordinator coord;
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monLand }).empty(), "t=10s 建立离线起点");
+            Expect(coord.Evaluate(26000, true, { winPortrait }, { monLand }).empty(), "t=26s 仍有 winPortrait 抑制");
+
+            auto escapeNoOtherDisplay = coord.Evaluate(26100, true, {}, { monLand });
+            ExpectEqual(escapeNoOtherDisplay.size(), size_t(1), "本机失去其他活跃屏（无头风险）必须立即释放逃生阀");
+            Expect(escapeNoOtherDisplay[0].kind == ActionKind::Reconnect);
+            Expect(escapeNoOtherDisplay[0].reconnectReason == ReconnectReason::OfflineSafetyTimeout);
+        }
+
+        // 3b) 另一块活跃屏也已切往异机（OnOtherHost）-> 本机无可见活跃屏 -> 同样不再抑制
+        {
+            Coordinator coord;
+            MonitorEvaluationInput monPort;
+            monPort.monitorId = "mon-portrait";
+            monPort.isOnline = true;
+            monPort.hasPhysicalDisplay = true;
+            monPort.physicalDisplayKey = winPortrait.stableKey;
+            monPort.lockedLocalPort = 23;
+            monPort.currentSource = 23;
+
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monPort, monLand }).empty(), "t=10s");
+            monPort.currentSource = 29; // 竖屏也切去 Mac
+            auto escapeAllAway = coord.Evaluate(26000, true, { winPortrait }, { monPort, monLand });
+            ExpectEqual(escapeAllAway.size(), size_t(1), "另一活跃屏也已切往异机时不得继续抑制逃生阀");
+            Expect(escapeAllAway[0].kind == ActionKind::Reconnect && escapeAllAway[0].monitorId == "mon-landscape");
+            Expect(escapeAllAway[0].reconnectReason == ReconnectReason::OfflineSafetyTimeout);
+        }
+
+        // 4) 同一场景当用户本机切回（pendingLocalSwitchTarget == pinnedLocalPort 或 currentSource == pinnedLocalPort）-> 依然 0ms 立即触发 ReturnedToLocalHost
+        {
+            Coordinator coord;
+            Expect(coord.Evaluate(10000, true, { winPortrait }, { monLand }).empty(), "t=10s");
+            MonitorEvaluationInput monPendingReturn = monLand;
+            monPendingReturn.pendingLocalSwitchTarget = 23;
+            auto retPending = coord.Evaluate(12000, true, { winPortrait }, { monPendingReturn });
+            ExpectEqual(retPending.size(), size_t(1), "pendingLocalSwitchTarget 命中本机端口必须 0ms 立即重连");
+            Expect(retPending[0].kind == ActionKind::Reconnect);
+            Expect(retPending[0].reconnectReason == ReconnectReason::ReturnedToLocalHost);
+
+            coord.NotifyReconnectSucceeded("mon-landscape");
+
+            MonitorEvaluationInput monSourceReturn = monLand;
+            monSourceReturn.isOnline = true;
+            monSourceReturn.currentSource = 23;
+            auto retSource = coord.Evaluate(13000, true, { winPortrait }, { monSourceReturn });
+            ExpectEqual(retSource.size(), size_t(1), "在线 currentSource == pinnedLocalPort 必须 0ms 立即重连");
+            Expect(retSource[0].kind == ActionKind::Reconnect);
+            Expect(retSource[0].reconnectReason == ReconnectReason::ReturnedToLocalHost);
+        }
+    });
+
+    // ========================================================================
+    // 5c. Tri-State Availability (QueryFailed / Suspend / WakeGrace) & DP HPD Protection
+    // ========================================================================
+    check("QueryFailed(>10s)、systemSuspended 与 inWakeGraceWindow 均冻结拔线计时且绝不误杀", [] {
+        using namespace OffHostDisconnect;
+
+        auto laptop = MakeDisplay(L"BUILTIN_EDP", L"\\\\.\\DISPLAY0", true, true, 2560, 1600);
+        auto extKey = std::wstring(L"\\\\?\\DISPLAY#XMI27B3#5&QFAIL#{guid}");
+
+        // 1) QueryFailed 持续 > 10s（模拟锁屏/UAC ERROR_ACCESS_DENIED）：绝不触发 DropPhysicalUnplug
+        {
+            Coordinator coord;
+            MonitorEvaluationInput mon;
+            mon.monitorId = "mon-qfail";
+            mon.isOnline = true;
+            mon.isAutoSoftDisconnected = true;
+            mon.pinnedDisplayKey = extKey;
+            mon.pinnedLocalPort = 23;
+            mon.currentSource = 29;
+            mon.localTransportFamily = SystemDisplay::DisplayTransportFamily::Hdmi;
+            mon.targetPhysicallyAvailable = false;
+            mon.targetAvailability = TargetAvailability::Unavailable;
+
+            // 先进入 Unavailable 2s 启动 unplugSinceMs
+            Expect(coord.Evaluate(1000, true, { laptop }, { mon }).empty(), "t=1s 启动拔线计时");
+            ExpectEqual(coord.NextWakeupDelayMs(1000), std::optional<uint64_t>(4000));
+
+            // 切入锁屏 QueryFailed 持续 12s：必须清空 unplugSinceMs 且绝不触发 DropPhysicalUnplug
+            mon.targetAvailability = TargetAvailability::QueryFailed;
+            Expect(coord.Evaluate(3000, true, { laptop }, { mon }).empty(), "t=3s QueryFailed 冻结拔线计时");
+            Expect(!coord.NextWakeupDelayMs(3000).has_value(), "QueryFailed 稳定异机态不挂拔线定时器");
+            Expect(coord.Evaluate(15000, true, { laptop }, { mon }).empty(), "QueryFailed 持续 12s 绝不触发 DropPhysicalUnplug");
+
+            // 若在 QueryFailed 期间切回本机：首次尝试重连，随后按 kPostRetrySlowIntervalMs 慢速重试（避免 0ms/600ms 紧循环）
+            mon.currentSource = 23;
+            auto aFirst = coord.Evaluate(16000, true, { laptop }, { mon });
+            ExpectEqual(aFirst.size(), size_t(1), "QueryFailed 切回本机应先发一次重连");
+            Expect(aFirst[0].kind == ActionKind::Reconnect);
+            ExpectEqual(coord.NextWakeupDelayMs(16000), std::optional<uint64_t>(kPostRetrySlowIntervalMs),
+                "QueryFailed 重连后应走慢速定时重试而非 600ms 快速重试");
+            Expect(coord.Evaluate(17000, true, { laptop }, { mon }).empty(), "+1000ms 仍在慢速退避内");
+            ExpectEqual(coord.Evaluate(18500, true, { laptop }, { mon }).size(), size_t(1), "+2500ms 慢速重试触发");
+        }
+
+        // 2) systemSuspended == true：冻结所有阶段（含 1a/1b/1d/2），不发任何 CCD 操作且 NextWakeupDelayMs == nullopt
+        {
+            Coordinator coord;
+            MonitorEvaluationInput monSoft;
+            monSoft.monitorId = "mon-susp-soft";
+            monSoft.isOnline = true;
+            monSoft.isAutoSoftDisconnected = true;
+            monSoft.pinnedDisplayKey = extKey;
+            monSoft.pinnedLocalPort = 23;
+            monSoft.currentSource = 23; // 即使切回本机或关闭功能开关
+            monSoft.targetAvailability = TargetAvailability::Unavailable;
+            monSoft.systemSuspended = true;
+
+            MonitorEvaluationInput monActive;
+            monActive.monitorId = "mon-susp-act";
+            monActive.isOnline = true;
+            monActive.hasPhysicalDisplay = true;
+            monActive.physicalDisplayKey = L"\\\\?\\DISPLAY#XMI27B3#5&ACT#{guid}";
+            monActive.lockedLocalPort = 23;
+            monActive.currentSource = 29;
+            monActive.systemSuspended = true;
+
+            Expect(coord.Evaluate(1000, false, { laptop }, { monSoft, monActive }).empty(), "休眠期间禁用开关也不发射 CCD");
+            Expect(coord.Evaluate(12000, true, { laptop }, { monSoft, monActive }).empty(), "休眠持续 11s 绝不触发拔线或断开");
+            Expect(!coord.NextWakeupDelayMs(12000).has_value(), "休眠期间无唤醒定时器");
+        }
+
+        // 3) inWakeGraceWindow == true：8s 唤醒保护窗口内绝不触发 DropPhysicalUnplug
+        {
+            Coordinator coord;
+            MonitorEvaluationInput mon;
+            mon.monitorId = "mon-wake";
+            mon.isOnline = true;
+            mon.isAutoSoftDisconnected = true;
+            mon.pinnedDisplayKey = extKey;
+            mon.pinnedLocalPort = 23;
+            mon.currentSource = 29;
+            mon.targetAvailability = TargetAvailability::Unavailable;
+            mon.inWakeGraceWindow = true;
+
+            Expect(coord.Evaluate(1000, true, { laptop }, { mon }).empty(), "t=1s wakeGrace 冻结拔线");
+            Expect(coord.Evaluate(7500, true, { laptop }, { mon }).empty(), "t=7.5s (>4s) wakeGrace 仍绝不误杀");
+            Expect(!coord.NextWakeupDelayMs(7500).has_value(), "wakeGrace 期间不挂拔线定时器");
+
+            // 唤醒保护结束且仍持续 Unavailable：重新起算 4s 宽限期
+            mon.inWakeGraceWindow = false;
+            Expect(coord.Evaluate(9000, true, { laptop }, { mon }).empty(), "t=9s 唤醒保护结束后才起算拔线");
+            ExpectEqual(coord.NextWakeupDelayMs(9000), std::optional<uint64_t>(4000));
+            Expect(coord.Evaluate(12999, true, { laptop }, { mon }).empty(), "3999ms 不早发");
+            auto drop = coord.Evaluate(13000, true, { laptop }, { mon });
+            ExpectEqual(drop.size(), size_t(1), "满 4s 真拔线触发 DropPhysicalUnplug");
+            Expect(drop[0].kind == ActionKind::DropPhysicalUnplug);
+        }
+    });
+
+    check("DP 口异机 HPD 掉电防 4s 误杀与切回本机 12s (kDpReturnUnplugGraceMs) 真拔线收敛", [] {
+        using namespace OffHostDisconnect;
+
+        auto laptop = MakeDisplay(L"BUILTIN_EDP", L"\\\\.\\DISPLAY0", true, true, 2560, 1600);
+        auto dpKey = std::wstring(L"\\\\?\\DISPLAY#XMI27B3#5&DP01#{guid}");
+
+        Coordinator coord;
+        MonitorEvaluationInput mon;
+        mon.monitorId = "mon-dp";
+        mon.isOnline = true;
+        mon.isAutoSoftDisconnected = true;
+        mon.pinnedDisplayKey = dpKey;
+        mon.pinnedLocalPort = 29;
+        mon.currentSource = 23; // 切去 Mac (HDMI1)
+        mon.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+        mon.targetAvailability = TargetAvailability::Unavailable; // DP 切去异机后显卡侧常掉 HPD
+
+        // 1) 在线且明确 OnOtherHost：即使持续 Unavailable 20s 也绝不误杀，也不挂拔线定时器
+        Expect(coord.Evaluate(1000, true, { laptop }, { mon }).empty(), "DP 异机掉 HPD t=1s");
+        Expect(coord.Evaluate(6000, true, { laptop }, { mon }).empty(), "DP 异机掉 HPD >4s 绝不误杀");
+        Expect(coord.Evaluate(21000, true, { laptop }, { mon }).empty(), "DP 异机掉 HPD 20s 仍维持软断开账本");
+        Expect(!coord.NextWakeupDelayMs(21000).has_value(), "DP 异机掉 HPD 不应挂空转拔线定时器");
+
+        // 2) 离线但 peerConfirmedActiveOnPeer == true：同样绝不误杀
+        mon.isOnline = false;
+        mon.peerConfirmedActiveOnPeer = true;
+        Expect(coord.Evaluate(26000, true, { laptop }, { mon }).empty(), "DP 离线但对端确认在用仍绝不误杀");
+
+        // 3) 切回本机 (currentSource=29) 且 HPD 仍 Unavailable：使用 12s 宽限期而非 4s，同时正常阶梯重连
+        mon.isOnline = true;
+        mon.peerConfirmedActiveOnPeer = false;
+        mon.currentSource = 29;
+        auto ret0 = coord.Evaluate(30000, true, { laptop }, { mon });
+        ExpectEqual(ret0.size(), size_t(1), "DP 切回本机 0ms 立即尝试重连");
+        Expect(ret0[0].kind == ActionKind::Reconnect);
+        Expect(ret0[0].reconnectReason == ReconnectReason::ReturnedToLocalHost);
+
+        // 经过 5s (> 4s 非 DP 宽限期，但 < 12s DP 宽限期)：不得触发 DropPhysicalUnplug
+        auto at5s = coord.Evaluate(35000, true, { laptop }, { mon });
+        for (auto const& act : at5s)
+        {
+            Expect(act.kind != ActionKind::DropPhysicalUnplug, "DP 切回本机 5s 内绝不得按 4s 误杀");
+        }
+        auto at11999 = coord.Evaluate(41999, true, { laptop }, { mon });
+        for (auto const& act : at11999)
+        {
+            Expect(act.kind != ActionKind::DropPhysicalUnplug, "DP 切回本机 11.999s 仍不得提前 DropPhysicalUnplug");
+        }
+
+        // 持续 Unavailable 满 12000ms (kDpReturnUnplugGraceMs)：收敛为 DropPhysicalUnplug
+        auto at12s = coord.Evaluate(42000, true, { laptop }, { mon });
+        ExpectEqual(at12s.size(), size_t(1), "DP 切回本机后持续 Unavailable 满 12s 应触发 DropPhysicalUnplug");
+        Expect(at12s[0].kind == ActionKind::DropPhysicalUnplug);
+    });
+
+    // ========================================================================
+    // 5d. Stage 1e: Controlled Orphan Inactive Physical Display Takeover
+    // ========================================================================
+    check("Stage 1e 孤儿非活动物理屏：异机不扰民、dbActive 门禁、显式点击放行与全 Mac 无头安全取回", [] {
+        using namespace OffHostDisconnect;
+
+        auto dispPort = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&PORT#{guid}", L"\\\\.\\DISPLAY1", false, true, 2160, 3840, 90);
+        auto dispLand = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&LAND#{guid}", L"\\\\.\\DISPLAY2", false, false, 3840, 2160, 0);
+        auto laptop = MakeDisplay(L"BUILTIN_EDP", L"\\\\.\\DISPLAY0", true, true, 2560, 1600);
+
+        // 1) 在 Mac 期间 (OnOtherHost) 绝不唤醒；Mac/OSD 切回且 activeInDatabase==false 严格尊重持久单屏不自动扩展；
+        //    activeInDatabase==true 时立即触发 DetachedTargetTakeover 且支持 +600ms 阶梯重试（不被 Stage 2 清零）
+        {
+            Coordinator coord;
+            MonitorEvaluationInput orphan;
+            orphan.monitorId = "mon-land";
+            orphan.isOnline = true;
+            orphan.hasPhysicalDisplay = false;
+            orphan.isAutoSoftDisconnected = false;
+            orphan.hasInactiveAvailableDisplay = true;
+            orphan.inactiveAvailableDisplayKey = dispLand.stableKey;
+            orphan.inactiveDisplayActiveInDatabase = true;
+            orphan.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+            orphan.lockedLocalPort = 29;
+            orphan.currentSource = 23; // 当前仍在 Mac
+
+            Expect(coord.Evaluate(1000, true, { dispPort }, { orphan }).empty(), "孤儿屏在 Mac 期间绝不唤醒");
+            Expect(!coord.NextWakeupDelayMs(1000).has_value(), "在 Mac 期间不挂唤醒定时器");
+
+            // 切回 Windows 但 activeInDatabase == false（用户持久单屏设置）-> 绝不自动扩展
+            orphan.currentSource = 29;
+            orphan.inactiveDisplayActiveInDatabase = false;
+            Expect(coord.Evaluate(2000, true, { dispPort }, { orphan }).empty(), "activeInDatabase==false 必须尊重持久单屏");
+
+            // activeInDatabase == true -> 0ms 触发 DetachedTargetTakeover
+            orphan.inactiveDisplayActiveInDatabase = true;
+            auto a0 = coord.Evaluate(3000, true, { dispPort }, { orphan });
+            ExpectEqual(a0.size(), size_t(1), "切回本机且 dbActive==true 应立即触发 DetachedTargetTakeover");
+            Expect(a0[0].kind == ActionKind::Reconnect);
+            Expect(a0[0].reconnectReason == ReconnectReason::DetachedTargetTakeover);
+            ExpectEqual(a0[0].displayKey, dispLand.stableKey);
+
+            // 验证 Stage 2 不会清掉 Stage 1e 的重试状态：+600ms 阶梯重试正常触发
+            ExpectEqual(coord.NextWakeupDelayMs(3000), std::optional<uint64_t>(600), "Stage 1e 应保留 +600ms 重试定时器");
+            Expect(coord.Evaluate(3599, true, { dispPort }, { orphan }).empty(), "+599ms 不早发");
+            auto aRetry = coord.Evaluate(3600, true, { dispPort }, { orphan });
+            ExpectEqual(aRetry.size(), size_t(1), "+600ms Stage 1e 重试必须正常触发");
+            Expect(aRetry[0].reconnectReason == ReconnectReason::DetachedTargetTakeover);
+        }
+
+        // 2) 本机用户显式点击 -> DetachedTargetUserSwitch（双 HDMI 无 lastKnownLocalPort 严禁盲猜，锁口/唯一 DP 精准放行，对端占用拒绝）
+        {
+            Coordinator coord;
+            MonitorEvaluationInput dualHdmiOrphan;
+            dualHdmiOrphan.monitorId = "mon-hdmi";
+            dualHdmiOrphan.isOnline = true;
+            dualHdmiOrphan.hasPhysicalDisplay = false;
+            dualHdmiOrphan.hasInactiveAvailableDisplay = true;
+            dualHdmiOrphan.inactiveAvailableDisplayKey = dispLand.stableKey;
+            dualHdmiOrphan.inactiveDisplayActiveInDatabase = false; // 即便数据库为非活跃，可信端口用户显式点击也应唤醒
+            dualHdmiOrphan.localTransportFamily = SystemDisplay::DisplayTransportFamily::Hdmi;
+            dualHdmiOrphan.lockedLocalPort.reset(); // 双 HDMI 尚未锁口
+            dualHdmiOrphan.currentSource = 29;
+
+            // 点击 DP (29) 不匹配 Hdmi 传输族 -> 不误唤醒
+            dualHdmiOrphan.pendingLocalSwitchTarget = 29;
+            Expect(coord.Evaluate(1000, true, { dispPort }, { dualHdmiOrphan }).empty(),
+                "双 HDMI 未锁口时点击 DP(29) 不匹配传输族，不得误唤醒");
+
+            // 双 HDMI 无 lastKnownLocalPort / 未锁口时点击 HDMI 2 (24) -> 存在双 HDMI 歧义，不得盲目激活对端端口
+            dualHdmiOrphan.pendingLocalSwitchTarget = 24;
+            Expect(coord.Evaluate(1200, true, { dispPort }, { dualHdmiOrphan }).empty(),
+                "双 HDMI 未锁口（无 lastKnownLocalPort）时不得盲猜唤醒 HDMI2");
+
+            // 有可信锁口 (24) 且 inactiveLocalPortTrusted==true -> 即使 activeInDatabase==false 也放行 HDMI2，同时拒绝 HDMI1
+            dualHdmiOrphan.lockedLocalPort = 24;
+            dualHdmiOrphan.inactiveLocalPortTrusted = true;
+            dualHdmiOrphan.pendingLocalSwitchTarget = 23;
+            Expect(coord.Evaluate(1300, true, { dispPort }, { dualHdmiOrphan }).empty(),
+                "有可信锁口 24 时点击另一 HDMI 口 23 不得唤醒");
+
+            dualHdmiOrphan.pendingLocalSwitchTarget = 24;
+            auto aClick = coord.Evaluate(1400, true, { dispPort }, { dualHdmiOrphan });
+            ExpectEqual(aClick.size(), size_t(1), "可信锁口 24 显式点击应触发 DetachedTargetUserSwitch");
+            Expect(aClick[0].kind == ActionKind::Reconnect);
+            Expect(aClick[0].reconnectReason == ReconnectReason::DetachedTargetUserSwitch);
+
+            // 若目标端口已被对端占用 (pendingSwitchOwnedByOtherHost==true) -> 即使端口匹配也必须拒绝
+            Coordinator ownedCoord;
+            MonitorEvaluationInput ownedOrphan = dualHdmiOrphan;
+            ownedOrphan.pendingSwitchOwnedByOtherHost = true;
+            Expect(ownedCoord.Evaluate(1500, true, { dispPort }, { ownedOrphan }).empty(),
+                "pendingSwitchOwnedByOtherHost==true 必须拒绝 DetachedTargetUserSwitch");
+
+            // 唯一物理 DP 口（无 lockedLocalPort，transportFamily==Dp）-> 显式点击 29 放行，点击 23 拒绝，inactiveLocalPortTrusted==false 拒绝
+            Coordinator dpCoord;
+            MonitorEvaluationInput dpOrphan = dualHdmiOrphan;
+            dpOrphan.monitorId = "mon-dp-click";
+            dpOrphan.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+            dpOrphan.lockedLocalPort.reset();
+            dpOrphan.inactiveLocalPortTrusted.reset();
+            dpOrphan.pendingLocalSwitchTarget = 23;
+            Expect(dpCoord.Evaluate(1600, true, { dispPort }, { dpOrphan }).empty(),
+                "DP 孤儿屏点击 HDMI1 不得唤醒");
+            dpOrphan.pendingLocalSwitchTarget = 29;
+            dpOrphan.inactiveLocalPortTrusted = false;
+            Expect(dpCoord.Evaluate(1700, true, { dispPort }, { dpOrphan }).empty(),
+                "inactiveLocalPortTrusted==false 必须拒绝 DP 显式点击唤醒");
+            dpOrphan.inactiveLocalPortTrusted = true;
+            auto aDpClick = dpCoord.Evaluate(1800, true, { dispPort }, { dpOrphan });
+            ExpectEqual(aDpClick.size(), size_t(1), "唯一 DP 孤儿屏显式点击 29 应放行");
+            Expect(aDpClick[0].reconnectReason == ReconnectReason::DetachedTargetUserSwitch);
+        }
+
+        // 3) 全 Mac 下直接取回横屏：无第 3 屏时先仅 Reconnect 横屏、绝不同批断开竖屏（无无头真空）；
+        //    横屏真正进入 activeDisplays 后再平滑断开竖屏；有第 3 屏时同批 Reconnect 严格排在 Disconnect 之前
+        {
+            Coordinator coord;
+            MonitorEvaluationInput monPort;
+            monPort.monitorId = "mon-port";
+            monPort.isOnline = true;
+            monPort.hasPhysicalDisplay = true;
+            monPort.physicalDisplayKey = dispPort.stableKey;
+            monPort.lockedLocalPort = 23;
+            monPort.currentSource = 29; // 竖屏仍在 Mac，被 Headless 守卫保活
+
+            MonitorEvaluationInput monLand;
+            monLand.monitorId = "mon-land";
+            monLand.isOnline = true;
+            monLand.hasPhysicalDisplay = false;
+            monLand.hasInactiveAvailableDisplay = true;
+            monLand.inactiveAvailableDisplayKey = dispLand.stableKey;
+            monLand.inactiveDisplayActiveInDatabase = true;
+            monLand.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+            monLand.lockedLocalPort = 29;
+            monLand.currentSource = 23; // 初始横屏也在 Mac
+
+            // 竖屏防抖到期但因无第 3 屏进入 waitingOnTopologyForDisconnect
+            Expect(coord.Evaluate(1000, true, { dispPort }, { monPort, monLand }).empty());
+            Expect(coord.Evaluate(2000, true, { dispPort }, { monPort, monLand }).empty());
+
+            // 用户直接把横屏从 Mac 切回 Windows (29)：此时 activeDisplays 仍只有 [dispPort]
+            monLand.currentSource = 29;
+            auto step1 = coord.Evaluate(2500, true, { dispPort }, { monPort, monLand });
+            ExpectEqual(step1.size(), size_t(1), "全 Mac 取回横屏瞬间只应 Reconnect 横屏，严禁抢先 Disconnect 竖屏");
+            Expect(step1[0].kind == ActionKind::Reconnect && step1[0].monitorId == "mon-land");
+            Expect(step1[0].reconnectReason == ReconnectReason::DetachedTargetTakeover);
+
+            // 横屏激活进入 activeDisplays = [dispPort, dispLand] 后，竖屏安全断开
+            coord.NotifyReconnectSucceeded("mon-land");
+            monLand.hasPhysicalDisplay = true;
+            monLand.physicalDisplayKey = dispLand.stableKey;
+            monLand.hasInactiveAvailableDisplay = false;
+            auto step2 = coord.Evaluate(2800, true, { dispPort, dispLand }, { monPort, monLand });
+            ExpectEqual(step2.size(), size_t(1), "横屏激活后，等待中的竖屏应立即安全断开");
+            Expect(step2[0].kind == ActionKind::Disconnect && step2[0].monitorId == "mon-port");
+
+            // 有第 3 屏 (laptop) 时同批同时满足 Reconnect + Disconnect：Reconnect 严格排第 1，Disconnect 排第 2
+            Coordinator batchCoord;
+            MonitorEvaluationInput bPort = monPort;
+            MonitorEvaluationInput bLand = monLand;
+            bLand.hasPhysicalDisplay = false;
+            bLand.physicalDisplayKey.clear();
+            bLand.hasInactiveAvailableDisplay = true;
+            bLand.currentSource = 23;
+            Expect(batchCoord.Evaluate(100, true, { laptop, dispPort }, { bPort, bLand }).empty());
+            bLand.currentSource = 29;
+            auto batch = batchCoord.Evaluate(1000, true, { laptop, dispPort }, { bPort, bLand });
+            ExpectEqual(batch.size(), size_t(2), "同批应产出 1 条 Stage 1e Reconnect + 1 条 Stage 2 Disconnect");
+            Expect(batch[0].kind == ActionKind::Reconnect && batch[0].monitorId == "mon-land");
+            Expect(batch[0].reconnectReason == ReconnectReason::DetachedTargetTakeover);
+            Expect(batch[1].kind == ActionKind::Disconnect && batch[1].monitorId == "mon-port");
+        }
+    });
+
+    // ========================================================================
+    // 5e. Stage 1a Unplug Convergence, Slow Retry Cap & Reset, Stage 1e Wake Grace & Trust Gate
+    // ========================================================================
+    check("Stage 1a (!featureEnabled) 拔线宽限收敛、慢速重试上限 (kMaxSlowReconnectAttempts=12) 与状态变动重置", [] {
+        using namespace OffHostDisconnect;
+
+        auto laptop = MakeDisplay(L"BUILTIN_EDP", L"\\\\.\\DISPLAY0", true, true, 2560, 1600);
+        auto extKey = std::wstring(L"\\\\?\\DISPLAY#XMI27B3#5&UNPLUG1A#{guid}");
+
+        // 1) Stage 1a (!featureEnabled) HDMI 物理拔线：宽限期内尝试 FeatureDisabled 重连，满 4s 收敛为 DropPhysicalUnplug 并停止重试
+        {
+            Coordinator coord;
+            MonitorEvaluationInput mon;
+            mon.monitorId = "mon-1a-hdmi";
+            mon.isOnline = true;
+            mon.isAutoSoftDisconnected = true;
+            mon.pinnedDisplayKey = extKey;
+            mon.pinnedLocalPort = 23;
+            mon.currentSource = 29;
+            mon.localTransportFamily = SystemDisplay::DisplayTransportFamily::Hdmi;
+            mon.targetAvailability = TargetAvailability::Unavailable;
+
+            auto a0 = coord.Evaluate(1000, /*featureEnabled=*/false, { laptop }, { mon });
+            ExpectEqual(a0.size(), size_t(1), "Stage 1a t=1s 首次仍尝试 FeatureDisabled 重连");
+            Expect(a0[0].kind == ActionKind::Reconnect && a0[0].reconnectReason == ReconnectReason::FeatureDisabled);
+
+            // 3999ms 尚不触发 DropPhysicalUnplug
+            auto at3999 = coord.Evaluate(4999, false, { laptop }, { mon });
+            for (auto const& act : at3999)
+            {
+                Expect(act.kind != ActionKind::DropPhysicalUnplug, "Stage 1a HDMI 不得在 4s 前提前 DropPhysicalUnplug");
+            }
+
+            // 满 4000ms 触发 DropPhysicalUnplug，随后不再无限重试
+            auto at4000 = coord.Evaluate(5000, false, { laptop }, { mon });
+            ExpectEqual(at4000.size(), size_t(1), "Stage 1a HDMI 拔线满 4s 必须收敛发射 DropPhysicalUnplug");
+            Expect(at4000[0].kind == ActionKind::DropPhysicalUnplug);
+            Expect(!coord.NextWakeupDelayMs(5000).has_value(), "DropPhysicalUnplug 后必须停止定时器唤醒");
+            Expect(coord.Evaluate(10000, false, { laptop }, { mon }).empty(), "DropPhysicalUnplug 后不再无限 2.5s 重试");
+        }
+
+        // 2) Stage 1a (!featureEnabled) DP 物理拔线采用 12s 宽限期，唤醒保护窗冻结计时
+        {
+            Coordinator coord;
+            MonitorEvaluationInput mon;
+            mon.monitorId = "mon-1a-dp";
+            mon.isOnline = true;
+            mon.isAutoSoftDisconnected = true;
+            mon.pinnedDisplayKey = extKey;
+            mon.pinnedLocalPort = 29;
+            mon.currentSource = 23;
+            mon.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+            mon.targetAvailability = TargetAvailability::Unavailable;
+            mon.inWakeGraceWindow = true;
+
+            ExpectEqual(coord.Evaluate(1000, false, { laptop }, { mon }).size(), size_t(1), "wakeGrace 下首次尝试 FeatureDisabled");
+            auto at15sWake = coord.Evaluate(16000, false, { laptop }, { mon });
+            for (auto const& act : at15sWake)
+            {
+                Expect(act.kind != ActionKind::DropPhysicalUnplug, "wakeGrace 期间 Stage 1a 绝不触发拔线丢弃");
+            }
+
+            mon.inWakeGraceWindow = false;
+            coord.Evaluate(20000, false, { laptop }, { mon });
+            auto at25s = coord.Evaluate(25000, false, { laptop }, { mon });
+            for (auto const& act : at25s)
+            {
+                Expect(act.kind != ActionKind::DropPhysicalUnplug, "Stage 1a DP 5s 不得按 4s 提前丢弃");
+            }
+            auto at32s = coord.Evaluate(32000, false, { laptop }, { mon });
+            ExpectEqual(at32s.size(), size_t(1), "Stage 1a DP 满 12s 必须收敛发射 DropPhysicalUnplug");
+            Expect(at32s[0].kind == ActionKind::DropPhysicalUnplug);
+        }
+
+        // 3) 慢速重试上限 kMaxSlowReconnectAttempts (12) + 状态变动重置（currentSource / pendingLocalSwitchTarget / avail 恢复）
+        {
+            Coordinator coord;
+            MonitorEvaluationInput orphan;
+            orphan.monitorId = "mon-slow-cap";
+            orphan.isOnline = true;
+            orphan.hasPhysicalDisplay = false;
+            orphan.hasInactiveAvailableDisplay = true;
+            orphan.inactiveAvailableDisplayKey = extKey;
+            orphan.inactiveDisplayActiveInDatabase = true;
+            orphan.inactiveLocalPortTrusted = true;
+            orphan.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+            orphan.lockedLocalPort = 29;
+            orphan.currentSource = 29;
+            orphan.targetAvailability = TargetAvailability::Available;
+
+            // t=1000: 首次 0ms + 三轮快速重试 (+600 / +1400 / +2600)
+            ExpectEqual(coord.Evaluate(1000, true, { laptop }, { orphan }).size(), size_t(1), "0ms 首次尝试");
+            ExpectEqual(coord.Evaluate(1600, true, { laptop }, { orphan }).size(), size_t(1), "+600ms 快速重试 #1");
+            ExpectEqual(coord.Evaluate(2400, true, { laptop }, { orphan }).size(), size_t(1), "+1400ms 快速重试 #2");
+            ExpectEqual(coord.Evaluate(3600, true, { laptop }, { orphan }).size(), size_t(1), "+2600ms 快速重试 #3");
+
+            // 连续 12 次慢速重试（每 2500ms 一次）
+            uint64_t t = 3600;
+            for (uint32_t i = 0; i < kMaxSlowReconnectAttempts; ++i)
+            {
+                ExpectEqual(coord.NextWakeupDelayMs(t), std::optional<uint64_t>(kPostRetrySlowIntervalMs),
+                    "未达上限时应预约 2500ms 慢速重试");
+                t += kPostRetrySlowIntervalMs;
+                auto retryAct = coord.Evaluate(t, true, { laptop }, { orphan });
+                ExpectEqual(retryAct.size(), size_t(1), "第 " + std::to_string(i + 1) + " 次慢速重试应触发");
+                Expect(retryAct[0].reconnectReason == ReconnectReason::DetachedTargetTakeover);
+            }
+
+            // 达限后自动停止定时唤醒（NextWakeupDelayMs == nullopt），后续不再发射
+            Expect(!coord.NextWakeupDelayMs(t).has_value(), "达到 kMaxSlowReconnectAttempts 后必须停止定时唤醒");
+            t += kPostRetrySlowIntervalMs * 4;
+            Expect(coord.Evaluate(t, true, { laptop }, { orphan }).empty(), "超限后不得再无限触发慢速重试");
+            Expect(!coord.NextWakeupDelayMs(t).has_value(), "超限后保持 0 定时唤醒");
+
+            // 变动 1：用户再次显式点击 (pendingLocalSwitchTarget 变更) -> 清零 slowRetryCount 并立即触发 0ms 重连
+            orphan.pendingLocalSwitchTarget = 29;
+            t += 100;
+            auto afterClick = coord.Evaluate(t, true, { laptop }, { orphan });
+            ExpectEqual(afterClick.size(), size_t(1), "pendingLocalSwitchTarget 变化应重置慢速上限并立即触发");
+            Expect(afterClick[0].reconnectReason == ReconnectReason::DetachedTargetUserSwitch);
+            ExpectEqual(coord.NextWakeupDelayMs(t), std::optional<uint64_t>(600), "重置后恢复快速阶梯重试");
+        }
+
+        // 4) QueryFailed (slowRetryOnly) 达 12 次慢速上限停止，avail 从 QueryFailed -> Available 立即清零并重连
+        {
+            Coordinator coord;
+            MonitorEvaluationInput mon;
+            mon.monitorId = "mon-qfail-cap";
+            mon.isOnline = true;
+            mon.isAutoSoftDisconnected = true;
+            mon.pinnedDisplayKey = extKey;
+            mon.pinnedLocalPort = 29;
+            mon.currentSource = 29;
+            mon.targetAvailability = TargetAvailability::QueryFailed;
+
+            uint64_t t = 1000;
+            ExpectEqual(coord.Evaluate(t, true, { laptop }, { mon }).size(), size_t(1), "QueryFailed 首次尝试");
+            for (uint32_t i = 0; i < kMaxSlowReconnectAttempts; ++i)
+            {
+                t += kPostRetrySlowIntervalMs;
+                ExpectEqual(coord.Evaluate(t, true, { laptop }, { mon }).size(), size_t(1), "QueryFailed 慢速重试");
+            }
+            Expect(!coord.NextWakeupDelayMs(t).has_value(), "QueryFailed 满 12 次后必须停止定时唤醒");
+            t += kPostRetrySlowIntervalMs;
+            Expect(coord.Evaluate(t, true, { laptop }, { mon }).empty(), "QueryFailed 超限静默");
+
+            // QueryFailed -> Available：立即清零慢速计数并触发 0ms 重连
+            mon.targetAvailability = TargetAvailability::Available;
+            t += 500;
+            auto recovered = coord.Evaluate(t, true, { laptop }, { mon });
+            ExpectEqual(recovered.size(), size_t(1), "avail 从 QueryFailed 恢复为 Available 必须立即重置并重连");
+            Expect(recovered[0].kind == ActionKind::Reconnect);
+        }
+    });
+
+    check("Stage 1e 唤醒保护窗暂缓 DetachedTargetTakeover 但放行显式点击 + 不可信端口拦截 Takeover", [] {
+        using namespace OffHostDisconnect;
+
+        auto dispPort = MakeDisplay(L"\\\\?\\DISPLAY#XMI27B3#5&PORT#{guid}", L"\\\\.\\DISPLAY1", false, true, 2160, 3840, 90);
+        auto dispLandKey = std::wstring(L"\\\\?\\DISPLAY#XMI27B3#5&LAND#{guid}");
+
+        // 1) 8s 唤醒保护窗 (inWakeGraceWindow==true) 内暂缓 DetachedTargetTakeover，防止与 Windows 自身恢复抢跑
+        Coordinator coord;
+        MonitorEvaluationInput orphan;
+        orphan.monitorId = "mon-wake-1e";
+        orphan.isOnline = true;
+        orphan.hasPhysicalDisplay = false;
+        orphan.hasInactiveAvailableDisplay = true;
+        orphan.inactiveAvailableDisplayKey = dispLandKey;
+        orphan.inactiveDisplayActiveInDatabase = true;
+        orphan.inactiveLocalPortTrusted = true;
+        orphan.localTransportFamily = SystemDisplay::DisplayTransportFamily::Dp;
+        orphan.lockedLocalPort = 29;
+        orphan.currentSource = 29;
+        orphan.inWakeGraceWindow = true;
+
+        Expect(coord.Evaluate(1000, true, { dispPort }, { orphan }).empty(),
+            "inWakeGraceWindow==true 期间必须暂缓 DetachedTargetTakeover");
+        Expect(!coord.NextWakeupDelayMs(1000).has_value(), "暂缓期间不挂无效重试定时器");
+
+        // 唤醒保护窗内用户显式点击 -> 仍立即触发 DetachedTargetUserSwitch（不受唤醒窗阻塞）
+        orphan.pendingLocalSwitchTarget = 29;
+        auto explicitInWake = coord.Evaluate(1500, true, { dispPort }, { orphan });
+        ExpectEqual(explicitInWake.size(), size_t(1), "用户显式点击在唤醒保护窗内不得被阻塞");
+        Expect(explicitInWake[0].reconnectReason == ReconnectReason::DetachedTargetUserSwitch);
+
+        // 唤醒保护窗结束后，无 pending 点击时自动 DetachedTargetTakeover 恢复触发
+        Coordinator postWakeCoord;
+        orphan.pendingLocalSwitchTarget.reset();
+        orphan.inWakeGraceWindow = false;
+        auto takeoverAfterWake = postWakeCoord.Evaluate(9000, true, { dispPort }, { orphan });
+        ExpectEqual(takeoverAfterWake.size(), size_t(1), "唤醒保护窗结束后 DetachedTargetTakeover 应正常触发");
+        Expect(takeoverAfterWake[0].reconnectReason == ReconnectReason::DetachedTargetTakeover);
+
+        // 2) inactiveLocalPortTrusted == false -> 即使 lockedLocalPort/dbActive/OnLocalHost 均成立也绝不 Takeover
+        Coordinator untrustedCoord;
+        orphan.inactiveLocalPortTrusted = false;
+        Expect(untrustedCoord.Evaluate(10000, true, { dispPort }, { orphan }).empty(),
+            "inactiveLocalPortTrusted==false 必须阻断 DetachedTargetTakeover");
+    });
+
+    // ========================================================================
+    // 6. Non-Windows CcdSoftDisconnectManager Safe Stubs
+    // ========================================================================
+    check("SystemDisplay::CcdSoftDisconnectManager 非 Windows 平台空桩与诊断输出参数安全可调", [] {
 #ifndef _WIN32
         auto& mgr = SystemDisplay::CcdSoftDisconnectManager::Instance();
         Expect(!SystemDisplay::CcdSoftDisconnectManager::HasDisconnectedDisplaysAtomic(), "原子标记默认 false");
         Expect(!mgr.IsTargetPhysicallyAvailable(L"EDID_1"), "非 Win32 IsTargetPhysicallyAvailable 返回 false");
         Expect(!mgr.IsSoftDisconnected(L"EDID_1"), "非 Win32 IsSoftDisconnected 返回 false");
-        Expect(!mgr.SoftDisconnect(L"EDID_1"), "非 Win32 SoftDisconnect 返回 false");
-        Expect(!mgr.SoftReconnect(L"EDID_1"), "非 Win32 SoftReconnect 返回 false");
+        Expect(!mgr.SoftDisconnect(L"EDID_1"), "非 Win32 1 参 SoftDisconnect 返回 false");
+        Expect(!mgr.SoftReconnect(L"EDID_1"), "非 Win32 1 参 SoftReconnect 返回 false");
+        SystemDisplay::CcdOperationDiagnostics diag{};
+        Expect(!mgr.SoftDisconnect(L"EDID_1", &diag), "非 Win32 2 参 SoftDisconnect 返回 false");
+        ExpectEqual(diag.branch, std::string("unsupported_platform"));
+        Expect(!mgr.SoftReconnect(L"EDID_1", &diag), "非 Win32 2 参 SoftReconnect 返回 false");
+        ExpectEqual(diag.branch, std::string("unsupported_platform"));
         mgr.ForgetDisconnected(L"EDID_1");
         mgr.RestoreAll();
 #endif

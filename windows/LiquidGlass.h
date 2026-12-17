@@ -1721,13 +1721,13 @@ namespace LiquidGlass
         {
             bgColor = p.EmberWash;
             dotColor = p.Ember;
-            fgColor = p.Ember;
+            fgColor = p.EmberText;
         }
         else if (isOnline)
         {
             bgColor = p.JadeWash;
             dotColor = p.Jade;
-            fgColor = p.Jade;
+            fgColor = p.JadeText;
         }
         else
         {
@@ -1737,7 +1737,7 @@ namespace LiquidGlass
         }
 
         Border pill;
-        pill.CornerRadius(UniformRadius(12.0));
+        pill.CornerRadius(UniformRadius(14.0));
         pill.Padding(Thickness{ 9.0, 4.0, 9.0, 4.0 });
         pill.Background(Ui::Brush(bgColor));
         pill.HorizontalAlignment(HorizontalAlignment::Left);
@@ -1768,5 +1768,229 @@ namespace LiquidGlass
 
         pill.Child(row);
         return pill;
+    }
+
+    // -------------------------------------------------------------------------
+    // 主机系统桌面布局剪影（方案 A · 精工线框，与 macOS HostOSLogo.swift 像素对齐）
+    // - macOS：外框顶部通栏菜单栏 + 底部居中悬浮 Dock 胶囊
+    // - Windows：外框顶部留空 + 底部贯穿左右边缘的实心任务栏
+    // 100% 纯 Border + Grid 布局原语，零第三方商标、零 XamlReader、零 wingdi 宏冲突。
+    // -------------------------------------------------------------------------
+    struct DesktopSilhouetteElements
+    {
+        winrt::Microsoft::UI::Xaml::Controls::Border root{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Border macMenuBar{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Border macDockBar{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Border winTaskBar{ nullptr };
+    };
+
+    inline void UpdateDesktopSilhouette(
+        DesktopSilhouetteElements& el,
+        double widthDip,
+        bool isMac,
+        winrt::Windows::UI::Color const& tint)
+    {
+        using namespace winrt::Microsoft::UI::Xaml;
+        if (!el.root) return;
+
+        double const w = std::max(14.0, widthDip);
+        double const h = w * 0.75;
+        double const smallFactor = (w <= 20.0) ? 1.20 : ((w <= 26.0) ? 1.12 : ((w <= 36.0) ? 1.04 : 0.96));
+        double const strokeW = std::max(1.25, w * ((w <= 20.0) ? 0.072 : ((w <= 26.0) ? 0.064 : 0.056)));
+        double const outerR = std::max(2.6, w * ((w <= 22.0) ? 0.135 : 0.120));
+        double const innerR = std::max(1.0, outerR - strokeW);
+        double const inW = std::max(2.0, w - strokeW * 2.0);
+        double const inH = std::max(2.0, h - strokeW * 2.0);
+
+        double const baseAlpha = static_cast<double>(tint.A) / 255.0;
+        auto scaledAlpha = [&](double factor) {
+            return Ui::WithAlpha(tint, baseAlpha * factor);
+        };
+
+        el.root.Width(w);
+        el.root.Height(h);
+        el.root.CornerRadius(UniformRadius(outerR));
+        el.root.BorderThickness(UniformThickness(strokeW));
+        el.root.BorderBrush(Ui::Brush(scaledAlpha(0.92)));
+        el.root.Background(Ui::Brush(scaledAlpha(0.04)));
+
+        if (isMac)
+        {
+            double const menuH = std::min(inH * 0.27, std::max(2.0, inH * 0.175 * smallFactor));
+            double const dockH = std::min(inH * 0.28, std::max(2.2, inH * 0.185 * smallFactor));
+            double const dockW = std::min(inW * 0.66, std::max(7.0, inW * 0.60));
+            double const dockGap = std::max(1.3, std::min(3.2, inH * 0.115));
+
+            if (el.macMenuBar)
+            {
+                el.macMenuBar.Height(menuH);
+                el.macMenuBar.CornerRadius(CornerRadius{ innerR, innerR, 0.0, 0.0 });
+                el.macMenuBar.Background(Ui::Brush(scaledAlpha(0.78)));
+                el.macMenuBar.Visibility(Visibility::Visible);
+            }
+            if (el.macDockBar)
+            {
+                el.macDockBar.Width(dockW);
+                el.macDockBar.Height(dockH);
+                el.macDockBar.CornerRadius(UniformRadius(dockH * 0.5));
+                el.macDockBar.Margin(Thickness{ 0.0, 0.0, 0.0, dockGap });
+                el.macDockBar.Background(Ui::Brush(scaledAlpha(0.98)));
+                el.macDockBar.Visibility(Visibility::Visible);
+            }
+            if (el.winTaskBar)
+            {
+                el.winTaskBar.Visibility(Visibility::Collapsed);
+            }
+        }
+        else
+        {
+            double const taskH = std::min(inH * 0.38, std::max(3.4, inH * 0.295 * smallFactor));
+
+            if (el.macMenuBar) el.macMenuBar.Visibility(Visibility::Collapsed);
+            if (el.macDockBar) el.macDockBar.Visibility(Visibility::Collapsed);
+            if (el.winTaskBar)
+            {
+                el.winTaskBar.Height(taskH);
+                el.winTaskBar.CornerRadius(CornerRadius{ 0.0, 0.0, innerR, innerR });
+                el.winTaskBar.Background(Ui::Brush(scaledAlpha(0.96)));
+                el.winTaskBar.Visibility(Visibility::Visible);
+            }
+        }
+    }
+
+    inline DesktopSilhouetteElements CreateDesktopSilhouette(
+        double widthDip,
+        bool isMac,
+        winrt::Windows::UI::Color const& tint)
+    {
+        using namespace winrt::Microsoft::UI::Xaml;
+        using namespace winrt::Microsoft::UI::Xaml::Controls;
+
+        DesktopSilhouetteElements el;
+        el.root = Border();
+        el.root.Padding(Thickness{ 0.0, 0.0, 0.0, 0.0 });
+        el.root.VerticalAlignment(VerticalAlignment::Center);
+        el.root.HorizontalAlignment(HorizontalAlignment::Center);
+        el.root.IsHitTestVisible(false);
+
+        Grid inner;
+        inner.HorizontalAlignment(HorizontalAlignment::Stretch);
+        inner.VerticalAlignment(VerticalAlignment::Stretch);
+        inner.IsHitTestVisible(false);
+
+        el.macMenuBar = Border();
+        el.macMenuBar.HorizontalAlignment(HorizontalAlignment::Stretch);
+        el.macMenuBar.VerticalAlignment(VerticalAlignment::Top);
+        el.macMenuBar.IsHitTestVisible(false);
+        inner.Children().Append(el.macMenuBar);
+
+        el.macDockBar = Border();
+        el.macDockBar.HorizontalAlignment(HorizontalAlignment::Center);
+        el.macDockBar.VerticalAlignment(VerticalAlignment::Bottom);
+        el.macDockBar.IsHitTestVisible(false);
+        inner.Children().Append(el.macDockBar);
+
+        el.winTaskBar = Border();
+        el.winTaskBar.HorizontalAlignment(HorizontalAlignment::Stretch);
+        el.winTaskBar.VerticalAlignment(VerticalAlignment::Bottom);
+        el.winTaskBar.IsHitTestVisible(false);
+        inner.Children().Append(el.winTaskBar);
+
+        el.root.Child(inner);
+        UpdateDesktopSilhouette(el, widthDip, isMac, tint);
+        return el;
+    }
+
+    inline winrt::Microsoft::UI::Xaml::Controls::Border CreateDesktopSilhouetteWell(
+        bool isMac,
+        UiPalette const& p,
+        double wellSizeDip = 38.0,
+        double iconWidthDip = 24.0,
+        double radiusDip = 11.0,
+        bool useSurfaceFill = false)
+    {
+        using namespace winrt::Microsoft::UI::Xaml;
+        using namespace winrt::Microsoft::UI::Xaml::Controls;
+
+        Border well;
+        well.Width(wellSizeDip);
+        well.Height(wellSizeDip);
+        well.CornerRadius(UniformRadius(radiusDip));
+        well.Background(Ui::Brush(useSurfaceFill ? p.Surface : p.Tile));
+        well.BorderThickness(UniformThickness(1.0));
+        well.BorderBrush(Ui::Brush(p.Hairline));
+        well.VerticalAlignment(VerticalAlignment::Center);
+        well.HorizontalAlignment(HorizontalAlignment::Center);
+        well.IsHitTestVisible(false);
+
+        auto glyph = CreateDesktopSilhouette(iconWidthDip, isMac, Ui::WithAlpha(p.Ink, 0.90));
+        well.Child(glyph.root);
+        return well;
+    }
+
+    // 融合式屏幕排列画布桌面骨架叠加层（4A 方案，与 macOS DisplayDesktopSkeletonOverlay 对齐）
+    inline winrt::Microsoft::UI::Xaml::Controls::Grid CreateDisplayDesktopSkeletonLayer(
+        bool isMac,
+        double screenWidthDip,
+        double screenHeightDip,
+        double cornerRadiusDip,
+        double borderWidthDip,
+        winrt::Windows::UI::Color const& tint,
+        bool isInverted = false)
+    {
+        using namespace winrt::Microsoft::UI::Xaml;
+        using namespace winrt::Microsoft::UI::Xaml::Controls;
+
+        double const inW = std::max(8.0, screenWidthDip - borderWidthDip * 2.0);
+        double const inH = std::max(8.0, screenHeightDip - borderWidthDip * 2.0);
+        double const innerR = std::max(1.5, cornerRadiusDip - borderWidthDip);
+
+        Grid layer;
+        layer.HorizontalAlignment(HorizontalAlignment::Stretch);
+        layer.VerticalAlignment(VerticalAlignment::Stretch);
+        layer.IsHitTestVisible(false);
+
+        if (isMac)
+        {
+            double const menuH = std::clamp(inH * 0.092, 4.0, 8.0);
+            double const dockH = std::clamp(inH * 0.098, 4.2, 8.0);
+            double const dockW = std::min(inW * 0.62, std::max(18.0, inW * 0.54));
+            double const dockGap = std::clamp(inH * 0.060, 3.0, 5.5);
+
+            Border menuBar;
+            menuBar.Height(menuH);
+            menuBar.HorizontalAlignment(HorizontalAlignment::Stretch);
+            menuBar.VerticalAlignment(VerticalAlignment::Top);
+            menuBar.CornerRadius(CornerRadius{ innerR, innerR, 0.0, 0.0 });
+            menuBar.Background(Ui::Brush(Ui::WithAlpha(tint, isInverted ? 0.78 : 0.72)));
+            menuBar.IsHitTestVisible(false);
+            layer.Children().Append(menuBar);
+
+            Border dockBar;
+            dockBar.Width(dockW);
+            dockBar.Height(dockH);
+            dockBar.HorizontalAlignment(HorizontalAlignment::Center);
+            dockBar.VerticalAlignment(VerticalAlignment::Bottom);
+            dockBar.Margin(Thickness{ 0.0, 0.0, 0.0, dockGap });
+            dockBar.CornerRadius(UniformRadius(dockH * 0.5));
+            dockBar.Background(Ui::Brush(Ui::WithAlpha(tint, isInverted ? 0.94 : 0.88)));
+            dockBar.IsHitTestVisible(false);
+            layer.Children().Append(dockBar);
+        }
+        else
+        {
+            double const taskH = std::clamp(inH * 0.155, 6.5, 13.0);
+
+            Border taskBar;
+            taskBar.Height(taskH);
+            taskBar.HorizontalAlignment(HorizontalAlignment::Stretch);
+            taskBar.VerticalAlignment(VerticalAlignment::Bottom);
+            taskBar.CornerRadius(CornerRadius{ 0.0, 0.0, innerR, innerR });
+            taskBar.Background(Ui::Brush(Ui::WithAlpha(tint, isInverted ? 0.94 : 0.88)));
+            taskBar.IsHitTestVisible(false);
+            layer.Children().Append(taskBar);
+        }
+
+        return layer;
     }
 }

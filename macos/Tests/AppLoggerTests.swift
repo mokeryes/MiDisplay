@@ -294,6 +294,44 @@ func runAppLoggerTests() {
         try alExpectEqual(Config.debugLoggingEnabled(in: defaults), false, "写回 false 后应读回 false")
     }
 
+    check("AppBuildInfo.startupFingerprintHeader 与日志导出自动携带 [BUILD] 指纹头") {
+        // 非 .app 单元测试环境下优雅回退 git=dev
+        let defaultHeader = AppBuildInfo.startupFingerprintHeader()
+        try alExpect(defaultHeader.hasPrefix("[BUILD] MiDisplay v"), "应以 [BUILD] MiDisplay v 开头: \(defaultHeader)")
+        try alExpect(defaultHeader.contains("git=dev"), "测试环境下应回退 git=dev: \(defaultHeader)")
+        try alExpect(defaultHeader.contains("arch=\(AppBuildInfo.architecture)"), "应包含当前架构: \(defaultHeader)")
+        try alExpect(defaultHeader.contains("os=macOS "), "应包含 macOS 系统版本: \(defaultHeader)")
+
+        let customHeader = AppBuildInfo.startupFingerprintHeader(
+            versionOverride: "2.8.0",
+            gitCommitOverride: "2294a7c",
+            archOverride: "arm64",
+            osOverride: "macOS 26.0 (Build 25A123)"
+        )
+        try alExpectEqual(
+            customHeader,
+            "[BUILD] MiDisplay v2.8.0 (git=2294a7c, arch=arm64, os=macOS 26.0 (Build 25A123))"
+        )
+
+        // exportCombinedLog(header: nil) 与自定义 header 均自动附带 [BUILD] 指纹
+        let dir = try makeTempLogDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logger = AppLogger(logDirectory: dir, fileName: "fp.log", debugEnabled: true, mirrorToOSLog: false)
+        logger.info("hello-fp", category: .app)
+        logger.flush()
+
+        let exportNil = dir.appendingPathComponent("nil-header.log")
+        try logger.exportCombinedLog(header: nil, to: exportNil)
+        let nilText = try String(contentsOf: exportNil, encoding: .utf8)
+        try alExpect(nilText.hasPrefix("[BUILD] MiDisplay v"), "无 header 导出时首行应为 [BUILD] 指纹: \(nilText)")
+        try alExpect(nilText.contains("hello-fp"), "应包含日志正文")
+
+        let exportCustom = dir.appendingPathComponent("custom-header.log")
+        try logger.exportCombinedLog(header: "=== Diag ===", to: exportCustom)
+        let customText = try String(contentsOf: exportCustom, encoding: .utf8)
+        try alExpect(customText.hasPrefix("=== Diag ===\n[BUILD] MiDisplay v"), "自定义 header 后应紧跟 [BUILD] 指纹: \(customText)")
+    }
+
     if failed > 0 {
         fputs("❌ AppLoggerTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

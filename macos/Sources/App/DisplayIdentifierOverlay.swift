@@ -93,6 +93,9 @@ struct ScreenOverlayDescriptor: Equatable {
     let subtitle: String
     let boundMonitorName: String?
     let autoMatchedMonitorName: String?
+    let externalModeLabel: String?
+    let externalModeIsHardware: Bool
+    let isAirPlay: Bool
     let isBuiltin: Bool
     let isPortrait: Bool
     let rotationDegrees: Int
@@ -103,6 +106,9 @@ struct ScreenOverlayDescriptor: Equatable {
         subtitle: String,
         boundMonitorName: String?,
         autoMatchedMonitorName: String? = nil,
+        externalModeLabel: String? = nil,
+        externalModeIsHardware: Bool = false,
+        isAirPlay: Bool = false,
         isBuiltin: Bool,
         isPortrait: Bool = false,
         rotationDegrees: Int = 0
@@ -112,6 +118,9 @@ struct ScreenOverlayDescriptor: Equatable {
         self.subtitle = subtitle
         self.boundMonitorName = boundMonitorName
         self.autoMatchedMonitorName = autoMatchedMonitorName
+        self.externalModeLabel = externalModeLabel
+        self.externalModeIsHardware = externalModeIsHardware
+        self.isAirPlay = isAirPlay
         self.isBuiltin = isBuiltin
         self.isPortrait = isPortrait
         self.rotationDegrees = rotationDegrees
@@ -138,7 +147,8 @@ final class DisplayIdentifierOverlay {
     /// 在当前所有活跃的 `NSScreen.screens` 正中央同时弹出无边框置顶穿透点击的 Air 毛玻璃识别卡片（持续 2.6 秒自动淡出）
     func showAllScreens(
         systemDisplays: [SystemDisplayInfo],
-        controllers: [MonitorController]
+        controllers: [MonitorController],
+        externalControllers: [ExternalDisplayController] = []
     ) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
@@ -215,12 +225,40 @@ final class DisplayIdentifierOverlay {
                 return controller.profile.displayName
             }()
 
+            let isAirPlay = matchedInfo?.isAirPlay == true
+            let externalMode: (label: String?, isHardware: Bool) = {
+                guard boundName == nil, autoMatchedName == nil, !isBuiltin else {
+                    return (nil, false)
+                }
+                if let id = displayId,
+                   let ext = externalControllers.first(where: { $0.displayId == id }) {
+                    switch ext.backendKind {
+                    case .ddc:
+                        if ext.capabilities.isBlindWriteBrightness {
+                            return ("DDC 盲写模式", true)
+                        }
+                        return ("DDC/CI 硬件控制", true)
+                    case .softwareGamma:
+                        return ("软件调光模式", false)
+                    case .smart:
+                        return ("智能显示器", true)
+                    }
+                }
+                if isAirPlay {
+                    return ("无线扩展显示屏", false)
+                }
+                return (nil, false)
+            }()
+
             let descriptor = ScreenOverlayDescriptor(
                 displayId: displayId,
                 title: title,
                 subtitle: subtitle,
                 boundMonitorName: boundName,
                 autoMatchedMonitorName: autoMatchedName,
+                externalModeLabel: externalMode.label,
+                externalModeIsHardware: externalMode.isHardware,
+                isAirPlay: isAirPlay,
                 isBuiltin: isBuiltin,
                 isPortrait: isPortrait,
                 rotationDegrees: rotationDegrees
@@ -427,15 +465,20 @@ private struct DisplayIdentifierCardView: View {
             .background {
                 Capsule().fill(p.tile.opacity(0.75))
             }
-        } else if !descriptor.isBuiltin {
-            Text("尚未手动绑定显示器配置")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(p.titanium)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 4.5)
-                .background {
-                    Capsule().fill(p.tile.opacity(0.70))
-                }
+        } else if let modeLabel = descriptor.externalModeLabel {
+            HStack(spacing: 6) {
+                Image(systemName: descriptor.isAirPlay ? "airplayvideo" : (descriptor.externalModeIsHardware ? "slider.horizontal.3" : "sun.min"))
+                    .font(.system(size: 11, weight: .semibold))
+                Text(modeLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(descriptor.externalModeIsHardware ? p.jadeText : p.titanium)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4.5)
+            .background {
+                Capsule().fill(descriptor.externalModeIsHardware ? p.jadeWash : p.tile.opacity(0.75))
+            }
         }
     }
 }

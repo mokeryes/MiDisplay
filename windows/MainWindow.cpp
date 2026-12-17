@@ -7,12 +7,13 @@
 #include <limits>
 #include <commctrl.h>
 #include <microsoft.ui.xaml.window.h>
-#include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Windows.System.h>
 
 #include "BleProtocol.h"
+#include "ClipboardAndFileSync.h"
 #include "Device.h"
 #include "Log.h"
+#include "TransferCapsuleHud.h"
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI;
@@ -25,9 +26,6 @@ using winrt::Windows::UI::Text::FontWeights;
 
 namespace
 {
-    // 严禁 using namespace winrt::Microsoft::UI::Xaml::Shapes（避免与 wingdi.h 的 Rectangle / Ellipse 冲突）
-    using XamlPath = winrt::Microsoft::UI::Xaml::Shapes::Path;
-
     constexpr double kPanelWidthDip = 376.0;
     constexpr double kDefaultMaxHeightDip = 760.0;
     constexpr double kPanelMarginDip = 8.0;
@@ -65,66 +63,13 @@ namespace
         return line;
     }
 
-    // 2×2 单色精密 Windows 四格徽标（13×13 DIP，每格约 5.75×5.75 DIP + 1.5 DIP 间距，全 DPI 像素级锐利）
-    Grid CreateWindowsLogoGrid(std::array<Border, 4>& panesOut)
+    // 主机系统桌面布局剪影徽标（方案 A · 精工线框，默认隐藏，由 UpdateSourceTiles 按端口租约点亮）
+    LiquidGlass::DesktopSilhouetteElements CreateHostOsSilhouetteBadge()
     {
-        Grid grid;
-        grid.Width(13.0);
-        grid.Height(13.0);
-        grid.ColumnSpacing(1.5);
-        grid.RowSpacing(1.5);
-        grid.HorizontalAlignment(HorizontalAlignment::Center);
-        grid.VerticalAlignment(VerticalAlignment::Center);
-        grid.IsHitTestVisible(false);
-        AddColumn(grid, GridUnitType::Star, 1.0);
-        AddColumn(grid, GridUnitType::Star, 1.0);
-        AddRow(grid, GridUnitType::Star, 1.0);
-        AddRow(grid, GridUnitType::Star, 1.0);
-
-        for (size_t i = 0; i < 4; ++i)
-        {
-            Border pane;
-            pane.CornerRadius(LiquidGlass::UniformRadius(0.5));
-            pane.HorizontalAlignment(HorizontalAlignment::Stretch);
-            pane.VerticalAlignment(VerticalAlignment::Stretch);
-            pane.IsHitTestVisible(false);
-            Grid::SetRow(pane, static_cast<int>(i / 2));
-            Grid::SetColumn(pane, static_cast<int>(i % 2));
-            grid.Children().Append(pane);
-            panesOut[i] = pane;
-        }
-        return grid;
-    }
-
-    // 单色矢量 Apple 轮廓徽标（13×13 DIP，经 XamlReader 安全加载并严格 try/catch 兜底）
-    XamlPath CreateAppleLogoPath()
-    {
-        try
-        {
-            static constexpr wchar_t kApplePathXaml[] =
-                L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
-                L"Width=\"13\" Height=\"13\" Stretch=\"Uniform\" "
-                L"Data=\"M 18.71,19.5 c -0.83,1.24 -1.71,2.45 -3.05,2.47 -1.34,0.03 -1.77,-0.79 -3.29,-0.79 "
-                L"-1.53,0 -2,0.77 -3.27,0.82 -1.31,0.05 -2.3,-1.32 -3.14,-2.53 "
-                L"C 4.25,17 2.94,12.45 4.7,9.39 c 0.87,-1.52 2.43,-2.48 4.12,-2.51 "
-                L"1.28,-0.02 2.5,0.87 3.29,0.87 0.78,0 2.26,-1.07 3.81,-0.91 "
-                L"0.65,0.03 2.47,0.26 3.64,1.98 -0.09,0.06 -2.17,1.28 -2.15,3.81 "
-                L"0.03,3.02 2.65,4.03 2.68,4.04 -0.03,0.07 -0.42,1.44 -1.38,2.83 z "
-                L"M 13,3.5 c 0.73,-0.83 1.94,-1.46 2.94,-1.5 0.13,1.17 -0.34,2.35 -1.04,3.19 "
-                L"-0.69,0.85 -1.83,1.51 -2.95,1.42 -0.15,-1.15 0.41,-2.35 1.05,-3.11 z\" />";
-            auto loaded = winrt::Microsoft::UI::Xaml::Markup::XamlReader::Load(kApplePathXaml);
-            if (auto path = loaded.try_as<XamlPath>())
-            {
-                path.HorizontalAlignment(HorizontalAlignment::Center);
-                path.VerticalAlignment(VerticalAlignment::Center);
-                path.IsHitTestVisible(false);
-                return path;
-            }
-        }
-        catch (...)
-        {
-        }
-        return nullptr;
+        auto silhouette = LiquidGlass::CreateDesktopSilhouette(
+            22.0, false, Ui::Rgb(0x11, 0x11, 0x14));
+        silhouette.root.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+        return silhouette;
     }
 
     bool IsSuccessRepairMessage(std::wstring const& msg)
@@ -215,6 +160,7 @@ MainWindow::MainWindow(TrayProtocol::Snapshot const& state, SendCommand send)
     m_window.Title(L"MiDisplay");
     m_appWindow = m_window.AppWindow();
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
+    Ui::ApplyAppWindowIcon(m_hwnd);
     Log::Line(L"MainWindow: window created");
 
     SetupWindow();
@@ -330,7 +276,11 @@ void MainWindow::BuildUi()
     });
     m_contentStack.Children().Append(m_monitorSwitcher.Root());
 
-    // 3. 未配置空态引导卡 & 蓝牙修复/告警横幅
+    // 3. 跨机文件粘贴 / 实时传输常驻卡、未配置空态引导卡 & 蓝牙修复/告警横幅
+    m_transferBannerHost = Border();
+    m_transferBannerHost.Visibility(Visibility::Collapsed);
+    m_contentStack.Children().Append(m_transferBannerHost);
+
     m_contentStack.Children().Append(BuildEmptyStateCard());
 
     m_bleBannerHost = Border();
@@ -486,13 +436,13 @@ UIElement MainWindow::BuildEmptyStateCard()
     textCol.VerticalAlignment(VerticalAlignment::Center);
 
     m_emptyTitleText = TextBlock();
-    m_emptyTitleText.Text(L"尚未配置显示器");
+    m_emptyTitleText.Text(L"尚未检测到外接显示器");
     m_emptyTitleText.FontSize(16.0);
     m_emptyTitleText.FontWeight(FontWeights::SemiBold());
     textCol.Children().Append(m_emptyTitleText);
 
     m_emptyDescText = TextBlock();
-    m_emptyDescText.Text(L"每台显示器可独立或同时启用蓝牙与无线 ADB，自动走延迟更低的通道。");
+    m_emptyDescText.Text(L"接入支持 DDC/CI 的外接显示器即可直接控制亮度与信号源，也可在设置中配对多台电脑开启跨屏协同。");
     m_emptyDescText.FontSize(12.5);
     m_emptyDescText.TextWrapping(TextWrapping::Wrap);
     textCol.Children().Append(m_emptyDescText);
@@ -522,7 +472,7 @@ void MainWindow::RebuildEmptyCardAction()
     {
         auto alive = m_alive;
         m_emptyActionHost.Child(LiquidGlass::CreateInkCapsuleButton(
-            L"去设置显示器 →",
+            L"打开设置 →",
             m_palette,
             [this, alive] {
                 if (!*alive) return;
@@ -682,23 +632,8 @@ UIElement MainWindow::BuildSourceCard()
         tile.trailing.Margin(Thickness{ 6.0, 0.0, 0.0, 0.0 });
         tile.trailing.VerticalAlignment(VerticalAlignment::Center);
 
-        tile.osEmblemHost = Grid();
-        tile.osEmblemHost.Width(13.0);
-        tile.osEmblemHost.Height(13.0);
-        tile.osEmblemHost.VerticalAlignment(VerticalAlignment::Center);
-        tile.osEmblemHost.Visibility(Visibility::Collapsed);
-
-        tile.winLogoGrid = CreateWindowsLogoGrid(tile.winLogoPanes);
-        tile.winLogoGrid.Visibility(Visibility::Collapsed);
-        tile.osEmblemHost.Children().Append(tile.winLogoGrid);
-
-        tile.appleLogoPath = CreateAppleLogoPath();
-        if (tile.appleLogoPath)
-        {
-            tile.appleLogoPath.Visibility(Visibility::Collapsed);
-            tile.osEmblemHost.Children().Append(tile.appleLogoPath);
-        }
-        tile.trailing.Children().Append(tile.osEmblemHost);
+        tile.osSilhouette = CreateHostOsSilhouetteBadge();
+        tile.trailing.Children().Append(tile.osSilhouette.root);
 
         tile.check = FontIcon();
         tile.check.FontFamily(LiquidGlass::IconFontFamily());
@@ -740,6 +675,21 @@ UIElement MainWindow::BuildSourceCard()
     }
 
     body.Children().Append(m_sourceGrid);
+
+    // DDC/CI 单向切源瓷片网格（非智能外接屏 VCP 0x60 候选端口 + 用户自定义端口）
+    m_ddcSourceGrid = Grid();
+    m_ddcSourceGrid.ColumnSpacing(8.0);
+    m_ddcSourceGrid.RowSpacing(8.0);
+    m_ddcSourceGrid.Visibility(Visibility::Collapsed);
+    body.Children().Append(m_ddcSourceGrid);
+
+    m_ddcSourceHintText = TextBlock();
+    m_ddcSourceHintText.Text(L"单向切出 · 未配对 Peer Link 时切走后需在对端设备切回");
+    m_ddcSourceHintText.FontSize(11.0);
+    m_ddcSourceHintText.TextWrapping(TextWrapping::Wrap);
+    m_ddcSourceHintText.Visibility(Visibility::Collapsed);
+    body.Children().Append(m_ddcSourceHintText);
+
     m_sourceCard = LiquidGlass::CreateAirCard(body, m_palette, Ui::kCardRadius, Ui::kCardPadding);
     return m_sourceCard;
 }
@@ -757,14 +707,35 @@ UIElement MainWindow::BuildSlidersCard()
     AddColumn(backlightHead, GridUnitType::Star, 1.0);
     AddColumn(backlightHead, GridUnitType::Auto, 0.0);
 
+    StackPanel backlightLeftHead;
+    backlightLeftHead.Orientation(Orientation::Horizontal);
+    backlightLeftHead.Spacing(6.0);
+    backlightLeftHead.VerticalAlignment(VerticalAlignment::Bottom);
+    backlightLeftHead.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
+
     m_backlightLabel = TextBlock();
     m_backlightLabel.Text(L"背光");
     m_backlightLabel.FontSize(13.0);
     m_backlightLabel.FontWeight(FontWeights::Medium());
-    m_backlightLabel.VerticalAlignment(VerticalAlignment::Bottom);
-    m_backlightLabel.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
-    Grid::SetColumn(m_backlightLabel, 0);
-    backlightHead.Children().Append(m_backlightLabel);
+    m_backlightLabel.VerticalAlignment(VerticalAlignment::Center);
+    backlightLeftHead.Children().Append(m_backlightLabel);
+
+    m_gammaModeBadge = Border();
+    m_gammaModeBadge.CornerRadius(LiquidGlass::UniformRadius(9.0));
+    m_gammaModeBadge.Padding(Thickness{ 7.0, 2.0, 7.0, 2.0 });
+    m_gammaModeBadge.BorderThickness(LiquidGlass::UniformThickness(1.0));
+    m_gammaModeBadge.VerticalAlignment(VerticalAlignment::Center);
+    m_gammaModeBadge.Visibility(Visibility::Collapsed);
+
+    m_gammaModeBadgeText = TextBlock();
+    m_gammaModeBadgeText.Text(L"软件调光模式");
+    m_gammaModeBadgeText.FontSize(10.5);
+    m_gammaModeBadgeText.FontWeight(FontWeights::Medium());
+    m_gammaModeBadge.Child(m_gammaModeBadgeText);
+    backlightLeftHead.Children().Append(m_gammaModeBadge);
+
+    Grid::SetColumn(backlightLeftHead, 0);
+    backlightHead.Children().Append(backlightLeftHead);
 
     StackPanel backlightNumRow;
     backlightNumRow.Orientation(Orientation::Horizontal);
@@ -814,7 +785,8 @@ UIElement MainWindow::BuildSlidersCard()
         UpdateBacklightReadout();
         if (m_backlightDragging)
         {
-            int target = std::clamp(static_cast<int>(std::lround(value)), 1, 100);
+            int minVal = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? 1 : 0;
+            int target = std::clamp(static_cast<int>(std::lround(value)), minVal, 100);
             ULONGLONG now = GetTickCount64();
             if (target != m_lastBacklightSentValue && (now - m_lastBacklightSendTick) >= 80ULL)
             {
@@ -834,7 +806,8 @@ UIElement MainWindow::BuildSlidersCard()
         }
         else
         {
-            int target = std::clamp(static_cast<int>(std::lround(m_backlightSlider.Value())), 1, 100);
+            int minVal = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? 1 : 0;
+            int target = std::clamp(static_cast<int>(std::lround(m_backlightSlider.Value())), minVal, 100);
             m_lastBacklightSendTick = GetTickCount64();
             m_lastBacklightSentValue = target;
             m_send(TrayProtocol::Command::SetBacklight, target);
@@ -862,8 +835,8 @@ UIElement MainWindow::BuildSlidersCard()
     body.Children().Append(m_slidersDivider);
 
     // —— 音量区块 ——
-    StackPanel volumeBlock;
-    volumeBlock.Spacing(8.0);
+    m_volumeBlock = StackPanel();
+    m_volumeBlock.Spacing(8.0);
 
     Grid volumeHead;
     AddColumn(volumeHead, GridUnitType::Star, 1.0);
@@ -887,7 +860,7 @@ UIElement MainWindow::BuildSlidersCard()
     LiquidGlass::SetTabularDigits(m_volumeValueText);
     Grid::SetColumn(m_volumeValueText, 1);
     volumeHead.Children().Append(m_volumeValueText);
-    volumeBlock.Children().Append(volumeHead);
+    m_volumeBlock.Children().Append(volumeHead);
 
     Grid volumeSliderRow;
     volumeSliderRow.ColumnSpacing(8.0);
@@ -978,8 +951,8 @@ UIElement MainWindow::BuildSlidersCard()
     Grid::SetColumn(m_volumeMaxIcon, 2);
     volumeSliderRow.Children().Append(m_volumeMaxIcon);
 
-    volumeBlock.Children().Append(volumeSliderRow);
-    body.Children().Append(volumeBlock);
+    m_volumeBlock.Children().Append(volumeSliderRow);
+    body.Children().Append(m_volumeBlock);
 
     m_slidersCard = LiquidGlass::CreateAirCard(body, m_palette, Ui::kCardRadius, Ui::kCardPadding);
     return m_slidersCard;
@@ -1369,7 +1342,8 @@ void MainWindow::ApplyPalette()
     if (m_emptyDescText) m_emptyDescText.Foreground(Ui::Brush(m_palette.Titanium));
     RebuildEmptyCardAction();
 
-    // 蓝牙修复横幅
+    // 跨机文件待粘贴/传输常驻卡 & 蓝牙修复横幅
+    RebuildTransferBannerIfNeeded(true);
     RebuildBleBannerIfNeeded(true);
 
     // 信号源卡
@@ -1427,6 +1401,14 @@ void MainWindow::ApplyPalette()
     RebuildDisplayListIfNeeded(true);
 
     // 极简底栏
+    if (m_ddcSourceHintText) m_ddcSourceHintText.Foreground(Ui::Brush(m_palette.Titanium));
+    if (m_gammaModeBadge)
+    {
+        m_gammaModeBadge.Background(Ui::Brush(m_palette.Tile));
+        m_gammaModeBadge.BorderBrush(Ui::Brush(m_palette.Hairline));
+    }
+    if (m_gammaModeBadgeText) m_gammaModeBadgeText.Foreground(Ui::Brush(m_palette.Titanium));
+    RebuildDdcSourceTilesIfNeeded(true);
     if (m_footerBrandText) m_footerBrandText.Foreground(Ui::Brush(m_palette.Titanium2));
     UpdateExitButtonVisual();
 }
@@ -1434,6 +1416,9 @@ void MainWindow::ApplyPalette()
 void MainWindow::ApplyState()
 {
     bool configured = m_state.configured;
+    bool const isSmart = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart);
+    bool const isDdc = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Ddc);
+    bool const isGamma = (m_state.selectedBackend == TrayProtocol::DisplayBackend::SoftwareGamma);
 
     UpdateHeader();
     UpdateMonitorSwitcher(false);
@@ -1444,22 +1429,45 @@ void MainWindow::ApplyState()
     }
     if (m_sourceCard)
     {
-        m_sourceCard.Visibility(configured ? Visibility::Visible : Visibility::Collapsed);
+        bool showSourceCard = configured && (isSmart || (isDdc && m_state.selectedSupportsInput));
+        m_sourceCard.Visibility(showSourceCard ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_slidersCard)
     {
         m_slidersCard.Visibility(configured ? Visibility::Visible : Visibility::Collapsed);
     }
+    if (m_backlightLabel)
+    {
+        m_backlightLabel.Text(isSmart ? L"背光" : L"亮度");
+    }
+    if (m_gammaModeBadge)
+    {
+        m_gammaModeBadge.Visibility(isGamma ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_slidersDivider)
+    {
+        m_slidersDivider.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_volumeBlock)
+    {
+        m_volumeBlock.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
+    }
 
+    RebuildTransferBannerIfNeeded(false);
     RebuildBleBannerIfNeeded(false);
 
     if (configured)
     {
         if (m_currentSourceText)
         {
-            if (m_state.online && m_state.source >= 0)
+            if (isSmart && m_state.online && m_state.source >= 0)
             {
                 m_currentSourceText.Text(hstring(SourceName(m_state.source)));
+                m_currentSourceText.Visibility(Visibility::Visible);
+            }
+            else if (isDdc)
+            {
+                m_currentSourceText.Text(L"单向切换");
                 m_currentSourceText.Visibility(Visibility::Visible);
             }
             else
@@ -1469,11 +1477,47 @@ void MainWindow::ApplyState()
         }
         if (m_syncToggleBorder)
         {
-            m_syncToggleBorder.Visibility(m_state.monitorCount >= 2 ? Visibility::Visible : Visibility::Collapsed);
+            m_syncToggleBorder.Visibility((isSmart && m_state.monitorCount >= 2) ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_sourceGrid)
+        {
+            m_sourceGrid.Visibility(isSmart ? Visibility::Visible : Visibility::Collapsed);
+        }
+        bool showDdcArea = (isDdc && m_state.selectedSupportsInput) || (!isSmart && m_state.canRelayPullBackToLocal);
+        if (m_sourceCard && !isSmart)
+        {
+            m_sourceCard.Visibility(showDdcArea ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_ddcSourceGrid)
+        {
+            m_ddcSourceGrid.Visibility(showDdcArea ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_ddcSourceHintText)
+        {
+            m_ddcSourceHintText.Visibility(showDdcArea ? Visibility::Visible : Visibility::Collapsed);
+            if (m_state.relayStatusMessage[0] != L'\0')
+            {
+                m_ddcSourceHintText.Text(hstring(m_state.relayStatusMessage));
+            }
+            else if (m_state.canRelayPullBackToLocal && m_state.peerHostName[0] != L'\0')
+            {
+                m_ddcSourceHintText.Text(hstring(std::wstring(L"协同中继就绪 · 可经由 ") + m_state.peerHostName + L" 双向切换"));
+            }
+            else
+            {
+                m_ddcSourceHintText.Text(L"单向发送 DDC/CI VCP 0x60 切换输入源");
+            }
         }
         UpdateSyncToggleVisual();
         UpdateStatusPillIfNeeded(false);
-        UpdateSourceTiles();
+        if (isSmart)
+        {
+            UpdateSourceTiles();
+        }
+        else if (showDdcArea)
+        {
+            RebuildDdcSourceTilesIfNeeded(false);
+        }
         UpdateSlidersFromState();
         UpdateBacklightReadout();
         UpdateVolumeReadout();
@@ -1538,6 +1582,14 @@ std::wstring MainWindow::FormatShortChannelBadge() const
     if (!m_state.online || m_state.activeChannel == TrayProtocol::TransportChannel::None)
     {
         return L"离线";
+    }
+    if (m_state.activeChannel == TrayProtocol::TransportChannel::Ddc)
+    {
+        return L"DDC/CI";
+    }
+    if (m_state.activeChannel == TrayProtocol::TransportChannel::SoftwareGamma)
+    {
+        return L"软件调光";
     }
     std::wstring name = (m_state.activeChannel == TrayProtocol::TransportChannel::Bluetooth)
         ? L"蓝牙"
@@ -1618,6 +1670,547 @@ void MainWindow::UpdateMonitorSwitcher(bool force)
     {
         m_monitorSwitcher.SetSelectedIndex(selectedIdx, false);
     }
+}
+
+void MainWindow::RebuildTransferBannerIfNeeded(bool force)
+{
+    if (!m_transferBannerHost) return;
+
+    auto isDisplayablePhase = [](int phase) noexcept {
+        return phase == 1 || phase == 2 || phase == 3 || phase == 5;
+    };
+    auto phaseRank = [](int phase) noexcept {
+        switch (phase)
+        {
+        case 1: return 0; // Running
+        case 5: return 1; // Paused
+        case 3: return 2; // Failed
+        case 2: return 3; // Completed
+        default: return 4;
+        }
+    };
+
+    std::vector<TrayProtocol::TransferSlotItem> visibleTransfers;
+    int const slotCount = std::clamp(m_state.transferCount, 0, TrayProtocol::MaxTransferSlots);
+    visibleTransfers.reserve(static_cast<size_t>(slotCount));
+    for (int i = 0; i < slotCount; ++i)
+    {
+        auto const& slot = m_state.transfers[i];
+        if (isDisplayablePhase(slot.phase))
+        {
+            visibleTransfers.push_back(slot);
+        }
+    }
+
+    // 兼容旧单槽镜像兜底（transferCount == 0 但顶层字段仍有可见传输时）
+    if (visibleTransfers.empty() && isDisplayablePhase(m_state.transferPhase))
+    {
+        TrayProtocol::TransferSlotItem legacy{};
+        legacy.slotId = 0;
+        legacy.direction = m_state.transferDirection;
+        legacy.phase = m_state.transferPhase;
+        legacy.manifestFinal = m_state.transferManifestFinal;
+        legacy.capsuleVisible = m_state.transferCapsuleVisible;
+        legacy.filesDone = m_state.transferFilesDone;
+        legacy.totalFiles = m_state.transferTotalFiles;
+        legacy.bytesDone = m_state.transferBytesDone;
+        legacy.totalBytes = m_state.transferTotalBytes;
+        legacy.percent = m_state.transferPercent;
+        legacy.bytesPerSec = m_state.transferBytesPerSec;
+        legacy.etaSeconds = m_state.transferEtaSeconds;
+        std::copy_n(m_state.transferHeadline, std::size(legacy.headline), legacy.headline);
+        legacy.headline[std::size(legacy.headline) - 1] = L'\0';
+        std::copy_n(m_state.transferError, std::size(legacy.error), legacy.error);
+        legacy.error[std::size(legacy.error) - 1] = L'\0';
+        std::copy_n(m_state.transferFirstPath, std::size(legacy.firstPath), legacy.firstPath);
+        legacy.firstPath[std::size(legacy.firstPath) - 1] = L'\0';
+        std::copy_n(m_state.transferDestDir, std::size(legacy.destDir), legacy.destDir);
+        legacy.destDir[std::size(legacy.destDir) - 1] = L'\0';
+        visibleTransfers.push_back(legacy);
+    }
+
+    std::stable_sort(visibleTransfers.begin(), visibleTransfers.end(), [&](auto const& a, auto const& b) {
+        return phaseRank(a.phase) < phaseRank(b.phase);
+    });
+
+    // 独立判定待粘贴跨机文件条与传输列表，大文件传输期间仍可随时一键粘贴新复制的跨机文件
+    bool const showTransfer = !visibleTransfers.empty();
+    bool const showPending = m_state.remoteFileArmed;
+
+    if (!showTransfer && !showPending)
+    {
+        m_transferBannerHost.Visibility(Visibility::Collapsed);
+        if (!m_lastTransferBannerSig.empty())
+        {
+            m_lastTransferBannerSig.clear();
+            m_transferBannerHost.Child(nullptr);
+        }
+        return;
+    }
+
+    std::wstring sig = std::to_wstring(static_cast<int>(m_dark))
+        + L"|P:" + (showPending ? L"1" : L"0")
+        + L"|" + std::to_wstring(m_state.remoteFileItemCount)
+        + L"|" + (m_state.remoteFileHasDirs ? L"1" : L"0")
+        + L"|" + std::to_wstring(m_state.remoteFileKnownBytes)
+        + L"|" + std::wstring(m_state.remoteFileName)
+        + L"|T:" + std::to_wstring(visibleTransfers.size());
+
+    for (auto const& slot : visibleTransfers)
+    {
+        sig += L"#";
+        sig += std::to_wstring(slot.slotId);
+        sig += L",";
+        sig += std::to_wstring(slot.direction);
+        sig += L",";
+        sig += std::to_wstring(slot.phase);
+        sig += L",";
+        sig += (slot.manifestFinal ? L"1" : L"0");
+        sig += (slot.isDropFallback ? L"1" : L"0");
+        sig += L",";
+        sig += std::to_wstring(slot.filesDone) + L"/" + std::to_wstring(slot.totalFiles);
+        sig += L",";
+        sig += std::to_wstring(slot.bytesDone) + L"/" + std::to_wstring(slot.totalBytes);
+        sig += L",";
+        sig += std::to_wstring(slot.percent);
+        sig += L",";
+        sig += std::to_wstring(static_cast<int>(std::lround(slot.bytesPerSec / 1024.0)));
+        sig += L",";
+        sig += std::to_wstring(slot.etaSeconds);
+        sig += L",";
+        sig += std::wstring(slot.headline);
+        sig += L",";
+        sig += std::wstring(slot.error);
+        sig += L",";
+        sig += std::wstring(slot.firstPath);
+        sig += L",";
+        sig += std::wstring(slot.destDir);
+    }
+
+    m_transferBannerHost.Visibility(Visibility::Visible);
+    if (!force && sig == m_lastTransferBannerSig)
+    {
+        return;
+    }
+    m_lastTransferBannerSig = sig;
+
+    auto alive = m_alive;
+    StackPanel sectionStack;
+    sectionStack.Spacing(10.0);
+
+    if (showPending)
+    {
+        StackPanel pendingBody;
+        pendingBody.Spacing(8.0);
+
+        Grid topRow;
+        topRow.ColumnSpacing(8.0);
+        AddColumn(topRow, GridUnitType::Star, 1.0);
+        AddColumn(topRow, GridUnitType::Auto, 0.0);
+
+        StackPanel info;
+        info.Spacing(2.0);
+        TextBlock badge;
+        badge.Text(L"待粘贴跨机文件");
+        badge.FontSize(11.5);
+        badge.FontWeight(FontWeights::SemiBold());
+        badge.Foreground(Ui::Brush(m_palette.Titanium));
+        info.Children().Append(badge);
+
+        std::wstring fileName = m_state.remoteFileName[0] != L'\0'
+            ? std::wstring(m_state.remoteFileName)
+            : (std::to_wstring(m_state.remoteFileItemCount) + L" 项文件");
+        TextBlock nameTxt;
+        nameTxt.Text(hstring(fileName));
+        nameTxt.FontSize(13.5);
+        nameTxt.FontWeight(FontWeights::SemiBold());
+        nameTxt.Foreground(Ui::Brush(m_palette.Ink));
+        nameTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        info.Children().Append(nameTxt);
+
+        std::wstring meta = L"按 Ctrl+V 直接粘贴到当前窗口";
+        if (m_state.remoteFileKnownBytes > 0)
+        {
+            meta = TransferHud::FormatByteSizeW(m_state.remoteFileKnownBytes)
+                + (m_state.remoteFileHasDirs ? L"+ · " : L" · ") + meta;
+        }
+        TextBlock metaTxt;
+        metaTxt.Text(hstring(meta));
+        metaTxt.FontSize(11.5);
+        metaTxt.Foreground(Ui::Brush(m_palette.Titanium));
+        info.Children().Append(metaTxt);
+
+        Grid::SetColumn(info, 0);
+        topRow.Children().Append(info);
+
+        auto dismissBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"×",
+            m_palette,
+            [this, alive] {
+                if (!*alive) return;
+                m_send(TrayProtocol::Command::DismissRemoteFileIndex, 0);
+            },
+            /*prominent=*/false,
+            26.0);
+        dismissBtn.VerticalAlignment(VerticalAlignment::Top);
+        Grid::SetColumn(dismissBtn, 1);
+        topRow.Children().Append(dismissBtn);
+        pendingBody.Children().Append(topRow);
+
+        auto pasteBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"粘贴至默认目录",
+            m_palette,
+            [this, alive] {
+                if (!*alive) return;
+                m_send(TrayProtocol::Command::PasteRemoteFilesToDefault, 0);
+            },
+            /*prominent=*/true,
+            30.0);
+        pasteBtn.HorizontalAlignment(HorizontalAlignment::Left);
+        pendingBody.Children().Append(pasteBtn);
+
+        sectionStack.Children().Append(LiquidGlass::CreateAirCard(pendingBody, m_palette));
+    }
+
+    if (showTransfer)
+    {
+        auto const amberColor = m_dark ? Ui::Rgb(0xF5, 0x9E, 0x0B) : Ui::Rgb(0xC2, 0x6A, 0x08);
+        auto const trackColor = Ui::WithAlpha(m_palette.Ink, m_dark ? 0.14 : 0.10);
+
+        StackPanel transferCardBody;
+        transferCardBody.Spacing(10.0);
+
+        if (visibleTransfers.size() > 1)
+        {
+            int runningCnt = 0;
+            int pausedCnt = 0;
+            for (auto const& slot : visibleTransfers)
+            {
+                if (slot.phase == 1) ++runningCnt;
+                else if (slot.phase == 5) ++pausedCnt;
+            }
+
+            Grid headerRow;
+            headerRow.ColumnSpacing(8.0);
+            AddColumn(headerRow, GridUnitType::Star, 1.0);
+            AddColumn(headerRow, GridUnitType::Auto, 0.0);
+
+            TextBlock headerTitle;
+            headerTitle.Text(L"跨机文件传输");
+            headerTitle.FontSize(12.5);
+            headerTitle.FontWeight(FontWeights::SemiBold());
+            headerTitle.Foreground(Ui::Brush(m_palette.Ink));
+            Grid::SetColumn(headerTitle, 0);
+            headerRow.Children().Append(headerTitle);
+
+            std::wstring summary;
+            if (runningCnt > 0 && pausedCnt > 0)
+            {
+                summary = std::to_wstring(runningCnt) + L" 项传输中 · " + std::to_wstring(pausedCnt) + L" 项已暂停";
+            }
+            else if (runningCnt > 0)
+            {
+                summary = std::to_wstring(runningCnt) + L" 项传输中";
+            }
+            else if (pausedCnt > 0)
+            {
+                summary = std::to_wstring(pausedCnt) + L" 项已暂停";
+            }
+            else
+            {
+                summary = std::to_wstring(visibleTransfers.size()) + L" 项记录";
+            }
+            TextBlock headerMeta;
+            headerMeta.Text(hstring(summary));
+            headerMeta.FontSize(11.5);
+            headerMeta.Foreground(Ui::Brush(m_palette.Titanium));
+            headerMeta.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(headerMeta, 1);
+            headerRow.Children().Append(headerMeta);
+
+            transferCardBody.Children().Append(headerRow);
+        }
+
+        StackPanel listPanel;
+        listPanel.Spacing(8.0);
+
+        bool const multiCard = (visibleTransfers.size() > 1);
+        for (auto const& slot : visibleTransfers)
+        {
+            uint32_t const slotId = slot.slotId;
+            bool const isRunning = (slot.phase == 1);
+            bool const isCompleted = (slot.phase == 2);
+            bool const isFailed = (slot.phase == 3);
+            bool const isPaused = (slot.phase == 5);
+            bool const isSending = (slot.direction == 1);
+            bool const isDropFallback = isCompleted && !isSending
+                && (slot.isDropFallback
+                    || std::wstring_view(slot.error).rfind(TransferHud::kFallbackNoticeMarker, 0) == 0);
+
+            StackPanel itemBody;
+            itemBody.Spacing(6.0);
+
+            Grid topRow;
+            topRow.ColumnSpacing(8.0);
+            AddColumn(topRow, GridUnitType::Star, 1.0);
+            AddColumn(topRow, GridUnitType::Auto, 0.0);
+
+            StackPanel titleCol;
+            titleCol.Spacing(2.0);
+            TextBlock phaseLabel;
+            if (isDropFallback) phaseLabel.Text(L"未识别落点目录，已存至默认目录");
+            else if (isCompleted) phaseLabel.Text(isSending ? L"已发送至对端" : L"跨机接收完成");
+            else if (isFailed) phaseLabel.Text(L"跨机传输失败");
+            else if (isPaused) phaseLabel.Text(isSending ? L"发送已暂停" : L"接收已暂停");
+            else phaseLabel.Text(isSending ? L"正在发送至对端" : L"正在接收跨机文件");
+            phaseLabel.FontSize(11.5);
+            phaseLabel.FontWeight(FontWeights::SemiBold());
+            phaseLabel.Foreground(Ui::Brush(
+                isDropFallback ? amberColor : (isCompleted ? m_palette.Jade : (isFailed ? m_palette.Ember : m_palette.Titanium))));
+            titleCol.Children().Append(phaseLabel);
+
+            std::wstring title = slot.headline[0] != L'\0' ? std::wstring(slot.headline) : L"跨机文件";
+            if (slot.totalFiles > 1)
+            {
+                title += L" (" + std::to_wstring(slot.filesDone) + L"/" + std::to_wstring(slot.totalFiles) + L")";
+            }
+            TextBlock headlineTxt;
+            headlineTxt.Text(hstring(title));
+            headlineTxt.FontSize(13.0);
+            headlineTxt.FontWeight(FontWeights::SemiBold());
+            headlineTxt.Foreground(Ui::Brush(m_palette.Ink));
+            headlineTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            titleCol.Children().Append(headlineTxt);
+            Grid::SetColumn(titleCol, 0);
+            topRow.Children().Append(titleCol);
+
+            StackPanel rightCol;
+            rightCol.Orientation(Orientation::Horizontal);
+            rightCol.Spacing(6.0);
+            rightCol.VerticalAlignment(VerticalAlignment::Center);
+
+            TextBlock pctTxt;
+            if (isCompleted) pctTxt.Text(L"100%");
+            else if (isFailed) pctTxt.Text(L"失败");
+            else if (isPaused) pctTxt.Text(slot.manifestFinal ? hstring(std::to_wstring(std::clamp(slot.percent, 0, 100)) + L"%") : L"已暂停");
+            else if (!slot.manifestFinal) pctTxt.Text(L"…");
+            else pctTxt.Text(hstring(std::to_wstring(std::clamp(slot.percent, 0, 100)) + L"%"));
+            pctTxt.FontSize(12.5);
+            pctTxt.FontWeight(FontWeights::SemiBold());
+            LiquidGlass::SetTabularDigits(pctTxt);
+            pctTxt.Foreground(Ui::Brush(
+                isDropFallback ? amberColor : (isCompleted ? m_palette.Jade : (isFailed ? m_palette.Ember : (isPaused ? m_palette.Titanium : m_palette.Ink)))));
+            pctTxt.VerticalAlignment(VerticalAlignment::Center);
+            rightCol.Children().Append(pctTxt);
+
+            if (isCompleted || isFailed)
+            {
+                auto dismissBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"×",
+                    m_palette,
+                    [this, alive, slotId] {
+                        if (!*alive) return;
+                        m_send(TrayProtocol::Command::DismissTransferCapsule, static_cast<int>(slotId));
+                    },
+                    /*prominent=*/false,
+                    24.0);
+                rightCol.Children().Append(dismissBtn);
+            }
+            Grid::SetColumn(rightCol, 1);
+            topRow.Children().Append(rightCol);
+            itemBody.Children().Append(topRow);
+
+            // 次级状态行（大小 / EWMA 速度 / ETA / 暂停态 / 回退默认目录 / 错误）
+            std::wstring detail;
+            if (isFailed)
+            {
+                detail = slot.error[0] != L'\0' ? std::wstring(slot.error) : L"传输中断";
+            }
+            else if (isDropFallback)
+            {
+                detail = TransferHud::FormatFallbackPathSummaryW(std::wstring(slot.destDir), 30);
+                if (slot.bytesDone > 0)
+                {
+                    detail += L" · " + TransferHud::FormatByteSizeW(slot.bytesDone);
+                }
+            }
+            else if (isPaused)
+            {
+                detail = L"已暂停 · " + TransferHud::FormatByteSizeW(slot.bytesDone);
+                if (slot.totalBytes > 0)
+                {
+                    detail += L" / " + TransferHud::FormatByteSizeW(slot.totalBytes);
+                }
+            }
+            else if (isCompleted)
+            {
+                detail = TransferHud::FormatByteSizeW(slot.bytesDone)
+                    + (isSending ? L" · 对端已落盘校验" : L" · 已通过 SHA-256 校验");
+            }
+            else if (!slot.manifestFinal)
+            {
+                detail = L"正在计算大小…";
+                if (slot.bytesDone > 0) detail += L" · " + TransferHud::FormatByteSizeW(slot.bytesDone);
+            }
+            else
+            {
+                detail = TransferHud::FormatByteSizeW(slot.bytesDone) + L" / " + TransferHud::FormatByteSizeW(slot.totalBytes);
+                auto spd = TransferHud::FormatSpeedW(slot.bytesPerSec);
+                if (!spd.empty()) detail += L" · " + spd;
+                auto eta = TransferHud::FormatEtaW(slot.etaSeconds);
+                if (!eta.empty()) detail += L" · " + eta;
+            }
+            TextBlock detailTxt;
+            detailTxt.Text(hstring(detail));
+            detailTxt.FontSize(11.5);
+            LiquidGlass::SetTabularDigits(detailTxt);
+            detailTxt.Foreground(Ui::Brush(
+                isFailed ? m_palette.Ember : (isDropFallback ? amberColor : m_palette.Titanium)));
+            detailTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            itemBody.Children().Append(detailTxt);
+
+            // 4 DIP 进度条（Jade 运行/完成 / Titanium 暂停 / Amber 回退 / Ember 失败）
+            Grid barHost;
+            barHost.Height(4.0);
+            Border track;
+            track.Height(4.0);
+            track.CornerRadius(CornerRadius{ 2.0, 2.0, 2.0, 2.0 });
+            track.Background(Ui::Brush(trackColor));
+
+            double ratio = 0.0;
+            if (isCompleted || isFailed) ratio = 1.0;
+            else if (!slot.manifestFinal) ratio = 0.25;
+            else ratio = std::clamp(static_cast<double>(slot.percent) / 100.0, 0.02, 1.0);
+
+            Border fill;
+            fill.Height(4.0);
+            fill.CornerRadius(CornerRadius{ 2.0, 2.0, 2.0, 2.0 });
+            fill.Background(Ui::Brush(
+                isDropFallback ? amberColor : (isFailed ? m_palette.Ember : (isPaused ? m_palette.Titanium : m_palette.Jade))));
+
+            if (ratio >= 0.999)
+            {
+                barHost.Children().Append(track);
+                fill.HorizontalAlignment(HorizontalAlignment::Stretch);
+                barHost.Children().Append(fill);
+            }
+            else
+            {
+                AddColumn(barHost, GridUnitType::Star, ratio);
+                AddColumn(barHost, GridUnitType::Star, std::max(0.001, 1.0 - ratio));
+                Grid::SetColumnSpan(track, 2);
+                barHost.Children().Append(track);
+                Grid::SetColumn(fill, 0);
+                barHost.Children().Append(fill);
+            }
+            itemBody.Children().Append(barHost);
+
+            // 操作按钮行（按值捕获 uint32_t slotId，绝不悬空引用循环变量）
+            if (isRunning)
+            {
+                StackPanel actionRow;
+                actionRow.Orientation(Orientation::Horizontal);
+                actionRow.Spacing(6.0);
+
+                auto pauseBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"暂停",
+                    m_palette,
+                    [this, alive, slotId] {
+                        if (!*alive) return;
+                        m_send(TrayProtocol::Command::PauseFileTransfer, static_cast<int>(slotId));
+                    },
+                    /*prominent=*/false,
+                    26.0);
+                actionRow.Children().Append(pauseBtn);
+
+                auto cancelBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"取消",
+                    m_palette,
+                    [this, alive, slotId] {
+                        if (!*alive) return;
+                        m_send(TrayProtocol::Command::CancelFileTransfer, static_cast<int>(slotId));
+                    },
+                    /*prominent=*/false,
+                    26.0);
+                actionRow.Children().Append(cancelBtn);
+                itemBody.Children().Append(actionRow);
+            }
+            else if (isPaused)
+            {
+                StackPanel actionRow;
+                actionRow.Orientation(Orientation::Horizontal);
+                actionRow.Spacing(6.0);
+
+                auto resumeBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"继续",
+                    m_palette,
+                    [this, alive, slotId] {
+                        if (!*alive) return;
+                        m_send(TrayProtocol::Command::ResumeFileTransfer, static_cast<int>(slotId));
+                    },
+                    /*prominent=*/true,
+                    26.0);
+                actionRow.Children().Append(resumeBtn);
+
+                auto cancelBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"取消",
+                    m_palette,
+                    [this, alive, slotId] {
+                        if (!*alive) return;
+                        m_send(TrayProtocol::Command::CancelFileTransfer, static_cast<int>(slotId));
+                    },
+                    /*prominent=*/false,
+                    26.0);
+                actionRow.Children().Append(cancelBtn);
+                itemBody.Children().Append(actionRow);
+            }
+            else if (isCompleted && !isSending)
+            {
+                std::wstring firstPath(slot.firstPath);
+                std::wstring destDir(slot.destDir);
+                auto openBtn = LiquidGlass::CreateInkCapsuleButton(
+                    isDropFallback ? L"打开定位" : L"打开目录",
+                    m_palette,
+                    [firstPath, destDir] {
+                        ClipboardAndFileSync::OpenFolderAndSelectPath(firstPath, destDir);
+                    },
+                    /*prominent=*/true,
+                    28.0);
+                openBtn.HorizontalAlignment(HorizontalAlignment::Left);
+                itemBody.Children().Append(openBtn);
+            }
+
+            if (multiCard)
+            {
+                listPanel.Children().Append(
+                    LiquidGlass::CreateAirInnerTile(itemBody, m_palette, Ui::kInnerTileRadius, 10.0));
+            }
+            else
+            {
+                listPanel.Children().Append(itemBody);
+            }
+        }
+
+        if (visibleTransfers.size() > 4)
+        {
+            ScrollViewer transferScroller;
+            transferScroller.MaxHeight(340.0);
+            transferScroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+            transferScroller.HorizontalScrollMode(ScrollMode::Disabled);
+            transferScroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+            transferScroller.VerticalScrollMode(ScrollMode::Auto);
+            transferScroller.Content(listPanel);
+            transferCardBody.Children().Append(transferScroller);
+        }
+        else
+        {
+            transferCardBody.Children().Append(listPanel);
+        }
+
+        sectionStack.Children().Append(LiquidGlass::CreateAirCard(transferCardBody, m_palette));
+    }
+
+    m_transferBannerHost.Child(sectionStack);
 }
 
 void MainWindow::RebuildBleBannerIfNeeded(bool force)
@@ -1844,6 +2437,12 @@ void MainWindow::UpdateSourceTiles()
 
     std::vector<size_t> visibleIndices;
     visibleIndices.reserve(m_sourceTiles.size());
+    size_t visibleCount = 0;
+    for (auto const& tile : m_sourceTiles)
+    {
+        if (BleProtocol::IsSourceSupportedByMask(tile.id, effectiveMask)) ++visibleCount;
+    }
+    double const osSilhouetteWidth = (visibleCount == 3) ? 19.0 : 22.0;
 
     for (size_t i = 0; i < m_sourceTiles.size(); ++i)
     {
@@ -1888,38 +2487,28 @@ void MainWindow::UpdateSourceTiles()
             tile.check.Visibility(Visibility::Collapsed);
         }
 
-        // 单色矢量主机 OS 徽标（仅在端口已知归属 macOS / Windows 时显示，严禁彩色/蓝色）
+        // 方案 A 桌面布局剪影主机 OS 标识（仅在端口已知归属时显示，高对比墨黑 / 选中态反白，零第三方商标）
         auto hostOs = (m_state.online && i < std::size(m_state.portHostOs))
             ? static_cast<BleProtocol::ConnectedHostOS>(m_state.portHostOs[i])
             : BleProtocol::ConnectedHostOS::None;
-        auto emblemBrush = Ui::Brush(tile.selected ? m_palette.InkCapsuleText : m_palette.Titanium);
+        auto emblemColor = tile.selected
+            ? Ui::WithAlpha(m_palette.InkCapsuleText, 0.96)
+            : (tile.enabled ? Ui::WithAlpha(m_palette.Ink, 0.86) : m_palette.Titanium2);
 
-        if (tile.osEmblemHost)
+        if (tile.osSilhouette.root)
         {
-            if (hostOs == BleProtocol::ConnectedHostOS::Win && tile.winLogoGrid)
+            if (hostOs == BleProtocol::ConnectedHostOS::Win || hostOs == BleProtocol::ConnectedHostOS::Mac)
             {
-                tile.osEmblemHost.Visibility(Visibility::Visible);
-                tile.winLogoGrid.Visibility(Visibility::Visible);
-                for (auto& pane : tile.winLogoPanes)
-                {
-                    if (pane) pane.Background(emblemBrush);
-                }
-                if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
-                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · Windows"));
-            }
-            else if (hostOs == BleProtocol::ConnectedHostOS::Mac && tile.appleLogoPath)
-            {
-                tile.osEmblemHost.Visibility(Visibility::Visible);
-                if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
-                tile.appleLogoPath.Fill(emblemBrush);
-                tile.appleLogoPath.Visibility(Visibility::Visible);
-                ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name + L" · macOS"));
+                bool const isMac = (hostOs == BleProtocol::ConnectedHostOS::Mac);
+                LiquidGlass::UpdateDesktopSilhouette(tile.osSilhouette, osSilhouetteWidth, isMac, emblemColor);
+                tile.osSilhouette.root.Visibility(Visibility::Visible);
+                ToolTipService::SetToolTip(
+                    tile.root,
+                    box_value(std::wstring(L"切换至 ") + tile.name + (isMac ? L"（已连接 macOS）" : L"（已连接 Windows）")));
             }
             else
             {
-                tile.osEmblemHost.Visibility(Visibility::Collapsed);
-                if (tile.winLogoGrid) tile.winLogoGrid.Visibility(Visibility::Collapsed);
-                if (tile.appleLogoPath) tile.appleLogoPath.Visibility(Visibility::Collapsed);
+                tile.osSilhouette.root.Visibility(Visibility::Collapsed);
                 ToolTipService::SetToolTip(tile.root, box_value(std::wstring(L"切换至 ") + tile.name));
             }
         }
@@ -2001,18 +2590,220 @@ void MainWindow::UpdateSourceTiles()
     }
 }
 
+void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
+{
+    if (!m_ddcSourceGrid) return;
+    int count = std::clamp(m_state.ddcInputCount, 0, TrayProtocol::MaxDdcInputs);
+    bool showRelayBack = m_state.canRelayPullBackToLocal;
+    std::wstring peerName = m_state.peerHostName[0] != L'\0' ? std::wstring(m_state.peerHostName) : L"协同主机";
+    std::wstring sig = std::to_wstring(count) + L"|" + (m_state.online ? L"1" : L"0")
+        + L"|" + (showRelayBack ? L"R1" : L"R0")
+        + L"|" + peerName
+        + L"|" + std::wstring(m_state.relayPullBackMonitorName);
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& item = m_state.ddcInputs[i];
+        sig += L"|" + std::to_wstring(item.code) + L":" + std::wstring(item.label)
+            + (item.isLocalAnchored ? L"*A" : L"")
+            + (item.isPeerAnchored ? L"*P" : L"")
+            + (item.isCustom ? L"*C" : L"");
+    }
+
+    if (!force && m_lastDdcInputDark == m_dark && sig == m_lastDdcInputSig)
+    {
+        return;
+    }
+    m_lastDdcInputSig = sig;
+    m_lastDdcInputDark = m_dark;
+
+    m_ddcSourceGrid.Children().Clear();
+    m_ddcSourceGrid.ColumnDefinitions().Clear();
+    m_ddcSourceGrid.RowDefinitions().Clear();
+
+    if (count == 0 && !showRelayBack) return;
+
+    int cols = (count <= 1) ? 1 : (count == 3 ? 3 : 2);
+    int rows = (count > 0 ? (count + cols - 1) / cols : 0) + (showRelayBack ? 1 : 0);
+    for (int c = 0; c < cols; ++c) AddColumn(m_ddcSourceGrid, GridUnitType::Star, 1.0);
+    for (int r = 0; r < rows; ++r) AddRow(m_ddcSourceGrid, GridUnitType::Auto, 0.0);
+
+    bool enabled = m_state.online;
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& item = m_state.ddcInputs[i];
+        uint8_t portCode = item.code;
+        std::wstring labelStr = item.label[0] != L'\0' ? std::wstring(item.label) : L"输入";
+        if (item.isPeerAnchored)
+        {
+            labelStr = L"切换至 " + peerName;
+        }
+
+        Border tile;
+        tile.Height(40.0);
+        tile.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+        tile.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+        tile.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        tile.Background(Ui::Brush(item.isPeerAnchored ? m_palette.InkCapsuleFill : m_palette.Tile));
+        tile.BorderBrush(Ui::Brush(item.isPeerAnchored ? m_palette.InkCapsuleFill : m_palette.Hairline));
+        tile.HorizontalAlignment(HorizontalAlignment::Stretch);
+        tile.Opacity(enabled ? 1.0 : 0.6);
+
+        Grid row;
+        row.ColumnSpacing(4.0);
+        row.VerticalAlignment(VerticalAlignment::Center);
+        row.IsHitTestVisible(false);
+        AddColumn(row, GridUnitType::Star, 1.0);
+        AddColumn(row, GridUnitType::Auto, 0.0);
+
+        TextBlock txt;
+        txt.Text(hstring(labelStr));
+        txt.FontSize(13.0);
+        txt.FontWeight(FontWeights::SemiBold());
+        txt.Foreground(Ui::Brush(
+            item.isPeerAnchored
+                ? m_palette.InkCapsuleText
+                : (enabled ? m_palette.Ink : m_palette.Titanium2)));
+        txt.MaxLines(1);
+        txt.TextTrimming(TextTrimming::CharacterEllipsis);
+        txt.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(txt, 0);
+        row.Children().Append(txt);
+
+        if (item.isLocalAnchored)
+        {
+            TextBlock anchorTag;
+            anchorTag.Text(L"本机");
+            anchorTag.FontSize(10.5);
+            anchorTag.FontWeight(FontWeights::Medium());
+            anchorTag.Foreground(Ui::Brush(m_palette.Jade));
+            anchorTag.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(anchorTag, 1);
+            row.Children().Append(anchorTag);
+        }
+        else if (item.isPeerAnchored && item.label[0] != L'\0')
+        {
+            TextBlock peerPortTag;
+            peerPortTag.Text(hstring(item.label));
+            peerPortTag.FontSize(10.5);
+            peerPortTag.FontWeight(FontWeights::Medium());
+            peerPortTag.Foreground(Ui::Brush(Ui::WithAlpha(m_palette.InkCapsuleText, 0.72)));
+            peerPortTag.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(peerPortTag, 1);
+            row.Children().Append(peerPortTag);
+        }
+
+        tile.Child(row);
+        Automation::AutomationProperties::SetName(tile, hstring(L"DDC 切源 " + labelStr));
+        ToolTipService::SetToolTip(tile, box_value(L"发送单向 VCP 0x60 切换至 " + labelStr));
+
+        auto tileCopy = tile;
+        bool isPeerTile = item.isPeerAnchored;
+        BindInteractiveBorder(
+            tile,
+            m_alive,
+            [enabled] { return enabled; },
+            [this, tileCopy, enabled, isPeerTile](bool hovered, bool pressed) {
+                if (isPeerTile)
+                {
+                    tileCopy.Opacity(enabled ? (pressed ? 0.78 : (hovered ? 0.90 : 1.0)) : 0.6);
+                }
+                else
+                {
+                    tileCopy.Background(Ui::Brush((hovered && enabled) ? m_palette.TileHover : m_palette.Tile));
+                    tileCopy.Opacity(enabled ? (pressed ? 0.82 : 1.0) : 0.6);
+                }
+            },
+            [this, portCode] {
+                m_send(TrayProtocol::Command::SwitchDdcInput, static_cast<int>(portCode));
+            });
+
+        Grid::SetRow(tile, i / cols);
+        Grid::SetColumn(tile, i % cols);
+        m_ddcSourceGrid.Children().Append(tile);
+    }
+
+    if (showRelayBack)
+    {
+        int relayRow = rows - 1;
+        std::wstring relayTitle = L"切回本机";
+        if (m_state.relayPullBackMonitorName[0] != L'\0')
+        {
+            relayTitle += L" · " + std::wstring(m_state.relayPullBackMonitorName);
+        }
+
+        Border relayTile;
+        relayTile.Height(38.0);
+        relayTile.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+        relayTile.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+        relayTile.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        relayTile.Background(Ui::Brush(m_palette.JadeWash));
+        relayTile.BorderBrush(Ui::Brush(Ui::WithAlpha(m_palette.Jade, 0.35)));
+        relayTile.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+        Grid rRow;
+        rRow.ColumnSpacing(6.0);
+        rRow.VerticalAlignment(VerticalAlignment::Center);
+        rRow.IsHitTestVisible(false);
+        AddColumn(rRow, GridUnitType::Star, 1.0);
+        AddColumn(rRow, GridUnitType::Auto, 0.0);
+
+        TextBlock rTxt;
+        rTxt.Text(hstring(relayTitle));
+        rTxt.FontSize(12.5);
+        rTxt.FontWeight(FontWeights::SemiBold());
+        rTxt.Foreground(Ui::Brush(m_palette.Jade));
+        rTxt.MaxLines(1);
+        rTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        rTxt.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(rTxt, 0);
+        rRow.Children().Append(rTxt);
+
+        TextBlock rTag;
+        rTag.Text(L"协同中继");
+        rTag.FontSize(10.5);
+        rTag.FontWeight(FontWeights::Medium());
+        rTag.Foreground(Ui::Brush(m_palette.Titanium));
+        rTag.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(rTag, 1);
+        rRow.Children().Append(rTag);
+
+        relayTile.Child(rRow);
+        Automation::AutomationProperties::SetName(relayTile, hstring(relayTitle));
+        ToolTipService::SetToolTip(relayTile, box_value(L"通过双机协同通道请求对端执行 VCP 0x60 将显示器切回本机"));
+
+        auto relayTileCopy = relayTile;
+        BindInteractiveBorder(
+            relayTile,
+            m_alive,
+            [] { return true; },
+            [this, relayTileCopy](bool hovered, bool pressed) {
+                relayTileCopy.Opacity(pressed ? 0.76 : (hovered ? 0.90 : 1.0));
+            },
+            [this] {
+                m_send(TrayProtocol::Command::PeerDdcRelayBack, -1);
+            });
+
+        Grid::SetRow(relayTile, relayRow);
+        Grid::SetColumn(relayTile, 0);
+        Grid::SetColumnSpan(relayTile, cols);
+        m_ddcSourceGrid.Children().Append(relayTile);
+    }
+}
+
 void MainWindow::UpdateSlidersFromState()
 {
+    int minBacklight = (m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart) ? 1 : 0;
+    m_backlightSlider.SetRange(static_cast<double>(minBacklight), 100.0);
     m_backlightSlider.SetEnabled(m_state.online);
     if (!m_backlightDragging)
     {
-        int clamped = std::clamp(m_state.backlight, 1, 100);
+        int clamped = std::clamp(m_state.backlight, minBacklight, 100);
         m_backlightSlider.SetValue(static_cast<double>(clamped));
     }
 
     int maxVol = std::max(1, m_state.maximum);
     m_volumeSlider.SetRange(0.0, static_cast<double>(maxVol));
-    m_volumeSlider.SetEnabled(m_state.online);
+    m_volumeSlider.SetEnabled(m_state.online && m_state.selectedSupportsVolume);
     if (!m_volumeDragging)
     {
         int clamped = std::clamp(m_state.volume, 0, maxVol);
@@ -2122,7 +2913,9 @@ void MainWindow::UpdatePictureCard()
         return;
     }
 
-    bool visible = m_state.configured && m_state.showPictureControls;
+    bool visible = m_state.configured
+        && m_state.showPictureControls
+        && m_state.selectedBackend == TrayProtocol::DisplayBackend::Smart;
     m_pictureCard.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
     if (!visible)
     {
@@ -2233,7 +3026,8 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
             slot.boundMonitorName,
             slot.isBuiltin,
             slot.isPortrait,
-            slot.isSmartMonitor
+            slot.isSmartMonitor,
+            slot.backend
         });
     }
 
@@ -2295,8 +3089,15 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
         Grid::SetColumn(info, 1);
         row.Children().Append(info);
 
-        // 右侧已关联显示器名胶囊标签
-        if (!item.boundMonitorName.empty())
+        // 右侧已关联显示器名或非智能后端胶囊标签
+        std::wstring rightBadgeText = item.boundMonitorName;
+        if (!item.isBuiltin && !item.isSmartMonitor)
+        {
+            rightBadgeText = (item.backend == TrayProtocol::DisplayBackend::Ddc)
+                ? L"DDC/CI"
+                : L"软件调光";
+        }
+        if (!rightBadgeText.empty())
         {
             Border badge;
             badge.CornerRadius(LiquidGlass::UniformRadius(10.0));
@@ -2307,7 +3108,7 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
             badge.VerticalAlignment(VerticalAlignment::Center);
 
             TextBlock badgeText;
-            badgeText.Text(hstring(item.boundMonitorName));
+            badgeText.Text(hstring(rightBadgeText));
             badgeText.FontSize(11.5);
             badgeText.FontWeight(FontWeights::SemiBold());
             badgeText.Foreground(Ui::Brush(m_palette.Ink));

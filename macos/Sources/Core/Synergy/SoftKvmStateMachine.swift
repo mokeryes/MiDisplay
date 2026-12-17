@@ -1,0 +1,4415 @@
+import Carbon.HIToolbox
+import CoreGraphics
+import Darwin
+import Foundation
+
+// MARK: - Soft KVM Wire Contract v1 常量与消息载荷（0x30..0x34）
+
+enum SoftKvmWireConstants {
+    /// 自注入事件魔数（"MIDS"）：捕获钩子必须忽略带此标记的事件，防止自反馈死循环
+    static let selfInjectedMagicTag: Int64 = 0x4D494453
+
+    /// Crossed 态心跳保活间隔（ms）
+    static let keepaliveIntervalMs: Int64 = 100
+    /// 受控端防粘键看门狗超时（ms，15x 保活间隔以容忍 Wi-Fi 抖动与系统瞬时调度）
+    static let watchdogTimeoutMs: Int64 = 1500
+    /// 受控态正常退出后忽略在途旧 0x32 尾包的静默宽限窗口（ms）；超出后若仍收到孤儿 0x32 帧则回发 emergency_reclaim 自愈解锁对端
+    static let orphanReclaimGraceMs: Int64 = 300
+    /// 高回报率鼠标相对位移合并窗口（ms；4.0ms = 250Hz，完美覆盖 120/160Hz 显示器并降低并发滚轮时的 TCP 小包冲击）
+    static let mouseCoalesceWindowMs: Double = 4.0
+    /// 高频平滑滚轮/触控板滚动合并窗口（ms，约 60Hz 帧率，防止高频微包冲刷对端应用平滑滚动队列）
+    static let wheelCoalesceWindowMs: Double = 16.0
+    /// 离散物理滚轮单帧最大等效刻度上限（抑制 macOS IOHID 连续快速拨轮时的指数加速暴增导致对端积压慢滑）
+    static let maxDiscreteWheelNotchesPerTick: Double = 3.0
+    /// 滚轮线协议标准刻度（120 = 1 标准格；+120 向上，-120 向下）
+    static let wheelUnitsPerNotch: Int32 = 120
+    /// 连续像素滚轮转换比例（1 像素约合 4 线协议单位；120 / 4 = 30px/格）
+    static let wheelWireUnitsPerPixel: Double = 4.0
+    /// 紧急收回：800ms 内连按 3 次 Esc
+    static let tripleEscapeWindowMs: Int64 = 800
+    /// 单帧 `0x32` KvmInputBatch 最大事件记录条数
+    static let maxBatchEvents: Int = 128
+    /// 跨屏落点距对端进入边缘的内缩距离（pt/px），与 3.0pt 命中容差共同构建 3.0pt 几何死区防单帧反弹
+    static let edgeEntryInsetPt: Double = 6.0
+    /// 触发跨屏边缘判定的容差（pt）
+    static let edgeHitTolerancePt: Double = 3.0
+    /// 刚跨入同屏同边的硬驻留防反弹冷却窗（ms）
+    static let reCrossMinDwellMs: Int64 = 28
+    /// 跨入后向内脱离进入边达到该法向距离即视为完全进入，解除浅回退外推门槛（pt）
+    static let rearmClearancePt: Double = 14.0
+    /// 浅跨未满 14pt 时允许原路顺滑穿回所需的连续外推累积距离（pt）
+    static let shallowPullbackPushPt: Double = 10.0
+    /// 拖拽态外物理边缝紧贴容差（pt），关闭 3pt 轻触即跨防贴边拖窗误跨
+    static let dragSeamEdgeTolerancePt: Double = 0.5
+    /// 拖拽态外物理边缝外推阻尼滑动窗口（ms）
+    static let dragSeamHysteresisWindowMs: Int64 = 150
+    /// 拖拽态外物理边缝 150ms 窗口内触发跨屏所需的累积外推距离（pt）
+    static let dragSeamOutwardThresholdPt: Double = 14.0
+    /// 拖拽态夹心内接缝触发跨屏所需的越界深度阈值（pt）
+    static let dragSeamInnerCrossThresholdPt: Double = 6.0
+    /// 受控态下远端无实质输入（仅保活空包）超过此阈值后，本地物理键鼠操作可自动收回控制权（ms）
+    static let controlledIdlePreemptThresholdMs: Int64 = 1200
+}
+
+// MARK: - 0x30 KvmCrossEnter (Control JSON)
+
+struct KvmCrossEnterPayload: Codable, Equatable, Sendable {
+    let sessionId: UInt32
+    let fromHostId: String
+    let targetDisplayKey: String
+    let entryX: Double
+    let entryY: Double
+    let swapCmdCtrl: Bool
+    let tsMs: Int64
+}
+
+// MARK: - 0x31 KvmCrossLeave (Control JSON)
+
+struct KvmCrossLeavePayload: Codable, Equatable, Sendable {
+    let sessionId: UInt32
+    let returnDisplayKey: String
+    let returnX: Double
+    let returnY: Double
+    let reason: String
+}
+
+// MARK: - 0x33 KvmKeyUpSweep (Control JSON)
+
+struct KvmKeyUpSweepPayload: Codable, Equatable, Sendable {
+    let sessionId: UInt32
+    let reason: String
+}
+
+// MARK: - Soft KVM 严格主控/被控角色与确定性 LWW 对账
+
+enum SoftKvmRole: String, Codable, Equatable, CaseIterable, Sendable {
+    case controller = "controller"
+    case controlled = "controlled"
+}
+
+struct SoftKvmRoleSyncResolution: Equatable, Sendable {
+    let nextLocalRole: SoftKvmRole
+    let nextControllerHostId: String
+    let nextUpdatedAtMs: Int64
+    let shouldEchoRoleSync: Bool
+}
+
+enum SoftKvmRoleSyncResolver {
+    /// 跨端确定性 LWW 角色裁决纯函数（与 Windows 端 100% 对齐）：
+    /// 1. `remoteUpdatedAtMs > localUpdatedAtMs`：采用远端；若 `remoteControllerHostId` 为空则 `winner = localHostId`；`shouldEchoRoleSync = false`。
+    /// 2. `localUpdatedAtMs > remoteUpdatedAtMs`：维持本地有效 `winner`（若本地 `.controlled` 且 `localControllerHostId` 为空则补齐为 `peerHostId`；若 `.controller` 则为 `localHostId`）；`shouldEchoRoleSync = true`。
+    /// 3. `remoteUpdatedAtMs == localUpdatedAtMs`：
+    ///    - 均 `> 0` 且两方有效 `controllerHostId` 非空且不同：取字典序较小者 `min(...)`；
+    ///    - 均 `== 0`（从未手动选过）：确定性默认 `"macos"` 为主控、`"windows"` 为被控；同 OS 取字典序较小 `hostId`，保持 `updatedAtMs = 0`。
+    static func resolve(
+        localHostId: String,
+        localOs: String,
+        localRole: SoftKvmRole,
+        localControllerHostId: String,
+        localUpdatedAtMs: Int64,
+        peerHostId: String,
+        peerOs: String,
+        remoteControllerHostId: String,
+        remoteUpdatedAtMs: Int64
+    ) -> SoftKvmRoleSyncResolution {
+        let localEffective: String = {
+            switch localRole {
+            case .controller:
+                return localHostId
+            case .controlled:
+                if !localControllerHostId.isEmpty && localControllerHostId != localHostId {
+                    return localControllerHostId
+                }
+                return peerHostId
+            }
+        }()
+
+        if remoteUpdatedAtMs > localUpdatedAtMs {
+            let winner = remoteControllerHostId.isEmpty ? localHostId : remoteControllerHostId
+            let nextRole: SoftKvmRole = (winner == localHostId) ? .controller : .controlled
+            return SoftKvmRoleSyncResolution(
+                nextLocalRole: nextRole,
+                nextControllerHostId: winner,
+                nextUpdatedAtMs: remoteUpdatedAtMs,
+                shouldEchoRoleSync: false
+            )
+        }
+
+        if localUpdatedAtMs > remoteUpdatedAtMs {
+            let nextRole: SoftKvmRole = (localRole == .controller) ? .controller : .controlled
+            return SoftKvmRoleSyncResolution(
+                nextLocalRole: nextRole,
+                nextControllerHostId: localEffective,
+                nextUpdatedAtMs: localUpdatedAtMs,
+                shouldEchoRoleSync: true
+            )
+        }
+
+        // remoteUpdatedAtMs == localUpdatedAtMs
+        if localUpdatedAtMs > 0 {
+            let remoteEffective = remoteControllerHostId.isEmpty ? localHostId : remoteControllerHostId
+            let winner: String
+            if !localEffective.isEmpty && !remoteEffective.isEmpty {
+                winner = (localEffective == remoteEffective) ? localEffective : min(localEffective, remoteEffective)
+            } else if !localEffective.isEmpty {
+                winner = localEffective
+            } else if !remoteEffective.isEmpty {
+                winner = remoteEffective
+            } else {
+                winner = defaultControllerHostId(
+                    localHostId: localHostId,
+                    localOs: localOs,
+                    peerHostId: peerHostId,
+                    peerOs: peerOs
+                )
+            }
+            let nextRole: SoftKvmRole = (winner == localHostId) ? .controller : .controlled
+            return SoftKvmRoleSyncResolution(
+                nextLocalRole: nextRole,
+                nextControllerHostId: winner,
+                nextUpdatedAtMs: localUpdatedAtMs,
+                shouldEchoRoleSync: false
+            )
+        }
+
+        // Both == 0（从未手动选择过）：确定性默认 macOS 为主控、Windows 为被控；同 OS 按字典序较小 hostId 为主控
+        let winner = defaultControllerHostId(
+            localHostId: localHostId,
+            localOs: localOs,
+            peerHostId: peerHostId,
+            peerOs: peerOs
+        )
+        let nextRole: SoftKvmRole = (winner == localHostId) ? .controller : .controlled
+        return SoftKvmRoleSyncResolution(
+            nextLocalRole: nextRole,
+            nextControllerHostId: winner,
+            nextUpdatedAtMs: 0,
+            shouldEchoRoleSync: false
+        )
+    }
+
+    private static func defaultControllerHostId(
+        localHostId: String,
+        localOs: String,
+        peerHostId: String,
+        peerOs: String
+    ) -> String {
+        let lOs = localOs.lowercased()
+        let pOs = peerOs.lowercased()
+        if lOs == "macos" && pOs != "macos" {
+            return localHostId
+        }
+        if pOs == "macos" && lOs != "macos" {
+            return peerHostId
+        }
+        if !localHostId.isEmpty && !peerHostId.isEmpty {
+            return min(localHostId, peerHostId)
+        }
+        return !localHostId.isEmpty ? localHostId : peerHostId
+    }
+}
+
+// MARK: - 0x34 KvmControlSync (Control JSON)
+
+struct KvmControlSyncPayload: Codable, Equatable, Sendable {
+    let sessionId: UInt32
+    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync"
+    let targetDisplayKey: String
+    let controllerHostId: String?
+    let roleUpdatedAtMs: Int64?
+
+    static let actionEmergencyReclaim = "emergency_reclaim"
+    static let actionSwitchFocusHandoff = "switch_focus_handoff"
+    static let actionRoleSync = "role_sync"
+
+    init(
+        sessionId: UInt32,
+        action: String,
+        targetDisplayKey: String,
+        controllerHostId: String? = nil,
+        roleUpdatedAtMs: Int64? = nil
+    ) {
+        self.sessionId = sessionId
+        self.action = action
+        self.targetDisplayKey = targetDisplayKey
+        self.controllerHostId = controllerHostId
+        self.roleUpdatedAtMs = roleUpdatedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId
+        case action
+        case targetDisplayKey
+        case controllerHostId
+        case roleUpdatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decodeIfPresent(UInt32.self, forKey: .sessionId) ?? 0
+        self.action = try c.decode(String.self, forKey: .action)
+        self.targetDisplayKey = try c.decodeIfPresent(String.self, forKey: .targetDisplayKey) ?? ""
+        self.controllerHostId = try c.decodeIfPresent(String.self, forKey: .controllerHostId)
+        self.roleUpdatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .roleUpdatedAtMs)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(action, forKey: .action)
+        try c.encode(targetDisplayKey, forKey: .targetDisplayKey)
+        try c.encodeIfPresent(controllerHostId, forKey: .controllerHostId)
+        try c.encodeIfPresent(roleUpdatedAtMs, forKey: .roleUpdatedAtMs)
+    }
+}
+
+// MARK: - 0x32 KvmInputBatch (Compact Big-Endian Binary: 8B Header + N * 12B Records)
+
+struct KvmBatchFlags: OptionSet, Equatable, Hashable, Sendable {
+    let rawValue: UInt16
+
+    static let keepalive = KvmBatchFlags(rawValue: 0x0001)
+    static let swapCmdCtrl = KvmBatchFlags(rawValue: 0x0002)
+    static let crossingArmedOnRemote = KvmBatchFlags(rawValue: 0x0004)
+}
+
+enum KvmInputEventKind: UInt8, Equatable, Hashable, Sendable {
+    case mouseMoveRelative = 1
+    case mouseButton = 2
+    case mouseWheel = 3
+    case keyEvent = 4
+}
+
+enum KvmMouseButton: UInt16, Equatable, Hashable, CaseIterable, Sendable {
+    case left = 1
+    case right = 2
+    case middle = 3
+    case back = 4
+    case forward = 5
+
+    /// macOS `CGEvent.getIntegerValueField(.mouseEventButtonNumber)` -> Wire button code
+    static func fromCGButtonNumber(_ number: Int64) -> KvmMouseButton? {
+        switch number {
+        case 0: return .left
+        case 1: return .right
+        case 2: return .middle
+        case 3: return .back
+        case 4: return .forward
+        default: return nil
+        }
+    }
+
+    var cgButtonNumber: Int64 {
+        switch self {
+        case .left: return 0
+        case .right: return 1
+        case .middle: return 2
+        case .back: return 3
+        case .forward: return 4
+        }
+    }
+
+    var cgMouseButton: CGMouseButton {
+        switch self {
+        case .left: return .left
+        case .right: return .right
+        case .middle: return .center
+        case .back: return CGMouseButton(rawValue: 3) ?? .center
+        case .forward: return CGMouseButton(rawValue: 4) ?? .center
+        }
+    }
+}
+
+struct KvmInputEvent: Equatable, Sendable {
+    let kind: KvmInputEventKind
+    let argU8: UInt8
+    let code: UInt16
+    let valX: Int32
+    let valY: Int32
+
+    static func mouseMove(dx: Int32, dy: Int32) -> KvmInputEvent {
+        KvmInputEvent(kind: .mouseMoveRelative, argU8: 0, code: 0, valX: dx, valY: dy)
+    }
+
+    static func mouseButton(_ button: KvmMouseButton, isDown: Bool) -> KvmInputEvent {
+        KvmInputEvent(kind: .mouseButton, argU8: isDown ? 1 : 0, code: button.rawValue, valX: 0, valY: 0)
+    }
+
+    static func mouseWheel(dx: Int32, dy: Int32, isContinuous: Bool) -> KvmInputEvent {
+        KvmInputEvent(kind: .mouseWheel, argU8: isContinuous ? 1 : 0, code: 0, valX: dx, valY: dy)
+    }
+
+    static func key(hidUsage: UInt16, isDown: Bool, isRepeat: Bool = false) -> KvmInputEvent {
+        let arg: UInt8 = (isDown ? 0x01 : 0x00) | (isRepeat ? 0x02 : 0x00)
+        return KvmInputEvent(kind: .keyEvent, argU8: arg, code: hidUsage, valX: 0, valY: 0)
+    }
+
+    var isKeyDown: Bool { (argU8 & 0x01) != 0 }
+    var isKeyRepeat: Bool { (argU8 & 0x02) != 0 }
+    var isMouseButtonDown: Bool { argU8 != 0 }
+    var isContinuousWheel: Bool { (argU8 & 0x01) != 0 }
+}
+
+struct KvmInputBatch: Equatable, Sendable {
+    let sessionId: UInt32
+    let flags: KvmBatchFlags
+    let events: [KvmInputEvent]
+
+    init(sessionId: UInt32, flags: KvmBatchFlags = [], events: [KvmInputEvent] = []) {
+        self.sessionId = sessionId
+        self.flags = flags
+        self.events = events
+    }
+}
+
+enum KvmCodecError: Error, Equatable, CustomStringConvertible {
+    case truncatedHeader(Int)
+    case tooManyEvents(Int)
+    case lengthMismatch(expected: Int, actual: Int)
+    case unknownEventKind(UInt8)
+
+    var description: String {
+        switch self {
+        case .truncatedHeader(let n):
+            return "KvmInputBatch header truncated (\(n) bytes)"
+        case .tooManyEvents(let n):
+            return "KvmInputBatch eventCount \(n) exceeds max \(SoftKvmWireConstants.maxBatchEvents)"
+        case .lengthMismatch(let expected, let actual):
+            return "KvmInputBatch byte length mismatch (expected \(expected), got \(actual))"
+        case .unknownEventKind(let kind):
+            return "KvmInputBatch unknown eventKind \(kind)"
+        }
+    }
+}
+
+enum KvmInputBatchCodec {
+    static let headerSize = 8
+    static let recordSize = 12
+
+    static func encode(_ batch: KvmInputBatch) throws -> Data {
+        guard batch.events.count <= SoftKvmWireConstants.maxBatchEvents else {
+            throw KvmCodecError.tooManyEvents(batch.events.count)
+        }
+        var out = Data()
+        out.reserveCapacity(headerSize + batch.events.count * recordSize)
+        appendBE32(batch.sessionId, to: &out)
+        appendBE16(UInt16(batch.events.count), to: &out)
+        appendBE16(batch.flags.rawValue, to: &out)
+
+        for ev in batch.events {
+            out.append(ev.kind.rawValue)
+            out.append(ev.argU8)
+            appendBE16(ev.code, to: &out)
+            appendBE32(UInt32(bitPattern: ev.valX), to: &out)
+            appendBE32(UInt32(bitPattern: ev.valY), to: &out)
+        }
+        return out
+    }
+
+    static func decode(_ data: Data) throws -> KvmInputBatch {
+        guard data.count >= headerSize else {
+            throw KvmCodecError.truncatedHeader(data.count)
+        }
+        let sessionId = readBE32(data, offset: 0)
+        let eventCount = Int(readBE16(data, offset: 4))
+        guard eventCount <= SoftKvmWireConstants.maxBatchEvents else {
+            throw KvmCodecError.tooManyEvents(eventCount)
+        }
+        let expectedLen = headerSize + eventCount * recordSize
+        guard data.count == expectedLen else {
+            throw KvmCodecError.lengthMismatch(expected: expectedLen, actual: data.count)
+        }
+        let flags = KvmBatchFlags(rawValue: readBE16(data, offset: 6))
+
+        var events: [KvmInputEvent] = []
+        events.reserveCapacity(eventCount)
+        for i in 0..<eventCount {
+            let base = headerSize + i * recordSize
+            let rawKind = data[data.index(data.startIndex, offsetBy: base)]
+            guard let kind = KvmInputEventKind(rawValue: rawKind) else {
+                throw KvmCodecError.unknownEventKind(rawKind)
+            }
+            let argU8 = data[data.index(data.startIndex, offsetBy: base + 1)]
+            let code = readBE16(data, offset: base + 2)
+            let valX = Int32(bitPattern: readBE32(data, offset: base + 4))
+            let valY = Int32(bitPattern: readBE32(data, offset: base + 8))
+            events.append(KvmInputEvent(kind: kind, argU8: argU8, code: code, valX: valX, valY: valY))
+        }
+
+        return KvmInputBatch(sessionId: sessionId, flags: flags, events: events)
+    }
+
+    private static func appendBE16(_ value: UInt16, to data: inout Data) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendBE32(_ value: UInt32, to data: inout Data) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func readBE16(_ data: Data, offset: Int) -> UInt16 {
+        let i0 = data.index(data.startIndex, offsetBy: offset)
+        let i1 = data.index(after: i0)
+        return (UInt16(data[i0]) << 8) | UInt16(data[i1])
+    }
+
+    private static func readBE32(_ data: Data, offset: Int) -> UInt32 {
+        let i0 = data.index(data.startIndex, offsetBy: offset)
+        let i1 = data.index(after: i0)
+        let i2 = data.index(after: i1)
+        let i3 = data.index(after: i2)
+        return (UInt32(data[i0]) << 24)
+            | (UInt32(data[i1]) << 16)
+            | (UInt32(data[i2]) << 8)
+            | UInt32(data[i3])
+    }
+}
+
+// MARK: - Hold-to-Cross 触发快捷键配置（预设 + 自定义组合）
+
+enum HoldToCrossTriggerPreset: String, Codable, CaseIterable, Equatable, Identifiable, Sendable {
+    case controlOption
+    case rightOption
+    case controlCommand
+    case mouseSide4
+    case mouseSide5
+    case custom
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .controlOption: return "⌃ + ⌥"
+        case .rightOption: return "右侧 ⌥"
+        case .controlCommand: return "⌃ + ⌘"
+        case .mouseSide4: return "侧键 4"
+        case .mouseSide5: return "侧键 5"
+        case .custom: return "自定义"
+        }
+    }
+
+    var fullDescription: String {
+        switch self {
+        case .controlOption: return "⌃ + ⌥ (Control + Option)"
+        case .rightOption: return "右侧 ⌥ Option"
+        case .controlCommand: return "⌃ + ⌘ (Control + Command)"
+        case .mouseSide4: return "鼠标侧键 4 (后退)"
+        case .mouseSide5: return "鼠标侧键 5 (前进)"
+        case .custom: return "自定义快捷键"
+        }
+    }
+}
+
+struct HoldToCrossTriggerConfig: Codable, Equatable, Sendable {
+    var preset: HoldToCrossTriggerPreset
+    /// 自定义修饰键位掩码（仅 `preset == .custom` 时有效，使用标准 `CGEventFlags` 的 Control/Option/Shift/Command 位）
+    var customModifierFlagsRaw: UInt64
+    /// 自定义主键 `CGKeyCode`（可选；为空时表示纯修饰键组合按住触发）
+    var customKeyCode: UInt16?
+
+    static let `default` = HoldToCrossTriggerConfig(
+        preset: .controlCommand,
+        customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskCommand.rawValue,
+        customKeyCode: nil
+    )
+
+    static let rightOptionPreset = HoldToCrossTriggerConfig(preset: .rightOption, customModifierFlagsRaw: 0, customKeyCode: nil)
+    static let controlCommandPreset = HoldToCrossTriggerConfig(preset: .controlCommand, customModifierFlagsRaw: 0, customKeyCode: nil)
+    static let mouseSide4Preset = HoldToCrossTriggerConfig(preset: .mouseSide4, customModifierFlagsRaw: 0, customKeyCode: nil)
+    static let mouseSide5Preset = HoldToCrossTriggerConfig(preset: .mouseSide5, customModifierFlagsRaw: 0, customKeyCode: nil)
+
+    private static let nxDeviceLCtlMask: UInt64 = 0x0000_0001
+    private static let nxDeviceLShiftMask: UInt64 = 0x0000_0002
+    private static let nxDeviceRShiftMask: UInt64 = 0x0000_0004
+    private static let nxDeviceLCmdMask: UInt64 = 0x0000_0008
+    private static let nxDeviceRCmdMask: UInt64 = 0x0000_0010
+    private static let nxDeviceLOptionMask: UInt64 = 0x0000_0020
+    private static let nxDeviceROptionMask: UInt64 = 0x0000_0040
+    private static let nxDeviceRCtlMask: UInt64 = 0x0000_2000
+    private static let standardModifierMask: UInt64 =
+        CGEventFlags.maskControl.rawValue
+        | CGEventFlags.maskAlternate.rawValue
+        | CGEventFlags.maskShift.rawValue
+        | CGEventFlags.maskCommand.rawValue
+
+    init(
+        preset: HoldToCrossTriggerPreset = .controlCommand,
+        customModifierFlagsRaw: UInt64 = 0,
+        customKeyCode: UInt16? = nil
+    ) {
+        self.preset = preset
+        self.customModifierFlagsRaw = customModifierFlagsRaw & Self.standardModifierMask
+        self.customKeyCode = customKeyCode
+    }
+
+    /// 评估当前物理按键/鼠标侧键状态是否满足按住解锁跨屏条件（纯函数）
+    func isTriggered(
+        modifierFlags: CGEventFlags,
+        heldKeyCodes: Set<UInt16>,
+        heldMouseButtons: Set<KvmMouseButton>
+    ) -> Bool {
+        let standardMods = modifierFlags.rawValue & Self.standardModifierMask
+        switch preset {
+        case .controlOption:
+            let required = CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
+            return (standardMods & required) == required
+
+        case .rightOption:
+            if heldKeyCodes.contains(UInt16(kVK_RightOption)) {
+                return true
+            }
+            return (modifierFlags.rawValue & Self.nxDeviceROptionMask) != 0
+
+        case .controlCommand:
+            let required = CGEventFlags.maskControl.rawValue | CGEventFlags.maskCommand.rawValue
+            return (standardMods & required) == required
+
+        case .mouseSide4:
+            return heldMouseButtons.contains(.back)
+
+        case .mouseSide5:
+            return heldMouseButtons.contains(.forward)
+
+        case .custom:
+            let requiredMods = customModifierFlagsRaw & Self.standardModifierMask
+            guard requiredMods != 0 || customKeyCode != nil else { return false }
+            if requiredMods != 0 && (standardMods & requiredMods) != requiredMods {
+                return false
+            }
+            if let keyCode = customKeyCode {
+                return heldKeyCodes.contains(keyCode)
+            }
+            return true
+        }
+    }
+
+    /// 是否需要拦截并消费自定义主键或侧键（避免在按住解锁跨屏时把侧键后退/主键误送到本机或对端应用）
+    func consumesMouseButton(_ button: KvmMouseButton) -> Bool {
+        switch preset {
+        case .mouseSide4: return button == .back
+        case .mouseSide5: return button == .forward
+        default: return false
+        }
+    }
+
+    /// 返回属于当前触发快捷键组合的所有相关 `CGKeyCode`（包括左右成对修饰键及可选自定义主键），
+    /// 用于跨屏与返回武装时抑制向对端泄漏触发修饰键。
+    func triggerMemberKeyCodes() -> Set<UInt16> {
+        var codes = Set<UInt16>()
+        switch preset {
+        case .controlOption:
+            codes.formUnion([
+                UInt16(kVK_Control), UInt16(kVK_RightControl),
+                UInt16(kVK_Option), UInt16(kVK_RightOption),
+            ])
+        case .rightOption:
+            codes.insert(UInt16(kVK_RightOption))
+        case .controlCommand:
+            codes.formUnion([
+                UInt16(kVK_Control), UInt16(kVK_RightControl),
+                UInt16(kVK_Command), UInt16(kVK_RightCommand),
+            ])
+        case .mouseSide4, .mouseSide5:
+            break
+        case .custom:
+            let flags = CGEventFlags(rawValue: customModifierFlagsRaw)
+            if flags.contains(.maskControl) {
+                codes.formUnion([UInt16(kVK_Control), UInt16(kVK_RightControl)])
+            }
+            if flags.contains(.maskAlternate) {
+                codes.formUnion([UInt16(kVK_Option), UInt16(kVK_RightOption)])
+            }
+            if flags.contains(.maskShift) {
+                codes.formUnion([UInt16(kVK_Shift), UInt16(kVK_RightShift)])
+            }
+            if flags.contains(.maskCommand) {
+                codes.formUnion([UInt16(kVK_Command), UInt16(kVK_RightCommand)])
+            }
+            if let keyCode = customKeyCode {
+                codes.insert(keyCode)
+            }
+        }
+        return codes
+    }
+
+    /// 跨屏态激活（`.armedLocal`）期间，在本地鼠标事件放行给 macOS 前剥离当前触发快捷键自身占用的修饰位
+    /// （含通用 `CGEventFlags` 与 IOKit 左右设备低位），防止 `⌃ + 左键` 误触发 Finder 右键菜单、
+    /// `⌘/⌥ + 拖拽` 改变 Finder 原生文件移动/复制语义；同时完整保留用户额外按住的其他非触发修饰键（如 `Shift`）。
+    func strippedLocalMouseEventFlags(from rawFlags: CGEventFlags) -> CGEventFlags {
+        var clearMask: UInt64 = 0
+        switch preset {
+        case .controlCommand:
+            clearMask =
+                CGEventFlags.maskControl.rawValue | Self.nxDeviceLCtlMask | Self.nxDeviceRCtlMask
+                | CGEventFlags.maskCommand.rawValue | Self.nxDeviceLCmdMask | Self.nxDeviceRCmdMask
+
+        case .controlOption:
+            clearMask =
+                CGEventFlags.maskControl.rawValue | Self.nxDeviceLCtlMask | Self.nxDeviceRCtlMask
+                | CGEventFlags.maskAlternate.rawValue | Self.nxDeviceLOptionMask | Self.nxDeviceROptionMask
+
+        case .rightOption:
+            clearMask = Self.nxDeviceROptionMask
+            if (rawFlags.rawValue & Self.nxDeviceLOptionMask) == 0 {
+                clearMask |= CGEventFlags.maskAlternate.rawValue
+            }
+
+        case .mouseSide4, .mouseSide5:
+            return rawFlags
+
+        case .custom:
+            let custom = CGEventFlags(rawValue: customModifierFlagsRaw)
+            if custom.contains(.maskControl) {
+                clearMask |= CGEventFlags.maskControl.rawValue | Self.nxDeviceLCtlMask | Self.nxDeviceRCtlMask
+            }
+            if custom.contains(.maskAlternate) {
+                clearMask |= CGEventFlags.maskAlternate.rawValue | Self.nxDeviceLOptionMask | Self.nxDeviceROptionMask
+            }
+            if custom.contains(.maskShift) {
+                clearMask |= CGEventFlags.maskShift.rawValue | Self.nxDeviceLShiftMask | Self.nxDeviceRShiftMask
+            }
+            if custom.contains(.maskCommand) {
+                clearMask |= CGEventFlags.maskCommand.rawValue | Self.nxDeviceLCmdMask | Self.nxDeviceRCmdMask
+            }
+        }
+        guard clearMask != 0 else { return rawFlags }
+        return CGEventFlags(rawValue: rawFlags.rawValue & ~clearMask)
+    }
+
+    var displayLabel: String {
+        switch preset {
+        case .controlOption: return "⌃ + ⌥"
+        case .rightOption: return "右侧 ⌥ Option"
+        case .controlCommand: return "⌃ + ⌘"
+        case .mouseSide4: return "鼠标侧键 4"
+        case .mouseSide5: return "鼠标侧键 5"
+        case .custom:
+            var parts: [String] = []
+            let flags = CGEventFlags(rawValue: customModifierFlagsRaw)
+            if flags.contains(.maskControl) { parts.append("⌃") }
+            if flags.contains(.maskAlternate) { parts.append("⌥") }
+            if flags.contains(.maskShift) { parts.append("⇧") }
+            if flags.contains(.maskCommand) { parts.append("⌘") }
+            if let keyCode = customKeyCode {
+                parts.append(HotkeyBinding.keyName(for: UInt32(keyCode)))
+            }
+            return parts.isEmpty ? "未录制" : parts.joined(separator: " + ")
+        }
+    }
+}
+
+// MARK: - 高回报率鼠标相对位移前沿节流合并器（首包 0ms 即发，连续高回报率锁定 4ms/250Hz 稳态节拍，抗相位锁相拍频）
+
+struct KvmMouseDeltaCoalescer: Equatable, Sendable {
+    let windowMs: Double
+    /// 前沿容差（ms）：吸收 250Hz/500Hz/1000Hz USB 鼠标 ±0.1~0.25ms 硬件抖动（如 3.88ms < 4.0ms），
+    /// 避免因差 0.1ms 落入尾包定时器进而与固定周期定时器锁相产生 4ms/6ms 交替拍频。
+    /// 仅当 `windowMs >= 1.0` 时生效；`windowMs == 0` 仍 0ms 立即吐出。
+    let earlyEmitToleranceMs: Double
+    private(set) var pendingDx: Int32 = 0
+    private(set) var pendingDy: Int32 = 0
+    private(set) var lastEmitMs: Double?
+
+    init(
+        windowMs: Double = SoftKvmWireConstants.mouseCoalesceWindowMs,
+        earlyEmitToleranceMs: Double = 0.25
+    ) {
+        let safeWindow = max(0.0, windowMs)
+        self.windowMs = safeWindow
+        if safeWindow >= 1.0 {
+            self.earlyEmitToleranceMs = min(max(0.0, earlyEmitToleranceMs), safeWindow * 0.25)
+        } else {
+            self.earlyEmitToleranceMs = 0.0
+        }
+    }
+
+    var hasPending: Bool {
+        pendingDx != 0 || pendingDy != 0
+    }
+
+    /// 累加一次相对鼠标位移：
+    /// - 空闲首帧或距上次发出已满 `windowMs - earlyEmitToleranceMs` 时 **前沿即时发出**；
+    /// - 连续移动期内（`elapsed <= windowMs * 1.5`）将节拍锚点按 `min(nowMs, last + windowMs)` 固定步进，
+    ///   防止单次 OS 调度晚发导致后续正常回报永久偏相掉入 4ms/6ms 交替拍频；
+    /// - 窗口内高频事件自动累加，满窗后一次性吐出，位移总和零丢失。
+    mutating func push(dx: Int32, dy: Int32, atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
+        guard dx != 0 || dy != 0 else { return nil }
+        pendingDx = saturatingAdd(pendingDx, dx)
+        pendingDy = saturatingAdd(pendingDy, dy)
+
+        if let last = lastEmitMs {
+            if nowMs < last {
+                return flush(atMs: nowMs)
+            }
+            let elapsed = nowMs - last
+            let threshold = max(0.0, windowMs - earlyEmitToleranceMs)
+            if elapsed >= threshold {
+                let nextAnchor: Double
+                if windowMs > 0.0 && elapsed <= windowMs * 1.5 {
+                    nextAnchor = min(nowMs, last + windowMs)
+                } else {
+                    nextAnchor = nowMs
+                }
+                return flush(atMs: nextAnchor)
+            }
+            return nil
+        }
+        return flush(atMs: nowMs)
+    }
+
+    /// 若距上次发出已满 `windowMs` 且缓冲区仍有尾包位移，则立即吐出；否则返回 nil。
+    mutating func flushIfDue(atMs nowMs: Double) -> (dx: Int32, dy: Int32)? {
+        guard hasPending else { return nil }
+        if let last = lastEmitMs {
+            if nowMs < last {
+                return flush(atMs: nowMs)
+            }
+            let elapsed = nowMs - last
+            if elapsed < windowMs {
+                return nil
+            }
+            let nextAnchor: Double
+            if windowMs > 0.0 && elapsed <= windowMs * 1.5 {
+                nextAnchor = min(nowMs, last + windowMs)
+            } else {
+                nextAnchor = nowMs
+            }
+            return flush(atMs: nextAnchor)
+        }
+        return flush(atMs: nowMs)
+    }
+
+    /// 距离当前缓冲尾包到期的剩余等待时间（ms）：无 pending 返回 `nil`；已到期返回 `0.0`；否则返回 `max(0.0, (lastEmitMs + windowMs) - nowMs)`。
+    func remainingDelayMs(atMs nowMs: Double) -> Double? {
+        guard hasPending else { return nil }
+        guard let last = lastEmitMs else { return 0.0 }
+        if nowMs < last { return 0.0 }
+        return max(0.0, (last + windowMs) - nowMs)
+    }
+
+    /// 无条件清空并吐出当前待发位移（如按键/鼠标点击前先冲刷位移以保序）。
+    mutating func flush(atMs nowMs: Double? = nil) -> (dx: Int32, dy: Int32)? {
+        guard hasPending else {
+            return nil
+        }
+        let out = (dx: pendingDx, dy: pendingDy)
+        pendingDx = 0
+        pendingDy = 0
+        if let nowMs {
+            lastEmitMs = nowMs
+        }
+        return out
+    }
+
+    mutating func reset() {
+        pendingDx = 0
+        pendingDy = 0
+        lastEmitMs = nil
+    }
+
+    private func saturatingAdd(_ a: Int32, _ b: Int32) -> Int32 {
+        let sum = Int64(a) + Int64(b)
+        if sum > Int64(Int32.max) { return Int32.max }
+        if sum < Int64(Int32.min) { return Int32.min }
+        return Int32(sum)
+    }
+}
+
+// MARK: - 高频滚轮增量合并器（~60Hz 16ms 窗口合并，消除单次拨轮数百包冲击对端平滑滚动动画）
+
+struct KvmWheelDeltaCoalescer: Equatable, Sendable {
+    let windowMs: Double
+    private(set) var pendingWireX: Int32 = 0
+    private(set) var pendingWireY: Int32 = 0
+    private(set) var pendingIsContinuous: Bool = false
+    private(set) var windowStartMs: Double?
+
+    init(windowMs: Double = SoftKvmWireConstants.wheelCoalesceWindowMs) {
+        self.windowMs = max(0.0, windowMs)
+    }
+
+    var hasPending: Bool {
+        pendingWireX != 0 || pendingWireY != 0
+    }
+
+    mutating func push(wireX: Int32, wireY: Int32, isContinuous: Bool, atMs nowMs: Double) -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
+        guard wireX != 0 || wireY != 0 else { return nil }
+        if hasPending && pendingIsContinuous != isContinuous {
+            let prev = flush()
+            windowStartMs = nowMs
+            pendingWireX = wireX
+            pendingWireY = wireY
+            pendingIsContinuous = isContinuous
+            return prev
+        }
+        if windowStartMs == nil {
+            windowStartMs = nowMs
+            pendingIsContinuous = isContinuous
+        }
+        pendingWireX = saturatingAdd(pendingWireX, wireX)
+        pendingWireY = saturatingAdd(pendingWireY, wireY)
+        if let start = windowStartMs, nowMs - start >= windowMs {
+            return flush()
+        }
+        return nil
+    }
+
+    mutating func flushIfDue(atMs nowMs: Double) -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
+        guard hasPending, let start = windowStartMs, nowMs - start >= windowMs else {
+            return nil
+        }
+        return flush()
+    }
+
+    /// 距离当前滚轮缓冲尾包到期的剩余等待时间（ms）：无 pending 返回 `nil`；已到期返回 `0.0`。
+    func remainingDelayMs(atMs nowMs: Double) -> Double? {
+        guard hasPending else { return nil }
+        guard let start = windowStartMs else { return 0.0 }
+        if nowMs < start { return 0.0 }
+        return max(0.0, (start + windowMs) - nowMs)
+    }
+
+    mutating func flush() -> (wireX: Int32, wireY: Int32, isContinuous: Bool)? {
+        guard hasPending else {
+            windowStartMs = nil
+            return nil
+        }
+        let out = (wireX: pendingWireX, wireY: pendingWireY, isContinuous: pendingIsContinuous)
+        pendingWireX = 0
+        pendingWireY = 0
+        windowStartMs = nil
+        return out
+    }
+
+    mutating func reset() {
+        pendingWireX = 0
+        pendingWireY = 0
+        pendingIsContinuous = false
+        windowStartMs = nil
+    }
+
+    private func saturatingAdd(_ a: Int32, _ b: Int32) -> Int32 {
+        let sum = Int64(a) + Int64(b)
+        if sum > Int64(Int32.max) { return Int32.max }
+        if sum < Int64(Int32.min) { return Int32.min }
+        return Int32(sum)
+    }
+}
+
+// MARK: - Mach Timebase 溢出安全换算（修复 Apple Silicon CGEvent.timestamp 24MHz ticks 单位）
+
+public enum KvmMachTimebase {
+    private static let cachedInfo: (numer: UInt32, denom: UInt32) = {
+        var info = mach_timebase_info_data_t()
+        if mach_timebase_info(&info) == KERN_SUCCESS, info.numer > 0, info.denom > 0 {
+            return (info.numer, info.denom)
+        }
+        return (1, 1)
+    }()
+
+    /// 将 Mach 原始 ticks 溢出安全地换算为纳秒（`ticks * numer / denom`）。
+    public static func ticksToNanoseconds(_ ticks: UInt64, numer: UInt32, denom: UInt32) -> UInt64 {
+        guard ticks > 0, numer > 0, denom > 0 else { return 0 }
+        if numer == denom { return ticks }
+        let denom64 = UInt64(denom)
+        let product = ticks.multipliedFullWidth(by: UInt64(numer))
+        if product.high >= denom64 {
+            return UInt64.max
+        }
+        let (quotient, _) = denom64.dividingFullWidth(product)
+        return quotient
+    }
+
+    /// 将 `CGEvent.timestamp` 归一化为单调纳秒时间戳：
+    /// - Apple Silicon (`numer=125, denom=3`) 下原始值为 24MHz Mach ticks，换算后与 `nowNs` 仅差 ~1ms；
+    /// - 若未来系统或合成事件直接提供纳秒，则 `rawTimestamp` 更接近 `nowNs`，自动保留原值。
+    public static func normalizeCGEventTimestampToNanoseconds(
+        rawTimestamp: UInt64,
+        nowNs: UInt64,
+        numer: UInt32,
+        denom: UInt32
+    ) -> UInt64 {
+        guard rawTimestamp > 0 else { return 0 }
+        guard numer > 0, denom > 0, numer != denom else { return rawTimestamp }
+        let converted = ticksToNanoseconds(rawTimestamp, numer: numer, denom: denom)
+        let diffConverted = converted >= nowNs ? (converted - nowNs) : (nowNs - converted)
+        let diffRaw = rawTimestamp >= nowNs ? (rawTimestamp - nowNs) : (nowNs - rawTimestamp)
+        return diffConverted <= diffRaw ? converted : rawTimestamp
+    }
+
+    public static func normalizeCGEventTimestampToNanoseconds(
+        rawTimestamp: UInt64,
+        nowNs: UInt64
+    ) -> UInt64 {
+        let info = cachedInfo
+        return normalizeCGEventTimestampToNanoseconds(
+            rawTimestamp: rawTimestamp,
+            nowNs: nowNs,
+            numer: info.numer,
+            denom: info.denom
+        )
+    }
+}
+
+// MARK: - 轻量跨屏键鼠分段遥测统计（有界环形采样，无隐私泄露，纯值类型可单测）
+
+struct KvmLatencyStats: Equatable, Sendable {
+    let capacity: Int
+    private var samples: [Double] = []
+    private var writeIndex: Int = 0
+    private(set) var count: Int = 0
+    private(set) var max: Double = 0.0
+    private(set) var sum: Double = 0.0
+
+    init(capacity: Int = 512) {
+        self.capacity = Swift.max(1, capacity)
+    }
+
+    /// 当前有界窗口内实际保留的样本数（`<= capacity`）
+    var sampleCount: Int { samples.count }
+
+    mutating func record(_ ms: Double) {
+        guard ms.isFinite else { return }
+        let value = Swift.max(0.0, ms)
+        count += 1
+        sum += value
+        if count == 1 || value > max {
+            max = value
+        }
+        if samples.count < capacity {
+            if samples.isEmpty {
+                samples.reserveCapacity(Swift.min(capacity, 64))
+            }
+            samples.append(value)
+        } else {
+            samples[writeIndex] = value
+            writeIndex = (writeIndex + 1) % capacity
+        }
+    }
+
+    /// 合并来自后台发送队列的批次统计（保留总计数/真实最大值并合入有界样本分布）
+    mutating func merge(_ other: KvmLatencyStats) {
+        guard other.count > 0 else { return }
+        if count == 0 || other.max > max {
+            max = other.max
+        }
+        count += other.count
+        sum += other.sum
+        for sample in other.samples {
+            if samples.count < capacity {
+                if samples.isEmpty {
+                    samples.reserveCapacity(Swift.min(capacity, 64))
+                }
+                samples.append(sample)
+            } else {
+                samples[writeIndex] = sample
+                writeIndex = (writeIndex + 1) % capacity
+            }
+        }
+    }
+
+    var mean: Double {
+        count > 0 ? (sum / Double(count)) : 0.0
+    }
+
+    var p50: Double {
+        percentile(0.50)
+    }
+
+    var p95: Double {
+        percentile(0.95)
+    }
+
+    func percentile(_ p: Double) -> Double {
+        guard !samples.isEmpty else { return 0.0 }
+        let sorted = samples.sorted()
+        let clampedP = Swift.min(Swift.max(p, 0.0), 1.0)
+        let rank = Int(ceil(clampedP * Double(sorted.count))) - 1
+        let idx = Swift.min(Swift.max(rank, 0), sorted.count - 1)
+        return sorted[idx]
+    }
+
+    func countOver(_ threshold: Double) -> Int {
+        var hits = 0
+        for value in samples where value > threshold {
+            hits += 1
+        }
+        return hits
+    }
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        writeIndex = 0
+        count = 0
+        max = 0.0
+        sum = 0.0
+    }
+}
+
+enum KvmMouseFlushSource: String, Equatable, Sendable {
+    case push
+    case timer
+    case immediate
+}
+
+struct KvmTelemetryBucket: Equatable, Sendable {
+    var hidGapMs: KvmLatencyStats
+    var tapQueueDelayMs: KvmLatencyStats
+    var emitGapMs: KvmLatencyStats
+    var sendQueueWaitMs: KvmLatencyStats
+    var sendCallMs: KvmLatencyStats
+
+    var mouseMoveEvents: Int = 0
+    var hidGapOver8Count: Int = 0
+    var hidGapOver16Count: Int = 0
+    var hidMaxActiveGapMs: Double = 0
+    var hidStallOver40Count: Int = 0
+    var hidStallOver80Count: Int = 0
+    var hidStallOver150Count: Int = 0
+    var emitMaxActiveGapMs: Double = 0
+    var emitStallOver40Count: Int = 0
+    var emitStallOver80Count: Int = 0
+    var emitStallOver150Count: Int = 0
+    var pushFlushCount: Int = 0
+    var timerFlushCount: Int = 0
+    var immediateFlushCount: Int = 0
+    var beat5to7Count: Int = 0
+    var armedFrames: Int = 0
+    var modReconcileFixes: Int = 0
+    var keyEvents: Int = 0
+    var buttonEvents: Int = 0
+    var wheelEvents: Int = 0
+
+    init(sampleCapacity: Int = 512) {
+        self.hidGapMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.tapQueueDelayMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.emitGapMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.sendQueueWaitMs = KvmLatencyStats(capacity: sampleCapacity)
+        self.sendCallMs = KvmLatencyStats(capacity: sampleCapacity)
+    }
+
+    /// 连续活跃移动期的有效输入回报率（Hz）；无连续间隔采样时返回 0。
+    var effectiveInputHz: Double {
+        guard hidGapMs.count > 0, hidGapMs.mean > 0.0 else { return 0.0 }
+        return 1000.0 / hidGapMs.mean
+    }
+
+    var hasActivityOrAnomaly: Bool {
+        mouseMoveEvents > 0
+            || hidMaxActiveGapMs > 0
+            || hidStallOver40Count > 0
+            || hidStallOver80Count > 0
+            || hidStallOver150Count > 0
+            || emitMaxActiveGapMs > 0
+            || emitStallOver40Count > 0
+            || emitStallOver80Count > 0
+            || emitStallOver150Count > 0
+            || pushFlushCount > 0
+            || timerFlushCount > 0
+            || immediateFlushCount > 0
+            || keyEvents > 0
+            || buttonEvents > 0
+            || wheelEvents > 0
+            || sendQueueWaitMs.count > 0
+            || armedFrames > 0
+            || modReconcileFixes > 0
+    }
+
+    mutating func reset() {
+        hidGapMs.reset()
+        tapQueueDelayMs.reset()
+        emitGapMs.reset()
+        sendQueueWaitMs.reset()
+        sendCallMs.reset()
+        mouseMoveEvents = 0
+        hidGapOver8Count = 0
+        hidGapOver16Count = 0
+        hidMaxActiveGapMs = 0
+        hidStallOver40Count = 0
+        hidStallOver80Count = 0
+        hidStallOver150Count = 0
+        emitMaxActiveGapMs = 0
+        emitStallOver40Count = 0
+        emitStallOver80Count = 0
+        emitStallOver150Count = 0
+        pushFlushCount = 0
+        timerFlushCount = 0
+        immediateFlushCount = 0
+        beat5to7Count = 0
+        armedFrames = 0
+        modReconcileFixes = 0
+        keyEvents = 0
+        buttonEvents = 0
+        wheelEvents = 0
+    }
+}
+
+struct KvmSessionTelemetryTracker: Equatable, Sendable {
+    /// 超过该毫秒数的相邻鼠标移动间隔不计入连续移动 `hidGapMs` / `emitGapMs` 常规直方图（避免污染回报率均值）。
+    static let maxContinuousGapMs: Double = 250.0
+    /// 活跃长停顿统计上限（ms）：250ms–1500ms 之间的真实 AirDrop/无线跳频停顿单独纳入停顿统计，>1500ms 视为停手空闲。
+    public static let maxActiveStallGapMs: Double = 1_500.0
+    /// 忽略明显异常的排队延迟（例如合成事件 timestamp=0 或时钟跳变）。
+    static let maxPlausibleTapQueueDelayMs: Double = 10_000.0
+
+    private(set) var window: KvmTelemetryBucket
+    private(set) var sessionTotal: KvmTelemetryBucket
+    private var lastMouseEventNs: UInt64?
+    private var lastMouseEmitMs: Double?
+
+    init(sampleCapacity: Int = 512) {
+        self.window = KvmTelemetryBucket(sampleCapacity: sampleCapacity)
+        self.sessionTotal = KvmTelemetryBucket(sampleCapacity: sampleCapacity)
+    }
+
+    /// 记录一次跨屏态鼠标移动事件（由归一化后的纳秒时间戳与当前单调纳秒时钟计算 HID 间隔、长停顿与 Tap 排队延迟）。
+    mutating func recordMouseMoveEvent(eventTimestampNs: UInt64, nowNs: UInt64) {
+        window.mouseMoveEvents += 1
+        sessionTotal.mouseMoveEvents += 1
+
+        if eventTimestampNs > 0 {
+            if let prevNs = lastMouseEventNs, eventTimestampNs >= prevNs {
+                let gapMs = Double(eventTimestampNs - prevNs) / 1_000_000.0
+                if gapMs > 0.0 && gapMs <= Self.maxContinuousGapMs {
+                    window.hidGapMs.record(gapMs)
+                    sessionTotal.hidGapMs.record(gapMs)
+                    if gapMs > 8.0 {
+                        window.hidGapOver8Count += 1
+                        sessionTotal.hidGapOver8Count += 1
+                    }
+                    if gapMs > 16.0 {
+                        window.hidGapOver16Count += 1
+                        sessionTotal.hidGapOver16Count += 1
+                    }
+                }
+                if gapMs > 0.0 && gapMs <= Self.maxActiveStallGapMs {
+                    if gapMs > window.hidMaxActiveGapMs {
+                        window.hidMaxActiveGapMs = gapMs
+                    }
+                    if gapMs > sessionTotal.hidMaxActiveGapMs {
+                        sessionTotal.hidMaxActiveGapMs = gapMs
+                    }
+                    if gapMs > 40.0 {
+                        window.hidStallOver40Count += 1
+                        sessionTotal.hidStallOver40Count += 1
+                    }
+                    if gapMs > 80.0 {
+                        window.hidStallOver80Count += 1
+                        sessionTotal.hidStallOver80Count += 1
+                    }
+                    if gapMs > 150.0 {
+                        window.hidStallOver150Count += 1
+                        sessionTotal.hidStallOver150Count += 1
+                    }
+                }
+            }
+            lastMouseEventNs = eventTimestampNs
+
+            let queueDelayMs: Double?
+            if nowNs >= eventTimestampNs {
+                queueDelayMs = Double(nowNs - eventTimestampNs) / 1_000_000.0
+            } else if (eventTimestampNs - nowNs) <= 1_000_000 {
+                // 允许 <= 1ms 的转换/舍入微偏，钳位为 0.0ms 而非丢弃
+                queueDelayMs = 0.0
+            } else {
+                queueDelayMs = nil
+            }
+            if let queueDelayMs, queueDelayMs <= Self.maxPlausibleTapQueueDelayMs {
+                window.tapQueueDelayMs.record(queueDelayMs)
+                sessionTotal.tapQueueDelayMs.record(queueDelayMs)
+            }
+        }
+    }
+
+    /// 记录一次包含鼠标相对位移的 `0x32` 批次发出时刻与触发来源（前沿 push / 对齐定时器 timer / 按键前 immediate）。
+    mutating func recordMouseBatchEmit(atMs nowMs: Double, source: KvmMouseFlushSource) {
+        if let prevEmit = lastMouseEmitMs, nowMs >= prevEmit {
+            let gapMs = nowMs - prevEmit
+            if gapMs <= Self.maxContinuousGapMs {
+                window.emitGapMs.record(gapMs)
+                sessionTotal.emitGapMs.record(gapMs)
+                if gapMs >= 5.0 && gapMs <= 7.5 {
+                    window.beat5to7Count += 1
+                    sessionTotal.beat5to7Count += 1
+                }
+            }
+            if gapMs > 0.0 && gapMs <= Self.maxActiveStallGapMs {
+                if gapMs > window.emitMaxActiveGapMs {
+                    window.emitMaxActiveGapMs = gapMs
+                }
+                if gapMs > sessionTotal.emitMaxActiveGapMs {
+                    sessionTotal.emitMaxActiveGapMs = gapMs
+                }
+                if gapMs > 40.0 {
+                    window.emitStallOver40Count += 1
+                    sessionTotal.emitStallOver40Count += 1
+                }
+                if gapMs > 80.0 {
+                    window.emitStallOver80Count += 1
+                    sessionTotal.emitStallOver80Count += 1
+                }
+                if gapMs > 150.0 {
+                    window.emitStallOver150Count += 1
+                    sessionTotal.emitStallOver150Count += 1
+                }
+            }
+        }
+        lastMouseEmitMs = nowMs
+
+        switch source {
+        case .push:
+            window.pushFlushCount += 1
+            sessionTotal.pushFlushCount += 1
+        case .timer:
+            window.timerFlushCount += 1
+            sessionTotal.timerFlushCount += 1
+        case .immediate:
+            window.immediateFlushCount += 1
+            sessionTotal.immediateFlushCount += 1
+        }
+    }
+
+    /// 记录单次 `keepalivePumpQueue` 排队等待与 `Darwin.send` 耗时（ms）。
+    mutating func recordSendSample(queueWaitMs: Double, sendCallMs: Double) {
+        window.sendQueueWaitMs.record(queueWaitMs)
+        sessionTotal.sendQueueWaitMs.record(queueWaitMs)
+        window.sendCallMs.record(sendCallMs)
+        sessionTotal.sendCallMs.record(sendCallMs)
+    }
+
+    /// 合并从后台发送队列批量排空的发送耗时统计（免每帧跨线程锁争用）。
+    mutating func mergeSendTelemetry(queueWait: KvmLatencyStats, sendCall: KvmLatencyStats) {
+        window.sendQueueWaitMs.merge(queueWait)
+        sessionTotal.sendQueueWaitMs.merge(queueWait)
+        window.sendCallMs.merge(sendCall)
+        sessionTotal.sendCallMs.merge(sendCall)
+    }
+
+    mutating func recordArmedFrame() {
+        window.armedFrames += 1
+        sessionTotal.armedFrames += 1
+    }
+
+    mutating func recordModReconcileFix() {
+        window.modReconcileFixes += 1
+        sessionTotal.modReconcileFixes += 1
+    }
+
+    mutating func recordKeyEvent() {
+        window.keyEvents += 1
+        sessionTotal.keyEvents += 1
+    }
+
+    mutating func recordButtonEvent() {
+        window.buttonEvents += 1
+        sessionTotal.buttonEvents += 1
+    }
+
+    mutating func recordWheelEvent() {
+        window.wheelEvents += 1
+        sessionTotal.wheelEvents += 1
+    }
+
+    /// 滚动重置 2 秒窗口（保留会话累计统计与跨窗口相邻事件时间戳，消除窗口边界伪毛刺）。
+    mutating func rotateWindow() {
+        window.reset()
+    }
+
+    mutating func reset() {
+        window.reset()
+        sessionTotal.reset()
+        lastMouseEventNs = nil
+        lastMouseEmitMs = nil
+    }
+
+    /// 格式化当前 2 秒窗口紧凑单行遥测日志（严禁输出任何按键字符或键码）。
+    func formatWindowSummary(sessionId: UInt32, windowSec: Double) -> String {
+        Self.formatBucket(
+            prefix: String(format: "Soft KVM 遥测[#%u %.1fs]", sessionId, max(0.0, windowSec)),
+            bucket: window
+        )
+    }
+
+    /// 格式化整段跨屏会话退出时的紧凑单行汇总遥测日志。
+    func formatSessionSummary(sessionId: UInt32, totalSec: Double) -> String {
+        Self.formatBucket(
+            prefix: String(format: "Soft KVM 遥测汇总[#%u %.1fs]", sessionId, max(0.0, totalSec)),
+            bucket: sessionTotal
+        )
+    }
+
+    private static func formatBucket(prefix: String, bucket: KvmTelemetryBucket) -> String {
+        guard bucket.hasActivityOrAnomaly else {
+            return "\(prefix) idle"
+        }
+        let hidPart: String
+        if bucket.hidGapMs.count > 0 {
+            hidPart = String(
+                format: "hid=%.0fHz(n=%d p50=%.1f p95=%.1f max=%.1f >8=%d >16=%d)",
+                bucket.effectiveInputHz,
+                bucket.mouseMoveEvents,
+                bucket.hidGapMs.p50,
+                bucket.hidGapMs.p95,
+                bucket.hidGapMs.max,
+                bucket.hidGapOver8Count,
+                bucket.hidGapOver16Count
+            )
+        } else {
+            hidPart = "hid=0Hz(n=\(bucket.mouseMoveEvents))"
+        }
+
+        let tapPart: String
+        if bucket.tapQueueDelayMs.count > 0 {
+            tapPart = String(
+                format: "tapQ=%.1f/%.1f/%.1fms",
+                bucket.tapQueueDelayMs.p50,
+                bucket.tapQueueDelayMs.p95,
+                bucket.tapQueueDelayMs.max
+            )
+        } else {
+            tapPart = "tapQ=n/a"
+        }
+
+        let emitPart: String
+        if bucket.emitGapMs.count > 0 {
+            emitPart = String(
+                format: "emit=%.1f/%.1f/%.1fms(push=%d,tmr=%d,imm=%d,beat5-7=%d)",
+                bucket.emitGapMs.p50,
+                bucket.emitGapMs.p95,
+                bucket.emitGapMs.max,
+                bucket.pushFlushCount,
+                bucket.timerFlushCount,
+                bucket.immediateFlushCount,
+                bucket.beat5to7Count
+            )
+        } else {
+            emitPart = "emit=n/a(push=\(bucket.pushFlushCount),tmr=\(bucket.timerFlushCount),imm=\(bucket.immediateFlushCount),beat5-7=\(bucket.beat5to7Count))"
+        }
+
+        let sendQPart: String
+        if bucket.sendQueueWaitMs.count > 0 {
+            sendQPart = String(
+                format: "sendQ=%.1f/%.1f/%.1fms",
+                bucket.sendQueueWaitMs.p50,
+                bucket.sendQueueWaitMs.p95,
+                bucket.sendQueueWaitMs.max
+            )
+        } else {
+            sendQPart = "sendQ=n/a"
+        }
+
+        let sendPart: String
+        if bucket.sendCallMs.count > 0 {
+            sendPart = String(
+                format: "send=%.1f/%.1f/%.1fms",
+                bucket.sendCallMs.p50,
+                bucket.sendCallMs.p95,
+                bucket.sendCallMs.max
+            )
+        } else {
+            sendPart = "send=n/a"
+        }
+
+        let hidStallPart = String(
+            format: "hidStall(>40/80/150/max)=%d/%d/%d/%.1fms",
+            bucket.hidStallOver40Count,
+            bucket.hidStallOver80Count,
+            bucket.hidStallOver150Count,
+            bucket.hidMaxActiveGapMs
+        )
+        let emitStallPart = String(
+            format: "emitStall(>40/80/150/max)=%d/%d/%d/%.1fms",
+            bucket.emitStallOver40Count,
+            bucket.emitStallOver80Count,
+            bucket.emitStallOver150Count,
+            bucket.emitMaxActiveGapMs
+        )
+
+        return "\(prefix) \(hidPart) \(tapPart) \(emitPart) \(sendQPart) \(sendPart) armed=\(bucket.armedFrames) modFix=\(bucket.modReconcileFixes) ev=k:\(bucket.keyEvents),b:\(bucket.buttonEvents),w:\(bucket.wheelEvents) \(hidStallPart) \(emitStallPart)"
+    }
+}
+
+// MARK: - 跨屏态光标漂移检测护栏（防 AirDrop/前台应用激活导致 WindowServer 偷偷重关联硬件光标）
+
+public struct KvmCursorDriftGuard: Equatable, Sendable {
+    public let driftThresholdPoints: Double
+    public let reassertCooldownSeconds: Double
+    public let enterGraceSeconds: Double
+
+    private(set) var graceUntilUptime: Double?
+    private(set) var anchorEventLocation: CGPoint?
+    private(set) var lastReassertUptime: Double?
+
+    public init(
+        driftThresholdPoints: Double = 2.0,
+        reassertCooldownSeconds: Double = 0.20,
+        enterGraceSeconds: Double = 0.08
+    ) {
+        self.driftThresholdPoints = max(0.0, driftThresholdPoints)
+        self.reassertCooldownSeconds = max(0.0, reassertCooldownSeconds)
+        self.enterGraceSeconds = max(0.0, enterGraceSeconds)
+    }
+
+    public mutating func markCaptured(atUptime nowUptime: Double) {
+        graceUntilUptime = nowUptime + enterGraceSeconds
+        anchorEventLocation = nil
+        lastReassertUptime = nil
+    }
+
+    public mutating func markReasserted(atUptime nowUptime: Double) {
+        graceUntilUptime = nowUptime + enterGraceSeconds
+        anchorEventLocation = nil
+    }
+
+    public mutating func reset() {
+        graceUntilUptime = nil
+        anchorEventLocation = nil
+        lastReassertUptime = nil
+    }
+
+    public mutating func shouldReassert(
+        eventLocation: CGPoint,
+        nowUptime: Double
+    ) -> Bool {
+        guard eventLocation.x.isFinite, eventLocation.y.isFinite else {
+            return false
+        }
+        if let graceUntil = graceUntilUptime, nowUptime < graceUntil {
+            return false
+        }
+        guard let anchor = anchorEventLocation else {
+            anchorEventLocation = eventLocation
+            return false
+        }
+        let drift = hypot(Double(eventLocation.x - anchor.x), Double(eventLocation.y - anchor.y))
+        guard drift.isFinite, drift > driftThresholdPoints else {
+            return false
+        }
+        if let lastReassert = lastReassertUptime, (nowUptime - lastReassert) < reassertCooldownSeconds {
+            return false
+        }
+        lastReassertUptime = nowUptime
+        anchorEventLocation = nil
+        graceUntilUptime = nowUptime + enterGraceSeconds
+        return true
+    }
+
+    /// 跨屏态漂移重申时的停泊点策略：
+    /// - 常规跨屏态（`hasActiveDeferredDrag == false`）：严禁传入 `warpTo` 调用 `CGWarpMouseCursorPosition`（返回 `nil`），
+    ///   仅维持隐藏平衡计数，彻底根除后台态每秒 WindowServer 150~230ms 全局输入抑制（`hidStall`）；
+    /// - 延迟文件拖拽跨屏挂起态（`hasActiveDeferredDrag == true`）：按需停泊至安全停泊点防误投。
+    public static func reassertWarpTarget(
+        lastParkingPoint: CGPoint?,
+        hasActiveDeferredDrag: Bool
+    ) -> CGPoint? {
+        hasActiveDeferredDrag ? lastParkingPoint : nil
+    }
+
+    /// 后台态常规跨屏漂移重申预算：
+    /// - 延迟文件拖拽挂起态（`hasActiveDeferredDrag == true`）：允许持续按需停泊，防止本地拖拽触发弹簧文件夹；
+    /// - 常规跨屏态（`hasActiveDeferredDrag == false`）：单次会话最多重申 1 次（应对前台临时弹窗打断）；
+    ///   若 WindowServer 在后台持续忽略 `CGAssociateMouseAndMouseCursorPosition(0)`，禁止 5Hz 反复调用触发 150~700ms `hidStall`。
+    public static func shouldExecuteDriftReassert(
+        hasActiveDeferredDrag: Bool,
+        nonDragReassertCount: Int
+    ) -> Bool {
+        hasActiveDeferredDrag || nonDragReassertCount < 1
+    }
+}
+
+/// 吸收 macOS `CGWarpMouseCursorPosition` 注入到紧随其后的首帧硬件 `CGEvent` 的虚假位移跳变 `(warpTarget - preWarpPos)`：
+/// - 实测 macOS 26/27 WindowServer 在后台未真正解耦时调用 `CGWarpMouseCursorPosition(park)`，
+///   紧接着的首帧硬件鼠标事件（`dt = +0.1..+2.4ms`）会携带 `delta ≈ (park - preWarp) + realDelta`；
+/// - 同时拦截 `eventTimestampNs < warpTimestampNs` 的 Warp 前旧管线残帧；
+/// - 若系统已真解耦未注入跳变（小位移真移动），绝不误杀，最多观察 4 个非零帧或 120ms 后自动解除。
+public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
+    public struct PendingWarp: Equatable, Sendable {
+        public let expectedDeltaX: Double
+        public let expectedDeltaY: Double
+        public let warpTimestampNs: UInt64
+        public var observedNonZeroPostFrames: Int
+    }
+
+    public static let defaultMaxWindowNs: UInt64 = 120_000_000
+    public static let defaultMaxObservedFrames: Int = 4
+
+    public private(set) var pendingWarp: PendingWarp?
+
+    public init() {}
+
+    public var isArmed: Bool { pendingWarp != nil }
+
+    public mutating func reset() {
+        pendingWarp = nil
+    }
+
+    public mutating func arm(from preWarpPoint: CGPoint, to targetPoint: CGPoint, warpTimestampNs: UInt64) {
+        let wx = Double(targetPoint.x - preWarpPoint.x)
+        let wy = Double(targetPoint.y - preWarpPoint.y)
+        guard wx.isFinite, wy.isFinite else {
+            pendingWarp = nil
+            return
+        }
+        guard hypot(wx, wy) >= 4.0 else {
+            pendingWarp = nil
+            return
+        }
+        pendingWarp = PendingWarp(
+            expectedDeltaX: wx,
+            expectedDeltaY: wy,
+            warpTimestampNs: warpTimestampNs,
+            observedNonZeroPostFrames: 0
+        )
+    }
+
+    /// 过滤一帧硬件鼠标位移：返回 `true` 表示该帧为 Warp 前残帧或 Warp 污染跳变帧，应静默丢弃不向对端转发。
+    public mutating func shouldDrop(dx: Int32, dy: Int32, eventTimestampNs: UInt64) -> Bool {
+        guard var pending = pendingWarp else {
+            return false
+        }
+        if eventTimestampNs > 0 && pending.warpTimestampNs > 0 && eventTimestampNs < pending.warpTimestampNs {
+            return true
+        }
+        if eventTimestampNs > 0 && pending.warpTimestampNs > 0,
+           (eventTimestampNs - pending.warpTimestampNs) > Self.defaultMaxWindowNs {
+            pendingWarp = nil
+            return false
+        }
+        if dx == 0 && dy == 0 {
+            return false
+        }
+
+        let fx = Double(dx)
+        let fy = Double(dy)
+        let warpMag = hypot(pending.expectedDeltaX, pending.expectedDeltaY)
+        let rawMag = hypot(fx, fy)
+        let resMag = hypot(fx - pending.expectedDeltaX, fy - pending.expectedDeltaY)
+        let tol = (warpMag < 20.0) ? min(4.0, warpMag * 0.4) : max(64.0, warpMag * 0.25)
+
+        if rawMag >= max(3.0, warpMag * 0.5) && resMag <= tol && resMag < rawMag * 0.5 {
+            pendingWarp = nil
+            return true
+        }
+
+        pending.observedNonZeroPostFrames += 1
+        if pending.observedNonZeroPostFrames >= Self.defaultMaxObservedFrames {
+            pendingWarp = nil
+        } else {
+            pendingWarp = pending
+        }
+        return false
+    }
+}
+
+/// 实屏校准会话的角色仲裁与退出会话保持纯逻辑策略（供 `ScreenCalibrationController`、`SoftKvmController` 与回归单测共用）
+enum SoftKvmCalibrationPolicy {
+    /// 启动本地实屏校准时严格解耦 `initiatorHostId` 与 `activeDriverHostId`
+    static func resolveActiveDriverHostId(
+        localHostId: String,
+        peerHostId: String?,
+        peerConnected: Bool,
+        currentState: SoftKvmState,
+        isKvmEnabled: Bool,
+        persistentRole: SoftKvmRole
+    ) -> String {
+        guard peerConnected, let peerId = peerHostId, !peerId.isEmpty else {
+            return localHostId
+        }
+        switch currentState {
+        case .controlledByPeer:
+            return peerId
+        case .crossedToPeer:
+            return localHostId
+        case .locked, .armedLocal, .blockedNoPeerDisplay:
+            if isKvmEnabled {
+                return persistentRole == .controller ? localHostId : peerId
+            }
+            return localHostId
+        }
+    }
+
+    /// 退出校准会话时是否平滑保留当前在途 Soft KVM 会话（不调用 `emergencyReleaseAndReset`）
+    static func shouldPreserveSessionOnCalibrationExit(
+        preserveRequested: Bool,
+        isKvmEnabled: Bool,
+        persistentRole: SoftKvmRole,
+        calibrationRoleOverride: SoftKvmRole?
+    ) -> Bool {
+        preserveRequested && isKvmEnabled && calibrationRoleOverride == persistentRole
+    }
+
+    /// 免按键 `.locked` 态收到 `emergency_reclaim` 后的退避冷却窗口（毫秒）
+    static let emergencyReclaimBackoffMs: Int64 = 600
+
+    /// 实屏校准蓝边复合抓取热区：全边紧贴核心轨 `[0..32.0 pt]` ∪ 蓝段中点双向手柄胶囊热区 `[0..64.0 pt] × [mid - 52.0, mid + 52.0]`
+    /// （短蓝缝 `< 96pt` 按胶囊缩放比例收窄手柄高度与深度，`< 36pt` 不绘胶囊仅保留核心轨）
+    static let blueSeamCoreHotzonePt: Double = 32.0
+    static let blueSeamHandleDepthPt: Double = 64.0
+    static let blueSeamHandleHalfLengthPt: Double = 52.0
+    static let blueSeamHandleFullSegmentMinPt: Double = 96.0
+    static let blueSeamHandleMinSegmentPt: Double = 36.0
+
+    static func isPointInBlueSeamHotzone(
+        inwardDistPt: Double,
+        tangentPt: Double,
+        segmentStartPt: Double,
+        segmentEndPt: Double
+    ) -> Bool {
+        let segLen = segmentEndPt - segmentStartPt
+        guard segLen > 0.5 else { return false }
+        // 1. 全边紧贴核心轨 [0..32.0 pt]（保留 2pt 贴边防抖容差）
+        if inwardDistPt >= -2.0 && inwardDistPt <= blueSeamCoreHotzonePt
+            && tangentPt >= segmentStartPt - 2.0 && tangentPt <= segmentEndPt + 2.0 {
+            return true
+        }
+        // 2. 蓝段中点双向手柄胶囊热区 [0..64.0 pt] × [mid - 52.0, mid + 52.0]
+        guard segLen >= blueSeamHandleMinSegmentPt else { return false }
+        let scale = segLen >= blueSeamHandleFullSegmentMinPt ? 1.0 : (segLen / blueSeamHandleFullSegmentMinPt)
+        let handleDepth = max(blueSeamCoreHotzonePt, 8.0 + (blueSeamHandleDepthPt - 8.0) * scale)
+        let halfSpan = blueSeamHandleHalfLengthPt * scale
+        let mid = (segmentStartPt + segmentEndPt) * 0.5
+        return inwardDistPt >= -2.0 && inwardDistPt <= handleDepth
+            && tangentPt >= mid - halfSpan && tangentPt <= mid + halfSpan
+    }
+
+    /// 蓝缝拖拽无截断切向累加器（纯函数）：
+    /// - 竖缝仅累加 `deltaY`，横缝仅累加 `deltaX`；切向增量为 `0` 时保持原位绝不回跳；
+    /// - `accumulatedTangentPt` 无上限截断（窄屏如 iPad Sidecar 也能单次拖完整条宽屏区间）；
+    /// - `visualRailPoint` 仅用于读数胶囊/轨道指示，钳位在所拖屏幕边内 `2.0pt` 轨道上。
+    static func accumulateSeamDrag(
+        axis: WorkspaceSeamAxis,
+        edge: PeerScreenEdge,
+        displayBounds: CGRect,
+        startCursorCGPoint: CGPoint,
+        currentAccumulatedTangentPt: Double,
+        currentVisualPoint: CGPoint,
+        deltaX: Double,
+        deltaY: Double
+    ) -> (accumulatedTangentPt: Double, visualPoint: CGPoint, moved: Bool) {
+        let tangentDelta: Double = (axis == .vertical) ? deltaY : deltaX
+        guard abs(tangentDelta) > 1e-9 else {
+            return (currentAccumulatedTangentPt, currentVisualPoint, false)
+        }
+        let nextAccum = currentAccumulatedTangentPt + tangentDelta
+        var nextVisual = currentVisualPoint
+        let minX = Double(displayBounds.minX) + 1.0
+        let maxX = Double(displayBounds.minX) + max(Double(displayBounds.width) - 1.0, 1.0)
+        let minY = Double(displayBounds.minY) + 1.0
+        let maxY = Double(displayBounds.minY) + max(Double(displayBounds.height) - 1.0, 1.0)
+        switch axis {
+        case .vertical:
+            let rawY = Double(startCursorCGPoint.y) + nextAccum
+            nextVisual.y = CGFloat(PeerLayoutEngine.clamp(rawY, min: minY, max: maxY))
+            nextVisual.x = CGFloat(
+                edge == .left
+                    ? (Double(displayBounds.minX) + 2.0)
+                    : (Double(displayBounds.minX) + max(Double(displayBounds.width) - 2.0, 0.0))
+            )
+        case .horizontal:
+            let rawX = Double(startCursorCGPoint.x) + nextAccum
+            nextVisual.x = CGFloat(PeerLayoutEngine.clamp(rawX, min: minX, max: maxX))
+            nextVisual.y = CGFloat(
+                edge == .top
+                    ? (Double(displayBounds.minY) + 2.0)
+                    : (Double(displayBounds.minY) + max(Double(displayBounds.height) - 2.0, 0.0))
+            )
+        }
+        return (nextAccum, nextVisual, true)
+    }
+
+    /// 根据无截断切向累加位移换算物理毫米偏移（mm）
+    static func pointerDeltaMm(
+        accumulatedTangentPt: Double,
+        axis: WorkspaceSeamAxis,
+        display: PeerDisplayDescriptor,
+        placement: UnifiedDisplayPlacement
+    ) -> Double {
+        switch axis {
+        case .vertical:
+            let mmPerPt = placement.heightMm / max(display.boundsH, 1.0)
+            return accumulatedTangentPt * mmPerPt
+        case .horizontal:
+            let mmPerPt = placement.widthMm / max(display.boundsW, 1.0)
+            return accumulatedTangentPt * mmPerPt
+        }
+    }
+
+    /// 蓝缝拖拽松手时的安全落点：距物理屏边内缩 `6.0pt`（避开 `edgeHitTolerancePt = 3.0pt` 防止松手瞬间误跨屏）
+    static func safeReleasePoint(
+        dragCursorCGPoint: CGPoint,
+        display: PeerDisplayDescriptor,
+        edge: PeerScreenEdge,
+        insetPt: Double = SoftKvmWireConstants.edgeEntryInsetPt
+    ) -> CGPoint {
+        let minX = display.boundsX + 1.0
+        let maxX = display.boundsX + max(display.boundsW - 1.0, 1.0)
+        let minY = display.boundsY + 1.0
+        let maxY = display.boundsY + max(display.boundsH - 1.0, 1.0)
+        let clampedX = PeerLayoutEngine.clamp(Double(dragCursorCGPoint.x), min: minX, max: maxX)
+        let clampedY = PeerLayoutEngine.clamp(Double(dragCursorCGPoint.y), min: minY, max: maxY)
+        switch edge {
+        case .left:
+            return CGPoint(x: PeerLayoutEngine.clamp(display.boundsX + insetPt, min: minX, max: maxX), y: clampedY)
+        case .right:
+            return CGPoint(x: PeerLayoutEngine.clamp(display.boundsX + display.boundsW - insetPt, min: minX, max: maxX), y: clampedY)
+        case .top:
+            return CGPoint(x: clampedX, y: PeerLayoutEngine.clamp(display.boundsY + insetPt, min: minY, max: maxY))
+        case .bottom:
+            return CGPoint(x: clampedX, y: PeerLayoutEngine.clamp(display.boundsY + display.boundsH - insetPt, min: minY, max: maxY))
+        }
+    }
+
+    /// 屏幕命中解析：优先严格无外扩矩形匹配（杜绝上下/左右紧邻同机屏前 1.5pt 被邻屏误抢），仅无精确命中时退回 `-1.5pt` 容差。
+    static func matchDisplay(
+        at cgPoint: CGPoint,
+        in displays: [PeerDisplayDescriptor],
+        tolerancePt: Double = 1.5
+    ) -> PeerDisplayDescriptor? {
+        if let exact = displays.first(where: { d in
+            CGRect(x: d.boundsX, y: d.boundsY, width: d.boundsW, height: d.boundsH).contains(cgPoint)
+        }) {
+            return exact
+        }
+        return displays.first(where: { d in
+            CGRect(x: d.boundsX, y: d.boundsY, width: d.boundsW, height: d.boundsH)
+                .insetBy(dx: -tolerancePt, dy: -tolerancePt)
+                .contains(cgPoint)
+        })
+    }
+}
+
+// MARK: - 校准模式单按 ESC 截停状态机（100% 吞掉 keyDown + autorepeat + 退出后配对 keyUp，2s 超时自清兜底）
+
+enum KvmCalibrationEscDecision: Equatable, Sendable {
+    case passThrough
+    case swallowOnly
+    case swallowAndExitCalibration
+    case swallowAndRefreshTap
+}
+
+struct KvmCalibrationEscInterceptor: Equatable, Sendable {
+    static let pendingUpTimeoutMs: Int64 = 2000
+
+    private(set) var isPendingUp: Bool = false
+    private(set) var armedAtMs: Int64 = 0
+
+    mutating func handleKeyEvent(
+        keyCode: UInt16,
+        isKeyDown: Bool,
+        isAutorepeat: Bool,
+        isCalibrationActive: Bool,
+        nowMs: Int64
+    ) -> KvmCalibrationEscDecision {
+        guard keyCode == UInt16(kVK_Escape) else {
+            return .passThrough
+        }
+
+        if isCalibrationActive {
+            if isKeyDown {
+                if !isAutorepeat && !isPendingUp {
+                    isPendingUp = true
+                    armedAtMs = nowMs
+                    return .swallowAndExitCalibration
+                }
+                return .swallowOnly
+            } else {
+                isPendingUp = false
+                armedAtMs = 0
+                return .swallowAndRefreshTap
+            }
+        }
+
+        if isPendingUp {
+            if nowMs - armedAtMs > Self.pendingUpTimeoutMs {
+                isPendingUp = false
+                armedAtMs = 0
+                return .passThrough
+            }
+            if isKeyDown {
+                return .swallowOnly
+            } else {
+                isPendingUp = false
+                armedAtMs = 0
+                return .swallowAndRefreshTap
+            }
+        }
+
+        return .passThrough
+    }
+
+    @discardableResult
+    mutating func expireIfNeeded(nowMs: Int64) -> Bool {
+        guard isPendingUp, nowMs - armedAtMs > Self.pendingUpTimeoutMs else {
+            return false
+        }
+        isPendingUp = false
+        armedAtMs = 0
+        return true
+    }
+
+    mutating func reset() {
+        isPendingUp = false
+        armedAtMs = 0
+    }
+}
+
+// MARK: - 滚轮归一化与亚格小数累加器（120 单位 = 1 标准格，防高精度触控板吞零）
+
+struct KvmScrollWheelAccumulator: Equatable, Sendable {
+    private(set) var outRemX: Double = 0
+    private(set) var outRemY: Double = 0
+    private(set) var inRemX: Double = 0
+    private(set) var inRemY: Double = 0
+
+    mutating func reset() {
+        outRemX = 0
+        outRemY = 0
+        inRemX = 0
+        inRemY = 0
+    }
+
+    /// 发送端（macOS -> Wire）：将 macOS 滚轮/触控板增量归一化到传统非反转极性（`+120` = 向上，`-120` = 向下）。
+    /// - Parameters:
+    ///   - deltaX: 水平增量（连续模式下为点/像素，离散模式下为行数/格数）
+    ///   - deltaY: 垂直增量（macOS 滚动事件方向；若 `isNaturalScrolling == true` 则取反还原为传统方向）
+    ///   - isContinuous: `true` 表示触控板/高精度平滑滚动，`false` 表示机械滚轮刻度
+    ///   - isNaturalScrolling: 发送端事件是否已由 macOS 施加“自然滚动”方向反转
+    mutating func encodeOutgoing(
+        deltaX: Double,
+        deltaY: Double,
+        isContinuous: Bool,
+        isNaturalScrolling: Bool
+    ) -> (wireX: Int32, wireY: Int32)? {
+        let sign: Double = isNaturalScrolling ? -1.0 : 1.0
+        let effX: Double
+        let effY: Double
+        if isContinuous {
+            effX = deltaX
+            effY = deltaY
+        } else {
+            // macOS IOHID 对连续拨动物理滚轮会施加激进的指数加速（单格跳至 ±15..30），
+            // 发往 Windows 会排入数十格平滑滚动导致 1~2s 慢滑滞后；此处对 >1 格突增做对数阻尼限幅。
+            effX = Self.dampenDiscreteNotches(deltaX)
+            effY = Self.dampenDiscreteNotches(deltaY)
+        }
+        let scale: Double = isContinuous
+            ? SoftKvmWireConstants.wheelWireUnitsPerPixel
+            : Double(SoftKvmWireConstants.wheelUnitsPerNotch)
+        let (intX, remX) = Self.extractIntAndRemainder(effX * sign * scale + outRemX)
+        let (intY, remY) = Self.extractIntAndRemainder(effY * sign * scale + outRemY)
+        outRemX = remX
+        outRemY = remY
+        guard intX != 0 || intY != 0 else { return nil }
+        return (wireX: intX, wireY: intY)
+    }
+
+    /// 接收端（Wire -> macOS）：统一转换为 `.pixel`（`isContinuous = 1`）像素级平滑注入（120 线单位 = 30px）：
+    /// 1. 小幅度增量（如 `±4..±30`）通过小数余数累加永不吞零；
+    /// 2. 注入事件自带 `scrollWheelEventIsContinuous = 1`，使本机安装 `Mos`（开启「反转滚轮方向」）与未安装 `Mos` 的 Mac 方向 100% 一致，杜绝被 `Mos` 二次反转。
+    mutating func decodeIncoming(
+        wireX: Int32,
+        wireY: Int32,
+        isContinuous: Bool
+    ) -> (deltaX: Int32, deltaY: Int32, usePixelUnits: Bool)? {
+        _ = isContinuous
+        let (intX, remX) = Self.extractIntAndRemainder(Double(wireX) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemX)
+        let (intY, remY) = Self.extractIntAndRemainder(Double(wireY) / SoftKvmWireConstants.wheelWireUnitsPerPixel + inRemY)
+        inRemX = remX
+        inRemY = remY
+        guard intX != 0 || intY != 0 else { return nil }
+        return (deltaX: intX, deltaY: intY, usePixelUnits: true)
+    }
+
+    private static func dampenDiscreteNotches(_ rawNotches: Double) -> Double {
+        let mag = abs(rawNotches)
+        guard mag > 1.0 else { return rawNotches }
+        let damped = min(SoftKvmWireConstants.maxDiscreteWheelNotchesPerTick, 1.0 + log2(mag))
+        return rawNotches >= 0 ? damped : -damped
+    }
+
+    private static func extractIntAndRemainder(_ value: Double) -> (Int32, Double) {
+        let nearest = value.rounded()
+        if abs(value - nearest) < 1e-9 {
+            return (Int32(nearest), 0.0)
+        }
+        let whole = value.rounded(.towardZero)
+        return (Int32(whole), value - whole)
+    }
+}
+
+// MARK: - 3× Esc 紧急收回检测器（800ms 内连按 3 次）
+
+struct TripleEscapeDetector: Equatable, Sendable {
+    let windowMs: Int64
+    private(set) var pressTimestampsMs: [Int64] = []
+
+    init(windowMs: Int64 = SoftKvmWireConstants.tripleEscapeWindowMs) {
+        self.windowMs = windowMs
+    }
+
+    mutating func recordEscapeDown(atMs nowMs: Int64, isRepeat: Bool = false) -> Bool {
+        guard !isRepeat else { return false }
+        let cutoff = nowMs - windowMs
+        pressTimestampsMs.removeAll { $0 < cutoff }
+        pressTimestampsMs.append(nowMs)
+        if pressTimestampsMs.count >= 3 {
+            pressTimestampsMs.removeAll()
+            return true
+        }
+        return false
+    }
+
+    mutating func reset() {
+        pressTimestampsMs.removeAll()
+    }
+}
+
+// MARK: - 防粘键追踪器与 450ms 看门狗（Key-Up Sweep）
+
+struct KeyUpSweepTracker: Equatable, Sendable {
+    private(set) var pressedHidKeys: Set<UInt16> = []
+    private(set) var pressedMouseButtons: Set<UInt16> = []
+    private(set) var lastActivityMs: Int64?
+
+    var hasPressedInputs: Bool {
+        !pressedHidKeys.isEmpty || !pressedMouseButtons.isEmpty
+    }
+
+    mutating func touch(atMs nowMs: Int64) {
+        lastActivityMs = nowMs
+    }
+
+    mutating func recordKey(hidUsage: UInt16, isDown: Bool, atMs nowMs: Int64) {
+        lastActivityMs = nowMs
+        if isDown {
+            pressedHidKeys.insert(hidUsage)
+        } else {
+            pressedHidKeys.remove(hidUsage)
+        }
+    }
+
+    mutating func recordMouseButton(_ buttonCode: UInt16, isDown: Bool, atMs nowMs: Int64) {
+        lastActivityMs = nowMs
+        if isDown {
+            pressedMouseButtons.insert(buttonCode)
+        } else {
+            pressedMouseButtons.remove(buttonCode)
+        }
+    }
+
+    func isWatchdogExpired(nowMs: Int64, timeoutMs: Int64 = SoftKvmWireConstants.watchdogTimeoutMs) -> Bool {
+        guard let last = lastActivityMs else { return false }
+        return (nowMs - last) > timeoutMs
+    }
+
+    /// 无条件排空所有按住的按键与鼠标键，返回确定性有序释放清单（非修饰键先释放，修饰键随后释放）。
+    mutating func drainSweep() -> (keys: [UInt16], buttons: [UInt16]) {
+        let nonModifiers = pressedHidKeys.filter { !HidKeyMap.isModifier($0) }.sorted()
+        let modifiers = pressedHidKeys.filter { HidKeyMap.isModifier($0) }.sorted()
+        let buttons = pressedMouseButtons.sorted()
+        pressedHidKeys.removeAll()
+        pressedMouseButtons.removeAll()
+        lastActivityMs = nil
+        return (keys: nonModifiers + modifiers, buttons: buttons)
+    }
+}
+
+// MARK: - 对端活跃屏幕与 PortHostSync 拓扑门禁（防止光标穿越到无活跃屏幕的“黑洞”）
+
+enum SoftKvmTopologyBlockReason: Equatable, Sendable {
+    case peerDisconnected
+    case noPeerActiveDisplay
+    case noSharedLayoutOrSeam
+}
+
+enum SoftKvmTopologyGate {
+    /// 评估当前是否允许穿越至对端：
+    /// 1. 链路必须在线；
+    /// 2. 对端拓扑必须上报 `activeDisplayCount > 0` 且存在 `isActive == true` 的显示面；
+    /// 3. 结合 `PortHostSync` 智能屏租约快照：若所有智能/共享屏幕当前都归本机占有且对端无任何其它独立活跃屏，
+    ///    则拦截跨屏避免光标掉入对端黑屏。
+    static func evaluate(
+        isPeerConnected: Bool,
+        peerTopology: PeerHostTopology?,
+        portHostAllSharedDisplaysOnLocal: Bool = false,
+        peerIndependentActiveDisplayCount: Int? = nil
+    ) -> SoftKvmTopologyBlockReason? {
+        guard isPeerConnected else {
+            return .peerDisconnected
+        }
+        guard let peerTopology,
+              peerTopology.activeDisplayCount > 0,
+              peerTopology.displays.contains(where: \.isActive) else {
+            return .noPeerActiveDisplay
+        }
+        if portHostAllSharedDisplaysOnLocal {
+            if let independentCount = peerIndependentActiveDisplayCount, independentCount <= 0 {
+                return .noPeerActiveDisplay
+            }
+        }
+        return nil
+    }
+
+    /// 从本机与对端拓扑判断“对端是否确无任何独立活跃可见画面”。
+    /// 信任 `peerTopology.activeDisplayCount > 0` 与 `displays.contains(where: \.isActive)`，
+    /// 严禁因为 `peerDisp.isSmartMonitor == true` 而误过滤双独立智能显示器（如两台 `XMI27B3`）。
+    static func allSharedScreensOwnedByLocal(
+        localHostId: String,
+        smartMonitorPortLeases: [[PortHostLease]],
+        localActiveDisplayKeys: Set<String>,
+        peerTopology: PeerHostTopology?,
+        localTopology: PeerHostTopology? = nil
+    ) -> (allSharedOnLocal: Bool, peerIndependentActiveCount: Int) {
+        _ = localHostId
+        _ = smartMonitorPortLeases
+        _ = localActiveDisplayKeys
+        guard let peerTopology else {
+            return (false, 0)
+        }
+        guard peerTopology.activeDisplayCount > 0 else {
+            return (true, 0)
+        }
+
+        let activeLocalDisplays = (localTopology?.displays ?? []).filter(\.isActive)
+        let activePeerDisplays = peerTopology.displays.filter { peerDisp in
+            guard peerDisp.isActive else { return false }
+            let ownedByLocal = activeLocalDisplays.contains { localDisp in
+                PeerLayoutEngine.isSamePhysicalDisplay(localDisp, peerDisp)
+            }
+            return !ownedByLocal
+        }
+        if activePeerDisplays.isEmpty {
+            return (true, 0)
+        }
+        return (false, activePeerDisplays.count)
+    }
+}
+
+// MARK: - 双向布局几何解析与 Option 1 门户接缝描述
+
+struct SoftKvmResolvedSeam: Equatable, Sendable {
+    let localDisplay: PeerDisplayDescriptor
+    let peerDisplay: PeerDisplayDescriptor
+    /// 本机屏幕面向对端的穿越边界（`.left` / `.right` / `.top` / `.bottom`）
+    let localEdge: PeerScreenEdge
+    /// 本机屏幕该边界上的有效物理重叠段起止（逻辑点；左右边为 Y 轴，上下边为 X 轴）
+    let localSeamStartPt: Double
+    let localSeamEndPt: Double
+    /// 原始 `SharedPeerLayout` 中的锚点信息（供精确正逆向映射）
+    let localIsAnchor: Bool
+    let edgeOnAnchor: PeerScreenEdge
+    let offsetMm: Double
+    let overlapLengthMm: Double
+
+    /// 将本机边界点映射为对端屏幕入口坐标（自动向对端内侧缩进 `edgeEntryInsetPt = 6.0` 逻辑单位防反弹）
+    func mapLocalToPeerEntry(cursorPoint: CGPoint) -> CGPoint {
+        let mapped: CGPoint
+        if localIsAnchor {
+            mapped = PeerLayoutEngine.mapAnchorToPeer(
+                cursorPoint: cursorPoint,
+                anchor: localDisplay,
+                peer: peerDisplay,
+                edgeOnAnchor: edgeOnAnchor,
+                offsetMm: offsetMm
+            )
+        } else {
+            mapped = PeerLayoutEngine.mapPeerToAnchor(
+                cursorPoint: cursorPoint,
+                anchor: peerDisplay,
+                peer: localDisplay,
+                edgeOnAnchor: edgeOnAnchor,
+                offsetMm: offsetMm
+            )
+        }
+        return Self.clampEntryPointInside(
+            mapped,
+            target: peerDisplay,
+            enteringFromSourceEdge: localEdge,
+            inset: SoftKvmWireConstants.edgeEntryInsetPt
+        )
+    }
+
+    /// 当本机处于受控态（Controlled）并向 `localEdge` 边缘滑回主控端时，
+    /// 计算返回主控端屏幕的精确物理毫米落点（内缩 `edgeEntryInsetPt = 6.0` 逻辑单位防反弹）。
+    func mapControlledLocalToMasterReturn(cursorPoint: CGPoint) -> CGPoint {
+        mapLocalToPeerEntry(cursorPoint: cursorPoint)
+    }
+
+    /// 检测移动 `(prev -> cur, delta)` 是否命中本机穿越边界的重叠接缝段，返回边界上的精确交点 `crossPt`：
+    /// 1. **跨内接缝线段穿越**：支持夹心布局（如 `[Mac 竖屏 (-1440..0)] | [Windows] | [Mac 内置 (0..1512)]`）单帧从 `-15` 直接跨到 `+20`；
+    /// 2. **外边缘顶墙命中**：`cur` 位于 `edge ± 3.0pt`、平行坐标位于 `[seamMin - 2.0, seamMax + 2.0]` 且 `delta` 严格朝边界推挤。
+    func crossingHitPoint(from prev: CGPoint?, to cur: CGPoint, delta: CGVector) -> CGPoint? {
+        let tol = SoftKvmWireConstants.edgeHitTolerancePt
+        let seamMin = min(localSeamStartPt, localSeamEndPt) - 2.0
+        let seamMax = max(localSeamStartPt, localSeamEndPt) + 2.0
+        let minX = localDisplay.boundsX
+        let maxX = localDisplay.boundsX + localDisplay.boundsW
+        let minY = localDisplay.boundsY
+        let maxY = localDisplay.boundsY + localDisplay.boundsH
+
+        switch localEdge {
+        case .right:
+            let edgeX = maxX
+            if let prev {
+                let dxSeg = Double(cur.x - prev.x)
+                if Double(prev.x) >= minX - 2.0 && Double(prev.x) <= edgeX + 1.5
+                    && Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0
+                    && Double(cur.x) > edgeX && dxSeg > 0 {
+                    let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
+                    let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
+                    if crossY >= seamMin && crossY <= seamMax {
+                        return CGPoint(x: edgeX, y: crossY)
+                    }
+                }
+            }
+            let atEdge = Double(cur.x) >= edgeX - tol && Double(cur.x) <= edgeX + tol
+            let prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+            let inSeam = Double(cur.y) >= seamMin && Double(cur.y) <= seamMax
+            if atEdge && prevOk && inSeam && delta.dx > 0 {
+                return CGPoint(x: edgeX, y: Double(cur.y))
+            }
+            return nil
+
+        case .left:
+            let edgeX = minX
+            if let prev {
+                let dxSeg = Double(cur.x - prev.x)
+                if Double(prev.x) <= maxX + 2.0 && Double(prev.x) >= edgeX - 1.5
+                    && Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0
+                    && Double(cur.x) < edgeX && dxSeg < 0 {
+                    let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
+                    let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
+                    if crossY >= seamMin && crossY <= seamMax {
+                        return CGPoint(x: edgeX, y: crossY)
+                    }
+                }
+            }
+            let atEdge = Double(cur.x) <= edgeX + tol && Double(cur.x) >= edgeX - tol
+            let prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+            let inSeam = Double(cur.y) >= seamMin && Double(cur.y) <= seamMax
+            if atEdge && prevOk && inSeam && delta.dx < 0 {
+                return CGPoint(x: edgeX, y: Double(cur.y))
+            }
+            return nil
+
+        case .bottom:
+            let edgeY = maxY
+            if let prev {
+                let dySeg = Double(cur.y - prev.y)
+                if Double(prev.y) >= minY - 2.0 && Double(prev.y) <= edgeY + 1.5
+                    && Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0
+                    && Double(cur.y) > edgeY && dySeg > 0 {
+                    let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
+                    let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
+                    if crossX >= seamMin && crossX <= seamMax {
+                        return CGPoint(x: crossX, y: edgeY)
+                    }
+                }
+            }
+            let atEdge = Double(cur.y) >= edgeY - tol && Double(cur.y) <= edgeY + tol
+            let prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+            let inSeam = Double(cur.x) >= seamMin && Double(cur.x) <= seamMax
+            if atEdge && prevOk && inSeam && delta.dy > 0 {
+                return CGPoint(x: Double(cur.x), y: edgeY)
+            }
+            return nil
+
+        case .top:
+            let edgeY = minY
+            if let prev {
+                let dySeg = Double(cur.y - prev.y)
+                if Double(prev.y) <= maxY + 2.0 && Double(prev.y) >= edgeY - 1.5
+                    && Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0
+                    && Double(cur.y) < edgeY && dySeg < 0 {
+                    let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
+                    let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
+                    if crossX >= seamMin && crossX <= seamMax {
+                        return CGPoint(x: crossX, y: edgeY)
+                    }
+                }
+            }
+            let atEdge = Double(cur.y) <= edgeY + tol && Double(cur.y) >= edgeY - tol
+            let prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+            let inSeam = Double(cur.x) >= seamMin && Double(cur.x) <= seamMax
+            if atEdge && prevOk && inSeam && delta.dy < 0 {
+                return CGPoint(x: Double(cur.x), y: edgeY)
+            }
+            return nil
+        }
+    }
+
+    /// 检测单点光标是否命中本机穿越边界的重叠接缝段（向后兼容便捷方法）
+    func isPointAtCrossingEdge(_ point: CGPoint, delta: CGVector) -> Bool {
+        crossingHitPoint(from: nil, to: point, delta: delta) != nil
+    }
+
+    /// 计算穿越瞬间本机光标应锚定停放的精确退出点（紧贴 `crossPt` 并向 `localDisplay` 内侧缩进 `1.0 pt`），
+    /// 绝不把本机光标跳回屏幕中心，也避免夹心布局下越界落到相邻同系统屏幕上。
+    func localExitAnchorPoint(from crossPt: CGPoint, inset: Double = 1.0) -> CGPoint {
+        let minX = localDisplay.boundsX
+        let maxX = localDisplay.boundsX + max(localDisplay.boundsW - 1.0, 0.0)
+        let minY = localDisplay.boundsY
+        let maxY = localDisplay.boundsY + max(localDisplay.boundsH - 1.0, 0.0)
+        let clampedX = PeerLayoutEngine.clamp(Double(crossPt.x), min: minX, max: maxX)
+        let clampedY = PeerLayoutEngine.clamp(Double(crossPt.y), min: minY, max: maxY)
+
+        switch localEdge {
+        case .right:
+            return CGPoint(
+                x: PeerLayoutEngine.clamp(localDisplay.boundsX + localDisplay.boundsW - inset, min: minX, max: maxX),
+                y: clampedY
+            )
+        case .left:
+            return CGPoint(
+                x: PeerLayoutEngine.clamp(minX + inset, min: minX, max: maxX),
+                y: clampedY
+            )
+        case .bottom:
+            return CGPoint(
+                x: clampedX,
+                y: PeerLayoutEngine.clamp(localDisplay.boundsY + localDisplay.boundsH - inset, min: minY, max: maxY)
+            )
+        case .top:
+            return CGPoint(
+                x: clampedX,
+                y: PeerLayoutEngine.clamp(minY + inset, min: minY, max: maxY)
+            )
+        }
+    }
+
+    var localDisplayCenter: CGPoint {
+        CGPoint(
+            x: localDisplay.boundsX + localDisplay.boundsW / 2.0,
+            y: localDisplay.boundsY + localDisplay.boundsH / 2.0
+        )
+    }
+
+    var peerDisplayCenter: CGPoint {
+        CGPoint(
+            x: peerDisplay.boundsX + peerDisplay.boundsW / 2.0,
+            y: peerDisplay.boundsY + peerDisplay.boundsH / 2.0
+        )
+    }
+
+    static func clampEntryPointInside(
+        _ point: CGPoint,
+        target: PeerDisplayDescriptor,
+        enteringFromSourceEdge sourceEdge: PeerScreenEdge,
+        inset: Double
+    ) -> CGPoint {
+        let minX = target.boundsX
+        let maxX = target.boundsX + max(target.boundsW - 1.0, 0.0)
+        let minY = target.boundsY
+        let maxY = target.boundsY + max(target.boundsH - 1.0, 0.0)
+        let clampedX = PeerLayoutEngine.clamp(Double(point.x), min: minX, max: maxX)
+        let clampedY = PeerLayoutEngine.clamp(Double(point.y), min: minY, max: maxY)
+
+        switch sourceEdge {
+        case .right:
+            // 从本机右边穿出 -> 进入目标左边缘内侧 +inset
+            return CGPoint(
+                x: PeerLayoutEngine.clamp(minX + inset, min: minX, max: maxX),
+                y: clampedY
+            )
+        case .left:
+            // 从本机左边穿出 -> 进入目标右边缘内侧 -inset
+            return CGPoint(
+                x: PeerLayoutEngine.clamp(target.boundsX + target.boundsW - inset, min: minX, max: maxX),
+                y: clampedY
+            )
+        case .bottom:
+            // 从本机下边穿出 -> 进入目标上边缘内侧 +inset
+            return CGPoint(
+                x: clampedX,
+                y: PeerLayoutEngine.clamp(minY + inset, min: minY, max: maxY)
+            )
+        case .top:
+            // 从本机上边穿出 -> 进入目标下边缘内侧 -inset
+            return CGPoint(
+                x: clampedX,
+                y: PeerLayoutEngine.clamp(target.boundsY + target.boundsH - inset, min: minY, max: maxY)
+            )
+        }
+    }
+}
+
+// MARK: - 跨入防反弹门控与拖拽贴边阻尼（纯值类型，0 线协议改动，100% 滚动兼容旧版）
+
+/// 同屏同边四层防反弹门控：
+/// 仅保护刚跨入的 `(displayKey, enteredEdge)`，跨向其它边缝零限制；
+/// 1. 28ms 硬驻留冷却窗；
+/// 2. 14pt 向内法向脱离清零（路径 A：正常进入屏幕后随时丝滑返回）；
+/// 3. 未满 14pt 浅跨时要求连续朝进入边外推 >= 10pt（路径 B：任何回退立即清零累积，0 边缘抖动误跨）。
+struct SoftKvmEntryBounceGuard: Equatable, Sendable {
+    let displayKey: String
+    let enteredEdge: PeerScreenEdge
+    let landedAtMs: Int64
+    private(set) var spatialCleared: Bool = false
+    private(set) var outwardAccumPt: Double = 0.0
+
+    init(
+        displayKey: String,
+        enteredEdge: PeerScreenEdge,
+        landedAtMs: Int64,
+        spatialCleared: Bool = false,
+        outwardAccumPt: Double = 0.0
+    ) {
+        self.displayKey = displayKey
+        self.enteredEdge = enteredEdge
+        self.landedAtMs = landedAtMs
+        self.spatialCleared = spatialCleared
+        self.outwardAccumPt = outwardAccumPt
+    }
+
+    /// 计算光标相对目标屏幕指定边缘的向内法向距离（pt；越往屏幕内部越大，越界到外侧为负）。
+    static func inwardNormalDistance(
+        cursor: CGPoint,
+        display: PeerDisplayDescriptor,
+        edge: PeerScreenEdge
+    ) -> Double {
+        switch edge {
+        case .left:
+            return Double(cursor.x) - display.boundsX
+        case .right:
+            return (display.boundsX + display.boundsW) - Double(cursor.x)
+        case .top:
+            return Double(cursor.y) - display.boundsY
+        case .bottom:
+            return (display.boundsY + display.boundsH) - Double(cursor.y)
+        }
+    }
+
+    /// 计算单帧位移朝指定边缘外推的分量（外推为正，向内为负）。
+    static func outwardDeltaComponent(delta: CGVector, edge: PeerScreenEdge) -> Double {
+        switch edge {
+        case .left:
+            return -Double(delta.dx)
+        case .right:
+            return Double(delta.dx)
+        case .top:
+            return -Double(delta.dy)
+        case .bottom:
+            return Double(delta.dy)
+        }
+    }
+
+    /// 每次光标移动更新状态并返回是否应拦截该接缝穿越：
+    /// - 若 `seam` 不是同一 `(displayKey, enteredEdge)`，直接返回 `false`；
+    /// - 计算向内法向距离 `dPerp`，若 `>= rearmClearancePt (14.0)` 置 `spatialCleared = true`；
+    /// - 若 `nowMs - landedAtMs < reCrossMinDwellMs (28)` 返回 `true`；
+    /// - 若 `!spatialCleared`：累积外推步长 `dStep`（向内立即清零），`< shallowPullbackPushPt (10.0)` 返回 `true`，否则放行。
+    mutating func updateAndShouldBlock(
+        seam: SoftKvmResolvedSeam,
+        cursor: CGPoint,
+        delta: CGVector,
+        nowMs: Int64
+    ) -> Bool {
+        guard seam.localDisplay.displayKey == displayKey && seam.localEdge == enteredEdge else {
+            return false
+        }
+        let dPerp = Self.inwardNormalDistance(cursor: cursor, display: seam.localDisplay, edge: enteredEdge)
+        if dPerp >= SoftKvmWireConstants.rearmClearancePt {
+            spatialCleared = true
+        }
+        if nowMs - landedAtMs < SoftKvmWireConstants.reCrossMinDwellMs {
+            return true
+        }
+        if !spatialCleared {
+            let dStep = Self.outwardDeltaComponent(delta: delta, edge: enteredEdge)
+            if dStep > 0.0 {
+                outwardAccumPt += dStep
+            } else if dStep < 0.0 {
+                outwardAccumPt = 0.0
+            }
+            if outwardAccumPt < SoftKvmWireConstants.shallowPullbackPushPt {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// 拖拽态贴边防误跨阻尼跟踪器（服务方案 #4/#2）：
+/// - 外物理边缝关闭 `±3pt` 轻触即跨，要求紧贴 `<= 0.5pt` 且 `150ms` 滑动窗口内累积外推 `>= 14.0pt`；
+/// - 夹心内接缝要求越界深度 `>= 6.0pt`。
+struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
+    struct PushSample: Equatable, Sendable {
+        let timestampMs: Int64
+        let outwardDeltaPt: Double
+    }
+
+    private(set) var activeOuterSeamKey: String?
+    private(set) var pushSamples: [PushSample] = []
+    private(set) var pendingInnerSeamKey: String?
+    private(set) var pendingInnerCrossPoint: CGPoint?
+
+    mutating func reset() {
+        activeOuterSeamKey = nil
+        pushSamples.removeAll()
+        pendingInnerSeamKey = nil
+        pendingInnerCrossPoint = nil
+    }
+
+    static func seamIdentifier(_ seam: SoftKvmResolvedSeam) -> String {
+        "\(seam.localDisplay.displayKey)|\(seam.localEdge.rawValue)|\(seam.peerDisplay.displayKey)"
+    }
+
+    /// 拖拽态评估单帧移动是否满足阻尼跨屏条件，命中则返回交点，否则返回 `nil`。
+    mutating func evaluate(
+        seams: [SoftKvmResolvedSeam],
+        blockedSeamFilter: (SoftKvmResolvedSeam) -> Bool,
+        from prev: CGPoint?,
+        to cur: CGPoint,
+        delta: CGVector,
+        nowMs: Int64
+    ) -> (seam: SoftKvmResolvedSeam, crossPt: CGPoint)? {
+        let outerTol = SoftKvmWireConstants.dragSeamEdgeTolerancePt
+        let innerThreshold = SoftKvmWireConstants.dragSeamInnerCrossThresholdPt
+        let windowMs = SoftKvmWireConstants.dragSeamHysteresisWindowMs
+        let outwardThreshold = SoftKvmWireConstants.dragSeamOutwardThresholdPt
+
+        var matchedOuterSeamKeyThisFrame: String?
+        var keptPendingInnerThisFrame = false
+
+        for seam in seams {
+            if blockedSeamFilter(seam) {
+                continue
+            }
+            let key = Self.seamIdentifier(seam)
+            let seamMin = min(seam.localSeamStartPt, seam.localSeamEndPt) - 2.0
+            let seamMax = max(seam.localSeamStartPt, seam.localSeamEndPt) + 2.0
+            let dPerp = SoftKvmEntryBounceGuard.inwardNormalDistance(cursor: cur, display: seam.localDisplay, edge: seam.localEdge)
+            let overshoot = -dPerp
+            let outwardDelta = SoftKvmEntryBounceGuard.outwardDeltaComponent(delta: delta, edge: seam.localEdge)
+
+            // 1. 夹心内接缝：光标实际越过边界（overshoot > 0），要求越界 >= 6.0pt
+            if overshoot > 0.0 {
+                if let segHit = segmentCrossingPoint(seam: seam, from: prev, to: cur, seamMin: seamMin, seamMax: seamMax) {
+                    if overshoot >= innerThreshold {
+                        reset()
+                        return (seam, segHit)
+                    }
+                    pendingInnerSeamKey = key
+                    pendingInnerCrossPoint = segHit
+                    keptPendingInnerThisFrame = true
+                    continue
+                }
+                if pendingInnerSeamKey == key, let savedCross = pendingInnerCrossPoint {
+                    if overshoot >= innerThreshold {
+                        reset()
+                        return (seam, savedCross)
+                    }
+                    keptPendingInnerThisFrame = true
+                    continue
+                }
+            }
+
+            // 2. 外物理边缝：必须紧贴边界（|dPerp| <= 0.5pt）且在 150ms 滑动窗口内累积外推 >= 14.0pt
+            let parallelCoord: Double
+            let prevOk: Bool
+            let edgeHitPoint: CGPoint
+            switch seam.localEdge {
+            case .right:
+                let edgeX = seam.localDisplay.boundsX + seam.localDisplay.boundsW
+                parallelCoord = Double(cur.y)
+                prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
+            case .left:
+                let edgeX = seam.localDisplay.boundsX
+                parallelCoord = Double(cur.y)
+                prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
+            case .bottom:
+                let edgeY = seam.localDisplay.boundsY + seam.localDisplay.boundsH
+                parallelCoord = Double(cur.x)
+                prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
+            case .top:
+                let edgeY = seam.localDisplay.boundsY
+                parallelCoord = Double(cur.x)
+                prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
+            }
+
+            let inSeam = parallelCoord >= seamMin && parallelCoord <= seamMax
+            let tightlyAtEdge = abs(dPerp) <= outerTol
+            if tightlyAtEdge && prevOk && inSeam {
+                matchedOuterSeamKeyThisFrame = key
+                if activeOuterSeamKey != key {
+                    activeOuterSeamKey = key
+                    pushSamples.removeAll()
+                }
+                let cutoff = nowMs - windowMs
+                pushSamples.removeAll { $0.timestampMs < cutoff }
+                if outwardDelta > 0.0 {
+                    pushSamples.append(PushSample(timestampMs: nowMs, outwardDeltaPt: outwardDelta))
+                    let accum = pushSamples.reduce(0.0) { $0 + $1.outwardDeltaPt }
+                    if accum >= outwardThreshold {
+                        reset()
+                        return (seam, edgeHitPoint)
+                    }
+                } else if outwardDelta < 0.0 {
+                    pushSamples.removeAll()
+                }
+            }
+        }
+
+        if matchedOuterSeamKeyThisFrame == nil {
+            activeOuterSeamKey = nil
+            pushSamples.removeAll()
+        }
+        if !keptPendingInnerThisFrame {
+            pendingInnerSeamKey = nil
+            pendingInnerCrossPoint = nil
+        }
+        return nil
+    }
+
+    private func segmentCrossingPoint(
+        seam: SoftKvmResolvedSeam,
+        from prev: CGPoint?,
+        to cur: CGPoint,
+        seamMin: Double,
+        seamMax: Double
+    ) -> CGPoint? {
+        guard let prev else { return nil }
+        let minX = seam.localDisplay.boundsX
+        let maxX = seam.localDisplay.boundsX + seam.localDisplay.boundsW
+        let minY = seam.localDisplay.boundsY
+        let maxY = seam.localDisplay.boundsY + seam.localDisplay.boundsH
+
+        switch seam.localEdge {
+        case .right:
+            let edgeX = maxX
+            let dxSeg = Double(cur.x - prev.x)
+            guard Double(prev.x) >= minX - 2.0 && Double(prev.x) <= edgeX + 1.5,
+                  Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0,
+                  Double(cur.x) > edgeX && dxSeg > 0 else { return nil }
+            let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
+            let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
+            return (crossY >= seamMin && crossY <= seamMax) ? CGPoint(x: edgeX, y: crossY) : nil
+
+        case .left:
+            let edgeX = minX
+            let dxSeg = Double(cur.x - prev.x)
+            guard Double(prev.x) <= maxX + 2.0 && Double(prev.x) >= edgeX - 1.5,
+                  Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0,
+                  Double(cur.x) < edgeX && dxSeg < 0 else { return nil }
+            let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
+            let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
+            return (crossY >= seamMin && crossY <= seamMax) ? CGPoint(x: edgeX, y: crossY) : nil
+
+        case .bottom:
+            let edgeY = maxY
+            let dySeg = Double(cur.y - prev.y)
+            guard Double(prev.y) >= minY - 2.0 && Double(prev.y) <= edgeY + 1.5,
+                  Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0,
+                  Double(cur.y) > edgeY && dySeg > 0 else { return nil }
+            let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
+            let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
+            return (crossX >= seamMin && crossX <= seamMax) ? CGPoint(x: crossX, y: edgeY) : nil
+
+        case .top:
+            let edgeY = minY
+            let dySeg = Double(cur.y - prev.y)
+            guard Double(prev.y) <= maxY + 2.0 && Double(prev.y) >= edgeY - 1.5,
+                  Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0,
+                  Double(cur.y) < edgeY && dySeg < 0 else { return nil }
+            let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
+            let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
+            return (crossX >= seamMin && crossX <= seamMax) ? CGPoint(x: crossX, y: edgeY) : nil
+        }
+    }
+}
+
+// MARK: - Hold-to-Cross 软 KVM 确定性状态机（纯 Swift，时钟注入，100% 可单测）
+
+enum SoftKvmState: Equatable, Sendable {
+    case locked
+    case armedLocal
+    case blockedNoPeerDisplay
+    case crossedToPeer(sessionId: UInt32)
+    case controlledByPeer(sessionId: UInt32)
+
+    var isCrossedToPeer: Bool {
+        if case .crossedToPeer = self { return true }
+        return false
+    }
+
+    var isControlledByPeer: Bool {
+        if case .controlledByPeer = self { return true }
+        return false
+    }
+
+    var activeSessionId: UInt32? {
+        switch self {
+        case .crossedToPeer(let id), .controlledByPeer(let id):
+            return id
+        default:
+            return nil
+        }
+    }
+
+    var logLabel: String {
+        switch self {
+        case .locked: return "locked"
+        case .armedLocal: return "armedLocal"
+        case .blockedNoPeerDisplay: return "blockedNoPeerDisplay"
+        case .crossedToPeer(let id): return "crossedToPeer(#\(id))"
+        case .controlledByPeer(let id): return "controlledByPeer(#\(id))"
+        }
+    }
+}
+
+enum SoftKvmOverlayMode: Equatable, Sendable {
+    case hidden
+    case armedLocal(seams: [SoftKvmResolvedSeam], peerHostName: String)
+    case blockedNoPeerDisplay(reasonText: String)
+    case armedRemoteReturn(seams: [SoftKvmResolvedSeam], peerHostName: String)
+}
+
+struct SoftKvmContext: Equatable, Sendable {
+    let isEnabled: Bool
+    let isPeerConnected: Bool
+    let role: SoftKvmRole
+    let localHostId: String
+    let peerHostName: String
+    let localTopology: PeerHostTopology?
+    let peerTopology: PeerHostTopology?
+    let sharedLayout: SharedPeerLayout?
+    let unifiedLayout: UnifiedWorkspaceLayout?
+    let swapCmdCtrl: Bool
+    /// `PortHostSync` 判定全部共享屏幕归本机所有（对端无独立活跃屏）
+    let portHostAllSharedDisplaysOnLocal: Bool
+    let peerIndependentActiveDisplayCount: Int?
+    /// 校准/免快捷键自由跨屏模式是否激活（默认 false 确保向后兼容）
+    var isCalibrationFreeCrossActive: Bool = false
+    let localOs: String
+    let peerOs: String?
+
+    var effectivePeerOs: String? {
+        PeerWireConstants.normalizeOsTag(peerOs ?? peerTopology?.os)
+    }
+
+    var isHomogeneousOsPeer: Bool {
+        guard let normalizedLocal = PeerWireConstants.normalizeOsTag(localOs),
+              let normalizedPeer = effectivePeerOs else {
+            return false
+        }
+        return normalizedLocal == normalizedPeer
+    }
+
+    /// 实际外发修饰键互换意图：同构 OS 配对（如 `Mac ↔ Mac`）强制关闭 `.swapCmdCtrl`。
+    var effectiveSwapCmdCtrl: Bool {
+        swapCmdCtrl && !isHomogeneousOsPeer
+    }
+
+    init(
+        isEnabled: Bool,
+        isPeerConnected: Bool,
+        role: SoftKvmRole = .controller,
+        localHostId: String,
+        peerHostName: String = "对端设备",
+        localTopology: PeerHostTopology?,
+        peerTopology: PeerHostTopology?,
+        sharedLayout: SharedPeerLayout? = nil,
+        unifiedLayout: UnifiedWorkspaceLayout? = nil,
+        swapCmdCtrl: Bool = true,
+        portHostAllSharedDisplaysOnLocal: Bool = false,
+        peerIndependentActiveDisplayCount: Int? = nil,
+        isCalibrationFreeCrossActive: Bool = false,
+        localOs: String? = nil,
+        peerOs: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.isPeerConnected = isPeerConnected
+        self.role = role
+        self.localHostId = localHostId
+        self.peerHostName = peerHostName
+        self.localTopology = localTopology
+        self.peerTopology = peerTopology
+        self.sharedLayout = sharedLayout
+        self.unifiedLayout = unifiedLayout
+        self.swapCmdCtrl = swapCmdCtrl
+        self.portHostAllSharedDisplaysOnLocal = portHostAllSharedDisplaysOnLocal
+        self.peerIndependentActiveDisplayCount = peerIndependentActiveDisplayCount
+        self.isCalibrationFreeCrossActive = isCalibrationFreeCrossActive
+        self.localOs = PeerWireConstants.normalizeOsTag(localOs ?? localTopology?.os) ?? "macos"
+        self.peerOs = PeerWireConstants.normalizeOsTag(peerOs)
+    }
+}
+
+enum SoftKvmEffect: Equatable, Sendable {
+    case updateOverlay(SoftKvmOverlayMode)
+    case captureLocalInput(anchorCenter: CGPoint)
+    case releaseLocalInput(warpTo: CGPoint?)
+    case warpLocalCursor(to: CGPoint)
+    case sendCrossEnter(KvmCrossEnterPayload)
+    case sendCrossLeave(KvmCrossLeavePayload)
+    case sendInputBatch(KvmInputBatch)
+    case sendKeyUpSweep(KvmKeyUpSweepPayload)
+    case sendControlSync(KvmControlSyncPayload)
+    case executeLocalKeyUpSweep(keys: [UInt16], buttons: [UInt16])
+}
+
+struct PendingSwitchFocusHandoff: Equatable, Sendable {
+    static let defaultWindowMs: Int64 = 3_000
+
+    let targetDisplayKey: String
+    let forceIfLocalZeroDisplay: Bool
+    let expiresAtMs: Int64
+
+    enum Resolution: Equatable, Sendable {
+        case keepWaiting
+        case clear
+        case execute
+    }
+
+    func isExpired(atMs nowMs: Int64) -> Bool {
+        nowMs > expiresAtMs
+    }
+
+    /// 评估短时待决切源移交在当前拓扑与状态下的动作：
+    /// - 超时、禁用、非主控、断连或状态机不在 `.locked` -> `.clear`；
+    /// - 对端尚未上报有效活跃屏（或仍与本机物理同屏冲突）-> `.keepWaiting`；
+    /// - 对端已具备活跃屏时：若开启 `switchFocusFollow` 直接 `.execute`；
+    ///   若仅由 `forceIfLocalZeroDisplay` 触发，则需本机 `localTopology` 已归零活跃屏才 `.execute`，否则继续 `.keepWaiting` 直至归零或 3s 超时清空。
+    func evaluate(
+        state: SoftKvmState,
+        context: SoftKvmContext,
+        switchFocusFollow: Bool,
+        nowMs: Int64
+    ) -> Resolution {
+        guard !isExpired(atMs: nowMs),
+              context.isEnabled,
+              context.role == .controller,
+              context.isPeerConnected,
+              state == .locked else {
+            return .clear
+        }
+        guard SoftKvmTopologyGate.evaluate(
+            isPeerConnected: context.isPeerConnected,
+            peerTopology: context.peerTopology,
+            portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+            peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+        ) == nil else {
+            return .keepWaiting
+        }
+        if switchFocusFollow {
+            return .execute
+        }
+        if forceIfLocalZeroDisplay {
+            let localHasZeroActiveDisplays: Bool = {
+                guard let localTopo = context.localTopology else { return false }
+                return localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive)
+            }()
+            return localHasZeroActiveDisplays ? .execute : .keepWaiting
+        }
+        return .clear
+    }
+}
+
+struct SoftKvmStateMachine: Sendable {
+    private(set) var state: SoftKvmState = .locked
+    private(set) var isTriggerHeldLocally: Bool = false
+    private(set) var isCalibrationFreeCrossActive: Bool = false
+    private(set) var isCrossingArmedOnRemote: Bool = false
+    /// 仅在收到 `0x34 emergency_reclaim` 或本地触发 `3×Esc` 异常收回时，若当时仍按住本地触发快捷键则置 `true`，
+    /// 直到 `!held` 才清空，防止拒收死循环风暴；正常往返零锁存。
+    private(set) var requireTriggerReleaseAfterAbort: Bool = false
+    /// 当前跨入落点防反弹门控（仅保护刚跨入的同屏同边）
+    private(set) var entryBounceGuard: SoftKvmEntryBounceGuard?
+    /// 拖拽态贴边防误跨阻尼状态
+    private(set) var dragSeamHysteresis = SoftKvmDragSeamHysteresis()
+    private var wasLocalDragging: Bool = false
+    /// 上一帧光标坐标（进入 `.armedLocal` / `.controlledByPeer` 时重置，用于单帧跨内接缝线段穿越检测）
+    private(set) var prevCursorPoint: CGPoint?
+    private(set) var remoteSwapCmdCtrl: Bool = false
+    /// 记录最近已知对端是否与本机 OS 同构，确保外发批次在未显式传入 context 时也能自动抑制 `.swapCmdCtrl`。
+    private(set) var lastKnownPeerIsHomogeneousOs: Bool = false
+    private(set) var nextSessionId: UInt32 = 1
+    private(set) var lastKeepaliveSentMs: Int64 = 0
+    private(set) var lastControlledReturnReadyAtMs: Int64 = 0
+    /// 受控态下最近一次收到远端实质输入事件（非空 keepalive）的时间戳，用于双套键鼠闲置自动接管
+    private(set) var lastControlledRealInputMs: Int64 = 0
+    /// 最近一次主动结束受控会话（发出 CrossLeave / emergency_reclaim）或发送孤儿自愈帧的时间戳（防在途尾包抖动）
+    private(set) var lastOutboundSessionEndMs: Int64?
+    /// 最近一次收到对端 `0x34 emergency_reclaim` 的时间戳，用于 `.locked` 免按键模式 600ms 拒收退避防风暴
+    private(set) var lastEmergencyReclaimAtMs: Int64?
+    private(set) var tripleEscape = TripleEscapeDetector()
+    private(set) var controlledSweepTracker = KeyUpSweepTracker()
+
+    /// 有效触发态：本地按住触发快捷键或免快捷键校准跨屏模式激活。
+    var effectiveTriggerHeld: Bool {
+        isTriggerHeldLocally || isCalibrationFreeCrossActive
+    }
+
+    /// 本机作为主控端时，是否向对端上报 `crossingArmedOnRemote == true`（零松手沿锁存）。
+    var isEffectiveCrossingArmedOnRemote: Bool {
+        state.isCrossedToPeer && effectiveTriggerHeld
+    }
+
+    /// 解析当前本机与对端所有活跃屏幕之间的跨机接触接缝（Contract Section 3.5：`gap <= 15mm`, `overlap >= 20mm`）。
+    static func resolveActiveSeams(context: SoftKvmContext) -> [SoftKvmResolvedSeam] {
+        guard let localTopo = context.localTopology,
+              let peerTopo = context.peerTopology else {
+            return []
+        }
+        let activeLocals = localTopo.displays.filter(\.isActive)
+        let activePeers = peerTopo.displays.filter(\.isActive)
+        guard !activeLocals.isEmpty, !activePeers.isEmpty else {
+            return []
+        }
+
+        if let unified = context.unifiedLayout {
+            let localEntries = unified.displays.filter { $0.hostId == context.localHostId }
+            let peerEntries = unified.displays.filter { $0.hostId == peerTopo.hostId }
+            if !localEntries.isEmpty && !peerEntries.isEmpty {
+                let activeLocalsByKey = Dictionary(
+                    activeLocals.map { ($0.displayKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let activePeersByKey = Dictionary(
+                    activePeers.map { ($0.displayKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                var rawSeams: [SoftKvmResolvedSeam] = []
+                let maxGapMm = 15.0
+                let minOverlapMm = 20.0
+
+                for lEntry in localEntries {
+                    guard let localDesc = activeLocalsByKey[lEntry.displayKey] else { continue }
+                    for rEntry in peerEntries {
+                        guard let peerDesc = activePeersByKey[rEntry.displayKey] else { continue }
+
+                        let vOverlap = min(lEntry.maxYMm, rEntry.maxYMm) - max(lEntry.yMm, rEntry.yMm)
+                        let hOverlap = min(lEntry.maxXMm, rEntry.maxXMm) - max(lEntry.xMm, rEntry.xMm)
+
+                        // Right edge of L touching Left edge of R
+                        if abs(rEntry.xMm - lEntry.maxXMm) <= maxGapMm && vOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.yMm - lEntry.yMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .right, offsetMm: offsetMm
+                            ) {
+                                rawSeams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .right, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .right, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+
+                        // Left edge of L touching Right edge of R
+                        if abs(rEntry.maxXMm - lEntry.xMm) <= maxGapMm && vOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.yMm - lEntry.yMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .left, offsetMm: offsetMm
+                            ) {
+                                rawSeams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .left, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .left, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+
+                        // Bottom edge of L touching Top edge of R
+                        if abs(rEntry.yMm - lEntry.maxYMm) <= maxGapMm && hOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.xMm - lEntry.xMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .bottom, offsetMm: offsetMm
+                            ) {
+                                rawSeams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .bottom, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .bottom, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+
+                        // Top edge of L touching Bottom edge of R
+                        if abs(rEntry.maxYMm - lEntry.yMm) <= maxGapMm && hOverlap >= minOverlapMm {
+                            let offsetMm = rEntry.xMm - lEntry.xMm
+                            if let seam = PeerLayoutEngine.computeOverlapSeam(
+                                anchor: localDesc, peer: peerDesc, edgeOnAnchor: .top, offsetMm: offsetMm
+                            ) {
+                                rawSeams.append(SoftKvmResolvedSeam(
+                                    localDisplay: localDesc, peerDisplay: peerDesc,
+                                    localEdge: .top, localSeamStartPt: seam.anchorStartPt, localSeamEndPt: seam.anchorEndPt,
+                                    localIsAnchor: true, edgeOnAnchor: .top, offsetMm: offsetMm, overlapLengthMm: seam.overlapLengthMm
+                                ))
+                            }
+                        }
+                    }
+                }
+
+                // 严格保留 `PeerLayoutEngine.computeOverlapSeam` 算出的真实物理重叠区间（端点享有 `crossingHitPoint` 现有 ±2.0pt 容差），
+                // 使常规跨屏边界与翡翠绿门户条 100% 忠于真实物理重叠区，彻底消灭高矮屏非重叠死区 `clamp(0, 1)` 垂直猛跳。
+                return rawSeams
+            }
+        }
+
+        if let layout = context.sharedLayout {
+            let adj = layout.adjacency
+            if adj.anchorHostId == context.localHostId {
+                let localDisp = activeLocals.first(where: { $0.displayKey == adj.anchorDisplayKey }) ?? activeLocals[0]
+                let peerDisp = activePeers.first(where: { $0.displayKey == adj.peerDisplayKey }) ?? activePeers[0]
+                if let seam = PeerLayoutEngine.computeOverlapSeam(
+                    anchor: localDisp,
+                    peer: peerDisp,
+                    edgeOnAnchor: adj.edgeOnAnchor,
+                    offsetMm: adj.offsetMm
+                ) {
+                    return [SoftKvmResolvedSeam(
+                        localDisplay: localDisp,
+                        peerDisplay: peerDisp,
+                        localEdge: adj.edgeOnAnchor,
+                        localSeamStartPt: seam.anchorStartPt,
+                        localSeamEndPt: seam.anchorEndPt,
+                        localIsAnchor: true,
+                        edgeOnAnchor: adj.edgeOnAnchor,
+                        offsetMm: adj.offsetMm,
+                        overlapLengthMm: seam.overlapLengthMm
+                    )]
+                }
+            } else if adj.peerHostId == context.localHostId || adj.anchorHostId == peerTopo.hostId {
+                let localDisp = activeLocals.first(where: { $0.displayKey == adj.peerDisplayKey }) ?? activeLocals[0]
+                let peerDisp = activePeers.first(where: { $0.displayKey == adj.anchorDisplayKey }) ?? activePeers[0]
+                if let seam = PeerLayoutEngine.computeOverlapSeam(
+                    anchor: peerDisp,
+                    peer: localDisp,
+                    edgeOnAnchor: adj.edgeOnAnchor,
+                    offsetMm: adj.offsetMm
+                ) {
+                    return [SoftKvmResolvedSeam(
+                        localDisplay: localDisp,
+                        peerDisplay: peerDisp,
+                        localEdge: adj.edgeOnAnchor.opposite,
+                        localSeamStartPt: seam.peerStartPt,
+                        localSeamEndPt: seam.peerEndPt,
+                        localIsAnchor: false,
+                        edgeOnAnchor: adj.edgeOnAnchor,
+                        offsetMm: adj.offsetMm,
+                        overlapLengthMm: seam.overlapLengthMm
+                    )]
+                }
+            }
+        }
+
+        // 回退默认布局（本机主屏右侧居中对齐对端主屏）
+        let localDisp = activeLocals.first(where: { $0.boundsX == 0 && $0.boundsY == 0 }) ?? activeLocals[0]
+        let peerDisp = activePeers.first(where: { $0.boundsX == 0 && $0.boundsY == 0 }) ?? activePeers[0]
+        let defAdj = PeerLayoutEngine.defaultAdjacency(
+            anchorHostId: context.localHostId,
+            anchorDisplay: localDisp,
+            peerHostId: peerTopo.hostId,
+            peerDisplay: peerDisp
+        )
+        guard let seam = PeerLayoutEngine.computeOverlapSeam(
+            anchor: localDisp,
+            peer: peerDisp,
+            edgeOnAnchor: defAdj.edgeOnAnchor,
+            offsetMm: defAdj.offsetMm
+        ) else {
+            return []
+        }
+        return [SoftKvmResolvedSeam(
+            localDisplay: localDisp,
+            peerDisplay: peerDisp,
+            localEdge: defAdj.edgeOnAnchor,
+            localSeamStartPt: seam.anchorStartPt,
+            localSeamEndPt: seam.anchorEndPt,
+            localIsAnchor: true,
+            edgeOnAnchor: defAdj.edgeOnAnchor,
+            offsetMm: defAdj.offsetMm,
+            overlapLengthMm: seam.overlapLengthMm
+        )]
+    }
+
+    static func resolveActiveSeam(context: SoftKvmContext) -> SoftKvmResolvedSeam? {
+        resolveActiveSeams(context: context).first
+    }
+
+    // MARK: - 1. 本地按住/松开 Hold-to-Cross 触发键与免快捷键自由跨屏模式
+
+    mutating func setTriggerHeld(
+        _ held: Bool,
+        cursor: CGPoint,
+        context: SoftKvmContext,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        // 严格角色门控：被控端绝不响应本地触发快捷键，不进入 armedLocal / blockedNoPeerDisplay / crossedToPeer
+        guard context.role == .controller else {
+            isTriggerHeldLocally = false
+            requireTriggerReleaseAfterAbort = false
+            if state == .armedLocal || state == .blockedNoPeerDisplay {
+                state = .locked
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+        }
+        let prevEffective = effectiveTriggerHeld || context.isCalibrationFreeCrossActive
+        let changed = (isTriggerHeldLocally != held)
+        isTriggerHeldLocally = held
+        if !held {
+            requireTriggerReleaseAfterAbort = false
+        }
+        let nowEffective = effectiveTriggerHeld || context.isCalibrationFreeCrossActive
+        let effectiveChanged = (prevEffective != nowEffective)
+
+        switch state {
+        case .locked, .armedLocal, .blockedNoPeerDisplay:
+            guard context.isEnabled else {
+                requireTriggerReleaseAfterAbort = false
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+            if !nowEffective {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            // 收到 0x34 emergency_reclaim 或 3×Esc 异常收回后，若触发键仍按住则保持 `.locked` 直到松手一次防拒收死循环风暴
+            if requireTriggerReleaseAfterAbort {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            // 有效触发态：校验对端连通性与活跃屏门禁
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                    let shouldEmit = (state != .blockedNoPeerDisplay) || changed
+                    state = .blockedNoPeerDisplay
+                    return shouldEmit ? [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))] : []
+                }
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            let seams = Self.resolveActiveSeams(context: context)
+            guard !seams.isEmpty else {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    let shouldEmit = (state != .blockedNoPeerDisplay) || changed
+                    state = .blockedNoPeerDisplay
+                    return shouldEmit ? [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))] : []
+                }
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            let wasArmed = (state == .armedLocal)
+            let shouldEmit = !wasArmed || changed || effectiveChanged
+            state = .armedLocal
+            if !wasArmed || prevCursorPoint == nil {
+                prevCursorPoint = cursor
+            }
+            var effects: [SoftKvmEffect] = []
+            if shouldEmit {
+                effects.append(.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)))
+            }
+            // 若按住触发键时指针已正停留在接缝边缘，等待下一次向边界推挤即可，不突兀瞬移
+            _ = nowMs
+            return effects
+
+        case .crossedToPeer(let sessionId):
+            // 正在控制对端时，按住/松开触发键不中断对端会话，实时翻转 `isEffectiveCrossingArmedOnRemote`
+            // 并立刻发送一条空保活批次帧，保证对端 <5ms 响应显隐返回门户光环（零松手沿锁存）。
+            lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+            guard changed || effectiveChanged else { return [] }
+            lastKeepaliveSentMs = nowMs
+            let batch = makeBatch(
+                sessionId: sessionId,
+                events: [],
+                keepalive: true,
+                swapCmdCtrl: context.effectiveSwapCmdCtrl,
+                extraArmed: context.isCalibrationFreeCrossActive
+            )
+            return [.sendInputBatch(batch)]
+
+        case .controlledByPeer(let sessionId):
+            // 本机正处于受控态时，若用户在本机物理键盘/鼠标上按下穿越快捷键，
+            // 立即抢占收回控制权（通知对端解除 CrossedToPeer 光标锁定）并直接点亮本机跨屏门户！
+            guard held, context.isEnabled, !requireTriggerReleaseAfterAbort else {
+                return []
+            }
+            var preemptEffects: [SoftKvmEffect] = []
+            let swept = controlledSweepTracker.drainSweep()
+            if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                preemptEffects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            }
+            preemptEffects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: sessionId,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )))
+
+            isCrossingArmedOnRemote = false
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            lastControlledRealInputMs = 0
+            lastOutboundSessionEndMs = nowMs
+            tripleEscape.reset()
+
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                state = .blockedNoPeerDisplay
+                prevCursorPoint = nil
+                preemptEffects.append(.updateOverlay(.blockedNoPeerDisplay(reasonText: text)))
+                return preemptEffects
+            }
+
+            let seams = Self.resolveActiveSeams(context: context)
+            guard !seams.isEmpty else {
+                state = .blockedNoPeerDisplay
+                prevCursorPoint = nil
+                preemptEffects.append(.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边")))
+                return preemptEffects
+            }
+
+            state = .armedLocal
+            prevCursorPoint = cursor
+            preemptEffects.append(.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)))
+            return preemptEffects
+        }
+    }
+
+    /// 开启或关闭免快捷键自由跨屏模式（Wave 2 方案 #1 钩子）。
+    mutating func setCalibrationFreeCrossActive(
+        _ active: Bool,
+        context: SoftKvmContext,
+        cursor: CGPoint?,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard context.role == .controller else {
+            isCalibrationFreeCrossActive = false
+            if state == .armedLocal || state == .blockedNoPeerDisplay {
+                state = .locked
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+        }
+
+        let prevEffective = effectiveTriggerHeld
+        isCalibrationFreeCrossActive = active
+        let nowEffective = effectiveTriggerHeld
+        let effectiveChanged = (prevEffective != nowEffective)
+
+        switch state {
+        case .locked, .armedLocal, .blockedNoPeerDisplay:
+            guard context.isEnabled, nowEffective, !requireTriggerReleaseAfterAbort else {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                    let shouldEmit = (state != .blockedNoPeerDisplay) || effectiveChanged
+                    state = .blockedNoPeerDisplay
+                    return shouldEmit ? [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))] : []
+                }
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            let seams = Self.resolveActiveSeams(context: context)
+            guard !seams.isEmpty else {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    let shouldEmit = (state != .blockedNoPeerDisplay) || effectiveChanged
+                    state = .blockedNoPeerDisplay
+                    return shouldEmit ? [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))] : []
+                }
+                if state != .locked {
+                    state = .locked
+                    return [.updateOverlay(.hidden)]
+                }
+                return []
+            }
+
+            let wasArmed = (state == .armedLocal)
+            let shouldEmit = !wasArmed || effectiveChanged
+            state = .armedLocal
+            if !wasArmed || prevCursorPoint == nil {
+                prevCursorPoint = cursor
+            }
+            return shouldEmit ? [.updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName))] : []
+
+        case .crossedToPeer(let sessionId):
+            lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+            guard effectiveChanged else { return [] }
+            lastKeepaliveSentMs = nowMs
+            let batch = makeBatch(
+                sessionId: sessionId,
+                events: [],
+                keepalive: true,
+                swapCmdCtrl: context.effectiveSwapCmdCtrl
+            )
+            return [.sendInputBatch(batch)]
+
+        case .controlledByPeer:
+            return []
+        }
+    }
+
+    /// 本地 `leftMouseUp` 或离开拖拽态时立即清空拖拽贴边推挤阻尼窗口。
+    mutating func resetLocalDragSeamHysteresis() {
+        dragSeamHysteresis.reset()
+        wasLocalDragging = false
+    }
+
+    /// 受控态下检测到本机真实物理硬件键鼠操作（非自注入）：
+    /// 当对端已闲置（>= 1200ms 仅发空保活包、无实质输入且无按住键）时，自动收回本机控制权并解锁对端鼠标。
+    mutating func handleLocalPhysicalActivityWhileControlled(
+        isSignificant: Bool,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard isSignificant,
+              case .controlledByPeer = state,
+              !controlledSweepTracker.hasPressedInputs,
+              nowMs - lastControlledRealInputMs >= SoftKvmWireConstants.controlledIdlePreemptThresholdMs else {
+            return []
+        }
+        return performEmergencyReclaim(nowMs: nowMs)
+    }
+
+    // MARK: - 2. 本地鼠标移动（仅 `.armedLocal` 或免快捷键模式命中重叠边界时穿越；`.locked` 100% 零穿越）
+
+    mutating func handleLocalCursorMove(
+        to cursor: CGPoint,
+        from explicitPrev: CGPoint? = nil,
+        delta: CGVector,
+        context: SoftKvmContext,
+        nowMs: Int64,
+        isLocalDragging: Bool = false
+    ) -> [SoftKvmEffect] {
+        if !isLocalDragging && wasLocalDragging {
+            dragSeamHysteresis.reset()
+        }
+        wasLocalDragging = isLocalDragging
+
+        guard context.isEnabled, context.role == .controller else { return [] }
+
+        let effectiveHeld = effectiveTriggerHeld || context.isCalibrationFreeCrossActive
+
+        switch state {
+        case .armedLocal:
+            guard effectiveHeld, !requireTriggerReleaseAfterAbort else {
+                state = .locked
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                return [.updateOverlay(.hidden)]
+            }
+            return evaluateLocalCrossingMove(
+                to: cursor,
+                from: explicitPrev,
+                delta: delta,
+                context: context,
+                nowMs: nowMs,
+                isLocalDragging: isLocalDragging
+            )
+
+        case .locked:
+            let freeCrossEnabled = context.isCalibrationFreeCrossActive || isCalibrationFreeCrossActive
+            guard freeCrossEnabled, !requireTriggerReleaseAfterAbort else {
+                return []
+            }
+            if let lastReclaimMs = lastEmergencyReclaimAtMs,
+               (nowMs - lastReclaimMs) < SoftKvmCalibrationPolicy.emergencyReclaimBackoffMs {
+                return []
+            }
+            return evaluateLocalCrossingMove(
+                to: cursor,
+                from: explicitPrev,
+                delta: delta,
+                context: context,
+                nowMs: nowMs,
+                isLocalDragging: isLocalDragging
+            )
+
+        case .blockedNoPeerDisplay, .crossedToPeer, .controlledByPeer:
+            return []
+        }
+    }
+
+    private mutating func evaluateLocalCrossingMove(
+        to cursor: CGPoint,
+        from explicitPrev: CGPoint?,
+        delta: CGVector,
+        context: SoftKvmContext,
+        nowMs: Int64,
+        isLocalDragging: Bool
+    ) -> [SoftKvmEffect] {
+        if let blockReason = SoftKvmTopologyGate.evaluate(
+            isPeerConnected: context.isPeerConnected,
+            peerTopology: context.peerTopology,
+            portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+            peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+        ) {
+            prevCursorPoint = nil
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            if isTriggerHeldLocally {
+                let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                state = .blockedNoPeerDisplay
+                return [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))]
+            }
+            if state != .locked {
+                state = .locked
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+        }
+        let seams = Self.resolveActiveSeams(context: context)
+        guard !seams.isEmpty else {
+            prevCursorPoint = nil
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            if isTriggerHeldLocally {
+                state = .blockedNoPeerDisplay
+                return [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))]
+            }
+            if state != .locked {
+                state = .locked
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+        }
+
+        // 每次光标移动更新一次同屏同边防反弹门控（避免多缝或未撞缝时漏掉 spatialCleared / outwardAccumPt 更新）
+        var blockGuardedSeam = false
+        if let guardState = entryBounceGuard,
+           let guardSeam = seams.first(where: {
+               $0.localDisplay.displayKey == guardState.displayKey && $0.localEdge == guardState.enteredEdge
+           }) {
+            blockGuardedSeam = entryBounceGuard?.updateAndShouldBlock(
+                seam: guardSeam,
+                cursor: cursor,
+                delta: delta,
+                nowMs: nowMs
+            ) ?? false
+        }
+
+        let blockedGuardSnapshot = blockGuardedSeam ? entryBounceGuard : nil
+        let isBlockedByBounceGuard: (SoftKvmResolvedSeam) -> Bool = { seam in
+            guard let guardState = blockedGuardSnapshot else {
+                return false
+            }
+            return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
+        }
+
+        let prev = explicitPrev ?? prevCursorPoint
+        let matched: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+        if isLocalDragging {
+            matched = dragSeamHysteresis.evaluate(
+                seams: seams,
+                blockedSeamFilter: isBlockedByBounceGuard,
+                from: prev,
+                to: cursor,
+                delta: delta,
+                nowMs: nowMs
+            )
+        } else {
+            var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+            for seam in seams {
+                if isBlockedByBounceGuard(seam) {
+                    continue
+                }
+                if let hit = seam.crossingHitPoint(from: prev, to: cursor, delta: delta) {
+                    hitPair = (seam, hit)
+                    break
+                }
+            }
+            matched = hitPair
+        }
+
+        guard let (seam, crossPt) = matched else {
+            prevCursorPoint = cursor
+            return []
+        }
+
+        let entryPoint = seam.mapLocalToPeerEntry(cursorPoint: crossPt)
+        let exitAnchor = seam.localExitAnchorPoint(from: crossPt, inset: 1.0)
+        return enterCrossedToPeer(
+            targetDisplayKey: seam.peerDisplay.displayKey,
+            entryPoint: entryPoint,
+            localAnchorCenter: exitAnchor,
+            context: context,
+            nowMs: nowMs
+        )
+    }
+
+    // MARK: - 3. 紧急收回（800ms 内连按 3 次 Esc）与外部光标位置同步
+
+    mutating func syncLocalCursorPosition(_ point: CGPoint) {
+        prevCursorPoint = point
+    }
+
+    mutating func handleLocalEscapePress(isRepeat: Bool, nowMs: Int64) -> [SoftKvmEffect] {
+        guard tripleEscape.recordEscapeDown(atMs: nowMs, isRepeat: isRepeat) else {
+            return []
+        }
+        return performEmergencyReclaim(nowMs: nowMs)
+    }
+
+    mutating func performEmergencyReclaim(nowMs: Int64? = nil) -> [SoftKvmEffect] {
+        let previousSession = state.activeSessionId ?? 0
+        let wasCrossed = state.isCrossedToPeer
+        let wasControlled = state.isControlledByPeer
+        let wasTriggerHeld = isTriggerHeldLocally
+
+        state = .locked
+        isCrossingArmedOnRemote = false
+        requireTriggerReleaseAfterAbort = wasTriggerHeld
+        entryBounceGuard = nil
+        resetLocalDragSeamHysteresis()
+        prevCursorPoint = nil
+        if let nowMs {
+            lastOutboundSessionEndMs = nowMs
+        }
+        tripleEscape.reset()
+
+        var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+        if wasCrossed {
+            effects.append(.releaseLocalInput(warpTo: nil))
+            effects.append(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: previousSession, reason: "emergency_reclaim")))
+            effects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: previousSession,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )))
+        } else if wasControlled {
+            let swept = controlledSweepTracker.drainSweep()
+            if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            }
+            effects.append(.releaseLocalInput(warpTo: nil))
+            effects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: previousSession,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )))
+        } else {
+            // 即便当前在 locked/armed/blocked，也保证释放任何潜在锁死
+            effects.append(.releaseLocalInput(warpTo: nil))
+        }
+        return effects
+    }
+
+    // MARK: - 4. 远端入站消息处理（0x30 / 0x31 / 0x32 / 0x33 / 0x34）
+
+    mutating func handleIncomingCrossEnter(
+        _ payload: KvmCrossEnterPayload,
+        context: SoftKvmContext,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        // 严格角色门控：未开启或本机为主控端时绝不进入 controlledByPeer，直接拒收并回发 emergency_reclaim
+        guard context.isEnabled, context.role == .controlled else {
+            lastOutboundSessionEndMs = nowMs
+            return [
+                .sendControlSync(KvmControlSyncPayload(
+                    sessionId: payload.sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )),
+            ]
+        }
+        var effects: [SoftKvmEffect] = []
+
+        // 若此前本机处于 Crossed，先解除本机捕获
+        if state.isCrossedToPeer {
+            effects.append(.releaseLocalInput(warpTo: nil))
+        }
+        // 清理任何旧会话遗留按键
+        let stale = controlledSweepTracker.drainSweep()
+        if !stale.keys.isEmpty || !stale.buttons.isEmpty {
+            effects.append(.executeLocalKeyUpSweep(keys: stale.keys, buttons: stale.buttons))
+        }
+
+        let rawEntryPoint = CGPoint(x: payload.entryX, y: payload.entryY)
+        let (clampedEntryPoint, matchedSeam) = Self.clampInboundPointAndMatchSeam(
+            rawEntryPoint,
+            targetDisplayKey: payload.targetDisplayKey,
+            context: context
+        )
+
+        state = .controlledByPeer(sessionId: payload.sessionId)
+        remoteSwapCmdCtrl = payload.swapCmdCtrl
+        isCrossingArmedOnRemote = false
+        requireTriggerReleaseAfterAbort = false
+        resetLocalDragSeamHysteresis()
+        prevCursorPoint = clampedEntryPoint
+        controlledSweepTracker.touch(atMs: nowMs)
+        lastControlledReturnReadyAtMs = nowMs
+        lastControlledRealInputMs = nowMs
+
+        if let matchedSeam {
+            let dPerp = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                cursor: clampedEntryPoint,
+                display: matchedSeam.localDisplay,
+                edge: matchedSeam.localEdge
+            )
+            entryBounceGuard = SoftKvmEntryBounceGuard(
+                displayKey: matchedSeam.localDisplay.displayKey,
+                enteredEdge: matchedSeam.localEdge,
+                landedAtMs: nowMs,
+                spatialCleared: dPerp >= SoftKvmWireConstants.rearmClearancePt
+            )
+        } else {
+            entryBounceGuard = nil
+        }
+
+        effects.append(.updateOverlay(.hidden))
+        effects.append(.warpLocalCursor(to: clampedEntryPoint))
+        return effects
+    }
+
+    mutating func handleIncomingCrossLeave(
+        _ payload: KvmCrossLeavePayload,
+        context: SoftKvmContext,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard case .crossedToPeer(let currentSession) = state,
+              payload.sessionId == currentSession || payload.sessionId == 0 else {
+            return []
+        }
+
+        let rawReturnPoint = CGPoint(x: payload.returnX, y: payload.returnY)
+        let (clampedReturnPoint, matchedSeam) = Self.clampInboundPointAndMatchSeam(
+            rawReturnPoint,
+            targetDisplayKey: payload.returnDisplayKey,
+            context: context
+        )
+
+        isCrossingArmedOnRemote = false
+        resetLocalDragSeamHysteresis()
+        tripleEscape.reset()
+
+        let effectiveHeld = effectiveTriggerHeld || context.isCalibrationFreeCrossActive
+        let canAutoArm: Bool
+        let seams: [SoftKvmResolvedSeam]
+        if effectiveHeld,
+           !requireTriggerReleaseAfterAbort,
+           context.isEnabled,
+           context.role == .controller,
+           SoftKvmTopologyGate.evaluate(
+               isPeerConnected: context.isPeerConnected,
+               peerTopology: context.peerTopology,
+               portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+               peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+           ) == nil {
+            seams = Self.resolveActiveSeams(context: context)
+            canAutoArm = !seams.isEmpty
+        } else {
+            seams = []
+            canAutoArm = false
+        }
+
+        if canAutoArm {
+            state = .armedLocal
+            prevCursorPoint = clampedReturnPoint
+            if let matchedSeam {
+                let dPerp = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                    cursor: clampedReturnPoint,
+                    display: matchedSeam.localDisplay,
+                    edge: matchedSeam.localEdge
+                )
+                entryBounceGuard = SoftKvmEntryBounceGuard(
+                    displayKey: matchedSeam.localDisplay.displayKey,
+                    enteredEdge: matchedSeam.localEdge,
+                    landedAtMs: nowMs,
+                    spatialCleared: dPerp >= SoftKvmWireConstants.rearmClearancePt
+                )
+            } else {
+                entryBounceGuard = nil
+            }
+            // 先 releaseLocalInput(warpTo:) 同步 lastLocalCursorPoint，再 updateOverlay 在落点立即亮起门户光晕
+            return [
+                .releaseLocalInput(warpTo: clampedReturnPoint),
+                .updateOverlay(.armedLocal(seams: seams, peerHostName: context.peerHostName)),
+            ]
+        }
+
+        state = .locked
+        prevCursorPoint = nil
+        entryBounceGuard = nil
+        return [
+            .releaseLocalInput(warpTo: clampedReturnPoint),
+            .updateOverlay(.hidden),
+        ]
+    }
+
+    mutating func handleIncomingInputBatch(
+        _ batch: KvmInputBatch,
+        context: SoftKvmContext,
+        nowMs: Int64
+    ) -> (eventsToInject: [KvmInputEvent], effects: [SoftKvmEffect]) {
+        // 严格角色门控：主控端直接忽略一切入站 0x32 输入批，绝不进入注入流程
+        guard context.role == .controlled else {
+            return ([], [])
+        }
+        guard case .controlledByPeer(let currentSession) = state else {
+            // 双端状态失步自愈：若本机当前既未处于受控态也未处于主控跨出态（例如此前看门狗超时退回 Locked），
+            // 且距上次正常发出 CrossLeave/emergency_reclaim 已超过在途尾包宽限期，立即回发 emergency_reclaim 解锁主控端隐藏的光标。
+            if !state.isCrossedToPeer && canEmitOrphanReclaim(nowMs: nowMs) {
+                lastOutboundSessionEndMs = nowMs
+                return ([], [
+                    .sendControlSync(KvmControlSyncPayload(
+                        sessionId: batch.sessionId,
+                        action: KvmControlSyncPayload.actionEmergencyReclaim,
+                        targetDisplayKey: ""
+                    )),
+                ])
+            }
+            return ([], [])
+        }
+        guard batch.sessionId == currentSession else {
+            return ([], [])
+        }
+
+        controlledSweepTracker.touch(atMs: nowMs)
+        if !batch.events.isEmpty {
+            lastControlledRealInputMs = nowMs
+        }
+        remoteSwapCmdCtrl = batch.flags.contains(.swapCmdCtrl)
+        let newArmed = batch.flags.contains(.crossingArmedOnRemote)
+        var effects: [SoftKvmEffect] = []
+
+        if newArmed != isCrossingArmedOnRemote {
+            isCrossingArmedOnRemote = newArmed
+            let seams = Self.resolveActiveSeams(context: context)
+            if newArmed, !seams.isEmpty {
+                effects.append(.updateOverlay(.armedRemoteReturn(seams: seams, peerHostName: context.peerHostName)))
+            } else {
+                effects.append(.updateOverlay(.hidden))
+            }
+        }
+
+        // 记录受控端按住的按键与鼠标键（按 swapCmdCtrl 后的实际本机 HID Usage 记账，确保 Sweep 准确释放）
+        var transformedEvents: [KvmInputEvent] = []
+        transformedEvents.reserveCapacity(batch.events.count)
+        for ev in batch.events {
+            switch ev.kind {
+            case .keyEvent:
+                let mappedHid = HidKeyMap.applyPeerModifierMap(
+                    ev.code,
+                    localOs: context.localOs,
+                    peerOs: context.effectivePeerOs
+                )
+                controlledSweepTracker.recordKey(hidUsage: mappedHid, isDown: ev.isKeyDown, atMs: nowMs)
+                transformedEvents.append(KvmInputEvent(
+                    kind: .keyEvent,
+                    argU8: ev.argU8,
+                    code: mappedHid,
+                    valX: 0,
+                    valY: 0
+                ))
+            case .mouseButton:
+                controlledSweepTracker.recordMouseButton(ev.code, isDown: ev.isMouseButtonDown, atMs: nowMs)
+                transformedEvents.append(ev)
+            case .mouseMoveRelative, .mouseWheel:
+                transformedEvents.append(ev)
+            }
+        }
+
+        return (transformedEvents, effects)
+    }
+
+    /// 在受控态 Path A 恢复挂起的反向拖拽时重新记账 `.left` 鼠标按下态，确保后续看门狗/断连 Sweep 准确释放。
+    mutating func restoreHeldControlledMouseButton(_ buttonCode: UInt16, atMs nowMs: Int64) {
+        guard case .controlledByPeer = state else { return }
+        controlledSweepTracker.recordMouseButton(buttonCode, isDown: true, atMs: nowMs)
+    }
+
+    /// 受控态下移动光标后调用：当远端用户按住解锁键（`isCrossingArmedOnRemote == true`）且通过同屏同边防反弹门控后
+    /// 将光标推至返回重叠接缝，立即执行 `Key-Up Sweep`、隐藏门户浮层、发送 `0x31` `KvmCrossLeave` 并切回 `.locked`。
+    /// - Parameters:
+    ///   - isLocalDragging: 为 `true` 时启用 `SoftKvmDragSeamHysteresis` 拖拽贴边阻尼，防止受控端拖文件贴边时误触返回；为 `false` 时保持现有即时穿越行为。
+    ///   - preserveLeftButtonInSweep: 为 `true` 时在 `Key-Up Sweep` 中跳过左键（保留受控端原生拖拽会话挂起供反向跨设备文件拖拽）。
+    mutating func handleControlledCursorAt(
+        _ cursor: CGPoint,
+        from explicitPrev: CGPoint? = nil,
+        delta: CGVector,
+        context: SoftKvmContext,
+        nowMs: Int64,
+        isLocalDragging: Bool = false,
+        preserveLeftButtonInSweep: Bool = false
+    ) -> [SoftKvmEffect] {
+        if !isLocalDragging && wasLocalDragging {
+            dragSeamHysteresis.reset()
+        }
+        wasLocalDragging = isLocalDragging
+
+        guard case .controlledByPeer(let sessionId) = state else {
+            return []
+        }
+        let prev = explicitPrev ?? prevCursorPoint
+        let seams = Self.resolveActiveSeams(context: context)
+
+        // 每帧均更新同屏同边防反弹门控（即使远端暂未按住返回键，也要准确追踪 14pt 空间脱离状态）
+        var blockGuardedSeam = false
+        if let guardState = entryBounceGuard,
+           let guardSeam = seams.first(where: {
+               $0.localDisplay.displayKey == guardState.displayKey && $0.localEdge == guardState.enteredEdge
+           }) {
+            blockGuardedSeam = entryBounceGuard?.updateAndShouldBlock(
+                seam: guardSeam,
+                cursor: cursor,
+                delta: delta,
+                nowMs: nowMs
+            ) ?? false
+        }
+
+        guard isCrossingArmedOnRemote else {
+            dragSeamHysteresis.reset()
+            prevCursorPoint = cursor
+            return []
+        }
+
+        let blockedGuardSnapshot = blockGuardedSeam ? entryBounceGuard : nil
+        let isBlockedByBounceGuard: (SoftKvmResolvedSeam) -> Bool = { seam in
+            guard let guardState = blockedGuardSnapshot else {
+                return false
+            }
+            return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
+        }
+
+        let matched: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+        if isLocalDragging {
+            matched = dragSeamHysteresis.evaluate(
+                seams: seams,
+                blockedSeamFilter: isBlockedByBounceGuard,
+                from: prev,
+                to: cursor,
+                delta: delta,
+                nowMs: nowMs
+            )
+        } else {
+            var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+            for seam in seams {
+                if isBlockedByBounceGuard(seam) {
+                    continue
+                }
+                if let hit = seam.crossingHitPoint(from: prev, to: cursor, delta: delta) {
+                    hitPair = (seam, hit)
+                    break
+                }
+            }
+            matched = hitPair
+        }
+        guard let (seam, crossPt) = matched else {
+            prevCursorPoint = cursor
+            return []
+        }
+
+        let returnPoint = seam.mapControlledLocalToMasterReturn(cursorPoint: crossPt)
+        let swept = controlledSweepTracker.drainSweep()
+        let sweepButtons = preserveLeftButtonInSweep
+            ? swept.buttons.filter { $0 != KvmMouseButton.left.rawValue }
+            : swept.buttons
+
+        state = .locked
+        isCrossingArmedOnRemote = false
+        entryBounceGuard = nil
+        resetLocalDragSeamHysteresis()
+        prevCursorPoint = nil
+        lastOutboundSessionEndMs = nowMs
+
+        var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+        if !swept.keys.isEmpty || !sweepButtons.isEmpty {
+            effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: sweepButtons))
+        }
+        effects.append(.sendCrossLeave(KvmCrossLeavePayload(
+            sessionId: sessionId,
+            returnDisplayKey: seam.peerDisplay.displayKey,
+            returnX: Double(returnPoint.x),
+            returnY: Double(returnPoint.y),
+            reason: "edge_return"
+        )))
+        return effects
+    }
+
+    mutating func handleIncomingKeyUpSweep(_ payload: KvmKeyUpSweepPayload) -> [SoftKvmEffect] {
+        _ = payload
+        let swept = controlledSweepTracker.drainSweep()
+        guard !swept.keys.isEmpty || !swept.buttons.isEmpty else { return [] }
+        return [.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons)]
+    }
+
+    mutating func handleIncomingControlSync(
+        _ payload: KvmControlSyncPayload,
+        context: SoftKvmContext,
+        nowMs: Int64,
+        preferredReturnPoint: CGPoint? = nil
+    ) -> [SoftKvmEffect] {
+        switch payload.action {
+        case KvmControlSyncPayload.actionEmergencyReclaim:
+            if payload.sessionId != 0 && payload.sessionId != state.activeSessionId {
+                return []
+            }
+            var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+            if state.isCrossedToPeer {
+                effects.append(.releaseLocalInput(warpTo: preferredReturnPoint))
+            }
+            if state.isControlledByPeer {
+                let swept = controlledSweepTracker.drainSweep()
+                if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                    effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+                }
+            }
+            state = .locked
+            isCrossingArmedOnRemote = false
+            requireTriggerReleaseAfterAbort = isTriggerHeldLocally
+            lastEmergencyReclaimAtMs = nowMs
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            prevCursorPoint = nil
+            tripleEscape.reset()
+            return effects
+
+        case KvmControlSyncPayload.actionSwitchFocusHandoff:
+            // 对端通知本机接管焦点（仅做安全状态清理，等待对端发送 0x30 或用户操作）
+            _ = context
+            _ = nowMs
+            return []
+
+        default:
+            return []
+        }
+    }
+
+    // MARK: - 5. 在途拓扑门禁对账、定时心跳（100ms）与防粘键看门狗（>1500ms）
+
+    /// 在途拓扑变更或 100ms 心跳兜底对账：
+    /// 1. 主控 `.crossedToPeer` 下若对端已无任何活跃可见屏（含 DDC/假活跃同物理屏均已归本机），立即收回控制权并释放本机光标；
+    ///    绝不因本机 `localTopology` 为 0 屏而退出 `.crossedToPeer`（保护 0 屏主控合法场景）。
+    /// 2. 受控 `.controlledByPeer` 下若本机已失去全部活跃屏，立即排空按键并发送 `emergency_reclaim` 对称退让。
+    /// 3. `.armedLocal` 下若门禁阻塞或无有效重叠接缝，立即降级为 `.blockedNoPeerDisplay`（按住触发键）或 `.locked`。
+    mutating func reconcileTopology(
+        context: SoftKvmContext,
+        preferredReturnPoint: CGPoint? = nil,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        switch state {
+        case .crossedToPeer(let sessionId):
+            // 断连由现有断连路径处理；绝不因为本机 localTopology 为 0 活跃屏而退出（反向 0 屏主控合法）
+            guard context.isPeerConnected else {
+                return []
+            }
+            guard SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) == .noPeerActiveDisplay else {
+                return []
+            }
+
+            state = .locked
+            isCrossingArmedOnRemote = false
+            requireTriggerReleaseAfterAbort = false
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            prevCursorPoint = nil
+            tripleEscape.reset()
+            lastOutboundSessionEndMs = nowMs
+
+            return [
+                .updateOverlay(.hidden),
+                .releaseLocalInput(warpTo: preferredReturnPoint),
+                .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sessionId, reason: "peer_no_active_display")),
+                .sendControlSync(KvmControlSyncPayload(
+                    sessionId: sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )),
+            ]
+
+        case .controlledByPeer(let sessionId):
+            guard let localTopo = context.localTopology,
+                  localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive) else {
+                return []
+            }
+
+            let swept = controlledSweepTracker.drainSweep()
+            state = .locked
+            isCrossingArmedOnRemote = false
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            prevCursorPoint = nil
+            lastControlledRealInputMs = 0
+            lastOutboundSessionEndMs = nowMs
+            tripleEscape.reset()
+
+            var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+            if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            }
+            effects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: sessionId,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: ""
+            )))
+            return effects
+
+        case .armedLocal:
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    let text = (blockReason == .peerDisconnected) ? "对端未连接" : "无活跃屏"
+                    state = .blockedNoPeerDisplay
+                    return [.updateOverlay(.blockedNoPeerDisplay(reasonText: text))]
+                }
+                state = .locked
+                return [.updateOverlay(.hidden)]
+            }
+            if Self.resolveActiveSeams(context: context).isEmpty {
+                prevCursorPoint = nil
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                if isTriggerHeldLocally {
+                    state = .blockedNoPeerDisplay
+                    return [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无重叠边"))]
+                }
+                state = .locked
+                return [.updateOverlay(.hidden)]
+            }
+            return []
+
+        case .locked, .blockedNoPeerDisplay:
+            return []
+        }
+    }
+
+    mutating func tick(nowMs: Int64, context: SoftKvmContext) -> [SoftKvmEffect] {
+        switch state {
+        case .crossedToPeer(let sessionId):
+            if !context.isPeerConnected || !context.isEnabled || context.role != .controller {
+                return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
+            }
+            let topoEffects = reconcileTopology(context: context, preferredReturnPoint: nil, nowMs: nowMs)
+            if !topoEffects.isEmpty {
+                return topoEffects
+            }
+            if nowMs - lastKeepaliveSentMs >= SoftKvmWireConstants.keepaliveIntervalMs {
+                lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+                lastKeepaliveSentMs = nowMs
+                let batch = makeBatch(
+                    sessionId: sessionId,
+                    events: [],
+                    keepalive: true,
+                    swapCmdCtrl: context.effectiveSwapCmdCtrl,
+                    extraArmed: context.isCalibrationFreeCrossActive
+                )
+                return [.sendInputBatch(batch)]
+            }
+            return []
+
+        case .controlledByPeer(let sessionId):
+            if !context.isPeerConnected || !context.isEnabled || context.role != .controlled {
+                return handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: nowMs)
+            }
+            let topoEffects = reconcileTopology(context: context, preferredReturnPoint: nil, nowMs: nowMs)
+            if !topoEffects.isEmpty {
+                return topoEffects
+            }
+            if controlledSweepTracker.isWatchdogExpired(nowMs: nowMs) {
+                let swept = controlledSweepTracker.drainSweep()
+                state = .locked
+                isCrossingArmedOnRemote = false
+                entryBounceGuard = nil
+                prevCursorPoint = nil
+                lastOutboundSessionEndMs = nowMs
+                var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+                if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                    effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+                }
+                // 看门狗超时切回 Locked 时主动通知主控端解除 CrossedToPeer 光标隐藏锁定，杜绝单边静默死锁
+                effects.append(.sendControlSync(KvmControlSyncPayload(
+                    sessionId: sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: ""
+                )))
+                return effects
+            }
+            return []
+
+        case .armedLocal:
+            if !context.isPeerConnected || !context.isEnabled || context.role != .controller {
+                state = .locked
+                isTriggerHeldLocally = false
+                requireTriggerReleaseAfterAbort = false
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                prevCursorPoint = nil
+                return [.updateOverlay(.hidden)]
+            }
+            return reconcileTopology(context: context, preferredReturnPoint: nil, nowMs: nowMs)
+
+        case .locked, .blockedNoPeerDisplay:
+            return []
+        }
+    }
+
+    // MARK: - 6. 断连 / 休眠 / 锁屏 / 安全输入模式 / 退出安全清理
+
+    mutating func handleDisconnectOrSystemInterrupt(reason: String, nowMs: Int64) -> [SoftKvmEffect] {
+        _ = nowMs
+        let previousSession = state.activeSessionId
+        let wasCrossed = state.isCrossedToPeer
+        let wasControlled = state.isControlledByPeer
+
+        state = .locked
+        isTriggerHeldLocally = false
+        isCrossingArmedOnRemote = false
+        requireTriggerReleaseAfterAbort = false
+        lastKnownPeerIsHomogeneousOs = false
+        entryBounceGuard = nil
+        resetLocalDragSeamHysteresis()
+        prevCursorPoint = nil
+        tripleEscape.reset()
+
+        var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
+        if wasCrossed {
+            effects.append(.releaseLocalInput(warpTo: nil))
+            if let sid = previousSession {
+                effects.append(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: reason)))
+            }
+        }
+        if wasControlled {
+            let swept = controlledSweepTracker.drainSweep()
+            if !swept.keys.isEmpty || !swept.buttons.isEmpty {
+                effects.append(.executeLocalKeyUpSweep(keys: swept.keys, buttons: swept.buttons))
+            }
+        }
+        if !wasCrossed {
+            // 兜底：无条件确保本地光标释放
+            effects.append(.releaseLocalInput(warpTo: nil))
+        }
+        return effects
+    }
+
+    // MARK: - 7. 切源自动跟随移交键鼠焦点（可选功能）
+
+    mutating func triggerSwitchFocusHandoff(
+        targetDisplayKey: String,
+        localCursor: CGPoint? = nil,
+        context: SoftKvmContext,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard context.isEnabled,
+              context.role == .controller,
+              SoftKvmTopologyGate.evaluate(
+                  isPeerConnected: context.isPeerConnected,
+                  peerTopology: context.peerTopology,
+                  portHostAllSharedDisplaysOnLocal: false,
+                  peerIndependentActiveDisplayCount: nil
+              ) == nil,
+              let peerTopo = context.peerTopology else {
+            return []
+        }
+        let targetDisp = peerTopo.displays.first(where: { $0.displayKey == targetDisplayKey && $0.isActive })
+            ?? peerTopo.displays.first(where: \.isActive)
+        guard let targetDisp else { return [] }
+
+        let localAnchor: CGPoint
+        if let localCursor {
+            localAnchor = localCursor
+        } else if let localDisp = context.localTopology?.displays.first(where: \.isActive) {
+            localAnchor = CGPoint(
+                x: localDisp.boundsX + localDisp.boundsW / 2.0,
+                y: localDisp.boundsY + localDisp.boundsH / 2.0
+            )
+        } else {
+            localAnchor = CGPoint(x: 640, y: 360)
+        }
+
+        let targetCenter = CGPoint(
+            x: targetDisp.boundsX + targetDisp.boundsW / 2.0,
+            y: targetDisp.boundsY + targetDisp.boundsH / 2.0
+        )
+        var effects = enterCrossedToPeer(
+            targetDisplayKey: targetDisp.displayKey,
+            entryPoint: targetCenter,
+            localAnchorCenter: localAnchor,
+            context: context,
+            nowMs: nowMs
+        )
+        if let sid = state.activeSessionId {
+            effects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: sid,
+                action: KvmControlSyncPayload.actionSwitchFocusHandoff,
+                targetDisplayKey: targetDisp.displayKey
+            )))
+        }
+        return effects
+    }
+
+    /// 在拓扑刷新时消费短时待决切源移交：就绪则补发移交并清空，超时/失配则清空，尚未就绪则继续等待。
+    mutating func consumePendingSwitchFocusHandoff(
+        _ pending: inout PendingSwitchFocusHandoff?,
+        localCursor: CGPoint? = nil,
+        context: SoftKvmContext,
+        switchFocusFollow: Bool,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        guard let activePending = pending else { return [] }
+        switch activePending.evaluate(
+            state: state,
+            context: context,
+            switchFocusFollow: switchFocusFollow,
+            nowMs: nowMs
+        ) {
+        case .keepWaiting:
+            return []
+        case .clear:
+            pending = nil
+            return []
+        case .execute:
+            let effects = triggerSwitchFocusHandoff(
+                targetDisplayKey: activePending.targetDisplayKey,
+                localCursor: localCursor,
+                context: context,
+                nowMs: nowMs
+            )
+            if state.isCrossedToPeer {
+                pending = nil
+            }
+            return effects
+        }
+    }
+
+    // MARK: - 8. 构造 0x32 输入批次帧
+
+    mutating func buildOutgoingBatch(
+        events: [KvmInputEvent],
+        swapCmdCtrl: Bool,
+        nowMs: Int64,
+        context: SoftKvmContext? = nil
+    ) -> KvmInputBatch? {
+        guard case .crossedToPeer(let sessionId) = state else { return nil }
+        if let context {
+            lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+        }
+        lastKeepaliveSentMs = nowMs
+        let effectiveSwap = swapCmdCtrl && !lastKnownPeerIsHomogeneousOs
+        return makeBatch(
+            sessionId: sessionId,
+            events: events,
+            keepalive: events.isEmpty,
+            swapCmdCtrl: effectiveSwap
+        )
+    }
+
+    // MARK: - 内部辅助
+
+    private mutating func enterCrossedToPeer(
+        targetDisplayKey: String,
+        entryPoint: CGPoint,
+        localAnchorCenter: CGPoint,
+        context: SoftKvmContext,
+        nowMs: Int64
+    ) -> [SoftKvmEffect] {
+        let sessionId = nextSessionId
+        nextSessionId = (nextSessionId == UInt32.max) ? 1 : (nextSessionId &+ 1)
+
+        state = .crossedToPeer(sessionId: sessionId)
+        requireTriggerReleaseAfterAbort = false
+        lastKnownPeerIsHomogeneousOs = context.isHomogeneousOsPeer
+        entryBounceGuard = nil
+        resetLocalDragSeamHysteresis()
+        prevCursorPoint = nil
+        lastKeepaliveSentMs = nowMs
+        tripleEscape.reset()
+
+        let effectiveSwap = context.effectiveSwapCmdCtrl
+        let enterPayload = KvmCrossEnterPayload(
+            sessionId: sessionId,
+            fromHostId: context.localHostId,
+            targetDisplayKey: targetDisplayKey,
+            entryX: Double(entryPoint.x),
+            entryY: Double(entryPoint.y),
+            swapCmdCtrl: effectiveSwap,
+            tsMs: nowMs
+        )
+        let initialKeepalive = makeBatch(
+            sessionId: sessionId,
+            events: [],
+            keepalive: true,
+            swapCmdCtrl: effectiveSwap,
+            extraArmed: context.isCalibrationFreeCrossActive
+        )
+        return [
+            .updateOverlay(.hidden),
+            .captureLocalInput(anchorCenter: localAnchorCenter),
+            .sendCrossEnter(enterPayload),
+            .sendInputBatch(initialKeepalive),
+        ]
+    }
+
+    /// 对入站落点按匹配边缝执行 `max(inset, edgeEntryInsetPt = 6.0)` 安全钳位（兼容旧版 2.0pt 对端，保留合法深区落点）。
+    private static func clampInboundPointAndMatchSeam(
+        _ rawPoint: CGPoint,
+        targetDisplayKey: String,
+        context: SoftKvmContext
+    ) -> (point: CGPoint, matchedSeam: SoftKvmResolvedSeam?) {
+        let seams = Self.resolveActiveSeams(context: context)
+        guard !seams.isEmpty else {
+            return (rawPoint, nil)
+        }
+        var candidates = seams.filter { $0.localDisplay.displayKey == targetDisplayKey }
+        if candidates.isEmpty && seams.count == 1 {
+            candidates = seams
+        }
+        guard !candidates.isEmpty else {
+            return (rawPoint, nil)
+        }
+
+        // 选择距入站落点最近的同屏接缝（支持夹心屏左右双边缝场景）
+        let matched = candidates.min { lhs, rhs in
+            let dl = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                cursor: rawPoint,
+                display: lhs.localDisplay,
+                edge: lhs.localEdge
+            )
+            let dr = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                cursor: rawPoint,
+                display: rhs.localDisplay,
+                edge: rhs.localEdge
+            )
+            return dl < dr
+        } ?? candidates[0]
+
+        let disp = matched.localDisplay
+        let minX = disp.boundsX
+        let maxX = disp.boundsX + max(disp.boundsW - 1.0, 0.0)
+        let minY = disp.boundsY
+        let maxY = disp.boundsY + max(disp.boundsH - 1.0, 0.0)
+        let inset = SoftKvmWireConstants.edgeEntryInsetPt
+
+        let clampedX = PeerLayoutEngine.clamp(Double(rawPoint.x), min: minX, max: maxX)
+        let clampedY = PeerLayoutEngine.clamp(Double(rawPoint.y), min: minY, max: maxY)
+
+        let finalPoint: CGPoint
+        switch matched.localEdge {
+        case .left:
+            finalPoint = CGPoint(
+                x: PeerLayoutEngine.clamp(max(clampedX, minX + inset), min: minX, max: maxX),
+                y: clampedY
+            )
+        case .right:
+            finalPoint = CGPoint(
+                x: PeerLayoutEngine.clamp(min(clampedX, disp.boundsX + disp.boundsW - inset), min: minX, max: maxX),
+                y: clampedY
+            )
+        case .top:
+            finalPoint = CGPoint(
+                x: clampedX,
+                y: PeerLayoutEngine.clamp(max(clampedY, minY + inset), min: minY, max: maxY)
+            )
+        case .bottom:
+            finalPoint = CGPoint(
+                x: clampedX,
+                y: PeerLayoutEngine.clamp(min(clampedY, disp.boundsY + disp.boundsH - inset), min: minY, max: maxY)
+            )
+        }
+        return (finalPoint, matched)
+    }
+
+    private func canEmitOrphanReclaim(nowMs: Int64) -> Bool {
+        guard let lastEnd = lastOutboundSessionEndMs else { return true }
+        return (nowMs - lastEnd) >= SoftKvmWireConstants.orphanReclaimGraceMs
+    }
+
+    private func makeBatch(
+        sessionId: UInt32,
+        events: [KvmInputEvent],
+        keepalive: Bool,
+        swapCmdCtrl: Bool,
+        extraArmed: Bool = false
+    ) -> KvmInputBatch {
+        var flags: KvmBatchFlags = []
+        if keepalive { flags.insert(.keepalive) }
+        if swapCmdCtrl { flags.insert(.swapCmdCtrl) }
+        if effectiveTriggerHeld || extraArmed {
+            flags.insert(.crossingArmedOnRemote)
+        }
+        return KvmInputBatch(sessionId: sessionId, flags: flags, events: events)
+    }
+}

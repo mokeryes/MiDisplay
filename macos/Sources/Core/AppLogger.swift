@@ -39,6 +39,61 @@ enum AppLogCategory: String, CaseIterable, Sendable {
     case input = "Input"
     case hotkey = "Hotkey"
     case updater = "Updater"
+    case ddc = "DDC"
+    case peer = "Peer"
+}
+
+/// 构建指纹信息（版本 + Git Short SHA + 架构 + OS 版本），供启动首行与诊断日志导出复用。
+struct AppBuildInfo {
+    static let gitCommitInfoPlistKey = "MiDisplayGitCommit"
+
+    static var architecture: String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    static func appVersion(bundle: Bundle = .main) -> String {
+        if let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return UpdateChecker.currentAppVersion
+    }
+
+    static func gitCommit(bundle: Bundle = .main) -> String {
+        if let raw = bundle.object(forInfoDictionaryKey: gitCommitInfoPlistKey) as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "dev"
+    }
+
+    static func osDescription() -> String {
+        "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
+    }
+
+    static func startupFingerprintHeader(
+        bundle: Bundle = .main,
+        versionOverride: String? = nil,
+        gitCommitOverride: String? = nil,
+        archOverride: String? = nil,
+        osOverride: String? = nil
+    ) -> String {
+        let version = versionOverride ?? appVersion(bundle: bundle)
+        let git = gitCommitOverride ?? gitCommit(bundle: bundle)
+        let arch = archOverride ?? architecture
+        let os = osOverride ?? osDescription()
+        return "[BUILD] MiDisplay v\(version) (git=\(git), arch=\(arch), os=\(os))"
+    }
 }
 
 final class AppLogger: @unchecked Sendable {
@@ -277,8 +332,21 @@ final class AppLogger: @unchecked Sendable {
             }
 
             var combined = Data()
-            if let header, !header.isEmpty {
-                var normalizedHeader = header
+            let resolvedHeader: String?
+            if let header {
+                if header.isEmpty {
+                    resolvedHeader = nil
+                } else if header.contains("[BUILD]") {
+                    resolvedHeader = header
+                } else {
+                    let trimmed = header.hasSuffix("\n") ? String(header.dropLast()) : header
+                    resolvedHeader = "\(trimmed)\n\(AppBuildInfo.startupFingerprintHeader())"
+                }
+            } else {
+                resolvedHeader = AppBuildInfo.startupFingerprintHeader()
+            }
+            if let resolvedHeader, !resolvedHeader.isEmpty {
+                var normalizedHeader = resolvedHeader
                 if !normalizedHeader.hasSuffix("\n") {
                     normalizedHeader.append("\n")
                 }

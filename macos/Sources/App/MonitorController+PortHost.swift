@@ -14,6 +14,13 @@ extension MonitorController {
     var lockedLocalPort: Int? { portHostLockedPort }
     var effectiveLocalPort: Int? { portHostLockedPort ?? autoSoftDisconnectPin?.localPort }
 
+    /// 显示器当前上报的已插视频线端口集合（只读）：BLE 在线取 `STATE.plugged`，否则 ADB 在线取 `dumpsys tv_input` 快照，均不可用为 `nil`
+    var currentPluggedPorts: Set<Int>? {
+        if bluetoothHealth.online { return portHostBlePlugged }
+        if adbHealth.online { return portHostAdbSnapshot?.pluggedPorts }
+        return nil
+    }
+
     // MARK: 生命周期
 
     func startPortHostSync() {
@@ -35,6 +42,7 @@ extension MonitorController {
             releasePortHostLeaseBeforeExit()
         }
         portHostLockedPort = nil
+        updatePeerClaimedPorts([])
         if !portHosts.isEmpty { portHosts = [:] }
     }
 
@@ -117,6 +125,21 @@ extension MonitorController {
         let sources = currentPortHostSources()
         let localHostId = Config.hostId
 
+        let peerContext = resolvePeerSmartPortClaims?()
+        let peerClaims = peerContext?.claims ?? []
+        let nextPeerClaimedPorts = Set(peerClaims.map(\.port))
+        updatePeerClaimedPorts(nextPeerClaimedPorts)
+
+        let syntheticPeerLeases: [PortHostLease] = {
+            guard let peerContext, !peerContext.claims.isEmpty else { return [] }
+            let peerToken = PeerSmartPortClaim.makePeerSyntheticPortHostId(peerHostId: peerContext.peerHostId)
+            return peerContext.claims.compactMap { claim in
+                guard let os = claim.connectedHostOS,
+                      BleProtocol.isValidPortHostSource(claim.port) else { return nil }
+                return PortHostLease(port: claim.port, os: os, hostId: peerToken)
+            }
+        }()
+
         let pinClaimedByOtherHost: Bool = {
             guard let pin, let leases = sources?.leases else { return false }
             return leases.contains { lease in
@@ -145,8 +168,17 @@ extension MonitorController {
         }
 
         guard let sources else {
-            // 显示器当前不可达：无法判断远端租约，不展示陈旧标识；仅在非自动软断开且物理拔线时解除本地锁定
-            if !portHosts.isEmpty { portHosts = [:] }
+            // 显示器 BLE/ADB 当前不可达：若在线 PeerLink 有对端声明则按本地已锁端口与对端声明展示基础映射；
+            // 断连或无声明时不展示陈旧标识，仅在非自动软断开且物理拔线时解除本地锁定
+            if !syntheticPeerLeases.isEmpty {
+                var fallbackHosts = PortHostSync.hostMap(from: syntheticPeerLeases)
+                if let localPort = portHostLockedPort ?? activePin?.localPort {
+                    fallbackHosts[localPort] = .mac
+                }
+                if portHosts != fallbackHosts { portHosts = fallbackHosts }
+            } else {
+                if !portHosts.isEmpty { portHosts = [:] }
+            }
             if activePin == nil, case .none = transport, portHostLockedPort != nil {
                 portHostLockedPort = nil
             }
@@ -154,12 +186,30 @@ extension MonitorController {
         }
 
         let previousLock = portHostLockedPort ?? activePin?.localPort
+        let rawHardwarePluggedPorts = sources.plugged
         let effectivePlugged: Set<Int>? = {
-            guard let plugged = sources.plugged else { return nil }
+            guard var plugged = rawHardwarePluggedPorts else { return nil }
             if let activePin {
-                return plugged.union([activePin.localPort])
+                plugged.insert(activePin.localPort)
+            }
+            if !nextPeerClaimedPorts.isEmpty {
+                plugged.formUnion(nextPeerClaimedPorts)
             }
             return plugged
+        }()
+        let mergedRawLeases: [PortHostLease] = {
+            guard !syntheticPeerLeases.isEmpty else { return sources.leases }
+            let realOtherHostPorts = Set(sources.leases.compactMap { lease -> Int? in
+                if let hostId = lease.hostId {
+                    return hostId != localHostId ? lease.port : nil
+                }
+                return lease.os != .mac ? lease.port : nil
+            })
+            var merged = sources.leases
+            for synthetic in syntheticPeerLeases where !realOtherHostPorts.contains(synthetic.port) {
+                merged.append(synthetic)
+            }
+            return merged
         }()
         let confirmedDp = display?.isConfirmedDpDownstream ?? activePin?.isConfirmedDpDownstream ?? false
 
@@ -169,7 +219,7 @@ extension MonitorController {
             linkedTransport: transport,
             currentSource: currentSource,
             lockedLocalPort: previousLock,
-            rawLeases: sources.leases,
+            rawLeases: mergedRawLeases,
             pluggedPorts: effectivePlugged,
             supportedPorts: supportedInputs.map(Set.init) ?? PortHostSync.defaultSupportedPorts,
             allowDpToHdmiFallback: !confirmedDp
@@ -190,6 +240,13 @@ extension MonitorController {
         case .none:
             break
         case .claim(let source):
+            // 软断开期间若显示器硬件 pluggedPorts 明确回报本机端口为 unplugged，
+            // 本地维持 lockedLocalPort 与 portHosts 不变，但跳过远端 PORT_HOST claim 写请求，避免 10s claim -> prune 写盘乒乓
+            if let activePin,
+               source == activePin.localPort,
+               PortHostAttributionEngine.unpluggedPorts(from: rawHardwarePluggedPorts).contains(source) {
+                break
+            }
             let due = Date().timeIntervalSince(portHostLastClaimAt) >= Self.portHostRenewInterval
             if output.lockChanged || due {
                 sendPortHostClaim(source: source)

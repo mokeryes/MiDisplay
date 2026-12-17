@@ -742,6 +742,186 @@ func runOffHostDisconnectTests() {
         try ohExpectEqual(busyEval.nextWakeupDelay, nil)
     }
 
+    // 8. 对端 PeerLink 佐证暂缓离线逃生阀（含释放/断连立即恢复、无头必恢复、切回本机 0ms 恢复、离线可见性判定）
+    check("对端 PeerLink 佐证暂缓 15s 离线逃生阀：有其他活跃屏时暂缓，释放/无头/切回本机立即恢复") {
+        let monA = UUID()
+        let builtinOpen = ohMakeBuiltinDisplay(isActive: true)
+        let builtinClosed = ohMakeBuiltinDisplay(isActive: false)
+        let dispAActive = ohMakeSmartDisplay(id: 2, name: "共享屏 A", isActive: true, uuid: "UUID-PEER-A")
+        let dispAInactive = ohMakeSmartDisplay(id: 2, name: "共享屏 A", isActive: false, uuid: "UUID-PEER-A")
+
+        var state = OffHostDisconnectState()
+        // 先完成正常自动软断开（DP 29 -> Win HDMI1 23）
+        _ = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAActive],
+                monitors: [.init(monitorId: monA, linkedDisplayId: 2, isOnline: true, currentSource: 23, lockedLocalPort: 29)]
+            ),
+            state: &state,
+            now: 0.0
+        )
+        let dis = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAActive],
+                monitors: [.init(monitorId: monA, linkedDisplayId: 2, isOnline: true, currentSource: 23, lockedLocalPort: 29)]
+            ),
+            state: &state,
+            now: 0.9
+        )
+        try ohExpectEqual(dis.actions, [.disconnect(monitorId: monA, displayId: 2, localPort: 29, remoteSource: 23)])
+        try ohExpectEqual(state.isAutoDisconnected(monA), true)
+
+        // (1) 离线但 peerConfirmedActiveOnPeer == true 且本机有活跃内置屏：
+        // 离线满 20s（t=10 -> t=30）仍暂缓 .offlineSafetyTimeout 且不返回空转 nextWakeupDelay
+        let peerOffStart = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAInactive],
+                monitors: [.init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: false,
+                    currentSource: 23,
+                    lockedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: true
+                )]
+            ),
+            state: &state,
+            now: 10.0
+        )
+        try ohExpectEqual(peerOffStart.actions, [])
+        try ohExpectEqual(peerOffStart.nextWakeupDelay, nil, "对端佐证暂缓期间不应调度空转唤醒定时器")
+
+        let peerOff20s = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAInactive],
+                monitors: [.init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: false,
+                    currentSource: 23,
+                    lockedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: true
+                )]
+            ),
+            state: &state,
+            now: 30.0
+        )
+        try ohExpectEqual(peerOff20s.actions, [], "离线满 20s 仍有对端佐证与其他活跃屏时不应误接回")
+        try ohExpectEqual(peerOff20s.nextWakeupDelay, nil)
+        try ohExpectEqual(state.isAutoDisconnected(monA), true)
+
+        // 同步验证：!isOnline && peerConfirmedActiveOnPeer 时 isVisiblyOnOtherHost 必须为 true（不误报为本机活跃屏）
+        try ohExpectEqual(
+            OffHostDisconnectPolicy.isVisiblyOnOtherHost(
+                for: .init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: false,
+                    currentSource: 23,
+                    lockedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: true
+                ),
+                in: state
+            ),
+            true
+        )
+
+        // (2) 对端释放/断连（peerConfirmedActiveOnPeer 变为 false）-> 离线已满 20s >= 15s，立即触发 .offlineSafetyTimeout
+        var releaseState = state
+        let peerReleased = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAInactive],
+                monitors: [.init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: false,
+                    currentSource: 23,
+                    lockedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: false
+                )]
+            ),
+            state: &releaseState,
+            now: 30.5
+        )
+        try ohExpectEqual(
+            peerReleased.actions,
+            [.reconnect(monitorId: monA, displayId: 2, reason: .offlineSafetyTimeout)]
+        )
+        try ohExpectEqual(releaseState.isAutoDisconnected(monA), false)
+
+        // (3) 本机无其他活跃屏（合盖）时，即使 peerConfirmedActiveOnPeer == true 也必须触发安全恢复（防无头）
+        var headlessState = state
+        let headlessRecover = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinClosed, dispAInactive],
+                monitors: [.init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: false,
+                    currentSource: 23,
+                    lockedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: true
+                )]
+            ),
+            state: &headlessState,
+            now: 30.5
+        )
+        try ohExpectEqual(
+            headlessRecover.actions,
+            [.reconnect(monitorId: monA, displayId: 2, reason: .offlineSafetyTimeout)]
+        )
+        try ohExpectEqual(headlessState.isAutoDisconnected(monA), false)
+
+        // (4a) 用户切回本机（switchingTargetSource == pinnedPort），即使 peerConfirmedActiveOnPeer == true 也 0ms 触发 .returnedToLocalHost
+        var optimisticReturnState = state
+        let optimisticReturn = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAInactive],
+                monitors: [.init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: true,
+                    currentSource: 23,
+                    switchingTargetSource: 29,
+                    lockedLocalPort: nil,
+                    pinnedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: true
+                )]
+            ),
+            state: &optimisticReturnState,
+            now: 31.0
+        )
+        try ohExpectEqual(
+            optimisticReturn.actions,
+            [.reconnect(monitorId: monA, displayId: 2, reason: .returnedToLocalHost)]
+        )
+        try ohExpectEqual(optimisticReturnState.isAutoDisconnected(monA), false)
+
+        // (4b) 远端回报 currentSource == pinnedPort，即使 peerConfirmedActiveOnPeer == true 也 0ms 触发 .returnedToLocalHost
+        var reportedReturnState = state
+        let reportedReturn = OffHostDisconnectPolicy.evaluate(
+            .init(
+                currentDisplays: [builtinOpen, dispAInactive],
+                monitors: [.init(
+                    monitorId: monA,
+                    linkedDisplayId: 2,
+                    isOnline: true,
+                    currentSource: 29,
+                    lockedLocalPort: nil,
+                    pinnedLocalPort: 29,
+                    peerConfirmedActiveOnPeer: true
+                )]
+            ),
+            state: &reportedReturnState,
+            now: 31.0
+        )
+        try ohExpectEqual(
+            reportedReturn.actions,
+            [.reconnect(monitorId: monA, displayId: 2, reason: .returnedToLocalHost)]
+        )
+        try ohExpectEqual(reportedReturnState.isAutoDisconnected(monA), false)
+    }
+
     if failed > 0 {
         fputs("❌ OffHostDisconnectTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

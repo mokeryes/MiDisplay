@@ -17,7 +17,11 @@
 #include "Config.h"
 #include "HotkeyConfig.h"
 #include "LiquidGlass.h"
+#include "PeerLayout.h"
+#include "PeerProtocol.h"
 #include "ScreenIpBinding.h"
+#include "SoftKvmEngine.h"
+#include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
 #include "TrayProtocol.h"
 #include "UiTheme.h"
@@ -36,6 +40,7 @@ public:
     SettingsWindow& operator=(SettingsWindow const&) = delete;
 
     void Show();
+    void ShowOnSynergyPane();
     void Hide();
     void ApplySnapshot(TrayProtocol::Snapshot const& state);
 
@@ -43,6 +48,8 @@ public:
     std::function<bool(bool)> OnCaptureChanged;
     std::function<void(TrayProtocol::Command, int)> OnCommand;
     std::function<bool(TrayProtocol::Command, int)> OnSyncCommand;
+    std::function<void(std::string const&)> OnConnectPeerIp;
+    std::function<void(TrayProtocol::PeerApplyLayoutPayload const&)> OnApplyUnifiedLayout;
     std::function<void()> OnExitForUpgrade;
 
     bool IsVisible() const { return m_hwnd != nullptr && IsWindowVisible(m_hwnd) != FALSE; }
@@ -51,7 +58,8 @@ private:
     enum class Pane
     {
         Monitors = 0,
-        General = 1,
+        Synergy = 1,
+        General = 2,
     };
 
     enum class SidebarSelectionKind
@@ -117,6 +125,8 @@ private:
     void RebuildMonitorsPane();
     void RebuildSidebar();
     void RebuildMonitorDetail();
+    void RebuildExternalMonitorDetail(SystemDisplay::DisplayInfo const& disp);
+    TrayProtocol::PhysicalDisplaySlot const* FindSnapshotPhysicalSlot(std::wstring const& stableKey) const;
     void RefreshLiveIndicatorsFromSnapshot();
     void CommitPendingEdits();
     StatusBadgeInfo ComputeStatusBadge(
@@ -152,7 +162,21 @@ private:
     void RenderDiscoveredBleDevices(std::vector<BleProtocol::DiscoveredBleDevice> const& devices);
     void SaveManualBleConfigForCurrent();
 
-    // 页签 2：通用与快捷键
+    // 页签 2：双机协同（零配对码附近设备 + 首次信任确认 + 全屏物理毫米画布 + 极简控制）
+    void RebuildSynergyPane();
+    void SyncCanvasDisplaysFromSnapshot();
+    void RenderUnifiedCanvas();
+    void UpdateUnifiedCanvasPositionsAndSeams();
+    void ApplyCanvasMagneticSnap(size_t draggedIdx, double rawXMm, double rawYMm, double& outXMm, double& outYMm) const;
+    void ResolveCanvasOverlaps(size_t draggedIdx);
+    void CommitUnifiedCanvasApply();
+    std::wstring BuildSynergySignature() const;
+    void StartKvmTriggerRecording();
+    void CancelKvmTriggerRecording();
+    void CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk);
+    void CommitKvmRole(SoftKvm::KvmRole role);
+
+    // 页签 3：通用与快捷键
     void RebuildGeneralPane();
     void SyncGeneralControlsFromConfig();
     void RefreshHotkeyRecorderVisuals();
@@ -191,6 +215,8 @@ private:
     LiquidGlass::SegmentedCapsule m_paneSegment{};
     winrt::Microsoft::UI::Xaml::Controls::Grid m_contextActionHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_synergyPaneHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_synergyStack{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_generalPaneHost{ nullptr };
     Pane m_activePane{ Pane::Monitors };
     bool m_rebuildingUi{ false };
@@ -229,6 +255,11 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_bleTokenField{ nullptr };
     LiquidGlass::InkToggle m_adbToggle{};
     LiquidGlass::InkToggle m_bleToggle{};
+    LiquidGlass::InkToggle m_extForceGammaToggle{};
+    LiquidGlass::InkToggle m_extCaptureVolumeToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortCodeField{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortLabelField{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_ddcPortErrorText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_statusPillHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_bleScanStatusText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_bleScanListPanel{ nullptr };
@@ -282,4 +313,35 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logSizeText{ nullptr };
     LiquidGlass::InkToggle m_debugLogToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_logNoticeText{ nullptr };
+
+    // 双机协同控件与全屏画布交互状态 (Synergy v2)
+    std::wstring m_lastSynergySig;
+    bool m_manualIpExpanded{ false };
+    winrt::Microsoft::UI::Xaml::Controls::TextBox m_peerManualIpField{ nullptr };
+    LiquidGlass::InkToggle m_clipboardSyncToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_defaultPasteDirText{ nullptr };
+    LiquidGlass::InkToggle m_kvmEnabledToggle{};
+    LiquidGlass::InkToggle m_kvmSwapCmdCtrlToggle{};
+    LiquidGlass::InkToggle m_kvmFollowSwitchToggle{};
+    LiquidGlass::InkToggle m_kvmElevatedTaskToggle{};
+    LiquidGlass::SegmentedCapsule m_kvmRoleSegment{};
+    bool m_recordingKvmTrigger{ false };
+    uint32_t m_kvmRecordingSeenMods{ 0 };
+
+    winrt::Microsoft::UI::Xaml::Controls::Canvas m_synergyCanvas{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_canvasHeaderActions{ nullptr };
+    std::vector<TrayProtocol::UnifiedDisplayItem> m_canvasDisplays;
+    std::vector<winrt::Microsoft::UI::Xaml::FrameworkElement> m_canvasTileRoots;
+    std::vector<winrt::Microsoft::UI::Xaml::Controls::Border> m_canvasSeamBars;
+    int64_t m_canvasLoadedUpdatedAtMs{ -1 };
+    bool m_canvasDirty{ false };
+    double m_canvasScaleDipPerMm{ 0.20 };
+    double m_canvasOriginOffsetX{ 0.0 };
+    double m_canvasOriginOffsetY{ 0.0 };
+    bool m_canvasDragging{ false };
+    int m_canvasDragIndex{ -1 };
+    double m_canvasDragStartPtrX{ 0.0 };
+    double m_canvasDragStartPtrY{ 0.0 };
+    double m_canvasDragStartXMm{ 0.0 };
+    double m_canvasDragStartYMm{ 0.0 };
 };

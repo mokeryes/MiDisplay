@@ -200,6 +200,16 @@ namespace
             t.Check(logger.ActiveLogFile() == tmp.path / "MiDisplay" / "Logs" / "midisplay.log", "default file name");
             t.Eq(LogLevelTag(LogLevel::Warn), std::string_view("WARN"), "tag");
             t.Eq(LogCategoryName(LogCategory::Adb), std::string_view("ADB"), "category");
+            t.Eq(LogCategoryName(LogCategory::Peer), std::string_view("Peer"), "peer category");
+        });
+
+        t.Case("BuildStartupFingerprintHeader：输出版本 + git + arch + os 指纹头", [&] {
+            auto header = AppLogger::BuildStartupFingerprintHeader();
+            t.Check(header.rfind("[BUILD] MiDisplay v", 0) == 0, "starts with [BUILD] MiDisplay v: " + header);
+            t.Check(Contains(header, "git="), "contains git=: " + header);
+            t.Check(Contains(header, "arch="), "contains arch=: " + header);
+            t.Check(Contains(header, "os="), "contains os=: " + header);
+            t.Check(!AppLogger::BuildGitCommit().empty(), "git commit non-empty");
         });
     }
 
@@ -318,6 +328,112 @@ namespace
 
             logger.Info("after-clear");
             t.Eq(logger.LogFilesOldestFirst().size(), std::size_t(1), "writable again");
+        });
+
+        t.Case("RuntimeDiagnosticSummary：多行换行保留、逐行脱敏、原子覆盖、64KB上限与 ClearLogs 清理", [&] {
+            TempDir tmp("diag_summary");
+            AppLoggerOptions opts;
+            opts.directory = tmp.path / "Logs";
+            AppLogger logger(opts);
+
+            t.Eq(logger.DiagnosticSummaryFile(), opts.directory / "diag_state.txt", "diag_state.txt path");
+            t.Eq(logger.ReadRuntimeDiagnosticSummary(), std::string(""), "missing file -> empty string");
+
+            // 写入多行内容含多种敏感密钥与 CRLF，验证换行保留（不压扁）且密钥脱敏
+            std::string first =
+                "Host: WinPC (877EEAAF)\r\n"
+                "BLE: AUTH secret-pass-01\r\n"
+                "Config: {\"bleToken\":\"tok-json-99\", \"token\": \"raw-tok\"}\n"
+                "ADB: token_hex deadbeef01234567\n"
+                "Displays: 2 active";
+            t.Check(logger.WriteRuntimeDiagnosticSummary(first), "write summary ok");
+            t.Check(fs::exists(logger.DiagnosticSummaryFile()), "diag_state.txt exists");
+            t.Check(!fs::exists(opts.directory / "diag_state.txt.tmp"), "no tmp left behind");
+
+            std::string onDisk = ReadAll(logger.DiagnosticSummaryFile());
+            t.Check(!Contains(onDisk, "secret-pass-01"), "AUTH secret redacted on disk");
+            t.Check(!Contains(onDisk, "tok-json-99"), "bleToken redacted on disk");
+            t.Check(!Contains(onDisk, "raw-tok"), "token redacted on disk");
+            t.Check(!Contains(onDisk, "deadbeef01234567"), "token_hex redacted on disk");
+            t.Check(!Contains(onDisk, "\r"), "CRLF normalized to LF");
+            t.Check(!Contains(onDisk, "\xE2\x8F\x8E"), "newlines NOT flattened");
+
+            std::string readBack = logger.ReadRuntimeDiagnosticSummary();
+            t.Eq(readBack, onDisk, "read back matches sanitized disk content");
+            t.Check(Contains(readBack, "Host: WinPC (877EEAAF)\nBLE: AUTH [REDACTED]\n"), "multiline structure preserved");
+            t.Check(Contains(readBack, "Displays: 2 active"), "last line preserved");
+
+            // 原子覆盖更新
+            t.Check(logger.WriteRuntimeDiagnosticSummary("Line1\nLine2\n"), "atomic overwrite ok");
+            t.Eq(logger.ReadRuntimeDiagnosticSummary(), std::string("Line1\nLine2\n"), "overwritten content");
+            t.Check(!fs::exists(opts.directory / "diag_state.txt.tmp"), "no tmp left after overwrite");
+
+            // 即便磁盘文件被外部写入了未脱敏敏感信息或超过 64KB，读取时也会截断并脱敏
+            std::string huge(70 * 1024, 'A');
+            huge.replace(0, 22, "token=leak_from_disk\n");
+            WriteAll(logger.DiagnosticSummaryFile(), huge);
+            std::string safeRead = logger.ReadRuntimeDiagnosticSummary();
+            t.Check(!Contains(safeRead, "leak_from_disk"), "read path also sanitizes");
+            t.Check(Contains(safeRead, "token=[REDACTED]\n"), "read path redacts token");
+            t.Check(safeRead.size() <= 64u * 1024u, "read bounded by strict 64KB cap");
+
+            // UTF-8 多字节 64KB 安全截断：写入侧与读取侧均不得从 2/3/4 字节字符中间截断
+            auto isValidUtf8 = [](std::string_view s) -> bool {
+                std::size_t i = 0;
+                while (i < s.size())
+                {
+                    unsigned char c = static_cast<unsigned char>(s[i]);
+                    std::size_t seqLen = 0;
+                    if ((c & 0x80u) == 0x00u) seqLen = 1;
+                    else if ((c & 0xE0u) == 0xC0u) seqLen = 2;
+                    else if ((c & 0xF0u) == 0xE0u) seqLen = 3;
+                    else if ((c & 0xF8u) == 0xF0u) seqLen = 4;
+                    else return false;
+                    if (i + seqLen > s.size()) return false;
+                    for (std::size_t k = 1; k < seqLen; ++k)
+                    {
+                        if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+                    }
+                    i += seqLen;
+                }
+                return true;
+            };
+
+            // 覆盖 2/3/4 字节多字节字符在 64KB 边界的所有对齐偏移
+            std::string const utf8Samples[] = {
+                "\xC3\xA9",         // 2B: é
+                "\xE4\xB8\xAD",     // 3B: 中
+                "\xF0\x9F\x98\x80", // 4B: 😀
+            };
+            for (auto const& ch : utf8Samples)
+            {
+                for (std::size_t pad = 0; pad < ch.size(); ++pad)
+                {
+                    std::string payload(pad, 'X');
+                    while (payload.size() < 68u * 1024u)
+                    {
+                        payload += ch;
+                    }
+                    // 1) WriteRuntimeDiagnosticSummary 写入侧安全截断
+                    t.Check(logger.WriteRuntimeDiagnosticSummary(payload), "write huge utf8 ok");
+                    std::string writtenDisk = ReadAll(logger.DiagnosticSummaryFile());
+                    t.Check(writtenDisk.size() <= 64u * 1024u, "written utf8 <= 64KB");
+                    t.Check(writtenDisk.size() > 64u * 1024u - ch.size(), "written utf8 keeps max complete chars");
+                    t.Check(isValidUtf8(writtenDisk), "written utf8 has no split multibyte char");
+
+                    // 2) ReadRuntimeDiagnosticSummary 读取侧安全截断（外部直接写入 >64KB 原文）
+                    WriteAll(logger.DiagnosticSummaryFile(), payload);
+                    std::string readUtf8 = logger.ReadRuntimeDiagnosticSummary();
+                    t.Check(readUtf8.size() <= 64u * 1024u, "read utf8 <= 64KB");
+                    t.Check(readUtf8.size() > 64u * 1024u - ch.size(), "read utf8 keeps max complete chars");
+                    t.Check(isValidUtf8(readUtf8), "read utf8 has no split multibyte char");
+                }
+            }
+
+            // ClearLogs 同步清理 diag_state.txt
+            logger.ClearLogs();
+            t.Check(!fs::exists(logger.DiagnosticSummaryFile()), "ClearLogs removes diag_state.txt");
+            t.Eq(logger.ReadRuntimeDiagnosticSummary(), std::string(""), "empty after ClearLogs");
         });
     }
 

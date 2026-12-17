@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <knownfolders.h>
+
 #include "AppLogger.h"
 #include "Config.h"
 #include "Util.h"
@@ -24,6 +26,11 @@ namespace
     constexpr wchar_t kDebugLoggingValue[] = L"DebugLogging";
     constexpr wchar_t kOffHostAutoDisconnectValue[] = L"OffHostAutoDisconnectEnabled";
     constexpr wchar_t kHostIdValue[] = L"HostId";
+    constexpr wchar_t kExternalDisplaysJsonValue[] = L"ExternalDisplaysJson";
+    constexpr wchar_t kPeerLinkJsonValue[] = L"PeerLinkJson";
+    constexpr wchar_t kClipboardSyncEnabledValue[] = L"ClipboardSyncEnabled";
+    constexpr wchar_t kDefaultPasteDirectoryValue[] = L"DefaultPasteDirectory";
+    constexpr wchar_t kSoftKvmJsonValue[] = L"SoftKvmJson";
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -195,6 +202,10 @@ BleProtocol::MonitorProfileData Config::MonitorProfile::ToData() const
     data.adbEnabled = adbEnabled;
     data.linkedDisplayKey = Util::WideToUtf8(Util::Trim(linkedDisplayKey));
     data.manualDisplayOverride = manualDisplayOverride;
+    if (lastKnownLocalPort.has_value() && BleProtocol::IsValidSourceId(*lastKnownLocalPort))
+    {
+        data.lastKnownLocalPort = *lastKnownLocalPort;
+    }
     auto trimmedAdb = Util::Trim(adbAddress);
     if (auto norm = Config::Normalize(trimmedAdb))
     {
@@ -220,6 +231,10 @@ Config::MonitorProfile Config::MonitorProfile::FromData(BleProtocol::MonitorProf
     profile.adbAddress = Util::Utf8ToWide(data.adbAddress);
     profile.linkedDisplayKey = Util::Utf8ToWide(data.linkedDisplayKey);
     profile.manualDisplayOverride = data.manualDisplayOverride;
+    if (data.lastKnownLocalPort.has_value() && BleProtocol::IsValidSourceId(*data.lastKnownLocalPort))
+    {
+        profile.lastKnownLocalPort = *data.lastKnownLocalPort;
+    }
     return profile;
 }
 
@@ -720,4 +735,192 @@ bool Config::OffHostAutoDisconnectEnabled()
 bool Config::SetOffHostAutoDisconnectEnabled(bool enabled)
 {
     return WriteRegistryDword(kOffHostAutoDisconnectValue, enabled ? 1 : 0);
+}
+
+std::vector<DdcProtocol::ExternalDisplayPref> Config::LoadExternalDisplayPrefs()
+{
+    if (auto raw = ReadRegistryString(kExternalDisplaysJsonValue))
+    {
+        if (auto parsed = DdcProtocol::DeserializeExternalDisplayPrefsJson(Util::WideToUtf8(*raw)))
+        {
+            return *parsed;
+        }
+    }
+    return {};
+}
+
+bool Config::SaveExternalDisplayPrefs(std::vector<DdcProtocol::ExternalDisplayPref> const& prefs)
+{
+    auto encoded = DdcProtocol::SerializeExternalDisplayPrefsJson(prefs);
+    return WriteRegistryString(kExternalDisplaysJsonValue, Util::Utf8ToWide(encoded));
+}
+
+DdcProtocol::ExternalDisplayPref Config::LoadExternalDisplayPref(
+    std::wstring const& displayKey,
+    std::wstring const& edidHardwareId)
+{
+    std::string keyUtf8 = Util::WideToUtf8(Util::Trim(displayKey));
+    std::string edidUtf8 = Util::WideToUtf8(Util::Trim(edidHardwareId));
+    auto all = LoadExternalDisplayPrefs();
+    for (auto const& item : all)
+    {
+        if (!keyUtf8.empty() && item.displayKey == keyUtf8)
+        {
+            auto copy = item;
+            if (copy.edidHardwareId.empty() && !edidUtf8.empty())
+            {
+                copy.edidHardwareId = edidUtf8;
+            }
+            return copy;
+        }
+    }
+    DdcProtocol::ExternalDisplayPref fresh;
+    fresh.displayKey = keyUtf8;
+    fresh.edidHardwareId = edidUtf8;
+    return fresh;
+}
+
+bool Config::UpsertExternalDisplayPref(DdcProtocol::ExternalDisplayPref const& pref)
+{
+    if (pref.displayKey.empty()) return false;
+    auto all = LoadExternalDisplayPrefs();
+    bool found = false;
+    for (auto& item : all)
+    {
+        if (item.displayKey == pref.displayKey)
+        {
+            item = pref;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+    {
+        all.push_back(pref);
+    }
+    return SaveExternalDisplayPrefs(all);
+}
+
+PeerProtocol::PeerLinkConfig Config::LoadPeerLinkConfig()
+{
+    if (auto raw = ReadRegistryString(kPeerLinkJsonValue))
+    {
+        if (auto parsed = PeerProtocol::ParsePeerLinkConfig(Util::WideToUtf8(*raw)))
+        {
+            return *parsed;
+        }
+    }
+    return PeerProtocol::PeerLinkConfig{};
+}
+
+bool Config::SavePeerLinkConfig(PeerProtocol::PeerLinkConfig const& config)
+{
+    auto encoded = PeerProtocol::SerializePeerLinkConfig(config);
+    return WriteRegistryString(kPeerLinkJsonValue, Util::Utf8ToWide(encoded));
+}
+
+bool Config::SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout)
+{
+    auto cfg = LoadPeerLinkConfig();
+    cfg.sharedLayout = layout;
+    return SavePeerLinkConfig(cfg);
+}
+
+bool Config::SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& layout)
+{
+    auto cfg = LoadPeerLinkConfig();
+    cfg.unifiedLayout = layout;
+    PeerProtocol::RecordRememberedDisplayOrigins(cfg.rememberedDisplayOrigins, layout);
+    return SavePeerLinkConfig(cfg);
+}
+
+std::string Config::LocalComputerNameUtf8()
+{
+    wchar_t buf[128]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (GetComputerNameExW(ComputerNameDnsHostname, buf, &len) && len > 0)
+    {
+        return Util::WideToUtf8(std::wstring(buf, len));
+    }
+    len = static_cast<DWORD>(std::size(buf));
+    if (GetComputerNameW(buf, &len) && len > 0)
+    {
+        return Util::WideToUtf8(std::wstring(buf, len));
+    }
+    return "Windows-PC";
+}
+
+bool Config::ClipboardSyncEnabled()
+{
+    EnsureLegacyRegistryMigrated();
+    return ReadRegistryDwordFrom(kRegistryPath, kClipboardSyncEnabledValue).value_or(1) != 0;
+}
+
+bool Config::SetClipboardSyncEnabled(bool enabled)
+{
+    return WriteRegistryDword(kClipboardSyncEnabledValue, enabled ? 1 : 0);
+}
+
+std::wstring Config::DefaultPasteDirectory()
+{
+    EnsureLegacyRegistryMigrated();
+    if (auto stored = ReadRegistryString(kDefaultPasteDirectoryValue))
+    {
+        auto trimmed = Util::Trim(*stored);
+        if (!trimmed.empty())
+        {
+            return trimmed;
+        }
+    }
+    // 默认回退到 %USERPROFILE%\Downloads\MiDisplay
+    PWSTR rawDownloads = nullptr;
+    std::wstring downloads;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &rawDownloads)) && rawDownloads)
+    {
+        downloads = rawDownloads;
+        CoTaskMemFree(rawDownloads);
+    }
+    if (downloads.empty())
+    {
+        std::wstring profile = Util::EnvironmentPath(L"USERPROFILE");
+        if (!profile.empty()) downloads = Util::JoinPath(profile, L"Downloads");
+    }
+    if (downloads.empty()) downloads = L".";
+    return Util::JoinPath(downloads, L"MiDisplay");
+}
+
+bool Config::SetDefaultPasteDirectory(std::wstring const& directory)
+{
+    auto trimmed = Util::Trim(directory);
+    if (trimmed.empty())
+    {
+        return WriteRegistryString(kDefaultPasteDirectoryValue, std::nullopt);
+    }
+    return WriteRegistryString(kDefaultPasteDirectoryValue, trimmed);
+}
+
+SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
+{
+    EnsureLegacyRegistryMigrated();
+    SoftKvm::SoftKvmConfig cfg{};
+    if (auto raw = ReadRegistryString(kSoftKvmJsonValue))
+    {
+        if (auto parsed = SoftKvm::ParseSoftKvmConfigJson(Util::WideToUtf8(*raw)))
+        {
+            cfg = *parsed;
+        }
+    }
+    // Windows 端穿越快捷键固定为 Ctrl + Alt，修饰键映射固定为 Option ↔ Win、Cmd ↔ Alt
+    cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+    cfg.swapCmdCtrl = true;
+    return cfg;
+}
+
+bool Config::SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config)
+{
+    SoftKvm::SoftKvmConfig normalized = config;
+    normalized.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+    normalized.swapCmdCtrl = true;
+    auto encoded = SoftKvm::SerializeSoftKvmConfigJson(normalized);
+    return WriteRegistryString(kSoftKvmJsonValue, Util::Utf8ToWide(encoded));
 }

@@ -1,0 +1,1232 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Combine
+import Foundation
+
+// MARK: - 双机剪贴板 & 无限文件流应用层控制器（Pasteboard 轮询 + 动态 Cmd+V 热键 + 250ms 聊天直贴回放 + 两级进度协调）
+
+@MainActor
+final class ClipboardSyncController: ObservableObject {
+    private static let cmdVHotKeySignature: OSType = 0x4D53_4356 // 'MSCV'
+    private static let cmdVHotKeyId: UInt32 = 1
+    private static let tombstoneTTLSeconds: TimeInterval = 60.0
+    private static let maxActiveReceiveSlots: Int = 4
+    private static let maxTotalOngoingTransfers: Int = 8
+    private static let failedTransferFadeSeconds: TimeInterval = 4.5
+
+    @Published var isEnabled: Bool {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            Config.clipboardSyncEnabled = isEnabled
+            engine.isEnabled = isEnabled
+            reconcilePasteboardTimer()
+            reconcileCmdVInterception()
+            AppLogger.shared.info("双机剪贴板与跨机文件粘贴同步已\(isEnabled ? "开启" : "关闭")", category: .peer)
+        }
+    }
+
+    @Published var defaultPasteDirectoryPath: String {
+        didSet {
+            guard defaultPasteDirectoryPath != oldValue else { return }
+            Config.defaultPasteDirectoryPath = defaultPasteDirectoryPath
+        }
+    }
+
+    @Published private(set) var armedRemoteFileIndex: RemoteFileIndexPayload?
+    @Published private(set) var transfers: [TransferProgressSnapshot] = []
+    @Published private(set) var activeTransfer: TransferProgressSnapshot?
+    @Published private(set) var isMenuBarTransferIndicatorActive: Bool = false
+    @Published private(set) var menuBarTransferProgress: Double?
+
+    var runningTransferCount: Int {
+        transfers.filter { $0.phase.isRunning }.count
+    }
+
+    var pausedTransferCount: Int {
+        transfers.filter { $0.phase.isPaused }.count
+    }
+
+    var menuBarTransferTooltip: String? {
+        let running = transfers.filter { $0.phase.isRunning }
+        let paused = transfers.filter { $0.phase.isPaused }
+
+        if !running.isEmpty && !paused.isEmpty {
+            return "MiDisplay · \(running.count) 项传输中，\(paused.count) 项已暂停"
+        }
+        if running.count > 1 {
+            if let pct = Self.weightedPercentageInt(for: running) {
+                return "MiDisplay · 正在传输 \(running.count) 项 · \(pct)%"
+            }
+            return "MiDisplay · 正在传输 \(running.count) 项"
+        }
+        if let only = running.first {
+            let pct = only.manifestFinal ? " · \(only.percentageInt)%" : ""
+            return "MiDisplay · \(only.direction.verbText) \(only.title)\(pct)"
+        }
+        if !paused.isEmpty {
+            return "MiDisplay · 已暂停 \(paused.count) 项传输（点击面板继续）"
+        }
+        return nil
+    }
+
+    /// 跨设备拖拽回调（由 `AppState` 与 `SoftKvmController` 双向接线，与常规剪贴板状态机 100% 物理隔离）
+    var onInboundDragOverlayChanged: (@MainActor (CursorPortalOverlayController.DragOverlayState) -> Void)?
+    var currentDropCursorProvider: (@MainActor () -> CGPoint)?
+    var kvmStateProvider: (@MainActor () -> SoftKvmState)?
+    var onReverseDragSyncReceived: (@MainActor (DragSessionSyncPayload) -> Void)?
+
+    let engine: ClipboardSyncEngine
+    private unowned let peerLink: PeerLinkController
+    private let capsuleController = TransferCapsuleController()
+    private var activeInboundDragSession: DragSessionSyncPayload?
+
+    private var pasteboardTimer: Timer?
+    private var peerLinkCancellable: AnyCancellable?
+    private var lastObservedChangeCount: Int
+    private var isResolvingPasteTarget = false
+
+    // 动态 Carbon Cmd+V 热键（仅当远程文件索引激活且链路在线时注册；平时 100% 不拦截原生 Cmd+V）
+    private var cmdVEventHandlerRef: EventHandlerRef?
+    private var cmdVHotKeyRef: EventHotKeyRef?
+    private var isReplayDisarmed = false
+    private var replayRearmWorkItem: DispatchWorkItem?
+
+    // 多路并行传输状态、FIFO 序号防乱序、60s 终态墓碑防复活、独立淡出定时器
+    private var transfersById: [String: TransferProgressSnapshot] = [:]
+    private var transferOrderById: [String: UInt64] = [:]
+    private var nextTransferOrder: UInt64 = 0
+    private var lastSequenceByTransferId: [String: UInt64] = [:]
+    private var terminatedTransferIds: [String: TimeInterval] = [:]
+    private var autoFadeWorkItems: [String: DispatchWorkItem] = [:]
+
+    private struct PendingPullContext {
+        let transferId: String
+        let targetKind: PasteTargetKind
+        let startedAtUptime: TimeInterval
+        let isDragDrop: Bool
+        let isDropFallbackToDefault: Bool
+        let fallbackPathSummary: String?
+    }
+    private var pendingPullContexts: [String: PendingPullContext] = [:]
+
+    init(peerLink: PeerLinkController) {
+        self.peerLink = peerLink
+        let initialEnabled = Config.clipboardSyncEnabled
+        self.isEnabled = initialEnabled
+        self.defaultPasteDirectoryPath = Config.defaultPasteDirectoryPath
+        self.lastObservedChangeCount = NSPasteboard.general.changeCount
+
+        let transport = PeerConnectionSynergyTransport(engine: peerLink.connection)
+        self.engine = ClipboardSyncEngine(
+            localHostId: peerLink.localHostId,
+            transport: transport
+        )
+        self.engine.isEnabled = initialEnabled
+
+        wireEngineCallbacks()
+        wireCapsuleCallbacks()
+        wirePeerLinkObservers()
+        engine.attach(to: peerLink.connection)
+        wireCrossDeviceDragHandlers()
+        Self.cleanupLegacyPasteStagingAsync()
+
+        reconcilePasteboardTimer()
+        reconcileCmdVInterception()
+    }
+
+    deinit {
+        if let ref = cmdVHotKeyRef {
+            UnregisterEventHotKey(ref)
+        }
+        if let handler = cmdVEventHandlerRef {
+            RemoveEventHandler(handler)
+        }
+    }
+
+    var defaultPasteDirectoryURL: URL {
+        URL(fileURLWithPath: defaultPasteDirectoryPath, isDirectory: true)
+    }
+
+    var displayDefaultPasteDirectoryPath: String {
+        (defaultPasteDirectoryPath as NSString).abbreviatingWithTildeInPath
+    }
+
+    func stop() {
+        pasteboardTimer?.invalidate()
+        pasteboardTimer = nil
+        replayRearmWorkItem?.cancel()
+        replayRearmWorkItem = nil
+        for (_, work) in autoFadeWorkItems {
+            work.cancel()
+        }
+        autoFadeWorkItems.removeAll()
+        unregisterCmdVHotKey()
+        if let handler = cmdVEventHandlerRef {
+            RemoveEventHandler(handler)
+            cmdVEventHandlerRef = nil
+        }
+        capsuleController.hide()
+        clearInboundDragSession()
+    }
+
+    // MARK: - 方案 #2/#4 跨设备文件拖拽令牌授权与 0x2B/0x2C 独立通道（绝不触碰 ClipboardSyncEngine 时钟与剪贴板）
+
+    /// 源端跨过接缝时签发一次性 64hex `dragToken` 并仅写入 `FileStreamEngine` 独立拖拽令牌槽（30s TTL）。
+    func authorizeOutboundDragToken(candidate: LocalDragCandidateIndex) -> String {
+        let token = FileTreeWalker.generateCapabilityToken()
+        let roots: [AuthorizedFileRoot]
+        if candidate.fileURLs.count <= candidate.authorizedRoots.count && !candidate.authorizedRoots.isEmpty {
+            roots = candidate.authorizedRoots
+        } else if let built = FileTreeWalker.buildTopLevelIndex(
+            urls: candidate.fileURLs,
+            clock: 0,
+            originHostId: peerLink.localHostId,
+            explicitToken: token
+        ) {
+            roots = built.roots
+        } else {
+            roots = candidate.authorizedRoots
+        }
+        engine.fileStream.authorizeDragToken(token, roots: roots, expiresInSeconds: 30)
+        return token
+    }
+
+    /// 源端取消跨设备拖拽（路径 A 拖回 / 路径 B 提前松快捷键 / 断连）时立即吊销一次性 `dragToken`。
+    func revokeOutboundDragToken(_ token: String) {
+        engine.fileStream.revokeDragToken(token)
+    }
+
+    /// 清理目标端在途的跨设备拖拽会话并熄灭远端浮标。
+    func clearInboundDragSession() {
+        let hadSession = (activeInboundDragSession != nil)
+        activeInboundDragSession = nil
+        if hadSession {
+            onInboundDragOverlayChanged?(.none)
+        }
+    }
+
+    private func wireCrossDeviceDragHandlers() {
+        // 严格 FIFO 主线程派发（B1）：与 SoftKvmController 的 0x30/0x31/0x32 同走 DispatchQueue.main.async，
+        // 杜绝非结构化 Task { @MainActor } 导致的 0x2B/0x31、0x2B/0x30、0x32/0x2C 乱序竞态。
+        peerLink.connection.registerControlHandler(for: .dragSessionSync) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(DragSessionSyncPayload.self, from: payload) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleIncomingDragSessionSync(decoded)
+                }
+            }
+        }
+
+        peerLink.connection.registerControlHandler(for: .dragDropCommit) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(DragDropCommitPayload.self, from: payload) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleIncomingDragDropCommit(decoded)
+                }
+            }
+        }
+    }
+
+    private func handleIncomingDragSessionSync(_ payload: DragSessionSyncPayload) {
+        let kvmState = kvmStateProvider?() ?? .locked
+        switch payload.action {
+        case DragSessionSyncPayload.actionEnter:
+            guard !payload.dragId.isEmpty, !payload.token.isEmpty, !payload.items.isEmpty else {
+                return
+            }
+            if case .controlledByPeer(let currentSessionId) = kvmState {
+                // B2：正向入站校验当前受控会话 ID，阻断过期或跨会话幽灵浮标
+                if payload.kvmSessionId != 0 && payload.kvmSessionId != currentSessionId {
+                    AppLogger.shared.warning(
+                        "忽略会话不匹配的跨设备文件拖拽入站: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
+                        category: .peer
+                    )
+                    return
+                }
+                activeInboundDragSession = payload
+                let count = max(payload.itemCount, payload.items.count)
+                onInboundDragOverlayChanged?(.fileDrag(iconKind: payload.iconKind, itemCount: count))
+                AppLogger.shared.info(
+                    "跨设备文件拖拽入站开始: dragId=\(payload.dragId), session=#\(payload.kvmSessionId), icon=\(payload.iconKind.rawValue), items=\(count)",
+                    category: .peer
+                )
+            } else {
+                // 非 ControlledByPeer 态：转交 SoftKvmController 判定是否为反向拖入（CrossedToPeer 暂存或 500ms 迟到窗口），其余状态严禁点亮幽灵浮标
+                onReverseDragSyncReceived?(payload)
+            }
+
+        case DragSessionSyncPayload.actionCancel:
+            if activeInboundDragSession != nil,
+               payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId {
+                activeInboundDragSession = nil
+                onInboundDragOverlayChanged?(.none)
+                AppLogger.shared.info(
+                    "跨设备文件拖拽已取消: dragId=\(payload.dragId), session=#\(payload.kvmSessionId)",
+                    category: .peer
+                )
+            }
+            onReverseDragSyncReceived?(payload)
+
+        case DragSessionSyncPayload.actionResumeSource,
+             DragSessionSyncPayload.actionCommitSourceCancel:
+            onReverseDragSyncReceived?(payload)
+
+        default:
+            break
+        }
+    }
+
+    private func handleIncomingDragDropCommit(_ payload: DragDropCommitPayload) {
+        onInboundDragOverlayChanged?(.none)
+        guard let session = activeInboundDragSession, session.dragId == payload.dragId else {
+            return
+        }
+        // B5：校验 kvmSessionId（非 0 时须与当前入站会话及受控态一致）
+        if payload.kvmSessionId != 0 {
+            if session.kvmSessionId != 0 && session.kvmSessionId != payload.kvmSessionId {
+                AppLogger.shared.warning(
+                    "忽略会话不匹配的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), expected=#\(session.kvmSessionId)",
+                    category: .peer
+                )
+                return
+            }
+            if let kvmState = kvmStateProvider?(),
+               case .controlledByPeer(let currentSessionId) = kvmState,
+               currentSessionId != payload.kvmSessionId {
+                AppLogger.shared.warning(
+                    "忽略过期受控会话的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
+                    category: .peer
+                )
+                return
+            }
+        }
+        activeInboundDragSession = nil
+
+        let dropPoint = currentDropCursorProvider?() ?? CGEvent(source: nil)?.location ?? .zero
+        executeDragDropPull(session: session, dropPoint: dropPoint)
+    }
+
+    /// 主控端反向接收拖拽 Path C 提交入口（绝不触碰 `ClipboardSyncEngine` 逻辑时钟与 `NSPasteboard.general`）。
+    func commitReverseInboundDragDrop(_ session: DragSessionSyncPayload, at dropPoint: CGPoint) {
+        executeDragDropPull(session: session, dropPoint: dropPoint)
+    }
+
+    private func executeDragDropPull(session: DragSessionSyncPayload, dropPoint: CGPoint) {
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
+            AppLogger.shared.warning(
+                "跨设备文件拖拽投放时并发传输已达上限，已忽略本次投放: dragId=\(session.dragId)",
+                category: .peer
+            )
+            return
+        }
+
+        // B4：提交前预检 Bulk 数据通道连通性；若 Control 在线但 Bulk 暂未就绪，立即触发按需自愈补连（有线 ~3ms），
+        // 避免误报「文件传输通道未连接」或让拉流卡死在 .preparing。
+        if !peerLink.isBulkConnected {
+            guard peerLink.isConnected else {
+                surfaceBulkDisconnectedDragDropError(for: session)
+                return
+            }
+            AppLogger.shared.info(
+                "跨设备文件拖拽投放：Bulk 通道暂未就绪，正在按需补连 (dragId=\(session.dragId))",
+                category: .peer
+            )
+            peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        guard ready || self.peerLink.isBulkConnected else {
+                            self.surfaceBulkDisconnectedDragDropError(for: session)
+                            return
+                        }
+                        self.resolveAndPullDragDrop(session: session, dropPoint: dropPoint)
+                    }
+                }
+            }
+            return
+        }
+
+        resolveAndPullDragDrop(session: session, dropPoint: dropPoint)
+    }
+
+    private func resolveAndPullDragDrop(session: DragSessionSyncPayload, dropPoint: CGPoint) {
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
+            return
+        }
+
+        let resolveStart = ProcessInfo.processInfo.systemUptime
+        let itemCount = max(session.itemCount, session.items.count)
+
+        PasteTargetResolver.resolveDropAt(
+            cgPoint: dropPoint,
+            defaultDirectory: defaultPasteDirectoryURL
+        ) { [weak self] resolution in
+            guard let self else { return }
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - resolveStart) * 1000.0
+            let summary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+                frontmostBundleId: resolution.frontmostBundleId,
+                targetKindLabel: resolution.kind.logLabel,
+                source: resolution.source,
+                elapsedMs: elapsedMs,
+                itemCount: itemCount,
+                dropPoint: dropPoint,
+                resolutionStage: resolution.resolutionStage
+            )
+            AppLogger.shared.info("跨设备拖拽落点解析 -> \(summary)", category: .peer)
+
+            guard self.canAcceptNewReceiveTransfer() else {
+                self.resurfaceCapsuleForCapacityLimit()
+                return
+            }
+            guard self.peerLink.isBulkConnected else {
+                self.surfaceBulkDisconnectedDragDropError(for: session)
+                return
+            }
+
+            let ephemeralDragIndex = RemoteFileIndexPayload(
+                clock: 0,
+                originHostId: session.originHostId,
+                cleared: false,
+                token: session.token,
+                itemCount: itemCount,
+                hasDirectories: session.hasDirectories,
+                knownBytes: session.knownBytes,
+                items: session.items
+            )
+            let isFallback = (resolution.kind == .fallbackDefault)
+            let fallbackPathSummary = isFallback
+                ? (resolution.directoryURL.path as NSString).abbreviatingWithTildeInPath
+                : nil
+            self.startPull(
+                index: ephemeralDragIndex,
+                destinationURL: resolution.directoryURL,
+                targetKind: resolution.kind,
+                isDragDrop: true,
+                isDropFallbackToDefault: isFallback,
+                fallbackPathSummary: fallbackPathSummary
+            )
+        }
+    }
+
+    private func surfaceBulkDisconnectedDragDropError(for session: DragSessionSyncPayload) {
+        let itemCount = max(session.itemCount, session.items.count)
+        let title: String
+        if let first = session.items.first {
+            title = itemCount <= 1 ? first.name : "\(first.name) 等 \(itemCount) 个项目"
+        } else {
+            title = "\(itemCount) 个项目"
+        }
+        AppLogger.shared.warning(
+            "跨设备文件拖拽投放失败：Bulk 文件通道未连通，已中止拉流避免卡死 (dragId=\(session.dragId))",
+            category: .peer
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+        let failedSnapshot = TransferProgressSnapshot(
+            transferId: "drag-err-\(session.dragId)",
+            direction: .receiving,
+            title: title,
+            itemCount: itemCount,
+            completedFiles: 0,
+            totalFiles: itemCount,
+            bytesDone: 0,
+            totalBytes: session.knownBytes,
+            manifestFinal: true,
+            speedBytesPerSec: 0,
+            etaSeconds: nil,
+            phase: .failed("文件传输通道未连接，请稍后重试"),
+            destinationURL: nil,
+            finalizedURLs: [],
+            startedAtUptime: now
+        )
+        handleTransferProgress(failedSnapshot)
+    }
+
+    // MARK: - 用户操作 API（供 PanelContent / PeerSettingsView / MenuBarController 调用）
+
+    func pasteArmedFilesToDefaultDirectory() {
+        guard let idx = armedRemoteFileIndex else { return }
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
+            return
+        }
+        let destURL = defaultPasteDirectoryURL
+        try? FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+        if !peerLink.isBulkConnected && peerLink.isConnected {
+            peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, ready || self.peerLink.isBulkConnected,
+                              self.canAcceptNewReceiveTransfer(),
+                              let currentIdx = self.armedRemoteFileIndex,
+                              currentIdx.token == idx.token else {
+                            return
+                        }
+                        self.startPull(index: currentIdx, destinationURL: destURL, targetKind: .finderWindow)
+                    }
+                }
+            }
+            return
+        }
+        startPull(index: idx, destinationURL: destURL, targetKind: .finderWindow)
+    }
+
+    func clearArmedRemoteFiles() {
+        engine.clearArmedRemoteFileIndex()
+    }
+
+    func pauseTransfer(transferId: String) {
+        _ = engine.fileStream.pauseTransfer(transferId: transferId)
+    }
+
+    func resumeTransfer(transferId: String) {
+        _ = engine.fileStream.resumeTransfer(transferId: transferId)
+    }
+
+    func cancelTransfer(transferId: String) {
+        let didCancel = engine.fileStream.cancelTransfer(
+            transferId: transferId,
+            reason: FileTransferControlPayload.reasonUserCancelled
+        )
+        if !didCancel {
+            // 防御性兜底：底层已无该会话，立即写入墓碑并从 UI 列表移除，绝不留下关不掉的僵尸卡片
+            let now = ProcessInfo.processInfo.systemUptime
+            terminatedTransferIds[transferId] = now
+            pendingPullContexts.removeValue(forKey: transferId)
+            removeTransferFromUI(transferId: transferId)
+        }
+    }
+
+    func cancelActiveTransfer() {
+        let ongoingIds = transfers.filter { $0.phase.isOngoing }.map(\.transferId)
+        if ongoingIds.isEmpty {
+            engine.fileStream.cancelActiveTransfer(reason: FileTransferControlPayload.reasonUserCancelled)
+            return
+        }
+        for id in ongoingIds {
+            cancelTransfer(transferId: id)
+        }
+    }
+
+    func dismissTransfer(transferId: String) {
+        removeTransferFromUI(transferId: transferId)
+    }
+
+    func dismissFinishedTransfer() {
+        let terminalIds = transfers.filter { $0.phase.isTerminal }.map(\.transferId)
+        if terminalIds.isEmpty {
+            if transfers.isEmpty {
+                capsuleController.hide()
+            }
+            return
+        }
+        for id in terminalIds {
+            autoFadeWorkItems.removeValue(forKey: id)?.cancel()
+            transfersById.removeValue(forKey: id)
+            transferOrderById.removeValue(forKey: id)
+        }
+        rebuildPublishedTransfersAndSyncUI()
+    }
+
+    func revealCompletedFilesInFinder(transferId: String) {
+        guard let snap = transfersById[transferId] ?? transfers.first(where: { $0.transferId == transferId }) else {
+            return
+        }
+        if !snap.finalizedURLs.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(snap.finalizedURLs)
+        } else if let dir = snap.destinationURL {
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
+    func revealCompletedFilesInFinder() {
+        if let activeId = activeTransfer?.transferId {
+            revealCompletedFilesInFinder(transferId: activeId)
+        } else if let completed = transfers.first(where: { $0.phase == .completed }) {
+            revealCompletedFilesInFinder(transferId: completed.transferId)
+        }
+    }
+
+    func chooseDefaultPasteDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择跨机文件默认接收目录"
+        panel.message = "在微信、浏览器或聊天软件中按 ⌘V 粘贴对端文件时将默认保存到此目录。"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = defaultPasteDirectoryURL
+
+        if panel.runModal() == .OK, let selected = panel.url {
+            defaultPasteDirectoryPath = selected.path
+        }
+    }
+
+    func openDefaultPasteDirectory() {
+        let url = defaultPasteDirectoryURL
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    // MARK: - 回调接线
+
+    private func wireEngineCallbacks() {
+        engine.onApplyRemoteText = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.applyRemoteTextToPasteboard(text)
+            }
+        }
+
+        engine.onApplyRemoteImage = { [weak self] pngData in
+            Task { @MainActor [weak self] in
+                self?.applyRemoteImageToPasteboard(pngData)
+            }
+        }
+
+        engine.onArmedRemoteFileIndexChanged = { [weak self] index in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.armedRemoteFileIndex = index
+                self.syncRemoteFileIndexToSystemPasteboard(index)
+                self.reconcileCmdVInterception()
+            }
+        }
+
+        // 严格 FIFO 主线程派发（铁律 3）：杜绝非结构化 Task { @MainActor } 导致的 .cancelled / .paused / .active 乱序竞态
+        engine.fileStream.onProgressUpdate = { [weak self] snapshot in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleTransferProgress(snapshot)
+                }
+            }
+        }
+    }
+
+    private func wireCapsuleCallbacks() {
+        capsuleController.onPause = { [weak self] transferId in
+            self?.pauseTransfer(transferId: transferId)
+        }
+        capsuleController.onResume = { [weak self] transferId in
+            self?.resumeTransfer(transferId: transferId)
+        }
+        capsuleController.onCancel = { [weak self] transferId in
+            self?.cancelTransfer(transferId: transferId)
+        }
+        capsuleController.onReveal = { [weak self] transferId in
+            self?.revealCompletedFilesInFinder(transferId: transferId)
+        }
+        capsuleController.onDismiss = { [weak self] transferId in
+            self?.dismissTransfer(transferId: transferId)
+        }
+        capsuleController.onOpenPanel = {
+            MenuBarController.shared?.openMainPanel()
+        }
+    }
+
+    private func wirePeerLinkObservers() {
+        peerLinkCancellable = peerLink.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.reconcilePasteboardTimer()
+                    self.reconcileCmdVInterception()
+                    if !self.peerLink.isConnected {
+                        self.engine.handleTransportDisconnected()
+                        self.clearInboundDragSession()
+                    }
+                }
+            }
+
+        let prevBulkDisconnect = peerLink.connection.onBulkDisconnected
+        peerLink.connection.onBulkDisconnected = { [weak self] remoteIP, reason in
+            prevBulkDisconnect?(remoteIP, reason)
+            Task { @MainActor [weak self] in
+                self?.engine.fileStream.handleTransportDisconnected()
+            }
+        }
+    }
+
+    // MARK: - NSPasteboard 250ms 轻量轮询
+
+    private func reconcilePasteboardTimer() {
+        let shouldPoll = isEnabled && (peerLink.pairedPeer != nil)
+        if shouldPoll {
+            if pasteboardTimer == nil {
+                lastObservedChangeCount = NSPasteboard.general.changeCount
+                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.pollPasteboardIfNeeded()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                pasteboardTimer = timer
+            }
+        } else {
+            pasteboardTimer?.invalidate()
+            pasteboardTimer = nil
+        }
+    }
+
+    private func pollPasteboardIfNeeded() {
+        guard isEnabled else { return }
+        let pb = NSPasteboard.general
+        let currentCount = pb.changeCount
+        guard currentCount != lastObservedChangeCount else { return }
+        lastObservedChangeCount = currentCount
+
+        let typeNames = pb.types?.map(\.rawValue) ?? []
+        if ClipboardPrivacyFilter.shouldSkip(pasteboardTypes: typeNames) {
+            engine.clearArmedRemoteFileIndex()
+            return
+        }
+
+        // 1. 优先识别文件/文件夹 URL（1B..10GB+ 全部仅发 <1KB 索引，绝不读文件内容）
+        let urlReadOptions: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        if let rawURLs = pb.readObjects(forClasses: [NSURL.self], options: urlReadOptions) as? [URL] {
+            let fileURLs = rawURLs.filter(\.isFileURL)
+            if !fileURLs.isEmpty {
+                _ = engine.handleLocalCopy(
+                    changeCount: currentCount,
+                    pasteboardTypes: typeNames,
+                    payload: .fileURLs(fileURLs)
+                )
+                return
+            }
+        }
+
+        // 2. 其次识别内存图像（PNG 优先，否则 TIFF 转无损 PNG）
+        if let pngData = pb.data(forType: .png), !pngData.isEmpty {
+            _ = engine.handleLocalCopy(
+                changeCount: currentCount,
+                pasteboardTypes: typeNames,
+                payload: .pngImage(pngData)
+            )
+            return
+        }
+        if let tiffData = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiffData),
+           let pngData = rep.representation(using: .png, properties: [:]),
+           !pngData.isEmpty {
+            _ = engine.handleLocalCopy(
+                changeCount: currentCount,
+                pasteboardTypes: typeNames,
+                payload: .pngImage(pngData)
+            )
+            return
+        }
+
+        // 3. 最后识别纯 UTF-8 文本
+        if let text = pb.string(forType: .string), !text.isEmpty {
+            _ = engine.handleLocalCopy(
+                changeCount: currentCount,
+                pasteboardTypes: typeNames,
+                payload: .plainText(text)
+            )
+        }
+    }
+
+    // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
+
+    private func applyRemoteTextToPasteboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        let cc = pb.changeCount
+        lastObservedChangeCount = cc
+        engine.markLocalSelfWrite(
+            changeCount: cc,
+            contentDigest: ClipboardSyncEngine.digestHex(forText: text)
+        )
+    }
+
+    private func applyRemoteImageToPasteboard(_ pngData: Data) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(pngData, forType: .png)
+        if let img = NSImage(data: pngData), let tiff = img.tiffRepresentation {
+            pb.setData(tiff, forType: .tiff)
+        }
+        let cc = pb.changeCount
+        lastObservedChangeCount = cc
+        engine.markLocalSelfWrite(
+            changeCount: cc,
+            contentDigest: ClipboardSyncEngine.digestHex(forData: pngData)
+        )
+    }
+
+    /// 收到对端 `0x24 RemoteFileIndex` 时严格遵循「纯索引零预拉」原则：
+    /// - 绝不向 `NSPasteboard.general` 写入 `public.file-url` Promise（访达在前台时会于 ~50ms 内主动探测并提前触发拉流）；
+    /// - 仅调用 `pb.clearContents()` 清除本机剪贴板残留的旧文本/旧图片，避免用户在访达误贴旧文本产生「已粘贴 YYYY-MM-DD ...」；
+    /// - 真正的文件/文件夹传输仅在用户显式按下 `Cmd + V` 时由动态热键按需流式触发。
+    private func syncRemoteFileIndexToSystemPasteboard(_ index: RemoteFileIndexPayload?) {
+        guard let index, !index.cleared, !index.items.isEmpty, !index.token.isEmpty else {
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let cc = pb.changeCount
+        lastObservedChangeCount = cc
+        engine.markLocalSelfWrite(changeCount: cc, contentDigest: nil)
+    }
+
+    /// 清理旧版本遗留的 `PasteStaging` 缓存目录，确保磁盘零残留
+    private static func cleanupLegacyPasteStagingAsync() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let legacyRoot = base
+            .appendingPathComponent("com.midisplay.app", isDirectory: true)
+            .appendingPathComponent("PasteStaging", isDirectory: true)
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: legacyRoot)
+        }
+    }
+
+    // MARK: - 动态 Cmd+V 拦截（仅远程文件索引武装时注册，平时零干扰）
+
+    private func reconcileCmdVInterception() {
+        let shouldArm = isEnabled
+            && peerLink.isConnected
+            && armedRemoteFileIndex != nil
+            && !isReplayDisarmed
+
+        if shouldArm {
+            registerCmdVHotKeyIfNeeded()
+        } else {
+            unregisterCmdVHotKey()
+        }
+    }
+
+    private func installCmdVEventHandlerIfNeeded() {
+        guard cmdVEventHandlerRef == nil else { return }
+        var eventSpec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let callback: EventHandlerUPP = { _, eventRef, userData -> OSStatus in
+            guard let eventRef, let userData else {
+                return OSStatus(eventNotHandledErr)
+            }
+            var hotKeyID = EventHotKeyID()
+            let status = GetEventParameter(
+                eventRef,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotKeyID
+            )
+            guard status == noErr else { return status }
+            guard hotKeyID.signature == ClipboardSyncController.cmdVHotKeySignature,
+                  hotKeyID.id == ClipboardSyncController.cmdVHotKeyId else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let controller = Unmanaged<ClipboardSyncController>.fromOpaque(userData).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                controller.handleCmdVHotKeyPressed()
+            }
+            return noErr
+        }
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            callback,
+            1,
+            &eventSpec,
+            selfPtr,
+            &cmdVEventHandlerRef
+        )
+    }
+
+    private func registerCmdVHotKeyIfNeeded() {
+        guard cmdVHotKeyRef == nil else { return }
+        installCmdVEventHandlerIfNeeded()
+        let hotKeyID = EventHotKeyID(signature: Self.cmdVHotKeySignature, id: Self.cmdVHotKeyId)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            UInt32(kVK_ANSI_V),
+            UInt32(cmdKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        if status == noErr, let ref {
+            cmdVHotKeyRef = ref
+        }
+    }
+
+    private func unregisterCmdVHotKey() {
+        if let ref = cmdVHotKeyRef {
+            UnregisterEventHotKey(ref)
+            cmdVHotKeyRef = nil
+        }
+    }
+
+    private func handleCmdVHotKeyPressed() {
+        if !canAcceptNewReceiveTransfer() {
+            resurfaceCapsuleForCapacityLimit()
+            return
+        }
+        guard !isResolvingPasteTarget else { return }
+        guard let idx = armedRemoteFileIndex else {
+            unregisterCmdVHotKey()
+            return
+        }
+        let armedToken = idx.token
+        let itemCount = idx.itemCount
+        let resolveStart = ProcessInfo.processInfo.systemUptime
+        isResolvingPasteTarget = true
+        PasteTargetResolver.resolveAsync(defaultDirectory: defaultPasteDirectoryURL) { [weak self] resolution in
+            guard let self else { return }
+            self.isResolvingPasteTarget = false
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - resolveStart) * 1000.0
+            let summary = PasteTargetPolicy.formatPrivacySafeDiagnosticSummary(
+                frontmostBundleId: resolution.frontmostBundleId,
+                targetKindLabel: resolution.kind.logLabel,
+                source: resolution.source,
+                elapsedMs: elapsedMs,
+                itemCount: itemCount
+            )
+            AppLogger.shared.info(summary, category: .peer)
+            if resolution.source == .fallbackDesktopNoPermission {
+                AppLogger.shared.warning(
+                    "跨机文件粘贴因缺少访达自动化权限已回退至桌面，请在「系统设置 → 隐私与安全性 → 自动化」中允许 MiDisplay 控制访达",
+                    category: .peer
+                )
+            }
+            guard self.canAcceptNewReceiveTransfer() else {
+                self.resurfaceCapsuleForCapacityLimit()
+                return
+            }
+            guard let currentIdx = self.armedRemoteFileIndex,
+                  currentIdx.token == armedToken else {
+                return
+            }
+            if !self.peerLink.isBulkConnected && self.peerLink.isConnected {
+                AppLogger.shared.info("跨机文件粘贴：Bulk 通道暂未就绪，正在按需补连", category: .peer)
+                self.peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, ready || self.peerLink.isBulkConnected,
+                                  self.canAcceptNewReceiveTransfer(),
+                                  let latestIdx = self.armedRemoteFileIndex,
+                                  latestIdx.token == armedToken else {
+                                return
+                            }
+                            self.startPull(index: latestIdx, destinationURL: resolution.directoryURL, targetKind: resolution.kind)
+                        }
+                    }
+                }
+                return
+            }
+            self.startPull(index: currentIdx, destinationURL: resolution.directoryURL, targetKind: resolution.kind)
+        }
+    }
+
+    private func startPull(
+        index: RemoteFileIndexPayload,
+        destinationURL: URL,
+        targetKind: PasteTargetKind,
+        isDragDrop: Bool = false,
+        isDropFallbackToDefault: Bool = false,
+        fallbackPathSummary: String? = nil
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let transferId = engine.fileStream.startPull(
+            index: index,
+            destinationDir: destinationURL,
+            targetOs: "macos",
+            isDragDrop: isDragDrop
+        ) else {
+            return
+        }
+        pendingPullContexts[transferId] = PendingPullContext(
+            transferId: transferId,
+            targetKind: targetKind,
+            startedAtUptime: now,
+            isDragDrop: isDragDrop,
+            isDropFallbackToDefault: isDropFallbackToDefault,
+            fallbackPathSummary: fallbackPathSummary
+        )
+    }
+
+    // MARK: - 并发容量、FIFO 序号防乱序、60s 终态墓碑与多任务进度协调
+
+    private func canAcceptNewReceiveTransfer() -> Bool {
+        let activeReceives = transfersById.values.filter { $0.direction == .receiving && $0.phase.isRunning }.count
+        let totalOngoing = transfersById.values.filter { $0.phase.isOngoing }.count
+        return activeReceives < Self.maxActiveReceiveSlots && totalOngoing < Self.maxTotalOngoingTransfers
+    }
+
+    private func pruneExpiredTombstones(now: TimeInterval) {
+        guard !terminatedTransferIds.isEmpty else { return }
+        terminatedTransferIds = terminatedTransferIds.filter { now - $0.value < Self.tombstoneTTLSeconds }
+    }
+
+    private func handleTransferProgress(_ snapshot: TransferProgressSnapshot) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let id = snapshot.transferId
+        pruneExpiredTombstones(now: now)
+
+        // 1. 每 transferId 严格单调序号守卫：旧序号乱序帧一律丢弃
+        if snapshot.sequence > 0, let lastSeq = lastSequenceByTransferId[id], snapshot.sequence < lastSeq {
+            return
+        }
+        if snapshot.sequence > 0 {
+            lastSequenceByTransferId[id] = snapshot.sequence
+        }
+
+        // 2. 60s 终态墓碑防复活守卫：已终结任务后续任何非终态（或重复终态）帧一律无条件丢弃
+        if let terminatedAt = terminatedTransferIds[id], now - terminatedAt < Self.tombstoneTTLSeconds {
+            if !snapshot.phase.isTerminal {
+                return
+            }
+            // 已取消或已从 UI 移除的终态不再复活
+            if snapshot.phase == .cancelled || transfersById[id] == nil {
+                return
+            }
+        }
+
+        let matchingContext = pendingPullContexts[id]
+        let isDropFallback = matchingContext?.isDropFallbackToDefault ?? snapshot.isDropFallbackToDefault
+        let effectiveSnapshot: TransferProgressSnapshot
+        if isDropFallback && !snapshot.isDropFallbackToDefault {
+            let pathSummary = matchingContext?.fallbackPathSummary
+                ?? snapshot.destinationURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }
+                ?? displayDefaultPasteDirectoryPath
+            effectiveSnapshot = snapshot.withDropFallbackNotice(
+                title: "未识别落点目录，已存至默认目录",
+                pathSummary: pathSummary
+            )
+        } else {
+            effectiveSnapshot = snapshot
+        }
+
+        switch effectiveSnapshot.phase {
+        case .preparing, .active:
+            autoFadeWorkItems.removeValue(forKey: id)?.cancel()
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
+            }
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+
+        case .paused:
+            // 已暂停任务永不自动隐藏
+            autoFadeWorkItems.removeValue(forKey: id)?.cancel()
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
+            }
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+
+        case .completed:
+            terminatedTransferIds[id] = now
+            let elapsed = now - effectiveSnapshot.startedAtUptime
+            let isFast = elapsed <= TransferCapsuleVisibilityStateMachine.fastTransferThresholdSeconds
+
+            if effectiveSnapshot.direction == .receiving,
+               let ctx = pendingPullContexts.removeValue(forKey: id) {
+                // 仅常规剪贴板 Cmd+V 在非访达应用中触发 250ms 直贴回放；跨设备拖拽绝不触碰剪贴板！
+                if !ctx.isDragDrop && ctx.targetKind == .otherApp && isFast && !effectiveSnapshot.finalizedURLs.isEmpty {
+                    performSmallFileDirectAppPasteReplay(urls: effectiveSnapshot.finalizedURLs)
+                }
+            }
+
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
+            }
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+
+            let holdDuration: TimeInterval
+            if isDropFallback {
+                holdDuration = TransferCapsuleVisibilityStateMachine.fallbackCompletionFadeSeconds
+            } else {
+                holdDuration = isFast
+                    ? TransferCapsuleVisibilityStateMachine.fastCompletionFadeSeconds
+                    : TransferCapsuleVisibilityStateMachine.completionFadeSeconds
+            }
+            scheduleIndependentAutoFade(for: id, after: holdDuration)
+
+        case .failed:
+            terminatedTransferIds[id] = now
+            pendingPullContexts.removeValue(forKey: id)
+            if transferOrderById[id] == nil {
+                nextTransferOrder &+= 1
+                transferOrderById[id] = nextTransferOrder
+            }
+            transfersById[id] = effectiveSnapshot
+            rebuildPublishedTransfersAndSyncUI()
+            scheduleIndependentAutoFade(for: id, after: Self.failedTransferFadeSeconds)
+
+        case .cancelled:
+            terminatedTransferIds[id] = now
+            pendingPullContexts.removeValue(forKey: id)
+            removeTransferFromUI(transferId: id)
+        }
+    }
+
+    private func scheduleIndependentAutoFade(for transferId: String, after delay: TimeInterval) {
+        autoFadeWorkItems.removeValue(forKey: transferId)?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.autoFadeWorkItems.removeValue(forKey: transferId)
+                // 仅在仍为终态时淡出，绝不误删已恢复或其它条目
+                if self.transfersById[transferId]?.phase.isTerminal == true {
+                    self.transfersById.removeValue(forKey: transferId)
+                    self.transferOrderById.removeValue(forKey: transferId)
+                    self.rebuildPublishedTransfersAndSyncUI()
+                }
+            }
+        }
+        autoFadeWorkItems[transferId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func removeTransferFromUI(transferId: String) {
+        autoFadeWorkItems.removeValue(forKey: transferId)?.cancel()
+        transfersById.removeValue(forKey: transferId)
+        transferOrderById.removeValue(forKey: transferId)
+        rebuildPublishedTransfersAndSyncUI()
+    }
+
+    private static func priorityRank(for phase: TransferPhase) -> Int {
+        switch phase {
+        case .preparing, .active: return 0
+        case .paused: return 1
+        case .completed, .failed: return 2
+        case .cancelled: return 3
+        }
+    }
+
+    private static func weightedProgress(for list: [TransferProgressSnapshot]) -> Double? {
+        guard !list.isEmpty else { return nil }
+        var totalBytesSum: UInt64 = 0
+        var doneBytesSum: UInt64 = 0
+        for item in list {
+            totalBytesSum &+= item.totalBytes
+            doneBytesSum &+= min(item.bytesDone, item.totalBytes > 0 ? item.totalBytes : item.bytesDone)
+        }
+        if totalBytesSum > 0 {
+            return min(1.0, max(0.0, Double(doneBytesSum) / Double(totalBytesSum)))
+        }
+        let avg = list.reduce(0.0) { $0 + $1.fraction } / Double(list.count)
+        return min(1.0, max(0.0, avg))
+    }
+
+    private static func weightedPercentageInt(for list: [TransferProgressSnapshot]) -> Int? {
+        guard list.contains(where: { $0.manifestFinal || $0.totalBytes > 0 }) else { return nil }
+        guard let frac = weightedProgress(for: list) else { return nil }
+        return Int((frac * 100.0).rounded())
+    }
+
+    private func rebuildPublishedTransfersAndSyncUI() {
+        let sorted = transfersById.values.sorted { lhs, rhs in
+            let lRank = Self.priorityRank(for: lhs.phase)
+            let rRank = Self.priorityRank(for: rhs.phase)
+            if lRank != rRank {
+                return lRank < rRank
+            }
+            let lOrder = transferOrderById[lhs.transferId] ?? 0
+            let rOrder = transferOrderById[rhs.transferId] ?? 0
+            if lOrder != rOrder {
+                return lOrder < rOrder
+            }
+            return lhs.startedAtUptime < rhs.startedAtUptime
+        }
+
+        transfers = sorted
+        activeTransfer = sorted.first
+
+        if sorted.isEmpty {
+            capsuleController.hide()
+        } else {
+            capsuleController.show(snapshots: sorted)
+        }
+
+        syncMenuBarTransferMetrics(sorted)
+    }
+
+    private func syncMenuBarTransferMetrics(_ sorted: [TransferProgressSnapshot]) {
+        let running = sorted.filter { $0.phase.isRunning }
+        let paused = sorted.filter { $0.phase.isPaused }
+        let indicatorActive = !running.isEmpty || !paused.isEmpty
+
+        if isMenuBarTransferIndicatorActive != indicatorActive {
+            isMenuBarTransferIndicatorActive = indicatorActive
+        }
+
+        let progress: Double?
+        if !running.isEmpty {
+            progress = Self.weightedProgress(for: running)
+        } else if !paused.isEmpty {
+            progress = Self.weightedProgress(for: paused)
+        } else {
+            progress = nil
+        }
+
+        if menuBarTransferProgress != progress {
+            menuBarTransferProgress = progress
+        }
+    }
+
+    /// `< 250ms` 在微信 / 飞书 / Slack / 浏览器等非访达应用中完成粘贴时：
+    /// 将落盘后的本地文件 URL 写入剪贴板（标记自写防回环），临时卸载 `Cmd+V` 拦截并合成一次原生 `Cmd+V` 实现一步直贴。
+    private func performSmallFileDirectAppPasteReplay(urls: [URL]) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects(urls as [NSURL])
+        let cc = pb.changeCount
+        lastObservedChangeCount = cc
+        engine.markLocalSelfWrite(
+            changeCount: cc,
+            contentDigest: ClipboardSyncEngine.digestHex(forFileURLs: urls)
+        )
+
+        isReplayDisarmed = true
+        reconcileCmdVInterception()
+
+        if AXIsProcessTrusted(), let source = CGEventSource(stateID: .hidSystemState) {
+            if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) {
+                keyDown.flags = .maskCommand
+                keyUp.flags = .maskCommand
+                keyDown.post(tap: .cghidEventTap)
+                keyUp.post(tap: .cghidEventTap)
+            }
+        }
+
+        replayRearmWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isReplayDisarmed = false
+                self.reconcileCmdVInterception()
+            }
+        }
+        replayRearmWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func resurfaceCapsuleForCapacityLimit() {
+        guard !transfers.isEmpty else { return }
+        AppLogger.shared.warning(
+            "并发传输已达上限（活跃接收 >= \(Self.maxActiveReceiveSlots) 或未终结任务 >= \(Self.maxTotalOngoingTransfers)），请等待或暂停现有任务",
+            category: .peer
+        )
+        capsuleController.flash(snapshots: transfers)
+    }
+}

@@ -1,0 +1,182 @@
+#pragma once
+
+// MiDisplay Peer Synergy v2 网络引擎（Winsock2 + LanScanner，无配对码、无会话加密）：
+// - UDP 49527 周期发现广播 ("MDP1", v=2, 2s) + "discover" 立即单播回包 + "ping"/"pong" RTT 滞回选路
+// - 主动 /24 子网 TCP 49528 并发探测扫描（32 并发非阻塞 select，250ms 超时，"MDH2" probe_hello <-> probe_ack 双向发现）
+// - 零配对码一键直连（"MDH2" client_hello <-> server_hello），支持双向同时拨号自动互信与首次来连 30s 弹窗确认
+// - 握手后 12B 大端明文二进制帧收发（无密文、无 GCM Tag），100% 兼容 Wave 3 剪贴板/大文件与 Wave 4 Soft KVM
+// - 握手 + 心跳双向时间戳校准 CanonicalClock，保障跨机 LWW 布局同步不受系统时钟偏差影响
+
+#include "ClipboardSyncProtocol.h"
+#include "PeerLayout.h"
+#include "PeerProtocol.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace PeerLink
+{
+    enum class ConnectionState : int
+    {
+        Unpaired = 0,
+        Disconnected = 1,
+        Connecting = 2,
+        Connected = 3,
+    };
+
+    // 连接介质（本机出站 socket 所在网卡）
+    enum class TransportKind : uint8_t
+    {
+        Unknown = 0,
+        Wired = 1,
+        Wifi = 2,
+    };
+
+    struct DiscoveredHost
+    {
+        std::string hostId;
+        std::string hostName;
+        std::string os;
+        std::string bestIp;
+        uint16_t ctrlPort{ PeerProtocol::kTcpControlPort };
+        uint16_t bulkPort{ PeerProtocol::kTcpBulkPort };
+        bool isLinkLocal{ false };
+        bool isWiredHint{ false };
+        int rttMs{ -1 };
+        uint64_t lastSeenMs{ 0 };
+    };
+
+    struct PendingTrustRequest
+    {
+        std::string hostId;
+        std::string hostName;
+        std::string os;
+        std::string ip;
+
+        bool operator==(PendingTrustRequest const&) const = default;
+    };
+
+    struct StateSnapshot
+    {
+        ConnectionState state{ ConnectionState::Unpaired };
+        bool paired{ false };
+        bool controlConnected{ false };
+        bool bulkConnected{ false };
+        bool activeIsLinkLocal{ false };
+        bool activeIsWired{ false };
+        bool isScanning{ false };
+        int activeRttMs{ -1 };
+        std::string activePeerIp;
+        // 控制通道 socket 的真实本机出站 IP 与网卡介质（getsockname + GetAdaptersAddresses）
+        std::string activeLocalIp;
+        TransportKind activeLocalTransport{ TransportKind::Unknown };
+        std::string localHostId;
+        std::string localHostName;
+        std::string peerHostId;
+        std::string peerHostName;
+        std::string peerOs;
+        std::optional<PendingTrustRequest> pendingTrust;
+        std::string lastError;
+        std::vector<DiscoveredHost> discoveredHosts;
+    };
+
+    struct Callbacks
+    {
+        std::function<void(StateSnapshot const&)> onStateChanged;
+        std::function<void(PeerProtocol::PeerMessageType, uint16_t /*streamId*/, std::vector<uint8_t> const&)> onControlMessage;
+        std::function<void(PeerProtocol::PeerMessageType, uint16_t /*streamId*/, std::vector<uint8_t> const&)> onBulkMessage;
+        std::function<void(PeerProtocol::TrustedPeerRecord const&)> onPairingSucceeded;
+        std::function<void(std::string const& /*error*/)> onPairingFailed;
+        std::function<void()> onRemoteUnpaired;
+        // OS 单播地址变化（网线插拔 / DHCP / APIPA / fe80:: 就绪）经 ~500ms 防抖后回调；
+        // 调用线程为 PeerLink 监督线程，回调内请勿长时间阻塞（UI 侧应 dispatch）。
+        std::function<void()> onLocalNetworkChanged;
+    };
+
+    class Manager
+    {
+    public:
+        Manager();
+        ~Manager();
+
+        Manager(Manager const&) = delete;
+        Manager& operator=(Manager const&) = delete;
+
+        bool Start(
+            PeerProtocol::PeerLinkConfig const& config,
+            std::string localHostName,
+            Callbacks callbacks);
+
+        void Stop();
+
+        void UpdateConfig(PeerProtocol::PeerLinkConfig const& config);
+
+        // 触发主动发现：UDP "discover" 广播（含 169.254.255.255）+ /24 子网 32 并发 TCP 49528 probe_hello
+        void ScanNow();
+
+        // 零配对码一键直连（按发现列表 hostId 或手动 IP）
+        bool ConnectToHost(std::string const& targetHostId);
+        bool ConnectToIp(std::string const& ip, uint16_t ctrlPort = PeerProtocol::kTcpControlPort);
+
+        // 响应首次来连信任确认（allow = true 允许并持久化互信；false 拒绝并关闭）
+        void ApprovePendingTrust(bool allow);
+
+        // 发送 0x03 PeerUnpairNotify 并解除配对、断开当前 Control / Bulk 通道
+        void Unpair();
+
+        // 返回经握手/心跳校准后的权威网络时间戳（单调递增 >= currentLayoutUpdatedAtMs + 1）
+        int64_t CanonicalNowMs(int64_t currentLayoutUpdatedAtMs = 0) const;
+
+        // 明文 12B 帧头发送 Control / Bulk 帧（线程安全，签名与 Wave 3/4 100% 保持一致）
+        bool SendControlMessage(
+            PeerProtocol::PeerMessageType msgType,
+            uint8_t const* payload,
+            size_t payloadLen,
+            uint16_t streamId = 0);
+
+        bool SendControlJson(
+            PeerProtocol::PeerMessageType msgType,
+            std::string_view jsonPayload,
+            uint16_t streamId = 0);
+
+        bool SendBulkMessage(
+            PeerProtocol::PeerMessageType msgType,
+            uint8_t const* payload,
+            size_t payloadLen,
+            uint16_t streamId = 0);
+
+        // Priority + DRR Bulk 帧调度接口（供多流并发文件传输、暂停/继续即时让渡带宽与 64KB/256KB 动态切片使用）
+        bool EnqueueBulkFrame(
+            PeerProtocol::PeerMessageType msgType,
+            uint8_t const* payload,
+            size_t payloadLen,
+            uint16_t streamId,
+            ClipboardSync::BulkPriority priority = ClipboardSync::BulkPriority::Auto);
+
+        std::vector<ClipboardSync::BulkFrame> PurgeBulkStream(
+            uint16_t streamId,
+            bool rejectFutureUntilUnblocked = false);
+
+        void UnblockBulkStream(uint16_t streamId);
+        void RemoveBulkStream(uint16_t streamId);
+        void SetBulkStreamMetadata(uint16_t streamId, bool manifestFinal, uint64_t totalBytes);
+        bool ShouldUseSmallBulkChunks() const;
+
+        // 记录对端带内通告的物理网卡端点（TopologyHello.advertisedEndpoints）。
+        // 端点集合发生变化时立即清零有线升轨退避，下一监督周期即尝试 Windows -> 对端 有线主动出站升轨。
+        void SetPeerAdvertisedEndpoints(
+            std::string const& hostId,
+            std::vector<PeerProtocol::PeerAdvertisedEndpoint> const& endpoints);
+
+        StateSnapshot GetStateSnapshot() const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> m_impl;
+    };
+} // namespace PeerLink

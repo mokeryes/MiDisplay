@@ -680,6 +680,127 @@ int main()
         Expect(!unbindOrd.state.changed, "普通外接屏解绑必须忽略");
     });
 
+    check("IsGdiFallbackDisplayKey & ShouldSuppressSyntheticExternalDisplay：瞬态 GDI 兜底外接屏抑制与真实通用屏放行", [] {
+        // 1. IsGdiFallbackDisplayKey
+        Expect(
+            SystemDisplay::IsGdiFallbackDisplayKey(L"\\\\.\\DISPLAY2", L"\\\\.\\DISPLAY2"),
+            "与 gdiDeviceName 相同的 \\\\.\\DISPLAY2 应判定为 GDI 兜底键");
+        Expect(
+            SystemDisplay::IsGdiFallbackDisplayKey(L"\\\\.\\display1", L""),
+            "大小写不敏感的 \\\\.\\display1 前缀应判定为 GDI 兜底键");
+        Expect(
+            SystemDisplay::IsGdiFallbackDisplayKey(L"\\\\.\\DISPLAY3", L"\\\\.\\display3"),
+            "大小写不敏感匹配 gdiDeviceName 应判定为 GDI 兜底键");
+        Expect(
+            !SystemDisplay::IsGdiFallbackDisplayKey(
+                L"\\\\?\\DISPLAY#DELA1B2#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+                L"\\\\.\\DISPLAY2"),
+            "带真实通用 EDID 的 PnP 路径绝不是 GDI 兜底键");
+        Expect(
+            !SystemDisplay::IsGdiFallbackDisplayKey(
+                L"\\\\?\\DISPLAY#XMI27B3#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+                L"\\\\.\\DISPLAY1"),
+            "带智能显示器 EDID 的 PnP 路径绝不是 GDI 兜底键");
+        Expect(
+            !SystemDisplay::IsGdiFallbackDisplayKey(L"", L""),
+            "空 stableKey 不应判定为 GDI 兜底键");
+
+        // 2. ShouldSuppressSyntheticExternalDisplay
+        auto transientGdiFallback = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\.\\DISPLAY2", L"\\\\.\\DISPLAY2", L"",
+            false, false, 3840, 2160, 60, 0, { 3840, 0, 7680, 2160 });
+        Expect(transientGdiFallback.IsExternalDisplay(), "瞬态 GDI 兜底屏应满足 IsExternalDisplay");
+        Expect(!transientGdiFallback.IsConfigurableSmartMonitor(), "瞬态 GDI 兜底屏无 EDID，不应识别为智能显示器");
+
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, true, false),
+            "存在未匹配智能显示器时，必须抑制瞬态 GDI 兜底外接屏合成");
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, false, true),
+            "处于 SoftReconnect 稳定宽限期时，必须抑制瞬态 GDI 兜底外接屏合成");
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, true, true),
+            "双重守卫激活时，必须抑制瞬态 GDI 兜底外接屏合成");
+        Expect(
+            !SystemDisplay::ShouldSuppressSyntheticExternalDisplay(transientGdiFallback, false, false),
+            "无未匹配智能显示器且不在宽限期时，纯虚拟/GDI 兜底外接屏仍允许正常合成");
+
+        auto realGenericExternal = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#DELA1B2#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            L"\\\\.\\DISPLAY3", L"DELL U2723QE",
+            false, false, 3840, 2160, 60, 0, { 3840, 0, 7680, 2160 });
+        Expect(
+            !SystemDisplay::ShouldSuppressSyntheticExternalDisplay(realGenericExternal, true, true),
+            "带真实 EDID PnP 路径的通用外接屏永不抑制");
+
+        auto smartMonitor = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\?\\DISPLAY#XMI27B3#5&123&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, true, 3840, 2160, 160, 0, { 0, 0, 3840, 2160 });
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(smartMonitor, false, false),
+            "白名单智能显示器不应进入通用外接屏合成");
+
+        auto builtinDisplay = SystemDisplay::DisplayInfo::FromHardware(
+            L"\\\\.\\DISPLAY1", L"\\\\.\\DISPLAY1", L"\u5185\u7F6E\u663E\u793A\u5668",
+            true, true, 2560, 1600, 120, 0, { 0, 0, 2560, 1600 });
+        Expect(
+            SystemDisplay::ShouldSuppressSyntheticExternalDisplay(builtinDisplay, false, false),
+            "内置显示器不应进入通用外接屏合成");
+    });
+
+    check("CCD 三态可用性探针、非活动物理屏与诊断结构纯 C++20 契约", [] {
+        // 1. TargetAvailabilityState 枚举值稳定契约
+        ExpectEqual(static_cast<int>(SystemDisplay::TargetAvailabilityState::Available), 0, "Available == 0");
+        ExpectEqual(static_cast<int>(SystemDisplay::TargetAvailabilityState::Unavailable), 1, "Unavailable == 1");
+        ExpectEqual(static_cast<int>(SystemDisplay::TargetAvailabilityState::QueryFailed), 2, "QueryFailed == 2");
+
+        // 2. TargetAvailabilityProbe 默认值与相等比较
+        SystemDisplay::TargetAvailabilityProbe defaultProbe{};
+        Expect(defaultProbe.state == SystemDisplay::TargetAvailabilityState::QueryFailed, "默认状态应为 QueryFailed");
+        ExpectEqual(defaultProbe.lastStatus, int32_t(0), "默认 lastStatus 为 0");
+
+        SystemDisplay::TargetAvailabilityProbe accessDenied{ SystemDisplay::TargetAvailabilityState::QueryFailed, 5 };
+        SystemDisplay::TargetAvailabilityProbe accessDeniedCopy{ SystemDisplay::TargetAvailabilityState::QueryFailed, 5 };
+        SystemDisplay::TargetAvailabilityProbe avail{ SystemDisplay::TargetAvailabilityState::Available, 0 };
+        ExpectEqual(accessDenied, accessDeniedCopy, "相同探针应相等");
+        Expect(!(accessDenied == avail), "不同探针不应相等");
+
+        // 3. InactiveAvailableDisplay 默认值与相等比较
+        SystemDisplay::InactiveAvailableDisplay emptyInactive{};
+        Expect(emptyInactive.stableKey.empty(), "默认 stableKey 为空");
+        Expect(emptyInactive.friendlyName.empty(), "默认 friendlyName 为空");
+        Expect(!emptyInactive.isBuiltin && !emptyInactive.isSmartMonitor && !emptyInactive.activeInDatabase, "默认布尔字段均为 false");
+        Expect(emptyInactive.transportFamily == SystemDisplay::DisplayTransportFamily::Unknown, "默认传输族为 Unknown");
+
+        SystemDisplay::InactiveAvailableDisplay orphanDisplay{
+            L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}",
+            L"Redmi G Pro 27U",
+            false,
+            true,
+            SystemDisplay::DisplayTransportFamily::Hdmi,
+            true,
+        };
+        SystemDisplay::InactiveAvailableDisplay orphanCopy = orphanDisplay;
+        ExpectEqual(orphanDisplay, orphanCopy, "相同 InactiveAvailableDisplay 应相等");
+        orphanCopy.activeInDatabase = false;
+        Expect(!(orphanDisplay == orphanCopy), "activeInDatabase 不同应不等");
+
+        // 4. CcdOperationDiagnostics 兼容既有 5 字段聚合初始化及新增 targetActiveAfter / queryStatus 字段
+        SystemDisplay::CcdOperationDiagnostics legacyInit{ 12ULL, "db_current", 0, 1, 2 };
+        ExpectEqual(legacyInit.elapsedMs, uint64_t(12));
+        ExpectEqual(legacyInit.branch, std::string("db_current"));
+        ExpectEqual(legacyInit.lastStatus, int32_t(0));
+        ExpectEqual(legacyInit.activePathsBefore, size_t(1));
+        ExpectEqual(legacyInit.activePathsAfter, size_t(2));
+        Expect(!legacyInit.targetActiveAfter, "新增 targetActiveAfter 默认 false");
+        ExpectEqual(legacyInit.queryStatus, int32_t(0), "新增 queryStatus 默认 0");
+
+        SystemDisplay::CcdOperationDiagnostics fullDiag{ 25ULL, "db_targeted_merge", 0, 1, 2, true, 5 };
+        Expect(fullDiag.targetActiveAfter, "targetActiveAfter 应可显式初始化为 true");
+        ExpectEqual(fullDiag.queryStatus, int32_t(5), "queryStatus 应可携带 ERROR_ACCESS_DENIED (5)");
+    });
+
     check("非 Windows 平台空桩可安全调用且零崩溃", [] {
 #ifndef _WIN32
         Expect(SystemDisplay::EnumerateActiveDisplays().empty(), "非 Win32 枚举应返回空列表");
@@ -688,6 +809,42 @@ int main()
         Expect(!SystemDisplay::GammaBlanker::Instance().Blank(L"\\\\.\\DISPLAY1"), "非 Win32 GammaBlanker::Blank 应返回 false");
         Expect(!SystemDisplay::GammaBlanker::Instance().Restore(L"\\\\.\\DISPLAY1"), "非 Win32 GammaBlanker::Restore 应返回 false");
         SystemDisplay::GammaBlanker::Instance().RestoreAll();
+        Expect(!SystemDisplay::ApplyDisplayOrigins({ { L"\\\\.\\DISPLAY1", 0, 0 }, { L"\\\\.\\DISPLAY2", 1920, 0 } }),
+            "非 Win32 ApplyDisplayOrigins 应返回 false");
+
+        // QueryInactiveAvailableDisplays 非 Win32 桩
+        bool queryOk = false;
+        int32_t queryStatus = -1;
+        auto inactive = SystemDisplay::QueryInactiveAvailableDisplays(&queryOk, &queryStatus);
+        Expect(inactive.empty(), "非 Win32 QueryInactiveAvailableDisplays 应返回空列表");
+        Expect(queryOk, "非 Win32 QueryInactiveAvailableDisplays outQuerySucceeded 应为 true");
+        ExpectEqual(queryStatus, int32_t(0), "非 Win32 QueryInactiveAvailableDisplays outLastStatus 应为 0");
+        Expect(SystemDisplay::QueryInactiveAvailableDisplays().empty(), "默认空参调用应安全返回空列表");
+
+        // CcdSoftDisconnectManager 新增接口非 Win32 桩
+        auto& mgr = SystemDisplay::CcdSoftDisconnectManager::Instance();
+        ExpectEqual(mgr.TrackedCount(), size_t(0), "非 Win32 TrackedCount 应为 0");
+
+        auto emptyProbe = mgr.ProbeTargetAvailability(L"   ");
+        Expect(emptyProbe.state == SystemDisplay::TargetAvailabilityState::Unavailable, "空 key 探针应返回 Unavailable");
+        ExpectEqual(emptyProbe.lastStatus, int32_t(87), "空 key 探针应返回 ERROR_INVALID_PARAMETER (87)");
+
+        auto keyProbe = mgr.ProbeTargetAvailability(L"\\\\?\\DISPLAY#XMI27B3#5&1111#{guid}");
+        Expect(keyProbe.state == SystemDisplay::TargetAvailabilityState::Unavailable, "非 Win32 ProbeTargetAvailability 与 IsTargetPhysicallyAvailable 保持一致");
+        ExpectEqual(keyProbe.lastStatus, int32_t(0), "非 Win32 ProbeTargetAvailability lastStatus 应为 0");
+        ExpectEqual(
+            mgr.IsTargetPhysicallyAvailable(L"\\\\?\\DISPLAY#XMI27B3#5&1111#{guid}"),
+            keyProbe.state == SystemDisplay::TargetAvailabilityState::Available,
+            "IsTargetPhysicallyAvailable 必须是 ProbeTargetAvailability 的薄封装");
+
+        Expect(!mgr.EnsureTargetActive(L"EDID_1"), "非 Win32 1 参 EnsureTargetActive 返回 false");
+        SystemDisplay::CcdOperationDiagnostics diag{};
+        diag.targetActiveAfter = true;
+        diag.queryStatus = 5;
+        Expect(!mgr.EnsureTargetActive(L"EDID_1", &diag), "非 Win32 2 参 EnsureTargetActive 返回 false");
+        ExpectEqual(diag.branch, std::string("unsupported_platform"), "非 Win32 EnsureTargetActive 分支应为 unsupported_platform");
+        Expect(!diag.targetActiveAfter, "非 Win32 EnsureTargetActive targetActiveAfter 应为 false");
+        ExpectEqual(diag.queryStatus, int32_t(0), "非 Win32 EnsureTargetActive queryStatus 应复位为 0");
 #endif
     });
 

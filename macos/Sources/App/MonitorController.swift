@@ -66,6 +66,8 @@ final class MonitorController: ObservableObject, Identifiable {
     var resolveLinkedDisplayId: (() -> CGDirectDisplayID?)?
     /// 当前真实映射到本机的白名单智能屏；nil = 此显示器未通过视频线连接到本机（仍可经 Wi-Fi ADB / BLE 无线控制）
     var resolveLinkedSmartDisplay: (() -> SystemDisplayInfo?)?
+    /// 从在线 PeerLink 解析对端声明给本智能屏的端口归属（PeerLink 断连或无匹配时返回 nil）
+    var resolvePeerSmartPortClaims: (() -> (peerHostId: String, claims: [PeerSmartPortClaim])?)?
 
     /// 异机自动软断开期间钉住的本机端口与物理链路身份，防止软关闭 DP/HDMI 输出期间误触发 Rule 1 清空端口租约
     struct AutoSoftDisconnectPin: Equatable {
@@ -83,6 +85,18 @@ final class MonitorController: ObservableObject, Identifiable {
             if portHosts != oldValue {
                 onOwnershipStateChange?()
             }
+        }
+    }
+    /// 当前由在线 PeerLink 对端声明占用的物理输入口集合（含对端软断开的 DP 口）
+    @Published private(set) var peerClaimedPorts: Set<Int> = []
+
+    func isPeerClaimedPort(_ sourceId: Int) -> Bool {
+        peerClaimedPorts.contains(sourceId)
+    }
+
+    func updatePeerClaimedPorts(_ ports: Set<Int>) {
+        if peerClaimedPorts != ports {
+            peerClaimedPorts = ports
         }
     }
     var portHostLockedPort: Int? {
@@ -2105,6 +2119,21 @@ final class MonitorController: ObservableObject, Identifiable {
 
     /// 申请 HPD 临时租约（蓝牙优先；失败/超时/旧版 APK `unknown_command` 时无损回退无线 ADB，不踢断已有 BLE 会话）
     func performHpdHold(source: Int, leaseMs: Int) async -> Bool {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let clampedLease = min(max(leaseMs, 500), 15_000)
+        let result = await performHpdHoldChannel(source: source, leaseMs: leaseMs)
+        logHpdPrimitive(
+            op: "hold",
+            channel: result.channel,
+            source: source,
+            durationMs: Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000),
+            detail: "lease=\(clampedLease)ms",
+            success: result.ok
+        )
+        return result.ok
+    }
+
+    private func performHpdHoldChannel(source: Int, leaseMs: Int) async -> (ok: Bool, channel: String) {
         let effectiveSource = BleProtocol.isValidHpdSource(source) ? source : 0
         let clampedLease = min(max(leaseMs, 500), 15_000)
 
@@ -2115,12 +2144,12 @@ final class MonitorController: ObservableObject, Identifiable {
                     bluetoothError = nil
                 }
                 activeHpdLeaseTransport = .bluetooth
-                return true
+                return (true, "BLE")
             }
         }
 
         guard profile.hasAdb, let address = profile.adb.normalizedAddress else {
-            return false
+            return (false, "none")
         }
         let version = connectionVersion
         let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(ok: Bool, latencyMs: Int?, mode: String?), Never>) in
@@ -2140,7 +2169,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 continuation.resume(returning: (true, probe.latencyMs, resolvedMode))
             }
         }
-        guard outcome.ok else { return false }
+        guard outcome.ok else { return (false, "ADB") }
         if connectionVersion == version {
             adbMissing = false
             adbHealth.online = true
@@ -2152,11 +2181,35 @@ final class MonitorController: ObservableObject, Identifiable {
             recomputeRouting()
             activeHpdLeaseTransport = .adb(mode: outcome.mode ?? HpdAdbRunner.mode(for: effectiveSource))
         }
-        return true
+        return (true, "ADB")
+    }
+
+    /// HPD 原语可观测性日志（监视器名 / 通道 / 源 / 耗时 / 成败）
+    private func logHpdPrimitive(op: String, channel: String, source: Int, durationMs: Int, detail: String?, success: Bool) {
+        let extra = detail.map { ", \($0)" } ?? ""
+        let message = "[\(profile.displayName)] HPD \(op) \(success ? "成功" : "失败") (channel=\(channel), source=\(source)\(extra), 耗时=\(durationMs)ms)"
+        if success {
+            AppLogger.shared.info(message, category: .topology)
+        } else {
+            AppLogger.shared.warning(message, category: .topology)
+        }
     }
 
     /// 提前释放 HPD 租约并恢复原始寄存器值（按最近一次 hold 通道优先释放，BLE 失败自动回退无线 ADB，确保 100% 归还）
     func performHpdRelease(source: Int) async {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let result = await performHpdReleaseChannel(source: source)
+        logHpdPrimitive(
+            op: "release",
+            channel: result.channel,
+            source: source,
+            durationMs: Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000),
+            detail: nil,
+            success: result.ok
+        )
+    }
+
+    private func performHpdReleaseChannel(source: Int) async -> (ok: Bool, channel: String) {
         let effectiveSource = BleProtocol.isValidHpdSource(source) ? source : 0
         let recorded = activeHpdLeaseTransport
         activeHpdLeaseTransport = nil
@@ -2170,7 +2223,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     continuation.resume()
                 }
             }
-            return
+            return (true, "ADB")
         }
 
         if bluetoothHealth.online || bluetoothStatus == .ready {
@@ -2179,26 +2232,42 @@ final class MonitorController: ObservableObject, Identifiable {
                 if bluetoothHealth.online {
                     bluetoothError = nil
                 }
-                return
+                return (true, "BLE")
             }
         }
 
-        guard profile.hasAdb, let address = profile.adb.normalizedAddress else { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        guard profile.hasAdb, let address = profile.adb.normalizedAddress else { return (false, "none") }
+        let adbAttempted: Bool = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 guard Adb.binary() != nil else {
-                    continuation.resume()
+                    continuation.resume(returning: false)
                     return
                 }
                 let resolvedMode = Self.resolveAdbHpdMode(source: effectiveSource, address: address)
                 HpdAdbRunner.release(mode: resolvedMode, address: address)
-                continuation.resume()
+                continuation.resume(returning: true)
             }
         }
+        return (adbAttempted, "ADB")
     }
 
     /// 触发单次 HPD 脉冲催醒链路重握手（蓝牙优先，失败或旧版 APK 未知命令时自动回退无线 ADB）
     func performHpdPulse(source: Int, holdMs: Int) async -> Bool {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let clampedHold = min(max(holdMs, 300), 5_000)
+        let result = await performHpdPulseChannel(source: source, holdMs: holdMs)
+        logHpdPrimitive(
+            op: "pulse",
+            channel: result.channel,
+            source: source,
+            durationMs: Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000),
+            detail: "hold=\(clampedHold)ms",
+            success: result.ok
+        )
+        return result.ok
+    }
+
+    private func performHpdPulseChannel(source: Int, holdMs: Int) async -> (ok: Bool, channel: String) {
         let effectiveSource = BleProtocol.isValidHpdSource(source) ? source : 0
         let clampedHold = min(max(holdMs, 300), 5_000)
 
@@ -2208,12 +2277,12 @@ final class MonitorController: ObservableObject, Identifiable {
                 if bluetoothHealth.online {
                     bluetoothError = nil
                 }
-                return true
+                return (true, "BLE")
             }
         }
 
         guard profile.hasAdb, let address = profile.adb.normalizedAddress else {
-            return false
+            return (false, "none")
         }
         let version = connectionVersion
         let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(ok: Bool, latencyMs: Int?), Never>) in
@@ -2233,7 +2302,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 continuation.resume(returning: (true, probe.latencyMs))
             }
         }
-        guard outcome.ok else { return false }
+        guard outcome.ok else { return (false, "ADB") }
         if connectionVersion == version {
             adbMissing = false
             adbHealth.online = true
@@ -2244,7 +2313,15 @@ final class MonitorController: ObservableObject, Identifiable {
             adbNeedsLocalNetwork = false
             recomputeRouting()
         }
-        return true
+        return (true, "ADB")
+    }
+
+    /// 重建失败诊断前的轻量状态刷新：BLE 在线时发一次 `STATE` 以更新 `pluggedPorts`（ADB 在线则靠既有快照，不另起探测）
+    func refreshStateForTopologyDiagnostics() async {
+        guard bluetoothHealth.online || bluetoothStatus == .ready else { return }
+        if let response = await sendBleRawAsync(.state), response.ok {
+            applyBleState(response)
+        }
     }
 
     /// 拓扑重建专用切源：蓝牙优先（零断连拉回前台），蓝牙离线或失败时再回退无线 ADB

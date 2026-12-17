@@ -1,0 +1,2518 @@
+#include "LanScanner.h"
+#include "PeerLayout.h"
+#include "PeerProtocol.h"
+#include "PortHostSync.h"
+#include "ScreenCalibrationOverlay.h"
+#include "SystemDisplay.h"
+#include "TrayProtocol.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace
+{
+    int g_passed = 0;
+    int g_failed = 0;
+
+    void Fail(char const* expr, int line)
+    {
+        std::cerr << "  FAIL (line " << line << "): " << expr << "\n";
+        ++g_failed;
+    }
+
+#define EXPECT_TRUE(cond) do { if (!(cond)) { Fail(#cond, __LINE__); return; } } while (0)
+#define EXPECT_EQ(a, b) do { if (!((a) == (b))) { Fail(#a " == " #b, __LINE__); return; } } while (0)
+#define EXPECT_NEAR(a, b, eps) do { if (std::fabs((a) - (b)) > (eps)) { Fail(#a " ~= " #b, __LINE__); return; } } while (0)
+
+    void RunTest(char const* name, void (*fn)())
+    {
+        int beforeFail = g_failed;
+        fn();
+        if (g_failed == beforeFail)
+        {
+            ++g_passed;
+            std::cout << "  ✓ " << name << "\n";
+        }
+        else
+        {
+            std::cout << "  ✗ " << name << "\n";
+        }
+    }
+
+    // 1. "MDP1" (v=2) UDP beacon/discover + "MDH2" probe_hello/probe_ack/client_hello/server_hello + 0x03 Unpair
+    void TestV2DiscoveryAndHandshakeCodecs()
+    {
+        // UDP discover & beacon
+        PeerProtocol::PeerBeaconPacket disc{};
+        disc.kind = "discover";
+        disc.hostId = "win-host-01";
+        disc.hostName = "Moker-PC";
+        disc.os = "Windows"; // 序列化必须归一化为小写 "windows"
+        disc.isLinkLocal = true;
+        disc.isWiredHint = true;
+        disc.tsMs = 1765756800000;
+
+        auto udpRaw = PeerProtocol::EncodeUdpBeaconPacket(disc);
+        EXPECT_TRUE(udpRaw.size() > 4);
+        EXPECT_EQ(udpRaw[0], 'M');
+        EXPECT_EQ(udpRaw[1], 'D');
+        EXPECT_EQ(udpRaw[2], 'P');
+        EXPECT_EQ(udpRaw[3], '1');
+
+        auto udpJson = PeerProtocol::DecodeUdpMagicJson(udpRaw.data(), udpRaw.size());
+        EXPECT_TRUE(udpJson.has_value());
+        auto parsedDisc = PeerProtocol::ParseUdpBeaconPacket(*udpJson);
+        EXPECT_TRUE(parsedDisc.has_value());
+        EXPECT_EQ(parsedDisc->v, 2);
+        EXPECT_EQ(parsedDisc->kind, "discover");
+        EXPECT_EQ(parsedDisc->os, "windows");
+        EXPECT_EQ(parsedDisc->hostId, "win-host-01");
+        EXPECT_TRUE(parsedDisc->isLinkLocal && parsedDisc->isWiredHint);
+
+        // MDH2 probe_hello -> probe_ack
+        PeerProtocol::ProbeHelloPacket ph{};
+        ph.hostId = "mac-host-02";
+        ph.hostName = "MacBook Pro";
+        ph.os = "macOS";
+        ph.tsMs = 1765756800100;
+        auto phFrame = PeerProtocol::EncodeHandshakeFrame(PeerProtocol::SerializeProbeHello(ph));
+        EXPECT_TRUE(phFrame.has_value());
+        EXPECT_EQ((*phFrame)[0], 'M');
+        EXPECT_EQ((*phFrame)[1], 'D');
+        EXPECT_EQ((*phFrame)[2], 'H');
+        EXPECT_EQ((*phFrame)[3], '2');
+
+        size_t consumed = 0;
+        auto phDecoded = PeerProtocol::DecodeHandshakeFrame(phFrame->data(), phFrame->size(), &consumed);
+        EXPECT_TRUE(phDecoded.has_value());
+        EXPECT_EQ(consumed, phFrame->size());
+        auto phParsed = PeerProtocol::ParseProbeHello(*phDecoded);
+        EXPECT_TRUE(phParsed.has_value());
+        EXPECT_EQ(phParsed->v, 2);
+        EXPECT_EQ(phParsed->os, "macos");
+        EXPECT_EQ(phParsed->hostName, "MacBook Pro");
+
+        // 破坏魔数 (MDH1) 必须被拒绝
+        auto badMagic = *phFrame;
+        badMagic[3] = '1';
+        EXPECT_TRUE(!PeerProtocol::DecodeHandshakeFrame(badMagic.data(), badMagic.size()).has_value());
+
+        PeerProtocol::ProbeAckPacket pa{};
+        pa.ok = true;
+        pa.hostId = "win-host-01";
+        pa.hostName = "Moker-PC";
+        pa.os = "windows";
+        pa.tsMs = 1765756800105;
+        auto paParsed = PeerProtocol::ParseProbeAck(PeerProtocol::SerializeProbeAck(pa));
+        EXPECT_TRUE(paParsed.has_value());
+        EXPECT_TRUE(paParsed->ok);
+        EXPECT_EQ(paParsed->hostId, "win-host-01");
+
+        // MDH2 client_hello / server_hello (含 error: null 与时间戳回显)
+        PeerProtocol::ClientHelloPacket ch{};
+        ch.channel = "control";
+        ch.hostId = "mac-host-02";
+        ch.hostName = "MacBook Pro";
+        ch.os = "macos";
+        ch.clientTsMs = 1765756800500;
+        auto chParsed = PeerProtocol::ParseClientHello(PeerProtocol::SerializeClientHello(ch));
+        EXPECT_TRUE(chParsed.has_value());
+        EXPECT_EQ(*chParsed, ch);
+
+        PeerProtocol::ServerHelloPacket sh{};
+        sh.ok = true;
+        sh.hostId = "win-host-01";
+        sh.hostName = "Moker-PC";
+        sh.os = "windows";
+        sh.clientTsEchoMs = 1765756800500;
+        sh.serverTsMs = 1765756800512;
+        std::string shJson = PeerProtocol::SerializeServerHello(sh);
+        EXPECT_TRUE(shJson.find("\"error\":null") != std::string::npos);
+        auto shParsed = PeerProtocol::ParseServerHello(shJson);
+        EXPECT_TRUE(shParsed.has_value());
+        EXPECT_TRUE(shParsed->ok);
+        EXPECT_TRUE(shParsed->error.empty());
+        EXPECT_EQ(shParsed->clientTsEchoMs, 1765756800500);
+        EXPECT_EQ(shParsed->serverTsMs, 1765756800512);
+
+        // 0x03 PeerUnpairNotify
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::PeerUnpairNotify), 0x03u);
+        auto upParsed = PeerProtocol::ParsePeerUnpairNotify(
+            PeerProtocol::SerializePeerUnpairNotify(PeerProtocol::PeerUnpairNotifyPacket{ "win-host-01" }));
+        EXPECT_TRUE(upParsed.has_value());
+        EXPECT_EQ(upParsed->hostId, "win-host-01");
+    }
+
+    // 2. 握手后 12B 大端明文二进制帧编解码与 TCP 半包/粘包流式解码
+    void TestPlaintextBinaryFrameStream()
+    {
+        std::string const p1 = "{\"tsMs\":1765756900000}";
+        std::string const p2 = "hello-synergy-v2";
+        auto f1 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::HeartbeatPing,
+            reinterpret_cast<uint8_t const*>(p1.data()), p1.size(), 0, 1);
+        auto f2 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::SharedLayoutSync,
+            reinterpret_cast<uint8_t const*>(p2.data()), p2.size(), 7, 2);
+        auto f3 = PeerProtocol::EncodePlainFrame(
+            PeerProtocol::PeerMessageType::PeerUnpairNotify,
+            nullptr, 0, 0, 3);
+        EXPECT_TRUE(f1 && f2 && f3);
+        // 严格无 16B GCM Tag：总长度 = 12 + payloadLen
+        EXPECT_EQ(f1->size(), 12u + p1.size());
+        EXPECT_EQ(f2->size(), 12u + p2.size());
+        EXPECT_EQ(f3->size(), 12u);
+
+        // 拼接成连续字节流，按奇特块大小分片喂入 PlainFrameStreamDecoder
+        std::vector<uint8_t> stream;
+        stream.insert(stream.end(), f1->begin(), f1->end());
+        stream.insert(stream.end(), f2->begin(), f2->end());
+        stream.insert(stream.end(), f3->begin(), f3->end());
+
+        PeerProtocol::PlainFrameStreamDecoder decoder;
+        std::vector<PeerProtocol::PlainFrame> frames;
+        size_t pos = 0;
+        size_t const chunkSizes[] = { 5, 7, 3, 19, 1, 100 };
+        size_t cIdx = 0;
+        while (pos < stream.size())
+        {
+            size_t step = std::min(chunkSizes[cIdx % 6], stream.size() - pos);
+            EXPECT_TRUE(decoder.Feed(stream.data() + pos, step, frames));
+            pos += step;
+            ++cIdx;
+        }
+        EXPECT_EQ(decoder.BufferedBytes(), 0u);
+        EXPECT_EQ(frames.size(), 3u);
+        EXPECT_EQ(frames[0].header.msgType, PeerProtocol::PeerMessageType::HeartbeatPing);
+        EXPECT_EQ(frames[0].header.seqLow32, 1u);
+        EXPECT_EQ(std::string(frames[0].payload.begin(), frames[0].payload.end()), p1);
+        EXPECT_EQ(frames[1].header.msgType, PeerProtocol::PeerMessageType::SharedLayoutSync);
+        EXPECT_EQ(frames[1].header.streamId, 7u);
+        EXPECT_EQ(frames[1].header.seqLow32, 2u);
+        EXPECT_EQ(std::string(frames[1].payload.begin(), frames[1].payload.end()), p2);
+        EXPECT_EQ(frames[2].header.msgType, PeerProtocol::PeerMessageType::PeerUnpairNotify);
+        EXPECT_TRUE(frames[2].payload.empty());
+
+        // 超限 payloadLen (> 1MiB) 必须拒绝
+        std::array<uint8_t, 12> badHdr{};
+        PeerProtocol::WriteBe32(badHdr.data(), PeerProtocol::kMaxFramePayloadBytes + 1u);
+        EXPECT_TRUE(!decoder.Feed(badHdr.data(), badHdr.size(), frames));
+    }
+
+    // 3. 网络时钟校准 (CanonicalClock) + UnifiedWorkspaceLayout 严格最新时间戳 LWW
+    void TestClockCalibrationAndUnifiedLayoutLww()
+    {
+        // 假设对端时钟比本机快 5000 ms，网络单程延迟 10 ms (RTT = 20 ms)
+        // t1 = 100000, t2 = 105010, t3 = 100020 -> offset = 105010 - 100010 = +5000 ms
+        int64_t off = PeerLayout::EstimatePeerMinusLocalOffsetMs(100000, 105010, 100020);
+        EXPECT_EQ(off, 5000);
+
+        PeerLayout::CanonicalClock clk;
+        clk.RecordSample(100000, 105010, 100020);
+        // localHostId ("aaa") < peerHostId ("zzz") -> 本机就是参考时钟，bias = 0
+        EXPECT_EQ(clk.ClockBiasMs("aaa", "zzz", true), 0);
+        // localHostId ("zzz") > peerHostId ("aaa") -> 对齐到较小 hostId 的时钟，bias = +5000
+        EXPECT_EQ(clk.ClockBiasMs("zzz", "aaa", true), 5000);
+        // 离线后保留上次校准偏移
+        EXPECT_EQ(clk.ClockBiasMs("zzz", "aaa", false), 5000);
+
+        // 单调递增保护：即使系统时钟回拨，CanonicalNowMs 仍严格 >= currentLayoutUpdatedAtMs + 1
+        int64_t ts = clk.CanonicalNowMs(100000, "zzz", "aaa", true, 200000);
+        EXPECT_EQ(ts, 200001);
+
+        // UnifiedWorkspaceLayout JSON 往返与严格最新 updatedAtMs 获胜
+        PeerProtocol::UnifiedWorkspaceLayout localL{};
+        localL.v = 2;
+        localL.updatedAtMs = 1765757000100;
+        localL.updatedByHostId = "host-a";
+        localL.applyToSystem = false;
+        PeerProtocol::UnifiedDisplayPlacement d1{};
+        d1.hostId = "host-a";
+        d1.hostOs = "windows";
+        d1.hostName = "Moker-PC";
+        d1.displayKey = "win-builtin";
+        d1.name = "Built-in";
+        d1.isBuiltin = true;
+        d1.isPrimary = true;
+        d1.widthMm = 344.0;
+        d1.heightMm = 215.0;
+        d1.logicalW = 2560.0;
+        d1.logicalH = 1600.0;
+        d1.xMm = 0.0;
+        d1.yMm = 0.0;
+        localL.displays.push_back(d1);
+
+        auto parsed = PeerProtocol::ParseUnifiedWorkspaceLayout(PeerProtocol::SerializeUnifiedWorkspaceLayout(localL));
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(*parsed, localL);
+
+        auto remoteNewer = localL;
+        remoteNewer.updatedAtMs = 1765757000200;
+        remoteNewer.updatedByHostId = "host-b";
+        remoteNewer.applyToSystem = true;
+        EXPECT_TRUE(PeerLayout::IsRemoteUnifiedLayoutNewer(localL, remoteNewer));
+        EXPECT_EQ(PeerLayout::ResolveUnifiedLayoutConflict(localL, remoteNewer).updatedAtMs, 1765757000200);
+
+        auto remoteOlder = localL;
+        remoteOlder.updatedAtMs = 1765757000050;
+        remoteOlder.updatedByHostId = "host-z";
+        EXPECT_TRUE(!PeerLayout::IsRemoteUnifiedLayoutNewer(localL, remoteOlder));
+        EXPECT_EQ(PeerLayout::ResolveUnifiedLayoutConflict(localL, remoteOlder).updatedAtMs, 1765757000100);
+
+        // 同时间戳按 updatedByHostId 字典序决胜
+        auto remoteTieWin = localL;
+        remoteTieWin.updatedByHostId = "host-z";
+        EXPECT_TRUE(PeerLayout::IsRemoteUnifiedLayoutNewer(localL, remoteTieWin));
+    }
+
+    // 4. Per-OS Filtered System Projection: 忽略 Mac 屏 & 闭合跨系统夹心缝隙
+    //    [Win Builtin] [Mac Landscape] [Win Portrait] -> [Win Builtin] [Win Portrait]
+    void TestProjectHostDisplaysToOsOriginsClosesSandwichGap()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.v = 2;
+        layout.updatedAtMs = 1765757000500;
+        layout.updatedByHostId = "win-host";
+        layout.applyToSystem = true;
+
+        // Win Builtin (Primary): 300x200mm at x=0, y=0 (1920x1080 px)
+        PeerProtocol::UnifiedDisplayPlacement winBuiltin{};
+        winBuiltin.hostId = "win-host";
+        winBuiltin.hostOs = "windows";
+        winBuiltin.displayKey = "win-builtin";
+        winBuiltin.isBuiltin = true;
+        winBuiltin.isPrimary = true;
+        winBuiltin.widthMm = 300.0;
+        winBuiltin.heightMm = 200.0;
+        winBuiltin.logicalW = 1920.0;
+        winBuiltin.logicalH = 1080.0;
+        winBuiltin.xMm = 0.0;
+        winBuiltin.yMm = 0.0;
+
+        // Mac Landscape 夹在中间: 600x336mm at x=300, y=-68
+        PeerProtocol::UnifiedDisplayPlacement macMid{};
+        macMid.hostId = "mac-host";
+        macMid.hostOs = "macos";
+        macMid.displayKey = "mac-ext";
+        macMid.isBuiltin = false;
+        macMid.isPrimary = true;
+        macMid.widthMm = 600.0;
+        macMid.heightMm = 336.0;
+        macMid.logicalW = 2560.0;
+        macMid.logicalH = 1440.0;
+        macMid.xMm = 300.0;
+        macMid.yMm = -68.0;
+
+        // Win Portrait 在最右侧: 336x600mm at x=900, y=-100 (1440x2560 px)
+        PeerProtocol::UnifiedDisplayPlacement winPortrait{};
+        winPortrait.hostId = "win-host";
+        winPortrait.hostOs = "windows";
+        winPortrait.displayKey = "win-portrait";
+        winPortrait.pnpId = "XMI27B3";
+        winPortrait.serialNumber = 87654321;
+        winPortrait.isBuiltin = false;
+        winPortrait.isPrimary = false;
+        winPortrait.rotationDegrees = 90;
+        winPortrait.widthMm = 336.0;
+        winPortrait.heightMm = 600.0;
+        winPortrait.logicalW = 1440.0;
+        winPortrait.logicalH = 2560.0;
+        winPortrait.xMm = 900.0;
+        winPortrait.yMm = -100.0;
+
+        layout.displays = { winBuiltin, macMid, winPortrait };
+
+        std::vector<PeerLayout::OsDisplayTarget> winActive = {
+            { "win-builtin", "LEN0001", 0, 1920, 1080, true },
+            { "win-portrait", "XMI27B3", 87654321, 1440, 2560, false },
+        };
+
+        auto projected = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, "win-host", winActive);
+        EXPECT_EQ(projected.size(), 2u);
+        // Primary stays at (0, 0)
+        EXPECT_EQ(projected[0].displayKey, "win-builtin");
+        EXPECT_EQ(projected[0].osX, 0);
+        EXPECT_EQ(projected[0].osY, 0);
+        // Win Portrait 紧贴 Win Builtin 右缘 (osX == 1920)，彻底消除中间 600mm Mac 屏缝隙！
+        // 跨 PPI 重叠中点投影: ov=[0,200], yRefMm=100 -> yRefOs=540 -> rawY = round(540 - (200/600)*2560) = -313
+        EXPECT_EQ(projected[1].displayKey, "win-portrait");
+        EXPECT_EQ(projected[1].osX, 1920);
+        EXPECT_EQ(projected[1].osY, -313);
+
+        // 若单屏 Mac 执行投影，仅返回 1 项 (0, 0) 无操作
+        auto macProjected = PeerLayout::ProjectHostDisplaysToOsOrigins(
+            layout, "mac-host", { { "mac-ext", "DELA1B2", 12345, 2560, 1440, true } });
+        EXPECT_EQ(macProjected.size(), 1u);
+        EXPECT_EQ(macProjected[0].osX, 0);
+        EXPECT_EQ(macProjected[0].osY, 0);
+    }
+
+    // 5. OS-to-mm BFS + 共享双输入显示器活跃去重 + 重叠推离
+    void TestOsBfsAndSharedMonitorOccupancyDedup()
+    {
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.hostName = "Moker-PC";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2;
+
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-builtin";
+        w1.isActive = true; w1.isBuiltin = true; w1.isPrimary = true;
+        w1.boundsX = 0; w1.boundsY = 0; w1.boundsW = 1920; w1.boundsH = 1080;
+        w1.orientedWidthMm = 344.0; w1.orientedHeightMm = 194.0;
+
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-shared-27u";
+        w2.pnpId = "XMI27B3"; w2.serialNumber = 99887766;
+        w2.isActive = true; w2.isBuiltin = false; w2.isPrimary = false;
+        w2.boundsX = 1920; w2.boundsY = -540; w2.boundsW = 2560; w2.boundsH = 1440;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+        winTopo.displays = { w1, w2 };
+
+        auto mmPlacements = PeerLayout::ConvertHostTopologyToMmPlacements(winTopo, 10.0, 20.0);
+        EXPECT_EQ(mmPlacements.size(), 2u);
+        EXPECT_NEAR(mmPlacements[0].xMm, 10.0, 0.01);
+        EXPECT_NEAR(mmPlacements[0].yMm, 20.0, 0.01);
+        EXPECT_NEAR(mmPlacements[1].xMm, 10.0 + 344.0, 0.01);
+        // 跨 PPI OS 垂直重叠中点反推: ovOs=[0,900], yRefOs=450 -> yRefMm=20+(450/1080)*194=100.833 -> yMm=100.833-(990/1440)*336=-130.2
+        EXPECT_NEAR(mmPlacements[1].yMm, -130.2, 0.1);
+
+        // 对端 Mac 报告 Built-in 活跃 + 同一台共享外接屏 XMI27B3 (99887766) 非活跃（已切给 Win）
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+
+        PeerProtocol::PeerDisplayDescriptor m1{};
+        m1.displayKey = "mac-builtin";
+        m1.isActive = true; m1.isBuiltin = true; m1.isPrimary = true;
+        m1.boundsX = 0; m1.boundsY = 0; m1.boundsW = 1512; m1.boundsH = 982;
+        m1.orientedWidthMm = 302.0; m1.orientedHeightMm = 196.0;
+
+        PeerProtocol::PeerDisplayDescriptor m2{};
+        m2.displayKey = "mac-shared-27u";
+        m2.pnpId = "XMI27B3"; m2.serialNumber = 99887766;
+        m2.isActive = false; // 离线，不应出现在 UnifiedWorkspaceLayout 中
+        macTopo.displays = { m1, m2 };
+
+        auto merged = PeerLayout::SynthesizeOrMergeUnifiedLayout(std::nullopt, winTopo, macTopo, 1765757001000, false);
+        EXPECT_EQ(merged.displays.size(), 3u); // win-builtin, win-shared-27u, mac-builtin
+        // Mac 集群自动紧贴 Windows 最右缘 (344 + 597 = 941mm)
+        EXPECT_EQ(merged.displays[2].hostId, "mac-host");
+        EXPECT_NEAR(merged.displays[2].xMm, 344.0 + 597.0, 0.01);
+    }
+
+    // 6. Link-Local / RFC 1918 网卡过滤、RTT 滞回选路、EDID 解析、跨主机 DDC 与 v1/v2 配置向后兼容
+    void TestLegacyCompatibilityAndNetworkUtilities()
+    {
+        auto llValid = LanScanner::ParseIPv4("169.254.42.10");
+        auto pubIp = LanScanner::ParseIPv4("8.8.8.8");
+        EXPECT_TRUE(llValid && pubIp);
+        EXPECT_TRUE(LanScanner::IsLinkLocalIPv4(*llValid));
+        EXPECT_TRUE(LanScanner::IsPeerEligibleIPv4(*llValid));
+        EXPECT_TRUE(!LanScanner::IsPeerEligibleIPv4(*pubIp));
+
+        PeerLayout::EndpointSelector sel;
+        sel.UpsertBeacon("192.168.1.80", 49528, 49529, false, false, 1000);
+        sel.RecordRttSample("192.168.1.80", 2000.0, 1050);
+        bool switched = false;
+        auto best = sel.SelectBest(1100, &switched);
+        EXPECT_TRUE(best.has_value() && switched);
+        EXPECT_EQ(best->ip, "192.168.1.80");
+
+        sel.UpsertBeacon("169.254.99.2", 49528, 49529, true, true, 1500);
+        sel.RecordRttSample("169.254.99.2", 350.0, 1550);
+        best = sel.SelectBest(1600, &switched);
+        EXPECT_TRUE(best.has_value() && !switched);
+        sel.RecordRttSample("169.254.99.2", 350.0, 1700);
+        best = sel.SelectBest(1750, &switched);
+        EXPECT_TRUE(best.has_value() && switched);
+        EXPECT_EQ(best->ip, "169.254.99.2");
+
+        // 旧版 v1 PeerLinkConfig JSON（无 unifiedLayout、无 pairedAtMs，有 peerIdPubHex）必须无损解析
+        std::string const legacyV1Json =
+            R"({"localHostId":"550e8400-e29b-41d4-a716-446655440000",)"
+            R"("localIdPubHex":"04abcd","localIdPrivHex":"1234",)"
+            R"("trustedPeer":{"peerHostId":"660e8400-e29b-41d4-a716-446655440001","peerHostName":"Old-Mac","peerOs":"macOS","peerIdPubHex":"04ef01"},)"
+            R"("sharedLayout":{"revision":2,"updatedByHostId":"550e8400-e29b-41d4-a716-446655440000","updatedAtMs":1000,"adjacency":{"edgeOnAnchor":"left","offsetMm":-12.5}}})";
+        auto parsedLegacy = PeerProtocol::ParsePeerLinkConfig(legacyV1Json);
+        EXPECT_TRUE(parsedLegacy.has_value());
+        EXPECT_TRUE(parsedLegacy->HasLocalIdentity());
+        EXPECT_TRUE(parsedLegacy->IsPaired());
+        EXPECT_EQ(parsedLegacy->trustedPeer->peerHostName, "Old-Mac");
+        EXPECT_EQ(parsedLegacy->trustedPeer->peerOs, "macos");
+        EXPECT_EQ(parsedLegacy->sharedLayout.revision, 2);
+
+        // 新版 v2 PeerLinkConfig JSON（无任何密钥，含 unifiedLayout）往返一致
+        PeerProtocol::PeerLinkConfig v2Cfg{};
+        v2Cfg.localHostId = "win-uuid-v2";
+        v2Cfg.trustedPeer = PeerProtocol::TrustedPeerRecord{ "mac-uuid-v2", "MacBook Pro", "macos", 1765757000000, "" };
+        v2Cfg.unifiedLayout.updatedAtMs = 1765757000999;
+        v2Cfg.unifiedLayout.updatedByHostId = "win-uuid-v2";
+        auto v2Parsed = PeerProtocol::ParsePeerLinkConfig(PeerProtocol::SerializePeerLinkConfig(v2Cfg));
+        EXPECT_TRUE(v2Parsed.has_value());
+        EXPECT_TRUE(v2Parsed->IsPaired());
+        EXPECT_EQ(v2Parsed->trustedPeer->peerHostId, "mac-uuid-v2");
+        EXPECT_EQ(v2Parsed->trustedPeer->pairedAtMs, 1765757000000);
+        EXPECT_EQ(v2Parsed->unifiedLayout.updatedAtMs, 1765757000999);
+    }
+
+    // 7. PeerHostTopology 新增 localTransport / localLinkLocal 往返与旧版 JSON 向后兼容
+    void TestHostTopologyTransportFieldsCompat()
+    {
+        PeerProtocol::PeerHostTopology topo{};
+        topo.hostId = "win-host";
+        topo.hostName = "Moker-PC";
+        topo.os = "windows";
+        topo.localTransport = "wired";
+        topo.localLinkLocal = true;
+        auto json = PeerProtocol::SerializePeerHostTopology(topo);
+        EXPECT_TRUE(json.find("\"localTransport\":\"wired\"") != std::string::npos);
+        EXPECT_TRUE(json.find("\"localLinkLocal\":true") != std::string::npos);
+        auto parsed = PeerProtocol::ParsePeerHostTopology(json);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->localTransport, "wired");
+        EXPECT_TRUE(parsed->localLinkLocal);
+        EXPECT_TRUE(*parsed == topo);
+
+        topo.localTransport = "WiFi";
+        topo.localLinkLocal = false;
+        auto parsedWifi = PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(topo));
+        EXPECT_TRUE(parsedWifi.has_value());
+        EXPECT_EQ(parsedWifi->localTransport, "wifi");
+        EXPECT_TRUE(!parsedWifi->localLinkLocal);
+
+        // 旧版（无新字段）JSON：缺省为空串 / false
+        auto legacy = PeerProtocol::ParsePeerHostTopology(
+            R"({"hostId":"mac-host","hostName":"MacBook","os":"macos","activeDisplayCount":0,"displays":[]})");
+        EXPECT_TRUE(legacy.has_value());
+        EXPECT_TRUE(legacy->localTransport.empty());
+        EXPECT_TRUE(!legacy->localLinkLocal);
+
+        // 未知取值归一化为 unknown
+        auto weird = PeerProtocol::ParsePeerHostTopology(
+            R"({"hostId":"x","localTransport":"carrier-pigeon","localLinkLocal":true})");
+        EXPECT_TRUE(weird.has_value());
+        EXPECT_EQ(weird->localTransport, "unknown");
+        EXPECT_TRUE(weird->localLinkLocal);
+    }
+
+    // 8. 远端 SharedLayoutSync 4 屏布局 + 本机仅 1 块活跃屏（软断开「仅在 2 上显示」）→ 保留活跃屏坐标并剔除幽灵屏
+    void TestRemoteLayoutPrunesGhostDisplays()
+    {
+        auto makePlacement = [](std::string host, std::string os, std::string key, std::string pnp, uint32_t serial,
+                                double x, double y) {
+            PeerProtocol::UnifiedDisplayPlacement d{};
+            d.hostId = std::move(host);
+            d.hostOs = std::move(os);
+            d.displayKey = std::move(key);
+            d.pnpId = std::move(pnp);
+            d.serialNumber = serial;
+            d.xMm = x;
+            d.yMm = y;
+            return d;
+        };
+
+        PeerProtocol::UnifiedWorkspaceLayout remote{};
+        remote.v = PeerProtocol::kProtocolVersion;
+        remote.updatedAtMs = 1765757005000;
+        remote.updatedByHostId = "mac-host";
+        // 幽灵：Windows 1 号横屏 XMI27B3 serial 0（已软断开）与 3 号屏（已拔出）
+        remote.displays.push_back(makePlacement("win-host", "windows", "win-1", "XMI27B3", 0, -700.0, 0.0));
+        remote.displays.push_back(makePlacement("win-host", "windows", "win-2", "DEL4321", 777, 0.0, 120.0));
+        remote.displays.push_back(makePlacement("win-host", "windows", "win-3", "AOC0001", 5, -700.0, 400.0));
+        remote.displays.push_back(makePlacement("mac-host", "macos", "mac-builtin", "", 0, 597.0, 30.0));
+
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-host";
+        localTopo.hostName = "Moker-PC";
+        localTopo.os = "windows";
+        localTopo.activeDisplayCount = 1;
+        PeerProtocol::PeerDisplayDescriptor w1{};
+        w1.displayKey = "win-1"; w1.pnpId = "XMI27B3"; w1.serialNumber = 0; w1.isActive = false;
+        PeerProtocol::PeerDisplayDescriptor w2{};
+        w2.displayKey = "win-2"; w2.pnpId = "DEL4321"; w2.serialNumber = 777;
+        w2.isActive = true; w2.isPrimary = true;
+        w2.boundsX = 0; w2.boundsY = 0; w2.boundsW = 2560; w2.boundsH = 1440;
+        w2.orientedWidthMm = 597.0; w2.orientedHeightMm = 336.0;
+        localTopo.displays = { w1, w2 };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        PeerProtocol::PeerDisplayDescriptor m1{};
+        m1.displayKey = "mac-builtin"; m1.isActive = true; m1.isBuiltin = true; m1.isPrimary = true;
+        m1.boundsX = 0; m1.boundsY = 0; m1.boundsW = 1512; m1.boundsH = 982;
+        m1.orientedWidthMm = 302.0; m1.orientedHeightMm = 196.0;
+        macTopo.displays = { m1 };
+
+        auto merged = PeerLayout::SynthesizeOrMergeUnifiedLayout(remote, localTopo, macTopo, remote.updatedAtMs, false);
+        EXPECT_EQ(merged.displays.size(), 2u);
+        bool sawWin2 = false;
+        bool sawMac = false;
+        for (auto const& d : merged.displays)
+        {
+            EXPECT_TRUE(d.displayKey != "win-1");
+            EXPECT_TRUE(d.displayKey != "win-3");
+            EXPECT_TRUE(!(d.pnpId == "XMI27B3" && d.serialNumber == 0));
+            if (d.displayKey == "win-2")
+            {
+                sawWin2 = true;
+                EXPECT_NEAR(d.xMm, 0.0, 0.01);
+                EXPECT_NEAR(d.yMm, 120.0, 0.01);
+            }
+            if (d.displayKey == "mac-builtin")
+            {
+                sawMac = true;
+                EXPECT_NEAR(d.xMm, 597.0, 0.01);
+                EXPECT_NEAR(d.yMm, 30.0, 0.01);
+            }
+        }
+        EXPECT_TRUE(sawWin2 && sawMac);
+        EXPECT_EQ(merged.updatedAtMs, remote.updatedAtMs);
+    }
+
+    // 9. EndpointSelector：非 beacon 回调不得抹掉已由 beacon 确认的 isWiredHint / isLinkLocal
+    void TestEndpointSelectorKeepsWiredHint()
+    {
+        PeerLayout::EndpointSelector sel;
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 1000, true);
+        auto eps = sel.AllEndpoints();
+        EXPECT_EQ(eps.size(), 1u);
+        EXPECT_TRUE(eps[0].isWiredHint);
+
+        // TCP 扫描 / 握手回调（fromBeacon=false，hint=false）不应抹回
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, false, 1200, false);
+        eps = sel.AllEndpoints();
+        EXPECT_TRUE(eps[0].isWiredHint);
+        EXPECT_EQ(eps[0].lastSeenMs, 1200u);
+
+        // 真实 beacon 明确声明非有线时，允许降级（例如对端切到 Wi-Fi）
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, false, 1400, true);
+        eps = sel.AllEndpoints();
+        EXPECT_TRUE(!eps[0].isWiredHint);
+
+        // 非 beacon 首次发现的新端点保持传入值
+        sel.UpsertBeacon("192.168.1.9", 49528, 49529, false, false, 1500, false);
+        for (auto const& ep : sel.AllEndpoints())
+        {
+            if (ep.ip == "192.168.1.9") EXPECT_TRUE(!ep.isWiredHint);
+        }
+    }
+
+    // 10. 本地主屏离线再回归（refreshLocalPositionsFromOs = true 与 false 两种模式）
+    //     3 屏拓扑（对端屏 + 本地副屏 + 本地主屏）→ 本地主屏移除、副屏升主屏 → 本地主屏回归，
+    //     所有 3 块屏幕均须精准回到原始坐标，且对端屏不被误推。
+    void TestLocalPrimaryDisconnectReconnectPreservesLayout()
+    {
+        auto findDisp = [](PeerProtocol::UnifiedWorkspaceLayout const& layout,
+                           std::string const& hostId,
+                           std::string const& key) -> PeerProtocol::UnifiedDisplayPlacement const* {
+            for (auto const& d : layout.displays)
+            {
+                if (d.hostId == hostId && d.displayKey == key) return &d;
+            }
+            return nullptr;
+        };
+
+        auto makeInitialLayout = []() {
+            PeerProtocol::UnifiedWorkspaceLayout layout{};
+            layout.v = PeerProtocol::kProtocolVersion;
+            layout.updatedAtMs = 1765757010000;
+            layout.updatedByHostId = "win-host";
+
+            PeerProtocol::UnifiedDisplayPlacement macExt{};
+            macExt.hostId = "mac-host";
+            macExt.hostOs = "macos";
+            macExt.displayKey = "mac-ext";
+            macExt.isPrimary = true;
+            macExt.widthMm = 336.0;
+            macExt.heightMm = 597.0;
+            macExt.logicalW = 1440.0;
+            macExt.logicalH = 2560.0;
+            macExt.xMm = 0.0;
+            macExt.yMm = 0.0;
+
+            PeerProtocol::UnifiedDisplayPlacement winSec{};
+            winSec.hostId = "win-host";
+            winSec.hostOs = "windows";
+            winSec.displayKey = "win-secondary";
+            winSec.isPrimary = false;
+            winSec.widthMm = 597.0;
+            winSec.heightMm = 336.0;
+            winSec.logicalW = 2560.0;
+            winSec.logicalH = 1440.0;
+            winSec.xMm = 336.0;
+            winSec.yMm = 50.0;
+
+            PeerProtocol::UnifiedDisplayPlacement winPri{};
+            winPri.hostId = "win-host";
+            winPri.hostOs = "windows";
+            winPri.displayKey = "win-primary";
+            winPri.isBuiltin = true;
+            winPri.isPrimary = true;
+            winPri.widthMm = 344.0;
+            winPri.heightMm = 216.0;
+            winPri.logicalW = 1920.0;
+            winPri.logicalH = 1080.0;
+            winPri.xMm = 933.0;
+            winPri.yMm = 194.0;
+
+            layout.displays = { macExt, winSec, winPri };
+            return layout;
+        };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor m{};
+            m.displayKey = "mac-ext";
+            m.isActive = true;
+            m.isPrimary = true;
+            m.boundsX = 0; m.boundsY = 0; m.boundsW = 1440; m.boundsH = 2560;
+            m.orientedWidthMm = 336.0; m.orientedHeightMm = 597.0;
+            macTopo.displays = { m };
+        }
+
+        // 阶段 A：本地主屏离线，副屏升为主屏
+        PeerProtocol::PeerHostTopology winDisconnected{};
+        winDisconnected.hostId = "win-host";
+        winDisconnected.hostName = "Moker-PC";
+        winDisconnected.os = "windows";
+        winDisconnected.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor ws{};
+            ws.displayKey = "win-secondary";
+            ws.isActive = true;
+            ws.isPrimary = true;
+            ws.boundsX = 0; ws.boundsY = 0; ws.boundsW = 2560; ws.boundsH = 1440;
+            ws.orientedWidthMm = 597.0; ws.orientedHeightMm = 336.0;
+            winDisconnected.displays = { ws };
+        }
+
+        // 阶段 B：本地主屏回归（副屏在主屏左侧，相对偏移 (-597.0, -144.0) mm）
+        PeerProtocol::PeerHostTopology winReconnected{};
+        winReconnected.hostId = "win-host";
+        winReconnected.hostName = "Moker-PC";
+        winReconnected.os = "windows";
+        winReconnected.activeDisplayCount = 2;
+        {
+            PeerProtocol::PeerDisplayDescriptor wp{};
+            wp.displayKey = "win-primary";
+            wp.isActive = true;
+            wp.isBuiltin = true;
+            wp.isPrimary = true;
+            wp.boundsX = 0; wp.boundsY = 0; wp.boundsW = 1920; wp.boundsH = 1080;
+            wp.orientedWidthMm = 344.0; wp.orientedHeightMm = 216.0;
+
+            PeerProtocol::PeerDisplayDescriptor ws{};
+            ws.displayKey = "win-secondary";
+            ws.isActive = true;
+            ws.isPrimary = false;
+            ws.boundsX = -2560; ws.boundsY = -720; ws.boundsW = 2560; ws.boundsH = 1440;
+            ws.orientedWidthMm = 597.0; ws.orientedHeightMm = 336.0;
+
+            winReconnected.displays = { wp, ws };
+        }
+
+        for (bool refreshLocal : { true, false })
+        {
+            auto initial = makeInitialLayout();
+
+            auto afterDisconnect = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                initial, winDisconnected, macTopo, initial.updatedAtMs + 100, refreshLocal);
+            EXPECT_EQ(afterDisconnect.displays.size(), 2u);
+            auto const* macAfterDisc = findDisp(afterDisconnect, "mac-host", "mac-ext");
+            auto const* secAfterDisc = findDisp(afterDisconnect, "win-host", "win-secondary");
+            EXPECT_TRUE(macAfterDisc != nullptr && secAfterDisc != nullptr);
+            EXPECT_NEAR(macAfterDisc->xMm, 0.0, 0.1);
+            EXPECT_NEAR(macAfterDisc->yMm, 0.0, 0.1);
+            EXPECT_NEAR(secAfterDisc->xMm, 336.0, 0.1);
+            EXPECT_NEAR(secAfterDisc->yMm, 50.0, 0.1);
+
+            auto afterReconnect = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                afterDisconnect, winReconnected, macTopo, initial.updatedAtMs + 200, refreshLocal);
+            EXPECT_EQ(afterReconnect.displays.size(), 3u);
+            auto const* macAfterRe = findDisp(afterReconnect, "mac-host", "mac-ext");
+            auto const* secAfterRe = findDisp(afterReconnect, "win-host", "win-secondary");
+            auto const* priAfterRe = findDisp(afterReconnect, "win-host", "win-primary");
+            EXPECT_TRUE(macAfterRe != nullptr && secAfterRe != nullptr && priAfterRe != nullptr);
+            EXPECT_NEAR(macAfterRe->xMm, 0.0, 0.1);
+            EXPECT_NEAR(macAfterRe->yMm, 0.0, 0.1);
+            EXPECT_NEAR(secAfterRe->xMm, 336.0, 0.1);
+            EXPECT_NEAR(secAfterRe->yMm, 50.0, 0.1);
+            EXPECT_NEAR(priAfterRe->xMm, 933.0, 0.1);
+            // 跨 PPI OS 重叠中点反推: ws.boundsY=-720 -> ovOs=[0,720], yRefOs=360 -> ws 相对 wp yMm=-180.0 -> wp=50+180=230.0
+            EXPECT_NEAR(priAfterRe->yMm, 230.0, 0.2);
+        }
+    }
+
+    // 11. 对端盒盖再开盖（Mac 发来 TopologyHello 时 Windows 端 SynthesizeOrMergeUnifiedLayout）
+    //     验证回归主屏精确落回 (1535.4, 139.6)，且回归对端屏在存活对端屏左侧时亦准确落回左侧。
+    void TestPeerClamshellReopenPreservesRelativeOffset()
+    {
+        auto findDisp = [](PeerProtocol::UnifiedWorkspaceLayout const& layout,
+                           std::string const& hostId,
+                           std::string const& key) -> PeerProtocol::UnifiedDisplayPlacement const* {
+            for (auto const& d : layout.displays)
+            {
+                if (d.hostId == hostId && d.displayKey == key) return &d;
+            }
+            return nullptr;
+        };
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.hostName = "Moker-PC";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor wp{};
+            wp.displayKey = "win-portrait";
+            wp.isActive = true;
+            wp.isPrimary = true;
+            wp.rotationDegrees = 90;
+            wp.boundsX = 0; wp.boundsY = 0; wp.boundsW = 1440; wp.boundsH = 2560;
+            wp.orientedWidthMm = 336.0; wp.orientedHeightMm = 597.0;
+            winTopo.displays = { wp };
+        }
+
+        // 初始 3 屏布局：Win 竖屏 (600.1, -102.3) + Mac 横屏 (936.1, -5.0) + Mac 内置屏 [Primary] (1535.4, 139.6)
+        PeerProtocol::UnifiedWorkspaceLayout initial{};
+        initial.v = PeerProtocol::kProtocolVersion;
+        initial.updatedAtMs = 1765757020000;
+        initial.updatedByHostId = "win-host";
+        {
+            PeerProtocol::UnifiedDisplayPlacement winP{};
+            winP.hostId = "win-host"; winP.hostOs = "windows"; winP.displayKey = "win-portrait";
+            winP.isPrimary = true; winP.rotationDegrees = 90;
+            winP.widthMm = 336.0; winP.heightMm = 597.0;
+            winP.logicalW = 1440.0; winP.logicalH = 2560.0;
+            winP.xMm = 600.1; winP.yMm = -102.3;
+
+            PeerProtocol::UnifiedDisplayPlacement macExt{};
+            macExt.hostId = "mac-host"; macExt.hostOs = "macos"; macExt.displayKey = "mac-ext";
+            macExt.isPrimary = false;
+            macExt.widthMm = 599.3; macExt.heightMm = 337.1;
+            macExt.logicalW = 2560.0; macExt.logicalH = 1440.0;
+            macExt.xMm = 936.1; macExt.yMm = -5.0;
+
+            PeerProtocol::UnifiedDisplayPlacement macBuiltin{};
+            macBuiltin.hostId = "mac-host"; macBuiltin.hostOs = "macos"; macBuiltin.displayKey = "mac-builtin";
+            macBuiltin.isBuiltin = true; macBuiltin.isPrimary = true;
+            macBuiltin.widthMm = 302.0; macBuiltin.heightMm = 196.0;
+            macBuiltin.logicalW = 1512.0; macBuiltin.logicalH = 982.0;
+            macBuiltin.xMm = 1535.4; macBuiltin.yMm = 139.6;
+
+            initial.displays = { winP, macExt, macBuiltin };
+        }
+
+        // Mac 盒盖：仅剩 Mac 横屏
+        PeerProtocol::PeerHostTopology macClosed{};
+        macClosed.hostId = "mac-host";
+        macClosed.hostName = "MacBook Pro";
+        macClosed.os = "macos";
+        macClosed.activeDisplayCount = 1;
+        {
+            PeerProtocol::PeerDisplayDescriptor me{};
+            me.displayKey = "mac-ext";
+            me.isActive = true; me.isPrimary = true;
+            me.boundsX = 0; me.boundsY = 0; me.boundsW = 2560; me.boundsH = 1440;
+            me.orientedWidthMm = 599.3; me.orientedHeightMm = 337.1;
+            macClosed.displays = { me };
+        }
+
+        auto afterClose = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            initial, winTopo, macClosed, initial.updatedAtMs + 100, false);
+        EXPECT_EQ(afterClose.displays.size(), 2u);
+        auto const* winClosed = findDisp(afterClose, "win-host", "win-portrait");
+        auto const* macExtClosed = findDisp(afterClose, "mac-host", "mac-ext");
+        EXPECT_TRUE(winClosed != nullptr && macExtClosed != nullptr);
+        EXPECT_NEAR(winClosed->xMm, 600.1, 0.1);
+        EXPECT_NEAR(winClosed->yMm, -102.3, 0.1);
+        EXPECT_NEAR(macExtClosed->xMm, 936.1, 0.1);
+        EXPECT_NEAR(macExtClosed->yMm, -5.0, 0.1);
+
+        // Mac 开盖：Mac 内置屏 [Primary] 回归（Mac 横屏在内置屏左侧，y 偏移 (-724.5/982)*196 = -144.6 mm）
+        PeerProtocol::PeerHostTopology macReopen{};
+        macReopen.hostId = "mac-host";
+        macReopen.hostName = "MacBook Pro";
+        macReopen.os = "macos";
+        macReopen.activeDisplayCount = 2;
+        {
+            PeerProtocol::PeerDisplayDescriptor mb{};
+            mb.displayKey = "mac-builtin";
+            mb.isActive = true; mb.isBuiltin = true; mb.isPrimary = true;
+            mb.boundsX = 0; mb.boundsY = 0; mb.boundsW = 1512; mb.boundsH = 982;
+            mb.orientedWidthMm = 302.0; mb.orientedHeightMm = 196.0;
+
+            PeerProtocol::PeerDisplayDescriptor me{};
+            me.displayKey = "mac-ext";
+            me.isActive = true; me.isPrimary = false;
+            me.boundsX = -2560; me.boundsY = -724.5; me.boundsW = 2560; me.boundsH = 1440;
+            me.orientedWidthMm = 599.3; me.orientedHeightMm = 337.1;
+
+            macReopen.displays = { mb, me };
+        }
+
+        auto afterReopen = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            afterClose, winTopo, macReopen, initial.updatedAtMs + 200, false);
+        EXPECT_EQ(afterReopen.displays.size(), 3u);
+        auto const* winRe = findDisp(afterReopen, "win-host", "win-portrait");
+        auto const* macExtRe = findDisp(afterReopen, "mac-host", "mac-ext");
+        auto const* macBuiltinRe = findDisp(afterReopen, "mac-host", "mac-builtin");
+        EXPECT_TRUE(winRe != nullptr && macExtRe != nullptr && macBuiltinRe != nullptr);
+        EXPECT_NEAR(winRe->xMm, 600.1, 0.1);
+        EXPECT_NEAR(winRe->yMm, -102.3, 0.1);
+        EXPECT_NEAR(macExtRe->xMm, 936.1, 0.1);
+        EXPECT_NEAR(macExtRe->yMm, -5.0, 0.1);
+        EXPECT_NEAR(macBuiltinRe->xMm, 1535.4, 0.1);
+        // 跨 PPI OS 重叠中点反推: me.boundsY=-724.5 -> ovOs=[0,715.5], yRefOs=357.75 -> me 相对 mb yMm=-181.9 -> mb=-5+181.9=176.9
+        EXPECT_NEAR(macBuiltinRe->yMm, 176.9, 0.2);
+
+        // 额外场景：回归对端屏位于存活对端屏左侧，必须准确落在左侧而非被放到最右侧
+        PeerProtocol::UnifiedWorkspaceLayout leftExisting{};
+        leftExisting.v = PeerProtocol::kProtocolVersion;
+        leftExisting.updatedAtMs = 1765757030000;
+        leftExisting.updatedByHostId = "win-host";
+        {
+            PeerProtocol::UnifiedDisplayPlacement winP{};
+            winP.hostId = "win-host"; winP.hostOs = "windows"; winP.displayKey = "win-portrait";
+            winP.isPrimary = true;
+            winP.widthMm = 336.0; winP.heightMm = 597.0;
+            winP.logicalW = 1440.0; winP.logicalH = 2560.0;
+            winP.xMm = 0.0; winP.yMm = 0.0;
+
+            PeerProtocol::UnifiedDisplayPlacement macExt{};
+            macExt.hostId = "mac-host"; macExt.hostOs = "macos"; macExt.displayKey = "mac-ext";
+            macExt.isPrimary = true;
+            macExt.widthMm = 599.3; macExt.heightMm = 337.1;
+            macExt.logicalW = 2560.0; macExt.logicalH = 1440.0;
+            macExt.xMm = 900.0; macExt.yMm = 100.0;
+
+            leftExisting.displays = { winP, macExt };
+        }
+
+        PeerProtocol::PeerHostTopology macReopenLeft{};
+        macReopenLeft.hostId = "mac-host";
+        macReopenLeft.hostName = "MacBook Pro";
+        macReopenLeft.os = "macos";
+        macReopenLeft.activeDisplayCount = 2;
+        {
+            PeerProtocol::PeerDisplayDescriptor mb{};
+            mb.displayKey = "mac-builtin";
+            mb.isActive = true; mb.isBuiltin = true; mb.isPrimary = true;
+            mb.boundsX = 0; mb.boundsY = 0; mb.boundsW = 1512; mb.boundsH = 982;
+            mb.orientedWidthMm = 302.0; mb.orientedHeightMm = 196.0;
+
+            // Mac 横屏在内置屏右侧 => 回归的 Mac 内置屏应落在 Mac 横屏左侧 (x = 900 - 302 = 598.0)
+            PeerProtocol::PeerDisplayDescriptor me{};
+            me.displayKey = "mac-ext";
+            me.isActive = true; me.isPrimary = false;
+            me.boundsX = 1512; me.boundsY = -200; me.boundsW = 2560; me.boundsH = 1440;
+            me.orientedWidthMm = 599.3; me.orientedHeightMm = 337.1;
+
+            macReopenLeft.displays = { mb, me };
+        }
+
+        auto afterLeftReopen = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            leftExisting, winTopo, macReopenLeft, leftExisting.updatedAtMs + 100, false);
+        EXPECT_EQ(afterLeftReopen.displays.size(), 3u);
+        auto const* macExtLeft = findDisp(afterLeftReopen, "mac-host", "mac-ext");
+        auto const* macBuiltinLeft = findDisp(afterLeftReopen, "mac-host", "mac-builtin");
+        EXPECT_TRUE(macExtLeft != nullptr && macBuiltinLeft != nullptr);
+        EXPECT_NEAR(macExtLeft->xMm, 900.0, 0.1);
+        EXPECT_NEAR(macExtLeft->yMm, 100.0, 0.1);
+        // 内置屏右缘紧贴 Mac 横屏左缘 (598.0 + 302.0 == 900.0)
+        EXPECT_NEAR(macBuiltinLeft->xMm, 598.0, 0.1);
+        // 跨 PPI OS 重叠中点反推: ovOs=[0,982], yRefOs=491 -> yRefMm=98 -> me 相对 mb yMm=-63.8 -> mb=100+63.8=163.8
+        EXPECT_NEAR(macBuiltinLeft->yMm, 163.8, 0.2);
+    }
+
+    // 12. advertisedEndpoints 往返、旧版 JSON 兼容与线协议字段名
+    void TestAdvertisedEndpointsRoundTripAndCompat()
+    {
+        PeerProtocol::PeerHostTopology topo{};
+        topo.hostId = "win-host-01";
+        topo.hostName = "Moker-PC";
+        topo.localTransport = "wired";
+        topo.localLinkLocal = true;
+
+        // 空列表：序列化不得出现 advertisedEndpoints 键（与旧版逐字节一致）
+        std::string legacyJson = PeerProtocol::SerializePeerHostTopology(topo);
+        EXPECT_TRUE(legacyJson.find("advertisedEndpoints") == std::string::npos);
+        auto legacyParsed = PeerProtocol::ParsePeerHostTopology(legacyJson);
+        EXPECT_TRUE(legacyParsed.has_value());
+        EXPECT_TRUE(legacyParsed->advertisedEndpoints.empty());
+
+        PeerProtocol::PeerAdvertisedEndpoint ll{};
+        ll.ip = "fe80::cd7:3884:9aec:e673";
+        ll.family = "ipv6";
+        ll.transport = "wired";
+        ll.isLinkLocal = true;
+        PeerProtocol::PeerAdvertisedEndpoint wifi{};
+        wifi.ip = "192.168.3.53";
+        wifi.family = "ipv4";
+        wifi.transport = "wifi";
+        wifi.ctrlPort = 50000;
+        wifi.bulkPort = 50001;
+        topo.advertisedEndpoints = { ll, wifi };
+
+        std::string json = PeerProtocol::SerializePeerHostTopology(topo);
+        EXPECT_TRUE(json.find("\"advertisedEndpoints\"") != std::string::npos);
+        EXPECT_TRUE(json.find("\"isLinkLocal\":true") != std::string::npos);
+        EXPECT_TRUE(json.find("\"ctrlPort\":49528") != std::string::npos);
+        EXPECT_TRUE(json.find("\"bulkPort\":49529") != std::string::npos);
+        EXPECT_TRUE(json.find("\"transport\":\"wired\"") != std::string::npos);
+        auto parsed = PeerProtocol::ParsePeerHostTopology(json);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_TRUE(parsed->advertisedEndpoints.size() == 2);
+        EXPECT_TRUE(parsed->advertisedEndpoints[0] == ll);
+        EXPECT_TRUE(parsed->advertisedEndpoints[1] == wifi);
+        EXPECT_TRUE(*parsed == topo);
+
+        // 缺省 ports / 非法 family 容错；缺少 ip 的条目被丢弃
+        std::string sparse =
+            R"({"hostId":"mac-1","advertisedEndpoints":[{"ip":"169.254.9.9","isLinkLocal":true,"transport":"Ethernet"},{"family":"ipv4"},{"ip":"fe80::1","family":"bogus"}]})";
+        auto sp = PeerProtocol::ParsePeerHostTopology(sparse);
+        EXPECT_TRUE(sp.has_value());
+        EXPECT_TRUE(sp->advertisedEndpoints.size() == 2);
+        EXPECT_EQ(sp->advertisedEndpoints[0].family, "ipv4");
+        EXPECT_EQ(sp->advertisedEndpoints[0].transport, "wired");
+        EXPECT_EQ(sp->advertisedEndpoints[0].ctrlPort, PeerProtocol::kTcpControlPort);
+        EXPECT_EQ(sp->advertisedEndpoints[0].bulkPort, PeerProtocol::kTcpBulkPort);
+        EXPECT_EQ(sp->advertisedEndpoints[1].family, "ipv6");
+    }
+
+    // 13. 严格介质分级：健康有线绝不降级到 Wi-Fi；Wi-Fi -> 有线、有线 LAN -> 有线直连升轨
+    void TestStrictMediumTierNoDowngrade()
+    {
+        EXPECT_EQ(PeerLayout::kEndpointStaleTimeoutMs, static_cast<uint64_t>(6500));
+        // 纯函数
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, false, false, false));
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, true, true, false));
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, true, false, false, true, 5000.0, 100.0));
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(false, false, true, false));
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(true, false, true, true));
+        EXPECT_TRUE(!PeerLayout::ShouldSwitchActiveConnection(true, false, true, false, true, 1000.0, 900.0));
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(true, false, true, false, true, 2000.0, 1000.0));
+        // 活跃连接已不健康：允许回退无线
+        EXPECT_TRUE(PeerLayout::ShouldSwitchActiveConnection(true, true, false, false, false));
+
+        // 选择器：有线 RTT 劣于 Wi-Fi 也不得被 Wi-Fi 替换
+        PeerLayout::EndpointSelector sel;
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 1000);
+        sel.RecordRttSample("10.10.10.1", 9000.0, 1010);
+        bool switched = false;
+        auto best = sel.SelectBest(1020, &switched);
+        EXPECT_TRUE(best.has_value() && best->ip == "10.10.10.1");
+
+        sel.UpsertBeacon("192.168.3.64", 49528, 49529, false, false, 1030);
+        for (int i = 0; i < 4; ++i) sel.RecordRttSample("192.168.3.64", 300.0, 1040 + i * 10);
+        sel.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 1100);
+        best = sel.SelectBest(1110, &switched);
+        EXPECT_TRUE(best.has_value() && !switched);
+        EXPECT_EQ(best->ip, "10.10.10.1");
+
+        // 有线 LAN -> 有线直连升轨（连续 2 次健康探测后）
+        sel.UpsertBeacon("169.254.7.7", 49528, 49529, true, true, 1200);
+        sel.RecordRttSample("169.254.7.7", 8000.0, 1210);
+        best = sel.SelectBest(1220, &switched);
+        EXPECT_TRUE(!switched);
+        sel.RecordRttSample("169.254.7.7", 8000.0, 1230);
+        best = sel.SelectBest(1240, &switched);
+        EXPECT_TRUE(switched && best->ip == "169.254.7.7");
+
+        // 放宽后的 stale 阈值：有线 beacon 静默 5s（< 6.5s）仍存活，不会被 Wi-Fi 取代
+        sel.UpsertBeacon("192.168.3.64", 49528, 49529, false, false, 6000);
+        best = sel.SelectBest(6200, &switched);
+        EXPECT_TRUE(best.has_value() && !switched && best->ip == "169.254.7.7");
+        // 有线端点失效（拔线）后立即回退无线
+        sel.MarkEndpointFailed("169.254.7.7");
+        sel.MarkEndpointFailed("10.10.10.1");
+        best = sel.SelectBest(6300, &switched);
+        EXPECT_TRUE(best.has_value() && switched && best->ip == "192.168.3.64");
+
+        // 全新选择：Wi-Fi 低延迟不得压过有线（介质层级优先）
+        PeerLayout::EndpointSelector cold;
+        cold.UpsertBeacon("192.168.3.64", 49528, 49529, false, false, 100);
+        cold.RecordRttSample("192.168.3.64", 100.0, 110);
+        cold.UpsertBeacon("10.10.10.1", 49528, 49529, false, true, 100);
+        cold.RecordRttSample("10.10.10.1", 5000.0, 110);
+        best = cold.SelectBest(120, &switched);
+        EXPECT_TRUE(best.has_value() && best->ip == "10.10.10.1");
+    }
+
+    // 14. 0x14 CalibrationStateSync JSON & 0x15 CalibrationCursorSync 16B Big-Endian Exact Vector
+    void TestCalibrationWireCodecsAndExactHexVectors()
+    {
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::CalibrationStateSync), 0x14u);
+        EXPECT_EQ(static_cast<uint8_t>(PeerProtocol::PeerMessageType::CalibrationCursorSync), 0x15u);
+
+        // 0x14 JSON round-trip (all 4 reasons + calibrationId > INT32_MAX)
+        for (std::string const& reason : { std::string("user_start"), std::string("user_commit"), std::string("user_cancel"), std::string("abort_safety") })
+        {
+            PeerProtocol::CalibrationStateSyncPayload state{};
+            state.v = 2;
+            state.calibrationId = 0x80000042u;
+            state.active = (reason == "user_start");
+            state.initiatorHostId = "mac-host-01";
+            state.activeDriverHostId = "win-host-02";
+            state.tsMs = 1770000123456LL;
+            state.reason = reason;
+
+            std::string json = PeerProtocol::SerializeCalibrationStateSync(state);
+            auto parsed = PeerProtocol::ParseCalibrationStateSync(json);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_TRUE(*parsed == state);
+        }
+
+        // Cross-platform exact 16B BE hex vector #1 (100% identical to macOS Swift)
+        PeerProtocol::CalibrationCursorSyncPayload cursor1{};
+        cursor1.calibrationId = 0x12345678u;
+        cursor1.visible = true;
+        cursor1.dragging = true;
+        cursor1.cursorXMm = 612.5f;
+        cursor1.cursorYMm = -42.25f;
+        auto raw1 = PeerProtocol::EncodeCalibrationCursorSync(cursor1);
+        EXPECT_EQ(raw1.size(), 16u);
+        EXPECT_EQ(PeerProtocol::BytesToHex(raw1), std::string("123456780300000044192000c2290000"));
+        auto dec1 = PeerProtocol::DecodeCalibrationCursorSync(raw1);
+        EXPECT_TRUE(dec1.has_value());
+        EXPECT_TRUE(*dec1 == cursor1);
+
+        // Cross-platform exact 16B BE hex vector #2
+        PeerProtocol::CalibrationCursorSyncPayload cursor2{};
+        cursor2.calibrationId = 0xDEADBEEFu;
+        cursor2.visible = false;
+        cursor2.dragging = true;
+        cursor2.cursorXMm = 0.0f;
+        cursor2.cursorYMm = 1024.75f;
+        auto raw2 = PeerProtocol::EncodeCalibrationCursorSync(cursor2);
+        EXPECT_EQ(PeerProtocol::BytesToHex(raw2), std::string("deadbeef020000000000000044801800"));
+        auto dec2 = PeerProtocol::DecodeCalibrationCursorSync(raw2);
+        EXPECT_TRUE(dec2.has_value());
+        EXPECT_TRUE(*dec2 == cursor2);
+
+        // Reject invalid lengths & NaN
+        std::vector<uint8_t> shortBuf(15, 0);
+        std::vector<uint8_t> longBuf(17, 0);
+        EXPECT_TRUE(!PeerProtocol::DecodeCalibrationCursorSync(shortBuf).has_value());
+        EXPECT_TRUE(!PeerProtocol::DecodeCalibrationCursorSync(longBuf).has_value());
+        std::array<uint8_t, 16> nanBuf = {
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x7F, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        EXPECT_TRUE(!PeerProtocol::DecodeCalibrationCursorSync(nanBuf).has_value());
+    }
+
+    // 15. 4-Screen Full-Seam Resolution & Red/Blue Complement Border Slicing
+    void TestFourScreenFullSeamsAndComplementBorders()
+    {
+        PeerProtocol::PeerDisplayDescriptor macBuiltin{};
+        macBuiltin.displayKey = "mac-builtin";
+        macBuiltin.name = "MacBook Pro";
+        macBuiltin.boundsX = 0; macBuiltin.boundsY = 0; macBuiltin.boundsW = 1728; macBuiltin.boundsH = 1117;
+        macBuiltin.pixelWidth = 3456; macBuiltin.pixelHeight = 2234; macBuiltin.scaleFactor = 2.0;
+        macBuiltin.orientedWidthMm = 344.7; macBuiltin.orientedHeightMm = 223.4;
+        macBuiltin.isActive = true; macBuiltin.isBuiltin = true; macBuiltin.isPrimary = true;
+
+        PeerProtocol::PeerDisplayDescriptor macExt{};
+        macExt.displayKey = "mac-ext";
+        macExt.name = "Mac 27U";
+        macExt.pnpId = "XMI27B3"; macExt.serialNumber = 101;
+        macExt.boundsX = 1728; macExt.boundsY = -563; macExt.boundsW = 2560; macExt.boundsH = 1440;
+        macExt.pixelWidth = 5120; macExt.pixelHeight = 2880; macExt.scaleFactor = 2.0;
+        macExt.orientedWidthMm = 597.0; macExt.orientedHeightMm = 336.0;
+        macExt.isActive = true;
+
+        PeerProtocol::PeerDisplayDescriptor winPort{};
+        winPort.displayKey = "win-portrait";
+        winPort.name = "Win Portrait";
+        winPort.pnpId = "DEL2701"; winPort.serialNumber = 201;
+        winPort.boundsX = 0; winPort.boundsY = 0; winPort.boundsW = 2160; winPort.boundsH = 3840;
+        winPort.pixelWidth = 2160; winPort.pixelHeight = 3840; winPort.scaleFactor = 1.5; winPort.rotationDegrees = 90;
+        winPort.orientedWidthMm = 336.0; winPort.orientedHeightMm = 597.0;
+        winPort.isActive = true; winPort.isPrimary = true;
+
+        PeerProtocol::PeerDisplayDescriptor winLand{};
+        winLand.displayKey = "win-land";
+        winLand.name = "Win Landscape";
+        winLand.pnpId = "DEL2702"; winLand.serialNumber = 202;
+        winLand.boundsX = 2160; winLand.boundsY = 480; winLand.boundsW = 3840; winLand.boundsH = 2160;
+        winLand.pixelWidth = 3840; winLand.pixelHeight = 2160; winLand.scaleFactor = 1.75;
+        winLand.orientedWidthMm = 597.0; winLand.orientedHeightMm = 336.0;
+        winLand.isActive = true;
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-1"; macTopo.hostName = "MacBook Pro"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 2; macTopo.displays = { macBuiltin, macExt };
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1"; winTopo.hostName = "Moker-PC"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { winPort, winLand };
+
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 5000;
+        layout.updatedByHostId = "mac-1";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-builtin", "", 0, "MacBook Pro", true, true, 0, 344.7, 223.4, 1728, 1117, 0.0, 112.6 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "MacBook Pro", "mac-ext", "XMI27B3", 101, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 344.7, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-portrait", "DEL2701", 201, "Win Portrait", false, true, 90, 336.0, 597.0, 2160, 3840, 941.7, -130.5 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Moker-PC", "win-land", "DEL2702", 202, "Win Landscape", false, false, 0, 597.0, 336.0, 3840, 2160, 1277.7, 0.0 },
+        };
+
+        auto resolved = PeerLayout::ResolveAllWorkspaceSeams(layout, winTopo, macTopo);
+        EXPECT_EQ(resolved.seams.size(), 3u);
+        EXPECT_EQ(resolved.borders.size(), 4u);
+
+        auto findSeam = [&](std::string_view id) -> PeerLayout::WorkspaceSeamDescriptor const* {
+            for (auto const& s : resolved.seams)
+            {
+                if (s.seamId == id) return &s;
+            }
+            return nullptr;
+        };
+
+        auto const* intraMac = findSeam("mac-1#mac-builtin:right->mac-1#mac-ext:left");
+        auto const* crossMid = findSeam("mac-1#mac-ext:right->win-1#win-portrait:left");
+        auto const* intraWin = findSeam("win-1#win-portrait:right->win-1#win-land:left");
+        EXPECT_TRUE(intraMac != nullptr && intraMac->kind == PeerLayout::WorkspaceSeamKind::IntraHost);
+        EXPECT_TRUE(crossMid != nullptr && crossMid->kind == PeerLayout::WorkspaceSeamKind::CrossHost);
+        EXPECT_TRUE(intraWin != nullptr && intraWin->kind == PeerLayout::WorkspaceSeamKind::IntraHost);
+        EXPECT_NEAR(intraMac->OverlapLengthMm(), 223.4, 0.01);
+        EXPECT_NEAR(crossMid->OverlapLengthMm(), 336.0, 0.01);
+        EXPECT_NEAR(intraWin->OverlapLengthMm(), 336.0, 0.01);
+
+        struct ExpectedSpan { char const* host; char const* key; double w; double h; };
+        ExpectedSpan spans[] = {
+            { "mac-1", "mac-builtin", 1728.0, 1117.0 },
+            { "mac-1", "mac-ext", 2560.0, 1440.0 },
+            { "win-1", "win-portrait", 2160.0, 3840.0 },
+            { "win-1", "win-land", 3840.0, 2160.0 },
+        };
+        for (auto const& sp : spans)
+        {
+            auto const* border = resolved.FindBorder(sp.host, sp.key);
+            EXPECT_TRUE(border != nullptr);
+            std::pair<PeerLayout::AdjacencyEdge, double> edges[] = {
+                { PeerLayout::AdjacencyEdge::Left, sp.h },
+                { PeerLayout::AdjacencyEdge::Right, sp.h },
+                { PeerLayout::AdjacencyEdge::Top, sp.w },
+                { PeerLayout::AdjacencyEdge::Bottom, sp.w },
+            };
+            for (auto const& [edge, span] : edges)
+            {
+                auto const& segs = border->SegmentsFor(edge);
+                EXPECT_TRUE(!segs.empty());
+                EXPECT_NEAR(segs.front().startLogical, 0.0, 1e-6);
+                EXPECT_NEAR(segs.back().endLogical, span, 1e-6);
+                double sumLen = 0.0;
+                for (size_t k = 0; k < segs.size(); ++k)
+                {
+                    EXPECT_TRUE(segs[k].endLogical > segs[k].startLogical);
+                    EXPECT_TRUE(segs[k].startLogical >= 0.0 && segs[k].endLogical <= span + 1e-6);
+                    EXPECT_EQ(segs[k].isBlueSeam, segs[k].seamId.has_value());
+                    if (k > 0)
+                    {
+                        EXPECT_NEAR(segs[k].startLogical, segs[k - 1].endLogical, 1e-9);
+                    }
+                    sumLen += (segs[k].endLogical - segs[k].startLogical);
+                }
+                EXPECT_NEAR(sumLen, span, 1e-6);
+            }
+        }
+
+        auto const* macExtBorder = resolved.FindBorder("mac-1", "mac-ext");
+        EXPECT_EQ(macExtBorder->left.size(), 2u);
+        EXPECT_TRUE(!macExtBorder->left[0].isBlueSeam && macExtBorder->left[1].isBlueSeam);
+        EXPECT_NEAR(macExtBorder->left[0].endLogical, (112.6 / 336.0) * 1440.0, 0.05);
+
+        auto const* winPortBorder = resolved.FindBorder("win-1", "win-portrait");
+        EXPECT_EQ(winPortBorder->left.size(), 3u);
+        EXPECT_TRUE(!winPortBorder->left[0].isBlueSeam && winPortBorder->left[1].isBlueSeam && !winPortBorder->left[2].isBlueSeam);
+        EXPECT_NEAR(winPortBorder->left[1].startLogical, (130.5 / 597.0) * 3840.0, 0.05);
+        EXPECT_NEAR(winPortBorder->left[1].endLogical, (466.5 / 597.0) * 3840.0, 0.05);
+        EXPECT_EQ(winPortBorder->right.size(), 3u);
+    }
+
+    // 16. ApplySeamTangentDelta + PushOverlappingDisplaysOutward + Mixed DPI Projection & No-EDID DPI Fallback
+    void TestSeamTangentDeltaAndMixedDpiProjection()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 6000;
+        layout.updatedByHostId = "mac-1";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Win Side", false, true, 0, 500.0, 300.0, 2560, 1440, 500.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-below", "", 0, "Win Below", false, false, 0, 500.0, 300.0, 1920, 1080, 500.0, 300.0 },
+        };
+
+        auto shifted = PeerLayout::ApplySeamTangentDelta(
+            layout, "mac-1#mac-main:right->win-1#win-side:left", 50.0, "mac-1");
+        EXPECT_NEAR(shifted.displays[0].xMm, 0.0, 0.05);
+        EXPECT_NEAR(shifted.displays[0].yMm, 0.0, 0.05);
+        EXPECT_NEAR(shifted.displays[1].xMm, 500.0, 0.05);
+        EXPECT_NEAR(shifted.displays[1].yMm, 50.0, 0.05);
+        EXPECT_NEAR(shifted.displays[2].yMm, 350.0, 0.05);
+
+        for (size_t i = 0; i + 1 < shifted.displays.size(); ++i)
+        {
+            for (size_t j = i + 1; j < shifted.displays.size(); ++j)
+            {
+                auto const& a = shifted.displays[i];
+                auto const& b = shifted.displays[j];
+                double ox = std::min(a.RightMm(), b.RightMm()) - std::max(a.xMm, b.xMm);
+                double oy = std::min(a.BottomMm(), b.BottomMm()) - std::max(a.yMm, b.yMm);
+                EXPECT_TRUE(!(ox > 1.0 && oy > 1.0));
+            }
+        }
+
+        // Horizontal seam tangent delta + min-overlap clamp
+        PeerProtocol::UnifiedWorkspaceLayout hLayout{};
+        hLayout.updatedAtMs = 7000;
+        hLayout.updatedByHostId = "mac-1";
+        hLayout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "top", "", 0, "Top", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "bottom", "", 0, "Bottom", false, true, 0, 500.0, 300.0, 2560, 1440, 0.0, 300.0 },
+        };
+        auto hShifted = PeerLayout::ApplySeamTangentDelta(
+            hLayout, "mac-1#top:bottom->win-1#bottom:top", 75.5, "mac-1");
+        EXPECT_NEAR(hShifted.displays[1].xMm, 75.5, 0.05);
+        EXPECT_NEAR(hShifted.displays[1].yMm, 300.0, 0.05);
+        auto hClamped = PeerLayout::ApplySeamTangentDelta(
+            hLayout, "mac-1#top:bottom->win-1#bottom:top", 9999.0, "mac-1");
+        EXPECT_NEAR(hClamped.displays[1].xMm, 480.0, 0.05);
+
+        // Mixed DPI (macOS 2.0x pt <-> Win 150%/175% px) mm <-> logical projection error < 1.0 & MapAnchorToPeer isomorphism
+        PeerProtocol::PeerDisplayDescriptor macDesc{};
+        macDesc.displayKey = "mac-retina";
+        macDesc.boundsX = -2560; macDesc.boundsY = -360; macDesc.boundsW = 2560; macDesc.boundsH = 1440;
+        macDesc.scaleFactor = 2.0; macDesc.orientedWidthMm = 597.0; macDesc.orientedHeightMm = 336.0;
+        PeerProtocol::UnifiedDisplayPlacement macPlace{ "mac-1", "macos", "Mac", "mac-retina", "", 0, "Mac 27U", false, false, 0, 597.0, 336.0, 2560, 1440, 0.0, 0.0 };
+
+        PeerProtocol::PeerDisplayDescriptor win150Desc{};
+        win150Desc.displayKey = "win-150";
+        win150Desc.boundsX = 0; win150Desc.boundsY = 0; win150Desc.boundsW = 2560; win150Desc.boundsH = 1440;
+        win150Desc.scaleFactor = 1.5; win150Desc.orientedWidthMm = 597.0; win150Desc.orientedHeightMm = 336.0;
+        PeerProtocol::UnifiedDisplayPlacement win150Place{ "win-1", "windows", "Win", "win-150", "", 0, "Win 150%", false, true, 0, 597.0, 336.0, 2560, 1440, 597.0, -42.0 };
+
+        PeerProtocol::PeerDisplayDescriptor win175Desc{};
+        win175Desc.displayKey = "win-175";
+        win175Desc.boundsX = 2560; win175Desc.boundsY = 120; win175Desc.boundsW = 3840; win175Desc.boundsH = 2160;
+        win175Desc.scaleFactor = 1.75; win175Desc.orientedWidthMm = 597.0; win175Desc.orientedHeightMm = 336.0;
+        PeerProtocol::UnifiedDisplayPlacement win175Place{ "win-1", "windows", "Win", "win-175", "", 0, "Win 175%", false, false, 0, 597.0, 336.0, 3840, 2160, 1194.0, 30.0 };
+
+        auto checkRoundTrip = [&](PeerProtocol::PeerDisplayDescriptor const& d, PeerProtocol::UnifiedDisplayPlacement const& p, PeerLayout::Point2D pt) {
+            auto mm = PeerLayout::LogicalPointToPhysicalMm(d, p, pt);
+            auto back = PeerLayout::PhysicalMmToLogicalPoint(d, p, mm);
+            EXPECT_NEAR(back.x, pt.x, 1.0);
+            EXPECT_NEAR(back.y, pt.y, 1.0);
+
+            PeerProtocol::CalibrationCursorSyncPayload wire{ 7u, true, false, static_cast<float>(mm.x), static_cast<float>(mm.y) };
+            auto dec = PeerProtocol::DecodeCalibrationCursorSync(PeerProtocol::EncodeCalibrationCursorSync(wire));
+            EXPECT_TRUE(dec.has_value());
+            auto backWire = PeerLayout::PhysicalMmToLogicalPoint(d, p, { dec->cursorXMm, dec->cursorYMm });
+            EXPECT_NEAR(backWire.x, pt.x, 1.0);
+            EXPECT_NEAR(backWire.y, pt.y, 1.0);
+        };
+        checkRoundTrip(macDesc, macPlace, { -1280.0, 360.0 });
+        checkRoundTrip(win150Desc, win150Place, { 1920.0, 987.0 });
+        checkRoundTrip(win175Desc, win175Place, { 4123.0, 1650.0 });
+
+        // Exact isomorphism with MapAnchorToPeer
+        for (double macY : { -360.0, 0.0, 360.0, 720.0, 1079.0 })
+        {
+            PeerLayout::Point2D edgePt{ macDesc.boundsX + macDesc.boundsW - 1.0, macY };
+            auto expected = PeerLayout::MapAnchorToPeer(
+                macDesc, win150Desc, PeerLayout::AdjacencyEdge::Right,
+                win150Place.yMm - macPlace.yMm, edgePt.x, edgePt.y);
+            auto mm = PeerLayout::LogicalPointToPhysicalMm(macDesc, macPlace, edgePt);
+            auto projected = PeerLayout::PhysicalMmToLogicalPoint(win150Desc, win150Place, mm);
+            EXPECT_NEAR(projected.y, expected.y, 1e-6);
+        }
+
+        // Verify no-EDID DPI fallback formula fixes 3840x2160 @ 150% (144 DPI) & 175% (168 DPI)
+        auto [w150, h150] = SystemDisplay::ComputeFallbackSizeMmFromDpi(3840, 2160, 144, 144);
+        EXPECT_NEAR(w150, (3840.0 / 144.0) * 25.4, 1e-6);
+        EXPECT_NEAR(h150, (2160.0 / 144.0) * 25.4, 1e-6);
+        auto [w175, h175] = SystemDisplay::ComputeFallbackSizeMmFromDpi(3840, 2160, 168, 168);
+        EXPECT_NEAR(w175, (3840.0 / 168.0) * 25.4, 1e-6);
+        EXPECT_NEAR(h175, (2160.0 / 168.0) * 25.4, 1e-6);
+        auto [wFallback, hFallback] = SystemDisplay::ComputeFallbackSizeMmFromDpi(1920, 1080, 0, 0);
+        EXPECT_NEAR(wFallback, (1920.0 / 96.0) * 25.4, 1e-6);
+        EXPECT_NEAR(hFallback, (1080.0 / 96.0) * 25.4, 1e-6);
+    }
+
+    void TestCalibrationHotzoneSignOriginFastPathAndTrayPod()
+    {
+        // 1. TrayProtocol POD & Command range invariant
+        static_assert(std::is_trivially_copyable_v<TrayProtocol::Snapshot>);
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::SetScreenCalibration) >= static_cast<UINT>(TrayProtocol::Command::Refresh));
+        EXPECT_TRUE(static_cast<UINT>(TrayProtocol::Command::SetScreenCalibration) < static_cast<UINT>(TrayProtocol::Command::Exit));
+        TrayProtocol::Snapshot snap{};
+        EXPECT_TRUE(!snap.screenCalibrationActive);
+        EXPECT_TRUE(!snap.screenCalibrationIsInitiator);
+
+        // 2. 0x14 LWW concurrent start arbitration
+        EXPECT_TRUE(Calibration::ShouldAcceptRemoteCalibrationStart(false, 1000, "win-a", 500, "mac-a"));
+        EXPECT_TRUE(Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "win-a", 1001, "mac-a"));
+        EXPECT_TRUE(!Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "win-a", 999, "mac-z"));
+        EXPECT_TRUE(Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "host-a", 1000, "host-b"));
+        EXPECT_TRUE(!Calibration::ShouldAcceptRemoteCalibrationStart(true, 1000, "host-b", 1000, "host-a"));
+
+        // 3. Anti-DDC-drop fast path: origin-only shift (including sorted order swap) vs resolution/topology change
+        SystemDisplay::DisplayInfo d1{};
+        d1.stableKey = L"DISPLAY#XMI27B3#1";
+        d1.gdiDeviceName = L"\\\\.\\DISPLAY1";
+        d1.bounds = { 0, 0, 3840, 2160 };
+        d1.pixelWidth = 3840;
+        d1.pixelHeight = 2160;
+        d1.rotationDegrees = 0;
+
+        SystemDisplay::DisplayInfo d2{};
+        d2.stableKey = L"DISPLAY#DEL1234#2";
+        d2.gdiDeviceName = L"\\\\.\\DISPLAY2";
+        d2.bounds = { 3840, 0, 5760, 1080 };
+        d2.pixelWidth = 1920;
+        d2.pixelHeight = 1080;
+        d2.rotationDegrees = 0;
+
+        std::vector<SystemDisplay::DisplayInfo> prev{ d1, d2 };
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, prev)); // no move
+
+        auto d2Moved = d2;
+        d2Moved.bounds = { -1920, 240, 0, 1320 }; // moved left of primary -> sort order swaps!
+        std::vector<SystemDisplay::DisplayInfo> shifted{ d2Moved, d1 };
+        EXPECT_TRUE(Calibration::IsOriginOnlyDisplayChange(prev, shifted));
+
+        auto d2Resized = d2Moved;
+        d2Resized.bounds = { -2560, 240, 0, 1680 };
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, { d2Resized, d1 }));
+
+        auto d2Rotated = d2Moved;
+        d2Rotated.rotationDegrees = 90;
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, { d2Rotated, d1 }));
+        EXPECT_TRUE(!Calibration::IsOriginOnlyDisplayChange(prev, { d1 }));
+
+        // 4. Blue seam hotzone hit-test, Done pill priority passthrough, tangent drag sign on fixed & moving displays
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0 },
+        };
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-1";
+        localTopo.os = "windows";
+        PeerProtocol::PeerDisplayDescriptor descA{};
+        descA.displayKey = "win-main"; descA.boundsX = 0; descA.boundsY = 0; descA.boundsW = 2400; descA.boundsH = 1200;
+        descA.orientedWidthMm = 600; descA.orientedHeightMm = 300; descA.isActive = true; descA.isPrimary = true;
+        PeerProtocol::PeerDisplayDescriptor descB{};
+        descB.displayKey = "win-side"; descB.boundsX = 2400; descB.boundsY = 200; descB.boundsW = 1600; descB.boundsH = 800;
+        descB.orientedWidthMm = 400; descB.orientedHeightMm = 200; descB.isActive = true; descB.isPrimary = false;
+        localTopo.displays = { descA, descB };
+
+        auto res = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, std::nullopt);
+        EXPECT_EQ(res.seams.size(), 1u);
+
+        Calibration::OverlayScene scene{};
+        scene.active = true;
+        scene.isInitiator = true;
+        scene.localHostId = "win-1";
+        scene.initiatorHostId = "win-1";
+        scene.seams = res.seams;
+        scene.hasVerticalBlueSeam = true;
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec specA{};
+        specA.gdiDeviceName = L"\\\\.\\DISPLAY1";
+        specA.displayKey = "win-main";
+        specA.hostId = "win-1";
+        specA.boundsPx = { 0, 0, 2400, 1200 };
+        specA.dpiScale = 1.5; // 14 DIP -> 21 px hotzone
+        specA.isPrimary = true;
+        specA.descriptor = descA;
+        specA.placement = layout.displays[0];
+        specA.border = *res.FindBorder("win-1", "win-main");
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec specB{};
+        specB.gdiDeviceName = L"\\\\.\\DISPLAY2";
+        specB.displayKey = "win-side";
+        specB.hostId = "win-1";
+        specB.boundsPx = { 2400, 200, 4000, 1000 };
+        specB.dpiScale = 1.0; // 14 DIP -> 14 px hotzone
+        specB.isPrimary = false;
+        specB.descriptor = descB;
+        specB.placement = layout.displays[1];
+        specB.border = *res.FindBorder("win-1", "win-side");
+        scene.displays = { specA, specB };
+
+        // Overlap on Main right edge is y in [50..250] mm -> [200..1000] px
+        // Hit inside blue right edge (10px inward, y=500): hits!
+        auto hitA = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 500, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(hitA.has_value());
+        EXPECT_EQ(hitA->seamId, res.seams[0].seamId);
+        EXPECT_NEAR(hitA->tangentSign, 1.0, 1e-6); // Main is fixed -> +1
+
+        // Red segment on Main right edge (y=50 < 200): must NOT hit!
+        auto missRed = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 50, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!missRed.has_value());
+
+        // Outside 32 DIP (48px @ 150%) core rail AND away from midpoint handle (y=260, mid=600) on Main (56px inward): must NOT hit!
+        auto missDeep = Calibration::HitTestBlueSeamHotzone(scene, layout, 2343, 260, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!missDeep.has_value());
+
+        // Done pill priority passthrough: even if overlapping hotzone, Done pill suppresses hit!
+        Calibration::ScreenRectPx donePill{ 2380, 480, 2400, 520 };
+        auto passDone = Calibration::HitTestBlueSeamHotzone(scene, layout, 2390, 500, donePill);
+        EXPECT_TRUE(!passDone.has_value());
+
+        // Hit on Side left edge (moving display): tangentSign must be -1.0!
+        auto hitB = Calibration::HitTestBlueSeamHotzone(scene, layout, 2405, 500, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(hitB.has_value());
+        EXPECT_NEAR(hitB->tangentSign, -1.0, 1e-6);
+
+        // Verify direct manipulation physics: dragging DOWN (+20mm) on Main shifts Main's blue start down by +20mm
+        auto afterDragA = PeerLayout::ApplySeamTangentDelta(layout, hitA->seamId, 20.0 * hitA->tangentSign, "win-1");
+        EXPECT_NEAR(afterDragA.displays[1].yMm, 70.0, 1e-6);
+        // Dragging DOWN (+20mm) on Side (moving display) shifts Side's yMm by -20mm so overlap on Side shifts down
+        auto afterDragB = PeerLayout::ApplySeamTangentDelta(layout, hitB->seamId, 20.0 * hitB->tangentSign, "win-1");
+        EXPECT_NEAR(afterDragB.displays[1].yMm, 30.0, 1e-6);
+
+        // 5. Guide line physical span check & mm badge formatting
+        auto guideInRange = Calibration::ComputeGuideLinePositionPx(specB, { 700.0, 150.0 }, 3, PeerLayout::WorkspaceSeamAxis::Vertical);
+        EXPECT_TRUE(guideInRange.has_value());
+        EXPECT_EQ(*guideInRange, 200 + 400 - 1); // midpoint of specB (200..1000) minus 3/2
+
+        auto guideOutOfRange = Calibration::ComputeGuideLinePositionPx(specB, { 100.0, 10.0 }, 3, PeerLayout::WorkspaceSeamAxis::Vertical);
+        EXPECT_TRUE(!guideOutOfRange.has_value()); // y=10mm is above Side's top (50mm)
+
+        EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(18.4) == L"+18 mm");
+        EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(-12.2) == L"-12 mm");
+        EXPECT_TRUE(Calibration::FormatDeltaMmBadgeText(0.0) == L"0 mm");
+    }
+
+    // 18. 跨 PPI 原点投影与 Mac 引擎逐项同构 + 逆向 ConvertHostTopologyToMmPlacements 闭环误差 < 2mm
+    void TestProjectHostDisplaysToOsOriginsCrossPpiMatchesMacEngine()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.v = 2;
+        layout.updatedAtMs = 99000;
+        layout.updatedByHostId = "mac-host";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{
+                "mac-host", "macos", "MacBook Pro", "mac-id-1", "APP0001", 1, "Built-in",
+                true, true, 0, 301.2, 195.6, 1512.0, 982.0, 0.0, -54.9 },
+            PeerProtocol::UnifiedDisplayPlacement{
+                "mac-host", "macos", "MacBook Pro", "mac-id-3", "XMI27B3", 3, "Mi 27",
+                false, false, 0, 599.3, 340.2, 2560.0, 1440.0, -599.3, -195.1 },
+        };
+
+        std::vector<PeerLayout::OsDisplayTarget> targets = {
+            { "mac-id-1", "APP0001", 1, 1512, 982, true },
+            { "mac-id-3", "XMI27B3", 3, 2560, 1440, false },
+        };
+
+        auto projected = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, "mac-host", targets);
+        EXPECT_EQ(projected.size(), 2u);
+        EXPECT_EQ(projected[0].displayKey, "mac-id-1");
+        EXPECT_EQ(projected[0].osX, 0);
+        EXPECT_EQ(projected[0].osY, 0);
+        EXPECT_EQ(projected[1].displayKey, "mac-id-3");
+        EXPECT_EQ(projected[1].osX, -2560);
+        EXPECT_EQ(projected[1].osY, -516);
+
+        // 逆向 OS -> mm 拓扑反推闭环校验：误差 < 2.0 mm
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.hostName = "MacBook Pro";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 2;
+
+        PeerProtocol::PeerDisplayDescriptor d1{};
+        d1.displayKey = "mac-id-1"; d1.isActive = true; d1.isBuiltin = true; d1.isPrimary = true;
+        d1.boundsX = 0.0; d1.boundsY = 0.0; d1.boundsW = 1512.0; d1.boundsH = 982.0;
+        d1.orientedWidthMm = 301.2; d1.orientedHeightMm = 195.6;
+
+        PeerProtocol::PeerDisplayDescriptor d3{};
+        d3.displayKey = "mac-id-3"; d3.isActive = true; d3.isPrimary = false;
+        d3.boundsX = static_cast<double>(projected[1].osX);
+        d3.boundsY = static_cast<double>(projected[1].osY);
+        d3.boundsW = 2560.0; d3.boundsH = 1440.0;
+        d3.orientedWidthMm = 599.3; d3.orientedHeightMm = 340.2;
+        macTopo.displays = { d1, d3 };
+
+        auto roundTripped = PeerLayout::ConvertHostTopologyToMmPlacements(macTopo, 0.0, -54.9);
+        EXPECT_EQ(roundTripped.size(), 2u);
+        EXPECT_NEAR(roundTripped[1].xMm, -599.3, 0.2);
+        EXPECT_TRUE(std::fabs(roundTripped[1].yMm - (-195.1)) < 2.0);
+    }
+
+    // 19. CrossHost 蓝缝拖动整机刚体平移保护同机多屏相对间距；IntraHost 仅单独移动单屏
+    void TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing()
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 10000;
+        layout.updatedByHostId = "mac-1";
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-main", "", 0, "Mac Main", true, true, 0, 300.0, 200.0, 1512, 982, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-ext", "", 0, "Mac Ext", false, false, 0, 500.0, 300.0, 2560, 1440, 300.0, -50.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-left", "", 0, "Win Left", false, true, 0, 400.0, 300.0, 2560, 1440, 800.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 400.0, 300.0, 2560, 1440, 1200.0, 80.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-above", "", 0, "Win Above", false, false, 0, 400.0, 300.0, 2560, 1440, 800.0, -300.0 },
+        };
+
+        // CrossHost 拖动 +40mm：win-1 名下三块屏同步刚体平移 +40mm，相对间距 100% 保持，mac-1 不动
+        auto crossShifted = PeerLayout::ApplySeamTangentDelta(
+            layout, "mac-1#mac-ext:right->win-1#win-left:left", 40.0, "mac-1");
+        EXPECT_NEAR(crossShifted.displays[0].yMm, 0.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[1].yMm, -50.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[2].yMm, 40.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[3].yMm, 120.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[4].yMm, -260.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[3].yMm - crossShifted.displays[2].yMm, 80.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[4].yMm - crossShifted.displays[2].yMm, -300.0, 0.05);
+
+        // IntraHost 拖动 -25mm：仅副屏 win-right 单独移动，主屏 win-left 与另一副屏 win-above 不变
+        auto intraShifted = PeerLayout::ApplySeamTangentDelta(
+            layout, "win-1#win-left:right->win-1#win-right:left", -25.0, "mac-1");
+        EXPECT_NEAR(intraShifted.displays[2].yMm, 0.0, 0.05);
+        EXPECT_NEAR(intraShifted.displays[3].yMm, 55.0, 0.05);
+        EXPECT_NEAR(intraShifted.displays[4].yMm, -300.0, 0.05);
+    }
+
+    // 20. 复合蓝边抓取热区：核心轨 32 DIP ∪ 中点手柄 64×104 DIP，32..76 DIP 非手柄外围淡晕区绝不误拦截
+    void TestScreenCalibrationHotzoneCompositeCoreRailAndHandle()
+    {
+        EXPECT_NEAR(Calibration::kEdgeStripThicknessDip, 76.0, 1e-6);
+        EXPECT_NEAR(Calibration::kBlueHotzoneDip, 32.0, 1e-6);
+        EXPECT_NEAR(Calibration::kBlueHandleDepthDip, 64.0, 1e-6);
+        EXPECT_NEAR(Calibration::kBlueHandleLengthDip, 104.0, 1e-6);
+        EXPECT_NEAR(Calibration::kGuideLineThicknessDip, 4.0, 1e-6);
+        EXPECT_NEAR(Calibration::kDonePillTopMarginDip, 84.0, 1e-6);
+        EXPECT_NEAR(Calibration::kDragBadgeEdgeInsetDip, 86.0, 1e-6);
+
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.displays = {
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-main", "", 0, "Main", false, true, 0, 600.0, 300.0, 2400.0, 1200.0, 0.0, 0.0 },
+            PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-side", "", 0, "Side", false, false, 0, 400.0, 200.0, 1600.0, 800.0, 600.0, 50.0 },
+        };
+        PeerProtocol::PeerHostTopology localTopo{};
+        localTopo.hostId = "win-1";
+        localTopo.os = "windows";
+        PeerProtocol::PeerDisplayDescriptor descA{};
+        descA.displayKey = "win-main"; descA.boundsX = 0; descA.boundsY = 0; descA.boundsW = 2400; descA.boundsH = 1200;
+        descA.orientedWidthMm = 600; descA.orientedHeightMm = 300; descA.isActive = true; descA.isPrimary = true;
+        PeerProtocol::PeerDisplayDescriptor descB{};
+        descB.displayKey = "win-side"; descB.boundsX = 2400; descB.boundsY = 200; descB.boundsW = 1600; descB.boundsH = 800;
+        descB.orientedWidthMm = 400; descB.orientedHeightMm = 200; descB.isActive = true; descB.isPrimary = false;
+        localTopo.displays = { descA, descB };
+
+        auto res = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, std::nullopt);
+        EXPECT_EQ(res.seams.size(), 1u);
+
+        Calibration::OverlayScene scene{};
+        scene.active = true;
+        scene.isInitiator = true;
+        scene.localHostId = "win-1";
+        scene.initiatorHostId = "win-1";
+        scene.seams = res.seams;
+        scene.hasVerticalBlueSeam = true;
+
+        Calibration::LocalDisplayCalibrationSurfaceSpec specA{};
+        specA.gdiDeviceName = L"\\\\.\\DISPLAY1";
+        specA.displayKey = "win-main";
+        specA.hostId = "win-1";
+        specA.boundsPx = { 0, 0, 2400, 1200 };
+        specA.dpiScale = 1.0; // 1 DIP == 1 px
+        specA.isPrimary = true;
+        specA.descriptor = descA;
+        specA.placement = layout.displays[0];
+        specA.border = *res.FindBorder("win-1", "win-main");
+        scene.displays = { specA };
+
+        // Right edge blue segment is y in [200..1000], midpoint y = 600, length = 800 DIP (>= 96 DIP full handle)
+        // 1. Core rail [0..32 DIP] off-midpoint (dist=30, y=260): HITS + boundsPx populated
+        auto coreHit = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 30, 260, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(coreHit.has_value());
+        EXPECT_TRUE(coreHit->boundsPx == specA.boundsPx);
+        EXPECT_EQ(coreHit->edge, PeerLayout::AdjacencyEdge::Right);
+
+        // 2. Midpoint handle [32..64 DIP] × [600-52..600+52] (dist=56, y=600 & y=650): HITS
+        auto handleCenterHit = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 56, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(handleCenterHit.has_value());
+        auto handleEdgeHit = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 60, 650, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(handleEdgeHit.has_value());
+
+        // 3. Outer fade zone (dist=48 in 32..64 DIP, off-midpoint y=260): MUST NOT intercept
+        auto fadeOffMidMiss = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 48, 260, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!fadeOffMidMiss.has_value());
+
+        // 4. Outer fade zone beyond handle depth (dist=70 in 64..76 DIP, even at midpoint y=600): MUST NOT intercept
+        auto fadeTooDeepMiss = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 70, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!fadeTooDeepMiss.has_value());
+
+        // 5. Done pill priority passthrough even over midpoint handle
+        Calibration::ScreenRectPx donePill{ 2330, 580, 2400, 620 };
+        auto donePass = Calibration::HitTestBlueSeamHotzone(scene, layout, 2399 - 56, 600, donePill);
+        EXPECT_TRUE(!donePass.has_value());
+
+        // 6. Short blue seam (< 36 DIP): core rail hits, outer handle does NOT exist
+        auto tinyScene = scene;
+        tinyScene.displays[0].border.right = {
+            PeerLayout::DisplayEdgeSegment{ 0.0, 585.0, false, std::nullopt },
+            PeerLayout::DisplayEdgeSegment{ 585.0, 615.0, true, res.seams[0].seamId },
+            PeerLayout::DisplayEdgeSegment{ 615.0, 1200.0, false, std::nullopt },
+        };
+        auto tinyCoreHit = Calibration::HitTestBlueSeamHotzone(tinyScene, layout, 2399 - 20, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(tinyCoreHit.has_value());
+        auto tinyOuterMiss = Calibration::HitTestBlueSeamHotzone(tinyScene, layout, 2399 - 45, 600, Calibration::ScreenRectPx{});
+        EXPECT_TRUE(!tinyOuterMiss.has_value());
+    }
+
+    // 20. smartMonitorId JSON 编解码（含归一化与旧版无该字段向后兼容）& rememberedDisplayOrigins 持久化
+    void TestSmartMonitorIdAndRememberedOriginsCodec()
+    {
+        // 1) PeerDisplayDescriptor smartMonitorId 归一化与往返
+        PeerProtocol::PeerDisplayDescriptor desc{};
+        desc.displayKey = "win-xmi-1";
+        desc.name = "Redmi G Pro 27U";
+        desc.pnpId = "XMI27B3";
+        desc.serialNumber = 0;
+        desc.isSmartMonitor = true;
+        desc.smartMonitorId = "ea46-c887";
+
+        auto descJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(desc));
+        EXPECT_TRUE(descJson.find("\"smartMonitorId\":\"EA46C887\"") != std::string::npos);
+        auto parsedDesc = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(descJson));
+        EXPECT_TRUE(parsedDesc.has_value());
+        EXPECT_EQ(parsedDesc->smartMonitorId, std::string("EA46C887"));
+
+        // 空 smartMonitorId 不得写入 JSON，旧版缺失该字段解析为空串
+        PeerProtocol::PeerDisplayDescriptor plainDesc{};
+        plainDesc.displayKey = "win-plain";
+        plainDesc.name = "Generic";
+        auto plainJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(plainDesc));
+        EXPECT_TRUE(plainJson.find("smartMonitorId") == std::string::npos);
+        auto parsedPlain = PeerProtocol::ParsePeerDisplayDescriptor(*PeerProtocol::Json::Parse(plainJson));
+        EXPECT_TRUE(parsedPlain.has_value());
+        EXPECT_EQ(parsedPlain->smartMonitorId, std::string(""));
+
+        // 2) UnifiedDisplayPlacement smartMonitorId 归一化与往返
+        PeerProtocol::UnifiedDisplayPlacement pl{};
+        pl.hostId = "win-1";
+        pl.hostOs = "windows";
+        pl.displayKey = "win-xmi-1";
+        pl.pnpId = "XMI27B3";
+        pl.serialNumber = 0;
+        pl.smartMonitorId = " 1122:33aa ";
+        auto plJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(pl));
+        EXPECT_TRUE(plJson.find("\"smartMonitorId\":\"112233AA\"") != std::string::npos);
+        auto parsedPl = PeerProtocol::ParseUnifiedDisplayPlacement(*PeerProtocol::Json::Parse(plJson));
+        EXPECT_TRUE(parsedPl.has_value());
+        EXPECT_EQ(parsedPl->smartMonitorId, std::string("112233AA"));
+
+        // 旧版 UnifiedDisplayPlacement JSON（无 smartMonitorId）
+        std::string legacyPlJson = R"({"hostId":"mac-1","hostOs":"macos","displayKey":"mac-1","pnpId":"XMI27B3","serialNumber":0,"name":"Redmi"})";
+        auto parsedLegacyPl = PeerProtocol::ParseUnifiedDisplayPlacement(*PeerProtocol::Json::Parse(legacyPlJson));
+        EXPECT_TRUE(parsedLegacyPl.has_value());
+        EXPECT_EQ(parsedLegacyPl->smartMonitorId, std::string(""));
+
+        // 3) PeerLinkConfig rememberedDisplayOrigins 往返与 32 条上限
+        PeerProtocol::PeerLinkConfig cfg{};
+        cfg.localHostId = "win-1";
+        cfg.rememberedDisplayOrigins["win-1#win-portrait"] = PeerProtocol::UnifiedDisplayOriginMm{ -336.0, 20.5 };
+        cfg.rememberedDisplayOrigins["mac-1#mac-main"] = PeerProtocol::UnifiedDisplayOriginMm{ 0.0, 0.0 };
+        auto cfgJson = PeerProtocol::SerializePeerLinkConfig(cfg);
+        auto parsedCfg = PeerProtocol::ParsePeerLinkConfig(cfgJson);
+        EXPECT_TRUE(parsedCfg.has_value());
+        EXPECT_EQ(parsedCfg->rememberedDisplayOrigins.size(), size_t(2));
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").xMm, -336.0, 0.01);
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").yMm, 20.5, 0.01);
+
+        // 旧版 PeerLinkConfig JSON（无 rememberedDisplayOrigins）向后兼容
+        auto legacyCfg = PeerProtocol::ParsePeerLinkConfig(R"({"v":2,"localHostId":"win-1"})");
+        EXPECT_TRUE(legacyCfg.has_value());
+        EXPECT_TRUE(legacyCfg->rememberedDisplayOrigins.empty());
+    }
+
+    // 21. Windows 0 活跃屏（防无头保活 isActive=false）彻底裁剪幽灵屏 + XMI27B3 serial 0 按 smartMonitorId 精准去重 + rememberedOrigins 恢复
+    void TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins()
+    {
+        auto makeDesc = [](
+            std::string key,
+            std::string pnp,
+            uint32_t serial,
+            std::string smartId,
+            double bx, double by, double bw, double bh,
+            double wMm, double hMm,
+            bool active, bool primary, int rot = 0) {
+            PeerProtocol::PeerDisplayDescriptor d{};
+            d.displayKey = std::move(key);
+            d.name = d.displayKey;
+            d.pnpId = std::move(pnp);
+            d.serialNumber = serial;
+            d.smartMonitorId = std::move(smartId);
+            d.isSmartMonitor = !d.smartMonitorId.empty();
+            d.boundsX = bx;
+            d.boundsY = by;
+            d.boundsW = bw;
+            d.boundsH = bh;
+            d.pixelWidth = static_cast<int>(bw);
+            d.pixelHeight = static_cast<int>(bh);
+            d.orientedWidthMm = wMm;
+            d.orientedHeightMm = hMm;
+            d.isActive = active;
+            d.isPrimary = primary;
+            d.rotationDegrees = rot;
+            return d;
+        };
+
+        // ---- 场景 A：本机（Windows）activeDisplayCount == 0（竖屏被防无头保活但 isActive == false）+ 对端（Mac）3 屏活跃 ----
+        PeerProtocol::PeerHostTopology winZeroActive{};
+        winZeroActive.hostId = "win-host";
+        winZeroActive.hostName = "WinPC";
+        winZeroActive.os = "windows";
+        winZeroActive.activeDisplayCount = 0;
+        winZeroActive.displays = {
+            makeDesc("win-portrait", "XMI27B3", 0, "EA46C887", 0, 0, 2160, 3840, 336.0, 597.0, /*active=*/false, true, 90),
+        };
+
+        PeerProtocol::PeerHostTopology macThreeActive{};
+        macThreeActive.hostId = "mac-host";
+        macThreeActive.hostName = "MacBook";
+        macThreeActive.os = "macos";
+        macThreeActive.activeDisplayCount = 3;
+        macThreeActive.displays = {
+            makeDesc("mac-builtin", "APP0001", 1001, "", 0, 0, 1512, 982, 302.0, 196.0, true, true),
+            makeDesc("mac-ext-1", "XMI27B3", 0, "11223344", 1512, 0, 2560, 1440, 597.0, 336.0, true, false),
+            makeDesc("mac-ext-2", "XMI27B3", 0, "EA46C887", 4072, 0, 1440, 2560, 336.0, 597.0, true, false, 90),
+        };
+
+        // 已有旧布局中还残留着 win-portrait 在左侧 (-336, 0)
+        PeerProtocol::UnifiedWorkspaceLayout existingWithWin{};
+        existingWithWin.updatedAtMs = 1000;
+        existingWithWin.displays = {
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winZeroActive, winZeroActive.displays[0], -336.0, 15.0),
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macThreeActive, macThreeActive.displays[0], 0.0, 0.0),
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macThreeActive, macThreeActive.displays[1], 302.0, 0.0),
+            PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macThreeActive, macThreeActive.displays[2], 899.0, 0.0),
+        };
+
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> remembered;
+        PeerProtocol::RecordRememberedDisplayOrigins(remembered, existingWithWin);
+
+        auto pruned = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            existingWithWin, winZeroActive, macThreeActive, 2000, false, &remembered);
+        EXPECT_EQ(pruned.displays.size(), size_t(3));
+        for (auto const& p : pruned.displays)
+        {
+            EXPECT_EQ(p.hostId, std::string("mac-host"));
+        }
+
+        // ---- 场景 B：SamePhysicalMonitor 针对 serialNumber == 0 的双 XMI27B3 通过 smartMonitorId 精准去重 ----
+        EXPECT_TRUE(PeerLayout::UnifiedDetail::SamePhysicalMonitor("ea46-c887", "XMI27B3", 0, "EA46C887", "XMI27B3", 0));
+        EXPECT_TRUE(!PeerLayout::UnifiedDetail::SamePhysicalMonitor("EA46C887", "XMI27B3", 0, "11223344", "XMI27B3", 0));
+        // 若某侧无 smartMonitorId 且 serial == 0，不误判为同屏；有合法非零 serial + 同 pnpId 仍回退匹配
+        EXPECT_TRUE(!PeerLayout::UnifiedDetail::SamePhysicalMonitor("", "XMI27B3", 0, "EA46C887", "XMI27B3", 0));
+        EXPECT_TRUE(PeerLayout::UnifiedDetail::SamePhysicalMonitor("", "DEL4001", 98765, "", "DEL4001", 98765));
+
+        // Windows 活跃着 EA46C887，Mac 拓扑中同时含 11223344 和 EA46C887（假设瞬态重复上报）：
+        // 仅去重 EA46C887，绝不误删另一台同型号 XMI27B3 (11223344)！
+        PeerProtocol::PeerHostTopology winOneActive = winZeroActive;
+        winOneActive.activeDisplayCount = 1;
+        winOneActive.displays[0].isActive = true;
+
+        auto deduped = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            pruned, winOneActive, macThreeActive, 3000, false, &remembered);
+        // 应包含: win-portrait (EA46C887) + mac-builtin + mac-ext-1 (11223344) = 3 块屏（mac-ext-2 EA46C887 被去重）
+        EXPECT_EQ(deduped.displays.size(), size_t(3));
+        bool foundWinPortrait = false;
+        bool foundMacExt1 = false;
+        bool foundMacExt2 = false;
+        double restoredWinX = 0.0;
+        double restoredWinY = 0.0;
+        for (auto const& p : deduped.displays)
+        {
+            if (p.hostId == "win-host" && p.displayKey == "win-portrait")
+            {
+                foundWinPortrait = true;
+                restoredWinX = p.xMm;
+                restoredWinY = p.yMm;
+            }
+            if (p.hostId == "mac-host" && p.displayKey == "mac-ext-1") foundMacExt1 = true;
+            if (p.hostId == "mac-host" && p.displayKey == "mac-ext-2") foundMacExt2 = true;
+        }
+        EXPECT_TRUE(foundWinPortrait);
+        EXPECT_TRUE(foundMacExt1);
+        EXPECT_TRUE(!foundMacExt2);
+
+        // ---- 场景 C：rememberedOrigins 恢复验证（Windows 竖屏从 0 屏切回 1 屏恢复至历史 (-336, 15)）----
+        EXPECT_NEAR(restoredWinX, -336.0, 0.1);
+        EXPECT_NEAR(restoredWinY, 15.0, 0.1);
+
+        // 对称验证（Mac 作为 local，Windows 作为 peer 从 0 屏恢复 1 屏，同样恢复至 (-336, 15) 而非落到最右侧）
+        PeerProtocol::PeerHostTopology macTwoActive = macThreeActive;
+        macTwoActive.activeDisplayCount = 2;
+        macTwoActive.displays.pop_back(); // mac-ext-2 已切回 Windows
+
+        auto peerRestored = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            pruned, macTwoActive, winOneActive, 4000, false, &remembered);
+        EXPECT_EQ(peerRestored.displays.size(), size_t(3));
+        bool foundPeerWin = false;
+        for (auto const& p : peerRestored.displays)
+        {
+            if (p.hostId == "win-host" && p.displayKey == "win-portrait")
+            {
+                foundPeerWin = true;
+                EXPECT_NEAR(p.xMm, -336.0, 0.1);
+                EXPECT_NEAR(p.yMm, 15.0, 0.1);
+            }
+        }
+        EXPECT_TRUE(foundPeerWin);
+    }
+
+    // 23. refreshLocalPositionsFromOs == false 保护既有对端校准坐标不被本机新增/回归屏推离，
+    //     并验证三屏基准（竖屏 Win + 横屏 Mac + 内屏 Mac）在瞬态重连/软断开往返后相对坐标与接缝完全不变
+    void TestOffHostLayoutGuardPreservesCalibratedPeerAndThreeScreenRoundTrip()
+    {
+        auto makeDesc = [](
+            std::string key, std::string pnp, uint32_t serial, std::string smartId,
+            double bx, double by, double bw, double bh, double wMm, double hMm,
+            bool active, bool primary, bool builtin, int rot = 0) {
+            PeerProtocol::PeerDisplayDescriptor d{};
+            d.displayKey = std::move(key);
+            d.name = d.displayKey;
+            d.pnpId = std::move(pnp);
+            d.serialNumber = serial;
+            d.smartMonitorId = std::move(smartId);
+            d.boundsX = bx; d.boundsY = by; d.boundsW = bw; d.boundsH = bh;
+            d.pixelWidth = static_cast<int>(bw);
+            d.pixelHeight = static_cast<int>(bh);
+            d.orientedWidthMm = wMm;
+            d.orientedHeightMm = hMm;
+            d.isActive = active;
+            d.isPrimary = primary;
+            d.isBuiltin = builtin;
+            d.isSmartMonitor = !d.smartMonitorId.empty();
+            d.rotationDegrees = rot;
+            return d;
+        };
+
+        auto findDisp = [](PeerProtocol::UnifiedWorkspaceLayout const& layout,
+                           std::string const& hostId,
+                           std::string const& key) -> PeerProtocol::UnifiedDisplayPlacement const* {
+            for (auto const& d : layout.displays)
+            {
+                if (d.hostId == hostId && d.displayKey == key) return &d;
+            }
+            return nullptr;
+        };
+
+        // ---- 场景 A：refreshLocalPositionsFromOs = false 时，本机新增/回归屏与已校准对端屏重叠，绝不推离对端既有校准坐标 ----
+        {
+            PeerProtocol::PeerHostTopology winTwo{};
+            winTwo.hostId = "win-host";
+            winTwo.hostName = "WinPC";
+            winTwo.os = "windows";
+            winTwo.activeDisplayCount = 2;
+            winTwo.displays = {
+                makeDesc("win-portrait", "XMI27B3", 0, "AAAAAAAA", 0, 0, 2160, 3840, 336.0, 597.0, true, true, false, 90),
+                // OS 排布把回归的 win-extra 紧贴在 win-portrait 右侧，恰好与已校准的 mac-ext 重叠！
+                makeDesc("win-extra", "DEL4001", 7777, "", 2160, 400, 3840, 2160, 597.0, 336.0, true, false, false, 0),
+            };
+
+            PeerProtocol::PeerHostTopology macOne{};
+            macOne.hostId = "mac-host";
+            macOne.hostName = "MacBook";
+            macOne.os = "macos";
+            macOne.activeDisplayCount = 1;
+            macOne.displays = {
+                makeDesc("mac-ext", "APP9001", 8888, "", 0, 0, 2560, 1440, 597.0, 336.0, true, true, false, 0),
+            };
+
+            PeerProtocol::UnifiedWorkspaceLayout calibrated{};
+            calibrated.v = PeerProtocol::kProtocolVersion;
+            calibrated.updatedAtMs = 1000;
+            calibrated.updatedByHostId = "win-host";
+            calibrated.displays = {
+                PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winTwo, winTwo.displays[0], 0.0, 0.0),
+                PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macOne, macOne.displays[0], 336.0, 112.5),
+            };
+
+            auto merged = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                calibrated, winTwo, macOne, 2000, /*refreshLocalPositionsFromOs=*/false);
+            EXPECT_EQ(merged.displays.size(), size_t(3));
+            auto const* winP = findDisp(merged, "win-host", "win-portrait");
+            auto const* winExtra = findDisp(merged, "win-host", "win-extra");
+            auto const* macExt = findDisp(merged, "mac-host", "mac-ext");
+            EXPECT_TRUE(winP != nullptr && winExtra != nullptr && macExt != nullptr);
+            // 既有本地存活屏与既有对端校准屏坐标 100% 保持不动
+            EXPECT_NEAR(winP->xMm, 0.0, 0.05);
+            EXPECT_NEAR(winP->yMm, 0.0, 0.05);
+            EXPECT_NEAR(macExt->xMm, 336.0, 0.05);
+            EXPECT_NEAR(macExt->yMm, 112.5, 0.05);
+            // 新增/回归本机屏不得与对端校准屏或本机存活屏重叠 > 1mm
+            EXPECT_TRUE(!PeerLayout::UnifiedDetail::RectsOverlapByMoreThan(*winExtra, *macExt, 1.0));
+            EXPECT_TRUE(!PeerLayout::UnifiedDetail::RectsOverlapByMoreThan(*winExtra, *winP, 1.0));
+        }
+
+        // ---- 场景 B：三屏基准（竖屏 Win + 横屏 Mac + 内屏 Mac）瞬态重连/软断开往返后相对坐标与接缝完全不变 ----
+        {
+            PeerProtocol::PeerHostTopology winPortraitOnly{};
+            winPortraitOnly.hostId = "win-host";
+            winPortraitOnly.hostName = "WinPC";
+            winPortraitOnly.os = "windows";
+            winPortraitOnly.activeDisplayCount = 1;
+            winPortraitOnly.displays = {
+                makeDesc("win-portrait", "XMI27B3", 0, "AA11BB22", 0, 0, 2160, 3840, 336.0, 597.0, true, true, false, 90),
+            };
+
+            PeerProtocol::PeerHostTopology macTwo{};
+            macTwo.hostId = "mac-host";
+            macTwo.hostName = "MacBook";
+            macTwo.os = "macos";
+            macTwo.activeDisplayCount = 2;
+            macTwo.displays = {
+                // Mac 横屏（共享智能屏 CC33DD44）位于 Mac 内屏左侧
+                makeDesc("mac-landscape", "XMI27B3", 0, "CC33DD44", -2560, -458, 2560, 1440, 597.0, 336.0, true, false, false, 0),
+                makeDesc("mac-builtin", "APP0001", 1001, "", 0, 0, 1512, 982, 302.0, 196.0, true, true, true, 0),
+            };
+
+            // 初始校准 3 屏基准：Win 竖屏 (0, 0) | Mac 横屏 (336.0, 130.0) | Mac 内屏 (933.0, ...)
+            // 先按 ConvertHostTopologyToMmPlacements 获取 Mac 两屏精确相对偏移（按 displayKey 查找，不依赖返回顺序）
+            auto macMm = PeerLayout::ConvertHostTopologyToMmPlacements(macTwo, 0.0, 0.0);
+            PeerProtocol::UnifiedDisplayPlacement const* mmLand = nullptr;
+            PeerProtocol::UnifiedDisplayPlacement const* mmBuilt = nullptr;
+            for (auto const& m : macMm)
+            {
+                if (m.displayKey == "mac-landscape") mmLand = &m;
+                if (m.displayKey == "mac-builtin") mmBuilt = &m;
+            }
+            EXPECT_TRUE(mmLand != nullptr && mmBuilt != nullptr);
+            double const macShiftX = 336.0 - mmLand->xMm;
+            double const macShiftY = 130.0 - mmLand->yMm;
+            double const baseMacLandX = mmLand->xMm + macShiftX;
+            double const baseMacLandY = mmLand->yMm + macShiftY;
+            double const baseMacBuiltX = mmBuilt->xMm + macShiftX;
+            double const baseMacBuiltY = mmBuilt->yMm + macShiftY;
+
+            PeerProtocol::UnifiedWorkspaceLayout baseline{};
+            baseline.v = PeerProtocol::kProtocolVersion;
+            baseline.updatedAtMs = 1000;
+            baseline.updatedByHostId = "win-host";
+            baseline.displays = {
+                PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winPortraitOnly, winPortraitOnly.displays[0], 0.0, 0.0),
+                PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macTwo, macTwo.displays[0], baseMacLandX, baseMacLandY),
+                PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macTwo, macTwo.displays[1], baseMacBuiltX, baseMacBuiltY),
+            };
+
+            std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> remembered;
+            PeerProtocol::RecordRememberedDisplayOrigins(remembered, baseline);
+
+            auto const seamsBefore = PeerLayout::ResolveAllWorkspaceSeams(baseline, winPortraitOnly, macTwo);
+            EXPECT_TRUE(seamsBefore.seams.size() >= 2u);
+
+            // 瞬态重连：Windows 暂时把共享横屏 CC33DD44 接回（甚至 OS 尺寸略微多 10mm 与 mac-builtin 重叠），
+            // 用 refreshLocalPositionsFromOs = false 合并时，mac-landscape 被 smartMonitorId 去重，mac-builtin 绝不被推飞！
+            PeerProtocol::PeerHostTopology winTransientReconnect = winPortraitOnly;
+            winTransientReconnect.activeDisplayCount = 2;
+            winTransientReconnect.displays.push_back(
+                makeDesc("win-landscape", "XMI27B3", 0, "CC33DD44", 2160, 800, 3840, 2160, 610.0, 340.0, true, false, false, 0));
+
+            auto duringTransient = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                baseline, winTransientReconnect, macTwo, 2000, /*refreshLocalPositionsFromOs=*/false, &remembered);
+            EXPECT_EQ(duringTransient.displays.size(), size_t(3));
+            EXPECT_TRUE(findDisp(duringTransient, "mac-host", "mac-landscape") == nullptr); // smartMonitorId 去重
+            auto const* macBuiltDuring = findDisp(duringTransient, "mac-host", "mac-builtin");
+            auto const* winPortDuring = findDisp(duringTransient, "win-host", "win-portrait");
+            EXPECT_TRUE(macBuiltDuring != nullptr && winPortDuring != nullptr);
+            EXPECT_NEAR(winPortDuring->xMm, 0.0, 0.1);
+            EXPECT_NEAR(winPortDuring->yMm, 0.0, 0.1);
+            EXPECT_NEAR(macBuiltDuring->xMm, baseMacBuiltX, 0.1);
+            EXPECT_NEAR(macBuiltDuring->yMm, baseMacBuiltY, 0.1);
+
+            // 再次软断开恢复：Windows 回到仅 win-portrait，Mac 保持 [mac-landscape, mac-builtin]
+            auto afterRoundTrip = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                duringTransient, winPortraitOnly, macTwo, 3000, /*refreshLocalPositionsFromOs=*/false, &remembered);
+            EXPECT_EQ(afterRoundTrip.displays.size(), size_t(3));
+            auto const* winPortAfter = findDisp(afterRoundTrip, "win-host", "win-portrait");
+            auto const* macLandAfter = findDisp(afterRoundTrip, "mac-host", "mac-landscape");
+            auto const* macBuiltAfter = findDisp(afterRoundTrip, "mac-host", "mac-builtin");
+            EXPECT_TRUE(winPortAfter != nullptr && macLandAfter != nullptr && macBuiltAfter != nullptr);
+            EXPECT_NEAR(winPortAfter->xMm, 0.0, 0.1);
+            EXPECT_NEAR(winPortAfter->yMm, 0.0, 0.1);
+            EXPECT_NEAR(macLandAfter->xMm, baseMacLandX, 0.1);
+            EXPECT_NEAR(macLandAfter->yMm, baseMacLandY, 0.1);
+            EXPECT_NEAR(macBuiltAfter->xMm, baseMacBuiltX, 0.1);
+            EXPECT_NEAR(macBuiltAfter->yMm, baseMacBuiltY, 0.1);
+
+            auto const seamsAfter = PeerLayout::ResolveAllWorkspaceSeams(afterRoundTrip, winPortraitOnly, macTwo);
+            EXPECT_EQ(seamsAfter.seams.size(), seamsBefore.seams.size());
+            for (size_t i = 0; i < seamsBefore.seams.size(); ++i)
+            {
+                auto const& sb = seamsBefore.seams[i];
+                auto const& sa = seamsAfter.seams[i];
+                EXPECT_EQ(sa.seamId, sb.seamId);
+                EXPECT_TRUE(sa.kind == sb.kind && sa.axis == sb.axis);
+                EXPECT_NEAR(sa.overlapStartMm, sb.overlapStartMm, 0.15);
+                EXPECT_NEAR(sa.overlapEndMm, sb.overlapEndMm, 0.15);
+                EXPECT_NEAR(sa.offsetMm, sb.offsetMm, 0.15);
+            }
+        }
+    }
+
+    // 24. P0 v2.8.0: 双路径解绑保留本机校准、画布元数据回填、同构画布光缝分类、0mm HiDPI 修正与 16 屏容量
+    void TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback()
+    {
+        // A. StripRemotePeerDisplaysOnUnpair: 保留本机多屏精确 mm 校准坐标 + 仅清理远端 rememberedOrigins
+        {
+            PeerProtocol::UnifiedWorkspaceLayout existing{};
+            existing.v = PeerProtocol::kProtocolVersion;
+            existing.updatedAtMs = 10000;
+            existing.updatedByHostId = "win-local";
+
+            PeerProtocol::UnifiedDisplayPlacement loc1{};
+            loc1.hostId = "win-local";
+            loc1.hostOs = "windows";
+            loc1.hostName = "Desk-Win";
+            loc1.displayKey = "win-disp-1";
+            loc1.smartMonitorId = "AA11BB22";
+            loc1.widthMm = 597.0; loc1.heightMm = 336.0;
+            loc1.xMm = 12.5; loc1.yMm = -44.2;
+
+            PeerProtocol::UnifiedDisplayPlacement loc2{};
+            loc2.hostId = "win-local";
+            loc2.hostOs = "windows";
+            loc2.hostName = "Desk-Win";
+            loc2.displayKey = "win-disp-2";
+            loc2.widthMm = 336.0; loc2.heightMm = 597.0;
+            loc2.xMm = 609.5; loc2.yMm = -180.7;
+
+            PeerProtocol::UnifiedDisplayPlacement rem1{};
+            rem1.hostId = "win-peer";
+            rem1.hostOs = "windows";
+            rem1.hostName = "Laptop-Win";
+            rem1.displayKey = "peer-disp-1";
+            rem1.widthMm = 344.0; rem1.heightMm = 215.0;
+            rem1.xMm = -331.5; rem1.yMm = 30.0;
+
+            existing.displays = { loc1, loc2, rem1 };
+
+            std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> remembered{
+                { "win-local#win-disp-1", { 12.5, -44.2 } },
+                { "win-local#win-disp-2", { 609.5, -180.7 } },
+                { "win-local#win-offline-3", { -597.0, 0.0 } },
+                { "win-peer#peer-disp-1", { -331.5, 30.0 } },
+                { "old-mac#mac-1", { 999.0, 10.0 } },
+            };
+
+            auto stripped = PeerLayout::StripRemotePeerDisplaysOnUnpair(
+                existing, "win-local", remembered, 20000);
+            EXPECT_TRUE(stripped.has_value());
+            EXPECT_EQ(stripped->updatedAtMs, 20000);
+            EXPECT_EQ(stripped->updatedByHostId, "win-local");
+            EXPECT_EQ(stripped->displays.size(), size_t(2));
+            EXPECT_EQ(stripped->displays[0].displayKey, "win-disp-1");
+            EXPECT_NEAR(stripped->displays[0].xMm, 12.5, 1e-6);
+            EXPECT_NEAR(stripped->displays[0].yMm, -44.2, 1e-6);
+            EXPECT_NEAR(stripped->displays[0].widthMm, 597.0, 1e-6);
+            EXPECT_EQ(stripped->displays[0].smartMonitorId, "AA11BB22");
+            EXPECT_EQ(stripped->displays[1].displayKey, "win-disp-2");
+            EXPECT_NEAR(stripped->displays[1].xMm, 609.5, 1e-6);
+            EXPECT_NEAR(stripped->displays[1].yMm, -180.7, 1e-6);
+
+            // rememberedOrigins 清理了全部远端键，100% 保留本机活跃与离线记忆原点
+            EXPECT_EQ(remembered.size(), size_t(3));
+            EXPECT_TRUE(remembered.find("win-local#win-disp-1") != remembered.end());
+            EXPECT_TRUE(remembered.find("win-local#win-disp-2") != remembered.end());
+            EXPECT_TRUE(remembered.find("win-local#win-offline-3") != remembered.end());
+            EXPECT_TRUE(remembered.find("win-peer#peer-disp-1") == remembered.end());
+            EXPECT_TRUE(remembered.find("old-mac#mac-1") == remembered.end());
+
+            // existing == std::nullopt 时返回 nullopt 且仍清理远端键
+            remembered["ghost-peer#g1"] = { 1.0, 2.0 };
+            auto emptyStrip = PeerLayout::StripRemotePeerDisplaysOnUnpair(
+                std::nullopt, "win-local", remembered, 21000);
+            EXPECT_TRUE(!emptyStrip.has_value());
+            EXPECT_TRUE(remembered.find("ghost-peer#g1") == remembered.end());
+            EXPECT_TRUE(remembered.find("win-local#win-disp-1") != remembered.end());
+
+            // B. BackfillDisplayMetadataFromExisting: 画布提交（无 smartMonitorId）回填保留 smartMonitorId
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> canvasEdited = stripped->displays;
+            canvasEdited[0].smartMonitorId.clear();
+            canvasEdited[0].xMm = 50.0;
+            canvasEdited[0].yMm = -10.0;
+            PeerLayout::BackfillDisplayMetadataFromExisting(canvasEdited, existing);
+            EXPECT_EQ(canvasEdited[0].smartMonitorId, "AA11BB22");
+            EXPECT_NEAR(canvasEdited[0].xMm, 50.0, 1e-6);
+            EXPECT_NEAR(canvasEdited[0].yMm, -10.0, 1e-6);
+        }
+
+        // C. ClassifyCanvasSeamKind: 同构 Win↔Win 与同机接缝判定（绝不依赖 hostOs）
+        {
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("win-a", true, "win-b", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("win-a", true, "win-a", true)
+                == PeerLayout::CanvasSeamKind::IntraHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("mac-1", false, "mac-2", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+            // hostId 为空时回退 isLocalA != isLocalB
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("", true, "", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("", true, "", true)
+                == PeerLayout::CanvasSeamKind::IntraHost);
+            EXPECT_TRUE(PeerLayout::ClassifyCanvasSeamKind("win-a", true, "", false)
+                == PeerLayout::CanvasSeamKind::CrossHost);
+        }
+
+        // D. SafeMmExtent HiDPI 修正 & 2 参数旧签名兼容
+        {
+            // 有真实 EDID mm 时原样返回
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(597.0, 3840.0, 2.0), 597.0, 1e-6);
+            // 旧双参数默认 dpiScale=1.0 兼容
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 1920.0), 508.0, 0.05);
+            // 4K 150% 无 EDID: 3840 / (96 * 1.5) * 25.4 ≈ 677.33mm（而非 1016mm 40 寸巨屏）
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 3840.0, 1.5), 677.333, 0.1);
+            // 4K 200% 无 EDID: 3840 / (96 * 2.0) * 25.4 = 508.0mm
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 3840.0, 2.0), 508.0, 0.05);
+            // 非法 dpiScale (<= 1.0) 安全钳位为 1.0
+            EXPECT_NEAR(PeerLayout::SafeMmExtent(0.0, 1920.0, 0.0), 508.0, 0.05);
+
+            // Windows 4K 150% (boundsW==pixelWidth==3840, scaleFactor=1.5, orientedWidthMm=0)
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = "win-hidpi"; winTopo.os = "windows";
+            PeerProtocol::PeerDisplayDescriptor win4k{};
+            win4k.displayKey = "w4k"; win4k.isActive = true; win4k.isPrimary = true;
+            win4k.boundsW = 3840.0; win4k.boundsH = 2160.0;
+            win4k.pixelWidth = 3840; win4k.pixelHeight = 2160;
+            win4k.scaleFactor = 1.5;
+            win4k.orientedWidthMm = 0.0; win4k.orientedHeightMm = 0.0;
+            auto winPlace = PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winTopo, win4k, 0.0, 0.0);
+            EXPECT_NEAR(winPlace.widthMm, 677.333, 0.1);
+            EXPECT_NEAR(winPlace.heightMm, 381.0, 0.1);
+
+            // macOS 5K Retina 2x (boundsW=2560 点坐标, pixelWidth=5120, scaleFactor=2.0, orientedWidthMm=0) 不重复除
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-hidpi"; macTopo.os = "macos";
+            PeerProtocol::PeerDisplayDescriptor mac5k{};
+            mac5k.displayKey = "m5k"; mac5k.isActive = true; mac5k.isPrimary = true;
+            mac5k.boundsW = 2560.0; mac5k.boundsH = 1440.0;
+            mac5k.pixelWidth = 5120; mac5k.pixelHeight = 2880;
+            mac5k.scaleFactor = 2.0;
+            mac5k.orientedWidthMm = 0.0; mac5k.orientedHeightMm = 0.0;
+            auto macPlace = PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macTopo, mac5k, 0.0, 0.0);
+            EXPECT_NEAR(macPlace.widthMm, 677.333, 0.1);
+            EXPECT_NEAR(macPlace.heightMm, 381.0, 0.1);
+        }
+
+        // E. TrayProtocol 容量扩容至 8 / 16
+        {
+            EXPECT_EQ(TrayProtocol::MaxPeerRemoteDisplays, 8);
+            EXPECT_EQ(TrayProtocol::MaxUnifiedDisplays, 16);
+        }
+    }
+
+    // 25. PeerSmartPortClaim 线协议契约：往返/归一化/排序去重/非法值过滤/旧版兼容/合成 HostId 非冲突性
+    void TestPeerSmartPortClaimsContract()
+    {
+        // A. NormalizePortClaimHostOs
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("mac"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("MAC"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("MacOS"), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("  macos  "), std::string("mac"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("Windows"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("WIN"), std::string("win"));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("linux"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("darwin"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("osx"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win32"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs("win64"), std::string(""));
+        EXPECT_EQ(PeerProtocol::NormalizePortClaimHostOs(""), std::string(""));
+
+        // B. MakePeerSyntheticPortHostId：确定性、合法、长度 [9, 16] 且永不与 8 位 Hex HostId 冲突（跨端字节级对齐）
+        auto checkSynthetic = [](std::string_view input, std::string_view expectedExact = {}) {
+            std::string id1 = PeerProtocol::MakePeerSyntheticPortHostId(input);
+            std::string id2 = PeerProtocol::MakePeerSyntheticPortHostId(input);
+            EXPECT_EQ(id1, id2);
+            EXPECT_TRUE(id1.size() >= 9 && id1.size() <= 16);
+            EXPECT_TRUE(BleProtocol::IsValidHostId(id1));
+            EXPECT_TRUE(id1.rfind("PEER_", 0) == 0);
+            EXPECT_TRUE(!BleProtocol::NormalizeDeviceId(id1).has_value()); // 永不与 8 位 Hex HostId 冲突
+            if (!expectedExact.empty())
+            {
+                EXPECT_EQ(id1, std::string(expectedExact));
+            }
+        };
+        checkSynthetic("877eeaaf", "PEER_877EEAAF");
+        checkSynthetic("123e4567-e89b-12d3-a456-426614174000", "PEER_123E4567E89");
+        checkSynthetic("win-1234-5678-90abcdef", "PEER_WIN12345678");
+        checkSynthetic("", "PEER_LINK");
+        checkSynthetic("---:::***", "PEER_LINK");
+        checkSynthetic("a1", "PEER_A100");
+        checkSynthetic("x", "PEER_X000");
+        checkSynthetic("\xC3\xA9\xC3\xBC\xC3\xB1-9f0a", "PEER_9F0A");
+
+        // C. ToJson / ParsePeerSmartPortClaim 单项编解码与非法值过滤
+        {
+            PeerProtocol::PeerSmartPortClaim raw{ "877e-eaaf", 29, "MacOS", true };
+            auto jsonVal = PeerProtocol::ToJson(raw);
+            auto parsed = PeerProtocol::ParsePeerSmartPortClaim(jsonVal);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(parsed->smartMonitorId, std::string("877EEAAF"));
+            EXPECT_EQ(parsed->port, 29);
+            EXPECT_EQ(parsed->hostOs, std::string("mac"));
+            EXPECT_TRUE(parsed->softDisconnected);
+
+            // softDisconnected 缺省为 false
+            auto noSd = PeerProtocol::Json::Parse(
+                R"({"smartMonitorId":"aabbccdd","port":23,"hostOs":"windows"})");
+            EXPECT_TRUE(noSd.has_value());
+            auto parsedNoSd = PeerProtocol::ParsePeerSmartPortClaim(*noSd);
+            EXPECT_TRUE(parsedNoSd.has_value());
+            EXPECT_EQ(parsedNoSd->smartMonitorId, std::string("AABBCCDD"));
+            EXPECT_EQ(parsedNoSd->port, 23);
+            EXPECT_EQ(parsedNoSd->hostOs, std::string("win"));
+            EXPECT_TRUE(!parsedNoSd->softDisconnected);
+
+            // 非法 smartMonitorId / 非法 port / 非法 hostOs -> nullopt
+            auto badId = PeerProtocol::Json::Parse(R"({"smartMonitorId":"ZZZZ","port":29,"hostOs":"mac"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badId).has_value());
+            auto badPort = PeerProtocol::Json::Parse(R"({"smartMonitorId":"877EEAAF","port":99,"hostOs":"mac"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badPort).has_value());
+            auto badOs = PeerProtocol::Json::Parse(R"({"smartMonitorId":"877EEAAF","port":29,"hostOs":"linux"})");
+            EXPECT_TRUE(!PeerProtocol::ParsePeerSmartPortClaim(*badOs).has_value());
+        }
+
+        // D. PeerHostTopology 往返：过滤非法项、按 (smartMonitorId, port) 稳定排序去重
+        {
+            PeerProtocol::PeerHostTopology topo{};
+            topo.hostId = "mac-host-01";
+            topo.hostName = "MacBook";
+            topo.os = "macos";
+            topo.activeDisplayCount = 2;
+            topo.smartPortClaims = {
+                { "bb22-cc33", 29, "MacOS", false },
+                { "invalid-id", 29, "mac", false },     // 应被过滤
+                { "aa11bb22", 24, "win", true },
+                { "aa11bb22", 23, "Windows", false },
+                { "AA11BB22", 24, "mac", false },       // 与前面 (AA11BB22, 24) 重复，应去重保留首个
+                { "aa11bb22", 88, "mac", false },       // 非法端口应被过滤
+                { "cc33dd44", 30, "bsd", false },       // 非法 OS 应被过滤
+            };
+
+            std::string wire = PeerProtocol::SerializePeerHostTopology(topo);
+            EXPECT_TRUE(wire.find("\"smartPortClaims\"") != std::string::npos);
+            auto decoded = PeerProtocol::ParsePeerHostTopology(wire);
+            EXPECT_TRUE(decoded.has_value());
+            EXPECT_EQ(decoded->smartPortClaims.size(), size_t(3));
+            EXPECT_EQ(decoded->smartPortClaims[0], (PeerProtocol::PeerSmartPortClaim{ "AA11BB22", 23, "win", false }));
+            EXPECT_EQ(decoded->smartPortClaims[1], (PeerProtocol::PeerSmartPortClaim{ "AA11BB22", 24, "win", true }));
+            EXPECT_EQ(decoded->smartPortClaims[2], (PeerProtocol::PeerSmartPortClaim{ "BB22CC33", 29, "mac", false }));
+        }
+
+        // E. 空 smartPortClaims（或全非法）省略字段；旧版 TopologyHello 缺字段兼容
+        {
+            PeerProtocol::PeerHostTopology emptyTopo{};
+            emptyTopo.hostId = "win-host-01";
+            emptyTopo.hostName = "DeskPC";
+            emptyTopo.os = "windows";
+            emptyTopo.activeDisplayCount = 1;
+            std::string wireEmpty = PeerProtocol::SerializePeerHostTopology(emptyTopo);
+            EXPECT_TRUE(wireEmpty.find("smartPortClaims") == std::string::npos);
+
+            PeerProtocol::PeerHostTopology allInvalid = emptyTopo;
+            allInvalid.smartPortClaims = { { "bad", 99, "bsd", false } };
+            std::string wireInvalid = PeerProtocol::SerializePeerHostTopology(allInvalid);
+            EXPECT_TRUE(wireInvalid.find("smartPortClaims") == std::string::npos);
+
+            std::string legacyJson =
+                R"({"hostId":"legacy-mac","hostName":"OldMac","os":"macos","activeDisplayCount":1,"displays":[]})";
+            auto legacy = PeerProtocol::ParsePeerHostTopology(legacyJson);
+            EXPECT_TRUE(legacy.has_value());
+            EXPECT_EQ(legacy->hostId, std::string("legacy-mac"));
+            EXPECT_TRUE(legacy->smartPortClaims.empty());
+        }
+    }
+
+    // 26. PortHostAttributionEngine + PeerSmartPortClaim 合成租约 + DP 孤儿屏 unplugged 豁免闭环（异构 Win↔Mac & 同构 Win↔Win）
+    void TestPortHostAttributionWithPeerSmartPortClaimsAndOrphanExempt()
+    {
+        using Engine = PortHostSync::PortHostAttributionEngine;
+
+        // A. 异构 Win↔Mac：Mac 通过 PeerLink 声明 HDMI1(23)，Windows 孤儿 DP 屏（dbActive=true，显示器报 DP=29 hw.unplugged）
+        //    通过注入合成租约 + DP 豁免进 pluggedPorts，成功锁定 29 并保留 Mac(23) + Win(29) 双徽标
+        {
+            PeerProtocol::PeerSmartPortClaim macClaim{ "877EEAAF", 23, "mac", false };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("mac-host-uuid-01");
+
+            Engine::Input in{};
+            in.localOs = BleProtocol::ConnectedHostOS::Win;
+            in.localHostId = "11223344";
+            in.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Dp; // 来自孤儿非活动物理屏
+            in.currentSource = 23; // 画面当前在 Mac
+            in.supportedPorts = { 29, 23, 24 };
+            // 原始硬件仅报 HDMI1(23) plugged，DP(29) 因显卡关停输出报 hw.unplugged；先验算未豁免前 Rule 3 会判空
+            in.pluggedPorts = std::vector<int>{ 23 };
+            in.existingLeases = {
+                PortHostSync::PortHostLease{ macClaim.port, BleProtocol::ConnectedHostOS::Mac, peerToken, 0 }
+            };
+            auto withoutExempt = Engine::Evaluate(in);
+            EXPECT_TRUE(!withoutExempt.lockedLocalPort.has_value());
+            EXPECT_EQ(withoutExempt.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+
+            // 豁免唯一 DP 候选 29 进入 pluggedPorts -> 立刻锁定 Windows=29，且不丢失 Mac(23)
+            in.pluggedPorts = std::vector<int>{ 23, 29 };
+            auto withExempt = Engine::Evaluate(in);
+            EXPECT_EQ(withExempt.action, Engine::ActionKind::Claim);
+            EXPECT_EQ(withExempt.lockedLocalPort, std::optional<int>(29));
+            EXPECT_EQ(withExempt.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(withExempt.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+            EXPECT_EQ(withExempt.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+        }
+
+        // B. 同构 Win↔Win：对端 Windows (peerHostId="AABBCCDD") 软断开 DP(29) 且显示器报 DP=29 hw.unplugged，
+        //    本机 Windows (hostId="11223344") 经 HDMI 接 HDMI1(23) -> 合成租约 PEER_AABBCCDD 绝不与本机 hostId 冲突，
+        //    同时保护对端 29 不被 plugged 剪除，双端均正确展示 Win 徽标且真实 Settings.Global 不含合成租约
+        {
+            PeerProtocol::PeerSmartPortClaim peerWinClaim{ "877EEAAF", 29, "win", true };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("AABBCCDD");
+            EXPECT_TRUE(peerToken != "11223344");
+
+            std::vector<PortHostSync::PortHostLease> realMonitorLeases = {
+                PortHostSync::PortHostLease{ 23, BleProtocol::ConnectedHostOS::Win, "11223344", 1000 }
+            };
+            std::vector<PortHostSync::PortHostLease> evalLeases = realMonitorLeases;
+            evalLeases.push_back(PortHostSync::PortHostLease{ peerWinClaim.port, BleProtocol::ConnectedHostOS::Win, peerToken, 0 });
+
+            Engine::Input in{};
+            in.localOs = BleProtocol::ConnectedHostOS::Win;
+            in.localHostId = "11223344";
+            in.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Hdmi;
+            in.currentSource = 23;
+            in.supportedPorts = { 29, 23, 24 };
+            // 对端软断开 DP(29) 已被 PeerLink 豁免进 pluggedPorts
+            in.pluggedPorts = std::vector<int>{ 23, 29 };
+            in.existingLeases = evalLeases;
+            in.previousLockedLocalPort = 23;
+
+            auto decision = Engine::Evaluate(in);
+            EXPECT_EQ(decision.action, Engine::ActionKind::Claim);
+            EXPECT_EQ(decision.lockedLocalPort, std::optional<int>(23));
+            EXPECT_EQ(decision.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(decision.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(decision.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+
+            // 验证写盘路径仅使用 realMonitorLeases：Settings.Global 序列化结果绝不含 PEER_ 合成租约
+            auto written = PortHostSync::ApplyClaimToLeases(
+                realMonitorLeases, decision.actionSource, BleProtocol::ConnectedHostOS::Win, "11223344", 1005);
+            std::string encoded = PortHostSync::SerializeSettingsGlobal(written);
+            EXPECT_TRUE(encoded.find("PEER_") == std::string::npos);
+            EXPECT_EQ(encoded, std::string("23:win:11223344:1005"));
+        }
+
+        // C. 双 HDMI 孤儿屏恢复 lastKnownLocalPort(24)：两口 HDMI(23/24) 均未占用时，通过 Rule 2 精准恢复 24
+        {
+            Engine::Input in{};
+            in.localOs = BleProtocol::ConnectedHostOS::Win;
+            in.localHostId = "11223344";
+            in.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Hdmi;
+            in.currentSource = 29; // 当前画面在 Mac DP(29)
+            in.supportedPorts = { 29, 23, 24 };
+            in.pluggedPorts = std::vector<int>{ 29, 23, 24 };
+            in.existingLeases = {
+                PortHostSync::PortHostLease{ 29, BleProtocol::ConnectedHostOS::Mac, "PEER_MAC00001", 0 }
+            };
+            in.previousLockedLocalPort = 24; // 由 lastKnownLocalPort + ResolveInactiveExemptPort 校验后注入
+
+            auto decision = Engine::Evaluate(in);
+            EXPECT_EQ(decision.action, Engine::ActionKind::Claim);
+            EXPECT_EQ(decision.lockedLocalPort, std::optional<int>(24));
+            EXPECT_EQ(decision.displayPortHosts.at(24), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(decision.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Mac);
+        }
+
+        // D. rawPortHosts 隔离回归：PeerLink 断连后不得将此前叠加的合成 Mac 徽标回灌给归属引擎，徽标 100% 即时消失
+        {
+            // 显示器原始 BLE 上报仅有本机 Win(29)（Mac 口 23 因旧 APK 或未上报不在 rawPortHosts 中）
+            std::unordered_map<int, BleProtocol::ConnectedHostOS> rawPortHosts{
+                { 29, BleProtocol::ConnectedHostOS::Win }
+            };
+            std::string const peerToken = PeerProtocol::MakePeerSyntheticPortHostId("mac-peer-01");
+
+            // PeerLink 在线时：叠加 Mac(23) 合成租约 -> displayPortHosts 同时展示 Win(29) 与 Mac(23)
+            Engine::Input onlineIn{};
+            onlineIn.localOs = BleProtocol::ConnectedHostOS::Win;
+            onlineIn.localHostId = "11223344";
+            onlineIn.localPhysicalLink = SystemDisplay::DisplayTransportFamily::Dp;
+            onlineIn.currentSource = 29;
+            onlineIn.supportedPorts = { 29, 23, 24 };
+            onlineIn.pluggedPorts = std::vector<int>{ 29, 23 };
+            onlineIn.reportedPortHosts = rawPortHosts;
+            onlineIn.existingLeases = {
+                PortHostSync::PortHostLease{ 23, BleProtocol::ConnectedHostOS::Mac, peerToken, 0 }
+            };
+            onlineIn.previousLockedLocalPort = 29;
+
+            auto onlineDec = Engine::Evaluate(onlineIn);
+            EXPECT_EQ(onlineDec.displayPortHosts.size(), size_t(2));
+            EXPECT_EQ(onlineDec.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_EQ(onlineDec.displayPortHosts.at(23), BleProtocol::ConnectedHostOS::Mac);
+
+            // PeerLink 断连后：existingLeases 清空；因为喂给引擎的是纯净 rawPortHosts（非 overlaid portHosts），
+            // 合成 Mac(23) 徽标必须 100% 即时消失，仅保留真实 Win(29)
+            Engine::Input offlineIn = onlineIn;
+            offlineIn.existingLeases.clear();
+            offlineIn.reportedPortHosts = rawPortHosts;
+            auto offlineDec = Engine::Evaluate(offlineIn);
+            EXPECT_EQ(offlineDec.displayPortHosts.size(), size_t(1));
+            EXPECT_EQ(offlineDec.displayPortHosts.at(29), BleProtocol::ConnectedHostOS::Win);
+            EXPECT_TRUE(offlineDec.displayPortHosts.find(23) == offlineDec.displayPortHosts.end());
+        }
+    }
+} // namespace
+
+int main()
+{
+    std::cout << "PeerLink Synergy v2 (Windows Portable Suite):\n";
+    RunTest("MDP1 v2 UDP Discovery + MDH2 Probe/Connect Handshake + 0x03 Unpair", TestV2DiscoveryAndHandshakeCodecs);
+    RunTest("12B Big-Endian Plaintext Binary Frame & Chunked Stream Decoder", TestPlaintextBinaryFrameStream);
+    RunTest("CanonicalClock Calibration + UnifiedWorkspaceLayout Strict LWW", TestClockCalibrationAndUnifiedLayoutLww);
+    RunTest("ProjectHostDisplaysToOsOrigins Ignoring Peer OS & Closing Sandwich Gap", TestProjectHostDisplaysToOsOriginsClosesSandwichGap);
+    RunTest("OS-to-mm Edge-Preserving BFS & Shared Monitor Occupancy Dedup", TestOsBfsAndSharedMonitorOccupancyDedup);
+    RunTest("Link-Local/RTT Hysteresis & Backward-Safe v1/v2 Config Round-Trip", TestLegacyCompatibilityAndNetworkUtilities);
+    RunTest("PeerHostTopology localTransport/localLinkLocal Round-Trip & Legacy JSON Compat", TestHostTopologyTransportFieldsCompat);
+    RunTest("Remote SharedLayoutSync Merge Prunes Ghost Displays (XMI27B3 serial 0)", TestRemoteLayoutPrunesGhostDisplays);
+    RunTest("EndpointSelector Keeps Beacon-Confirmed isWiredHint Against TCP Upserts", TestEndpointSelectorKeepsWiredHint);
+    RunTest("Local Primary Disconnect/Reconnect Preserves 3-Screen Layout (refresh true/false)", TestLocalPrimaryDisconnectReconnectPreservesLayout);
+    RunTest("Peer Clamshell Reopen Preserves Exact Relative Offset (Right & Left)", TestPeerClamshellReopenPreservesRelativeOffset);
+    RunTest("PeerHostTopology advertisedEndpoints Round-Trip & Legacy JSON Compat", TestAdvertisedEndpointsRoundTripAndCompat);
+    RunTest("Strict Medium Tiering: Healthy Wired Never Downgrades To Wi-Fi", TestStrictMediumTierNoDowngrade);
+    RunTest("0x14 CalibrationStateSync JSON & 0x15 16B Big-Endian Exact Vector", TestCalibrationWireCodecsAndExactHexVectors);
+    RunTest("4-Screen Full Seams & Red/Blue Complement Border Slicing", TestFourScreenFullSeamsAndComplementBorders);
+    RunTest("ApplySeamTangentDelta + Overlap Push-Out + Mixed-DPI Projection & DPI Fallback", TestSeamTangentDeltaAndMixedDpiProjection);
+    RunTest("Calibration Hotzone, Done-Pill Passthrough, Tangent Sign, Origin-Only DDC Fast Path & TrayProtocol POD", TestCalibrationHotzoneSignOriginFastPathAndTrayPod);
+    RunTest("ProjectHostDisplaysToOsOrigins_CrossPpiMatchesMacEngine", TestProjectHostDisplaysToOsOriginsCrossPpiMatchesMacEngine);
+    RunTest("ApplySeamTangentDelta_CrossHostRigidBodyPreservesIntraHostSpacing", TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing);
+    RunTest("ScreenCalibrationHotzone_CompositeCoreRailAndHandle", TestScreenCalibrationHotzoneCompositeCoreRailAndHandle);
+    RunTest("SmartMonitorId JSON Codec & RememberedDisplayOrigins Persistence", TestSmartMonitorIdAndRememberedOriginsCodec);
+    RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);
+    RunTest("OffHost Layout Guard Preserves Calibrated Peer & 3-Screen Round-Trip Seams", TestOffHostLayoutGuardPreservesCalibratedPeerAndThreeScreenRoundTrip);
+    RunTest("Unpair Preserves Local Calibration, Homogeneous Seams, HiDPI SafeMmExtent & 16-Display Capacity", TestUnpairPreservesLocalCalibrationHomogeneousSeamsAndHidpiFallback);
+    RunTest("PeerSmartPortClaim Wire Contract, Sorting/Dedup, Legacy Compat & Synthetic PortHostId", TestPeerSmartPortClaimsContract);
+    RunTest("PortHostAttributionEngine + PeerSmartPortClaim Synthetic Lease & Orphan DP Unplug Exemption", TestPortHostAttributionWithPeerSmartPortClaimsAndOrphanExempt);
+
+    std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
+    return g_failed == 0 ? 0 : 1;
+}

@@ -10,6 +10,7 @@
 #include "ContextMenuWindow.h"
 #include "MainWindow.h"
 #include "SettingsWindow.h"
+#include "TransferCapsuleHud.h"
 #include "TrayProtocol.h"
 #include "VolumeHud.h"
 
@@ -29,20 +30,25 @@ private:
     static LRESULT CALLBACK MessageProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Request(UINT message, LPARAM value = 0);
     void PostCommand(TrayProtocol::Command cmd, int value = 0);
+    bool SendCopyData(ULONG_PTR dataId, void const* payload, size_t size);
     void RequestExit();
     void EnsurePanel();
     void EnsureContextMenu();
+    void EnsureSettings();
     void PrewarmResidentViews();
     void Show(TrayProtocol::View view);
     void ShowHud();
+    void SyncTransferCapsule();
 
     HWND m_tray{};
     HWND m_endpoint{};
     bool m_updateQueued{};
     bool m_prewarmed{};
+    bool m_wasPendingTrust{};
     TrayProtocol::Snapshot m_state{};
     std::unique_ptr<MainWindow> m_panel;
     std::unique_ptr<ContextMenuWindow> m_contextMenu;
     std::unique_ptr<SettingsWindow> m_settings;
     std::unique_ptr<VolumeHud> m_hud;
+    std::unique_ptr<TransferHud::TransferCapsuleHud> m_transferCapsule;
 };

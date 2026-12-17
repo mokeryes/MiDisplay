@@ -19,7 +19,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "MiDisplay"
-            VALUE "FileDescription", "MiDisplay - Redmi G Pro 27U monitor control"
+            VALUE "FileDescription", "MiDisplay - Multi-display control and synergy"
             VALUE "FileVersion", MIDISPLAY_VERSION_FILE_STR
             VALUE "InternalName", "MiDisplay"
             VALUE "LegalCopyright", "MIT License"

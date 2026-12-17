@@ -486,6 +486,15 @@ enum Config {
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
     static let offHostAutoDisconnectEnabledKey = "MiDisplay.offHostAutoDisconnect.enabled"
     static let debugLoggingEnabledKey = "MiDisplay.diagnostics.debugLoggingEnabled"
+    static let clipboardSyncEnabledKey = "MiDisplay.synergy.clipboardSyncEnabled"
+    static let defaultPasteDirectoryKey = "MiDisplay.synergy.defaultPasteDirectory"
+    static let softKvmEnabledKey = "MiDisplay.synergy.softKvmEnabled"
+    static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
+    static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
+    static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
+    static let softKvmRoleKey = "MiDisplay.synergy.softKvmRole"
+    static let softKvmControllerHostIdKey = "MiDisplay.synergy.softKvmControllerHostId"
+    static let softKvmRoleUpdatedAtMsKey = "MiDisplay.synergy.softKvmRoleUpdatedAtMs"
 
     // 旧版单显示器配置键（仅用于首次升级无损迁移）
     static let legacyDeviceAddressKey = "MonitorSwitch.deviceAddress"
@@ -784,6 +793,165 @@ enum Config {
     static var debugLoggingEnabled: Bool {
         get { debugLoggingEnabled() }
         set { setDebugLoggingEnabled(newValue) }
+    }
+
+    static func clipboardSyncEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: clipboardSyncEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: clipboardSyncEnabledKey)
+    }
+
+    static func setClipboardSyncEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: clipboardSyncEnabledKey)
+    }
+
+    /// 双机协同：剪贴板与跨机文件粘贴同步开关（已配对时默认开启）
+    static var clipboardSyncEnabled: Bool {
+        get { clipboardSyncEnabled() }
+        set { setClipboardSyncEnabled(newValue) }
+    }
+
+    static var fallbackDefaultPasteDirectoryURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads", isDirectory: true)
+            .appendingPathComponent("MiDisplay", isDirectory: true)
+    }
+
+    static func defaultPasteDirectoryPath(in defaults: UserDefaults = .standard) -> String {
+        if let saved = defaults.string(forKey: defaultPasteDirectoryKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return (saved as NSString).expandingTildeInPath
+        }
+        return fallbackDefaultPasteDirectoryURL.path
+    }
+
+    static func setDefaultPasteDirectoryPath(_ path: String, in defaults: UserDefaults = .standard) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: defaultPasteDirectoryKey)
+        } else {
+            defaults.set((trimmed as NSString).expandingTildeInPath, forKey: defaultPasteDirectoryKey)
+        }
+    }
+
+    static var defaultPasteDirectoryPath: String {
+        get { defaultPasteDirectoryPath() }
+        set { setDefaultPasteDirectoryPath(newValue) }
+    }
+
+    static var defaultPasteDirectoryURL: URL {
+        URL(fileURLWithPath: defaultPasteDirectoryPath, isDirectory: true)
+    }
+
+    // MARK: - 双机协同：跨屏键鼠共享（Soft KVM）配置
+
+    static func softKvmEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: softKvmEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: softKvmEnabledKey)
+    }
+
+    static func setSoftKvmEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: softKvmEnabledKey)
+    }
+
+    static var softKvmEnabled: Bool {
+        get { softKvmEnabled() }
+        set { setSoftKvmEnabled(newValue) }
+    }
+
+    static func softKvmTriggerConfig(in defaults: UserDefaults = .standard) -> HoldToCrossTriggerConfig {
+        _ = defaults
+        // Mac 端穿越快捷键固定为 Control + Command (⌃ + ⌘)
+        return .controlCommandPreset
+    }
+
+    static func setSoftKvmTriggerConfig(_ config: HoldToCrossTriggerConfig, in defaults: UserDefaults = .standard) {
+        _ = config
+        if let data = try? JSONEncoder().encode(HoldToCrossTriggerConfig.controlCommandPreset) {
+            defaults.set(data, forKey: softKvmTriggerConfigKey)
+        }
+    }
+
+    static var softKvmTriggerConfig: HoldToCrossTriggerConfig {
+        get { .controlCommandPreset }
+        set { setSoftKvmTriggerConfig(newValue) }
+    }
+
+    static func softKvmSwapCmdCtrl(in defaults: UserDefaults = .standard) -> Bool {
+        _ = defaults
+        return true
+    }
+
+    static func setSoftKvmSwapCmdCtrl(_ swap: Bool, in defaults: UserDefaults = .standard) {
+        _ = swap
+        defaults.set(true, forKey: softKvmSwapCmdCtrlKey)
+    }
+
+    static var softKvmSwapCmdCtrl: Bool {
+        get { softKvmSwapCmdCtrl() }
+        set { setSoftKvmSwapCmdCtrl(newValue) }
+    }
+
+    static func softKvmSwitchFocusFollow(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: softKvmSwitchFocusFollowKey)
+    }
+
+    static func setSoftKvmSwitchFocusFollow(_ follow: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(follow, forKey: softKvmSwitchFocusFollowKey)
+    }
+
+    static var softKvmSwitchFocusFollow: Bool {
+        get { softKvmSwitchFocusFollow() }
+        set { setSoftKvmSwitchFocusFollow(newValue) }
+    }
+
+    static func softKvmRole(in defaults: UserDefaults = .standard) -> SoftKvmRole {
+        guard let raw = defaults.string(forKey: softKvmRoleKey),
+              let role = SoftKvmRole(rawValue: raw) else {
+            return .controller
+        }
+        return role
+    }
+
+    static func setSoftKvmRole(_ role: SoftKvmRole, in defaults: UserDefaults = .standard) {
+        defaults.set(role.rawValue, forKey: softKvmRoleKey)
+    }
+
+    static var softKvmRole: SoftKvmRole {
+        get { softKvmRole() }
+        set { setSoftKvmRole(newValue) }
+    }
+
+    static func softKvmControllerHostId(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: softKvmControllerHostIdKey) ?? ""
+    }
+
+    static func setSoftKvmControllerHostId(_ hostId: String, in defaults: UserDefaults = .standard) {
+        defaults.set(hostId, forKey: softKvmControllerHostIdKey)
+    }
+
+    static var softKvmControllerHostId: String {
+        get { softKvmControllerHostId() }
+        set { setSoftKvmControllerHostId(newValue) }
+    }
+
+    static func softKvmRoleUpdatedAtMs(in defaults: UserDefaults = .standard) -> Int64 {
+        guard let num = defaults.object(forKey: softKvmRoleUpdatedAtMsKey) as? NSNumber else {
+            return 0
+        }
+        return num.int64Value
+    }
+
+    static func setSoftKvmRoleUpdatedAtMs(_ updatedAtMs: Int64, in defaults: UserDefaults = .standard) {
+        defaults.set(NSNumber(value: updatedAtMs), forKey: softKvmRoleUpdatedAtMsKey)
+    }
+
+    static var softKvmRoleUpdatedAtMs: Int64 {
+        get { softKvmRoleUpdatedAtMs() }
+        set { setSoftKvmRoleUpdatedAtMs(newValue) }
     }
 
     /// 允许输入裸 IP，自动补 :5555

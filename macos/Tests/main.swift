@@ -1453,6 +1453,10 @@ runSmartTopologyTests()
 runWave1CoreProtocolTests()
 runWave1MediaKeysTests()
 runOffHostDisconnectTests()
+runDdcTests()
+runPeerTests()
+runClipboardAndFileSyncTests()
+runSoftKvmTests()
 
 print("")
 if failedTests == 0 {

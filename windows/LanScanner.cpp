@@ -200,11 +200,14 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
                 name = adapter->AdapterName;
             }
 
+            bool isWired = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD);
             result.push_back(InterfaceAddress{
                 std::move(name),
                 FormatIPv4(ipHost),
                 FormatIPv4(maskHost),
-                hasGateway
+                hasGateway,
+                isWired,
+                false
             });
             break; // 仅取该适配器的首个有效私有单播 IPv4
         }
@@ -217,6 +220,270 @@ std::vector<InterfaceAddress> ActivePrivateInterfaces() {
         return lhs.name < rhs.name;
     });
 
+    return result;
+}
+
+std::vector<InterfaceAddress> ActivePeerInterfaces() {
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG bufSize = 16 * 1024;
+    std::vector<BYTE> buffer;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+
+    for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(bufSize);
+        rc = ::GetAdaptersAddresses(
+            AF_INET,
+            flags,
+            nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+            &bufSize);
+    }
+    if (rc != NO_ERROR) {
+        return {};
+    }
+
+    std::vector<InterfaceAddress> raw;
+    for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        bool isWired = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD);
+        bool isWifi = (adapter->IfType == IF_TYPE_IEEE80211);
+        if ((!isWired && !isWifi) || adapter->PhysicalAddressLength != 6) {
+            continue;
+        }
+        if (IsVirtualAdapterWide(adapter->Description, adapter->FriendlyName)) {
+            continue;
+        }
+
+        bool hasGateway = false;
+        for (auto* gw = adapter->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+            if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+                auto const* gwSin = reinterpret_cast<sockaddr_in const*>(gw->Address.lpSockaddr);
+                if (gwSin->sin_addr.s_addr != 0) {
+                    hasGateway = true;
+                    break;
+                }
+            }
+        }
+
+        for (PIP_ADAPTER_UNICAST_ADDRESS ua = adapter->FirstUnicastAddress;
+             ua != nullptr;
+             ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            if (ua->OnLinkPrefixLength < 1 || ua->OnLinkPrefixLength > 30) {
+                continue;
+            }
+
+            auto const* sin = reinterpret_cast<sockaddr_in const*>(ua->Address.lpSockaddr);
+            uint32_t ipHost = ::ntohl(sin->sin_addr.s_addr);
+            uint32_t maskHost = (~0u << (32u - static_cast<uint32_t>(ua->OnLinkPrefixLength)));
+            if (!IsPeerEligibleIPv4(ipHost) || !IsValidNetmask(maskHost)) {
+                continue;
+            }
+
+            std::string name = WideToUtf8(adapter->FriendlyName);
+            if (name.empty()) {
+                name = WideToUtf8(adapter->Description);
+            }
+            if (name.empty() && adapter->AdapterName) {
+                name = adapter->AdapterName;
+            }
+
+            raw.push_back(InterfaceAddress{
+                std::move(name),
+                FormatIPv4(ipHost),
+                FormatIPv4(maskHost),
+                // 无网关的物理有线网口（如双机网线直连 10.10.10.2/24）同样视为优选物理网卡；
+                // 虚拟网卡已被上方 IF_TYPE / PhysicalAddressLength / IsVirtualAdapterWide 三道守卫排除
+                hasGateway || isWired || IsLinkLocalIPv4(ipHost),
+                isWired,
+                IsLinkLocalIPv4(ipHost),
+                static_cast<uint32_t>(adapter->IfIndex)
+            });
+        }
+    }
+
+    return FilterPeerInterfaces(raw);
+}
+
+LocalInterfaceTransport ProbeLocalInterfaceTransport(uint32_t localIpHostOrder) {
+    if (localIpHostOrder == 0u) {
+        return LocalInterfaceTransport::Unknown;
+    }
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG bufSize = 16 * 1024;
+    std::vector<BYTE> buffer;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+
+    for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(bufSize);
+        rc = ::GetAdaptersAddresses(
+            AF_INET,
+            flags,
+            nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+            &bufSize);
+    }
+    if (rc != NO_ERROR) {
+        return IsLinkLocalIPv4(localIpHostOrder) ? LocalInterfaceTransport::Wired : LocalInterfaceTransport::Unknown;
+    }
+
+    for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        for (PIP_ADAPTER_UNICAST_ADDRESS ua = adapter->FirstUnicastAddress;
+             ua != nullptr;
+             ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            auto const* sin = reinterpret_cast<sockaddr_in const*>(ua->Address.lpSockaddr);
+            if (::ntohl(sin->sin_addr.s_addr) != localIpHostOrder) {
+                continue;
+            }
+            return ClassifyLocalInterfaceTransport(static_cast<uint32_t>(adapter->IfType), localIpHostOrder);
+        }
+    }
+    return IsLinkLocalIPv4(localIpHostOrder) ? LocalInterfaceTransport::Wired : LocalInterfaceTransport::Unknown;
+}
+
+namespace {
+
+// 统一拉取 AF_UNSPEC 适配器地址表（含 IPv4 单播与 IPv6 Link-Local）
+bool FetchAdaptersAll(std::vector<BYTE>& buffer) {
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG bufSize = 32 * 1024;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(bufSize);
+        rc = ::GetAdaptersAddresses(
+            AF_UNSPEC,
+            flags,
+            nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+            &bufSize);
+    }
+    return rc == NO_ERROR;
+}
+
+// 仅放行物理以太网 / Wi-Fi / 千兆以太网（严格排除 Loopback / Tunnel / Wintun / PPP 等）
+bool IsPhysicalPeerIfType(ULONG ifType) noexcept {
+    return ifType == IF_TYPE_ETHERNET_CSMACD || ifType == IF_TYPE_IEEE80211 || ifType == 117u /* IF_TYPE_GIGABITETHERNET */;
+}
+
+} // namespace
+
+LocalInterfaceTransport ClassifyInterfaceByIfIndex(uint32_t ifIndex) {
+    if (ifIndex == 0u) {
+        return LocalInterfaceTransport::Unknown;
+    }
+    std::vector<BYTE> buffer;
+    if (!FetchAdaptersAll(buffer)) {
+        return LocalInterfaceTransport::Unknown;
+    }
+    for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        if (static_cast<uint32_t>(adapter->IfIndex) != ifIndex && static_cast<uint32_t>(adapter->Ipv6IfIndex) != ifIndex) {
+            continue;
+        }
+        return ClassifyLocalInterfaceTransport(static_cast<uint32_t>(adapter->IfType), 0u);
+    }
+    return LocalInterfaceTransport::Unknown;
+}
+
+std::vector<ActivePhysicalEndpoint> ActivePeerEndpoints() {
+    std::vector<BYTE> buffer;
+    if (!FetchAdaptersAll(buffer)) {
+        return {};
+    }
+
+    std::vector<ActivePhysicalEndpoint> result;
+    std::unordered_set<std::string> seen;
+    for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        if (!IsPhysicalPeerIfType(adapter->IfType) || adapter->PhysicalAddressLength != 6) {
+            continue;
+        }
+        if (IsVirtualAdapterWide(adapter->Description, adapter->FriendlyName)) {
+            continue;
+        }
+
+        LocalInterfaceTransport const transport = ClassifyLocalInterfaceTransport(static_cast<uint32_t>(adapter->IfType), 0u);
+        bool const isWired = (transport == LocalInterfaceTransport::Wired);
+        std::string name = WideToUtf8(adapter->FriendlyName);
+        if (name.empty()) {
+            name = WideToUtf8(adapter->Description);
+        }
+
+        for (PIP_ADAPTER_UNICAST_ADDRESS ua = adapter->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr) {
+                continue;
+            }
+            // 仅接受已完成 DAD 的首选地址，避免 Tentative / Deprecated 的 fe80:: 被误上报
+            if (ua->DadState != IpDadStatePreferred) {
+                continue;
+            }
+
+            ActivePhysicalEndpoint ep;
+            ep.isWired = isWired;
+            ep.ipv4IfIndex = static_cast<uint32_t>(adapter->IfIndex);
+            ep.ipv6IfIndex = static_cast<uint32_t>(adapter->Ipv6IfIndex);
+            ep.name = name;
+
+            if (ua->Address.lpSockaddr->sa_family == AF_INET) {
+                if (ua->OnLinkPrefixLength < 1 || ua->OnLinkPrefixLength > 30) {
+                    continue;
+                }
+                auto const* sin = reinterpret_cast<sockaddr_in const*>(ua->Address.lpSockaddr);
+                uint32_t ipHost = ::ntohl(sin->sin_addr.s_addr);
+                if (!IsPeerEligibleIPv4(ipHost)) {
+                    continue;
+                }
+                ep.ip = FormatIPv4(ipHost);
+                ep.family = "ipv4";
+                ep.isLinkLocal = IsLinkLocalIPv4(ipHost);
+            } else if (ua->Address.lpSockaddr->sa_family == AF_INET6) {
+                if (adapter->Ipv6IfIndex == 0) {
+                    continue;
+                }
+                auto const* sin6 = reinterpret_cast<sockaddr_in6 const*>(ua->Address.lpSockaddr);
+                if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+                    continue;
+                }
+                char text[INET6_ADDRSTRLEN]{};
+                if (!::inet_ntop(AF_INET6, const_cast<IN6_ADDR*>(&sin6->sin6_addr), text, sizeof(text))) {
+                    continue;
+                }
+                ep.ip = SplitScopedIP(text).address; // 剥离任何 %scope
+                ep.family = "ipv6";
+                ep.isLinkLocal = true;
+            } else {
+                continue;
+            }
+
+            if (seen.insert(ep.ip).second) {
+                result.push_back(std::move(ep));
+            }
+        }
+    }
+
+    SortPhysicalEndpoints(result);
     return result;
 }
 
@@ -476,6 +743,23 @@ std::vector<std::wstring> ScanAdbMonitors(uint16_t port, int maxConcurrency, int
 namespace LanScanner {
 
 std::vector<InterfaceAddress> ActivePrivateInterfaces() {
+    return {};
+}
+
+std::vector<InterfaceAddress> ActivePeerInterfaces() {
+    return {};
+}
+
+LocalInterfaceTransport ProbeLocalInterfaceTransport(uint32_t localIpHostOrder) {
+    // 非 Windows 便携实现：仅 Link-Local 推断为有线，其余未知
+    return IsLinkLocalIPv4(localIpHostOrder) ? LocalInterfaceTransport::Wired : LocalInterfaceTransport::Unknown;
+}
+
+LocalInterfaceTransport ClassifyInterfaceByIfIndex(uint32_t /*ifIndex*/) {
+    return LocalInterfaceTransport::Unknown;
+}
+
+std::vector<ActivePhysicalEndpoint> ActivePeerEndpoints() {
     return {};
 }
 

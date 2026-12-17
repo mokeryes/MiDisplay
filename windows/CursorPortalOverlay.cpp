@@ -1,0 +1,1436 @@
+#include "CursorPortalOverlay.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+#ifdef _WIN32
+
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+
+using Microsoft::WRL::ComPtr;
+
+namespace SoftKvm
+{
+    namespace
+    {
+        constexpr wchar_t kHaloWindowClass[] = L"MiDisplayKvmCursorPortalHalo";
+        constexpr wchar_t kSeamWindowClass[] = L"MiDisplayKvmEdgePortalSeam";
+
+        // Option 1 Smoked Obsidian Liquid Glass 尺寸常量（DIP）
+        constexpr float kHaloShadowPadDip = 8.0f;
+        constexpr float kHaloBodyWidthDip = 48.0f;
+        constexpr float kHaloBodyHeightDip = 24.0f;
+        constexpr float kHaloTotalWidthDip = kHaloBodyWidthDip + kHaloShadowPadDip * 2.0f;
+        constexpr float kHaloTotalHeightDip = kHaloBodyHeightDip + kHaloShadowPadDip * 2.0f;
+        constexpr float kHaloCursorOffsetDip = 14.0f;
+
+        // 方案 #2/#4 跨设备拖拽文件浮标尺寸常量（DIP）
+        constexpr float kDragBodyHeightDip = 28.0f;
+        constexpr float kDragBaseBodyWidthDip = 68.0f;
+        constexpr float kDragIconSizeDip = 16.0f;
+
+        // 方案 C 常态冰川青多缝边轨尺寸常量（DIP，无刻度、无滑块、无赤陶边）
+        constexpr float kSeamTotalThicknessDip = 46.0f; // 容纳 38 DIP 4-stop 内晕 + 19 DIP T-stops 零裁切
+        constexpr float kSeamGlowReachDip = 38.0f;
+        constexpr float kSeamRailWidthDip = 5.0f;
+        constexpr float kSeamCoreWidthDip = 1.5f;
+        constexpr float kSeamCoreInsetDip = 1.75f;      // (5.0 - 1.5) * 0.5 居中于主轨内
+        constexpr float kSeamTStopStemDip = 14.0f;      // 5.0 + 14.0 = 19.0 DIP
+        constexpr float kSeamTStopCapHalfDip = 3.5f;
+        constexpr float kSeamEndPadDip = 6.0f;          // 切向两端预留留白，确保 ±3.5 DIP T-stop 短横帽零裁切
+
+        D2D1_COLOR_F RgbaF(uint8_t r, uint8_t g, uint8_t b, float a) noexcept
+        {
+            return D2D1::ColorF(
+                static_cast<float>(r) / 255.0f,
+                static_cast<float>(g) / 255.0f,
+                static_cast<float>(b) / 255.0f,
+                std::clamp(a, 0.0f, 1.0f));
+        }
+
+        // DESIGN.md 严格单色 + 方案 C 冰川青 (#2AA89A / #5EEAD4 / #ECFEFF) + 琥珀红 (#D9480F)（禁止任何蓝色与 Emoji）
+        D2D1_COLOR_F ColorInk(float a) noexcept { return RgbaF(0x11, 0x11, 0x14, a); }
+        D2D1_COLOR_F ColorAir(float a) noexcept { return RgbaF(0xF3, 0xF4, 0xF6, a); }
+        D2D1_COLOR_F ColorWhite(float a) noexcept { return RgbaF(0xFF, 0xFF, 0xFF, a); }
+        D2D1_COLOR_F ColorGlacierTeal(float a) noexcept { return RgbaF(0x2A, 0xA8, 0x9A, a); }
+        D2D1_COLOR_F ColorGlacierBright(float a) noexcept { return RgbaF(0x5E, 0xEA, 0xD4, a); }
+        D2D1_COLOR_F ColorIceCore(float a) noexcept { return RgbaF(0xEC, 0xFE, 0xFF, a); }
+        D2D1_COLOR_F ColorTStopShadow(float a) noexcept { return RgbaF(0x0C, 0x0E, 0x12, a); }
+        D2D1_COLOR_F ColorEmber(float a) noexcept { return RgbaF(0xD9, 0x48, 0x0F, a); }
+
+        std::wstring FormatDragCountBadgeW(int itemCount)
+        {
+            if (itemCount <= 1) return {};
+            if (itemCount > 99) return L"\x00D7" L"99+";
+            return std::wstring(L"\x00D7") + std::to_wstring(itemCount);
+        }
+    } // namespace
+
+    CursorPortalOverlay::CursorPortalOverlay() = default;
+
+    CursorPortalOverlay::~CursorPortalOverlay()
+    {
+        DestroySurface(m_halo);
+        for (auto& slot : m_seams)
+        {
+            DestroySurface(slot.surface);
+        }
+        m_seams.clear();
+        m_dcTarget.Reset();
+        m_dwriteFactory.Reset();
+        m_d2dFactory.Reset();
+    }
+
+    bool CursorPortalOverlay::IsVisible() const noexcept
+    {
+        if (m_halo.visible)
+        {
+            return true;
+        }
+        for (auto const& slot : m_seams)
+        {
+            if (slot.surface.visible)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool CursorPortalOverlay::IsDragBadgeActive() const noexcept
+    {
+        return m_dragBadgeActive && m_halo.visible;
+    }
+
+    LRESULT CALLBACK CursorPortalOverlay::WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        switch (message)
+        {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        default:
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+    }
+
+    UINT CursorPortalOverlay::QueryDpiAtPoint(int x, int y) noexcept
+    {
+        POINT pt{ x, y };
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if (mon)
+        {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            static GetDpiForMonitorFn s_fn = []() -> GetDpiForMonitorFn {
+                HMODULE shcore = GetModuleHandleW(L"Shcore.dll");
+                if (!shcore) shcore = LoadLibraryW(L"Shcore.dll");
+                if (!shcore) return nullptr;
+                return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+            }();
+            if (s_fn)
+            {
+                UINT dx = 96, dy = 96;
+                if (SUCCEEDED(s_fn(mon, 0, &dx, &dy)) && dx > 0)
+                {
+                    return dx;
+                }
+            }
+        }
+        return 96U;
+    }
+
+    bool CursorPortalOverlay::EnsureGraphicsResources()
+    {
+        if (!m_d2dFactory)
+        {
+            if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf())) || !m_d2dFactory)
+            {
+                return false;
+            }
+        }
+        if (!m_dwriteFactory)
+        {
+            DWriteCreateFactory(
+                DWRITE_FACTORY_TYPE_SHARED,
+                __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(m_dwriteFactory.GetAddressOf()));
+        }
+        if (!m_dcTarget)
+        {
+            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f,
+                96.0f,
+                D2D1_RENDER_TARGET_USAGE_NONE,
+                D2D1_FEATURE_LEVEL_DEFAULT);
+            if (FAILED(m_d2dFactory->CreateDCRenderTarget(&props, m_dcTarget.GetAddressOf())) || !m_dcTarget)
+            {
+                return false;
+            }
+            m_dcTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            m_dcTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        return true;
+    }
+
+    bool CursorPortalOverlay::EnsureSurfaceWindow(LayeredSurface& surface, wchar_t const* className)
+    {
+        if (surface.hwnd && IsWindow(surface.hwnd) != FALSE)
+        {
+            return true;
+        }
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW existing{};
+        existing.cbSize = sizeof(existing);
+        if (GetClassInfoExW(inst, className, &existing) == FALSE)
+        {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = &CursorPortalOverlay::WindowProc;
+            wc.hInstance = inst;
+            wc.lpszClassName = className;
+            if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            {
+                return false;
+            }
+        }
+        // 严禁注册 IDropTarget；100% OLE 拖拽点击穿透
+        DWORD const exStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        surface.hwnd = CreateWindowExW(
+            exStyle,
+            className,
+            L"",
+            WS_POPUP,
+            0, 0, 1, 1,
+            nullptr,
+            nullptr,
+            inst,
+            nullptr);
+        return surface.hwnd != nullptr;
+    }
+
+    bool CursorPortalOverlay::EnsureSurfaceBitmap(LayeredSurface& surface, int pixelWidth, int pixelHeight)
+    {
+        if (pixelWidth <= 0 || pixelHeight <= 0) return false;
+        if (surface.memDc && surface.dib && surface.width == pixelWidth && surface.height == pixelHeight)
+        {
+            return true;
+        }
+        ReleaseSurfaceBitmap(surface);
+
+        HDC screenDc = GetDC(nullptr);
+        surface.memDc = CreateCompatibleDC(screenDc);
+        ReleaseDC(nullptr, screenDc);
+        if (!surface.memDc) return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = pixelWidth;
+        bmi.bmiHeader.biHeight = -pixelHeight; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        surface.dib = CreateDIBSection(surface.memDc, &bmi, DIB_RGB_COLORS, &surface.bits, nullptr, 0);
+        if (!surface.dib || !surface.bits)
+        {
+            ReleaseSurfaceBitmap(surface);
+            return false;
+        }
+        surface.oldBmp = SelectObject(surface.memDc, surface.dib);
+        surface.width = pixelWidth;
+        surface.height = pixelHeight;
+        return true;
+    }
+
+    void CursorPortalOverlay::ReleaseSurfaceBitmap(LayeredSurface& surface)
+    {
+        if (surface.memDc && surface.oldBmp)
+        {
+            SelectObject(surface.memDc, surface.oldBmp);
+            surface.oldBmp = nullptr;
+        }
+        if (surface.dib)
+        {
+            DeleteObject(surface.dib);
+            surface.dib = nullptr;
+        }
+        if (surface.memDc)
+        {
+            DeleteDC(surface.memDc);
+            surface.memDc = nullptr;
+        }
+        surface.bits = nullptr;
+        surface.width = 0;
+        surface.height = 0;
+    }
+
+    void CursorPortalOverlay::DestroySurface(LayeredSurface& surface)
+    {
+        if (surface.hwnd)
+        {
+            DestroyWindow(surface.hwnd);
+            surface.hwnd = nullptr;
+        }
+        surface.visible = false;
+        ReleaseSurfaceBitmap(surface);
+    }
+
+    bool CursorPortalOverlay::PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha, bool forceTopmost)
+    {
+        if (!surface.hwnd || !surface.memDc || surface.width <= 0 || surface.height <= 0)
+        {
+            return false;
+        }
+        POINT dstPos{ x, y };
+        SIZE wndSize{ surface.width, surface.height };
+        POINT srcPos{ 0, 0 };
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = alpha;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+
+        BOOL ok = UpdateLayeredWindow(
+            surface.hwnd,
+            nullptr,
+            &dstPos,
+            &wndSize,
+            surface.memDc,
+            &srcPos,
+            0,
+            &blend,
+            ULW_ALPHA);
+        if (!ok) return false;
+
+        bool const needShow = (!surface.visible || IsWindowVisible(surface.hwnd) == FALSE);
+        if (needShow || forceTopmost)
+        {
+            if (needShow)
+            {
+                ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
+            }
+            SetWindowPos(
+                surface.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            surface.visible = true;
+        }
+        return true;
+    }
+
+    void CursorPortalOverlay::HideSurface(LayeredSurface& surface)
+    {
+        if (surface.hwnd && (surface.visible || IsWindowVisible(surface.hwnd) != FALSE))
+        {
+            ShowWindow(surface.hwnd, SW_HIDE);
+        }
+        surface.visible = false;
+    }
+
+    void CursorPortalOverlay::ComputeHaloOrigin(int cursorX, int cursorY, int& outX, int& outY) const noexcept
+    {
+        double scale = m_renderedHaloScale > 0.1 ? m_renderedHaloScale : 1.0;
+
+        POINT pt{ cursorX, cursorY };
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        bool hasMon = (mon != nullptr && GetMonitorInfoW(mon, &mi) != FALSE);
+
+        if (m_dragBadgeActive)
+        {
+            HaloRectPx rect = ComputeArmedDragBadgeRect(
+                cursorX,
+                cursorY,
+                m_halo.width,
+                m_halo.height,
+                hasMon ? static_cast<int>(mi.rcMonitor.left) : 0,
+                hasMon ? static_cast<int>(mi.rcMonitor.top) : 0,
+                hasMon ? static_cast<int>(mi.rcMonitor.right) : 0,
+                hasMon ? static_cast<int>(mi.rcMonitor.bottom) : 0,
+                scale);
+            outX = rect.left;
+            outY = rect.top;
+            return;
+        }
+
+        int offsetPx = static_cast<int>(std::lround(kHaloCursorOffsetDip * scale));
+        int shadowPadPx = static_cast<int>(std::lround(kHaloShadowPadDip * scale));
+        int x = cursorX + offsetPx - shadowPadPx;
+        int y = cursorY + offsetPx - shadowPadPx;
+
+        if (hasMon)
+        {
+            // 若靠近右边界或底边界，自动翻转到光标左/上方避免被裁切
+            if (x + m_halo.width > mi.rcMonitor.right)
+            {
+                x = cursorX - offsetPx - m_halo.width + shadowPadPx;
+            }
+            if (y + m_halo.height > mi.rcMonitor.bottom)
+            {
+                y = cursorY - offsetPx - m_halo.height + shadowPadPx;
+            }
+            x = std::clamp(x, static_cast<int>(mi.rcMonitor.left),
+                (std::max)(static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right) - m_halo.width));
+            y = std::clamp(y, static_cast<int>(mi.rcMonitor.top),
+                (std::max)(static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom) - m_halo.height));
+        }
+        outX = x;
+        outY = y;
+    }
+
+    void CursorPortalOverlay::DrawDragFileVectorIcon(
+        ID2D1RenderTarget* rt,
+        ClipboardSync::DragFileIconKind iconKind,
+        float left,
+        float top,
+        ID2D1Brush* strokeBrush) const
+    {
+        if (!rt || !strokeBrush) return;
+        float const sw = 1.35f;
+        float const x = left;
+        float const y = top;
+
+        auto drawFoldedPage = [&](float px, float py, float pw, float ph, float fold) {
+            if (!m_d2dFactory) return;
+            ComPtr<ID2D1PathGeometry> geom;
+            if (FAILED(m_d2dFactory->CreatePathGeometry(&geom)) || !geom) return;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (FAILED(geom->Open(&sink)) || !sink) return;
+            sink->BeginFigure(D2D1::Point2F(px, py + 1.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(px + pw - fold, py + 1.2f));
+            sink->AddLine(D2D1::Point2F(px + pw, py + 1.2f + fold));
+            sink->AddLine(D2D1::Point2F(px + pw, py + ph));
+            sink->AddLine(D2D1::Point2F(px, py + ph));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt->DrawGeometry(geom.Get(), strokeBrush, sw);
+            // 折角内折线
+            rt->DrawLine(
+                D2D1::Point2F(px + pw - fold, py + 1.2f),
+                D2D1::Point2F(px + pw - fold, py + 1.2f + fold),
+                strokeBrush,
+                1.1f);
+            rt->DrawLine(
+                D2D1::Point2F(px + pw - fold, py + 1.2f + fold),
+                D2D1::Point2F(px + pw, py + 1.2f + fold),
+                strokeBrush,
+                1.1f);
+        };
+
+        switch (iconKind)
+        {
+        case ClipboardSync::DragFileIconKind::Folder:
+        {
+            if (m_d2dFactory)
+            {
+                ComPtr<ID2D1PathGeometry> geom;
+                if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geom)) && geom)
+                {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geom->Open(&sink)) && sink)
+                    {
+                        sink->BeginFigure(D2D1::Point2F(x + 1.5f, y + 3.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink->AddLine(D2D1::Point2F(x + 6.2f, y + 3.0f));
+                        sink->AddLine(D2D1::Point2F(x + 7.8f, y + 4.8f));
+                        sink->AddLine(D2D1::Point2F(x + 14.5f, y + 4.8f));
+                        sink->AddLine(D2D1::Point2F(x + 14.5f, y + 13.4f));
+                        sink->AddLine(D2D1::Point2F(x + 1.5f, y + 13.4f));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink->Close();
+                        rt->DrawGeometry(geom.Get(), strokeBrush, sw);
+                    }
+                }
+            }
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Multi:
+        {
+            // 双页叠放矢量图标
+            D2D1_ROUNDED_RECT backCard = D2D1::RoundedRect(
+                D2D1::RectF(x + 4.8f, y + 1.5f, x + 14.2f, y + 11.8f), 1.6f, 1.6f);
+            rt->DrawRoundedRectangle(backCard, strokeBrush, 1.15f);
+
+            ComPtr<ID2D1SolidColorBrush> maskBrush;
+            if (SUCCEEDED(rt->CreateSolidColorBrush(ColorInk(0.92f), &maskBrush)) && maskBrush)
+            {
+                D2D1_ROUNDED_RECT frontFill = D2D1::RoundedRect(
+                    D2D1::RectF(x + 1.8f, y + 4.2f, x + 11.2f, y + 14.5f), 1.6f, 1.6f);
+                rt->FillRoundedRectangle(frontFill, maskBrush.Get());
+            }
+            D2D1_ROUNDED_RECT frontCard = D2D1::RoundedRect(
+                D2D1::RectF(x + 1.8f, y + 4.2f, x + 11.2f, y + 14.5f), 1.6f, 1.6f);
+            rt->DrawRoundedRectangle(frontCard, strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 4.0f, y + 8.0f), D2D1::Point2F(x + 9.0f, y + 8.0f), strokeBrush, 1.1f);
+            rt->DrawLine(D2D1::Point2F(x + 4.0f, y + 10.8f), D2D1::Point2F(x + 8.0f, y + 10.8f), strokeBrush, 1.1f);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Image:
+        {
+            D2D1_ROUNDED_RECT frame = D2D1::RoundedRect(
+                D2D1::RectF(x + 1.5f, y + 2.5f, x + 14.5f, y + 13.5f), 2.0f, 2.0f);
+            rt->DrawRoundedRectangle(frame, strokeBrush, sw);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 5.2f, y + 5.8f), 1.2f, 1.2f), strokeBrush);
+            rt->DrawLine(D2D1::Point2F(x + 2.6f, y + 12.2f), D2D1::Point2F(x + 6.4f, y + 8.4f), strokeBrush, 1.2f);
+            rt->DrawLine(D2D1::Point2F(x + 6.4f, y + 8.4f), D2D1::Point2F(x + 8.8f, y + 10.8f), strokeBrush, 1.2f);
+            rt->DrawLine(D2D1::Point2F(x + 8.8f, y + 10.8f), D2D1::Point2F(x + 11.2f, y + 7.6f), strokeBrush, 1.2f);
+            rt->DrawLine(D2D1::Point2F(x + 11.2f, y + 7.6f), D2D1::Point2F(x + 13.6f, y + 12.2f), strokeBrush, 1.2f);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Video:
+        {
+            D2D1_ROUNDED_RECT frame = D2D1::RoundedRect(
+                D2D1::RectF(x + 1.5f, y + 2.5f, x + 14.5f, y + 13.5f), 2.2f, 2.2f);
+            rt->DrawRoundedRectangle(frame, strokeBrush, sw);
+            if (m_d2dFactory)
+            {
+                ComPtr<ID2D1PathGeometry> tri;
+                if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&tri)) && tri)
+                {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(tri->Open(&sink)) && sink)
+                    {
+                        sink->BeginFigure(D2D1::Point2F(x + 6.4f, y + 5.3f), D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine(D2D1::Point2F(x + 11.4f, y + 8.0f));
+                        sink->AddLine(D2D1::Point2F(x + 6.4f, y + 10.7f));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink->Close();
+                        rt->FillGeometry(tri.Get(), strokeBrush);
+                    }
+                }
+            }
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Audio:
+        {
+            // 双八分音符
+            rt->DrawLine(D2D1::Point2F(x + 6.2f, y + 11.2f), D2D1::Point2F(x + 6.2f, y + 3.6f), strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 12.8f, y + 10.0f), D2D1::Point2F(x + 12.8f, y + 2.4f), strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 6.2f, y + 3.6f), D2D1::Point2F(x + 12.8f, y + 2.4f), strokeBrush, 1.6f);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4.7f, y + 11.8f), 2.1f, 1.7f), strokeBrush);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 11.3f, y + 10.6f), 2.1f, 1.7f), strokeBrush);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Archive:
+        {
+            D2D1_ROUNDED_RECT box = D2D1::RoundedRect(
+                D2D1::RectF(x + 2.2f, y + 1.8f, x + 13.8f, y + 14.2f), 2.0f, 2.0f);
+            rt->DrawRoundedRectangle(box, strokeBrush, sw);
+            // 拉链齿柱
+            float cx = x + 8.0f;
+            rt->DrawLine(D2D1::Point2F(cx - 1.3f, y + 4.0f), D2D1::Point2F(cx + 0.3f, y + 4.0f), strokeBrush, 1.25f);
+            rt->DrawLine(D2D1::Point2F(cx - 0.3f, y + 6.2f), D2D1::Point2F(cx + 1.3f, y + 6.2f), strokeBrush, 1.25f);
+            rt->DrawLine(D2D1::Point2F(cx - 1.3f, y + 8.4f), D2D1::Point2F(cx + 0.3f, y + 8.4f), strokeBrush, 1.25f);
+            D2D1_ROUNDED_RECT pull = D2D1::RoundedRect(
+                D2D1::RectF(cx - 1.5f, y + 9.8f, cx + 1.5f, y + 12.6f), 0.8f, 0.8f);
+            rt->DrawRoundedRectangle(pull, strokeBrush, 1.15f);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Pdf:
+        {
+            drawFoldedPage(x + 2.4f, y + 0.6f, 11.2f, 14.0f, 3.4f);
+            // 简洁 PDF 标记带 + 高对比横杠（纯矢量，100% DPI 依然锐利）
+            D2D1_ROUNDED_RECT tag = D2D1::RoundedRect(
+                D2D1::RectF(x + 4.2f, y + 8.6f, x + 11.8f, y + 12.2f), 1.0f, 1.0f);
+            rt->FillRoundedRectangle(tag, strokeBrush);
+            rt->DrawLine(D2D1::Point2F(x + 4.6f, y + 6.2f), D2D1::Point2F(x + 8.6f, y + 6.2f), strokeBrush, 1.15f);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Doc:
+        {
+            drawFoldedPage(x + 2.4f, y + 0.6f, 11.2f, 14.0f, 3.4f);
+            rt->DrawLine(D2D1::Point2F(x + 4.5f, y + 6.6f), D2D1::Point2F(x + 11.2f, y + 6.6f), strokeBrush, 1.15f);
+            rt->DrawLine(D2D1::Point2F(x + 4.5f, y + 9.2f), D2D1::Point2F(x + 11.2f, y + 9.2f), strokeBrush, 1.15f);
+            rt->DrawLine(D2D1::Point2F(x + 4.5f, y + 11.8f), D2D1::Point2F(x + 9.2f, y + 11.8f), strokeBrush, 1.15f);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Code:
+        {
+            // </> 单色矢量代码括弧
+            float cy = y + 8.0f;
+            rt->DrawLine(D2D1::Point2F(x + 5.2f, cy - 3.6f), D2D1::Point2F(x + 1.8f, cy), strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 1.8f, cy), D2D1::Point2F(x + 5.2f, cy + 3.6f), strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 10.8f, cy - 3.6f), D2D1::Point2F(x + 14.2f, cy), strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 14.2f, cy), D2D1::Point2F(x + 10.8f, cy + 3.6f), strokeBrush, sw);
+            rt->DrawLine(D2D1::Point2F(x + 9.2f, cy - 4.4f), D2D1::Point2F(x + 6.8f, cy + 4.4f), strokeBrush, 1.25f);
+            break;
+        }
+        case ClipboardSync::DragFileIconKind::Generic:
+        default:
+        {
+            drawFoldedPage(x + 2.4f, y + 0.6f, 11.2f, 14.0f, 3.4f);
+            break;
+        }
+        }
+    }
+
+    bool CursorPortalOverlay::RenderHaloBitmap(PortalVisualMode mode, double scale)
+    {
+        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(m_halo, kHaloWindowClass))
+        {
+            return false;
+        }
+        int pxW = (std::max)(1, static_cast<int>(std::ceil(kHaloTotalWidthDip * scale)));
+        int pxH = (std::max)(1, static_cast<int>(std::ceil(kHaloTotalHeightDip * scale)));
+        if (!EnsureSurfaceBitmap(m_halo, pxW, pxH))
+        {
+            return false;
+        }
+        std::memset(m_halo.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+
+        RECT bindRect{ 0, 0, pxW, pxH };
+        if (FAILED(m_dcTarget->BindDC(m_halo.memDc, &bindRect)))
+        {
+            return false;
+        }
+
+        m_dcTarget->BeginDraw();
+        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(scale), static_cast<float>(scale)));
+        m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+        D2D1_RECT_F body = D2D1::RectF(
+            kHaloShadowPadDip,
+            kHaloShadowPadDip,
+            kHaloShadowPadDip + kHaloBodyWidthDip,
+            kHaloShadowPadDip + kHaloBodyHeightDip);
+        float radius = kHaloBodyHeightDip * 0.5f;
+
+        // 1. 柔和双层接触投影（保持低存在感但高对比度）
+        for (int i = 0; i < 2; ++i)
+        {
+            float spread = (i == 0) ? 3.5f : 1.5f;
+            float alpha = (i == 0) ? 0.14f : 0.22f;
+            D2D1_ROUNDED_RECT shadowRr = D2D1::RoundedRect(
+                D2D1::RectF(body.left - spread, body.top - spread + 1.5f, body.right + spread, body.bottom + spread + 1.5f),
+                radius + spread,
+                radius + spread);
+            ComPtr<ID2D1SolidColorBrush> shBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(alpha), &shBrush)))
+            {
+                m_dcTarget->FillRoundedRectangle(shadowRr, shBrush.Get());
+            }
+        }
+
+        // 2. Smoked Obsidian 液态玻璃主体 (#111114 @ 86%)
+        D2D1_ROUNDED_RECT bodyRr = D2D1::RoundedRect(body, radius, radius);
+        ComPtr<ID2D1SolidColorBrush> bodyBrush;
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(0.86f), &bodyBrush)))
+        {
+            m_dcTarget->FillRoundedRectangle(bodyRr, bodyBrush.Get());
+        }
+
+        // 3. 1DIP 顶部高光镜面轮廓 (#FFFFFF @ 18%)
+        float strokePx = static_cast<float>(1.0 / (std::max)(1.0, scale));
+        D2D1_ROUNDED_RECT rimRr = D2D1::RoundedRect(
+            D2D1::RectF(body.left + strokePx * 0.5f, body.top + strokePx * 0.5f,
+                body.right - strokePx * 0.5f, body.bottom - strokePx * 0.5f),
+            radius,
+            radius);
+        ComPtr<ID2D1SolidColorBrush> rimBrush;
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush)))
+        {
+            m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), strokePx);
+        }
+
+        // 4. 左侧信号圆点（方案 C 冰川青 #5EEAD4 / #2AA89A 或 Blocked Ember #D9480F）
+        bool blocked = (mode == PortalVisualMode::BlockedEmber);
+        D2D1_COLOR_F accentGlow = blocked ? ColorEmber(0.28f) : ColorGlacierTeal(0.32f);
+        D2D1_COLOR_F accentCore = blocked ? ColorEmber(1.0f) : ColorGlacierBright(1.0f);
+        D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.5f, (body.top + body.bottom) * 0.5f);
+
+        ComPtr<ID2D1SolidColorBrush> glowBrush;
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(accentGlow, &glowBrush)))
+        {
+            m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 5.2f, 5.2f), glowBrush.Get());
+        }
+        ComPtr<ID2D1SolidColorBrush> dotBrush;
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(accentCore, &dotBrush)))
+        {
+            m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 3.0f, 3.0f), dotBrush.Get());
+        }
+
+        // 5. 右侧单色 Direct2D 矢量 ⇄ 跨屏箭头（Blocked 时叠加细斜杠）
+        ComPtr<ID2D1SolidColorBrush> glyphBrush;
+        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorAir(blocked ? 0.58f : 0.94f), &glyphBrush)))
+        {
+            float gx0 = body.left + 23.0f;
+            float gx1 = body.left + 37.5f;
+            float cy = (body.top + body.bottom) * 0.5f;
+            float topY = cy - 3.0f;
+            float botY = cy + 3.0f;
+            float sw = 1.45f;
+
+            // 上行向右箭头 (→)
+            m_dcTarget->DrawLine(D2D1::Point2F(gx0, topY), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+            m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 3.0f, topY - 2.6f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+            m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 3.0f, topY + 2.6f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+
+            // 下行向左箭头 (←)
+            m_dcTarget->DrawLine(D2D1::Point2F(gx0, botY), D2D1::Point2F(gx1, botY), glyphBrush.Get(), sw);
+            m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 3.0f, botY - 2.6f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
+            m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 3.0f, botY + 2.6f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
+
+            if (blocked)
+            {
+                ComPtr<ID2D1SolidColorBrush> slashBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorEmber(0.95f), &slashBrush)))
+                {
+                    m_dcTarget->DrawLine(
+                        D2D1::Point2F(gx0 + 1.0f, botY + 3.0f),
+                        D2D1::Point2F(gx1 - 1.0f, topY - 3.0f),
+                        slashBrush.Get(),
+                        1.5f);
+                }
+            }
+        }
+
+        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        HRESULT hr = m_dcTarget->EndDraw();
+        if (FAILED(hr))
+        {
+            if (hr == D2DERR_RECREATE_TARGET)
+            {
+                m_dcTarget.Reset();
+            }
+            return false;
+        }
+        m_renderedHaloMode = mode;
+        m_renderedDragBadge = false;
+        m_renderedHaloScale = scale;
+        return true;
+    }
+
+    bool CursorPortalOverlay::RenderDragBadgeBitmap(
+        ClipboardSync::DragFileIconKind iconKind,
+        int itemCount,
+        double scale)
+    {
+        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(m_halo, kHaloWindowClass))
+        {
+            return false;
+        }
+
+        int const clampedCount = (std::max)(1, itemCount);
+        bool const showMultiBadge = (iconKind == ClipboardSync::DragFileIconKind::Multi) || (clampedCount > 1);
+        std::wstring countBadge = showMultiBadge ? FormatDragCountBadgeW(clampedCount) : std::wstring{};
+
+        float extraBadgeW = 0.0f;
+        if (!countBadge.empty())
+        {
+            extraBadgeW = (countBadge.size() >= 4) ? 30.0f : (countBadge.size() == 3 ? 25.0f : 20.0f);
+        }
+        float const bodyW = kDragBaseBodyWidthDip + extraBadgeW;
+        float const bodyH = kDragBodyHeightDip;
+        float const totalW = bodyW + kHaloShadowPadDip * 2.0f;
+        float const totalH = bodyH + kHaloShadowPadDip * 2.0f;
+
+        int pxW = (std::max)(1, static_cast<int>(std::ceil(totalW * scale)));
+        int pxH = (std::max)(1, static_cast<int>(std::ceil(totalH * scale)));
+        if (!EnsureSurfaceBitmap(m_halo, pxW, pxH))
+        {
+            return false;
+        }
+        std::memset(m_halo.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+
+        RECT bindRect{ 0, 0, pxW, pxH };
+        if (FAILED(m_dcTarget->BindDC(m_halo.memDc, &bindRect)))
+        {
+            return false;
+        }
+
+        auto drawBadge = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(scale), static_cast<float>(scale)));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            D2D1_RECT_F body = D2D1::RectF(
+                kHaloShadowPadDip,
+                kHaloShadowPadDip,
+                kHaloShadowPadDip + bodyW,
+                kHaloShadowPadDip + bodyH);
+            float const radius = bodyH * 0.5f;
+            float const cy = (body.top + body.bottom) * 0.5f;
+
+            // 1. 双层接触阴影
+            for (int i = 0; i < 2; ++i)
+            {
+                float spread = (i == 0) ? 3.5f : 1.5f;
+                float alpha = (i == 0) ? 0.14f : 0.22f;
+                D2D1_ROUNDED_RECT shadowRr = D2D1::RoundedRect(
+                    D2D1::RectF(body.left - spread, body.top - spread + 1.5f, body.right + spread, body.bottom + spread + 1.5f),
+                    radius + spread,
+                    radius + spread);
+                ComPtr<ID2D1SolidColorBrush> shBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(alpha), &shBrush)))
+                {
+                    m_dcTarget->FillRoundedRectangle(shadowRr, shBrush.Get());
+                }
+            }
+
+            // 2. Smoked Obsidian Liquid Glass 胶囊主体 (#111114 @ 86%)
+            D2D1_ROUNDED_RECT bodyRr = D2D1::RoundedRect(body, radius, radius);
+            ComPtr<ID2D1SolidColorBrush> bodyBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(0.86f), &bodyBrush)))
+            {
+                m_dcTarget->FillRoundedRectangle(bodyRr, bodyBrush.Get());
+            }
+
+            // 3. 1DIP 高光描边 (#FFFFFF @ 18%)
+            float const rimStroke = 1.0f;
+            D2D1_ROUNDED_RECT rimRr = D2D1::RoundedRect(
+                D2D1::RectF(body.left + 0.5f, body.top + 0.5f, body.right - 0.5f, body.bottom - 0.5f),
+                radius,
+                radius);
+            ComPtr<ID2D1SolidColorBrush> rimBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush)))
+            {
+                m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), rimStroke);
+            }
+
+            // 4. 左侧方案 C 冰川青 #5EEAD4 / #2AA89A 信号圆点
+            D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.0f, cy);
+            ComPtr<ID2D1SolidColorBrush> glowBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierTeal(0.32f), &glowBrush)))
+            {
+                m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 5.0f, 5.0f), glowBrush.Get());
+            }
+            ComPtr<ID2D1SolidColorBrush> dotBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.0f), &dotBrush)))
+            {
+                m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 2.9f, 2.9f), dotBrush.Get());
+            }
+
+            // 5. 单色 ⇄ 跨屏矢量箭头
+            ComPtr<ID2D1SolidColorBrush> glyphBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorAir(0.94f), &glyphBrush)) && glyphBrush)
+            {
+                float const gx0 = body.left + 21.0f;
+                float const gx1 = body.left + 33.5f;
+                float const topY = cy - 2.8f;
+                float const botY = cy + 2.8f;
+                float const sw = 1.35f;
+
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0, topY), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 2.7f, topY - 2.3f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 2.7f, topY + 2.3f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
+
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0, botY), D2D1::Point2F(gx1, botY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 2.7f, botY - 2.3f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
+                m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 2.7f, botY + 2.3f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
+
+                // 微发丝分隔线
+                ComPtr<ID2D1SolidColorBrush> divBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.16f), &divBrush)) && divBrush)
+                {
+                    float const divX = body.left + 38.0f;
+                    m_dcTarget->DrawLine(
+                        D2D1::Point2F(divX, body.top + 7.0f),
+                        D2D1::Point2F(divX, body.bottom - 7.0f),
+                        divBrush.Get(),
+                        0.75f);
+                }
+
+                // 6. 10 类 16×16 纯 Direct2D 几何矢量文件图标
+                float const iconLeft = body.left + 42.5f;
+                float const iconTop = cy - kDragIconSizeDip * 0.5f;
+                DrawDragFileVectorIcon(m_dcTarget.Get(), iconKind, iconLeft, iconTop, glyphBrush.Get());
+
+                // 7. Multi 等宽数字 ×N 角标
+                if (!countBadge.empty() && m_dwriteFactory)
+                {
+                    ComPtr<IDWriteTextFormat> fmt;
+                    if (SUCCEEDED(m_dwriteFactory->CreateTextFormat(
+                            L"Segoe UI Variable Text",
+                            nullptr,
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            11.5f,
+                            L"en-US",
+                            &fmt)) && fmt)
+                    {
+                        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+                        ComPtr<IDWriteTextLayout> layout;
+                        float const badgeX = iconLeft + kDragIconSizeDip + 3.5f;
+                        float const badgeW = (std::max)(12.0f, body.right - badgeX - 6.0f);
+                        if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
+                                countBadge.c_str(),
+                                static_cast<UINT32>(countBadge.size()),
+                                fmt.Get(),
+                                badgeW,
+                                bodyH,
+                                &layout)) && layout)
+                        {
+                            ComPtr<IDWriteTypography> typo;
+                            if (SUCCEEDED(m_dwriteFactory->CreateTypography(&typo)) && typo)
+                            {
+                                DWRITE_FONT_FEATURE feat{};
+                                feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
+                                feat.parameter = 1;
+                                typo->AddFontFeature(feat);
+                                DWRITE_TEXT_RANGE range{ 0, static_cast<UINT32>(countBadge.size()) };
+                                layout->SetTypography(typo.Get(), range);
+                            }
+                            m_dcTarget->DrawTextLayout(
+                                D2D1::Point2F(badgeX, body.top),
+                                layout.Get(),
+                                glyphBrush.Get());
+                        }
+                    }
+                }
+            }
+
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        };
+
+        drawBadge();
+        HRESULT hr = m_dcTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(m_halo.memDc, &bindRect)))
+            {
+                std::memset(m_halo.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+                drawBadge();
+                hr = m_dcTarget->EndDraw();
+            }
+        }
+        if (FAILED(hr))
+        {
+            if (hr == D2DERR_RECREATE_TARGET)
+            {
+                m_dcTarget.Reset();
+            }
+            return false;
+        }
+        m_renderedDragBadge = true;
+        m_renderedDragIcon = iconKind;
+        m_renderedDragCount = clampedCount;
+        m_renderedHaloScale = scale;
+        return true;
+    }
+
+    bool CursorPortalOverlay::RenderSeamBitmap(
+        LayeredSurface& surface,
+        PortalEdgeSeam const& seam,
+        double scale,
+        int& outX,
+        int& outY,
+        int& outW,
+        int& outH)
+    {
+        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(surface, kSeamWindowClass))
+        {
+            return false;
+        }
+
+        double const s = (scale > 0.1) ? scale : 1.0;
+        float const fScale = static_cast<float>(s);
+        bool const vertical = (seam.edge == PeerLayout::AdjacencyEdge::Left
+            || seam.edge == PeerLayout::AdjacencyEdge::Right);
+
+        int const thickPx = (std::max)(2, static_cast<int>(std::ceil(kSeamTotalThicknessDip * s)));
+        int const padPx = static_cast<int>(std::ceil(kSeamEndPadDip * s));
+        double const rawStart = (std::min)(seam.seamStartLogical, seam.seamEndLogical);
+        double const rawEnd = (std::max)(seam.seamStartLogical, seam.seamEndLogical);
+        if (rawEnd - rawStart < 1.0)
+        {
+            return false;
+        }
+
+        int const dispMin = vertical ? seam.displayBoundsY : seam.displayBoundsX;
+        int const dispMax = vertical
+            ? (seam.displayBoundsY + seam.displayBoundsH)
+            : (seam.displayBoundsX + seam.displayBoundsW);
+
+        int winSpanStart = static_cast<int>(std::floor(rawStart)) - padPx;
+        int winSpanEnd = static_cast<int>(std::ceil(rawEnd)) + padPx;
+        if (dispMax > dispMin)
+        {
+            winSpanStart = std::clamp(winSpanStart, dispMin, dispMax);
+            winSpanEnd = std::clamp(winSpanEnd, winSpanStart, dispMax);
+        }
+        int const spanPx = (std::max)(8, winSpanEnd - winSpanStart);
+
+        if (vertical)
+        {
+            outW = thickPx;
+            outH = spanPx;
+            outY = winSpanStart;
+            if (seam.edge == PeerLayout::AdjacencyEdge::Right)
+            {
+                outX = seam.displayBoundsX + seam.displayBoundsW - thickPx;
+            }
+            else
+            {
+                outX = seam.displayBoundsX;
+            }
+        }
+        else
+        {
+            outW = spanPx;
+            outH = thickPx;
+            outX = winSpanStart;
+            if (seam.edge == PeerLayout::AdjacencyEdge::Bottom)
+            {
+                outY = seam.displayBoundsY + seam.displayBoundsH - thickPx;
+            }
+            else
+            {
+                outY = seam.displayBoundsY;
+            }
+        }
+
+        if (!EnsureSurfaceBitmap(surface, outW, outH))
+        {
+            return false;
+        }
+        std::memset(surface.bits, 0, static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+
+        RECT bindRect{ 0, 0, outW, outH };
+        if (FAILED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+        {
+            return false;
+        }
+
+        float const thickDip = static_cast<float>(thickPx) / fScale;
+        float const winSpanDip = static_cast<float>(spanPx) / fScale;
+        float const sDip = std::clamp(static_cast<float>((rawStart - static_cast<double>(winSpanStart)) / s), 0.0f, winSpanDip);
+        float const eDip = std::clamp(static_cast<float>((rawEnd - static_cast<double>(winSpanStart)) / s), sDip, winSpanDip);
+        if (eDip - sDip < 0.5f)
+        {
+            return false;
+        }
+
+        auto drawSeam = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            D2D1_RECT_F glowRect{};
+            D2D1_RECT_F railRect{};
+            D2D1_RECT_F coreRect{};
+            D2D1_POINT_2F gradStart{};
+            D2D1_POINT_2F gradEnd{};
+
+            switch (seam.edge)
+            {
+            case PeerLayout::AdjacencyEdge::Left:
+                glowRect = D2D1::RectF(0.0f, sDip, kSeamGlowReachDip, eDip);
+                railRect = D2D1::RectF(0.0f, sDip, kSeamRailWidthDip, eDip);
+                coreRect = D2D1::RectF(kSeamCoreInsetDip, sDip, kSeamCoreInsetDip + kSeamCoreWidthDip, eDip);
+                gradStart = D2D1::Point2F(0.0f, sDip);
+                gradEnd = D2D1::Point2F(kSeamGlowReachDip, sDip);
+                break;
+            case PeerLayout::AdjacencyEdge::Right:
+                glowRect = D2D1::RectF(thickDip - kSeamGlowReachDip, sDip, thickDip, eDip);
+                railRect = D2D1::RectF(thickDip - kSeamRailWidthDip, sDip, thickDip, eDip);
+                coreRect = D2D1::RectF(
+                    thickDip - kSeamCoreInsetDip - kSeamCoreWidthDip,
+                    sDip,
+                    thickDip - kSeamCoreInsetDip,
+                    eDip);
+                gradStart = D2D1::Point2F(thickDip, sDip);
+                gradEnd = D2D1::Point2F(thickDip - kSeamGlowReachDip, sDip);
+                break;
+            case PeerLayout::AdjacencyEdge::Top:
+                glowRect = D2D1::RectF(sDip, 0.0f, eDip, kSeamGlowReachDip);
+                railRect = D2D1::RectF(sDip, 0.0f, eDip, kSeamRailWidthDip);
+                coreRect = D2D1::RectF(sDip, kSeamCoreInsetDip, eDip, kSeamCoreInsetDip + kSeamCoreWidthDip);
+                gradStart = D2D1::Point2F(sDip, 0.0f);
+                gradEnd = D2D1::Point2F(sDip, kSeamGlowReachDip);
+                break;
+            case PeerLayout::AdjacencyEdge::Bottom:
+                glowRect = D2D1::RectF(sDip, thickDip - kSeamGlowReachDip, eDip, thickDip);
+                railRect = D2D1::RectF(sDip, thickDip - kSeamRailWidthDip, eDip, thickDip);
+                coreRect = D2D1::RectF(
+                    sDip,
+                    thickDip - kSeamCoreInsetDip - kSeamCoreWidthDip,
+                    eDip,
+                    thickDip - kSeamCoreInsetDip);
+                gradStart = D2D1::Point2F(sDip, thickDip);
+                gradEnd = D2D1::Point2F(sDip, thickDip - kSeamGlowReachDip);
+                break;
+            }
+
+            // 1. 4-stop 指数感高斯内晕（深度 38 DIP，#2AA89A）
+            D2D1_GRADIENT_STOP const stops[4] = {
+                { 0.00f, ColorGlacierTeal(0.46f) },
+                { 0.32f, ColorGlacierTeal(0.14f) },
+                { 0.70f, ColorGlacierTeal(0.035f) },
+                { 1.00f, ColorGlacierTeal(0.00f) },
+            };
+            ComPtr<ID2D1GradientStopCollection> stopColl;
+            ComPtr<ID2D1LinearGradientBrush> gradBrush;
+            if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 4, &stopColl)) && stopColl
+                && SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(gradStart, gradEnd),
+                    stopColl.Get(),
+                    &gradBrush)) && gradBrush)
+            {
+                m_dcTarget->FillRectangle(glowRect, gradBrush.Get());
+            }
+
+            // 2. 冰川青主轨（深度 5.0 DIP，#2AA89A @ 0.96）
+            ComPtr<ID2D1SolidColorBrush> railBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorGlacierTeal(0.96f), &railBrush)) && railBrush)
+            {
+                m_dcTarget->FillRectangle(railRect, railBrush.Get());
+            }
+
+            // 3. 中央光学冰白亮芯（深度 1.5 DIP，inset 1.75 DIP，#ECFEFF @ 0.94）
+            ComPtr<ID2D1SolidColorBrush> coreBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorIceCore(0.94f), &coreBrush)) && coreBrush)
+            {
+                m_dcTarget->FillRectangle(coreRect, coreBrush.Get());
+            }
+
+            // 4. 建筑制图 T 形端点止点（5.0 + 14.0 = 19.0 DIP 主干 + 内端 ±3.5 DIP 短横帽，无刻度/滑块/赤陶边）
+            float const tReach = kSeamRailWidthDip + kSeamTStopStemDip;
+            ComPtr<ID2D1SolidColorBrush> tStopShadowBrush;
+            ComPtr<ID2D1SolidColorBrush> tStopFgBrush;
+            m_dcTarget->CreateSolidColorBrush(ColorTStopShadow(0.55f), &tStopShadowBrush);
+            m_dcTarget->CreateSolidColorBrush(ColorGlacierBright(1.00f), &tStopFgBrush);
+
+            std::array<float, 2> const endPositions = {
+                std::clamp(sDip, 1.5f, (std::max)(1.5f, winSpanDip - 1.5f)),
+                std::clamp(eDip, 1.5f, (std::max)(1.5f, winSpanDip - 1.5f)),
+            };
+            for (float const endPos : endPositions)
+            {
+                float const capMin = (std::max)(1.0f, endPos - kSeamTStopCapHalfDip);
+                float const capMax = (std::min)(winSpanDip - 1.0f, endPos + kSeamTStopCapHalfDip);
+                D2D1_POINT_2F stem0{};
+                D2D1_POINT_2F stem1{};
+                D2D1_POINT_2F cap0{};
+                D2D1_POINT_2F cap1{};
+                switch (seam.edge)
+                {
+                case PeerLayout::AdjacencyEdge::Left:
+                    stem0 = D2D1::Point2F(0.0f, endPos);
+                    stem1 = D2D1::Point2F(tReach, endPos);
+                    cap0 = D2D1::Point2F(tReach, capMin);
+                    cap1 = D2D1::Point2F(tReach, capMax);
+                    break;
+                case PeerLayout::AdjacencyEdge::Right:
+                    stem0 = D2D1::Point2F(thickDip, endPos);
+                    stem1 = D2D1::Point2F(thickDip - tReach, endPos);
+                    cap0 = D2D1::Point2F(thickDip - tReach, capMin);
+                    cap1 = D2D1::Point2F(thickDip - tReach, capMax);
+                    break;
+                case PeerLayout::AdjacencyEdge::Top:
+                    stem0 = D2D1::Point2F(endPos, 0.0f);
+                    stem1 = D2D1::Point2F(endPos, tReach);
+                    cap0 = D2D1::Point2F(capMin, tReach);
+                    cap1 = D2D1::Point2F(capMax, tReach);
+                    break;
+                case PeerLayout::AdjacencyEdge::Bottom:
+                    stem0 = D2D1::Point2F(endPos, thickDip);
+                    stem1 = D2D1::Point2F(endPos, thickDip - tReach);
+                    cap0 = D2D1::Point2F(capMin, thickDip - tReach);
+                    cap1 = D2D1::Point2F(capMax, thickDip - tReach);
+                    break;
+                }
+                if (tStopShadowBrush)
+                {
+                    m_dcTarget->DrawLine(stem0, stem1, tStopShadowBrush.Get(), 3.2f);
+                    m_dcTarget->DrawLine(cap0, cap1, tStopShadowBrush.Get(), 3.2f);
+                }
+                if (tStopFgBrush)
+                {
+                    m_dcTarget->DrawLine(stem0, stem1, tStopFgBrush.Get(), 1.5f);
+                    m_dcTarget->DrawLine(cap0, cap1, tStopFgBrush.Get(), 1.5f);
+                }
+            }
+
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        };
+
+        drawSeam();
+        HRESULT hr = m_dcTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(surface.memDc, &bindRect)))
+            {
+                drawSeam();
+                hr = m_dcTarget->EndDraw();
+            }
+        }
+        return SUCCEEDED(hr);
+    }
+
+    void CursorPortalOverlay::HideAllSeams()
+    {
+        for (auto& slot : m_seams)
+        {
+            HideSurface(slot.surface);
+            slot.hasRenderedSnapshot = false;
+        }
+    }
+
+    void CursorPortalOverlay::SyncSeamSurfaces(PortalVisualState const& visual)
+    {
+        if (visual.mode != PortalVisualMode::ArmedJade || !visual.showEdgeSeam)
+        {
+            HideAllSeams();
+            return;
+        }
+
+        std::vector<PortalEdgeSeam> fallbackSeams;
+        std::vector<PortalEdgeSeam> const* targetSeams = &visual.seams;
+        if (visual.seams.empty() && (visual.seamEndLogical - visual.seamStartLogical) >= 1.0)
+        {
+            PortalEdgeSeam single{};
+            single.edge = visual.seamEdge;
+            single.displayBoundsX = static_cast<int32_t>(std::lround(visual.displayBoundsX));
+            single.displayBoundsY = static_cast<int32_t>(std::lround(visual.displayBoundsY));
+            single.displayBoundsW = static_cast<int32_t>(std::lround(visual.displayBoundsW));
+            single.displayBoundsH = static_cast<int32_t>(std::lround(visual.displayBoundsH));
+            single.seamStartLogical = visual.seamStartLogical;
+            single.seamEndLogical = visual.seamEndLogical;
+            fallbackSeams.push_back(single);
+            targetSeams = &fallbackSeams;
+        }
+
+        if (targetSeams->empty())
+        {
+            HideAllSeams();
+            return;
+        }
+
+        if (m_seams.size() < targetSeams->size())
+        {
+            m_seams.resize(targetSeams->size());
+        }
+
+        for (size_t i = 0; i < targetSeams->size(); ++i)
+        {
+            auto const& seam = (*targetSeams)[i];
+            auto& slot = m_seams[i];
+            double const seamScale = static_cast<double>(QueryDpiAtPoint(
+                seam.displayBoundsX + seam.displayBoundsW / 2,
+                seam.displayBoundsY + seam.displayBoundsH / 2)) / 96.0;
+
+            if (slot.hasRenderedSnapshot
+                && slot.surface.visible
+                && slot.surface.hwnd
+                && IsWindowVisible(slot.surface.hwnd) != FALSE
+                && slot.renderedSeam == seam
+                && std::fabs(slot.renderedScale - seamScale) <= 0.02)
+            {
+                continue;
+            }
+
+            int sx = 0, sy = 0, sw = 0, sh = 0;
+            if (RenderSeamBitmap(slot.surface, seam, seamScale, sx, sy, sw, sh)
+                && PresentSurface(slot.surface, sx, sy, 255))
+            {
+                slot.renderedSeam = seam;
+                slot.renderedScale = seamScale;
+                slot.hasRenderedSnapshot = true;
+            }
+            else
+            {
+                HideSurface(slot.surface);
+                slot.hasRenderedSnapshot = false;
+            }
+        }
+
+        for (size_t i = targetSeams->size(); i < m_seams.size(); ++i)
+        {
+            HideSurface(m_seams[i].surface);
+            m_seams[i].hasRenderedSnapshot = false;
+        }
+    }
+
+    void CursorPortalOverlay::UpdateVisual(PortalVisualState const& visual, int cursorX, int cursorY)
+    {
+        m_visual = visual;
+        m_dragBadgeActive = false;
+        if (visual.mode == PortalVisualMode::Hidden)
+        {
+            HideImmediately();
+            return;
+        }
+
+        double scale = static_cast<double>(QueryDpiAtPoint(cursorX, cursorY)) / 96.0;
+        bool needRerenderHalo = m_renderedDragBadge
+            || (m_renderedHaloMode != visual.mode)
+            || (std::fabs(m_renderedHaloScale - scale) > 0.05)
+            || !m_halo.dib;
+
+        if (needRerenderHalo)
+        {
+            if (!RenderHaloBitmap(visual.mode, scale))
+            {
+                SyncSeamSurfaces(visual);
+                return;
+            }
+        }
+
+        int hx = 0, hy = 0;
+        ComputeHaloOrigin(cursorX, cursorY, hx, hy);
+        m_lastHaloX = hx;
+        m_lastHaloY = hy;
+        PresentSurface(m_halo, hx, hy, 255);
+
+        SyncSeamSurfaces(visual);
+    }
+
+    void CursorPortalOverlay::ShowArmedDrag(
+        int cursorX,
+        int cursorY,
+        ClipboardSync::DragFileIconKind iconKind,
+        int itemCount)
+    {
+        PortalVisualState noSeam{};
+        noSeam.mode = PortalVisualMode::ArmedJade;
+        noSeam.showEdgeSeam = false;
+        ShowArmedDragWithSeam(noSeam, cursorX, cursorY, iconKind, itemCount);
+    }
+
+    void CursorPortalOverlay::ShowArmedDragWithSeam(
+        PortalVisualState const& seamVisual,
+        int cursorX,
+        int cursorY,
+        ClipboardSync::DragFileIconKind iconKind,
+        int itemCount)
+    {
+        bool const wasDragBadge = m_dragBadgeActive;
+        bool const wasVisible = m_halo.visible;
+        m_visual = seamVisual;
+        if (m_visual.mode == PortalVisualMode::Hidden)
+        {
+            m_visual.mode = PortalVisualMode::ArmedJade;
+        }
+        m_dragBadgeActive = true;
+
+        int const clampedCount = (std::max)(1, itemCount);
+        double scale = static_cast<double>(QueryDpiAtPoint(cursorX, cursorY)) / 96.0;
+        bool needRerender = !m_renderedDragBadge
+            || (m_renderedDragIcon != iconKind)
+            || (m_renderedDragCount != clampedCount)
+            || (std::fabs(m_renderedHaloScale - scale) > 0.05)
+            || !m_halo.dib;
+
+        if (needRerender)
+        {
+            if (!RenderDragBadgeBitmap(iconKind, clampedCount, scale))
+            {
+                SyncSeamSurfaces(seamVisual);
+                return;
+            }
+        }
+
+        int hx = 0, hy = 0;
+        ComputeHaloOrigin(cursorX, cursorY, hx, hy);
+        m_lastHaloX = hx;
+        m_lastHaloY = hy;
+        // 切入拖拽徽标或重绘徽标时重申 HWND_TOPMOST，确保压过 Explorer 的 SysDragImage 窗口
+        bool const forceTopmost = !wasDragBadge || !wasVisible || needRerender;
+        PresentSurface(m_halo, hx, hy, 255, forceTopmost);
+
+        SyncSeamSurfaces(seamVisual);
+    }
+
+    void CursorPortalOverlay::MoveHaloToCursor(int cursorX, int cursorY)
+    {
+        if (!m_halo.visible || !m_halo.hwnd)
+        {
+            return;
+        }
+        if (!m_dragBadgeActive && m_visual.mode == PortalVisualMode::Hidden)
+        {
+            return;
+        }
+        int hx = 0, hy = 0;
+        ComputeHaloOrigin(cursorX, cursorY, hx, hy);
+        if (hx == m_lastHaloX && hy == m_lastHaloY)
+        {
+            return;
+        }
+        m_lastHaloX = hx;
+        m_lastHaloY = hy;
+        // 120/160Hz 零重绘快路径：仅更新分层窗口屏幕坐标
+        SetWindowPos(
+            m_halo.hwnd,
+            HWND_TOPMOST,
+            hx,
+            hy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+
+    void CursorPortalOverlay::HideImmediately()
+    {
+        m_visual = PortalVisualState{};
+        m_dragBadgeActive = false;
+        HideSurface(m_halo);
+        HideAllSeams();
+    }
+} // namespace SoftKvm
+
+#else
+
+namespace SoftKvm
+{
+    CursorPortalOverlay::CursorPortalOverlay() = default;
+    CursorPortalOverlay::~CursorPortalOverlay() = default;
+    void CursorPortalOverlay::UpdateVisual(PortalVisualState const& visual, int, int)
+    {
+        m_visual = visual;
+        m_dragBadgeActive = false;
+    }
+    void CursorPortalOverlay::ShowArmedDrag(int, int, ClipboardSync::DragFileIconKind iconKind, int itemCount)
+    {
+        m_dragBadgeActive = true;
+        m_dragIcon = iconKind;
+        m_dragCount = itemCount;
+    }
+    void CursorPortalOverlay::ShowArmedDragWithSeam(
+        PortalVisualState const& seamVisual,
+        int,
+        int,
+        ClipboardSync::DragFileIconKind iconKind,
+        int itemCount)
+    {
+        m_visual = seamVisual;
+        m_dragBadgeActive = true;
+        m_dragIcon = iconKind;
+        m_dragCount = itemCount;
+    }
+    void CursorPortalOverlay::MoveHaloToCursor(int, int) {}
+    void CursorPortalOverlay::HideImmediately()
+    {
+        m_visual = PortalVisualState{};
+        m_dragBadgeActive = false;
+        m_dragCount = 0;
+    }
+    bool CursorPortalOverlay::IsVisible() const noexcept
+    {
+        return m_dragBadgeActive || m_visual.mode != PortalVisualMode::Hidden;
+    }
+    bool CursorPortalOverlay::IsDragBadgeActive() const noexcept
+    {
+        return m_dragBadgeActive;
+    }
+} // namespace SoftKvm
+
+#endif

@@ -78,12 +78,23 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let isAirPlay: Bool
     let vendorId: UInt32
     let modelId: UInt32
+    let serialNumber: UInt32
     /// 规范化（大写）的 CoreGraphics 显示器 UUID，跨插拔 / 重启稳定
     let displayUUID: String?
     /// 视频链路族（HDMI / DP），无法判定时为 nil
     let transportFamily: DisplayTransportFamily?
     /// 是否由 `IOMobileFramebuffer` `Transport.Downstream` 明确确认为原生 DP 下游链路
     let isConfirmedDpDownstream: Bool
+    /// 原始物理宽度（毫米，来自 `CGDisplayScreenSize`；不可用时为 0）
+    let widthMm: Double
+    /// 原始物理高度（毫米，来自 `CGDisplayScreenSize`；不可用时为 0）
+    let heightMm: Double
+    /// 方向归一化后的桌面物理宽度（毫米；竖屏时保证 `orientedWidthMm <= orientedHeightMm`，硬件报 0 时按 `bounds / 96 * 25.4` 兜底）
+    let orientedWidthMm: Double
+    /// 方向归一化后的桌面物理高度（毫米；竖屏时保证 `orientedWidthMm <= orientedHeightMm`，硬件报 0 时按 `bounds / 96 * 25.4` 兜底）
+    let orientedHeightMm: Double
+    /// 7 字符大写 EISA PnP 硬件标识（如 `"DELA1B2"`；无法解码厂商 3 字母码时为空串）
+    let pnpHardwareId: String
 
     init(
         id: CGDirectDisplayID,
@@ -101,9 +112,12 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         isAirPlay: Bool = false,
         vendorId: UInt32 = 0,
         modelId: UInt32 = 0,
+        serialNumber: UInt32 = 0,
         displayUUID: String? = nil,
         transportFamily: DisplayTransportFamily? = nil,
-        isConfirmedDpDownstream: Bool = false
+        isConfirmedDpDownstream: Bool = false,
+        widthMm: Double = 0,
+        heightMm: Double = 0
     ) {
         self.id = id
         self.name = name
@@ -113,7 +127,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.isMain = isMain
         self.width = width
         self.height = height
-        self.rotationDegrees = Self.normalizeRotation(rotationDegrees)
+        let normalizedRotation = Self.normalizeRotation(rotationDegrees)
+        self.rotationDegrees = normalizedRotation
         if let hz = refreshRateHz, hz > 0 {
             self.refreshRateHz = hz
         } else {
@@ -124,10 +139,97 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.isAirPlay = isAirPlay
         self.vendorId = vendorId
         self.modelId = modelId
+        self.serialNumber = serialNumber
         let trimmedUUID = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
         self.transportFamily = transportFamily
         self.isConfirmedDpDownstream = isConfirmedDpDownstream
+        let cleanWidthMm = (widthMm.isFinite && widthMm > 0) ? widthMm : 0
+        let cleanHeightMm = (heightMm.isFinite && heightMm > 0) ? heightMm : 0
+        self.widthMm = cleanWidthMm
+        self.heightMm = cleanHeightMm
+        let oriented = Self.computeOrientedDimensionsMm(
+            rawWidthMm: cleanWidthMm,
+            rawHeightMm: cleanHeightMm,
+            bounds: bounds,
+            pixelWidth: width,
+            pixelHeight: height,
+            rotationDegrees: normalizedRotation
+        )
+        self.orientedWidthMm = oriented.widthMm
+        self.orientedHeightMm = oriented.heightMm
+        self.pnpHardwareId = Self.computePnpHardwareId(vendorId: vendorId, modelId: modelId)
+    }
+
+    /// 组合 3 字母 EISA 厂商码与 4 位大写十六进制产品码，生成 7 字符大写 PnP ID（如 `"DELA1B2"`）。
+    static func computePnpHardwareId(vendorId: UInt32, modelId: UInt32) -> String {
+        guard let vendorCode = DdcEdidVendor.decodePnpCode(vendorId: vendorId) else {
+            return ""
+        }
+        return vendorCode + String(format: "%04X", modelId & 0xFFFF)
+    }
+
+    /// 计算与当前桌面方向一致的物理毫米尺寸（纯函数，可单元测试）：
+    /// - 硬件返回 `<= 0` 或非有限值时按 `bounds / 96.0 * 25.4`（`bounds` 为空时按像素尺寸）兜底；
+    /// - 竖屏桌面（`bounds.width < bounds.height`）始终保证 `orientedWidthMm <= orientedHeightMm`，横屏保证 `orientedWidthMm >= orientedHeightMm`。
+    static func computeOrientedDimensionsMm(
+        rawWidthMm: Double,
+        rawHeightMm: Double,
+        bounds: CGRect,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        rotationDegrees: Int
+    ) -> (widthMm: Double, heightMm: Double) {
+        let refW: Double
+        let refH: Double
+        if bounds.width > 0 && bounds.height > 0 {
+            refW = Double(bounds.width)
+            refH = Double(bounds.height)
+        } else if pixelWidth > 0 && pixelHeight > 0 {
+            refW = Double(pixelWidth)
+            refH = Double(pixelHeight)
+        } else {
+            refW = 1920.0
+            refH = 1080.0
+        }
+
+        var w = (rawWidthMm.isFinite && rawWidthMm > 0) ? rawWidthMm : (refW / 96.0 * 25.4)
+        var h = (rawHeightMm.isFinite && rawHeightMm > 0) ? rawHeightMm : (refH / 96.0 * 25.4)
+
+        let normRot = normalizeRotation(rotationDegrees)
+        let desktopIsPortrait: Bool?
+        if bounds.width > 0 && bounds.height > 0 && bounds.width != bounds.height {
+            desktopIsPortrait = bounds.width < bounds.height
+        } else if pixelWidth > 0 && pixelHeight > 0 && pixelWidth != pixelHeight {
+            desktopIsPortrait = pixelWidth < pixelHeight
+        } else if normRot == 90 || normRot == 270 {
+            desktopIsPortrait = true
+        } else {
+            desktopIsPortrait = false
+        }
+
+        if let portrait = desktopIsPortrait {
+            if portrait && w > h {
+                swap(&w, &h)
+            } else if !portrait && w < h {
+                swap(&w, &h)
+            }
+        }
+
+        return (widthMm: w, heightMm: h)
+    }
+
+    /// 规范化 EDID 跨端显示器标识键（`vendorId:productId:serial`，供 DDC 端口锚定与 Phase 2 Peer Link 中继共享）
+    var edidDisplayKey: String {
+        String(format: "%04X:%04X:%08X", vendorId & 0xFFFF, modelId & 0xFFFF, serialNumber)
+    }
+
+    /// 持久化设置稳定键：优先 CoreGraphics UUID，缺失时回退 EDID 键
+    var stableSettingsKey: String {
+        if let displayUUID, !displayUUID.isEmpty {
+            return displayUUID
+        }
+        return edidDisplayKey
     }
 
     /// 是否为真实物理显示器（内置屏始终视为物理屏；外接屏需排除虚拟占位屏与 AirPlay/Sidecar 无线投屏）
@@ -138,6 +240,12 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     /// 是否为真实物理外接显示器
     var isPhysicalExternal: Bool {
         !isBuiltin && isPhysical
+    }
+
+    /// 是否可纳入统一工作区排列与实屏标尺校准（包含真实物理屏，以及有效扩展分辨率的 iPad Sidecar / AirPlay 扩展屏，排除 TouchBar DFR 与无头虚拟占位屏）
+    var isWorkspaceCalibratable: Bool {
+        if isPhysical { return true }
+        return isAirPlay && !isVirtual && bounds.width >= 320 && bounds.height >= 240
     }
 
     /// 是否为白名单内的智能显示器（物理外接屏 + EDID 命中 `SmartMonitorCatalog`）
@@ -1154,12 +1262,14 @@ final class SystemDisplayManager {
     private var cachedRotations: [CGDirectDisplayID: Int] = [:]
     private var cachedRefreshRates: [CGDirectDisplayID: Int] = [:]
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
+    private var cachedScreenSizesMm: [CGDirectDisplayID: CGSize] = [:]
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
     private var cachedConfirmedDpDownstream: [CGDirectDisplayID: Bool] = [:]
     private var cachedVendorIds: [CGDirectDisplayID: UInt32] = [:]
     private var cachedModelIds: [CGDirectDisplayID: UInt32] = [:]
+    private var cachedSerialNumbers: [CGDirectDisplayID: UInt32] = [:]
     /// 记录已观测到的内置显示器 ID（同步落盘），防止重启/更新或极端 macOS 版本软关闭内置屏后 `CGSGetDisplayList` 临时漏返该 ID
     private(set) var knownBuiltinDisplayIds: Set<CGDirectDisplayID> = [] {
         didSet {
@@ -1322,6 +1432,22 @@ final class SystemDisplayManager {
             )
             let vendorId = resolvedEdid.vendorId
             let modelId = resolvedEdid.modelId
+            let rawSerial = (rawBuiltin < 0 || rawActive < 0) ? 0 : CGDisplaySerialNumber(id)
+            let sanitizedSerial: UInt32 = rawSerial == 0xffff_ffff ? 0 : rawSerial
+            let serialNumber: UInt32
+            if sanitizedSerial != 0 {
+                serialNumber = sanitizedSerial
+                if !isBuiltin {
+                    cachedSerialNumbers[id] = sanitizedSerial
+                }
+            } else if !isBuiltin && isTrackedDisabled, let cachedSerial = cachedSerialNumbers[id] {
+                serialNumber = cachedSerial
+            } else {
+                serialNumber = 0
+                if isActive && !isTrackedDisabled {
+                    cachedSerialNumbers.removeValue(forKey: id)
+                }
+            }
             if let nextVendor = resolvedEdid.updatedCachedVendorId,
                let nextModel = resolvedEdid.updatedCachedModelId {
                 cachedVendorIds[id] = nextVendor
@@ -1395,6 +1521,20 @@ final class SystemDisplayManager {
                 isConfirmedDpDownstream = cachedConfirmedDpDownstream[id] ?? false
             }
 
+            let screenSizeMm: CGSize
+            if isActive || isOnline {
+                let liveSizeMm = CGDisplayScreenSize(id)
+                if liveSizeMm.width.isFinite, liveSizeMm.height.isFinite,
+                   liveSizeMm.width > 0, liveSizeMm.height > 0 {
+                    cachedScreenSizesMm[id] = liveSizeMm
+                    screenSizeMm = liveSizeMm
+                } else {
+                    screenSizeMm = cachedScreenSizesMm[id] ?? .zero
+                }
+            } else {
+                screenSizeMm = cachedScreenSizesMm[id] ?? .zero
+            }
+
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames, infoDict: infoDict)
             results.append(
                 SystemDisplayInfo(
@@ -1413,9 +1553,12 @@ final class SystemDisplayManager {
                     isAirPlay: flags.isAirPlay,
                     vendorId: vendorId,
                     modelId: modelId,
+                    serialNumber: serialNumber,
                     displayUUID: displayUUID,
                     transportFamily: transportFamily,
-                    isConfirmedDpDownstream: isConfirmedDpDownstream
+                    isConfirmedDpDownstream: isConfirmedDpDownstream,
+                    widthMm: Double(screenSizeMm.width),
+                    heightMm: Double(screenSizeMm.height)
                 )
             )
         }
@@ -1427,11 +1570,13 @@ final class SystemDisplayManager {
         cachedRotations = cachedRotations.filter { retainedIds.contains($0.key) }
         cachedRefreshRates = cachedRefreshRates.filter { retainedIds.contains($0.key) }
         cachedBounds = cachedBounds.filter { retainedIds.contains($0.key) }
+        cachedScreenSizesMm = cachedScreenSizesMm.filter { retainedIds.contains($0.key) }
         cachedUUIDs = cachedUUIDs.filter { retainedIds.contains($0.key) }
         cachedTransports = cachedTransports.filter { retainedIds.contains($0.key) }
         cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }
         cachedVendorIds = cachedVendorIds.filter { retainedIds.contains($0.key) }
         cachedModelIds = cachedModelIds.filter { retainedIds.contains($0.key) }
+        cachedSerialNumbers = cachedSerialNumbers.filter { retainedIds.contains($0.key) }
 
         return DisplayPowerPolicy.sorted(results)
     }
@@ -2064,6 +2209,46 @@ final class SystemDisplayManager {
         return allActivated
     }
 
+    /// 原子提交 macOS 多屏系统排列原点（仅作用于本机活跃显示器；默认 `.permanently`，实屏校准拖拽过程可传 `.forSession`）。
+    @discardableResult
+    func applyDisplayOrigins(
+        _ origins: [(displayId: CGDirectDisplayID, x: Int32, y: Int32)],
+        configureOption: CGConfigureOption = .permanently
+    ) -> Bool {
+        guard origins.count >= 2 else { return true }
+        var configRef: CGDisplayConfigRef?
+        let beginStatus = CGBeginDisplayConfiguration(&configRef)
+        guard beginStatus == .success, let config = configRef else {
+            AppLogger.shared.warning("applyDisplayOrigins CGBeginDisplayConfiguration 失败: \(beginStatus.rawValue)", category: .peer)
+            return false
+        }
+        for item in origins {
+            let rc = CGConfigureDisplayOrigin(config, item.displayId, item.x, item.y)
+            if rc != .success {
+                CGCancelDisplayConfiguration(config)
+                AppLogger.shared.warning(
+                    "applyDisplayOrigins CGConfigureDisplayOrigin(id=\(item.displayId), x=\(item.x), y=\(item.y)) 失败: \(rc.rawValue)",
+                    category: .peer
+                )
+                return false
+            }
+        }
+        let commitStatus = CGCompleteDisplayConfiguration(config, configureOption)
+        if commitStatus == .success {
+            let desc = origins.map { "id=\($0.displayId)->(\($0.x),\($0.y))" }.joined(separator: ", ")
+            let optLabel: String
+            switch configureOption {
+            case .forSession: optLabel = "forSession"
+            case .forAppOnly: optLabel = "forAppOnly"
+            default: optLabel = "permanently"
+            }
+            AppLogger.shared.info("applyDisplayOrigins 已写入 macOS 显示排列(\(optLabel)): [\(desc)]", category: .peer)
+            return true
+        }
+        AppLogger.shared.warning("applyDisplayOrigins CGCompleteDisplayConfiguration 失败: \(commitStatus.rawValue)", category: .peer)
+        return false
+    }
+
     private func resolveName(
         for id: CGDirectDisplayID,
         isBuiltin: Bool,
@@ -2123,6 +2308,30 @@ final class SystemDisplayManager {
     private func copyDisplayInfoDictionary(for id: CGDirectDisplayID) -> [String: Any]? {
         guard let coreDisplayInfoFn,
               let unmanaged = coreDisplayInfoFn(id) else {
+            return nil
+        }
+        return unmanaged.takeRetainedValue() as? [String: Any]
+    }
+
+    /// 公开静态 IODisplayLocation 查询，供 DDC/CI 驱动复用精准 IORegistry 路径匹配
+    static func ioDisplayLocation(for displayId: CGDirectDisplayID) -> String? {
+        guard let dict = sharedCoreDisplayInfoDictionary(for: displayId) else { return nil }
+        return dict["IODisplayLocation"] as? String
+    }
+
+    private static let sharedCoreDisplayInfoFn: CoreDisplayInfoFn? = {
+        let coreDisplay = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let sym = coreDisplay.flatMap({ dlsym($0, "CoreDisplay_DisplayCreateInfoDictionary") })
+            ?? dlsym(rtldDefault, "CoreDisplay_DisplayCreateInfoDictionary") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CoreDisplayInfoFn.self)
+    }()
+
+    static func sharedCoreDisplayInfoDictionary(for id: CGDirectDisplayID) -> [String: Any]? {
+        guard let fn = sharedCoreDisplayInfoFn,
+              let unmanaged = fn(id) else {
             return nil
         }
         return unmanaged.takeRetainedValue() as? [String: Any]
@@ -2348,13 +2557,15 @@ final class DisplayBlankingTransfer {
         }
     }
 
-    /// 恢复全部屏幕色彩曲线（应用退出 / 切换信号源时调用）
+    /// 恢复全部屏幕色彩曲线（应用退出 / 切换信号源时调用，同步清理软件 Gamma 调光表）
     func restoreAll() {
         lock.lock()
         let hadAny = !blankedDisplayIds.isEmpty || !savedTables.isEmpty
         blankedDisplayIds.removeAll()
         savedTables.removeAll()
         lock.unlock()
+
+        SoftwareGammaDimmer.shared.restoreAll()
 
         if hadAny {
             CGDisplayRestoreColorSyncSettings()
@@ -2391,5 +2602,57 @@ final class DisplayBlankingTransfer {
             green: Array(green.prefix(count)),
             blue: Array(blue.prefix(count))
         )
+    }
+}
+
+/// 实屏校准 AppKit Cocoa 全局屏幕坐标（左下角原点、Y 向上）与 CoreGraphics 全局屏幕坐标（主屏左上角原点、Y 向下）纯转换辅助。
+enum CalibrationCoordinateTransform {
+    /// 将 Cocoa 全局屏幕坐标（如 `NSEvent.mouseLocation`）转换为 CoreGraphics 全局坐标（主屏左上角原点，Y 向下）。
+    static func cocoaScreenPointToCG(_ cocoaPoint: CGPoint, primaryScreenHeight: CGFloat) -> CGPoint {
+        CGPoint(x: cocoaPoint.x, y: primaryScreenHeight - cocoaPoint.y)
+    }
+
+    /// 将 CoreGraphics 全局坐标转换为 Cocoa 全局屏幕坐标（左下角原点，Y 向上）。
+    static func cgPointToCocoaScreen(_ cgPoint: CGPoint, primaryScreenHeight: CGFloat) -> CGPoint {
+        CGPoint(x: cgPoint.x, y: primaryScreenHeight - cgPoint.y)
+    }
+
+    /// 将 Cocoa 全局矩形转换为 CoreGraphics 全局矩形。
+    static func cocoaScreenRectToCG(_ cocoaRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: cocoaRect.origin.x,
+            y: primaryScreenHeight - (cocoaRect.origin.y + cocoaRect.size.height),
+            width: cocoaRect.size.width,
+            height: cocoaRect.size.height
+        )
+    }
+
+    /// 将 CoreGraphics 全局矩形转换为 Cocoa 全局矩形。
+    static func cgRectToCocoaScreen(_ cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: cgRect.origin.x,
+            y: primaryScreenHeight - (cgRect.origin.y + cgRect.size.height),
+            width: cgRect.size.width,
+            height: cgRect.size.height
+        )
+    }
+
+    /// 将 AppKit 鼠标拖拽增量（`NSEvent.deltaX` / `NSEvent.deltaY`，与 `CGEvent.mouseEventDeltaX/Y` 同向，向下为正）
+    /// 规范化为 `(dx, dy)`；若事件增量为 0 且提供了前后 Cocoa 屏幕坐标，则对 Cocoa Y 差值取反得到向下为正的 CG 增量。
+    static func appKitDragDeltaToCG(
+        eventDeltaX: CGFloat,
+        eventDeltaY: CGFloat,
+        previousCocoaPoint: CGPoint? = nil,
+        currentCocoaPoint: CGPoint? = nil
+    ) -> (dx: Double, dy: Double) {
+        let rawDx = Double(eventDeltaX)
+        let rawDy = Double(eventDeltaY)
+        if rawDx.isFinite && rawDy.isFinite && (abs(rawDx) > 1e-9 || abs(rawDy) > 1e-9) {
+            return (dx: rawDx, dy: rawDy)
+        }
+        if let prev = previousCocoaPoint, let curr = currentCocoaPoint {
+            return (dx: Double(curr.x - prev.x), dy: Double(-(curr.y - prev.y)))
+        }
+        return (dx: 0.0, dy: 0.0)
     }
 }

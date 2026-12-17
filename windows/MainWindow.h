@@ -51,10 +51,7 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::FontIcon icon{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::TextBlock label{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::StackPanel trailing{ nullptr };
-        winrt::Microsoft::UI::Xaml::Controls::Grid osEmblemHost{ nullptr };
-        winrt::Microsoft::UI::Xaml::Controls::Grid winLogoGrid{ nullptr };
-        std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 4> winLogoPanes{ nullptr, nullptr, nullptr, nullptr };
-        winrt::Microsoft::UI::Xaml::Shapes::Path appleLogoPath{ nullptr };
+        LiquidGlass::DesktopSilhouetteElements osSilhouette{};
         winrt::Microsoft::UI::Xaml::Controls::FontIcon check{ nullptr };
         bool hovered{ false };
         bool pressed{ false };
@@ -89,6 +86,7 @@ private:
         bool isBuiltin{ false };
         bool isPortrait{ false };
         bool isSmartMonitor{ true };
+        TrayProtocol::DisplayBackend backend{ TrayProtocol::DisplayBackend::Smart };
         bool operator==(DisplaySignatureItem const&) const = default;
     };
 
@@ -104,6 +102,7 @@ private:
 
     void RebuildHeaderButtons();
     void RebuildEmptyCardAction();
+    void RebuildTransferBannerIfNeeded(bool force = false);
     void RebuildBleBannerIfNeeded(bool force = false);
     void RebuildDisplayListIfNeeded(bool force = false);
     void UpdateStatusPillIfNeeded(bool force = false);
@@ -113,6 +112,7 @@ private:
     void UpdateMonitorSwitcher(bool force = false);
     void UpdateSyncToggleVisual();
     void UpdateSourceTiles();
+    void RebuildDdcSourceTilesIfNeeded(bool force = false);
     void UpdateSlidersFromState();
     void UpdateBacklightReadout();
     void UpdateVolumeReadout();
@@ -172,6 +172,8 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_emptyTitleText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_emptyDescText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_emptyActionHost{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_transferBannerHost{ nullptr };
+    std::wstring m_lastTransferBannerSig;
     winrt::Microsoft::UI::Xaml::Controls::Border m_bleBannerHost{ nullptr };
     std::wstring m_lastBleBannerSig;
 
@@ -192,16 +194,23 @@ private:
     bool m_lastStatusPillDark{ false };
     bool m_statusPillInitialized{ false };
     std::vector<SourceTile> m_sourceTiles;
+    winrt::Microsoft::UI::Xaml::Controls::Grid m_ddcSourceGrid{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_ddcSourceHintText{ nullptr };
+    std::wstring m_lastDdcInputSig;
+    bool m_lastDdcInputDark{ false };
 
     // 5. 背光与音量卡片
     winrt::Microsoft::UI::Xaml::Controls::Border m_slidersCard{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_backlightLabel{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::Border m_gammaModeBadge{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_gammaModeBadgeText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_backlightValueText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_backlightUnitText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_sunDimIcon{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::FontIcon m_sunBrightIcon{ nullptr };
     LiquidGlass::PrecisionSlider m_backlightSlider;
     winrt::Microsoft::UI::Xaml::Controls::Border m_slidersDivider{ nullptr };
+    winrt::Microsoft::UI::Xaml::Controls::StackPanel m_volumeBlock{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeLabel{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_volumeValueText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Border m_muteButtonBorder{ nullptr };

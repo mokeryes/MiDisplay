@@ -1,0 +1,378 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - Hex 编解码辅助（供 FileTreeWalker 等模块复用）
+
+extension Data {
+    init?(peerHexString hex: String) {
+        let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(trimmed.count / 2)
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            let nextIdx = trimmed.index(idx, offsetBy: 2)
+            guard let byte = UInt8(trimmed[idx..<nextIdx], radix: 16) else {
+                return nil
+            }
+            bytes.append(byte)
+            idx = nextIdx
+        }
+        self.init(bytes)
+    }
+
+    var peerHexLowercased: String {
+        map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: - Peer Synergy v2 身份持久化与错误定义（无 6 位配对码、无线缆会话加密、向后兼容 v1 JSON）
+
+enum PeerCryptoError: Error, Equatable, CustomStringConvertible {
+    case payloadTooLarge(Int)
+    case handshakeRejected(String)
+    case invalidHandshakeMessage(String)
+    case untrustedPeer
+
+    var description: String {
+        switch self {
+        case .payloadTooLarge(let size):
+            return "frame payload too large: \(size)"
+        case .handshakeRejected(let msg):
+            return "handshake rejected: \(msg)"
+        case .invalidHandshakeMessage(let msg):
+            return "invalid handshake message: \(msg)"
+        case .untrustedPeer:
+            return "untrusted peer"
+        }
+    }
+}
+
+struct TrustedPeerRecord: Codable, Equatable, Sendable {
+    var peerHostId: String
+    var peerHostName: String
+    var peerOs: String
+    var peerIdPubHex: String
+    var pairedAtMs: Int64
+
+    init(
+        peerHostId: String,
+        peerHostName: String,
+        peerOs: String,
+        peerIdPubHex: String = "",
+        pairedAtMs: Int64 = PeerLayoutEngine.currentEpochMs()
+    ) {
+        self.peerHostId = peerHostId
+        self.peerHostName = peerHostName
+        self.peerOs = peerOs.lowercased()
+        self.peerIdPubHex = peerIdPubHex
+        self.pairedAtMs = pairedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.peerHostId = try c.decode(String.self, forKey: .peerHostId)
+        self.peerHostName = try c.decodeIfPresent(String.self, forKey: .peerHostName) ?? ""
+        self.peerOs = (try c.decodeIfPresent(String.self, forKey: .peerOs) ?? "windows").lowercased()
+        self.peerIdPubHex = try c.decodeIfPresent(String.self, forKey: .peerIdPubHex) ?? ""
+        self.pairedAtMs = try c.decodeIfPresent(Int64.self, forKey: .pairedAtMs) ?? 0
+    }
+}
+
+struct PeerRememberedOrigin: Codable, Equatable, Sendable {
+    var xMm: Double
+    var yMm: Double
+    var updatedAtMs: Int64?
+
+    init(xMm: Double, yMm: Double, updatedAtMs: Int64? = nil) {
+        self.xMm = xMm
+        self.yMm = yMm
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+struct PeerPersistedConfig: Codable, Equatable, Sendable {
+    var hostId: String
+    var identityPrivateKeyRawHex: String
+    var pairedPeer: TrustedPeerRecord?
+    /// 保留旧 v1 字段仅用于无损反序列化既有 `peer_identity.json`
+    var sharedLayout: SharedPeerLayout?
+    var unifiedLayout: UnifiedWorkspaceLayout?
+    var lastClockBiasMs: Int64
+    var rememberedDisplayOrigins: [String: PeerRememberedOrigin]?
+
+    init(
+        hostId: String,
+        identityPrivateKeyRawHex: String = "",
+        pairedPeer: TrustedPeerRecord? = nil,
+        sharedLayout: SharedPeerLayout? = nil,
+        unifiedLayout: UnifiedWorkspaceLayout? = nil,
+        lastClockBiasMs: Int64 = 0,
+        rememberedDisplayOrigins: [String: PeerRememberedOrigin]? = nil
+    ) {
+        self.hostId = hostId
+        self.identityPrivateKeyRawHex = identityPrivateKeyRawHex
+        self.pairedPeer = pairedPeer
+        self.sharedLayout = sharedLayout
+        self.unifiedLayout = unifiedLayout
+        self.lastClockBiasMs = lastClockBiasMs
+        self.rememberedDisplayOrigins = rememberedDisplayOrigins
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? UUID().uuidString.lowercased()
+        self.identityPrivateKeyRawHex = try c.decodeIfPresent(String.self, forKey: .identityPrivateKeyRawHex) ?? ""
+        self.pairedPeer = try c.decodeIfPresent(TrustedPeerRecord.self, forKey: .pairedPeer)
+        self.sharedLayout = try? c.decodeIfPresent(SharedPeerLayout.self, forKey: .sharedLayout)
+        self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
+        self.lastClockBiasMs = try c.decodeIfPresent(Int64.self, forKey: .lastClockBiasMs) ?? 0
+        self.rememberedDisplayOrigins = try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)
+    }
+}
+
+final class PeerIdentityStore {
+    let storageURL: URL
+    let workspaceStore: DisplayWorkspaceStore
+    private let lock = NSLock()
+    private var config: PeerPersistedConfig
+
+    static var defaultStorageURL: URL {
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return appSupport
+                .appendingPathComponent("MiDisplay", isDirectory: true)
+                .appendingPathComponent("peer_identity.json", isDirectory: false)
+        }
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("MiDisplay-peer_identity.json", isDirectory: false)
+    }
+
+    init(
+        storageURL: URL = PeerIdentityStore.defaultStorageURL,
+        workspaceStore: DisplayWorkspaceStore? = nil
+    ) {
+        self.storageURL = storageURL
+        let resolvedWorkspaceStore = workspaceStore ?? DisplayWorkspaceStore(
+            storageURL: storageURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(DisplayWorkspaceStore.defaultFilename, isDirectory: false)
+        )
+        self.workspaceStore = resolvedWorkspaceStore
+        self.config = Self.loadOrCreatePersistedConfig(
+            from: storageURL,
+            workspaceStore: resolvedWorkspaceStore
+        )
+    }
+
+    /// 重新加载（或初始化）身份配置，触发旧版 `peer_identity.json` 向独立 `display_workspace.json`
+    /// 的无损幂等迁移，并将 `workspaceStore` 的最新物理布局与原点记忆回填至内存视图。
+    @discardableResult
+    func loadOrCreateConfig() -> PeerPersistedConfig {
+        let loaded = Self.loadOrCreatePersistedConfig(
+            from: storageURL,
+            workspaceStore: workspaceStore
+        )
+        lock.lock()
+        config = loaded
+        lock.unlock()
+        return loaded
+    }
+
+    private static func loadOrCreatePersistedConfig(
+        from storageURL: URL,
+        workspaceStore: DisplayWorkspaceStore
+    ) -> PeerPersistedConfig {
+        var loadedConfig: PeerPersistedConfig
+        if let data = try? Data(contentsOf: storageURL),
+           let decoded = try? JSONDecoder().decode(PeerPersistedConfig.self, from: data),
+           !decoded.hostId.isEmpty {
+            loadedConfig = decoded
+        } else {
+            loadedConfig = PeerPersistedConfig(
+                hostId: UUID().uuidString.lowercased(),
+                pairedPeer: nil,
+                sharedLayout: nil,
+                unifiedLayout: nil,
+                lastClockBiasMs: 0
+            )
+            writeConfig(identityOnlySnapshot(loadedConfig), to: storageURL)
+        }
+
+        let workspace = workspaceStore.loadWorkspace(legacyConfig: loadedConfig)
+        loadedConfig.unifiedLayout = workspace.unifiedLayout
+        loadedConfig.rememberedDisplayOrigins = workspace.rememberedDisplayOrigins.isEmpty
+            ? nil
+            : workspace.rememberedDisplayOrigins
+        return loadedConfig
+    }
+
+    var hostId: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.hostId
+    }
+
+    var pairedPeer: TrustedPeerRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.pairedPeer
+    }
+
+    var unifiedLayout: UnifiedWorkspaceLayout? {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.unifiedLayout
+    }
+
+    var lastClockBiasMs: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.lastClockBiasMs
+    }
+
+    var rememberedDisplayOrigins: [String: CGPoint] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let map = config.rememberedDisplayOrigins else { return [:] }
+        var out: [String: CGPoint] = [:]
+        out.reserveCapacity(map.count)
+        for (key, origin) in map {
+            out[key] = CGPoint(x: origin.xMm, y: origin.yMm)
+        }
+        return out
+    }
+
+    var rememberedDisplayOriginRecords: [String: PeerRememberedOrigin] {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.rememberedDisplayOrigins ?? [:]
+    }
+
+    var manualDiagonalInches: [String: Double] {
+        workspaceStore.manualDiagonalInches
+    }
+
+    func savePairedPeer(_ peer: TrustedPeerRecord) {
+        lock.lock()
+        config.pairedPeer = peer
+        let fullSnapshot = config
+        lock.unlock()
+        let snapshot = workspaceStore.isPersistedOnDisk
+            ? Self.identityOnlySnapshot(fullSnapshot)
+            : fullSnapshot
+        Self.writeConfig(snapshot, to: storageURL)
+    }
+
+    func clearPairedPeer(nowMs: Int64 = PeerLayoutEngine.currentEpochMs()) {
+        lock.lock()
+        let localHostId = config.hostId
+        config.pairedPeer = nil
+        config.sharedLayout = nil
+        config.lastClockBiasMs = 0
+
+        let currentLayout = workspaceStore.unifiedLayout ?? config.unifiedLayout
+        let currentOrigins = workspaceStore.rememberedDisplayOrigins.isEmpty
+            ? (config.rememberedDisplayOrigins ?? [:])
+            : workspaceStore.rememberedDisplayOrigins
+        let stripped = PeerLayoutEngine.stripRemotePeerDisplaysOnUnpair(
+            from: currentLayout,
+            localHostId: localHostId,
+            rememberedOrigins: currentOrigins,
+            nowMs: nowMs
+        )
+        config.unifiedLayout = stripped.layout
+        config.rememberedDisplayOrigins = stripped.rememberedOrigins.isEmpty ? nil : stripped.rememberedOrigins
+        let fullSnapshot = config
+        lock.unlock()
+
+        let workspaceSaved = workspaceStore.replaceWorkspaceState(
+            unifiedLayout: stripped.layout,
+            rememberedDisplayOrigins: stripped.rememberedOrigins
+        )
+        let identitySnapshot = workspaceSaved
+            ? Self.identityOnlySnapshot(fullSnapshot)
+            : fullSnapshot
+        Self.writeConfig(identitySnapshot, to: storageURL)
+    }
+
+    func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
+        let workspaceSaved = workspaceStore.saveUnifiedLayout(layout)
+        let synced = workspaceStore.currentWorkspace
+        lock.lock()
+        config.unifiedLayout = synced.unifiedLayout
+        config.rememberedDisplayOrigins = synced.rememberedDisplayOrigins.isEmpty
+            ? nil
+            : synced.rememberedDisplayOrigins
+        let fallbackSnapshot = workspaceSaved ? nil : config
+        lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
+    }
+
+    func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+        let workspaceSaved = workspaceStore.saveRememberedDisplayOrigins(origins)
+        let synced = workspaceStore.rememberedDisplayOrigins
+        lock.lock()
+        config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        let fallbackSnapshot = workspaceSaved ? nil : config
+        lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
+    }
+
+    func upsertRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {
+        let workspaceSaved = workspaceStore.upsertRememberedDisplayOrigins(origins)
+        let synced = workspaceStore.rememberedDisplayOrigins
+        lock.lock()
+        config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        let fallbackSnapshot = workspaceSaved ? nil : config
+        lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
+    }
+
+    func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) {
+        workspaceStore.setManualDiagonalInches(inches, forDisplayKey: displayKey)
+    }
+
+    func saveClockBiasMs(_ biasMs: Int64) {
+        lock.lock()
+        guard config.lastClockBiasMs != biasMs else {
+            lock.unlock()
+            return
+        }
+        config.lastClockBiasMs = biasMs
+        let fullSnapshot = config
+        lock.unlock()
+        let snapshot = workspaceStore.isPersistedOnDisk
+            ? Self.identityOnlySnapshot(fullSnapshot)
+            : fullSnapshot
+        Self.writeConfig(snapshot, to: storageURL)
+    }
+
+    private static func identityOnlySnapshot(_ cfg: PeerPersistedConfig) -> PeerPersistedConfig {
+        PeerPersistedConfig(
+            hostId: cfg.hostId,
+            identityPrivateKeyRawHex: cfg.identityPrivateKeyRawHex,
+            pairedPeer: cfg.pairedPeer,
+            sharedLayout: cfg.sharedLayout,
+            unifiedLayout: nil,
+            lastClockBiasMs: cfg.lastClockBiasMs,
+            rememberedDisplayOrigins: nil
+        )
+    }
+
+    private static func writeConfig(_ cfg: PeerPersistedConfig, to url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        guard let data = try? JSONEncoder().encode(cfg) else { return }
+        try? data.write(to: url, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}

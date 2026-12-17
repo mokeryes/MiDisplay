@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -782,6 +783,127 @@ namespace BleProtocol
 
         bool operator==(DiscoveredBleDevice const& other) const = default;
     };
+
+    inline constexpr uint64_t kDiscoveredPruneAgeMs = 60000ULL;
+    inline constexpr uint64_t kFailedAddressDeprioritizeMs = 15000ULL;
+
+    // 清理超过 maxAgeMs 未再收到广播的陈旧扫描缓存条目，返回清除条目数
+    inline size_t PruneStaleDiscoveredDevices(
+        std::unordered_map<uint64_t, DiscoveredBleDevice>& discovered,
+        uint64_t nowMs,
+        uint64_t maxAgeMs = kDiscoveredPruneAgeMs) noexcept
+    {
+        size_t removed = 0;
+        for (auto it = discovered.begin(); it != discovered.end(); )
+        {
+            auto const& item = it->second;
+            if (nowMs > item.lastSeenMs && (nowMs - item.lastSeenMs) > maxAgeMs)
+            {
+                it = discovered.erase(it);
+                ++removed;
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    // 按新鲜度（lastSeenMs >= minLastSeenMs）、失败短期降权与 RSSI 从扫描缓存中挑选最佳目标蓝牙地址：
+    // - 严格忽略 minLastSeenMs 之前的历史缓存（100% 免疫已轮换的旧 RPA 死地址）
+    // - 处于近期失败降权期的地址仅降权而不拉黑（唯一活跃候选仍立即选中，避免未换 MAC 的设备被锁死）
+    template <typename ClaimedPred, typename ReservedPred>
+    inline std::optional<uint64_t> SelectDiscoveredBleAddress(
+        std::unordered_map<uint64_t, DiscoveredBleDevice> const& discovered,
+        std::string_view targetDeviceId,
+        std::optional<uint64_t> preferredAddress,
+        uint64_t minLastSeenMs,
+        std::unordered_set<uint64_t> const& rejectedAddresses,
+        ClaimedPred&& claimedByOther,
+        ReservedPred&& deviceIdReservedByOther,
+        std::unordered_map<uint64_t, uint64_t> const& recentlyFailedAddresses,
+        uint64_t nowMs)
+    {
+        auto isDeprioritized = [&](uint64_t addr) noexcept -> bool {
+            auto it = recentlyFailedAddresses.find(addr);
+            return it != recentlyFailedAddresses.end() && nowMs < it->second;
+        };
+
+        auto isBetterCandidate = [](bool candDeprioritized, int candRssi, uint64_t candAddr,
+                                    bool bestDeprioritized, int bestRssi, uint64_t bestAddr) noexcept -> bool {
+            if (candDeprioritized != bestDeprioritized)
+            {
+                return !candDeprioritized;
+            }
+            if (candRssi != bestRssi)
+            {
+                return candRssi > bestRssi;
+            }
+            return candAddr < bestAddr;
+        };
+
+        // 1. 优先精确匹配持久化 8 位设备短 ID
+        if (!targetDeviceId.empty())
+        {
+            std::optional<uint64_t> best;
+            bool bestDeprioritized = true;
+            int bestRssi = -999;
+            for (auto const& kv : discovered)
+            {
+                auto const& item = kv.second;
+                if (item.lastSeenMs < minLastSeenMs) continue;
+                if (rejectedAddresses.count(item.bluetoothAddress) > 0) continue;
+                if (claimedByOther(item.bluetoothAddress)) continue;
+                if (item.deviceId && *item.deviceId == targetDeviceId)
+                {
+                    bool deprioritized = isDeprioritized(item.bluetoothAddress);
+                    if (!best || isBetterCandidate(deprioritized, item.rssi, item.bluetoothAddress,
+                                                   bestDeprioritized, bestRssi, *best))
+                    {
+                        best = item.bluetoothAddress;
+                        bestDeprioritized = deprioritized;
+                        bestRssi = item.rssi;
+                    }
+                }
+            }
+            return best;
+        }
+
+        // 2. 未指定短 ID 时优先匹配记住的蓝牙地址（同样必须满足新鲜度要求）
+        if (preferredAddress &&
+            rejectedAddresses.count(*preferredAddress) == 0 &&
+            !claimedByOther(*preferredAddress))
+        {
+            auto it = discovered.find(*preferredAddress);
+            if (it != discovered.end() && it->second.lastSeenMs >= minLastSeenMs)
+            {
+                return *preferredAddress;
+            }
+        }
+
+        // 3. 兼容旧版无短 ID APK：选择未降权且信号最强、未被其他会话预留的活跃设备
+        std::optional<uint64_t> fallback;
+        bool bestDeprioritized = true;
+        int bestRssi = -999;
+        for (auto const& kv : discovered)
+        {
+            auto const& item = kv.second;
+            if (item.lastSeenMs < minLastSeenMs) continue;
+            if (rejectedAddresses.count(item.bluetoothAddress) > 0) continue;
+            if (claimedByOther(item.bluetoothAddress)) continue;
+            if (item.deviceId && deviceIdReservedByOther(*item.deviceId)) continue;
+            bool deprioritized = isDeprioritized(item.bluetoothAddress);
+            if (!fallback || isBetterCandidate(deprioritized, item.rssi, item.bluetoothAddress,
+                                               bestDeprioritized, bestRssi, *fallback))
+            {
+                fallback = item.bluetoothAddress;
+                bestDeprioritized = deprioritized;
+                bestRssi = item.rssi;
+            }
+        }
+        return fallback;
+    }
 
     // MARK: - BLE 命令编解码与行缓冲
 
@@ -1671,6 +1793,8 @@ namespace BleProtocol
         std::string linkedDisplayKey;
         // 用户显式「互换对应」后置 true，自愈逻辑绝不撤销；缺省 false，向后兼容旧版注册表 JSON
         bool manualDisplayOverride{ false };
+        // 最近一次在本机物理活跃时锁定的合法物理输入端口（23/24/29/30）；缺省为 nullopt，向后兼容旧版注册表 JSON
+        std::optional<int> lastKnownLocalPort;
 
         std::string DisplayName() const
         {
@@ -1729,6 +1853,10 @@ namespace BleProtocol
             out += ",\"linkedDisplayKey\":" + Detail::JsonEscape(p.linkedDisplayKey);
             out += ",\"manualDisplayOverride\":";
             out += p.manualDisplayOverride ? "true" : "false";
+            if (p.lastKnownLocalPort.has_value() && IsValidSourceId(*p.lastKnownLocalPort))
+            {
+                out += ",\"lastKnownLocalPort\":" + std::to_string(*p.lastKnownLocalPort);
+            }
             out.push_back('}');
         }
         out.push_back(']');
@@ -1782,6 +1910,12 @@ namespace BleProtocol
 
             if (auto const* n = item.Find("manualDisplayOverride"); n && n->type == Detail::JsonValue::Type::Bool)
                 p.manualDisplayOverride = n->boolVal;
+
+            if (auto const* n = item.Find("lastKnownLocalPort");
+                n && n->type == Detail::JsonValue::Type::Int && IsValidSourceId(n->intVal))
+            {
+                p.lastKnownLocalPort = n->intVal;
+            }
 
             result.push_back(std::move(p));
         }

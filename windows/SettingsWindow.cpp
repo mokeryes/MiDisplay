@@ -2,6 +2,7 @@
 #include "SettingsWindow.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <commdlg.h>
 #include <filesystem>
@@ -16,6 +17,7 @@
 #include "Adb.h"
 #include "AppLogger.h"
 #include "BleProtocol.h"
+#include "ClipboardAndFileSync.h"
 #include "LanScanner.h"
 #include "Log.h"
 #include "Startup.h"
@@ -41,6 +43,15 @@ namespace
     // 严格隔离 wingdi.h 的 Rectangle / Ellipse 宏与全局函数，严禁 using namespace Shapes！
     using XamlEllipse = winrt::Microsoft::UI::Xaml::Shapes::Ellipse;
     using XamlRectangle = winrt::Microsoft::UI::Xaml::Shapes::Rectangle;
+
+    std::wstring ExtractShortFolderName(std::wstring const& fullPath)
+    {
+        if (fullPath.empty()) return L"MiDisplay";
+        std::filesystem::path p(fullPath);
+        auto name = p.filename().wstring();
+        if (name.empty() && p.has_parent_path()) name = p.parent_path().filename().wstring();
+        return name.empty() ? fullPath : name;
+    }
 
     constexpr double kWindowWidthDip = 780.0;
     constexpr double kWindowHeightDip = 600.0;
@@ -182,6 +193,51 @@ namespace
         txt.Foreground(Ui::Brush(p.Titanium));
         badge.Child(txt);
         return badge;
+    }
+
+    // 连接介质文案 + 图标（与 macOS 端统一）：
+    //   本机有线/对端无线、本机无线/对端有线、有线直连/有线连接、无线连接、局域网连接
+    struct PeerTransportLabel
+    {
+        std::wstring text;
+        wchar_t const* glyph;
+    };
+
+    PeerTransportLabel DescribePeerTransport(
+        TrayProtocol::PeerTransportKind local,
+        TrayProtocol::PeerTransportKind remote,
+        bool isLinkLocal)
+    {
+        using Kind = TrayProtocol::PeerTransportKind;
+        constexpr wchar_t const* kWiredGlyph = L"\uE839";   // Ethernet
+        constexpr wchar_t const* kWifiGlyph = L"\uE701";    // Wi-Fi
+        constexpr wchar_t const* kNetworkGlyph = L"\uE774"; // Globe / Network
+
+        if (local == Kind::Wired && remote == Kind::Wifi)
+        {
+            return { L"本机有线/对端无线", kWiredGlyph };
+        }
+        if (local == Kind::Wifi && remote == Kind::Wired)
+        {
+            return { L"本机无线/对端有线", kWifiGlyph };
+        }
+        if (local == Kind::Wired)
+        {
+            return { isLinkLocal ? L"有线直连" : L"有线连接", kWiredGlyph };
+        }
+        if (local == Kind::Wifi)
+        {
+            return { L"无线连接", kWifiGlyph };
+        }
+        if (remote == Kind::Wired)
+        {
+            return { L"有线连接", kWiredGlyph };
+        }
+        if (remote == Kind::Wifi)
+        {
+            return { L"无线连接", kWifiGlyph };
+        }
+        return { L"局域网连接", kNetworkGlyph };
     }
 
     Border CreateJadeTagPill(std::wstring const& text, UiPalette const& p)
@@ -438,7 +494,7 @@ namespace
         case Hotkeys::ControlTargetMode::SelectedMonitor:
             return L"始终控制主面板当前选中的显示器";
         case Hotkeys::ControlTargetMode::AllOnline:
-            return L"同步调节所有已连接的红米显示器";
+            return L"同步调节所有已连接的外接显示器";
         case Hotkeys::ControlTargetMode::FixedMonitor:
             return L"控制指定显示器";
         }
@@ -473,7 +529,7 @@ namespace
         switch (mode)
         {
         case Hotkeys::ControlTargetMode::AllOnline:
-            return L"一键将所有已连接红米显示器联动切换至同一信号源（软 KVM）";
+            return L"一键将所有已连接外接显示器联动切换至同一信号源（软 KVM）";
         case Hotkeys::ControlTargetMode::CursorScreen:
             return L"切换鼠标所在物理屏幕对应的显示器，内置屏自动回退当前选中";
         case Hotkeys::ControlTargetMode::SelectedMonitor:
@@ -536,6 +592,7 @@ SettingsWindow::SettingsWindow()
     m_window = Window();
     m_window.ExtendsContentIntoTitleBar(true);
     check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&m_hwnd));
+    Ui::ApplyAppWindowIcon(m_hwnd);
     m_window.Title(L"MiDisplay — 显示器设置");
     m_appWindow = m_window.AppWindow();
     m_appWindow.Title(L"MiDisplay — 显示器设置");
@@ -646,10 +703,12 @@ void SettingsWindow::BuildUi()
     topRightControls.VerticalAlignment(VerticalAlignment::Center);
 
     m_paneSegment = LiquidGlass::SegmentedCapsule(m_palette, 36.0, true);
-    m_paneSegment.Root().Width(236.0);
-    m_paneSegment.SetLabels({ L"显示器", L"通用与快捷键" }, 0);
+    m_paneSegment.Root().Width(324.0);
+    m_paneSegment.SetLabels({ L"显示器", L"双机协同", L"通用与快捷键" }, 0);
     m_paneSegment.OnSelectionChanged([this](int idx) {
-        SwitchPane(idx == 1 ? Pane::General : Pane::Monitors);
+        if (idx == 0) SwitchPane(Pane::Monitors);
+        else if (idx == 1) SwitchPane(Pane::Synergy);
+        else SwitchPane(Pane::General);
     });
     topRightControls.Children().Append(m_paneSegment.Root());
 
@@ -691,7 +750,21 @@ void SettingsWindow::BuildUi()
     Grid::SetRow(m_monitorsPaneHost, 2);
     m_root.Children().Append(m_monitorsPaneHost);
 
-    // 页签 2：通用与快捷键滚动宿主
+    // 页签 2：双机协同滚动宿主
+    m_synergyPaneHost = ScrollViewer();
+    m_synergyPaneHost.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+    m_synergyPaneHost.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+    m_synergyPaneHost.Visibility(Visibility::Collapsed);
+
+    m_synergyStack = StackPanel();
+    m_synergyStack.Spacing(14.0);
+    m_synergyStack.Padding(Thickness{ 20.0, 0.0, 20.0, 24.0 });
+    m_synergyPaneHost.Content(m_synergyStack);
+
+    Grid::SetRow(m_synergyPaneHost, 2);
+    m_root.Children().Append(m_synergyPaneHost);
+
+    // 页签 3：通用与快捷键滚动宿主
     m_generalPaneHost = ScrollViewer();
     m_generalPaneHost.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     m_generalPaneHost.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
@@ -725,6 +798,7 @@ void SettingsWindow::BuildUi()
     m_window.SetTitleBar(m_dragRegion);
 
     RebuildTopContextButton();
+    RebuildSynergyPane();
     RebuildGeneralPane();
 }
 
@@ -772,6 +846,8 @@ void SettingsWindow::ApplyTheme()
     m_paneSegment.ApplyPalette(m_palette);
     RebuildTopContextButton();
     RebuildMonitorsPane();
+    m_lastSynergySig.clear();
+    RebuildSynergyPane();
     RebuildGeneralPane();
 }
 
@@ -839,11 +915,25 @@ void SettingsWindow::SwitchPane(Pane pane)
     }
 
     m_activePane = pane;
+    wchar_t const* headerText = L"显示器设置";
+    wchar_t const* winTitle = L"MiDisplay — 显示器设置";
+    int segIdx = 0;
+    if (pane == Pane::Synergy)
+    {
+        headerText = L"双机协同";
+        winTitle = L"MiDisplay — 双机协同";
+        segIdx = 1;
+    }
+    else if (pane == Pane::General)
+    {
+        headerText = L"通用与快捷键";
+        winTitle = L"MiDisplay — 通用与快捷键";
+        segIdx = 2;
+    }
     if (m_headerTitle)
     {
-        m_headerTitle.Text(pane == Pane::Monitors ? L"显示器设置" : L"通用与快捷键");
+        m_headerTitle.Text(headerText);
     }
-    wchar_t const* winTitle = (pane == Pane::Monitors) ? L"MiDisplay — 显示器设置" : L"MiDisplay — 通用与快捷键";
     if (m_window)
     {
         m_window.Title(winTitle);
@@ -852,16 +942,29 @@ void SettingsWindow::SwitchPane(Pane pane)
     {
         m_appWindow.Title(winTitle);
     }
-    m_paneSegment.SetSelectedIndex(pane == Pane::Monitors ? 0 : 1, false);
+    m_paneSegment.SetSelectedIndex(segIdx, false);
     if (m_monitorsPaneHost)
     {
         m_monitorsPaneHost.Visibility(pane == Pane::Monitors ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_synergyPaneHost)
+    {
+        m_synergyPaneHost.Visibility(pane == Pane::Synergy ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_generalPaneHost)
     {
         m_generalPaneHost.Visibility(pane == Pane::General ? Visibility::Visible : Visibility::Collapsed);
     }
-    if (pane == Pane::General)
+    if (pane == Pane::Synergy)
+    {
+        m_lastSynergySig.clear();
+        RebuildSynergyPane();
+        if (OnCommand)
+        {
+            OnCommand(TrayProtocol::Command::PeerScanNow, 0);
+        }
+    }
+    else if (pane == Pane::General)
     {
         if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
         {
@@ -921,6 +1024,10 @@ void SettingsWindow::Show()
         }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
+        if (m_activePane == Pane::Synergy && BuildSynergySignature() != m_lastSynergySig)
+        {
+            RebuildSynergyPane();
+        }
         ConfigureWindowSize(true);
     }
     else
@@ -928,6 +1035,10 @@ void SettingsWindow::Show()
         if (ComputeUnionSupportedInputsMask() != m_lastRenderedHotkeyInputsMask)
         {
             RebuildGeneralPane();
+        }
+        if (m_activePane == Pane::Synergy && BuildSynergySignature() != m_lastSynergySig)
+        {
+            RebuildSynergyPane();
         }
         SyncGeneralControlsFromConfig();
         RefreshLogSizeLabel();
@@ -938,7 +1049,17 @@ void SettingsWindow::Show()
     SetForegroundWindow(m_hwnd);
     ConfigureWindowSize(false);
 
-    // 首次打开且尚未配好显示器（或从未自动扫过）时自动扫描局域网 IP
+    // 仅当存在已保存智能屏配置或已连接智能屏时，才按需自动扫描局域网 :5555 ADB IP
+    bool hasSavedSmartProfile = !m_bindableProfiles.empty();
+    bool hasConnectedSmartDisplay = false;
+    for (auto const& d : m_physicalDisplays)
+    {
+        if (d.IsConfigurableSmartMonitor())
+        {
+            hasConnectedSmartDisplay = true;
+            break;
+        }
+    }
     bool hasConfiguredTransport = false;
     for (auto const& p : m_bindableProfiles)
     {
@@ -948,11 +1069,21 @@ void SettingsWindow::Show()
             break;
         }
     }
-    if (!hasConfiguredTransport || !m_hasAutoScanned)
+    if (m_activePane == Pane::Synergy && OnCommand)
+    {
+        OnCommand(TrayProtocol::Command::PeerScanNow, 0);
+    }
+    if ((hasSavedSmartProfile || hasConnectedSmartDisplay) && (!hasConfiguredTransport || !m_hasAutoScanned))
     {
         m_hasAutoScanned = true;
         StartLanScan();
     }
+}
+
+void SettingsWindow::ShowOnSynergyPane()
+{
+    SwitchPane(Pane::Synergy);
+    Show();
 }
 
 void SettingsWindow::Hide()
@@ -1061,6 +1192,13 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
         }
     }
 
+    if (!m_snapshot.screenCalibrationActive && m_canvasDragging)
+    {
+        m_canvasDragging = false;
+        m_canvasDragIndex = -1;
+        m_canvasDirty = false;
+    }
+
     if (IsVisible() && m_activePane == Pane::Monitors)
     {
         bool anyFieldFocused =
@@ -1084,6 +1222,18 @@ void SettingsWindow::ApplySnapshot(TrayProtocol::Snapshot const& state)
             }
         }
         RefreshLiveIndicatorsFromSnapshot();
+    }
+    else if (m_activePane == Pane::Synergy && !m_canvasDragging)
+    {
+        bool manualIpFocused = (m_peerManualIpField && m_peerManualIpField.FocusState() != FocusState::Unfocused);
+        if (!manualIpFocused)
+        {
+            std::wstring sig = BuildSynergySignature();
+            if (sig != m_lastSynergySig)
+            {
+                RebuildSynergyPane();
+            }
+        }
     }
     else if (IsVisible() && m_activePane == Pane::General && !m_recordingAction.has_value())
     {
@@ -1167,7 +1317,7 @@ void SettingsWindow::EnsureValidSelection()
     {
         for (auto const& d : m_physicalDisplays)
         {
-            if (d.IsConfigurableSmartMonitor() && d.stableKey == m_selectedDisplayKey)
+            if (d.IsExternalDisplay() && d.stableKey == m_selectedDisplayKey)
             {
                 return;
             }
@@ -1184,10 +1334,20 @@ void SettingsWindow::EnsureValidSelection()
         }
     }
 
-    // 默认选中第一块可配置的智能外接物理屏
+    // 默认优先选中第一块智能外接物理屏，其次选中第一块普通外接物理屏（DDC/CI 或软件调光）
     for (auto const& d : m_physicalDisplays)
     {
         if (d.IsConfigurableSmartMonitor())
+        {
+            m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
+            m_selectedDisplayKey = d.stableKey;
+            m_selectedOfflineProfileId.clear();
+            return;
+        }
+    }
+    for (auto const& d : m_physicalDisplays)
+    {
+        if (d.IsExternalDisplay())
         {
             m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
             m_selectedDisplayKey = d.stableKey;
@@ -1325,9 +1485,24 @@ SystemDisplay::DisplayInfo const* SettingsWindow::FindSelectedPhysicalDisplay() 
     }
     for (auto const& d : m_physicalDisplays)
     {
-        if (d.IsConfigurableSmartMonitor() && d.stableKey == m_selectedDisplayKey)
+        if (d.IsExternalDisplay() && d.stableKey == m_selectedDisplayKey)
         {
             return &d;
+        }
+    }
+    return nullptr;
+}
+
+TrayProtocol::PhysicalDisplaySlot const* SettingsWindow::FindSnapshotPhysicalSlot(std::wstring const& stableKey) const
+{
+    if (!m_hasSnapshot || stableKey.empty()) return nullptr;
+    int count = std::clamp(m_snapshot.physicalDisplayCount, 0, TrayProtocol::MaxMonitors);
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& slot = m_snapshot.physicalDisplays[i];
+        if (stableKey == slot.stableKey)
+        {
+            return &slot;
         }
     }
     return nullptr;
@@ -1679,6 +1854,16 @@ std::wstring SettingsWindow::BuildSidebarSignature() const
         sig += d.isBuiltin ? L"1" : L"0";
         sig += d.isSmartMonitor ? L"1" : L"0";
         sig += d.isPrimary ? L"1" : L"0";
+        if (!d.isBuiltin && !d.isSmartMonitor)
+        {
+            if (auto const* slot = FindSnapshotPhysicalSlot(d.stableKey))
+            {
+                sig += L"B" + std::to_wstring(static_cast<int>(slot->backend))
+                    + (slot->ddcProbed ? L"P1" : L"P0")
+                    + (slot->ddcVolumeSupported ? L"V1" : L"V0")
+                    + L"A" + std::to_wstring(slot->anchoredLocalInputCode);
+            }
+        }
         auto mapIt = mapping.monitorIdByDisplayKey.find(d.stableKey);
         if (mapIt != mapping.monitorIdByDisplayKey.end())
         {
@@ -1800,20 +1985,24 @@ void SettingsWindow::RebuildSidebar()
     Grid::SetColumn(titleLeft, 0);
     headerRow.Children().Append(titleLeft);
 
-    auto scanBtn = LiquidGlass::CreateInkCapsuleButton(
-        m_lanScanning ? L"扫描中…" : L"扫描 IP",
-        p,
-        m_lanScanning ? std::function<void()>{} : std::function<void()>{ [this] { StartLanScan(); } },
-        false,
-        26.0);
-    scanBtn.Padding(Thickness{ 11.0, 0.0, 11.0, 0.0 });
-    if (m_lanScanning)
+    bool const showSmartIpScan = (smartCount > 0 || !m_bindableProfiles.empty() || m_lanScanning || !m_unassignedIps.empty());
+    if (showSmartIpScan)
     {
-        scanBtn.Opacity(0.55);
-        scanBtn.IsHitTestVisible(false);
+        auto scanBtn = LiquidGlass::CreateInkCapsuleButton(
+            m_lanScanning ? L"扫描中…" : L"扫描 IP",
+            p,
+            m_lanScanning ? std::function<void()>{} : std::function<void()>{ [this] { StartLanScan(); } },
+            false,
+            26.0);
+        scanBtn.Padding(Thickness{ 11.0, 0.0, 11.0, 0.0 });
+        if (m_lanScanning)
+        {
+            scanBtn.Opacity(0.55);
+            scanBtn.IsHitTestVisible(false);
+        }
+        Grid::SetColumn(scanBtn, 1);
+        headerRow.Children().Append(scanBtn);
     }
-    Grid::SetColumn(scanBtn, 1);
-    headerRow.Children().Append(scanBtn);
 
     Grid::SetRow(headerRow, 0);
     cardLayout.Children().Append(headerRow);
@@ -1828,9 +2017,9 @@ void SettingsWindow::RebuildSidebar()
 
     for (auto const& d : m_physicalDisplays)
     {
-        if (d.isBuiltin || !d.isSmartMonitor)
+        if (d.isBuiltin)
         {
-            // 内置笔记本屏与普通非智能外接屏（如 XMI27B2）：统一渲染为虚线降权只读行（不可点选、不接收拖放）
+            // 内置笔记本屏：始终渲染为虚线降权只读行（绝不劫持、不可点选、不接收拖放）
             Grid readonlyWrap;
             readonlyWrap.Opacity(0.65);
 
@@ -1909,6 +2098,120 @@ void SettingsWindow::RebuildSidebar()
 
             readonlyWrap.Children().Append(row);
             listPanel.Children().Append(readonlyWrap);
+            continue;
+        }
+
+        if (!d.IsConfigurableSmartMonitor())
+        {
+            // 非智能外接显示器（Tier 2 DDC/CI 或 Tier 3 软件调光）：支持点选配置，但不接收智能屏 ADB IP 拖放
+            bool isSelected = (m_selectionKind == SidebarSelectionKind::PhysicalDisplay
+                && m_selectedDisplayKey == d.stableKey);
+            auto const* snapSlot = FindSnapshotPhysicalSlot(d.stableKey);
+            bool isDdc = snapSlot && (snapSlot->backend == TrayProtocol::DisplayBackend::Ddc);
+
+            Border extRow;
+            extRow.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+            extRow.Padding(Thickness{ 10.0, 10.0, 10.0, 10.0 });
+            extRow.BorderThickness(LiquidGlass::UniformThickness(isSelected ? 1.5 : 1.0));
+            extRow.Background(Ui::Brush(isSelected ? p.Surface : p.Tile));
+            extRow.BorderBrush(Ui::Brush(isSelected ? p.InkCapsuleFill : Ui::Rgba(0, 0, 0, 0)));
+
+            Grid topRow;
+            topRow.ColumnSpacing(10.0);
+            ColumnDefinition ec0; ec0.Width(GridLength{ 0.0, GridUnitType::Auto });
+            ColumnDefinition ec1; ec1.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition ec2; ec2.Width(GridLength{ 0.0, GridUnitType::Auto });
+            topRow.ColumnDefinitions().Append(ec0);
+            topRow.ColumnDefinitions().Append(ec1);
+            topRow.ColumnDefinitions().Append(ec2);
+
+            Border iconWell;
+            iconWell.Width(32.0);
+            iconWell.Height(32.0);
+            iconWell.CornerRadius(LiquidGlass::UniformRadius(Ui::kIconWellRadius));
+            if (isSelected)
+            {
+                iconWell.Background(Ui::Brush(p.InkCapsuleFill));
+                UiPalette inv = p;
+                inv.Ink = p.InkCapsuleText;
+                iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, d.IsPortrait(), true, inv, 22.0));
+            }
+            else
+            {
+                iconWell.Background(Ui::Brush(p.Surface));
+                iconWell.BorderThickness(LiquidGlass::UniformThickness(0.75));
+                iconWell.BorderBrush(Ui::Brush(p.Hairline));
+                iconWell.Child(LiquidGlass::CreateMonitorOrientationIcon(false, d.IsPortrait(), true, p, 22.0));
+            }
+            Grid::SetColumn(iconWell, 0);
+            topRow.Children().Append(iconWell);
+
+            StackPanel nameCol;
+            nameCol.Spacing(2.0);
+            nameCol.VerticalAlignment(VerticalAlignment::Center);
+
+            StackPanel nameAndBadge;
+            nameAndBadge.Orientation(Orientation::Horizontal);
+            nameAndBadge.Spacing(6.0);
+            TextBlock titleTxt;
+            titleTxt.Text(hstring(d.friendlyName.empty() ? d.gdiDeviceName : d.friendlyName));
+            titleTxt.FontSize(13.5);
+            titleTxt.FontWeight(FontWeights::SemiBold());
+            titleTxt.Foreground(Ui::Brush(p.Ink));
+            titleTxt.MaxLines(1);
+            titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            nameAndBadge.Children().Append(titleTxt);
+            if (d.isPrimary)
+            {
+                nameAndBadge.Children().Append(CreateMainDisplayBadge(p));
+            }
+            nameCol.Children().Append(nameAndBadge);
+
+            TextBlock subTxt;
+            subTxt.Text(hstring(d.Subtitle()));
+            subTxt.FontSize(11.0);
+            subTxt.Foreground(Ui::Brush(p.Titanium));
+            subTxt.MaxLines(1);
+            subTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            nameCol.Children().Append(subTxt);
+
+            Grid::SetColumn(nameCol, 1);
+            topRow.Children().Append(nameCol);
+
+            Border modePill;
+            modePill.CornerRadius(LiquidGlass::UniformRadius(9.0));
+            modePill.Padding(Thickness{ 7.0, 2.0, 7.0, 2.0 });
+            modePill.Background(Ui::Brush(isDdc ? p.JadeWash : p.Surface));
+            modePill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+            modePill.BorderBrush(Ui::Brush(isDdc ? Ui::WithAlpha(p.Jade, 0.35) : p.Hairline));
+            modePill.VerticalAlignment(VerticalAlignment::Center);
+
+            TextBlock modeTxt;
+            modeTxt.Text(isDdc ? L"DDC/CI" : L"软件调光");
+            modeTxt.FontSize(10.5);
+            modeTxt.FontWeight(FontWeights::SemiBold());
+            modeTxt.Foreground(Ui::Brush(isDdc ? p.Jade : p.Titanium));
+            modePill.Child(modeTxt);
+            Grid::SetColumn(modePill, 2);
+            topRow.Children().Append(modePill);
+
+            extRow.Child(topRow);
+
+            std::wstring keyCopy = d.stableKey;
+            extRow.Tapped([this, keyCopy](auto const&, TappedRoutedEventArgs const&) {
+                if (m_selectionKind == SidebarSelectionKind::PhysicalDisplay && m_selectedDisplayKey == keyCopy)
+                {
+                    return;
+                }
+                CommitPendingEdits();
+                StopBleDiscovery();
+                m_selectionKind = SidebarSelectionKind::PhysicalDisplay;
+                m_selectedDisplayKey = keyCopy;
+                m_selectedOfflineProfileId.clear();
+                RebuildMonitorsPane();
+            });
+
+            listPanel.Children().Append(extRow);
             continue;
         }
 
@@ -2445,6 +2748,9 @@ void SettingsWindow::RebuildMonitorDetail()
     m_adbIpField = nullptr;
     m_bleDeviceIdField = nullptr;
     m_bleTokenField = nullptr;
+    m_ddcPortCodeField = nullptr;
+    m_ddcPortLabelField = nullptr;
+    m_ddcPortErrorText = nullptr;
     m_statusPillHost = nullptr;
     m_bleScanStatusText = nullptr;
     m_bleScanListPanel = nullptr;
@@ -2511,6 +2817,12 @@ void SettingsWindow::RebuildMonitorDetail()
     }
 
     auto const* physDisp = FindSelectedPhysicalDisplay();
+    if (physDisp && !physDisp->IsConfigurableSmartMonitor())
+    {
+        RebuildExternalMonitorDetail(*physDisp);
+        m_rebuildingUi = false;
+        return;
+    }
     auto const* profilePtr = FindSelectedProfile();
     std::wstring rtKey = CurrentSelectionRuntimeKey();
     ScreenRuntimeState rt = m_runtimeByKey[rtKey];
@@ -3201,9 +3513,422 @@ void SettingsWindow::RebuildMonitorDetail()
     m_rebuildingUi = false;
 }
 
+void SettingsWindow::RebuildExternalMonitorDetail(SystemDisplay::DisplayInfo const& disp)
+{
+    auto const& p = m_palette;
+    std::wstring const keyCopy = disp.stableKey;
+    std::wstring const edidHwId = disp.EdidHardwareId();
+    auto pref = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+    auto const* snapSlot = FindSnapshotPhysicalSlot(keyCopy);
+
+    bool const ddcHwSupported = snapSlot ? snapSlot->ddcHardwareSupported : false;
+    bool const ddcVolSupported = snapSlot ? snapSlot->ddcVolumeSupported : false;
+    bool const isDdcActive = snapSlot
+        ? (snapSlot->backend == TrayProtocol::DisplayBackend::Ddc)
+        : (!pref.forceSoftwareGamma && ddcHwSupported);
+    uint8_t const anchoredCode = (snapSlot && snapSlot->anchoredLocalInputCode != 0)
+        ? snapSlot->anchoredLocalInputCode
+        : pref.anchoredLocalInputCode.value_or(0);
+
+    // ========================================================================
+    // 卡片 1：外接显示器信息 + 后端探测与控制模式（DDC/CI 硬件控制 / 软件调光模式）
+    // ========================================================================
+    {
+        StackPanel card;
+        card.Spacing(14.0);
+
+        Grid topRow;
+        topRow.ColumnSpacing(10.0);
+        ColumnDefinition c0; c0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition c1; c1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition c2; c2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition c3; c3.Width(GridLength{ 0.0, GridUnitType::Auto });
+        topRow.ColumnDefinitions().Append(c0);
+        topRow.ColumnDefinitions().Append(c1);
+        topRow.ColumnDefinitions().Append(c2);
+        topRow.ColumnDefinitions().Append(c3);
+
+        auto iconWell = LiquidGlass::CreateAirIconWell(L"\uE7F4", p);
+        Grid::SetColumn(iconWell, 0);
+        topRow.Children().Append(iconWell);
+
+        StackPanel titleCol;
+        titleCol.Spacing(2.0);
+        titleCol.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock titleTxt;
+        titleTxt.Text(hstring(disp.friendlyName.empty() ? disp.gdiDeviceName : disp.friendlyName));
+        titleTxt.FontSize(15.0);
+        titleTxt.FontWeight(FontWeights::SemiBold());
+        titleTxt.Foreground(Ui::Brush(p.Ink));
+        titleTxt.MaxLines(1);
+        titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        titleCol.Children().Append(titleTxt);
+
+        std::wstring metaLine = disp.Subtitle();
+        if (!edidHwId.empty())
+        {
+            metaLine = metaLine.empty() ? (L"EDID " + edidHwId) : (metaLine + L" · EDID " + edidHwId);
+        }
+        TextBlock subTxt;
+        subTxt.Text(hstring(metaLine));
+        subTxt.FontSize(11.5);
+        subTxt.Foreground(Ui::Brush(p.Titanium));
+        titleCol.Children().Append(subTxt);
+
+        Grid::SetColumn(titleCol, 1);
+        topRow.Children().Append(titleCol);
+
+        std::wstring badgeText = isDdcActive ? L"DDC/CI 硬件控制" : L"软件调光模式";
+        m_lastStatusBadgeText = badgeText;
+        m_lastStatusBadgeOnline = isDdcActive;
+        m_lastStatusBadgeError = false;
+        m_statusBadgeInitialized = true;
+
+        m_statusPillHost = Grid();
+        m_statusPillHost.VerticalAlignment(VerticalAlignment::Center);
+        m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(badgeText, isDdcActive, p, false));
+        Grid::SetColumn(m_statusPillHost, 2);
+        topRow.Children().Append(m_statusPillHost);
+
+        auto identifyBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"识别",
+            p,
+            [this] { IdentifySelectedDisplay(); },
+            false,
+            28.0);
+        identifyBtn.Padding(Thickness{ 12.0, 0.0, 12.0, 0.0 });
+        Grid::SetColumn(identifyBtn, 3);
+        topRow.Children().Append(identifyBtn);
+
+        card.Children().Append(topRow);
+        card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+        // 操作行：重新探测 DDC/CI
+        Grid probeRow;
+        probeRow.ColumnSpacing(12.0);
+        ColumnDefinition pc0; pc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition pc1; pc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        probeRow.ColumnDefinitions().Append(pc0);
+        probeRow.ColumnDefinitions().Append(pc1);
+
+        TextBlock probeTitle;
+        probeTitle.Text(isDdcActive ? L"硬件控制 (DDC/CI)" : L"软件调光");
+        probeTitle.FontSize(13.5);
+        probeTitle.FontWeight(FontWeights::Medium());
+        probeTitle.Foreground(Ui::Brush(p.Ink));
+        probeTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(probeTitle, 0);
+        probeRow.Children().Append(probeTitle);
+
+        auto reprobeBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"重新探测",
+            p,
+            [this] {
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReprobeDdc, -1);
+            },
+            false,
+            30.0);
+        reprobeBtn.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(reprobeBtn, 1);
+        probeRow.Children().Append(reprobeBtn);
+        card.Children().Append(probeRow);
+
+        card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+        // 开关 1：强制软件调光
+        Grid gammaRow;
+        gammaRow.ColumnSpacing(12.0);
+        ColumnDefinition gc0; gc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition gc1; gc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        gammaRow.ColumnDefinitions().Append(gc0);
+        gammaRow.ColumnDefinitions().Append(gc1);
+
+        TextBlock gammaTitle;
+        gammaTitle.Text(L"强制软件调光");
+        gammaTitle.FontSize(13.5);
+        gammaTitle.FontWeight(FontWeights::Medium());
+        gammaTitle.Foreground(Ui::Brush(p.Ink));
+        gammaTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(gammaTitle, 0);
+        gammaRow.Children().Append(gammaTitle);
+
+        m_extForceGammaToggle = LiquidGlass::InkToggle(p, pref.forceSoftwareGamma, false);
+        m_extForceGammaToggle.SetAccessibleName(L"强制软件调光");
+        m_extForceGammaToggle.OnToggled([this, keyCopy, edidHwId](bool on) {
+            auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+            updated.forceSoftwareGamma = on;
+            Config::UpsertExternalDisplayPref(updated);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+            RebuildMonitorsPane();
+        });
+        Grid::SetColumn(m_extForceGammaToggle.Root(), 1);
+        gammaRow.Children().Append(m_extForceGammaToggle.Root());
+        card.Children().Append(gammaRow);
+
+        card.Children().Append(CreateHairline(p, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+        // 开关 2：接管键盘音量键
+        Grid volRow;
+        volRow.ColumnSpacing(12.0);
+        ColumnDefinition vc0; vc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition vc1; vc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        volRow.ColumnDefinitions().Append(vc0);
+        volRow.ColumnDefinitions().Append(vc1);
+
+        TextBlock volTitle;
+        volTitle.Text(L"接管键盘音量键");
+        volTitle.FontSize(13.5);
+        volTitle.FontWeight(FontWeights::Medium());
+        volTitle.Foreground(Ui::Brush(p.Ink));
+        volTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(volTitle, 0);
+        volRow.Children().Append(volTitle);
+
+        m_extCaptureVolumeToggle = LiquidGlass::InkToggle(p, pref.captureVolumeKeys, false);
+        m_extCaptureVolumeToggle.SetAccessibleName(L"接管键盘音量键");
+        m_extCaptureVolumeToggle.OnToggled([this, keyCopy, edidHwId](bool on) {
+            auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+            updated.captureVolumeKeys = on;
+            Config::UpsertExternalDisplayPref(updated);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+        });
+        Grid::SetColumn(m_extCaptureVolumeToggle.Root(), 1);
+        volRow.Children().Append(m_extCaptureVolumeToggle.Root());
+        card.Children().Append(volRow);
+
+        m_detailStack.Children().Append(LiquidGlass::CreateAirCard(card, p, Ui::kCardRadius, Ui::kHeroCardPadding));
+    }
+
+    // ========================================================================
+    // 卡片 2：自定义 VCP 0x60 输入源端口编辑器（覆写名称 / 追加非标厂商码）
+    // ========================================================================
+    {
+        StackPanel portCard;
+        portCard.Spacing(12.0);
+
+        Grid headRow;
+        headRow.ColumnSpacing(10.0);
+        ColumnDefinition hc0; hc0.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition hc1; hc1.Width(GridLength{ 1.0, GridUnitType::Star });
+        headRow.ColumnDefinitions().Append(hc0);
+        headRow.ColumnDefinitions().Append(hc1);
+
+        auto portIcon = LiquidGlass::CreateAirIconWell(L"\uE839", p);
+        Grid::SetColumn(portIcon, 0);
+        headRow.Children().Append(portIcon);
+
+        StackPanel headTextCol;
+        headTextCol.Spacing(2.0);
+        headTextCol.VerticalAlignment(VerticalAlignment::Center);
+        TextBlock portTitle;
+        portTitle.Text(L"自定义输入源端口（VCP 0x60）");
+        portTitle.FontSize(15.0);
+        portTitle.FontWeight(FontWeights::SemiBold());
+        portTitle.Foreground(Ui::Brush(p.Ink));
+        headTextCol.Children().Append(portTitle);
+
+        std::wstring anchorLine = L"未配对 Peer Link 时为单向切出；可自定义厂商非标端口码或覆盖端口名称。";
+        if (anchoredCode != 0)
+        {
+            anchorLine = L"本机当前锚定端口："
+                + DdcProtocol::StandardMccsInputLabel(anchoredCode, edidHwId)
+                + L" (" + DdcProtocol::Detail::FormatHexByteWide(anchoredCode) + L") · "
+                + anchorLine;
+        }
+        TextBlock portSub;
+        portSub.Text(hstring(anchorLine));
+        portSub.FontSize(11.5);
+        portSub.Foreground(Ui::Brush(p.Titanium));
+        portSub.TextWrapping(TextWrapping::Wrap);
+        headTextCol.Children().Append(portSub);
+
+        Grid::SetColumn(headTextCol, 1);
+        headRow.Children().Append(headTextCol);
+        portCard.Children().Append(headRow);
+
+        // 已配置的自定义端口列表
+        if (!pref.customInputPorts.empty())
+        {
+            StackPanel listBox;
+            listBox.Spacing(6.0);
+            for (auto const& cp : pref.customInputPorts)
+            {
+                Grid itemRow;
+                itemRow.ColumnSpacing(10.0);
+                ColumnDefinition ic0; ic0.Width(GridLength{ 0.0, GridUnitType::Auto });
+                ColumnDefinition ic1; ic1.Width(GridLength{ 1.0, GridUnitType::Star });
+                ColumnDefinition ic2; ic2.Width(GridLength{ 0.0, GridUnitType::Auto });
+                itemRow.ColumnDefinitions().Append(ic0);
+                itemRow.ColumnDefinitions().Append(ic1);
+                itemRow.ColumnDefinitions().Append(ic2);
+
+                Border codePill;
+                codePill.CornerRadius(LiquidGlass::UniformRadius(8.0));
+                codePill.Padding(Thickness{ 8.0, 3.0, 8.0, 3.0 });
+                codePill.Background(Ui::Brush(p.Surface));
+                codePill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+                codePill.BorderBrush(Ui::Brush(p.Hairline));
+                codePill.VerticalAlignment(VerticalAlignment::Center);
+                TextBlock codeTxt;
+                codeTxt.Text(hstring(DdcProtocol::Detail::FormatHexByteWide(cp.code)));
+                codeTxt.FontSize(12.0);
+                codeTxt.FontWeight(FontWeights::SemiBold());
+                codeTxt.Foreground(Ui::Brush(p.Ink));
+                LiquidGlass::SetTabularDigits(codeTxt);
+                codePill.Child(codeTxt);
+                Grid::SetColumn(codePill, 0);
+                itemRow.Children().Append(codePill);
+
+                TextBlock labelTxt;
+                labelTxt.Text(hstring(Util::Utf8ToWide(cp.labelUtf8)));
+                labelTxt.FontSize(13.0);
+                labelTxt.FontWeight(FontWeights::Medium());
+                labelTxt.Foreground(Ui::Brush(p.Ink));
+                labelTxt.VerticalAlignment(VerticalAlignment::Center);
+                Grid::SetColumn(labelTxt, 1);
+                itemRow.Children().Append(labelTxt);
+
+                uint8_t removeCode = cp.code;
+                auto removeBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"移除",
+                    p,
+                    [this, keyCopy, edidHwId, removeCode] {
+                        auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+                        auto& vec = updated.customInputPorts;
+                        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                            [removeCode](DdcProtocol::CustomInputPort const& item) {
+                                return item.code == removeCode;
+                            }), vec.end());
+                        Config::UpsertExternalDisplayPref(updated);
+                        if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+                        RebuildMonitorDetail();
+                    },
+                    false,
+                    26.0);
+                removeBtn.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+                Grid::SetColumn(removeBtn, 2);
+                itemRow.Children().Append(removeBtn);
+
+                listBox.Children().Append(LiquidGlass::CreateAirInnerTile(itemRow, p, Ui::kInnerTileRadius, 8.0, false, false));
+            }
+            portCard.Children().Append(listBox);
+        }
+
+        // 新增自定义端口行
+        Grid addRow;
+        addRow.ColumnSpacing(8.0);
+        ColumnDefinition ac0; ac0.Width(GridLength{ 96.0, GridUnitType::Pixel });
+        ColumnDefinition ac1; ac1.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition ac2; ac2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        addRow.ColumnDefinitions().Append(ac0);
+        addRow.ColumnDefinitions().Append(ac1);
+        addRow.ColumnDefinitions().Append(ac2);
+
+        m_ddcPortCodeField = TextBox();
+        m_ddcPortCodeField.PlaceholderText(L"0x1B");
+        m_ddcPortCodeField.MaxLength(6);
+        m_ddcPortCodeField.IsSpellCheckEnabled(false);
+        StyleAirTextBox(m_ddcPortCodeField, p, true);
+        Grid::SetColumn(m_ddcPortCodeField, 0);
+        addRow.Children().Append(m_ddcPortCodeField);
+
+        m_ddcPortLabelField = TextBox();
+        m_ddcPortLabelField.PlaceholderText(L"端口名称（如 MacBook / USB-C）");
+        m_ddcPortLabelField.MaxLength(20);
+        m_ddcPortLabelField.IsSpellCheckEnabled(false);
+        StyleAirTextBox(m_ddcPortLabelField, p, false);
+        Grid::SetColumn(m_ddcPortLabelField, 1);
+        addRow.Children().Append(m_ddcPortLabelField);
+
+        auto addBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"添加端口",
+            p,
+            [this, keyCopy, edidHwId] {
+                if (!m_ddcPortCodeField || !m_ddcPortLabelField) return;
+                std::string rawCode = Util::WideToUtf8(std::wstring(m_ddcPortCodeField.Text()));
+                auto parsed = DdcProtocol::ParseInputCodeString(rawCode);
+                if (!parsed)
+                {
+                    if (m_ddcPortErrorText)
+                    {
+                        m_ddcPortErrorText.Text(L"请输入有效的十六进制 VCP 0x60 端口码（0x01–0xFE，如 0x1B）。");
+                        m_ddcPortErrorText.Visibility(Visibility::Visible);
+                    }
+                    return;
+                }
+                std::wstring trimmedLabel = Util::Trim(std::wstring(m_ddcPortLabelField.Text()));
+                if (trimmedLabel.empty())
+                {
+                    trimmedLabel = DdcProtocol::StandardMccsInputLabel(*parsed, edidHwId);
+                }
+                auto updated = Config::LoadExternalDisplayPref(keyCopy, edidHwId);
+                bool replaced = false;
+                for (auto& existing : updated.customInputPorts)
+                {
+                    if (existing.code == *parsed)
+                    {
+                        existing.labelUtf8 = Util::WideToUtf8(trimmedLabel);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced)
+                {
+                    updated.customInputPorts.push_back(DdcProtocol::CustomInputPort{
+                        *parsed,
+                        Util::WideToUtf8(trimmedLabel),
+                    });
+                }
+                Config::UpsertExternalDisplayPref(updated);
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReloadExternalDisplayPrefs, 0);
+                RebuildMonitorDetail();
+            },
+            true,
+            34.0);
+        addBtn.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(addBtn, 2);
+        addRow.Children().Append(addBtn);
+        portCard.Children().Append(addRow);
+
+        m_ddcPortErrorText = TextBlock();
+        m_ddcPortErrorText.FontSize(11.5);
+        m_ddcPortErrorText.Foreground(Ui::Brush(p.Ember));
+        m_ddcPortErrorText.Visibility(Visibility::Collapsed);
+        portCard.Children().Append(m_ddcPortErrorText);
+
+        m_detailStack.Children().Append(LiquidGlass::CreateAirCard(portCard, p, Ui::kCardRadius, Ui::kHeroCardPadding));
+    }
+}
+
 void SettingsWindow::RefreshLiveIndicatorsFromSnapshot()
 {
     if (!m_statusPillHost) return;
+    if (auto const* physDisp = FindSelectedPhysicalDisplay(); physDisp && !physDisp->IsConfigurableSmartMonitor())
+    {
+        auto const* snapSlot = FindSnapshotPhysicalSlot(physDisp->stableKey);
+        bool isDdc = snapSlot && (snapSlot->backend == TrayProtocol::DisplayBackend::Ddc);
+        std::wstring text = isDdc ? L"DDC/CI 硬件控制" : L"软件调光模式";
+        if (!m_statusBadgeInitialized || text != m_lastStatusBadgeText || isDdc != m_lastStatusBadgeOnline)
+        {
+            m_lastStatusBadgeText = text;
+            m_lastStatusBadgeOnline = isDdc;
+            m_lastStatusBadgeError = false;
+            m_statusBadgeInitialized = true;
+            m_statusPillHost.Children().Clear();
+            m_statusPillHost.Children().Append(LiquidGlass::CreateStatusPill(text, isDdc, m_palette, false));
+        }
+        if (m_draggingPayload.empty())
+        {
+            std::wstring sig = BuildSidebarSignature();
+            if (sig != m_lastSidebarSig)
+            {
+                RebuildSidebar();
+            }
+        }
+        return;
+    }
+
     auto const* profilePtr = FindSelectedProfile();
     std::wstring rtKey = CurrentSelectionRuntimeKey();
     ScreenRuntimeState const& rt = m_runtimeByKey[rtKey];
@@ -4463,38 +5188,104 @@ void SettingsWindow::UninstallRecordingKeyboardHook()
 
 LRESULT CALLBACK SettingsWindow::RecordingKeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
-    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN || wParam == WM_KEYUP || wParam == WM_SYSKEYUP))
     {
         auto* self = g_activeHotkeyRecorder.load(std::memory_order_acquire);
-        if (self != nullptr && self->m_recordingAction.has_value() && self->m_hwnd != nullptr)
+        if (self != nullptr && self->m_hwnd != nullptr)
         {
             HWND fg = GetForegroundWindow();
             if (fg == self->m_hwnd || (fg != nullptr && IsChild(self->m_hwnd, fg)))
             {
                 auto const* kb = reinterpret_cast<KBDLLHOOKSTRUCT const*>(lParam);
                 uint32_t vk = kb->vkCode;
+                bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+                bool isModifier = (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
+                    || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL
+                    || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
+                    || vk == VK_LWIN || vk == VK_RWIN);
+
+                // 分支 A：Soft KVM 自定义按住跨屏触发键录制（支持纯修饰键组合或修饰键+主键）
+                if (self->m_recordingKvmTrigger)
+                {
+                    auto isKeyDown = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+                    uint32_t kvmMods = 0;
+                    if (isKeyDown(VK_CONTROL) || isKeyDown(VK_LCONTROL) || isKeyDown(VK_RCONTROL)
+                        || (isDown && (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModCtrl;
+                    }
+                    if ((kb->flags & LLKHF_ALTDOWN) != 0 || isKeyDown(VK_MENU) || isKeyDown(VK_LMENU) || isKeyDown(VK_RMENU)
+                        || (isDown && (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModAlt;
+                    }
+                    if (isKeyDown(VK_SHIFT) || isKeyDown(VK_LSHIFT) || isKeyDown(VK_RSHIFT)
+                        || (isDown && (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModShift;
+                    }
+                    if (isKeyDown(VK_LWIN) || isKeyDown(VK_RWIN)
+                        || (isDown && (vk == VK_LWIN || vk == VK_RWIN)))
+                    {
+                        kvmMods |= SoftKvm::kTriggerModWin;
+                    }
+
+                    if (isDown)
+                    {
+                        if (vk == VK_ESCAPE)
+                        {
+                            auto alive = self->m_alive;
+                            self->m_dispatcher.TryEnqueue([self, alive] {
+                                if (alive->load()) self->CancelKvmTriggerRecording();
+                            });
+                            return 1;
+                        }
+                        self->m_kvmRecordingSeenMods |= kvmMods;
+                        if (isModifier)
+                        {
+                            return CallNextHookEx(nullptr, code, wParam, lParam);
+                        }
+                        uint32_t commitMods = self->m_kvmRecordingSeenMods;
+                        auto alive = self->m_alive;
+                        self->m_dispatcher.TryEnqueue([self, alive, commitMods, vk] {
+                            if (alive->load()) self->CommitKvmCustomTrigger(commitMods, vk);
+                        });
+                        return 1;
+                    }
+                    else if (isModifier && self->m_kvmRecordingSeenMods != 0)
+                    {
+                        uint32_t commitMods = self->m_kvmRecordingSeenMods;
+                        self->m_kvmRecordingSeenMods = 0;
+                        auto alive = self->m_alive;
+                        self->m_dispatcher.TryEnqueue([self, alive, commitMods] {
+                            if (alive->load()) self->CommitKvmCustomTrigger(commitMods, 0);
+                        });
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+
+                // 分支 B：常规全局快捷键录制（仅响应 KeyDown）
+                if (!isDown || !self->m_recordingAction.has_value())
+                {
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
 
                 // 纯修饰键按下时放行给系统更新状态，等待主键按下
-                switch (vk)
+                if (isModifier)
                 {
-                case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
-                case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
-                case VK_MENU: case VK_LMENU: case VK_RMENU:
-                case VK_LWIN: case VK_RWIN:
                     return CallNextHookEx(nullptr, code, wParam, lParam);
-                default:
-                    break;
                 }
 
                 uint32_t mods = 0;
-                auto isDown = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
-                if (isDown(VK_CONTROL) || isDown(VK_LCONTROL) || isDown(VK_RCONTROL)) mods |= Hotkeys::kModControl;
-                if ((kb->flags & LLKHF_ALTDOWN) != 0 || isDown(VK_MENU) || isDown(VK_LMENU) || isDown(VK_RMENU))
+                auto isDownKey = [](int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+                if (isDownKey(VK_CONTROL) || isDownKey(VK_LCONTROL) || isDownKey(VK_RCONTROL)) mods |= Hotkeys::kModControl;
+                if ((kb->flags & LLKHF_ALTDOWN) != 0 || isDownKey(VK_MENU) || isDownKey(VK_LMENU) || isDownKey(VK_RMENU))
                 {
                     mods |= Hotkeys::kModAlt;
                 }
-                if (isDown(VK_SHIFT) || isDown(VK_LSHIFT) || isDown(VK_RSHIFT)) mods |= Hotkeys::kModShift;
-                if (isDown(VK_LWIN) || isDown(VK_RWIN)) mods |= Hotkeys::kModWin;
+                if (isDownKey(VK_SHIFT) || isDownKey(VK_LSHIFT) || isDownKey(VK_RSHIFT)) mods |= Hotkeys::kModShift;
+                if (isDownKey(VK_LWIN) || isDownKey(VK_RWIN)) mods |= Hotkeys::kModWin;
 
                 auto alive = self->m_alive;
                 auto dispatcher = self->m_dispatcher;
@@ -4537,6 +5328,8 @@ void SettingsWindow::StartHotkeyRecording(Hotkeys::HotkeyAction action)
 
 void SettingsWindow::CancelHotkeyRecording()
 {
+    m_recordingKvmTrigger = false;
+    m_kvmRecordingSeenMods = 0;
     UninstallRecordingKeyboardHook();
     if (!m_recordingAction.has_value())
     {
@@ -5136,6 +5929,134 @@ void SettingsWindow::ExportDiagnosticLog()
     header << "ConfiguredMonitors: " << m_bindableProfiles.size() << "\n";
     header << "BoundHotkeys: " << m_hotkeyConfig.BoundCount() << "\n";
 
+    auto transportTag = [](SystemDisplay::DisplayTransportFamily family) -> char const*
+    {
+        switch (family)
+        {
+        case SystemDisplay::DisplayTransportFamily::Dp:
+            return "dp";
+        case SystemDisplay::DisplayTransportFamily::Hdmi:
+            return "hdmi";
+        case SystemDisplay::DisplayTransportFamily::Unknown:
+        default:
+            return "unknown";
+        }
+    };
+
+    auto formatShortUid = [](std::wstring_view stableKey) -> std::string
+    {
+        std::string utf8 = Util::WideToUtf8(stableKey);
+        if (utf8.empty())
+        {
+            return "<none>";
+        }
+        for (size_t i = 0; i + 3 <= utf8.size(); ++i)
+        {
+            char c0 = utf8[i];
+            char c1 = utf8[i + 1];
+            char c2 = utf8[i + 2];
+            if ((c0 == 'U' || c0 == 'u')
+                && (c1 == 'I' || c1 == 'i')
+                && (c2 == 'D' || c2 == 'd'))
+            {
+                size_t end = i + 3;
+                while (end < utf8.size()
+                    && utf8[end] != '#'
+                    && utf8[end] != '\\'
+                    && utf8[end] != '/'
+                    && utf8[end] != '&'
+                    && utf8[end] != ' ')
+                {
+                    ++end;
+                }
+                if (end > i + 3)
+                {
+                    return utf8.substr(i, end - i);
+                }
+            }
+        }
+        constexpr size_t kMaxKeyLen = 48;
+        if (utf8.size() > kMaxKeyLen)
+        {
+            size_t cut = kMaxKeyLen;
+            while (cut > 0 && (static_cast<unsigned char>(utf8[cut]) & 0xC0u) == 0x80u)
+            {
+                --cut;
+            }
+            return utf8.substr(0, cut) + "...";
+        }
+        return utf8;
+    };
+
+    auto formatName = [](std::wstring_view primary, std::wstring_view fallback = {}) -> std::string
+    {
+        std::string name = Util::WideToUtf8(primary);
+        if (name.empty() && !fallback.empty())
+        {
+            name = Util::WideToUtf8(fallback);
+        }
+        if (name.empty())
+        {
+            return "<unnamed>";
+        }
+        for (char& ch : name)
+        {
+            if (ch == '\r' || ch == '\n')
+            {
+                ch = ' ';
+            }
+        }
+        return name;
+    };
+
+    auto activeDisplays = SystemDisplay::EnumerateActiveDisplays();
+    auto const& effectiveActiveDisplays = activeDisplays.empty() ? m_physicalDisplays : activeDisplays;
+    header << "ActiveDisplays: " << effectiveActiveDisplays.size() << "\n";
+    for (size_t i = 0; i < effectiveActiveDisplays.size(); ++i)
+    {
+        auto const& d = effectiveActiveDisplays[i];
+        header << "  - #" << i
+               << " name=" << formatName(d.friendlyName, d.gdiDeviceName)
+               << " uid=" << formatShortUid(d.stableKey)
+               << " transport=" << transportTag(d.transportFamily)
+               << " smart=" << (d.isSmartMonitor ? 1 : 0)
+               << " builtin=" << (d.isBuiltin ? 1 : 0)
+               << " primary=" << (d.isPrimary ? 1 : 0)
+               << " rect=(" << d.bounds.left << "," << d.bounds.top
+               << "," << d.bounds.Width() << "x" << d.bounds.Height() << ")"
+               << " rot=" << d.rotationDegrees
+               << "\n";
+    }
+
+    bool inactiveQueryOk = false;
+    int32_t inactiveQueryStatus = 0;
+    auto inactiveDisplays = SystemDisplay::QueryInactiveAvailableDisplays(
+        &inactiveQueryOk, &inactiveQueryStatus);
+    header << "InactiveAvailableDisplays: " << inactiveDisplays.size()
+           << " (queryOk=" << (inactiveQueryOk ? 1 : 0)
+           << ", status=" << inactiveQueryStatus << ")\n";
+    for (auto const& d : inactiveDisplays)
+    {
+        header << "  - name=" << formatName(d.friendlyName)
+               << " uid=" << formatShortUid(d.stableKey)
+               << " transport=" << transportTag(d.transportFamily)
+               << " smart=" << (d.isSmartMonitor ? 1 : 0)
+               << " builtin=" << (d.isBuiltin ? 1 : 0)
+               << " dbActive=" << (d.activeInDatabase ? 1 : 0)
+               << "\n";
+    }
+
+    std::string runtimeSummary = MiDisplay::AppLogger::Shared().ReadRuntimeDiagnosticSummary();
+    if (!runtimeSummary.empty())
+    {
+        header << "--- TrayRuntimeState ---\n";
+        header << runtimeSummary;
+        if (runtimeSummary.back() != '\n')
+        {
+            header << "\n";
+        }
+    }
+
     bool ok = MiDisplay::AppLogger::Shared().ExportCombinedLog(
         std::filesystem::path(fileBuf),
         header.str());
@@ -5162,4 +6083,1410 @@ void SettingsWindow::ClearDiagnosticLogs()
         m_logNoticeText.Foreground(Ui::Brush(m_palette.Titanium));
         m_logNoticeText.Visibility(Visibility::Visible);
     }
+}
+
+// ============================================================================
+// 页签 2：双机协同（零配对码附近设备 + 首次信任确认 + 全屏物理毫米画布 + 极简控制）
+// ============================================================================
+
+std::wstring SettingsWindow::BuildSynergySignature() const
+{
+    std::wstring sig;
+    sig += std::to_wstring(static_cast<int>(m_snapshot.peerStatus)) + L"|";
+    sig += (m_snapshot.peerPaired ? L"P1|" : L"P0|");
+    sig += (m_snapshot.peerControlConnected ? L"C1|" : L"C0|");
+    sig += (m_snapshot.peerIsScanning ? L"S1|" : L"S0|");
+    sig += std::wstring(m_snapshot.peerHostName) + L"|";
+    sig += Util::Utf8ToWide(m_snapshot.peerOs) + L"|";
+    sig += L"LK:" + Util::Utf8ToWide(m_snapshot.peerActiveIp)
+        + L":" + Util::Utf8ToWide(m_snapshot.peerLocalIp)
+        + L":" + std::to_wstring(static_cast<int>(m_snapshot.peerLocalTransport))
+        + L":" + std::to_wstring(static_cast<int>(m_snapshot.peerRemoteTransport))
+        + (m_snapshot.peerIsLinkLocal ? L":L1" : L":L0")
+        + (m_snapshot.peerRemoteIsLinkLocal ? L":R1|" : L":R0|");
+    sig += std::wstring(m_snapshot.peerErrorMessage) + L"|";
+    sig += (m_snapshot.hasPendingTrust ? L"TR1:" : L"TR0:");
+    if (m_snapshot.hasPendingTrust)
+    {
+        sig += std::wstring(m_snapshot.pendingTrustHostName) + L":"
+            + Util::Utf8ToWide(m_snapshot.pendingTrustOs) + L":"
+            + Util::Utf8ToWide(m_snapshot.pendingTrustIp) + L"|";
+    }
+    sig += (m_manualIpExpanded ? L"MI1|" : L"MI0|");
+    sig += (m_canvasDirty ? L"CD1|" : L"CD0|");
+    sig += std::to_wstring(m_snapshot.peerDiscoveredCount) + L"|";
+    for (int i = 0; i < std::clamp(m_snapshot.peerDiscoveredCount, 0, TrayProtocol::MaxPeerDiscoveredHosts); ++i)
+    {
+        auto const& d = m_snapshot.peerDiscovered[i];
+        sig += Util::Utf8ToWide(d.hostId) + L":" + std::wstring(d.hostName)
+            + L":" + Util::Utf8ToWide(d.os) + L":" + Util::Utf8ToWide(d.ip) + L";";
+    }
+    sig += L"|UL:" + std::to_wstring(m_snapshot.unifiedLayoutUpdatedAtMs)
+        + L":" + std::to_wstring(m_snapshot.unifiedDisplayCount);
+    for (int i = 0; i < std::clamp(m_snapshot.unifiedDisplayCount, 0, TrayProtocol::MaxUnifiedDisplays); ++i)
+    {
+        auto const& u = m_snapshot.unifiedDisplays[i];
+        sig += Util::Utf8ToWide(u.hostId) + L":" + std::wstring(u.hostName)
+            + L":" + Util::Utf8ToWide(u.displayKey)
+            + L":" + (u.isBuiltin ? L"B" : L"E")
+            + L":" + std::to_wstring(static_cast<int>(std::lround(u.xMm)))
+            + L"," + std::to_wstring(static_cast<int>(std::lround(u.yMm)))
+            + L":" + std::to_wstring(static_cast<int>(std::lround(u.widthMm)))
+            + L"x" + std::to_wstring(static_cast<int>(std::lround(u.heightMm))) + L";";
+    }
+    auto kvmCfg = Config::LoadSoftKvmConfig();
+    sig += std::wstring(L"|RL:") + (m_snapshot.canRelayPullBackToLocal ? L"1" : L"0")
+        + L"|CB:" + (Config::ClipboardSyncEnabled() ? L"1:" : L"0:")
+        + Config::DefaultPasteDirectory()
+        + L"|KVM:" + (kvmCfg.enabled ? L"1:" : L"0:")
+        + std::to_wstring(static_cast<int>(kvmCfg.triggerPreset)) + L":"
+        + std::to_wstring(kvmCfg.customModMask) + L":"
+        + std::to_wstring(kvmCfg.customVk) + L":"
+        + (kvmCfg.swapCmdCtrl ? L"1:" : L"0:")
+        + (kvmCfg.followFocusOnInputSwitch ? L"1:" : L"0:")
+        + (kvmCfg.role == SoftKvm::KvmRole::Controller ? L"RC:" : L"RD:")
+        + std::to_wstring(kvmCfg.roleUpdatedAtMs) + L":"
+        + (m_recordingKvmTrigger ? L"R1:" : L"R0:")
+        + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
+        + (m_snapshot.kvmElevatedTaskInstalled ? L"T1" : L"T0")
+        + L"|CAL:" + (m_snapshot.screenCalibrationActive ? L"1:" : L"0:")
+        + (m_snapshot.screenCalibrationIsInitiator ? L"1" : L"0");
+    return sig;
+}
+
+void SettingsWindow::SyncCanvasDisplaysFromSnapshot()
+{
+    if (m_canvasDirty || m_canvasDragging)
+    {
+        return;
+    }
+
+    int count = std::clamp(m_snapshot.unifiedDisplayCount, 0, TrayProtocol::MaxUnifiedDisplays);
+    if (count > 0)
+    {
+        m_canvasDisplays.clear();
+        m_canvasDisplays.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i)
+        {
+            m_canvasDisplays.push_back(m_snapshot.unifiedDisplays[i]);
+        }
+        m_canvasLoadedUpdatedAtMs = m_snapshot.unifiedLayoutUpdatedAtMs;
+        return;
+    }
+
+    // 托盘尚未推送多屏快照时的安全本地回退：仅展示本机活跃物理屏
+    m_canvasDisplays.clear();
+    double curX = 0.0;
+    for (auto const& disp : m_physicalDisplays)
+    {
+        if (static_cast<int>(m_canvasDisplays.size()) >= TrayProtocol::MaxUnifiedDisplays) break;
+        TrayProtocol::UnifiedDisplayItem item{};
+        std::string hostId = m_snapshot.peerLocalHostId[0] != '\0'
+            ? std::string(m_snapshot.peerLocalHostId)
+            : std::string("local-win");
+        size_t hn = std::min(hostId.size(), std::size(item.hostId) - 1);
+        std::memcpy(item.hostId, hostId.data(), hn);
+        std::memcpy(item.hostOs, "windows", 7);
+        std::wstring localHostName = m_snapshot.peerLocalHostName[0] != L'\0'
+            ? std::wstring(m_snapshot.peerLocalHostName)
+            : Util::Utf8ToWide(Config::LocalComputerNameUtf8());
+        size_t hnn = std::min(localHostName.size(), std::size(item.hostName) - 1);
+        std::memcpy(item.hostName, localHostName.data(), hnn * sizeof(wchar_t));
+        item.hostName[hnn] = L'\0';
+        std::string keyUtf8 = Util::WideToUtf8(disp.stableKey);
+        size_t kn = std::min(keyUtf8.size(), std::size(item.displayKey) - 1);
+        std::memcpy(item.displayKey, keyUtf8.data(), kn);
+        std::wstring title = disp.friendlyName.empty() ? disp.gdiDeviceName : disp.friendlyName;
+        size_t tn = std::min(title.size(), std::size(item.title) - 1);
+        std::memcpy(item.title, title.data(), tn * sizeof(wchar_t));
+        item.isBuiltin = disp.isBuiltin;
+        item.isPrimary = disp.isPrimary;
+        item.isLocal = true;
+        item.rotationDegrees = SystemDisplay::NormalizeRotation(disp.rotationDegrees);
+        auto [ow, oh] = disp.EffectiveOrientedSizeMm();
+        item.widthMm = ow;
+        item.heightMm = oh;
+        item.logicalW = static_cast<double>(std::max(1, disp.bounds.Width()));
+        item.logicalH = static_cast<double>(std::max(1, disp.bounds.Height()));
+        item.xMm = curX;
+        item.yMm = 0.0;
+        curX += ow;
+        m_canvasDisplays.push_back(item);
+    }
+}
+
+void SettingsWindow::RebuildSynergyPane()
+{
+    if (!m_synergyStack) return;
+    m_lastSynergySig = BuildSynergySignature();
+    m_synergyStack.Children().Clear();
+    m_peerManualIpField = nullptr;
+    m_synergyCanvas = nullptr;
+    m_canvasHeaderActions = nullptr;
+    m_canvasTileRoots.clear();
+    m_canvasSeamBars.clear();
+    m_defaultPasteDirText = nullptr;
+
+    // ------------------------------------------------------------------------
+    // 卡片 1：连接状态 / 首次来连信任确认 / 附近设备（Apple 极简风）
+    // ------------------------------------------------------------------------
+    StackPanel connCardBody;
+    connCardBody.Spacing(12.0);
+
+    // 首次来连信任确认横幅（置顶展示："<HostName> (macOS / Windows) 请求连接" -> [拒绝] [允许]）
+    if (m_snapshot.hasPendingTrust)
+    {
+        Grid trustRow;
+        trustRow.ColumnSpacing(10.0);
+        ColumnDefinition tc0; tc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition tc1; tc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        trustRow.ColumnDefinitions().Append(tc0);
+        trustRow.ColumnDefinitions().Append(tc1);
+
+        std::wstring reqName = m_snapshot.pendingTrustHostName[0] != L'\0'
+            ? std::wstring(m_snapshot.pendingTrustHostName)
+            : Util::Utf8ToWide(m_snapshot.pendingTrustIp);
+        std::wstring reqOs = (std::string(m_snapshot.pendingTrustOs) == "macos") ? L"macOS" : L"Windows";
+
+        TextBlock trustPrompt;
+        trustPrompt.Text(hstring(reqName + L" (" + reqOs + L") 请求连接"));
+        trustPrompt.FontSize(13.5);
+        trustPrompt.FontWeight(FontWeights::SemiBold());
+        trustPrompt.Foreground(Ui::Brush(m_palette.Ink));
+        trustPrompt.VerticalAlignment(VerticalAlignment::Center);
+        trustPrompt.TextWrapping(TextWrapping::Wrap);
+        Grid::SetColumn(trustPrompt, 0);
+        trustRow.Children().Append(trustPrompt);
+
+        StackPanel trustBtns;
+        trustBtns.Orientation(Orientation::Horizontal);
+        trustBtns.Spacing(8.0);
+        trustBtns.Children().Append(LiquidGlass::CreateInkCapsuleButton(
+            L"拒绝",
+            m_palette,
+            [this] {
+                if (OnCommand) OnCommand(TrayProtocol::Command::PeerRespondTrust, 0);
+            },
+            /*prominent=*/false,
+            30.0));
+        trustBtns.Children().Append(LiquidGlass::CreateInkCapsuleButton(
+            L"允许",
+            m_palette,
+            [this] {
+                if (OnCommand) OnCommand(TrayProtocol::Command::PeerRespondTrust, 1);
+            },
+            /*prominent=*/true,
+            30.0));
+        Grid::SetColumn(trustBtns, 1);
+        trustRow.Children().Append(trustBtns);
+
+        connCardBody.Children().Append(
+            LiquidGlass::CreateAirInnerTile(trustRow, m_palette, Ui::kInnerTileRadius, 12.0, true, false));
+    }
+
+    if (m_snapshot.peerPaired)
+    {
+        // 已配对 / 已连接行：设备图标井 + 两行信息（主机名 + OS 标签 / 连接介质 + 双端 IP）+ [状态] [切回本机] [断开]
+        Grid pairedRow;
+        pairedRow.ColumnSpacing(12.0);
+        ColumnDefinition pc0; pc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition pc1; pc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        pairedRow.ColumnDefinitions().Append(pc0);
+        pairedRow.ColumnDefinitions().Append(pc1);
+
+        StackPanel leftInfo;
+        leftInfo.Orientation(Orientation::Horizontal);
+        leftInfo.Spacing(12.0);
+        leftInfo.VerticalAlignment(VerticalAlignment::Center);
+
+        bool const peerIsMac = (std::string(m_snapshot.peerOs) == "macos");
+        auto devWell = LiquidGlass::CreateDesktopSilhouetteWell(
+            peerIsMac, m_palette, 38.0, 24.0, 11.0, false);
+        leftInfo.Children().Append(devWell);
+
+        StackPanel infoStack;
+        infoStack.Orientation(Orientation::Vertical);
+        infoStack.Spacing(4.0);
+        infoStack.VerticalAlignment(VerticalAlignment::Center);
+
+        // 第一行：主机名 + OS 标签
+        StackPanel titleRow;
+        titleRow.Orientation(Orientation::Horizontal);
+        titleRow.Spacing(8.0);
+
+        std::wstring peerName = m_snapshot.peerHostName[0] != L'\0'
+            ? std::wstring(m_snapshot.peerHostName)
+            : L"协同主机";
+        TextBlock nameTxt;
+        nameTxt.Text(hstring(peerName));
+        nameTxt.FontSize(14.5);
+        nameTxt.FontWeight(FontWeights::SemiBold());
+        nameTxt.Foreground(Ui::Brush(m_palette.Ink));
+        nameTxt.VerticalAlignment(VerticalAlignment::Center);
+        titleRow.Children().Append(nameTxt);
+
+        std::wstring peerOsLabel = peerIsMac ? L"macOS" : L"Windows";
+        titleRow.Children().Append(CreateCompactTagPill(peerOsLabel, m_palette));
+        infoStack.Children().Append(titleRow);
+
+        bool online = m_snapshot.peerControlConnected;
+
+        // 第二行（仅已连接且有介质 / IP 信息时）：介质图标 + "<介质文案> · 对端 <IP> · 本机 <IP>"
+        // 紧凑展示地址（剥离 ::ffff: / %scope，长 IPv6 缩略为 fe80::...xxxx），保证副标题单行不撑破卡片
+        std::wstring const remoteIpW = Util::Utf8ToWide(
+            LanScanner::FormatCompactDisplayAddress(m_snapshot.peerActiveIp));
+        std::wstring const localIpW = Util::Utf8ToWide(
+            LanScanner::FormatCompactDisplayAddress(m_snapshot.peerLocalIp));
+        if (online && (!remoteIpW.empty() || !localIpW.empty()))
+        {
+            auto const label = DescribePeerTransport(
+                m_snapshot.peerLocalTransport,
+                m_snapshot.peerRemoteTransport,
+                m_snapshot.peerIsLinkLocal || m_snapshot.peerRemoteIsLinkLocal);
+            std::wstring mediumLine = label.text;
+            if (!remoteIpW.empty())
+            {
+                mediumLine += L" \u00B7 对端 " + remoteIpW;
+            }
+            if (!localIpW.empty())
+            {
+                mediumLine += L" \u00B7 本机 " + localIpW;
+            }
+
+            StackPanel mediumRow;
+            mediumRow.Orientation(Orientation::Horizontal);
+            mediumRow.Spacing(6.0);
+
+            FontIcon mediumIcon;
+            mediumIcon.FontFamily(LiquidGlass::IconFontFamily());
+            mediumIcon.Glyph(label.glyph);
+            mediumIcon.FontSize(11.5);
+            mediumIcon.Foreground(Ui::Brush(m_palette.Titanium));
+            mediumIcon.VerticalAlignment(VerticalAlignment::Center);
+            mediumRow.Children().Append(mediumIcon);
+
+            TextBlock mediumTxt;
+            mediumTxt.Text(hstring(mediumLine));
+            mediumTxt.FontSize(12.0);
+            mediumTxt.FontWeight(FontWeights::Medium());
+            mediumTxt.Foreground(Ui::Brush(m_palette.Titanium));
+            mediumTxt.VerticalAlignment(VerticalAlignment::Center);
+            mediumTxt.MaxLines(1);
+            mediumTxt.MaxWidth(440.0);
+            mediumTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+            LiquidGlass::SetTabularDigits(mediumTxt);
+            ToolTipService::SetToolTip(mediumTxt, box_value(hstring(mediumLine)));
+            mediumRow.Children().Append(mediumTxt);
+            infoStack.Children().Append(mediumRow);
+        }
+
+        leftInfo.Children().Append(infoStack);
+        Grid::SetColumn(leftInfo, 0);
+        pairedRow.Children().Append(leftInfo);
+
+        // 右侧操作区：状态胶囊 + [切回本机] + [断开]
+        std::wstring statusText = L"离线";
+        if (online) statusText = L"已连接";
+        else if (m_snapshot.peerStatus == TrayProtocol::PeerLinkStatus::Connecting) statusText = L"连接中";
+
+        StackPanel actions;
+        actions.Orientation(Orientation::Horizontal);
+        actions.Spacing(8.0);
+        actions.VerticalAlignment(VerticalAlignment::Center);
+        actions.Children().Append(LiquidGlass::CreateStatusPill(statusText, online, m_palette, false));
+        if (m_snapshot.canRelayPullBackToLocal)
+        {
+            actions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
+                L"切回本机",
+                m_palette,
+                [this] {
+                    if (OnCommand) OnCommand(TrayProtocol::Command::PeerDdcRelayBack, -1);
+                },
+                /*prominent=*/true,
+                30.0));
+        }
+        actions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
+            L"断开",
+            m_palette,
+            [this] {
+                m_canvasDirty = false;
+                if (OnCommand) OnCommand(TrayProtocol::Command::PeerUnpair, 0);
+            },
+            /*prominent=*/false,
+            30.0));
+        Grid::SetColumn(actions, 1);
+        pairedRow.Children().Append(actions);
+        connCardBody.Children().Append(pairedRow);
+    }
+    else
+    {
+        // 未连接：标题「附近设备」+ [扫描] 胶囊按钮
+        Grid nearbyHeader;
+        ColumnDefinition nh0; nh0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition nh1; nh1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        nearbyHeader.ColumnDefinitions().Append(nh0);
+        nearbyHeader.ColumnDefinitions().Append(nh1);
+
+        TextBlock nearbyTitle;
+        nearbyTitle.Text(L"附近设备");
+        nearbyTitle.FontSize(15.0);
+        nearbyTitle.FontWeight(FontWeights::SemiBold());
+        nearbyTitle.Foreground(Ui::Brush(m_palette.Ink));
+        nearbyTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(nearbyTitle, 0);
+        nearbyHeader.Children().Append(nearbyTitle);
+
+        auto scanBtn = LiquidGlass::CreateInkCapsuleButton(
+            m_snapshot.peerIsScanning ? L"扫描中…" : L"扫描",
+            m_palette,
+            [this] {
+                if (OnCommand) OnCommand(TrayProtocol::Command::PeerScanNow, 0);
+            },
+            /*prominent=*/false,
+            30.0);
+        Grid::SetColumn(scanBtn, 1);
+        nearbyHeader.Children().Append(scanBtn);
+        connCardBody.Children().Append(nearbyHeader);
+
+        int discCount = std::clamp(m_snapshot.peerDiscoveredCount, 0, TrayProtocol::MaxPeerDiscoveredHosts);
+        if (discCount == 0)
+        {
+            TextBlock emptyTxt;
+            emptyTxt.Text(m_snapshot.peerIsScanning ? L"正在搜索附近设备…" : L"未发现附近设备");
+            emptyTxt.FontSize(12.5);
+            emptyTxt.Foreground(Ui::Brush(m_palette.Titanium));
+            connCardBody.Children().Append(emptyTxt);
+        }
+        else
+        {
+            StackPanel hostList;
+            hostList.Spacing(6.0);
+            for (int i = 0; i < discCount; ++i)
+            {
+                auto const& host = m_snapshot.peerDiscovered[i];
+                Grid row;
+                row.ColumnSpacing(10.0);
+                ColumnDefinition rc0; rc0.Width(GridLength{ 1.0, GridUnitType::Star });
+                ColumnDefinition rc1; rc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+                row.ColumnDefinitions().Append(rc0);
+                row.ColumnDefinitions().Append(rc1);
+
+                StackPanel left;
+                left.Orientation(Orientation::Horizontal);
+                left.Spacing(10.0);
+                left.VerticalAlignment(VerticalAlignment::Center);
+
+                bool isMac = (std::string(host.os) == "macos");
+                auto hostWell = LiquidGlass::CreateDesktopSilhouetteWell(
+                    isMac, m_palette, 32.0, 20.0, 9.0, true);
+                left.Children().Append(hostWell);
+
+                std::wstring hName = host.hostName[0] != L'\0'
+                    ? std::wstring(host.hostName)
+                    : Util::Utf8ToWide(host.ip);
+                TextBlock nameT;
+                nameT.Text(hstring(hName));
+                nameT.FontSize(13.5);
+                nameT.FontWeight(FontWeights::SemiBold());
+                nameT.Foreground(Ui::Brush(m_palette.Ink));
+                nameT.VerticalAlignment(VerticalAlignment::Center);
+                left.Children().Append(nameT);
+
+                left.Children().Append(CreateCompactTagPill(isMac ? L"macOS" : L"Windows", m_palette));
+                if (host.ip[0] != '\0')
+                {
+                    TextBlock ipT;
+                    ipT.Text(hstring(Util::Utf8ToWide(LanScanner::FormatCompactDisplayAddress(host.ip))));
+                    ipT.FontFamily(MonospaceFontFamily());
+                    ipT.FontSize(12.0);
+                    ipT.Foreground(Ui::Brush(m_palette.Titanium));
+                    ipT.VerticalAlignment(VerticalAlignment::Center);
+                    ipT.MaxLines(1);
+                    ipT.TextTrimming(TextTrimming::CharacterEllipsis);
+                    LiquidGlass::SetTabularDigits(ipT);
+                    left.Children().Append(ipT);
+                }
+                Grid::SetColumn(left, 0);
+                row.Children().Append(left);
+
+                auto connectBtn = LiquidGlass::CreateInkCapsuleButton(
+                    L"连接",
+                    m_palette,
+                    [this, i] {
+                        if (OnCommand) OnCommand(TrayProtocol::Command::PeerConnectDiscovered, i);
+                    },
+                    /*prominent=*/true,
+                    28.0);
+                Grid::SetColumn(connectBtn, 1);
+                row.Children().Append(connectBtn);
+
+                hostList.Children().Append(
+                    LiquidGlass::CreateAirInnerTile(row, m_palette, Ui::kInnerTileRadius, 10.0, false, false));
+            }
+            connCardBody.Children().Append(hostList);
+        }
+
+        // 折叠式「手动输入 IP」入口（默认收起，保持页面克制留白）
+        Border disclosureLink;
+        disclosureLink.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+        disclosureLink.HorizontalAlignment(HorizontalAlignment::Left);
+        disclosureLink.Padding(Thickness{ 2.0, 2.0, 6.0, 2.0 });
+        TextBlock discTxt;
+        discTxt.Text(m_manualIpExpanded ? L"收起手动输入 IP" : L"手动输入 IP");
+        discTxt.FontSize(12.0);
+        discTxt.Foreground(Ui::Brush(m_palette.Titanium));
+        disclosureLink.Child(discTxt);
+        disclosureLink.PointerPressed([this](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const&) {
+            m_manualIpExpanded = !m_manualIpExpanded;
+            m_lastSynergySig.clear();
+            RebuildSynergyPane();
+        });
+        connCardBody.Children().Append(disclosureLink);
+
+        if (m_manualIpExpanded)
+        {
+            Grid manualRow;
+            manualRow.ColumnSpacing(8.0);
+            ColumnDefinition mc0; mc0.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition mc1; mc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+            manualRow.ColumnDefinitions().Append(mc0);
+            manualRow.ColumnDefinitions().Append(mc1);
+
+            m_peerManualIpField = TextBox();
+            m_peerManualIpField.PlaceholderText(L"输入对端 IPv4 / IPv6 地址");
+            StyleAirTextBox(m_peerManualIpField, m_palette, true);
+            Grid::SetColumn(m_peerManualIpField, 0);
+            manualRow.Children().Append(m_peerManualIpField);
+
+            auto manualConnectBtn = LiquidGlass::CreateInkCapsuleButton(
+                L"连接",
+                m_palette,
+                [this] {
+                    if (!m_peerManualIpField) return;
+                    std::wstring trimmed = Util::Trim(std::wstring(m_peerManualIpField.Text()));
+                    // 兼容粘贴 "[fe80::1%12]" 形式的 IPv6 字面量
+                    if (trimmed.size() >= 2 && trimmed.front() == L'[' && trimmed.back() == L']')
+                    {
+                        trimmed = trimmed.substr(1, trimmed.size() - 2);
+                    }
+                    std::string ipUtf8 = Util::WideToUtf8(trimmed);
+                    if (ipUtf8.empty() || !OnConnectPeerIp)
+                    {
+                        return;
+                    }
+                    // 校验放宽为合法 IPv4 或 IPv6（可带 %scope，如有线直连 fe80::...%12）
+                    if (!LanScanner::IsValidHostAddress(ipUtf8))
+                    {
+                        m_peerManualIpField.Text(L"");
+                        m_peerManualIpField.PlaceholderText(L"地址无效：请输入 IPv4 或 IPv6 地址");
+                        return;
+                    }
+                    OnConnectPeerIp(ipUtf8);
+                },
+                /*prominent=*/true,
+                32.0);
+            Grid::SetColumn(manualConnectBtn, 1);
+            manualRow.Children().Append(manualConnectBtn);
+            connCardBody.Children().Append(manualRow);
+        }
+    }
+
+    if (m_snapshot.peerErrorMessage[0] != L'\0')
+    {
+        TextBlock errTxt;
+        errTxt.Text(hstring(m_snapshot.peerErrorMessage));
+        errTxt.FontSize(12.0);
+        errTxt.Foreground(Ui::Brush(m_palette.Ember));
+        connCardBody.Children().Append(errTxt);
+    }
+
+    m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(connCardBody, m_palette));
+
+    // ------------------------------------------------------------------------
+    // 卡片 2：全局全屏排列画布（俯视视角 + 笔记本/显示器轮廓 + 矢量 OS 标识 + [重置][应用]）
+    // ------------------------------------------------------------------------
+    SyncCanvasDisplaysFromSnapshot();
+
+    StackPanel arrangeCardBody;
+    arrangeCardBody.Spacing(10.0);
+
+    Grid arrangeHeader;
+    ColumnDefinition ah0; ah0.Width(GridLength{ 1.0, GridUnitType::Star });
+    ColumnDefinition ah1; ah1.Width(GridLength{ 0.0, GridUnitType::Auto });
+    arrangeHeader.ColumnDefinitions().Append(ah0);
+    arrangeHeader.ColumnDefinitions().Append(ah1);
+
+    TextBlock arrangeTitle;
+    arrangeTitle.Text(L"排列");
+    arrangeTitle.FontSize(15.0);
+    arrangeTitle.FontWeight(FontWeights::SemiBold());
+    arrangeTitle.Foreground(Ui::Brush(m_palette.Ink));
+    arrangeTitle.VerticalAlignment(VerticalAlignment::Center);
+    Grid::SetColumn(arrangeTitle, 0);
+    arrangeHeader.Children().Append(arrangeTitle);
+
+    m_canvasHeaderActions = StackPanel();
+    m_canvasHeaderActions.Orientation(Orientation::Horizontal);
+    m_canvasHeaderActions.Spacing(8.0);
+    if (m_snapshot.screenCalibrationActive)
+    {
+        if (m_snapshot.screenCalibrationIsInitiator)
+        {
+            m_canvasHeaderActions.Children().Append(LiquidGlass::CreateInkCapsuleButton(
+                L"完成校准",
+                m_palette,
+                [this] {
+                    m_canvasDirty = false;
+                    if (OnCommand) OnCommand(TrayProtocol::Command::SetScreenCalibration, 0);
+                },
+                /*prominent=*/true,
+                28.0));
+        }
+        else
+        {
+            m_canvasHeaderActions.Children().Append(LiquidGlass::CreateStatusPill(
+                L"对端校准中",
+                /*isOnline=*/true,
+                m_palette,
+                /*isError=*/false));
+        }
+    }
+    else
+    {
+        bool const canCalibrate = (m_canvasDisplays.size() >= 2);
+        auto calBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"校准屏幕",
+            m_palette,
+            [this, canCalibrate] {
+                if (!canCalibrate) return;
+                if (OnCommand) OnCommand(TrayProtocol::Command::SetScreenCalibration, 1);
+            },
+            /*prominent=*/false,
+            28.0);
+        if (!canCalibrate)
+        {
+            calBtn.Opacity(0.45);
+            calBtn.IsHitTestVisible(false);
+        }
+        m_canvasHeaderActions.Children().Append(calBtn);
+    }
+    Grid::SetColumn(m_canvasHeaderActions, 1);
+    arrangeHeader.Children().Append(m_canvasHeaderActions);
+    arrangeCardBody.Children().Append(arrangeHeader);
+
+    constexpr double kCanvasW = 680.0;
+    constexpr double kCanvasH = 268.0;
+
+    Border canvasFrame;
+    canvasFrame.Height(kCanvasH);
+    canvasFrame.HorizontalAlignment(HorizontalAlignment::Stretch);
+    canvasFrame.CornerRadius(LiquidGlass::UniformRadius(Ui::kInnerTileRadius));
+    canvasFrame.Background(Ui::Brush(m_palette.Tile));
+    canvasFrame.BorderThickness(LiquidGlass::UniformThickness(1.0));
+    canvasFrame.BorderBrush(Ui::Brush(m_palette.Hairline));
+
+    m_synergyCanvas = Canvas();
+    m_synergyCanvas.Width(kCanvasW);
+    m_synergyCanvas.Height(kCanvasH);
+    m_synergyCanvas.HorizontalAlignment(HorizontalAlignment::Center);
+    canvasFrame.Child(m_synergyCanvas);
+    arrangeCardBody.Children().Append(canvasFrame);
+
+    RenderUnifiedCanvas();
+    m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(arrangeCardBody, m_palette));
+
+    // ------------------------------------------------------------------------
+    // 卡片 3：跨屏键鼠与剪贴板控制（Apple 系统设置风格极简单行）
+    // ------------------------------------------------------------------------
+    auto kvmCfg = Config::LoadSoftKvmConfig();
+    StackPanel ctrlCardBody;
+    ctrlCardBody.Spacing(12.0);
+
+    auto makeSimpleToggleRow = [&](std::wstring const& title,
+                                   LiquidGlass::InkToggle& toggleSlot,
+                                   bool initialOn,
+                                   std::function<void(bool)> onChanged) {
+        Grid row;
+        row.ColumnSpacing(12.0);
+        ColumnDefinition c0; c0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition c1; c1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(c0);
+        row.ColumnDefinitions().Append(c1);
+
+        TextBlock t;
+        t.Text(hstring(title));
+        t.FontSize(13.5);
+        t.FontWeight(FontWeights::Medium());
+        t.Foreground(Ui::Brush(m_palette.Ink));
+        t.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(t, 0);
+        row.Children().Append(t);
+
+        toggleSlot = LiquidGlass::InkToggle(m_palette, initialOn, false);
+        toggleSlot.SetAccessibleName(title);
+        toggleSlot.OnToggled(std::move(onChanged));
+        auto root = toggleSlot.Root();
+        Grid::SetColumn(root, 1);
+        row.Children().Append(root);
+        return row;
+    };
+
+    // 跨屏键鼠开关
+    ctrlCardBody.Children().Append(makeSimpleToggleRow(
+        L"跨屏键鼠",
+        m_kvmEnabledToggle,
+        kvmCfg.enabled,
+        [this](bool on) {
+            auto cfg = Config::LoadSoftKvmConfig();
+            cfg.enabled = on;
+            Config::SaveSoftKvmConfig(cfg);
+            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+            m_lastSynergySig = BuildSynergySignature();
+        }));
+
+    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 设备角色：[ 主控 | 被控 ]（严格单向；被控端自动隐藏仅主控端才有效的「穿越快捷键」与「切源自动跟随焦点」行）
+    auto controllerOnlyRows = std::make_shared<std::vector<winrt::Microsoft::UI::Xaml::UIElement>>();
+    {
+        Grid roleRow;
+        roleRow.ColumnSpacing(12.0);
+        ColumnDefinition rc0; rc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition rc1; rc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        roleRow.ColumnDefinitions().Append(rc0);
+        roleRow.ColumnDefinitions().Append(rc1);
+
+        TextBlock roleTitle;
+        roleTitle.Text(L"设备角色");
+        roleTitle.FontSize(13.5);
+        roleTitle.FontWeight(FontWeights::Medium());
+        roleTitle.Foreground(Ui::Brush(m_palette.Ink));
+        roleTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(roleTitle, 0);
+        roleRow.Children().Append(roleTitle);
+
+        m_kvmRoleSegment = LiquidGlass::SegmentedCapsule(m_palette, 32.0, false);
+        m_kvmRoleSegment.SetLabels(
+            { L"主控", L"被控" },
+            kvmCfg.role == SoftKvm::KvmRole::Controller ? 0 : 1);
+        m_kvmRoleSegment.OnSelectionChanged([this, controllerOnlyRows](int idx) {
+            CommitKvmRole(idx == 0 ? SoftKvm::KvmRole::Controller : SoftKvm::KvmRole::Controlled);
+            bool const showControllerRows = (idx == 0);
+            for (auto const& row : *controllerOnlyRows)
+            {
+                row.Visibility(showControllerRows ? winrt::Microsoft::UI::Xaml::Visibility::Visible : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+            }
+        });
+        auto segRoot = m_kvmRoleSegment.Root();
+        segRoot.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(segRoot, 1);
+        roleRow.Children().Append(segRoot);
+        ctrlCardBody.Children().Append(roleRow);
+    }
+
+    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 穿越快捷键与按键映射（固定极简只读徽标：Windows 穿越快捷键 Ctrl + Alt，修饰键 Option → Win · Cmd → Alt）
+    auto makeStaticSpecRow = [&](wchar_t const* rowTitle, wchar_t const* specText) {
+        Grid row;
+        row.ColumnSpacing(12.0);
+        ColumnDefinition rc0; rc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition rc1; rc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        row.ColumnDefinitions().Append(rc0);
+        row.ColumnDefinitions().Append(rc1);
+
+        TextBlock titleLbl;
+        titleLbl.Text(rowTitle);
+        titleLbl.FontSize(13.5);
+        titleLbl.FontWeight(FontWeights::Medium());
+        titleLbl.Foreground(Ui::Brush(m_palette.Ink));
+        titleLbl.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(titleLbl, 0);
+        row.Children().Append(titleLbl);
+
+        Border badge;
+        badge.Background(Ui::Brush(m_palette.Tile));
+        badge.BorderBrush(Ui::Brush(m_palette.Hairline));
+        badge.BorderThickness(ThicknessHelper::FromUniformLength(1.0));
+        badge.CornerRadius(CornerRadiusHelper::FromUniformRadius(13.0));
+        badge.Padding(Thickness{ 11.0, 4.0, 11.0, 4.0 });
+        badge.VerticalAlignment(VerticalAlignment::Center);
+
+        TextBlock specLbl;
+        specLbl.Text(specText);
+        specLbl.FontSize(12.5);
+        specLbl.FontWeight(FontWeights::Medium());
+        specLbl.Foreground(Ui::Brush(m_palette.Titanium));
+        badge.Child(specLbl);
+
+        Grid::SetColumn(badge, 1);
+        row.Children().Append(badge);
+        return row;
+    };
+
+    {
+        auto triggerRow = makeStaticSpecRow(L"穿越快捷键", L"Ctrl + Alt");
+        auto triggerHairline = CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 });
+        controllerOnlyRows->push_back(triggerRow);
+        controllerOnlyRows->push_back(triggerHairline);
+        ctrlCardBody.Children().Append(triggerRow);
+        ctrlCardBody.Children().Append(triggerHairline);
+    }
+    ctrlCardBody.Children().Append(makeStaticSpecRow(L"按键映射", L"Option → Win · Cmd → Alt"));
+
+    // 切源跟随焦点（仅主控端有效）
+    {
+        auto followHairline = CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 });
+        auto followRow = makeSimpleToggleRow(
+            L"切源自动跟随焦点",
+            m_kvmFollowSwitchToggle,
+            kvmCfg.followFocusOnInputSwitch,
+            [this](bool on) {
+                auto cfg = Config::LoadSoftKvmConfig();
+                cfg.followFocusOnInputSwitch = on;
+                Config::SaveSoftKvmConfig(cfg);
+                if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+                m_lastSynergySig = BuildSynergySignature();
+            });
+        controllerOnlyRows->push_back(followHairline);
+        controllerOnlyRows->push_back(followRow);
+        ctrlCardBody.Children().Append(followHairline);
+        ctrlCardBody.Children().Append(followRow);
+    }
+
+    if (kvmCfg.role == SoftKvm::KvmRole::Controlled)
+    {
+        for (auto const& row : *controllerOnlyRows)
+        {
+            row.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+        }
+    }
+
+    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 管理员窗口控制（极简单行）
+    {
+        Grid elevRow;
+        elevRow.ColumnSpacing(10.0);
+        ColumnDefinition ec0; ec0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition ec1; ec1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition ec2; ec2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        elevRow.ColumnDefinitions().Append(ec0);
+        elevRow.ColumnDefinitions().Append(ec1);
+        elevRow.ColumnDefinitions().Append(ec2);
+
+        TextBlock elevTitle;
+        elevTitle.Text(L"管理员窗口控制");
+        elevTitle.FontSize(13.5);
+        elevTitle.FontWeight(FontWeights::Medium());
+        elevTitle.Foreground(Ui::Brush(m_palette.Ink));
+        elevTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(elevTitle, 0);
+        elevRow.Children().Append(elevTitle);
+
+        bool isElevated = m_snapshot.kvmProcessElevated || SoftKvm::IsCurrentProcessElevated();
+        if (isElevated)
+        {
+            auto badge = LiquidGlass::CreateStatusPill(L"已提权", true, m_palette, false);
+            badge.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(badge, 1);
+            elevRow.Children().Append(badge);
+        }
+
+        m_kvmElevatedTaskToggle = LiquidGlass::InkToggle(m_palette, m_snapshot.kvmElevatedTaskInstalled, false);
+        m_kvmElevatedTaskToggle.SetAccessibleName(L"管理员窗口控制");
+        m_kvmElevatedTaskToggle.OnToggled([this](bool on) {
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetElevatedStartupTask, on ? 1 : 0);
+        });
+        Grid::SetColumn(m_kvmElevatedTaskToggle.Root(), 2);
+        elevRow.Children().Append(m_kvmElevatedTaskToggle.Root());
+        ctrlCardBody.Children().Append(elevRow);
+    }
+
+    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 剪贴板与文件共享
+    ctrlCardBody.Children().Append(makeSimpleToggleRow(
+        L"剪贴板与文件共享",
+        m_clipboardSyncToggle,
+        Config::ClipboardSyncEnabled(),
+        [this](bool on) {
+            Config::SetClipboardSyncEnabled(on);
+            if (OnCommand) OnCommand(TrayProtocol::Command::SetClipboardSyncEnabled, on ? 1 : 0);
+        }));
+
+    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
+
+    // 接收文件夹（单行：名称 + 文件夹名按钮 + 打开按钮）
+    {
+        Grid dirRow;
+        dirRow.ColumnSpacing(8.0);
+        ColumnDefinition dc0; dc0.Width(GridLength{ 1.0, GridUnitType::Star });
+        ColumnDefinition dc1; dc1.Width(GridLength{ 0.0, GridUnitType::Auto });
+        ColumnDefinition dc2; dc2.Width(GridLength{ 0.0, GridUnitType::Auto });
+        dirRow.ColumnDefinitions().Append(dc0);
+        dirRow.ColumnDefinitions().Append(dc1);
+        dirRow.ColumnDefinitions().Append(dc2);
+
+        TextBlock dirTitle;
+        dirTitle.Text(L"接收文件夹");
+        dirTitle.FontSize(13.5);
+        dirTitle.FontWeight(FontWeights::Medium());
+        dirTitle.Foreground(Ui::Brush(m_palette.Ink));
+        dirTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(dirTitle, 0);
+        dirRow.Children().Append(dirTitle);
+
+        std::wstring folderLabel = ExtractShortFolderName(Config::DefaultPasteDirectory());
+        auto pickBtn = LiquidGlass::CreateInkCapsuleButton(
+            folderLabel,
+            m_palette,
+            [this] {
+                std::wstring cur = Config::DefaultPasteDirectory();
+                if (auto chosen = ClipboardAndFileSync::PickFolderDialog(m_hwnd, cur))
+                {
+                    Config::SetDefaultPasteDirectory(*chosen);
+                    m_lastSynergySig.clear();
+                    if (OnCommand) OnCommand(TrayProtocol::Command::ReloadClipboardSyncPrefs, 0);
+                    RebuildSynergyPane();
+                }
+            },
+            /*prominent=*/false,
+            28.0);
+        Grid::SetColumn(pickBtn, 1);
+        dirRow.Children().Append(pickBtn);
+
+        auto openBtn = LiquidGlass::CreateInkCapsuleButton(
+            L"打开",
+            m_palette,
+            [] {
+                ClipboardAndFileSync::OpenFolderAndSelectPath(L"", Config::DefaultPasteDirectory());
+            },
+            /*prominent=*/false,
+            28.0);
+        Grid::SetColumn(openBtn, 2);
+        dirRow.Children().Append(openBtn);
+        ctrlCardBody.Children().Append(dirRow);
+    }
+
+    m_synergyStack.Children().Append(LiquidGlass::CreateAirCard(ctrlCardBody, m_palette));
+}
+
+void SettingsWindow::RenderUnifiedCanvas()
+{
+    if (!m_synergyCanvas) return;
+    m_synergyCanvas.Children().Clear();
+    m_canvasTileRoots.clear();
+    m_canvasSeamBars.clear();
+
+    if (m_canvasDisplays.empty())
+    {
+        return;
+    }
+
+    constexpr double kCanvasW = 680.0;
+    constexpr double kCanvasH = 268.0;
+
+    // 1. 计算所有屏幕在全局 mm 世界坐标中的包围盒并居中缩放（绝不翻转本地/对端）
+    double minX = m_canvasDisplays.front().xMm;
+    double minY = m_canvasDisplays.front().yMm;
+    double maxX = minX + m_canvasDisplays.front().widthMm;
+    double maxY = minY + m_canvasDisplays.front().heightMm;
+    for (auto const& d : m_canvasDisplays)
+    {
+        minX = std::min(minX, d.xMm);
+        minY = std::min(minY, d.yMm);
+        maxX = std::max(maxX, d.xMm + d.widthMm);
+        maxY = std::max(maxY, d.yMm + d.heightMm);
+    }
+    double worldW = std::max(300.0, maxX - minX);
+    double worldH = std::max(200.0, maxY - minY);
+
+    double availW = kCanvasW - 88.0;
+    double availH = kCanvasH - 64.0;
+    m_canvasScaleDipPerMm = std::clamp(std::min(availW / worldW, availH / worldH), 0.06, 0.28);
+
+    double scaledW = (maxX - minX) * m_canvasScaleDipPerMm;
+    double scaledH = (maxY - minY) * m_canvasScaleDipPerMm;
+    m_canvasOriginOffsetX = (kCanvasW - scaledW) * 0.5 - minX * m_canvasScaleDipPerMm;
+    m_canvasOriginOffsetY = (kCanvasH - scaledH) * 0.5 - minY * m_canvasScaleDipPerMm;
+
+    // 2. 渲染每一块屏幕（内置屏 = 笔记本轮廓，外接屏 = 台式显示器轮廓，
+    // 融合式方案 A 桌面布局骨架：macOS 顶部菜单栏 + 底部悬浮 Dock；Windows 顶部留空 + 底部贯穿实心任务栏）
+    m_canvasTileRoots.reserve(m_canvasDisplays.size());
+    for (size_t i = 0; i < m_canvasDisplays.size(); ++i)
+    {
+        auto const& d = m_canvasDisplays[i];
+        double wDip = std::max(44.0, d.widthMm * m_canvasScaleDipPerMm);
+        double hDip = std::max(32.0, d.heightMm * m_canvasScaleDipPerMm);
+        bool isMac = (std::string(d.hostOs) == "macos");
+        bool hasHostName = (d.hostName[0] != L'\0');
+        double const screenCornerRadius = 7.0;
+        double const screenBorderW = 1.6;
+        double const labelBottomPad = isMac ? 1.0 : std::clamp(hDip * 0.11, 5.0, 10.0);
+
+        // 屏幕矩形本体
+        Border screenBox;
+        screenBox.Width(wDip);
+        screenBox.Height(hDip);
+        screenBox.CornerRadius(LiquidGlass::UniformRadius(screenCornerRadius));
+        screenBox.Background(Ui::Brush(m_palette.Surface));
+        screenBox.BorderThickness(LiquidGlass::UniformThickness(screenBorderW));
+        screenBox.BorderBrush(Ui::Brush(d.isLocal
+            ? Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.62 : 0.56)
+            : Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.42 : 0.36)));
+        screenBox.HorizontalAlignment(HorizontalAlignment::Center);
+
+        Grid screenContent;
+        screenContent.HorizontalAlignment(HorizontalAlignment::Stretch);
+        screenContent.VerticalAlignment(VerticalAlignment::Stretch);
+        screenContent.IsHitTestVisible(false);
+
+        auto skeletonLayer = LiquidGlass::CreateDisplayDesktopSkeletonLayer(
+            isMac,
+            wDip,
+            hDip,
+            screenCornerRadius,
+            screenBorderW,
+            m_palette.Ink,
+            false);
+        screenContent.Children().Append(skeletonLayer);
+
+        StackPanel inner;
+        inner.VerticalAlignment(VerticalAlignment::Center);
+        inner.HorizontalAlignment(HorizontalAlignment::Center);
+        inner.Spacing(2.5);
+        inner.Margin(Thickness{ 0.0, 0.0, 0.0, labelBottomPad });
+        inner.IsHitTestVisible(false);
+
+        if (hasHostName && hDip >= 42.0)
+        {
+            Border hostPill;
+            hostPill.CornerRadius(LiquidGlass::UniformRadius(6.0));
+            hostPill.Padding(Thickness{ 5.5, 1.0, 5.5, 1.0 });
+            hostPill.HorizontalAlignment(HorizontalAlignment::Center);
+            hostPill.MaxWidth(std::max(32.0, wDip - 8.0));
+            hostPill.Background(Ui::Brush(Ui::WithAlpha(
+                m_palette.Tile,
+                0.94)));
+
+            TextBlock hostLabel;
+            hostLabel.Text(hstring(d.hostName));
+            hostLabel.FontSize(10.0);
+            hostLabel.FontWeight(FontWeights::SemiBold());
+            hostLabel.Foreground(Ui::Brush(d.isLocal ? m_palette.Ink : m_palette.Titanium));
+            hostLabel.HorizontalAlignment(HorizontalAlignment::Center);
+            hostLabel.MaxLines(1);
+            hostLabel.TextTrimming(TextTrimming::CharacterEllipsis);
+            hostPill.Child(hostLabel);
+            inner.Children().Append(hostPill);
+        }
+
+        double const titleMinH = hasHostName ? 64.0 : 52.0;
+        if (hDip >= titleMinH && d.title[0] != L'\0')
+        {
+            TextBlock nameLabel;
+            nameLabel.Text(hstring(d.title));
+            nameLabel.FontSize(10.5);
+            nameLabel.Foreground(Ui::Brush(m_palette.Titanium));
+            nameLabel.HorizontalAlignment(HorizontalAlignment::Center);
+            nameLabel.MaxWidth(std::max(32.0, wDip - 10.0));
+            nameLabel.MaxLines(1);
+            nameLabel.TextTrimming(TextTrimming::CharacterEllipsis);
+            inner.Children().Append(nameLabel);
+        }
+        screenContent.Children().Append(inner);
+        screenBox.Child(screenContent);
+
+        StackPanel tileRoot;
+        tileRoot.Orientation(Orientation::Vertical);
+        tileRoot.HorizontalAlignment(HorizontalAlignment::Center);
+        tileRoot.Spacing(0.0);
+        tileRoot.Background(Ui::Brush(Ui::Rgba(0, 0, 0, 0)));
+        tileRoot.Children().Append(screenBox);
+
+        if (d.isBuiltin)
+        {
+            // 笔记本底部键盘底座（宽度 = screenW * 1.14，高 4.5pt，底部圆角）
+            double baseW = wDip * 1.14;
+            tileRoot.Width(baseW);
+            Border laptopBase;
+            laptopBase.Width(baseW);
+            laptopBase.Height(4.5);
+            laptopBase.CornerRadius(CornerRadius{ 0.5, 0.5, 3.0, 3.0 });
+            laptopBase.Background(Ui::Brush(Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.72 : 0.68)));
+            laptopBase.HorizontalAlignment(HorizontalAlignment::Center);
+            laptopBase.IsHitTestVisible(false);
+            tileRoot.Children().Append(laptopBase);
+        }
+        else
+        {
+            // 台式显示器支架颈 + 平底座（颈 7×5pt + 底座 clamp(screenW*0.36, 18..34) × 3pt）
+            tileRoot.Width(wDip);
+            Border neck;
+            neck.Width(7.0);
+            neck.Height(5.0);
+            neck.Background(Ui::Brush(Ui::WithAlpha(m_palette.Titanium, 0.72)));
+            neck.HorizontalAlignment(HorizontalAlignment::Center);
+            neck.IsHitTestVisible(false);
+            tileRoot.Children().Append(neck);
+
+            Border foot;
+            foot.Width(std::clamp(wDip * 0.36, 18.0, 34.0));
+            foot.Height(3.0);
+            foot.CornerRadius(LiquidGlass::UniformRadius(1.5));
+            foot.Background(Ui::Brush(Ui::WithAlpha(m_palette.Ink, m_palette.IsDark ? 0.66 : 0.62)));
+            foot.HorizontalAlignment(HorizontalAlignment::Center);
+            foot.IsHitTestVisible(false);
+            tileRoot.Children().Append(foot);
+        }
+
+        // 每块屏幕独立指针拖拽（严格全限定 winrt::Windows::Foundation::IInspectable）：
+        // 默认态只读禁拖；校准态解锁粗排，松手立即同步更新实屏光晕与接缝
+        tileRoot.PointerPressed([this, i](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
+            if (!m_snapshot.screenCalibrationActive) return;
+            if (!m_synergyCanvas || i >= m_canvasDisplays.size() || i >= m_canvasTileRoots.size()) return;
+            auto pt = e.GetCurrentPoint(m_synergyCanvas).Position();
+            m_canvasDragging = true;
+            m_canvasDragIndex = static_cast<int>(i);
+            m_canvasDragStartPtrX = pt.X;
+            m_canvasDragStartPtrY = pt.Y;
+            m_canvasDragStartXMm = m_canvasDisplays[i].xMm;
+            m_canvasDragStartYMm = m_canvasDisplays[i].yMm;
+            m_canvasTileRoots[i].CapturePointer(e.Pointer());
+            Canvas::SetZIndex(m_canvasTileRoots[i], 10);
+            e.Handled(true);
+        });
+
+        tileRoot.PointerMoved([this, i](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
+            if (!m_snapshot.screenCalibrationActive) return;
+            if (!m_canvasDragging || m_canvasDragIndex != static_cast<int>(i) || !m_synergyCanvas) return;
+            if (i >= m_canvasDisplays.size()) return;
+            auto pt = e.GetCurrentPoint(m_synergyCanvas).Position();
+            double scale = std::max(0.01, m_canvasScaleDipPerMm);
+            double rawXMm = m_canvasDragStartXMm + (pt.X - m_canvasDragStartPtrX) / scale;
+            double rawYMm = m_canvasDragStartYMm + (pt.Y - m_canvasDragStartPtrY) / scale;
+            double snappedX = rawXMm;
+            double snappedY = rawYMm;
+            ApplyCanvasMagneticSnap(i, rawXMm, rawYMm, snappedX, snappedY);
+            m_canvasDisplays[i].xMm = snappedX;
+            m_canvasDisplays[i].yMm = snappedY;
+            UpdateUnifiedCanvasPositionsAndSeams();
+            e.Handled(true);
+        });
+
+        auto finishTileDrag = [this, i](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const& e) {
+            if (!m_canvasDragging || m_canvasDragIndex != static_cast<int>(i)) return;
+            m_canvasDragging = false;
+            m_canvasDragIndex = -1;
+            if (i < m_canvasTileRoots.size())
+            {
+                m_canvasTileRoots[i].ReleasePointerCapture(e.Pointer());
+                Canvas::SetZIndex(m_canvasTileRoots[i], 1);
+            }
+            ResolveCanvasOverlaps(i);
+            if (m_snapshot.screenCalibrationActive)
+            {
+                CommitUnifiedCanvasApply();
+            }
+            else
+            {
+                RenderUnifiedCanvas();
+            }
+            e.Handled(true);
+        };
+        tileRoot.PointerReleased(finishTileDrag);
+        tileRoot.PointerCaptureLost(finishTileDrag);
+
+        Canvas::SetZIndex(tileRoot, 1);
+        m_synergyCanvas.Children().Append(tileRoot);
+        m_canvasTileRoots.push_back(tileRoot);
+    }
+
+    UpdateUnifiedCanvasPositionsAndSeams();
+}
+
+void SettingsWindow::UpdateUnifiedCanvasPositionsAndSeams()
+{
+    if (!m_synergyCanvas) return;
+
+    // 1. 更新所有屏幕轮廓的精确画布坐标
+    for (size_t i = 0; i < m_canvasDisplays.size() && i < m_canvasTileRoots.size(); ++i)
+    {
+        auto const& d = m_canvasDisplays[i];
+        double wDip = std::max(44.0, d.widthMm * m_canvasScaleDipPerMm);
+        double screenLeft = m_canvasOriginOffsetX + d.xMm * m_canvasScaleDipPerMm;
+        double screenTop = m_canvasOriginOffsetY + d.yMm * m_canvasScaleDipPerMm;
+        double extraLipLeft = d.isBuiltin ? (wDip * 0.07) : 0.0;
+        Canvas::SetLeft(m_canvasTileRoots[i], screenLeft - extraLipLeft);
+        Canvas::SetTop(m_canvasTileRoots[i], screenTop);
+    }
+
+    // 2. 清除旧边缝高亮并重绘全部相切边缝（CrossHost = SeamCrossHost 翡翠光缝，IntraHost = SeamIntraHost 单色微光缝，支持同构 Win↔Win）
+    for (auto const& bar : m_canvasSeamBars)
+    {
+        uint32_t idx = 0;
+        if (m_synergyCanvas.Children().IndexOf(bar, idx))
+        {
+            m_synergyCanvas.Children().RemoveAt(idx);
+        }
+    }
+    m_canvasSeamBars.clear();
+
+    auto addSeamBar = [&](double x, double y, double w, double h, PeerLayout::CanvasSeamKind kind) {
+        bool const isCross = (kind == PeerLayout::CanvasSeamKind::CrossHost);
+        Border bar;
+        bar.Width(std::max(isCross ? 2.5 : 1.5, w));
+        bar.Height(std::max(isCross ? 2.5 : 1.5, h));
+        bar.CornerRadius(LiquidGlass::UniformRadius(1.0));
+        bar.Background(Ui::Brush(isCross ? m_palette.SeamCrossHost : m_palette.SeamIntraHost));
+        bar.IsHitTestVisible(false);
+        Canvas::SetLeft(bar, x);
+        Canvas::SetTop(bar, y);
+        Canvas::SetZIndex(bar, isCross ? 21 : 20);
+        m_synergyCanvas.Children().Append(bar);
+        m_canvasSeamBars.push_back(bar);
+    };
+
+    for (size_t i = 0; i < m_canvasDisplays.size(); ++i)
+    {
+        auto const& A = m_canvasDisplays[i];
+        for (size_t j = i + 1; j < m_canvasDisplays.size(); ++j)
+        {
+            auto const& B = m_canvasDisplays[j];
+            auto const seamKind = PeerLayout::ClassifyCanvasSeamKind(
+                A.hostId, A.isLocal, B.hostId, B.isLocal);
+            if (seamKind == PeerLayout::CanvasSeamKind::None) continue;
+
+            double const thickness = (seamKind == PeerLayout::CanvasSeamKind::CrossHost) ? 2.5 : 1.5;
+            double const halfT = thickness * 0.5;
+
+            double aRight = A.xMm + A.widthMm;
+            double aBottom = A.yMm + A.heightMm;
+            double bRight = B.xMm + B.widthMm;
+            double bBottom = B.yMm + B.heightMm;
+
+            double vStart = std::max(A.yMm, B.yMm);
+            double vEnd = std::min(aBottom, bBottom);
+            double hStart = std::max(A.xMm, B.xMm);
+            double hEnd = std::min(aRight, bRight);
+
+            if (vEnd - vStart >= PeerLayout::kSeamMinOverlapMm)
+            {
+                if (std::fabs(B.xMm - aRight) <= PeerLayout::kSeamTouchGapMaxMm)
+                {
+                    double xDip = m_canvasOriginOffsetX + ((aRight + B.xMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
+                    double yDip = m_canvasOriginOffsetY + vStart * m_canvasScaleDipPerMm;
+                    addSeamBar(xDip, yDip, thickness, (vEnd - vStart) * m_canvasScaleDipPerMm, seamKind);
+                }
+                else if (std::fabs(bRight - A.xMm) <= PeerLayout::kSeamTouchGapMaxMm)
+                {
+                    double xDip = m_canvasOriginOffsetX + ((bRight + A.xMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
+                    double yDip = m_canvasOriginOffsetY + vStart * m_canvasScaleDipPerMm;
+                    addSeamBar(xDip, yDip, thickness, (vEnd - vStart) * m_canvasScaleDipPerMm, seamKind);
+                }
+            }
+
+            if (hEnd - hStart >= PeerLayout::kSeamMinOverlapMm)
+            {
+                if (std::fabs(B.yMm - aBottom) <= PeerLayout::kSeamTouchGapMaxMm)
+                {
+                    double xDip = m_canvasOriginOffsetX + hStart * m_canvasScaleDipPerMm;
+                    double yDip = m_canvasOriginOffsetY + ((aBottom + B.yMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
+                    addSeamBar(xDip, yDip, (hEnd - hStart) * m_canvasScaleDipPerMm, thickness, seamKind);
+                }
+                else if (std::fabs(bBottom - A.yMm) <= PeerLayout::kSeamTouchGapMaxMm)
+                {
+                    double xDip = m_canvasOriginOffsetX + hStart * m_canvasScaleDipPerMm;
+                    double yDip = m_canvasOriginOffsetY + ((bBottom + A.yMm) * 0.5) * m_canvasScaleDipPerMm - halfT;
+                    addSeamBar(xDip, yDip, (hEnd - hStart) * m_canvasScaleDipPerMm, thickness, seamKind);
+                }
+            }
+        }
+    }
+}
+
+void SettingsWindow::ApplyCanvasMagneticSnap(
+    size_t draggedIdx,
+    double rawXMm,
+    double rawYMm,
+    double& outXMm,
+    double& outYMm) const
+{
+    outXMm = rawXMm;
+    outYMm = rawYMm;
+    if (draggedIdx >= m_canvasDisplays.size()) return;
+
+    auto const& D = m_canvasDisplays[draggedIdx];
+    double snapMm = 10.0 / std::max(0.05, m_canvasScaleDipPerMm);
+    double bestDx = snapMm + 1.0;
+    double bestDy = snapMm + 1.0;
+    double bestX = rawXMm;
+    double bestY = rawYMm;
+
+    for (size_t j = 0; j < m_canvasDisplays.size(); ++j)
+    {
+        if (j == draggedIdx) continue;
+        auto const& O = m_canvasDisplays[j];
+        double oRight = O.xMm + O.widthMm;
+        double oBottom = O.yMm + O.heightMm;
+        double oMidX = O.xMm + O.widthMm * 0.5;
+        double oMidY = O.yMm + O.heightMm * 0.5;
+
+        double const xCands[] = {
+            oRight,                  // D.left -> O.right
+            O.xMm - D.widthMm,       // D.right -> O.left
+            O.xMm,                   // D.left -> O.left
+            oRight - D.widthMm,      // D.right -> O.right
+            oMidX - D.widthMm * 0.5, // D.midX -> O.midX
+        };
+        for (double cx : xCands)
+        {
+            double dist = std::fabs(rawXMm - cx);
+            if (dist <= snapMm && dist < bestDx)
+            {
+                bestDx = dist;
+                bestX = cx;
+            }
+        }
+
+        double const yCands[] = {
+            oBottom,                  // D.top -> O.bottom
+            O.yMm - D.heightMm,       // D.bottom -> O.top
+            O.yMm,                    // D.top -> O.top
+            oBottom - D.heightMm,     // D.bottom -> O.bottom
+            oMidY - D.heightMm * 0.5, // D.midY -> O.midY
+        };
+        for (double cy : yCands)
+        {
+            double dist = std::fabs(rawYMm - cy);
+            if (dist <= snapMm && dist < bestDy)
+            {
+                bestDy = dist;
+                bestY = cy;
+            }
+        }
+    }
+
+    if (bestDx <= snapMm) outXMm = bestX;
+    if (bestDy <= snapMm) outYMm = bestY;
+}
+
+void SettingsWindow::ResolveCanvasOverlaps(size_t draggedIdx)
+{
+    if (draggedIdx >= m_canvasDisplays.size()) return;
+    auto& D = m_canvasDisplays[draggedIdx];
+    for (int iter = 0; iter < 16; ++iter)
+    {
+        bool hit = false;
+        for (size_t j = 0; j < m_canvasDisplays.size(); ++j)
+        {
+            if (j == draggedIdx) continue;
+            auto const& O = m_canvasDisplays[j];
+            double ox = std::min(D.xMm + D.widthMm, O.xMm + O.widthMm) - std::max(D.xMm, O.xMm);
+            double oy = std::min(D.yMm + D.heightMm, O.yMm + O.heightMm) - std::max(D.yMm, O.yMm);
+            if (ox > 0.5 && oy > 0.5)
+            {
+                double pushRight = (O.xMm + O.widthMm) - D.xMm;
+                double pushLeft = (O.xMm - D.widthMm) - D.xMm;
+                double pushBottom = (O.yMm + O.heightMm) - D.yMm;
+                double pushTop = (O.yMm - D.heightMm) - D.yMm;
+
+                double bestAbs = std::fabs(pushRight);
+                int dir = 0;
+                if (std::fabs(pushLeft) < bestAbs) { bestAbs = std::fabs(pushLeft); dir = 1; }
+                if (std::fabs(pushBottom) < bestAbs) { bestAbs = std::fabs(pushBottom); dir = 2; }
+                if (std::fabs(pushTop) < bestAbs) { bestAbs = std::fabs(pushTop); dir = 3; }
+
+                if (dir == 0) D.xMm += pushRight;
+                else if (dir == 1) D.xMm += pushLeft;
+                else if (dir == 2) D.yMm += pushBottom;
+                else D.yMm += pushTop;
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) break;
+    }
+}
+
+void SettingsWindow::CommitUnifiedCanvasApply()
+{
+    if (m_canvasDisplays.empty() || !OnApplyUnifiedLayout) return;
+
+    TrayProtocol::PeerApplyLayoutPayload payload{};
+    payload.applyToSystem = true;
+    int count = std::min(static_cast<int>(m_canvasDisplays.size()), TrayProtocol::MaxUnifiedDisplays);
+    payload.displayCount = count;
+    for (int i = 0; i < count; ++i)
+    {
+        payload.displays[i] = m_canvasDisplays[static_cast<size_t>(i)];
+        payload.displays[i].xMm = std::round(payload.displays[i].xMm * 10.0) / 10.0;
+        payload.displays[i].yMm = std::round(payload.displays[i].yMm * 10.0) / 10.0;
+    }
+
+    m_canvasDirty = false;
+    OnApplyUnifiedLayout(payload);
+    RenderUnifiedCanvas();
+}
+
+void SettingsWindow::StartKvmTriggerRecording()
+{
+    CancelHotkeyRecording();
+    m_recordingKvmTrigger = true;
+    m_kvmRecordingSeenMods = 0;
+    InstallRecordingKeyboardHook();
+    RebuildSynergyPane();
+}
+
+void SettingsWindow::CancelKvmTriggerRecording()
+{
+    if (!m_recordingKvmTrigger) return;
+    m_recordingKvmTrigger = false;
+    m_kvmRecordingSeenMods = 0;
+    UninstallRecordingKeyboardHook();
+    RebuildSynergyPane();
+}
+
+void SettingsWindow::CommitKvmRole(SoftKvm::KvmRole role)
+{
+    auto cfg = Config::LoadSoftKvmConfig();
+    if (cfg.role == role)
+    {
+        return;
+    }
+    auto peerCfg = Config::LoadPeerLinkConfig();
+    cfg.role = role;
+    if (role == SoftKvm::KvmRole::Controller)
+    {
+        cfg.controllerHostId = peerCfg.localHostId;
+    }
+    else
+    {
+        cfg.controllerHostId = peerCfg.IsPaired() ? peerCfg.trustedPeer->peerHostId : std::string{};
+    }
+    int64_t const epochNowMs = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    cfg.roleUpdatedAtMs = (std::max)(epochNowMs, cfg.roleUpdatedAtMs + 1);
+    Config::SaveSoftKvmConfig(cfg);
+    // AppState::ReloadSoftKvmConfig 会重载引擎（角色切换时先安全清理再重载钩子）并立即向对端发送 0x34 role_sync
+    if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+    m_lastSynergySig = BuildSynergySignature();
+}
+
+void SettingsWindow::CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk)
+{
+    m_recordingKvmTrigger = false;
+    m_kvmRecordingSeenMods = 0;
+    UninstallRecordingKeyboardHook();
+    if (modMask != 0 || vk != 0)
+    {
+        auto cfg = Config::LoadSoftKvmConfig();
+        cfg.triggerPreset = SoftKvm::TriggerPreset::Custom;
+        cfg.customModMask = modMask;
+        cfg.customVk = vk;
+        Config::SaveSoftKvmConfig(cfg);
+        if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
+    }
+    RebuildSynergyPane();
 }

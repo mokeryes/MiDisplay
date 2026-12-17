@@ -262,21 +262,30 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## 快速开始（macOS · 蓝牙模式）
+            ## 快速开始（macOS）
 
-            1. 用显示器遥控器进入 **设置 → 关于**，连按 **产品型号** 5～7 次开启开发者模式，再进入 **设置 → 账号与安全** 打开 **ADB 调试**（确保显示器与 Mac 在同一局域网）。
-            2. **免卸载安装 / 升级**：直接双击 `MiDisplay-${{ env.VERSION }}-macOS.pkg` 覆盖安装（自动退出运行中的旧版并重启新版，无需先卸载）；或下载 `MiDisplay-${{ env.VERSION }}-macOS.zip` 解压拖入「应用程序」。已安装旧版也可直接在软件 **「设置 → 通用与快捷键 → 软件更新」** 中一键原地升级。
-            3. 首次打开会先弹出 **「系统权限」引导**，完成 **本地网络、蓝牙、辅助功能（macOS 27 为「设备控制和数据访问」）** 全部 3 项授权后点击 **「进入显示器设置」**。在左侧屏幕列表选择外接显示器（软件会自动关联扫描到的显示器 IP；多屏若对应反了可直接拖动屏幕上的 IP 胶囊调整），先启用并验证 **「无线 ADB」**（显示器弹窗选「始终允许」），再点击下方 **「蓝牙（BLE）」开关 →「通过 ADB 一键配置（推荐）」**，即可自动完成蓝牙服务部署与配对。
-
-            配对完成后，即使关闭无线 ADB 或断开显示器 Wi-Fi，蓝牙通道仍可独立保持开启使用。
+            1. **免卸载安装 / 升级**：直接双击 `MiDisplay-${{ env.VERSION }}-macOS.pkg` 覆盖安装（自动退出运行中的旧版、覆盖 `/Applications/MiDisplay.app` 并重启，**无需先卸载**）；或下载 `MiDisplay-${{ env.VERSION }}-macOS.zip` 解压拖入「应用程序」。已安装旧版也可直接在软件 **「设置 → 通用与快捷键 → 软件更新」** 中一键原地升级（稳定代码签名不含 `cdhash`，升级自动保留系统授权）。
+            2. **开箱零弹窗（按需 JIT 授权）**：首次启动不再强制拦截 3 项系统权限——安装后即可直接通过标准 **DDC/CI** 控制任意外接显示器，且**无需任何系统权限**即可在设置中进入「校准屏幕」完成单机多屏（含 iPad Sidecar）毫米级光学标尺校准与独立工作区持久化。仅当你主动开启以下高级功能时，才会按需引导授予对应权限：
+               - **辅助功能**（macOS 27 中文为「设备控制和数据访问」）：接管键盘亮度/音量键、全局快捷键或启用 Soft KVM 跨屏键鼠；
+               - **本地网络**：发起局域网多机协同发现或扫描 Redmi 无线 ADB 显示器；
+               - **蓝牙**：启用 Redmi 显示器 G Pro 27U 蓝牙（BLE）断网直连控制。
+            3. **多机协同（Soft KVM + 并行文件传输）**：支持 `Mac ↔ Windows`、`Mac ↔ Mac`、`Windows ↔ Windows` 局域网免硬件跨屏键鼠、双向并行拖拽/剪贴板文件传输（独立暂停/继续/取消 + 无覆盖原子落盘）与休眠唤醒拓扑防坍塌冻结。*提示：`Mac ↔ Mac` / `Windows ↔ Windows` 同构修饰键原生直通需双端同步升级至 `v2.8.0` 及以上版本生效。*
+            4. **Redmi 显示器 G Pro 27U 无线深度增强（可选）**：遥控器开启显示器「ADB 调试」后，在 MiDisplay 设置中选择外接屏并点击扫描 IP、验证「无线 ADB」，再开启「蓝牙（BLE）→ 通过 ADB 一键配置」即可部署多主机服务包（配对后断开显示器 Wi-Fi 仍可通过蓝牙独立使用）。
 
             **首次打开被 macOS 拦截或提示「已损坏」？** 此应用未经 Apple 公证。请到 系统设置 → 隐私与安全性，在页面底部点击「仍要打开」，或在终端运行 `xattr -cr /Applications/MiDisplay.app` 移除下载隔离属性。
 
             ## 文件说明
 
-            - `MiDisplay-${{ env.VERSION }}-macOS.pkg`：macOS 免卸载覆盖安装程序（自动退出旧版、覆盖 `/Applications/MiDisplay.app` 并重启，推荐手动安装/升级使用）。
-            - `MiDisplay-${{ env.VERSION }}-macOS.zip`：macOS 便携应用包（macOS 13 及以上，Apple Silicon 与 Intel 通用，供应用内一键更新或手动拖放使用），已内置 `adb` 与显示器端 APK，开箱即用。
+            - `MiDisplay-${{ env.VERSION }}-macOS.pkg`：macOS 免卸载覆盖安装程序（推荐手动安装/升级使用）。
+            - `MiDisplay-${{ env.VERSION }}-macOS.zip`：macOS 便携应用包（macOS 13 及以上，Apple Silicon 与 Intel 通用，供应用内一键更新或手动拖放使用），已内置通用 `adb` 与显示器端 APK，开箱即用。
             - `MiDisplayBLE-${{ env.VERSION }}.apk`：显示器端蓝牙服务（包名保持 `com.monitorswitch.ble`，支持旧版直接无损覆盖升级），仅在不使用 ADB、改用 U 盘手动安装时需要。
             - `*-SHA256SUMS.txt`：校验文件。
 
             完整说明见 [README](https://github.com/${{ github.repository }}#readme)。
+
+      - name: Prune older GitHub Releases (keep latest only)
+        if: startsWith(env.RELEASE_TAG, 'v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/prune-old-releases.sh "$RELEASE_TAG"

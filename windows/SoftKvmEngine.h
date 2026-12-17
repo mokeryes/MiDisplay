@@ -1,0 +1,152 @@
+#pragma once
+
+// MiDisplay Wave 4 Win32 Soft KVM 运行时引擎：
+// - 专用低延迟输入/钩子线程（WH_KEYBOARD_LL + WH_MOUSE_LL + CursorPortalOverlay + 2.5ms 合并 + 150ms 保活 + 450ms 看门狗）
+// - 自注入回环免疫：所有 SendInput 严格标记 dwExtraInfo = 0x4D494453 ("MIDS")，低级钩子无条件忽略
+// - ClipCursor 锚定锁与退出/崩溃/锁屏/休眠零残余解锁保障（EmergencyUnlockCursorAtomic）
+// - 管理员窗口操控增强（TokenElevation 查询 + schtasks.exe "MiDisplayElevated" ONLOGON /RL HIGHEST 免 UAC 计划任务）
+
+#include "ClipboardSyncProtocol.h"
+#include "CursorPortalOverlay.h"
+#include "PeerProtocol.h"
+#include "ScreenCalibrationOverlay.h"
+#include "SoftKvmProtocol.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace SoftKvm
+{
+    // 查询当前进程是否以管理员权限（TokenElevation）运行
+    bool IsCurrentProcessElevated() noexcept;
+
+    // 查询 "MiDisplayElevated" 计划任务是否已安装（CREATE_NO_WINDOW 执行 schtasks.exe /Query）
+    bool IsElevatedStartupTaskInstalled() noexcept;
+
+    // 开启/关闭 "MiDisplayElevated" (ONLOGON /RL HIGHEST 电池友好 XML) 计划任务；
+    // 未提权时自动经 ShellExecuteExW("runas") 弹 UAC 注册，并与 HKCU Run 自启协调避免重复拉起。
+    bool SetElevatedStartupTaskEnabled(bool enabled) noexcept;
+
+    // 若 "MiDisplayElevated" 计划任务已安装且当前进程尚未提权，异步调度提权实例在当前进程优雅让位后接管运行。
+    bool RelaunchSelfElevatedIfTaskInstalled() noexcept;
+
+    struct EngineCallbacks
+    {
+        std::function<bool(PeerProtocol::PeerMessageType, uint8_t const*, size_t)> sendControlBinary;
+        std::function<bool(PeerProtocol::PeerMessageType, std::string_view)> sendControlJson;
+        std::function<void(KvmState)> onStateChanged;
+        // 对端 0x34 role_sync 经 LWW 裁决改变本机角色后回调（无锁上下文）：AppState 据此持久化配置并刷新设置页
+        std::function<void(KvmRole, std::string const&, int64_t)> onRoleSynced;
+
+        // 方案 #1 实屏校准回调（均在钩子与状态锁之外异步触发，getCalibrationDonePillRect / hitTestCalibrationDoneButton 须为零锁原子读取）
+        std::function<Calibration::ScreenRectPx()> getCalibrationDonePillRect;
+        std::function<bool(int /*x*/, int /*y*/)> hitTestCalibrationDoneButton;
+        std::function<void(int /*cursorX*/, int /*cursorY*/, bool /*dragging*/)> onCalibrationCursorMoved;
+        std::function<void(std::string const& /*hoveredSeamId*/)> onCalibrationHoverChanged;
+        std::function<void(std::string const& /*seamId*/, double /*deltaMm*/)> onCalibrationSeamDragUpdate;
+        std::function<void(std::string const& /*seamId*/, double /*finalDeltaMm*/)> onCalibrationSeamDragEnd;
+        std::function<void()> onCalibrationFinishRequested;
+        std::function<void()> onCalibrationEscExitRequested;
+        std::function<void(std::string const& /*reason*/)> onCalibrationAbortRequested;
+
+        // 方案 #2/#4 跨设备文件拖拽回调（均在释放 stateMutex 后触发，绝不阻塞钩子）
+        std::function<void(
+            std::string const& /*token*/,
+            std::string const& /*dragId*/,
+            std::vector<std::filesystem::path> const& /*paths*/)> onAuthorizeDragToken;
+        std::function<void(std::string const& /*dragId*/)> onRevokeDragToken;
+        std::function<void()> onClearRemoteDragSession;
+        // 对称主控端接收对端反向拖拽 Path C 投放回调（交由 ClipboardAndFileSync 解析落点目录并拉流）
+        std::function<void(
+            ClipboardSync::DragSessionSyncPayload const& /*drag*/,
+            int /*dropX*/,
+            int /*dropY*/)> onCommitReverseInboundDrag;
+    };
+
+    class Engine
+    {
+    public:
+        Engine();
+        ~Engine();
+
+        Engine(Engine const&) = delete;
+        Engine& operator=(Engine const&) = delete;
+
+        // 崩溃 / 异常退出原子级应急光标解锁（零堆分配、零互斥锁）
+        static void EmergencyUnlockCursorAtomic() noexcept;
+
+        bool Start(
+            SoftKvmConfig const& config,
+            std::string localHostId,
+            EngineCallbacks callbacks);
+        void Stop();
+
+        void UpdateConfig(SoftKvmConfig const& config);
+
+        // 本机角色切换（用户在设置页点击 [主控 | 被控] 或本机裁决后调用）：
+        // 非 Locked 时先 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。
+        void SetLocalRole(KvmRole role, std::string controllerHostId, int64_t roleUpdatedAtMs);
+
+        // 立即向对端发送一次 0x34 role_sync（连接建立对账 / 用户手动切换角色后调用）
+        void SendRoleSyncToPeer();
+
+        // 连接/握手建立时兜底同步已知对端身份与 OS（用于拓扑首包到达前同构修饰键直通判定）
+        void SetKnownPeerInfo(std::string_view peerHostId, std::string_view peerOs);
+        void UpdateTopologyContext(
+            bool peerConnected,
+            PeerProtocol::PeerHostTopology const& localTopology,
+            std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+            PeerProtocol::SharedPeerLayout const& sharedLayout);
+        void UpdateUnifiedTopologyContext(
+            bool peerConnected,
+            PeerProtocol::PeerHostTopology const& localTopology,
+            std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
+            PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout);
+
+        // 线程安全：可直接从 PeerLink Control 读线程调用（0x32 毫秒级直通零队列抖动）
+        void HandleControlMessage(
+            PeerProtocol::PeerMessageType msgType,
+            std::vector<uint8_t> const& payload);
+
+        // 系统休眠/锁屏或热键切源跟随通知
+        void HandleSystemSuspendOrLock();
+        void NotifyLocalSwitchedDisplayToPeer(
+            std::string_view targetDisplayKey = {},
+            bool forceHandoff = false);
+
+        // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关与完整蓝带仲裁会话控制
+        void SetCalibrationFreeCrossActive(bool active);
+        void SetCalibrationSession(
+            bool active,
+            std::optional<KvmRole> runtimeRoleOverride,
+            Calibration::OverlayScene const& scene,
+            PeerProtocol::UnifiedWorkspaceLayout const& layout,
+            bool preserveActiveSession = false);
+        void UpdateCalibrationGeometry(
+            Calibration::OverlayScene const& scene,
+            PeerProtocol::UnifiedWorkspaceLayout const& layout);
+
+        // 方案 #2/#4 双向跨设备文件拖拽：由 PeerLink Control 读线程直通同步处理 0x2B DragSessionSync，
+        // 严格保证与 0x30 KvmCrossEnter / 0x31 KvmCrossLeave 的 FIFO 顺序。
+        // 返回 true 表示已由 SoftKvm 反向拖拽通道消费；false 表示应继续派发至 ClipboardAndFileSync 处理正向入站拖拽。
+        bool HandleDragSessionSync(std::vector<uint8_t> const& payload);
+
+        // 方案 #2/#4 目标端收到 0x2B(enter/cancel) 或 0x2C 后点亮/熄灭对端光标旁 10 类 Direct2D 文件浮标
+        void SetRemoteDragVisual(
+            bool active,
+            ClipboardSync::DragFileIconKind iconKind,
+            int itemCount);
+
+        KvmState CurrentState() const noexcept;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> m_impl;
+    };
+} // namespace SoftKvm
