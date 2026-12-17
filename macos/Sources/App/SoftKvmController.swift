@@ -80,7 +80,9 @@ final class SoftKvmController: ObservableObject {
     private var isCalibrationSessionActive: Bool = false
     private var calibrationRoleOverride: SoftKvmRole?
     private var calibrationDonePillMouseDownActive: Bool = false
-    private var calibrationLocalTripleEscape = TripleEscapeDetector()
+    private var calibrationEscInterceptor = KvmCalibrationEscInterceptor()
+    private var calibrationEscPendingUpFallbackWorkItem: DispatchWorkItem?
+    private var calibrationDragCursorHidden: Bool = false
 
     private var effectiveRole: SoftKvmRole { calibrationRoleOverride ?? role }
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
@@ -386,6 +388,7 @@ final class SoftKvmController: ObservableObject {
 
     deinit {
         cursorReassertWorkItem?.cancel()
+        calibrationEscPendingUpFallbackWorkItem?.cancel()
         if let obs = defaultsObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -400,6 +403,10 @@ final class SoftKvmController: ObservableObject {
         }
         // 绝对防御：析构时确保本机鼠标绝不处于解耦或隐藏状态
         CGAssociateMouseAndMouseCursorPosition(1)
+        if calibrationDragCursorHidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            calibrationDragCursorHidden = false
+        }
         while cursorHideBalanceCount > 0 {
             CGDisplayShowCursor(CGMainDisplayID())
             cursorHideBalanceCount -= 1
@@ -484,7 +491,7 @@ final class SoftKvmController: ObservableObject {
     }
 
     /// 进入实屏校准会话：按需临时提权为驱动端/受控端（绝不覆盖持久化 `Config.softKvmRole` 或发送 `0x34 role_sync`），
-    /// 隐藏常规翡翠绿门户浮层并启用免快捷键自由跨屏与相应 `CGEventTap`。
+    /// 隐藏常规门户浮层并启用免快捷键自由跨屏与相应 `CGEventTap`。
     func enterCalibrationSession(asDriver: Bool) {
         if (asDriver && stateMachine.state.isControlledByPeer) || (!asDriver && stateMachine.state.isCrossedToPeer) {
             emergencyReleaseAndReset(reason: "calibration_start")
@@ -492,7 +499,9 @@ final class SoftKvmController: ObservableObject {
         isCalibrationSessionActive = true
         calibrationRoleOverride = asDriver ? .controller : .controlled
         calibrationDonePillMouseDownActive = false
-        calibrationLocalTripleEscape.reset()
+        calibrationEscPendingUpFallbackWorkItem?.cancel()
+        calibrationEscPendingUpFallbackWorkItem = nil
+        calibrationEscInterceptor.reset()
         overlay.hideAll()
         setCalibrationFreeCrossActive(asDriver)
     }
@@ -501,6 +510,7 @@ final class SoftKvmController: ObservableObject {
     /// - Parameter preserveActiveSession: 正常提交完成时为 `true`，当 Soft KVM 启用且未发生临时角色反转时，
     ///   不触发 `emergencyReleaseAndReset("calibration_end")`，平滑保留在途 `.crossedToPeer` / `.controlledByPeer` 会话，
     ///   仅关闭免快捷键自由跨屏（`.armedLocal` 无快捷键按住时自动退回 `.locked`）。
+    /// - Note: 故意不重置 `calibrationEscInterceptor`，以便在 ESC 触发退出后继续保活 Tap 吞完配对 `keyUp`。
     func exitCalibrationSession(preserveActiveSession: Bool = false) {
         let wasActive = isCalibrationSessionActive
         let previousOverride = calibrationRoleOverride
@@ -510,16 +520,46 @@ final class SoftKvmController: ObservableObject {
             persistentRole: role,
             calibrationRoleOverride: previousOverride
         )
+        finishCalibrationSeamDragVisualIfNeeded(warpTo: nil)
         isCalibrationSessionActive = false
         calibrationRoleOverride = nil
         calibrationDonePillMouseDownActive = false
-        calibrationLocalTripleEscape.reset()
         if !shouldPreserve && stateMachine.state != .locked {
             emergencyReleaseAndReset(reason: "calibration_end")
         }
         setCalibrationFreeCrossActive(false)
         if wasActive {
             overlay.hideAll()
+        }
+    }
+
+    /// 蓝缝拖拽开始：独立平衡隐藏本机系统光标（避开高频 CGWarp 导致的 macOS 27 coupled stall 与 Sidecar 抖动）。
+    func beginCalibrationSeamDragVisual() {
+        guard !calibrationDragCursorHidden else { return }
+        MacBackgroundCursorBridge.enableBackgroundCursorControl()
+        if CGDisplayHideCursor(CGMainDisplayID()) == .success {
+            calibrationDragCursorHidden = true
+        }
+    }
+
+    /// 蓝缝拖拽结束/中止/ESC 退出：100% 恢复光标可见；若提供 `warpTo`，仅执行单次安全落点 Warp 并同步光标状态。
+    func finishCalibrationSeamDragVisualIfNeeded(warpTo: CGPoint? = nil, isRemoteInjected: Bool = false) {
+        if calibrationDragCursorHidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            calibrationDragCursorHidden = false
+        }
+        if let warpTo {
+            let clamped = clampToActiveLocalDisplays(warpTo)
+            MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
+            CGWarpMouseCursorPosition(clamped)
+            if isRemoteInjected {
+                injectedCursorPos = clamped
+                stateMachine.syncLocalCursorPosition(clamped)
+            } else {
+                returnWarpTimestampNs = DispatchTime.now().uptimeNanoseconds
+                lastLocalCursorPoint = clamped
+                stateMachine.syncLocalCursorPosition(clamped)
+            }
         }
     }
 
@@ -531,13 +571,38 @@ final class SoftKvmController: ObservableObject {
         CGWarpMouseCursorPosition(clamped)
         if isRemoteInjected {
             injectedCursorPos = clamped
+            stateMachine.syncLocalCursorPosition(clamped)
         } else {
             returnWarpTimestampNs = DispatchTime.now().uptimeNanoseconds
             lastLocalCursorPoint = clamped
+            stateMachine.syncLocalCursorPosition(clamped)
         }
     }
 
+    func updateEventTapState() {
+        reconcileEventTap()
+    }
+
+    private func scheduleCalibrationEscPendingUpFallback() {
+        calibrationEscPendingUpFallbackWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.calibrationEscPendingUpFallbackWorkItem = nil
+                if self.calibrationEscInterceptor.expireIfNeeded(nowMs: self.currentUptimeMs()) {
+                    self.updateEventTapState()
+                }
+            }
+        }
+        calibrationEscPendingUpFallbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.1, execute: work)
+    }
+
     func stop() {
+        calibrationEscPendingUpFallbackWorkItem?.cancel()
+        calibrationEscPendingUpFallbackWorkItem = nil
+        calibrationEscInterceptor.reset()
+        finishCalibrationSeamDragVisualIfNeeded(warpTo: nil)
         emergencyReleaseAndReset(reason: "app_terminate")
         stopEventTap()
         stopActiveSessionTimers()
@@ -838,9 +903,10 @@ final class SoftKvmController: ObservableObject {
     // MARK: - CGEventTap 按角色最小化启停（主控完整 HID Tap；被控空闲 0 Tap、受控期仅纯键盘 keyDown 监听 3×Esc，与 Mos.app 零摩擦）
 
     private var desiredTapMode: TapMode {
-        if isCalibrationSessionActive {
+        _ = calibrationEscInterceptor.expireIfNeeded(nowMs: currentUptimeMs())
+        if isCalibrationSessionActive || calibrationEscInterceptor.isPendingUp {
             guard AXIsProcessTrusted() else { return .none }
-            // 校准期无论本机为主控或被控角色，均挂载 `.controllerFull` 使本机触控板/鼠标可驱动辅助线与拖蓝边
+            // 校准期及 ESC 退出后等待吞完配对 keyUp 期间，无论本机角色或 KVM 开关状态，均保持 `.controllerFull`
             // （`.controlledByPeer` 已有 `selfInjectedMagicTag` 注入直通，不受影响）
             return .controllerFull
         }
@@ -1015,22 +1081,43 @@ final class SoftKvmController: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        guard effectiveEnabled, !isRecordingCustomTrigger else {
-            return Unmanaged.passUnretained(event)
+        // 最高优先级前置拦截：实屏校准态（及刚退出校准等待配对 keyUp 期间）单按 ESC 100% 截停，零泄漏给本机或对端
+        if !isRecordingCustomTrigger && (type == .keyDown || type == .keyUp) {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            let isKeyDown = (type == .keyDown)
+            let isAutorepeat = isKeyDown && (event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+            let escDecision = calibrationEscInterceptor.handleKeyEvent(
+                keyCode: keyCode,
+                isKeyDown: isKeyDown,
+                isAutorepeat: isAutorepeat,
+                isCalibrationActive: isCalibrationSessionActive,
+                nowMs: currentUptimeMs()
+            )
+            switch escDecision {
+            case .passThrough:
+                break
+            case .swallowOnly:
+                return nil
+            case .swallowAndExitCalibration:
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.scheduleCalibrationEscPendingUpFallback()
+                    self.calibrationController?.handleSingleEscapeExit()
+                }
+                return nil
+            case .swallowAndRefreshTap:
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.calibrationEscPendingUpFallbackWorkItem?.cancel()
+                    self.calibrationEscPendingUpFallbackWorkItem = nil
+                    self.updateEventTapState()
+                }
+                return nil
+            }
         }
 
-        // 实屏校准态下，任意角色/任意本地态连按 3×Esc 均立即紧急安全退出校准
-        if isCalibrationSessionActive && type == .keyDown {
-            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-            if keyCode == UInt16(kVK_Escape) {
-                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-                if calibrationLocalTripleEscape.recordEscapeDown(atMs: currentUptimeMs(), isRepeat: isRepeat) {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.calibrationController?.handleEmergencyEscape()
-                    }
-                    return nil
-                }
-            }
+        guard effectiveEnabled, !isRecordingCustomTrigger else {
+            return Unmanaged.passUnretained(event)
         }
 
         switch stateMachine.state {
@@ -1045,14 +1132,14 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    // MARK: - 受控态（ControlledByPeer）极轻量纯键盘 Esc 监听（仅 3×Esc 紧急收回，零鼠标/滚轮侵入）
+    // MARK: - 受控态（ControlledByPeer）极轻量纯键盘 Esc 监听（仅非校准态 3×Esc 紧急收回，零鼠标/滚轮侵入）
 
     private func handleEventWhileControlled(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         guard type == .keyDown else {
             return Unmanaged.passUnretained(event)
         }
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        if keyCode == UInt16(kVK_Escape) {
+        if !isCalibrationSessionActive && keyCode == UInt16(kVK_Escape) {
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             let effects = stateMachine.handleLocalEscapePress(isRepeat: isRepeat, nowMs: currentUptimeMs())
             if !effects.isEmpty {
@@ -1078,8 +1165,6 @@ final class SoftKvmController: ObservableObject {
                         return Unmanaged.passUnretained(event)
                     }
                     if let clampedStart = cal.handleLeftMouseDown(at: loc, isRemoteInjected: false) {
-                        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-                        CGWarpMouseCursorPosition(clampedStart)
                         lastLocalCursorPoint = clampedStart
                         return nil
                     }
@@ -1112,11 +1197,8 @@ final class SoftKvmController: ObservableObject {
                     if let nextPt = cal.handleLeftMouseDragged(
                         deltaX: dx,
                         deltaY: dy,
-                        fallbackCGPoint: event.location,
                         isRemoteInjected: false
                     ) {
-                        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-                        CGWarpMouseCursorPosition(nextPt)
                         lastLocalCursorPoint = nextPt
                     }
                     return nil
@@ -1568,17 +1650,12 @@ final class SoftKvmController: ObservableObject {
                 localHeldKeyCodes.remove(keyCode)
             }
 
-            // 800ms 内连按 3 次 Esc -> 强制紧急收回本机控制权
-            if isDown && keyCode == CGKeyCode(kVK_Escape) {
+            // 非校准态下 800ms 内连按 3 次 Esc -> 强制紧急收回本机控制权
+            if !isCalibrationSessionActive && isDown && keyCode == CGKeyCode(kVK_Escape) {
                 let reclaimEffects = stateMachine.handleLocalEscapePress(isRepeat: isRepeat, nowMs: nowMs)
                 if !reclaimEffects.isEmpty {
                     abortActiveOutboundDragIfNeeded(fromEventTap: true, synchronous: false)
                     applyEffects(reclaimEffects, fromEventTap: true)
-                    if isCalibrationSessionActive {
-                        DispatchQueue.main.async { [weak self] in
-                            self?.calibrationController?.handleEmergencyEscape()
-                        }
-                    }
                     return nil
                 }
             }
@@ -1871,12 +1948,9 @@ final class SoftKvmController: ObservableObject {
                 if let nextPt = cal.handleLeftMouseDragged(
                     deltaX: Double(event.valX),
                     deltaY: Double(event.valY),
-                    fallbackCGPoint: nil,
                     isRemoteInjected: true
                 ) {
                     injectedCursorPos = nextPt
-                    MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-                    CGWarpMouseCursorPosition(nextPt)
                 }
                 return
             }
@@ -1943,8 +2017,6 @@ final class SoftKvmController: ObservableObject {
                 if isDown {
                     if let clampedStart = cal.handleLeftMouseDown(at: injectedCursorPos, isRemoteInjected: true) {
                         injectedCursorPos = clampedStart
-                        MacBackgroundCursorBridge.clearLocalEventSuppressionInterval()
-                        CGWarpMouseCursorPosition(clampedStart)
                         return
                     }
                 } else {
@@ -2019,6 +2091,9 @@ final class SoftKvmController: ObservableObject {
 
         case .keyEvent:
             let hidUsage = event.code
+            if isCalibrationSessionActive && hidUsage == HidKeyMap.Usage.escape {
+                return
+            }
             guard let keyCode = HidKeyMap.cgKeyCode(for: hidUsage) else { return }
             let isDown = event.isKeyDown
             let isRepeat = event.isKeyRepeat
@@ -2476,6 +2551,10 @@ final class SoftKvmController: ObservableObject {
             CGWarpMouseCursorPosition(clamped)
             returnWarpTimestampNs = DispatchTime.now().uptimeNanoseconds
             lastLocalCursorPoint = clamped
+        }
+        if calibrationDragCursorHidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            calibrationDragCursorHidden = false
         }
         while cursorHideBalanceCount > 0 {
             CGDisplayShowCursor(CGMainDisplayID())

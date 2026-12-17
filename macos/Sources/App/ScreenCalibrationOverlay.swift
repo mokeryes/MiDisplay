@@ -129,7 +129,7 @@ private final class CalibrationEdgeStripView: NSView {
     private static let rulerMajorActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.90)
     private static let rulerMinorNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.44)
     private static let rulerMinorActive = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.62)
-    private static let rulerNumeralShadow = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.88)
+    private static let rulerNumeralBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.85)
     private static let tStopDarkBacking = NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55)
     private static let tStopNormal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
     private static let tStopActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
@@ -449,6 +449,10 @@ private final class CalibrationEdgeStripView: NSView {
             .font: Self.rulerFont,
             .foregroundColor: majorColor,
         ]
+        let backingNumeralAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.rulerFont,
+            .foregroundColor: Self.rulerNumeralBacking,
+        ]
 
         ctx.saveGState()
         ctx.setLineCap(.butt)
@@ -510,10 +514,11 @@ private final class CalibrationEdgeStripView: NSView {
                         textOrigin = CGPoint(x: alignedPos - strSize.width * 0.5, y: h - baseOffset - tickLen - 4.0 - strSize.height)
                     }
 
-                    ctx.saveGState()
-                    ctx.setShadow(offset: .zero, blur: 2.2, color: Self.rulerNumeralShadow.cgColor)
+                    // 锐利 1pt 暗衬描边/偏移底字（#080A0E @ 0.85），零高斯模糊开销，纯白/纯黑背景均清晰
+                    let backingStr = NSAttributedString(string: label, attributes: backingNumeralAttrs)
+                    backingStr.draw(at: CGPoint(x: textOrigin.x + 0.8, y: textOrigin.y + 0.8))
+                    backingStr.draw(at: CGPoint(x: textOrigin.x - 0.6, y: textOrigin.y))
                     attrStr.draw(at: textOrigin)
-                    ctx.restoreGState()
                 }
             }
             wMm += 10
@@ -1270,7 +1275,9 @@ final class ScreenCalibrationOverlayController {
         hoveredSeamId: String? = nil,
         draggingSeamId: String? = nil
     ) {
-        refreshMainDisplayHeight()
+        if draggingSeamId == nil || !isVisible || cachedMainDisplayHeight <= 0 {
+            refreshMainDisplayHeight()
+        }
         self.isVisible = true
         self.showDonePill = showDonePill
         self.currentLocalHostId = localHostId
@@ -1341,7 +1348,9 @@ final class ScreenCalibrationOverlayController {
                     worldOriginMm: worldOriginMm,
                     mmPerLogicalPt: mmPerLogicalPt
                 )
-                entry.panel.orderFrontRegardless()
+                if !entry.panel.isVisible {
+                    entry.panel.orderFrontRegardless()
+                }
             }
         }
 
@@ -1353,9 +1362,11 @@ final class ScreenCalibrationOverlayController {
             pool.hideAll()
         }
 
-        // 2. 更新发起端顶部 Liquid Glass「完成」轻浮层
+        // 2. 更新发起端顶部 Liquid Glass「完成」轻浮层（拖动期 Done Pill 位置不变时跳过重复扫描 NSScreen.screens）
         if showDonePill {
-            showOrUpdateDonePill(preferredCursorCGPoint: preferredInitiatorScreenPoint)
+            if draggingSeamId == nil || donePillPanel?.isVisible != true || donePillCGFrame == nil {
+                showOrUpdateDonePill(preferredCursorCGPoint: preferredInitiatorScreenPoint)
+            }
         } else {
             hideDonePill()
         }
@@ -1381,9 +1392,28 @@ final class ScreenCalibrationOverlayController {
     }
 
     /// 120/160Hz 高频穿屏平行辅助线定位热路径（通过 `physicalMmToLogicalPoint` 投影并仅调用 `setFrameOrigin`，0 位图重绘）
-    func updateCrossScreenGuides(cursorMm: CGPoint, visible: Bool, dragging: Bool) {
+    /// - Parameter focusAxis: 拖动单轴蓝缝时聚焦当前校准轴（横缝突出竖直铅垂线、竖缝突出水平准线；非拖动传 `nil` 保持原样）
+    func updateCrossScreenGuides(
+        cursorMm: CGPoint,
+        visible: Bool,
+        dragging: Bool,
+        focusAxis: WorkspaceSeamAxis? = nil
+    ) {
         guard isVisible else { return }
-        if !visible || (!hasVerticalBlueSeam && !hasHorizontalBlueSeam) {
+        let allowHorizontalGuide: Bool
+        let allowVerticalGuide: Bool
+        switch focusAxis {
+        case .vertical:
+            allowHorizontalGuide = hasVerticalBlueSeam
+            allowVerticalGuide = false
+        case .horizontal:
+            allowHorizontalGuide = false
+            allowVerticalGuide = hasHorizontalBlueSeam
+        case nil:
+            allowHorizontalGuide = hasVerticalBlueSeam
+            allowVerticalGuide = hasHorizontalBlueSeam
+        }
+        if !visible || (!allowHorizontalGuide && !allowVerticalGuide) {
             hideAllGuides()
             return
         }
@@ -1411,7 +1441,7 @@ final class ScreenCalibrationOverlayController {
 
             // 存在竖向蓝缝 -> 显示跨屏水平辅助线（仅当物理 Y 落在该屏垂直物理区间内时显示）
             let withinY = Double(cursorMm.y) >= placement.yMm - 0.5 && Double(cursorMm.y) <= placement.maxYMm + 0.5
-            if hasVerticalBlueSeam && withinY && disp.boundsW > 1 {
+            if allowHorizontalGuide && withinY && disp.boundsW > 1 {
                 let targetSize = CGSize(width: CGFloat(disp.boundsW).rounded(), height: lineThick)
                 let cgOriginY = Double(logicalPt.y) - Double(halfThick)
                 let cocoaOrigin = NSPoint(
@@ -1442,7 +1472,7 @@ final class ScreenCalibrationOverlayController {
 
             // 存在横向蓝缝 -> 显示跨屏竖直辅助线（仅当物理 X 落在该屏水平物理区间内时显示）
             let withinX = Double(cursorMm.x) >= placement.xMm - 0.5 && Double(cursorMm.x) <= placement.maxXMm + 0.5
-            if hasHorizontalBlueSeam && withinX && disp.boundsH > 1 {
+            if allowVerticalGuide && withinX && disp.boundsH > 1 {
                 let targetSize = CGSize(width: lineThick, height: CGFloat(disp.boundsH).rounded())
                 let cgOriginX = Double(logicalPt.x) - Double(halfThick)
                 let cocoaOrigin = NSPoint(

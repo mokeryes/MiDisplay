@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Combine
 import CoreGraphics
 import Foundation
@@ -18,7 +19,10 @@ final class ScreenCalibrationController: ObservableObject {
     static let seamHandleHotzoneDepthPt: Double = SoftKvmCalibrationPolicy.blueSeamHandleDepthPt
     static let seamHandleHotzoneHalfLengthPt: Double = SoftKvmCalibrationPolicy.blueSeamHandleHalfLengthPt
     static let cursorSyncIntervalMs: Int64 = 16 // 60Hz (16ms 节流)
+    static let dragRenderIntervalMs: Int = 16 // 60Hz 拖拽合批渲染周期
+    static let liveDraftPublishIntervalMs: Int64 = 50 // ~20Hz SwiftUI 画布预览节流
     static let inactivityTimeoutSeconds: TimeInterval = 600.0 // 10 分钟无操作自动安全退出
+    static let inactivityPatrolIntervalSeconds: TimeInterval = 30.0 // 单一低频巡检周期（绝不每帧销毁重建 Timer）
     static let calibrationSuppressWindowMs: Int64 = 4000
 
     @Published private(set) var isActive: Bool = false
@@ -44,7 +48,22 @@ final class ScreenCalibrationController: ObservableObject {
     private var lastCommittedLayout: UnifiedWorkspaceLayout?
     private var lastCursorSyncSentMs: Int64 = 0
     private var lastLocalCursorMm: CGPoint?
+    private var lastActivityUptimeMs: Int64 = 0
     private var inactivityTimer: Timer?
+
+    // 60Hz 拖拽合批渲染器 + ~20Hz SwiftUI 画布节流 + 1 帧观察者合批去抖
+    private var dragRenderTimer: DispatchSourceTimer?
+    private var dragFrameDirty: Bool = false
+    private var lastLiveDraftPublishMs: Int64 = 0
+    private var overlayRefreshScheduled: Bool = false
+    private var pendingRefreshUpdateGuides: Bool = false
+    private var pendingRefreshGuidePoint: CGPoint?
+    private var pendingRefreshHoveredSeamId: String??
+
+    // 无辅助功能权限（!AXIsProcessTrusted()）时应用内单按 ESC 兜底监视器
+    private var localEscMonitor: Any?
+    private var localEscInterceptor = KvmCalibrationEscInterceptor()
+    private var localEscMonitorFallbackWorkItem: DispatchWorkItem?
 
     private var linkStatusCancellable: AnyCancellable?
     private var layoutCancellable: AnyCancellable?
@@ -71,6 +90,7 @@ final class ScreenCalibrationController: ObservableObject {
         var draftLayout: UnifiedWorkspaceLayout
         let startCursorCGPoint: CGPoint
         var dragCursorCGPoint: CGPoint
+        var accumulatedTangentPt: Double
         let draggedIsFixed: Bool
         var lastDeltaMm: Double
         let isRemoteInjected: Bool
@@ -94,6 +114,11 @@ final class ScreenCalibrationController: ObservableObject {
 
     deinit {
         inactivityTimer?.invalidate()
+        dragRenderTimer?.cancel()
+        localEscMonitorFallbackWorkItem?.cancel()
+        if let monitor = localEscMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
         if let obs = screenParamsObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -185,6 +210,7 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         softKvm.enterCalibrationSession(asDriver: activeDriverHostId == localHostId)
+        installLocalEscMonitorIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: currentCursorCGPoint())
         if let cursorPt = currentCursorCGPoint() {
             updateGuidesAndBroadcastCursor(cgPoint: cursorPt, dragging: false, forceSend: true)
@@ -197,18 +223,40 @@ final class ScreenCalibrationController: ObservableObject {
         )
     }
 
-    func commitAndFinishCalibration() {
+    /// 单按 `ESC` 优雅退出校准：若正在拖蓝边未松手，先放弃半成品草稿并恢复光标（保留之前每次松手已提交的成果），
+    /// 随后按正常提交路径持久化 `.permanently`、广播 `0x11`、发 `0x14(user_commit)` 并结束会话。
+    func handleSingleEscapeExit() {
+        guard isActive else { return }
+        if let drag = activeSeamDrag {
+            stopDragRenderTimer()
+            activeSeamDrag = nil
+            dragFrameDirty = false
+            liveDraftDisplays = nil
+            overlay.hideDragReadout()
+            softKvm.finishCalibrationSeamDragVisualIfNeeded(warpTo: nil, isRemoteInjected: drag.isRemoteInjected)
+        }
+        commitAndFinishCalibration(logReason: "user_commit_esc")
+    }
+
+    func commitAndFinishCalibration(logReason: String = "user_commit") {
         guard isActive else { return }
         let finalId = calibrationId
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
         let hadIntraChanges = hasIntraHostOriginChanges
 
-        // 若仍在拖蓝边时被外部按钮触发完成，先落盘草稿
+        // 若仍在拖蓝边时被外部按钮触发完成，先计算并落盘草稿
+        stopDragRenderTimer()
+        if dragFrameDirty {
+            recomputeActiveDragDraftInMemory()
+            dragFrameDirty = false
+        }
         var finalLayout = activeSeamDrag?.draftLayout ?? effectiveCurrentLayout()
+        let wasRemoteDrag = activeSeamDrag?.isRemoteInjected ?? false
         activeSeamDrag = nil
         liveDraftDisplays = nil
         overlay.hideDragReadout()
+        softKvm.finishCalibrationSeamDragVisualIfNeeded(warpTo: nil, isRemoteInjected: wasRemoteDrag)
 
         if var layout = finalLayout {
             layout.updatedAtMs = peerLink.canonicalNowMs()
@@ -248,7 +296,7 @@ final class ScreenCalibrationController: ObservableObject {
             peerLink.sendCalibrationStateSync(payload)
         }
 
-        teardownCalibrationSession(logReason: "user_commit", preserveKvmSession: true)
+        teardownCalibrationSession(logReason: logReason, preserveKvmSession: true)
     }
 
     func abortCalibration(reason: String, notifyPeer: Bool) {
@@ -273,6 +321,8 @@ final class ScreenCalibrationController: ObservableObject {
     }
 
     func stop() {
+        removeLocalEscMonitor(resetInterceptor: true)
+        stopDragRenderTimer()
         if isActive {
             abortCalibration(reason: "abort_safety", notifyPeer: false)
         } else {
@@ -370,122 +420,100 @@ final class ScreenCalibrationController: ObservableObject {
             draftLayout: layout,
             startCursorCGPoint: clampedStart,
             dragCursorCGPoint: clampedStart,
+            accumulatedTangentPt: 0.0,
             draggedIsFixed: draggedIsFixed,
             lastDeltaMm: 0.0,
             isRemoteInjected: isRemoteInjected
         )
+        dragFrameDirty = false
+        lastLiveDraftPublishMs = currentUptimeMs()
         liveDraftDisplays = layout.displays
+
+        softKvm.beginCalibrationSeamDragVisual()
+        startDragRenderTimer()
 
         overlay.updateHoverAndDragState(hoveredSeamId: hit.seam.seamId, draggingSeamId: hit.seam.seamId)
         overlay.updateDragDeltaReadout(deltaMm: 0.0, cursorCGPoint: clampedStart, edge: hit.edge)
         updateGuidesAndBroadcastCursor(
             cgPoint: clampedStart,
             dragging: true,
+            focusAxis: hit.seam.axis,
             forceSend: true,
             overrideLayout: layout
         )
         return clampedStart
     }
 
-    /// 蓝带拖拽中：忽略法向抖动，仅沿切向换算 `Δmm` 并实时内存预览（0 网络布局写回、0 OS 调用），返回钳位在边内 2pt 的新光标坐标
+    /// 蓝带拖拽中（极速 O(1) Tap 热路径 < 0.05ms）：
+    /// - 仅无截断累加切向位移（零 `fallbackCGPoint` 回跳、零 `CGWarpMouseCursorPosition`、零重绘、零 SwiftUI `@Published` 写入、零阻塞网络 IO）；
+    /// - 全部视觉重绘、单次 `resolveAllWorkspaceSeams`、`~20Hz` 画布预览和异步 `0x15` 广播交由 60Hz 合批渲染器统一执行。
     func handleLeftMouseDragged(
         deltaX: Double,
         deltaY: Double,
-        fallbackCGPoint: CGPoint?,
         isRemoteInjected: Bool
     ) -> CGPoint? {
         guard isActive, var drag = activeSeamDrag, drag.isRemoteInjected == isRemoteInjected else {
             return nil
         }
-        resetInactivityTimer()
+        lastActivityUptimeMs = currentUptimeMs()
 
         let disp = drag.display
-        var nextPt = drag.dragCursorCGPoint
-        switch drag.seam.axis {
-        case .vertical:
-            let nextY: Double
-            if abs(deltaY) > 1e-6 {
-                nextY = Double(drag.dragCursorCGPoint.y) + deltaY
-            } else if let fb = fallbackCGPoint {
-                nextY = Double(fb.y)
-            } else {
-                nextY = Double(drag.dragCursorCGPoint.y)
-            }
-            nextPt.y = CGFloat(PeerLayoutEngine.clamp(nextY, min: disp.boundsY + 1.0, max: disp.boundsY + max(disp.boundsH - 1.0, 1.0)))
-            nextPt.x = CGFloat(drag.edge == .left ? (disp.boundsX + 2.0) : (disp.boundsX + max(disp.boundsW - 2.0, 0.0)))
-
-        case .horizontal:
-            let nextX: Double
-            if abs(deltaX) > 1e-6 {
-                nextX = Double(drag.dragCursorCGPoint.x) + deltaX
-            } else if let fb = fallbackCGPoint {
-                nextX = Double(fb.x)
-            } else {
-                nextX = Double(drag.dragCursorCGPoint.x)
-            }
-            nextPt.x = CGFloat(PeerLayoutEngine.clamp(nextX, min: disp.boundsX + 1.0, max: disp.boundsX + max(disp.boundsW - 1.0, 1.0)))
-            nextPt.y = CGFloat(drag.edge == .top ? (disp.boundsY + 2.0) : (disp.boundsY + max(disp.boundsH - 2.0, 0.0)))
+        let bounds = CGRect(x: disp.boundsX, y: disp.boundsY, width: disp.boundsW, height: disp.boundsH)
+        let updated = SoftKvmCalibrationPolicy.accumulateSeamDrag(
+            axis: drag.seam.axis,
+            edge: drag.edge,
+            displayBounds: bounds,
+            startCursorCGPoint: drag.startCursorCGPoint,
+            currentAccumulatedTangentPt: drag.accumulatedTangentPt,
+            currentVisualPoint: drag.dragCursorCGPoint,
+            deltaX: deltaX,
+            deltaY: deltaY
+        )
+        if updated.moved {
+            drag.accumulatedTangentPt = updated.accumulatedTangentPt
+            drag.dragCursorCGPoint = updated.visualPoint
+            activeSeamDrag = drag
+            dragFrameDirty = true
         }
-
-        let pointerDeltaMm: Double
-        switch drag.seam.axis {
-        case .vertical:
-            let mmPerPt = drag.placement.heightMm / max(disp.boundsH, 1.0)
-            pointerDeltaMm = Double(nextPt.y - drag.startCursorCGPoint.y) * mmPerPt
-        case .horizontal:
-            let mmPerPt = drag.placement.widthMm / max(disp.boundsW, 1.0)
-            pointerDeltaMm = Double(nextPt.x - drag.startCursorCGPoint.x) * mmPerPt
-        }
-
-        let signedDeltaMm = drag.draggedIsFixed ? pointerDeltaMm : -pointerDeltaMm
-        let nextDraft = PeerLayoutEngine.applySeamTangentDelta(
-            layout: drag.startLayout,
-            seamId: drag.seam.seamId,
-            deltaMm: signedDeltaMm,
-            anchorHostId: initiatorHostId
-        )
-
-        let actualSignedApplied = Self.actualAppliedSeamDeltaMm(
-            oldLayout: drag.startLayout,
-            newLayout: nextDraft,
-            seam: drag.seam,
-            anchorHostId: initiatorHostId
-        )
-        let displayReadoutMm = drag.draggedIsFixed ? actualSignedApplied : -actualSignedApplied
-
-        drag.dragCursorCGPoint = nextPt
-        drag.draftLayout = nextDraft
-        drag.lastDeltaMm = displayReadoutMm
-        activeSeamDrag = drag
-        liveDraftDisplays = nextDraft.displays
-
-        // 仅内存更新浮层红/蓝边界、读数胶囊与辅助线预览（0 网络布局写回、0 OS 调用）
-        renderOverlay(withLayout: nextDraft, hoveredSeamId: drag.seam.seamId, draggingSeamId: drag.seam.seamId)
-        overlay.updateDragDeltaReadout(deltaMm: displayReadoutMm, cursorCGPoint: nextPt, edge: drag.edge)
-        updateGuidesAndBroadcastCursor(
-            cgPoint: nextPt,
-            dragging: true,
-            forceSend: false,
-            overrideLayout: nextDraft
-        )
-        return nextPt
+        return drag.dragCursorCGPoint
     }
 
-    /// 蓝带拖动松手瞬间即时生效：跨机边仅发 `0x11(applyToSystem: false)`；同机多屏立即 `.forSession` + 光标补偿 + 4000ms 防回环
+    /// 蓝带拖动松手（Tap 内 `< 0.5ms` 收口）：
+    /// - 立即结束拖拽态、停 60Hz 合批器、恢复光标并单次落点 Warp 至距屏边内缩 `6.0pt` 安全位；
+    /// - 将 `CGCompleteDisplayConfiguration(.forSession)` + 拓扑刷新 + 光标补偿 + `0x11` 广播异步推迟到 `DispatchQueue.main.async`，
+    ///   彻底消除 Tap 回调 425~453ms 慢帧与连发 3 次冗余全量重绘。
     func handleLeftMouseUp(isRemoteInjected: Bool) -> Bool {
-        guard isActive, let drag = activeSeamDrag, drag.isRemoteInjected == isRemoteInjected else {
+        guard isActive, activeSeamDrag?.isRemoteInjected == isRemoteInjected else {
             return false
         }
-        resetInactivityTimer()
+        lastActivityUptimeMs = currentUptimeMs()
+        stopDragRenderTimer()
+        if dragFrameDirty {
+            recomputeActiveDragDraftInMemory()
+            dragFrameDirty = false
+        }
+        guard let drag = activeSeamDrag else { return false }
+
         activeSeamDrag = nil
         liveDraftDisplays = nil
         overlay.hideDragReadout()
 
-        let finalDisplays = drag.draftLayout.displays
-        let localIntraChanged = localProjectedOriginsDiffer(old: drag.startLayout, newDisplays: finalDisplays)
-        let peerIntraChanged = peerProjectedOriginsDiffer(old: drag.startLayout, newDisplays: finalDisplays)
-        let layoutChanged = (drag.draftLayout.displays != drag.startLayout.displays)
+        let safeReleasePt = SoftKvmCalibrationPolicy.safeReleasePoint(
+            dragCursorCGPoint: drag.dragCursorCGPoint,
+            display: drag.display,
+            edge: drag.edge
+        )
+        softKvm.finishCalibrationSeamDragVisualIfNeeded(
+            warpTo: safeReleasePt,
+            isRemoteInjected: isRemoteInjected
+        )
 
+        let finalDisplays = drag.draftLayout.displays
+        let layoutChanged = (finalDisplays != drag.startLayout.displays)
+        let localIntraChanged = layoutChanged && localProjectedOriginsDiffer(old: drag.startLayout, newDisplays: finalDisplays)
+        let peerIntraChanged = layoutChanged && peerProjectedOriginsDiffer(old: drag.startLayout, newDisplays: finalDisplays)
+
+        var stampedLayout: UnifiedWorkspaceLayout?
         if layoutChanged {
             let stamped = UnifiedWorkspaceLayout(
                 v: PeerWireConstants.protocolVersion,
@@ -494,34 +522,49 @@ final class ScreenCalibrationController: ObservableObject {
                 applyToSystem: peerIntraChanged,
                 displays: finalDisplays
             )
-
-            if localIntraChanged {
-                let cursorBefore = drag.dragCursorCGPoint
-                let changes = peerLink.applyUnifiedLayoutToLocalSystem(
-                    stamped,
-                    configureOption: .forSession,
-                    suppressWindowMs: Self.calibrationSuppressWindowMs,
-                    forceApplyEvenIfUnchanged: false
-                )
-                hasIntraHostOriginChanges = true
-                onRefreshLocalDisplays?()
-                if let changes, !changes.isEmpty {
-                    compensateCursorAfterOriginChange(
-                        cursorBefore: cursorBefore,
-                        changes: changes,
-                        isRemoteInjected: isRemoteInjected
-                    )
-                }
-            }
-
             lastCommittedLayout = stamped
-            peerLink.commitCalibrationUnifiedLayout(stamped, broadcastToPeer: peerLink.isConnected)
+            stampedLayout = stamped
         }
 
-        let currentPt = isRemoteInjected ? softKvm.currentInjectedCursorPos : (currentCursorCGPoint() ?? drag.dragCursorCGPoint)
-        let hoverHit = hitTestBlueSeam(at: currentPt)
-        renderOverlayNow(hoveredSeamId: hoverHit?.seam.seamId, draggingSeamId: nil)
-        updateGuidesAndBroadcastCursor(cgPoint: currentPt, dragging: false, forceSend: true)
+        let capturedSessionId = calibrationId
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let stamped = stampedLayout {
+                if localIntraChanged {
+                    let changes = self.peerLink.applyUnifiedLayoutToLocalSystem(
+                        stamped,
+                        configureOption: .forSession,
+                        suppressWindowMs: Self.calibrationSuppressWindowMs,
+                        forceApplyEvenIfUnchanged: false
+                    )
+                    if self.isActive && self.calibrationId == capturedSessionId {
+                        self.hasIntraHostOriginChanges = true
+                    }
+                    self.onRefreshLocalDisplays?()
+                    if let changes, !changes.isEmpty {
+                        self.compensateCursorAfterOriginChange(
+                            cursorBefore: safeReleasePt,
+                            changes: changes,
+                            isRemoteInjected: isRemoteInjected
+                        )
+                    }
+                }
+                self.peerLink.commitCalibrationUnifiedLayout(stamped, broadcastToPeer: self.peerLink.isConnected)
+            }
+
+            guard self.isActive, self.calibrationId == capturedSessionId, self.activeSeamDrag == nil else {
+                return
+            }
+            let currentPt = isRemoteInjected
+                ? self.softKvm.currentInjectedCursorPos
+                : (self.currentCursorCGPoint() ?? safeReleasePt)
+            let hoverHit = self.hitTestBlueSeam(at: currentPt)
+            self.scheduleCoalescedOverlayRefresh(
+                hoveredSeamId: .some(hoverHit?.seam.seamId),
+                updateGuides: true,
+                guidePoint: currentPt
+            )
+        }
         return true
     }
 
@@ -610,6 +653,7 @@ final class ScreenCalibrationController: ObservableObject {
         lastCursorSyncSentMs = 0
 
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
+        installLocalEscMonitorIfNeeded()
         renderOverlayNow(preferredInitiatorScreenPoint: localIsInitiator ? currentCursorCGPoint() : nil)
         resetInactivityTimer()
 
@@ -671,6 +715,12 @@ final class ScreenCalibrationController: ObservableObject {
     private func teardownCalibrationSession(logReason: String, preserveKvmSession: Bool) {
         inactivityTimer?.invalidate()
         inactivityTimer = nil
+        stopDragRenderTimer()
+        dragFrameDirty = false
+        overlayRefreshScheduled = false
+        pendingRefreshUpdateGuides = false
+        pendingRefreshGuidePoint = nil
+        pendingRefreshHoveredSeamId = nil
         activeSeamDrag = nil
         liveDraftDisplays = nil
         lastCommittedLayout = nil
@@ -685,6 +735,10 @@ final class ScreenCalibrationController: ObservableObject {
         hasIntraHostOriginChanges = false
         startedWithConnectedPeer = false
 
+        if !localEscInterceptor.isPendingUp {
+            removeLocalEscMonitor(resetInterceptor: false)
+        }
+
         overlay.hideAll()
         softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession)
 
@@ -692,6 +746,13 @@ final class ScreenCalibrationController: ObservableObject {
     }
 
     private func effectiveCurrentLayout() -> UnifiedWorkspaceLayout? {
+        if let committed = lastCommittedLayout, !committed.displays.isEmpty {
+            if let existing = peerLink.unifiedLayout, !existing.displays.isEmpty,
+               existing.updatedAtMs > committed.updatedAtMs {
+                return existing
+            }
+            return committed
+        }
         if let existing = peerLink.unifiedLayout, !existing.displays.isEmpty {
             return existing
         }
@@ -705,6 +766,192 @@ final class ScreenCalibrationController: ObservableObject {
             applyToSystem: false,
             displays: localPlacements
         )
+    }
+
+    // MARK: - 5a. 60Hz 拖拽合批渲染器、1 帧观察者去抖与无 AX ESC 本地兜底
+
+    private func startDragRenderTimer() {
+        stopDragRenderTimer()
+        let timer = DispatchSource.makeTimerSource(flags: [], queue: .main)
+        timer.schedule(
+            deadline: .now() + .milliseconds(Self.dragRenderIntervalMs),
+            repeating: .milliseconds(Self.dragRenderIntervalMs),
+            leeway: .milliseconds(2)
+        )
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushDragFrameIfNeeded()
+            }
+        }
+        timer.resume()
+        dragRenderTimer = timer
+    }
+
+    private func stopDragRenderTimer() {
+        dragRenderTimer?.cancel()
+        dragRenderTimer = nil
+    }
+
+    @discardableResult
+    private func recomputeActiveDragDraftInMemory() -> ActiveSeamDrag? {
+        guard var drag = activeSeamDrag else { return nil }
+        let pointerDeltaMm = SoftKvmCalibrationPolicy.pointerDeltaMm(
+            accumulatedTangentPt: drag.accumulatedTangentPt,
+            axis: drag.seam.axis,
+            display: drag.display,
+            placement: drag.placement
+        )
+        let signedDeltaMm = drag.draggedIsFixed ? pointerDeltaMm : -pointerDeltaMm
+        let nextDraft = PeerLayoutEngine.applySeamTangentDelta(
+            layout: drag.startLayout,
+            seamId: drag.seam.seamId,
+            deltaMm: signedDeltaMm,
+            anchorHostId: initiatorHostId,
+            preResolvedSeam: drag.seam
+        )
+        let actualSignedApplied = Self.actualAppliedSeamDeltaMm(
+            oldLayout: drag.startLayout,
+            newLayout: nextDraft,
+            seam: drag.seam,
+            anchorHostId: initiatorHostId
+        )
+        let displayReadoutMm = drag.draggedIsFixed ? actualSignedApplied : -actualSignedApplied
+        drag.draftLayout = nextDraft
+        drag.lastDeltaMm = displayReadoutMm
+        activeSeamDrag = drag
+        return drag
+    }
+
+    private func flushDragFrameIfNeeded() {
+        guard isActive, dragFrameDirty else { return }
+        dragFrameDirty = false
+        guard let drag = recomputeActiveDragDraftInMemory() else { return }
+
+        let nowMs = currentUptimeMs()
+        if (nowMs - lastLiveDraftPublishMs) >= Self.liveDraftPublishIntervalMs {
+            lastLiveDraftPublishMs = nowMs
+            liveDraftDisplays = drag.draftLayout.displays
+        }
+
+        // 单次 resolveAllWorkspaceSeams（由 renderOverlay 计算并直接复用），零网络写回、零 OS 调用
+        renderOverlay(
+            withLayout: drag.draftLayout,
+            hoveredSeamId: drag.seam.seamId,
+            draggingSeamId: drag.seam.seamId
+        )
+        overlay.updateDragDeltaReadout(
+            deltaMm: drag.lastDeltaMm,
+            cursorCGPoint: drag.dragCursorCGPoint,
+            edge: drag.edge
+        )
+        updateGuidesAndBroadcastCursor(
+            cgPoint: drag.dragCursorCGPoint,
+            dragging: true,
+            focusAxis: drag.seam.axis,
+            forceSend: false,
+            overrideLayout: drag.draftLayout
+        )
+    }
+
+    private func scheduleCoalescedOverlayRefresh(
+        hoveredSeamId: String?? = nil,
+        updateGuides: Bool = false,
+        guidePoint: CGPoint? = nil
+    ) {
+        if let hoveredSeamId {
+            pendingRefreshHoveredSeamId = hoveredSeamId
+        }
+        if updateGuides {
+            pendingRefreshUpdateGuides = true
+        }
+        if let guidePoint {
+            pendingRefreshGuidePoint = guidePoint
+        }
+        guard !overlayRefreshScheduled else { return }
+        overlayRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.overlayRefreshScheduled = false
+            let shouldUpdateGuides = self.pendingRefreshUpdateGuides
+            let guidePt = self.pendingRefreshGuidePoint
+            let hoverOverride = self.pendingRefreshHoveredSeamId
+            self.pendingRefreshUpdateGuides = false
+            self.pendingRefreshGuidePoint = nil
+            self.pendingRefreshHoveredSeamId = nil
+            guard self.isActive, self.activeSeamDrag == nil else { return }
+            if let hoverOverride {
+                self.renderOverlayNow(hoveredSeamId: hoverOverride, draggingSeamId: nil)
+            } else {
+                self.renderOverlayNow()
+            }
+            if let pt = guidePt {
+                self.updateGuidesAndBroadcastCursor(cgPoint: pt, dragging: false, forceSend: true)
+            } else if shouldUpdateGuides, let mm = self.lastLocalCursorMm {
+                self.overlay.updateCrossScreenGuides(cursorMm: mm, visible: true, dragging: false)
+            }
+        }
+    }
+
+    private func installLocalEscMonitorIfNeeded() {
+        guard !AXIsProcessTrusted() else {
+            removeLocalEscMonitor(resetInterceptor: true)
+            return
+        }
+        removeLocalEscMonitor(resetInterceptor: true)
+        localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self else { return event }
+            let isKeyDown = (event.type == .keyDown)
+            let isAutorepeat = isKeyDown && event.isARepeat
+            let decision = self.localEscInterceptor.handleKeyEvent(
+                keyCode: event.keyCode,
+                isKeyDown: isKeyDown,
+                isAutorepeat: isAutorepeat,
+                isCalibrationActive: self.isActive,
+                nowMs: self.currentUptimeMs()
+            )
+            switch decision {
+            case .passThrough:
+                return event
+            case .swallowOnly:
+                return nil
+            case .swallowAndExitCalibration:
+                self.scheduleLocalEscMonitorFallback()
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleSingleEscapeExit()
+                }
+                return nil
+            case .swallowAndRefreshTap:
+                self.removeLocalEscMonitor(resetInterceptor: true)
+                return nil
+            }
+        }
+    }
+
+    private func scheduleLocalEscMonitorFallback() {
+        localEscMonitorFallbackWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.localEscMonitorFallbackWorkItem = nil
+                if self.localEscInterceptor.expireIfNeeded(nowMs: self.currentUptimeMs()) || !self.isActive {
+                    self.removeLocalEscMonitor(resetInterceptor: true)
+                }
+            }
+        }
+        localEscMonitorFallbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.1, execute: work)
+    }
+
+    private func removeLocalEscMonitor(resetInterceptor: Bool) {
+        localEscMonitorFallbackWorkItem?.cancel()
+        localEscMonitorFallbackWorkItem = nil
+        if let monitor = localEscMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEscMonitor = nil
+        }
+        if resetInterceptor {
+            localEscInterceptor.reset()
+        }
     }
 
     private func renderOverlayNow(
@@ -756,6 +1003,7 @@ final class ScreenCalibrationController: ObservableObject {
     private func updateGuidesAndBroadcastCursor(
         cgPoint: CGPoint,
         dragging: Bool,
+        focusAxis: WorkspaceSeamAxis? = nil,
         forceSend: Bool,
         overrideLayout: UnifiedWorkspaceLayout? = nil
     ) {
@@ -766,12 +1014,10 @@ final class ScreenCalibrationController: ObservableObject {
             return
         }
 
-        let matchedDisplay = localDisplays.first(where: { disp in
-            let rect = CGRect(x: disp.boundsX, y: disp.boundsY, width: disp.boundsW, height: disp.boundsH)
-            return rect.insetBy(dx: -1.5, dy: -1.5).contains(cgPoint)
-        }) ?? localDisplays.min(by: { lhs, rhs in
-            Self.distanceSquaredToDisplay(cgPoint, lhs) < Self.distanceSquaredToDisplay(cgPoint, rhs)
-        })
+        let matchedDisplay = SoftKvmCalibrationPolicy.matchDisplay(at: cgPoint, in: localDisplays)
+            ?? localDisplays.min(by: { lhs, rhs in
+                Self.distanceSquaredToDisplay(cgPoint, lhs) < Self.distanceSquaredToDisplay(cgPoint, rhs)
+            })
 
         guard let disp = matchedDisplay,
               let placement = layout.displays.first(where: { $0.hostId == peerLink.localHostId && $0.displayKey == disp.displayKey }) else {
@@ -784,7 +1030,7 @@ final class ScreenCalibrationController: ObservableObject {
             point: cgPoint
         )
         lastLocalCursorMm = mmPoint
-        overlay.updateCrossScreenGuides(cursorMm: mmPoint, visible: true, dragging: dragging)
+        overlay.updateCrossScreenGuides(cursorMm: mmPoint, visible: true, dragging: dragging, focusAxis: focusAxis)
 
         guard peerLink.isConnected else { return }
         let nowMs = currentUptimeMs()
@@ -826,12 +1072,9 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         let localHostId = peerLink.localHostId
-        guard let disp = localDisplays.first(where: { d in
-            let rect = CGRect(x: d.boundsX, y: d.boundsY, width: d.boundsW, height: d.boundsH)
-            return rect.insetBy(dx: -1.5, dy: -1.5).contains(cgPoint)
-        }),
-        let placement = layout.displays.first(where: { $0.hostId == localHostId && $0.displayKey == disp.displayKey }),
-        let border = currentResolution.border(hostId: localHostId, displayKey: disp.displayKey) else {
+        guard let disp = SoftKvmCalibrationPolicy.matchDisplay(at: cgPoint, in: localDisplays),
+              let placement = layout.displays.first(where: { $0.hostId == localHostId && $0.displayKey == disp.displayKey }),
+              let border = currentResolution.border(hostId: localHostId, displayKey: disp.displayKey) else {
             return nil
         }
 
@@ -1013,24 +1256,21 @@ final class ScreenCalibrationController: ObservableObject {
         layoutCancellable = peerLink.$unifiedLayout.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive, self.activeSeamDrag == nil else { return }
-                self.renderOverlayNow()
-                if let mm = self.lastLocalCursorMm {
-                    self.overlay.updateCrossScreenGuides(cursorMm: mm, visible: true, dragging: false)
-                }
+                self.scheduleCoalescedOverlayRefresh(updateGuides: true)
             }
         }
 
         localTopoCancellable = peerLink.$localTopology.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive, self.activeSeamDrag == nil else { return }
-                self.renderOverlayNow()
+                self.scheduleCoalescedOverlayRefresh()
             }
         }
 
         peerTopoCancellable = peerLink.$peerTopology.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive, self.activeSeamDrag == nil else { return }
-                self.renderOverlayNow()
+                self.scheduleCoalescedOverlayRefresh()
             }
         }
 
@@ -1069,22 +1309,27 @@ final class ScreenCalibrationController: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isActive else { return }
-                self.renderOverlayNow()
+                self.scheduleCoalescedOverlayRefresh()
             }
         }
     }
 
     private func resetInactivityTimer() {
-        inactivityTimer?.invalidate()
         guard isActive else {
+            inactivityTimer?.invalidate()
             inactivityTimer = nil
             return
         }
-        let timer = Timer(timeInterval: Self.inactivityTimeoutSeconds, repeats: false) { [weak self] _ in
+        lastActivityUptimeMs = currentUptimeMs()
+        guard inactivityTimer == nil else { return }
+        let timeoutMs = Int64((Self.inactivityTimeoutSeconds * 1000.0).rounded())
+        let timer = Timer(timeInterval: Self.inactivityPatrolIntervalSeconds, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive else { return }
-                AppLogger.shared.warning("实屏校准 10 分钟无操作超时，已自动安全退出", category: .peer)
-                self.abortCalibration(reason: "abort_safety", notifyPeer: true)
+                if (self.currentUptimeMs() - self.lastActivityUptimeMs) >= timeoutMs {
+                    AppLogger.shared.warning("实屏校准 10 分钟无操作超时，已自动安全退出", category: .peer)
+                    self.abortCalibration(reason: "abort_safety", notifyPeer: true)
+                }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
