@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Layer 1 · 右上角不抢焦点 Liquid Glass 悬浮传输进度胶囊（传输期间全程常驻直至完成、小文件完成后显示 1s、无手动收起交互）
+// MARK: - Layer 1 · 屏幕右下角不抢焦点 Liquid Glass 堆叠悬浮传输胶囊（支持单行紧凑 / 2~3 行堆叠 / >3 项汇总栏 + 单任务暂停/继续/取消）
 
 private final class TransferCapsulePanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -10,21 +10,104 @@ private final class TransferCapsulePanel: NSPanel {
 
 @MainActor
 final class TransferCapsuleModel: ObservableObject {
-    @Published var snapshot: TransferProgressSnapshot?
+    @Published var snapshots: [TransferProgressSnapshot] = []
     @Published var flashPulse: Bool = false
+}
+
+/// 胶囊行内圆形微操按钮（带清晰 hover 反馈与 Tooltip）
+private struct CapsuleCircleActionButton: View {
+    let systemImage: String
+    let helpText: String
+    var iconSize: CGFloat = 9.5
+    var accentForeground: Color? = nil
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @State private var isHovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(isHovering ? (accentForeground ?? p.ink) : (accentForeground ?? p.titanium))
+                .frame(width: 22, height: 22)
+                .background(
+                    (isHovering ? p.tileHover : p.tile.opacity(0.82)),
+                    in: Circle()
+                )
+                .overlay {
+                    Circle()
+                        .strokeBorder(p.hairline.opacity(isHovering ? 1.4 : 0.7), lineWidth: 0.5)
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+    }
+}
+
+/// 超过 3 项时的底部 24pt 汇总栏
+private struct CapsuleOverflowFooter: View {
+    let overflowCount: Int
+    let onOpenPanel: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+    @State private var isHovering = false
+
+    var body: some View {
+        let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        Button(action: onOpenPanel) {
+            HStack(spacing: 6) {
+                Text("+\(overflowCount) 项传输中，点击面板查看全部")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isHovering ? p.ink : p.titanium)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHovering ? p.ink : p.titanium2)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: TransferCapsuleView.overflowFooterHeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isHovering ? p.tileHover.opacity(0.55) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .help("打开主面板查看全部传输任务")
+    }
 }
 
 struct TransferCapsuleView: View {
     @ObservedObject var model: TransferCapsuleModel
-    let onCancel: () -> Void
-    let onRevealInFinder: () -> Void
-    let onDismiss: () -> Void
+    let onPause: (String) -> Void
+    let onResume: (String) -> Void
+    let onCancel: (String) -> Void
+    let onDismiss: (String) -> Void
+    let onReveal: (String) -> Void
+    let onOpenPanel: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorContrast
 
-    static let capsuleWidth: CGFloat = 296
+    static let capsuleWidth: CGFloat = 316
     static let fallbackCapsuleWidth: CGFloat = 336
+    static let maxVisibleRows: Int = 3
+    static let overflowFooterHeight: CGFloat = 24
     static let shadowInset: CGFloat = 14
 
     private var amberAccent: Color {
@@ -37,22 +120,45 @@ struct TransferCapsuleView: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
-        if let snap = model.snapshot {
-            let isFallbackNotice = snap.isDropFallbackToDefault && snap.phase == .completed
-            let width = isFallbackNotice ? Self.fallbackCapsuleWidth : Self.capsuleWidth
+        let visibleSnapshots = Array(model.snapshots.prefix(Self.maxVisibleRows))
+        let overflowCount = max(0, model.snapshots.count - Self.maxVisibleRows)
+
+        if !visibleSnapshots.isEmpty {
+            let hasFallbackNotice = visibleSnapshots.contains { $0.isDropFallbackToDefault && $0.phase == .completed }
+            let width = hasFallbackNotice ? Self.fallbackCapsuleWidth : Self.capsuleWidth
+            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+
             FloatingHudSurface(cornerRadius: 18) {
-                capsuleBody(snap, p: p)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(width: width, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(visibleSnapshots.enumerated()), id: \.element.transferId) { index, snap in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(p.hairline)
+                                .frame(height: 1)
+                                .padding(.horizontal, 12)
+                        }
+                        capsuleRow(snap, p: p)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                    }
+
+                    if overflowCount > 0 {
+                        Rectangle()
+                            .fill(p.hairline)
+                            .frame(height: 1)
+                        CapsuleOverflowFooter(overflowCount: overflowCount, onOpenPanel: onOpenPanel)
+                    }
+                }
+                .frame(width: width, alignment: .leading)
+                .clipShape(shape)
             }
             .overlay {
                 if model.flashPulse {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    shape
                         .strokeBorder(p.jade.opacity(0.65), lineWidth: 1.5)
                         .allowsHitTesting(false)
-                } else if isFallbackNotice {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                } else if hasFallbackNotice && visibleSnapshots.count == 1 {
+                    shape
                         .strokeBorder(amberAccent.opacity(0.48), lineWidth: 1.0)
                         .allowsHitTesting(false)
                 }
@@ -64,20 +170,22 @@ struct TransferCapsuleView: View {
     }
 
     @ViewBuilder
-    private func capsuleBody(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
+    private func capsuleRow(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
         switch snap.phase {
         case .preparing, .active:
-            activeContent(snap, p: p)
+            activeRow(snap, p: p)
+        case .paused:
+            pausedRow(snap, p: p)
         case .completed:
-            completedContent(snap, p: p)
+            completedRow(snap, p: p)
         case .failed(let message):
-            errorContent(snap, message: message, p: p)
+            errorRow(snap, message: message, p: p)
         case .cancelled:
             EmptyView()
         }
     }
 
-    private func activeContent(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
+    private func activeRow(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
                 ZStack {
@@ -89,7 +197,7 @@ struct TransferCapsuleView: View {
                         .foregroundStyle(p.ink)
                 }
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 6) {
                         Text(snap.displayTitleWithCount)
                             .font(.system(size: 12.5, weight: .semibold))
@@ -99,12 +207,12 @@ struct TransferCapsuleView: View {
                         Spacer(minLength: 4)
                         if snap.manifestFinal {
                             Text("\(snap.percentageInt)%")
-                                .font(.system(size: 12, weight: .bold).monospacedDigit())
+                                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                                 .foregroundStyle(p.ink)
                         }
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(snap.sizeSummaryText)
                             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(p.titanium)
@@ -122,17 +230,25 @@ struct TransferCapsuleView: View {
                                 .lineLimit(1)
                         }
                     }
+                    .lineLimit(1)
                 }
 
-                Button(action: onCancel) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(p.titanium)
-                        .frame(width: 20, height: 20)
-                        .background(p.tile.opacity(0.8), in: Circle())
+                HStack(spacing: 5) {
+                    CapsuleCircleActionButton(
+                        systemImage: "pause.fill",
+                        helpText: "暂停传输",
+                        iconSize: 9
+                    ) {
+                        onPause(snap.transferId)
+                    }
+                    CapsuleCircleActionButton(
+                        systemImage: "xmark",
+                        helpText: "取消传输",
+                        iconSize: 9.5
+                    ) {
+                        onCancel(snap.transferId)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("取消传输")
             }
 
             // 单色极简进度轨道 + 翡翠绿进度填充
@@ -150,51 +266,122 @@ struct TransferCapsuleView: View {
         }
     }
 
-    private func completedContent(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
-        if snap.isDropFallbackToDefault {
-            return AnyView(fallbackCompletedContent(snap, p: p))
+    private func pausedRow(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(p.tile)
+                        .frame(width: 26, height: 26)
+                    Image(systemName: snap.direction == .receiving ? "arrow.down.doc" : "arrow.up.doc")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.titanium)
+                }
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 6) {
+                        Text(snap.displayTitleWithCount)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if snap.manifestFinal {
+                            Text("\(snap.percentageInt)%")
+                                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(p.titanium)
+                        }
+                    }
+
+                    Text("已暂停 · \(snap.sizeSummaryText)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 5) {
+                    CapsuleCircleActionButton(
+                        systemImage: "play.fill",
+                        helpText: "继续传输",
+                        iconSize: 9,
+                        accentForeground: p.ink
+                    ) {
+                        onResume(snap.transferId)
+                    }
+                    CapsuleCircleActionButton(
+                        systemImage: "xmark",
+                        helpText: "取消传输",
+                        iconSize: 9.5
+                    ) {
+                        onCancel(snap.transferId)
+                    }
+                }
+            }
+
+            // 已暂停态：静默钛灰进度条
+            GeometryReader { geo in
+                let width = max(4, geo.size.width * CGFloat(snap.fraction))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(p.tile)
+                    Capsule()
+                        .fill(p.titanium.opacity(0.65))
+                        .frame(width: snap.manifestFinal ? width : max(24, width))
+                }
+            }
+            .frame(height: 3.5)
         }
-        return AnyView(HStack(alignment: .center, spacing: 9) {
-            ZStack {
-                Circle()
-                    .fill(p.jadeWash)
-                    .frame(width: 28, height: 28)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(p.jade)
-            }
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(snap.direction == .receiving ? "已完成接收" : "已完成发送")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(p.ink)
-                    .lineLimit(1)
-                Text("\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(p.titanium)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer(minLength: 4)
-
-            if snap.direction == .receiving && !snap.finalizedURLs.isEmpty {
-                Button("在访达中显示", action: onRevealInFinder)
-                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
-                    .font(.system(size: 11, weight: .semibold))
-            }
-
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(p.titanium)
-                    .frame(width: 20, height: 20)
-            }
-            .buttonStyle(.plain)
-        })
     }
 
-    private func fallbackCompletedContent(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
+    @ViewBuilder
+    private func completedRow(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
+        if snap.isDropFallbackToDefault {
+            fallbackCompletedRow(snap, p: p)
+        } else {
+            HStack(alignment: .center, spacing: 9) {
+                ZStack {
+                    Circle()
+                        .fill(p.jadeWash)
+                        .frame(width: 26, height: 26)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(p.jade)
+                }
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(snap.direction == .receiving ? "已完成接收" : "已完成发送")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                        .lineLimit(1)
+                    Text("\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(p.titanium)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                if snap.direction == .receiving && (!snap.finalizedURLs.isEmpty || snap.destinationURL != nil) {
+                    Button("在访达中显示") {
+                        onReveal(snap.transferId)
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                    .font(.system(size: 11, weight: .semibold))
+                }
+
+                CapsuleCircleActionButton(
+                    systemImage: "xmark",
+                    helpText: "关闭提示",
+                    iconSize: 9.5
+                ) {
+                    onDismiss(snap.transferId)
+                }
+            }
+        }
+    }
+
+    private func fallbackCompletedRow(_ snap: TransferProgressSnapshot, p: DS.Palette) -> some View {
         let noticeTitle = snap.fallbackNoticeTitle ?? "未识别落点目录，已存至默认目录"
         let pathLabel = snap.fallbackNoticePathSummary
             ?? snap.destinationURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }
@@ -211,9 +398,9 @@ struct TransferCapsuleView: View {
                 ZStack {
                     Circle()
                         .fill(amberWash)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 26, height: 26)
                     Image(systemName: "folder.badge.questionmark")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(amberAccent)
                 }
 
@@ -224,7 +411,7 @@ struct TransferCapsuleView: View {
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(detailLine)
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(p.titanium)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -232,13 +419,13 @@ struct TransferCapsuleView: View {
 
                 Spacer(minLength: 4)
 
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(p.titanium)
-                        .frame(width: 20, height: 20)
+                CapsuleCircleActionButton(
+                    systemImage: "xmark",
+                    helpText: "关闭提示",
+                    iconSize: 9.5
+                ) {
+                    onDismiss(snap.transferId)
                 }
-                .buttonStyle(.plain)
             }
 
             if snap.direction == .receiving && (!snap.finalizedURLs.isEmpty || snap.destinationURL != nil) {
@@ -247,22 +434,24 @@ struct TransferCapsuleView: View {
                         .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(p.titanium2)
                     Spacer(minLength: 4)
-                    Button("在访达中显示", action: onRevealInFinder)
-                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
-                        .font(.system(size: 11, weight: .semibold))
+                    Button("在访达中显示") {
+                        onReveal(snap.transferId)
+                    }
+                    .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                    .font(.system(size: 11, weight: .semibold))
                 }
             }
         }
     }
 
-    private func errorContent(_ snap: TransferProgressSnapshot, message: String, p: DS.Palette) -> some View {
+    private func errorRow(_ snap: TransferProgressSnapshot, message: String, p: DS.Palette) -> some View {
         HStack(alignment: .center, spacing: 9) {
             ZStack {
                 Circle()
                     .fill(p.emberWash)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(p.ember)
             }
 
@@ -273,20 +462,20 @@ struct TransferCapsuleView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(message)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(p.ember)
                     .lineLimit(2)
             }
 
             Spacer(minLength: 4)
 
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(p.titanium)
-                    .frame(width: 20, height: 20)
+            CapsuleCircleActionButton(
+                systemImage: "xmark",
+                helpText: "关闭提示",
+                iconSize: 9.5
+            ) {
+                onDismiss(snap.transferId)
             }
-            .buttonStyle(.plain)
         }
     }
 }
@@ -299,15 +488,23 @@ final class TransferCapsuleController {
     private var flashResetWorkItem: DispatchWorkItem?
     private var hideGeneration: UInt64 = 0
 
-    var onCancel: (() -> Void)?
-    var onRevealInFinder: (() -> Void)?
-    var onDismiss: (() -> Void)?
+    var onPause: ((String) -> Void)?
+    var onResume: ((String) -> Void)?
+    var onCancel: ((String) -> Void)?
+    var onDismiss: ((String) -> Void)?
+    var onReveal: ((String) -> Void)?
+    var onOpenPanel: (() -> Void)?
 
-    func show(snapshot: TransferProgressSnapshot) {
+    func show(snapshots: [TransferProgressSnapshot]) {
+        guard !snapshots.isEmpty else {
+            hide()
+            return
+        }
         hideGeneration &+= 1
-        model.snapshot = snapshot
+        model.snapshots = snapshots
         let panel = ensurePanel()
-        layoutAndPosition(panel)
+        let wasVisible = panel.isVisible
+        layoutAndPosition(panel, animateResize: wasVisible)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             panel.animator().alphaValue = 1
@@ -316,14 +513,19 @@ final class TransferCapsuleController {
         panel.orderFrontRegardless()
     }
 
-    func update(snapshot: TransferProgressSnapshot) {
-        model.snapshot = snapshot
+    func update(snapshots: [TransferProgressSnapshot]) {
+        guard !snapshots.isEmpty else {
+            hide()
+            return
+        }
+        model.snapshots = snapshots
         guard let panel, panel.isVisible else { return }
-        layoutAndPosition(panel)
+        layoutAndPosition(panel, animateResize: true)
     }
 
-    func flash(snapshot: TransferProgressSnapshot) {
-        show(snapshot: snapshot)
+    func flash(snapshots: [TransferProgressSnapshot]) {
+        guard !snapshots.isEmpty else { return }
+        show(snapshots: snapshots)
         model.flashPulse = true
         flashResetWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -338,6 +540,7 @@ final class TransferCapsuleController {
         let gen = hideGeneration
         flashResetWorkItem?.cancel()
         model.flashPulse = false
+        model.snapshots = []
         guard let panel, panel.isVisible else { return }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.orderOut(nil)
@@ -378,9 +581,12 @@ final class TransferCapsuleController {
 
         let root = TransferCapsuleView(
             model: model,
-            onCancel: { [weak self] in self?.onCancel?() },
-            onRevealInFinder: { [weak self] in self?.onRevealInFinder?() },
-            onDismiss: { [weak self] in self?.onDismiss?() }
+            onPause: { [weak self] id in self?.onPause?(id) },
+            onResume: { [weak self] id in self?.onResume?(id) },
+            onCancel: { [weak self] id in self?.onCancel?(id) },
+            onDismiss: { [weak self] id in self?.onDismiss?(id) },
+            onReveal: { [weak self] id in self?.onReveal?(id) },
+            onOpenPanel: { [weak self] in self?.onOpenPanel?() }
         )
         let hosting = NSHostingView(rootView: root)
         hosting.frame = NSRect(origin: .zero, size: initialSize)
@@ -391,24 +597,50 @@ final class TransferCapsuleController {
         return newPanel
     }
 
-    private func layoutAndPosition(_ panel: TransferCapsulePanel) {
+    private func layoutAndPosition(_ panel: TransferCapsulePanel, animateResize: Bool) {
         let inset = TransferCapsuleView.shadowInset
-        let isFallback = (model.snapshot?.isDropFallbackToDefault == true) && (model.snapshot?.phase == .completed)
-        let targetCapsuleWidth = isFallback ? TransferCapsuleView.fallbackCapsuleWidth : TransferCapsuleView.capsuleWidth
-        hostingView?.layoutSubtreeIfNeeded()
-        let fitting = hostingView?.fittingSize ?? NSSize(width: targetCapsuleWidth + inset * 2, height: 64 + inset * 2)
-        let size = NSSize(
-            width: targetCapsuleWidth + inset * 2,
-            height: max(56 + inset * 2, ceil(fitting.height))
-        )
-        panel.setContentSize(size)
-        hostingView?.frame = NSRect(origin: .zero, size: size)
+        let visibleSnapshots = Array(model.snapshots.prefix(TransferCapsuleView.maxVisibleRows))
+        let hasFallback = visibleSnapshots.contains { $0.isDropFallbackToDefault && $0.phase == .completed }
+        let targetCapsuleWidth = hasFallback ? TransferCapsuleView.fallbackCapsuleWidth : TransferCapsuleView.capsuleWidth
 
         let mouseScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
         guard let screen = mouseScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let vis = screen.visibleFrame
-        let x = round(vis.maxX - size.width - 12 + inset)
-        let y = round(vis.maxY - size.height - 10 + inset)
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+
+        hostingView?.layoutSubtreeIfNeeded()
+        let fallbackRowHeight: CGFloat = 64
+        let footerHeight: CGFloat = model.snapshots.count > TransferCapsuleView.maxVisibleRows
+            ? TransferCapsuleView.overflowFooterHeight
+            : 0
+        let estimatedHeight = CGFloat(max(1, visibleSnapshots.count)) * fallbackRowHeight + footerHeight + inset * 2
+        let fitting = hostingView?.fittingSize ?? NSSize(width: targetCapsuleWidth + inset * 2, height: estimatedHeight)
+
+        let maxAllowedHeight = max(84 + inset * 2, vis.height - 24)
+        let targetHeight = min(maxAllowedHeight, max(60 + inset * 2, ceil(fitting.height)))
+        let size = NSSize(width: targetCapsuleWidth + inset * 2, height: targetHeight)
+
+        // 锚定屏幕右下角安全区（Cocoa 坐标系原点在左下，严格不越出屏幕边界）
+        let marginRight: CGFloat = 14
+        let marginBottom: CGFloat = 14
+        let rawX = vis.maxX - size.width - marginRight + inset
+        let rawY = vis.minY + marginBottom - inset
+        let clampedX = round(min(max(vis.minX + 8 - inset, rawX), vis.maxX - size.width + inset))
+        let clampedY = round(min(max(vis.minY - inset, rawY), vis.maxY - size.height + inset))
+        let targetFrame = NSRect(origin: NSPoint(x: clampedX, y: clampedY), size: size)
+
+        let shouldAnimate = animateResize
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && abs(panel.frame.height - targetFrame.height) >= 1.5
+
+        if shouldAnimate {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
+        hostingView?.frame = NSRect(origin: .zero, size: size)
     }
 }

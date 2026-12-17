@@ -85,9 +85,11 @@ struct PanelContent: View {
         VStack(alignment: .leading, spacing: 12) {
             topHeaderBar
 
-            if let transfer = state.clipboardSync.activeTransfer {
-                synergyTransferCard(transfer)
-            } else if state.peerLink.isConnected, let armed = state.clipboardSync.armedRemoteFileIndex {
+            if !state.clipboardSync.transfers.isEmpty {
+                synergyTransferListSection(state.clipboardSync.transfers)
+            }
+
+            if state.peerLink.isConnected, let armed = state.clipboardSync.armedRemoteFileIndex {
                 armedRemoteFileStrip(armed)
             }
 
@@ -573,6 +575,23 @@ struct PanelContent: View {
         }
     }
 
+    @ViewBuilder
+    private func synergyTransferListSection(_ transfers: [TransferProgressSnapshot]) -> some View {
+        let cards = VStack(spacing: 8) {
+            ForEach(transfers, id: \.transferId) { transfer in
+                synergyTransferCard(transfer)
+            }
+        }
+        if transfers.count > 4 {
+            ScrollView(showsIndicators: true) {
+                cards
+            }
+            .frame(maxHeight: 340)
+        } else {
+            cards
+        }
+    }
+
     private func synergyTransferCard(_ snap: TransferProgressSnapshot) -> some View {
         let p = palette
         return AirCard(padding: 12) {
@@ -634,15 +653,98 @@ struct PanelContent: View {
                     }
                     .frame(height: 5)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text(snap.direction.verbText)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(p.titanium)
                         Spacer()
-                        Button("取消") {
-                            state.clipboardSync.cancelActiveTransfer()
+                        Button {
+                            state.clipboardSync.pauseTransfer(transferId: snap.transferId)
+                        } label: {
+                            Label("暂停", systemImage: "pause.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        .help("暂停传输")
+
+                        Button {
+                            state.clipboardSync.cancelTransfer(transferId: snap.transferId)
+                        } label: {
+                            Label("取消", systemImage: "xmark")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        .help("取消传输")
+                    }
+                }
+
+            case .paused:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 9) {
+                        AirIconWell(
+                            systemImage: snap.direction == .receiving ? "arrow.down.doc" : "arrow.up.doc",
+                            size: 30,
+                            iconSize: 13.5,
+                            radius: 9
+                        )
+                        .opacity(0.72)
+
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 6) {
+                                Text(snap.displayTitleWithCount)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(p.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if snap.manifestFinal {
+                                    Text("\(snap.percentageInt)%")
+                                        .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(p.titanium)
+                                }
+                            }
+
+                            Text("已暂停 · \(snap.sizeSummaryText)")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(p.titanium)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    GeometryReader { geo in
+                        let fillWidth = max(6, geo.size.width * CGFloat(snap.fraction))
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(p.tile)
+                            Capsule()
+                                .fill(p.titanium.opacity(0.65))
+                                .frame(width: snap.manifestFinal ? fillWidth : max(28, fillWidth))
+                        }
+                    }
+                    .frame(height: 5)
+
+                    HStack(spacing: 6) {
+                        Text("已暂停")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.titanium)
+                        Spacer()
+                        Button {
+                            state.clipboardSync.resumeTransfer(transferId: snap.transferId)
+                        } label: {
+                            Label("继续", systemImage: "play.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 24))
+                        .help("继续传输")
+
+                        Button {
+                            state.clipboardSync.cancelTransfer(transferId: snap.transferId)
+                        } label: {
+                            Label("取消", systemImage: "xmark")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 24))
+                        .help("取消传输")
                     }
                 }
 
@@ -658,9 +760,14 @@ struct PanelContent: View {
                     }
 
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text(snap.direction == .receiving ? "跨机文件接收完成" : "跨机文件发送完成")
+                        Text(
+                            snap.isDropFallbackToDefault
+                                ? (snap.fallbackNoticeTitle ?? "未识别落点目录，已存至默认目录")
+                                : (snap.direction == .receiving ? "跨机文件接收完成" : "跨机文件发送完成")
+                        )
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(p.jade)
+                            .lineLimit(1)
                         Text("\(snap.title) · \(TransferProgressSnapshot.formatByteCount(snap.totalBytes))")
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(p.titanium)
@@ -670,15 +777,15 @@ struct PanelContent: View {
 
                     Spacer(minLength: 6)
 
-                    if snap.direction == .receiving && !snap.finalizedURLs.isEmpty {
+                    if snap.direction == .receiving && (!snap.finalizedURLs.isEmpty || snap.destinationURL != nil) {
                         Button("在访达中显示") {
-                            state.clipboardSync.revealCompletedFilesInFinder()
+                            state.clipboardSync.revealCompletedFilesInFinder(transferId: snap.transferId)
                         }
                         .buttonStyle(InkCapsuleButtonStyle(prominent: false, height: 26))
                     }
 
                     Button {
-                        state.clipboardSync.dismissFinishedTransfer()
+                        state.clipboardSync.dismissTransfer(transferId: snap.transferId)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -686,6 +793,7 @@ struct PanelContent: View {
                             .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
+                    .help("关闭提示")
                 }
 
             case .failed(let reason):
@@ -713,7 +821,7 @@ struct PanelContent: View {
                     Spacer(minLength: 6)
 
                     Button {
-                        state.clipboardSync.dismissFinishedTransfer()
+                        state.clipboardSync.dismissTransfer(transferId: snap.transferId)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -721,6 +829,7 @@ struct PanelContent: View {
                             .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
+                    .help("关闭提示")
                 }
 
             case .cancelled:
