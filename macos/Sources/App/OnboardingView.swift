@@ -47,9 +47,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         boundState?.setOnboardingVisible(false)
-        if boundState?.permissionSnapshot.allGranted == true {
-            Config.onboardingCompleted = true
-        }
+        Config.onboardingCompleted = true
         boundState?.applyDockPolicy()
     }
 }
@@ -87,16 +85,16 @@ struct OnboardingView: View {
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text("欢迎使用 MiDisplay")
-                                .font(.system(size: 28, weight: .bold))
+                                .font(.system(size: 28, weight: .bold).monospacedDigit())
                                 .foregroundStyle(p.ink)
 
-                            Text("授权系统权限，开启无感控屏")
-                                .font(.system(size: 28, weight: .bold))
+                            Text("按需开启系统权限，扩展更多能力")
+                                .font(.system(size: 26, weight: .bold))
                                 .foregroundStyle(p.titanium)
                         }
                         .lineSpacing(3)
 
-                        Text("用于发现局域网 ADB 设备、BLE 无线唤醒与全局快捷键联动。")
+                        Text("通用外接显示器可直接通过菜单栏调节亮度；以下权限仅在对应功能场景下按需开启。")
                             .font(.system(size: 13.5, weight: .regular))
                             .foregroundStyle(p.titanium)
                             .lineSpacing(2)
@@ -121,9 +119,19 @@ struct OnboardingView: View {
 
                             VStack(spacing: 8) {
                                 permissionRow(
+                                    systemImage: "command",
+                                    title: "辅助功能（设备控制和数据访问）",
+                                    caption: "全局热键、键盘亮度/音量键接管与跨屏键鼠所需（菜单栏滑块与单机标尺校准免此权限）",
+                                    isGranted: snapshot.accessibility,
+                                    palette: p
+                                ) {
+                                    state.openAccessibilitySettings()
+                                }
+
+                                permissionRow(
                                     systemImage: "network",
                                     title: "本地网络",
-                                    caption: "局域网自动发现并连接 ADB 显示器",
+                                    caption: "多机协同自动发现或连接无线智能屏所需（单机外接显示器无需开启）",
                                     isGranted: snapshot.localNetwork == .granted,
                                     palette: p
                                 ) {
@@ -134,21 +142,11 @@ struct OnboardingView: View {
                                 permissionRow(
                                     systemImage: "dot.radiowaves.left.and.right",
                                     title: "蓝牙",
-                                    caption: "通过 BLE 唤醒与息屏状态联动",
+                                    caption: "仅小米 / 红米智能屏 BLE 状态联动所需（通用显示器无需开启）",
                                     isGranted: snapshot.bluetooth == .allowed,
                                     palette: p
                                 ) {
                                     state.openBluetoothSettings()
-                                }
-
-                                permissionRow(
-                                    systemImage: "command",
-                                    title: "辅助功能",
-                                    caption: "接管亮度与音量键（macOS 27 为设备控制和数据访问）",
-                                    isGranted: snapshot.accessibility,
-                                    palette: p
-                                ) {
-                                    state.openAccessibilitySettings()
                                 }
                             }
                         }
@@ -200,7 +198,6 @@ struct OnboardingView: View {
                         .lineLimit(1)
                     }
                     .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 44))
-                    .disabled(!snapshot.allGranted)
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -261,7 +258,8 @@ struct OnboardingView: View {
                     Text(caption)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(p.titanium)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 8)

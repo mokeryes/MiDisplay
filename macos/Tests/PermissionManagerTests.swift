@@ -188,6 +188,26 @@ func runPermissionManagerTests() {
         try permExpectEqual(BleAuthorizationStatus.denied.isGranted, false)
     }
 
+    check("冷启动被动快照 refreshPassiveAuthorizationState 零弹窗：不触发本地网络探测且保留默认媒体键策略") {
+        let suite = "com.wuhan.monitorswitch.test.perm.passive.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let manager = PermissionManager(
+            localNetwork: .checking,
+            bluetooth: .notDetermined,
+            accessibility: false
+        )
+        let snap = manager.refreshPassiveAuthorizationState(defaults: defaults)
+        try permExpectEqual(manager.hasStartedLocalNetworkProbe, false, "被动快照不得启动 NWBrowser 或网关探测")
+        try permExpectEqual(snap.localNetwork, .checking, "未主动探测时本地网络状态应保持被动待用")
+        try permExpectEqual(defaults.bool(forKey: PermissionManager.captureVolumeKeysDefaultsKey), true)
+        try permExpectEqual(defaults.bool(forKey: PermissionManager.captureBrightnessKeysDefaultsKey), true)
+
+        var gate = LocalNetworkAdbRecoveryGate()
+        try permExpectEqual(gate.shouldTriggerAdbRestart(for: snap.localNetwork), false)
+    }
+
     if failed > 0 {
         fputs("❌ PermissionManager 测试失败 \(failed)/\(passed + failed)\n", stderr)
         exit(1)

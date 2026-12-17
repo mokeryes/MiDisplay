@@ -913,10 +913,10 @@ struct PanelContent: View {
                             .frame(width: 44, height: 44)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("尚未配置显示器")
+                        Text("尚未检测到外接显示器")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(p.ink)
-                        Text("每台显示器可独立或同时启用蓝牙与无线 ADB，自动走延迟更低的通道。")
+                        Text("接入外接显示器即可即插即控亮度与音量，也可打开设置配置多机协同与智能屏。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(p.titanium)
                             .fixedSize(horizontal: false, vertical: true)
