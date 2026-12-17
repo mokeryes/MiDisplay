@@ -58,6 +58,10 @@ final class SoftKvmController: ObservableObject {
     @Published private(set) var currentState: SoftKvmState = .locked
     @Published private(set) var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
     @Published private(set) var isTapActive: Bool = false
+    @Published private(set) var lastStatusNotice: String?
+
+    static let windowsSecureDesktopUacNotice = "Windows 正在等待 UAC 授权或处于锁屏，键鼠控制权已自动收回"
+    private var statusNoticeClearWorkItem: DispatchWorkItem?
 
     /// 设置页正在录制自定义跨屏快捷键时置 true，暂停本控制器拦截避免互相冲突
     var isRecordingCustomTrigger: Bool = false {
@@ -556,6 +560,7 @@ final class SoftKvmController: ObservableObject {
     deinit {
         cursorReassertWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem?.cancel()
+        statusNoticeClearWorkItem?.cancel()
         if let obs = defaultsObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -843,9 +848,10 @@ final class SoftKvmController: ObservableObject {
 
         peerLink.connection.registerControlHandler(for: .kvmCrossLeave) { [weak self] _, payload in
             guard let decoded = try? JSONDecoder().decode(KvmCrossLeavePayload.self, from: payload) else { return }
+            let rawContainsSecureDesktopUac = String(data: payload, encoding: .utf8)?.contains("secure_desktop_uac") ?? false
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.handleIncomingCrossLeave(decoded)
+                    self?.handleIncomingCrossLeave(decoded, rawPayloadContainsSecureDesktopUac: rawContainsSecureDesktopUac)
                 }
             }
         }
@@ -870,9 +876,10 @@ final class SoftKvmController: ObservableObject {
 
         peerLink.connection.registerControlHandler(for: .kvmControlSync) { [weak self] _, payload in
             guard let decoded = try? JSONDecoder().decode(KvmControlSyncPayload.self, from: payload) else { return }
+            let rawContainsSecureDesktopUac = String(data: payload, encoding: .utf8)?.contains("secure_desktop_uac") ?? false
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.handleIncomingControlSync(decoded)
+                    self?.handleIncomingControlSync(decoded, rawPayloadContainsSecureDesktopUac: rawContainsSecureDesktopUac)
                 }
             }
         }
@@ -2273,11 +2280,17 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    private func handleIncomingCrossLeave(_ payload: KvmCrossLeavePayload) {
+    private func handleIncomingCrossLeave(
+        _ payload: KvmCrossLeavePayload,
+        rawPayloadContainsSecureDesktopUac: Bool = false
+    ) {
         let leavingSessionId = stateMachine.state.activeSessionId ?? payload.sessionId
         let nowMs = currentUptimeMs()
         let rawReturn = CGPoint(x: payload.returnX, y: payload.returnY)
         let clampedReturn = clampToActiveLocalDisplays(rawReturn)
+        if rawPayloadContainsSecureDesktopUac || payload.reason.contains("secure_desktop_uac") {
+            recordSecureDesktopUacBounceNotice(source: "KvmCrossLeave(\(payload.reason))")
+        }
         AppLogger.shared.info(
             String(
                 format: "Soft KVM 跨回坐标[#%u] reason=%@ disp=%@ raw=(%.1f,%.1f) clamped=(%.1f,%.1f)",
@@ -2376,7 +2389,15 @@ final class SoftKvmController: ObservableObject {
         applyEffects(effects)
     }
 
-    private func handleIncomingControlSync(_ payload: KvmControlSyncPayload) {
+    private func handleIncomingControlSync(
+        _ payload: KvmControlSyncPayload,
+        rawPayloadContainsSecureDesktopUac: Bool = false
+    ) {
+        if rawPayloadContainsSecureDesktopUac
+            || payload.action.contains("secure_desktop_uac")
+            || payload.targetDisplayKey.contains("secure_desktop_uac") {
+            recordSecureDesktopUacBounceNotice(source: "KvmControlSync(\(payload.action))")
+        }
         if payload.action == KvmControlSyncPayload.actionRoleSync {
             handleIncomingRoleSync(payload)
             return
@@ -4124,8 +4145,27 @@ final class SoftKvmController: ObservableObject {
             swapCmdCtrl: swapCmdCtrl,
             portHostAllSharedDisplaysOnLocal: portHostEval.allSharedOnLocal,
             peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount,
-            isCalibrationFreeCrossActive: stateMachine.isCalibrationFreeCrossActive || (isCalibrationSessionActive && effectiveRole == .controller)
+            isCalibrationFreeCrossActive: stateMachine.isCalibrationFreeCrossActive || (isCalibrationSessionActive && effectiveRole == .controller),
+            localOs: "macos",
+            peerOs: peerTopo?.os ?? peerLink.pairedPeer?.peerOs
         )
+    }
+
+    private func recordSecureDesktopUacBounceNotice(source: String) {
+        let message = Self.windowsSecureDesktopUacNotice
+        lastStatusNotice = message
+        statusNoticeClearWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.lastStatusNotice == message {
+                    self.lastStatusNotice = nil
+                }
+            }
+        }
+        statusNoticeClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
+        AppLogger.shared.warning("\(message) [source=\(source)]", category: .peer)
     }
 
     private func decodeMouseButtonEvent(type: CGEventType, event: CGEvent) -> (KvmMouseButton?, Bool) {

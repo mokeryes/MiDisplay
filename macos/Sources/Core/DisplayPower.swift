@@ -242,6 +242,12 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         !isBuiltin && isPhysical
     }
 
+    /// 是否可纳入统一工作区排列与实屏标尺校准（包含真实物理屏，以及有效扩展分辨率的 iPad Sidecar / AirPlay 扩展屏，排除 TouchBar DFR 与无头虚拟占位屏）
+    var isWorkspaceCalibratable: Bool {
+        if isPhysical { return true }
+        return isAirPlay && !isVirtual && bounds.width >= 320 && bounds.height >= 240
+    }
+
     /// 是否为白名单内的智能显示器（物理外接屏 + EDID 命中 `SmartMonitorCatalog`）
     var isSmartMonitor: Bool {
         isPhysicalExternal && SmartMonitorCatalog.isSupportedSmartMonitor(vendorId: vendorId, modelId: modelId)
@@ -2596,5 +2602,57 @@ final class DisplayBlankingTransfer {
             green: Array(green.prefix(count)),
             blue: Array(blue.prefix(count))
         )
+    }
+}
+
+/// 实屏校准 AppKit Cocoa 全局屏幕坐标（左下角原点、Y 向上）与 CoreGraphics 全局屏幕坐标（主屏左上角原点、Y 向下）纯转换辅助。
+enum CalibrationCoordinateTransform {
+    /// 将 Cocoa 全局屏幕坐标（如 `NSEvent.mouseLocation`）转换为 CoreGraphics 全局坐标（主屏左上角原点，Y 向下）。
+    static func cocoaScreenPointToCG(_ cocoaPoint: CGPoint, primaryScreenHeight: CGFloat) -> CGPoint {
+        CGPoint(x: cocoaPoint.x, y: primaryScreenHeight - cocoaPoint.y)
+    }
+
+    /// 将 CoreGraphics 全局坐标转换为 Cocoa 全局屏幕坐标（左下角原点，Y 向上）。
+    static func cgPointToCocoaScreen(_ cgPoint: CGPoint, primaryScreenHeight: CGFloat) -> CGPoint {
+        CGPoint(x: cgPoint.x, y: primaryScreenHeight - cgPoint.y)
+    }
+
+    /// 将 Cocoa 全局矩形转换为 CoreGraphics 全局矩形。
+    static func cocoaScreenRectToCG(_ cocoaRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: cocoaRect.origin.x,
+            y: primaryScreenHeight - (cocoaRect.origin.y + cocoaRect.size.height),
+            width: cocoaRect.size.width,
+            height: cocoaRect.size.height
+        )
+    }
+
+    /// 将 CoreGraphics 全局矩形转换为 Cocoa 全局矩形。
+    static func cgRectToCocoaScreen(_ cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: cgRect.origin.x,
+            y: primaryScreenHeight - (cgRect.origin.y + cgRect.size.height),
+            width: cgRect.size.width,
+            height: cgRect.size.height
+        )
+    }
+
+    /// 将 AppKit 鼠标拖拽增量（`NSEvent.deltaX` / `NSEvent.deltaY`，与 `CGEvent.mouseEventDeltaX/Y` 同向，向下为正）
+    /// 规范化为 `(dx, dy)`；若事件增量为 0 且提供了前后 Cocoa 屏幕坐标，则对 Cocoa Y 差值取反得到向下为正的 CG 增量。
+    static func appKitDragDeltaToCG(
+        eventDeltaX: CGFloat,
+        eventDeltaY: CGFloat,
+        previousCocoaPoint: CGPoint? = nil,
+        currentCocoaPoint: CGPoint? = nil
+    ) -> (dx: Double, dy: Double) {
+        let rawDx = Double(eventDeltaX)
+        let rawDy = Double(eventDeltaY)
+        if rawDx.isFinite && rawDy.isFinite && (abs(rawDx) > 1e-9 || abs(rawDy) > 1e-9) {
+            return (dx: rawDx, dy: rawDy)
+        }
+        if let prev = previousCocoaPoint, let curr = currentCocoaPoint {
+            return (dx: Double(curr.x - prev.x), dy: Double(-(curr.y - prev.y)))
+        }
+        return (dx: 0.0, dy: 0.0)
     }
 }
