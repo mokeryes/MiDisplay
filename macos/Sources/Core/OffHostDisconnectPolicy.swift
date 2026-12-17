@@ -31,6 +31,7 @@ struct OffHostMonitorSnapshot: Equatable, Sendable {
     let switchingTargetSource: Int?
     let lockedLocalPort: Int?
     let pinnedLocalPort: Int?
+    let peerConfirmedActiveOnPeer: Bool
 
     init(
         monitorId: UUID,
@@ -39,7 +40,8 @@ struct OffHostMonitorSnapshot: Equatable, Sendable {
         currentSource: Int?,
         switchingTargetSource: Int? = nil,
         lockedLocalPort: Int?,
-        pinnedLocalPort: Int? = nil
+        pinnedLocalPort: Int? = nil,
+        peerConfirmedActiveOnPeer: Bool = false
     ) {
         self.monitorId = monitorId
         self.linkedDisplayId = linkedDisplayId
@@ -48,6 +50,7 @@ struct OffHostMonitorSnapshot: Equatable, Sendable {
         self.switchingTargetSource = switchingTargetSource
         self.lockedLocalPort = lockedLocalPort
         self.pinnedLocalPort = pinnedLocalPort
+        self.peerConfirmedActiveOnPeer = peerConfirmedActiveOnPeer
     }
 }
 
@@ -221,6 +224,25 @@ enum OffHostDisconnectPolicy {
         monitor.switchingTargetSource ?? monitor.currentSource
     }
 
+    /// 判断显示器当前是否真实显示在对端主机上（不可见于本机）：
+    /// - 在线且有效信号源与本机端口不同；或
+    /// - 控制通道暂离线但在线 PeerLink 明确确认对端正在活跃使用该智能屏（避免把离线保活屏误报为本机活跃屏）。
+    static func isVisiblyOnOtherHost(
+        for monitor: OffHostMonitorSnapshot,
+        in state: OffHostDisconnectState
+    ) -> Bool {
+        if !monitor.isOnline {
+            return monitor.peerConfirmedActiveOnPeer
+        }
+        guard let localPort = effectiveLocalPort(for: monitor, in: state),
+              validPhysicalSources.contains(localPort),
+              let source = effectiveSource(for: monitor),
+              validPhysicalSources.contains(source) else {
+            return false
+        }
+        return source != localPort
+    }
+
     /// 评估异机分屏自动软断开与立即重连策略：
     /// 1. 始终先规划并执行 Reconnect（0ms 零延迟），再规划 Disconnect（900ms 防抖）；
     /// 2. 严格要求已知 `effectiveLocalPort`（未知端口归属时绝不软断开）；
@@ -328,8 +350,10 @@ enum OffHostDisconnectPolicy {
             }
         }
 
-        // 1b. 遍历当前所有显示器，优先处理切回本机 / 离线超时逃生舱重连，并记录分类
+        // 1b. 遍历当前所有显示器，优先处理切回本机与归属分类，并暂存离线已软断开条目待全量归属就绪后复核逃生舱
         var classificationByDisplayId: [CGDirectDisplayID: OffHostClassification] = [:]
+        var onOtherHostDisplayIds: Set<CGDirectDisplayID> = []
+        var offlineAutoDisconnectedMonitors: [(monitor: OffHostMonitorSnapshot, record: OffHostDisconnectState.AutoDisconnectedRecord)] = []
 
         for monitor in input.monitors {
             let monitorId = monitor.monitorId
@@ -346,22 +370,20 @@ enum OffHostDisconnectPolicy {
             }
 
             guard monitor.isOnline else {
-                // 离线态：绝不发起新的软断开；若已处于自动软断开，启动/检查 15s 离线逃生计时
+                // 离线态：绝不发起新的软断开；若已处于自动软断开，记录 offlineSince 并在归属统计完毕后评估 15s 离线逃生舱
                 state.setPendingOffHost(nil, for: monitorId)
                 if let record = state.autoDisconnectedRecord(for: monitorId) {
                     let offlineSince = state.offlineSinceByMonitorId[monitorId] ?? now
                     state.setOfflineSince(offlineSince, for: monitorId)
-                    let offlineElapsed = max(0, now - offlineSince)
-                    if offlineElapsed + 1e-9 >= offlineSafetyReconnectSeconds {
-                        executeReconnect(monitorId: monitorId, record: record, reason: .offlineSafetyTimeout)
-                    } else {
-                        scheduleMinDelay(offlineSafetyReconnectSeconds - offlineElapsed)
-                    }
+                    offlineAutoDisconnectedMonitors.append((monitor: monitor, record: record))
                 } else {
                     state.setOfflineSince(nil, for: monitorId)
                 }
                 if let displayId = monitor.linkedDisplayId {
                     classificationByDisplayId[displayId] = .unknown
+                    if monitor.peerConfirmedActiveOnPeer {
+                        onOtherHostDisplayIds.insert(displayId)
+                    }
                 }
                 continue
             }
@@ -401,7 +423,33 @@ enum OffHostDisconnectPolicy {
             } else {
                 if let displayId = monitor.linkedDisplayId {
                     classificationByDisplayId[displayId] = .onOtherHost(localPort: localPort, remoteSource: src)
+                    onOtherHostDisplayIds.insert(displayId)
                 }
+            }
+        }
+
+        // 1c. 评估离线已自动软断开条目的 15s 离线逃生舱：
+        // 若在线 PeerLink 明确佐证对端仍在使用该智能屏，且本机至少另有 1 块未处于 onOtherHost 的活跃物理屏，
+        // 则暂缓 .offlineSafetyTimeout 且不调度空转唤醒定时器；一旦对端释放/断连或本机无其他活跃屏，立即按原策略恢复。
+        for item in offlineAutoDisconnectedMonitors {
+            let monitor = item.monitor
+            let record = item.record
+            let monitorId = monitor.monitorId
+            let offlineSince = state.offlineSinceByMonitorId[monitorId] ?? now
+            let hasOtherLocalVisiblePhysicalDisplay = workingDisplays.contains { other in
+                other.id != record.displayId
+                    && other.isActive
+                    && other.isPhysical
+                    && !onOtherHostDisplayIds.contains(other.id)
+            }
+            if monitor.peerConfirmedActiveOnPeer && hasOtherLocalVisiblePhysicalDisplay {
+                continue
+            }
+            let offlineElapsed = max(0, now - offlineSince)
+            if offlineElapsed + 1e-9 >= offlineSafetyReconnectSeconds {
+                executeReconnect(monitorId: monitorId, record: record, reason: .offlineSafetyTimeout)
+            } else {
+                scheduleMinDelay(offlineSafetyReconnectSeconds - offlineElapsed)
             }
         }
 
@@ -451,11 +499,10 @@ enum OffHostDisconnectPolicy {
 
             // 防无头护栏 2：至少存在 1 台其他活跃物理屏未切走至对端主机（例如内置屏、普通外接屏或仍在本机端口的另一台智能屏）
             let hasOtherLocalVisiblePhysicalDisplay = workingDisplays.contains { other in
-                guard other.id != displayId, other.isActive, other.isPhysical else { return false }
-                if case .onOtherHost = classificationByDisplayId[other.id] {
-                    return false
-                }
-                return true
+                other.id != displayId
+                    && other.isActive
+                    && other.isPhysical
+                    && !onOtherHostDisplayIds.contains(other.id)
             }
             guard hasOtherLocalVisiblePhysicalDisplay else {
                 continue

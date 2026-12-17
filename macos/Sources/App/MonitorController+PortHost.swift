@@ -161,8 +161,9 @@ extension MonitorController {
         }
 
         let previousLock = portHostLockedPort ?? activePin?.localPort
+        let rawHardwarePluggedPorts = sources.plugged
         let effectivePlugged: Set<Int>? = {
-            guard let plugged = sources.plugged else { return nil }
+            guard let plugged = rawHardwarePluggedPorts else { return nil }
             if let activePin {
                 return plugged.union([activePin.localPort])
             }
@@ -197,6 +198,13 @@ extension MonitorController {
         case .none:
             break
         case .claim(let source):
+            // 软断开期间若显示器硬件 pluggedPorts 明确回报本机端口为 unplugged，
+            // 本地维持 lockedLocalPort 与 portHosts 不变，但跳过远端 PORT_HOST claim 写请求，避免 10s claim -> prune 写盘乒乓
+            if let activePin,
+               source == activePin.localPort,
+               PortHostAttributionEngine.unpluggedPorts(from: rawHardwarePluggedPorts).contains(source) {
+                break
+            }
             let due = Date().timeIntervalSince(portHostLastClaimAt) >= Self.portHostRenewInterval
             if output.lockChanged || due {
                 sendPortHostClaim(source: source)
