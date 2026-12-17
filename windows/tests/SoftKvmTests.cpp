@@ -3663,7 +3663,18 @@ namespace
         EXPECT_TRUE(reclaimFx.sendControlSync.has_value());
         EXPECT_EQ(reclaimFx.sendControlSync->sessionId, 77u);
         EXPECT_EQ(reclaimFx.sendControlSync->action, std::string("emergency_reclaim"));
-        EXPECT_EQ(reclaimFx.sendControlSync->controllerHostId, std::string("secure_desktop_uac"));
+        EXPECT_EQ(reclaimFx.sendControlSync->targetDisplayKey, std::string(""));
+        // M6 回归：绝不将 reason 错填到 role_sync 专用的 controllerHostId 字段
+        EXPECT_EQ(reclaimFx.sendControlSync->controllerHostId, std::string(""));
+        EXPECT_EQ(reclaimFx.sendControlSync->roleUpdatedAtMs, 0);
+        auto reclaimJson = SoftKvm::SerializeKvmControlSync(*reclaimFx.sendControlSync);
+        EXPECT_TRUE(reclaimJson.find("controllerHostId") == std::string::npos);
+        EXPECT_TRUE(reclaimJson.find("secure_desktop_uac") == std::string::npos);
+        auto parsedReclaim = SoftKvm::ParseKvmControlSync(reclaimJson);
+        EXPECT_TRUE(parsedReclaim.has_value());
+        EXPECT_EQ(parsedReclaim->sessionId, 77u);
+        EXPECT_EQ(parsedReclaim->action, std::string("emergency_reclaim"));
+        EXPECT_EQ(parsedReclaim->controllerHostId, std::string(""));
     }
 
     // 47. P0-C: BuildElevatedTaskXmlUtf8 电池供电标志 & 特殊路径 XML 实体转义
@@ -3809,6 +3820,149 @@ namespace
         EXPECT_EQ(ops2[0].code, SoftKvm::HidUsage::kLeftAlt);
         EXPECT_TRUE(!ops2[0].down);
     }
+
+    // 50. M1: ArmedLocal 中和 KEYUP 与首次鼠标点击/侧键/滚轮严格 FIFO 保序重放（sessionId == 0 不被过滤）
+    void TestArmedLocalNeutralizeAndReplayFifoOrder()
+    {
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+
+        SoftKvm::HeldTriggerInputs held{};
+        held.leftCtrl = true;
+        held.leftAlt = true;
+
+        // 1) 首次左键按下：生成 [KEYUP(LAlt), KEYUP(LCtrl), MouseButton(Left, down=true)]，且全部 sessionId == 0
+        SoftKvm::ArmedLocalModifierNeutralizer neut;
+        auto leftPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 100);
+        auto leftOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
+            leftPlan,
+            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Left),
+            555000ULL);
+        EXPECT_EQ(leftOps.size(), 3u);
+        EXPECT_EQ(leftOps[0].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_TRUE(!leftOps[0].down && leftOps[0].code == SoftKvm::HidUsage::kLeftAlt && leftOps[0].sessionId == 0u);
+        EXPECT_EQ(leftOps[1].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_TRUE(!leftOps[1].down && leftOps[1].code == SoftKvm::HidUsage::kLeftControl && leftOps[1].sessionId == 0u);
+        EXPECT_EQ(leftOps[2].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_TRUE(leftOps[2].down
+            && leftOps[2].code == static_cast<uint16_t>(SoftKvm::MouseButtonCode::Left)
+            && leftOps[2].sessionId == 0u);
+
+        // 重复动作（已中和）返回空计划与空队列，钩子直接放行不吞不重放
+        auto repeatPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 110);
+        auto repeatOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
+            repeatPlan,
+            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Left),
+            556000ULL);
+        EXPECT_TRUE(repeatPlan.Empty());
+        EXPECT_TRUE(repeatOps.empty());
+
+        // 2) 首次侧键 XBUTTON1 (Back) / XBUTTON2 (Forward) 按下精确映射
+        neut.Reset();
+        auto x1Plan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 200);
+        auto x1Ops = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
+            x1Plan,
+            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Back),
+            600000ULL);
+        EXPECT_EQ(x1Ops.size(), 3u);
+        EXPECT_EQ(x1Ops[2].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_TRUE(x1Ops[2].down && x1Ops[2].code == static_cast<uint16_t>(SoftKvm::MouseButtonCode::Back) && x1Ops[2].sessionId == 0u);
+
+        neut.Reset();
+        auto x2Plan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 210);
+        auto x2Ops = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
+            x2Plan,
+            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Forward),
+            610000ULL);
+        EXPECT_EQ(x2Ops.size(), 3u);
+        EXPECT_EQ(x2Ops[2].kind, SoftKvm::PendingInjectKind::MouseButton);
+        EXPECT_TRUE(x2Ops[2].down && x2Ops[2].code == static_cast<uint16_t>(SoftKvm::MouseButtonCode::Forward) && x2Ops[2].sessionId == 0u);
+
+        // 3) 首次垂直/水平滚轮：入队 RemoteInjectQueue 后严格位于 KEYUP 栅栏之后，且 PurgeStaleSessionOps 绝不误删 sessionId == 0
+        neut.Reset();
+        auto vWheelPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 300);
+        auto vWheelOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
+            vWheelPlan,
+            SoftKvm::ArmedLocalMouseReplaySpec::MakeWheel(0, -120),
+            700000ULL);
+        EXPECT_EQ(vWheelOps.size(), 3u);
+        EXPECT_EQ(vWheelOps[2].kind, SoftKvm::PendingInjectKind::MouseWheel);
+        EXPECT_EQ(vWheelOps[2].x, 0);
+        EXPECT_EQ(vWheelOps[2].y, -120);
+        EXPECT_EQ(vWheelOps[2].sessionId, 0u);
+
+        SoftKvm::RemoteInjectQueue q;
+        // 预先放入一条已过期的远端会话滚轮（sessionId = 42），验证与 sessionId = 0 的中和+重放互不合并、且清理旧会话后保序完整留存
+        q.Enqueue(SoftKvm::PendingInjectOp{ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 42, 0, 120, 690000ULL });
+        for (auto const& op : vWheelOps)
+        {
+            q.Enqueue(op);
+        }
+        q.PurgeStaleSessionOps(99);
+        auto drained = q.DrainAll();
+        EXPECT_EQ(drained.size(), 3u);
+        EXPECT_EQ(drained[0].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(drained[0].code, SoftKvm::HidUsage::kLeftAlt);
+        EXPECT_EQ(drained[1].kind, SoftKvm::PendingInjectKind::KeyHid);
+        EXPECT_EQ(drained[1].code, SoftKvm::HidUsage::kLeftControl);
+        EXPECT_EQ(drained[2].kind, SoftKvm::PendingInjectKind::MouseWheel);
+        EXPECT_EQ(drained[2].x, 0);
+        EXPECT_EQ(drained[2].y, -120);
+        EXPECT_EQ(drained[2].sessionId, 0u);
+
+        neut.Reset();
+        auto hWheelPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 320);
+        auto hWheelOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
+            hWheelPlan,
+            SoftKvm::ArmedLocalMouseReplaySpec::MakeWheel(240, 0),
+            720000ULL);
+        EXPECT_EQ(hWheelOps.size(), 3u);
+        EXPECT_EQ(hWheelOps[2].kind, SoftKvm::PendingInjectKind::MouseWheel);
+        EXPECT_EQ(hWheelOps[2].x, 240);
+        EXPECT_EQ(hWheelOps[2].y, 0);
+        EXPECT_EQ(hWheelOps[2].sessionId, 0u);
+    }
+
+    // 51. M7: 显式 peerOs 对同构/异构修饰键直通与互换的决定性行为（不依赖启发式猜测）
+    void TestExplicitPeerOsDeterminesModifierPassthrough()
+    {
+        // 显式 peerOs == "windows"（同构）：Alt/Win/Ctrl 全部原样透传
+        EXPECT_TRUE(!SoftKvm::ShouldSwapPeerModifiers("windows", "windows"));
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftGui, "windows", "windows"),
+            SoftKvm::HidUsage::kLeftGui);
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftAlt, "windows", "windows"),
+            SoftKvm::HidUsage::kLeftAlt);
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kRightGui, "windows", "windows"),
+            SoftKvm::HidUsage::kRightGui);
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftControl, "windows", "windows"),
+            SoftKvm::HidUsage::kLeftControl);
+
+        // 显式 peerOs == "macos"（异构）：Alt/Option <-> Win/Cmd 对称互换
+        EXPECT_TRUE(SoftKvm::ShouldSwapPeerModifiers("windows", "macos"));
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftGui, "windows", "macos"),
+            SoftKvm::HidUsage::kLeftAlt);
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftAlt, "windows", "macos"),
+            SoftKvm::HidUsage::kLeftGui);
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kRightGui, "windows", "macos"),
+            SoftKvm::HidUsage::kRightAlt);
+
+        // peerOs 为空（尚未绑定或断连/解绑清理后）：安全回退至异构互换，绝不启发式误判为 Windows
+        EXPECT_TRUE(SoftKvm::ShouldSwapPeerModifiers("windows", ""));
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftGui, "windows", ""),
+            SoftKvm::HidUsage::kLeftAlt);
+        EXPECT_EQ(
+            SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftAlt, "windows", ""),
+            SoftKvm::HidUsage::kLeftGui);
+    }
 } // namespace
 
 int main()
@@ -3864,6 +4018,8 @@ int main()
     RunTest("P0-C: BuildElevatedTaskXmlUtf8 battery flags & XML entity escaping", TestBuildElevatedTaskXmlUtf8BatteriesAndEscaping);
     RunTest("P0-E1: ArmedLocalModifierNeutralizer Alt-before-Ctrl & GetAsyncKeyState exemption", TestArmedLocalModifierNeutralizerExemptionAndOrder);
     RunTest("P0-E2: Slow-hook recovery queue collapse preserves keys & attenuates moves", TestSlowHookRecoveryQueueCollapseStrategy);
+    RunTest("M1: ArmedLocal neutralize KEYUP + mouse click/wheel FIFO replay (sessionId=0)", TestArmedLocalNeutralizeAndReplayFifoOrder);
+    RunTest("M7: Explicit peerOs deterministically controls homogeneous/heterogeneous modifier map", TestExplicitPeerOsDeterminesModifierPassthrough);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
