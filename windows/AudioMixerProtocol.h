@@ -338,6 +338,230 @@ namespace AudioMixer
         bool operator==(AudioMixerStateSyncPacket const&) const = default;
     };
 
+    // 计算 0x42 全量状态同步包中所有实体版本戳的最大 lamportSeq（修复 XPLAT-P0-1）
+    inline uint64_t MaxEntityLamportSeq(AudioMixerStateSyncPacket const& packet) noexcept
+    {
+        uint64_t maxSeq = packet.activeMicSelectionStamp.lamportSeq;
+        for (auto const& [id, st] : packet.micStates)
+        {
+            (void)id;
+            if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        for (auto const& [id, stamp] : packet.micReceiverStamps)
+        {
+            (void)id;
+            if (stamp.lamportSeq > maxSeq) maxSeq = stamp.lamportSeq;
+        }
+        for (auto const& [id, st] : packet.hostStates)
+        {
+            (void)id;
+            if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        for (auto const& [id, st] : packet.outputStates)
+        {
+            (void)id;
+            if (st.stamp.lamportSeq > maxSeq) maxSeq = st.stamp.lamportSeq;
+        }
+        return maxSeq;
+    }
+
+    // 0x44 AudioGlobalVolumeStep 跨平台滑窗去重器（保留最近 64 个非零 eventId）
+    class AudioEventDedupWindow
+    {
+    public:
+        static constexpr size_t kCapacity = 64u;
+
+        void Reset() noexcept
+        {
+            m_ring.fill(0u);
+            m_count = 0u;
+            m_cursor = 0u;
+        }
+
+        // 返回 true 表示未见过该 eventId 并已登记；false 表示重复事件应丢弃
+        bool Accept(uint64_t eventId) noexcept
+        {
+            if (eventId == 0u)
+            {
+                return true;
+            }
+            for (size_t i = 0u; i < m_count; ++i)
+            {
+                if (m_ring[i] == eventId)
+                {
+                    return false;
+                }
+            }
+            m_ring[m_cursor] = eventId;
+            m_cursor = (m_cursor + 1u) % kCapacity;
+            if (m_count < kCapacity)
+            {
+                ++m_count;
+            }
+            return true;
+        }
+
+    private:
+        std::array<uint64_t, kCapacity> m_ring{};
+        size_t m_count{ 0u };
+        size_t m_cursor{ 0u };
+    };
+
+    struct OnlineDisplaySpeakerTarget
+    {
+        std::string displayId;
+        std::string friendlyName;
+        bool supportsBleOrAdb{ false };
+        bool supportsDdc{ false };
+    };
+
+    namespace CatalogMatchDetail
+    {
+        inline std::string ToAsciiLower(std::string_view input)
+        {
+            std::string out;
+            out.reserve(input.size());
+            for (unsigned char ch : input)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                {
+                    out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(ch));
+                }
+            }
+            return out;
+        }
+
+        inline bool ContainsRedmiKeyword(std::string_view lowerName) noexcept
+        {
+            static constexpr std::array<std::string_view, 6> kKeywords = {
+                "redmi", "g pro", "27u", "xiaomi", "mi monitor", "xmi"
+            };
+            for (std::string_view kw : kKeywords)
+            {
+                if (lowerName.find(kw) != std::string_view::npos)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    } // namespace CatalogMatchDetail
+
+    // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线外接屏配对（对齐 macOS AudioMixerCoordinator）：
+    // 更新 linkedDisplayKey、gainMode（BLE/ADB > DDC VCP 0x62 > 纯软件）与友好名，绝不额外合成 "display:<id>" 幽灵端点。
+    inline size_t BindDisplaySpeakersInPlace(
+        std::vector<AudioEndpointDescriptor>& localOutputs,
+        std::vector<OnlineDisplaySpeakerTarget> const& onlineDisplays)
+    {
+        if (localOutputs.empty() || onlineDisplays.empty())
+        {
+            return 0u;
+        }
+
+        std::vector<std::string> lowerDisplayNames;
+        lowerDisplayNames.reserve(onlineDisplays.size());
+        for (auto const& d : onlineDisplays)
+        {
+            lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(d.friendlyName));
+        }
+
+        std::vector<bool> displayBound(onlineDisplays.size(), false);
+        size_t boundCount = 0u;
+
+        auto findMatchIndex = [&](std::string const& epLower) -> std::optional<size_t> {
+            // 1. 名称精确/包含匹配（优先 BLE/ADB 智能屏，优先尚未配对的显示器）
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                bool const requireBle = (pass == 0);
+                for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
+                {
+                    bool const onlyUnused = (unusedPass == 0);
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
+                        if (onlyUnused && displayBound[i]) continue;
+                        std::string const& dn = lowerDisplayNames[i];
+                        if (!dn.empty() && !epLower.empty()
+                            && (epLower.find(dn) != std::string::npos || dn.find(epLower) != std::string::npos))
+                        {
+                            return i;
+                        }
+                    }
+                }
+            }
+
+            // 2. Redmi / Xiaomi 关键字匹配优先绑定支持 BLE/ADB 的智能屏
+            if (CatalogMatchDetail::ContainsRedmiKeyword(epLower))
+            {
+                for (int unusedPass = 0; unusedPass < 2; ++unusedPass)
+                {
+                    bool const onlyUnused = (unusedPass == 0);
+                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    {
+                        if (onlyUnused && displayBound[i]) continue;
+                        if (onlineDisplays[i].supportsBleOrAdb)
+                        {
+                            return i;
+                        }
+                    }
+                }
+                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                {
+                    if (!displayBound[i]) return i;
+                }
+                return size_t{ 0u };
+            }
+
+            // 3. 唯一在线外接屏兜底规则
+            if (onlineDisplays.size() == 1u)
+            {
+                return size_t{ 0u };
+            }
+
+            return std::nullopt;
+        };
+
+        for (auto& ep : localOutputs)
+        {
+            if (ep.isInput || ep.kind != AudioEndpointKind::DisplaySpeaker)
+            {
+                continue;
+            }
+            std::string const epLower = CatalogMatchDetail::ToAsciiLower(ep.displayName);
+            auto const matchIdx = findMatchIndex(epLower);
+            if (!matchIdx.has_value())
+            {
+                continue;
+            }
+
+            auto const& target = onlineDisplays[*matchIdx];
+            displayBound[*matchIdx] = true;
+            ep.linkedDisplayKey = target.displayId;
+            if (target.supportsBleOrAdb)
+            {
+                ep.gainMode = OutputGainControlMode::SmartMonitorBleAdb;
+            }
+            else if (target.supportsDdc)
+            {
+                ep.gainMode = OutputGainControlMode::DdcHardwareVcp62;
+            }
+            else
+            {
+                ep.gainMode = OutputGainControlMode::PureSoftwareDigital;
+            }
+            if (!target.friendlyName.empty())
+            {
+                ep.displayName = target.friendlyName;
+            }
+            ++boundCount;
+        }
+        return boundCount;
+    }
+
     struct AudioTileMutationPacket
     {
         std::string entityKind; // "mic" | "host" | "output" | "micReceiver" | "activeMic"
@@ -361,6 +585,19 @@ namespace AudioMixer
 
         bool operator==(AudioGlobalVolumeStepPacket const&) const = default;
     };
+
+    // 校验 0x44 全局音量步进包：拦截本机回环并按 eventId 滑窗去重
+    inline bool ShouldAcceptGlobalVolumeStep(
+        AudioGlobalVolumeStepPacket const& packet,
+        std::string_view localHostId,
+        AudioEventDedupWindow& dedupWindow) noexcept
+    {
+        if (!localHostId.empty() && packet.senderHostId == localHostId)
+        {
+            return false;
+        }
+        return dedupWindow.Accept(packet.eventId);
+    }
 
     struct AudioStreamSubscriptionPacket
     {

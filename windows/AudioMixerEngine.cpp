@@ -568,15 +568,86 @@ namespace AudioMixer
             MiDisplay::AppLogger::Shared().Warn(msg, MiDisplay::LogCategory::App);
         }
 
-        // ActivateAudioInterfaceAsync 异步完成回调（实现 IAgileObject 以支持 MTA/STA 跨套间激活）
+        void LogAudioError(std::string_view msg)
+        {
+            MiDisplay::AppLogger::Shared().Error(msg, MiDisplay::LogCategory::App);
+        }
+
+        std::string FormatWorkerFailureMessage(
+            char const* levelTag,
+            char const* component,
+            std::string_view uid,
+            uint32_t hr,
+            uint64_t elapsedMs,
+            int failureCount,
+            uint64_t cooldownMs,
+            uint64_t suppressedCount)
+        {
+            std::string msg = "[Audio] ";
+            msg.append(levelTag);
+            msg.push_back(' ');
+            msg.append(component);
+            msg.append(" failed uid=");
+            msg.append(uid.empty() ? "<default>" : uid);
+            msg.append(" hr=");
+            msg.append(FormatAudioHResult(hr));
+            msg.append(" elapsed=");
+            msg.append(std::to_string(elapsedMs));
+            msg.append("ms failures=");
+            msg.append(std::to_string(failureCount));
+            msg.append(" cooldown=");
+            msg.append(std::to_string(cooldownMs / 1000u));
+            msg.push_back('s');
+            if (suppressedCount > 0u)
+            {
+                msg.append(" suppressed=");
+                msg.append(std::to_string(suppressedCount));
+            }
+            return msg;
+        }
+
+        struct WorkerExitGuard
+        {
+            std::atomic<bool>& exitedFlag;
+            std::atomic<uint32_t>& lastHrField;
+            std::atomic<bool> const& voluntaryStopFlag;
+            std::atomic<bool>* acceptingAudioFlag{ nullptr };
+            HANDLE wakeEvent{ nullptr };
+            uint32_t hr{ 0u };
+
+            void SetHr(HRESULT h) noexcept { hr = static_cast<uint32_t>(h); }
+
+            ~WorkerExitGuard() noexcept
+            {
+                if (acceptingAudioFlag != nullptr)
+                {
+                    acceptingAudioFlag->store(false, std::memory_order_release);
+                }
+                lastHrField.store(hr, std::memory_order_release);
+                exitedFlag.store(true, std::memory_order_release);
+                if (!voluntaryStopFlag.load(std::memory_order_acquire) && wakeEvent != nullptr)
+                {
+                    ::SetEvent(wakeEvent);
+                }
+            }
+        };
+
+        // ActivateAudioInterfaceAsync 异步完成回调（实现 IAgileObject，自持完成事件句柄与取消标记防超时悬挂污染）
         class ProcessLoopbackActivationHandler final
             : public IActivateAudioInterfaceCompletionHandler
             , public IAgileObject
         {
         public:
-            explicit ProcessLoopbackActivationHandler(HANDLE completedEvent) noexcept
-                : m_completedEvent(completedEvent)
+            ProcessLoopbackActivationHandler() noexcept
+                : m_completedEvent(::CreateEventW(nullptr, TRUE, FALSE, nullptr))
             {
+            }
+
+            HANDLE CompletedEvent() const noexcept { return m_completedEvent.Get(); }
+
+            void Cancel() noexcept
+            {
+                m_cancelled.store(true, std::memory_order_release);
             }
 
             HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
@@ -616,12 +687,19 @@ namespace AudioMixer
 
             HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* operation) override
             {
+                bool const cancelled = m_cancelled.load(std::memory_order_acquire);
                 if (operation != nullptr)
                 {
                     HRESULT hrActivate = E_FAIL;
                     ComPtr<IUnknown> unk;
                     HRESULT const hrGet = operation->GetActivateResult(&hrActivate, unk.Put());
-                    if (SUCCEEDED(hrGet) && SUCCEEDED(hrActivate) && unk)
+                    if (cancelled)
+                    {
+                        // 已取消：立即安全释放激活出的对象，不保留 IAudioClient
+                        unk.Reset();
+                        m_activateHr = E_ABORT;
+                    }
+                    else if (SUCCEEDED(hrGet) && SUCCEEDED(hrActivate) && unk)
                     {
                         m_activateHr = unk->QueryInterface(
                             __uuidof(IAudioClient),
@@ -632,9 +710,13 @@ namespace AudioMixer
                         m_activateHr = FAILED(hrGet) ? hrGet : hrActivate;
                     }
                 }
-                if (m_completedEvent != nullptr)
+                else
                 {
-                    ::SetEvent(m_completedEvent);
+                    m_activateHr = cancelled ? E_ABORT : E_FAIL;
+                }
+                if (m_completedEvent)
+                {
+                    ::SetEvent(m_completedEvent.Get());
                 }
                 return S_OK;
             }
@@ -644,7 +726,8 @@ namespace AudioMixer
 
         private:
             std::atomic<ULONG> m_refCount{ 1u };
-            HANDLE m_completedEvent{ nullptr };
+            ScopedHandle m_completedEvent;
+            std::atomic<bool> m_cancelled{ false };
             HRESULT m_activateHr{ E_FAIL };
             ComPtr<IAudioClient> m_audioClient;
         };
@@ -746,6 +829,10 @@ namespace AudioMixer
             std::atomic<bool> acceptingAudio{ false };
             std::atomic<uint32_t> activeWriters{ 0 };
             std::atomic<bool> stopRequested{ false };
+            std::atomic<bool> voluntaryStop{ false };
+            std::atomic<bool> workerExited{ false };
+            std::atomic<uint32_t> lastExitHr{ 0u };
+            std::atomic<uint64_t> startElapsedMs{ 0u };
             std::atomic<bool> isLoudspeaker{ false };
             std::atomic<bool> isPersonalHeadphone{ false };
             std::string platformUid;
@@ -754,6 +841,9 @@ namespace AudioMixer
             std::array<RenderSourceSlot, kMaxRenderSources> sources{};
             SoftKneeLimiter limiter{ static_cast<double>(kDefaultSampleRateHz) };
             std::thread worker;
+#ifdef _WIN32
+            ScopedHandle stopEvent{ ::CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+#endif
         };
 
     } // namespace
@@ -773,7 +863,7 @@ namespace AudioMixer
         std::atomic<uint16_t> boundUdpPort{ 0 };
         std::atomic<int> silenceLevel{ static_cast<int>(LocalSilenceLevel::None) };
 
-        // 本地主机标识与回调（锁顺序：workerLifecycleMutex -> stateMutex -> echoGuardMutex）
+        // 本地主机标识与回调（严格单向锁序 DAG：workerLifecycleMutex -> volMonitorMutex -> stateMutex / echoGuardMutex）
         std::mutex workerLifecycleMutex;
         mutable std::mutex stateMutex;
         std::string localHostId;
@@ -791,6 +881,23 @@ namespace AudioMixer
         std::map<std::string, AudioEndpointDescriptor> localOutputsByUid;
         std::map<std::string, AudioEndpointDescriptor> localMicsByUid;
         std::map<std::string, LocalEndpointOsState> localOutputOsStatesByUid;
+
+        struct LocalOutputBindingOverride
+        {
+            OutputGainControlMode gainMode{ OutputGainControlMode::OsEndpointHardware };
+            std::optional<std::string> linkedDisplayKey;
+            std::string displayName;
+        };
+        std::map<std::string, LocalOutputBindingOverride> localOutputOverridesByUid;
+
+        // 异步世代合并、硬件音量写队列、退避追踪与日志节流
+        CoalescedRoutingCoordinator routingCoordinator;
+        AudioFailureBackoffTracker backoffTracker;
+        AudioLogThrottler logThrottler;
+        std::map<std::string, std::string> transientDegradedOutputs; // platformUid -> globalId
+        std::vector<std::string> activeBackoffKeys;
+        std::vector<std::string> pendingBackoffResetKeys;
+        std::map<std::string, bool> lastDesiredOutputMutedByGlobalId;
 
         // 本端在 0x40 中通告的 128-bit UDP 媒体签名密钥（由出站发送线程使用）
         std::array<uint8_t, kSessionKeyBytes> localSessionKey{};
@@ -847,15 +954,28 @@ namespace AudioMixer
         // 懒加载 AEC3 处理器（仅在 micCaptureThread 内访问，停用 30s 自动释放）
         LazyAec3Processor aecProcessor;
 
-        // 动态工作线程
+        // 动态工作线程及退出信标
         std::atomic<bool> loopbackStop{ false };
+        std::atomic<bool> loopbackVoluntaryStop{ false };
+        std::atomic<bool> loopbackExited{ false };
+        std::atomic<uint32_t> loopbackLastHr{ 0u };
+        std::atomic<uint64_t> loopbackStartMs{ 0u };
         std::thread loopbackThread;
 
         std::atomic<bool> micStop{ false };
+        std::atomic<bool> micVoluntaryStop{ false };
+        std::atomic<bool> micExited{ false };
+        std::atomic<uint32_t> micLastHr{ 0u };
+        std::atomic<uint64_t> micStartMs{ 0u };
         std::string activeMicPlatformUid;
         std::thread micThread;
 
         std::atomic<bool> virtualMicStop{ false };
+        std::atomic<bool> virtualMicVoluntaryStop{ false };
+        std::atomic<bool> virtualMicExited{ false };
+        std::atomic<uint32_t> virtualMicLastHr{ 0u };
+        std::atomic<uint64_t> virtualMicStartMs{ 0u };
+        std::string activeVirtualMicPlatformUid;
         std::thread virtualMicThread;
 
         std::atomic<bool> udpStop{ false };
@@ -865,15 +985,23 @@ namespace AudioMixer
         std::atomic<bool> controlStop{ false };
         std::thread controlThread;
 
+        std::atomic<bool> antiEmbarrassmentGuardPending{ false };
+        std::atomic<bool> wakeResetPending{ false };
+        std::atomic<bool> silenceRestoredOnShutdown{ false };
+
 #ifdef _WIN32
         bool wsaStarted{ false };
-        SOCKET udpSocket{ INVALID_SOCKET };
+        std::atomic<SOCKET> udpSocket{ INVALID_SOCKET };
         bool udpSocketIsIpv6{ false };
 
         ScopedHandle controlWakeEvent;
+        ScopedHandle loopbackStopEvent;
+        ScopedHandle micStopEvent;
+        ScopedHandle virtualMicStopEvent;
+        ScopedHandle udpStopEvent;
         std::atomic<bool> catalogRefreshPending{ false };
 
-        // COM 监听器（由控制线程或主 COM 生命周期持有）
+        // COM 监听器（严格仅由常驻 MTA ControlMonitorLoopWin32 创建/注销/释放，杜绝跨套间调用）
         struct DeviceNotifyBridge;
         struct EndpointVolBridge;
         ComPtr<IMMDeviceEnumerator> monitorEnumerator;
@@ -888,12 +1016,21 @@ namespace AudioMixer
         std::mutex volMonitorMutex;
         std::vector<MonitoredEndpointVol> monitoredVolumes;
 
+        void SignalControlWakeWin32() noexcept
+        {
+            if (controlWakeEvent)
+            {
+                ::SetEvent(controlWakeEvent.Get());
+            }
+        }
+
         void RefreshLocalCatalogWin32(bool notifyCallback);
         void AttachEndpointVolumeCallbacksWin32(IMMDeviceEnumerator* enumerator);
         void DetachAllEndpointVolumeCallbacksWin32();
         void PerformCrashRecoveryMuteRestoreWin32();
         bool OpenUdpSocketWin32();
         void CloseUdpSocketWin32();
+        void CleanupWsaWin32();
         void UdpSendLoopWin32();
         void UdpRecvLoopWin32();
         void ProcessLoopbackCaptureLoopWin32();
@@ -901,12 +1038,41 @@ namespace AudioMixer
         void MicCaptureLoopWin32(std::string micPlatformUid);
         void VirtualMicRenderLoopWin32(std::string virtualRenderPlatformUid);
         void ControlMonitorLoopWin32();
-        void ReconcileWorkersWin32();
+        bool ReapExitedWorkersWin32();
+        void DrainPendingHardwareVolumesWin32();
+        void ReconcileWorkersWin32(uint64_t targetGen);
         void EvaluateThreeLevelSilenceWin32(bool needLocalSilence);
         void RestoreAllLocalSilenceWin32();
         bool SetEndpointHardwareVolumeWin32(std::string const& platformUid, int volume0To100, bool muted);
         void EngageAntiEmbarrassmentMuteGuardWin32();
 #endif
+
+        void ApplyLocalOutputOverridesLocked()
+        {
+            if (localOutputOverridesByUid.empty()) return;
+            for (auto& out : localCatalog.outputs)
+            {
+                auto it = localOutputOverridesByUid.find(out.platformUid);
+                if (it == localOutputOverridesByUid.end()) continue;
+                out.gainMode = it->second.gainMode;
+                out.linkedDisplayKey = it->second.linkedDisplayKey;
+                if (!it->second.displayName.empty())
+                {
+                    out.displayName = it->second.displayName;
+                }
+            }
+            for (auto& [uid, desc] : localOutputsByUid)
+            {
+                auto it = localOutputOverridesByUid.find(uid);
+                if (it == localOutputOverridesByUid.end()) continue;
+                desc.gainMode = it->second.gainMode;
+                desc.linkedDisplayKey = it->second.linkedDisplayKey;
+                if (!it->second.displayName.empty())
+                {
+                    desc.displayName = it->second.displayName;
+                }
+            }
+        }
 
         void EnsureRingsAllocated()
         {
@@ -971,7 +1137,14 @@ namespace AudioMixer
             }
             RenderSlot& slot = *renderSlots[idx];
             slot.acceptingAudio.store(false, std::memory_order_release);
+            slot.voluntaryStop.store(true, std::memory_order_release);
             slot.stopRequested.store(true, std::memory_order_release);
+#ifdef _WIN32
+            if (slot.stopEvent)
+            {
+                ::SetEvent(slot.stopEvent.Get());
+            }
+#endif
             // 等待无锁写入方退出临界段（微秒级）
             for (int spin = 0; spin < 2000 && slot.activeWriters.load(std::memory_order_acquire) > 0u; ++spin)
             {
@@ -981,6 +1154,9 @@ namespace AudioMixer
             {
                 slot.worker.join();
             }
+            slot.workerExited.store(false, std::memory_order_relaxed);
+            slot.voluntaryStop.store(false, std::memory_order_relaxed);
+            slot.stopRequested.store(false, std::memory_order_relaxed);
             slot.inUse.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
@@ -999,33 +1175,61 @@ namespace AudioMixer
 
         void StopLoopbackWorker()
         {
+            loopbackVoluntaryStop.store(true, std::memory_order_release);
             loopbackStop.store(true, std::memory_order_release);
+#ifdef _WIN32
+            if (loopbackStopEvent)
+            {
+                ::SetEvent(loopbackStopEvent.Get());
+            }
+#endif
             if (loopbackThread.joinable())
             {
                 loopbackThread.join();
             }
+            loopbackExited.store(false, std::memory_order_relaxed);
+            loopbackVoluntaryStop.store(false, std::memory_order_relaxed);
             loopbackStop.store(false, std::memory_order_relaxed);
         }
 
         void StopMicWorker()
         {
+            micVoluntaryStop.store(true, std::memory_order_release);
             micStop.store(true, std::memory_order_release);
+#ifdef _WIN32
+            if (micStopEvent)
+            {
+                ::SetEvent(micStopEvent.Get());
+            }
+#endif
             if (micThread.joinable())
             {
                 micThread.join();
             }
+            micExited.store(false, std::memory_order_relaxed);
+            micVoluntaryStop.store(false, std::memory_order_relaxed);
             micStop.store(false, std::memory_order_relaxed);
             activeMicPlatformUid.clear();
         }
 
         void StopVirtualMicWorker()
         {
+            virtualMicVoluntaryStop.store(true, std::memory_order_release);
             virtualMicStop.store(true, std::memory_order_release);
+#ifdef _WIN32
+            if (virtualMicStopEvent)
+            {
+                ::SetEvent(virtualMicStopEvent.Get());
+            }
+#endif
             if (virtualMicThread.joinable())
             {
                 virtualMicThread.join();
             }
+            virtualMicExited.store(false, std::memory_order_relaxed);
+            virtualMicVoluntaryStop.store(false, std::memory_order_relaxed);
             virtualMicStop.store(false, std::memory_order_relaxed);
+            activeVirtualMicPlatformUid.clear();
         }
 
         void ReleaseIdleRingsIfPossible()
@@ -1255,7 +1459,9 @@ namespace AudioMixer
                 }
                 if (shouldGuard)
                 {
-                    m_owner->EngageAntiEmbarrassmentMuteGuardWin32();
+                    // 严禁在 IMMNotificationClient RPC 回调内同步调用 CoCreateInstance/Activate，
+                    // 改为置原子标志并唤醒常驻 MTA ControlMonitorLoopWin32 立即执行静音保护
+                    m_owner->antiEmbarrassmentGuardPending.store(true, std::memory_order_release);
                 }
             }
             RequestAsyncRefresh();
@@ -1294,7 +1500,12 @@ namespace AudioMixer
                         && m_owner->renderSlots[i]->platformUid == platformUid)
                     {
                         m_owner->renderSlots[i]->acceptingAudio.store(false, std::memory_order_release);
+                        m_owner->renderSlots[i]->voluntaryStop.store(true, std::memory_order_release);
                         m_owner->renderSlots[i]->stopRequested.store(true, std::memory_order_release);
+                        if (m_owner->renderSlots[i]->stopEvent)
+                        {
+                            ::SetEvent(m_owner->renderSlots[i]->stopEvent.Get());
+                        }
                     }
                 }
                 auto it = m_owner->localOutputsByUid.find(platformUid);
@@ -1603,9 +1814,27 @@ namespace AudioMixer
         }
 
         AudioCatalogSyncPacket updatedCatalog{};
+        std::vector<std::string> newlyOnlineUids;
         std::function<void(AudioCatalogSyncPacket const&)> cb;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
+            for (auto const& [uid, desc] : outByUid)
+            {
+                (void)desc;
+                if (localOutputsByUid.find(uid) == localOutputsByUid.end())
+                {
+                    newlyOnlineUids.push_back("render::" + uid);
+                }
+            }
+            for (auto const& [uid, desc] : micByUid)
+            {
+                (void)desc;
+                if (localMicsByUid.find(uid) == localMicsByUid.end())
+                {
+                    newlyOnlineUids.push_back("mic::" + uid);
+                }
+            }
+
             ++catalogRev;
             localCatalog.hostId = localHostId;
             localCatalog.catalogRev = catalogRev;
@@ -1622,8 +1851,22 @@ namespace AudioMixer
             localMicsByUid = std::move(micByUid);
             localOutputOsStatesByUid = std::move(osStatesByUid);
 
+            // 保留来自 AppState 的原地外接屏显示绑定（linkedDisplayKey / gainMode / displayName）
+            ApplyLocalOutputOverridesLocked();
+
             updatedCatalog = localCatalog;
             cb = callbacks.onLocalCatalogChanged;
+        }
+
+        // 热插拔新上线端点立即清空其退避计数与节流桶
+        for (auto const& bkey : newlyOnlineUids)
+        {
+            backoffTracker.Reset(bkey);
+            logThrottler.ResetKey(bkey);
+            if (bkey.rfind("render::", 0u) == 0u)
+            {
+                transientDegradedOutputs.erase(bkey.substr(8u));
+            }
         }
 
         AttachEndpointVolumeCallbacksWin32(enumerator.Get());
@@ -1960,8 +2203,21 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::ProcessLoopbackCaptureLoopWin32()
     {
+        WorkerExitGuard exitGuard{
+            loopbackExited,
+            loopbackLastHr,
+            loopbackVoluntaryStop,
+            nullptr,
+            controlWakeEvent.Get(),
+            0u
+        };
+
         ScopedComInit com;
-        if (!com.Ok()) return;
+        if (!com.Ok())
+        {
+            exitGuard.SetHr(E_FAIL);
+            return;
+        }
         ScopedMmcssProAudio mmcss;
 
         AUDIOCLIENT_ACTIVATION_PARAMS actParams{};
@@ -1974,10 +2230,20 @@ namespace AudioMixer
         activateProp.blob.cbSize = sizeof(actParams);
         activateProp.blob.pBlobData = reinterpret_cast<BYTE*>(&actParams);
 
-        ScopedHandle activateDone(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!activateDone) return;
+        if (!loopbackStopEvent)
+        {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
 
-        auto* handler = new ProcessLoopbackActivationHandler(activateDone.Get());
+        auto* handler = new ProcessLoopbackActivationHandler();
+        if (handler->CompletedEvent() == nullptr)
+        {
+            handler->Release();
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
+
         ComPtr<IActivateAudioInterfaceAsyncOperation> asyncOp;
         HRESULT hr = ::ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -1987,22 +2253,41 @@ namespace AudioMixer
             asyncOp.Put());
         if (FAILED(hr))
         {
+            handler->Cancel();
             handler->Release();
-            LogAudioWarn("AudioMixerEngine: ActivateAudioInterfaceAsync(PROCESS_LOOPBACK) failed.");
+            exitGuard.SetHr(hr);
             return;
         }
 
-        DWORD const waitRes = ::WaitForSingleObject(activateDone.Get(), 3000u);
+        HANDLE const activateWaits[2] = { loopbackStopEvent.Get(), handler->CompletedEvent() };
+        DWORD const waitRes = ::WaitForMultipleObjects(2u, activateWaits, FALSE, 3000u);
         ComPtr<IAudioClient> audioClient;
-        if (waitRes == WAIT_OBJECT_0 && SUCCEEDED(handler->ActivateResult()))
+        if (waitRes == WAIT_OBJECT_0)
         {
-            audioClient = handler->TakeClient();
+            // 0ms 立即响应停止事件并安全取消异步激活
+            handler->Cancel();
+            handler->Release();
+            exitGuard.SetHr(S_OK);
+            return;
+        }
+        if (waitRes == (WAIT_OBJECT_0 + 1u))
+        {
+            hr = handler->ActivateResult();
+            if (SUCCEEDED(hr))
+            {
+                audioClient = handler->TakeClient();
+            }
+        }
+        else
+        {
+            handler->Cancel();
+            hr = (waitRes == WAIT_TIMEOUT) ? static_cast<HRESULT>(WAIT_TIMEOUT) : E_FAIL;
         }
         handler->Release();
 
         if (!audioClient)
         {
-            LogAudioWarn("AudioMixerEngine: Process Loopback IAudioClient activation timed out or failed.");
+            exitGuard.SetHr(FAILED(hr) ? hr : static_cast<HRESULT>(WAIT_TIMEOUT));
             return;
         }
 
@@ -2032,48 +2317,79 @@ namespace AudioMixer
         }
         if (FAILED(hr))
         {
-            LogAudioWarn("AudioMixerEngine: Process Loopback IAudioClient::Initialize failed.");
+            exitGuard.SetHr(hr);
             return;
         }
 
         ScopedHandle sampleEvent(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!sampleEvent || FAILED(audioClient->SetEventHandle(sampleEvent.Get())))
+        if (!sampleEvent)
         {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
+        hr = audioClient->SetEventHandle(sampleEvent.Get());
+        if (FAILED(hr))
+        {
+            exitGuard.SetHr(hr);
             return;
         }
 
         ComPtr<IAudioCaptureClient> captureClient;
-        if (FAILED(audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(captureClient.Put())))
-            || !captureClient)
+        hr = audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(captureClient.Put()));
+        if (FAILED(hr) || !captureClient)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
             return;
         }
 
-        if (FAILED(audioClient->Start()))
+        hr = audioClient->Start();
+        if (FAILED(hr))
         {
+            exitGuard.SetHr(hr);
             return;
         }
 
         // RT 循环内零堆分配预分配缓冲
         std::array<float, 1920 * 2> silenceBuf{};
+        HANDLE const loopWaits[2] = { loopbackStopEvent.Get(), sampleEvent.Get() };
 
         while (!loopbackStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
         {
-            DWORD const wr = ::WaitForSingleObject(sampleEvent.Get(), 20u);
-            if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+            DWORD const wr = ::WaitForMultipleObjects(2u, loopWaits, FALSE, 20u);
+            if (wr == WAIT_OBJECT_0)
             {
                 break;
             }
-
-            UINT32 packetFrames = 0;
-            while (SUCCEEDED(captureClient->GetNextPacketSize(&packetFrames)) && packetFrames > 0u)
+            if (wr != (WAIT_OBJECT_0 + 1u) && wr != WAIT_TIMEOUT)
             {
+                exitGuard.SetHr(E_FAIL);
+                break;
+            }
+
+            bool fatalCaptureErr = false;
+            UINT32 packetFrames = 0;
+            for (;;)
+            {
+                HRESULT const hrNext = captureClient->GetNextPacketSize(&packetFrames);
+                if (FAILED(hrNext))
+                {
+                    exitGuard.SetHr(hrNext);
+                    fatalCaptureErr = true;
+                    break;
+                }
+                if (packetFrames == 0u)
+                {
+                    break;
+                }
+
                 BYTE* pData = nullptr;
                 UINT32 numFrames = 0;
                 DWORD flags = 0;
                 hr = captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr);
                 if (FAILED(hr))
                 {
+                    exitGuard.SetHr(hr);
+                    fatalCaptureErr = true;
                     break;
                 }
 
@@ -2111,6 +2427,10 @@ namespace AudioMixer
 
                 (void)captureClient->ReleaseBuffer(numFrames);
             }
+            if (fatalCaptureErr)
+            {
+                break;
+            }
         }
 
         (void)audioClient->Stop();
@@ -2122,15 +2442,33 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::RenderWorkerLoopWin32(size_t slotIndex, std::string endpointPlatformUid)
     {
-        ScopedComInit com;
-        if (!com.Ok()) return;
-        ScopedMmcssProAudio mmcss;
-
         if (slotIndex >= kMaxActiveRenderers || !renderSlots[slotIndex])
         {
             return;
         }
         RenderSlot& slot = *renderSlots[slotIndex];
+        WorkerExitGuard exitGuard{
+            slot.workerExited,
+            slot.lastExitHr,
+            slot.voluntaryStop,
+            &slot.acceptingAudio,
+            controlWakeEvent.Get(),
+            0u
+        };
+
+        ScopedComInit com;
+        if (!com.Ok())
+        {
+            exitGuard.SetHr(E_FAIL);
+            return;
+        }
+        if (!slot.stopEvent)
+        {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
+        ScopedMmcssProAudio mmcss;
+
         std::wstring const wUid = Utf8ToWide(endpointPlatformUid);
 
         // 预分配 RT 混音缓冲（最大 4096 帧立体声，启动一次分配，RT 循环内零分配零锁）
@@ -2142,40 +2480,48 @@ namespace AudioMixer
         while (!slot.stopRequested.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
         {
             ComPtr<IMMDeviceEnumerator> enumerator;
-            if (FAILED(::CoCreateInstance(
-                    __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
-                || !enumerator)
+            HRESULT hr = ::CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put()));
+            if (FAILED(hr) || !enumerator)
             {
+                exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
                 break;
             }
 
             ComPtr<IMMDevice> device;
-            if (FAILED(enumerator->GetDevice(wUid.c_str(), device.Put())) || !device)
+            hr = enumerator->GetDevice(wUid.c_str(), device.Put());
+            if (FAILED(hr) || !device)
             {
+                exitGuard.SetHr(FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
                 // 设备已离线
                 std::function<void(std::string const&, bool)> cb;
+                std::string globalIdCopy;
                 {
                     std::lock_guard<std::mutex> lock(stateMutex);
                     cb = callbacks.onOutputDeviceDisconnected;
+                    globalIdCopy = slot.globalId;
                 }
-                if (cb && !slot.globalId.empty())
+                if (cb && !globalIdCopy.empty())
                 {
-                    cb(slot.globalId, slot.isPersonalHeadphone.load(std::memory_order_relaxed));
+                    cb(globalIdCopy, slot.isPersonalHeadphone.load(std::memory_order_relaxed));
                 }
                 break;
             }
 
             DWORD devState = 0;
-            if (FAILED(device->GetState(&devState)) || devState != DEVICE_STATE_ACTIVE)
+            hr = device->GetState(&devState);
+            if (FAILED(hr) || devState != DEVICE_STATE_ACTIVE)
             {
+                exitGuard.SetHr(FAILED(hr) ? hr : AUDCLNT_E_DEVICE_INVALIDATED);
                 break;
             }
 
             ComPtr<IAudioClient> audioClient;
-            if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.Put())))
-                || !audioClient)
+            hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.Put()));
+            if (FAILED(hr) || !audioClient)
             {
+                exitGuard.SetHr(FAILED(hr) ? hr : AUDCLNT_E_ENDPOINT_CREATE_FAILED);
                 break;
             }
 
@@ -2185,7 +2531,7 @@ namespace AudioMixer
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-            HRESULT hr = audioClient->Initialize(
+            hr = audioClient->Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 streamFlags,
                 bufferDurationHns,
@@ -2197,28 +2543,43 @@ namespace AudioMixer
                 if ((hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED)
                     && ++reactivateAttempts <= 3)
                 {
-                    ::Sleep(40u);
+                    if (slot.stopEvent && ::WaitForSingleObject(slot.stopEvent.Get(), 40u) != WAIT_TIMEOUT)
+                    {
+                        exitGuard.SetHr(S_OK);
+                        break;
+                    }
                     continue;
                 }
+                exitGuard.SetHr(hr);
                 break;
             }
 
             UINT32 bufferFrames = 0;
-            if (FAILED(audioClient->GetBufferSize(&bufferFrames)) || bufferFrames == 0u)
+            hr = audioClient->GetBufferSize(&bufferFrames);
+            if (FAILED(hr) || bufferFrames == 0u)
             {
+                exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
                 break;
             }
 
             ScopedHandle renderEvent(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
-            if (!renderEvent || FAILED(audioClient->SetEventHandle(renderEvent.Get())))
+            if (!renderEvent)
             {
+                exitGuard.SetHr(E_OUTOFMEMORY);
+                break;
+            }
+            hr = audioClient->SetEventHandle(renderEvent.Get());
+            if (FAILED(hr))
+            {
+                exitGuard.SetHr(hr);
                 break;
             }
 
             ComPtr<IAudioRenderClient> renderClient;
-            if (FAILED(audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(renderClient.Put())))
-                || !renderClient)
+            hr = audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(renderClient.Put()));
+            if (FAILED(hr) || !renderClient)
             {
+                exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
                 break;
             }
 
@@ -2232,20 +2593,28 @@ namespace AudioMixer
                 }
             }
 
-            if (FAILED(audioClient->Start()))
+            hr = audioClient->Start();
+            if (FAILED(hr))
             {
+                exitGuard.SetHr(hr);
                 break;
             }
 
             reactivateAttempts = 0;
             slot.limiter.Reset();
             bool invalidated = false;
+            HANDLE const loopWaits[2] = { slot.stopEvent.Get(), renderEvent.Get() };
 
             while (!slot.stopRequested.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
             {
-                DWORD const wr = ::WaitForSingleObject(renderEvent.Get(), 30u);
-                if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+                DWORD const wr = ::WaitForMultipleObjects(2u, loopWaits, FALSE, 30u);
+                if (wr == WAIT_OBJECT_0)
                 {
+                    break;
+                }
+                if (wr != (WAIT_OBJECT_0 + 1u) && wr != WAIT_TIMEOUT)
+                {
+                    exitGuard.SetHr(E_FAIL);
                     break;
                 }
 
@@ -2253,11 +2622,13 @@ namespace AudioMixer
                 hr = audioClient->GetCurrentPadding(&padding);
                 if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED)
                 {
+                    exitGuard.SetHr(hr);
                     invalidated = true;
                     break;
                 }
                 if (FAILED(hr))
                 {
+                    exitGuard.SetHr(hr);
                     break;
                 }
 
@@ -2272,11 +2643,13 @@ namespace AudioMixer
                 hr = renderClient->GetBuffer(toRender, &pOut);
                 if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED)
                 {
+                    exitGuard.SetHr(hr);
                     invalidated = true;
                     break;
                 }
                 if (FAILED(hr) || pOut == nullptr)
                 {
+                    exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
                     break;
                 }
 
@@ -2363,9 +2736,13 @@ namespace AudioMixer
 
             if (invalidated && !slot.stopRequested.load(std::memory_order_acquire) && ++reactivateAttempts <= 3)
             {
-                // 蓝牙 A2DP <-> HFP 切换自动重激活
-                LogAudioInfo("AudioMixerEngine: WASAPI render client invalidated (e.g. BT profile switch); reactivating.");
-                ::Sleep(50u);
+                // 蓝牙 A2DP <-> HFP 切换自动重激活（可被 stopEvent 0ms 打断）
+                LogAudioInfo("[Audio] INFO WASAPI render client invalidated (e.g. BT profile switch); reactivating.");
+                if (slot.stopEvent && ::WaitForSingleObject(slot.stopEvent.Get(), 50u) != WAIT_TIMEOUT)
+                {
+                    exitGuard.SetHr(S_OK);
+                    break;
+                }
                 continue;
             }
             break;
@@ -2378,30 +2755,52 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::MicCaptureLoopWin32(std::string micPlatformUid)
     {
+        WorkerExitGuard exitGuard{
+            micExited,
+            micLastHr,
+            micVoluntaryStop,
+            nullptr,
+            controlWakeEvent.Get(),
+            0u
+        };
+
         ScopedComInit com;
-        if (!com.Ok()) return;
+        if (!com.Ok())
+        {
+            exitGuard.SetHr(E_FAIL);
+            return;
+        }
+        if (!micStopEvent)
+        {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
         ScopedMmcssProAudio mmcss;
 
         ComPtr<IMMDeviceEnumerator> enumerator;
-        if (FAILED(::CoCreateInstance(
-                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
-            || !enumerator)
+        HRESULT hr = ::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put()));
+        if (FAILED(hr) || !enumerator)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
             return;
         }
 
         std::wstring const wUid = Utf8ToWide(micPlatformUid);
         ComPtr<IMMDevice> device;
-        if (FAILED(enumerator->GetDevice(wUid.c_str(), device.Put())) || !device)
+        hr = enumerator->GetDevice(wUid.c_str(), device.Put());
+        if (FAILED(hr) || !device)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
             return;
         }
 
         ComPtr<IAudioClient> audioClient;
-        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.Put())))
-            || !audioClient)
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.Put()));
+        if (FAILED(hr) || !audioClient)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : AUDCLNT_E_ENDPOINT_CREATE_FAILED);
             return;
         }
 
@@ -2410,33 +2809,44 @@ namespace AudioMixer
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-        if (FAILED(audioClient->Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                streamFlags,
-                200000, // 20 ms
-                0,
-                &wf.Format,
-                nullptr)))
+        hr = audioClient->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            streamFlags,
+            200000, // 20 ms
+            0,
+            &wf.Format,
+            nullptr);
+        if (FAILED(hr))
         {
-            LogAudioWarn("AudioMixerEngine: Mic IAudioClient::Initialize failed.");
+            exitGuard.SetHr(hr);
             return;
         }
 
         ScopedHandle capEvent(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!capEvent || FAILED(audioClient->SetEventHandle(capEvent.Get())))
+        if (!capEvent)
         {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
+        hr = audioClient->SetEventHandle(capEvent.Get());
+        if (FAILED(hr))
+        {
+            exitGuard.SetHr(hr);
             return;
         }
 
         ComPtr<IAudioCaptureClient> captureClient;
-        if (FAILED(audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(captureClient.Put())))
-            || !captureClient)
+        hr = audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(captureClient.Put()));
+        if (FAILED(hr) || !captureClient)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
             return;
         }
 
-        if (FAILED(audioClient->Start()))
+        hr = audioClient->Start();
+        if (FAILED(hr))
         {
+            exitGuard.SetHr(hr);
             return;
         }
 
@@ -2447,23 +2857,45 @@ namespace AudioMixer
         size_t blockFill = 0u;
         LinearGainRamp micGainRamp(activeMicMuted.load(std::memory_order_relaxed) ? 0.0f : activeMicGain.load(std::memory_order_relaxed), kAecFrameSamples);
         SoftKneeLimiter micLimiter(static_cast<double>(kDefaultSampleRateHz));
+        HANDLE const loopWaits[2] = { micStopEvent.Get(), capEvent.Get() };
 
         while (!micStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
         {
-            DWORD const wr = ::WaitForSingleObject(capEvent.Get(), 20u);
-            if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+            DWORD const wr = ::WaitForMultipleObjects(2u, loopWaits, FALSE, 20u);
+            if (wr == WAIT_OBJECT_0)
             {
                 break;
             }
-
-            UINT32 packetFrames = 0;
-            while (SUCCEEDED(captureClient->GetNextPacketSize(&packetFrames)) && packetFrames > 0u)
+            if (wr != (WAIT_OBJECT_0 + 1u) && wr != WAIT_TIMEOUT)
             {
+                exitGuard.SetHr(E_FAIL);
+                break;
+            }
+
+            bool fatalCaptureErr = false;
+            UINT32 packetFrames = 0;
+            for (;;)
+            {
+                HRESULT const hrNext = captureClient->GetNextPacketSize(&packetFrames);
+                if (FAILED(hrNext))
+                {
+                    exitGuard.SetHr(hrNext);
+                    fatalCaptureErr = true;
+                    break;
+                }
+                if (packetFrames == 0u)
+                {
+                    break;
+                }
+
                 BYTE* pData = nullptr;
                 UINT32 numFrames = 0;
                 DWORD flags = 0;
-                if (FAILED(captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr)))
+                hr = captureClient->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr);
+                if (FAILED(hr))
                 {
+                    exitGuard.SetHr(hr);
+                    fatalCaptureErr = true;
                     break;
                 }
 
@@ -2538,6 +2970,10 @@ namespace AudioMixer
 
                 (void)captureClient->ReleaseBuffer(numFrames);
             }
+            if (fatalCaptureErr)
+            {
+                break;
+            }
         }
 
         (void)audioClient->Stop();
@@ -2551,30 +2987,52 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::VirtualMicRenderLoopWin32(std::string virtualRenderPlatformUid)
     {
+        WorkerExitGuard exitGuard{
+            virtualMicExited,
+            virtualMicLastHr,
+            virtualMicVoluntaryStop,
+            nullptr,
+            controlWakeEvent.Get(),
+            0u
+        };
+
         ScopedComInit com;
-        if (!com.Ok()) return;
+        if (!com.Ok())
+        {
+            exitGuard.SetHr(E_FAIL);
+            return;
+        }
+        if (!virtualMicStopEvent)
+        {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
         ScopedMmcssProAudio mmcss;
 
         ComPtr<IMMDeviceEnumerator> enumerator;
-        if (FAILED(::CoCreateInstance(
-                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
-            || !enumerator)
+        HRESULT hr = ::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put()));
+        if (FAILED(hr) || !enumerator)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
             return;
         }
 
         std::wstring const wUid = Utf8ToWide(virtualRenderPlatformUid);
         ComPtr<IMMDevice> device;
-        if (FAILED(enumerator->GetDevice(wUid.c_str(), device.Put())) || !device)
+        hr = enumerator->GetDevice(wUid.c_str(), device.Put());
+        if (FAILED(hr) || !device)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
             return;
         }
 
         ComPtr<IAudioClient> audioClient;
-        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.Put())))
-            || !audioClient)
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(audioClient.Put()));
+        if (FAILED(hr) || !audioClient)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : AUDCLNT_E_ENDPOINT_CREATE_FAILED);
             return;
         }
 
@@ -2583,48 +3041,90 @@ namespace AudioMixer
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-        if (FAILED(audioClient->Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                streamFlags,
-                200000, // 20 ms
-                0,
-                &wf.Format,
-                nullptr)))
+        hr = audioClient->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            streamFlags,
+            200000, // 20 ms
+            0,
+            &wf.Format,
+            nullptr);
+        if (FAILED(hr))
         {
+            exitGuard.SetHr(hr);
             return;
         }
 
         UINT32 bufferFrames = 0;
-        if (FAILED(audioClient->GetBufferSize(&bufferFrames)) || bufferFrames == 0u) return;
-
-        ScopedHandle evt(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!evt || FAILED(audioClient->SetEventHandle(evt.Get()))) return;
-
-        ComPtr<IAudioRenderClient> renderClient;
-        if (FAILED(audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(renderClient.Put())))
-            || !renderClient)
+        hr = audioClient->GetBufferSize(&bufferFrames);
+        if (FAILED(hr) || bufferFrames == 0u)
         {
+            exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
             return;
         }
 
-        if (FAILED(audioClient->Start())) return;
+        ScopedHandle evt(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!evt)
+        {
+            exitGuard.SetHr(E_OUTOFMEMORY);
+            return;
+        }
+        hr = audioClient->SetEventHandle(evt.Get());
+        if (FAILED(hr))
+        {
+            exitGuard.SetHr(hr);
+            return;
+        }
+
+        ComPtr<IAudioRenderClient> renderClient;
+        hr = audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(renderClient.Put()));
+        if (FAILED(hr) || !renderClient)
+        {
+            exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
+            return;
+        }
+
+        hr = audioClient->Start();
+        if (FAILED(hr))
+        {
+            exitGuard.SetHr(hr);
+            return;
+        }
 
         std::vector<float> monoBuf(4096u, 0.0f);
         PiAsrcResampler micAsrc(1u, static_cast<double>(kDefaultSampleRateHz), 15.0);
+        HANDLE const loopWaits[2] = { virtualMicStopEvent.Get(), evt.Get() };
 
         while (!virtualMicStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
         {
-            DWORD const wr = ::WaitForSingleObject(evt.Get(), 30u);
-            if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT) break;
+            DWORD const wr = ::WaitForMultipleObjects(2u, loopWaits, FALSE, 30u);
+            if (wr == WAIT_OBJECT_0)
+            {
+                break;
+            }
+            if (wr != (WAIT_OBJECT_0 + 1u) && wr != WAIT_TIMEOUT)
+            {
+                exitGuard.SetHr(E_FAIL);
+                break;
+            }
 
             UINT32 padding = 0;
-            if (FAILED(audioClient->GetCurrentPadding(&padding))) break;
+            hr = audioClient->GetCurrentPadding(&padding);
+            if (FAILED(hr))
+            {
+                exitGuard.SetHr(hr);
+                break;
+            }
             UINT32 const avail = (bufferFrames > padding) ? (bufferFrames - padding) : 0u;
             if (avail == 0u) continue;
 
             UINT32 const toWrite = std::min<UINT32>(avail, static_cast<UINT32>(monoBuf.size()));
             BYTE* pOut = nullptr;
-            if (FAILED(renderClient->GetBuffer(toWrite, &pOut)) || !pOut) break;
+            hr = renderClient->GetBuffer(toWrite, &pOut);
+            if (FAILED(hr) || !pOut)
+            {
+                exitGuard.SetHr(FAILED(hr) ? hr : E_FAIL);
+                break;
+            }
 
             bool const receiveEnabled = localReceivesActiveMic.load(std::memory_order_relaxed);
             if (!receiveEnabled || !localVirtualMicRing)
@@ -2745,7 +3245,7 @@ namespace AudioMixer
             return false;
         }
 
-        udpSocket = s;
+        udpSocket.store(s, std::memory_order_release);
         udpSocketIsIpv6 = isV6;
         boundUdpPort.store(boundPort, std::memory_order_release);
         return true;
@@ -2753,12 +3253,16 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::CloseUdpSocketWin32()
     {
-        if (udpSocket != INVALID_SOCKET)
+        SOCKET const s = udpSocket.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
+        if (s != INVALID_SOCKET)
         {
-            ::closesocket(udpSocket);
-            udpSocket = INVALID_SOCKET;
+            ::closesocket(s);
         }
         boundUdpPort.store(0u, std::memory_order_release);
+    }
+
+    void AudioMixerEngine::Impl::CleanupWsaWin32()
+    {
         if (wsaStarted)
         {
             ::WSACleanup();
@@ -2844,7 +3348,8 @@ namespace AudioMixer
                             FloatToPcm16LeInPlace(sysFloat.data(), sysFloat.size(), sysPcm16.data());
                         }
 
-                        if (hasLocalKeySnap && udpSocket != INVALID_SOCKET)
+                        SOCKET const sendSock = udpSocket.load(std::memory_order_acquire);
+                        if (hasLocalKeySnap && sendSock != INVALID_SOCKET)
                         {
                             // 统一线级契约：发送方始终使用本端在 0x40 中通告的 localSessionKey 签名出站 MDA1 帧
                             size_t wireLen = 0u;
@@ -2863,7 +3368,7 @@ namespace AudioMixer
                                     if (wireLen == 0u) break;
                                 }
                                 ::sendto(
-                                    udpSocket,
+                                    sendSock,
                                     reinterpret_cast<char const*>(wireBuf.data()),
                                     static_cast<int>(wireLen),
                                     0,
@@ -2905,7 +3410,8 @@ namespace AudioMixer
                             FloatToPcm16LeInPlace(micFloat.data(), micFloat.size(), micPcm16.data());
                         }
 
-                        if (hasLocalKeySnap && udpSocket != INVALID_SOCKET)
+                        SOCKET const sendSock = udpSocket.load(std::memory_order_acquire);
+                        if (hasLocalKeySnap && sendSock != INVALID_SOCKET)
                         {
                             // 统一线级契约：发送方始终使用本端在 0x40 中通告的 localSessionKey 签名出站 MDA1 帧
                             size_t wireLen = 0u;
@@ -2924,7 +3430,7 @@ namespace AudioMixer
                                     if (wireLen == 0u) break;
                                 }
                                 ::sendto(
-                                    udpSocket,
+                                    sendSock,
                                     reinterpret_cast<char const*>(wireBuf.data()),
                                     static_cast<int>(wireLen),
                                     0,
@@ -2938,9 +3444,20 @@ namespace AudioMixer
 
             if (!didWork)
             {
-                // 无订阅或无数据时休眠，空闲 0 发包、极低 CPU
-                ::Sleep((anyPeerWantsSystemAudio.load(std::memory_order_relaxed)
-                    || anyPeerWantsActiveMic.load(std::memory_order_relaxed)) ? 2u : 15u);
+                // 无订阅或无数据时可中断等待，空闲 0 发包、极低 CPU，退出时 0ms 立即唤醒
+                DWORD const idleMs = (anyPeerWantsSystemAudio.load(std::memory_order_relaxed)
+                    || anyPeerWantsActiveMic.load(std::memory_order_relaxed)) ? 2u : 15u;
+                if (udpStopEvent)
+                {
+                    if (::WaitForSingleObject(udpStopEvent.Get(), idleMs) != WAIT_TIMEOUT)
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    ::Sleep(idleMs);
+                }
             }
         }
     }
@@ -3012,16 +3529,27 @@ namespace AudioMixer
                 cachedVersion = ver;
             }
 
-            if (udpSocket == INVALID_SOCKET)
+            SOCKET const recvSock = udpSocket.load(std::memory_order_acquire);
+            if (recvSock == INVALID_SOCKET)
             {
-                ::Sleep(20u);
+                if (udpStopEvent)
+                {
+                    if (::WaitForSingleObject(udpStopEvent.Get(), 20u) != WAIT_TIMEOUT)
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    ::Sleep(20u);
+                }
                 continue;
             }
 
             sockaddr_storage from{};
             int fromLen = static_cast<int>(sizeof(from));
             int const n = ::recvfrom(
-                udpSocket,
+                recvSock,
                 reinterpret_cast<char*>(pktBuf.data()),
                 static_cast<int>(pktBuf.size()),
                 0,
@@ -3135,12 +3663,288 @@ namespace AudioMixer
     }
 
     // =========================================================================
-    // Win32 控制/热插拔守望线程与动态工作流编排
+    // Win32 控制/热插拔守望线程与动态工作流编排（唯一常驻 MTA 协调线程）
     // =========================================================================
 
-    void AudioMixerEngine::Impl::ReconcileWorkersWin32()
+    bool AudioMixerEngine::Impl::ReapExitedWorkersWin32()
+    {
+        bool anyReaped = false;
+        uint64_t const nowMs = SteadyNowMs();
+        std::vector<std::pair<std::function<void(std::string const&)>, std::string>> fallbackCallbacks;
+
+        {
+            std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex);
+
+            // 1. Process Loopback 线程收割与稳态恢复判定
+            if (loopbackThread.joinable())
+            {
+                if (loopbackExited.load(std::memory_order_acquire))
+                {
+                    bool const voluntary = loopbackVoluntaryStop.load(std::memory_order_acquire);
+                    uint32_t const hr = loopbackLastHr.load(std::memory_order_acquire);
+                    uint64_t const startedAt = loopbackStartMs.load(std::memory_order_relaxed);
+                    uint64_t const elapsedMs = (nowMs >= startedAt) ? (nowMs - startedAt) : 0u;
+                    loopbackThread.join();
+                    loopbackExited.store(false, std::memory_order_relaxed);
+                    loopbackVoluntaryStop.store(false, std::memory_order_relaxed);
+                    loopbackStop.store(false, std::memory_order_relaxed);
+                    anyReaped = true;
+
+                    if (!voluntary && running.load(std::memory_order_acquire))
+                    {
+                        std::string const key = "loopback";
+                        auto const outcome = backoffTracker.RecordFailure(key, nowMs);
+                        std::string const hrTag = FormatAudioHResult(hr);
+                        auto const logDec = logThrottler.ShouldLog(key, hrTag, nowMs);
+                        if (logDec.shouldEmit)
+                        {
+                            LogAudioError(FormatWorkerFailureMessage(
+                                "ERROR", "loopback", "", hr, elapsedMs,
+                                outcome.failureCount, outcome.cooldownMs, logDec.suppressedCount));
+                        }
+                    }
+                }
+                else
+                {
+                    uint64_t const startedAt = loopbackStartMs.load(std::memory_order_relaxed);
+                    if (startedAt > 0u && nowMs >= startedAt && (nowMs - startedAt) >= 3000u)
+                    {
+                        backoffTracker.RecordSuccess("loopback");
+                        logThrottler.ResetKey("loopback");
+                    }
+                }
+            }
+
+            // 2. 定向渲染槽收割、两阶段退避降级（前 4 次瞬态退避，第 5 次持久静音回退）与稳态恢复判定
+            for (size_t i = 0; i < kMaxActiveRenderers; ++i)
+            {
+                if (!renderSlots[i]) continue;
+                RenderSlot& slot = *renderSlots[i];
+                if (!slot.worker.joinable()) continue;
+
+                if (slot.workerExited.load(std::memory_order_acquire))
+                {
+                    bool const voluntary = slot.voluntaryStop.load(std::memory_order_acquire);
+                    uint32_t const hr = slot.lastExitHr.load(std::memory_order_acquire);
+                    uint64_t const startedAt = slot.startElapsedMs.load(std::memory_order_relaxed);
+                    uint64_t const elapsedMs = (nowMs >= startedAt) ? (nowMs - startedAt) : 0u;
+
+                    slot.acceptingAudio.store(false, std::memory_order_release);
+                    for (int spin = 0; spin < 2000 && slot.activeWriters.load(std::memory_order_acquire) > 0u; ++spin)
+                    {
+                        std::this_thread::yield();
+                    }
+                    slot.worker.join();
+                    slot.workerExited.store(false, std::memory_order_relaxed);
+                    slot.voluntaryStop.store(false, std::memory_order_relaxed);
+                    slot.stopRequested.store(false, std::memory_order_relaxed);
+                    slot.inUse.store(false, std::memory_order_release);
+
+                    std::string uidCopy;
+                    std::string globalIdCopy;
+                    std::function<void(std::string const&)> fallbackCb;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        uidCopy = std::move(slot.platformUid);
+                        globalIdCopy = std::move(slot.globalId);
+                        slot.platformUid.clear();
+                        slot.globalId.clear();
+                        fallbackCb = callbacks.onOutputEndpointDegradedFallback;
+                    }
+                    anyReaped = true;
+
+                    if (!voluntary && running.load(std::memory_order_acquire) && !uidCopy.empty())
+                    {
+                        std::string const key = "render::" + uidCopy;
+                        auto const outcome = backoffTracker.RecordFailure(key, nowMs);
+                        std::string const hrTag = FormatAudioHResult(hr);
+                        auto const logDec = logThrottler.ShouldLog(key, hrTag, nowMs);
+                        if (logDec.shouldEmit)
+                        {
+                            LogAudioError(FormatWorkerFailureMessage(
+                                "ERROR", "render", uidCopy, hr, elapsedMs,
+                                outcome.failureCount, outcome.cooldownMs, logDec.suppressedCount));
+                        }
+
+                        if (outcome.failureCount < 5)
+                        {
+                            transientDegradedOutputs[uidCopy] = globalIdCopy;
+                        }
+                        else
+                        {
+                            transientDegradedOutputs.erase(uidCopy);
+                            if (fallbackCb && !globalIdCopy.empty())
+                            {
+                                fallbackCallbacks.emplace_back(std::move(fallbackCb), std::move(globalIdCopy));
+                            }
+                        }
+                    }
+                }
+                else if (slot.inUse.load(std::memory_order_acquire))
+                {
+                    uint64_t const startedAt = slot.startElapsedMs.load(std::memory_order_relaxed);
+                    if (startedAt > 0u && nowMs >= startedAt && (nowMs - startedAt) >= 3000u)
+                    {
+                        std::string uidCopy;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            uidCopy = slot.platformUid;
+                        }
+                        if (!uidCopy.empty())
+                        {
+                            std::string const key = "render::" + uidCopy;
+                            backoffTracker.RecordSuccess(key);
+                            logThrottler.ResetKey(key);
+                            transientDegradedOutputs.erase(uidCopy);
+                        }
+                    }
+                }
+            }
+
+            // 3. 物理麦克风采集线程收割与稳态恢复判定
+            if (micThread.joinable())
+            {
+                if (micExited.load(std::memory_order_acquire))
+                {
+                    bool const voluntary = micVoluntaryStop.load(std::memory_order_acquire);
+                    uint32_t const hr = micLastHr.load(std::memory_order_acquire);
+                    uint64_t const startedAt = micStartMs.load(std::memory_order_relaxed);
+                    uint64_t const elapsedMs = (nowMs >= startedAt) ? (nowMs - startedAt) : 0u;
+                    std::string const uidCopy = activeMicPlatformUid;
+                    micThread.join();
+                    micExited.store(false, std::memory_order_relaxed);
+                    micVoluntaryStop.store(false, std::memory_order_relaxed);
+                    micStop.store(false, std::memory_order_relaxed);
+                    activeMicPlatformUid.clear();
+                    anyReaped = true;
+
+                    if (!voluntary && running.load(std::memory_order_acquire) && !uidCopy.empty())
+                    {
+                        std::string const key = "mic::" + uidCopy;
+                        auto const outcome = backoffTracker.RecordFailure(key, nowMs);
+                        std::string const hrTag = FormatAudioHResult(hr);
+                        auto const logDec = logThrottler.ShouldLog(key, hrTag, nowMs);
+                        if (logDec.shouldEmit)
+                        {
+                            LogAudioWarn(FormatWorkerFailureMessage(
+                                "WARN", "mic", uidCopy, hr, elapsedMs,
+                                outcome.failureCount, outcome.cooldownMs, logDec.suppressedCount));
+                        }
+                    }
+                }
+                else if (!activeMicPlatformUid.empty())
+                {
+                    uint64_t const startedAt = micStartMs.load(std::memory_order_relaxed);
+                    if (startedAt > 0u && nowMs >= startedAt && (nowMs - startedAt) >= 3000u)
+                    {
+                        std::string const key = "mic::" + activeMicPlatformUid;
+                        backoffTracker.RecordSuccess(key);
+                        logThrottler.ResetKey(key);
+                    }
+                }
+            }
+
+            // 4. 虚拟麦注入线程收割与稳态恢复判定
+            if (virtualMicThread.joinable())
+            {
+                if (virtualMicExited.load(std::memory_order_acquire))
+                {
+                    bool const voluntary = virtualMicVoluntaryStop.load(std::memory_order_acquire);
+                    uint32_t const hr = virtualMicLastHr.load(std::memory_order_acquire);
+                    uint64_t const startedAt = virtualMicStartMs.load(std::memory_order_relaxed);
+                    uint64_t const elapsedMs = (nowMs >= startedAt) ? (nowMs - startedAt) : 0u;
+                    std::string const uidCopy = activeVirtualMicPlatformUid;
+                    virtualMicThread.join();
+                    virtualMicExited.store(false, std::memory_order_relaxed);
+                    virtualMicVoluntaryStop.store(false, std::memory_order_relaxed);
+                    virtualMicStop.store(false, std::memory_order_relaxed);
+                    activeVirtualMicPlatformUid.clear();
+                    anyReaped = true;
+
+                    if (!voluntary && running.load(std::memory_order_acquire) && !uidCopy.empty())
+                    {
+                        std::string const key = "virtualMic::" + uidCopy;
+                        auto const outcome = backoffTracker.RecordFailure(key, nowMs);
+                        std::string const hrTag = FormatAudioHResult(hr);
+                        auto const logDec = logThrottler.ShouldLog(key, hrTag, nowMs);
+                        if (logDec.shouldEmit)
+                        {
+                            LogAudioWarn(FormatWorkerFailureMessage(
+                                "WARN", "virtualMic", uidCopy, hr, elapsedMs,
+                                outcome.failureCount, outcome.cooldownMs, logDec.suppressedCount));
+                        }
+                    }
+                }
+                else if (!activeVirtualMicPlatformUid.empty())
+                {
+                    uint64_t const startedAt = virtualMicStartMs.load(std::memory_order_relaxed);
+                    if (startedAt > 0u && nowMs >= startedAt && (nowMs - startedAt) >= 3000u)
+                    {
+                        std::string const key = "virtualMic::" + activeVirtualMicPlatformUid;
+                        backoffTracker.RecordSuccess(key);
+                        logThrottler.ResetKey(key);
+                    }
+                }
+            }
+        }
+
+        // 严格在释放全部内部锁之后通知外部回调
+        for (auto const& [cb, gid] : fallbackCallbacks)
+        {
+            if (cb)
+            {
+                cb(gid);
+            }
+        }
+        return anyReaped;
+    }
+
+    void AudioMixerEngine::Impl::DrainPendingHardwareVolumesWin32()
+    {
+        auto pending = routingCoordinator.TakePendingHardwareWrites();
+        if (pending.empty())
+        {
+            return;
+        }
+
+        std::string defUid;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            defUid = defaultRenderPlatformUid;
+        }
+
+        for (auto const& [uid, req] : pending)
+        {
+            if (controlStop.load(std::memory_order_acquire) || !running.load(std::memory_order_acquire))
+            {
+                break;
+            }
+            // 受管 Loopback 或已激活一级静音时，绝不覆盖系统默认输出静音态
+            if (req.muted && !defUid.empty() && uid == defUid
+                && (level1MuteEngaged || !directHardwareBypass.load(std::memory_order_acquire)))
+            {
+                continue;
+            }
+            (void)SetEndpointHardwareVolumeWin32(uid, req.volume0To100, req.muted);
+        }
+    }
+
+    void AudioMixerEngine::Impl::ReconcileWorkersWin32(uint64_t targetGen)
     {
         std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex);
+
+        auto isSuperseded = [&]() noexcept -> bool {
+            return controlStop.load(std::memory_order_acquire)
+                || !running.load(std::memory_order_acquire)
+                || !routingCoordinator.IsGenerationCurrent(targetGen);
+        };
+        if (isSuperseded())
+        {
+            return;
+        }
+
+        uint64_t const nowMs = SteadyNowMs();
+        activeBackoffKeys.clear();
 
         DistributedAudioMixerState stateCopy;
         std::vector<AudioEndpointDescriptor> allCatalog;
@@ -3242,7 +4046,7 @@ namespace AudioMixer
             activeLocalOutputGlobalIds,
             defGlobalId,
             localHostVol,
-            localHostMuted);
+            localHostMuted) && transientDegradedOutputs.empty();
         directHardwareBypass.store(bypass, std::memory_order_release);
 
         // 1. 判定主麦与 AEC3 状态
@@ -3298,18 +4102,41 @@ namespace AudioMixer
             EnsureRingsAllocated();
         }
 
-        // 启动/停止 Process Loopback
+        if (isSuperseded())
+        {
+            return;
+        }
+
+        // 启动/停止 Process Loopback（接入指数退避）
         if (needLoopback)
         {
             if (!loopbackThread.joinable())
             {
-                loopbackStop.store(false, std::memory_order_relaxed);
-                loopbackThread = std::thread([this]() { ProcessLoopbackCaptureLoopWin32(); });
+                std::string const bkey = "loopback";
+                if (backoffTracker.CanAttempt(bkey, nowMs))
+                {
+                    if (loopbackStopEvent) ::ResetEvent(loopbackStopEvent.Get());
+                    loopbackVoluntaryStop.store(false, std::memory_order_relaxed);
+                    loopbackExited.store(false, std::memory_order_relaxed);
+                    loopbackLastHr.store(0u, std::memory_order_relaxed);
+                    loopbackStartMs.store(nowMs, std::memory_order_relaxed);
+                    loopbackStop.store(false, std::memory_order_relaxed);
+                    loopbackThread = std::thread([this]() { ProcessLoopbackCaptureLoopWin32(); });
+                }
+                else
+                {
+                    activeBackoffKeys.push_back(bkey);
+                }
             }
         }
         else
         {
             StopLoopbackWorker();
+        }
+
+        if (isSuperseded())
+        {
+            return;
         }
 
         // 对账定向渲染槽与 AEC3 Render Reference 归属（含跨机无本地外放场景）
@@ -3323,6 +4150,7 @@ namespace AudioMixer
             // 先停掉不再激活的渲染槽
             for (size_t i = 0; i < kMaxActiveRenderers; ++i)
             {
+                if (isSuperseded()) return;
                 if (!renderSlots[i] || !renderSlots[i]->inUse.load(std::memory_order_acquire)) continue;
                 bool stillActive = false;
                 for (auto const& d : activeLocalOutputs)
@@ -3339,9 +4167,11 @@ namespace AudioMixer
                 }
             }
 
-            // 为每个激活本地发声设备创建或刷新增益矩阵（严格防双重衰减）
+            // 为每个激活本地发声设备创建或刷新增益矩阵（严格防双重衰减，受指数退避保护）
             for (auto const& outDesc : activeLocalOutputs)
             {
+                if (isSuperseded()) return;
+
                 size_t slotIdx = kMaxActiveRenderers;
                 for (size_t i = 0; i < kMaxActiveRenderers; ++i)
                 {
@@ -3352,6 +4182,15 @@ namespace AudioMixer
                         break;
                     }
                 }
+
+                // 尚未在运行且处于退避冷却期内 -> 暂缓拉起并登记自动定时唤醒 Key
+                std::string const bkey = "render::" + outDesc.platformUid;
+                if (slotIdx == kMaxActiveRenderers && !backoffTracker.CanAttempt(bkey, nowMs))
+                {
+                    activeBackoffKeys.push_back(bkey);
+                    continue;
+                }
+
                 if (slotIdx == kMaxActiveRenderers)
                 {
                     for (size_t i = 0; i < kMaxActiveRenderers; ++i)
@@ -3418,6 +4257,11 @@ namespace AudioMixer
                         slot.globalId = outDesc.globalId;
                         slot.kind = outDesc.kind;
                     }
+                    if (slot.stopEvent) ::ResetEvent(slot.stopEvent.Get());
+                    slot.voluntaryStop.store(false, std::memory_order_relaxed);
+                    slot.workerExited.store(false, std::memory_order_relaxed);
+                    slot.lastExitHr.store(0u, std::memory_order_relaxed);
+                    slot.startElapsedMs.store(nowMs, std::memory_order_relaxed);
                     slot.stopRequested.store(false, std::memory_order_relaxed);
                     slot.inUse.store(true, std::memory_order_release);
                     slot.acceptingAudio.store(true, std::memory_order_release);
@@ -3427,6 +4271,11 @@ namespace AudioMixer
                     });
                 }
             }
+        }
+
+        if (isSuperseded())
+        {
+            return;
         }
 
         if (designatedAecSlot >= 0)
@@ -3473,18 +4322,37 @@ namespace AudioMixer
             aecRefRemoteGain.store(0.0f, std::memory_order_relaxed);
         }
 
-        // 3. 物理麦克风采集线程对账
+        // 3. 物理麦克风采集线程对账（接入指数退避）
         if (needMicCapture)
         {
             if (!micThread.joinable() || activeMicPlatformUid != desiredLocalMicUid)
             {
-                StopMicWorker();
-                activeMicPlatformUid = desiredLocalMicUid;
-                micStop.store(false, std::memory_order_relaxed);
-                std::string micUidCopy = desiredLocalMicUid;
-                micThread = std::thread([this, micUidCopy = std::move(micUidCopy)]() {
-                    MicCaptureLoopWin32(micUidCopy);
-                });
+                std::string const bkey = "mic::" + desiredLocalMicUid;
+                if (micThread.joinable() && activeMicPlatformUid != desiredLocalMicUid)
+                {
+                    StopMicWorker();
+                }
+                if (!micThread.joinable())
+                {
+                    if (backoffTracker.CanAttempt(bkey, nowMs))
+                    {
+                        if (micStopEvent) ::ResetEvent(micStopEvent.Get());
+                        activeMicPlatformUid = desiredLocalMicUid;
+                        micVoluntaryStop.store(false, std::memory_order_relaxed);
+                        micExited.store(false, std::memory_order_relaxed);
+                        micLastHr.store(0u, std::memory_order_relaxed);
+                        micStartMs.store(nowMs, std::memory_order_relaxed);
+                        micStop.store(false, std::memory_order_relaxed);
+                        std::string micUidCopy = desiredLocalMicUid;
+                        micThread = std::thread([this, micUidCopy = std::move(micUidCopy)]() {
+                            MicCaptureLoopWin32(micUidCopy);
+                        });
+                    }
+                    else
+                    {
+                        activeBackoffKeys.push_back(bkey);
+                    }
+                }
             }
         }
         else
@@ -3492,16 +4360,35 @@ namespace AudioMixer
             StopMicWorker();
         }
 
-        // 4. 虚拟麦渲染线程对账
+        if (isSuperseded())
+        {
+            return;
+        }
+
+        // 4. 虚拟麦渲染线程对账（接入指数退避）
         if (needVirtualMicRender)
         {
             if (!virtualMicThread.joinable())
             {
-                virtualMicStop.store(false, std::memory_order_relaxed);
-                std::string vUidCopy = vMicRenderUid;
-                virtualMicThread = std::thread([this, vUidCopy = std::move(vUidCopy)]() {
-                    VirtualMicRenderLoopWin32(vUidCopy);
-                });
+                std::string const bkey = "virtualMic::" + vMicRenderUid;
+                if (backoffTracker.CanAttempt(bkey, nowMs))
+                {
+                    if (virtualMicStopEvent) ::ResetEvent(virtualMicStopEvent.Get());
+                    activeVirtualMicPlatformUid = vMicRenderUid;
+                    virtualMicVoluntaryStop.store(false, std::memory_order_relaxed);
+                    virtualMicExited.store(false, std::memory_order_relaxed);
+                    virtualMicLastHr.store(0u, std::memory_order_relaxed);
+                    virtualMicStartMs.store(nowMs, std::memory_order_relaxed);
+                    virtualMicStop.store(false, std::memory_order_relaxed);
+                    std::string vUidCopy = vMicRenderUid;
+                    virtualMicThread = std::thread([this, vUidCopy = std::move(vUidCopy)]() {
+                        VirtualMicRenderLoopWin32(vUidCopy);
+                    });
+                }
+                else
+                {
+                    activeBackoffKeys.push_back(bkey);
+                }
             }
         }
         else
@@ -3509,11 +4396,11 @@ namespace AudioMixer
             StopVirtualMicWorker();
         }
 
-        // 5. 三级本机闭嘴状态机：当本机 Loopback 活跃但系统默认输出处于关闭态时触发
+        // 5. 三级本机闭嘴状态机：当本机 Loopback 活跃但系统默认输出处于关闭态或瞬态降级态时触发
         bool defaultOutputActive = false;
         for (auto const& id : activeLocalOutputGlobalIds)
         {
-            if (id == defGlobalId)
+            if (id == defGlobalId && transientDegradedOutputs.find(defRenderUid) == transientDegradedOutputs.end())
             {
                 defaultOutputActive = true;
                 break;
@@ -3532,8 +4419,17 @@ namespace AudioMixer
     void AudioMixerEngine::Impl::ControlMonitorLoopWin32()
     {
         ScopedComInit com;
-        if (!com.Ok()) return;
+        if (!com.Ok())
+        {
+            LogAudioError("[Audio] ERROR ControlMonitorLoopWin32 failed to initialize COM MTA.");
+            return;
+        }
 
+        // 首轮异步冷启动流程（全在常驻 MTA 控制线程内完成，零阻塞 Tray 线程）：
+        // 1. 检查并恢复上次崩溃残留的系统默认扬声器静音
+        PerformCrashRecoveryMuteRestoreWin32();
+
+        // 2. 在本 MTA 套间内创建 MMDeviceEnumerator 并注册热插拔监听器
         if (SUCCEEDED(::CoCreateInstance(
                 __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(monitorEnumerator.Put())))
@@ -3547,31 +4443,119 @@ namespace AudioMixer
             }
         }
 
+        // 3. 首次全量目录枚举 + 绑定端点音量监听 + 首轮工作线程对账
+        if (!controlStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
+        {
+            RefreshLocalCatalogWin32(true);
+            uint64_t const initGen = routingCoordinator.ConsumePendingGeneration().value_or(routingCoordinator.LatestGeneration());
+            ReconcileWorkersWin32(initGen);
+            DrainPendingHardwareVolumesWin32();
+        }
+
         uint64_t lastDiagEmitMs = SteadyNowMs();
         while (!controlStop.load(std::memory_order_acquire) && running.load(std::memory_order_acquire))
         {
-            DWORD const waitMs = loopbackProbe.IsActive() ? 20u : 250u;
-            if (controlWakeEvent)
+            uint64_t const loopNowMs = SteadyNowMs();
+            DWORD waitMs = loopbackProbe.IsActive() ? 20u : 250u;
+            if (!activeBackoffKeys.empty())
             {
-                ::WaitForSingleObject(controlWakeEvent.Get(), waitMs);
-            }
-            else
-            {
-                ::Sleep(waitMs);
+                if (auto const rem = backoffTracker.MinRemainingCooldownMs(activeBackoffKeys, loopNowMs))
+                {
+                    DWORD const clampedRem = static_cast<DWORD>(std::clamp<uint64_t>(*rem + 10u, 10u, 250u));
+                    if (clampedRem < waitMs)
+                    {
+                        waitMs = clampedRem;
+                    }
+                }
+                else
+                {
+                    // 已有退避冷却刚刚到期，立即无等待进入重协调
+                    waitMs = 0u;
+                }
             }
 
-            if (controlStop.load(std::memory_order_acquire))
+            if (waitMs > 0u)
+            {
+                if (controlWakeEvent)
+                {
+                    ::WaitForSingleObject(controlWakeEvent.Get(), waitMs);
+                }
+                else
+                {
+                    ::Sleep(waitMs);
+                }
+            }
+
+            if (controlStop.load(std::memory_order_acquire) || !running.load(std::memory_order_acquire))
             {
                 break;
             }
 
-            if (catalogRefreshPending.exchange(false, std::memory_order_acq_rel))
+            // 1. 系统唤醒重置全部退避计数与节流桶
+            if (wakeResetPending.exchange(false, std::memory_order_acq_rel))
             {
-                RefreshLocalCatalogWin32(true);
-                ReconcileWorkersWin32();
+                backoffTracker.ResetAll();
+                logThrottler.ResetAll();
+                transientDegradedOutputs.clear();
+                activeBackoffKeys.clear();
+                LogAudioInfo("[Audio] INFO system wake detected; cleared failure backoff and refreshing audio catalog.");
             }
 
-            // 推进 60ms 第一级静音探针
+            // 2. 处理用户显式解静音触发的单端点退避重置
+            {
+                std::vector<std::string> resetKeys;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    resetKeys.swap(pendingBackoffResetKeys);
+                }
+                for (auto const& k : resetKeys)
+                {
+                    backoffTracker.Reset(k);
+                    logThrottler.ResetKey(k);
+                    if (k.rfind("render::", 0u) == 0u)
+                    {
+                        transientDegradedOutputs.erase(k.substr(8u));
+                    }
+                }
+            }
+
+            // 3. 消费防社死紧急静音保护请求（由 Tray 线程或 IMMNotificationClient 异步派发）
+            if (antiEmbarrassmentGuardPending.exchange(false, std::memory_order_acq_rel))
+            {
+                EngageAntiEmbarrassmentMuteGuardWin32();
+            }
+
+            // 4. 收割所有已退出的 WASAPI 工作线程并记录退避/节流日志
+            bool const anyReaped = ReapExitedWorkersWin32();
+
+            // 5. 消费设备热插拔重枚举请求
+            bool const catalogRefreshed = catalogRefreshPending.exchange(false, std::memory_order_acq_rel);
+            if (catalogRefreshed)
+            {
+                RefreshLocalCatalogWin32(true);
+            }
+
+            // 6. 检查退避冷却是否到期并消费最新路由世代对账
+            uint64_t const nowMs = SteadyNowMs();
+            bool backoffDue = false;
+            for (auto const& k : activeBackoffKeys)
+            {
+                if (backoffTracker.CanAttempt(k, nowMs))
+                {
+                    backoffDue = true;
+                    break;
+                }
+            }
+            auto const pendingGen = routingCoordinator.ConsumePendingGeneration();
+            if (pendingGen.has_value() || catalogRefreshed || anyReaped || backoffDue)
+            {
+                ReconcileWorkersWin32(pendingGen.value_or(routingCoordinator.LatestGeneration()));
+            }
+
+            // 7. 消费合并后的硬件音量写请求（同套间 MTA 内安全执行 COM）
+            DrainPendingHardwareVolumesWin32();
+
+            // 8. 推进 60ms 第一级静音探针
             {
                 std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex);
                 if (level1MuteEngaged && loopbackProbe.IsActive())
@@ -3580,8 +4564,7 @@ namespace AudioMixer
                 }
             }
 
-            // 活跃流期间每 5000ms 上报一次诊断遥测
-            uint64_t const nowMs = SteadyNowMs();
+            // 9. 活跃流期间每 5000ms 上报一次诊断遥测
             if (!directHardwareBypass.load(std::memory_order_relaxed)
                 && (nowMs - lastDiagEmitMs) >= kDiagnosticIntervalMs)
             {
@@ -3606,6 +4589,11 @@ namespace AudioMixer
             }
         }
 
+        // 退出主循环后的第一件事：<= 50ms 优先恢复系统默认扬声器静音与清理注册表恢复项
+        RestoreAllLocalSilenceWin32();
+        silenceRestoredOnShutdown.store(true, std::memory_order_release);
+
+        // 随后在同 MTA 套间内安全注销全部 COM 回调并释放枚举器
         DetachAllEndpointVolumeCallbacksWin32();
         if (notifyClient != nullptr)
         {
@@ -3634,6 +4622,10 @@ namespace AudioMixer
     AudioMixerEngine::~AudioMixerEngine()
     {
         Stop();
+        if (m_leakImplOnShutdownTimeout)
+        {
+            (void)m_impl.release();
+        }
     }
 
     bool AudioMixerEngine::Start(
@@ -3656,18 +4648,27 @@ namespace AudioMixer
             m_impl->localCatalog = AudioCatalogSyncPacket{};
             m_impl->localCatalog.hostId = localHostId;
             m_impl->catalogRev = 0u;
+            m_impl->pendingBackoffResetKeys.clear();
+            m_impl->lastDesiredOutputMutedByGlobalId.clear();
         }
 
+        m_impl->routingCoordinator.ResetGenerations();
+        m_impl->routingCoordinator.ClearAllHardwareStates();
+        m_impl->antiEmbarrassmentGuardPending.store(false, std::memory_order_relaxed);
+        m_impl->wakeResetPending.store(false, std::memory_order_relaxed);
+        m_impl->silenceRestoredOnShutdown.store(false, std::memory_order_relaxed);
         m_impl->running.store(true, std::memory_order_release);
 
 #ifdef _WIN32
-        // 1. 启动时立即检查崩溃恢复记录，防上次异常退出导致默认扬声器永久死锁静音
-        m_impl->PerformCrashRecoveryMuteRestoreWin32();
+        // 1. 初始化全套可中断事件句柄（零 COM 调用，Tray 线程微秒级返回）
+        m_impl->controlWakeEvent.Reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        m_impl->loopbackStopEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        m_impl->micStopEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        m_impl->virtualMicStopEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        m_impl->udpStopEvent.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        m_impl->catalogRefreshPending.store(false, std::memory_order_relaxed);
 
-        // 2. 枚举本地全部 eRender / eCapture 设备并识别免费虚拟声卡白名单
-        m_impl->RefreshLocalCatalogWin32(true);
-
-        // 3. 启动双栈 UDP 49530 媒体 Socket 与收发线程
+        // 2. 启动双栈 UDP 49530 媒体 Socket 与收发线程
         if (m_impl->OpenUdpSocketWin32())
         {
             m_impl->udpStop.store(false, std::memory_order_relaxed);
@@ -3676,11 +4677,10 @@ namespace AudioMixer
         }
         else
         {
-            LogAudioWarn("AudioMixerEngine: failed to bind UDP audio media socket (49530..49545).");
+            LogAudioWarn("[Audio] WARN failed to bind UDP audio media socket (49530..49545).");
         }
 
-        // 4. 启动设备热插拔 & 探针监控控制线程
-        m_impl->controlWakeEvent.Reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        // 3. 拉起唯一常驻 MTA 后台控制线程（由其首轮执行崩溃恢复静音、全量枚举与首次对账）
         m_impl->controlStop.store(false, std::memory_order_relaxed);
         m_impl->controlThread = std::thread([impl = m_impl.get()]() { impl->ControlMonitorLoopWin32(); });
 #else
@@ -3698,20 +4698,119 @@ namespace AudioMixer
 
         m_impl->controlStop.store(true, std::memory_order_release);
         m_impl->udpStop.store(true, std::memory_order_release);
+        m_impl->loopbackVoluntaryStop.store(true, std::memory_order_release);
+        m_impl->loopbackStop.store(true, std::memory_order_release);
+        m_impl->micVoluntaryStop.store(true, std::memory_order_release);
+        m_impl->micStop.store(true, std::memory_order_release);
+        m_impl->virtualMicVoluntaryStop.store(true, std::memory_order_release);
+        m_impl->virtualMicStop.store(true, std::memory_order_release);
 
 #ifdef _WIN32
-        if (m_impl->controlWakeEvent)
-        {
-            ::SetEvent(m_impl->controlWakeEvent.Get());
-        }
-#endif
+        // 1. 第一时间关闭 UDP Socket（0ms 打断阻塞 recvfrom）并一次性唤醒全部事件
+        m_impl->CloseUdpSocketWin32();
+        if (m_impl->controlWakeEvent) ::SetEvent(m_impl->controlWakeEvent.Get());
+        if (m_impl->loopbackStopEvent) ::SetEvent(m_impl->loopbackStopEvent.Get());
+        if (m_impl->micStopEvent) ::SetEvent(m_impl->micStopEvent.Get());
+        if (m_impl->virtualMicStopEvent) ::SetEvent(m_impl->virtualMicStopEvent.Get());
+        if (m_impl->udpStopEvent) ::SetEvent(m_impl->udpStopEvent.Get());
 
-        // 先停止控制守望线程（避免其与后续停流争抢 workerLifecycleMutex）
+        for (size_t i = 0; i < kMaxActiveRenderers; ++i)
+        {
+            if (m_impl->renderSlots[i])
+            {
+                m_impl->renderSlots[i]->acceptingAudio.store(false, std::memory_order_release);
+                m_impl->renderSlots[i]->voluntaryStop.store(true, std::memory_order_release);
+                m_impl->renderSlots[i]->stopRequested.store(true, std::memory_order_release);
+                if (m_impl->renderSlots[i]->stopEvent)
+                {
+                    ::SetEvent(m_impl->renderSlots[i]->stopEvent.Get());
+                }
+            }
+        }
+
+        bool anyThreadTimedOut = false;
+        auto boundedJoin = [&](std::thread& th, DWORD timeoutMs, char const* label) -> bool {
+            if (!th.joinable()) return true;
+            HANDLE const h = static_cast<HANDLE>(th.native_handle());
+            DWORD const wr = (h != nullptr && h != INVALID_HANDLE_VALUE)
+                ? ::WaitForSingleObject(h, timeoutMs)
+                : WAIT_FAILED;
+            if (wr == WAIT_OBJECT_0)
+            {
+                th.join();
+                return true;
+            }
+            anyThreadTimedOut = true;
+            LogAudioError(std::string("[Audio] ERROR shutdown worker join timed out; detaching before process exit (")
+                + label + ")");
+            th.detach();
+            return false;
+        };
+
+        // 2. 有界等待常驻 MTA controlThread（<= 200ms，其退出循环后第一步即恢复系统默认扬声器静音）
+        bool const controlJoined = boundedJoin(m_impl->controlThread, 200u, "controlThread");
+        if (!m_impl->silenceRestoredOnShutdown.load(std::memory_order_acquire))
+        {
+            // 极端卡死兜底：若 controlThread 超时未能恢复静音，直接在退出路径尽力恢复
+            m_impl->RestoreAllLocalSilenceWin32();
+            m_impl->silenceRestoredOnShutdown.store(true, std::memory_order_release);
+        }
+
+        // 3. 对全部剩余 worker 线程（4 类 WASAPI + UDP）共享总预算 350ms 的有界等待
+        uint64_t const budgetStartMs = SteadyNowMs();
+        constexpr uint64_t kWorkerBudgetMs = 350u;
+        auto remainingBudgetMs = [&]() -> DWORD {
+            uint64_t const now = SteadyNowMs();
+            uint64_t const elapsed = (now >= budgetStartMs) ? (now - budgetStartMs) : 0u;
+            if (elapsed >= kWorkerBudgetMs) return 0u;
+            return static_cast<DWORD>(kWorkerBudgetMs - elapsed);
+        };
+
+        std::unique_lock<std::mutex> lifecycleLock(m_impl->workerLifecycleMutex, std::defer_lock);
+        bool const lockedLifecycle = controlJoined ? (lifecycleLock.lock(), true) : lifecycleLock.try_lock();
+        if (lockedLifecycle)
+        {
+            (void)boundedJoin(m_impl->loopbackThread, remainingBudgetMs(), "loopbackThread");
+            for (size_t i = 0; i < kMaxActiveRenderers; ++i)
+            {
+                if (m_impl->renderSlots[i] && m_impl->renderSlots[i]->worker.joinable())
+                {
+                    (void)boundedJoin(m_impl->renderSlots[i]->worker, remainingBudgetMs(), "renderSlot");
+                    m_impl->renderSlots[i]->inUse.store(false, std::memory_order_release);
+                }
+            }
+            (void)boundedJoin(m_impl->micThread, remainingBudgetMs(), "micThread");
+            (void)boundedJoin(m_impl->virtualMicThread, remainingBudgetMs(), "virtualMicThread");
+        }
+        else
+        {
+            anyThreadTimedOut = true;
+            LogAudioError("[Audio] ERROR shutdown worker join timed out; detaching before process exit (workerLifecycleMutex held)");
+        }
+
+        (void)boundedJoin(m_impl->udpSendThread, remainingBudgetMs(), "udpSendThread");
+        (void)boundedJoin(m_impl->udpRecvThread, remainingBudgetMs(), "udpRecvThread");
+
+        if (anyThreadTimedOut)
+        {
+            // 挂死驱动线程可能仍在访问 Impl 成员，推迟至进程退出由 OS 回收，杜绝析构 UAF
+            m_leakImplOnShutdownTimeout = true;
+        }
+        else
+        {
+            m_impl->CleanupWsaWin32();
+            m_impl->controlWakeEvent.Reset();
+            m_impl->loopbackStopEvent.Reset();
+            m_impl->micStopEvent.Reset();
+            m_impl->virtualMicStopEvent.Reset();
+            m_impl->udpStopEvent.Reset();
+            m_impl->ReleaseIdleRingsIfPossible();
+        }
+#else
         if (m_impl->controlThread.joinable())
         {
             m_impl->controlThread.join();
         }
-
         {
             std::lock_guard<std::mutex> lifecycleLock(m_impl->workerLifecycleMutex);
             m_impl->StopLoopbackWorker();
@@ -3719,7 +4818,6 @@ namespace AudioMixer
             m_impl->StopMicWorker();
             m_impl->StopVirtualMicWorker();
         }
-
         if (m_impl->udpSendThread.joinable())
         {
             m_impl->udpSendThread.join();
@@ -3728,19 +4826,10 @@ namespace AudioMixer
         {
             m_impl->udpRecvThread.join();
         }
-
-#ifdef _WIN32
-        {
-            std::lock_guard<std::mutex> lifecycleLock(m_impl->workerLifecycleMutex);
-            m_impl->RestoreAllLocalSilenceWin32();
-        }
-        m_impl->CloseUdpSocketWin32();
-        m_impl->controlWakeEvent.Reset();
-#else
         m_impl->boundUdpPort.store(0u, std::memory_order_release);
+        m_impl->ReleaseIdleRingsIfPossible();
 #endif
 
-        m_impl->ReleaseIdleRingsIfPossible();
         m_impl->aecActive.store(false, std::memory_order_release);
         m_impl->aecWanted.store(false, std::memory_order_release);
         m_impl->directHardwareBypass.store(true, std::memory_order_release);
@@ -3760,44 +4849,139 @@ namespace AudioMixer
         std::vector<AudioEndpointDescriptor> const& peerEndpoints,
         std::map<std::string, AudioStreamSubscriptionPacket> const& subscriptions,
         bool autoSpeakerAecEnabled,
-        bool isWiredLink)
+        bool isWiredLink,
+        std::vector<AudioEndpointDescriptor> const& localOutputBindings)
     {
         if (!m_impl) return;
 
         m_impl->isWiredLink.store(isWiredLink, std::memory_order_release);
+        bool computedBypass = true;
+#ifndef _WIN32
+        bool computedWantAec = false;
+#endif
         {
             std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+
+            // 同步原地外接屏显示绑定元数据（打通二级显示器功放静音与防双重衰减）
+            if (!localOutputBindings.empty())
+            {
+                m_impl->localOutputOverridesByUid.clear();
+                for (auto const& d : localOutputBindings)
+                {
+                    if (d.isInput || d.platformUid.empty()) continue;
+                    Impl::LocalOutputBindingOverride ov{};
+                    ov.gainMode = d.gainMode;
+                    ov.linkedDisplayKey = d.linkedDisplayKey;
+                    ov.displayName = d.displayName;
+                    m_impl->localOutputOverridesByUid[d.platformUid] = std::move(ov);
+                }
+                m_impl->ApplyLocalOutputOverridesLocked();
+            }
+
+            // 检测用户/远端解静音跳变：立即复位对应输出端点的退避计数
+            for (auto const& [gid, outSt] : state.outputDevices)
+            {
+                auto prevIt = m_impl->lastDesiredOutputMutedByGlobalId.find(gid);
+                bool const wasMuted = (prevIt != m_impl->lastDesiredOutputMutedByGlobalId.end()) && prevIt->second;
+                if (wasMuted && !outSt.muted)
+                {
+                    std::string const uid = StripHostPrefix(gid, m_impl->localHostId);
+                    if (!uid.empty())
+                    {
+                        m_impl->pendingBackoffResetKeys.push_back("render::" + uid);
+                    }
+                }
+                m_impl->lastDesiredOutputMutedByGlobalId[gid] = outSt.muted;
+            }
+
             m_impl->desiredState = state;
             m_impl->peerEndpoints = peerEndpoints;
             m_impl->subscriptions = subscriptions;
             m_impl->autoSpeakerAecEnabled = autoSpeakerAecEnabled;
+
+            // 纯内存快速预计算 DirectHardwareBypass，确保 Tray 线程紧随读取 IsDirectHardwareBypass() 零竞态
+            std::vector<std::string> activeLocalOutIds;
+            for (auto const& out : m_impl->localCatalog.outputs)
+            {
+                if (!out.isOnline || out.isSuspendedByDisconnect) continue;
+                auto it = state.outputDevices.find(out.globalId);
+                if (it != state.outputDevices.end() && !it->second.muted)
+                {
+                    activeLocalOutIds.push_back(out.globalId);
+                }
+            }
+            bool anyPeerSubSys = false;
+            bool hasInboundRemote = false;
+            for (auto const& [pid, entry] : m_impl->peerSessions)
+            {
+                (void)entry;
+                auto sIt = subscriptions.find(pid);
+                if (sIt != subscriptions.end() && sIt->second.wantSystemAudio)
+                {
+                    anyPeerSubSys = true;
+                }
+                auto hIt = state.hostSources.find(pid);
+                bool const hMuted = (hIt != state.hostSources.end() && hIt->second.muted);
+                int const hVol = (hIt != state.hostSources.end()) ? hIt->second.volume : 100;
+                if (!hMuted && hVol > 0 && !activeLocalOutIds.empty())
+                {
+                    hasInboundRemote = true;
+                }
+            }
+            int localHostVol = 100;
+            bool localHostMuted = false;
+            if (auto hIt = state.hostSources.find(m_impl->localHostId); hIt != state.hostSources.end())
+            {
+                localHostVol = hIt->second.volume;
+                localHostMuted = hIt->second.muted;
+            }
+            std::string const defGid = m_impl->defaultRenderPlatformUid.empty()
+                ? std::string{}
+                : MakeDeviceGlobalId(m_impl->localHostId, m_impl->defaultRenderPlatformUid);
+            computedBypass = StateReducer::ShouldUseDirectHardwareBypass(
+                hasInboundRemote, anyPeerSubSys, activeLocalOutIds, defGid, localHostVol, localHostMuted);
+
+#ifndef _WIN32
+            std::vector<AudioEndpointDescriptor> allCatalog = m_impl->localCatalog.outputs;
+            allCatalog.insert(allCatalog.end(), peerEndpoints.begin(), peerEndpoints.end());
+            bool micMuted = false;
+            if (state.activeMicGlobalId.has_value())
+            {
+                if (auto it = state.micStates.find(*state.activeMicGlobalId); it != state.micStates.end())
+                {
+                    micMuted = it->second.muted;
+                }
+            }
+            computedWantAec = StateReducer::ShouldActivateAec3(
+                state.activeMicGlobalId, micMuted, allCatalog, state.outputDevices, autoSpeakerAecEnabled);
+#endif
         }
+
+        m_impl->directHardwareBypass.store(computedBypass, std::memory_order_release);
+        (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
 
 #ifdef _WIN32
         if (m_impl->running.load(std::memory_order_acquire))
         {
-            m_impl->ReconcileWorkersWin32();
+            m_impl->SignalControlWakeWin32();
         }
 #else
-        // 非 Win32 宿主机同步计算 AEC3 与直通状态以便单测校验
-        std::vector<AudioEndpointDescriptor> allCatalog;
+        m_impl->aecWanted.store(computedWantAec, std::memory_order_release);
+        m_impl->aecActive.store(computedWantAec, std::memory_order_release);
+#endif
+    }
+
+    void AudioMixerEngine::NotifySystemWake()
+    {
+        if (!m_impl) return;
+        m_impl->wakeResetPending.store(true, std::memory_order_release);
+        (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
+#ifdef _WIN32
+        m_impl->catalogRefreshPending.store(true, std::memory_order_release);
+        if (m_impl->running.load(std::memory_order_acquire))
         {
-            std::lock_guard<std::mutex> lock(m_impl->stateMutex);
-            allCatalog = m_impl->localCatalog.outputs;
-            allCatalog.insert(allCatalog.end(), peerEndpoints.begin(), peerEndpoints.end());
+            m_impl->SignalControlWakeWin32();
         }
-        bool micMuted = false;
-        if (state.activeMicGlobalId.has_value())
-        {
-            if (auto it = state.micStates.find(*state.activeMicGlobalId); it != state.micStates.end())
-            {
-                micMuted = it->second.muted;
-            }
-        }
-        bool const wantAec = StateReducer::ShouldActivateAec3(
-            state.activeMicGlobalId, micMuted, allCatalog, state.outputDevices, autoSpeakerAecEnabled);
-        m_impl->aecWanted.store(wantAec, std::memory_order_release);
-        m_impl->aecActive.store(wantAec, std::memory_order_release);
 #endif
     }
 
@@ -3836,10 +5020,11 @@ namespace AudioMixer
             m_impl->peerSessionsVersion.fetch_add(1u, std::memory_order_release);
         }
 
+        (void)m_impl->routingCoordinator.SubmitRoutingUpdate();
 #ifdef _WIN32
         if (m_impl->running.load(std::memory_order_acquire))
         {
-            m_impl->ReconcileWorkersWin32();
+            m_impl->SignalControlWakeWin32();
         }
 #endif
     }
@@ -3859,8 +5044,15 @@ namespace AudioMixer
         std::string const platformUid = StripHostPrefix(endpointUid, hostIdCopy);
 
 #ifdef _WIN32
-        return m_impl->SetEndpointHardwareVolumeWin32(platformUid, volume0To100, muted);
+        // 写入合并表（最新值覆盖旧值）并异步唤醒 MTA 控制线程消费执行 COM，零阻塞 Tray 线程
+        m_impl->routingCoordinator.EnqueueHardwareVolume(platformUid, volume0To100, muted);
+        if (m_impl->running.load(std::memory_order_acquire))
+        {
+            m_impl->SignalControlWakeWin32();
+        }
+        return true;
 #else
+        m_impl->routingCoordinator.EnqueueHardwareVolume(platformUid, volume0To100, muted);
         std::lock_guard<std::mutex> lock(m_impl->echoGuardMutex);
         m_impl->echoGuard.RecordWrite(platformUid, std::clamp(volume0To100, 0, 100), muted, SteadyNowMs());
         return true;
@@ -3870,8 +5062,12 @@ namespace AudioMixer
     void AudioMixerEngine::EngageAntiEmbarrassmentMuteGuard()
     {
         if (!m_impl) return;
+        m_impl->antiEmbarrassmentGuardPending.store(true, std::memory_order_release);
 #ifdef _WIN32
-        m_impl->EngageAntiEmbarrassmentMuteGuardWin32();
+        if (m_impl->running.load(std::memory_order_acquire))
+        {
+            m_impl->SignalControlWakeWin32();
+        }
 #endif
     }
 

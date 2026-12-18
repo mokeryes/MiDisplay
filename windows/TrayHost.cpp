@@ -308,19 +308,19 @@ namespace
                 child.close();
             }
 
-            // 2. 卸载全局热键与低级键盘钩子，并还原全部 Gamma 消隐与软熄屏背光
+            // 2. 立即挂载 1.5s 退出看门狗：保障后续热键卸载、音频停流与析构阶段均受防僵尸兜底保护
+            std::thread([] {
+                Sleep(1500);
+                TerminateProcess(GetCurrentProcess(), 0);
+            }).detach();
+
+            // 3. 卸载全局热键与低级键盘钩子，并执行退出恢复（优先还原光标与屏幕，再有界停音频）
             hotkeys.Stop();
             keys.Stop();
             if (state)
             {
                 state->PrepareForShutdown();
             }
-
-            // 3. 兜底防僵尸保护：若底层蓝牙驱动或第三方线程在析构阶段阻塞超过 1.5s，强制结束进程绝不残留任务管理器
-            std::thread([] {
-                Sleep(1500);
-                TerminateProcess(GetCurrentProcess(), 0);
-            }).detach();
             state.reset();
             return 0;
         }
