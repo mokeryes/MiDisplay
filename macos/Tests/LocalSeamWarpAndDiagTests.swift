@@ -277,19 +277,19 @@ private func testAntiBounceCooldownAndHysteresis() {
 }
 
 private func testSoftKvmAbsoluteSuppression() {
-    // 1. 状态映射验证
-    lswAssert(LocalSeamWarpEngine.isSuppressed(by: .armedLocal), "armedLocal must suppress local seam warp")
+    // 1. 状态映射验证（Toggle 常驻 ArmedLocal 不再静音本机双屏接缝，仅 CrossedToPeer / ControlledByPeer 让位）
+    lswAssert(!LocalSeamWarpEngine.isSuppressed(by: .armedLocal), "armedLocal must NOT suppress local seam warp in Toggle mode")
     lswAssert(LocalSeamWarpEngine.isSuppressed(by: .crossedToPeer(sessionId: 99)), "crossedToPeer must suppress local seam warp")
     lswAssert(LocalSeamWarpEngine.isSuppressed(by: .controlledByPeer(sessionId: 99)), "controlledByPeer must suppress local seam warp")
     lswAssert(!LocalSeamWarpEngine.isSuppressed(by: .locked), "locked must NOT suppress local seam warp")
     lswAssert(!LocalSeamWarpEngine.isSuppressed(by: .blockedNoPeerDisplay), "blockedNoPeerDisplay must NOT suppress local seam warp")
 
-    // 2. ArmedLocal / CrossedToPeer / ControlledByPeer 期间 100% 静音让位并清空追踪基准（防止恢复后拿旧坐标误跳）
+    // 2. ArmedLocal 正常重映射本机双屏接缝；CrossedToPeer / isSuppressedBySoftKvm=true 100% 静音让位并清空追踪基准
     var engine = LocalSeamWarpEngine(localHostId: "mac-local", displays: makeTestDisplaysTwoSideBySide())
     _ = engine.processCursorMove(to: CGPoint(x: 2550, y: 720), nowMs: 3000, softKvmState: .locked)
 
     let armedResult = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3010, softKvmState: .armedLocal)
-    lswAssert(armedResult == nil, "ArmedLocal must return nil")
+    lswAssert(armedResult != nil, "ArmedLocal must allow local intra-host seam warp")
 
     let crossedResult = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3020, softKvmState: .crossedToPeer(sessionId: 7))
     lswAssert(crossedResult == nil, "CrossedToPeer must return nil")
@@ -297,10 +297,10 @@ private func testSoftKvmAbsoluteSuppression() {
     let boolSuppressedResult = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3030, isSuppressedBySoftKvm: true)
     lswAssert(boolSuppressedResult == nil, "isSuppressedBySoftKvm=true must return nil")
 
-    // 3. Soft KVM 回到 locked 后，首帧重新锚定不误跳，随后正常跨越接缝重映射
-    let firstAfterResume = engine.processCursorMove(to: CGPoint(x: 2550, y: 720), nowMs: 3040, softKvmState: .locked)
+    // 3. Soft KVM 回到 locked 后，首帧重新锚定不误跳，随后正常跨越接缝重映射（离开滞回带且超过冷却期）
+    let firstAfterResume = engine.processCursorMove(to: CGPoint(x: 2540, y: 720), nowMs: 3240, softKvmState: .locked)
     lswAssert(firstAfterResume == nil, "First move after Soft KVM suppression must re-anchor cleanly without stale teleport")
-    let resumed = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3050, softKvmState: .locked)
+    let resumed = engine.processCursorMove(to: CGPoint(x: 2562, y: 720), nowMs: 3250, softKvmState: .locked)
     lswAssert(resumed != nil, "After re-anchoring in locked state, local seam warp should resume cleanly")
 }
 

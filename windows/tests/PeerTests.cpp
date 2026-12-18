@@ -2593,21 +2593,21 @@ namespace
         LocalSeamWarpEngine engine("win-local", { left, right, peerLocal }, cfg);
         EXPECT_EQ(engine.IntraHostSeams().size(), size_t(1));
 
-        // 4. Soft KVM ArmedLocal / CrossedToPeer / ControlledByPeer 100% 静音让位并清空追踪基准（防止恢复后误跳）
-        EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::ArmedLocal));
+        // 4. Toggle 模式下 ArmedLocal 不再静音本机双屏接缝；CrossedToPeer / ControlledByPeer 100% 静音让位并清空追踪基准
+        EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::ArmedLocal));
         EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::CrossedToPeer));
         EXPECT_TRUE(IsSuppressedBySoftKvm(SoftKvm::KvmState::ControlledByPeer));
         EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::Locked));
         EXPECT_TRUE(!IsSuppressedBySoftKvm(SoftKvm::KvmState::BlockedNoPeerDisplay));
 
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2550.0, 720.0 }, 1000, SoftKvm::KvmState::Locked).has_value());
-        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1010, SoftKvm::KvmState::ArmedLocal).has_value());
+        EXPECT_TRUE(engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1010, SoftKvm::KvmState::ArmedLocal).has_value());
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1020, SoftKvm::KvmState::CrossedToPeer).has_value());
         EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1030, true).has_value());
 
-        // 5. Soft KVM 恢复 Locked -> 首帧重新锚定不误跳，随后正常跨接缝重映射
-        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2550.0, 720.0 }, 1035, SoftKvm::KvmState::Locked).has_value());
-        auto firstWarp = engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1040, SoftKvm::KvmState::Locked);
+        // 5. Soft KVM 恢复 Locked -> 首帧重新锚定不误跳，随后（离开 12px 滞回带且超过冷却期）正常跨接缝重映射
+        EXPECT_TRUE(!engine.ProcessCursorMove(Point2D{ 2540.0, 720.0 }, 1235, SoftKvm::KvmState::Locked).has_value());
+        auto firstWarp = engine.ProcessCursorMove(Point2D{ 2562.0, 720.0 }, 1240, SoftKvm::KvmState::Locked);
         EXPECT_TRUE(firstWarp.has_value());
         EXPECT_EQ(firstWarp->sourceDisplayKey, std::string("disp-27"));
         EXPECT_EQ(firstWarp->targetDisplayKey, std::string("disp-14"));
