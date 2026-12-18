@@ -147,11 +147,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         if let transferTip = sync.menuBarTransferTooltip {
             tooltip = transferTip
         } else if kvmCursorLockedOnPeer {
-            tooltip = "MiDisplay · 光标已锁定在 \(state.kvmLockedPeerName)"
+            tooltip = "MiDisplay · 共享光标已锁定在 \(state.kvmActiveFocusHostName)"
         } else if kvmCrossingActive {
-            tooltip = state.softKvm.role == .controller
-                ? "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
-                : "MiDisplay · 跨屏已激活"
+            tooltip = "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
         } else {
             tooltip = "MiDisplay（左键打开控制面板，右键开关面板模块）"
         }
@@ -811,7 +809,7 @@ private struct ContextPopoverContent: View {
 
             // Level 2 · 悬浮胶囊快捷操作
             VStack(spacing: 8) {
-                if state.softKvm.role == .controller && state.peerLink.pairedPeer != nil {
+                if state.peerLink.pairedPeer != nil {
                     let canToggleCrossing = state.softKvm.isEnabled && state.peerLink.isConnected
                     GlassControlGroup(spacing: 8) {
                         HStack(spacing: 8) {
@@ -823,13 +821,13 @@ private struct ContextPopoverContent: View {
                                 onDismiss()
                                 state.toggleKvmCrossing()
                             }
-                            if state.kvmCursorLockedOnPeer {
+                            if state.kvmCrossingActive {
                                 ContextActionCapsule(
-                                    icon: "arrow.uturn.backward",
-                                    title: "收回光标至主控端"
+                                    icon: state.kvmCursorLockedOnPeer ? "lock.open" : "lock",
+                                    title: state.kvmCursorLockedOnPeer ? "解锁跨屏边" : "锁定当前屏"
                                 ) {
                                     onDismiss()
-                                    state.reclaimKvmCursor()
+                                    state.toggleKvmCursorLock()
                                 }
                             }
                         }

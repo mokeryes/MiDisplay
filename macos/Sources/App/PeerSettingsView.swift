@@ -1148,10 +1148,6 @@ private struct SynergyControlsCard: View {
             get: { clipboardSync.isEnabled },
             set: { clipboardSync.isEnabled = $0 }
         )
-        let roleBinding = Binding<SoftKvmRole>(
-            get: { softKvm.role },
-            set: { softKvm.setRole($0) }
-        )
 
         AirCard {
             VStack(alignment: .leading, spacing: 0) {
@@ -1180,23 +1176,14 @@ private struct SynergyControlsCard: View {
 
                 rowDivider(p)
 
-                // Row 2: 设备角色（主控 / 被控）
-                controlRow(p, icon: "switch.2", title: "设备角色") {
-                    GlassSegmentedCapsule(
-                        selection: roleBinding,
-                        options: [SoftKvmRole.controller, .controlled],
-                        height: 30
-                    ) { role in
-                        role == .controller ? "主控" : "被控"
-                    }
-                    .frame(width: 132)
-                }
+                // Row 2: 穿越快捷键（双端常驻，支持录制自定义 + 一键恢复默认 ⌃ + ⌘ + K）
+                KvmToggleHotkeyControlRow(softKvm: softKvm)
 
-                if softKvm.role == .controller {
-                    rowDivider(p)
+                rowDivider(p)
 
-                    // Row 3: 穿越快捷键（Toggle 模式可点击录制自定义 + 一键恢复默认 ⌃ + ⌘ + K，仅主控显示）
-                    KvmToggleHotkeyControlRow(softKvm: softKvm)
+                // Row 3: 切源自动跟随焦点（双端常驻，绑定 Config.softKvmSwitchFocusFollow）
+                controlRow(p, icon: "arrow.triangle.2.circlepath", title: "切源自动跟随焦点") {
+                    InkToggle(isOn: $softKvm.switchFocusFollow, useJadeWhenOn: true)
                 }
 
                 rowDivider(p)
