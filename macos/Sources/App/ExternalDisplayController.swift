@@ -2,11 +2,11 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
-/// Tier 2 (DDC/CI 硬件 I2C) 与 Tier 3 (软件 Gamma LUT 调光) 非智能外接显示器控制器：
-/// - 自动异步探测 DDC/CI 能力（亮度 0x10、音量 0x62、静音 0x8D、输入源 0x60 及 Capabilities 串）；
-/// - 硬件不可达、被 HDR 锁定或用户主动切换时，无缝降级为「软件调光模式」；
-/// - 完整支持亮度键 1% 封顶、3 秒长按软熄屏、一键唤醒至 10%、VolumeHUD 浮层与按屏音量键接管开关；
-/// - 暴露 `edidDisplayKey` 与 `anchoredLocalInputCode`，供 Phase 2 Peer Link 双向切源中继直接消费。
+/// 非智能外接显示器控制器（支持 Tier 0 原生 DisplayServices、Tier 2 DDC/CI 硬件 I2C、Tier 3 SDR 软件 Gamma、Tier 4 点击穿透 Alpha 遮罩）：
+/// - 自动异步只读探测 DDC/CI 能力（亮度 0x10、对比度 0x12、音量 0x62、静音 0x8D、输入源 0x60/0xF4 及 Capabilities 串，严禁 75% 盲写探活）；
+/// - 硬件不可达、EDR/HDR 活跃、Gamma 写入失败或用户主动切换时，自动降级为 Tier 3 软件 Gamma 或 Tier 4 点击穿透黑色 Alpha 遮罩；
+/// - 完整支持亮度键 1% 封顶、3 秒长按软熄屏（Tier 4 软熄屏全黑 1.0，常规滑块严格 <= 0.88）、一键唤醒至 10%、VolumeHUD 浮层与按屏音量键接管开关；
+/// - 暴露 `edidDisplayKey`、`anchoredLocalInputCode`、`controlTier` 与 `inputLearningCandidates`，供 UI Portal 与 Peer Link 双向切源消费。
 @MainActor
 final class ExternalDisplayController: ObservableObject, Identifiable {
     let id: UUID
@@ -14,18 +14,23 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
 
     @Published var display: SystemDisplayInfo
     @Published private(set) var backendKind: DisplayControlBackendKind
+    @Published private(set) var controlTier: DisplayControlTier
+    @Published private(set) var alphaOverlayTriggerReasons: [AlphaDimmingTriggerReason] = []
     @Published private(set) var isProbing = false
     @Published private(set) var hasProbedOnce = false
     @Published private(set) var capabilities: DdcCapabilitiesSummary = .none
     @Published var settings: DdcDisplaySettings
 
     @Published var brightness: Double = 100
+    @Published var contrast: Double = 50
     @Published private(set) var isScreenOff = false
     @Published var volume: Double = 50
     @Published var isMuted = false
     @Published private(set) var currentInputCode: UInt16?
+    @Published private(set) var currentInputSpec: DdcInputPortSpec?
     @Published private(set) var anchoredLocalInputCode: UInt16?
     @Published private(set) var lastSwitchedInputCode: UInt16?
+    @Published private(set) var lastSwitchedInputSpec: DdcInputPortSpec?
     @Published private(set) var lastError: String?
 
     var onStateChange: (() -> Void)?
@@ -45,8 +50,10 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
     private var holdCountdownDisplayId: CGDirectDisplayID?
 
     private var isDraggingBrightness = false
+    private var isDraggingContrast = false
     private var isDraggingVolume = false
     private var lastKnownBrightness: Int = 100
+    private var lastKnownContrast: Int = 50
     private var lastKnownVolume: Int = 50
     private var ddcBlankedForScreenOff = false
 
@@ -59,13 +66,25 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         self.settings = loaded
         self.anchoredLocalInputCode = loaded.lastAnchoredLocalInputCode
         self.currentInputCode = loaded.lastAnchoredLocalInputCode
-        self.backendKind = loaded.forceSoftwareGamma ? .softwareGamma : .softwareGamma
+        self.currentInputSpec = loaded.lastAnchoredLocalInputCode.map { DdcInputPortSpec(value: $0) }
+        if let savedContrast = loaded.lastRememberedContrastPercent {
+            let clamped = min(max(savedContrast, 0), 100)
+            self.lastKnownContrast = clamped
+            self.contrast = Double(clamped)
+        }
+        self.backendKind = .softwareGamma
+        self.controlTier = loaded.forceAlphaOverlay ? .alphaOverlay : .softwareGamma
     }
 
     var displayId: CGDirectDisplayID { display.id }
     var edidDisplayKey: String { display.edidDisplayKey }
     var displayName: String { settings.resolvedDisplayName(systemName: display.name) }
     var online: Bool { display.isActive || display.isOnline }
+    var isUsingAlphaOverlay: Bool { controlTier == .alphaOverlay }
+    var supportsContrast: Bool { backendKind == .ddc && capabilities.supportsContrast }
+    var recommendsSoftwareOverlayFallback: Bool {
+        capabilities.recommendsSoftwareOverlayFallback || controlTier.isSoftwareDimming
+    }
 
     var inputOptions: [DdcInputSourceOption] {
         DdcInputPresetCatalog.resolveInputOptions(
@@ -78,9 +97,19 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         )
     }
 
+    /// 供端口学习向导直接消费的候选切源列表（自动过滤本机锚定口，含 16-bit 与 LG 0xF4 预设）
+    var inputLearningCandidates: [DdcInputLearningCandidate] {
+        DdcInputPresetCatalog.learningCandidates(
+            vendorId: display.vendorId,
+            capabilityInputCodes: capabilities.detectedInputCodes,
+            anchoredLocalCode: anchoredLocalInputCode,
+            existingCustomPorts: settings.customInputPorts
+        )
+    }
+
     var anchoredInputLabel: String? {
         guard let code = anchoredLocalInputCode else { return nil }
-        if let option = inputOptions.first(where: { $0.code == code }) {
+        if let option = inputOptions.first(where: { $0.code == code && $0.vcpOpcode == DdcVcpCode.inputSource }) {
             return option.label
         }
         return DdcInputPresetCatalog.defaultLabel(for: code, vendorId: display.vendorId)
@@ -90,16 +119,26 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         if isProbing && !hasProbedOnce {
             return "正在探测 DDC/CI…"
         }
-        switch backendKind {
-        case .ddc:
+        switch controlTier {
+        case .builtinDisplayServices:
+            return "Apple 原生亮度控制"
+        case .smartMonitor:
+            return "智能显示器"
+        case .hardwareDdc:
             if capabilities.isBlindWriteBrightness {
                 return "DDC/CI 硬件控制（盲写）"
             }
             return "DDC/CI 硬件控制"
         case .softwareGamma:
             return settings.forceSoftwareGamma ? "软件调光模式（手动）" : "软件调光模式"
-        case .smart:
-            return "智能显示器"
+        case .alphaOverlay:
+            if settings.forceAlphaOverlay {
+                return "软件遮罩模式（手动）"
+            }
+            if alphaOverlayTriggerReasons.contains(.edrOrHdrActive) {
+                return "软件遮罩模式（HDR/EDR）"
+            }
+            return "软件遮罩模式"
         }
     }
 
@@ -107,23 +146,27 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         if isProbing && !hasProbedOnce {
             return "探测中"
         }
-        switch backendKind {
-        case .ddc:
+        switch controlTier {
+        case .builtinDisplayServices:
+            return "原生控光"
+        case .smartMonitor:
+            return "智能屏"
+        case .hardwareDdc:
             return capabilities.isBlindWriteBrightness ? "DDC 盲写" : "DDC/CI"
         case .softwareGamma:
             return "软件调光"
-        case .smart:
-            return "智能屏"
+        case .alphaOverlay:
+            return "软件遮罩"
         }
     }
 
     var canHandleBrightnessKey: Bool {
-        display.isActive && DisplayBackendClassifier.shouldInterceptBrightnessKeys(backend: backendKind)
+        display.isActive && DisplayBackendClassifier.shouldInterceptBrightnessKeys(tier: controlTier, display: display)
     }
 
     var canHandleVolumeKey: Bool {
         display.isActive && DisplayBackendClassifier.shouldInterceptVolumeKeys(
-            backend: backendKind,
+            tier: controlTier,
             capabilities: capabilities,
             settings: settings
         )
@@ -134,6 +177,9 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
     func updateDisplay(_ newDisplay: SystemDisplayInfo) {
         let becameActive = !display.isActive && newDisplay.isActive
         display = newDisplay
+        if controlTier == .alphaOverlay {
+            AlphaDimmingOverlayManager.shared.syncOverlayFrames()
+        }
         if becameActive && !isProbing {
             startProbe(force: false)
         }
@@ -148,6 +194,8 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         let gen = probeGeneration
         let snapshot = display
         let prevAnchored = settings.lastAnchoredLocalInputCode
+        let rememberedBrightness = settings.lastRememberedBrightnessPercent
+        let rememberedContrast = settings.lastRememberedContrastPercent
 
         isProbing = true
         lastError = nil
@@ -168,7 +216,9 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
                 probeResult = DdcDriverMac.probe(
                     display: snapshot,
                     queue: queue,
-                    previouslyAnchoredCode: prevAnchored
+                    previouslyAnchoredCode: prevAnchored,
+                    rememberedBrightnessPercent: rememberedBrightness,
+                    rememberedContrastPercent: rememberedContrast
                 )
             } else {
                 probeQueue = nil
@@ -212,34 +262,82 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         if let anchored = result.localPortAnchor.anchoredLocalInputCode {
             anchoredLocalInputCode = anchored
             currentInputCode = anchored
+            currentInputSpec = DdcInputPortSpec(value: anchored)
             if settings.lastAnchoredLocalInputCode != anchored {
                 settings.lastAnchoredLocalInputCode = anchored
                 settingsStore.save(settings)
             }
         }
 
-        let resolvedBackend = DisplayBackendClassifier.classify(
+        let edrHeadroom = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+        let displayServicesAvailable = BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay(display)
+            && BuiltinDisplayServicesDriver.shared.probeBrightnessControl(for: display.id) != nil
+
+        let resolvedTier = DisplayBackendClassifier.classifyTier(
             display: display,
             probeResult: result,
-            userForceSoftwareGamma: settings.forceSoftwareGamma
-        ) ?? .softwareGamma
-        backendKind = resolvedBackend
+            userForceSoftwareGamma: settings.forceSoftwareGamma,
+            userForceAlphaOverlay: settings.forceAlphaOverlay,
+            maximumEdrComponentValue: edrHeadroom,
+            gammaWriteFailed: false,
+            displayServicesAvailable: displayServicesAvailable
+        )
+        controlTier = resolvedTier
+        backendKind = resolvedTier.legacyBackendKind ?? .softwareGamma
 
-        if resolvedBackend == .ddc, let queue {
-            ddcQueue = queue
-            queue.onPersistentWriteFailure = { [weak self] failures in
-                Task { @MainActor [weak self] in
-                    self?.handlePersistentDdcWriteFailure(count: failures)
+        switch resolvedTier {
+        case .builtinDisplayServices:
+            queue?.cancel()
+            ddcQueue = nil
+            alphaOverlayTriggerReasons = []
+            SoftwareGammaDimmer.shared.restore(displayId: display.id)
+            AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
+            if let nativePct = BuiltinDisplayServicesDriver.shared.readBrightnessPercent(for: display.id) {
+                lastKnownBrightness = nativePct
+                brightness = Double(nativePct)
+                isScreenOff = (nativePct == 0)
+            }
+            AppLogger.shared.info(
+                "[\(displayName)] 启用 Tier 0 DisplayServices 原生控光 (brightness=\(lastKnownBrightness), edid=\(edidDisplayKey))",
+                category: .ddc
+            )
+
+        case .hardwareDdc:
+            if let queue {
+                ddcQueue = queue
+                queue.onPersistentWriteFailure = { [weak self] failures in
+                    Task { @MainActor [weak self] in
+                        self?.handlePersistentDdcWriteFailure(count: failures)
+                    }
                 }
             }
-            // 若此前使用软件 Gamma 调暗过，切回硬件 DDC 前先还原原厂 LUT
+            alphaOverlayTriggerReasons = []
+            // 若此前使用软件 Gamma 或遮罩调暗过，切回硬件 DDC 前先还原
             SoftwareGammaDimmer.shared.restore(displayId: display.id)
+            AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
 
+            var settingsChanged = false
             if let b = result.initialBrightnessPercent {
                 let clamped = min(max(b, 0), 100)
                 lastKnownBrightness = clamped
                 brightness = Double(clamped)
                 isScreenOff = (clamped == 0)
+                if settings.lastRememberedBrightnessPercent != clamped {
+                    settings.lastRememberedBrightnessPercent = clamped
+                    settingsChanged = true
+                }
+            }
+            if let c = result.initialContrastPercent {
+                let clamped = min(max(c, 0), 100)
+                lastKnownContrast = clamped
+                contrast = Double(clamped)
+                if settings.lastRememberedContrastPercent != clamped {
+                    settings.lastRememberedContrastPercent = clamped
+                    settingsChanged = true
+                }
+            }
+            if settingsChanged {
+                settingsStore.save(settings)
             }
             if let v = result.initialVolumePercent {
                 let clamped = min(max(v, 0), 100)
@@ -255,12 +353,15 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
                 preMuteVolumePercent: max(1, lastKnownVolume)
             )
             AppLogger.shared.info(
-                "[\(displayName)] DDC/CI 探测成功: brightness=\(result.initialBrightnessPercent.map(String.init) ?? "-") (max=\(result.capabilities.brightnessMax), blind=\(result.capabilities.isBlindWriteBrightness)), volume=\(result.capabilities.supportsVolume), muteVcp=\(result.capabilities.supportsMuteVcp), input=\(result.capabilities.supportsInputSwitch), anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"), edid=\(edidDisplayKey)",
+                "[\(displayName)] DDC/CI 探测成功: brightness=\(result.initialBrightnessPercent.map(String.init) ?? "-") (max=\(result.capabilities.brightnessMax), readable=\(result.capabilities.isBrightnessReadable), blind=\(result.capabilities.isBlindWriteBrightness)), contrast=\(result.capabilities.supportsContrast ? (result.initialContrastPercent.map(String.init) ?? "-") : "no"), volume=\(result.capabilities.supportsVolume), muteVcp=\(result.capabilities.supportsMuteVcp), input=\(result.capabilities.supportsInputSwitch), anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"), edid=\(edidDisplayKey)",
                 category: .ddc
             )
-        } else {
+
+        case .softwareGamma:
             queue?.cancel()
             ddcQueue = nil
+            alphaOverlayTriggerReasons = []
+            AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
             if let existingGamma = SoftwareGammaDimmer.shared.currentBrightness(for: display.id) {
                 lastKnownBrightness = existingGamma
                 brightness = Double(existingGamma)
@@ -271,9 +372,38 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
                 isScreenOff = false
             }
             AppLogger.shared.info(
-                "[\(displayName)] 启用软件调光模式 (hasI2C=\(result.hasI2CTransport), forceGamma=\(settings.forceSoftwareGamma), edid=\(edidDisplayKey))",
+                "[\(displayName)] 启用 Tier 3 软件调光模式 (hasI2C=\(result.hasI2CTransport), forceGamma=\(settings.forceSoftwareGamma), edid=\(edidDisplayKey))",
                 category: .ddc
             )
+
+        case .alphaOverlay:
+            queue?.cancel()
+            ddcQueue = nil
+            SoftwareGammaDimmer.shared.restore(displayId: display.id)
+            alphaOverlayTriggerReasons = AlphaDimmingPolicy.triggerReasons(
+                maximumExtendedDynamicRangeColorComponentValue: edrHeadroom,
+                gammaWriteFailed: false,
+                isVirtualOrDisplayLink: AlphaDimmingPolicy.isVirtualOrDisplayLink(display),
+                userForced: settings.forceAlphaOverlay
+            )
+            if let existingOverlay = AlphaDimmingOverlayManager.shared.currentBrightness(for: display.id) {
+                lastKnownBrightness = existingOverlay
+                brightness = Double(existingOverlay)
+                isScreenOff = (AlphaDimmingOverlayManager.shared.currentAlpha(for: display.id) >= AlphaDimmingPolicy.softOffAlpha - 0.001)
+            } else {
+                lastKnownBrightness = 100
+                brightness = 100
+                isScreenOff = false
+            }
+            AppLogger.shared.info(
+                "[\(displayName)] 启用 Tier 4 软件遮罩模式 (edr=\(String(format: "%.2f", edrHeadroom)), reasons=\(alphaOverlayTriggerReasons.map(\.rawValue).joined(separator: ",")), edid=\(edidDisplayKey))",
+                category: .ddc
+            )
+
+        case .smartMonitor:
+            queue?.cancel()
+            ddcQueue = nil
+            alphaOverlayTriggerReasons = []
         }
 
         onStateChange?()
@@ -286,9 +416,56 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             category: .ddc
         )
         backendKind = .softwareGamma
-        lastError = "DDC/CI 硬件写入无响应，已自动切换为软件调光模式"
         let current = min(max(lastKnownBrightness, 0), 100)
-        _ = SoftwareGammaDimmer.shared.setBrightness(current, for: display.id)
+        let edrHeadroom = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+        let gammaRes = SoftwareGammaDimmer.shared.setBrightnessWithResult(current, for: display.id, edrHeadroom: edrHeadroom)
+        if gammaRes.shouldFallbackToAlphaOverlay {
+            degradeSoftwareGammaToAlphaOverlay(
+                targetBrightness: current,
+                isSoftScreenOff: isScreenOff,
+                edrHeadroom: edrHeadroom,
+                gammaResult: gammaRes
+            )
+            lastError = "DDC/CI 硬件写入无响应，已自动切换为软件遮罩模式"
+        } else {
+            controlTier = .softwareGamma
+            alphaOverlayTriggerReasons = []
+            lastError = "DDC/CI 硬件写入无响应，已自动切换为软件调光模式"
+        }
+        onStateChange?()
+    }
+
+    private func degradeSoftwareGammaToAlphaOverlay(
+        targetBrightness: Int,
+        isSoftScreenOff: Bool,
+        edrHeadroom: Double,
+        gammaResult: SoftwareGammaApplyResult
+    ) {
+        SoftwareGammaDimmer.shared.restore(displayId: display.id)
+        controlTier = .alphaOverlay
+        backendKind = .softwareGamma
+        let gammaFailed: Bool
+        switch gammaResult {
+        case .captureFailed, .writeFailed:
+            gammaFailed = true
+        case .applied, .rejectedBuiltin, .blockedByEdrOrHdr:
+            gammaFailed = false
+        }
+        alphaOverlayTriggerReasons = AlphaDimmingPolicy.triggerReasons(
+            maximumExtendedDynamicRangeColorComponentValue: edrHeadroom,
+            gammaWriteFailed: gammaFailed,
+            isVirtualOrDisplayLink: AlphaDimmingPolicy.isVirtualOrDisplayLink(display),
+            userForced: settings.forceAlphaOverlay
+        )
+        _ = AlphaDimmingOverlayManager.shared.setBrightness(
+            targetBrightness,
+            for: display.id,
+            isSoftScreenOff: isSoftScreenOff
+        )
+        AppLogger.shared.info(
+            "[\(displayName)] Tier 3 软件 Gamma 不可用（\(gammaResult)），已无缝降级至 Tier 4 点击穿透黑色遮罩模式",
+            category: .ddc
+        )
         onStateChange?()
     }
 
@@ -309,10 +486,12 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             ddcBlankedForScreenOff = false
         }
         SoftwareGammaDimmer.shared.restore(displayId: display.id)
+        AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
     }
 
     func cancelActiveDrags() {
         isDraggingBrightness = false
+        isDraggingContrast = false
         isDraggingVolume = false
     }
 
@@ -327,21 +506,84 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
     func setForceSoftwareGamma(_ forced: Bool) {
         guard settings.forceSoftwareGamma != forced else { return }
         settings.forceSoftwareGamma = forced
+        if forced {
+            settings.forceAlphaOverlay = false
+        }
         settingsStore.save(settings)
 
         if forced {
             backendKind = .softwareGamma
+            AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
             if ddcBlankedForScreenOff {
                 DisplayBlankingTransfer.restore(displayId: display.id)
                 ddcBlankedForScreenOff = false
             }
             let current = min(max(lastKnownBrightness, 0), 100)
-            _ = SoftwareGammaDimmer.shared.setBrightness(current, for: display.id)
-            onStateChange?()
+            let edr = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+            let res = SoftwareGammaDimmer.shared.setBrightnessWithResult(current, for: display.id, edrHeadroom: edr)
+            if res.shouldFallbackToAlphaOverlay {
+                degradeSoftwareGammaToAlphaOverlay(
+                    targetBrightness: current,
+                    isSoftScreenOff: isScreenOff,
+                    edrHeadroom: edr,
+                    gammaResult: res
+                )
+            } else {
+                controlTier = .softwareGamma
+                alphaOverlayTriggerReasons = []
+                onStateChange?()
+            }
         } else {
             SoftwareGammaDimmer.shared.restore(displayId: display.id)
-            if let probe = lastProbeResult, probe.ddcBrightnessAvailable, ddcQueue != nil {
+            if !settings.forceAlphaOverlay {
+                AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
+            }
+            if !settings.forceAlphaOverlay, let probe = lastProbeResult, probe.ddcBrightnessAvailable, ddcQueue != nil {
                 backendKind = .ddc
+                controlTier = .hardwareDdc
+                alphaOverlayTriggerReasons = []
+                commitBrightness(lastKnownBrightness)
+                onStateChange?()
+            } else {
+                startProbe(force: true)
+            }
+        }
+    }
+
+    /// 一键降级/退出 Tier 4 点击穿透黑色 Alpha 遮罩调光模式
+    func setForceAlphaOverlay(_ forced: Bool) {
+        guard settings.forceAlphaOverlay != forced else { return }
+        settings.forceAlphaOverlay = forced
+        settingsStore.save(settings)
+
+        if forced {
+            if ddcBlankedForScreenOff {
+                DisplayBlankingTransfer.restore(displayId: display.id)
+                ddcBlankedForScreenOff = false
+            }
+            SoftwareGammaDimmer.shared.restore(displayId: display.id)
+            backendKind = .softwareGamma
+            controlTier = .alphaOverlay
+            let edr = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+            alphaOverlayTriggerReasons = AlphaDimmingPolicy.triggerReasons(
+                maximumExtendedDynamicRangeColorComponentValue: edr,
+                gammaWriteFailed: false,
+                isVirtualOrDisplayLink: AlphaDimmingPolicy.isVirtualOrDisplayLink(display),
+                userForced: true
+            )
+            let current = min(max(lastKnownBrightness, 0), 100)
+            _ = AlphaDimmingOverlayManager.shared.setBrightness(
+                current,
+                for: display.id,
+                isSoftScreenOff: isScreenOff
+            )
+            onStateChange?()
+        } else {
+            AlphaDimmingOverlayManager.shared.restore(displayId: display.id)
+            alphaOverlayTriggerReasons = []
+            if !settings.forceSoftwareGamma, let probe = lastProbeResult, probe.ddcBrightnessAvailable, ddcQueue != nil {
+                backendKind = .ddc
+                controlTier = .hardwareDdc
                 commitBrightness(lastKnownBrightness)
                 onStateChange?()
             } else {
@@ -358,24 +600,34 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
     }
 
     func addOrUpdateCustomInputPort(code: UInt16, label: String) {
+        addOrUpdateCustomInputPort(spec: DdcInputPortSpec(value: code), label: label)
+    }
+
+    func addOrUpdateCustomInputPort(spec: DdcInputPortSpec, label: String) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalLabel = trimmed.isEmpty
-            ? DdcInputPresetCatalog.defaultLabel(for: code, vendorId: display.vendorId)
+            ? DdcInputPresetCatalog.defaultLabel(for: spec, vendorId: display.vendorId)
             : trimmed
-        settings.hiddenPresetCodes.removeAll { $0 == code }
-        if let idx = settings.customInputPorts.firstIndex(where: { $0.code == code }) {
+        if spec.isStandardInputVcp {
+            settings.hiddenPresetCodes.removeAll { $0 == spec.value }
+        }
+        if let idx = settings.customInputPorts.firstIndex(where: { $0.spec == spec }) {
             settings.customInputPorts[idx].label = finalLabel
         } else {
-            settings.customInputPorts.append(DdcCustomInputPort(code: code, label: finalLabel))
+            settings.customInputPorts.append(DdcCustomInputPort(spec: spec, label: finalLabel))
         }
         settingsStore.save(settings)
         onStateChange?()
     }
 
     func removeInputPort(code: UInt16) {
-        settings.customInputPorts.removeAll { $0.code == code }
-        if !settings.hiddenPresetCodes.contains(code) {
-            settings.hiddenPresetCodes.append(code)
+        removeInputPort(spec: DdcInputPortSpec(value: code))
+    }
+
+    func removeInputPort(spec: DdcInputPortSpec) {
+        settings.customInputPorts.removeAll { $0.spec == spec }
+        if spec.isStandardInputVcp && !settings.hiddenPresetCodes.contains(spec.value) {
+            settings.hiddenPresetCodes.append(spec.value)
         }
         settingsStore.save(settings)
         onStateChange?()
@@ -410,7 +662,43 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         lastKnownBrightness = target
         brightness = Double(target)
         isScreenOff = false
+        persistRememberedBrightness(target)
         commitBrightness(target)
+    }
+
+    private func persistRememberedBrightness(_ percent: Int) {
+        let clamped = min(max(percent, 1), 100)
+        if settings.lastRememberedBrightnessPercent != clamped {
+            settings.lastRememberedBrightnessPercent = clamped
+            settingsStore.save(settings)
+        }
+    }
+
+    // MARK: - 硬件对比度调节（VCP 0x12）
+
+    func beginContrastDrag() {
+        isDraggingContrast = true
+    }
+
+    func previewContrast(_ value: Int) {
+        guard supportsContrast else { return }
+        let target = min(max(value, 0), 100)
+        lastKnownContrast = target
+        contrast = Double(target)
+        ddcQueue?.enqueueSetContrast(percent: target)
+    }
+
+    func setContrast(_ value: Int) {
+        isDraggingContrast = false
+        guard supportsContrast else { return }
+        let target = min(max(value, 0), 100)
+        lastKnownContrast = target
+        contrast = Double(target)
+        if settings.lastRememberedContrastPercent != target {
+            settings.lastRememberedContrastPercent = target
+            settingsStore.save(settings)
+        }
+        ddcQueue?.enqueueSetContrast(percent: target)
     }
 
     private func exitScreenOffIfNeeded(newBrightness: Int) {
@@ -544,27 +832,57 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         lastKnownBrightness = 0
         isScreenOff = true
         brightness = 0
-        switch backendKind {
-        case .ddc:
+        switch controlTier {
+        case .builtinDisplayServices:
+            BuiltinDisplayServicesDriver.shared.writeBrightnessPercent(0, for: display.id)
+        case .hardwareDdc:
             if DisplayBlankingTransfer.blank(displayId: display.id) {
                 ddcBlankedForScreenOff = true
             }
             ddcQueue?.enqueueSetNormalized(code: DdcVcpCode.luminance, percent: 0)
         case .softwareGamma:
-            _ = SoftwareGammaDimmer.shared.setBrightness(0, for: display.id)
-        case .smart:
+            let edr = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+            let res = SoftwareGammaDimmer.shared.setBrightnessWithResult(0, for: display.id, edrHeadroom: edr)
+            if res.shouldFallbackToAlphaOverlay {
+                degradeSoftwareGammaToAlphaOverlay(
+                    targetBrightness: 0,
+                    isSoftScreenOff: true,
+                    edrHeadroom: edr,
+                    gammaResult: res
+                )
+            }
+        case .alphaOverlay:
+            _ = AlphaDimmingOverlayManager.shared.setSoftScreenOff(for: display.id)
+        case .smartMonitor:
             break
         }
     }
 
     private func commitBrightness(_ percent: Int) {
         let clamped = min(max(percent, 0), 100)
-        switch backendKind {
-        case .ddc:
+        switch controlTier {
+        case .builtinDisplayServices:
+            BuiltinDisplayServicesDriver.shared.writeBrightnessPercent(clamped, for: display.id)
+        case .hardwareDdc:
             ddcQueue?.enqueueSetNormalized(code: DdcVcpCode.luminance, percent: clamped)
         case .softwareGamma:
-            _ = SoftwareGammaDimmer.shared.setBrightness(clamped, for: display.id)
-        case .smart:
+            let edr = AlphaDimmingOverlayManager.maximumEdrComponentValue(for: display.id)
+            let res = SoftwareGammaDimmer.shared.setBrightnessWithResult(clamped, for: display.id, edrHeadroom: edr)
+            if res.shouldFallbackToAlphaOverlay {
+                degradeSoftwareGammaToAlphaOverlay(
+                    targetBrightness: clamped,
+                    isSoftScreenOff: false,
+                    edrHeadroom: edr,
+                    gammaResult: res
+                )
+            }
+        case .alphaOverlay:
+            _ = AlphaDimmingOverlayManager.shared.setBrightness(
+                clamped,
+                for: display.id,
+                isSoftScreenOff: false
+            )
+        case .smartMonitor:
             break
         }
     }
@@ -725,33 +1043,55 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         ddcQueue?.enqueueSetNormalized(code: DdcVcpCode.audioVolume, percent: clamped)
     }
 
-    // MARK: - 信号源切换（VCP 0x60，支持本机直写与对端接力）
+    // MARK: - 信号源切换（VCP 0x60 / 16-bit / LG 0xF4 专有二元组，支持本机直写与对端接力）
 
     @discardableResult
     func switchInputSource(to code: UInt16) -> Bool {
+        let resolvedSpec: DdcInputPortSpec
+        if let standardCustom = settings.customInputPorts.first(where: { $0.vcpOpcode == DdcVcpCode.inputSource && $0.code == code }) {
+            resolvedSpec = standardCustom.spec
+        } else if let custom = settings.customInputPorts.first(where: { $0.code == code }) {
+            resolvedSpec = custom.spec
+        } else {
+            resolvedSpec = DdcInputPortSpec(value: code)
+        }
+        return switchInputSource(to: resolvedSpec)
+    }
+
+    @discardableResult
+    func switchInputSource(to spec: DdcInputPortSpec) -> Bool {
         guard backendKind == .ddc, let ddcQueue else { return false }
-        lastSwitchedInputCode = code
-        currentInputCode = code
+        lastSwitchedInputCode = spec.value
+        lastSwitchedInputSpec = spec
+        currentInputCode = spec.value
+        currentInputSpec = spec
         AppLogger.shared.info(
-            "[\(displayName)] DDC/CI 切源 VCP 0x60 -> \(String(format: "0x%02X", code)) (anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"))",
+            "[\(displayName)] DDC/CI 切源 \(spec.displayCodeString) (anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"))",
             category: .ddc
         )
-        ddcQueue.enqueueSetVcp(code: DdcVcpCode.inputSource, rawValue: code)
+        ddcQueue.enqueueSetInputPort(spec)
         onStateChange?()
         return true
     }
 
-    /// 供 Peer Link `DdcRelayRequest` 调用：只要本机持有活跃 I2C 队列即可执行 VCP 0x60 切源。
+    /// 供 Peer Link `DdcRelayRequest` 调用：只要本机持有活跃 I2C 队列即可执行切源（兼容 0x60 与自定义 16-bit/0xF4 规格）。
     @discardableResult
     func executeRelayInputSwitch(to code: UInt16) -> Bool {
+        executeRelayInputSwitch(to: DdcInputPortSpec(value: code))
+    }
+
+    @discardableResult
+    func executeRelayInputSwitch(to spec: DdcInputPortSpec) -> Bool {
         guard display.isActive, let ddcQueue else { return false }
-        lastSwitchedInputCode = code
-        currentInputCode = code
+        lastSwitchedInputCode = spec.value
+        lastSwitchedInputSpec = spec
+        currentInputCode = spec.value
+        currentInputSpec = spec
         AppLogger.shared.info(
-            "[\(displayName)] 执行对端 DDC 切源接力 VCP 0x60 -> \(String(format: "0x%02X", code))",
+            "[\(displayName)] 执行对端 DDC 切源接力 \(spec.displayCodeString)",
             category: .peer
         )
-        ddcQueue.enqueueSetVcp(code: DdcVcpCode.inputSource, rawValue: code)
+        ddcQueue.enqueueSetInputPort(spec)
         onStateChange?()
         return true
     }

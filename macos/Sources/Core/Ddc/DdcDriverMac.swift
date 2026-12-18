@@ -337,12 +337,47 @@ final class AppleSiliconDdcTransport: DdcI2CTransport {
 }
 #endif
 
+// MARK: - Intel Mac 多 I2C 总线遍历选择器（纯逻辑，跨架构可单元测试）
+
+enum IntelI2CBusProbeStatus: Equatable, Sendable {
+    /// 发送只读 GetVCP 后收到合法 DDC/CI 应答帧（最优总线）
+    case ddcReplyValid
+    /// 仅收到 I2C 写 ACK，未读到有效应答帧（次优兜底总线）
+    case writeAckOnly
+    /// 无法打开接口或 I2C 无应答
+    case unavailable
+}
+
+enum IntelI2CBusSelector {
+    /// 遍历 `0..<busCount`，优先命中首个返回合法 DDC 应答的总线；若均无应答则回退首个 ACK 总线；全不可用返回 `nil`。
+    static func selectBus(
+        busCount: Int,
+        probe: (Int) -> IntelI2CBusProbeStatus
+    ) -> Int? {
+        guard busCount > 0 else { return nil }
+        var firstAckOnly: Int?
+        for bus in 0..<busCount {
+            switch probe(bus) {
+            case .ddcReplyValid:
+                return bus
+            case .writeAckOnly:
+                if firstAckOnly == nil {
+                    firstAckOnly = bus
+                }
+            case .unavailable:
+                continue
+            }
+        }
+        return firstAckOnly
+    }
+}
+
 // MARK: - Intel Mac (x86_64) IOFramebuffer / IOI2CInterface 驱动
 
 #if arch(x86_64)
 final class IntelI2CDdcTransport: DdcI2CTransport {
     private let framebufferService: io_service_t
-    private let busIndex: IOOptionBits
+    let busIndex: IOOptionBits
 
     init(framebufferService: io_service_t, busIndex: IOOptionBits) {
         self.framebufferService = framebufferService
@@ -356,11 +391,37 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
     }
 
     func writeI2C(chipAddress: UInt32, dataAddress: UInt32, data: [UInt8]) -> Bool {
+        Self.sendWriteI2C(
+            framebufferService: framebufferService,
+            busIndex: busIndex,
+            chipAddress: chipAddress,
+            dataAddress: dataAddress,
+            data: data
+        )
+    }
+
+    func readI2C(chipAddress: UInt32, dataAddress: UInt32, length: Int) -> [UInt8]? {
+        Self.sendReadI2C(
+            framebufferService: framebufferService,
+            busIndex: busIndex,
+            chipAddress: chipAddress,
+            dataAddress: dataAddress,
+            length: length
+        )
+    }
+
+    private static func sendWriteI2C(
+        framebufferService: io_service_t,
+        busIndex: IOOptionBits,
+        chipAddress: UInt32,
+        dataAddress: UInt32,
+        data: [UInt8]
+    ) -> Bool {
         guard !data.isEmpty else { return false }
         var fullBuffer = [UInt8(dataAddress & 0xFF)]
         fullBuffer.append(contentsOf: data)
 
-        return withOpenI2CConnection { connect in
+        return withOpenI2CConnection(framebufferService: framebufferService, busIndex: busIndex) { connect in
             var request = IOI2CRequest()
             request.commFlags = 0
             request.sendAddress = (chipAddress << 1) & 0xFE
@@ -378,11 +439,17 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
         } ?? false
     }
 
-    func readI2C(chipAddress: UInt32, dataAddress: UInt32, length: Int) -> [UInt8]? {
+    private static func sendReadI2C(
+        framebufferService: io_service_t,
+        busIndex: IOOptionBits,
+        chipAddress: UInt32,
+        dataAddress: UInt32,
+        length: Int
+    ) -> [UInt8]? {
         guard length > 0 else { return nil }
         var replyBuffer = [UInt8](repeating: 0, count: length)
 
-        let ok = withOpenI2CConnection { connect in
+        let ok = withOpenI2CConnection(framebufferService: framebufferService, busIndex: busIndex) { connect in
             var request = IOI2CRequest()
             request.commFlags = 0
             request.sendTransactionType = IOOptionBits(kIOI2CNoTransactionType)
@@ -403,7 +470,11 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
         return ok ? replyBuffer : nil
     }
 
-    private func withOpenI2CConnection<T>(_ body: (IOI2CConnectRef) -> T) -> T? {
+    private static func withOpenI2CConnection<T>(
+        framebufferService: io_service_t,
+        busIndex: IOOptionBits,
+        _ body: (IOI2CConnectRef) -> T
+    ) -> T? {
         var interface: io_service_t = 0
         guard IOFBCopyI2CInterfaceForBus(framebufferService, busIndex, &interface) == KERN_SUCCESS,
               interface != 0 else {
@@ -420,6 +491,33 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
         return body(opened)
     }
 
+    /// 对单个 Intel I2C 总线执行只读无副作用 DDC 探测（仅发 GetVCP 0x10，绝不发 SetVCP）
+    private static func probeReadOnlyDdcBus(
+        framebufferService: io_service_t,
+        busIndex: IOOptionBits
+    ) -> IntelI2CBusProbeStatus {
+        let getLum = DdcPacket.buildGetVcp(code: DdcVcpCode.luminance)
+        let wrote = sendWriteI2C(
+            framebufferService: framebufferService,
+            busIndex: busIndex,
+            chipAddress: DdcProtocolConstants.slaveAddress7Bit,
+            dataAddress: UInt32(DdcProtocolConstants.hostSourceAddress),
+            data: getLum
+        )
+        guard wrote else { return .unavailable }
+        Thread.sleep(forTimeInterval: DdcSyncTiming.default.readSettleDelay)
+        if let reply = sendReadI2C(
+            framebufferService: framebufferService,
+            busIndex: busIndex,
+            chipAddress: DdcProtocolConstants.slaveAddress7Bit,
+            dataAddress: UInt32(DdcProtocolConstants.hostSourceAddress),
+            length: DdcProtocolConstants.getVcpReplyByteCount
+        ), DdcPacket.verifyReplyChecksum(reply) {
+            return .ddcReplyValid
+        }
+        return .writeAckOnly
+    }
+
     static func open(for display: SystemDisplayInfo) -> IntelI2CDdcTransport? {
         guard !display.isBuiltin else { return nil }
         guard let matching = IOServiceMatching("IOFramebuffer") else { return nil }
@@ -430,7 +528,7 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
         defer { IOObjectRelease(iterator) }
 
         let targetLocation = SystemDisplayManager.ioDisplayLocation(for: display.id)
-        var fbEntries: [(service: io_service_t, path: String, vendorId: UInt32?, productId: UInt32?, serialNumber: UInt32?)] = []
+        var fbEntries: [(service: io_service_t, busCount: IOItemCount, path: String, vendorId: UInt32?, productId: UInt32?, serialNumber: UInt32?)] = []
 
         while case let service = IOIteratorNext(iterator), service != 0 {
             var busCount: IOItemCount = 0
@@ -453,7 +551,7 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
                 productId = (info[kDisplayProductID] as? NSNumber)?.uint32Value
                 serialNumber = (info[kDisplaySerialNumber] as? NSNumber)?.uint32Value
             }
-            fbEntries.append((service, path, vendorId, productId, serialNumber))
+            fbEntries.append((service, busCount, path, vendorId, productId, serialNumber))
         }
 
         guard !fbEntries.isEmpty else { return nil }
@@ -480,7 +578,33 @@ final class IntelI2CDdcTransport: DdcI2CTransport {
             IOObjectRelease(item.service)
         }
         guard let matchedIdx else { return nil }
-        return IntelI2CDdcTransport(framebufferService: fbEntries[matchedIdx].service, busIndex: 0)
+
+        let matched = fbEntries[matchedIdx]
+        let totalBuses = Int(matched.busCount)
+        let selectedBus: Int
+        if totalBuses <= 1 {
+            selectedBus = 0
+        } else if let found = IntelI2CBusSelector.selectBus(busCount: totalBuses, probe: { bus in
+            probeReadOnlyDdcBus(framebufferService: matched.service, busIndex: IOOptionBits(bus))
+        }) {
+            selectedBus = found
+        } else {
+            // 若所有总线均未返回 DDC 应答，回退首个可打开 I2C 接口的总线（不盲写）
+            var fallbackBus: Int?
+            for bus in 0..<totalBuses {
+                if withOpenI2CConnection(framebufferService: matched.service, busIndex: IOOptionBits(bus), { _ in true }) == true {
+                    fallbackBus = bus
+                    break
+                }
+            }
+            guard let fallbackBus else {
+                IOObjectRelease(matched.service)
+                return nil
+            }
+            selectedBus = fallbackBus
+        }
+
+        return IntelI2CDdcTransport(framebufferService: matched.service, busIndex: IOOptionBits(selectedBus))
     }
 }
 #endif
@@ -500,50 +624,76 @@ enum DdcDriverMac {
         #endif
     }
 
-    /// 对给定 `DdcSyncQueue` 执行完整能力探测（纯逻辑驱动，可直接用内存桩单测）：
-    /// 1. 探测亮度 VCP `0x10`（优先 GetVCP；失败时探测盲写 SetVCP 兜底，但绝不随意改动未知亮度，仅探测写通道可达性）；
-    /// 2. 探测音量 VCP `0x62` 与静音 VCP `0x8D`；
-    /// 3. 读取当前输入源 VCP `0x60` 进行本机端口自动锚定；
-    /// 4. 读取并解析 Capabilities 字符串中的 `60(...)` 候选输入口与 `model(...)`。
+    /// write-only 盲写默认亮度记忆值（绝不向硬件发 SetVCP 探活，仅初始化本地缓存状态）
+    static let defaultRememberedBrightnessPercent = 75
+    /// write-only 盲写默认对比度记忆值
+    static let defaultRememberedContrastPercent = 50
+
+    /// 对给定 `DdcSyncQueue` 执行完整能力探测（纯只读探测，**绝不发送任何 SetVCP 盲写**）：
+    /// 1. 探测亮度 VCP `0x10`：优先 `GetVCP(0x10)`；读取失败时仅当 MCCS Capabilities 明确包含 `0x10`（`vcp(... 10 ...)`）才开放基于记忆值的 write-only 盲写并推荐软件遮罩降级选项；
+    /// 2. 探测对比度 VCP `0x12`；
+    /// 3. 探测音量 VCP `0x62` 与静音 VCP `0x8D`；
+    /// 4. 读取当前输入源 VCP `0x60` 进行本机端口自动锚定；
+    /// 5. 读取并解析 Capabilities 字符串中的 `60(...)` 候选输入口与 `model(...)`。
     static func probe(
         display: SystemDisplayInfo,
         queue: DdcSyncQueue,
         previouslyAnchoredCode: UInt16? = nil,
-        allowBlindWriteProbe: Bool = true
+        allowBlindWriteProbe: Bool = true,
+        rememberedBrightnessPercent: Int? = nil,
+        rememberedContrastPercent: Int? = nil
     ) -> DdcProbeResult {
         var supportsBrightness = false
+        var isBrightnessReadable = false
         var isBlindWriteBrightness = false
         var brightnessMax = 100
         var initialBrightness: Int?
 
+        var fetchedCapabilities = false
+        var rawCapabilitiesText: String?
+        var parsedCapabilities: DdcParsedCapabilities?
+
+        func loadCapabilitiesIfNeeded() -> DdcParsedCapabilities? {
+            if fetchedCapabilities {
+                return parsedCapabilities
+            }
+            fetchedCapabilities = true
+            if let capText = queue.readCapabilitiesSync() {
+                rawCapabilitiesText = capText
+                parsedCapabilities = DdcCapabilitiesParser.parse(capText)
+            }
+            return parsedCapabilities
+        }
+
         switch queue.readVcpSync(code: DdcVcpCode.luminance) {
         case .reading(let reading):
             supportsBrightness = true
+            isBrightnessReadable = true
             brightnessMax = reading.maxValue > 0 ? Int(reading.maxValue) : 100
             initialBrightness = reading.normalizedPercent
         case .blindWriteCache(_, let cached):
             supportsBrightness = true
+            isBrightnessReadable = false
             isBlindWriteBrightness = true
             initialBrightness = cached
         case .unsupported, .timedOut, .failed:
-            // 部分显示器（如部分便携屏/转接线）GetVCP 不可读但 SetVCP 可写：执行单次温和盲写探活
-            if allowBlindWriteProbe {
-                let probePercent = 75
-                let writeOutcome = queue.writeVcpSync(
-                    code: DdcVcpCode.luminance,
-                    rawValue: UInt16(probePercent),
-                    normalizedPercent: probePercent
-                )
-                if case .succeeded = writeOutcome {
-                    supportsBrightness = true
-                    isBlindWriteBrightness = true
-                    initialBrightness = probePercent
-                    queue.seedBlindWriteCache(vcpCode: DdcVcpCode.luminance, normalizedPercent: probePercent)
-                }
+            // 严禁盲写 SetVCP(0x10, 75)！仅当 MCCS Capabilities 明确包含亮度 VCP 0x10 时，
+            // 才基于本地记忆值（不触发任何 I2C SetVCP）开放 write-only 盲写并暴露降级软件遮罩选项。
+            if allowBlindWriteProbe,
+               let parsed = loadCapabilitiesIfNeeded(),
+               parsed.supportedVcpCodes.contains(DdcVcpCode.luminance) {
+                let remembered = rememberedBrightnessPercent.map { min(max($0, 1), 100) }
+                    ?? queue.currentBlindWriteState.cachedValue(for: DdcVcpCode.luminance)
+                    ?? defaultRememberedBrightnessPercent
+                supportsBrightness = true
+                isBrightnessReadable = false
+                isBlindWriteBrightness = true
+                initialBrightness = remembered
+                queue.seedBlindWriteCache(vcpCode: DdcVcpCode.luminance, normalizedPercent: remembered)
             }
         }
 
-        // 若连亮度 I2C 均不可用，则判定该显示链路不支持硬件 DDC/CI，直接回退软件 Gamma
+        // 若连亮度 I2C 均不可用（且 MCCS 未声明支持 0x10），判定该显示链路不支持硬件 DDC/CI 亮度，回退软件 Gamma / 遮罩
         guard supportsBrightness else {
             let anchor = DdcLocalPortAnchor.build(
                 vendorId: display.vendorId,
@@ -553,15 +703,43 @@ enum DdcDriverMac {
                 previouslyAnchoredCode: previouslyAnchoredCode,
                 transportFamily: display.transportFamily
             )
+            let fallbackSummary = DdcCapabilitiesSummary(
+                supportsBrightness: false,
+                isBrightnessReadable: false,
+                detectedInputCodes: parsedCapabilities?.inputSourceCodes ?? [],
+                anchoredLocalInputCode: anchor.anchoredLocalInputCode,
+                modelName: parsedCapabilities?.modelName,
+                recommendsSoftwareOverlayFallback: true
+            )
             return DdcProbeResult(
                 displayId: display.id,
                 hasI2CTransport: true,
-                capabilities: .none,
+                capabilities: fallbackSummary,
                 initialBrightnessPercent: nil,
                 initialVolumePercent: nil,
                 initialMuted: nil,
-                localPortAnchor: anchor
+                localPortAnchor: anchor,
+                initialContrastPercent: nil,
+                rawCapabilitiesString: rawCapabilitiesText
             )
+        }
+
+        // 探测硬件对比度 (VCP 0x12)
+        var supportsContrast = false
+        var isBlindWriteContrast = false
+        var contrastMax = 100
+        var initialContrast: Int?
+        switch queue.readVcpSync(code: DdcVcpCode.contrast) {
+        case .reading(let reading):
+            supportsContrast = true
+            contrastMax = reading.maxValue > 0 ? Int(reading.maxValue) : 100
+            initialContrast = reading.normalizedPercent
+        case .blindWriteCache(_, let cached):
+            supportsContrast = true
+            isBlindWriteContrast = true
+            initialContrast = cached
+        case .unsupported, .timedOut, .failed:
+            break
         }
 
         // 探测音频音量 (0x62)
@@ -602,15 +780,25 @@ enum DdcDriverMac {
             observedInputCode = inputReading.currentValue
         }
 
-        // 读取 Capabilities 串（用于发现 60(...) 输入口列表及额外 VCP 能力）
+        // 读取 Capabilities 串（若前置盲写判定已拉取则直接复用，避免重复 I2C 传输）
         var detectedInputCodes: [UInt16] = []
         var modelName: String?
-        if let capText = queue.readCapabilitiesSync() {
-            let parsed = DdcCapabilitiesParser.parse(capText)
+        if let parsed = loadCapabilitiesIfNeeded() {
             modelName = parsed.modelName
             detectedInputCodes = parsed.inputSourceCodes
-            if parsed.supportedVcpCodes.contains(DdcVcpCode.inputSource) || !detectedInputCodes.isEmpty {
+            if parsed.supportedVcpCodes.contains(DdcVcpCode.inputSource)
+                || parsed.supportedVcpCodes.contains(DdcVcpCode.lgInputSource)
+                || !detectedInputCodes.isEmpty {
                 supportsInputSwitch = true
+            }
+            if !supportsContrast && parsed.supportedVcpCodes.contains(DdcVcpCode.contrast) {
+                let remembered = rememberedContrastPercent.map { min(max($0, 0), 100) }
+                    ?? queue.currentBlindWriteState.cachedValue(for: DdcVcpCode.contrast)
+                    ?? defaultRememberedContrastPercent
+                supportsContrast = true
+                isBlindWriteContrast = true
+                initialContrast = remembered
+                queue.seedBlindWriteCache(vcpCode: DdcVcpCode.contrast, normalizedPercent: remembered)
             }
             if !supportsVolume && parsed.supportedVcpCodes.contains(DdcVcpCode.audioVolume) {
                 supportsVolume = true
@@ -621,9 +809,6 @@ enum DdcDriverMac {
             if !supportsMuteVcp && parsed.supportedVcpCodes.contains(DdcVcpCode.audioMute) {
                 supportsMuteVcp = true
             }
-        } else if isBlindWriteBrightness {
-            // 盲写模式下默认允许单向切源（使用品牌预设/自定义端口表）
-            supportsInputSwitch = true
         }
 
         let anchor = DdcLocalPortAnchor.build(
@@ -637,16 +822,21 @@ enum DdcDriverMac {
 
         let summary = DdcCapabilitiesSummary(
             supportsBrightness: supportsBrightness,
+            isBrightnessReadable: isBrightnessReadable,
+            supportsContrast: supportsContrast,
             supportsVolume: supportsVolume,
             supportsMuteVcp: supportsMuteVcp,
             supportsInputSwitch: supportsInputSwitch,
             isBlindWriteBrightness: isBlindWriteBrightness,
+            isBlindWriteContrast: isBlindWriteContrast,
             isBlindWriteVolume: isBlindWriteVolume,
             brightnessMax: brightnessMax,
+            contrastMax: contrastMax,
             volumeMax: volumeMax,
             detectedInputCodes: detectedInputCodes,
             anchoredLocalInputCode: anchor.anchoredLocalInputCode,
-            modelName: modelName
+            modelName: modelName,
+            recommendsSoftwareOverlayFallback: isBlindWriteBrightness || !isBrightnessReadable
         )
 
         return DdcProbeResult(
@@ -656,7 +846,9 @@ enum DdcDriverMac {
             initialBrightnessPercent: initialBrightness,
             initialVolumePercent: initialVolume,
             initialMuted: initialMuted,
-            localPortAnchor: anchor
+            localPortAnchor: anchor,
+            initialContrastPercent: initialContrast,
+            rawCapabilitiesString: rawCapabilitiesText
         )
     }
 }

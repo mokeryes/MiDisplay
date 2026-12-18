@@ -5,12 +5,16 @@ import Foundation
 enum DdcVcpCode {
     /// 亮度 / 背光（Luminance，MCCS 0x10）
     static let luminance: UInt8 = 0x10
+    /// 对比度（Contrast，MCCS 0x12）
+    static let contrast: UInt8 = 0x12
     /// 信号输入源选择（Input Source Select，MCCS 0x60）
     static let inputSource: UInt8 = 0x60
     /// 扬声器音量（Audio Speaker Volume，MCCS 0x62）
     static let audioVolume: UInt8 = 0x62
     /// 音频静音控制（Audio Mute，MCCS 0x8D：1=静音，2=取消静音）
     static let audioMute: UInt8 = 0x8D
+    /// LG 专有信号输入源切换 VCP（0xF4）
+    static let lgInputSource: UInt8 = 0xF4
 }
 
 enum DdcMuteCommandValue {
@@ -121,6 +125,11 @@ enum DdcPacket {
         let high = UInt8((value >> 8) & 0xFF)
         let low = UInt8(value & 0xFF)
         return buildRequestPayload(body: [DdcProtocolConstants.opcodeSetVcp, code, high, low])
+    }
+
+    /// 构造基于 `DdcInputPortSpec` 二元组（支持 16-bit 高位码与自定义 `vcpOpcode` 如 LG `0xF4`）的 SetVCP 请求载荷
+    static func buildSetVcp(spec: DdcInputPortSpec) -> [UInt8] {
+        buildSetVcp(code: spec.vcpOpcode, value: spec.value)
     }
 
     /// 构造 CapabilitiesRequest (0xF3) 请求载荷：`[0x83, 0xF3, offsetHigh, offsetLow, checksum]`
@@ -494,52 +503,261 @@ enum DdcCapabilitiesParser {
     }
 }
 
+// MARK: - 16-bit / 0xF4 专有切源二元组契约与统一自定义端口文本解析器
+
+/// 信号源切换二元组（与 Windows 端 100% 语义对齐）：
+/// - `vcpOpcode`: 目标 VCP 操作码（默认标准 `0x60`，支持 LG 专有 `0xF4` 等）；
+/// - `value`: 完整 16-bit 目标值（支持标准 8-bit 如 `0x0F`/`0x1B`、LG `0xD0`/`0x0090`、Dell/ASUS 16-bit 高位码如 `0x0F01`/`0x1B01`）。
+/// 兼容旧配置解码：可无缝反序列化单字节/整数 `UInt8`/`UInt16`（自动补默认 `vcpOpcode = 0x60`）以及 `"opcode:value"` 字符串。
+struct DdcInputPortSpec: Codable, Equatable, Hashable, Sendable {
+    var vcpOpcode: UInt8
+    var value: UInt16
+
+    init(vcpOpcode: UInt8 = DdcVcpCode.inputSource, value: UInt16) {
+        self.vcpOpcode = vcpOpcode
+        self.value = value
+    }
+
+    var isStandardInputVcp: Bool {
+        vcpOpcode == DdcVcpCode.inputSource
+    }
+
+    var highByte: UInt8 {
+        UInt8((value >> 8) & 0xFF)
+    }
+
+    var lowByte: UInt8 {
+        UInt8(value & 0xFF)
+    }
+
+    var hexValueString: String {
+        if value <= 0xFF {
+            return String(format: "0x%02X", value)
+        }
+        return String(format: "0x%04X", value)
+    }
+
+    var displayCodeString: String {
+        if isStandardInputVcp {
+            return hexValueString
+        }
+        return String(format: "0x%02X:%@", vcpOpcode, hexValueString)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vcpOpcode
+        case value
+        case code
+    }
+
+    init(from decoder: Decoder) throws {
+        // 1. 兼容旧版单值整数（UInt8 / UInt16）或文本格式（"0x1B" / "0xF4:0x0090"）
+        if let single = try? decoder.singleValueContainer() {
+            if let legacyInt = try? single.decode(UInt16.self) {
+                self.vcpOpcode = DdcVcpCode.inputSource
+                self.value = legacyInt
+                return
+            }
+            if let text = try? single.decode(String.self), let parsed = Self.parse(text) {
+                self = parsed
+                return
+            }
+        }
+
+        // 2. 标准结构化对象（同时兼容缺省 vcpOpcode 或以 `code` 命名的旧字段）
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let opcode = try container.decodeIfPresent(UInt8.self, forKey: .vcpOpcode) ?? DdcVcpCode.inputSource
+        if let val = try container.decodeIfPresent(UInt16.self, forKey: .value) {
+            self.vcpOpcode = opcode
+            self.value = val
+        } else if let legacyCode = try container.decodeIfPresent(UInt16.self, forKey: .code) {
+            self.vcpOpcode = opcode
+            self.value = legacyCode
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.value,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Missing 'value' or legacy 'code' for DdcInputPortSpec"
+                )
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(vcpOpcode, forKey: .vcpOpcode)
+        try container.encode(value, forKey: .value)
+    }
+
+    /// 统一自定义端口文本解析器（与 Windows 端语义 100% 对齐）：
+    /// - `"0x"` / `"0X"` 前缀严格按十六进制解析（如 `"0x1B"` -> `27`，`"0x0F01"` -> `0x0F01`）；
+    /// - 纯十进制数字严格按十进制解析（如 `"27"` -> `27`，消灭双端十进制/十六进制歧义）；
+    /// - 不带 `0x` 但含 `A-F` 字母的纯十六进制 token（如 `"1B"`、`"0F"`）按十六进制兼容解析；
+    /// - 支持 `"opcode:value"` 二元组格式（如 `"0xF4:0x0090"`、`"0xF4:0x90"`、`"244:144"`）。
+    static func parse(_ raw: String) -> DdcInputPortSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.contains(":") {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let opcodePart = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let valuePart = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let opcode = parseUInt8Token(opcodePart), opcode > 0,
+                  let value = parseUInt16Token(valuePart) else {
+                return nil
+            }
+            return DdcInputPortSpec(vcpOpcode: opcode, value: value)
+        }
+
+        guard let value = parseUInt16Token(trimmed) else { return nil }
+        return DdcInputPortSpec(vcpOpcode: DdcVcpCode.inputSource, value: value)
+    }
+
+    static func parseUInt16Token(_ raw: String) -> UInt16? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
+            let hexBody = trimmed.dropFirst(2)
+            guard !hexBody.isEmpty else { return nil }
+            return UInt16(hexBody, radix: 16)
+        }
+        // 纯十进制数字严格按十进制解析
+        let allDecimalDigits = trimmed.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+        if allDecimalDigits {
+            return UInt16(trimmed, radix: 10)
+        }
+        // 含 A-F 字母且全部为十六进制字符时兼容无前缀十六进制（如 "1B" / "0F"）
+        let lower = trimmed.lowercased()
+        let hasHexLetter = lower.unicodeScalars.contains { $0.value >= 97 && $0.value <= 102 }
+        if hasHexLetter {
+            return UInt16(lower, radix: 16)
+        }
+        return nil
+    }
+
+    static func parseUInt8Token(_ raw: String) -> UInt8? {
+        guard let parsed = parseUInt16Token(raw), parsed <= UInt16(UInt8.max) else {
+            return nil
+        }
+        return UInt8(parsed)
+    }
+}
+
 // MARK: - EDID 品牌输入源预设目录、自定义端口与本地端口自动锚定
 
 struct DdcCustomInputPort: Codable, Equatable, Identifiable, Sendable {
+    var vcpOpcode: UInt8
     var code: UInt16
     var label: String
 
-    var id: UInt16 { code }
+    init(code: UInt16, label: String, vcpOpcode: UInt8 = DdcVcpCode.inputSource) {
+        self.vcpOpcode = vcpOpcode
+        self.code = code
+        self.label = label
+    }
+
+    init(spec: DdcInputPortSpec, label: String) {
+        self.vcpOpcode = spec.vcpOpcode
+        self.code = spec.value
+        self.label = label
+    }
+
+    var spec: DdcInputPortSpec {
+        DdcInputPortSpec(vcpOpcode: vcpOpcode, value: code)
+    }
+
+    var id: DdcInputPortSpec { spec }
 
     var hexCodeString: String {
-        if code <= 0xFF {
-            return String(format: "0x%02X", code)
+        spec.displayCodeString
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vcpOpcode
+        case code
+        case label
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.vcpOpcode = try container.decodeIfPresent(UInt8.self, forKey: .vcpOpcode) ?? DdcVcpCode.inputSource
+        self.code = try container.decode(UInt16.self, forKey: .code)
+        self.label = try container.decode(String.self, forKey: .label)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if vcpOpcode != DdcVcpCode.inputSource {
+            try container.encode(vcpOpcode, forKey: .vcpOpcode)
         }
-        return String(format: "0x%04X", code)
+        try container.encode(code, forKey: .code)
+        try container.encode(label, forKey: .label)
+    }
+
+    /// 解析用户输入的端口规格（支持 `"0x1B"`、`"27"`、`"0x0F01"`、`"0xF4:0x0090"` 等完整二元组）
+    static func parseSpec(_ raw: String) -> DdcInputPortSpec? {
+        DdcInputPortSpec.parse(raw)
     }
 
     /// 解析用户输入的 VCP 0x60 端口码（支持 `0x1B`、`1B`、`0x0F` 或十进制 `27`）
     static func parseCode(_ raw: String) -> UInt16? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("0x") {
-            return UInt16(lower.dropFirst(2), radix: 16)
+        guard let spec = DdcInputPortSpec.parse(raw), spec.isStandardInputVcp else {
+            return nil
         }
-        // 包含 A-F 十六进制字母时按十六进制解析
-        let hasHexLetter = lower.unicodeScalars.contains { ($0.value >= 97 && $0.value <= 102) }
-        if hasHexLetter {
-            return UInt16(lower, radix: 16)
-        }
-        return UInt16(trimmed, radix: 10)
+        return spec.value
     }
 }
 
 struct DdcInputSourceOption: Identifiable, Equatable, Sendable {
+    let vcpOpcode: UInt8
     let code: UInt16
     let label: String
     let isAnchoredLocal: Bool
     let isCustom: Bool
 
-    var id: UInt16 { code }
+    init(
+        code: UInt16,
+        label: String,
+        isAnchoredLocal: Bool,
+        isCustom: Bool,
+        vcpOpcode: UInt8 = DdcVcpCode.inputSource
+    ) {
+        self.vcpOpcode = vcpOpcode
+        self.code = code
+        self.label = label
+        self.isAnchoredLocal = isAnchoredLocal
+        self.isCustom = isCustom
+    }
+
+    var spec: DdcInputPortSpec {
+        DdcInputPortSpec(vcpOpcode: vcpOpcode, value: code)
+    }
+
+    var id: DdcInputPortSpec { spec }
 
     var hexCodeString: String {
-        if code <= 0xFF {
-            return String(format: "0x%02X", code)
-        }
-        return String(format: "0x%04X", code)
+        spec.displayCodeString
     }
+}
+
+/// 端口学习向导候选项（供 UI 层逐项试切验证并写入自定义端口列表）
+struct DdcInputLearningCandidate: Identifiable, Equatable, Hashable, Sendable {
+    enum Source: String, Codable, Equatable, Hashable, Sendable {
+        case capabilities
+        case vendorPreset
+        case standardMccs
+        case proprietaryPreset
+        case custom
+    }
+
+    let spec: DdcInputPortSpec
+    let suggestedLabel: String
+    let source: Source
+
+    var id: DdcInputPortSpec { spec }
+    var hexCodeString: String { spec.displayCodeString }
 }
 
 enum DdcEdidVendor: String, Equatable, Sendable {
@@ -654,6 +872,156 @@ enum DdcInputPresetCatalog {
         }
     }
 
+    /// 基于完整 `DdcInputPortSpec`（支持 LG `0xF4` 与 16-bit 扩展端口码）返回默认标签
+    static func defaultLabel(for spec: DdcInputPortSpec, vendorId: UInt32 = 0) -> String {
+        if spec.vcpOpcode == DdcVcpCode.lgInputSource {
+            switch spec.value {
+            case 0x0090: return "LG HDMI 1"
+            case 0x0091: return "LG HDMI 2"
+            case 0x00D0: return "LG DP / USB-C 1"
+            case 0x00D1: return "LG DP / USB-C 2"
+            default: return "输入 \(spec.displayCodeString)"
+            }
+        }
+        if !spec.isStandardInputVcp {
+            return "输入 \(spec.displayCodeString)"
+        }
+        switch spec.value {
+        case 0x0F01: return "DP 1 (16-bit)"
+        case 0x1001: return "DP 2 (16-bit)"
+        case 0x1101: return "HDMI 1 (16-bit)"
+        case 0x1201: return "HDMI 2 (16-bit)"
+        case 0x1B01: return "USB-C (16-bit)"
+        default:
+            return defaultLabel(for: spec.value, vendorId: vendorId)
+        }
+    }
+
+    /// 品牌专有 / 16-bit / LG `0xF4` 切源预设（供端口学习向导消费）
+    static func proprietaryLearningPresets(for vendorId: UInt32) -> [DdcInputLearningCandidate] {
+        let vendor = DdcEdidVendor.from(vendorId: vendorId)
+        switch vendor {
+        case .lg:
+            return [
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(vcpOpcode: DdcVcpCode.lgInputSource, value: 0x0090), suggestedLabel: "LG HDMI 1", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(vcpOpcode: DdcVcpCode.lgInputSource, value: 0x0091), suggestedLabel: "LG HDMI 2", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(vcpOpcode: DdcVcpCode.lgInputSource, value: 0x00D0), suggestedLabel: "LG DP / USB-C 1", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(vcpOpcode: DdcVcpCode.lgInputSource, value: 0x00D1), suggestedLabel: "LG DP / USB-C 2", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x00D0), suggestedLabel: "USB-C (0xD0)", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x00D1), suggestedLabel: "USB-C 2 (0xD1)", source: .proprietaryPreset),
+            ]
+        case .dell:
+            return [
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x0F01), suggestedLabel: "DP 1 (16-bit)", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x1B01), suggestedLabel: "USB-C (16-bit)", source: .proprietaryPreset),
+            ]
+        case .asus, .asusAlt:
+            return [
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x0F01), suggestedLabel: "DP 1 (16-bit)", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x1101), suggestedLabel: "HDMI 1 (16-bit)", source: .proprietaryPreset),
+            ]
+        default:
+            return [
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x0019), suggestedLabel: "USB-C / DP (0x19)", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x001A), suggestedLabel: "USB-C 2 (0x1A)", source: .proprietaryPreset),
+                DdcInputLearningCandidate(spec: DdcInputPortSpec(value: 0x00D0), suggestedLabel: "USB-C (0xD0)", source: .proprietaryPreset),
+            ]
+        }
+    }
+
+    /// 生成端口学习向导候选项列表：汇总 MCCS `60(...)`、品牌预设、标准 MCCS `0x60` 候选及厂商专有（16-bit / `0xF4`）预设，并自动过滤已锚定本机口。
+    static func learningCandidates(
+        vendorId: UInt32,
+        capabilityInputCodes: [UInt16],
+        anchoredLocalSpec: DdcInputPortSpec?,
+        existingCustomPorts: [DdcCustomInputPort] = [],
+        includeProprietaryPresets: Bool = true
+    ) -> [DdcInputLearningCandidate] {
+        var result: [DdcInputLearningCandidate] = []
+        var seen = Set<DdcInputPortSpec>()
+
+        func appendIfEligible(_ candidate: DdcInputLearningCandidate) {
+            if let anchoredLocalSpec, candidate.spec == anchoredLocalSpec {
+                return
+            }
+            guard seen.insert(candidate.spec).inserted else { return }
+            result.append(candidate)
+        }
+
+        // 1. Capabilities 明确声明的 VCP 0x60 输入口
+        for code in capabilityInputCodes where code != 0 {
+            let spec = DdcInputPortSpec(value: code)
+            appendIfEligible(
+                DdcInputLearningCandidate(
+                    spec: spec,
+                    suggestedLabel: defaultLabel(for: spec, vendorId: vendorId),
+                    source: .capabilities
+                )
+            )
+        }
+
+        // 2. EDID 品牌标准预设
+        for preset in vendorPresets(for: vendorId) {
+            appendIfEligible(
+                DdcInputLearningCandidate(
+                    spec: preset.spec,
+                    suggestedLabel: preset.label,
+                    source: .vendorPreset
+                )
+            )
+        }
+
+        // 3. 常见标准 MCCS 0x60 补充码
+        let standardFallbacks: [UInt16] = [0x0F, 0x10, 0x11, 0x12, 0x13, 0x1B, 0x19]
+        for code in standardFallbacks {
+            let spec = DdcInputPortSpec(value: code)
+            appendIfEligible(
+                DdcInputLearningCandidate(
+                    spec: spec,
+                    suggestedLabel: defaultLabel(for: spec, vendorId: vendorId),
+                    source: .standardMccs
+                )
+            )
+        }
+
+        // 4. 品牌专有 16-bit / LG 0xF4 预设
+        if includeProprietaryPresets {
+            for candidate in proprietaryLearningPresets(for: vendorId) {
+                appendIfEligible(candidate)
+            }
+        }
+
+        // 5. 用户已有自定义端口（如非本机锚定口，可用于二次测试）
+        for custom in existingCustomPorts {
+            appendIfEligible(
+                DdcInputLearningCandidate(
+                    spec: custom.spec,
+                    suggestedLabel: custom.label,
+                    source: .custom
+                )
+            )
+        }
+
+        return result
+    }
+
+    static func learningCandidates(
+        vendorId: UInt32,
+        capabilityInputCodes: [UInt16],
+        anchoredLocalCode: UInt16?,
+        existingCustomPorts: [DdcCustomInputPort] = [],
+        includeProprietaryPresets: Bool = true
+    ) -> [DdcInputLearningCandidate] {
+        let anchoredSpec = anchoredLocalCode.map { DdcInputPortSpec(value: $0) }
+        return learningCandidates(
+            vendorId: vendorId,
+            capabilityInputCodes: capabilityInputCodes,
+            anchoredLocalSpec: anchoredSpec,
+            existingCustomPorts: existingCustomPorts,
+            includeProprietaryPresets: includeProprietaryPresets
+        )
+    }
+
     /// 融合 MCCS Capabilities `60(...)`、EDID 品牌预设、本机锚定端口及用户自定义覆盖，输出去重且保序的输入源选项列表。
     static func resolveInputOptions(
         vendorId: UInt32,
@@ -663,7 +1031,10 @@ enum DdcInputPresetCatalog {
         customPorts: [DdcCustomInputPort],
         hiddenPresetCodes: Set<UInt16> = []
     ) -> [DdcInputSourceOption] {
-        let customByCode = Dictionary(uniqueKeysWithValues: customPorts.map { ($0.code, $0) })
+        let customBySpec = Dictionary(
+            customPorts.map { ($0.spec, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
 
         var baseCodes: [UInt16]
         if !capabilityInputCodes.isEmpty {
@@ -673,51 +1044,56 @@ enum DdcInputPresetCatalog {
         }
 
         var ordered: [DdcInputSourceOption] = []
-        var seen = Set<UInt16>()
+        var seen = Set<DdcInputPortSpec>()
 
-        func appendOption(code: UInt16, isCustom: Bool, fallbackLabel: String? = nil) {
-            guard seen.insert(code).inserted else { return }
-            let customLabel = customByCode[code]?.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        func appendOption(spec: DdcInputPortSpec, isCustom: Bool, fallbackLabel: String? = nil) {
+            guard seen.insert(spec).inserted else { return }
+            let customLabel = customBySpec[spec]?.label.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedLabel: String
             if let customLabel, !customLabel.isEmpty {
                 resolvedLabel = customLabel
             } else if let fallbackLabel, !fallbackLabel.isEmpty {
                 resolvedLabel = fallbackLabel
             } else {
-                resolvedLabel = defaultLabel(for: code, vendorId: vendorId)
+                resolvedLabel = defaultLabel(for: spec, vendorId: vendorId)
             }
+            let isAnchored = spec.isStandardInputVcp && anchoredLocalCode == spec.value
             ordered.append(
                 DdcInputSourceOption(
-                    code: code,
+                    code: spec.value,
                     label: resolvedLabel,
-                    isAnchoredLocal: anchoredLocalCode == code,
-                    isCustom: isCustom || customByCode[code] != nil
+                    isAnchoredLocal: isAnchored,
+                    isCustom: isCustom || customBySpec[spec] != nil,
+                    vcpOpcode: spec.vcpOpcode
                 )
             )
         }
 
         for code in baseCodes where !hiddenPresetCodes.contains(code) {
-            appendOption(code: code, isCustom: false)
+            appendOption(spec: DdcInputPortSpec(value: code), isCustom: false)
         }
 
         // 确保本机实测锚定端口始终可见
-        if let anchoredLocalCode, anchoredLocalCode != 0, !seen.contains(anchoredLocalCode) {
-            let hintLabel: String?
-            if defaultLabel(for: anchoredLocalCode, vendorId: vendorId).hasPrefix("输入 ") {
-                switch transportFamily {
-                case .dp: hintLabel = String(format: "DP (0x%02X)", anchoredLocalCode)
-                case .hdmi: hintLabel = String(format: "HDMI (0x%02X)", anchoredLocalCode)
-                case nil: hintLabel = nil
+        if let anchoredLocalCode, anchoredLocalCode != 0 {
+            let anchoredSpec = DdcInputPortSpec(value: anchoredLocalCode)
+            if !seen.contains(anchoredSpec) {
+                let hintLabel: String?
+                if defaultLabel(for: anchoredLocalCode, vendorId: vendorId).hasPrefix("输入 ") {
+                    switch transportFamily {
+                    case .dp: hintLabel = String(format: "DP (0x%02X)", anchoredLocalCode)
+                    case .hdmi: hintLabel = String(format: "HDMI (0x%02X)", anchoredLocalCode)
+                    case nil: hintLabel = nil
+                    }
+                } else {
+                    hintLabel = nil
                 }
-            } else {
-                hintLabel = nil
+                appendOption(spec: anchoredSpec, isCustom: false, fallbackLabel: hintLabel)
             }
-            appendOption(code: anchoredLocalCode, isCustom: false, fallbackLabel: hintLabel)
         }
 
-        // 追加用户额外自定义的非预设端口
-        for custom in customPorts where !seen.contains(custom.code) {
-            appendOption(code: custom.code, isCustom: true, fallbackLabel: custom.label)
+        // 追加用户额外自定义的非预设端口（含 16-bit 与 LG 0xF4 专有端口）
+        for custom in customPorts where !seen.contains(custom.spec) {
+            appendOption(spec: custom.spec, isCustom: true, fallbackLabel: custom.label)
         }
 
         return ordered
