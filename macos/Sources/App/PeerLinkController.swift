@@ -43,6 +43,8 @@ final class PeerLinkController: ObservableObject {
     var onIncomingCalibrationLayoutApplied: ((UnifiedWorkspaceLayout, Bool) -> Void)?
     /// 对端拓扑更新或连接状态变化时回调（供 `AppState` 立即复评被对端佐证暂缓的异机离线逃生阀）
     var onPeerTopologyOrLinkChanged: (() -> Void)?
+    /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
+    var onLinkDiagnosticsUpdated: ((PeerLinkDiagnosticReport) -> Void)?
 
     let identityStore: PeerIdentityStore
     let connection: PeerConnectionEngine
@@ -1153,10 +1155,12 @@ final class PeerLinkController: ObservableObject {
             peerLinkLocal: peerLinkLocal,
             wifi: lastWifiSnapshot,
             rttSummary: rttTracker.diagnosticSummary,
+            rttStats: rttTracker.stats,
             advisory: advisory
         )
         if report != linkDiagnostics {
             linkDiagnostics = report
+            onLinkDiagnosticsUpdated?(report)
         }
 
         // 若本机自身传输介质或 Link-Local 状态在建连后发生真实变化，补发一次 TopologyHello 同步给对端（避免循环）

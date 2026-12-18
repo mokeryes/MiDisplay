@@ -47,14 +47,55 @@ final class GlobalHotkeyManager {
 private final class InputSwitchHUDPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor
 private final class InputSwitchHUDModel: ObservableObject {
-    @Published var symbolName: String = "display"
+    enum IconMode: Equatable {
+        case sfSymbol(String)
+        case kvmBidirectionalArrow
+    }
+
+    @Published var iconMode: IconMode = .sfSymbol("display")
     @Published var title: String = ""
     @Published var subtitle: String?
     @Published var isOnline: Bool = true
+    @Published var isWarning: Bool = false
+}
+
+/// 纯单色矢量 `↔` 双向跨屏箭头（零 Emoji，严格遵循 DESIGN.md Smoked Obsidian Liquid Glass 规范）
+private struct KvmBidirectionalArrowGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let midY = size.height * 0.5
+            let leftX: CGFloat = 2.0
+            let rightX = size.width - 2.0
+            let wing: CGFloat = 3.2
+
+            var path = Path()
+            path.move(to: CGPoint(x: leftX, y: midY))
+            path.addLine(to: CGPoint(x: rightX, y: midY))
+            // 左箭头翼
+            path.move(to: CGPoint(x: leftX + wing, y: midY - wing))
+            path.addLine(to: CGPoint(x: leftX, y: midY))
+            path.addLine(to: CGPoint(x: leftX + wing, y: midY + wing))
+            // 右箭头翼
+            path.move(to: CGPoint(x: rightX - wing, y: midY - wing))
+            path.addLine(to: CGPoint(x: rightX, y: midY))
+            path.addLine(to: CGPoint(x: rightX - wing, y: midY + wing))
+
+            ctx.stroke(
+                path,
+                with: .foreground,
+                style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: 16, height: 14)
+    }
 }
 
 private struct InputSwitchHUDView: View {
@@ -66,15 +107,34 @@ private struct InputSwitchHUDView: View {
 
     var body: some View {
         let p = DS.Palette(isDark: colorScheme == .dark, highContrast: colorContrast == .increased)
+        let badgeFill: Color = {
+            if model.isWarning {
+                return p.emberWash
+            }
+            return model.isOnline ? p.inkCapsuleFill : p.tile
+        }()
+        let badgeIconColor: Color = {
+            if model.isWarning {
+                return p.ember
+            }
+            return model.isOnline ? p.inkCapsuleText : p.titanium
+        }()
+
         FloatingHudSurface(cornerRadius: nil) {
             HStack(spacing: 12) {
                 ZStack {
                     Circle()
-                        .fill(model.isOnline ? p.inkCapsuleFill : p.tile)
+                        .fill(badgeFill)
                         .frame(width: 36, height: 36)
-                    Image(systemName: model.symbolName)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(model.isOnline ? p.inkCapsuleText : p.titanium)
+                    switch model.iconMode {
+                    case .sfSymbol(let symbolName):
+                        Image(systemName: symbolName)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(badgeIconColor)
+                    case .kvmBidirectionalArrow:
+                        KvmBidirectionalArrowGlyph()
+                            .foregroundStyle(badgeIconColor)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -85,7 +145,7 @@ private struct InputSwitchHUDView: View {
                     if let subtitle = model.subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(p.titanium)
+                            .foregroundStyle(model.isWarning ? p.emberText : p.titanium)
                             .lineLimit(1)
                     }
                 }
@@ -116,10 +176,50 @@ final class InputSwitchHUD {
         isOnline: Bool = true,
         targetDisplayId: CGDirectDisplayID? = nil
     ) {
-        model.symbolName = symbolName
+        present(
+            iconMode: .sfSymbol(symbolName),
+            title: title,
+            subtitle: subtitle,
+            isOnline: isOnline,
+            isWarning: false,
+            duration: 1.25,
+            targetDisplayId: targetDisplayId
+        )
+    }
+
+    /// 双端统一 Liquid Glass 跨屏状态悬浮胶囊（方案 N2：单色矢量 `↔`、零 Emoji、零蓝、`1.5s` 自动淡出、原地刷新不堆叠）
+    func showKvmCrossingStatus(
+        title: String,
+        subtitle: String? = nil,
+        active: Bool,
+        isWarning: Bool = false,
+        targetDisplayId: CGDirectDisplayID? = nil
+    ) {
+        present(
+            iconMode: .kvmBidirectionalArrow,
+            title: title,
+            subtitle: subtitle,
+            isOnline: active,
+            isWarning: isWarning,
+            duration: 1.5,
+            targetDisplayId: targetDisplayId
+        )
+    }
+
+    private func present(
+        iconMode: InputSwitchHUDModel.IconMode,
+        title: String,
+        subtitle: String?,
+        isOnline: Bool,
+        isWarning: Bool,
+        duration: TimeInterval,
+        targetDisplayId: CGDirectDisplayID?
+    ) {
+        model.iconMode = iconMode
         model.title = title
         model.subtitle = subtitle
         model.isOnline = isOnline
+        model.isWarning = isWarning
 
         let panel = ensurePanel()
         let inset = InputSwitchHUDView.shadowInset
@@ -141,6 +241,7 @@ final class InputSwitchHUD {
         panel.animator().alphaValue = 1
         NSAnimationContext.endGrouping()
         panel.alphaValue = 1
+        panel.displayIfNeeded()
         panel.orderFrontRegardless()
 
         let currentGen = fadeGeneration
@@ -148,7 +249,7 @@ final class InputSwitchHUD {
             self?.fadeOut(expectedGeneration: currentGen)
         }
         hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     private func ensurePanel() -> InputSwitchHUDPanel {
@@ -169,10 +270,15 @@ final class InputSwitchHUD {
         newPanel.hasShadow = false
         newPanel.ignoresMouseEvents = true
         newPanel.hidesOnDeactivate = false
+        newPanel.canHide = false
+        newPanel.worksWhenModal = true
         newPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
         let hosting = NSHostingView(rootView: InputSwitchHUDView(model: model))
         hosting.frame = NSRect(origin: .zero, size: initialSize)
+        hosting.wantsLayer = true
+        hosting.layer?.isOpaque = false
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
         newPanel.contentView = hosting
 
         panel = newPanel
