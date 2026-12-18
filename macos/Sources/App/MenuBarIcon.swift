@@ -16,7 +16,12 @@ enum MenuBarVisualState: Equatable {
 /// - 统一使用经典横向宽屏显示器造型（已弃用竖向图标造型）；
 /// - 全部 5 种状态（online / partial / offline / unconfigured / adbMissing）通过单色透明度层级与几何符号清晰区分。
 enum MenuBarIcon {
-    static func image(for state: MenuBarVisualState, isPortrait _: Bool = false, transferProgress: Double? = nil) -> NSImage {
+    static func image(
+        for state: MenuBarVisualState,
+        isPortrait _: Bool = false,
+        transferProgress: Double? = nil,
+        kvmCrossingActive: Bool = false
+    ) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -28,7 +33,8 @@ enum MenuBarIcon {
             let primaryColor = NSColor.black.cgColor
             let mutedColor = NSColor.black.withAlphaComponent(0.55).cgColor
             let isActiveState = (state == .online || state == .partial)
-            let frameColor = isActiveState ? primaryColor : mutedColor
+            // 优先级：1. 文件传输进度条 > 2. 跨屏激活态（强制全不透明 primary 外框） > 3. 常规状态
+            let frameColor = (transferProgress != nil || kvmCrossingActive || isActiveState) ? primaryColor : mutedColor
 
             // 统一横向显示器光学对齐几何（CoreGraphics 原点在左下；关键边线对齐 0.5 pt 网格）
             let bezel = CGRect(x: 1.5, y: 5.0, width: 15.0, height: 10.0)
@@ -53,7 +59,7 @@ enum MenuBarIcon {
             ctx.addLine(to: CGPoint(x: centerX + baseHalfWidth, y: baseY))
             ctx.strokePath()
 
-            // 2. 按状态绘制屏幕内部克制单色符号（若有活跃跨机传输，则优先绘制极简单色水平进度条）
+            // 2. 按优先级绘制屏幕内部克制单色符号：1. 传输进度条 > 2. 跨屏激活 ↔ > 3. 常规显示状态
             if let progress = transferProgress {
                 let clamped = min(max(progress, 0.08), 1.0)
                 let trackRect = CGRect(x: bezel.minX + 2.5, y: bezel.midY - 1.25, width: bezel.width - 5.0, height: 2.5)
@@ -68,6 +74,30 @@ enum MenuBarIcon {
                 ctx.setFillColor(primaryColor)
                 ctx.addPath(fillPath)
                 ctx.fillPath()
+            } else if kvmCrossingActive {
+                // 跨屏激活态：内屏居中高对比单行单色双向箭头 ↔（对齐 0.5pt 像素网格）
+                let midY: CGFloat = 10.0
+                let leftX: CGFloat = 4.5
+                let rightX: CGFloat = 13.5
+                let wing: CGFloat = 2.0
+
+                ctx.setStrokeColor(primaryColor)
+                ctx.setLineWidth(1.35)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+
+                // 主轴
+                ctx.move(to: CGPoint(x: leftX, y: midY))
+                ctx.addLine(to: CGPoint(x: rightX, y: midY))
+                // 左侧 45° 翼展
+                ctx.move(to: CGPoint(x: leftX + wing, y: midY + wing))
+                ctx.addLine(to: CGPoint(x: leftX, y: midY))
+                ctx.addLine(to: CGPoint(x: leftX + wing, y: midY - wing))
+                // 右侧 45° 翼展
+                ctx.move(to: CGPoint(x: rightX - wing, y: midY + wing))
+                ctx.addLine(to: CGPoint(x: rightX, y: midY))
+                ctx.addLine(to: CGPoint(x: rightX - wing, y: midY - wing))
+                ctx.strokePath()
             } else {
                 switch state {
             case .online:

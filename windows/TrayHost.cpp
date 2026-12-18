@@ -225,6 +225,8 @@ namespace
                 case 2: state->Refresh(); break;
                 case 3: Show(View::Settings); break;
                 case 4: PostQuitMessage(0); break;
+                case 5: state->ToggleKvmCrossing(); break;
+                case 6: state->ReclaimKvmCursor(); break;
                 }
             })) return 1;
             if (!SetWindowSubclass(tray.Window(), WindowProc, 1, reinterpret_cast<DWORD_PTR>(this))) return 1;
@@ -626,6 +628,8 @@ namespace
                 else state->CopyDiagnosticReportToClipboard();
                 break;
             case Command::ReloadManualDisplaySizes: state->ReloadManualDisplaySizes(); break;
+            case Command::ToggleKvmCrossing: state->ToggleKvmCrossing(); break;
+            case Command::ReclaimKvmCursor: state->ReclaimKvmCursor(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -707,6 +711,12 @@ namespace
             {
                 visual = state->Online() ? TrayVisualState::Online : TrayVisualState::Offline;
             }
+            tray.SetTransferProgressPercent(state->ActiveTransferProgressPercent());
+            tray.SetKvmMenuState(
+                state->KvmCanToggle(),
+                state->KvmCrossingActive(),
+                state->KvmCursorLockedOnPeer(),
+                state->KvmPeerDisplayName());
             tray.SetVisualState(visual, state->TrayTooltip(), state->SelectedIsPortrait());
             QueuePublish();
         }

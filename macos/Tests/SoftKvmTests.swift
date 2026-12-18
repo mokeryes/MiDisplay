@@ -67,7 +67,7 @@ private func makeDisplay(
 }
 
 func runSoftKvmTests() {
-    print("Soft KVM (Hold-to-Cross, HID KeyMap, Binary Codec & State Machine):")
+    print("Soft KVM (Toggle Crossing, HID KeyMap, Binary Codec, Adaptive Polling & State Machine):")
     var passed = 0
     var failed = 0
 
@@ -289,9 +289,10 @@ func runSoftKvmTests() {
         try kvmExpect(lockedEffects.isEmpty, "locked state must never cross")
         try kvmExpectEqual(macSM.state, .locked)
 
-        // Hold trigger -> armedLocal with Option 1 overlay seam
-        let armEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 1200, y: 720), context: macCtx, nowMs: 1050)
+        // Toggle ON -> armedLocal with Option 1 overlay seam & 0x34 crossing_mode_sync
+        let armEffects = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 1050)
         try kvmExpectEqual(macSM.state, .armedLocal)
+        try kvmExpectEqual(macSM.isCrossingToggleActive, true)
         guard case .updateOverlay(.armedLocal(let seams, _)) = armEffects.first,
               let seam = seams.first else {
             throw SoftKvmTestError(description: "expected armedLocal overlay")
@@ -310,6 +311,8 @@ func runSoftKvmTests() {
         guard case .crossedToPeer(let sid) = macSM.state else {
             throw SoftKvmTestError(description: "expected crossedToPeer state")
         }
+        try kvmExpectEqual(macSM.isCrossingToggleActive, true)
+        try kvmExpectEqual(macSM.isCrossingArmedOnRemote, true)
         var sentEnter: KvmCrossEnterPayload?
         var capturedAnchor: CGPoint?
         for e in crossEffects {
@@ -330,12 +333,17 @@ func runSoftKvmTests() {
         try kvmExpectNear(enter.entryX, 6.0, tolerance: 0.1, "entryX clamped 6pt inside left edge")
         try kvmExpectNear(enter.entryY, 1280.0, tolerance: 1.0, "physical mm vertical midpoint mapping")
 
-        // Releasing trigger while crossed MUST keep control on Peer!
-        let releaseTriggerEffects = macSM.setTriggerHeld(false, cursor: CGPoint(x: 1280, y: 720), context: macCtx, nowMs: 1150)
+        // Toggling OFF while crossed MUST keep control on Peer (cursor locked on peer)!
+        let lockOnPeerEffects = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1150)
         try kvmExpectEqual(macSM.state, .crossedToPeer(sessionId: sid))
-        try kvmExpect(!releaseTriggerEffects.isEmpty, "should transmit batch updating crossingArmedOnRemote=false")
+        try kvmExpectEqual(macSM.isCrossingToggleActive, false)
+        try kvmExpectEqual(macSM.isCursorLockedOnPeer, true)
+        try kvmExpect(lockOnPeerEffects.contains {
+            if case .sendKeyUpSweep = $0 { return true }
+            return false
+        }, "locking on peer must send KeyUpSweep to prevent stuck modifier keys")
 
-        // Simulate peer side receiving CrossEnter, then Master holding trigger again to return!
+        // Simulate peer side receiving CrossEnter, then Master toggling ON again to unlock return!
         let winCtx = SoftKvmContext(
             isEnabled: true,
             isPeerConnected: true,
@@ -352,9 +360,14 @@ func runSoftKvmTests() {
         try kvmExpectEqual(winSM.state, .controlledByPeer(sessionId: sid))
         try kvmExpect(winEnterEffects.contains(.warpLocalCursor(to: CGPoint(x: enter.entryX, y: enter.entryY))))
 
-        // Master holds trigger again -> sends batch with crossingArmedOnRemote=true
-        let rearmEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 1280, y: 720), context: macCtx, nowMs: 1200)
-        guard case .sendInputBatch(let rearmBatch) = rearmEffects.first else {
+        // Master toggles ON again -> unlocks shared seam & emits crossing_mode_sync + keepalive batch
+        let rearmEffects = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1200)
+        try kvmExpectEqual(macSM.isCrossingToggleActive, true)
+        try kvmExpectEqual(macSM.isCursorLockedOnPeer, false)
+        guard let rearmBatch = rearmEffects.compactMap({ effect -> KvmInputBatch? in
+            if case .sendInputBatch(let b) = effect { return b }
+            return nil
+        }).first else {
             throw SoftKvmTestError(description: "expected rearm input batch")
         }
         try kvmExpect(rearmBatch.flags.contains(.crossingArmedOnRemote), "batch should arm remote return")
@@ -416,14 +429,15 @@ func runSoftKvmTests() {
             throw SoftKvmTestError(description: "expected updateOverlay(.armedLocal) after releaseLocalInput")
         }
 
-        // Releasing trigger after return cleanly transitions back to .locked
-        let unlockEffects = macSM.setTriggerHeld(false, cursor: CGPoint(x: leave.returnX, y: leave.returnY), context: macCtx, nowMs: 1280)
+        // Toggling OFF after return cleanly transitions back to .locked
+        let unlockEffects = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: leave.returnX, y: leave.returnY), nowMs: 1280)
         try kvmExpectEqual(macSM.state, .locked)
+        try kvmExpectEqual(macSM.isCrossingToggleActive, false)
         try kvmExpect(unlockEffects.contains(.updateOverlay(.hidden)))
     }
 
-    // 5. BlockedNoPeerDisplay guard (peer activeDisplayCount == 0 & PortHostSync all-screens-on-Mac)
-    test("对端无活跃屏（activeDisplayCount == 0 与 PortHostSync 全屏在本机）触发 blockedNoPeerDisplay 门禁") {
+    // 5. Toggle precondition guard when peer has no active display
+    test("对端无活跃屏（activeDisplayCount == 0 与 PortHostSync 全屏在本机）拒绝 Toggle 开启并保持 .locked") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winInactiveDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336, isActive: false)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
@@ -434,14 +448,15 @@ func runSoftKvmTests() {
             localTopology: macTopo, peerTopology: winEmptyTopo, sharedLayout: nil
         )
         var sm = SoftKvmStateMachine()
-        let blockedEffects = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctxZero, nowMs: 2000)
-        try kvmExpectEqual(sm.state, .blockedNoPeerDisplay)
-        try kvmExpect(blockedEffects.contains(.updateOverlay(.blockedNoPeerDisplay(reasonText: "无活跃屏"))))
+        let blockedEffects = sm.toggleCrossingMode(context: ctxZero, cursor: CGPoint(x: 2559, y: 720), nowMs: 2000)
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
+        try kvmExpect(blockedEffects.contains(.notifyToggleRejected(.noActivePeerDisplay)))
 
-        // Moving to screen edge while blocked must NOT cross
+        // Moving to screen edge while rejected/locked must NOT cross
         let moveEffects = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: ctxZero, nowMs: 2010)
         try kvmExpect(moveEffects.isEmpty)
-        try kvmExpectEqual(sm.state, .blockedNoPeerDisplay)
+        try kvmExpectEqual(sm.state, .locked)
 
         // Inactive shared monitor with identical non-empty pnpId & non-zero serialNumber -> blocked
         let macSharedDisp = makeDisplay(
@@ -484,7 +499,7 @@ func runSoftKvmTests() {
         let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo, sharedLayout: nil)
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 100)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 100)
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 120)
         try kvmExpect(sm.state.isCrossedToPeer)
         let sid = sm.state.activeSessionId!
@@ -498,9 +513,23 @@ func runSoftKvmTests() {
         // 3rd press within 800ms of 1900ms (2400 - 1900 = 500ms <= 800ms) triggers reclaim!
         let reclaimEffects = sm.handleLocalEscapePress(isRepeat: false, nowMs: 2400)
         try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
+        try kvmExpectEqual(sm.isCrossingArmedOnRemote, false)
         try kvmExpect(reclaimEffects.contains(.releaseLocalInput(warpTo: nil)))
         try kvmExpect(reclaimEffects.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "emergency_reclaim"))))
-        try kvmExpect(reclaimEffects.contains(.sendControlSync(KvmControlSyncPayload(sessionId: sid, action: "emergency_reclaim", targetDisplayKey: ""))))
+        try kvmExpect(reclaimEffects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == sid && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
+        try kvmExpect(reclaimEffects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync && p.crossingActive == false && p.cursorLockedOnPeer == false
+            }
+            return false
+        })
+        try kvmExpect(reclaimEffects.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
     }
 
     // 7. Leading-edge mouse coalescer & 120-unit scroll wheel accumulator
@@ -574,7 +603,7 @@ func runSoftKvmTests() {
 
         // Master 100ms keepalive + immediate initial keepalive on CrossEnter
         var masterSM = SoftKvmStateMachine()
-        _ = masterSM.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 1000)
+        _ = masterSM.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 1000)
         let crossEffects = masterSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 1000)
         try kvmExpect(crossEffects.contains {
             if case .sendInputBatch(let b) = $0 { return b.flags.contains(.keepalive) && b.events.isEmpty }
@@ -614,18 +643,20 @@ func runSoftKvmTests() {
             keys: [0x04, HidKeyMap.Usage.leftShift],
             buttons: [KvmMouseButton.right.rawValue]
         )))
-        try kvmExpect(wdEffects.contains(.sendControlSync(KvmControlSyncPayload(
-            sessionId: 7,
-            action: KvmControlSyncPayload.actionEmergencyReclaim,
-            targetDisplayKey: ""
-        ))), "watchdog expiry must emit emergency_reclaim so master unlocks hidden cursor")
+        try kvmExpect(wdEffects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == 7 && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        }, "watchdog expiry must emit emergency_reclaim so master unlocks hidden cursor")
 
-        // HoldToCrossTriggerConfig fixed Mac default (Control + Command) & KvmWheelDeltaCoalescer 8ms coalescing
-        let ctrlCmd = HoldToCrossTriggerConfig.default
-        try kvmExpectEqual(ctrlCmd.preset, .controlCommand)
-        try kvmExpectEqual(ctrlCmd.isTriggered(modifierFlags: [.maskControl, .maskCommand], heldKeyCodes: [], heldMouseButtons: []), true)
-        try kvmExpectEqual(ctrlCmd.isTriggered(modifierFlags: [.maskControl, .maskAlternate], heldKeyCodes: [], heldMouseButtons: []), false)
-        try kvmExpectEqual(ctrlCmd.isTriggered(modifierFlags: [.maskControl], heldKeyCodes: [], heldMouseButtons: []), false)
+        // SoftKvmToggleHotkeyConfig default (⌃ + ⌘ + K) & KvmWheelDeltaCoalescer 8ms coalescing
+        let toggleDefault = SoftKvmToggleHotkeyConfig.defaultToggle
+        try kvmExpectEqual(toggleDefault.keyCode, UInt16(kVK_ANSI_K))
+        try kvmExpectEqual(toggleDefault.displayString, "⌃ + ⌘ + K")
+        try kvmExpectEqual(toggleDefault.matches(keyCode: UInt16(kVK_ANSI_K), modifierFlags: [.maskControl, .maskCommand]), true)
+        try kvmExpectEqual(toggleDefault.matches(keyCode: UInt16(kVK_ANSI_K), modifierFlags: [.maskControl, .maskCommand, .maskAlphaShift, .maskNonCoalesced]), true)
+        try kvmExpectEqual(toggleDefault.matches(keyCode: UInt16(kVK_ANSI_K), modifierFlags: [.maskControl, .maskAlternate]), false)
 
         var wheelCoal = KvmWheelDeltaCoalescer(windowMs: 8.0)
         try kvmExpect(wheelCoal.push(wireX: 0, wireY: 12, isContinuous: true, atMs: 100.0) == nil)
@@ -635,8 +666,8 @@ func runSoftKvmTests() {
         try kvmExpectEqual(flushedWheel?.isContinuous, true)
     }
 
-    // 9. Config Soft KVM fixed shortcut (⌃ + ⌘) & fixed modifier map enforcement
-    test("Config Soft KVM 默认偏好与固定快捷键 (⌃ + ⌘) 强制生效") {
+    // 9. Config Soft KVM Toggle hotkey persistence & smooth legacy migration
+    test("Config Soft KVM 默认偏好、自定义 Toggle 快捷键持久化与老配置平滑迁移") {
         let suite = "MiDisplayTests.softKvm.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else {
             throw SoftKvmTestError(description: "无法创建测试用 UserDefaults")
@@ -644,25 +675,30 @@ func runSoftKvmTests() {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         try kvmExpectEqual(Config.softKvmEnabled(in: defaults), true)
-        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), .controlCommandPreset)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), .defaultToggle)
         try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), true)
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), false)
+
+        // 写入旧版 HoldToCrossTriggerConfig JSON 到旧 key -> 自动平滑迁移为默认 ⌃ + ⌘ + K
+        let legacyJson = #"{"preset":"controlCommand","customModifierFlagsRaw":0}"#.data(using: .utf8)!
+        defaults.set(legacyJson, forKey: Config.softKvmTriggerConfigKey)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), .defaultToggle)
+
+        // 保存自定义合法 Toggle 快捷键（如 ⌥ + ⇧ + X）-> 持久化并准确读回，不再强制覆写！
+        let customHotkey = SoftKvmToggleHotkeyConfig(
+            keyCode: UInt16(kVK_ANSI_X),
+            modifierFlagsRaw: CGEventFlags.maskAlternate.rawValue | CGEventFlags.maskShift.rawValue
+        )
+        Config.setSoftKvmToggleHotkey(customHotkey, in: defaults)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), customHotkey)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults).displayString, "⌥ + ⇧ + X")
 
         Config.setSoftKvmEnabled(false, in: defaults)
         Config.setSoftKvmSwapCmdCtrl(false, in: defaults)
         Config.setSoftKvmSwitchFocusFollow(true, in: defaults)
-        let legacyCustomCfg = HoldToCrossTriggerConfig(
-            preset: .custom,
-            customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue,
-            customKeyCode: UInt16(kVK_ANSI_K)
-        )
-        Config.setSoftKvmTriggerConfig(legacyCustomCfg, in: defaults)
-
         try kvmExpectEqual(Config.softKvmEnabled(in: defaults), false)
-        // 即使写入旧配置，Mac 端快捷键与键位映射也始终固定为 Control + Command 与 Option↔Win / Cmd↔Alt
         try kvmExpectEqual(Config.softKvmSwapCmdCtrl(in: defaults), true)
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
-        try kvmExpectEqual(Config.softKvmTriggerConfig(in: defaults), .controlCommandPreset)
     }
 
     // 10. Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution across built-in & external displays
@@ -704,7 +740,7 @@ func runSoftKvmTests() {
 
         // 从 Mac 内置屏底边中点穿越 -> 精准落到 Win Laptop 顶边中点!
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -756, y: 1439.5), context: ctx, nowMs: 100)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: -756, y: 1439.5), nowMs: 100)
         let crossEffects = sm.handleLocalCursorMove(
             to: CGPoint(x: -756, y: 1439.5),
             delta: CGVector(dx: 0, dy: 5),
@@ -779,7 +815,7 @@ func runSoftKvmTests() {
             peerIndependentActiveDisplayCount: gateEval.peerIndependentActiveCount
         )
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -10, y: 680), context: ctx, nowMs: 100)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: -10, y: 680), nowMs: 100)
         try kvmExpectEqual(sm.state, .armedLocal, "dual XMI27B3 setup must enter armedLocal")
         let effects = sm.handleLocalCursorMove(to: CGPoint(x: 15, y: 680), delta: CGVector(dx: 25, dy: 0), context: ctx, nowMs: 110)
         try kvmExpect(sm.state.isCrossedToPeer, "dual XMI27B3 setup must cross cleanly")
@@ -824,8 +860,8 @@ func runSoftKvmTests() {
         )
 
         var sm = SoftKvmStateMachine()
-        // 按住触发键时指针停在 Mac Vertical 内侧 (-12, 1270)
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: -12, y: 1270), context: macCtx, nowMs: 100)
+        // 开启跨屏模式时指针停在 Mac Vertical 内侧 (-12, 1270)
+        _ = sm.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: -12, y: 1270), nowMs: 100)
         try kvmExpectEqual(sm.state, .armedLocal)
 
         // 单帧高速越过内部无缝边界 x=0：(-12, 1270) -> (+18, 1295), delta=(+30, +25)
@@ -879,8 +915,8 @@ func runSoftKvmTests() {
         })
     }
 
-    // 13. Fix 3 (migrated to Plan #3): Continuous crossing without edge-latch + abort latch + Hardware Modifier Reconciliation
-    test("Fix 3 / 方案 #3: 按住快捷键连续跨屏零松手锁存、仅异常收回锁存及硬件修饰键残留清洗") {
+    // 13. Fix 3 (migrated to Toggle mode): Continuous crossing, lock-on-peer, unlock-on-peer & Hardware Modifier Reconciliation
+    test("Fix 3 / Toggle 连续跨屏、被控端光标锁定/解锁及硬件修饰键残留清洗") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
@@ -888,51 +924,61 @@ func runSoftKvmTests() {
         let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo)
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: ctx, nowMs: 100)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2558, y: 720), nowMs: 100)
         let crossEffects = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 110)
         guard case .crossedToPeer(let sid) = sm.state else {
             throw SoftKvmTestError(description: "expected crossedToPeer")
         }
 
-        // 方案 #3：跨出后不压制 crossingArmedOnRemote，首帧 keepalive 与后续批次实时携带 .crossingArmedOnRemote！
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
+        try kvmExpectEqual(sm.isCrossingToggleActive, true)
+        try kvmExpectEqual(sm.isCrossingArmedOnRemote, true)
         try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, true)
         try kvmExpect(crossEffects.contains {
             if case .sendInputBatch(let b) = $0 {
                 return b.flags.contains(.keepalive) && b.flags.contains(.crossingArmedOnRemote)
             }
             return false
-        }, "initial keepalive must carry crossingArmedOnRemote when trigger is held")
-        let moveBatchWhileStillHolding = sm.buildOutgoingBatch(events: [.mouseMove(dx: 10, dy: 0)], swapCmdCtrl: true, nowMs: 120)
-        try kvmExpectEqual(moveBatchWhileStillHolding?.flags.contains(.crossingArmedOnRemote), true)
+        }, "initial keepalive must carry crossingArmedOnRemote when toggle is active")
+        let moveBatchWhileOpen = sm.buildOutgoingBatch(events: [.mouseMove(dx: 10, dy: 0)], swapCmdCtrl: true, nowMs: 120)
+        try kvmExpectEqual(moveBatchWhileOpen?.flags.contains(.crossingArmedOnRemote), true)
 
-        // 跨屏中松开触发键 -> 实时翻转 crossingArmedOnRemote=false 并立即发出空 keepalive 同步
-        let disarmedEffects = sm.setTriggerHeld(false, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 350)
+        // 跨屏中按 Toggle 关闭 -> 不拉回光标，锁定在被控端并发出 KeyUpSweep + crossing_mode_sync + keepalive
+        let disarmedEffects = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 350)
+        try kvmExpectEqual(sm.state, .crossedToPeer(sessionId: sid))
+        try kvmExpectEqual(sm.isCursorLockedOnPeer, true)
         try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, false)
-        guard case .sendInputBatch(let disarmBatch) = disarmedEffects.first else {
-            throw SoftKvmTestError(description: "expected immediate batch on disarm")
+        guard let disarmBatch = disarmedEffects.compactMap({ fx -> KvmInputBatch? in
+            if case .sendInputBatch(let b) = fx { return b }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected immediate batch on lock-on-peer")
         }
         try kvmExpectEqual(disarmBatch.flags.contains(.crossingArmedOnRemote), false)
 
-        // 再次按下触发键 -> 立刻点亮对端返回门户！
-        let rearmEffects = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 400)
+        // 再次按 Toggle 打开 -> 重新解锁共享边允许推回！
+        let rearmEffects = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 400)
+        try kvmExpectEqual(sm.isCursorLockedOnPeer, false)
         try kvmExpectEqual(sm.isEffectiveCrossingArmedOnRemote, true)
-        guard case .sendInputBatch(let rearmBatch) = rearmEffects.first else {
-            throw SoftKvmTestError(description: "expected immediate batch on re-arm")
+        guard let rearmBatch = rearmEffects.compactMap({ fx -> KvmInputBatch? in
+            if case .sendInputBatch(let b) = fx { return b }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected immediate batch on unlock-on-peer")
         }
-        try kvmExpect(rearmBatch.flags.contains(.crossingArmedOnRemote), "subsequent press must arm remote return")
+        try kvmExpect(rearmBatch.flags.contains(.crossingArmedOnRemote), "unlock toggle must arm remote return")
 
-        // 返回本机时用户仍按住触发键 -> 直接进入 .armedLocal 并挂载 entryBounceGuard！
+        // 返回本机时跨屏开关仍开 -> 直接进入 .armedLocal 并挂载 entryBounceGuard！
         let leave = KvmCrossLeavePayload(sessionId: sid, returnDisplayKey: "mac-1", returnX: 2554, returnY: 720, reason: "edge_return")
         let backEffects = sm.handleIncomingCrossLeave(leave, context: ctx, nowMs: 450)
         try kvmExpectEqual(sm.state, .armedLocal)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
+        try kvmExpectEqual(sm.isCrossingToggleActive, true)
         try kvmExpect(sm.entryBounceGuard != nil, "returning into .armedLocal must mount entryBounceGuard")
         try kvmExpectEqual(backEffects.first, .releaseLocalInput(warpTo: CGPoint(x: 2554, y: 720)))
 
-        // 松手切回 .locked
-        _ = sm.setTriggerHeld(false, cursor: CGPoint(x: 2554, y: 720), context: ctx, nowMs: 500)
+        // 再次 Toggle 关闭切回 .locked
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2554, y: 720), nowMs: 500)
         try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
 
         // 验证 .hidSystemState 硬件修饰键对账清洗残留修饰位与键码
         var staleKeys: Set<UInt16> = [UInt16(kVK_Control), UInt16(kVK_Option), UInt16(kVK_RightOption), UInt16(kVK_ANSI_A)]
@@ -947,13 +993,6 @@ func runSoftKvmTests() {
         try kvmExpect(!staleKeys.contains(UInt16(kVK_Option)))
         try kvmExpect(!staleKeys.contains(UInt16(kVK_RightOption)))
         try kvmExpect(staleKeys.contains(UInt16(kVK_ANSI_A)), "non-modifier keys remain untouched by modifier flag reconciliation")
-
-        // 验证默认 triggerMemberKeyCodes 包含 Mac 固定触发组合 (⌃ + ⌘) 的全部左右修饰键
-        let ctrlCmdMembers = HoldToCrossTriggerConfig.default.triggerMemberKeyCodes()
-        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_Control)))
-        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_RightControl)))
-        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_Command)))
-        try kvmExpect(ctrlCmdMembers.contains(UInt16(kVK_RightCommand)))
     }
 
     // 14. Fix 4: Accurate macOS keyboard injection (preserve non-mod CGEventFlags + UCKeyTranslate Shift+A / Shift+1)
@@ -1056,9 +1095,9 @@ func runSoftKvmTests() {
         )
         try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
 
-        // 2) 被控角色下调用 setTriggerHeld 必须被严格忽略，绝不进入 armedLocal / crossedToPeer
-        let ignoredTriggerEffects = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2555, y: 720), context: controlledCtx, nowMs: 1210)
-        try kvmExpect(ignoredTriggerEffects.isEmpty, "controlled role must ignore setTriggerHeld")
+        // 2) 被控角色下调用 toggleCrossingMode 必须被拒绝，绝不进入 armedLocal / crossedToPeer
+        let ignoredTriggerEffects = macSM.toggleCrossingMode(context: controlledCtx, cursor: CGPoint(x: 2555, y: 720), nowMs: 1210)
+        try kvmExpectEqual(ignoredTriggerEffects, [.notifyToggleRejected(.notController)], "controlled role must reject toggleCrossingMode")
         try kvmExpectEqual(macSM.state, .controlledByPeer(sessionId: 51))
 
         // 3) 3×Esc 紧急收回在被控态仍必须立即生效并清理按住的远端修饰键
@@ -1067,11 +1106,12 @@ func runSoftKvmTests() {
         let escReclaim = macSM.handleLocalEscapePress(isRepeat: false, nowMs: 1420)
         try kvmExpectEqual(macSM.state, .locked)
         try kvmExpect(escReclaim.contains(.executeLocalKeyUpSweep(keys: [HidKeyMap.Usage.leftShift], buttons: [])))
-        try kvmExpect(escReclaim.contains(.sendControlSync(KvmControlSyncPayload(
-            sessionId: 51,
-            action: KvmControlSyncPayload.actionEmergencyReclaim,
-            targetDisplayKey: ""
-        ))))
+        try kvmExpect(escReclaim.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == 51 && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
 
         // 4) 验证 >= 1200ms 远端仅发空 keepalive 无实质输入时，本地物理操作自动接管回 .locked
         var idleSM = SoftKvmStateMachine()
@@ -1091,11 +1131,12 @@ func runSoftKvmTests() {
         // 此时用户在 Mac 物理鼠标/键盘操作 -> 自动收回控制权并通知对端释放 ClipCursor！
         let idleReclaim = idleSM.handleLocalPhysicalActivityWhileControlled(isSignificant: true, nowMs: 3300)
         try kvmExpectEqual(idleSM.state, .locked)
-        try kvmExpect(idleReclaim.contains(.sendControlSync(KvmControlSyncPayload(
-            sessionId: 66,
-            action: KvmControlSyncPayload.actionEmergencyReclaim,
-            targetDisplayKey: ""
-        ))))
+        try kvmExpect(idleReclaim.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == 66 && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
     }
 
     // 16. Real 3-screen physical overlap seam strictness (no blind full-edge expansion, Bug 1B Core Fix)
@@ -1151,7 +1192,7 @@ func runSoftKvmTests() {
 
         var winSM = SoftKvmStateMachine()
         var macSM = SoftKvmStateMachine()
-        _ = winSM.setTriggerHeld(true, cursor: CGPoint(x: 12, y: testWinY), context: winCtx, nowMs: 100)
+        _ = winSM.toggleCrossingMode(context: winCtx, cursor: CGPoint(x: 12, y: testWinY), nowMs: 100)
         let enterFx = winSM.handleLocalCursorMove(to: CGPoint(x: 0.2, y: testWinY), delta: CGVector(dx: -12, dy: 0), context: winCtx, nowMs: 112)
         var enterPayload: KvmCrossEnterPayload?
         var initKa: KvmInputBatch?
@@ -1212,7 +1253,7 @@ func runSoftKvmTests() {
         try kvmExpect(withinGraceFx.isEmpty, "in-flight tail packet within 300ms grace window should not spam duplicate reclaim")
 
         var macMaster = SoftKvmStateMachine()
-        _ = macMaster.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), nowMs: 400)
+        _ = macMaster.toggleCrossingMode(context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), cursor: CGPoint(x: 2558, y: 720), nowMs: 400)
         _ = macMaster.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 6, dy: 0), context: SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo), nowMs: 410)
         try kvmExpect(macMaster.state.isCrossedToPeer)
 
@@ -1439,9 +1480,9 @@ func runSoftKvmTests() {
         try kvmExpect(ignoredEvents.isEmpty, "controller must never inject incoming input batch")
         try kvmExpect(ignoredBatchFx.isEmpty, "controller must ignore incoming input batch completely")
 
-        // (b) Controlled role: ignores setTriggerHeld, handleLocalCursorMove, and triggerSwitchFocusHandoff
+        // (b) Controlled role: rejects toggleCrossingMode, ignores handleLocalCursorMove, and triggerSwitchFocusHandoff
         var slaveSM = SoftKvmStateMachine()
-        try kvmExpect(slaveSM.setTriggerHeld(true, cursor: CGPoint(x: 2558, y: 720), context: controlledCtx, nowMs: 2000).isEmpty)
+        try kvmExpectEqual(slaveSM.toggleCrossingMode(context: controlledCtx, cursor: CGPoint(x: 2558, y: 720), nowMs: 2000), [.notifyToggleRejected(.notController)])
         try kvmExpectEqual(slaveSM.state, .locked, "controlled role must never enter armedLocal or blockedNoPeerDisplay")
         try kvmExpect(slaveSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 8, dy: 0), context: controlledCtx, nowMs: 2010).isEmpty)
         try kvmExpectEqual(slaveSM.state, .locked)
@@ -2149,7 +2190,7 @@ func runSoftKvmTests() {
 
         var macSM = SoftKvmStateMachine()
         var winSM = SoftKvmStateMachine()
-        _ = macSM.setTriggerHeld(true, cursor: CGPoint(x: -10, y: 720), context: macCtx, nowMs: 1000)
+        _ = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: -10, y: 720), nowMs: 1000)
         let crossFx = macSM.handleLocalCursorMove(to: CGPoint(x: 20, y: 720), delta: CGVector(dx: 30, dy: 0), context: macCtx, nowMs: 1005)
         var enterPayload: KvmCrossEnterPayload?
         var initBatch: KvmInputBatch?
@@ -2199,8 +2240,8 @@ func runSoftKvmTests() {
         var winSM = SoftKvmStateMachine()
         var t: Int64 = 1000
 
-        // 全程只按一次触发键，从头到尾绝不松手！
-        _ = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2500, y: 720), context: macCtx, nowMs: t)
+        // 开启跨屏模式后 1s 内连续 5 次往返（10 次穿越）！
+        _ = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: t)
         try kvmExpectEqual(macSM.state, .armedLocal)
 
         for round in 1...5 {
@@ -2276,7 +2317,7 @@ func runSoftKvmTests() {
 
         var macSM = SoftKvmStateMachine()
         var winSM = SoftKvmStateMachine()
-        _ = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: macCtx, nowMs: 1000)
+        _ = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1000)
         let crossFx = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 1000)
         var enterPayload: KvmCrossEnterPayload?
         var initKa: KvmInputBatch?
@@ -2355,7 +2396,7 @@ func runSoftKvmTests() {
 
         // (b) 主控端返回 .armedLocal 落地 x=2554pt，±3pt 贴边往复抖动 10,000 帧 0 误跨
         var macSM = SoftKvmStateMachine()
-        _ = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: macCtx, nowMs: 1000)
+        _ = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1000)
         _ = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 1004)
         let sid = macSM.state.activeSessionId!
         _ = macSM.handleIncomingCrossLeave(
@@ -2401,7 +2442,7 @@ func runSoftKvmTests() {
 
         // (c) Legacy CrossLeave with returnX=2558.0 (2pt from right edge 2560) -> clamped to 2554.0 (6pt inside)
         var macSM = SoftKvmStateMachine()
-        _ = macSM.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: macCtx, nowMs: 1000)
+        _ = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1000)
         _ = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 1010)
         let sid = macSM.state.activeSessionId!
         let legacyLeave = KvmCrossLeavePayload(sessionId: sid, returnDisplayKey: "mac-1", returnX: 2558.0, returnY: 720.0, reason: "edge_return")
@@ -2410,8 +2451,8 @@ func runSoftKvmTests() {
         try kvmExpectEqual(backFx.first, .releaseLocalInput(warpTo: CGPoint(x: 2554.0, y: 720.0)), "legacy 2.0pt CrossLeave must clamp to 6.0pt inside right edge")
     }
 
-    // 33. V6: Stale sessionId emergency_reclaim dropped; matching sessionId triggers requireTriggerReleaseAfterAbort
-    test("方案 #3 V6: 过期 sessionId emergency_reclaim 丢弃；匹配异常收回与 3×Esc 触发 requireTriggerReleaseAfterAbort 防死循环") {
+    // 33. V6: Stale sessionId emergency_reclaim dropped; matching sessionId & 3x Esc reclaim cleanly reset Toggle state
+    test("方案 #3 V6: 过期 sessionId emergency_reclaim 丢弃；匹配异常收回与 3×Esc 彻底复位 Toggle 状态") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
@@ -2419,7 +2460,7 @@ func runSoftKvmTests() {
         let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo)
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: ctx, nowMs: 1000)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1000)
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: ctx, nowMs: 1010)
         let sid1 = sm.state.activeSessionId! // 1
         // Return & enter session #2
@@ -2437,41 +2478,34 @@ func runSoftKvmTests() {
         )
         try kvmExpect(staleFx.isEmpty, "stale sessionId emergency_reclaim must be dropped")
         try kvmExpectEqual(sm.state, .crossedToPeer(sessionId: sid2))
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
+        try kvmExpectEqual(sm.isCrossingToggleActive, true)
 
-        // (b) 匹配 sessionId=2 的 emergency_reclaim 触发异常收回 + 置位 requireTriggerReleaseAfterAbort=true
+        // (b) 匹配 sessionId=2 的 emergency_reclaim 触发异常收回并关闭 Toggle 开关
         let matchFx = sm.handleIncomingControlSync(
             KvmControlSyncPayload(sessionId: sid2, action: KvmControlSyncPayload.actionEmergencyReclaim, targetDisplayKey: ""),
             context: ctx,
             nowMs: 1120
         )
         try kvmExpectEqual(sm.state, .locked)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, true, "emergency_reclaim while holding trigger must latch requireTriggerReleaseAfterAbort")
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
+        try kvmExpectEqual(sm.isCrossingArmedOnRemote, false)
         try kvmExpect(matchFx.contains(.releaseLocalInput(warpTo: nil)))
+        try kvmExpect(matchFx.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
 
-        // 未松手前再次 setTriggerHeld(true) 必须保持 .locked（防拒收死循环风暴）
-        let blockedRearm = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559.5, y: 720), context: ctx, nowMs: 1130)
-        try kvmExpect(blockedRearm.isEmpty)
-        try kvmExpectEqual(sm.state, .locked)
-
-        // 松手一次清零 abort 锁存，再按即恢复正常进入 .armedLocal
-        _ = sm.setTriggerHeld(false, cursor: CGPoint(x: 2559.5, y: 720), context: ctx, nowMs: 1150)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: ctx, nowMs: 1170)
+        // 异常收回后，用户可显式再次按 Toggle 重新进入 .armedLocal
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1170)
         try kvmExpectEqual(sm.state, .armedLocal)
+        try kvmExpectEqual(sm.isCrossingToggleActive, true)
 
-        // (c) 本地 3×Esc 异常收回（按住触发键时）同样触发 requireTriggerReleaseAfterAbort=true
+        // (c) 本地 3×Esc 异常收回同样彻底关闭 Toggle 并退回 .locked
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: ctx, nowMs: 1180)
         try kvmExpect(sm.state.isCrossedToPeer)
         _ = sm.handleLocalEscapePress(isRepeat: false, nowMs: 1200)
         _ = sm.handleLocalEscapePress(isRepeat: false, nowMs: 1250)
         _ = sm.handleLocalEscapePress(isRepeat: false, nowMs: 1300)
         try kvmExpectEqual(sm.state, .locked)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, true, "3x Esc while trigger held must latch requireTriggerReleaseAfterAbort")
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: ctx, nowMs: 1310)
-        try kvmExpectEqual(sm.state, .locked)
-        _ = sm.setTriggerHeld(false, cursor: CGPoint(x: 2550, y: 720), context: ctx, nowMs: 1330)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
+        try kvmExpectEqual(sm.isCrossingArmedOnRemote, false)
     }
 
     // 34. V7: isCalibrationFreeCrossActive=true allows free round-trip crossing without holding any shortcut
@@ -2489,8 +2523,8 @@ func runSoftKvmTests() {
 
         // 无需按下任何触发快捷键，仅开启免快捷键校准跨屏模式即进入 .armedLocal
         let armFx = macSM.setCalibrationFreeCrossActive(true, context: macCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1000)
-        try kvmExpectEqual(macSM.isTriggerHeldLocally, false)
-        try kvmExpectEqual(macSM.effectiveTriggerHeld, true)
+        try kvmExpectEqual(macSM.isCrossingToggleActive, false)
+        try kvmExpectEqual(macSM.isLocalCrossingChannelOpen, true)
         try kvmExpectEqual(macSM.state, .armedLocal)
         try kvmExpect(armFx.contains {
             if case .updateOverlay(.armedLocal) = $0 { return true }
@@ -2531,7 +2565,7 @@ func runSoftKvmTests() {
 
         // 关闭免快捷键模式立即退回 .locked 并隐藏浮层
         let offFx = macSM.setCalibrationFreeCrossActive(false, context: macCtx, cursor: CGPoint(x: 2554, y: 720), nowMs: 1100)
-        try kvmExpectEqual(macSM.effectiveTriggerHeld, false)
+        try kvmExpectEqual(macSM.isLocalCrossingChannelOpen, false)
         try kvmExpectEqual(macSM.state, .locked)
         try kvmExpect(offFx.contains(.updateOverlay(.hidden)))
         _ = sid
@@ -2547,7 +2581,7 @@ func runSoftKvmTests() {
         let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout)
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2550, y: 720), context: ctx, nowMs: 1000)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1000)
 
         // (a) 拖拽态贴边 ±2pt 微动（x=2558.0, 距边 2pt > 0.5pt）：即使推挤 20pt 也绝不误跨！
         let nearEdge1 = sm.handleLocalCursorMove(to: CGPoint(x: 2558.0, y: 720), delta: CGVector(dx: 20, dy: 0), context: ctx, nowMs: 1010, isLocalDragging: true)
@@ -2596,7 +2630,7 @@ func runSoftKvmTests() {
         let sandwichCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, role: .controller, localHostId: "MAC-1", peerHostName: "Win", localTopology: sandwichMacTopo, peerTopology: sandwichWinTopo, unifiedLayout: sandwichUnified)
 
         var sandwichSM = SoftKvmStateMachine()
-        _ = sandwichSM.setTriggerHeld(true, cursor: CGPoint(x: -5, y: 1280), context: sandwichCtx, nowMs: 2000)
+        _ = sandwichSM.toggleCrossingMode(context: sandwichCtx, cursor: CGPoint(x: -5, y: 1280), nowMs: 2000)
         // 拖拽仅越界 +4.0pt (< 6.0pt) -> 拦截
         let shallowInner = sandwichSM.handleLocalCursorMove(to: CGPoint(x: 4.0, y: 1280), delta: CGVector(dx: 9, dy: 0), context: sandwichCtx, nowMs: 2010, isLocalDragging: true)
         try kvmExpect(shallowInner.isEmpty, "sandwich inner seam drag overshoot 4pt (<6pt) must NOT cross")
@@ -3508,69 +3542,9 @@ func runSoftKvmTests() {
         try kvmExpect(sweptLeftOnDisc, "Path A 恢复的左键记账应在断连 Sweep 时正确释放")
     }
 
-    test("跨屏态源设备本地鼠标事件剥离触发键修饰位（防 ⌃+左键误弹右键菜单且保留额外修饰键）") {
-        let nonCoalesced: UInt64 = CGEventFlags.maskNonCoalesced.rawValue
-        let lCtl: UInt64 = 0x0000_0001
-        let rCtl: UInt64 = 0x0000_2000
-        let lShift: UInt64 = 0x0000_0002
-        let lCmd: UInt64 = 0x0000_0008
-        let lAlt: UInt64 = 0x0000_0020
-        let rAlt: UInt64 = 0x0000_0040
-
-        // 1. ⌃ + ⌘ 预设：剥离 Control/Command 及左右设备低位，保留额外按住的 Shift 与非修饰位
-        let ctrlCmdRaw = CGEventFlags(rawValue:
-            CGEventFlags.maskControl.rawValue | lCtl | rCtl
-            | CGEventFlags.maskCommand.rawValue | lCmd
-            | CGEventFlags.maskShift.rawValue | lShift
-            | nonCoalesced
-        )
-        let ctrlCmdStripped = HoldToCrossTriggerConfig.controlCommandPreset.strippedLocalMouseEventFlags(from: ctrlCmdRaw)
-        try kvmExpect(!ctrlCmdStripped.contains(.maskControl), "⌃+⌘ 剥离后不得含 maskControl")
-        try kvmExpect(!ctrlCmdStripped.contains(.maskCommand), "⌃+⌘ 剥离后不得含 maskCommand")
-        try kvmExpect((ctrlCmdStripped.rawValue & (lCtl | rCtl | lCmd)) == 0, "⌃+⌘ 对应设备低位必须一并清零")
-        try kvmExpect(ctrlCmdStripped.contains(.maskShift), "额外按住的 Shift 必须保留")
-        try kvmExpect((ctrlCmdStripped.rawValue & lShift) != 0 && (ctrlCmdStripped.rawValue & nonCoalesced) != 0)
-
-        // 2. ⌃ + ⌥ 预设：剥离 Control + Option 及其设备低位
-        let ctrlOptCfg = HoldToCrossTriggerConfig(preset: .controlOption)
-        let ctrlOptRaw = CGEventFlags(rawValue:
-            CGEventFlags.maskControl.rawValue | lCtl
-            | CGEventFlags.maskAlternate.rawValue | lAlt
-            | nonCoalesced
-        )
-        let ctrlOptStripped = ctrlOptCfg.strippedLocalMouseEventFlags(from: ctrlOptRaw)
-        try kvmExpect(!ctrlOptStripped.contains(.maskControl) && !ctrlOptStripped.contains(.maskAlternate))
-        try kvmExpect(ctrlOptStripped.rawValue == nonCoalesced)
-
-        // 3. 右侧 ⌥ 预设：仅按右 Option 时清 maskAlternate；若同时按左 Option 则保留左 Option + maskAlternate
-        let rOptOnlyRaw = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | rAlt | nonCoalesced)
-        let rOptOnlyStripped = HoldToCrossTriggerConfig.rightOptionPreset.strippedLocalMouseEventFlags(from: rOptOnlyRaw)
-        try kvmExpect(!rOptOnlyStripped.contains(.maskAlternate))
-        try kvmExpect((rOptOnlyStripped.rawValue & rAlt) == 0)
-
-        let bothOptRaw = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | lAlt | rAlt | nonCoalesced)
-        let bothOptStripped = HoldToCrossTriggerConfig.rightOptionPreset.strippedLocalMouseEventFlags(from: bothOptRaw)
-        try kvmExpect(bothOptStripped.contains(.maskAlternate), "左 Option 同时按下时应保留 maskAlternate")
-        try kvmExpect((bothOptStripped.rawValue & lAlt) != 0 && (bothOptStripped.rawValue & rAlt) == 0)
-
-        // 4. 鼠标侧键预设：绝不剥离任何键盘修饰键
-        let side4Stripped = HoldToCrossTriggerConfig.mouseSide4Preset.strippedLocalMouseEventFlags(from: ctrlCmdRaw)
-        try kvmExpect(side4Stripped == ctrlCmdRaw)
-
-        // 5. 自定义修饰键组合（如 ⌃ + Shift）：只剥离自定义修饰位，保留 Command
-        let customCfg = HoldToCrossTriggerConfig(
-            preset: .custom,
-            customModifierFlagsRaw: CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue,
-            customKeyCode: nil
-        )
-        let customStripped = customCfg.strippedLocalMouseEventFlags(from: ctrlCmdRaw)
-        try kvmExpect(!customStripped.contains(.maskControl) && !customStripped.contains(.maskShift))
-        try kvmExpect(customStripped.contains(.maskCommand) && (customStripped.rawValue & lCmd) != 0)
-    }
-
     // MARK: - 0 活跃屏在途拓扑门禁与对称退让测试
 
-    test("主控 .crossedToPeer 遇到对端 0 活跃屏：reconcileTopology 立即收回、释放光标且不锁存触发键") {
+    test("主控 .crossedToPeer 遇到对端 0 活跃屏：reconcileTopology 立即收回、释放光标并同步关闭 Toggle") {
         let macLandscape = makeDisplay(
             key: "mac-land", name: "Mac Landscape", pnpId: "XMI27B3", serialNumber: 1001,
             boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336
@@ -3594,7 +3568,7 @@ func runSoftKvmTests() {
         )
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: initialCtx, nowMs: 1000)
+        _ = sm.toggleCrossingMode(context: initialCtx, cursor: CGPoint(x: 2559, y: 720), nowMs: 1000)
         _ = sm.handleLocalCursorMove(
             to: CGPoint(x: 2559.5, y: 720),
             delta: CGVector(dx: 6, dy: 0),
@@ -3627,17 +3601,24 @@ func runSoftKvmTests() {
         let effects = sm.reconcileTopology(context: zeroPeerCtx, preferredReturnPoint: preferredPt, nowMs: 1500)
 
         try kvmExpectEqual(sm.state, .locked)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false, "对端 0 屏自动收回不得锁存 requireTriggerReleaseAfterAbort")
-        try kvmExpectEqual(effects, [
-            .updateOverlay(.hidden),
-            .releaseLocalInput(warpTo: preferredPt),
-            .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display")),
-            .sendControlSync(KvmControlSyncPayload(
-                sessionId: sid,
-                action: KvmControlSyncPayload.actionEmergencyReclaim,
-                targetDisplayKey: ""
-            )),
-        ])
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
+        try kvmExpectEqual(sm.isCrossingArmedOnRemote, false)
+        try kvmExpect(effects.contains(.updateOverlay(.hidden)))
+        try kvmExpect(effects.contains(.releaseLocalInput(warpTo: preferredPt)))
+        try kvmExpect(effects.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display"))))
+        try kvmExpect(effects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == sid && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
+        try kvmExpect(effects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync && p.crossingActive == false && p.cursorLockedOnPeer == false
+            }
+            return false
+        })
+        try kvmExpect(effects.contains(.notifyEmergencyReclaim(reason: "peer_no_active_display")))
     }
 
     test("主控 .crossedToPeer 遇到 DDC/假活跃同物理屏（对端仍报 activeDisplayCount == 1 但已全部归本机）：reconcileTopology 立即收回") {
@@ -3664,7 +3645,7 @@ func runSoftKvmTests() {
         )
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: initialCtx, nowMs: 2000)
+        _ = sm.toggleCrossingMode(context: initialCtx, cursor: CGPoint(x: 2559, y: 720), nowMs: 2000)
         _ = sm.handleLocalCursorMove(
             to: CGPoint(x: 2559.5, y: 720),
             delta: CGVector(dx: 6, dy: 0),
@@ -3703,14 +3684,15 @@ func runSoftKvmTests() {
         )
         let effects = sm.reconcileTopology(context: stalePeerCtx, preferredReturnPoint: CGPoint(x: -720, y: 1280), nowMs: 2200)
         try kvmExpectEqual(sm.state, .locked)
-        try kvmExpectEqual(sm.requireTriggerReleaseAfterAbort, false)
+        try kvmExpectEqual(sm.isCrossingToggleActive, false)
         try kvmExpect(effects.contains(.releaseLocalInput(warpTo: CGPoint(x: -720, y: 1280))))
         try kvmExpect(effects.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display"))))
-        try kvmExpect(effects.contains(.sendControlSync(KvmControlSyncPayload(
-            sessionId: sid,
-            action: KvmControlSyncPayload.actionEmergencyReclaim,
-            targetDisplayKey: ""
-        ))))
+        try kvmExpect(effects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == sid && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
     }
 
     test("主控 .crossedToPeer 在 tick 100ms 兜底路径：对端 0 屏时直接收回且不再发送 keepalive") {
@@ -3724,7 +3706,7 @@ func runSoftKvmTests() {
         )
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 3000)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 3000)
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 3000)
         guard case .crossedToPeer(let sid) = sm.state else {
             throw SoftKvmTestError(description: "expected crossedToPeer")
@@ -3742,16 +3724,15 @@ func runSoftKvmTests() {
             if case .sendInputBatch = $0 { return true }
             return false
         }, "对端 0 屏时 tick 不得继续发送 keepalive 批次")
-        try kvmExpectEqual(tickEffects, [
-            .updateOverlay(.hidden),
-            .releaseLocalInput(warpTo: nil),
-            .sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display")),
-            .sendControlSync(KvmControlSyncPayload(
-                sessionId: sid,
-                action: KvmControlSyncPayload.actionEmergencyReclaim,
-                targetDisplayKey: ""
-            )),
-        ])
+        try kvmExpect(tickEffects.contains(.updateOverlay(.hidden)))
+        try kvmExpect(tickEffects.contains(.releaseLocalInput(warpTo: nil)))
+        try kvmExpect(tickEffects.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "peer_no_active_display"))))
+        try kvmExpect(tickEffects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == sid && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
     }
 
     test("主控 .crossedToPeer 本机 0 活跃屏但对端仍有活跃屏：reconcileTopology 返回空、不误退出") {
@@ -3765,7 +3746,7 @@ func runSoftKvmTests() {
         )
 
         var sm = SoftKvmStateMachine()
-        _ = sm.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 4000)
+        _ = sm.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 4000)
         _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 4000)
         guard case .crossedToPeer(let sid) = sm.state else {
             throw SoftKvmTestError(description: "expected crossedToPeer")
@@ -3836,18 +3817,17 @@ func runSoftKvmTests() {
         )
         let yieldEffects = sm.reconcileTopology(context: zeroLocalCtx, nowMs: 5100)
         try kvmExpectEqual(sm.state, .locked)
-        try kvmExpectEqual(yieldEffects, [
-            .updateOverlay(.hidden),
-            .executeLocalKeyUpSweep(keys: [0x04], buttons: [KvmMouseButton.left.rawValue]),
-            .sendControlSync(KvmControlSyncPayload(
-                sessionId: 19,
-                action: KvmControlSyncPayload.actionEmergencyReclaim,
-                targetDisplayKey: ""
-            )),
-        ])
+        try kvmExpect(yieldEffects.contains(.updateOverlay(.hidden)))
+        try kvmExpect(yieldEffects.contains(.executeLocalKeyUpSweep(keys: [0x04], buttons: [KvmMouseButton.left.rawValue])))
+        try kvmExpect(yieldEffects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.sessionId == 19 && p.action == KvmControlSyncPayload.actionEmergencyReclaim
+            }
+            return false
+        })
     }
 
-    test(".armedLocal 遇到对端 0 活跃屏：按住触发键降级 .blockedNoPeerDisplay，未按住触发键退回 .locked") {
+    test(".armedLocal 遇到对端 0 活跃屏：Toggle 态与免按键校准态均安全退回 .locked 并隐藏浮层") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
@@ -3863,15 +3843,23 @@ func runSoftKvmTests() {
             localHostId: "MAC", localTopology: macTopo, peerTopology: winZeroTopo
         )
 
-        // 场景 A：本地按住触发键进入 .armedLocal，对端变为 0 活跃屏 -> 降级 .blockedNoPeerDisplay("无活跃屏")
-        var heldSM = SoftKvmStateMachine()
-        _ = heldSM.setTriggerHeld(true, cursor: CGPoint(x: 1200, y: 720), context: activeCtx, nowMs: 6000)
-        try kvmExpectEqual(heldSM.state, .armedLocal)
-        let heldEffects = heldSM.reconcileTopology(context: zeroPeerCtx, nowMs: 6050)
-        try kvmExpectEqual(heldSM.state, .blockedNoPeerDisplay)
-        try kvmExpectEqual(heldEffects, [.updateOverlay(.blockedNoPeerDisplay(reasonText: "无活跃屏"))])
+        // 场景 A：Toggle 模式进入 .armedLocal，对端变为 0 活跃屏 -> 退回 .locked 并同步关闸
+        var toggleSM = SoftKvmStateMachine()
+        _ = toggleSM.toggleCrossingMode(context: activeCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 6000)
+        try kvmExpectEqual(toggleSM.state, .armedLocal)
+        try kvmExpectEqual(toggleSM.isCrossingToggleActive, true)
+        let toggleEffects = toggleSM.reconcileTopology(context: zeroPeerCtx, nowMs: 6050)
+        try kvmExpectEqual(toggleSM.state, .locked)
+        try kvmExpectEqual(toggleSM.isCrossingToggleActive, false)
+        try kvmExpect(toggleEffects.contains(.updateOverlay(.hidden)))
+        try kvmExpect(toggleEffects.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync && p.crossingActive == false
+            }
+            return false
+        })
 
-        // 场景 B：免快捷键自由跨屏进入 .armedLocal（isTriggerHeldLocally == false），对端变为 0 活跃屏 -> 退回 .locked + hidden
+        // 场景 B：免快捷键校准自由跨屏进入 .armedLocal，对端变为 0 活跃屏 -> 退回 .locked + hidden
         var freeCrossSM = SoftKvmStateMachine()
         _ = freeCrossSM.setCalibrationFreeCrossActive(true, context: activeCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 7000)
         try kvmExpectEqual(freeCrossSM.state, .armedLocal)
@@ -4003,7 +3991,7 @@ func runSoftKvmTests() {
 
         // 1. 指定 preferredReturnPoint（例如刚切回本机的竖屏中心）
         var smWithPoint = SoftKvmStateMachine()
-        _ = smWithPoint.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 8000)
+        _ = smWithPoint.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 8000)
         _ = smWithPoint.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 8000)
         guard case .crossedToPeer(let sid1) = smWithPoint.state else {
             throw SoftKvmTestError(description: "expected crossedToPeer")
@@ -4016,14 +4004,13 @@ func runSoftKvmTests() {
             preferredReturnPoint: newScreenCenter
         )
         try kvmExpectEqual(smWithPoint.state, .locked)
-        try kvmExpectEqual(effectsWithPoint, [
-            .updateOverlay(.hidden),
-            .releaseLocalInput(warpTo: newScreenCenter),
-        ])
+        try kvmExpect(effectsWithPoint.contains(.updateOverlay(.hidden)))
+        try kvmExpect(effectsWithPoint.contains(.releaseLocalInput(warpTo: newScreenCenter)))
+        try kvmExpect(effectsWithPoint.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
 
         // 2. 缺省 preferredReturnPoint（默认 nil）保持原有 .releaseLocalInput(warpTo: nil) 行为
         var smDefault = SoftKvmStateMachine()
-        _ = smDefault.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: ctx, nowMs: 9000)
+        _ = smDefault.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2559, y: 720), nowMs: 9000)
         _ = smDefault.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: ctx, nowMs: 9000)
         guard case .crossedToPeer(let sid2) = smDefault.state else {
             throw SoftKvmTestError(description: "expected crossedToPeer")
@@ -4034,10 +4021,9 @@ func runSoftKvmTests() {
             nowMs: 9100
         )
         try kvmExpectEqual(smDefault.state, .locked)
-        try kvmExpectEqual(effectsDefault, [
-            .updateOverlay(.hidden),
-            .releaseLocalInput(warpTo: nil),
-        ])
+        try kvmExpect(effectsDefault.contains(.updateOverlay(.hidden)))
+        try kvmExpect(effectsDefault.contains(.releaseLocalInput(warpTo: nil)))
+        try kvmExpect(effectsDefault.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
     }
 
     test("P0 Mac ↔ Mac 同构配对修饰键直通（HidKeyMap.applyPeerModifierMap + 收发双向不互换 Cmd/Opt）") {
@@ -4082,7 +4068,7 @@ func runSoftKvmTests() {
         try kvmExpectEqual(macACtx.effectiveSwapCmdCtrl, false)
 
         var macASM = SoftKvmStateMachine()
-        _ = macASM.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: macACtx, nowMs: 1000)
+        _ = macASM.toggleCrossingMode(context: macACtx, cursor: CGPoint(x: 2559, y: 720), nowMs: 1000)
         let enterEffects = macASM.handleLocalCursorMove(
             to: CGPoint(x: 2559.5, y: 720),
             delta: CGVector(dx: 5, dy: 0),
@@ -4160,7 +4146,7 @@ func runSoftKvmTests() {
         try kvmExpectEqual(heteroCtx.effectiveSwapCmdCtrl, true)
 
         var heteroSM = SoftKvmStateMachine()
-        _ = heteroSM.setTriggerHeld(true, cursor: CGPoint(x: 2559, y: 720), context: heteroCtx, nowMs: 2000)
+        _ = heteroSM.toggleCrossingMode(context: heteroCtx, cursor: CGPoint(x: 2559, y: 720), nowMs: 2000)
         _ = heteroSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: heteroCtx, nowMs: 2000)
         guard let heteroBatch = heteroSM.buildOutgoingBatch(
             events: [.key(hidUsage: HidKeyMap.Usage.leftGui, isDown: true)],
@@ -4190,6 +4176,623 @@ func runSoftKvmTests() {
             nowMs: 3010
         )
         try kvmExpectEqual(injectedLegacy.first?.code, HidKeyMap.Usage.leftAlt, "Legacy peer without peerOs must fall back to cross-OS modifier swap")
+    }
+
+    // MARK: - Toggle 跨屏模式、0x34 同步、边角死区、窄带辉光、三档自适应回报率与本地接缝门控全矩阵测试
+
+    test("Toggle 快捷键校验（禁纯修饰键、禁裸 Esc、允许修饰+主键、允许 F1–F12、忽略 CapsLock/Fn、默认 ⌃ + ⌘ + K）") {
+        // 默认快捷键：⌃ + ⌘ + K (kVK_ANSI_K = 40)
+        let def = SoftKvmToggleHotkeyConfig.defaultToggle
+        try kvmExpectEqual(def.keyCode, 40)
+        try kvmExpectEqual(def.isValid, true)
+        try kvmExpectEqual(def.displayString, "⌃ + ⌘ + K")
+
+        // 1. 禁止纯修饰键（Control/Option/Shift/Command/CapsLock/Fn）
+        let forbiddenModKeys: [UInt16] = [
+            UInt16(kVK_Command), UInt16(kVK_RightCommand),
+            UInt16(kVK_Shift), UInt16(kVK_RightShift),
+            UInt16(kVK_Option), UInt16(kVK_RightOption),
+            UInt16(kVK_Control), UInt16(kVK_RightControl),
+            UInt16(kVK_CapsLock), UInt16(kVK_Function),
+        ]
+        for mk in forbiddenModKeys {
+            try kvmExpectEqual(
+                SoftKvmToggleHotkeyConfig.validate(keyCode: mk, modifierFlagsRaw: CGEventFlags.maskCommand.rawValue),
+                .modifierOnlyKey,
+                "modifier-only keyCode \(mk) must be rejected"
+            )
+            try kvmExpectEqual(SoftKvmToggleHotkeyConfig(keyCode: mk, modifierFlagsRaw: 0).isValid, false)
+        }
+
+        // 2. 禁止单按 Esc（保护 3×Esc 紧急收回），带修饰键的 Esc 允许
+        try kvmExpectEqual(
+            SoftKvmToggleHotkeyConfig.validate(keyCode: UInt16(kVK_Escape), modifierFlagsRaw: 0),
+            .bareEscapeForbidden
+        )
+        try kvmExpectEqual(
+            SoftKvmToggleHotkeyConfig.validate(keyCode: UInt16(kVK_Escape), modifierFlagsRaw: CGEventFlags.maskControl.rawValue),
+            .valid
+        )
+
+        // 3. 普通主键必须带至少一个有效修饰键
+        try kvmExpectEqual(
+            SoftKvmToggleHotkeyConfig.validate(keyCode: UInt16(kVK_ANSI_K), modifierFlagsRaw: 0),
+            .missingModifier
+        )
+        try kvmExpectEqual(
+            SoftKvmToggleHotkeyConfig.validate(keyCode: UInt16(kVK_ANSI_K), modifierFlagsRaw: CGEventFlags.maskAlphaShift.rawValue),
+            .missingModifier,
+            "CapsLock alone does not count as valid modifier"
+        )
+        try kvmExpectEqual(
+            SoftKvmToggleHotkeyConfig.validate(keyCode: UInt16(kVK_ANSI_K), modifierFlagsRaw: CGEventFlags.maskShift.rawValue),
+            .valid
+        )
+
+        // 4. F1–F12 允许裸按或带修饰键
+        let fKeys: [UInt16] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+        for fk in fKeys {
+            try kvmExpectEqual(SoftKvmToggleHotkeyConfig.validate(keyCode: fk, modifierFlagsRaw: 0), .valid)
+            try kvmExpectEqual(SoftKvmToggleHotkeyConfig.validate(keyCode: fk, modifierFlagsRaw: CGEventFlags.maskCommand.rawValue), .valid)
+        }
+        let f8Bare = SoftKvmToggleHotkeyConfig(keyCode: UInt16(kVK_F8), modifierFlagsRaw: 0)
+        try kvmExpectEqual(f8Bare.displayString, "F8")
+        try kvmExpectEqual(f8Bare.matches(keyCode: UInt16(kVK_F8), modifierFlags: [.maskSecondaryFn, .maskAlphaShift]), true)
+        try kvmExpectEqual(f8Bare.matches(keyCode: UInt16(kVK_F8), modifierFlags: [.maskCommand]), false)
+
+        // 5. 匹配忽略 CapsLock / NumLock / Fn / NonCoalesced，仅比对 4 个标准修饰键
+        try kvmExpectEqual(
+            def.matches(keyCode: 40, modifierFlags: [.maskControl, .maskCommand, .maskAlphaShift, .maskNumericPad, .maskSecondaryFn, .maskNonCoalesced]),
+            true
+        )
+        try kvmExpectEqual(
+            def.matches(keyCode: 40, modifierFlags: [.maskControl, .maskCommand, .maskShift]),
+            false,
+            "extra Shift must not match ⌃+⌘+K"
+        )
+    }
+
+    test("老配置平滑迁移为默认 ⌃ + ⌘ + K 与非法配置兜底") {
+        let suite = "MiDisplayTests.toggleMigration.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw SoftKvmTestError(description: "无法创建测试用 UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1. 缺失配置 -> 默认 ⌃ + ⌘ + K
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), .defaultToggle)
+
+        // 2. 老版 HoldToCrossTriggerConfig JSON 存在旧键 -> 自动迁移并持久化为默认 ⌃ + ⌘ + K
+        let legacyHoldJson = #"{"preset":"controlOption","customModifierFlagsRaw":0,"customKeyCode":null}"#.data(using: .utf8)!
+        defaults.set(legacyHoldJson, forKey: Config.softKvmTriggerConfigKey)
+        let migrated = Config.softKvmToggleHotkey(in: defaults)
+        try kvmExpectEqual(migrated, .defaultToggle)
+        try kvmExpect(defaults.data(forKey: Config.softKvmToggleHotkeyKey) != nil, "migrated toggle hotkey should be persisted to new key")
+
+        // 3. 损坏或非法 JSON -> 回退默认 ⌃ + ⌘ + K
+        let invalidBareEsc = try JSONEncoder().encode(SoftKvmToggleHotkeyConfig(keyCode: UInt16(kVK_Escape), modifierFlagsRaw: 0))
+        defaults.set(invalidBareEsc, forKey: Config.softKvmToggleHotkeyKey)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), .defaultToggle)
+
+        defaults.set(Data("not-json".utf8), forKey: Config.softKvmToggleHotkeyKey)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), .defaultToggle)
+
+        // 4. 合法自定义快捷键（如 F9）持久化读回
+        let customF9 = SoftKvmToggleHotkeyConfig(keyCode: UInt16(kVK_F9), modifierFlagsRaw: 0)
+        Config.setSoftKvmToggleHotkey(customF9, in: defaults)
+        try kvmExpectEqual(Config.softKvmToggleHotkey(in: defaults), customF9)
+    }
+
+    test("Toggle 状态机 7 条全矩阵转移：前置拒绝、开闸穿越、被控端光标锁定/解锁、3×Esc 强制收回与断线复位") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let winZeroTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macDisp, peerHostId: "WIN", peerDisplay: winDisp, updatedAtMs: 1000)
+
+        let masterCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, isPeerSoftKvmEnabled: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout
+        )
+        let slaveCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, isPeerSoftKvmEnabled: true, role: .controlled,
+            localHostId: "WIN", peerHostName: "Mac", localTopology: winTopo, peerTopology: macTopo, sharedLayout: layout
+        )
+
+        var master = SoftKvmStateMachine()
+        var slave = SoftKvmStateMachine()
+
+        // 前置拒绝 1..4：对端未连接 / 对端禁用跨屏 / 对端无活跃屏 / 无有效重叠边
+        let disconnectedCtx = SoftKvmContext(isEnabled: true, isPeerConnected: false, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout)
+        try kvmExpectEqual(master.toggleCrossingMode(context: disconnectedCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 100), [.notifyToggleRejected(.peerDisconnected)])
+        try kvmExpectEqual(master.state, .locked)
+
+        let peerDisabledCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, isPeerSoftKvmEnabled: false, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout)
+        try kvmExpectEqual(master.toggleCrossingMode(context: peerDisabledCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 110), [.notifyToggleRejected(.peerDisabled)])
+        try kvmExpectEqual(master.state, .locked)
+
+        let noDisplayCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winZeroTopo, sharedLayout: layout)
+        try kvmExpectEqual(master.toggleCrossingMode(context: noDisplayCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 120), [.notifyToggleRejected(.noActivePeerDisplay)])
+        try kvmExpectEqual(master.state, .locked)
+
+        // 构造无重叠边的统一布局（间距 100mm > 15mm）
+        let farUnified = UnifiedWorkspaceLayout(
+            updatedAtMs: 1000, updatedByHostId: "MAC",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "MAC", hostOs: "macos", hostName: "Mac", displayKey: "mac-1", name: "Mac", isBuiltin: false, isPrimary: true, widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 0, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "WIN", hostOs: "windows", hostName: "Win", displayKey: "win-1", name: "Win", isBuiltin: false, isPrimary: true, widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 900, yMm: 0),
+            ]
+        )
+        let noSeamCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC", localTopology: macTopo, peerTopology: winTopo, unifiedLayout: farUnified)
+        try kvmExpectEqual(master.toggleCrossingMode(context: noSeamCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 130), [.notifyToggleRejected(.noOverlappingSeam)])
+        try kvmExpectEqual(master.state, .locked)
+
+        // 转移 1：.locked + Toggle -> .armedLocal + 0x34 crossing_mode_sync(active=true, locked=false) + notify
+        let t1Fx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 1000)
+        try kvmExpectEqual(master.state, .armedLocal)
+        try kvmExpectEqual(master.isCrossingToggleActive, true)
+        guard let syncOn = t1Fx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on toggle ON")
+        }
+        try kvmExpectEqual(syncOn.crossingActive, true)
+        try kvmExpectEqual(syncOn.cursorLockedOnPeer, false)
+        try kvmExpectEqual(syncOn.epochMs, 1000)
+        try kvmExpect(t1Fx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+
+        // 被控端同步收到 crossing_mode_sync(active=true)
+        let slaveSyncOnFx = slave.handleIncomingControlSync(syncOn, context: slaveCtx, nowMs: 1005)
+        try kvmExpectEqual(slave.isRemoteCrossingActive, true)
+        try kvmExpect(slaveSyncOnFx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+
+        // 转移 3：.armedLocal + Toggle -> .locked + 0x34(active=false) + notify，随后再次打开进入后续测试
+        let t3Fx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 1100)
+        try kvmExpectEqual(master.state, .locked)
+        try kvmExpectEqual(master.isCrossingToggleActive, false)
+        try kvmExpect(t3Fx.contains(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: false, reason: "toggle_off")))
+        if let syncOffLocal = t3Fx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first {
+            _ = slave.handleIncomingControlSync(syncOffLocal, context: slaveCtx, nowMs: 1105)
+            try kvmExpectEqual(slave.isRemoteCrossingActive, false)
+        }
+
+        // 重新打开进入 .armedLocal，然后执行转移 2：推过共享边 -> .crossedToPeer（无重复 notifyCrossingModeChanged）
+        let reopenFx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1200)
+        if let reopenSync = reopenFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first {
+            _ = slave.handleIncomingControlSync(reopenSync, context: slaveCtx, nowMs: 1205)
+        }
+        let t2Fx = master.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: masterCtx, nowMs: 1220)
+        guard case .crossedToPeer(let sid) = master.state else {
+            throw SoftKvmTestError(description: "expected crossedToPeer")
+        }
+        try kvmExpectEqual(master.isCrossingToggleActive, true)
+        try kvmExpectEqual(master.isCrossingArmedOnRemote, true)
+        try kvmExpectEqual(master.isCursorLockedOnPeer, false)
+        try kvmExpect(!t2Fx.contains {
+            if case .notifyCrossingModeChanged = $0 { return true }
+            return false
+        }, "crossing edge must not emit duplicate crossing mode notification")
+
+        guard let enterPayload = t2Fx.compactMap({ fx -> KvmCrossEnterPayload? in
+            if case .sendCrossEnter(let p) = fx { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected CrossEnter")
+        }
+        _ = slave.handleIncomingCrossEnter(enterPayload, context: slaveCtx, nowMs: 1225)
+        try kvmExpectEqual(slave.state, .controlledByPeer(sessionId: sid))
+        // 在被控端向内移动 30pt 清掉防反弹门控
+        _ = slave.handleControlledCursorAt(CGPoint(x: 36, y: 720), delta: CGVector(dx: 30, dy: 0), context: slaveCtx, nowMs: 1260)
+
+        // 转移 5：.crossedToPeer（开）+ Toggle -> 不拉回光标！锁定在被控端 + KeyUpSweep + 0x34(crossingActive=false, cursorLockedOnPeer=true)
+        let t5Fx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1300)
+        try kvmExpectEqual(master.state, .crossedToPeer(sessionId: sid), "must NOT pull cursor back when locking on peer")
+        try kvmExpectEqual(master.isCrossingToggleActive, false)
+        try kvmExpectEqual(master.isCrossingArmedOnRemote, false)
+        try kvmExpectEqual(master.isCursorLockedOnPeer, true)
+        try kvmExpect(t5Fx.contains(.sendKeyUpSweep(KvmKeyUpSweepPayload(sessionId: sid, reason: "toggle_lock_on_peer"))))
+        try kvmExpect(t5Fx.contains(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: true, reason: "toggle_off")))
+        guard let lockSync = t5Fx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on lock-on-peer")
+        }
+        try kvmExpectEqual(lockSync.crossingActive, false)
+        try kvmExpectEqual(lockSync.cursorLockedOnPeer, true)
+
+        // 被控端收到锁定同步后，即使光标大力推向共享边也绝不触发 CrossLeave！
+        let slaveLockFx = slave.handleIncomingControlSync(lockSync, context: slaveCtx, nowMs: 1305)
+        try kvmExpectEqual(slave.isRemoteCrossingActive, false)
+        try kvmExpect(slaveLockFx.contains(.updateOverlay(.hidden)))
+        try kvmExpect(slaveLockFx.contains(.notifyCrossingModeChanged(active: false, cursorLockedOnPeer: true, reason: "toggle_off")))
+        let blockedPushFx = slave.handleControlledCursorAt(CGPoint(x: 0.2, y: 720), delta: CGVector(dx: -20, dy: 0), context: slaveCtx, nowMs: 1320)
+        try kvmExpect(blockedPushFx.isEmpty, "cursor locked on peer must NOT cross back when pushing seam")
+        try kvmExpectEqual(slave.state, .controlledByPeer(sessionId: sid))
+
+        // 转移 6：.crossedToPeer（已锁定）+ Toggle -> 保持 .crossedToPeer，重新解锁共享边！
+        let t6Fx = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1280, y: 720), nowMs: 1400)
+        try kvmExpectEqual(master.state, .crossedToPeer(sessionId: sid))
+        try kvmExpectEqual(master.isCrossingToggleActive, true)
+        try kvmExpectEqual(master.isCrossingArmedOnRemote, true)
+        try kvmExpectEqual(master.isCursorLockedOnPeer, false)
+        try kvmExpect(t6Fx.contains(.notifyCrossingModeChanged(active: true, cursorLockedOnPeer: false, reason: "toggle_on")))
+        guard let unlockSync = t6Fx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected 0x34 crossing_mode_sync on unlock-on-peer")
+        }
+        try kvmExpectEqual(unlockSync.crossingActive, true)
+        try kvmExpectEqual(unlockSync.cursorLockedOnPeer, false)
+        _ = slave.handleIncomingControlSync(unlockSync, context: slaveCtx, nowMs: 1405)
+        try kvmExpectEqual(slave.isRemoteCrossingActive, true)
+
+        // 转移 4：解锁后推回共享边 -> 被控端发 CrossLeave，主控端回到 .armedLocal 且保持 isCrossingToggleActive=true（无重复通知）
+        let returnFx = slave.handleControlledCursorAt(CGPoint(x: 0.2, y: 720), delta: CGVector(dx: -15, dy: 0), context: slaveCtx, nowMs: 1420)
+        try kvmExpectEqual(slave.state, .locked)
+        guard let leavePayload = returnFx.compactMap({ fx -> KvmCrossLeavePayload? in
+            if case .sendCrossLeave(let l) = fx { return l }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected CrossLeave after unlock")
+        }
+        let t4Fx = master.handleIncomingCrossLeave(leavePayload, context: masterCtx, nowMs: 1425)
+        try kvmExpectEqual(master.state, .armedLocal)
+        try kvmExpectEqual(master.isCrossingToggleActive, true)
+        try kvmExpect(!t4Fx.contains {
+            if case .notifyCrossingModeChanged = $0 { return true }
+            return false
+        }, "returning across seam must not emit duplicate crossing mode notification")
+
+        // 转移 7：再次跨过去后 3×Esc 紧急收回 -> 强制回到 .locked，关闭 Toggle 并下发同步与显式收回通知
+        _ = master.handleLocalCursorMove(to: CGPoint(x: 2530, y: 720), delta: CGVector(dx: -24, dy: 0), context: masterCtx, nowMs: 1450)
+        _ = master.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 30, dy: 0), context: masterCtx, nowMs: 1480)
+        try kvmExpect(master.state.isCrossedToPeer)
+        _ = master.handleLocalEscapePress(isRepeat: false, nowMs: 1500)
+        _ = master.handleLocalEscapePress(isRepeat: false, nowMs: 1550)
+        let escFx = master.handleLocalEscapePress(isRepeat: false, nowMs: 1600)
+        try kvmExpectEqual(master.state, .locked)
+        try kvmExpectEqual(master.isCrossingToggleActive, false)
+        try kvmExpectEqual(master.isCrossingArmedOnRemote, false)
+        try kvmExpect(escFx.contains(.notifyEmergencyReclaim(reason: "emergency_reclaim")))
+
+        // 断线复位：双方彻底清空 isCrossingToggleActive / isRemoteCrossingActive / isCrossingArmedOnRemote / lastCrossingSyncEpochMs
+        _ = master.toggleCrossingMode(context: masterCtx, cursor: CGPoint(x: 1200, y: 720), nowMs: 2000)
+        _ = master.handleDisconnectOrSystemInterrupt(reason: "link_closed", nowMs: 2100)
+        try kvmExpectEqual(master.state, .locked)
+        try kvmExpectEqual(master.isCrossingToggleActive, false)
+        try kvmExpectEqual(master.isRemoteCrossingActive, false)
+        try kvmExpectEqual(master.isCrossingArmedOnRemote, false)
+        try kvmExpectEqual(master.lastCrossingSyncEpochMs, 0)
+
+        _ = slave.handleDisconnectOrSystemInterrupt(reason: "link_closed", nowMs: 2100)
+        try kvmExpectEqual(slave.state, .locked)
+        try kvmExpectEqual(slave.isRemoteCrossingActive, false)
+        try kvmExpectEqual(slave.lastCrossingSyncEpochMs, 0)
+    }
+
+    test("0x34 KvmControlSync JSON 编解码精确键名、向后兼容与乱序 epochMs 丢弃") {
+        // 1. 精确 JSON 键名验证（与 Windows 字节级一致）
+        let payload = KvmControlSyncPayload(
+            sessionId: 88,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: false,
+            cursorLockedOnPeer: true,
+            reason: "toggle_off",
+            epochMs: 1_765_757_123_456
+        )
+        let data = try JSONEncoder().encode(payload)
+        let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try kvmExpectEqual(dict?["action"] as? String, "crossing_mode_sync")
+        try kvmExpectEqual(dict?["crossingActive"] as? Bool, false)
+        try kvmExpectEqual(dict?["cursorLockedOnPeer"] as? Bool, true)
+        try kvmExpectEqual(dict?["reason"] as? String, "toggle_off")
+        try kvmExpectEqual((dict?["epochMs"] as? NSNumber)?.int64Value, 1_765_757_123_456)
+        try kvmExpectEqual(try JSONDecoder().decode(KvmControlSyncPayload.self, from: data), payload)
+        try kvmExpectEqual(KvmControlSyncPayload.actionCrossingModeReject, "crossing_mode_reject")
+
+        // 2. 向后兼容：旧版 JSON 缺省所有新可选字段必须正常解码不崩
+        let legacyJson = #"{"sessionId":9,"action":"emergency_reclaim","targetDisplayKey":""}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(KvmControlSyncPayload.self, from: legacyJson)
+        try kvmExpectEqual(decodedLegacy.sessionId, 9)
+        try kvmExpectEqual(decodedLegacy.action, "emergency_reclaim")
+        try kvmExpectEqual(decodedLegacy.crossingActive, nil)
+        try kvmExpectEqual(decodedLegacy.cursorLockedOnPeer, nil)
+        try kvmExpectEqual(decodedLegacy.reason, nil)
+        try kvmExpectEqual(decodedLegacy.epochMs, nil)
+
+        // 3. 被控端乱序旧包（epochMs < lastCrossingSyncEpochMs）必须静默丢弃
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let slaveCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controlled, localHostId: "WIN",
+            localTopology: PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp]),
+            peerTopology: PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        )
+        var slave = SoftKvmStateMachine()
+        let newer = KvmControlSyncPayload(
+            sessionId: 0, action: KvmControlSyncPayload.actionCrossingModeSync, targetDisplayKey: "",
+            crossingActive: true, cursorLockedOnPeer: false, reason: "toggle_on", epochMs: 5000
+        )
+        _ = slave.handleIncomingControlSync(newer, context: slaveCtx, nowMs: 5000)
+        try kvmExpectEqual(slave.isRemoteCrossingActive, true)
+        try kvmExpectEqual(slave.lastCrossingSyncEpochMs, 5000)
+
+        let stale = KvmControlSyncPayload(
+            sessionId: 0, action: KvmControlSyncPayload.actionCrossingModeSync, targetDisplayKey: "",
+            crossingActive: false, cursorLockedOnPeer: true, reason: "stale_off", epochMs: 4999
+        )
+        let staleFx = slave.handleIncomingControlSync(stale, context: slaveCtx, nowMs: 5010)
+        try kvmExpect(staleFx.isEmpty, "out-of-order stale crossing_mode_sync must be ignored")
+        try kvmExpectEqual(slave.isRemoteCrossingActive, true)
+        try kvmExpectEqual(slave.lastCrossingSyncEpochMs, 5000)
+    }
+
+    test("边角防误触死区：重叠边 >= 60pt 两端各留 12pt 死区；< 60pt 短缝与校准模式不设死区") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let longSeam = SoftKvmResolvedSeam(
+            localDisplay: macDisp, peerDisplay: winDisp,
+            localEdge: .right, localSeamStartPt: 100.0, localSeamEndPt: 1300.0,
+            localIsAnchor: true, edgeOnAnchor: .right, offsetMm: 0, overlapLengthMm: 280
+        )
+
+        // 两端 12pt 内（[100..111.9] 与 [1288.1..1300]）不触发跨屏
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 105), to: CGPoint(x: 2559.5, y: 105), delta: CGVector(dx: 10, dy: 0)) == nil)
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 111.5), to: CGPoint(x: 2559.5, y: 111.5), delta: CGVector(dx: 10, dy: 0)) == nil)
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 1288.5), to: CGPoint(x: 2559.5, y: 1288.5), delta: CGVector(dx: 10, dy: 0)) == nil)
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 1295), to: CGPoint(x: 2559.5, y: 1295), delta: CGVector(dx: 10, dy: 0)) == nil)
+
+        // [112.0..1288.0] 内正常触发跨屏
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 112.0), to: CGPoint(x: 2559.5, y: 112.0), delta: CGVector(dx: 10, dy: 0)) != nil)
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 1288.0), to: CGPoint(x: 2559.5, y: 1288.0), delta: CGVector(dx: 10, dy: 0)) != nil)
+
+        // 校准模式（applyCornerDeadzone: false）允许靠近端点穿越
+        try kvmExpect(longSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 105), to: CGPoint(x: 2559.5, y: 105), delta: CGVector(dx: 10, dy: 0), applyCornerDeadzone: false) != nil)
+
+        // 短缝 (< 60pt，如 50pt) 不设 12pt 死区
+        let shortSeam = SoftKvmResolvedSeam(
+            localDisplay: macDisp, peerDisplay: winDisp,
+            localEdge: .right, localSeamStartPt: 500.0, localSeamEndPt: 550.0,
+            localIsAnchor: true, edgeOnAnchor: .right, offsetMm: 0, overlapLengthMm: 22
+        )
+        try kvmExpect(shortSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 505), to: CGPoint(x: 2559.5, y: 505), delta: CGVector(dx: 10, dy: 0)) != nil)
+    }
+
+    test("纯函数窄带近边辉光判定器（28→4pt smoothstep、4pt 滞回、±8pt 平行段、关闭/锁定恒为 0、多接缝仅亮最近一条）") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winRight = makeDisplay(key: "win-right", name: "Win Right", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winBottom = makeDisplay(key: "win-bottom", name: "Win Bottom", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+
+        let rightSeam = SoftKvmResolvedSeam(
+            localDisplay: macDisp, peerDisplay: winRight,
+            localEdge: .right, localSeamStartPt: 200.0, localSeamEndPt: 1200.0,
+            localIsAnchor: true, edgeOnAnchor: .right, offsetMm: 0, overlapLengthMm: 233
+        )
+        let bottomSeam = SoftKvmResolvedSeam(
+            localDisplay: macDisp, peerDisplay: winBottom,
+            localEdge: .bottom, localSeamStartPt: 2000.0, localSeamEndPt: 2560.0,
+            localIsAnchor: true, edgeOnAnchor: .bottom, offsetMm: 0, overlapLengthMm: 130
+        )
+        let rightId = SoftKvmEdgeGlowEvaluator.seamId(for: rightSeam)
+        let bottomId = SoftKvmEdgeGlowEvaluator.seamId(for: bottomSeam)
+
+        // 1. 关闭态 / 锁定在被控端（isGlowAllowed == false）恒返回隐藏 alpha = 0
+        let offState = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2558, y: 700), seams: [rightSeam], isGlowAllowed: false)
+        try kvmExpectEqual(offState.isVisible, false)
+        try kvmExpectEqual(offState.alpha, 0.0)
+
+        // 2. smoothstep 曲线：dist=4 -> 1.0, dist=16 -> 0.5, dist=28 -> 0.0 (visible), dist=29(未激活) -> hidden
+        let d4 = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2556, y: 700), seams: [rightSeam], isGlowAllowed: true)
+        try kvmExpectEqual(d4.isVisible, true)
+        try kvmExpectEqual(d4.seamId, rightId)
+        try kvmExpectNear(d4.alpha, 1.0, tolerance: 1e-6)
+
+        let d16 = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2544, y: 700), seams: [rightSeam], isGlowAllowed: true)
+        try kvmExpectEqual(d16.isVisible, true)
+        try kvmExpectNear(d16.alpha, 0.5, tolerance: 1e-6)
+
+        let d28 = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2532, y: 700), seams: [rightSeam], isGlowAllowed: true)
+        try kvmExpectEqual(d28.isVisible, true)
+        try kvmExpectNear(d28.alpha, 0.0, tolerance: 1e-6)
+
+        // 3. 4pt 防抖滞回：未激活时 dist=30pt 不进入；已激活同一接缝时 dist=30pt/32pt 保持，32.5pt 离区隐藏
+        let d30Fresh = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2530, y: 700), seams: [rightSeam], isGlowAllowed: true, activeSeamId: nil)
+        try kvmExpectEqual(d30Fresh.isVisible, false)
+        let d30Held = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2530, y: 700), seams: [rightSeam], isGlowAllowed: true, activeSeamId: rightId)
+        try kvmExpectEqual(d30Held.isVisible, true)
+        try kvmExpectEqual(d30Held.seamId, rightId)
+        let d32Held = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2528, y: 700), seams: [rightSeam], isGlowAllowed: true, activeSeamId: rightId)
+        try kvmExpectEqual(d32Held.isVisible, true)
+        let d33Exit = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2527, y: 700), seams: [rightSeam], isGlowAllowed: true, activeSeamId: rightId)
+        try kvmExpectEqual(d33Exit.isVisible, false)
+
+        // 4. 平行重叠段 ±8pt 限制：[192..1208] 内亮，191 与 1209 不亮
+        try kvmExpectEqual(SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2555, y: 192), seams: [rightSeam], isGlowAllowed: true).isVisible, true)
+        try kvmExpectEqual(SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2555, y: 191), seams: [rightSeam], isGlowAllowed: true).isVisible, false)
+        try kvmExpectEqual(SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2555, y: 1208), seams: [rightSeam], isGlowAllowed: true).isVisible, true)
+        try kvmExpectEqual(SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2555, y: 1209), seams: [rightSeam], isGlowAllowed: true).isVisible, false)
+
+        // 5. 多条接缝时仅返回垂直距离最近的一条（右下角同时靠近 rightSeam 和 bottomSeam）
+        let rightFull = SoftKvmResolvedSeam(
+            localDisplay: macDisp, peerDisplay: winRight,
+            localEdge: .right, localSeamStartPt: 200.0, localSeamEndPt: 1440.0,
+            localIsAnchor: true, edgeOnAnchor: .right, offsetMm: 0, overlapLengthMm: 280
+        )
+        // 距右边 6pt (x=2554)，距底边 18pt (y=1422) -> 仅亮 rightFull
+        let closerRight = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2554, y: 1422), seams: [bottomSeam, rightFull], isGlowAllowed: true)
+        try kvmExpectEqual(closerRight.seamId, rightId)
+        // 距右边 20pt (x=2540)，距底边 5pt (y=1435) -> 仅亮 bottomSeam
+        let closerBottom = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2540, y: 1435), seams: [rightFull, bottomSeam], isGlowAllowed: true)
+        try kvmExpectEqual(closerBottom.seamId, bottomId)
+    }
+
+    test("全自动三档自适应回报率决策器、PeerRttStats 与 KvmMouseDeltaCoalescer 热更新位移守恒") {
+        // 1. PeerRttTracker.stats & PeerLinkDiagnosticReport.rttStats 向后兼容
+        var rtt = PeerRttTracker(capacity: 16, spikeThresholdMs: 25)
+        try kvmExpectEqual(rtt.stats, .empty)
+        for sample in [3, 4, 5, 4, 6, 5] {
+            rtt.record(rttMs: sample)
+        }
+        try kvmExpectEqual(rtt.stats.sampleCount, 6)
+        try kvmExpectEqual(rtt.stats.latestMs, 5)
+        try kvmExpectEqual(rtt.stats.medianMs, 5)
+        try kvmExpectEqual(rtt.stats.maxMs, 6)
+        try kvmExpectEqual(rtt.stats.spikeCount, 0)
+
+        let defaultReport = PeerLinkDiagnosticReport(
+            transport: .wifi, activeInterfaceName: "en0", wifi: nil, rttSummary: rtt.diagnosticSummary, advisory: .none
+        )
+        try kvmExpectEqual(defaultReport.rttStats, .empty)
+        let statsReport = PeerLinkDiagnosticReport(
+            transport: .wifi, activeInterfaceName: "en0", wifi: nil, rttSummary: rtt.diagnosticSummary, rttStats: rtt.stats, advisory: .none
+        )
+        try kvmExpectEqual(statsReport.rttStats, rtt.stats)
+
+        // 2. 双端有线 -> direct1000Hz (0.0ms)；未知对端但 link-local 直连同样 direct1000Hz
+        var ctrl = KvmAdaptivePollingRateController()
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wired, peerTransport: .wired, nowMs: 1000))
+        try kvmExpectEqual(ctrl.activeTier, .direct1000Hz)
+        try kvmExpectEqual(ctrl.activeWindowMs, 0.0)
+
+        ctrl.reset()
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wired, peerTransport: .unknown, isLinkLocal: true, nowMs: 1000))
+        try kvmExpectEqual(ctrl.activeTier, .direct1000Hz)
+
+        // 3. 无线起步（sampleCount < 6）保持 250Hz；达标（>=6, median<=6, max<=15, spikes==0, 5GHz, 无 AWDL, RSSI>=-72）慢升 500Hz
+        ctrl.reset()
+        let warmupStats = PeerRttStats(sampleCount: 5, latestMs: 4, medianMs: 4, maxMs: 6, spikeCount: 0)
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -60, rttStats: warmupStats, nowMs: 2000))
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+
+        let cleanStats = PeerRttStats(sampleCount: 6, latestMs: 5, medianMs: 5, maxMs: 12, spikeCount: 0)
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -72, rttStats: cleanStats, nowMs: 3000))
+        try kvmExpectEqual(ctrl.activeTier, .wifi500Hz)
+        try kvmExpectEqual(ctrl.activeWindowMs, 2.0)
+
+        // 4. 活跃移动期常规降档（median > 10）挂起为 pendingTier，等 150ms 停顿间隙才切档；冷却 30s 内禁止升回 500Hz
+        ctrl.recordMouseActivity(atMs: 10_000)
+        let highMedianStats = PeerRttStats(sampleCount: 8, latestMs: 14, medianMs: 12, maxMs: 18, spikeCount: 0)
+        let immediateApplied = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -60, rttStats: highMedianStats, nowMs: 10_050))
+        try kvmExpectEqual(immediateApplied, false, "non-extreme downgrade during active mouse stroke must defer to pause")
+        try kvmExpectEqual(ctrl.activeTier, .wifi500Hz)
+        try kvmExpectEqual(ctrl.pendingTier, .wifi250Hz)
+        try kvmExpectEqual(ctrl.applyPendingIfIdle(nowMs: 10_149), nil, "149ms < 150ms pause threshold")
+        try kvmExpectEqual(ctrl.applyPendingIfIdle(nowMs: 10_150), .wifi250Hz, "150ms pause applies pending tier")
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+        try kvmExpectEqual(ctrl.pendingTier, nil)
+
+        // 30s 冷却期内（10_050 + 29_999 = 40_049）即使 RTT 完美仍保持 250Hz
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -55, rttStats: cleanStats, nowMs: 40_049))
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+        // 满 30s（40_050）恢复升档 500Hz
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -55, rttStats: cleanStats, nowMs: 40_050))
+        try kvmExpectEqual(ctrl.activeTier, .wifi500Hz)
+
+        // 5. 物理层退化（2.4GHz / AWDL 冲突 / RSSI < -72）与 spikeCount >= 2 触发降档 250Hz，且会话边界可立即生效
+        ctrl.recordMouseActivity(atMs: 50_000)
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wifi, isWifi24GHz: true, rttStats: cleanStats, nowMs: 50_020))
+        try kvmExpectEqual(ctrl.pendingTier, .wifi250Hz)
+        try kvmExpectEqual(ctrl.applyPendingOnSessionBoundary(), .wifi250Hz)
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+
+        // AWDL & weak RSSI (< -72) 阻止升档
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wifi, hasAwdlConflict: true, wifiRssiDbm: -55, rttStats: cleanStats, nowMs: 90_000))
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wifi, wifiRssiDbm: -73, rttStats: cleanStats, nowMs: 130_000))
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+
+        // 6. 极端止损即时切档（不等 150ms 停顿）：(a) latestMs >= 40；(b) 1s 内连续 3 次 send() >= 8.0ms
+        ctrl.reset()
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -55, rttStats: cleanStats, nowMs: 1000))
+        try kvmExpectEqual(ctrl.activeTier, .wifi500Hz)
+        ctrl.recordMouseActivity(atMs: 2000)
+        let extremeSpikeStats = PeerRttStats(sampleCount: 8, latestMs: 42, medianMs: 5, maxMs: 42, spikeCount: 1)
+        let droppedBySpike = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -55, rttStats: extremeSpikeStats, nowMs: 2010))
+        try kvmExpectEqual(droppedBySpike, true, "latestMs >= 40 must downgrade immediately without waiting for mouse pause")
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+
+        ctrl.reset()
+        _ = ctrl.evaluate(input: KvmLinkPollingInput(localTransport: .wifi, peerTransport: .wired, wifiRssiDbm: -55, rttStats: cleanStats, nowMs: 1000))
+        try kvmExpectEqual(ctrl.activeTier, .wifi500Hz)
+        ctrl.recordMouseActivity(atMs: 2000)
+        // 连续 2 次慢发送 + 1 次快发送（重置连击）不会触发
+        try kvmExpectEqual(ctrl.recordSendDuration(ms: 9.0, nowMs: 2010), false)
+        try kvmExpectEqual(ctrl.recordSendDuration(ms: 8.5, nowMs: 2020), false)
+        try kvmExpectEqual(ctrl.recordSendDuration(ms: 1.2, nowMs: 2030), false)
+        try kvmExpectEqual(ctrl.activeTier, .wifi500Hz)
+        // 连续 3 次 >= 8.0ms 在 1s 窗口内 -> 立即快降 250Hz
+        try kvmExpectEqual(ctrl.recordSendDuration(ms: 8.0, nowMs: 2040), false)
+        try kvmExpectEqual(ctrl.recordSendDuration(ms: 10.0, nowMs: 2050), false)
+        try kvmExpectEqual(ctrl.recordSendDuration(ms: 12.0, nowMs: 2060), true)
+        try kvmExpectEqual(ctrl.activeTier, .wifi250Hz)
+
+        // 7. KvmMouseDeltaCoalescer.setWindowMs 热更新：绝不清空 pendingDx/pendingDy 或丢弃 lastEmitMs，总位移 100% 守恒
+        var coal = KvmMouseDeltaCoalescer(windowMs: 4.0)
+        var totalInX: Int32 = 0
+        var totalInY: Int32 = 0
+        var totalOutX: Int32 = 0
+        var totalOutY: Int32 = 0
+
+        func feed(_ dx: Int32, _ dy: Int32, at t: Double) {
+            totalInX += dx
+            totalInY += dy
+            if let out = coal.push(dx: dx, dy: dy, atMs: t) {
+                totalOutX += out.dx
+                totalOutY += out.dy
+            }
+        }
+
+        feed(5, -2, at: 10.0) // emits immediately (lastEmitMs = 10.0)
+        feed(3, 4, at: 11.0)  // pending (3, 4)
+        try kvmExpectEqual(coal.pendingDx, 3)
+        try kvmExpectEqual(coal.pendingDy, 4)
+        try kvmExpectEqual(coal.lastEmitMs, 10.0)
+
+        // 热切档 4.0 -> 2.0ms：pending 与 lastEmitMs 完整保留！
+        coal.setWindowMs(2.0)
+        try kvmExpectEqual(coal.pendingDx, 3)
+        try kvmExpectEqual(coal.pendingDy, 4)
+        try kvmExpectEqual(coal.lastEmitMs, 10.0)
+        feed(2, 1, at: 12.0) // 12.0 - 10.0 == 2.0 -> emits accumulated (5, 5)
+        try kvmExpectEqual(coal.hasPending, false)
+
+        // 再攒一笔后热切档 2.0 -> 0.0ms（1000Hz 原生直通）
+        feed(4, -3, at: 12.5) // pending (4, -3)
+        coal.setWindowMs(0.0)
+        try kvmExpectEqual(coal.pendingDx, 4)
+        try kvmExpectEqual(coal.pendingDy, -3)
+        feed(1, 2, at: 12.6) // emits (5, -1) immediately
+        try kvmExpectEqual(coal.remainingDelayMs(atMs: 12.6), nil, "0ms direct passthrough leaves no pending delay")
+        feed(7, -1, at: 12.7) // emits (7, -1) immediately
+        try kvmExpectEqual(coal.remainingDelayMs(atMs: 12.7), nil)
+
+        if let tail = coal.flush() {
+            totalOutX += tail.dx
+            totalOutY += tail.dy
+        }
+        try kvmExpectEqual(totalOutX, totalInX, "hot setWindowMs must conserve 100% of dx")
+        try kvmExpectEqual(totalOutY, totalInY, "hot setWindowMs must conserve 100% of dy")
+    }
+
+    test("LocalSeamWarpEngine 门控精修：.armedLocal 不再静音本机接缝重映射，仅跨机边让位与 Crossed/Controlled 静音") {
+        try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .locked), false)
+        try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .blockedNoPeerDisplay), false)
+        try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .armedLocal), false, "Toggle mode .armedLocal must NOT suppress local multi-display seam warp")
+        try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .armedLocal, isHittingCrossDeviceSeam: true), true, "hitting cross-device seam must yield local warp")
+        try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .crossedToPeer(sessionId: 1)), true)
+        try kvmExpectEqual(LocalSeamWarpEngine.isSuppressed(by: .controlledByPeer(sessionId: 1)), true)
     }
 
     if failed > 0 {

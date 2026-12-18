@@ -123,6 +123,8 @@ namespace TrayProtocol
         PeerRemoveTrustedSlot,      // value: 0..MaxTrustedPeers-1（移除信任设备历史槽）
         CopyDiagnosticReport,       // value: 0=复制到剪贴板, 1=导出 Markdown 文件到下载目录
         ReloadManualDisplaySizes,   // 设置页修改手动对角线英寸或 Tier 4 遮罩偏好后重载
+        ToggleKvmCrossing,          // 托盘一键开关 Soft KVM Toggle 跨屏通道
+        ReclaimKvmCursor,           // 托盘一键强制收回锁定在被控端的光标至主控端
         Exit
     };
 
@@ -522,11 +524,17 @@ namespace TrayProtocol
         int transferCount{ 0 };
         TransferSlotItem transfers[MaxTransferSlots]{};
 
-        // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 状态快照（严格 POD）——
+        // —— 跨屏键鼠共享 (Soft KVM Toggle) 状态快照（严格 POD）——
         bool kvmEnabled{ true };
         int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
         bool kvmProcessElevated{ false };
         bool kvmElevatedTaskInstalled{ false };
+        bool kvmIsController{ true };
+        bool kvmCrossingActive{ false };
+        bool kvmCursorLockedOnPeer{ false };
+        uint32_t kvmToggleModMask{ 0x03u };
+        uint16_t kvmToggleVk{ 0x4Bu };
+        wchar_t kvmLockedPeerName[64]{};
 
         // —— 方案 #1 实屏红/蓝光晕校准会话状态（严格 POD）——
         bool screenCalibrationActive{ false };

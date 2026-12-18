@@ -44,6 +44,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         let transferBucket: Int?
         let runningCount: Int
         let pausedCount: Int
+        let kvmCrossingActive: Bool
         let tooltip: String
     }
 
@@ -134,17 +135,35 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         }
 
         let bucket = transferProgress.map { Int(($0 * 10.0).rounded()) }
-        let tooltip = sync.menuBarTransferTooltip ?? "MiDisplay（左键打开控制面板，右键开关面板模块）"
+        let kvmCrossingActive = state.kvmCrossingActive
+        let kvmCursorLockedOnPeer = state.kvmCursorLockedOnPeer
+        let tooltip: String
+        if let transferTip = sync.menuBarTransferTooltip {
+            tooltip = transferTip
+        } else if kvmCursorLockedOnPeer {
+            tooltip = "MiDisplay · 光标已锁定在 \(state.kvmLockedPeerName)"
+        } else if kvmCrossingActive {
+            tooltip = state.softKvm.role == .controller
+                ? "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
+                : "MiDisplay · 跨屏已激活"
+        } else {
+            tooltip = "MiDisplay（左键打开控制面板，右键开关面板模块）"
+        }
         let key = IconRenderKey(
             state: state.menuBarVisualState,
             transferBucket: bucket,
             runningCount: runningCount,
             pausedCount: pausedCount,
+            kvmCrossingActive: kvmCrossingActive,
             tooltip: tooltip
         )
         guard force || key != lastRenderedIconKey else { return }
         lastRenderedIconKey = key
-        statusItem.button?.image = MenuBarIcon.image(for: key.state, transferProgress: transferProgress)
+        statusItem.button?.image = MenuBarIcon.image(
+            for: key.state,
+            transferProgress: transferProgress,
+            kvmCrossingActive: kvmCrossingActive
+        )
         statusItem.button?.toolTip = tooltip
     }
 
@@ -742,6 +761,31 @@ private struct ContextPopoverContent: View {
 
             // Level 2 · 悬浮胶囊快捷操作
             VStack(spacing: 8) {
+                if state.softKvm.role == .controller && state.peerLink.pairedPeer != nil {
+                    let canToggleCrossing = state.softKvm.isEnabled && state.peerLink.isConnected
+                    GlassControlGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ContextActionCapsule(
+                                icon: "arrow.left.arrow.right",
+                                title: state.kvmCrossingActive ? "关闭跨屏" : "开启跨屏",
+                                isDisabled: !canToggleCrossing
+                            ) {
+                                onDismiss()
+                                state.toggleKvmCrossing()
+                            }
+                            if state.kvmCursorLockedOnPeer {
+                                ContextActionCapsule(
+                                    icon: "arrow.uturn.backward",
+                                    title: "收回光标至主控端"
+                                ) {
+                                    onDismiss()
+                                    state.reclaimKvmCursor()
+                                }
+                            }
+                        }
+                    }
+                }
+
                 GlassControlGroup(spacing: 8) {
                     HStack(spacing: 8) {
                         ContextActionCapsule(

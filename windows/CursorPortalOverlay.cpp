@@ -18,19 +18,31 @@ namespace SoftKvm
     {
         constexpr wchar_t kHaloWindowClass[] = L"MiDisplayKvmCursorPortalHalo";
         constexpr wchar_t kSeamWindowClass[] = L"MiDisplayKvmEdgePortalSeam";
+        constexpr wchar_t kToastWindowClass[] = L"MiDisplayKvmCrossingToast";
 
-        // Option 1 Smoked Obsidian Liquid Glass 尺寸常量（DIP）
+        constexpr UINT_PTR kTimerEdgeGlowFadeOut = 1;
+        constexpr UINT_PTR kTimerToastHold = 2;
+        constexpr UINT_PTR kTimerToastFadeOut = 3;
+        constexpr UINT kFadeTimerIntervalMs = 16;
+        constexpr ULONGLONG kEdgeGlowFadeOutMs = 140;
+        constexpr UINT kToastHoldMs = 1500;
+        constexpr ULONGLONG kToastFadeOutMs = 220;
+
+        // 拖拽浮标与 Liquid Glass 胶囊尺寸常量（DIP）
         constexpr float kHaloShadowPadDip = 8.0f;
-        constexpr float kHaloBodyWidthDip = 48.0f;
-        constexpr float kHaloBodyHeightDip = 24.0f;
-        constexpr float kHaloTotalWidthDip = kHaloBodyWidthDip + kHaloShadowPadDip * 2.0f;
-        constexpr float kHaloTotalHeightDip = kHaloBodyHeightDip + kHaloShadowPadDip * 2.0f;
-        constexpr float kHaloCursorOffsetDip = 14.0f;
-
-        // 方案 #2/#4 跨设备拖拽文件浮标尺寸常量（DIP）
         constexpr float kDragBodyHeightDip = 28.0f;
         constexpr float kDragBaseBodyWidthDip = 68.0f;
         constexpr float kDragIconSizeDip = 16.0f;
+
+        // 方案 N2 悬浮胶囊通知尺寸常量（DIP）
+        constexpr float kToastShadowPadDip = 12.0f;
+        constexpr float kToastMinBodyWidthDip = 176.0f;
+        constexpr float kToastMaxBodyWidthDip = 420.0f;
+        constexpr float kToastPadLeftDip = 16.0f;
+        constexpr float kToastPadRightDip = 18.0f;
+        constexpr float kToastIconBoxDip = 20.0f;
+        constexpr float kToastIconTextGapDip = 10.0f;
+        constexpr float kToastBottomMarginDip = 48.0f;
 
         // 方案 C 常态冰川青多缝边轨尺寸常量（DIP，无刻度、无滑块、无赤陶边）
         constexpr float kSeamTotalThicknessDip = 46.0f; // 容纳 38 DIP 4-stop 内晕 + 19 DIP T-stops 零裁切
@@ -74,11 +86,8 @@ namespace SoftKvm
     CursorPortalOverlay::~CursorPortalOverlay()
     {
         DestroySurface(m_halo);
-        for (auto& slot : m_seams)
-        {
-            DestroySurface(slot.surface);
-        }
-        m_seams.clear();
+        DestroySurface(m_glowSeam.surface);
+        DestroySurface(m_toast);
         m_dcTarget.Reset();
         m_dwriteFactory.Reset();
         m_d2dFactory.Reset();
@@ -86,18 +95,7 @@ namespace SoftKvm
 
     bool CursorPortalOverlay::IsVisible() const noexcept
     {
-        if (m_halo.visible)
-        {
-            return true;
-        }
-        for (auto const& slot : m_seams)
-        {
-            if (slot.surface.visible)
-            {
-                return true;
-            }
-        }
-        return false;
+        return m_halo.visible || m_glowSeam.surface.visible || m_toast.visible;
     }
 
     bool CursorPortalOverlay::IsDragBadgeActive() const noexcept
@@ -115,8 +113,102 @@ namespace SoftKvm
             return MA_NOACTIVATE;
         case WM_ERASEBKGND:
             return 1;
+        case WM_TIMER:
+        {
+            auto* self = reinterpret_cast<CursorPortalOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (self)
+            {
+                self->HandleSurfaceTimer(hwnd, static_cast<UINT_PTR>(wParam));
+            }
+            return 0;
+        }
         default:
             return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+    }
+
+    void CursorPortalOverlay::HandleSurfaceTimer(HWND hwnd, UINT_PTR timerId)
+    {
+        if (hwnd == m_glowSeam.surface.hwnd && timerId == kTimerEdgeGlowFadeOut)
+        {
+            if (!m_glowFadingOut || !m_glowSeam.surface.visible)
+            {
+                KillTimer(hwnd, kTimerEdgeGlowFadeOut);
+                m_glowFadingOut = false;
+                return;
+            }
+            ULONGLONG const elapsed = GetTickCount64() - m_glowFadeStartTickMs;
+            if (elapsed >= kEdgeGlowFadeOutMs)
+            {
+                KillTimer(hwnd, kTimerEdgeGlowFadeOut);
+                m_glowFadingOut = false;
+                m_glowCurrentAlpha = 0;
+                HideSurface(m_glowSeam.surface);
+                return;
+            }
+            double const remain = 1.0 - static_cast<double>(elapsed) / static_cast<double>(kEdgeGlowFadeOutMs);
+            uint8_t const nextAlpha = static_cast<uint8_t>(std::clamp(
+                std::lround(static_cast<double>(m_glowFadeStartAlpha) * remain * remain),
+                0L,
+                255L));
+            if (nextAlpha == 0)
+            {
+                KillTimer(hwnd, kTimerEdgeGlowFadeOut);
+                m_glowFadingOut = false;
+                m_glowCurrentAlpha = 0;
+                HideSurface(m_glowSeam.surface);
+                return;
+            }
+            if (nextAlpha != m_glowCurrentAlpha)
+            {
+                m_glowCurrentAlpha = nextAlpha;
+                PresentSurface(m_glowSeam.surface, m_glowSeam.renderedX, m_glowSeam.renderedY, nextAlpha);
+            }
+            return;
+        }
+
+        if (hwnd == m_toast.hwnd && timerId == kTimerToastHold)
+        {
+            KillTimer(hwnd, kTimerToastHold);
+            if (!m_toast.visible)
+            {
+                return;
+            }
+            m_toastFadingOut = true;
+            m_toastFadeStartTickMs = GetTickCount64();
+            SetTimer(hwnd, kTimerToastFadeOut, kFadeTimerIntervalMs, nullptr);
+            return;
+        }
+
+        if (hwnd == m_toast.hwnd && timerId == kTimerToastFadeOut)
+        {
+            if (!m_toastFadingOut || !m_toast.visible)
+            {
+                KillTimer(hwnd, kTimerToastFadeOut);
+                m_toastFadingOut = false;
+                return;
+            }
+            ULONGLONG const elapsed = GetTickCount64() - m_toastFadeStartTickMs;
+            if (elapsed >= kToastFadeOutMs)
+            {
+                KillTimer(hwnd, kTimerToastFadeOut);
+                m_toastFadingOut = false;
+                HideSurface(m_toast);
+                return;
+            }
+            double const remain = 1.0 - static_cast<double>(elapsed) / static_cast<double>(kToastFadeOutMs);
+            uint8_t const nextAlpha = static_cast<uint8_t>(std::clamp(
+                std::lround(255.0 * remain * remain),
+                0L,
+                255L));
+            if (nextAlpha == 0)
+            {
+                KillTimer(hwnd, kTimerToastFadeOut);
+                m_toastFadingOut = false;
+                HideSurface(m_toast);
+                return;
+            }
+            PresentSurface(m_toast, m_toastX, m_toastY, nextAlpha);
         }
     }
 
@@ -213,6 +305,10 @@ namespace SoftKvm
             nullptr,
             inst,
             nullptr);
+        if (surface.hwnd != nullptr)
+        {
+            SetWindowLongPtrW(surface.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        }
         return surface.hwnd != nullptr;
     }
 
@@ -276,6 +372,10 @@ namespace SoftKvm
     {
         if (surface.hwnd)
         {
+            KillTimer(surface.hwnd, kTimerEdgeGlowFadeOut);
+            KillTimer(surface.hwnd, kTimerToastHold);
+            KillTimer(surface.hwnd, kTimerToastFadeOut);
+            SetWindowLongPtrW(surface.hwnd, GWLP_USERDATA, 0);
             DestroyWindow(surface.hwnd);
             surface.hwnd = nullptr;
         }
@@ -348,46 +448,18 @@ namespace SoftKvm
         mi.cbSize = sizeof(mi);
         bool hasMon = (mon != nullptr && GetMonitorInfoW(mon, &mi) != FALSE);
 
-        if (m_dragBadgeActive)
-        {
-            HaloRectPx rect = ComputeArmedDragBadgeRect(
-                cursorX,
-                cursorY,
-                m_halo.width,
-                m_halo.height,
-                hasMon ? static_cast<int>(mi.rcMonitor.left) : 0,
-                hasMon ? static_cast<int>(mi.rcMonitor.top) : 0,
-                hasMon ? static_cast<int>(mi.rcMonitor.right) : 0,
-                hasMon ? static_cast<int>(mi.rcMonitor.bottom) : 0,
-                scale);
-            outX = rect.left;
-            outY = rect.top;
-            return;
-        }
-
-        int offsetPx = static_cast<int>(std::lround(kHaloCursorOffsetDip * scale));
-        int shadowPadPx = static_cast<int>(std::lround(kHaloShadowPadDip * scale));
-        int x = cursorX + offsetPx - shadowPadPx;
-        int y = cursorY + offsetPx - shadowPadPx;
-
-        if (hasMon)
-        {
-            // 若靠近右边界或底边界，自动翻转到光标左/上方避免被裁切
-            if (x + m_halo.width > mi.rcMonitor.right)
-            {
-                x = cursorX - offsetPx - m_halo.width + shadowPadPx;
-            }
-            if (y + m_halo.height > mi.rcMonitor.bottom)
-            {
-                y = cursorY - offsetPx - m_halo.height + shadowPadPx;
-            }
-            x = std::clamp(x, static_cast<int>(mi.rcMonitor.left),
-                (std::max)(static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right) - m_halo.width));
-            y = std::clamp(y, static_cast<int>(mi.rcMonitor.top),
-                (std::max)(static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom) - m_halo.height));
-        }
-        outX = x;
-        outY = y;
+        HaloRectPx rect = ComputeArmedDragBadgeRect(
+            cursorX,
+            cursorY,
+            m_halo.width,
+            m_halo.height,
+            hasMon ? static_cast<int>(mi.rcMonitor.left) : 0,
+            hasMon ? static_cast<int>(mi.rcMonitor.top) : 0,
+            hasMon ? static_cast<int>(mi.rcMonitor.right) : 0,
+            hasMon ? static_cast<int>(mi.rcMonitor.bottom) : 0,
+            scale);
+        outX = rect.left;
+        outY = rect.top;
     }
 
     void CursorPortalOverlay::DrawDragFileVectorIcon(
@@ -575,128 +647,249 @@ namespace SoftKvm
         }
     }
 
-    bool CursorPortalOverlay::RenderHaloBitmap(PortalVisualMode mode, double scale)
+    bool CursorPortalOverlay::RenderNotificationBitmap(
+        std::wstring const& title,
+        std::wstring const& subtitle,
+        bool active,
+        bool isWarning,
+        double scale)
     {
-        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(m_halo, kHaloWindowClass))
-        {
-            return false;
-        }
-        int pxW = (std::max)(1, static_cast<int>(std::ceil(kHaloTotalWidthDip * scale)));
-        int pxH = (std::max)(1, static_cast<int>(std::ceil(kHaloTotalHeightDip * scale)));
-        if (!EnsureSurfaceBitmap(m_halo, pxW, pxH))
-        {
-            return false;
-        }
-        std::memset(m_halo.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
-
-        RECT bindRect{ 0, 0, pxW, pxH };
-        if (FAILED(m_dcTarget->BindDC(m_halo.memDc, &bindRect)))
+        if (!EnsureGraphicsResources() || !EnsureSurfaceWindow(m_toast, kToastWindowClass))
         {
             return false;
         }
 
-        m_dcTarget->BeginDraw();
-        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(scale), static_cast<float>(scale)));
-        m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        double const s = (scale > 0.1) ? scale : 1.0;
+        float const fScale = static_cast<float>(s);
+        bool const hasSub = !subtitle.empty();
 
-        D2D1_RECT_F body = D2D1::RectF(
-            kHaloShadowPadDip,
-            kHaloShadowPadDip,
-            kHaloShadowPadDip + kHaloBodyWidthDip,
-            kHaloShadowPadDip + kHaloBodyHeightDip);
-        float radius = kHaloBodyHeightDip * 0.5f;
+        float const maxTextW = kToastMaxBodyWidthDip - kToastPadLeftDip - kToastPadRightDip - kToastIconBoxDip - kToastIconTextGapDip;
+        float titleW = 140.0f;
+        float titleH = 18.0f;
+        float subW = 0.0f;
+        float subH = 0.0f;
 
-        // 1. 柔和双层接触投影（保持低存在感但高对比度）
-        for (int i = 0; i < 2; ++i)
+        ComPtr<IDWriteTextFormat> titleFmt;
+        ComPtr<IDWriteTextFormat> subFmt;
+        ComPtr<IDWriteTextLayout> titleLayout;
+        ComPtr<IDWriteTextLayout> subLayout;
+
+        if (m_dwriteFactory)
         {
-            float spread = (i == 0) ? 3.5f : 1.5f;
-            float alpha = (i == 0) ? 0.14f : 0.22f;
-            D2D1_ROUNDED_RECT shadowRr = D2D1::RoundedRect(
-                D2D1::RectF(body.left - spread, body.top - spread + 1.5f, body.right + spread, body.bottom + spread + 1.5f),
-                radius + spread,
-                radius + spread);
-            ComPtr<ID2D1SolidColorBrush> shBrush;
-            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(alpha), &shBrush)))
+            if (SUCCEEDED(m_dwriteFactory->CreateTextFormat(
+                    L"Segoe UI Variable Display",
+                    nullptr,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.5f,
+                    L"zh-CN",
+                    &titleFmt)) && titleFmt)
             {
-                m_dcTarget->FillRoundedRectangle(shadowRr, shBrush.Get());
-            }
-        }
-
-        // 2. Smoked Obsidian 液态玻璃主体 (#111114 @ 86%)
-        D2D1_ROUNDED_RECT bodyRr = D2D1::RoundedRect(body, radius, radius);
-        ComPtr<ID2D1SolidColorBrush> bodyBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(0.86f), &bodyBrush)))
-        {
-            m_dcTarget->FillRoundedRectangle(bodyRr, bodyBrush.Get());
-        }
-
-        // 3. 1DIP 顶部高光镜面轮廓 (#FFFFFF @ 18%)
-        float strokePx = static_cast<float>(1.0 / (std::max)(1.0, scale));
-        D2D1_ROUNDED_RECT rimRr = D2D1::RoundedRect(
-            D2D1::RectF(body.left + strokePx * 0.5f, body.top + strokePx * 0.5f,
-                body.right - strokePx * 0.5f, body.bottom - strokePx * 0.5f),
-            radius,
-            radius);
-        ComPtr<ID2D1SolidColorBrush> rimBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush)))
-        {
-            m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), strokePx);
-        }
-
-        // 4. 左侧信号圆点（方案 C 冰川青 #5EEAD4 / #2AA89A 或 Blocked Ember #D9480F）
-        bool blocked = (mode == PortalVisualMode::BlockedEmber);
-        D2D1_COLOR_F accentGlow = blocked ? ColorEmber(0.28f) : ColorGlacierTeal(0.32f);
-        D2D1_COLOR_F accentCore = blocked ? ColorEmber(1.0f) : ColorGlacierBright(1.0f);
-        D2D1_POINT_2F dotCenter = D2D1::Point2F(body.left + 12.5f, (body.top + body.bottom) * 0.5f);
-
-        ComPtr<ID2D1SolidColorBrush> glowBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(accentGlow, &glowBrush)))
-        {
-            m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 5.2f, 5.2f), glowBrush.Get());
-        }
-        ComPtr<ID2D1SolidColorBrush> dotBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(accentCore, &dotBrush)))
-        {
-            m_dcTarget->FillEllipse(D2D1::Ellipse(dotCenter, 3.0f, 3.0f), dotBrush.Get());
-        }
-
-        // 5. 右侧单色 Direct2D 矢量 ⇄ 跨屏箭头（Blocked 时叠加细斜杠）
-        ComPtr<ID2D1SolidColorBrush> glyphBrush;
-        if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorAir(blocked ? 0.58f : 0.94f), &glyphBrush)))
-        {
-            float gx0 = body.left + 23.0f;
-            float gx1 = body.left + 37.5f;
-            float cy = (body.top + body.bottom) * 0.5f;
-            float topY = cy - 3.0f;
-            float botY = cy + 3.0f;
-            float sw = 1.45f;
-
-            // 上行向右箭头 (→)
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0, topY), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 3.0f, topY - 2.6f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx1 - 3.0f, topY + 2.6f), D2D1::Point2F(gx1, topY), glyphBrush.Get(), sw);
-
-            // 下行向左箭头 (←)
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0, botY), D2D1::Point2F(gx1, botY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 3.0f, botY - 2.6f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
-            m_dcTarget->DrawLine(D2D1::Point2F(gx0 + 3.0f, botY + 2.6f), D2D1::Point2F(gx0, botY), glyphBrush.Get(), sw);
-
-            if (blocked)
-            {
-                ComPtr<ID2D1SolidColorBrush> slashBrush;
-                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorEmber(0.95f), &slashBrush)))
+                titleFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                titleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
+                        title.c_str(),
+                        static_cast<UINT32>(title.size()),
+                        titleFmt.Get(),
+                        maxTextW,
+                        24.0f,
+                        &titleLayout)) && titleLayout)
                 {
-                    m_dcTarget->DrawLine(
-                        D2D1::Point2F(gx0 + 1.0f, botY + 3.0f),
-                        D2D1::Point2F(gx1 - 1.0f, topY - 3.0f),
-                        slashBrush.Get(),
-                        1.5f);
+                    DWRITE_TEXT_METRICS m{};
+                    if (SUCCEEDED(titleLayout->GetMetrics(&m)))
+                    {
+                        titleW = std::ceil((std::min)(maxTextW, m.widthIncludingTrailingWhitespace));
+                        titleH = std::ceil((std::max)(16.0f, m.height));
+                    }
+                }
+            }
+
+            if (hasSub
+                && SUCCEEDED(m_dwriteFactory->CreateTextFormat(
+                    L"Segoe UI Variable Text",
+                    nullptr,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    11.5f,
+                    L"zh-CN",
+                    &subFmt)) && subFmt)
+            {
+                subFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                subFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                subFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
+                        subtitle.c_str(),
+                        static_cast<UINT32>(subtitle.size()),
+                        subFmt.Get(),
+                        maxTextW,
+                        20.0f,
+                        &subLayout)) && subLayout)
+                {
+                    DWRITE_TEXT_METRICS m{};
+                    if (SUCCEEDED(subLayout->GetMetrics(&m)))
+                    {
+                        subW = std::ceil((std::min)(maxTextW, m.widthIncludingTrailingWhitespace));
+                        subH = std::ceil((std::max)(14.0f, m.height));
+                    }
                 }
             }
         }
 
-        m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        float const textW = (std::max)(titleW, subW);
+        float const bodyW = std::clamp(
+            kToastPadLeftDip + kToastIconBoxDip + kToastIconTextGapDip + textW + kToastPadRightDip,
+            kToastMinBodyWidthDip,
+            kToastMaxBodyWidthDip);
+        float const lineGap = hasSub ? 2.5f : 0.0f;
+        float const padV = hasSub ? 10.0f : 11.0f;
+        float const bodyH = (std::max)(hasSub ? 48.0f : 40.0f, padV * 2.0f + titleH + lineGap + subH);
+        float const totalW = bodyW + kToastShadowPadDip * 2.0f;
+        float const totalH = bodyH + kToastShadowPadDip * 2.0f;
+
+        int const pxW = (std::max)(1, static_cast<int>(std::ceil(totalW * s)));
+        int const pxH = (std::max)(1, static_cast<int>(std::ceil(totalH * s)));
+        if (!EnsureSurfaceBitmap(m_toast, pxW, pxH))
+        {
+            return false;
+        }
+        std::memset(m_toast.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+
+        RECT bindRect{ 0, 0, pxW, pxH };
+        if (FAILED(m_dcTarget->BindDC(m_toast.memDc, &bindRect)))
+        {
+            return false;
+        }
+
+        auto drawToast = [&]() {
+            m_dcTarget->BeginDraw();
+            m_dcTarget->SetDpi(96.0f, 96.0f);
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(fScale, fScale));
+            m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            D2D1_RECT_F const body = D2D1::RectF(
+                kToastShadowPadDip,
+                kToastShadowPadDip,
+                kToastShadowPadDip + bodyW,
+                kToastShadowPadDip + bodyH);
+            float const radius = bodyH * 0.5f;
+            float const cy = (body.top + body.bottom) * 0.5f;
+
+            // 1. 柔和双层接触投影（Smoked Obsidian Liquid Glass）
+            for (int i = 0; i < 2; ++i)
+            {
+                float const spread = (i == 0) ? 5.0f : 2.0f;
+                float const alpha = (i == 0) ? 0.14f : 0.24f;
+                D2D1_ROUNDED_RECT const shRr = D2D1::RoundedRect(
+                    D2D1::RectF(body.left - spread, body.top - spread + 2.5f, body.right + spread, body.bottom + spread + 2.5f),
+                    radius + spread,
+                    radius + spread);
+                ComPtr<ID2D1SolidColorBrush> shBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(alpha), &shBrush)) && shBrush)
+                {
+                    m_dcTarget->FillRoundedRectangle(shRr, shBrush.Get());
+                }
+            }
+
+            // 2. 深黑曜石液态玻璃主体 (#111114 @ 88%)
+            D2D1_ROUNDED_RECT const bodyRr = D2D1::RoundedRect(body, radius, radius);
+            ComPtr<ID2D1SolidColorBrush> bodyBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorInk(0.88f), &bodyBrush)) && bodyBrush)
+            {
+                m_dcTarget->FillRoundedRectangle(bodyRr, bodyBrush.Get());
+            }
+
+            // 3. 1px 高光描边 (#FFFFFF @ 18%，严禁蓝色与 Emoji)
+            float const strokeDip = static_cast<float>(1.0 / (std::max)(1.0, s));
+            D2D1_ROUNDED_RECT const rimRr = D2D1::RoundedRect(
+                D2D1::RectF(
+                    body.left + strokeDip * 0.5f,
+                    body.top + strokeDip * 0.5f,
+                    body.right - strokeDip * 0.5f,
+                    body.bottom - strokeDip * 0.5f),
+                radius,
+                radius);
+            ComPtr<ID2D1SolidColorBrush> rimBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.18f), &rimBrush)) && rimBrush)
+            {
+                m_dcTarget->DrawRoundedRectangle(rimRr, rimBrush.Get(), strokeDip);
+            }
+
+            // 4. 左侧单色 ↔ 双向矢量图标（激活全亮白、关闭克制低饱和、告警带琥珀红细斜杠，零蓝色）
+            float const iconCx = body.left + kToastPadLeftDip + kToastIconBoxDip * 0.5f;
+            float const shaftHalf = 6.2f;
+            float const wing = 2.9f;
+            D2D1_COLOR_F const iconColor = isWarning
+                ? ColorEmber(0.96f)
+                : (active ? ColorWhite(0.96f) : ColorAir(0.62f));
+            ComPtr<ID2D1SolidColorBrush> iconBrush;
+            if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(iconColor, &iconBrush)) && iconBrush)
+            {
+                ComPtr<ID2D1StrokeStyle> roundStroke;
+                D2D1_STROKE_STYLE_PROPERTIES strokeProps = D2D1::StrokeStyleProperties(
+                    D2D1_CAP_STYLE_ROUND,
+                    D2D1_CAP_STYLE_ROUND,
+                    D2D1_CAP_STYLE_ROUND,
+                    D2D1_LINE_JOIN_ROUND);
+                if (m_d2dFactory)
+                {
+                    m_d2dFactory->CreateStrokeStyle(strokeProps, nullptr, 0, &roundStroke);
+                }
+                float const x0 = iconCx - shaftHalf;
+                float const x1 = iconCx + shaftHalf;
+                float const sw = 1.6f;
+                // 主轴
+                m_dcTarget->DrawLine(D2D1::Point2F(x0, cy), D2D1::Point2F(x1, cy), iconBrush.Get(), sw, roundStroke.Get());
+                // 左箭头翼
+                m_dcTarget->DrawLine(D2D1::Point2F(x0 + wing, cy - wing), D2D1::Point2F(x0, cy), iconBrush.Get(), sw, roundStroke.Get());
+                m_dcTarget->DrawLine(D2D1::Point2F(x0 + wing, cy + wing), D2D1::Point2F(x0, cy), iconBrush.Get(), sw, roundStroke.Get());
+                // 右箭头翼
+                m_dcTarget->DrawLine(D2D1::Point2F(x1 - wing, cy - wing), D2D1::Point2F(x1, cy), iconBrush.Get(), sw, roundStroke.Get());
+                m_dcTarget->DrawLine(D2D1::Point2F(x1 - wing, cy + wing), D2D1::Point2F(x1, cy), iconBrush.Get(), sw, roundStroke.Get());
+            }
+
+            // 5. 主标题与可选副标题
+            float const textLeft = body.left + kToastPadLeftDip + kToastIconBoxDip + kToastIconTextGapDip;
+            float const totalTextH = hasSub ? (titleH + lineGap + subH) : titleH;
+            float const textTop = cy - totalTextH * 0.5f;
+
+            if (titleLayout)
+            {
+                ComPtr<ID2D1SolidColorBrush> titleBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorWhite(0.96f), &titleBrush)) && titleBrush)
+                {
+                    m_dcTarget->DrawTextLayout(D2D1::Point2F(textLeft, textTop), titleLayout.Get(), titleBrush.Get());
+                }
+            }
+            if (subLayout)
+            {
+                ComPtr<ID2D1SolidColorBrush> subBrush;
+                if (SUCCEEDED(m_dcTarget->CreateSolidColorBrush(ColorAir(0.74f), &subBrush)) && subBrush)
+                {
+                    m_dcTarget->DrawTextLayout(
+                        D2D1::Point2F(textLeft, textTop + titleH + lineGap),
+                        subLayout.Get(),
+                        subBrush.Get());
+                }
+            }
+
+            m_dcTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        };
+
+        drawToast();
         HRESULT hr = m_dcTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET)
+        {
+            m_dcTarget.Reset();
+            if (EnsureGraphicsResources() && SUCCEEDED(m_dcTarget->BindDC(m_toast.memDc, &bindRect)))
+            {
+                std::memset(m_toast.bits, 0, static_cast<size_t>(pxW) * static_cast<size_t>(pxH) * 4u);
+                drawToast();
+                hr = m_dcTarget->EndDraw();
+            }
+        }
         if (FAILED(hr))
         {
             if (hr == D2DERR_RECREATE_TARGET)
@@ -705,9 +898,6 @@ namespace SoftKvm
             }
             return false;
         }
-        m_renderedHaloMode = mode;
-        m_renderedDragBadge = false;
-        m_renderedHaloScale = scale;
         return true;
     }
 
@@ -1177,120 +1367,159 @@ namespace SoftKvm
 
     void CursorPortalOverlay::HideAllSeams()
     {
-        for (auto& slot : m_seams)
+        if (m_glowSeam.surface.hwnd)
         {
-            HideSurface(slot.surface);
-            slot.hasRenderedSnapshot = false;
+            KillTimer(m_glowSeam.surface.hwnd, kTimerEdgeGlowFadeOut);
         }
+        m_glowFadingOut = false;
+        m_glowCurrentAlpha = 0;
+        m_edgeGlow = EdgeGlowVisual{};
+        HideSurface(m_glowSeam.surface);
     }
 
-    void CursorPortalOverlay::SyncSeamSurfaces(PortalVisualState const& visual)
+    void CursorPortalOverlay::HideEdgeGlowImmediately()
     {
-        if (visual.mode != PortalVisualMode::ArmedJade || !visual.showEdgeSeam)
-        {
-            HideAllSeams();
-            return;
-        }
-
-        std::vector<PortalEdgeSeam> fallbackSeams;
-        std::vector<PortalEdgeSeam> const* targetSeams = &visual.seams;
-        if (visual.seams.empty() && (visual.seamEndLogical - visual.seamStartLogical) >= 1.0)
-        {
-            PortalEdgeSeam single{};
-            single.edge = visual.seamEdge;
-            single.displayBoundsX = static_cast<int32_t>(std::lround(visual.displayBoundsX));
-            single.displayBoundsY = static_cast<int32_t>(std::lround(visual.displayBoundsY));
-            single.displayBoundsW = static_cast<int32_t>(std::lround(visual.displayBoundsW));
-            single.displayBoundsH = static_cast<int32_t>(std::lround(visual.displayBoundsH));
-            single.seamStartLogical = visual.seamStartLogical;
-            single.seamEndLogical = visual.seamEndLogical;
-            fallbackSeams.push_back(single);
-            targetSeams = &fallbackSeams;
-        }
-
-        if (targetSeams->empty())
-        {
-            HideAllSeams();
-            return;
-        }
-
-        if (m_seams.size() < targetSeams->size())
-        {
-            m_seams.resize(targetSeams->size());
-        }
-
-        for (size_t i = 0; i < targetSeams->size(); ++i)
-        {
-            auto const& seam = (*targetSeams)[i];
-            auto& slot = m_seams[i];
-            double const seamScale = static_cast<double>(QueryDpiAtPoint(
-                seam.displayBoundsX + seam.displayBoundsW / 2,
-                seam.displayBoundsY + seam.displayBoundsH / 2)) / 96.0;
-
-            if (slot.hasRenderedSnapshot
-                && slot.surface.visible
-                && slot.surface.hwnd
-                && IsWindowVisible(slot.surface.hwnd) != FALSE
-                && slot.renderedSeam == seam
-                && std::fabs(slot.renderedScale - seamScale) <= 0.02)
-            {
-                continue;
-            }
-
-            int sx = 0, sy = 0, sw = 0, sh = 0;
-            if (RenderSeamBitmap(slot.surface, seam, seamScale, sx, sy, sw, sh)
-                && PresentSurface(slot.surface, sx, sy, 255))
-            {
-                slot.renderedSeam = seam;
-                slot.renderedScale = seamScale;
-                slot.hasRenderedSnapshot = true;
-            }
-            else
-            {
-                HideSurface(slot.surface);
-                slot.hasRenderedSnapshot = false;
-            }
-        }
-
-        for (size_t i = targetSeams->size(); i < m_seams.size(); ++i)
-        {
-            HideSurface(m_seams[i].surface);
-            m_seams[i].hasRenderedSnapshot = false;
-        }
+        HideAllSeams();
     }
 
-    void CursorPortalOverlay::UpdateVisual(PortalVisualState const& visual, int cursorX, int cursorY)
+    void CursorPortalOverlay::UpdateEdgeGlow(EdgeGlowVisual const& glow, bool immediateHide)
     {
-        m_visual = visual;
-        m_dragBadgeActive = false;
-        if (visual.mode == PortalVisualMode::Hidden)
+        if (!glow.visible || glow.alpha <= 0.001f)
         {
-            HideImmediately();
-            return;
-        }
-
-        double scale = static_cast<double>(QueryDpiAtPoint(cursorX, cursorY)) / 96.0;
-        bool needRerenderHalo = m_renderedDragBadge
-            || (m_renderedHaloMode != visual.mode)
-            || (std::fabs(m_renderedHaloScale - scale) > 0.05)
-            || !m_halo.dib;
-
-        if (needRerenderHalo)
-        {
-            if (!RenderHaloBitmap(visual.mode, scale))
+            m_edgeGlow = EdgeGlowVisual{};
+            if (immediateHide || !m_glowSeam.surface.visible || m_glowCurrentAlpha == 0)
             {
-                SyncSeamSurfaces(visual);
+                HideAllSeams();
                 return;
             }
+            if (!m_glowFadingOut && m_glowSeam.surface.hwnd)
+            {
+                m_glowFadeStartAlpha = m_glowCurrentAlpha;
+                m_glowFadeStartTickMs = GetTickCount64();
+                m_glowFadingOut = true;
+                SetTimer(m_glowSeam.surface.hwnd, kTimerEdgeGlowFadeOut, kFadeTimerIntervalMs, nullptr);
+            }
+            return;
         }
 
-        int hx = 0, hy = 0;
-        ComputeHaloOrigin(cursorX, cursorY, hx, hy);
-        m_lastHaloX = hx;
-        m_lastHaloY = hy;
-        PresentSurface(m_halo, hx, hy, 255);
+        if (m_glowSeam.surface.hwnd)
+        {
+            KillTimer(m_glowSeam.surface.hwnd, kTimerEdgeGlowFadeOut);
+        }
+        m_glowFadingOut = false;
+        m_edgeGlow = glow;
 
-        SyncSeamSurfaces(visual);
+        double const seamScale = static_cast<double>(QueryDpiAtPoint(
+            glow.seam.displayBoundsX + glow.seam.displayBoundsW / 2,
+            glow.seam.displayBoundsY + glow.seam.displayBoundsH / 2)) / 96.0;
+
+        bool const needRender = !m_glowSeam.hasRenderedSnapshot
+            || !m_glowSeam.surface.dib
+            || m_glowSeam.renderedSeam != glow.seam
+            || std::fabs(m_glowSeam.renderedScale - seamScale) > 0.02;
+
+        if (needRender)
+        {
+            int sx = 0, sy = 0, sw = 0, sh = 0;
+            if (!RenderSeamBitmap(m_glowSeam.surface, glow.seam, seamScale, sx, sy, sw, sh))
+            {
+                HideAllSeams();
+                return;
+            }
+            m_glowSeam.renderedSeam = glow.seam;
+            m_glowSeam.renderedScale = seamScale;
+            m_glowSeam.renderedX = sx;
+            m_glowSeam.renderedY = sy;
+            m_glowSeam.hasRenderedSnapshot = true;
+        }
+
+        uint8_t const targetAlpha = static_cast<uint8_t>(std::clamp(
+            std::lround(static_cast<double>(glow.alpha) * 255.0),
+            1L,
+            255L));
+
+        if (!m_glowSeam.surface.visible || needRender || m_glowCurrentAlpha != targetAlpha)
+        {
+            if (PresentSurface(m_glowSeam.surface, m_glowSeam.renderedX, m_glowSeam.renderedY, targetAlpha))
+            {
+                m_glowCurrentAlpha = targetAlpha;
+            }
+        }
+    }
+
+    void CursorPortalOverlay::ShowCrossingNotification(
+        std::wstring const& title,
+        std::wstring const& subtitle,
+        bool active,
+        bool isWarning)
+    {
+        if (title.empty())
+        {
+            return;
+        }
+
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        double const scale = static_cast<double>(QueryDpiAtPoint(cursor.x, cursor.y)) / 96.0;
+
+        if (!RenderNotificationBitmap(title, subtitle, active, isWarning, scale))
+        {
+            return;
+        }
+
+        HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+        if (mon && GetMonitorInfoW(mon, &mi) != FALSE)
+        {
+            work = mi.rcWork;
+        }
+
+        int const marginPx = static_cast<int>(std::lround(kToastBottomMarginDip * scale));
+        int const x = work.left + ((work.right - work.left) - m_toast.width) / 2;
+        int const y = work.bottom - m_toast.height - marginPx;
+        m_toastX = std::clamp(x, static_cast<int>(work.left), (std::max)(static_cast<int>(work.left), static_cast<int>(work.right) - m_toast.width));
+        m_toastY = std::clamp(y, static_cast<int>(work.top), (std::max)(static_cast<int>(work.top), static_cast<int>(work.bottom) - m_toast.height));
+
+        // 连续触发原地刷新并重置定时器，绝不堆叠多个胶囊窗口
+        if (m_toast.hwnd)
+        {
+            KillTimer(m_toast.hwnd, kTimerToastHold);
+            KillTimer(m_toast.hwnd, kTimerToastFadeOut);
+        }
+        m_toastFadingOut = false;
+
+        if (PresentSurface(m_toast, m_toastX, m_toastY, 255, /*forceTopmost=*/true) && m_toast.hwnd)
+        {
+            SetTimer(m_toast.hwnd, kTimerToastHold, kToastHoldMs, nullptr);
+        }
+    }
+
+    void CursorPortalOverlay::HideNotificationImmediately()
+    {
+        if (m_toast.hwnd)
+        {
+            KillTimer(m_toast.hwnd, kTimerToastHold);
+            KillTimer(m_toast.hwnd, kTimerToastFadeOut);
+        }
+        m_toastFadingOut = false;
+        HideSurface(m_toast);
+    }
+
+    void CursorPortalOverlay::UpdateVisual(PortalVisualState const& visual, int /*cursorX*/, int /*cursorY*/)
+    {
+        // Toggle 模式彻底移除常态跟手药丸与常驻边缘条：
+        // - 拖拽徽标由 ShowArmedDrag* 独立驱动；
+        // - 窄带近边辉光由 UpdateEdgeGlow 独立驱动；
+        // - 当状态机转为 Hidden 时立即隐藏拖拽浮标与边缘辉光（保留正在展示的 Liquid Glass 通知胶囊）。
+        m_visual = visual;
+        m_dragBadgeActive = false;
+        HideSurface(m_halo);
+        if (visual.mode == PortalVisualMode::Hidden)
+        {
+            HideAllSeams();
+        }
     }
 
     void CursorPortalOverlay::ShowArmedDrag(
@@ -1333,7 +1562,6 @@ namespace SoftKvm
         {
             if (!RenderDragBadgeBitmap(iconKind, clampedCount, scale))
             {
-                SyncSeamSurfaces(seamVisual);
                 return;
             }
         }
@@ -1345,17 +1573,11 @@ namespace SoftKvm
         // 切入拖拽徽标或重绘徽标时重申 HWND_TOPMOST，确保压过 Explorer 的 SysDragImage 窗口
         bool const forceTopmost = !wasDragBadge || !wasVisible || needRerender;
         PresentSurface(m_halo, hx, hy, 255, forceTopmost);
-
-        SyncSeamSurfaces(seamVisual);
     }
 
     void CursorPortalOverlay::MoveHaloToCursor(int cursorX, int cursorY)
     {
-        if (!m_halo.visible || !m_halo.hwnd)
-        {
-            return;
-        }
-        if (!m_dragBadgeActive && m_visual.mode == PortalVisualMode::Hidden)
+        if (!m_dragBadgeActive || !m_halo.visible || !m_halo.hwnd)
         {
             return;
         }
@@ -1397,7 +1619,21 @@ namespace SoftKvm
     {
         m_visual = visual;
         m_dragBadgeActive = false;
+        if (visual.mode == PortalVisualMode::Hidden)
+        {
+            m_edgeGlow = EdgeGlowVisual{};
+        }
     }
+    void CursorPortalOverlay::UpdateEdgeGlow(EdgeGlowVisual const& glow, bool)
+    {
+        m_edgeGlow = glow;
+    }
+    void CursorPortalOverlay::HideEdgeGlowImmediately()
+    {
+        m_edgeGlow = EdgeGlowVisual{};
+    }
+    void CursorPortalOverlay::ShowCrossingNotification(std::wstring const&, std::wstring const&, bool, bool) {}
+    void CursorPortalOverlay::HideNotificationImmediately() {}
     void CursorPortalOverlay::ShowArmedDrag(int, int, ClipboardSync::DragFileIconKind iconKind, int itemCount)
     {
         m_dragBadgeActive = true;
@@ -1420,12 +1656,13 @@ namespace SoftKvm
     void CursorPortalOverlay::HideImmediately()
     {
         m_visual = PortalVisualState{};
+        m_edgeGlow = EdgeGlowVisual{};
         m_dragBadgeActive = false;
         m_dragCount = 0;
     }
     bool CursorPortalOverlay::IsVisible() const noexcept
     {
-        return m_dragBadgeActive || m_visual.mode != PortalVisualMode::Hidden;
+        return m_dragBadgeActive || m_edgeGlow.visible;
     }
     bool CursorPortalOverlay::IsDragBadgeActive() const noexcept
     {

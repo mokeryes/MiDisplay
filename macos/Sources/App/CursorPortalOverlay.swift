@@ -1,12 +1,17 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import QuartzCore
 
-// MARK: - Option 1 零延迟点击穿透视觉反馈：烟熏曜石光标门户光环 + 方案 C 冰川青可穿越边轨（无刻度）
+// MARK: - 零延迟点击穿透视觉反馈：跨设备拖拽随行徽标 + 方案 C 冰川青窄带近边辉光
 
 private final class ClickThroughPortalPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 
     init(contentRect: NSRect) {
         super.init(
@@ -15,12 +20,15 @@ private final class ClickThroughPortalPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .screenSaver
+        isFloatingPanel = true
+        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
         ignoresMouseEvents = true
         hidesOnDeactivate = false
+        canHide = false
+        worksWhenModal = true
         isReleasedWhenClosed = false
         animationBehavior = .none
         collectionBehavior = [
@@ -33,26 +41,17 @@ private final class ClickThroughPortalPanel: NSPanel {
     }
 }
 
-// MARK: - 1. 跟随光标的烟熏曜石门户胶囊（纯 CoreGraphics 绘制，支持 120/160Hz 零延迟跟随）
+// MARK: - 1. 跨设备文件拖拽随行徽标（纯 CoreGraphics 绘制，支持 120/160Hz 零延迟跟随；常态不显示跟手药丸）
 
 private final class CursorPortalHaloView: NSView {
     enum Style: Equatable {
-        case armed(edge: PeerScreenEdge, subtitle: String)
         case armedDrag(iconKind: DragFileIconKind, itemCount: Int)
         case armedDragUnsupported
-        case blocked(reason: String)
 
-        var isDragStyle: Bool {
-            switch self {
-            case .armedDrag, .armedDragUnsupported:
-                return true
-            case .armed, .blocked:
-                return false
-            }
-        }
+        var isDragStyle: Bool { true }
     }
 
-    var style: Style = .armed(edge: .right, subtitle: "") {
+    var style: Style = .armedDrag(iconKind: .generic, itemCount: 1) {
         didSet {
             if style != oldValue {
                 needsDisplay = true
@@ -62,6 +61,18 @@ private final class CursorPortalHaloView: NSView {
 
     override var isOpaque: Bool { false }
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     // DESIGN.md 严格单色 Liquid Glass 色板（严禁使用蓝色与 Emoji）
     private static let obsidianFill = NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.86)
     private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
@@ -70,14 +81,11 @@ private final class CursorPortalHaloView: NSView {
     private static let badgeFill = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.13)
     private static let glacierTealDot = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
     private static let glacierTealGlow = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.55)
-    private static let emberColor = NSColor(srgbRed: 217.0 / 255.0, green: 72.0 / 255.0, blue: 15.0 / 255.0, alpha: 1.0)
     private static let inkLight = NSColor(srgbRed: 244.0 / 255.0, green: 244.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.96)
     private static let titaniumLight = NSColor(srgbRed: 184.0 / 255.0, green: 184.0 / 255.0, blue: 192.0 / 255.0, alpha: 0.88)
 
     func preferredSize() -> NSSize {
         switch style {
-        case .armed:
-            return NSSize(width: 68, height: 34)
         case .armedDrag(let iconKind, let itemCount):
             let showCountBadge = (iconKind == .multi || itemCount > 1)
             if showCountBadge {
@@ -95,10 +103,6 @@ private final class CursorPortalHaloView: NSView {
             let textWidth = (text as NSString).size(withAttributes: Self.labelAttributes(color: Self.titaniumLight)).width
             let pillWidth = ceil(max(114, 46 + textWidth + 12))
             return NSSize(width: pillWidth + 10, height: 36)
-        case .blocked(let reason):
-            let textWidth = (reason as NSString).size(withAttributes: Self.labelAttributes(color: Self.inkLight)).width
-            let pillWidth = ceil(max(78, 36 + textWidth + 14))
-            return NSSize(width: pillWidth + 12, height: 34)
         }
     }
 
@@ -167,15 +171,6 @@ private final class CursorPortalHaloView: NSView {
 
         let centerY = pillRect.midY
         switch style {
-        case .armed:
-            // 方案 C 冰川青微光信号点（#5EEAD4 核心 + #2AA89A @ 0.55 柔和辉光）
-            let dotCenter = CGPoint(x: pillRect.minX + 14.5, y: centerY)
-            drawSignalDot(in: ctx, center: dotCenter, color: Self.glacierTealDot, glowColor: Self.glacierTealGlow)
-
-            // 锐利单色矢量 ⇄ 双向跨屏图标
-            let glyphRect = CGRect(x: pillRect.minX + 25.5, y: centerY - 6.0, width: 20.0, height: 12.0)
-            drawBidirectionalCrossingGlyph(in: ctx, rect: glyphRect, color: Self.inkLight)
-
         case .armedDrag(let iconKind, let itemCount):
             // 1. 方案 C 冰川青信号点
             let dotCenter = CGPoint(x: pillRect.minX + 12.0, y: centerY)
@@ -252,23 +247,6 @@ private final class CursorPortalHaloView: NSView {
             let attrStr = NSAttributedString(string: "暂不支持云端项", attributes: attrs)
             let textSize = attrStr.size()
             attrStr.draw(at: CGPoint(x: divX + 6.0, y: centerY - textSize.height / 2.0 - 0.5))
-
-        case .blocked(let reason):
-            // Ember 暖赤信号点 + 锁形矢量提示 + 紧凑文字（如「无活跃屏」）
-            let dotCenter = CGPoint(x: pillRect.minX + 13.5, y: centerY)
-            drawSignalDot(in: ctx, center: dotCenter, color: Self.emberColor)
-
-            let lockRect = CGRect(x: pillRect.minX + 21.5, y: centerY - 5.0, width: 9.0, height: 10.0)
-            drawLockGlyph(in: ctx, rect: lockRect, color: Self.titaniumLight)
-
-            let attrs = Self.labelAttributes(color: Self.inkLight)
-            let attrStr = NSAttributedString(string: reason, attributes: attrs)
-            let textSize = attrStr.size()
-            let textOrigin = CGPoint(
-                x: lockRect.maxX + 5.5,
-                y: centerY - textSize.height / 2.0 - 0.5
-            )
-            attrStr.draw(at: textOrigin)
         }
     }
 
@@ -321,27 +299,6 @@ private final class CursorPortalHaloView: NSView {
         ctx.addLine(to: CGPoint(x: leftX, y: botY))
         ctx.addLine(to: CGPoint(x: leftX + 3.2, y: botY - 2.6))
 
-        ctx.strokePath()
-        ctx.restoreGState()
-    }
-
-    /// 手绘极简锁形矢量图标（无活跃屏 / 不可穿越态）
-    private func drawLockGlyph(in ctx: CGContext, rect: CGRect, color: NSColor) {
-        ctx.saveGState()
-        ctx.setStrokeColor(color.cgColor)
-        ctx.setLineWidth(1.2)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        // 锁体
-        let bodyRect = CGRect(x: rect.minX + 0.5, y: rect.minY + 0.5, width: rect.width - 1.0, height: rect.height * 0.54)
-        let bodyPath = CGPath(roundedRect: bodyRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-        ctx.addPath(bodyPath)
-        ctx.strokePath()
-
-        // 锁环
-        let arcCenter = CGPoint(x: rect.midX, y: bodyRect.maxY)
-        ctx.addArc(center: arcCenter, radius: rect.width * 0.28, startAngle: 0, endAngle: .pi, clockwise: false)
         ctx.strokePath()
         ctx.restoreGState()
     }
@@ -605,6 +562,18 @@ private final class EdgePortalSeamView: NSView {
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     // 方案 C 常态冰川青 1:1 对齐几何常量
     private static let tealGlowDepth: CGFloat = 38.0
     private static let tealRailThickness: CGFloat = 5.0
@@ -783,7 +752,7 @@ private final class EdgePortalSeamView: NSView {
     }
 }
 
-// MARK: - 3. 统一控制器（同步 120/160Hz 光标定位 + 屏幕重叠接缝渲染）
+// MARK: - 3. 统一控制器（窄带近边按需淡入淡出辉光 + 跨屏激活态文件拖拽随行徽标）
 
 @MainActor
 final class CursorPortalOverlayController {
@@ -796,8 +765,13 @@ final class CursorPortalOverlayController {
     private var haloPanel: ClickThroughPortalPanel?
     private var haloView: CursorPortalHaloView?
 
-    private var seamPanels: [(panel: ClickThroughPortalPanel, view: EdgePortalSeamView)] = []
+    private var edgeGlowPanel: ClickThroughPortalPanel?
+    private var edgeGlowView: EdgePortalSeamView?
+    private var currentGlowState: SoftKvmEdgeGlowState = .hidden
+    private var glowFadeGeneration: UInt64 = 0
+
     private var cachedMainDisplayHeight: CGFloat?
+    private var screenParametersObserver: NSObjectProtocol?
     private var lastHaloOrigin: NSPoint?
 
     private(set) var currentMode: SoftKvmOverlayMode = .hidden
@@ -808,117 +782,202 @@ final class CursorPortalOverlayController {
         remoteDragOverlay != .none
     }
 
-    /// 源端本地拖拽文件探测完成后设置/清理拖拽浮标覆盖（在 `.armedLocal` 与受控端 `.armedRemoteReturn` 态点亮，不干扰常规跨屏或远端入站拖拽浮标）。
+    var hasActiveDragBadge: Bool {
+        if case .fileDrag = remoteDragOverlay {
+            return true
+        }
+        switch currentMode {
+        case .armedLocal, .armedRemoteReturn:
+            return localDragOverlay != .none
+        case .hidden, .blockedNoPeerDisplay:
+            return false
+        }
+    }
+
+    init() {
+        refreshMainDisplayHeight()
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleScreenParametersChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = screenParametersObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func handleScreenParametersChanged() {
+        refreshMainDisplayHeight()
+        if currentGlowState.isVisible {
+            applyEdgeGlow(currentGlowState, immediateHide: false)
+        }
+        if hasActiveDragBadge, let pt = currentCursorCGPoint() {
+            positionHalo(atCursorCGPoint: pt)
+            haloPanel?.orderFrontRegardless()
+        }
+    }
+
+    /// 源端本地拖拽文件探测完成后设置/清理拖拽浮标覆盖（仅在 `.armedLocal` 与受控端 `.armedRemoteReturn` 态点亮）。
     func setLocalDragOverlay(_ state: DragOverlayState, cursorCGPoint: CGPoint? = nil) {
         guard localDragOverlay != state else { return }
         localDragOverlay = state
         guard remoteDragOverlay == .none else { return }
-        switch currentMode {
-        case .armedLocal, .armedRemoteReturn:
-            renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
-        case .hidden, .blockedNoPeerDisplay:
-            break
-        }
+        renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
     /// 目标端收到 `0x2B DragSessionSync(enter)` 时点亮跨设备拖拽浮标（在 `ControlledByPeer` 全程跟随远端注入光标）。
     func showRemoteDragOverlay(iconKind: DragFileIconKind, itemCount: Int, cursorCGPoint: CGPoint) {
         remoteDragOverlay = .fileDrag(iconKind: iconKind, itemCount: itemCount)
         refreshMainDisplayHeight()
-        renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+        renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
     /// 目标端收到 `0x2B(cancel)` / `0x2C(commit)` 或退出受控态时立即熄灭拖拽浮标。
     func clearRemoteDragOverlay(cursorCGPoint: CGPoint? = nil) {
         guard remoteDragOverlay != .none else { return }
         remoteDragOverlay = .none
-        renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+        renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
-    /// 根据状态机输出更新视觉模式（并在必要时同步定位到当前鼠标 CG 坐标）
+    /// 根据状态机输出更新视觉模式（常态不显示光标药丸与全亮边缘条；切入 `.hidden` 时瞬间熄灭近边辉光无拖影）。
     func apply(mode: SoftKvmOverlayMode, cursorCGPoint: CGPoint? = nil) {
         currentMode = mode
         refreshMainDisplayHeight()
-        renderEffectiveOverlay(cursorCGPoint: cursorCGPoint)
+        switch mode {
+        case .hidden, .blockedNoPeerDisplay:
+            applyEdgeGlow(.hidden, immediateHide: true)
+        case .armedLocal, .armedRemoteReturn:
+            break
+        }
+        renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
-    private func renderEffectiveOverlay(cursorCGPoint: CGPoint?) {
-        // 优先处理目标端（被控端）正在进行的跨设备文件拖拽浮标
-        if case .fileDrag(let iconKind, let itemCount) = remoteDragOverlay {
-            ensureHaloPanel()
-            haloView?.style = .armedDrag(iconKind: iconKind, itemCount: itemCount)
-            resizeHaloPanel()
-            if let pt = cursorCGPoint ?? currentCursorCGPoint() {
-                positionHalo(atCursorCGPoint: pt)
-            }
-            haloPanel?.orderFrontRegardless()
+    /// 窄带近边辉光按需更新：
+    /// - `glow.isVisible == true`：仅点亮当前接近的那一条跨设备接缝，按 smoothstep `alpha` 平滑更新 `panel.alphaValue`；
+    /// - `glow.isVisible == false`：`immediateHide == true`（过光门/切关闭）时瞬间 `orderOut(nil)` 无拖影；
+    ///   常规离区时以约 `140ms` 平滑淡出至 `0` 并在 completion 立即 `orderOut(nil)`，非感应带内保持 `orderOut` 零合成开销。
+    func applyEdgeGlow(_ glow: SoftKvmEdgeGlowState, immediateHide: Bool = false) {
+        if glow.isVisible, let seam = glow.seam, glow.alpha > 0.001 {
+            glowFadeGeneration &+= 1
+            currentGlowState = glow
+            refreshMainDisplayHeight()
+            ensureEdgeGlowPanel()
+            guard let panel = edgeGlowPanel, let view = edgeGlowView else { return }
 
-            switch currentMode {
-            case .armedRemoteReturn(let seams, _), .armedLocal(let seams, _):
-                showEdgeSeams(for: seams)
-            case .hidden, .blockedNoPeerDisplay:
-                hideSeams()
+            let (cocoaRect, seamStartOffset, seamEndOffset) = computeEdgeSeamGeometry(for: seam)
+            let nextRenderState = EdgePortalSeamView.RenderState(
+                edge: seam.localEdge,
+                seamStartOffset: seamStartOffset,
+                seamEndOffset: seamEndOffset
+            )
+            let frameChanged = !framesNearlyEqual(panel.frame, cocoaRect)
+            let stateChanged = view.renderState != nextRenderState
+            if frameChanged {
+                panel.setFrame(cocoaRect, display: true)
+                view.frame = NSRect(origin: .zero, size: cocoaRect.size)
             }
+            if stateChanged {
+                view.renderState = nextRenderState
+            }
+            if frameChanged || stateChanged || !panel.isVisible {
+                view.needsDisplay = true
+                panel.displayIfNeeded()
+            }
+
+            let targetAlpha = CGFloat(min(max(glow.alpha, 0.0), 1.0))
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            panel.animator().alphaValue = targetAlpha
+            NSAnimationContext.endGrouping()
+            panel.alphaValue = targetAlpha
+            panel.orderFrontRegardless()
             return
         }
 
-        switch currentMode {
-        case .hidden:
+        // 离区或强制熄灭
+        let wasVisible = edgeGlowPanel?.isVisible == true
+        currentGlowState = .hidden
+        glowFadeGeneration &+= 1
+        let expectedGen = glowFadeGeneration
+
+        guard let panel = edgeGlowPanel, wasVisible else {
+            edgeGlowPanel?.alphaValue = 0.0
+            edgeGlowPanel?.orderOut(nil)
+            return
+        }
+
+        if immediateHide || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            panel.animator().alphaValue = 0.0
+            NSAnimationContext.endGrouping()
+            panel.alphaValue = 0.0
+            panel.orderOut(nil)
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self, weak panel] in
+            Task { @MainActor in
+                guard let self, self.glowFadeGeneration == expectedGen else { return }
+                panel?.orderOut(nil)
+                panel?.alphaValue = 0.0
+            }
+        })
+    }
+
+    private func renderDragBadge(cursorCGPoint: CGPoint?) {
+        let effectiveStyle: CursorPortalHaloView.Style?
+        if case .fileDrag(let iconKind, let itemCount) = remoteDragOverlay {
+            effectiveStyle = .armedDrag(iconKind: iconKind, itemCount: itemCount)
+        } else {
+            switch currentMode {
+            case .armedLocal, .armedRemoteReturn:
+                switch localDragOverlay {
+                case .fileDrag(let iconKind, let itemCount):
+                    effectiveStyle = .armedDrag(iconKind: iconKind, itemCount: itemCount)
+                case .unsupportedPromise:
+                    effectiveStyle = .armedDragUnsupported
+                case .none:
+                    effectiveStyle = nil
+                }
+            case .hidden, .blockedNoPeerDisplay:
+                effectiveStyle = nil
+            }
+        }
+
+        guard let style = effectiveStyle else {
             lastHaloOrigin = nil
             if haloPanel?.isVisible == true {
                 haloPanel?.orderOut(nil)
             }
-            hideSeams()
-
-        case .armedLocal(let seams, let peerHostName):
-            ensureHaloPanel()
-            switch localDragOverlay {
-            case .fileDrag(let iconKind, let itemCount):
-                haloView?.style = .armedDrag(iconKind: iconKind, itemCount: itemCount)
-            case .unsupportedPromise:
-                haloView?.style = .armedDragUnsupported
-            case .none:
-                haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
-            }
-            resizeHaloPanel()
-            if let pt = cursorCGPoint ?? currentCursorCGPoint() {
-                positionHalo(atCursorCGPoint: pt)
-            }
-            haloPanel?.orderFrontRegardless()
-            showEdgeSeams(for: seams)
-
-        case .armedRemoteReturn(let seams, let peerHostName):
-            ensureHaloPanel()
-            switch localDragOverlay {
-            case .fileDrag(let iconKind, let itemCount):
-                haloView?.style = .armedDrag(iconKind: iconKind, itemCount: itemCount)
-            case .unsupportedPromise:
-                haloView?.style = .armedDragUnsupported
-            case .none:
-                haloView?.style = .armed(edge: seams.first?.localEdge ?? .right, subtitle: peerHostName)
-            }
-            resizeHaloPanel()
-            if let pt = cursorCGPoint ?? currentCursorCGPoint() {
-                positionHalo(atCursorCGPoint: pt)
-            }
-            haloPanel?.orderFrontRegardless()
-            showEdgeSeams(for: seams)
-
-        case .blockedNoPeerDisplay(let reasonText):
-            hideSeams()
-            ensureHaloPanel()
-            haloView?.style = .blocked(reason: reasonText)
-            resizeHaloPanel()
-            if let pt = cursorCGPoint ?? currentCursorCGPoint() {
-                positionHalo(atCursorCGPoint: pt)
-            }
-            haloPanel?.orderFrontRegardless()
+            return
         }
+
+        ensureHaloPanel()
+        haloView?.style = style
+        resizeHaloPanel()
+        if let pt = cursorCGPoint ?? currentCursorCGPoint() {
+            positionHalo(atCursorCGPoint: pt)
+        }
+        haloView?.needsDisplay = true
+        haloPanel?.displayIfNeeded()
+        haloPanel?.orderFrontRegardless()
     }
 
-    /// 高频光标移动热路径（直接在事件回调中同步更新 panel 原点，无动画延迟，匹配 120/160Hz ProMotion）
+    /// 高频光标移动热路径（仅在拖拽随行徽标可见时同步更新 panel 原点，无动画延迟，匹配 120/160Hz ProMotion）
     func updateCursorPosition(cgPoint: CGPoint) {
-        guard (currentMode != .hidden || remoteDragOverlay != .none), haloPanel?.isVisible == true else { return }
+        guard hasActiveDragBadge, haloPanel?.isVisible == true else { return }
         positionHalo(atCursorCGPoint: cgPoint)
     }
 
@@ -930,25 +989,35 @@ final class CursorPortalOverlayController {
         if haloPanel?.isVisible == true {
             haloPanel?.orderOut(nil)
         }
-        hideSeams()
+        applyEdgeGlow(.hidden, immediateHide: true)
     }
 
     // MARK: - 内部布局与坐标转换（CG 左上角 <-> Cocoa 左下角）
 
     private func ensureHaloPanel() {
         if haloPanel != nil { return }
-        let view = CursorPortalHaloView(frame: NSRect(x: 0, y: 0, width: 68, height: 34))
+        let view = CursorPortalHaloView(frame: NSRect(x: 0, y: 0, width: 84, height: 38))
         let panel = ClickThroughPortalPanel(contentRect: view.frame)
         panel.contentView = view
         haloPanel = panel
         haloView = view
     }
 
+    private func ensureEdgeGlowPanel() {
+        if edgeGlowPanel != nil { return }
+        let view = EdgePortalSeamView(frame: NSRect(x: 0, y: 0, width: 46, height: 100))
+        let panel = ClickThroughPortalPanel(contentRect: view.frame)
+        panel.alphaValue = 0.0
+        panel.contentView = view
+        edgeGlowPanel = panel
+        edgeGlowView = view
+    }
+
     private func resizeHaloPanel() {
         guard let panel = haloPanel, let view = haloView else { return }
         let size = view.preferredSize()
         if panel.frame.size != size {
-            panel.setContentSize(size)
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
             view.frame = NSRect(origin: .zero, size: size)
         }
         view.needsDisplay = true
@@ -973,84 +1042,52 @@ final class CursorPortalOverlayController {
         }
     }
 
-    private func showEdgeSeams(for seams: [SoftKvmResolvedSeam]) {
+    private func computeEdgeSeamGeometry(for seam: SoftKvmResolvedSeam) -> (cocoaRect: NSRect, seamStartOffset: CGFloat, seamEndOffset: CGFloat) {
         let panelThickness: Double = 46.0
         let endPadding: Double = 6.0
+        let disp = seam.localDisplay
+        let rawStart = min(seam.localSeamStartPt, seam.localSeamEndPt)
+        let rawEnd = max(seam.localSeamStartPt, seam.localSeamEndPt)
 
-        while seamPanels.count < seams.count {
-            let view = EdgePortalSeamView(frame: NSRect(x: 0, y: 0, width: panelThickness, height: 100))
-            let panel = ClickThroughPortalPanel(contentRect: view.frame)
-            panel.contentView = view
-            seamPanels.append((panel: panel, view: view))
+        let cgRect: CGRect
+        let seamStartOffset: CGFloat
+        let seamEndOffset: CGFloat
+
+        switch seam.localEdge {
+        case .right, .left:
+            let edgeMin = disp.boundsY
+            let edgeMax = disp.boundsY + max(disp.boundsH, 8.0)
+            let clampedStart = min(max(rawStart, edgeMin), edgeMax)
+            let clampedEnd = min(max(rawEnd, clampedStart + 2.0), edgeMax)
+            let panelStart = max(edgeMin, clampedStart - endPadding)
+            let panelEnd = min(edgeMax, clampedEnd + endPadding)
+            let panelSpan = max(8.0, panelEnd - panelStart)
+            let depth = min(panelThickness, max(8.0, disp.boundsW))
+            let originX = (seam.localEdge == .right)
+                ? (disp.boundsX + disp.boundsW - depth)
+                : disp.boundsX
+            cgRect = CGRect(x: originX, y: panelStart, width: depth, height: panelSpan)
+            seamStartOffset = CGFloat(max(0.0, clampedStart - panelStart))
+            seamEndOffset = CGFloat(min(panelSpan, max(clampedStart - panelStart + 2.0, clampedEnd - panelStart)))
+
+        case .top, .bottom:
+            let edgeMin = disp.boundsX
+            let edgeMax = disp.boundsX + max(disp.boundsW, 8.0)
+            let clampedStart = min(max(rawStart, edgeMin), edgeMax)
+            let clampedEnd = min(max(rawEnd, clampedStart + 2.0), edgeMax)
+            let panelStart = max(edgeMin, clampedStart - endPadding)
+            let panelEnd = min(edgeMax, clampedEnd + endPadding)
+            let panelSpan = max(8.0, panelEnd - panelStart)
+            let depth = min(panelThickness, max(8.0, disp.boundsH))
+            let originY = (seam.localEdge == .bottom)
+                ? (disp.boundsY + disp.boundsH - depth)
+                : disp.boundsY
+            cgRect = CGRect(x: panelStart, y: originY, width: panelSpan, height: depth)
+            seamStartOffset = CGFloat(max(0.0, clampedStart - panelStart))
+            seamEndOffset = CGFloat(min(panelSpan, max(clampedStart - panelStart + 2.0, clampedEnd - panelStart)))
         }
 
-        for (idx, seam) in seams.enumerated() {
-            let entry = seamPanels[idx]
-            let disp = seam.localDisplay
-            let rawStart = min(seam.localSeamStartPt, seam.localSeamEndPt)
-            let rawEnd = max(seam.localSeamStartPt, seam.localSeamEndPt)
-
-            let cgRect: CGRect
-            let seamStartOffset: CGFloat
-            let seamEndOffset: CGFloat
-
-            switch seam.localEdge {
-            case .right, .left:
-                let edgeMin = disp.boundsY
-                let edgeMax = disp.boundsY + max(disp.boundsH, 8.0)
-                let clampedStart = min(max(rawStart, edgeMin), edgeMax)
-                let clampedEnd = min(max(rawEnd, clampedStart + 2.0), edgeMax)
-                let panelStart = max(edgeMin, clampedStart - endPadding)
-                let panelEnd = min(edgeMax, clampedEnd + endPadding)
-                let panelSpan = max(8.0, panelEnd - panelStart)
-                let depth = min(panelThickness, max(8.0, disp.boundsW))
-                let originX = (seam.localEdge == .right)
-                    ? (disp.boundsX + disp.boundsW - depth)
-                    : disp.boundsX
-                cgRect = CGRect(x: originX, y: panelStart, width: depth, height: panelSpan)
-                seamStartOffset = CGFloat(max(0.0, clampedStart - panelStart))
-                seamEndOffset = CGFloat(min(panelSpan, max(clampedStart - panelStart + 2.0, clampedEnd - panelStart)))
-
-            case .top, .bottom:
-                let edgeMin = disp.boundsX
-                let edgeMax = disp.boundsX + max(disp.boundsW, 8.0)
-                let clampedStart = min(max(rawStart, edgeMin), edgeMax)
-                let clampedEnd = min(max(rawEnd, clampedStart + 2.0), edgeMax)
-                let panelStart = max(edgeMin, clampedStart - endPadding)
-                let panelEnd = min(edgeMax, clampedEnd + endPadding)
-                let panelSpan = max(8.0, panelEnd - panelStart)
-                let depth = min(panelThickness, max(8.0, disp.boundsH))
-                let originY = (seam.localEdge == .bottom)
-                    ? (disp.boundsY + disp.boundsH - depth)
-                    : disp.boundsY
-                cgRect = CGRect(x: panelStart, y: originY, width: panelSpan, height: depth)
-                seamStartOffset = CGFloat(max(0.0, clampedStart - panelStart))
-                seamEndOffset = CGFloat(min(panelSpan, max(clampedStart - panelStart + 2.0, clampedEnd - panelStart)))
-            }
-
-            let cocoaRect = cgRectToCocoa(cgRect)
-            if !framesNearlyEqual(entry.panel.frame, cocoaRect) {
-                entry.panel.setFrame(cocoaRect, display: false)
-                entry.view.frame = NSRect(origin: .zero, size: cocoaRect.size)
-                entry.view.needsDisplay = true
-            }
-            entry.view.renderState = EdgePortalSeamView.RenderState(
-                edge: seam.localEdge,
-                seamStartOffset: seamStartOffset,
-                seamEndOffset: seamEndOffset
-            )
-            if !entry.panel.isVisible {
-                entry.panel.orderFrontRegardless()
-            }
-        }
-
-        if seamPanels.count > seams.count {
-            for idx in seams.count..<seamPanels.count {
-                if seamPanels[idx].panel.isVisible {
-                    seamPanels[idx].panel.orderOut(nil)
-                }
-            }
-        }
+        return (cgRectToCocoa(cgRect), seamStartOffset, seamEndOffset)
     }
 
     private func framesNearlyEqual(_ a: NSRect, _ b: NSRect) -> Bool {
@@ -1060,18 +1097,16 @@ final class CursorPortalOverlayController {
             && abs(a.size.height - b.size.height) < 0.5
     }
 
-    private func hideSeams() {
-        for entry in seamPanels where entry.panel.isVisible {
-            entry.panel.orderOut(nil)
-        }
-    }
-
     private func refreshMainDisplayHeight() {
+        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }), primary.frame.height > 0 {
+            cachedMainDisplayHeight = primary.frame.height
+            return
+        }
         let bounds = CGDisplayBounds(CGMainDisplayID())
         if bounds.height > 0 {
             cachedMainDisplayHeight = bounds.height
         } else {
-            cachedMainDisplayHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? 1080
+            cachedMainDisplayHeight = NSScreen.main?.frame.height ?? 1080
         }
     }
 

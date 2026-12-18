@@ -210,6 +210,31 @@ final class AppState: ObservableObject {
     let clipboardSync: ClipboardSyncController
     let softKvm: SoftKvmController
     let screenCalibration: ScreenCalibrationController
+
+    var kvmCrossingActive: Bool {
+        softKvm.isCrossingActive
+    }
+
+    var kvmCursorLockedOnPeer: Bool {
+        softKvm.isCursorLockedOnPeer
+    }
+
+    var kvmLockedPeerName: String {
+        softKvm.lockedPeerDisplayName
+    }
+
+    var kvmToggleHotkey: SoftKvmToggleHotkeyConfig {
+        get { softKvm.toggleHotkey }
+        set { softKvm.toggleHotkey = newValue }
+    }
+
+    func toggleKvmCrossing() {
+        softKvm.toggleCrossingModeFromUI()
+    }
+
+    func reclaimKvmCursor() {
+        softKvm.reclaimCursorFromUI()
+    }
     private var peerLinkCancellable: AnyCancellable?
     private var peerLayoutSeamCancellable: AnyCancellable?
     private var clipboardSyncCancellable: AnyCancellable?
@@ -1223,13 +1248,19 @@ final class AppState: ObservableObject {
     private func handleLocalSeamCursorMove() {
         guard localSeamWarpEnabled, !localSeamWarpEngine.intraHostSeams.isEmpty else { return }
         let kvmState = softKvm.liveStateMachineState
-        if screenCalibration.isActive || LocalSeamWarpEngine.isSuppressed(by: kvmState) {
+        guard let cgPoint = CGEvent(source: nil)?.location else { return }
+        let hittingCrossSeam = softKvm.isCursorHittingCrossDeviceSeam(cgPoint)
+        if screenCalibration.isActive || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam) {
             localSeamWarpEngine.resetTracking()
             return
         }
-        guard let cgPoint = CGEvent(source: nil)?.location else { return }
         let nowMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
-        if let warp = localSeamWarpEngine.processCursorMove(to: cgPoint, nowMs: nowMs, softKvmState: kvmState) {
+        if let warp = localSeamWarpEngine.processCursorMove(
+            to: cgPoint,
+            nowMs: nowMs,
+            softKvmState: kvmState,
+            isHittingCrossDeviceSeam: hittingCrossSeam
+        ) {
             CGWarpMouseCursorPosition(warp.warpedPoint)
         }
     }

@@ -5,7 +5,7 @@
 // 1. 异构 PPI 推荐判定（同主机相邻屏有效 PPI 差严格 > 5%）
 // 2. 本机 `intraHost` 物理毫米接缝解析与线性映射（严格忽略跨机接缝，零 NaN/Inf）
 // 3. 防回弹冷却窗（默认 100ms 可配置）+ 方向滞回（默认 12px 可配置），100% 杜绝边界弹跳死循环
-// 4. Soft KVM 绝对互斥门控（ArmedLocal / CrossedToPeer 时 100% 静音让位且不污染状态）
+// 4. Soft KVM 互斥门控（CrossedToPeer / ControlledByPeer 时 100% 静音让位，ArmedLocal 常驻激活态放行本机双屏接缝重映射）
 
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
@@ -79,11 +79,12 @@ namespace LocalSeamWarp
         return std::isfinite(diff) ? diff : 0.0;
     }
 
-    // Soft KVM 绝对互斥门控：处于 ArmedLocal / CrossedToPeer / ControlledByPeer 时必须 100% 静音让位
+    // Soft KVM 互斥门控：
+    // - Locked / BlockedNoPeerDisplay / ArmedLocal 返回 false（Toggle 常驻激活态不静音本机多屏异构 PPI 接缝重映射）；
+    // - CrossedToPeer / ControlledByPeer 返回 true（跨入或受控期间 100% 静音让位）。
     inline bool IsSuppressedBySoftKvm(SoftKvm::KvmState state) noexcept
     {
-        return state == SoftKvm::KvmState::ArmedLocal
-            || state == SoftKvm::KvmState::CrossedToPeer
+        return state == SoftKvm::KvmState::CrossedToPeer
             || state == SoftKvm::KvmState::ControlledByPeer;
     }
 
@@ -719,9 +720,13 @@ namespace LocalSeamWarp
         std::optional<LocalSeamWarpResult> ProcessCursorMove(
             Point2D currentPoint,
             int64_t nowMs,
-            SoftKvm::KvmState softKvmState)
+            SoftKvm::KvmState softKvmState,
+            bool isHittingCrossDeviceSeam = false)
         {
-            return ProcessCursorMove(currentPoint, nowMs, IsSuppressedBySoftKvm(softKvmState));
+            return ProcessCursorMove(
+                currentPoint,
+                nowMs,
+                IsSuppressedBySoftKvm(softKvmState) || isHittingCrossDeviceSeam);
         }
 
         std::optional<LocalSeamWarpResult> ProcessCursorMove(

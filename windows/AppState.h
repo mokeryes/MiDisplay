@@ -195,11 +195,18 @@ public:
     void CancelFileTransfer(uint32_t slotId = 0);
     void DismissTransferCapsule(uint32_t slotId = 0);
 
-    // —— 跨屏键鼠共享 (Soft KVM Hold-to-Cross) ——
+    // —— 跨屏键鼠共享 (Soft KVM Toggle) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
     void HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs);
     void SetElevatedStartupTaskEnabled(bool enabled);
+    void ToggleKvmCrossing();
+    void ReclaimKvmCursor();
+    bool KvmCrossingActive() const noexcept;
+    bool KvmCursorLockedOnPeer() const noexcept;
+    bool KvmCanToggle() const noexcept;
+    std::wstring KvmPeerDisplayName() const;
+    int ActiveTransferProgressPercent() const;
 
     // —— 方案 #1 实屏红/蓝光晕物理校准与画布粗排统一会话 ——
     void SetScreenCalibration(bool active);
@@ -516,6 +523,7 @@ private:
         uint64_t suppressMs = PeerProtocol::kOsLayoutSuppressionMs,
         bool forcePersist = false);
     void SyncSoftKvmContext();
+    void SyncSoftKvmPollingQuality();
     void MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch = false);
 
     // 方案 #1 实屏校准内部协调
