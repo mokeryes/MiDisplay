@@ -1,9 +1,25 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "AudioOutputMonitor.h"
 #include "BleProtocol.h"
 #include "DdcProtocol.h"
 #include "HotkeyConfig.h"
@@ -135,4 +151,382 @@ namespace Config
 
     // 允许输入裸 IP，自动补 :5555；非法输入返回 nullopt
     std::optional<std::wstring> Normalize(std::wstring const& raw);
+
+    // =========================================================================
+    // P1 扩展配置持久化（纯内联注册表读写，与 Config.cpp 共享 HKCU\Software\Wuhan\MiDisplay）
+    // =========================================================================
+
+    struct TrustedPeerSlot
+    {
+        std::string hostId;
+        std::string hostName;
+        std::string os;
+        std::string lastIp;
+
+        bool operator==(TrustedPeerSlot const&) const = default;
+    };
+
+    namespace DetailP1
+    {
+        inline constexpr wchar_t kP1RegPath[] = L"Software\\Wuhan\\MiDisplay";
+        inline constexpr wchar_t kAudioRoutingModeVal[] = L"AudioVolumeRoutingMode";
+        inline constexpr wchar_t kLocalSeamWarpVal[] = L"LocalSeamWarpEnabled";
+        inline constexpr wchar_t kManualDiagMapVal[] = L"ManualDiagonalInchesMap";
+        inline constexpr wchar_t kForceAlphaSetVal[] = L"ForceAlphaOverlayKeys";
+        inline constexpr wchar_t kTrustedPeerSlotsVal[] = L"TrustedPeerSlots";
+
+        inline std::optional<uint32_t> ReadDword(wchar_t const* valueName) noexcept
+        {
+#ifdef _WIN32
+            DWORD val = 0;
+            DWORD sz = sizeof(val);
+            if (::RegGetValueW(HKEY_CURRENT_USER, kP1RegPath, valueName, RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS)
+            {
+                return static_cast<uint32_t>(val);
+            }
+#else
+            (void)valueName;
+#endif
+            return std::nullopt;
+        }
+
+        inline bool WriteDword(wchar_t const* valueName, uint32_t val) noexcept
+        {
+#ifdef _WIN32
+            HKEY key = nullptr;
+            if (::RegCreateKeyExW(HKEY_CURRENT_USER, kP1RegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            {
+                return false;
+            }
+            DWORD dw = static_cast<DWORD>(val);
+            LSTATUS st = ::RegSetValueExW(key, valueName, 0, REG_DWORD, reinterpret_cast<BYTE const*>(&dw), sizeof(dw));
+            ::RegCloseKey(key);
+            return st == ERROR_SUCCESS;
+#else
+            (void)valueName;
+            (void)val;
+            return false;
+#endif
+        }
+
+        inline std::optional<std::wstring> ReadWide(wchar_t const* valueName)
+        {
+#ifdef _WIN32
+            DWORD sz = 0;
+            DWORD type = 0;
+            if (::RegGetValueW(HKEY_CURRENT_USER, kP1RegPath, valueName, RRF_RT_REG_SZ, &type, nullptr, &sz) != ERROR_SUCCESS || sz < sizeof(wchar_t))
+            {
+                return std::nullopt;
+            }
+            std::wstring buf(sz / sizeof(wchar_t), L'\0');
+            if (::RegGetValueW(HKEY_CURRENT_USER, kP1RegPath, valueName, RRF_RT_REG_SZ, &type, buf.data(), &sz) != ERROR_SUCCESS)
+            {
+                return std::nullopt;
+            }
+            buf.resize(sz / sizeof(wchar_t));
+            while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+            return buf.empty() ? std::nullopt : std::optional<std::wstring>(std::move(buf));
+#else
+            (void)valueName;
+            return std::nullopt;
+#endif
+        }
+
+        inline bool WriteWide(wchar_t const* valueName, std::wstring const& text)
+        {
+#ifdef _WIN32
+            HKEY key = nullptr;
+            if (::RegCreateKeyExW(HKEY_CURRENT_USER, kP1RegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+            {
+                return false;
+            }
+            LSTATUS st = ERROR_SUCCESS;
+            if (!text.empty())
+            {
+                st = ::RegSetValueExW(
+                    key, valueName, 0, REG_SZ,
+                    reinterpret_cast<BYTE const*>(text.c_str()),
+                    static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t)));
+            }
+            else
+            {
+                st = ::RegDeleteValueW(key, valueName);
+                if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+            }
+            ::RegCloseKey(key);
+            return st == ERROR_SUCCESS;
+#else
+            (void)valueName;
+            (void)text;
+            return false;
+#endif
+        }
+
+        inline std::string WideToUtf8Inline(std::wstring const& w)
+        {
+#ifdef _WIN32
+            if (w.empty()) return {};
+            int len = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+            if (len <= 0) return {};
+            std::string out(static_cast<size_t>(len), '\0');
+            ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+            return out;
+#else
+            std::string out;
+            for (wchar_t ch : w) out.push_back(static_cast<char>(ch & 0x7F));
+            return out;
+#endif
+        }
+
+        inline std::wstring Utf8ToWideInline(std::string const& s)
+        {
+#ifdef _WIN32
+            if (s.empty()) return {};
+            int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+            if (len <= 0) return {};
+            std::wstring out(static_cast<size_t>(len), L'\0');
+            ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+            return out;
+#else
+            std::wstring out;
+            for (unsigned char ch : s) out.push_back(static_cast<wchar_t>(ch));
+            return out;
+#endif
+        }
+
+        inline std::wstring SanitizeField(std::wstring s)
+        {
+            for (auto& ch : s)
+            {
+                if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+            }
+            return s;
+        }
+    } // namespace DetailP1
+
+    // 智能音频路由模式（默认 FollowActiveOutputDevice）
+    inline AudioVolumeRoutingMode GetAudioVolumeRoutingMode() noexcept
+    {
+        auto raw = DetailP1::ReadDword(DetailP1::kAudioRoutingModeVal);
+        if (raw.has_value() && *raw == static_cast<uint32_t>(AudioVolumeRoutingMode::AlwaysControlCursorMonitor))
+        {
+            return AudioVolumeRoutingMode::AlwaysControlCursorMonitor;
+        }
+        return AudioVolumeRoutingMode::FollowActiveOutputDevice;
+    }
+
+    inline bool SetAudioVolumeRoutingMode(AudioVolumeRoutingMode mode) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kAudioRoutingModeVal, static_cast<uint32_t>(mode));
+    }
+
+    // 单机异构 PPI 接缝重映射开关（默认 false）
+    inline bool LocalSeamWarpEnabled() noexcept
+    {
+        return DetailP1::ReadDword(DetailP1::kLocalSeamWarpVal).value_or(0u) != 0u;
+    }
+
+    inline bool SetLocalSeamWarpEnabled(bool enabled) noexcept
+    {
+        return DetailP1::WriteDword(DetailP1::kLocalSeamWarpVal, enabled ? 1u : 0u);
+    }
+
+    // 每屏手动对角线英寸校准表（displayKey -> inches，0 表示使用 EDID 自动值）
+    inline std::unordered_map<std::wstring, double> LoadManualDiagonalInchesMap()
+    {
+        std::unordered_map<std::wstring, double> out;
+        auto raw = DetailP1::ReadWide(DetailP1::kManualDiagMapVal);
+        if (!raw) return out;
+        size_t pos = 0;
+        while (pos < raw->size())
+        {
+            size_t nl = raw->find(L'\n', pos);
+            std::wstring line = (nl == std::wstring::npos) ? raw->substr(pos) : raw->substr(pos, nl - pos);
+            pos = (nl == std::wstring::npos) ? raw->size() : nl + 1;
+            size_t tab = line.find(L'\t');
+            if (tab == std::wstring::npos || tab == 0) continue;
+            std::wstring key = line.substr(0, tab);
+            std::wstring valStr = line.substr(tab + 1);
+            try
+            {
+                double inches = std::stod(valStr);
+                if (std::isfinite(inches) && inches >= 5.0 && inches <= 200.0)
+                {
+                    out[std::move(key)] = inches;
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+        return out;
+    }
+
+    inline double GetManualDiagonalInches(std::wstring const& displayKey)
+    {
+        if (displayKey.empty()) return 0.0;
+        auto map = LoadManualDiagonalInchesMap();
+        auto it = map.find(displayKey);
+        return it != map.end() ? it->second : 0.0;
+    }
+
+    inline bool SetManualDiagonalInches(std::wstring const& displayKey, double inches)
+    {
+        if (displayKey.empty()) return false;
+        auto map = LoadManualDiagonalInchesMap();
+        if (std::isfinite(inches) && inches >= 5.0 && inches <= 200.0)
+        {
+            map[DetailP1::SanitizeField(displayKey)] = inches;
+        }
+        else
+        {
+            map.erase(displayKey);
+        }
+        std::wostringstream oss;
+        bool first = true;
+        for (auto const& [k, v] : map)
+        {
+            if (!first) oss << L'\n';
+            first = false;
+            oss << DetailP1::SanitizeField(k) << L'\t' << v;
+        }
+        return DetailP1::WriteWide(DetailP1::kManualDiagMapVal, oss.str());
+    }
+
+    // 每屏强制启用 Tier 4 Alpha 遮罩调光集合
+    inline std::unordered_set<std::wstring> LoadForceAlphaOverlaySet()
+    {
+        std::unordered_set<std::wstring> out;
+        auto raw = DetailP1::ReadWide(DetailP1::kForceAlphaSetVal);
+        if (!raw) return out;
+        size_t pos = 0;
+        while (pos < raw->size())
+        {
+            size_t nl = raw->find(L'\n', pos);
+            std::wstring line = (nl == std::wstring::npos) ? raw->substr(pos) : raw->substr(pos, nl - pos);
+            pos = (nl == std::wstring::npos) ? raw->size() : nl + 1;
+            if (!line.empty()) out.insert(std::move(line));
+        }
+        return out;
+    }
+
+    inline bool GetForceAlphaOverlay(std::wstring const& displayKey)
+    {
+        if (displayKey.empty()) return false;
+        auto set = LoadForceAlphaOverlaySet();
+        return set.contains(displayKey);
+    }
+
+    inline bool SetForceAlphaOverlay(std::wstring const& displayKey, bool enabled)
+    {
+        if (displayKey.empty()) return false;
+        auto set = LoadForceAlphaOverlaySet();
+        std::wstring cleanKey = DetailP1::SanitizeField(displayKey);
+        if (enabled) set.insert(cleanKey);
+        else set.erase(cleanKey);
+        std::wstring joined;
+        for (auto const& k : set)
+        {
+            if (!joined.empty()) joined.push_back(L'\n');
+            joined += k;
+        }
+        return DetailP1::WriteWide(DetailP1::kForceAlphaSetVal, joined);
+    }
+
+    // 多信任设备快速切换槽持久化（最多 6 台历史互信主机）
+    inline std::vector<TrustedPeerSlot> LoadTrustedPeerSlots()
+    {
+        std::vector<TrustedPeerSlot> out;
+        auto raw = DetailP1::ReadWide(DetailP1::kTrustedPeerSlotsVal);
+        if (!raw) return out;
+        size_t pos = 0;
+        while (pos < raw->size())
+        {
+            size_t nl = raw->find(L'\n', pos);
+            std::wstring line = (nl == std::wstring::npos) ? raw->substr(pos) : raw->substr(pos, nl - pos);
+            pos = (nl == std::wstring::npos) ? raw->size() : nl + 1;
+            if (line.empty()) continue;
+
+            std::vector<std::wstring> cols;
+            size_t cPos = 0;
+            while (cPos <= line.size())
+            {
+                size_t tab = line.find(L'\t', cPos);
+                if (tab == std::wstring::npos)
+                {
+                    cols.push_back(line.substr(cPos));
+                    break;
+                }
+                cols.push_back(line.substr(cPos, tab - cPos));
+                cPos = tab + 1;
+            }
+            if (cols.size() >= 3 && !cols[0].empty())
+            {
+                TrustedPeerSlot slot{};
+                slot.hostId = DetailP1::WideToUtf8Inline(cols[0]);
+                slot.hostName = DetailP1::WideToUtf8Inline(cols[1]);
+                slot.os = DetailP1::WideToUtf8Inline(cols[2]);
+                if (cols.size() >= 4) slot.lastIp = DetailP1::WideToUtf8Inline(cols[3]);
+                out.push_back(std::move(slot));
+            }
+        }
+        return out;
+    }
+
+    inline bool SaveTrustedPeerSlots(std::vector<TrustedPeerSlot> const& slots)
+    {
+        std::wstring joined;
+        size_t const limit = std::min<size_t>(slots.size(), 6u);
+        for (size_t i = 0; i < limit; ++i)
+        {
+            if (slots[i].hostId.empty()) continue;
+            if (!joined.empty()) joined.push_back(L'\n');
+            joined += DetailP1::SanitizeField(DetailP1::Utf8ToWideInline(slots[i].hostId));
+            joined.push_back(L'\t');
+            joined += DetailP1::SanitizeField(DetailP1::Utf8ToWideInline(slots[i].hostName));
+            joined.push_back(L'\t');
+            joined += DetailP1::SanitizeField(DetailP1::Utf8ToWideInline(slots[i].os));
+            joined.push_back(L'\t');
+            joined += DetailP1::SanitizeField(DetailP1::Utf8ToWideInline(slots[i].lastIp));
+        }
+        return DetailP1::WriteWide(DetailP1::kTrustedPeerSlotsVal, joined);
+    }
+
+    inline bool UpsertTrustedPeerSlot(TrustedPeerSlot const& slot)
+    {
+        if (slot.hostId.empty()) return false;
+        auto slots = LoadTrustedPeerSlots();
+        bool updated = false;
+        for (auto& existing : slots)
+        {
+            if (existing.hostId == slot.hostId)
+            {
+                if (!slot.hostName.empty()) existing.hostName = slot.hostName;
+                if (!slot.os.empty()) existing.os = slot.os;
+                if (!slot.lastIp.empty()) existing.lastIp = slot.lastIp;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+        {
+            slots.insert(slots.begin(), slot);
+            if (slots.size() > 6u) slots.resize(6u);
+        }
+        return SaveTrustedPeerSlots(slots);
+    }
+
+    inline bool RemoveTrustedPeerSlot(std::string const& hostId)
+    {
+        if (hostId.empty()) return false;
+        auto slots = LoadTrustedPeerSlots();
+        auto prevSize = slots.size();
+        slots.erase(
+            std::remove_if(slots.begin(), slots.end(), [&](TrustedPeerSlot const& s) {
+                return s.hostId == hostId;
+            }),
+            slots.end());
+        if (slots.size() == prevSize) return true;
+        return SaveTrustedPeerSlots(slots);
+    }
 }

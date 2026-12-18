@@ -32,6 +32,26 @@ namespace TrayProtocol
     constexpr int MaxPeerRemoteDisplays = 8;
     constexpr int MaxUnifiedDisplays = 16;
     constexpr int MaxTransferSlots = 8;
+    constexpr int MaxTrustedPeers = 6;
+
+    // 编解码自定义 DDC 切源命令参数：(uint32_t(vcpOpcode) << 16) | code；高 8 位为 0 时默认 0x60
+    inline constexpr int EncodeDdcInputCommandParam(uint8_t vcpOpcode, uint16_t code) noexcept
+    {
+        uint32_t const op = (vcpOpcode == 0u || vcpOpcode == 0x60u) ? 0u : static_cast<uint32_t>(vcpOpcode);
+        return static_cast<int>((op << 16) | static_cast<uint32_t>(code));
+    }
+
+    inline constexpr uint8_t DecodeDdcInputCommandOpcode(int param) noexcept
+    {
+        uint32_t const raw = static_cast<uint32_t>(param);
+        uint8_t const op = static_cast<uint8_t>((raw >> 16) & 0xFFu);
+        return op == 0u ? uint8_t(0x60u) : op;
+    }
+
+    inline constexpr uint16_t DecodeDdcInputCommandCode(int param) noexcept
+    {
+        return static_cast<uint16_t>(static_cast<uint32_t>(param) & 0xFFFFu);
+    }
 
     enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, Hud, PreviewHud };
 
@@ -70,7 +90,7 @@ namespace TrayProtocol
         ReloadHotkeys,          // 设置页保存热键 / 控制目标后通知托盘重新加载
         SetDebugLogging,        // value: 0/1
         ReloadOffHostAutoDisconnect, // 设置页切换「异机分屏自动软断开拓扑」后通知托盘立即对账/恢复
-        SwitchDdcInput,         // value: VCP 0x60 单向输入源码 (1..254)
+        SwitchDdcInput,         // value: (uint32_t(vcpOpcode) << 16) | code（低 16 位为端口值，高 8 位为 0 时默认 0x60）
         ReprobeDdc,             // value: 显示器索引或 -1（重新探测全部外接屏 DDC/CI 能力）
         ReloadExternalDisplayPrefs, // 设置页更新非智能外接屏偏好（音量键接管 / 软件调光 / 自定义端口）后重载
         PeerScanNow,            // 触发 PeerLink 主动子网 TCP 49528 + UDP discover 扫描
@@ -90,6 +110,18 @@ namespace TrayProtocol
         ReloadSoftKvmConfig,        // 设置页更新跨屏键鼠配置（开关/热键/互换CmdCtrl/切源跟随）后重载
         SetElevatedStartupTask,     // value: 0/1（免 UAC HighestAvailable 计划任务自启开关）
         SetScreenCalibration,       // value: 1=开启实屏校准, 0=完成并退出校准
+        BeginContrastDrag,          // 开始拖动 VCP 0x12 硬件对比度滑块
+        SetContrast,                // value: 0..100（VCP 0x12 硬件对比度）
+        SetBuiltinBrightness,       // value: 0..100（Tier 0 笔记本内屏 WMI / LCD 亮度）
+        SetForceAlphaOverlay,       // value: 0/1（当前外接屏强制启用 Tier 4 点击穿透 Alpha 遮罩）
+        ToggleDisplaySoftDisconnect,// value: -1=当前选中屏, 0..99=显示器索引, >=100=物理屏索引(value-100)
+        SwitchAllDisplaysInput,     // value: Smart sourceId 或编码后的 DdcInputPortSpec（全屏同步切源）
+        SetAudioRoutingMode,        // value: 0=FollowActiveOutputDevice, 1=AlwaysControlCursorMonitor
+        SetLocalSeamWarpEnabled,    // value: 0/1（单机异构 PPI 本地接缝重映射开关）
+        PeerSwitchTrustedSlot,      // value: 0..MaxTrustedPeers-1（多信任设备快速切换槽）
+        PeerRemoveTrustedSlot,      // value: 0..MaxTrustedPeers-1（移除信任设备历史槽）
+        CopyDiagnosticReport,       // value: 0=复制到剪贴板, 1=导出 Markdown 文件到下载目录
+        ReloadManualDisplaySizes,   // 设置页修改手动对角线英寸或 Tier 4 遮罩偏好后重载
         Exit
     };
 
@@ -100,6 +132,39 @@ namespace TrayProtocol
         Adb = 2,
         Ddc = 3,
         SoftwareGamma = 4,
+        BuiltinWmi = 5,
+        AlphaOverlay = 6,
+    };
+
+    // 五级显示控制能力分层（与 SystemDisplay::DisplayControlTier 对齐，POD 传输）
+    enum class DisplayControlTier : int
+    {
+        Tier0BuiltinWmi = 0,
+        Tier1Smart = 1,
+        Tier2Ddc = 2,
+        Tier3SoftwareGamma = 3,
+        Tier4AlphaOverlay = 4,
+    };
+
+    // 智能音频输出路由策略（与 AudioVolumeRoutingMode 对齐，POD 传输）
+    enum class AudioRoutingMode : int
+    {
+        FollowActiveOutputDevice = 0,
+        AlwaysControlCursorMonitor = 1,
+    };
+
+    // 当前系统默认音频输出类别（与 AudioOutputCategory 对齐，POD 传输）
+    enum class AudioOutputKind : int
+    {
+        Unknown = 0,
+        Hdmi = 1,
+        DisplayPort = 2,
+        Thunderbolt = 3,
+        Bluetooth = 4,
+        Usb = 5,
+        BuiltIn = 6,
+        Headphones = 7,
+        Virtual = 8,
     };
 
     // 三级显示器控制后端（与 SystemDisplay::DisplayBackendKind 对齐，POD 传输）
@@ -112,11 +177,22 @@ namespace TrayProtocol
 
     struct DdcInputItem
     {
-        uint8_t code{ 0 };
+        uint16_t code{ 0 };
+        uint8_t vcpOpcode{ 0x60 };
         bool isCustom{ false };
         bool isLocalAnchored{ false };
         bool isPeerAnchored{ false };
         wchar_t label[24]{};
+    };
+
+    struct TrustedPeerSlotItem
+    {
+        char hostId[48]{};
+        wchar_t hostName[48]{};
+        char os[16]{};
+        char lastIp[24]{};
+        bool isActive{ false };
+        bool isConnected{ false };
     };
 
     enum class PeerLinkStatus : int
@@ -203,7 +279,7 @@ namespace TrayProtocol
         int pixelHeight{ 1080 };
         bool isActive{ true };
         bool supportsDdcInput{ false };
-        uint8_t anchoredVcp60{ 0 };
+        uint16_t anchoredVcp60{ 0 };
     };
 
     struct MonitorTabItem
@@ -216,10 +292,15 @@ namespace TrayProtocol
         bool adbOnline{};
         uint8_t supportedInputsMask{ 0x07 }; // bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)
         bool isAutoSoftDisconnected{ false };
-        // —— 三级控制后端元数据（POD）——
+        // —— 控制后端与五级能力元数据（POD）——
         DisplayBackend backend{ DisplayBackend::Smart };
+        DisplayControlTier controlTier{ DisplayControlTier::Tier1Smart };
+        bool isBuiltin{ false };
+        bool isManualSoftDisconnected{ false };
         bool supportsDdcVolume{ false };
         bool supportsDdcInput{ false };
+        bool supportsDdcContrast{ false };
+        bool forceAlphaOverlay{ false };
         bool captureVolumeKeys{ true };
         wchar_t stableKey[96]{};
     };
@@ -237,12 +318,19 @@ namespace TrayProtocol
         bool isPortrait{};
         bool isSmartMonitor{ true };
         DisplayBackend backend{ DisplayBackend::Smart };
+        DisplayControlTier controlTier{ DisplayControlTier::Tier1Smart };
         bool ddcProbed{ false };
         bool ddcHardwareSupported{ false };
         bool ddcVolumeSupported{ false };
-        uint8_t anchoredLocalInputCode{ 0 };
+        bool ddcContrastSupported{ false };
+        int ddcContrast{ 50 };
+        bool isHdrActive{ false };
+        bool isSoftDisconnected{ false };
+        bool forceAlphaOverlay{ false };
+        uint16_t anchoredLocalInputCode{ 0 };
         double orientedWidthMm{ 0.0 };
         double orientedHeightMm{ 0.0 };
+        double manualDiagonalInches{ 0.0 };
     };
 
     // 单条跨机文件传输多槽摘要（严格定长 POD，零动态容器）
@@ -314,14 +402,28 @@ namespace TrayProtocol
         // 当前选中显示器的有效输入源掩码（bit0=DP(29), bit1=HDMI1(23), bit2=HDMI2(24), bit3=USBC(30)）
         uint8_t supportedInputsMask{ 0x07 };
 
-        // —— 当前选中显示器的 3 级后端能力与 DDC 单向输入源列表（POD）——
+        // —— 当前选中显示器的 5 级后端能力与 DDC 单向输入源列表（POD）——
         DisplayBackend selectedBackend{ DisplayBackend::Smart };
+        DisplayControlTier selectedTier{ DisplayControlTier::Tier1Smart };
         bool selectedSupportsVolume{ true };
         bool selectedSupportsInput{ true };
         bool selectedDdcBlindWrite{ false };
-        uint8_t selectedAnchoredInputCode{ 0 };
+        bool selectedSupportsContrast{ false };
+        int selectedContrast{ 50 };
+        bool selectedForceAlphaOverlay{ false };
+        bool selectedAlphaOverlayActive{ false };
+        bool selectedHdrActive{ false };
+        bool selectedSoftDisconnected{ false };
+        bool selectedCanSoftDisconnect{ false };
+        uint16_t selectedAnchoredInputCode{ 0 };
         int ddcInputCount{ 0 };
         DdcInputItem ddcInputs[MaxDdcInputs]{};
+
+        // —— Tier 0 笔记本内置屏 WMI / LCD 亮度状态（POD）——
+        bool hasBuiltinDisplay{ false };
+        bool builtinBrightnessSupported{ false };
+        int builtinBrightness{ 100 };
+        wchar_t builtinDisplayName[48]{};
 
         // —— 多模态 HUD 载荷（每次触发音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别时更新并请求 View::Hud）——
         HudMode hudMode{ HudMode::Volume };
@@ -386,7 +488,7 @@ namespace TrayProtocol
 
         // —— 双向 DDC 中继状态（POD）——
         bool selectedHasPeerDdcMatch{ false };
-        uint8_t selectedPeerAnchoredInputCode{ 0 };
+        uint16_t selectedPeerAnchoredInputCode{ 0 };
         bool canRelayPullBackToLocal{ false };
         wchar_t relayPullBackMonitorName[48]{};
         wchar_t relayStatusMessage[96]{};
@@ -428,9 +530,21 @@ namespace TrayProtocol
         // —— 方案 #1 实屏红/蓝光晕校准会话状态（严格 POD）——
         bool screenCalibrationActive{ false };
         bool screenCalibrationIsInitiator{ false };
+
+        // —— P1 智能音频路由、异构 PPI 接缝重映射、多信任设备槽与诊断反馈（严格 POD）——
+        AudioRoutingMode audioRoutingMode{ AudioRoutingMode::FollowActiveOutputDevice };
+        AudioOutputKind audioOutputCategory{ AudioOutputKind::Unknown };
+        wchar_t audioOutputName[64]{};
+        bool localSeamWarpEnabled{ false };
+        bool localSeamWarpRecommended{ false };
+        int trustedPeerCount{ 0 };
+        TrustedPeerSlotItem trustedPeers[MaxTrustedPeers]{};
+        wchar_t diagnosticFeedback[96]{};
     };
 
     static_assert(std::is_trivially_copyable_v<TransferSlotItem>);
+    static_assert(std::is_trivially_copyable_v<TrustedPeerSlotItem>);
+    static_assert(std::is_trivially_copyable_v<DdcInputItem>);
     static_assert(std::is_trivially_copyable_v<Snapshot>);
     static_assert(std::is_trivially_copyable_v<PeerConnectIpPayload>);
     static_assert(std::is_trivially_copyable_v<PeerApplyLayoutPayload>);

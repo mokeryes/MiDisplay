@@ -126,8 +126,10 @@
     <ClInclude Include="VolumeSyncQueue.h" />
     <ClInclude Include="VolumeHud.h" />
     <ClInclude Include="Adb.h" />
+    <ClInclude Include="AlphaDimmingOverlay.h" />
     <ClInclude Include="AppLogger.h" />
     <ClInclude Include="AppState.h" />
+    <ClInclude Include="AudioOutputMonitor.h" />
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
     <ClInclude Include="BrightnessScreenOff.h" />
@@ -139,10 +141,12 @@
     <ClInclude Include="DdcMonitor.h" />
     <ClInclude Include="DdcProtocol.h" />
     <ClInclude Include="Device.h" />
+    <ClInclude Include="DiagnosticReportBuilder.h" />
     <ClInclude Include="GlobalHotkeys.h" />
     <ClInclude Include="HidKeyMap.h" />
     <ClInclude Include="HotkeyConfig.h" />
     <ClInclude Include="LanScanner.h" />
+    <ClInclude Include="LocalSeamWarp.h" />
     <ClInclude Include="Log.h" />
     <ClInclude Include="OffHostDisconnect.h" />
     <ClInclude Include="PeerCrypto.h" />
@@ -163,6 +167,7 @@
     <ClInclude Include="Util.h" />
     <ClInclude Include="Version.h" />
     <ClInclude Include="WinDragSessionMonitor.h" />
+    <ClInclude Include="WmiBuiltinBrightness.h" />
   </ItemGroup>
 
   <ItemGroup>

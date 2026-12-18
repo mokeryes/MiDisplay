@@ -2,6 +2,7 @@
 
 #include "AppLogger.h"
 #include "AppState.h"
+#include "AudioOutputMonitor.h"
 #include "Config.h"
 #include "Crash.h"
 #include "Device.h"
@@ -12,8 +13,9 @@
 #include "TrayIcon.h"
 #include "TrayProtocol.h"
 #include "Util.h"
-#include "VolumeKeys.h"
+#include "VolumeKeyPolicy.h"
 #include <commctrl.h>
+#include <future>
 
 namespace
 {
@@ -24,11 +26,142 @@ namespace
     constexpr UINT_PTR FirstRunTimer = 2;
     constexpr UINT_PTR PublishRetryTimer = 3;
     constexpr UINT_PTR UiExitTimer = 4;
-    constexpr UINT_PTR CursorGateTimer = 5;
     constexpr UINT_PTR DisplayChangeTimer = 6;
     constexpr UINT_PTR OffHostDisconnectTimer = 7;
     constexpr UINT_PTR TransferTickTimer = 8;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
+
+    // 零轮询智能音频路由音量键低级钩子：在 WH_KEYBOARD_LL 按键瞬间即时结合光标屏幕与默认音频输出路由决策，
+    // 彻底取代 200ms CursorGateTimer 轮询定时器，杜绝跨屏切换瞬间吞键竞态。
+    class AudioAwareVolumeKeys
+    {
+    public:
+        using EvalFn = std::function<AppState::VolumeHookEvalResult(POINT)>;
+
+        ~AudioAwareVolumeKeys() { Stop(); }
+
+        bool Start(std::function<void(VolumeKeyAction)> onAction, EvalFn evaluateCapture)
+        {
+            if (Running()) return true;
+            m_onAction = std::move(onAction);
+            m_evaluateCapture = std::move(evaluateCapture);
+            std::promise<bool> ready;
+            auto result = ready.get_future();
+            try
+            {
+                m_thread = std::thread([this, ready = std::move(ready)]() mutable {
+                    m_threadId = GetCurrentThreadId();
+                    MSG message{};
+                    PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+                    s_current = this;
+                    auto hook = SetWindowsHookExW(WH_KEYBOARD_LL, &AudioAwareVolumeKeys::Hook, GetModuleHandleW(nullptr), 0);
+                    ready.set_value(hook != nullptr);
+                    if (hook)
+                    {
+                        while (GetMessageW(&message, nullptr, 0, 0) > 0)
+                        {
+                            TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
+                        UnhookWindowsHookEx(hook);
+                    }
+                    s_current = nullptr;
+                });
+            }
+            catch (...)
+            {
+                return false;
+            }
+            if (result.get()) return true;
+            m_thread.join();
+            m_threadId = 0;
+            return false;
+        }
+
+        void Stop()
+        {
+            m_captureEnabled.store(false, std::memory_order_release);
+            if (m_thread.joinable())
+            {
+                PostThreadMessageW(m_threadId, WM_QUIT, 0, 0);
+                m_thread.join();
+            }
+            m_threadId = 0;
+            m_policy = {};
+            m_onAction = {};
+            m_evaluateCapture = {};
+        }
+
+        void SetCaptureEnabled(bool enabled) noexcept
+        {
+            m_captureEnabled.store(enabled, std::memory_order_release);
+        }
+
+        bool Running() const noexcept { return m_thread.joinable(); }
+
+    private:
+        static LRESULT CALLBACK Hook(int code, WPARAM message, LPARAM data)
+        {
+            auto self = s_current;
+            if (code == HC_ACTION && self &&
+                (message == WM_KEYDOWN || message == WM_KEYUP || message == WM_SYSKEYDOWN || message == WM_SYSKEYUP))
+            {
+                auto const& event = *reinterpret_cast<KBDLLHOOKSTRUCT const*>(data);
+                std::optional<VolumeKey> key;
+                if (event.vkCode == VK_VOLUME_UP) key = VolumeKey::Up;
+                else if (event.vkCode == VK_VOLUME_DOWN) key = VolumeKey::Down;
+                else if (event.vkCode == VK_VOLUME_MUTE) key = VolumeKey::Mute;
+                if (key)
+                {
+                    bool modified = (event.flags & LLKHF_ALTDOWN) != 0;
+                    for (int vk : { VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN })
+                    {
+                        modified = modified || (GetAsyncKeyState(vk) & 0x8000) != 0;
+                    }
+                    bool const isDown = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
+                    bool const captureEnabled = self->m_captureEnabled.load(std::memory_order_acquire);
+
+                    AppState::VolumeHookEvalResult eval{};
+                    if (captureEnabled && self->m_evaluateCapture)
+                    {
+                        POINT pt{};
+                        GetCursorPos(&pt);
+                        try { eval = self->m_evaluateCapture(pt); }
+                        catch (...) {}
+                    }
+                    AudioOutputEndpointInfo activeOut{};
+                    activeOut.category = eval.activeAudioCategory;
+
+                    auto decision = self->m_policy.DecideWithAudioRouting(
+                        *key,
+                        isDown,
+                        modified,
+                        captureEnabled,
+                        eval.routingMode,
+                        activeOut,
+                        eval.cursorOnExternalMonitor,
+                        eval.monitorSupportsVolume);
+                    if (decision.action && self->m_onAction)
+                    {
+                        try { self->m_onAction(*decision.action); }
+                        catch (...) {} // 异常不能越过系统钩子边界
+                    }
+                    if (decision.consume) return 1;
+                }
+            }
+            return CallNextHookEx(nullptr, code, message, data);
+        }
+
+        static thread_local AudioAwareVolumeKeys* s_current;
+        VolumeKeyPolicy m_policy;
+        std::atomic<bool> m_captureEnabled{ false };
+        std::function<void(VolumeKeyAction)> m_onAction;
+        EvalFn m_evaluateCapture;
+        std::thread m_thread;
+        DWORD m_threadId{ 0 };
+    };
+
+    thread_local AudioAwareVolumeKeys* AudioAwareVolumeKeys::s_current = nullptr;
 
     // 崩溃紧急拓扑与 Gamma 恢复（仅托盘主进程注册：零堆内存分配、零互斥锁）
     void EmergencyRestoreDisplaysOnCrash() noexcept
@@ -284,11 +417,6 @@ namespace
                     return 0;
                 }
             }
-            if (msg == WM_TIMER && w == CursorGateTimer)
-            {
-                host.keys.SetCapture(host.capture && host.state->CanCaptureVolumeKeysForTarget());
-                return 0;
-            }
             if (msg == WM_TIMER && w == PollTimer)
             {
                 host.CollectUi();
@@ -445,19 +573,22 @@ namespace
             case Command::ReloadHotkeys:
                 state->ReloadHotkeyConfig();
                 LogHotkeyStatus(hotkeys.ApplyConfig(state->HotkeyConfig()));
-                ConfigureCursorGate();
-                keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
+                keys.SetCaptureEnabled(capture);
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
             case Command::ReloadOffHostAutoDisconnect: state->ReloadOffHostAutoDisconnectSetting(); break;
             case Command::SwitchDdcInput:
-                if (value > 0 && value < 255) state->SwitchDdcInput(static_cast<uint8_t>(value));
+            {
+                DdcProtocol::DdcInputPortSpec spec{};
+                spec.vcpOpcode = DecodeDdcInputCommandOpcode(value);
+                spec.value = DecodeDdcInputCommandCode(value);
+                if (spec.IsValid()) state->SwitchDdcInput(spec);
                 break;
+            }
             case Command::ReprobeDdc: state->ReprobeDdc(value); break;
             case Command::ReloadExternalDisplayPrefs:
                 state->ReloadExternalDisplayPrefs();
-                ConfigureCursorGate();
-                keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
+                keys.SetCaptureEnabled(capture);
                 break;
             case Command::PeerScanNow: state->ScanPeersNow(); break;
             case Command::PeerConnectDiscovered: state->ConnectPeerByDiscoveredIndex(value); break;
@@ -476,6 +607,25 @@ namespace
             case Command::ReloadSoftKvmConfig: state->ReloadSoftKvmConfig(); break;
             case Command::SetElevatedStartupTask: state->SetElevatedStartupTaskEnabled(value != 0); break;
             case Command::SetScreenCalibration: state->SetScreenCalibration(value != 0); break;
+            case Command::BeginContrastDrag: state->BeginContrastDrag(); break;
+            case Command::SetContrast: state->SetContrast(value); break;
+            case Command::SetBuiltinBrightness: state->SetBuiltinBrightness(value); break;
+            case Command::SetForceAlphaOverlay: state->SetForceAlphaOverlay(value != 0); break;
+            case Command::ToggleDisplaySoftDisconnect: state->ToggleDisplaySoftDisconnect(value); break;
+            case Command::SwitchAllDisplaysInput: state->SwitchAllDisplaysInput(value); break;
+            case Command::SetAudioRoutingMode:
+                state->SetAudioRoutingMode(value == 1
+                    ? AudioVolumeRoutingMode::AlwaysControlCursorMonitor
+                    : AudioVolumeRoutingMode::FollowActiveOutputDevice);
+                break;
+            case Command::SetLocalSeamWarpEnabled: state->SetLocalSeamWarpEnabled(value != 0); break;
+            case Command::PeerSwitchTrustedSlot: state->SwitchToTrustedPeerSlot(value); break;
+            case Command::PeerRemoveTrustedSlot: state->RemoveTrustedPeerSlot(value); break;
+            case Command::CopyDiagnosticReport:
+                if (value == 1) state->ExportDiagnosticReportToFile();
+                else state->CopyDiagnosticReportToClipboard();
+                break;
+            case Command::ReloadManualDisplaySizes: state->ReloadManualDisplaySizes(); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -483,29 +633,24 @@ namespace
 
         bool SetCapture(bool enabled)
         {
-            if (enabled && !keys.Start([this, queue = callbacks](VolumeKeyAction action) {
-                queue->Post([this, action] { if (capture) state->HandleVolumeKey(action); });
-            })) return false;
+            if (enabled && !keys.Start(
+                [this, queue = callbacks](VolumeKeyAction action) {
+                    queue->Post([this, action] { if (capture) state->HandleVolumeKey(action); });
+                },
+                [st = state](POINT pt) {
+                    return st ? st->EvaluateVolumeCaptureAtPoint(pt) : AppState::VolumeHookEvalResult{};
+                }))
+            {
+                return false;
+            }
             capture = enabled;
-            keys.SetCapture(enabled && state->CanCaptureVolumeKeysForTarget());
+            keys.SetCaptureEnabled(enabled);
             if (!enabled)
             {
                 keys.Stop();
                 state->ResetVolumeAcceleration();
             }
-            ConfigureCursorGate();
             return true;
-        }
-
-        // 音量键"鼠标所在屏幕"路由：低级键盘钩子需同步决定是否吞键，因此以 200ms 轻量定时器
-        // 跟随鼠标所在屏幕刷新接管开关（内置屏 / 未绑定屏幕自动放行给系统）；不需要时不挂定时器。
-        void ConfigureCursorGate()
-        {
-            bool needed = capture && state->VolumeTargetFollowsCursor();
-            if (needed == cursorGateActive) return;
-            cursorGateActive = needed;
-            if (needed) SetTimer(tray.Window(), CursorGateTimer, 200, nullptr);
-            else KillTimer(tray.Window(), CursorGateTimer);
         }
 
         void StartHotkeys()
@@ -540,8 +685,7 @@ namespace
 
         void Changed()
         {
-            keys.SetCapture(capture && state->CanCaptureVolumeKeysForTarget());
-            ConfigureCursorGate();
+            keys.SetCaptureEnabled(capture);
             TrayVisualState visual = TrayVisualState::NotConfigured;
             if (state->AdbMissing())
             {
@@ -649,10 +793,9 @@ namespace
         TrayIcon tray;
         std::shared_ptr<CallbackQueue> callbacks = std::make_shared<CallbackQueue>();
         std::shared_ptr<AppState> state;
-        VolumeKeys keys;
+        AudioAwareVolumeKeys keys;
         GlobalHotkeys hotkeys;
         bool capture{};
-        bool cursorGateActive{};
         bool transferTimerActive{};
         bool childReady{};
         winrt::handle child;
