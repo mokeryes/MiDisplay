@@ -402,15 +402,139 @@ namespace SoftKvm
         std::optional<std::string> activeFocusHostId;
         std::optional<std::string> leaseOwnerHostId;
         std::optional<int64_t> leaseStartUnifiedTsUs;
+        std::optional<std::string> initiatorOs;
+        std::optional<std::vector<std::string>> cancelledItems;
 
         bool operator==(KvmControlSyncMessage const&) const = default;
     };
 
-    inline KvmControlSyncMessage MakeEmergencyReclaimMessage(uint32_t sessionId)
+    inline constexpr std::array<std::string_view, 4> kEmergencyReclaimItemOrder = {
+        "crossing",
+        "cursor_lock",
+        "held_inputs",
+        "drag",
+    };
+
+    inline bool IsInternalEmergencyReclaimReason(std::string_view reason) noexcept
+    {
+        return !reason.empty() && reason != "emergency_reclaim";
+    }
+
+    inline std::vector<std::string> BuildCanonicalCancelledItems(
+        bool crossing,
+        bool cursorLock,
+        bool heldInputs,
+        bool drag)
+    {
+        std::vector<std::string> items;
+        if (crossing) items.emplace_back("crossing");
+        if (cursorLock) items.emplace_back("cursor_lock");
+        if (heldInputs) items.emplace_back("held_inputs");
+        if (drag) items.emplace_back("drag");
+        return items;
+    }
+
+    inline std::vector<std::string> MergeCancelledItems(
+        std::optional<std::vector<std::string>> const& remoteItems,
+        bool localCrossing,
+        bool localCursorLock,
+        bool localHeldInputs,
+        bool localDrag)
+    {
+        bool hasCrossing = localCrossing;
+        bool hasCursorLock = localCursorLock;
+        bool hasHeldInputs = localHeldInputs;
+        bool hasDrag = localDrag;
+        if (remoteItems.has_value())
+        {
+            hasCrossing = false;
+            for (auto const& item : *remoteItems)
+            {
+                if (item == "crossing") hasCrossing = true;
+                else if (item == "cursor_lock") hasCursorLock = true;
+                else if (item == "held_inputs") hasHeldInputs = true;
+                else if (item == "drag") hasDrag = true;
+            }
+        }
+        return BuildCanonicalCancelledItems(hasCrossing, hasCursorLock, hasHeldInputs, hasDrag);
+    }
+
+    // 异步 Park Warp 完成前的相对位移守卫（零 Win32 依赖，防止 ms.pt - lockAnchorPt 注入大跳变）
+    struct ParkSnapFilter
+    {
+        bool awaitingParkSnap{ false };
+        bool hasLastHookPt{ false };
+        int32_t lastHookX{ 0 };
+        int32_t lastHookY{ 0 };
+
+        void Arm(bool hasInitialPt, int32_t initialX, int32_t initialY) noexcept
+        {
+            awaitingParkSnap = true;
+            hasLastHookPt = hasInitialPt;
+            lastHookX = hasInitialPt ? initialX : 0;
+            lastHookY = hasInitialPt ? initialY : 0;
+        }
+
+        void Reset() noexcept
+        {
+            awaitingParkSnap = false;
+            hasLastHookPt = false;
+            lastHookX = 0;
+            lastHookY = 0;
+        }
+
+        std::pair<int32_t, int32_t> ComputeDelta(
+            int32_t ptX, int32_t ptY,
+            int32_t anchorX, int32_t anchorY,
+            int32_t maxSnapDist = 32) noexcept
+        {
+            if (awaitingParkSnap)
+            {
+                int64_t const distX = std::llabs(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX));
+                int64_t const distY = std::llabs(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY));
+                if ((std::max)(distX, distY) > static_cast<int64_t>(maxSnapDist))
+                {
+                    int32_t dx = 0;
+                    int32_t dy = 0;
+                    if (hasLastHookPt)
+                    {
+                        dx = static_cast<int32_t>(static_cast<int64_t>(ptX) - static_cast<int64_t>(lastHookX));
+                        dy = static_cast<int32_t>(static_cast<int64_t>(ptY) - static_cast<int64_t>(lastHookY));
+                    }
+                    lastHookX = ptX;
+                    lastHookY = ptY;
+                    hasLastHookPt = true;
+                    return { dx, dy };
+                }
+            }
+            Reset();
+            return {
+                static_cast<int32_t>(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX)),
+                static_cast<int32_t>(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY))
+            };
+        }
+    };
+
+    inline KvmControlSyncMessage MakeEmergencyReclaimMessage(
+        uint32_t sessionId,
+        std::string reason = {},
+        int64_t epochMs = 0,
+        std::optional<int> kvmSymVer = std::nullopt,
+        std::optional<std::string> writerHostId = std::nullopt,
+        std::optional<std::string> initiatorHostId = std::nullopt,
+        std::optional<std::string> initiatorOs = std::nullopt,
+        std::optional<std::vector<std::string>> cancelledItems = std::nullopt)
     {
         KvmControlSyncMessage msg{};
         msg.sessionId = sessionId;
         msg.action = "emergency_reclaim";
+        msg.reason = std::move(reason);
+        msg.epochMs = epochMs;
+        msg.kvmSymVer = kvmSymVer;
+        msg.writerHostId = std::move(writerHostId);
+        msg.initiatorHostId = std::move(initiatorHostId);
+        msg.initiatorOs = std::move(initiatorOs);
+        msg.cancelledItems = std::move(cancelledItems);
         return msg;
     }
 
@@ -651,6 +775,20 @@ namespace SoftKvm
         {
             obj["leaseStartUnifiedTsUs"] = *msg.leaseStartUnifiedTsUs;
         }
+        if (msg.initiatorOs.has_value())
+        {
+            obj["initiatorOs"] = *msg.initiatorOs;
+        }
+        if (msg.cancelledItems.has_value())
+        {
+            PeerProtocol::Json::Array items;
+            items.reserve(msg.cancelledItems->size());
+            for (auto const& item : *msg.cancelledItems)
+            {
+                items.emplace_back(item);
+            }
+            obj["cancelledItems"] = std::move(items);
+        }
         return PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
     }
 
@@ -707,6 +845,24 @@ namespace SoftKvm
         if (auto const* p = root->Get("leaseStartUnifiedTsUs"); p && p->IsNumber())
         {
             msg.leaseStartUnifiedTsUs = p->AsInt64(0);
+        }
+        if (auto const* p = root->Get("initiatorOs"); p && p->IsString())
+        {
+            msg.initiatorOs = p->AsString();
+        }
+        if (auto const* p = root->Get("cancelledItems"); p && p->AsArray())
+        {
+            std::vector<std::string> items;
+            auto const* arr = p->AsArray();
+            items.reserve(arr->size());
+            for (auto const& item : *arr)
+            {
+                if (item.IsString())
+                {
+                    items.push_back(item.AsString());
+                }
+            }
+            msg.cancelledItems = std::move(items);
         }
         if (msg.action.empty()) return std::nullopt;
         return msg;
@@ -4315,6 +4471,9 @@ namespace SoftKvm
         CrossingNotificationKind kind{ CrossingNotificationKind::None };
         ToggleRejectReason rejectReason{ ToggleRejectReason::None };
         std::string reason;
+        std::optional<std::string> initiatorHostId;
+        std::optional<std::string> initiatorOs;
+        std::optional<std::vector<std::string>> cancelledItems;
 
         bool operator==(CrossingNotification const&) const = default;
     };
@@ -4375,6 +4534,10 @@ namespace SoftKvm
             std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
             PeerProtocol::SharedPeerLayout const& sharedLayout)
         {
+            if (m_peerConnected != peerConnected)
+            {
+                m_emergencyReclaimPausedAutoPool = false;
+            }
             m_peerConnected = peerConnected;
             m_localTopology = localTopology;
             m_peerTopology = peerTopology;
@@ -4405,6 +4568,10 @@ namespace SoftKvm
             std::optional<PeerProtocol::PeerHostTopology> const& peerTopology,
             PeerProtocol::UnifiedWorkspaceLayout const& unifiedLayout)
         {
+            if (m_peerConnected != peerConnected)
+            {
+                m_emergencyReclaimPausedAutoPool = false;
+            }
             m_peerConnected = peerConnected;
             m_localTopology = localTopology;
             m_peerTopology = peerTopology;
@@ -4431,6 +4598,13 @@ namespace SoftKvm
         std::string const& ActiveFocusHostId() const noexcept { return m_ledger.activeFocusHostId; }
         std::string const& InitiatorHostId() const noexcept { return m_ledger.initiatorHostId; }
         bool IsPooled() const noexcept { return m_ledger.poolMode != PoolMode::Locked; }
+        bool IsPeerConnected() const noexcept { return m_peerConnected; }
+        bool EmergencyReclaimPausedAutoPool() const noexcept { return m_emergencyReclaimPausedAutoPool; }
+        bool ShouldAcceptEmergencyReclaim(KvmControlSyncMessage const& msg) const noexcept
+        {
+            if (msg.action != "emergency_reclaim") return false;
+            return !(msg.sessionId != 0 && m_activeSessionId != 0 && msg.sessionId != m_activeSessionId);
+        }
 
         // 兼容过渡桩（v2 不再主动发送 role_sync）
         KvmControlSyncMessage BuildRoleSyncMessage() const
@@ -4511,6 +4685,7 @@ namespace SoftKvm
             m_remoteCrossingActive = false;
             m_crossingArmedOnRemote = false;
             m_calibrationFreeCross = false;
+            m_emergencyReclaimPausedAutoPool = false;
             m_hasAuthoritativeCrossingSync = false;
             m_lastCrossingSyncEpochMs = 0;
             m_remoteSwapCmdCtrl = true;
@@ -4648,7 +4823,8 @@ namespace SoftKvm
                 fx.notifyCrossing = CrossingNotification{
                     CrossingNotificationKind::Rejected,
                     ToggleRejectReason::LocalDisabled,
-                    std::string(ToggleRejectReasonToString(ToggleRejectReason::LocalDisabled))
+                    std::string(ToggleRejectReasonToString(ToggleRejectReason::LocalDisabled)),
+                    std::nullopt, std::nullopt, std::nullopt
                 };
                 return fx;
             }
@@ -4718,7 +4894,8 @@ namespace SoftKvm
                 fx.notifyCrossing = CrossingNotification{
                     CrossingNotificationKind::Deactivated,
                     ToggleRejectReason::None,
-                    "toggle_off"
+                    "toggle_off",
+                    std::nullopt, std::nullopt, std::nullopt
                 };
                 return fx;
             }
@@ -4737,7 +4914,8 @@ namespace SoftKvm
                 fx.notifyCrossing = CrossingNotification{
                     CrossingNotificationKind::Rejected,
                     reject,
-                    std::string(ToggleRejectReasonToString(reject))
+                    std::string(ToggleRejectReasonToString(reject)),
+                    std::nullopt, std::nullopt, std::nullopt
                 };
                 return fx;
             }
@@ -4753,6 +4931,7 @@ namespace SoftKvm
             m_ledger.sessionId = m_activeSessionId;
 
             m_state = KvmState::PooledLocalFocus;
+            m_emergencyReclaimPausedAutoPool = false;
             m_crossingToggleActive = true;
             m_remoteCrossingActive = true;
             m_crossingArmedOnRemote = true;
@@ -4778,7 +4957,8 @@ namespace SoftKvm
             fx.notifyCrossing = CrossingNotification{
                 CrossingNotificationKind::Activated,
                 ToggleRejectReason::None,
-                "toggle_on"
+                "toggle_on",
+                std::nullopt, std::nullopt, std::nullopt
             };
             SetVisual(fx, MakeArmedSeamVisual(m_geometry));
             return fx;
@@ -4834,7 +5014,8 @@ namespace SoftKvm
             fx.notifyCrossing = CrossingNotification{
                 locked ? CrossingNotificationKind::CursorLocked : CrossingNotificationKind::CursorUnlocked,
                 ToggleRejectReason::None,
-                reason
+                reason,
+                std::nullopt, std::nullopt, std::nullopt
             };
             if (m_state == KvmState::PooledLocalFocus)
             {
@@ -4853,6 +5034,28 @@ namespace SoftKvm
         StateMachineEffects ToggleCursorLock(int64_t nowMs)
         {
             return SetCursorLocked(m_ledger.poolMode != PoolMode::PooledCursorLocked, nowMs);
+        }
+
+        // 默认常驻共享池：满足条件且未被 3×Esc 紧急收回暂停时自动进入 PooledOpen 并广播 0x34
+        StateMachineEffects ReconcileAutoPool(int64_t nowMs)
+        {
+            if (m_state != KvmState::Locked || IsPooled() || m_crossingToggleActive)
+            {
+                return StateMachineEffects{};
+            }
+            if (m_emergencyReclaimPausedAutoPool || m_calibrationFreeCross)
+            {
+                return StateMachineEffects{};
+            }
+            if (!m_config.enabled)
+            {
+                return StateMachineEffects{};
+            }
+            if (ValidateTogglePreconditions() != ToggleRejectReason::None)
+            {
+                return StateMachineEffects{};
+            }
+            return ToggleCrossingMode(nowMs);
         }
 
         // 本机光标移动（§1.4 对称无主从：PooledLocalFocus 在 PooledOpen 下检测跨出并发送 0x30，携带统一时标与运动锁）
@@ -5419,7 +5622,11 @@ namespace SoftKvm
         }
 
         // 收到对端 0x34 KvmControlSync（对称 LWW 合体同步、motion_lease_sync、role_sync 静默忽略）
-        StateMachineEffects OnRemoteControlSync(KvmControlSyncMessage const& msg, uint64_t nowMs)
+        StateMachineEffects OnRemoteControlSync(
+            KvmControlSyncMessage const& msg,
+            uint64_t nowMs,
+            bool localHeldInputs = false,
+            bool localActiveDrag = false)
         {
             StateMachineEffects fx{};
             AdvanceSessionWatermark(msg.sessionId);
@@ -5492,6 +5699,7 @@ namespace SoftKvm
                     bool const wasAnyActive = (m_ledger.poolMode != PoolMode::Locked)
                         || m_crossingToggleActive
                         || m_remoteCrossingActive;
+                    bool const prevCursorLocked = (m_ledger.poolMode == PoolMode::PooledCursorLocked);
                     bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
 
                     m_ledger.poolMode = PoolMode::Locked;
@@ -5502,6 +5710,10 @@ namespace SoftKvm
                     m_crossingToggleActive = false;
                     m_remoteCrossingActive = false;
                     m_crossingArmedOnRemote = false;
+                    if (msg.reason == "emergency_reclaim")
+                    {
+                        m_emergencyReclaimPausedAutoPool = true;
+                    }
                     m_lastRemoteActivityMs = 0;
                     m_lastRemoteRealInputMs = 0;
                     ResetPendingOutboundCross();
@@ -5526,13 +5738,38 @@ namespace SoftKvm
                     if (wasAnyActive)
                     {
                         fx.crossingActiveChanged = false;
-                        fx.notifyCrossing = CrossingNotification{
-                            (msg.reason == "emergency_reclaim")
-                                ? CrossingNotificationKind::DeactivatedReclaimedToController
-                                : CrossingNotificationKind::Deactivated,
-                            ToggleRejectReason::None,
-                            msg.reason
-                        };
+                        CrossingNotification notif{};
+                        notif.kind = (msg.reason == "emergency_reclaim")
+                            ? CrossingNotificationKind::DeactivatedReclaimedToController
+                            : CrossingNotificationKind::Deactivated;
+                        notif.rejectReason = ToggleRejectReason::None;
+                        notif.reason = msg.reason;
+                        if (msg.reason == "emergency_reclaim")
+                        {
+                            if (msg.initiatorHostId.has_value() && !msg.initiatorHostId->empty())
+                            {
+                                notif.initiatorHostId = *msg.initiatorHostId;
+                            }
+                            else if (!remoteWriter.empty())
+                            {
+                                notif.initiatorHostId = remoteWriter;
+                            }
+                            if (msg.initiatorOs.has_value() && !msg.initiatorOs->empty())
+                            {
+                                notif.initiatorOs = PeerProtocol::NormalizeOsTag(*msg.initiatorOs);
+                            }
+                            else if (m_peerTopology.has_value() && !m_peerTopology->os.empty())
+                            {
+                                notif.initiatorOs = PeerProtocol::NormalizeOsTag(m_peerTopology->os);
+                            }
+                            else if (!m_knownPeerOs.empty())
+                            {
+                                notif.initiatorOs = PeerProtocol::NormalizeOsTag(m_knownPeerOs);
+                            }
+                            notif.cancelledItems = MergeCancelledItems(
+                                msg.cancelledItems, wasAnyActive, prevCursorLocked, localHeldInputs, localActiveDrag);
+                        }
+                        fx.notifyCrossing = std::move(notif);
                     }
                     return fx;
                 }
@@ -5555,7 +5792,8 @@ namespace SoftKvm
                         fx.notifyCrossing = CrossingNotification{
                             CrossingNotificationKind::DeactivatedCursorLockedOnPeer,
                             ToggleRejectReason::None,
-                            msg.reason
+                            msg.reason,
+                            std::nullopt, std::nullopt, std::nullopt
                         };
                     }
                     return fx;
@@ -5600,6 +5838,7 @@ namespace SoftKvm
                     m_ledger.sessionId = msg.sessionId;
                 }
                 m_crossingToggleActive = true;
+                m_emergencyReclaimPausedAutoPool = false;
                 m_remoteCrossingActive = (nextMode == PoolMode::PooledOpen);
                 m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
                 ResetPendingOutboundCross();
@@ -5650,7 +5889,8 @@ namespace SoftKvm
                     fx.notifyCrossing = CrossingNotification{
                         CrossingNotificationKind::Activated,
                         ToggleRejectReason::None,
-                        msg.reason
+                        msg.reason,
+                        std::nullopt, std::nullopt, std::nullopt
                     };
                 }
                 else if (prevMode != nextMode)
@@ -5660,7 +5900,8 @@ namespace SoftKvm
                             ? CrossingNotificationKind::CursorLocked
                             : CrossingNotificationKind::CursorUnlocked,
                         ToggleRejectReason::None,
-                        msg.reason
+                        msg.reason,
+                        std::nullopt, std::nullopt, std::nullopt
                     };
                 }
                 return fx;
@@ -5707,17 +5948,23 @@ namespace SoftKvm
                 fx.notifyCrossing = CrossingNotification{
                     CrossingNotificationKind::Rejected,
                     reject,
-                    msg.reason
+                    msg.reason,
+                    std::nullopt, std::nullopt, std::nullopt
                 };
                 return fx;
             }
 
             if (msg.action == "emergency_reclaim")
             {
-                if (msg.sessionId != 0 && m_activeSessionId != 0 && msg.sessionId != m_activeSessionId)
+                if (!ShouldAcceptEmergencyReclaim(msg))
                 {
                     return fx;
                 }
+                bool const isUserEmergency = !IsInternalEmergencyReclaimReason(msg.reason);
+                bool const wasCrossing = (m_state != KvmState::Locked)
+                    || IsCrossingToggleActive()
+                    || m_remoteCrossingActive;
+                bool const wasCursorLocked = (m_ledger.poolMode == PoolMode::PooledCursorLocked);
                 bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
                 bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
                 if (wasRemoteFocus)
@@ -5725,13 +5972,52 @@ namespace SoftKvm
                     fx.setLocalCursorLocked = false;
                     fx.hideAndParkLocalCursor = false;
                 }
-                if (m_state != KvmState::Locked)
+                if (m_state != KvmState::Locked || isUserEmergency)
                 {
                     fx.runLocalKeyUpSweep = true;
+                }
+                if (isUserEmergency)
+                {
+                    m_emergencyReclaimPausedAutoPool = true;
+                    std::string effInitiatorHost;
+                    if (msg.initiatorHostId.has_value() && !msg.initiatorHostId->empty())
+                    {
+                        effInitiatorHost = *msg.initiatorHostId;
+                    }
+                    else if (msg.writerHostId.has_value() && !msg.writerHostId->empty())
+                    {
+                        effInitiatorHost = *msg.writerHostId;
+                    }
+                    else
+                    {
+                        effInitiatorHost = PeerHostId();
+                    }
+                    std::optional<std::string> effInitiatorOs;
+                    if (msg.initiatorOs.has_value() && !msg.initiatorOs->empty())
+                    {
+                        effInitiatorOs = PeerProtocol::NormalizeOsTag(*msg.initiatorOs);
+                    }
+                    else if (m_peerTopology.has_value() && !m_peerTopology->os.empty())
+                    {
+                        effInitiatorOs = PeerProtocol::NormalizeOsTag(m_peerTopology->os);
+                    }
+                    else if (!m_knownPeerOs.empty())
+                    {
+                        effInitiatorOs = PeerProtocol::NormalizeOsTag(m_knownPeerOs);
+                    }
+                    auto mergedItems = MergeCancelledItems(
+                        msg.cancelledItems,
+                        wasCrossing,
+                        wasCursorLocked,
+                        localHeldInputs,
+                        localActiveDrag);
                     fx.notifyCrossing = CrossingNotification{
                         CrossingNotificationKind::DeactivatedReclaimedToController,
                         ToggleRejectReason::None,
-                        "emergency_reclaim"
+                        "emergency_reclaim",
+                        effInitiatorHost.empty() ? std::nullopt : std::optional<std::string>(std::move(effInitiatorHost)),
+                        std::move(effInitiatorOs),
+                        std::move(mergedItems)
                     };
                 }
                 int64_t const nextEpoch = NextPoolEpochMs(static_cast<int64_t>(nowMs));
@@ -5812,39 +6098,90 @@ namespace SoftKvm
         }
 
         // 任意一端触发 3× Esc (800ms) 紧急退出合体态并释放全部按键与鼠标键（§1.4 & §6.2.2）
-        StateMachineEffects OnEmergencyReclaim(int64_t nowMs = 0)
+        StateMachineEffects OnEmergencyReclaim(
+            int64_t nowMs = 0,
+            std::string reason = "emergency_reclaim",
+            bool hasHeldInputs = false,
+            bool hasActiveDrag = false)
         {
             StateMachineEffects fx{};
             uint32_t const oldSession = m_activeSessionId;
+            bool const isUserEmergency = !IsInternalEmergencyReclaimReason(reason);
+            bool const wasCrossing = (m_state != KvmState::Locked) || IsCrossingToggleActive() || m_remoteCrossingActive;
+            bool const wasCursorLocked = (m_ledger.poolMode == PoolMode::PooledCursorLocked);
             bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
             bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
             int64_t const nextEpoch = NextPoolEpochMs(nowMs);
+            std::string const effReason = reason.empty() ? std::string("emergency_reclaim") : std::move(reason);
 
             if (wasRemoteFocus)
             {
                 fx.setLocalCursorLocked = false;
                 fx.hideAndParkLocalCursor = false;
             }
-            if (m_state != KvmState::Locked || wasAnyActive)
+            if (isUserEmergency)
+            {
+                m_emergencyReclaimPausedAutoPool = true;
+                auto cancelled = BuildCanonicalCancelledItems(wasCrossing, wasCursorLocked, hasHeldInputs, hasActiveDrag);
+                fx.runLocalKeyUpSweep = true;
+                if (m_state != KvmState::Locked || wasAnyActive || hasHeldInputs || hasActiveDrag)
+                {
+                    fx.sendKeyUpSweep = KvmKeyUpSweepMessage{ oldSession, effReason };
+                }
+                fx.sendControlSync = MakeEmergencyReclaimMessage(
+                    oldSession,
+                    effReason,
+                    nextEpoch,
+                    PeerProtocol::kKvmSymmetricProtocolVersion,
+                    m_localHostId,
+                    m_localHostId,
+                    LocalOs(),
+                    cancelled);
+                if (m_state != KvmState::Locked || wasAnyActive)
+                {
+                    fx.sendCrossingModeSync = MakeCrossingModeSyncMessage(
+                        oldSession,
+                        false,
+                        false,
+                        nextEpoch,
+                        effReason,
+                        PeerProtocol::kKvmSymmetricProtocolVersion,
+                        m_localHostId,
+                        std::string{},
+                        std::string{});
+                }
+                fx.notifyCrossing = CrossingNotification{
+                    CrossingNotificationKind::DeactivatedReclaimedToController,
+                    ToggleRejectReason::None,
+                    effReason,
+                    m_localHostId.empty() ? std::nullopt : std::optional<std::string>(m_localHostId),
+                    LocalOs(),
+                    std::move(cancelled)
+                };
+            }
+            else if (m_state != KvmState::Locked || wasAnyActive)
             {
                 fx.runLocalKeyUpSweep = true;
-                fx.sendKeyUpSweep = KvmKeyUpSweepMessage{ oldSession, "emergency_reclaim" };
-                fx.sendControlSync = MakeEmergencyReclaimMessage(oldSession);
+                fx.sendKeyUpSweep = KvmKeyUpSweepMessage{ oldSession, effReason };
+                fx.sendControlSync = MakeEmergencyReclaimMessage(
+                    oldSession,
+                    effReason,
+                    nextEpoch,
+                    PeerProtocol::kKvmSymmetricProtocolVersion,
+                    m_localHostId,
+                    m_localHostId,
+                    LocalOs(),
+                    std::nullopt);
                 fx.sendCrossingModeSync = MakeCrossingModeSyncMessage(
                     oldSession,
                     false,
                     false,
                     nextEpoch,
-                    "emergency_reclaim",
+                    effReason,
                     PeerProtocol::kKvmSymmetricProtocolVersion,
                     m_localHostId,
                     std::string{},
                     std::string{});
-                fx.notifyCrossing = CrossingNotification{
-                    CrossingNotificationKind::DeactivatedReclaimedToController,
-                    ToggleRejectReason::None,
-                    "emergency_reclaim"
-                };
             }
 
             m_ledger.poolEpochMs = nextEpoch;
@@ -6009,6 +6346,10 @@ namespace SoftKvm
             m_crossingToggleActive = false;
             m_remoteCrossingActive = false;
             m_crossingArmedOnRemote = false;
+            if (reason == "disconnect" || reason == "input_service_disconnected")
+            {
+                m_emergencyReclaimPausedAutoPool = false;
+            }
             m_hasAuthoritativeCrossingSync = false;
             m_lastCrossingSyncEpochMs = 0;
             m_lastRemoteActivityMs = 0;
@@ -6718,6 +7059,7 @@ namespace SoftKvm
         bool m_remoteCrossingActive{ false };
         bool m_crossingArmedOnRemote{ false };
         bool m_calibrationFreeCross{ false };
+        bool m_emergencyReclaimPausedAutoPool{ false };
         bool m_peerSoftKvmEnabled{ true };
         bool m_hasAuthoritativeCrossingSync{ false };
         int64_t m_lastCrossingSyncEpochMs{ 0 };
