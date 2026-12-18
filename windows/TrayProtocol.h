@@ -124,10 +124,11 @@ namespace TrayProtocol
         CopyDiagnosticReport,       // value: 0=复制到剪贴板, 1=导出 Markdown 文件到下载目录
         ReloadManualDisplaySizes,   // 设置页修改手动对角线英寸或 Tier 4 遮罩偏好后重载
         ToggleKvmCrossing,          // 托盘一键开关 Soft KVM Toggle 跨屏通道
-        ReclaimKvmCursor,           // 托盘一键强制收回锁定在被控端的光标至主控端
+        ReclaimKvmCursor,           // 兼容旧指令（对等模式下转发为安全回退）
         SetInputServiceEnabled,     // value: 0/1（系统输入服务：设备管理器 / PIN / UAC，热插拔生效）
         UpdateInputService,         // 一键更新已安装的系统输入服务
         AllowFirewallRules,         // 一键放行 Windows 防火墙协同端口（UDP 49527 / TCP 49528-49529）
+        ToggleSoftKvmCursorLock,    // 托盘一键切换共享光标锁定当前焦点屏幕（PooledOpen <-> PooledCursorLocked）
         Exit
     };
 
@@ -527,14 +528,14 @@ namespace TrayProtocol
         int transferCount{ 0 };
         TransferSlotItem transfers[MaxTransferSlots]{};
 
-        // —— 跨屏键鼠共享 (Soft KVM Toggle) 状态快照（严格 POD）——
+        // —— 跨屏键鼠共享 (Soft KVM Symmetric v2) 状态快照（严格 POD）——
         bool kvmEnabled{ true };
-        int kvmState{ 0 };              // 0=Locked, 1=ArmedLocal, 2=BlockedNoPeerDisplay, 3=CrossedToPeer, 4=ControlledByPeer
+        int kvmState{ 0 };              // 0=Disabled, 1=Locked, 2=PooledLocalFocus, 3=PooledRemoteFocus
         bool kvmProcessElevated{ false };
         bool kvmElevatedTaskInstalled{ false };
-        bool kvmIsController{ true };
+        bool kvmIsController{ true };   // 过渡兼容：对等无主从模式下恒填 true
         bool kvmCrossingActive{ false };
-        bool kvmCursorLockedOnPeer{ false };
+        bool kvmCursorLockedOnPeer{ false }; // 语义泛化：共享光标是否已锁定在当前焦点屏幕（poolMode == PooledCursorLocked）
         int kvmPollingRateHz{ 0 };
         uint32_t kvmToggleModMask{ 0x03u };
         uint16_t kvmToggleVk{ 0x4Bu };

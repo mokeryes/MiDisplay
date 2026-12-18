@@ -773,7 +773,7 @@ std::wstring AppState::TrayTooltip() const
     }
     if (KvmCursorLockedOnPeer())
     {
-        return L"MiDisplay · 光标已锁定在 " + KvmPeerDisplayName();
+        return L"MiDisplay · 共享光标已锁定";
     }
     if (KvmCrossingActive())
     {
@@ -1365,7 +1365,7 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmState = m_softKvm ? static_cast<int>(m_softKvm->CurrentState()) : 0;
     snap.kvmProcessElevated = m_processElevated;
     snap.kvmElevatedTaskInstalled = m_elevatedTaskInstalled;
-    snap.kvmIsController = (m_softKvmConfig.role == SoftKvm::KvmRole::Controller);
+    snap.kvmIsController = true;
     snap.kvmCrossingActive = KvmCrossingActive();
     snap.kvmCursorLockedOnPeer = KvmCursorLockedOnPeer();
     snap.kvmPollingRateHz = snap.peerControlConnected ? KvmPollingRateHz() : 0;
@@ -1373,7 +1373,11 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.kvmToggleVk = m_softKvmConfig.toggleVk;
     if (snap.kvmCursorLockedOnPeer)
     {
-        CopyWideTruncated(snap.kvmLockedPeerName, std::size(snap.kvmLockedPeerName), KvmPeerDisplayName());
+        std::string const focusHostId = m_softKvm ? m_softKvm->ActiveFocusHostId() : std::string{};
+        std::wstring const focusName = (!focusHostId.empty() && focusHostId == m_peerConfig.localHostId)
+            ? Util::Utf8ToWide(Config::LocalComputerNameUtf8())
+            : KvmPeerDisplayName();
+        CopyWideTruncated(snap.kvmLockedPeerName, std::size(snap.kvmLockedPeerName), focusName);
     }
     snap.kvmInputServiceInstalled = m_inputServiceStatus.installed;
     snap.kvmInputServiceRunning = m_inputServiceStatus.running;
@@ -5419,6 +5423,10 @@ void AppState::UpdateRuntimeDiagnosticSummary() const
         << " (queryOk=" << (m_lastInactiveDisplayQueryOk ? 1 : 0)
         << ", status=" << m_lastInactiveDisplayQueryStatus << ")"
         << " | PeerLink: connected=" << (m_peerState.controlConnected ? 1 : 0)
+        << " symV2=" << (m_peerState.peerSupportsSymmetricV2 ? 1 : 0)
+        << " clockSynced=" << (m_peerState.clockSynchronized ? 1 : 0)
+        << " clockMinRttUs=" << m_peerState.clockMinRttUs
+        << " clockEpsilonUs=" << m_peerState.clockEpsilonUs
         << " peerClaims=" << (m_peerTopology.has_value() ? m_peerTopology->smartPortClaims.size() : 0) << "\n";
     oss << "ConfiguredMonitors:\n";
 
@@ -7706,11 +7714,6 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         {
             SendPeerLayoutIfConnected(false);
         }
-        // 连接建立：互发一次 0x34 role_sync 对账（确定性 LWW 裁决，双端同输入同结论）
-        if (m_softKvm)
-        {
-            m_softKvm->SendRoleSyncToPeer();
-        }
     }
     else if (linkMediumChanged)
     {
@@ -7880,11 +7883,6 @@ void AppState::HandlePeerControlMessage(
             if (m_calibrationActive)
             {
                 RefreshCalibrationOverlayAndKvm();
-            }
-            // 对端拓扑（含 hostId / os）已知后再发一次 role_sync，确保对端裁决时本机身份已就绪
-            if (m_softKvm && m_peerState.controlConnected)
-            {
-                m_softKvm->SendRoleSyncToPeer();
             }
             Notify();
         }
@@ -8633,16 +8631,35 @@ void AppState::StartSoftKvm()
             });
         }
     };
-    // 对端 0x34 role_sync 经 LWW 裁决改变本机角色：回到 UI 线程持久化并刷新快照（设置页 BuildSynergySignature 随之刷新）
-    cbs.onRoleSynced = [weakSelf, dispatch](SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs) {
-        if (dispatch)
+    // Symmetric KVM v2: 绑定 PeerClockSync 微秒统一时间轴与对端协议能力查询
+    cbs.getClockSyncSnapshot = [weakSelf]() {
+        if (auto self = weakSelf.lock())
         {
-            dispatch([weakSelf, role, controllerHostId, roleUpdatedAtMs]() {
-                if (auto self = weakSelf.lock())
+            if (self->m_peerLink)
+            {
+                return self->m_peerLink->ClockSyncSnapshot();
+            }
+        }
+        return decltype(std::declval<PeerLink::Manager&>().ClockSyncSnapshot()){};
+    };
+    cbs.getPeerSupportsSymmetricV2 = [weakSelf]() -> bool {
+        if (auto self = weakSelf.lock())
+        {
+            return self->m_peerLink && self->m_peerLink->PeerSupportsSymmetricV2();
+        }
+        return false;
+    };
+    cbs.onPooledModeForClockSync = [weakSelf](bool pooledActive) {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_peerLink)
+            {
+                self->m_peerLink->SetClockSyncHighRate(pooledActive);
+                if (pooledActive)
                 {
-                    self->HandleSoftKvmRoleSynced(role, controllerHostId, roleUpdatedAtMs);
+                    self->m_peerLink->TriggerClockSyncWarmupBurst(8);
                 }
-            });
+            }
         }
     };
     cbs.getCalibrationDonePillRect = [weakSelf]() -> Calibration::ScreenRectPx {
@@ -8886,6 +8903,13 @@ void AppState::ToggleKvmCrossing()
     Notify();
 }
 
+void AppState::ToggleKvmCursorLock()
+{
+    if (!m_softKvm) return;
+    m_softKvm->ToggleCursorLock();
+    Notify();
+}
+
 void AppState::ReclaimKvmCursor()
 {
     if (!m_softKvm) return;
@@ -8900,13 +8924,13 @@ bool AppState::KvmCrossingActive() const noexcept
 
 bool AppState::KvmCursorLockedOnPeer() const noexcept
 {
-    return m_softKvm && m_softKvm->IsCursorLockedOnPeer();
+    return m_softKvm && m_softKvm->IsCursorLockedOnScreen();
 }
 
 bool AppState::KvmCanToggle() const noexcept
 {
     return m_softKvm && m_softKvmConfig.enabled
-        && m_softKvmConfig.role == SoftKvm::KvmRole::Controller;
+        && m_peerState.paired && m_peerState.controlConnected;
 }
 
 int AppState::KvmPollingRateHz() const noexcept
@@ -8972,7 +8996,7 @@ int AppState::ActiveTransferProgressPercent() const
 
 void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch)
 {
-    if (!m_softKvm || !m_softKvmConfig.enabled || m_softKvmConfig.role != SoftKvm::KvmRole::Controller)
+    if (!m_softKvm || !m_softKvmConfig.enabled)
     {
         return;
     }
@@ -9147,33 +9171,11 @@ void AppState::MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int 
 
 void AppState::ReloadSoftKvmConfig()
 {
-    SoftKvm::SoftKvmConfig const prevConfig = m_softKvmConfig;
     m_softKvmConfig = Config::LoadSoftKvmConfig();
     if (m_softKvm)
     {
         m_softKvm->UpdateConfig(m_softKvmConfig);
-        // 用户在设置页手动切换 [主控 | 被控]：LWW 时间戳 / 角色变化后立即向对端发送 0x34 role_sync
-        if (m_softKvmConfig.role != prevConfig.role
-            || m_softKvmConfig.roleUpdatedAtMs != prevConfig.roleUpdatedAtMs)
-        {
-            m_softKvm->SendRoleSyncToPeer();
-        }
     }
-    Notify();
-}
-
-void AppState::HandleSoftKvmRoleSynced(SoftKvm::KvmRole role, std::string const& controllerHostId, int64_t roleUpdatedAtMs)
-{
-    // 引擎已就地应用新角色并重载钩子；这里仅持久化并刷新快照，不再回灌 UpdateConfig
-    auto cfg = Config::LoadSoftKvmConfig();
-    cfg.role = role;
-    cfg.controllerHostId = controllerHostId;
-    cfg.roleUpdatedAtMs = roleUpdatedAtMs;
-    Config::SaveSoftKvmConfig(cfg);
-    m_softKvmConfig = cfg;
-    MiDisplay::AppLogger::Shared().Info(
-        std::string("Soft KVM 角色已由对端 role_sync 同步为: ") + std::string(SoftKvm::KvmRoleToString(role)),
-        MiDisplay::LogCategory::Input);
     Notify();
 }
 
@@ -9743,22 +9745,18 @@ void AppState::SyncSoftKvmCalibrationSession(bool preserveActiveSession)
     {
         m_softKvm->SetCalibrationSession(
             false,
-            std::nullopt,
+            false,
             Calibration::OverlayScene{},
             PeerProtocol::UnifiedWorkspaceLayout{},
             preserveActiveSession);
         return;
     }
 
-    std::optional<SoftKvm::KvmRole> roleOverride;
-    if (m_peerState.controlConnected && !m_calibrationActiveDriverHostId.empty())
-    {
-        roleOverride = (m_calibrationActiveDriverHostId == m_peerConfig.localHostId)
-            ? SoftKvm::KvmRole::Controller
-            : SoftKvm::KvmRole::Controlled;
-    }
+    bool const localIsDriver = !m_peerState.controlConnected
+        || m_calibrationActiveDriverHostId.empty()
+        || (m_calibrationActiveDriverHostId == m_peerConfig.localHostId);
     auto scene = BuildCalibrationOverlayScene(m_peerConfig.unifiedLayout);
-    m_softKvm->SetCalibrationSession(true, roleOverride, scene, m_peerConfig.unifiedLayout, false);
+    m_softKvm->SetCalibrationSession(true, localIsDriver, scene, m_peerConfig.unifiedLayout, false);
 }
 
 void AppState::SendCalibrationStateSyncIfConnected(bool active, std::string const& reason)
@@ -9841,7 +9839,7 @@ void AppState::SetScreenCalibration(bool active)
     uint32_t nextId = ++m_calibrationSeq;
     if (nextId == 0) nextId = ++m_calibrationSeq;
 
-    // 严格解耦 initiatorHostId（恒为本机，持有「完成」浮层与基准锚点）与 activeDriverHostId（键鼠主控端）
+    // 严格解耦 initiatorHostId（恒为本机，持有「完成」浮层与基准锚点）与 activeDriverHostId（键鼠驱动端）
     std::string peerHostId = m_peerState.peerHostId;
     if (peerHostId.empty() && m_peerTopology.has_value())
     {
@@ -9852,27 +9850,30 @@ void AppState::SetScreenCalibration(bool active)
         peerHostId = m_peerConfig.trustedPeer->peerHostId;
     }
     std::string activeDriverHostId = m_peerConfig.localHostId;
-    if (m_peerState.controlConnected && !peerHostId.empty())
+    if (m_peerState.controlConnected && !peerHostId.empty() && m_softKvm)
     {
-        SoftKvm::KvmState const curKvmState = m_softKvm ? m_softKvm->CurrentState() : SoftKvm::KvmState::Locked;
-        if (curKvmState == SoftKvm::KvmState::ControlledByPeer)
+        SoftKvm::KvmState const curKvmState = m_softKvm->CurrentState();
+        if (curKvmState == SoftKvm::KvmState::PooledLocalFocus
+            || curKvmState == SoftKvm::KvmState::PooledRemoteFocus)
         {
-            // 对端键鼠正在远程点击本机「校准屏幕」：保持对端为驱动端，绝不抢回角色
-            activeDriverHostId = peerHostId;
-        }
-        else if (curKvmState == SoftKvm::KvmState::CrossedToPeer)
-        {
-            activeDriverHostId = m_peerConfig.localHostId;
-        }
-        else if (m_softKvmConfig.enabled)
-        {
-            // 空闲态且 Soft KVM 已开启：沿用经 0x34 对齐的 Soft KVM 主控端
-            activeDriverHostId = (m_softKvmConfig.role == SoftKvm::KvmRole::Controller)
-                ? m_peerConfig.localHostId
-                : peerHostId;
+            std::string const leaseOwner = m_softKvm->ActiveLeaseOwnerHostId();
+            std::string const focusHost = m_softKvm->ActiveFocusHostId();
+            if (!leaseOwner.empty())
+            {
+                activeDriverHostId = leaseOwner;
+            }
+            else if (!focusHost.empty())
+            {
+                activeDriverHostId = focusHost;
+            }
+            else
+            {
+                activeDriverHostId = m_peerConfig.localHostId;
+            }
         }
         else
         {
+            // 独立 Locked 态下由点击发起校准的本机直接担任驱动端
             activeDriverHostId = m_peerConfig.localHostId;
         }
     }
@@ -9981,7 +9982,7 @@ void AppState::FinishScreenCalibration()
     {
         m_calibrationOverlay->Hide();
     }
-    // 正常提交退出（user_commit）：若 Soft KVM 已开启且角色未变，保持在途 ControlledByPeer/CrossedToPeer 会话不强弹回主控端
+    // 正常提交退出（user_commit）：若 Soft KVM 已开启，无损保留校准前的合体/独立会话状态
     SyncSoftKvmCalibrationSession(/*preserveActiveSession=*/true);
     Notify();
 }
@@ -11321,7 +11322,20 @@ std::string AppState::BuildDiagnosticReportMarkdown() const
         input.displays.push_back(std::move(d));
     }
 
-    return DiagnosticReport::BuildSanitizedReport(input, ctx).markdown;
+    std::string md = DiagnosticReport::BuildSanitizedReport(input, ctx).markdown;
+    std::ostringstream kvmOss;
+    kvmOss << "\n## Symmetric KVM & PeerClockSync\n\n"
+           << "- **Mode**: Symmetric Peer-to-Peer (Roleless)\n"
+           << "- **Peer Connected**: " << (m_peerState.controlConnected ? "yes" : "no") << "\n"
+           << "- **Peer Supports Symmetric v2**: " << (m_peerState.peerSupportsSymmetricV2 ? "yes" : "no") << "\n"
+           << "- **KVM Pooled Active**: " << (KvmCrossingActive() ? "yes" : "no") << "\n"
+           << "- **Cursor Locked On Screen**: " << (KvmCursorLockedOnPeer() ? "yes" : "no") << "\n"
+           << "- **Clock Synchronized**: " << (m_peerState.clockSynchronized ? "yes" : "no") << "\n"
+           << "- **Clock minRttUs**: " << m_peerState.clockMinRttUs << " us\n"
+           << "- **Clock epsilonUs**: " << m_peerState.clockEpsilonUs << " us\n"
+           << "- **Clock Offset (peer - local)**: " << m_peerState.clockPeerMinusLocalOffsetUs << " us\n";
+    md += kvmOss.str();
+    return md;
 }
 
 void AppState::CopyDiagnosticReportToClipboard()
