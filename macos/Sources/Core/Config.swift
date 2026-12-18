@@ -494,6 +494,7 @@ enum Config {
     static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
     static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
     static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
+    /// 旧版主从角色配置键（Soft KVM v2 已彻底对等无主从，仅保留只读兼容解码并静默忽略）
     static let softKvmRoleKey = "MiDisplay.synergy.softKvmRole"
     static let softKvmControllerHostIdKey = "MiDisplay.synergy.softKvmControllerHostId"
     static let softKvmRoleUpdatedAtMsKey = "MiDisplay.synergy.softKvmRoleUpdatedAtMs"
@@ -911,6 +912,7 @@ enum Config {
         set { setSoftKvmSwapCmdCtrl(newValue) }
     }
 
+    /// 切源自动跟随焦点（v2 双端完全对等，与旧 `role` 键解耦）
     static func softKvmSwitchFocusFollow(in defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: softKvmSwitchFocusFollowKey)
     }
@@ -924,6 +926,7 @@ enum Config {
         set { setSoftKvmSwitchFocusFollow(newValue) }
     }
 
+    /// 兼容旧版偏好存储中的 `softKvmRole` 键：v2 运行时彻底对等无主从，旧角色键仅静默兼容读取/保留，不再门控任何跨屏能力。
     static func softKvmRole(in defaults: UserDefaults = .standard) -> SoftKvmRole {
         guard let raw = defaults.string(forKey: softKvmRoleKey),
               let role = SoftKvmRole(rawValue: raw) else {
