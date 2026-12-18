@@ -810,26 +810,29 @@ private struct ContextPopoverContent: View {
             // Level 2 · 悬浮胶囊快捷操作
             VStack(spacing: 8) {
                 if state.peerLink.pairedPeer != nil {
-                    let canToggleCrossing = state.softKvm.isEnabled && state.peerLink.isConnected
                     GlassControlGroup(spacing: 8) {
-                        HStack(spacing: 8) {
+                        if state.kvmCrossingActive {
+                            ContextActionCapsule(
+                                icon: state.kvmCursorLockedOnPeer ? "lock.open" : "lock",
+                                title: state.kvmCursorLockedOnPeer ? "解锁跨屏" : "锁定当前屏"
+                            ) {
+                                onDismiss()
+                                state.toggleKvmCursorLock()
+                            }
+                        } else if state.peerLink.isConnected {
                             ContextActionCapsule(
                                 icon: "arrow.left.arrow.right",
-                                title: state.kvmCrossingActive ? "关闭跨屏" : "开启跨屏",
-                                isDisabled: !canToggleCrossing
+                                title: "恢复跨屏"
                             ) {
                                 onDismiss()
                                 state.toggleKvmCrossing()
                             }
-                            if state.kvmCrossingActive {
-                                ContextActionCapsule(
-                                    icon: state.kvmCursorLockedOnPeer ? "lock.open" : "lock",
-                                    title: state.kvmCursorLockedOnPeer ? "解锁跨屏边" : "锁定当前屏"
-                                ) {
-                                    onDismiss()
-                                    state.toggleKvmCursorLock()
-                                }
-                            }
+                        } else {
+                            ContextActionCapsule(
+                                icon: "arrow.left.arrow.right",
+                                title: "等待连接",
+                                isDisabled: true
+                            ) {}
                         }
                     }
                 }
