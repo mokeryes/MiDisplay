@@ -107,6 +107,7 @@ namespace MiDisplay::InputService
         CrossingArmed = 1,
         CrossedToPeer = 2,
         CalibrationActive = 3,
+        ControlledWatchEsc = 4,
     };
 
     enum class InjectOpKind : uint8_t
@@ -162,7 +163,7 @@ namespace MiDisplay::InputService
 
     inline constexpr bool IsValidCaptureMode(uint8_t raw) noexcept
     {
-        return raw <= static_cast<uint8_t>(CaptureMode::CalibrationActive);
+        return raw <= static_cast<uint8_t>(CaptureMode::ControlledWatchEsc);
     }
 
     inline constexpr bool IsValidInjectOpKind(uint8_t raw) noexcept
@@ -1422,6 +1423,10 @@ namespace MiDisplay::InputService
             ClearEscTracker();
             toggleKeyDownConsumed_ = false;
             toggleKeyHeld_ = false;
+            keyPassedLocal_.fill(false);
+            keyConsumedRemote_.fill(false);
+            btnPassedLocal_.fill(false);
+            btnConsumedRemote_.fill(false);
         }
 
         HookDecision OnMouse(RawMouseInput const& input) noexcept
@@ -1432,23 +1437,92 @@ namespace MiDisplay::InputService
                 return decision;
             }
 
+            bool const isMouseBtn = (input.kind == HookEventKind::MouseButton);
+            bool const isBtnDown = isMouseBtn && ((input.flags & 1u) != 0u);
+            uint32_t const btnIdx = input.buttonOrWheel;
+            bool const validBtn = isMouseBtn && btnIdx < btnPassedLocal_.size();
+
             switch (mode_)
             {
             case CaptureMode::CrossedToPeer:
-                decision.consume = true;
+                if (validBtn)
+                {
+                    if (isBtnDown)
+                    {
+                        btnConsumedRemote_[btnIdx] = true;
+                        decision.consume = true;
+                    }
+                    else if (btnPassedLocal_[btnIdx])
+                    {
+                        // 本地态按住鼠标键跨屏后松开：放行配对 Up 还给本机 OS，避免窗口拖拽/框选卡死
+                        btnPassedLocal_[btnIdx] = false;
+                        decision.consume = false;
+                    }
+                    else
+                    {
+                        btnConsumedRemote_[btnIdx] = false;
+                        decision.consume = true;
+                    }
+                }
+                else
+                {
+                    decision.consume = true;
+                }
                 decision.emitEvent = true;
                 decision.event = MakeMouseEvent(input);
                 break;
 
             case CaptureMode::CrossingArmed:
             case CaptureMode::CalibrationActive:
-                decision.consume = false;
+                if (validBtn)
+                {
+                    if (isBtnDown)
+                    {
+                        btnPassedLocal_[btnIdx] = true;
+                        decision.consume = false;
+                    }
+                    else
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        if (btnConsumedRemote_[btnIdx])
+                        {
+                            btnConsumedRemote_[btnIdx] = false;
+                            decision.consume = true;
+                            decision.emitEvent = false;
+                            return decision;
+                        }
+                        decision.consume = false;
+                    }
+                }
+                else
+                {
+                    decision.consume = false;
+                }
                 decision.emitEvent = true;
                 decision.event = MakeMouseEvent(input);
                 break;
 
             case CaptureMode::Idle:
+            case CaptureMode::ControlledWatchEsc:
             default:
+                if (validBtn)
+                {
+                    if (isBtnDown)
+                    {
+                        btnPassedLocal_[btnIdx] = true;
+                    }
+                    else
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        if (btnConsumedRemote_[btnIdx])
+                        {
+                            btnConsumedRemote_[btnIdx] = false;
+                            decision.consume = true;
+                            decision.emitEvent = false;
+                            return decision;
+                        }
+                    }
+                }
                 break;
             }
             return decision;
@@ -1507,14 +1581,17 @@ namespace MiDisplay::InputService
                 }
             }
 
-            // 2. 3×Esc (800ms 窗口) 紧急解锁（仅在 CrossedToPeer 状态生效）
+            // 2. 3×Esc (800ms 窗口) 紧急解锁（CrossedToPeer / CrossingArmed / ControlledWatchEsc 均生效）
+            bool const escWatchActive = (mode_ == CaptureMode::CrossedToPeer
+                || mode_ == CaptureMode::CrossingArmed
+                || mode_ == CaptureMode::ControlledWatchEsc);
             if (input.vk == kVkEscape)
             {
                 if (input.isKeyDown)
                 {
                     bool const isRepeat = escKeyDown_;
                     escKeyDown_ = true;
-                    if (mode_ == CaptureMode::CrossedToPeer && !isRepeat)
+                    if (escWatchActive && !isRepeat)
                     {
                         if (RecordEscTapAndCheckTriggered(input.timestampMs))
                         {
@@ -1525,6 +1602,10 @@ namespace MiDisplay::InputService
                             ClearEscTracker();
                             // 保持 escKeyDown_ = true 直到抬起，避免后续连发被误计
                             escKeyDown_ = true;
+                            if (input.vk < keyConsumedRemote_.size())
+                            {
+                                keyConsumedRemote_[input.vk] = true;
+                            }
 
                             decision.consume = true;
                             decision.emitEvent = true;
@@ -1542,10 +1623,27 @@ namespace MiDisplay::InputService
                 }
             }
 
-            // 3. 常规模式分发
+            bool const validVk = (input.vk < keyPassedLocal_.size());
+
+            // 3. 常规模式分发（配对按键防粘键 & 孤儿 Up 吞并）
             if (mode_ == CaptureMode::CrossedToPeer)
             {
-                decision.consume = true;
+                if (input.isKeyDown)
+                {
+                    if (validVk) keyConsumedRemote_[input.vk] = true;
+                    decision.consume = true;
+                }
+                else if (validVk && keyPassedLocal_[input.vk])
+                {
+                    // 本地态按下后跨屏再松开：放行配对 KeyUp 还给本机 OS，杜绝本机粘键
+                    keyPassedLocal_[input.vk] = false;
+                    decision.consume = false;
+                }
+                else
+                {
+                    if (validVk) keyConsumedRemote_[input.vk] = false;
+                    decision.consume = true;
+                }
                 decision.emitEvent = true;
                 decision.event.kind = input.isKeyDown ? HookEventKind::KeyDown : HookEventKind::KeyUp;
                 decision.event.code = input.vk;
@@ -1555,7 +1653,26 @@ namespace MiDisplay::InputService
                 return decision;
             }
 
-            // Idle / CrossingArmed / CalibrationActive：键盘事件全部放行且不转发
+            // Idle / CrossingArmed / CalibrationActive / ControlledWatchEsc：
+            // 放行本地按键，但吞并 CrossedToPeer 期间按下、返回本机后才松开的孤儿 KeyUp（如 Alt Up 误触菜单栏）
+            if (validVk)
+            {
+                if (input.isKeyDown)
+                {
+                    keyPassedLocal_[input.vk] = true;
+                }
+                else
+                {
+                    keyPassedLocal_[input.vk] = false;
+                    if (keyConsumedRemote_[input.vk])
+                    {
+                        keyConsumedRemote_[input.vk] = false;
+                        decision.consume = true;
+                        decision.emitEvent = false;
+                        return decision;
+                    }
+                }
+            }
             return decision;
         }
 
@@ -1677,6 +1794,11 @@ namespace MiDisplay::InputService
 
         bool toggleKeyDownConsumed_{ false };
         bool toggleKeyHeld_{ false };
+
+        std::array<bool, 256> keyPassedLocal_{};
+        std::array<bool, 256> keyConsumedRemote_{};
+        std::array<bool, 6> btnPassedLocal_{};
+        std::array<bool, 6> btnConsumedRemote_{};
     };
 
     // =========================================================================

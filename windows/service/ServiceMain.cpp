@@ -593,6 +593,11 @@ namespace
             {
                 exeDeleted = true;
             }
+            else if (EqualsIgnoreCaseWide(GetSelfExecutablePath(), installedExe))
+            {
+                // 若卸载进程自身正是 Program Files 内的已安装副本，Windows 不允许运行中自删，直接交由重启清理避免 2.25s 空等
+                exeDeleted = false;
+            }
             else
             {
                 for (int attempt = 0; attempt < 15; ++attempt)

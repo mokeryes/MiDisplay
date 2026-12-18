@@ -86,6 +86,17 @@ namespace MiDisplay::InputService
                 if (len < buf.size() - 1u)
                 {
                     buf.resize(len);
+                    DWORD const longLen = GetLongPathNameW(buf.c_str(), nullptr, 0);
+                    if (longLen > 0 && longLen < 32768u)
+                    {
+                        std::wstring longBuf(longLen, L'\0');
+                        DWORD const written = GetLongPathNameW(buf.c_str(), longBuf.data(), longLen);
+                        if (written > 0 && written < longLen)
+                        {
+                            longBuf.resize(written);
+                            return longBuf;
+                        }
+                    }
                     return buf;
                 }
                 if (buf.size() >= 32768u)
@@ -1762,10 +1773,11 @@ namespace MiDisplay::InputService
     {
         if (outError) outError->clear();
 
-        std::wstring serviceExe = GetInstalledProgramFilesServiceExePath();
+        // 优先使用随包 MiDisplayInputService.exe 执行卸载，确保停止服务后 0ms 直接删净 Program Files 目录
+        std::wstring serviceExe = GetBundledServiceExePath();
         if (!Util::FileExists(serviceExe))
         {
-            serviceExe = GetBundledServiceExePath();
+            serviceExe = GetInstalledProgramFilesServiceExePath();
         }
         if (!Util::FileExists(serviceExe))
         {

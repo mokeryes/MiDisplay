@@ -868,6 +868,19 @@ namespace MiDisplay::InputService
             return false;
         }
 
+        // 将可能的 8.3 短路径展开为规范长路径，避免与注册表 TrustedClientExe 因短名/长名不一致误拒
+        DWORD const longLen = GetLongPathNameW(clientPathW.c_str(), nullptr, 0);
+        if (longLen > 0 && longLen < 32768u)
+        {
+            std::wstring longPathW(longLen, L'\0');
+            DWORD const written = GetLongPathNameW(clientPathW.c_str(), longPathW.data(), longLen);
+            if (written > 0 && written < longLen)
+            {
+                longPathW.resize(written);
+                clientPathW = std::move(longPathW);
+            }
+        }
+
         // 4. 从 HKLM\SOFTWARE\MiDisplay\InputService\TrustedClientExe 读取白名单并严格比对
         std::wstring trustedPathW;
         if (!ReadRegistryStringValue(kRegValTrustedClientExe, trustedPathW))
@@ -1168,6 +1181,9 @@ namespace MiDisplay::InputService
                             if (wr == WAIT_OBJECT_0)
                             {
                                 CancelIoEx(hPipe, &ovConnect);
+                                DWORD dummy = 0;
+                                GetOverlappedResult(hPipe, &ovConnect, &dummy, TRUE);
+                                ResetEvent(hConnectEvent);
                                 break;
                             }
                             if (wr == WAIT_OBJECT_0 + 1u)
@@ -1186,6 +1202,9 @@ namespace MiDisplay::InputService
                                 if (liveSid != boundUserSid)
                                 {
                                     CancelIoEx(hPipe, &ovConnect);
+                                    DWORD dummy = 0;
+                                    GetOverlappedResult(hPipe, &ovConnect, &dummy, TRUE);
+                                    ResetEvent(hConnectEvent);
                                     recreatePipe = true;
                                     break;
                                 }
@@ -1193,6 +1212,9 @@ namespace MiDisplay::InputService
                             else
                             {
                                 CancelIoEx(hPipe, &ovConnect);
+                                DWORD dummy = 0;
+                                GetOverlappedResult(hPipe, &ovConnect, &dummy, TRUE);
+                                ResetEvent(hConnectEvent);
                                 recreatePipe = true;
                                 break;
                             }
@@ -1479,8 +1501,24 @@ namespace MiDisplay::InputService
                     }
                 }
 
-                // 客户端断连或退出：取消挂起 I/O 并立刻执行自愈
-                CancelIoEx(hPipe, nullptr);
+                // 客户端断连或退出：取消挂起 I/O 并阻塞等待内核完成，杜绝栈上 OVERLAPPED 悬垂写回
+                if (readPending || writePending)
+                {
+                    CancelIoEx(hPipe, nullptr);
+                    DWORD dummy = 0;
+                    if (readPending)
+                    {
+                        GetOverlappedResult(hPipe, &ovRead, &dummy, TRUE);
+                        readPending = false;
+                    }
+                    if (writePending)
+                    {
+                        GetOverlappedResult(hPipe, &ovWrite, &dummy, TRUE);
+                        writePending = false;
+                    }
+                }
+                ResetEvent(hReadEvent);
+                ResetEvent(hWriteEvent);
                 DisconnectNamedPipe(hPipe);
                 OnClientDisconnected();
 
@@ -2076,6 +2114,13 @@ namespace MiDisplay::InputService
                 SetEvent(startedEvent);
             }
             return;
+        }
+
+        // 回写真实附着的桌面名，杜绝快速 Default <-> Winlogon 切桌面竞态导致 DesktopWatcher 失步
+        std::string actualDeskName;
+        if (QueryDesktopNameUtf8(hNewDesk, actualDeskName) && !actualDeskName.empty())
+        {
+            hookAttachedDesktopName_ = actualDeskName;
         }
 
         t_hookRuntime = this;

@@ -1257,7 +1257,21 @@ namespace SoftKvm
             {
                 return false;
             }
-            return calibrationActiveFlag || (config.enabled && config.role == KvmRole::Controller);
+            // 实屏校准仅在普通交互桌面进行，交由本地钩子同步处理蓝带命中吞并与 Esc 退出，避免点击穿透
+            if (calibrationActiveFlag)
+            {
+                return false;
+            }
+            if (!config.enabled)
+            {
+                return false;
+            }
+            if (config.role == KvmRole::Controller)
+            {
+                return true;
+            }
+            // 被控端在 ControlledByPeer 期间启用轻量 3×Esc 监听，确保在 UAC / Winlogon 安全桌面也可按 3×Esc 紧急收回
+            return config.role == KvmRole::Controlled && sm.State() == KvmState::ControlledByPeer;
         }
 
         void PostSyncServicePolicy() noexcept
@@ -1291,6 +1305,10 @@ namespace SoftKvm
             else if (calibrationActiveFlag)
             {
                 policy.mode = CaptureMode::CalibrationActive;
+            }
+            else if (config.role == KvmRole::Controlled && sm.State() == KvmState::ControlledByPeer)
+            {
+                policy.mode = CaptureMode::ControlledWatchEsc;
             }
             else if (sm.State() == KvmState::ArmedLocal)
             {
@@ -3067,7 +3085,7 @@ namespace SoftKvm
                         svcBatch.sessionId = activeControlledSid;
                         svcBatch.requestCursorSample = requestCursorSample;
                         MiDisplay::InputService::InjectAckPayload ack{};
-                        if (inputServiceClient.SubmitInjectBatch(svcBatch, ack, 40u))
+                        if (inputServiceClient.SubmitInjectBatch(svcBatch, ack, 100u))
                         {
                             ++stats.sendBatches;
                             if (ack.maxSendUs > stats.maxSendUs)
@@ -3095,13 +3113,23 @@ namespace SoftKvm
                             svcFallbackOps.clear();
                             return;
                         }
-                        // 超时或管道断开：无缝切换并回放尚未送达的本批操作至本机 SendInput
+                        // 仅在管道已断开时本地重放；若管道仍在线但单批超过 100ms（如 Winlogon 桌面切换瞬时抖动），
+                        // 避免服务端稍后落盘 + 本地二次重放造成双击/双打
                         useService = false;
-                        uint64_t const prevFails = stats.sendFailCount;
-                        replayFallbackOpsLocal();
-                        if (outSendFailDelta && stats.sendFailCount >= prevFails)
+                        bool const pipeStillConnected = inputServiceClient.IsConnected();
+                        if (!pipeStillConnected)
                         {
-                            *outSendFailDelta = static_cast<uint32_t>(stats.sendFailCount - prevFails);
+                            uint64_t const prevFails = stats.sendFailCount;
+                            replayFallbackOpsLocal();
+                            if (outSendFailDelta && stats.sendFailCount >= prevFails)
+                            {
+                                *outSendFailDelta = static_cast<uint32_t>(stats.sendFailCount - prevFails);
+                            }
+                        }
+                        else
+                        {
+                            svcBatch.opCount = 0u;
+                            svcFallbackOps.clear();
                         }
                         if (requestCursorSample && outCursor != nullptr && outCursorOk != nullptr)
                         {
@@ -5402,7 +5430,7 @@ namespace SoftKvm
                             }
                             int32_t dx = ev.dx;
                             int32_t dy = ev.dy;
-                            if (dx == 0 && dy == 0)
+                            if (ev.kind == HookEventKind::MouseMoveAbs && dx == 0 && dy == 0)
                             {
                                 dx = static_cast<int32_t>(pt.x - lockAnchorPt.x);
                                 dy = static_cast<int32_t>(pt.y - lockAnchorPt.y);

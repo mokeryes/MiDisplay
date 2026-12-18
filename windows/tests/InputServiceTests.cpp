@@ -899,6 +899,118 @@ namespace
             ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, 1u, shaLower, ""),
             ServiceUpdateState::UpToDate);
     }
+
+    void TestHookEngineCrossBoundaryPairingAndControlledEsc()
+    {
+        ControllerHookPolicyEngine eng;
+        UpdateCapturePolicyPayload pol{};
+        pol.hookRelayEnabled = true;
+
+        // 1. 本地 CrossingArmed 按住 'W' 与鼠标左键，跨入 CrossedToPeer 后松开：
+        //    配对 Up 必须放行还给本机 OS (consume == false)，杜绝本机粘键或拖拽卡死
+        pol.mode = CaptureMode::CrossingArmed;
+        eng.ApplyPolicy(pol);
+        {
+            RawKeyInput kDown{};
+            kDown.vk = 'W';
+            kDown.isKeyDown = true;
+            kDown.timestampMs = 100u;
+            auto d = eng.OnKey(kDown);
+            EXPECT_FALSE(d.consume);
+
+            RawMouseInput mDown{};
+            mDown.kind = HookEventKind::MouseButton;
+            mDown.buttonOrWheel = 0u;
+            mDown.flags = 1u;
+            mDown.timestampMs = 105u;
+            auto dm = eng.OnMouse(mDown);
+            EXPECT_FALSE(dm.consume);
+        }
+
+        pol.mode = CaptureMode::CrossedToPeer;
+        eng.ApplyPolicy(pol);
+        {
+            RawKeyInput kUp{};
+            kUp.vk = 'W';
+            kUp.isKeyDown = false;
+            kUp.timestampMs = 120u;
+            auto d = eng.OnKey(kUp);
+            EXPECT_FALSE(d.consume);
+            EXPECT_TRUE(d.emitEvent);
+
+            RawMouseInput mUp{};
+            mUp.kind = HookEventKind::MouseButton;
+            mUp.buttonOrWheel = 0u;
+            mUp.flags = 0u;
+            mUp.timestampMs = 125u;
+            auto dm = eng.OnMouse(mUp);
+            EXPECT_FALSE(dm.consume);
+            EXPECT_TRUE(dm.emitEvent);
+        }
+
+        // 2. CrossedToPeer 期间按下 Alt (消费)，退回 CrossingArmed 后松开 Alt：
+        //    孤儿 Alt Up 必须被吞并 (consume == true, emitEvent == false)，防止误激活本地菜单栏
+        {
+            RawKeyInput altDown{};
+            altDown.vk = kVkLMenu;
+            altDown.isKeyDown = true;
+            altDown.timestampMs = 200u;
+            auto d = eng.OnKey(altDown);
+            EXPECT_TRUE(d.consume);
+            EXPECT_TRUE(d.emitEvent);
+        }
+        pol.mode = CaptureMode::CrossingArmed;
+        eng.ApplyPolicy(pol);
+        {
+            RawKeyInput altUp{};
+            altUp.vk = kVkLMenu;
+            altUp.isKeyDown = false;
+            altUp.timestampMs = 220u;
+            auto d = eng.OnKey(altUp);
+            EXPECT_TRUE(d.consume);
+            EXPECT_FALSE(d.emitEvent);
+        }
+
+        // 3. ControlledWatchEsc 模式下：鼠标零事件放行，3×Esc 在安全桌面仍可触发紧急收回
+        pol.mode = CaptureMode::ControlledWatchEsc;
+        eng.ApplyPolicy(pol);
+        {
+            RawMouseInput mv{};
+            mv.kind = HookEventKind::MouseMoveAbs;
+            mv.x = 500;
+            mv.y = 400;
+            mv.timestampMs = 300u;
+            auto dm = eng.OnMouse(mv);
+            EXPECT_FALSE(dm.consume);
+            EXPECT_FALSE(dm.emitEvent);
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            RawKeyInput escDown{};
+            escDown.vk = kVkEscape;
+            escDown.isKeyDown = true;
+            escDown.timestampMs = 400u + static_cast<uint64_t>(i) * 150u;
+            auto d = eng.OnKey(escDown);
+            if (i < 2)
+            {
+                EXPECT_FALSE(d.consume);
+                EXPECT_FALSE(d.emitEvent);
+            }
+            else
+            {
+                EXPECT_TRUE(d.consume);
+                EXPECT_TRUE(d.emitEvent);
+                EXPECT_TRUE(d.requestLocalUnclip);
+                EXPECT_EQ(d.event.kind, HookEventKind::EmergencyEscTriggered);
+                EXPECT_EQ(eng.Mode(), CaptureMode::Idle);
+            }
+            RawKeyInput escUp{};
+            escUp.vk = kVkEscape;
+            escUp.isKeyDown = false;
+            escUp.timestampMs = escDown.timestampMs + 20u;
+            (void)eng.OnKey(escUp);
+        }
+    }
 } // namespace
 
 int main()
@@ -915,6 +1027,7 @@ int main()
     RunTest("HookEngineToggleHotkeyAndModifiers", TestHookEngineToggleHotkeyAndModifiers);
     RunTest("DesktopSwitchPolicy", TestDesktopSwitchPolicy);
     RunTest("ServiceVersionPolicy", TestServiceVersionPolicy);
+    RunTest("HookEngineCrossBoundaryPairingAndControlledEsc", TestHookEngineCrossBoundaryPairingAndControlledEsc);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
