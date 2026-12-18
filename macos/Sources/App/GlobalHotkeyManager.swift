@@ -14,156 +14,31 @@ extension HotkeyBinding {
     }
 }
 
-// MARK: - 基于 Carbon RegisterEventHotKey 的免辅助功能权限全局热键管理器
+// MARK: - 全局切源热键已停用（仅保留空实现以兼容历史引用，不再注册任何 Carbon HotKey）
 
 @MainActor
 final class GlobalHotkeyManager {
-    private static let hotKeySignature: OSType = 0x4D53_484B // 'MSHK'
-
     var onTrigger: ((InputSource) -> Void)?
     var onRegistrationStatusesChanged: (([InputSource: InputHotkeyRegistrationStatus]) -> Void)?
 
-    private var eventHandlerRef: EventHandlerRef?
-    private var registeredRefs: [UInt32: EventHotKeyRef] = [:]
-    private var idToSource: [UInt32: InputSource] = [:]
-    private var currentBindings: [InputSource: HotkeyBinding] = [:]
-    private var conflictTracker = InputHotkeyConflictTracker()
     private(set) var isSuspended = false
 
     var registrationStatuses: [InputSource: InputHotkeyRegistrationStatus] {
-        conflictTracker.statuses
+        [:]
     }
 
-    init() {
-        installHandlerIfNeeded()
+    init() {}
+
+    func apply(bindings _: [InputSource: HotkeyBinding]) {
+        onRegistrationStatusesChanged?([:])
     }
 
-    deinit {
-        for (_, ref) in registeredRefs {
-            UnregisterEventHotKey(ref)
-        }
-        registeredRefs.removeAll()
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
-        }
-    }
-
-    func apply(bindings: [InputSource: HotkeyBinding]) {
-        currentBindings = bindings.filter { $0.value.isValid }
-        guard !isSuspended else {
-            let validSources = Set(currentBindings.keys)
-            var changed = false
-            for source in Array(conflictTracker.statuses.keys) where !validSources.contains(source) {
-                conflictTracker.remove(source: source)
-                changed = true
-            }
-            if changed {
-                onRegistrationStatusesChanged?(conflictTracker.statuses)
-            }
-            return
-        }
-        rebuildCarbonRegistrations()
-    }
-
-    /// 录制新快捷键期间临时挂起并注销全局热键，避免录制已有组合键时被 Carbon 吞掉或自我触发
     func suspend() {
-        guard !isSuspended else { return }
         isSuspended = true
-        unregisterAll()
     }
 
     func resume() {
-        guard isSuspended else { return }
         isSuspended = false
-        rebuildCarbonRegistrations()
-    }
-
-    private func installHandlerIfNeeded() {
-        guard eventHandlerRef == nil else { return }
-        var eventSpec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let callback: EventHandlerUPP = { _, eventRef, userData -> OSStatus in
-            guard let eventRef, let userData else {
-                return OSStatus(eventNotHandledErr)
-            }
-            var hotKeyID = EventHotKeyID()
-            let status = GetEventParameter(
-                eventRef,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hotKeyID
-            )
-            guard status == noErr else { return status }
-            guard hotKeyID.signature == GlobalHotkeyManager.hotKeySignature else {
-                return OSStatus(eventNotHandledErr)
-            }
-            let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-            let id = hotKeyID.id
-            MainActor.assumeIsolated {
-                manager.dispatchHotKey(id: id)
-            }
-            return noErr
-        }
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            callback,
-            1,
-            &eventSpec,
-            selfPtr,
-            &eventHandlerRef
-        )
-    }
-
-    private func dispatchHotKey(id: UInt32) {
-        guard !isSuspended, let source = idToSource[id] else { return }
-        onTrigger?(source)
-    }
-
-    private func rebuildCarbonRegistrations() {
-        installHandlerIfNeeded()
-        unregisterAll()
-        conflictTracker.reset()
-
-        for source in InputSource.allCases {
-            guard let binding = currentBindings[source], binding.isValid else { continue }
-            let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: source.carbonHotKeyId)
-            var ref: EventHotKeyRef?
-            let status = RegisterEventHotKey(
-                binding.keyCode,
-                binding.carbonModifiers,
-                hotKeyID,
-                GetApplicationEventTarget(),
-                0,
-                &ref
-            )
-            let effectiveStatus: OSStatus = (status == noErr && ref == nil) ? OSStatus(paramErr) : status
-            let mapped = conflictTracker.record(source: source, binding: binding, osStatus: effectiveStatus)
-            if status == noErr, let ref {
-                registeredRefs[source.carbonHotKeyId] = ref
-                idToSource[source.carbonHotKeyId] = source
-            } else if let reason = mapped.errorReason {
-                AppLogger.shared.warning(
-                    "全局切源热键注册受阻 [\(source.displayName)]: \(reason)",
-                    category: .hotkey
-                )
-            }
-        }
-        onRegistrationStatusesChanged?(conflictTracker.statuses)
-    }
-
-    private func unregisterAll() {
-        for (_, ref) in registeredRefs {
-            UnregisterEventHotKey(ref)
-        }
-        registeredRefs.removeAll()
-        idToSource.removeAll()
     }
 }
 

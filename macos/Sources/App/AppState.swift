@@ -126,14 +126,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    @Published var offHostAutoDisconnectEnabled: Bool {
-        didSet {
-            guard offHostAutoDisconnectEnabled != oldValue else { return }
-            Config.offHostAutoDisconnectEnabled = offHostAutoDisconnectEnabled
-            AppLogger.shared.info("异机分屏自动软断开拓扑已\(offHostAutoDisconnectEnabled ? "开启" : "关闭")", category: .displayPower)
-            evaluateOffHostDisconnect()
-        }
-    }
+    /// 异机分屏自动软断开拓扑：始终默认静默开启（不再暴露 UI 开关）
+    private let offHostAutoDisconnectEnabled = true
 
     @Published var debugLoggingEnabled: Bool {
         didSet {
@@ -148,8 +142,6 @@ final class AppState: ObservableObject {
     @Published var diagnosticLogNoticeIsError = false
     private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
 
-    @Published var inputHotkeys: [InputSource: HotkeyBinding]
-    @Published private(set) var inputHotkeyStatuses: [InputSource: InputHotkeyRegistrationStatus] = [:]
     @Published private(set) var trustedPeerSlots: [TrustedPeerSlot] = []
     @Published private(set) var builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:]
     @Published private(set) var activeAudioOutput: AudioOutputDeviceInfo?
@@ -167,16 +159,10 @@ final class AppState: ObservableObject {
             localSeamWarpEngine.isEnabled = localSeamWarpEnabled
             localSeamWarpEngine.resetTracking()
             reconcileLocalSeamWarpMonitor()
-            AppLogger.shared.info("本地异构 PPI 接缝重映射已\(localSeamWarpEnabled ? "开启" : "关闭")", category: .peer)
+            AppLogger.shared.info("按物理尺寸跨屏已\(localSeamWarpEnabled ? "开启" : "关闭")", category: .peer)
         }
     }
     @Published private(set) var isLocalSeamWarpRecommended: Bool = false
-    @Published var inputHotkeyTarget: InputHotkeyTarget {
-        didSet {
-            guard inputHotkeyTarget != oldValue else { return }
-            inputHotkeyStore.inputHotkeyTarget = inputHotkeyTarget
-        }
-    }
     @Published var syncInputSwitchInPanel: Bool {
         didSet {
             guard syncInputSwitchInPanel != oldValue else { return }
@@ -230,7 +216,6 @@ final class AppState: ObservableObject {
     private var softKvmCancellable: AnyCancellable?
     private var screenCalibrationCancellable: AnyCancellable?
     private let inputHotkeyStore = InputHotkeyStore()
-    private let globalHotkeyManager = GlobalHotkeyManager()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
     private let audioOutputMonitor = SystemAudioOutputMonitor()
     private var localSeamWarpEngine = LocalSeamWarpEngine(isEnabled: false)
@@ -277,15 +262,11 @@ final class AppState: ObservableObject {
         self.showPictureControlsInPanel = Config.showPictureControlsInPanel
         self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
         self.showTopologyRebuildInPanel = Config.showTopologyRebuildInPanel
-        self.offHostAutoDisconnectEnabled = Config.offHostAutoDisconnectEnabled
         let initialDebugLogging = Config.debugLoggingEnabled
         self.debugLoggingEnabled = initialDebugLogging
         AppLogger.shared.isDebugEnabled = initialDebugLogging
         self.lastObservedClamshellClosed = SystemDisplayManager.isClamshellClosed()
-        let hotkeyStore = self.inputHotkeyStore
-        self.inputHotkeys = hotkeyStore.allBindings()
-        self.inputHotkeyTarget = hotkeyStore.inputHotkeyTarget
-        self.syncInputSwitchInPanel = hotkeyStore.syncInputSwitchInPanel
+        self.syncInputSwitchInPanel = self.inputHotkeyStore.syncInputSwitchInPanel
         let savedAudioMode = UserDefaults.standard.string(forKey: Self.audioVolumeRoutingModeKey)
             .flatMap(AudioVolumeRoutingMode.init(rawValue:)) ?? .followActiveOutputDevice
         self.audioVolumeRoutingMode = savedAudioMode
@@ -317,7 +298,6 @@ final class AppState: ObservableObject {
         wirePermissionManager()
         wireAudioOutputMonitor()
         wireVolumeKeyInterceptor()
-        wireGlobalHotkeys()
         wirePeerLink()
 
         activeObserver = NotificationCenter.default.addObserver(
@@ -819,9 +799,6 @@ final class AppState: ObservableObject {
         if case .monitor(let boundId) = brightnessKeyTarget, boundId == id {
             brightnessKeyTarget = .cursor
         }
-        if case .monitor(let boundId) = inputHotkeyTarget, boundId == id {
-            inputHotkeyTarget = .allOnline
-        }
         persistMonitors()
         evaluateOffHostDisconnect()
         objectWillChange.send()
@@ -1042,9 +1019,13 @@ final class AppState: ObservableObject {
     }
 
     func removeTrustedPeerSlot(_ slot: TrustedPeerSlot) {
-        trustedPeerSlots.removeAll { $0.peerHostId == slot.peerHostId }
+        forgetPeer(hostId: slot.peerHostId)
+    }
+
+    func forgetPeer(hostId: String) {
+        trustedPeerSlots.removeAll { $0.peerHostId == hostId }
         persistTrustedPeerSlots()
-        if peerLink.pairedPeer?.peerHostId == slot.peerHostId {
+        if peerLink.pairedPeer?.peerHostId == hostId {
             peerLink.unpair()
         }
     }
@@ -3837,37 +3818,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    func inputHotkey(for source: InputSource) -> HotkeyBinding? {
-        inputHotkeys[source]
-    }
-
-    func setInputHotkey(_ binding: HotkeyBinding?, for source: InputSource) {
-        guard inputHotkeyStore.setBinding(binding, for: source) else { return }
-        inputHotkeys = inputHotkeyStore.allBindings()
-        globalHotkeyManager.apply(bindings: inputHotkeys)
-    }
-
-    func suspendGlobalHotkeys() {
-        globalHotkeyManager.suspend()
-    }
-
-    func resumeGlobalHotkeys() {
-        globalHotkeyManager.resume()
-    }
-
-    func resolvedInputHotkeyTargets() -> [MonitorController] {
-        let targetIds = InputHotkeyResolver.resolveTargets(
-            for: inputHotkeyTarget,
-            monitors: hotkeyMonitorCandidates,
-            selectedMonitorId: selectedMonitorId,
-            cursorDisplayId: displayIdUnderMouse(),
-            systemDisplays: systemDisplays
-        )
-        return targetIds.compactMap { id in
-            controllers.first(where: { $0.id == id })
-        }
-    }
-
     private func willSwitchingDisplaysLeaveLocalZeroActive(_ switchedDisplayIds: Set<CGDirectDisplayID>) -> Bool {
         guard !switchedDisplayIds.isEmpty else { return false }
         let activeLocalIds = Set(systemDisplays.filter { $0.isActive && !$0.isVirtual }.map(\.id))
@@ -3937,69 +3887,6 @@ final class AppState: ObservableObject {
                     switchExternalDisplayInput(ext, to: matched.spec)
                 }
             }
-        }
-    }
-
-    private func wireGlobalHotkeys() {
-        globalHotkeyManager.onTrigger = { [weak self] source in
-            self?.handleGlobalInputHotkey(source)
-        }
-        globalHotkeyManager.onRegistrationStatusesChanged = { [weak self] statuses in
-            self?.inputHotkeyStatuses = statuses
-        }
-        globalHotkeyManager.apply(bindings: inputHotkeys)
-        inputHotkeyStatuses = globalHotkeyManager.registrationStatuses
-    }
-
-    private func handleGlobalInputHotkey(_ source: InputSource) {
-        let targets = resolvedInputHotkeyTargets()
-        let cursorDisplay = displayIdUnderMouse()
-
-        guard !targets.isEmpty else {
-            InputSwitchHUD.shared.show(
-                symbolName: source.symbolName,
-                title: "无在线显示器可切换至 \(source.displayName)",
-                subtitle: controllers.isEmpty ? "请先添加并连接显示器" : "目标显示器当前离线",
-                isOnline: false,
-                targetDisplayId: cursorDisplay
-            )
-            return
-        }
-
-        var switchedAnyToPeer = false
-        var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
-        for controller in targets {
-            controller.switchSource(source.sourceId)
-            if isTargetPortOwnedByPeer(source.sourceId, on: controller) {
-                switchedAnyToPeer = true
-                if let did = displayIdentityMapping.displayIdByMonitorId[controller.id] {
-                    switchedToPeerDisplayIds.insert(did)
-                }
-            }
-        }
-        if switchedAnyToPeer {
-            softKvm.notifyInputSourceSwitchedToPeer(
-                forceIfLocalZeroDisplay: willSwitchingDisplaysLeaveLocalZeroActive(switchedToPeerDisplayIds)
-            )
-        }
-
-        if targets.count >= 2 {
-            let names = targets.map { resolvedMonitorName(for: $0) }.joined(separator: " + ")
-            InputSwitchHUD.shared.show(
-                symbolName: source == .usbc ? "cable.connector" : "display.2",
-                title: "已切换至 \(source.displayName) · \(targets.count) 台显示器",
-                subtitle: names,
-                isOnline: true,
-                targetDisplayId: cursorDisplay
-            )
-        } else if let single = targets.first {
-            InputSwitchHUD.shared.show(
-                symbolName: source.symbolName,
-                title: "\(resolvedMonitorName(for: single)) → \(source.displayName)",
-                subtitle: nil,
-                isOnline: true,
-                targetDisplayId: displayIdentityMapping.displayIdByMonitorId[single.id] ?? cursorDisplay
-            )
         }
     }
 }
