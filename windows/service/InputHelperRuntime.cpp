@@ -1820,17 +1820,13 @@ namespace MiDisplay::InputService
                 {
                     flushBatch();
                     INPUT in = BuildAbsoluteWarpInput(op.param1, op.param2);
-                    UINT const sent = TimedSendInputs(
+                    (void)TimedSendInputs(
                         &in,
                         1u,
                         qpcFreq_,
                         sendOkCount,
                         sendFailCount,
                         maxSendUs);
-                    if (sent == 0u)
-                    {
-                        SetCursorPos(op.param1, op.param2);
-                    }
                     break;
                 }
 
