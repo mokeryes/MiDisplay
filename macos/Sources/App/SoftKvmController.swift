@@ -150,6 +150,7 @@ final class SoftKvmController: ObservableObject {
 
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
     private var lastOutboundCrossingEpochMs: Int64 = 0
+    private var lastRemoteFocusInboundBatchWarnMs: Int64 = 0
     private var canonicalWallEpochOffsetMs: Int64 = PeerLayoutEngine.currentEpochMs() - Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
     private var lastStateMachineNowMs: Int64 = 0
     private var hasActiveSessionOrReverseDragState: Bool {
@@ -3126,6 +3127,25 @@ final class SoftKvmController: ObservableObject {
         let wasRemoteFocus = stateMachine.state.isPooledRemoteFocus
         let leavingSessionId = stateMachine.activeSessionId ?? 0
 
+        let clockSnap = peerLink.clockSyncSnapshot
+        let effects = stateMachine.handleIncomingCrossEnter(
+            payload,
+            context: buildContext(),
+            nowMs: nowMs,
+            epsilonUs: clockSnap.epsilonUs
+        )
+        if effects.isEmpty && stateMachine.state.isPooledRemoteFocus {
+            AppLogger.shared.info(
+                "[KVM-GLARE] Mac 跨出优先，忽略对端并发 0x30 (peerSid=#\(payload.sessionId), activeSid=#\(stateMachine.activeSessionId ?? 0), peerUnifiedTsUs=\(payload.unifiedTsUs.map(String.init) ?? "nil"), prevSessionId=\(payload.prevSessionId.map(String.init) ?? "nil"))",
+                category: .peer
+            )
+            return
+        }
+        guard stateMachine.state.isPooledLocalFocus else {
+            applyEffects(effects)
+            return
+        }
+
         if wasRemoteFocus && deferredDragSM.hasActiveSession {
             // 路径 A：v2 对称 0x30 划回源设备，取消源端菜单栏停泊并续接原生拖拽
             let dragEffects = deferredDragSM.handleCrossLeaveReturnedToSource(sessionId: leavingSessionId)
@@ -3148,16 +3168,7 @@ final class SoftKvmController: ObservableObject {
         remoteCapsLockOn = false
         injectedCursorPos = clampToActiveLocalDisplays(CGPoint(x: payload.entryX, y: payload.entryY))
 
-        let clockSnap = peerLink.clockSyncSnapshot
-        let effects = stateMachine.handleIncomingCrossEnter(
-            payload,
-            context: buildContext(),
-            nowMs: nowMs,
-            epsilonUs: clockSnap.epsilonUs
-        )
         applyEffects(effects)
-
-        guard stateMachine.state.isPooledLocalFocus else { return }
 
         if wasRemoteFocus && leavingSessionId != 0 {
             lastCrossLeaveSessionId = leavingSessionId
@@ -3353,7 +3364,18 @@ final class SoftKvmController: ObservableObject {
         )
         applyEffects(effects)
 
-        guard stateMachine.state.isPooledLocalFocus else { return }
+        guard stateMachine.state.isPooledLocalFocus else {
+            if stateMachine.state.isPooledRemoteFocus,
+               !batch.events.isEmpty,
+               nowMs - lastRemoteFocusInboundBatchWarnMs >= 2_000 {
+                lastRemoteFocusInboundBatchWarnMs = nowMs
+                AppLogger.shared.warning(
+                    "[KVM-DIAG] 处于 PooledRemoteFocus(#\(stateMachine.activeSessionId ?? 0)) 时收到对端非空 0x32 实帧 (batchSid=#\(batch.sessionId), events=\(batch.events.count))，保持原状态静默忽略（不自动触发 emergency_reclaim）",
+                    category: .peer
+                )
+            }
+            return
+        }
 
         if stateMachine.isCrossingArmedOnRemote != prevArmedOnRemote,
            !isCalibrationSessionActive,
