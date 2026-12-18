@@ -6767,8 +6767,6 @@ std::wstring SettingsWindow::BuildSynergySignature() const
         + std::to_wstring(kvmCfg.toggleVk) + L":"
         + (kvmCfg.swapCmdCtrl ? L"1:" : L"0:")
         + (kvmCfg.followFocusOnInputSwitch ? L"1:" : L"0:")
-        + (kvmCfg.role == SoftKvm::KvmRole::Controller ? L"RC:" : L"RD:")
-        + std::to_wstring(kvmCfg.roleUpdatedAtMs) + L":"
         + (m_recordingKvmTrigger ? L"R1:" : L"R0:")
         + m_kvmTriggerHint + L":"
         + (m_snapshot.kvmProcessElevated ? L"E1:" : L"E0:")
@@ -7546,62 +7544,7 @@ void SettingsWindow::RebuildSynergyPane()
         return row;
     };
 
-    // 跨屏键鼠开关
-    ctrlCardBody.Children().Append(makeSimpleToggleRow(
-        L"跨屏键鼠",
-        m_kvmEnabledToggle,
-        kvmCfg.enabled,
-        [this](bool on) {
-            auto cfg = Config::LoadSoftKvmConfig();
-            cfg.enabled = on;
-            Config::SaveSoftKvmConfig(cfg);
-            if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
-            m_lastSynergySig = BuildSynergySignature();
-        }));
-
-    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
-
-    // 设备角色：[ 主控 | 被控 ]（严格单向；被控端自动隐藏仅主控端才有效的「穿越快捷键」与「切源自动跟随焦点」行）
-    auto controllerOnlyRows = std::make_shared<std::vector<winrt::Microsoft::UI::Xaml::UIElement>>();
-    {
-        Grid roleRow;
-        roleRow.ColumnSpacing(12.0);
-        ColumnDefinition rc0; rc0.Width(GridLength{ 1.0, GridUnitType::Star });
-        ColumnDefinition rc1; rc1.Width(GridLength{ 0.0, GridUnitType::Auto });
-        roleRow.ColumnDefinitions().Append(rc0);
-        roleRow.ColumnDefinitions().Append(rc1);
-
-        TextBlock roleTitle;
-        roleTitle.Text(L"设备角色");
-        roleTitle.FontSize(13.5);
-        roleTitle.FontWeight(FontWeights::Medium());
-        roleTitle.Foreground(Ui::Brush(m_palette.Ink));
-        roleTitle.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(roleTitle, 0);
-        roleRow.Children().Append(roleTitle);
-
-        m_kvmRoleSegment = LiquidGlass::SegmentedCapsule(m_palette, 32.0, false);
-        m_kvmRoleSegment.SetLabels(
-            { L"主控", L"被控" },
-            kvmCfg.role == SoftKvm::KvmRole::Controller ? 0 : 1);
-        m_kvmRoleSegment.OnSelectionChanged([this, controllerOnlyRows](int idx) {
-            CommitKvmRole(idx == 0 ? SoftKvm::KvmRole::Controller : SoftKvm::KvmRole::Controlled);
-            bool const showControllerRows = (idx == 0);
-            for (auto const& row : *controllerOnlyRows)
-            {
-                row.Visibility(showControllerRows ? winrt::Microsoft::UI::Xaml::Visibility::Visible : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            }
-        });
-        auto segRoot = m_kvmRoleSegment.Root();
-        segRoot.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(segRoot, 1);
-        roleRow.Children().Append(segRoot);
-        ctrlCardBody.Children().Append(roleRow);
-    }
-
-    ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
-
-    // 穿越快捷键（Toggle 模式：可点击录制自定义组合 + 一键恢复默认 Ctrl + Alt + K；不增设回报率选项）
+    // 穿越快捷键（Symmetric KVM v2 对等常驻：可点击录制自定义组合 + 一键恢复默认 Ctrl + Alt + K）
     auto makeStaticSpecRow = [&](wchar_t const* rowTitle, wchar_t const* specText) {
         Grid row;
         row.ColumnSpacing(12.0);
@@ -7655,14 +7598,14 @@ void SettingsWindow::RebuildSynergyPane()
         titleCol.VerticalAlignment(VerticalAlignment::Center);
 
         TextBlock trigTitle;
-        trigTitle.Text(L"穿越快捷键");
+        trigTitle.Text(L"光标锁定快捷键");
         trigTitle.FontSize(13.5);
         trigTitle.FontWeight(FontWeights::Medium());
         trigTitle.Foreground(Ui::Brush(m_palette.Ink));
         titleCol.Children().Append(trigTitle);
 
         TextBlock trigSub;
-        trigSub.Text(L"按一次切换跨屏通道开关");
+        trigSub.Text(L"锁定当前屏幕或解锁跨屏；紧急收回后可按此恢复");
         trigSub.FontSize(11.5);
         trigSub.Foreground(Ui::Brush(m_palette.Titanium));
         titleCol.Children().Append(trigSub);
@@ -7690,7 +7633,7 @@ void SettingsWindow::RebuildSynergyPane()
         recPill.BorderBrush(Ui::Brush(m_recordingKvmTrigger ? m_palette.InkCapsuleFill : m_palette.Hairline));
         recPill.BorderThickness(ThicknessHelper::FromUniformLength(1.0));
         recPill.VerticalAlignment(VerticalAlignment::Center);
-        ToolTipService::SetToolTip(recPill, box_value(L"点击录制自定义跨屏切换快捷键（按 Esc 取消）"));
+        ToolTipService::SetToolTip(recPill, box_value(L"点击录制自定义跨屏锁定快捷键（按 Esc 取消）"));
 
         TextBlock recText;
         recText.Text(shortcutLabel);
@@ -7759,14 +7702,12 @@ void SettingsWindow::RebuildSynergyPane()
         }
 
         auto triggerHairline = CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 });
-        controllerOnlyRows->push_back(triggerBlock);
-        controllerOnlyRows->push_back(triggerHairline);
         ctrlCardBody.Children().Append(triggerBlock);
         ctrlCardBody.Children().Append(triggerHairline);
     }
     ctrlCardBody.Children().Append(makeStaticSpecRow(L"按键映射", L"Option → Win · Cmd → Alt"));
 
-    // 切源跟随焦点（仅主控端有效）
+    // 切源跟随焦点（双端对等常驻显示）
     {
         auto followHairline = CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 });
         auto followRow = makeSimpleToggleRow(
@@ -7780,18 +7721,8 @@ void SettingsWindow::RebuildSynergyPane()
                 if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
                 m_lastSynergySig = BuildSynergySignature();
             });
-        controllerOnlyRows->push_back(followHairline);
-        controllerOnlyRows->push_back(followRow);
         ctrlCardBody.Children().Append(followHairline);
         ctrlCardBody.Children().Append(followRow);
-    }
-
-    if (kvmCfg.role == SoftKvm::KvmRole::Controlled)
-    {
-        for (auto const& row : *controllerOnlyRows)
-        {
-            row.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-        }
     }
 
     ctrlCardBody.Children().Append(CreateHairline(m_palette, Thickness{ 0.0, 2.0, 0.0, 2.0 }));
@@ -8480,32 +8411,6 @@ void SettingsWindow::ResetKvmTriggerToDefault()
     Config::SaveSoftKvmConfig(cfg);
     if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
     RebuildSynergyPane();
-}
-
-void SettingsWindow::CommitKvmRole(SoftKvm::KvmRole role)
-{
-    auto cfg = Config::LoadSoftKvmConfig();
-    if (cfg.role == role)
-    {
-        return;
-    }
-    auto peerCfg = Config::LoadPeerLinkConfig();
-    cfg.role = role;
-    if (role == SoftKvm::KvmRole::Controller)
-    {
-        cfg.controllerHostId = peerCfg.localHostId;
-    }
-    else
-    {
-        cfg.controllerHostId = peerCfg.IsPaired() ? peerCfg.trustedPeer->peerHostId : std::string{};
-    }
-    int64_t const epochNowMs = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-    cfg.roleUpdatedAtMs = (std::max)(epochNowMs, cfg.roleUpdatedAtMs + 1);
-    Config::SaveSoftKvmConfig(cfg);
-    // AppState::ReloadSoftKvmConfig 会重载引擎（角色切换时先安全清理再重载钩子）并立即向对端发送 0x34 role_sync
-    if (OnCommand) OnCommand(TrayProtocol::Command::ReloadSoftKvmConfig, 0);
-    m_lastSynergySig = BuildSynergySignature();
 }
 
 void SettingsWindow::CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk)

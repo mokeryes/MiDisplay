@@ -231,6 +231,10 @@ final class AppState: ObservableObject {
         softKvm.lockedPeerDisplayName
     }
 
+    var kvmActiveFocusHostName: String {
+        softKvm.activeFocusHostDisplayName
+    }
+
     var kvmToggleHotkey: SoftKvmToggleHotkeyConfig {
         get { softKvm.toggleHotkey }
         set { softKvm.toggleHotkey = newValue }
@@ -242,6 +246,10 @@ final class AppState: ObservableObject {
 
     func toggleKvmCrossing() {
         softKvm.toggleCrossingModeFromUI()
+    }
+
+    func toggleKvmCursorLock() {
+        softKvm.toggleCursorLock()
     }
 
     func reclaimKvmCursor() {
@@ -971,6 +979,12 @@ final class AppState: ObservableObject {
         clipboardSync.kvmStateProvider = { [weak self] in
             self?.softKvm.liveStateMachineState ?? .locked
         }
+        clipboardSync.kvmActiveSessionIdProvider = { [weak self] in
+            self?.softKvm.activeSessionId
+        }
+        clipboardSync.isReverseInboundDragEligibleProvider = { [weak self] in
+            self?.softKvm.isReverseInboundDragEligible ?? false
+        }
         clipboardSync.onReverseDragSyncReceived = { [weak self] payload in
             self?.softKvm.handleIncomingReverseDragSync(payload)
         }
@@ -1280,7 +1294,9 @@ final class AppState: ObservableObject {
         let kvmState = softKvm.liveStateMachineState
         guard let cgPoint = CGEvent(source: nil)?.location else { return }
         let hittingCrossSeam = softKvm.isCursorHittingCrossDeviceSeam(cgPoint)
-        if screenCalibration.isActive || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam) {
+        if screenCalibration.isActive
+            || softKvm.isPeerLeaseHoldingLocalCursor
+            || LocalSeamWarpEngine.isSuppressed(by: kvmState, isHittingCrossDeviceSeam: hittingCrossSeam) {
             localSeamWarpEngine.resetTracking()
             return
         }
@@ -3115,7 +3131,7 @@ final class AppState: ObservableObject {
             "Debug Logging: \(debugLoggingEnabled ? "enabled" : "disabled")",
             "Off-Host Auto-Disconnect: \(offHostAutoDisconnectEnabled ? "enabled" : "disabled") (activeAutoDisconnected=\(offHostDisconnectState.autoDisconnectedMonitorIds.count))",
             "Permissions: accessibility=\(permissionSnapshot.accessibility) (mediaTapActive=\(volumeTapActive)), bluetooth=\(blePermLabel), localNetwork=\(localNetLabel)",
-            "Peer Link: \(peerLink.diagnosticSummary(role: softKvm.role))",
+            "Peer Link: \(peerLink.diagnosticSummary(kvmStateLabel: softKvm.currentState.logLabel))",
             "Display Snapshot: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
             "Configured Monitors: \(controllers.count)",
         ]

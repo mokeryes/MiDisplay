@@ -86,6 +86,7 @@ final class PeerLinkController: ObservableObject {
     private var lastSmartMonitorBindingsSnapshot: [PeerSmartMonitorBinding] = []
     private var lastSmartPortClaimsSnapshot: [PeerSmartPortClaim] = []
     private var rttTracker = PeerRttTracker()
+    private var lastClockDiagRefreshUptime: TimeInterval = 0
     private var lastWifiSnapshot: PeerWifiSnapshot?
     private var lastRegionCode: String? = PeerLinkSystemProbe.currentRegionCode()
     private var lastLoggedAdvisoryTag: String = ""
@@ -213,6 +214,22 @@ final class PeerLinkController: ObservableObject {
         if connection.isBulkConnected { return true }
         if case .connected(_, _, let bulkReady) = linkStatus { return bulkReady }
         return false
+    }
+
+    var clockSyncSnapshot: PeerClockSync {
+        connection.clockSyncSnapshot
+    }
+
+    var peerSupportsSymmetricV2: Bool {
+        connection.peerSupportsSymmetricV2
+    }
+
+    func triggerClockSyncWarmupBurst() {
+        connection.triggerClockSyncWarmupBurst()
+    }
+
+    func setClockSyncHighRate(_ pooledActive: Bool) {
+        connection.setClockSyncHighRate(pooledActive)
     }
 
     var pairedDiscoveredHost: PeerDiscoveredHost? {
@@ -961,6 +978,19 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
+        connection.onClockSyncUpdated = { [weak self] clockSnap, symV2 in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let capabilityChanged = (self.linkDiagnostics.peerSupportsSymmetricV2 != symV2)
+                let syncStateChanged = (self.linkDiagnostics.clockSyncSynchronized != clockSnap.isSynchronized)
+                if capabilityChanged || syncStateChanged || (now - self.lastClockDiagRefreshUptime) >= 1.0 {
+                    self.lastClockDiagRefreshUptime = now
+                    self.recomputeLinkDiagnostics()
+                }
+            }
+        }
+
         connection.onPeerUnpaired = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1144,7 +1174,7 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
-    func diagnosticSummary(role: SoftKvmRole) -> String {
+    func diagnosticSummary(kvmStateLabel: String = "locked") -> String {
         let statusLabel: String
         switch linkStatus {
         case .unpaired:
@@ -1156,7 +1186,7 @@ final class PeerLinkController: ObservableObject {
         case .connected(_, let ip, let bulkReady):
             statusLabel = "connected(\(ip),bulk=\(bulkReady))"
         }
-        return linkDiagnostics.formattedSummary(statusLabel: statusLabel, roleLabel: role.rawValue)
+        return linkDiagnostics.formattedSummary(statusLabel: statusLabel, kvmStateLabel: kvmStateLabel)
     }
 
     private func startLinkDiagTimer() {
@@ -1208,6 +1238,9 @@ final class PeerLinkController: ObservableObject {
             advisory = .none
         }
 
+        let clockSnap = connection.clockSyncSnapshot
+        let symV2 = connection.peerSupportsSymmetricV2
+
         let report = PeerLinkDiagnosticReport(
             transport: transport,
             activeInterfaceName: activeIface,
@@ -1219,7 +1252,11 @@ final class PeerLinkController: ObservableObject {
             wifi: lastWifiSnapshot,
             rttSummary: rttTracker.diagnosticSummary,
             rttStats: rttTracker.stats,
-            advisory: advisory
+            advisory: advisory,
+            peerSupportsSymmetricV2: symV2,
+            clockSyncSynchronized: clockSnap.isSynchronized,
+            clockSyncMinRttUs: clockSnap.isSynchronized ? clockSnap.minRttUs : nil,
+            clockSyncEpsilonUs: clockSnap.epsilonUs
         )
         if report != linkDiagnostics {
             linkDiagnostics = report
@@ -1237,7 +1274,7 @@ final class PeerLinkController: ObservableObject {
         if isConnected && advisory.isWarning && advisory.diagnosticTag != lastLoggedAdvisoryTag {
             lastLoggedAdvisoryTag = advisory.diagnosticTag
             AppLogger.shared.warning(
-                "PeerLink 控制链路抖动提示: \(advisory.title)（\(advisory.suggestion)）[\(report.formattedSummary(statusLabel: "connected", roleLabel: "local"))]",
+                "PeerLink 控制链路抖动提示: \(advisory.title)（\(advisory.suggestion)）[\(report.formattedSummary(statusLabel: "connected", kvmStateLabel: "symmetric"))]",
                 category: .peer
             )
         } else if !advisory.isWarning {

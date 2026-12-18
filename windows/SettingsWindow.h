@@ -178,7 +178,6 @@ private:
     void CancelKvmTriggerRecording();
     void ResetKvmTriggerToDefault();
     void CommitKvmCustomTrigger(uint32_t modMask, uint32_t vk);
-    void CommitKvmRole(SoftKvm::KvmRole role);
 
     // 页签 3：通用与快捷键
     void RebuildGeneralPane();
@@ -333,7 +332,6 @@ private:
     LiquidGlass::InkToggle m_kvmSwapCmdCtrlToggle{};
     LiquidGlass::InkToggle m_kvmFollowSwitchToggle{};
     LiquidGlass::InkToggle m_kvmInputServiceToggle{};
-    LiquidGlass::SegmentedCapsule m_kvmRoleSegment{};
     bool m_recordingKvmTrigger{ false };
     uint32_t m_kvmRecordingSeenMods{ 0 };
     std::wstring m_kvmTriggerHint;

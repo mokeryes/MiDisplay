@@ -618,10 +618,13 @@ void TrayIcon::ShowContextMenu()
     if (m_kvmCanToggle)
     {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 5, m_kvmCrossingActive ? L"关闭跨屏键鼠" : L"开启跨屏键鼠");
-        if (m_kvmCursorLockedOnPeer)
+        if (m_kvmCrossingActive)
         {
-            AppendMenuW(menu, MF_STRING, 6, L"收回光标至主控端");
+            AppendMenuW(menu, MF_STRING, 6, m_kvmCursorLockedOnPeer ? L"解锁跨屏" : L"锁定当前屏");
+        }
+        else
+        {
+            AppendMenuW(menu, MF_STRING, 5, L"恢复跨屏");
         }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);

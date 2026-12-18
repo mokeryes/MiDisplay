@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,16 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "BleProtocol.h"
 
@@ -101,12 +112,13 @@ namespace PeerProtocol
         DragSessionSync = 0x2B,
         DragDropCommit = 0x2C,
 
-        // Phase 4: Soft KVM Hold-to-Cross 键鼠跨屏与 USB HID 输入传输（Wire Contract v1）
+        // Phase 4: Soft KVM 键鼠跨屏、USB HID 输入传输与对等微秒级时钟同步（v1/v2，严禁占用 0x40..0x46 音频协议号）
         KvmCrossEnter = 0x30,
         KvmCrossLeave = 0x31,
         KvmInputBatch = 0x32,
         KvmKeyUpSweep = 0x33,
         KvmControlSync = 0x34,
+        KvmClockSync = 0x35,
 
         // Phase 5: 跨设备三栏音频混合器控制面
         AudioSessionHello = 0x40,
@@ -141,6 +153,24 @@ namespace PeerProtocol
             | static_cast<uint32_t>(p[3]);
     }
 
+    inline constexpr uint64_t ReadBe64(uint8_t const* p) noexcept
+    {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            v = (v << 8) | static_cast<uint64_t>(p[i]);
+        }
+        return v;
+    }
+
+    inline int64_t ReadBeInt64(uint8_t const* p) noexcept
+    {
+        uint64_t const u = ReadBe64(p);
+        int64_t out = 0;
+        std::memcpy(&out, &u, sizeof(out));
+        return out;
+    }
+
     inline constexpr uint32_t ReadLe32(uint8_t const* p) noexcept
     {
         return static_cast<uint32_t>(p[0])
@@ -169,6 +199,13 @@ namespace PeerProtocol
         {
             p[i] = static_cast<uint8_t>((v >> (56 - i * 8)) & 0xFFu);
         }
+    }
+
+    inline void WriteBeInt64(uint8_t* p, int64_t v) noexcept
+    {
+        uint64_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        WriteBe64(p, u);
     }
 
     inline constexpr void WriteLe32(uint8_t* p, uint32_t v) noexcept
@@ -2479,29 +2516,69 @@ namespace PeerProtocol
         return DecodeCalibrationCursorSync(raw.data(), raw.size());
     }
 
-    // —— 心跳包 JSON（含时钟校准 echoTsMs）——
+    // —— 心跳包 JSON（0x01 / 0x02，含时钟校准 echoTsMs 与 Symmetric KVM v2 可选微秒时标字段）——
+
+    inline constexpr int kKvmSymmetricProtocolVersion = 2;
+
+    struct HeartbeatPingPacket
+    {
+        int64_t tsMs{ 0 };
+        std::optional<int> kvmSymVer;
+        std::optional<int64_t> t1MonoUs;
+
+        bool operator==(HeartbeatPingPacket const&) const = default;
+    };
 
     struct HeartbeatPongPacket
     {
         int64_t tsMs{ 0 };
         int64_t echoTsMs{ 0 };
+        std::optional<int> kvmSymVer;
+        std::optional<int64_t> t1MonoUs;
+        std::optional<int64_t> t2MonoUs;
+        std::optional<int64_t> t3MonoUs;
 
         bool operator==(HeartbeatPongPacket const&) const = default;
     };
 
-    inline std::string SerializeHeartbeat(int64_t tsMs)
+    inline std::string SerializeHeartbeat(
+        int64_t tsMs,
+        std::optional<int> kvmSymVer = std::nullopt,
+        std::optional<int64_t> t1MonoUs = std::nullopt)
     {
         Json::Object obj;
         obj["tsMs"] = tsMs;
+        if (kvmSymVer.has_value()) obj["kvmSymVer"] = *kvmSymVer;
+        if (t1MonoUs.has_value()) obj["t1MonoUs"] = *t1MonoUs;
         return Json::Stringify(Json::Value(std::move(obj)));
     }
 
-    inline std::string SerializeHeartbeatPong(int64_t tsMs, int64_t echoTsMs)
+    inline std::string SerializeHeartbeatPing(HeartbeatPingPacket const& pkt)
+    {
+        return SerializeHeartbeat(pkt.tsMs, pkt.kvmSymVer, pkt.t1MonoUs);
+    }
+
+    inline std::string SerializeHeartbeatPong(
+        int64_t tsMs,
+        int64_t echoTsMs,
+        std::optional<int> kvmSymVer = std::nullopt,
+        std::optional<int64_t> t1MonoUs = std::nullopt,
+        std::optional<int64_t> t2MonoUs = std::nullopt,
+        std::optional<int64_t> t3MonoUs = std::nullopt)
     {
         Json::Object obj;
         obj["tsMs"] = tsMs;
         obj["echoTsMs"] = echoTsMs;
+        if (kvmSymVer.has_value()) obj["kvmSymVer"] = *kvmSymVer;
+        if (t1MonoUs.has_value()) obj["t1MonoUs"] = *t1MonoUs;
+        if (t2MonoUs.has_value()) obj["t2MonoUs"] = *t2MonoUs;
+        if (t3MonoUs.has_value()) obj["t3MonoUs"] = *t3MonoUs;
         return Json::Stringify(Json::Value(std::move(obj)));
+    }
+
+    inline std::string SerializeHeartbeatPong(HeartbeatPongPacket const& pkt)
+    {
+        return SerializeHeartbeatPong(pkt.tsMs, pkt.echoTsMs, pkt.kvmSymVer, pkt.t1MonoUs, pkt.t2MonoUs, pkt.t3MonoUs);
     }
 
     inline std::optional<int64_t> ParseHeartbeatTsMs(std::string_view json)
@@ -2510,6 +2587,19 @@ namespace PeerProtocol
         if (!root || !root->IsObject()) return std::nullopt;
         if (auto const* p = root->Get("tsMs")) return p->AsInt64();
         return std::nullopt;
+    }
+
+    inline std::optional<HeartbeatPingPacket> ParseHeartbeatPing(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        auto const* ts = root->Get("tsMs");
+        if (!ts || !ts->IsNumber()) return std::nullopt;
+        HeartbeatPingPacket out{};
+        out.tsMs = ts->AsInt64();
+        if (auto const* p = root->Get("kvmSymVer"); p && p->IsNumber()) out.kvmSymVer = static_cast<int>(p->AsInt64());
+        if (auto const* p = root->Get("t1MonoUs"); p && p->IsNumber()) out.t1MonoUs = p->AsInt64();
+        return out;
     }
 
     inline std::optional<HeartbeatPongPacket> ParseHeartbeatPong(std::string_view json)
@@ -2521,8 +2611,295 @@ namespace PeerProtocol
         HeartbeatPongPacket out{};
         out.tsMs = ts->AsInt64();
         if (auto const* echo = root->Get("echoTsMs")) out.echoTsMs = echo->AsInt64();
+        if (auto const* p = root->Get("kvmSymVer"); p && p->IsNumber()) out.kvmSymVer = static_cast<int>(p->AsInt64());
+        if (auto const* p = root->Get("t1MonoUs"); p && p->IsNumber()) out.t1MonoUs = p->AsInt64();
+        if (auto const* p = root->Get("t2MonoUs"); p && p->IsNumber()) out.t2MonoUs = p->AsInt64();
+        if (auto const* p = root->Get("t3MonoUs"); p && p->IsNumber()) out.t3MonoUs = p->AsInt64();
         return out;
     }
+
+    // —— 0x35 KvmClockSync 定长 25 字节大端二进制乒乓时钟校准协议与纯 C++20 PeerClockSync ——
+
+    inline constexpr size_t kKvmClockSyncBytes = 25;
+    inline constexpr uint8_t kKvmClockSyncKindPing = 0x00u;
+    inline constexpr uint8_t kKvmClockSyncKindPong = 0x01u;
+
+    // 0x35 KvmClockSync 精确字节布局（25B Big-Endian）：
+    // [0: uint8 kind (0=Ping, 1=Pong)][1..8: int64_be t1MonoUs]
+    // [9..16: int64_be t2MonoUs][17..24: int64_be t3MonoUs]
+    struct KvmClockSyncPacket
+    {
+        uint8_t kind{ kKvmClockSyncKindPing };
+        int64_t t1MonoUs{ 0 };
+        int64_t t2MonoUs{ 0 };
+        int64_t t3MonoUs{ 0 };
+
+        bool IsPing() const noexcept { return kind == kKvmClockSyncKindPing; }
+        bool IsPong() const noexcept { return kind == kKvmClockSyncKindPong; }
+
+        bool operator==(KvmClockSyncPacket const&) const = default;
+    };
+
+    inline std::array<uint8_t, kKvmClockSyncBytes> EncodeKvmClockSync(
+        KvmClockSyncPacket const& pkt) noexcept
+    {
+        std::array<uint8_t, kKvmClockSyncBytes> out{};
+        out[0] = pkt.kind;
+        WriteBeInt64(out.data() + 1, pkt.t1MonoUs);
+        WriteBeInt64(out.data() + 9, pkt.t2MonoUs);
+        WriteBeInt64(out.data() + 17, pkt.t3MonoUs);
+        return out;
+    }
+
+    inline std::optional<KvmClockSyncPacket> DecodeKvmClockSync(
+        uint8_t const* data,
+        size_t len) noexcept
+    {
+        if (!data || len != kKvmClockSyncBytes)
+        {
+            return std::nullopt;
+        }
+        uint8_t const kind = data[0];
+        if (kind != kKvmClockSyncKindPing && kind != kKvmClockSyncKindPong)
+        {
+            return std::nullopt;
+        }
+        KvmClockSyncPacket out{};
+        out.kind = kind;
+        out.t1MonoUs = ReadBeInt64(data + 1);
+        out.t2MonoUs = ReadBeInt64(data + 9);
+        out.t3MonoUs = ReadBeInt64(data + 17);
+        return out;
+    }
+
+    inline std::optional<KvmClockSyncPacket> DecodeKvmClockSync(
+        std::array<uint8_t, kKvmClockSyncBytes> const& raw) noexcept
+    {
+        return DecodeKvmClockSync(raw.data(), raw.size());
+    }
+
+    inline std::optional<KvmClockSyncPacket> DecodeKvmClockSync(
+        std::vector<uint8_t> const& raw) noexcept
+    {
+        return DecodeKvmClockSync(raw.data(), raw.size());
+    }
+
+    // 跨平台单调硬件微秒时钟（_WIN32 使用缓存 QPF 商余拆分防 64 位溢出；非 _WIN32 使用 steady_clock）
+    inline int64_t MonotonicNowUs() noexcept
+    {
+#ifdef _WIN32
+        static int64_t const qpf = []() noexcept -> int64_t {
+            LARGE_INTEGER freq{};
+            if (::QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
+            {
+                return static_cast<int64_t>(freq.QuadPart);
+            }
+            return 1'000'000LL;
+        }();
+        LARGE_INTEGER qpc{};
+        ::QueryPerformanceCounter(&qpc);
+        int64_t const ticks = static_cast<int64_t>(qpc.QuadPart);
+        int64_t const sec = ticks / qpf;
+        int64_t const rem = ticks % qpf;
+        return sec * 1'000'000LL + (rem * 1'000'000LL) / qpf;
+#else
+        return static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+#endif
+    }
+
+    // 微秒级 16 样本最低 RTT 乒乓时钟校准器（零堆分配，严格对齐 SYMMETRIC_KVM_SPEC §2.2）
+    class PeerClockSync
+    {
+    public:
+        static constexpr size_t kWindowCapacity = 16;
+        static constexpr int64_t kMinEpsilonUs = 250LL;
+        static constexpr int64_t kMaxEpsilonUs = 4'000LL;
+        static constexpr int64_t kBootstrapEpsilonUs = 2'000LL;
+        static constexpr int64_t kMaxNormalRttUs = 200'000LL;
+        static constexpr int64_t kMaxBootstrapRttUs = 500'000LL;
+
+        struct Sample
+        {
+            int64_t rttUs{ 0 };
+            int64_t offsetUs{ 0 };
+            uint64_t arrivalSeq{ 0 };
+
+            bool operator==(Sample const&) const = default;
+        };
+
+        bool IsSynchronized() const noexcept { return m_isSynchronized; }
+        int64_t MinRttUs() const noexcept { return m_minRttUs; }
+        int64_t PeerMinusLocalOffsetUs() const noexcept { return m_peerMinusLocalOffsetUs; }
+        size_t SampleCount() const noexcept { return m_count; }
+
+        int64_t EpsilonUs() const noexcept
+        {
+            if (!m_isSynchronized)
+            {
+                return kBootstrapEpsilonUs;
+            }
+            return std::clamp<int64_t>(m_minRttUs / 2LL, kMinEpsilonUs, kMaxEpsilonUs);
+        }
+
+        int64_t MotionLeaseRaceWindowUs() const noexcept
+        {
+            return std::clamp<int64_t>(m_minRttUs + 4'000LL, 6'000LL, 60'000LL);
+        }
+
+        int64_t KeyMergeHoldWindowUs() const noexcept
+        {
+            return std::clamp<int64_t>(m_minRttUs / 2LL + 1'500LL, 2'000LL, 8'000LL);
+        }
+
+        bool RecordPong(
+            int64_t t1MonoUs,
+            int64_t t2MonoUs,
+            int64_t t3MonoUs,
+            int64_t t4MonoUs) noexcept
+        {
+            int64_t const responderHoldUs = t3MonoUs - t2MonoUs;
+            if (responderHoldUs < 0)
+            {
+                return false;
+            }
+            int64_t const totalElapsedUs = t4MonoUs - t1MonoUs;
+            int64_t const rttUs = totalElapsedUs - responderHoldUs;
+            if (rttUs < 0)
+            {
+                return false;
+            }
+            int64_t const maxAllowedRttUs = (m_count == 0) ? kMaxBootstrapRttUs : kMaxNormalRttUs;
+            if (rttUs > maxAllowedRttUs)
+            {
+                return false;
+            }
+
+            // 溢出安全精确向下取整均值：floor(((t2 - t1) + (t3 - t4)) / 2)
+            int64_t const d1 = t2MonoUs - t1MonoUs;
+            int64_t const d2 = t3MonoUs - t4MonoUs;
+            int64_t const offsetUs = (d1 & d2) + ((d1 ^ d2) >> 1);
+
+            m_samples[m_writeIdx] = Sample{ rttUs, offsetUs, ++m_nextArrivalSeq };
+            m_writeIdx = (m_writeIdx + 1u) % kWindowCapacity;
+            if (m_count < kWindowCapacity)
+            {
+                ++m_count;
+            }
+
+            Sample best = m_samples[0];
+            for (size_t i = 1; i < m_count; ++i)
+            {
+                Sample const& s = m_samples[i];
+                if (s.rttUs < best.rttUs || (s.rttUs == best.rttUs && s.arrivalSeq > best.arrivalSeq))
+                {
+                    best = s;
+                }
+            }
+            m_minRttUs = best.rttUs;
+            m_peerMinusLocalOffsetUs = best.offsetUs;
+            m_isSynchronized = true;
+            return true;
+        }
+
+        static bool IsLocalCanonicalTimelineAnchor(
+            std::string_view localOs,
+            std::optional<std::string_view> peerOs,
+            std::string_view localHostId,
+            std::string_view peerHostId) noexcept
+        {
+            auto normOs = [](std::string_view raw) noexcept -> int {
+                // 1 = macos, 2 = windows, 0 = other
+                if (raw.size() == 5 || raw.size() == 3 || raw.size() == 6 || raw.size() == 7)
+                {
+                    auto eqCi = [](std::string_view a, std::string_view b) noexcept -> bool {
+                        if (a.size() != b.size()) return false;
+                        for (size_t i = 0; i < a.size(); ++i)
+                        {
+                            char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+                            char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+                            if (ca != cb) return false;
+                        }
+                        return true;
+                    };
+                    if (eqCi(raw, "macos") || eqCi(raw, "mac") || eqCi(raw, "darwin")) return 1;
+                    if (eqCi(raw, "windows") || eqCi(raw, "win") || eqCi(raw, "win32")) return 2;
+                }
+                return 0;
+            };
+
+            int const locOs = normOs(localOs);
+            int const prOs = peerOs.has_value() ? normOs(*peerOs) : 0;
+            if (locOs != 0 && prOs != 0 && locOs != prOs)
+            {
+                if (locOs == 1) return true;  // 异构配对：Mac 固定为权威基准轴
+                if (prOs == 1) return false;
+            }
+            // 同构配对（或未知对端 OS）：按归一化小写 hostId 字典序较小者为权威基准轴
+            size_t const minLen = (std::min)(localHostId.size(), peerHostId.size());
+            for (size_t i = 0; i < minLen; ++i)
+            {
+                unsigned char ca = static_cast<unsigned char>(localHostId[i]);
+                unsigned char cb = static_cast<unsigned char>(peerHostId[i]);
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+                if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+                if (ca != cb) return ca < cb;
+            }
+            return localHostId.size() <= peerHostId.size();
+        }
+
+        int64_t LocalToUnifiedUs(
+            int64_t localMonoUs,
+            std::string_view localOs,
+            std::optional<std::string_view> peerOs,
+            std::string_view localHostId,
+            std::string_view peerHostId) const noexcept
+        {
+            if (IsLocalCanonicalTimelineAnchor(localOs, peerOs, localHostId, peerHostId))
+            {
+                return localMonoUs;
+            }
+            return localMonoUs + m_peerMinusLocalOffsetUs;
+        }
+
+        int64_t PeerRawToUnifiedUs(
+            int64_t peerRawMonoUs,
+            std::string_view localOs,
+            std::optional<std::string_view> peerOs,
+            std::string_view localHostId,
+            std::string_view peerHostId) const noexcept
+        {
+            if (IsLocalCanonicalTimelineAnchor(localOs, peerOs, localHostId, peerHostId))
+            {
+                return peerRawMonoUs - m_peerMinusLocalOffsetUs;
+            }
+            return peerRawMonoUs;
+        }
+
+        void Reset() noexcept
+        {
+            m_samples = {};
+            m_writeIdx = 0;
+            m_count = 0;
+            m_nextArrivalSeq = 0;
+            m_isSynchronized = false;
+            m_minRttUs = 4'000LL;
+            m_peerMinusLocalOffsetUs = 0;
+        }
+
+        bool operator==(PeerClockSync const&) const = default;
+
+    private:
+        std::array<Sample, kWindowCapacity> m_samples{};
+        size_t m_writeIdx{ 0 };
+        size_t m_count{ 0 };
+        uint64_t m_nextArrivalSeq{ 0 };
+        bool m_isSynchronized{ false };
+        int64_t m_minRttUs{ 4'000LL };
+        int64_t m_peerMinusLocalOffsetUs{ 0 };
+    };
 
     // —— 本地持久化配置结构（Config.h/.cpp 读写，兼容 v1/v2 JSON）——
 

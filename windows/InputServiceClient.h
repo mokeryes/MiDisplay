@@ -20,6 +20,7 @@ namespace MiDisplay::InputService
     struct InputServiceClientCallbacks
     {
         std::function<void(HookEventBatchPayload const&)> onHookEvents;
+        std::function<void(HookEventBatchPayload const&, uint16_t /*frameFlags*/)> onHookEventsEx;
         std::function<void(DesktopChangedPayload const&)> onDesktopChanged;
         std::function<void(SoftKvm::InputServiceStatus const&)> onStatusChanged;
     };
@@ -50,8 +51,8 @@ namespace MiDisplay::InputService
             InjectAckPayload& outAck,
             uint32_t timeoutMs = 40);
 
-        // 主控端异步策略与安全指令发送
-        bool SendCapturePolicy(UpdateCapturePolicyPayload const& policy);
+        // 异步策略与安全指令发送（frameFlags 透传 kPolicyFlagSwallowLocalKeysForMerge / kPolicyFlagSwallowLocalMouseForPeerLease）
+        bool SendCapturePolicy(UpdateCapturePolicyPayload const& policy, uint16_t policyFlags = 0u);
         bool SendEmergencyUnlock(uint32_t sessionId = 0);
         bool SendKeyUpSweep(uint32_t sessionId = 0);
 

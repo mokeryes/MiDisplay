@@ -88,6 +88,11 @@ namespace SoftKvm
 
         // 系统输入服务状态变更回调（无锁上下文）：AppState/SettingsWindow 据此刷新「运行中 · SYSTEM / 需更新 / 未启用」与 UIPI 提示
         std::function<void(const InputServiceStatus&)> onInputServiceStatusChanged;
+
+        // Symmetric KVM v2 时钟同步与合体态采样节奏回调（可选，默认空，不破坏旧聚合初始化）
+        std::function<PeerProtocol::PeerClockSync()> getClockSyncSnapshot;
+        std::function<bool()> getPeerSupportsSymmetricV2;
+        std::function<void(bool /*pooledActive*/)> onPooledModeForClockSync;
     };
 
     class Engine
@@ -121,11 +126,16 @@ namespace SoftKvm
         void SetKnownPeerInfo(std::string_view peerHostId, std::string_view peerOs, std::string_view peerName = {});
         // 同步链路质量快照（PeerLink 16 样本 RTT / 本端与对端介质 / Link-Local）至全自动三档回报率控制器
         void UpdateLinkPollingQuality(LinkPollingInput const& input);
-        // 托盘菜单/快捷键触发 Toggle 跨屏开关或强制收回光标至主控端
+        // 托盘菜单/快捷键触发 Toggle 跨屏开关、对称锁屏或紧急退出
         void ToggleCrossingMode();
+        void ToggleCursorLock();
         void ReclaimCursorToController();
         bool IsCrossingActive() const noexcept;
         bool IsCursorLockedOnPeer() const noexcept;
+        bool IsCursorLockedOnScreen() const noexcept;
+        std::string ActiveFocusHostId() const;
+        std::string ActiveLeaseOwnerHostId() const;
+        bool IsPeerHoldingMouseLease() const noexcept;
         int EffectivePollingRateHz() const noexcept;
         bool IsPointHittingCrossDeviceSeam(double cursorX, double cursorY) const noexcept;
         void UpdateTopologyContext(
@@ -150,8 +160,14 @@ namespace SoftKvm
             std::string_view targetDisplayKey = {},
             bool forceHandoff = false);
 
-        // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关与完整蓝带仲裁会话控制
+        // Wave 2 方案 #1 钩子：校准模式免快捷键自由跨屏开关与完整蓝带仲裁会话控制（去角色化新重载 + 兼容旧重载）
         void SetCalibrationFreeCrossActive(bool active);
+        void SetCalibrationSession(
+            bool active,
+            bool localIsDriver,
+            Calibration::OverlayScene const& scene,
+            PeerProtocol::UnifiedWorkspaceLayout const& layout,
+            bool preserveActiveSession = false);
         void SetCalibrationSession(
             bool active,
             std::optional<KvmRole> runtimeRoleOverride,

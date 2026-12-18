@@ -67,12 +67,13 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case dragSessionSync = 0x2B
     case dragDropCommit = 0x2C
 
-    // Phase 4: Hold-to-Cross Soft KVM & USB HID Input Transport (0x30..0x34)
+    // Phase 4: Symmetric Soft KVM & USB HID Input Transport (0x30..0x35)
     case kvmCrossEnter = 0x30
     case kvmCrossLeave = 0x31
     case kvmInputBatch = 0x32
     case kvmKeyUpSweep = 0x33
     case kvmControlSync = 0x34
+    case kvmClockSync = 0x35
 
     // Phase 5: Cross-Device Audio Mixer Control Plane (0x40..0x46)
     case audioSessionHello = 0x40
@@ -669,10 +670,77 @@ struct PeerPlaintextFrameStreamDecoder {
 struct PeerHeartbeatPacket: Codable, Equatable, Sendable {
     let tsMs: Int64
     let echoTsMs: Int64?
+    let kvmSymVer: Int?
+    let t1MonoUs: Int64?
+    let t2MonoUs: Int64?
+    let t3MonoUs: Int64?
 
-    init(tsMs: Int64, echoTsMs: Int64? = nil) {
+    init(
+        tsMs: Int64,
+        echoTsMs: Int64? = nil,
+        kvmSymVer: Int? = nil,
+        t1MonoUs: Int64? = nil,
+        t2MonoUs: Int64? = nil,
+        t3MonoUs: Int64? = nil
+    ) {
         self.tsMs = tsMs
         self.echoTsMs = echoTsMs
+        self.kvmSymVer = kvmSymVer
+        self.t1MonoUs = t1MonoUs
+        self.t2MonoUs = t2MonoUs
+        self.t3MonoUs = t3MonoUs
+    }
+}
+
+// MARK: - 0x35 KvmClockSync（定长 25 字节大端二进制四时间戳乒乓报文，SYMMETRIC_KVM_SPEC §5.2.1）
+
+struct PeerKvmClockSyncPacket: Equatable, Sendable {
+    static let payloadSize: Int = 25
+    static let kindPing: UInt8 = 0x00
+    static let kindPong: UInt8 = 0x01
+
+    let kind: UInt8
+    let t1MonoUs: Int64
+    let t2MonoUs: Int64
+    let t3MonoUs: Int64
+
+    init(kind: UInt8, t1MonoUs: Int64, t2MonoUs: Int64 = 0, t3MonoUs: Int64 = 0) {
+        self.kind = kind
+        self.t1MonoUs = t1MonoUs
+        self.t2MonoUs = t2MonoUs
+        self.t3MonoUs = t3MonoUs
+    }
+
+    static func ping(t1MonoUs: Int64) -> PeerKvmClockSyncPacket {
+        PeerKvmClockSyncPacket(kind: kindPing, t1MonoUs: t1MonoUs, t2MonoUs: 0, t3MonoUs: 0)
+    }
+
+    static func pong(t1MonoUs: Int64, t2MonoUs: Int64, t3MonoUs: Int64) -> PeerKvmClockSyncPacket {
+        PeerKvmClockSyncPacket(kind: kindPong, t1MonoUs: t1MonoUs, t2MonoUs: t2MonoUs, t3MonoUs: t3MonoUs)
+    }
+
+    func encode() -> Data {
+        var out = Data()
+        out.reserveCapacity(Self.payloadSize)
+        out.append(kind)
+        appendBE64(UInt64(bitPattern: t1MonoUs), to: &out)
+        appendBE64(UInt64(bitPattern: t2MonoUs), to: &out)
+        appendBE64(UInt64(bitPattern: t3MonoUs), to: &out)
+        return out
+    }
+
+    static func decode(_ data: Data) throws -> PeerKvmClockSyncPacket {
+        guard data.count == Self.payloadSize else {
+            throw PeerWireError.invalidLength(data.count)
+        }
+        let kind = data[data.startIndex]
+        guard kind == kindPing || kind == kindPong else {
+            throw PeerWireError.malformedHeader
+        }
+        let t1 = Int64(bitPattern: readBE64(data, offset: 1))
+        let t2 = Int64(bitPattern: readBE64(data, offset: 9))
+        let t3 = Int64(bitPattern: readBE64(data, offset: 17))
+        return PeerKvmClockSyncPacket(kind: kind, t1MonoUs: t1, t2MonoUs: t2, t3MonoUs: t3)
     }
 }
 
@@ -3352,6 +3420,11 @@ private func appendBE32(_ value: UInt32, to data: inout Data) {
     withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
 }
 
+private func appendBE64(_ value: UInt64, to data: inout Data) {
+    var be = value.bigEndian
+    withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+}
+
 private func readBE16(_ data: Data, offset: Int) -> UInt16 {
     let i0 = data.index(data.startIndex, offsetBy: offset)
     let i1 = data.index(after: i0)
@@ -3367,4 +3440,10 @@ private func readBE32(_ data: Data, offset: Int) -> UInt32 {
         | (UInt32(data[i1]) << 16)
         | (UInt32(data[i2]) << 8)
         | UInt32(data[i3])
+}
+
+private func readBE64(_ data: Data, offset: Int) -> UInt64 {
+    let hi = UInt64(readBE32(data, offset: offset))
+    let lo = UInt64(readBE32(data, offset: offset + 4))
+    return (hi << 32) | lo
 }

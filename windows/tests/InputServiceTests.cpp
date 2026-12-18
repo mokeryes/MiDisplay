@@ -599,7 +599,7 @@ namespace
         EXPECT_EQ(dk.event.kind, HookEventKind::KeyUp);
         EXPECT_EQ(dk.event.flags, 0u);
 
-        // CrossingArmed：放行本地键鼠，鼠标发事件，键盘不发事件
+        // CrossingArmed（PooledLocalFocus 单盘直通）：放行本地键鼠；鼠标发事件；键盘放行并上报带 AlreadyPassedThrough 标志事件（§4.3）
         pol.mode = CaptureMode::CrossingArmed;
         pol.clipEnabled = false;
         engine.ApplyPolicy(pol);
@@ -608,7 +608,9 @@ namespace
         EXPECT_TRUE(dm.emitEvent);
         dk = engine.OnKey(physKey);
         EXPECT_FALSE(dk.consume);
-        EXPECT_FALSE(dk.emitEvent);
+        EXPECT_TRUE(dk.emitEvent);
+        EXPECT_EQ(dk.event.kind, HookEventKind::KeyUp);
+        EXPECT_TRUE((dk.event.flags & kHookEventFlagAlreadyPassedThrough) != 0u);
 
         // CalibrationActive：放行本地键鼠，鼠标发事件，键盘不发事件
         pol.mode = CaptureMode::CalibrationActive;
@@ -1036,6 +1038,221 @@ namespace
         Fw::detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49530", st);
         EXPECT_TRUE(st.AllSatisfied());
     }
+
+    // 14. Symmetric KVM v2 (§3.3.2 & §8.3.7): PeerLease 吞噬物理鼠/第三方宏鼠 + MIDS 零锁放行 + 残留 SetCursorPos 防自抢占 + 线格式长度不变
+    void TestSymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos()
+    {
+        // 验证策略位常量值与线格式长度严格不变（29 + 16*M 与 33B HookEvent）
+        EXPECT_EQ(kPolicyFlagSwallowLocalKeysForMerge, 0x0001u);
+        EXPECT_EQ(kPolicyFlagSwallowLocalMouseForPeerLease, 0x0002u);
+        EXPECT_EQ(kFrameFlagMicrosecondTimestamps, 0x0100u);
+        EXPECT_EQ(kHookEventFlagAlreadyPassedThrough, 0x80000000u);
+
+        {
+            UpdateCapturePolicyPayload pol{};
+            pol.mode = CaptureMode::CrossingArmed;
+            pol.hookRelayEnabled = true;
+            pol.seamRectCount = 2u;
+            std::vector<uint8_t> payloadBytes;
+            EXPECT_TRUE(EncodeUpdateCapturePolicy(pol, payloadBytes));
+            EXPECT_EQ(payloadBytes.size(), 29u + 2u * 16u);
+
+            std::vector<uint8_t> frameBytes;
+            uint16_t const frameFlags = kPolicyFlagSwallowLocalKeysForMerge
+                | kPolicyFlagSwallowLocalMouseForPeerLease
+                | kFrameFlagMicrosecondTimestamps;
+            EXPECT_TRUE(EncodeFrame(MessageType::UpdateCapturePolicy, 7u, payloadBytes, frameBytes, frameFlags));
+            FrameHeader hdr{};
+            std::span<const uint8_t> decodedPayload;
+            EXPECT_TRUE(DecodeFrame(frameBytes, hdr, decodedPayload));
+            EXPECT_EQ(hdr.flags, frameFlags);
+            EXPECT_EQ(decodedPayload.size(), 29u + 2u * 16u);
+
+            HookEventBatchPayload hb{};
+            hb.eventCount = 1u;
+            hb.events[0].kind = HookEventKind::KeyDown;
+            hb.events[0].code = 'A';
+            hb.events[0].flags = kHookKeyFlagExtended | kHookEventFlagAlreadyPassedThrough;
+            hb.events[0].timestampMs = 2'400'500'000ULL;
+            std::vector<uint8_t> hbBytes;
+            EXPECT_TRUE(EncodeHookEventBatch(hb, hbBytes));
+            EXPECT_EQ(hbBytes.size(), 4u + 33u);
+            HookEventBatchPayload hbOut{};
+            EXPECT_TRUE(DecodeHookEventBatch(hbBytes, hbOut));
+            EXPECT_EQ(hbOut, hb);
+        }
+
+        ControllerHookPolicyEngine eng;
+        UpdateCapturePolicyPayload pol{};
+        pol.mode = CaptureMode::CrossingArmed; // PooledLocalFocus
+        pol.hookRelayEnabled = true;
+
+        // 场景 A：kPolicyFlagSwallowLocalMouseForPeerLease 激活（Mac 鼠持锁操控 Win 屏幕）
+        eng.ApplyPolicy(pol, kPolicyFlagSwallowLocalMouseForPeerLease);
+        EXPECT_TRUE(eng.SwallowLocalMouseForPeerLease());
+
+        // 行 1：0x4D494453ULL ("MIDS") 零锁放行，绝不吞、绝不发回引擎
+        RawMouseInput midsMove{};
+        midsMove.kind = HookEventKind::MouseMoveAbs;
+        midsMove.x = 640;
+        midsMove.y = 360;
+        midsMove.extraInfo = kSelfInjectedExtraInfo;
+        midsMove.isInjected = true;
+        auto dMids = eng.OnMouse(midsMove);
+        EXPECT_FALSE(dMids.consume);
+        EXPECT_FALSE(dMids.emitEvent);
+
+        // 行 2：物理鼠标移动/点击/滚轮 100% 吞掉（consume = true, emitEvent = false）
+        RawMouseInput physMove{};
+        physMove.kind = HookEventKind::MouseMoveAbs;
+        physMove.x = 650;
+        physMove.y = 370;
+        physMove.isInjected = false;
+        auto dPhysMove = eng.OnMouse(physMove);
+        EXPECT_TRUE(dPhysMove.consume);
+        EXPECT_FALSE(dPhysMove.emitEvent);
+
+        RawMouseInput physClick{};
+        physClick.kind = HookEventKind::MouseButton;
+        physClick.buttonOrWheel = 0u;
+        physClick.flags = 1u;
+        physClick.isInjected = false;
+        auto dPhysClick = eng.OnMouse(physClick);
+        EXPECT_TRUE(dPhysClick.consume);
+        EXPECT_FALSE(dPhysClick.emitEvent);
+
+        // 行 2：第三方注入鼠标（罗技 G HUB / 雷蛇宏侧键 isInjected=true, extraInfo != MIDS）同样 100% 吞掉
+        RawMouseInput ghubMacro{};
+        ghubMacro.kind = HookEventKind::MouseButton;
+        ghubMacro.buttonOrWheel = 3u; // XButton1
+        ghubMacro.flags = 1u;
+        ghubMacro.extraInfo = 0x12345678ULL;
+        ghubMacro.isInjected = true;
+        auto dGhubSwallow = eng.OnMouse(ghubMacro);
+        EXPECT_TRUE(dGhubSwallow.consume);
+        EXPECT_FALSE(dGhubSwallow.emitEvent);
+
+        // 场景 B：对端鼠释放租约（kPolicyFlagSwallowLocalMouseForPeerLease == 0）
+        eng.ApplyPolicy(pol, 0u);
+        EXPECT_FALSE(eng.SwallowLocalMouseForPeerLease());
+
+        // 行 3：模拟残留 SetCursorPos (isInjected=true, extraInfo=0, MouseMoveAbs) 绝不触发物理事件上报（防自抢占/状态跳变）
+        RawMouseInput residualWarp{};
+        residualWarp.kind = HookEventKind::MouseMoveAbs;
+        residualWarp.x = 100;
+        residualWarp.y = 200;
+        residualWarp.extraInfo = 0ULL;
+        residualWarp.isInjected = true;
+        auto dWarp = eng.OnMouse(residualWarp);
+        EXPECT_FALSE(dWarp.consume);
+        EXPECT_FALSE(dWarp.emitEvent);
+
+        // 行 3：正常物理鼠与罗技 G HUB / 雷蛇宏均放行并上报引擎
+        auto dPhysAllow = eng.OnMouse(physMove);
+        EXPECT_FALSE(dPhysAllow.consume);
+        EXPECT_TRUE(dPhysAllow.emitEvent);
+
+        auto dGhubAllow = eng.OnMouse(ghubMacro);
+        EXPECT_FALSE(dGhubAllow.consume);
+        EXPECT_TRUE(dGhubAllow.emitEvent);
+
+        // 场景 C：PooledRemoteFocus (CrossedToPeer) 下对端持锁时吞掉本地鼠且静默不发包；未持锁时吞掉并发包
+        pol.mode = CaptureMode::CrossedToPeer;
+        eng.ApplyPolicy(pol, kPolicyFlagSwallowLocalMouseForPeerLease);
+        auto dRemoteSwallow = eng.OnMouse(physMove);
+        EXPECT_TRUE(dRemoteSwallow.consume);
+        EXPECT_FALSE(dRemoteSwallow.emitEvent);
+
+        eng.ApplyPolicy(pol, 0u);
+        auto dRemoteSend = eng.OnMouse(physMove);
+        EXPECT_TRUE(dRemoteSend.consume);
+        EXPECT_TRUE(dRemoteSend.emitEvent);
+        // CrossedToPeer 下残留 SetCursorPos 同样不误发包
+        auto dRemoteWarp = eng.OnMouse(residualWarp);
+        EXPECT_FALSE(dRemoteWarp.consume);
+        EXPECT_FALSE(dRemoteWarp.emitEvent);
+    }
+
+    // 14. Symmetric KVM v2 (§4.3 & §8.3.7): kPolicyFlagSwallowLocalKeysForMerge 0 <-> 1 切换零重零漏零粘键
+    void TestSymmetricV2DualKeyboardMergeZeroDoubleZeroDrop()
+    {
+        ControllerHookPolicyEngine eng;
+        UpdateCapturePolicyPayload pol{};
+        pol.mode = CaptureMode::CrossingArmed; // PooledLocalFocus (含高权/UAC 桌面)
+        pol.hookRelayEnabled = true;
+
+        auto makeKey = [](uint16_t vk, bool down, uint64_t tsUs) {
+            RawKeyInput k{};
+            k.vk = vk;
+            k.scanCode = 0x1Eu;
+            k.isKeyDown = down;
+            k.timestampMs = tsUs;
+            return k;
+        };
+
+        // 1) 单盘直通态 (flag = 0)：按下 'A' -> 原生放行 (consume=false) 且上报带 kHookEventFlagAlreadyPassedThrough
+        eng.ApplyPolicy(pol, kFrameFlagMicrosecondTimestamps);
+        EXPECT_FALSE(eng.SwallowLocalKeysForMerge());
+        auto aDown = eng.OnKey(makeKey('A', true, 1'000'000ULL));
+        EXPECT_FALSE(aDown.consume);
+        EXPECT_TRUE(aDown.emitEvent);
+        EXPECT_EQ(aDown.event.kind, HookEventKind::KeyDown);
+        EXPECT_TRUE((aDown.event.flags & kHookEventFlagAlreadyPassedThrough) != 0u);
+
+        // 2) 'A' 仍按住期间动态切换 0 -> 1（远端 Mac 键盘开始共现打字）：
+        eng.ApplyPolicy(pol, kPolicyFlagSwallowLocalKeysForMerge | kFrameFlagMicrosecondTimestamps);
+        EXPECT_TRUE(eng.SwallowLocalKeysForMerge());
+
+        //    2a) 'A' 松开：必须放行原生 KeyUp 还给 OS 并带 AlreadyPassedThrough（零粘键、零重复 Up）
+        auto aUp = eng.OnKey(makeKey('A', false, 1'005'000ULL));
+        EXPECT_FALSE(aUp.consume);
+        EXPECT_TRUE(aUp.emitEvent);
+        EXPECT_EQ(aUp.event.kind, HookEventKind::KeyUp);
+        EXPECT_TRUE((aUp.event.flags & kHookEventFlagAlreadyPassedThrough) != 0u);
+
+        //    2b) 共现态新按下 'B'：必须 return 1 吞掉 (consume=true) 且不带 AlreadyPassedThrough（交由队列定序后 SendInput 注入一次）
+        auto bDown = eng.OnKey(makeKey('B', true, 1'010'000ULL));
+        EXPECT_TRUE(bDown.consume);
+        EXPECT_TRUE(bDown.emitEvent);
+        EXPECT_EQ(bDown.event.kind, HookEventKind::KeyDown);
+        EXPECT_TRUE((bDown.event.flags & kHookEventFlagAlreadyPassedThrough) == 0u);
+
+        // 3) 'B' 仍按住期间动态切换 1 -> 0（退回单盘直通态）：
+        eng.ApplyPolicy(pol, kFrameFlagMicrosecondTimestamps);
+        EXPECT_FALSE(eng.SwallowLocalKeysForMerge());
+
+        //    3a) 'B' 松开：因 Down 是被 merge 吞并的，Up 仍必须吞并并上报 (AlreadyPassedThrough == 0) 让引擎按序配对注入 Up（零粘键、零顺序反转）
+        auto bUp = eng.OnKey(makeKey('B', false, 1'020'000ULL));
+        EXPECT_TRUE(bUp.consume);
+        EXPECT_TRUE(bUp.emitEvent);
+        EXPECT_EQ(bUp.event.kind, HookEventKind::KeyUp);
+        EXPECT_TRUE((bUp.event.flags & kHookEventFlagAlreadyPassedThrough) == 0u);
+
+        //    3b) 切回单盘直通后的新键 'C'：重新恢复 0ms 原生放行 + AlreadyPassedThrough 标记
+        auto cDown = eng.OnKey(makeKey('C', true, 1'030'000ULL));
+        EXPECT_FALSE(cDown.consume);
+        EXPECT_TRUE(cDown.emitEvent);
+        EXPECT_TRUE((cDown.event.flags & kHookEventFlagAlreadyPassedThrough) != 0u);
+        auto cUp = eng.OnKey(makeKey('C', false, 1'040'000ULL));
+        EXPECT_FALSE(cUp.consume);
+        EXPECT_TRUE(cUp.emitEvent);
+        EXPECT_TRUE((cUp.event.flags & kHookEventFlagAlreadyPassedThrough) != 0u);
+
+        // 4) 微秒时间戳模式下 3×Esc 800,000 μs 窗口验证：间隔 900,000 μs 不触发，800,000 μs 内触发
+        auto esc1 = eng.OnKey(makeKey(kVkEscape, true, 2'000'000ULL));
+        EXPECT_EQ(esc1.event.kind, HookEventKind::KeyDown);
+        eng.OnKey(makeKey(kVkEscape, false, 2'010'000ULL));
+        eng.OnKey(makeKey(kVkEscape, true, 2'500'000ULL));
+        eng.OnKey(makeKey(kVkEscape, false, 2'510'000ULL));
+        auto esc3Late = eng.OnKey(makeKey(kVkEscape, true, 2'800'001ULL)); // 800,001us > 800,000us
+        EXPECT_FALSE(esc3Late.requestLocalUnclip);
+        eng.OnKey(makeKey(kVkEscape, false, 2'810'000ULL));
+        auto esc4Ok = eng.OnKey(makeKey(kVkEscape, true, 3'300'000ULL)); // [2.5s, 2.800001s, 3.3s] -> 800,000us <= 800,000us
+        EXPECT_TRUE(esc4Ok.consume);
+        EXPECT_TRUE(esc4Ok.requestLocalUnclip);
+        EXPECT_EQ(esc4Ok.event.kind, HookEventKind::EmergencyEscTriggered);
+        EXPECT_EQ(eng.Mode(), CaptureMode::Idle);
+    }
 } // namespace
 
 int main()
@@ -1054,6 +1271,8 @@ int main()
     RunTest("ServiceVersionPolicy", TestServiceVersionPolicy);
     RunTest("HookEngineCrossBoundaryPairingAndControlledEsc", TestHookEngineCrossBoundaryPairingAndControlledEsc);
     RunTest("FirewallAudioRuleConstantsAndMatching", TestFirewallAudioRuleConstantsAndMatching);
+    RunTest("SymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos", TestSymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos);
+    RunTest("SymmetricV2DualKeyboardMergeZeroDoubleZeroDrop", TestSymmetricV2DualKeyboardMergeZeroDoubleZeroDrop);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

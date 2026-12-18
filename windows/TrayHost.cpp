@@ -226,7 +226,7 @@ namespace
                 case 3: Show(View::Settings); break;
                 case 4: PostQuitMessage(0); break;
                 case 5: state->ToggleKvmCrossing(); break;
-                case 6: state->ReclaimKvmCursor(); break;
+                case 6: state->ToggleKvmCursorLock(); break;
                 }
             })) return 1;
             if (!SetWindowSubclass(tray.Window(), WindowProc, 1, reinterpret_cast<DWORD_PTR>(this))) return 1;
@@ -642,6 +642,7 @@ namespace
             case Command::SetInputServiceEnabled: state->SetInputServiceEnabled(value != 0); break;
             case Command::UpdateInputService: state->UpdateInputService(); break;
             case Command::AllowFirewallRules: state->AllowFirewallRules(); break;
+            case Command::ToggleSoftKvmCursorLock: state->ToggleKvmCursorLock(); break;
             case Command::SetShowAudioMixer: state->SetShowAudioMixerInPanel(value != 0); break;
             case Command::SetAutoSpeakerAec: state->SetAutoSpeakerAec(value != 0); break;
             case Command::ToggleAllAudioHosts: state->ToggleAllAudioHosts(); break;

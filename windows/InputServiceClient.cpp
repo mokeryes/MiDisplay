@@ -481,6 +481,7 @@ namespace MiDisplay::InputService
         std::deque<QueuedWriteFrame> writeQueue;
         bool hasLatestPolicy{ false };
         UpdateCapturePolicyPayload latestPolicy{};
+        uint16_t latestPolicyFlags{ 0u };
 
         // 叶子锁 pendingAckMutex：保护 SubmitInjectBatch 的单槽同步等待
         std::mutex pendingAckMutex;
@@ -697,7 +698,12 @@ namespace MiDisplay::InputService
         }
 
         template <typename TPayload>
-        bool EnqueueFrame(MessageType type, TPayload const& payload, bool coalescePolicy = false, uint32_t* outSeq = nullptr)
+        bool EnqueueFrame(
+            MessageType type,
+            TPayload const& payload,
+            bool coalescePolicy = false,
+            uint32_t* outSeq = nullptr,
+            uint16_t frameFlags = 0u)
         {
             std::vector<uint8_t> body;
             bool encoded = false;
@@ -728,7 +734,7 @@ namespace MiDisplay::InputService
 
             uint32_t const seq = nextSeq.fetch_add(1u, std::memory_order_relaxed);
             std::vector<uint8_t> frame;
-            if (!EncodeFrame(type, seq, body, frame))
+            if (!EncodeFrame(type, seq, body, frame, frameFlags))
             {
                 return false;
             }
@@ -841,18 +847,24 @@ namespace MiDisplay::InputService
             return false;
         }
 
-        bool SendCapturePolicy(UpdateCapturePolicyPayload const& policy)
+        bool SendCapturePolicy(UpdateCapturePolicyPayload const& policy, uint16_t policyFlags = 0u)
         {
             {
                 std::lock_guard<std::mutex> lk(writeMutex);
                 latestPolicy = policy;
+                latestPolicyFlags = policyFlags;
                 hasLatestPolicy = true;
             }
             if (!connected.load(std::memory_order_acquire))
             {
                 return false;
             }
-            return EnqueueFrame(MessageType::UpdateCapturePolicy, policy, /*coalescePolicy=*/true);
+            return EnqueueFrame(
+                MessageType::UpdateCapturePolicy,
+                policy,
+                /*coalescePolicy=*/true,
+                /*outSeq=*/nullptr,
+                policyFlags);
         }
 
         bool SendEmergencyUnlock(uint32_t sessionId)
@@ -1070,7 +1082,11 @@ namespace MiDisplay::InputService
                 HookEventBatchPayload batch{};
                 if (DecodeHookEventBatch(payload, batch) && batch.eventCount > 0u)
                 {
-                    if (callbacks.onHookEvents)
+                    if (callbacks.onHookEventsEx)
+                    {
+                        callbacks.onHookEventsEx(batch, hdr.flags);
+                    }
+                    else if (callbacks.onHookEvents)
                     {
                         callbacks.onHookEvents(batch);
                     }
@@ -1551,16 +1567,23 @@ namespace MiDisplay::InputService
 
                 // 重连成功后立即回放最新捕获策略给 Helper
                 std::optional<UpdateCapturePolicyPayload> replayPolicy;
+                uint16_t replayFlags = 0u;
                 {
                     std::lock_guard<std::mutex> lk(writeMutex);
                     if (hasLatestPolicy)
                     {
                         replayPolicy = latestPolicy;
+                        replayFlags = latestPolicyFlags;
                     }
                 }
                 if (replayPolicy.has_value())
                 {
-                    (void)EnqueueFrame(MessageType::UpdateCapturePolicy, *replayPolicy, /*coalescePolicy=*/true);
+                    (void)EnqueueFrame(
+                        MessageType::UpdateCapturePolicy,
+                        *replayPolicy,
+                        /*coalescePolicy=*/true,
+                        /*outSeq=*/nullptr,
+                        replayFlags);
                 }
 
                 AppLogger::Shared().Info(
@@ -1677,13 +1700,13 @@ namespace MiDisplay::InputService
         return m_impl->SubmitInjectBatch(batch, outAck, timeoutMs);
     }
 
-    bool InputServiceClient::SendCapturePolicy(UpdateCapturePolicyPayload const& policy)
+    bool InputServiceClient::SendCapturePolicy(UpdateCapturePolicyPayload const& policy, uint16_t policyFlags)
     {
         if (!m_impl)
         {
             return false;
         }
-        return m_impl->SendCapturePolicy(policy);
+        return m_impl->SendCapturePolicy(policy, policyFlags);
     }
 
     bool InputServiceClient::SendEmergencyUnlock(uint32_t sessionId)
@@ -1881,7 +1904,7 @@ namespace MiDisplay::InputService
     SoftKvm::InputServiceStatus InputServiceClient::GetStatus() const { return {}; }
     void InputServiceClient::SetUipiBlockedHint(bool) {}
     bool InputServiceClient::SubmitInjectBatch(InjectBatchPayload const&, InjectAckPayload&, uint32_t) { return false; }
-    bool InputServiceClient::SendCapturePolicy(UpdateCapturePolicyPayload const&) { return false; }
+    bool InputServiceClient::SendCapturePolicy(UpdateCapturePolicyPayload const&, uint16_t) { return false; }
     bool InputServiceClient::SendEmergencyUnlock(uint32_t) { return false; }
     bool InputServiceClient::SendKeyUpSweep(uint32_t) { return false; }
     bool InputServiceClient::IsServiceInstalled() { return false; }

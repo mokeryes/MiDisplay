@@ -60,8 +60,14 @@ namespace MiDisplay::InputService
     inline constexpr uint16_t kVkLMenu = 0xA4u;
     inline constexpr uint16_t kVkRMenu = 0xA5u;
 
-    // HookEvent 键盘标志位（KeyDown / KeyUp 时放入 HookEvent::flags）
+    // HookEvent 键盘与因果标志位（放入 HookEvent::flags，保持 33 字节精确布局不变）
     inline constexpr uint32_t kHookKeyFlagExtended = 1u << 0;
+    inline constexpr uint32_t kHookEventFlagAlreadyPassedThrough = 0x80000000u;
+
+    // FrameHeader::flags 对称 KVM v2 策略位与微秒时间戳指示位（保持 UpdateCapturePolicy 29+16*M 载荷长度 100% 不变）
+    inline constexpr uint16_t kPolicyFlagSwallowLocalKeysForMerge = 0x0001u;
+    inline constexpr uint16_t kPolicyFlagSwallowLocalMouseForPeerLease = 0x0002u;
+    inline constexpr uint16_t kFrameFlagMicrosecondTimestamps = 0x0100u;
 
     // CapabilityFlags 位掩码
     inline constexpr uint32_t kCapInject = 1u << 0;
@@ -1367,6 +1373,7 @@ namespace MiDisplay::InputService
         uint32_t flags{ 0 };
         uint64_t extraInfo{ 0 };
         uint64_t timestampMs{ 0 };
+        bool isInjected{ false };
     };
 
     struct RawKeyInput
@@ -1377,6 +1384,7 @@ namespace MiDisplay::InputService
         bool isExtended{ false };
         uint64_t extraInfo{ 0 };
         uint64_t timestampMs{ 0 };
+        bool isInjected{ false };
     };
 
     struct HookDecision
@@ -1392,11 +1400,12 @@ namespace MiDisplay::InputService
     class ControllerHookPolicyEngine
     {
     public:
-        void ApplyPolicy(UpdateCapturePolicyPayload const& policy) noexcept
+        void ApplyPolicy(UpdateCapturePolicyPayload const& policy, uint16_t policyFlags = 0u) noexcept
         {
             bool const toggleKeyChanged = (policy.toggleVk != policy_.toggleVk);
             CaptureMode const prevMode = mode_;
             policy_ = policy;
+            policyFlags_ = policyFlags;
             mode_ = IsValidCaptureMode(static_cast<uint8_t>(policy.mode))
                 ? policy.mode
                 : CaptureMode::Idle;
@@ -1413,10 +1422,30 @@ namespace MiDisplay::InputService
             }
         }
 
+        void SetPolicyFlags(uint16_t policyFlags) noexcept
+        {
+            policyFlags_ = policyFlags;
+        }
+
+        uint16_t PolicyFlags() const noexcept { return policyFlags_; }
+        bool SwallowLocalKeysForMerge() const noexcept
+        {
+            return (policyFlags_ & kPolicyFlagSwallowLocalKeysForMerge) != 0u;
+        }
+        bool SwallowLocalMouseForPeerLease() const noexcept
+        {
+            return (policyFlags_ & kPolicyFlagSwallowLocalMouseForPeerLease) != 0u;
+        }
+        bool UsesMicrosecondTimestamps() const noexcept
+        {
+            return (policyFlags_ & kFrameFlagMicrosecondTimestamps) != 0u;
+        }
+
         void ResetToIdle() noexcept
         {
             mode_ = CaptureMode::Idle;
             policy_.mode = CaptureMode::Idle;
+            policyFlags_ = 0u;
             clipEnabled_ = false;
             policy_.clipEnabled = false;
             ClearModifiers();
@@ -1425,6 +1454,7 @@ namespace MiDisplay::InputService
             toggleKeyHeld_ = false;
             keyPassedLocal_.fill(false);
             keyConsumedRemote_.fill(false);
+            keyConsumedForMerge_.fill(false);
             btnPassedLocal_.fill(false);
             btnConsumedRemote_.fill(false);
         }
@@ -1432,8 +1462,24 @@ namespace MiDisplay::InputService
         HookDecision OnMouse(RawMouseInput const& input) noexcept
         {
             HookDecision decision{};
+            // 真值表行 1：0x4D494453ULL ("MIDS") 自注入零锁短路放行
             if (input.extraInfo == kSelfInjectedExtraInfo)
             {
+                return decision;
+            }
+
+            bool const swallowForPeerLease = SwallowLocalMouseForPeerLease();
+            bool const isMouseMove = (input.kind == HookEventKind::MouseMoveAbs
+                || input.kind == HookEventKind::MouseMoveRel);
+            // 防残留 SetCursorPos (LLMHF_INJECTED == 1 && dwExtraInfo == 0) 误触发物理状态跳变或自抢占
+            bool const isResidualSetCursorPos = input.isInjected && input.extraInfo == 0ULL && isMouseMove;
+            if (isResidualSetCursorPos)
+            {
+                if (swallowForPeerLease && mode_ != CaptureMode::Idle)
+                {
+                    decision.consume = true;
+                }
+                decision.emitEvent = false;
                 return decision;
             }
 
@@ -1445,6 +1491,7 @@ namespace MiDisplay::InputService
             switch (mode_)
             {
             case CaptureMode::CrossedToPeer:
+                // 真值表行 4：PooledRemoteFocus 吞掉本地物理/宏鼠标，仅在非对端持锁时发包
                 if (validBtn)
                 {
                     if (isBtnDown)
@@ -1468,12 +1515,31 @@ namespace MiDisplay::InputService
                 {
                     decision.consume = true;
                 }
-                decision.emitEvent = true;
-                decision.event = MakeMouseEvent(input);
+                if (!swallowForPeerLease)
+                {
+                    decision.emitEvent = true;
+                    decision.event = MakeMouseEvent(input);
+                }
                 break;
 
             case CaptureMode::CrossingArmed:
             case CaptureMode::CalibrationActive:
+                // 真值表行 2：PooledLocalFocus 且对端鼠标持锁（kPolicyFlagSwallowLocalMouseForPeerLease）-> return 1 100% 吞掉物理鼠及第三方注入鼠
+                if (swallowForPeerLease)
+                {
+                    if (validBtn && !isBtnDown && btnPassedLocal_[btnIdx])
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        decision.consume = false;
+                        decision.emitEvent = false;
+                        return decision;
+                    }
+                    decision.consume = true;
+                    decision.emitEvent = false;
+                    return decision;
+                }
+
+                // 真值表行 3：空闲或本机持锁 -> 放行本机物理鼠与第三方驱动宏并上报引擎
                 if (validBtn)
                 {
                     if (isBtnDown)
@@ -1502,8 +1568,41 @@ namespace MiDisplay::InputService
                 decision.event = MakeMouseEvent(input);
                 break;
 
-            case CaptureMode::Idle:
             case CaptureMode::ControlledWatchEsc:
+                if (swallowForPeerLease)
+                {
+                    if (validBtn && !isBtnDown && btnPassedLocal_[btnIdx])
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        decision.consume = false;
+                        decision.emitEvent = false;
+                        return decision;
+                    }
+                    decision.consume = true;
+                    decision.emitEvent = false;
+                    return decision;
+                }
+                if (validBtn)
+                {
+                    if (isBtnDown)
+                    {
+                        btnPassedLocal_[btnIdx] = true;
+                    }
+                    else
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        if (btnConsumedRemote_[btnIdx])
+                        {
+                            btnConsumedRemote_[btnIdx] = false;
+                            decision.consume = true;
+                            decision.emitEvent = false;
+                            return decision;
+                        }
+                    }
+                }
+                break;
+
+            case CaptureMode::Idle:
             default:
                 if (validBtn)
                 {
@@ -1597,6 +1696,7 @@ namespace MiDisplay::InputService
                         {
                             mode_ = CaptureMode::Idle;
                             policy_.mode = CaptureMode::Idle;
+                            policyFlags_ = 0u;
                             clipEnabled_ = false;
                             policy_.clipEnabled = false;
                             ClearEscTracker();
@@ -1624,8 +1724,9 @@ namespace MiDisplay::InputService
             }
 
             bool const validVk = (input.vk < keyPassedLocal_.size());
+            uint32_t const baseKeyFlags = input.isExtended ? kHookKeyFlagExtended : 0u;
 
-            // 3. 常规模式分发（配对按键防粘键 & 孤儿 Up 吞并）
+            // 3. CrossedToPeer（PooledRemoteFocus）：吞并本机按键并发往对端（保留本地已按下键的配对 Up）
             if (mode_ == CaptureMode::CrossedToPeer)
             {
                 if (input.isKeyDown)
@@ -1641,38 +1742,116 @@ namespace MiDisplay::InputService
                 }
                 else
                 {
-                    if (validVk) keyConsumedRemote_[input.vk] = false;
+                    if (validVk)
+                    {
+                        keyConsumedRemote_[input.vk] = false;
+                        keyConsumedForMerge_[input.vk] = false;
+                    }
                     decision.consume = true;
                 }
                 decision.emitEvent = true;
                 decision.event.kind = input.isKeyDown ? HookEventKind::KeyDown : HookEventKind::KeyUp;
                 decision.event.code = input.vk;
                 decision.event.dx = static_cast<int32_t>(input.scanCode);
-                decision.event.flags = input.isExtended ? kHookKeyFlagExtended : 0u;
+                decision.event.flags = baseKeyFlags;
                 decision.event.timestampMs = input.timestampMs;
                 return decision;
             }
 
-            // Idle / CrossingArmed / CalibrationActive / ControlledWatchEsc：
-            // 放行本地按键，但吞并 CrossedToPeer 期间按下、返回本机后才松开的孤儿 KeyUp（如 Alt Up 误触菜单栏）
-            if (validVk)
+            // 4. CrossingArmed (PooledLocalFocus) / ControlledWatchEsc 双盘合并定序零重零漏协同（§4.3）
+            bool const inLocalFocusMode = (mode_ == CaptureMode::CrossingArmed
+                || mode_ == CaptureMode::ControlledWatchEsc);
+            if (inLocalFocusMode && SwallowLocalKeysForMerge())
             {
                 if (input.isKeyDown)
                 {
-                    keyPassedLocal_[input.vk] = true;
-                }
-                else
-                {
-                    keyPassedLocal_[input.vk] = false;
-                    if (keyConsumedRemote_[input.vk])
+                    if (validVk)
                     {
-                        keyConsumedRemote_[input.vk] = false;
-                        decision.consume = true;
-                        decision.emitEvent = false;
-                        return decision;
+                        keyConsumedForMerge_[input.vk] = true;
                     }
+                    decision.consume = true;
+                    decision.emitEvent = true;
+                    decision.event.kind = HookEventKind::KeyDown;
+                    decision.event.code = input.vk;
+                    decision.event.dx = static_cast<int32_t>(input.scanCode);
+                    decision.event.flags = baseKeyFlags; // kHookEventFlagAlreadyPassedThrough = 0
+                    decision.event.timestampMs = input.timestampMs;
+                    return decision;
+                }
+                // KeyUp in SwallowLocalKeysForMerge == 1:
+                if (validVk && keyPassedLocal_[input.vk])
+                {
+                    // 在 0 -> 1 切换前已原生放行按下的键：放行原生 Up 并打上 AlreadyPassedThrough，零重零粘键
+                    keyPassedLocal_[input.vk] = false;
+                    decision.consume = false;
+                    decision.emitEvent = true;
+                    decision.event.kind = HookEventKind::KeyUp;
+                    decision.event.code = input.vk;
+                    decision.event.dx = static_cast<int32_t>(input.scanCode);
+                    decision.event.flags = baseKeyFlags | kHookEventFlagAlreadyPassedThrough;
+                    decision.event.timestampMs = input.timestampMs;
+                    return decision;
+                }
+                if (validVk)
+                {
+                    keyConsumedForMerge_[input.vk] = false;
+                    keyConsumedRemote_[input.vk] = false;
+                }
+                decision.consume = true;
+                decision.emitEvent = true;
+                decision.event.kind = HookEventKind::KeyUp;
+                decision.event.code = input.vk;
+                decision.event.dx = static_cast<int32_t>(input.scanCode);
+                decision.event.flags = baseKeyFlags; // kHookEventFlagAlreadyPassedThrough = 0
+                decision.event.timestampMs = input.timestampMs;
+                return decision;
+            }
+
+            // 5. 非吞并态（Idle / CrossingArmed 单盘直通 / CalibrationActive / ControlledWatchEsc）：
+            //    - 优先清理 1 -> 0 切换前在 merge 模式下吞并按下的键（继续吞并 Up 并上报无 AlreadyPassedThrough 由引擎配对注入 Up）
+            //    - 其次吞并 CrossedToPeer 期间按下、返回本机后才松开的孤儿 KeyUp
+            //    - CrossingArmed 单盘 0ms 直通时：放行原生键（consume=false）同时上报带 kHookEventFlagAlreadyPassedThrough 的事件
+            if (validVk && !input.isKeyDown)
+            {
+                if (keyConsumedForMerge_[input.vk])
+                {
+                    keyConsumedForMerge_[input.vk] = false;
+                    decision.consume = true;
+                    decision.emitEvent = true;
+                    decision.event.kind = HookEventKind::KeyUp;
+                    decision.event.code = input.vk;
+                    decision.event.dx = static_cast<int32_t>(input.scanCode);
+                    decision.event.flags = baseKeyFlags; // kHookEventFlagAlreadyPassedThrough = 0
+                    decision.event.timestampMs = input.timestampMs;
+                    return decision;
+                }
+                if (keyConsumedRemote_[input.vk])
+                {
+                    keyConsumedRemote_[input.vk] = false;
+                    keyPassedLocal_[input.vk] = false;
+                    decision.consume = true;
+                    decision.emitEvent = false;
+                    return decision;
                 }
             }
+
+            if (validVk)
+            {
+                keyPassedLocal_[input.vk] = input.isKeyDown;
+            }
+
+            if (mode_ == CaptureMode::CrossingArmed)
+            {
+                decision.consume = false;
+                decision.emitEvent = true;
+                decision.event.kind = input.isKeyDown ? HookEventKind::KeyDown : HookEventKind::KeyUp;
+                decision.event.code = input.vk;
+                decision.event.dx = static_cast<int32_t>(input.scanCode);
+                decision.event.flags = baseKeyFlags | kHookEventFlagAlreadyPassedThrough;
+                decision.event.timestampMs = input.timestampMs;
+                return decision;
+            }
+
             return decision;
         }
 
@@ -1768,11 +1947,15 @@ namespace MiDisplay::InputService
                 escTapTimestamps_[kEmergencyEscTapCount - 1u] = timestampMs;
             }
 
+            uint64_t const windowTicks = UsesMicrosecondTimestamps()
+                ? (kEmergencyEscWindowMs * 1000u)
+                : kEmergencyEscWindowMs;
             return escTapCount_ == kEmergencyEscTapCount
-                && (escTapTimestamps_[kEmergencyEscTapCount - 1u] - escTapTimestamps_[0]) <= kEmergencyEscWindowMs;
+                && (escTapTimestamps_[kEmergencyEscTapCount - 1u] - escTapTimestamps_[0]) <= windowTicks;
         }
 
         UpdateCapturePolicyPayload policy_{};
+        uint16_t policyFlags_{ 0u };
         CaptureMode mode_{ CaptureMode::Idle };
         bool clipEnabled_{ false };
 
@@ -1797,6 +1980,7 @@ namespace MiDisplay::InputService
 
         std::array<bool, 256> keyPassedLocal_{};
         std::array<bool, 256> keyConsumedRemote_{};
+        std::array<bool, 256> keyConsumedForMerge_{};
         std::array<bool, 6> btnPassedLocal_{};
         std::array<bool, 6> btnConsumedRemote_{};
     };

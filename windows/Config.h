@@ -145,7 +145,7 @@ namespace Config
     std::wstring DefaultPasteDirectory();
     bool SetDefaultPasteDirectory(std::wstring const& directory);
 
-    // 跨屏键鼠共享 (Soft KVM Hold-to-Cross) 偏好（注册表 SoftKvmJson）
+    // 跨屏键鼠共享 (Soft KVM Symmetric v2) 偏好（注册表 SoftKvmJson；旧 role/controllerHostId/roleUpdatedAtMs 向后兼容忽略）
     SoftKvm::SoftKvmConfig LoadSoftKvmConfig();
     bool SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config);
 

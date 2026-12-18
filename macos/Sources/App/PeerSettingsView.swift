@@ -1128,7 +1128,7 @@ private struct LaptopBaseLipShape: Shape {
     }
 }
 
-// MARK: - 3. 极简 Apple 风格控制行卡片（跨屏键鼠 + 剪贴板与文件共享，零冗长段落说明）
+// MARK: - 3. 极简 Apple 风格控制行卡片（默认常驻共享池快捷键 + 剪贴板与文件共享，零冗长段落说明）
 
 private struct SynergyControlsCard: View {
     @ObservedObject var softKvm: SoftKvmController
@@ -1148,20 +1148,10 @@ private struct SynergyControlsCard: View {
             get: { clipboardSync.isEnabled },
             set: { clipboardSync.isEnabled = $0 }
         )
-        let roleBinding = Binding<SoftKvmRole>(
-            get: { softKvm.role },
-            set: { softKvm.setRole($0) }
-        )
 
         AirCard {
             VStack(alignment: .leading, spacing: 0) {
-                // Row 1: 跨屏键鼠
-                controlRow(p, icon: "keyboard", title: "跨屏键鼠") {
-                    InkToggle(isOn: $softKvm.isEnabled, useJadeWhenOn: true)
-                }
-
-                if softKvm.isEnabled && !softKvm.isAccessibilityTrusted {
-                    rowDivider(p)
+                if !softKvm.isAccessibilityTrusted {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -1176,27 +1166,18 @@ private struct SynergyControlsCard: View {
                         .buttonStyle(InkCapsuleButtonStyle(prominent: true, height: 26))
                     }
                     .padding(.vertical, 10)
+
+                    rowDivider(p)
                 }
+
+                // Row 1: 跨屏锁屏快捷键（双端常驻，支持录制自定义 + 一键恢复默认 ⌃ + ⌘ + K）
+                KvmToggleHotkeyControlRow(softKvm: softKvm)
 
                 rowDivider(p)
 
-                // Row 2: 设备角色（主控 / 被控）
-                controlRow(p, icon: "switch.2", title: "设备角色") {
-                    GlassSegmentedCapsule(
-                        selection: roleBinding,
-                        options: [SoftKvmRole.controller, .controlled],
-                        height: 30
-                    ) { role in
-                        role == .controller ? "主控" : "被控"
-                    }
-                    .frame(width: 132)
-                }
-
-                if softKvm.role == .controller {
-                    rowDivider(p)
-
-                    // Row 3: 穿越快捷键（Toggle 模式可点击录制自定义 + 一键恢复默认 ⌃ + ⌘ + K，仅主控显示）
-                    KvmToggleHotkeyControlRow(softKvm: softKvm)
+                // Row 3: 切源自动跟随焦点（双端常驻，绑定 Config.softKvmSwitchFocusFollow）
+                controlRow(p, icon: "arrow.triangle.2.circlepath", title: "切源自动跟随焦点") {
+                    InkToggle(isOn: $softKvm.switchFocusFollow, useJadeWhenOn: true)
                 }
 
                 rowDivider(p)
@@ -1282,7 +1263,7 @@ private struct SynergyControlsCard: View {
     }
 }
 
-// MARK: - Toggle 穿越快捷键可点击录制控件（默认 ⌃ + ⌘ + K + 一键恢复默认 + 合法性与冲突内联单色提示）
+// MARK: - 锁屏 / 解锁跨屏快捷键可点击录制控件（默认 ⌃ + ⌘ + K + 一键恢复默认 + 合法性与冲突内联单色提示）
 
 private struct KvmToggleHotkeyControlRow: View {
     @ObservedObject var softKvm: SoftKvmController
@@ -1306,10 +1287,10 @@ private struct KvmToggleHotkeyControlRow: View {
             HStack(alignment: .center, spacing: 12) {
                 AirIconWell(systemImage: "command", size: 30, iconSize: 13.5, radius: 9)
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("穿越快捷键")
+                    Text("跨屏快捷键")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(p.ink)
-                    Text("按一次切换跨屏通道开关")
+                    Text("锁定当前屏幕 / 解锁跨屏；收回后按一次恢复")
                         .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(p.titanium2)
                 }
@@ -1343,7 +1324,7 @@ private struct KvmToggleHotkeyControlRow: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help(isRecording ? "点击取消录制" : "点击录制自定义跨屏切换快捷键")
+                    .help(isRecording ? "点击取消录制" : "点击录制自定义锁定当前屏幕 / 解锁跨屏快捷键")
 
                     if isRecording {
                         Button("取消") {
@@ -1366,7 +1347,7 @@ private struct KvmToggleHotkeyControlRow: View {
                         }
                         .buttonStyle(.plain)
                         .help("恢复默认（\(SoftKvmToggleHotkeyConfig.defaultToggle.displayString)）")
-                        .accessibilityLabel("恢复默认穿越快捷键")
+                        .accessibilityLabel("恢复默认跨屏快捷键")
                     }
                 }
             }

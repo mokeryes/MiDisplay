@@ -147,11 +147,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         if let transferTip = sync.menuBarTransferTooltip {
             tooltip = transferTip
         } else if kvmCursorLockedOnPeer {
-            tooltip = "MiDisplay · 光标已锁定在 \(state.kvmLockedPeerName)"
+            tooltip = "MiDisplay · 共享光标已锁定在 \(state.kvmActiveFocusHostName)"
         } else if kvmCrossingActive {
-            tooltip = state.softKvm.role == .controller
-                ? "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
-                : "MiDisplay · 跨屏已激活"
+            tooltip = "MiDisplay · 跨屏已激活（\(state.kvmToggleHotkey.displayString)）"
         } else {
             tooltip = "MiDisplay（左键打开控制面板，右键开关面板模块）"
         }
@@ -824,27 +822,30 @@ private struct ContextPopoverContent: View {
 
             // Level 2 · 悬浮胶囊快捷操作
             VStack(spacing: 8) {
-                if state.softKvm.role == .controller && state.peerLink.pairedPeer != nil {
-                    let canToggleCrossing = state.softKvm.isEnabled && state.peerLink.isConnected
+                if state.peerLink.pairedPeer != nil {
                     GlassControlGroup(spacing: 8) {
-                        HStack(spacing: 8) {
+                        if state.kvmCrossingActive {
+                            ContextActionCapsule(
+                                icon: state.kvmCursorLockedOnPeer ? "lock.open" : "lock",
+                                title: state.kvmCursorLockedOnPeer ? "解锁跨屏" : "锁定当前屏"
+                            ) {
+                                onDismiss()
+                                state.toggleKvmCursorLock()
+                            }
+                        } else if state.peerLink.isConnected {
                             ContextActionCapsule(
                                 icon: "arrow.left.arrow.right",
-                                title: state.kvmCrossingActive ? "关闭跨屏" : "开启跨屏",
-                                isDisabled: !canToggleCrossing
+                                title: "恢复跨屏"
                             ) {
                                 onDismiss()
                                 state.toggleKvmCrossing()
                             }
-                            if state.kvmCursorLockedOnPeer {
-                                ContextActionCapsule(
-                                    icon: "arrow.uturn.backward",
-                                    title: "收回光标至主控端"
-                                ) {
-                                    onDismiss()
-                                    state.reclaimKvmCursor()
-                                }
-                            }
+                        } else {
+                            ContextActionCapsule(
+                                icon: "arrow.left.arrow.right",
+                                title: "等待连接",
+                                isDisabled: true
+                            ) {}
                         }
                     }
                 }
