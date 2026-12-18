@@ -1145,6 +1145,9 @@ namespace AudioMixer
         // 外部硬件音量/静音变化（物理旋钮 / 蓝牙耳机柄，已过滤 250ms 自身写回显）
         std::function<void(std::string const& endpointGlobalId, int volume0To100, bool muted)> onEndpointHardwareVolumeChanged;
 
+        // 外部物理麦克风硬件输入音量/静音变化（eCapture IAudioEndpointVolume，已过滤 250ms 自身写回显，绝不污染 outputDevices）
+        std::function<void(std::string const& endpointGlobalId, int volume0To100, bool muted)> onMicHardwareVolumeChanged;
+
         // 本地输出端点拔出/离线（isPersonalHeadphone == true 时触发防社死保护）
         std::function<void(std::string const& endpointGlobalId, bool isPersonalHeadphone)> onOutputDeviceDisconnected;
 
@@ -1231,6 +1234,7 @@ namespace AudioMixer
         AudioCatalogSyncPacket GetLocalCatalog() const;
         std::string GetDefaultRenderPlatformUid() const;
         std::optional<LocalEndpointOsState> GetLocalOutputOsState(std::string const& endpointUid) const;
+        std::optional<LocalEndpointOsState> GetLocalMicOsState(std::string const& endpointUid) const;
         AudioDiagnosticStatsPacket GetDiagnostics() const;
         uint16_t GetBoundUdpPort() const noexcept;
         bool IsAecCurrentlyActive() const noexcept;

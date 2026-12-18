@@ -512,6 +512,32 @@ namespace AudioMixer
         return d;
     }
 
+    // RC-4: 物理麦克风 OS 硬件静音策略与防双重衰减软件增益（纯 C++20 可单测）
+    inline constexpr bool ComputeMicHardwareMutePolicy(
+        bool micMuted,
+        bool localReceivesMic,
+        bool remoteWantsActiveMic) noexcept
+    {
+        return micMuted || (!localReceivesMic && !remoteWantsActiveMic);
+    }
+
+    inline constexpr float ComputeMicSoftwareCaptureGain(
+        int micVolume0To100,
+        bool micMuted,
+        bool hardwareInputVolumeApplied) noexcept
+    {
+        if (micMuted)
+        {
+            return 0.0f;
+        }
+        if (hardwareInputVolumeApplied)
+        {
+            return 1.0f;
+        }
+        int const clamped = (micVolume0To100 < 0) ? 0 : ((micVolume0To100 > 100) ? 100 : micVolume0To100);
+        return static_cast<float>(clamped) / 100.0f;
+    }
+
     struct OnlineDisplaySpeakerTarget
     {
         std::string displayId;

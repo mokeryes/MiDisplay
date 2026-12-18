@@ -11853,6 +11853,24 @@ void AppState::StartAudioMixer()
                     }
                 }
             }
+            for (auto const& m : catalog.mics)
+            {
+                auto prevIt = self->m_lastRequestedHwVolumeByUid.find(m.platformUid);
+                if (prevIt != self->m_lastRequestedHwVolumeByUid.end())
+                {
+                    nextHwCache[m.platformUid] = prevIt->second;
+                }
+                else if (self->m_audioEngine)
+                {
+                    if (auto osSt = self->m_audioEngine->GetLocalMicOsState(m.platformUid))
+                    {
+                        nextHwCache[m.platformUid] = AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest{
+                            std::clamp(osSt->volume0To100, 0, 100),
+                            osSt->muted
+                        };
+                    }
+                }
+            }
             self->m_lastRequestedHwVolumeByUid = std::move(nextHwCache);
             self->EnsureAudioMixerDefaults();
             self->SyncAudioMixerRoutingAndHardware();
@@ -11865,6 +11883,14 @@ void AppState::StartAudioMixer()
             if (auto self = weakSelf.lock())
             {
                 self->HandleAudioHardwareVolumeChanged(endpointGlobalId, volume0To100, muted);
+            }
+        });
+    };
+    cbs.onMicHardwareVolumeChanged = [weakSelf, dispatch](std::string const& endpointGlobalId, int volume0To100, bool muted) {
+        dispatch([weakSelf, endpointGlobalId, volume0To100, muted]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandleAudioMicHardwareVolumeChanged(endpointGlobalId, volume0To100, muted);
             }
         });
     };
@@ -12002,6 +12028,27 @@ void AppState::EnsureAudioMixerDefaults()
     }
 
     auto const catalog = BuildCombinedAudioCatalog();
+    // 为本机物理麦克风继承真实 OS 音量与静音初值（在自动选麦前填充，避免覆盖为默认 70%）
+    for (auto const& d : catalog)
+    {
+        if (!d.isInput || !d.isOnline || d.hostId != localHostId) continue;
+        if (m_audioState.micStates.find(d.globalId) != m_audioState.micStates.end()) continue;
+        int initVol = AudioMixer::kDefaultMicRestoreVolume;
+        bool initMuted = false;
+        if (m_audioEngine)
+        {
+            if (auto micOs = m_audioEngine->GetLocalMicOsState(d.platformUid))
+            {
+                initVol = std::clamp(micOs->volume0To100, 0, 100);
+                initMuted = micOs->muted;
+            }
+        }
+        int const initPreMute = (initVol > 0) ? initVol : AudioMixer::kDefaultMicRestoreVolume;
+        m_audioState.micStates[d.globalId] = AudioMixer::VolumeMuteState{
+            initVol, initPreMute, initMuted, NextAudioStamp()
+        };
+    }
+
     // 若当前无激活主麦，自动选择首只在线麦克风
     bool activeMicOnline = false;
     if (m_audioState.activeMicGlobalId.has_value())
@@ -12257,6 +12304,41 @@ void AppState::SyncAudioMixerRoutingAndHardware()
             {
                 writeHwVolumeIfDirty(d, split.hardwareTargetPercent, false);
             }
+        }
+    }
+
+    // RC-4: 对当前激活的本机物理麦克风异步下发 WASAPI eCapture 硬件输入音量与静音策略（零 Tray 阻塞）
+    if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
+    {
+        for (auto const& d : catalog)
+        {
+            if (!d.isInput || !d.isOnline || d.hostId != localHostId) continue;
+            if (d.globalId != *m_audioState.activeMicGlobalId) continue;
+
+            int micVol = AudioMixer::kDefaultMicRestoreVolume;
+            bool micMuted = false;
+            if (auto mIt = m_audioState.micStates.find(d.globalId); mIt != m_audioState.micStates.end())
+            {
+                micVol = std::clamp(mIt->second.volume, 0, 100);
+                micMuted = mIt->second.muted;
+            }
+            bool const localReceivesMic = m_audioState.micReceivers.contains(localHostId)
+                ? m_audioState.micReceivers[localHostId]
+                : true;
+            bool anyPeerWantsActiveMic = false;
+            for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
+            {
+                (void)pid;
+                if (sub.wantActiveMic)
+                {
+                    anyPeerWantsActiveMic = true;
+                    break;
+                }
+            }
+            bool const hardwareInputMuted = AudioMixer::ComputeMicHardwareMutePolicy(
+                micMuted, localReceivesMic, anyPeerWantsActiveMic);
+            writeHwVolumeIfDirty(d, micVol, hardwareInputMuted);
+            break;
         }
     }
 
@@ -12651,7 +12733,7 @@ void AppState::SendAudioStreamSubscriptionToPeer()
 
     bool const wantSysAudio = (localHasActiveOutput || (aecEnabled && captureLocalMic)) && peerSourceUnmuted;
 
-    // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、未闭麦，且本机勾选了接收收音
+    // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、未闭麦、本机勾选接收收音，且本机已安装虚拟麦桥接（修复 H9）
     bool wantActiveMic = false;
     if (m_audioState.activeMicGlobalId.has_value())
     {
@@ -12664,7 +12746,7 @@ void AppState::SendAudioStreamSubscriptionToPeer()
                 break;
             }
         }
-        wantActiveMic = micOnPeer && !activeMicMuted && localReceivesMic;
+        wantActiveMic = micOnPeer && !activeMicMuted && localReceivesMic && m_localAudioCatalog.hasVirtualMicSink;
     }
 
     if (m_hasSentAudioSubscription
@@ -12978,6 +13060,38 @@ void AppState::HandleAudioHardwareVolumeChanged(std::string const& endpointGloba
 
     AudioMixer::AudioTileMutationPacket mut{};
     mut.entityKind = "output";
+    mut.entityId = endpointGlobalId;
+    mut.volume = st.volume;
+    mut.preMuteVolume = st.preMuteVolume;
+    mut.muted = st.muted;
+    mut.lamportSeq = stamp.lamportSeq;
+    mut.writerHostId = stamp.writerHostId;
+    SendAudioTileMutationToPeer(mut);
+    SyncAudioMixerRoutingAndHardware();
+    Notify();
+}
+
+void AppState::HandleAudioMicHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted)
+{
+    auto const stamp = NextAudioStamp();
+    auto& st = m_audioState.micStates[endpointGlobalId];
+    st.volume = std::clamp(volume0To100, 0, 100);
+    if (st.volume > 0) st.preMuteVolume = st.volume;
+    st.muted = muted;
+    st.stamp = stamp;
+
+    std::string const prefix = LocalAudioHostId() + "::";
+    std::string const platformUid = (endpointGlobalId.size() > prefix.size()
+        && endpointGlobalId.compare(0, prefix.size(), prefix) == 0)
+        ? endpointGlobalId.substr(prefix.size())
+        : endpointGlobalId;
+    m_lastRequestedHwVolumeByUid[platformUid] = AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest{
+        st.volume,
+        st.muted
+    };
+
+    AudioMixer::AudioTileMutationPacket mut{};
+    mut.entityKind = "mic";
     mut.entityId = endpointGlobalId;
     mut.volume = st.volume;
     mut.preMuteVolume = st.preMuteVolume;

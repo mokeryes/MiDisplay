@@ -1312,6 +1312,8 @@ void AudioMixerDeckControl::RefreshMicColumn()
     {
         auto const& m = m_snapshot.audioMics[i];
         sig += m.globalId;
+        sig += '@';
+        sig += m.hostId;
         sig += ':';
         sig += std::to_string(m.volume);
         sig += m.isActive ? 'A' : 'a';
@@ -1394,6 +1396,7 @@ void AudioMixerDeckControl::RefreshMicColumn()
         int onlineHosts = 0;
         int receivingHosts = 0;
         int cellIdx = 0;
+        bool anyReceivingNeedsVirtualMic = false;
         for (int i = 0; i < hostCount; ++i)
         {
             auto const& h = m_snapshot.audioHosts[i];
@@ -1450,15 +1453,22 @@ void AudioMixerDeckControl::RefreshMicColumn()
             statusRow.Children().Append(stText);
             inner.Children().Append(statusRow);
 
-            // 对端（或需要跨机注入的本机）缺少虚拟麦时显示柔和角标
-            if (!h.hasVirtualMicSink && !h.isLocal)
+            // 跨机收音端缺少虚拟麦时显示单色极简角标（修复 H10：对本机接收对端麦同样生效，严禁彩色/蓝色/Emoji）
+            bool const needsVirtualMic = (!h.hasVirtualMicSink
+                && activeMic != nullptr
+                && std::strcmp(activeMic->hostId, h.hostId) != 0);
+            if (needsVirtualMic)
             {
+                if (h.receivesActiveMic)
+                {
+                    anyReceivingNeedsVirtualMic = true;
+                }
                 TextBlock warn;
                 warn.Text(L"需虚拟麦");
                 warn.FontSize(9.5);
                 warn.Foreground(Ui::Brush(h.receivesActiveMic
-                    ? Ui::WithAlpha(m_palette.InkCapsuleText, 0.72)
-                    : m_palette.AmberText));
+                    ? Ui::WithAlpha(m_palette.InkCapsuleText, 0.75)
+                    : m_palette.Titanium));
                 inner.Children().Append(warn);
             }
 
@@ -1472,6 +1482,22 @@ void AudioMixerDeckControl::RefreshMicColumn()
             Grid::SetColumn(cell, col);
             m_micReceiversGrid.Children().Append(cell);
             ++cellIdx;
+        }
+
+        if (anyReceivingNeedsVirtualMic)
+        {
+            int const hintRow = (cellIdx + 1) / 2;
+            AddRow(m_micReceiversGrid, GridUnitType::Auto, 0.0);
+            TextBlock hint;
+            hint.Text(L"跨机收音需在接收端安装 VB-Cable / BlackHole");
+            hint.FontSize(10.0);
+            hint.Foreground(Ui::Brush(m_palette.Titanium));
+            hint.TextWrapping(TextWrapping::Wrap);
+            hint.Margin(Thickness{ 2.0, 2.0, 2.0, 0.0 });
+            Grid::SetRow(hint, hintRow);
+            Grid::SetColumn(hint, 0);
+            Grid::SetColumnSpan(hint, 2);
+            m_micReceiversGrid.Children().Append(hint);
         }
 
         if (m_micReceiversCountText)

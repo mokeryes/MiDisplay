@@ -585,6 +585,7 @@ private:
     void HandleAudioOutputDisconnected(std::string const& endpointGlobalId, bool isPersonalHeadphone);
     void HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId);
     void HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
+    void HandleAudioMicHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
     void PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline = {});
     bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
     struct RelayPullBackCandidate

@@ -57,6 +57,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -893,6 +894,9 @@ namespace AudioMixer
             std::atomic<float> targetDigitalGain{ 0.0f };
             std::atomic<float> targetLevelMs{ 10.0f };
             std::atomic<bool> dtxSleeping{ false };
+            std::atomic<bool> hasReceivedAudio{ false };
+            std::atomic<uint32_t> resetEpoch{ 0u };
+            uint32_t appliedResetEpoch{ 0u };
             SpscAudioRingBuffer ring{ kRingCapacityFrames, 2, static_cast<double>(kDefaultSampleRateHz) };
             PiAsrcResampler asrc{ 2, static_cast<double>(kDefaultSampleRateHz), 10.0 };
             LinearGainRamp gainRamp{ 0.0f, kDefaultFrameSamples5ms };
@@ -957,6 +961,8 @@ namespace AudioMixer
         std::map<std::string, AudioEndpointDescriptor> localOutputsByUid;
         std::map<std::string, AudioEndpointDescriptor> localMicsByUid;
         std::map<std::string, LocalEndpointOsState> localOutputOsStatesByUid;
+        std::map<std::string, LocalEndpointOsState> localMicOsStatesByUid;
+        std::map<std::string, bool> localMicHardwareVolumeSupportedByUid;
 
         struct LocalOutputBindingOverride
         {
@@ -1225,7 +1231,10 @@ namespace AudioMixer
                         if (src.active.load(std::memory_order_acquire)
                             && src.sourceHostShortId.load(std::memory_order_relaxed) == sourceHostShortId)
                         {
-                            (void)src.ring.WriteFrames(stereoInterleaved, frames);
+                            if (src.ring.WriteFrames(stereoInterleaved, frames) > 0u)
+                            {
+                                src.hasReceivedAudio.store(true, std::memory_order_release);
+                            }
                             break;
                         }
                     }
@@ -1371,10 +1380,15 @@ namespace AudioMixer
 
     struct AudioMixerEngine::Impl::EndpointVolBridge final : public IAudioEndpointVolumeCallback
     {
-        EndpointVolBridge(AudioMixerEngine::Impl* owner, std::string platformUid, std::string globalId) noexcept
+        EndpointVolBridge(
+            AudioMixerEngine::Impl* owner,
+            std::string platformUid,
+            std::string globalId,
+            bool isInput = false) noexcept
             : m_owner(owner)
             , m_platformUid(std::move(platformUid))
             , m_globalId(std::move(globalId))
+            , m_isInput(isInput)
         {
         }
 
@@ -1434,7 +1448,9 @@ namespace AudioMixer
             std::function<void(std::string const&, int, bool)> cb;
             {
                 std::lock_guard<std::mutex> lock(m_owner->stateMutex);
-                cb = m_owner->callbacks.onEndpointHardwareVolumeChanged;
+                cb = m_isInput
+                    ? m_owner->callbacks.onMicHardwareVolumeChanged
+                    : m_owner->callbacks.onEndpointHardwareVolumeChanged;
             }
             if (cb)
             {
@@ -1449,6 +1465,7 @@ namespace AudioMixer
         AudioMixerEngine::Impl* m_owner{ nullptr };
         std::string m_platformUid;
         std::string m_globalId;
+        bool m_isInput{ false };
     };
 
     struct AudioMixerEngine::Impl::DeviceNotifyBridge final : public IMMNotificationClient
@@ -1705,41 +1722,48 @@ namespace AudioMixer
         if (!enumerator) return;
 
         std::vector<AudioEndpointDescriptor> outputsCopy;
+        std::vector<AudioEndpointDescriptor> micsCopy;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             outputsCopy = localCatalog.outputs;
+            micsCopy = localCatalog.mics;
         }
+
+        auto attachList = [&](std::vector<AudioEndpointDescriptor> const& list, bool isInput) {
+            for (auto const& epDesc : list)
+            {
+                if (epDesc.platformUid.empty()) continue;
+                std::wstring const wUid = Utf8ToWide(epDesc.platformUid);
+                ComPtr<IMMDevice> dev;
+                if (FAILED(enumerator->GetDevice(wUid.c_str(), dev.Put())) || !dev)
+                {
+                    continue;
+                }
+                ComPtr<IAudioEndpointVolume> epVol;
+                if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epVol.Put()))) || !epVol)
+                {
+                    continue;
+                }
+
+                auto* cb = new EndpointVolBridge(this, epDesc.platformUid, epDesc.globalId, isInput);
+                if (SUCCEEDED(epVol->RegisterControlChangeNotify(cb)))
+                {
+                    MonitoredEndpointVol entry{};
+                    entry.platformUid = epDesc.platformUid;
+                    entry.endpointVol = std::move(epVol);
+                    entry.callback = cb;
+                    monitoredVolumes.push_back(std::move(entry));
+                }
+                else
+                {
+                    cb->Release();
+                }
+            }
+        };
 
         std::lock_guard<std::mutex> lock(volMonitorMutex);
-        for (auto const& outDesc : outputsCopy)
-        {
-            if (outDesc.platformUid.empty()) continue;
-            std::wstring const wUid = Utf8ToWide(outDesc.platformUid);
-            ComPtr<IMMDevice> dev;
-            if (FAILED(enumerator->GetDevice(wUid.c_str(), dev.Put())) || !dev)
-            {
-                continue;
-            }
-            ComPtr<IAudioEndpointVolume> epVol;
-            if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epVol.Put()))) || !epVol)
-            {
-                continue;
-            }
-
-            auto* cb = new EndpointVolBridge(this, outDesc.platformUid, outDesc.globalId);
-            if (SUCCEEDED(epVol->RegisterControlChangeNotify(cb)))
-            {
-                MonitoredEndpointVol entry{};
-                entry.platformUid = outDesc.platformUid;
-                entry.endpointVol = std::move(epVol);
-                entry.callback = cb;
-                monitoredVolumes.push_back(std::move(entry));
-            }
-            else
-            {
-                cb->Release();
-            }
-        }
+        attachList(outputsCopy, false);
+        attachList(micsCopy, true);
     }
 
     void AudioMixerEngine::Impl::RefreshLocalCatalogWin32(bool notifyCallback)
@@ -1787,6 +1811,8 @@ namespace AudioMixer
         std::map<std::string, AudioEndpointDescriptor> outByUid;
         std::map<std::string, AudioEndpointDescriptor> micByUid;
         std::map<std::string, LocalEndpointOsState> osStatesByUid;
+        std::map<std::string, LocalEndpointOsState> micOsStatesByUid;
+        std::map<std::string, bool> micHwVolSupportedByUid;
 
         int bestVirtualMicPrio = 999;
         std::string bestVirtualMicUid;
@@ -1875,6 +1901,34 @@ namespace AudioMixer
 
                 if (isInput)
                 {
+                    LocalEndpointOsState micOsState{};
+                    micOsState.volume0To100 = kDefaultMicRestoreVolume;
+                    micOsState.muted = false;
+                    bool hwVolOk = false;
+                    ComPtr<IAudioEndpointVolume> epVol;
+                    if (SUCCEEDED(dev->Activate(
+                            __uuidof(IAudioEndpointVolume),
+                            CLSCTX_ALL,
+                            nullptr,
+                            reinterpret_cast<void**>(epVol.Put())))
+                        && epVol)
+                    {
+                        float scalar = static_cast<float>(kDefaultMicRestoreVolume) / 100.0f;
+                        if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar)))
+                        {
+                            micOsState.volume0To100 = std::clamp(
+                                static_cast<int>(std::lround(static_cast<double>(scalar) * 100.0)),
+                                0, 100);
+                            hwVolOk = true;
+                        }
+                        BOOL isMuted = FALSE;
+                        if (SUCCEEDED(epVol->GetMute(&isMuted)))
+                        {
+                            micOsState.muted = (isMuted != FALSE);
+                        }
+                    }
+                    micOsStatesByUid[uid] = micOsState;
+                    micHwVolSupportedByUid[uid] = hwVolOk;
                     micByUid[uid] = desc;
                     mics.push_back(std::move(desc));
                 }
@@ -1955,6 +2009,8 @@ namespace AudioMixer
             localOutputsByUid = std::move(outByUid);
             localMicsByUid = std::move(micByUid);
             localOutputOsStatesByUid = std::move(osStatesByUid);
+            localMicOsStatesByUid = std::move(micOsStatesByUid);
+            localMicHardwareVolumeSupportedByUid = std::move(micHwVolSupportedByUid);
 
             // 保留来自 AppState 的原地外接屏显示绑定（linkedDisplayKey / gainMode / displayName）
             ApplyLocalOutputOverridesLocked();
@@ -2001,16 +2057,37 @@ namespace AudioMixer
             reinterpret_cast<void**>(enumerator.Put()));
         if (FAILED(hr) || !enumerator) return false;
 
+        auto logWriteFail = [&](char const* stage, HRESULT failHr) {
+            std::string const key = "hw_vol::" + platformUid;
+            std::string const hrTag = FormatAudioHResult(static_cast<uint32_t>(failHr));
+            auto const dec = logThrottler.ShouldLog(key, hrTag, SteadyNowMs());
+            if (dec.shouldEmit)
+            {
+                std::string msg = "[Audio] SetEndpointHardwareVolume failed uid=" + platformUid
+                    + " stage=" + stage + " hr=" + hrTag;
+                if (dec.suppressedCount > 0u)
+                {
+                    msg.append(" suppressed=");
+                    msg.append(std::to_string(dec.suppressedCount));
+                }
+                LogAudioWarn(msg);
+            }
+        };
+
         std::wstring const wUid = Utf8ToWide(platformUid);
         ComPtr<IMMDevice> dev;
-        if (FAILED(enumerator->GetDevice(wUid.c_str(), dev.Put())) || !dev)
+        hr = enumerator->GetDevice(wUid.c_str(), dev.Put());
+        if (FAILED(hr) || !dev)
         {
+            logWriteFail("GetDevice", FAILED(hr) ? hr : E_FAIL);
             return false;
         }
 
         ComPtr<IAudioEndpointVolume> epVol;
-        if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epVol.Put()))) || !epVol)
+        hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epVol.Put()));
+        if (FAILED(hr) || !epVol)
         {
+            logWriteFail("Activate", FAILED(hr) ? hr : E_FAIL);
             return false;
         }
 
@@ -2023,6 +2100,14 @@ namespace AudioMixer
         float const scalar = static_cast<float>(clamped) / 100.0f;
         HRESULT const hrVol = epVol->SetMasterVolumeLevelScalar(scalar, nullptr);
         HRESULT const hrMute = epVol->SetMute(muted ? TRUE : FALSE, nullptr);
+        if (FAILED(hrVol))
+        {
+            logWriteFail("SetMasterVolumeLevelScalar", hrVol);
+        }
+        if (FAILED(hrMute))
+        {
+            logWriteFail("SetMute", hrMute);
+        }
         return SUCCEEDED(hrVol) && SUCCEEDED(hrMute);
     }
 
@@ -2907,6 +2992,14 @@ namespace AudioMixer
                 for (size_t s = 0; s < kMaxRenderSources; ++s)
                 {
                     auto& src = slot.sources[s];
+                    uint32_t const targetEpoch = src.resetEpoch.load(std::memory_order_acquire);
+                    if (targetEpoch != src.appliedResetEpoch)
+                    {
+                        src.appliedResetEpoch = targetEpoch;
+                        src.asrc.Reset(static_cast<double>(src.targetLevelMs.load(std::memory_order_relaxed)));
+                        lastAsrcUnderruns[s] = src.asrc.UnderrunCount();
+                    }
+
                     if (!src.active.load(std::memory_order_acquire))
                     {
                         continue;
@@ -2918,7 +3011,12 @@ namespace AudioMixer
                         src.gainRamp.SetTarget(desiredGain, kDefaultFrameSamples5ms);
                     }
 
-                    bool const dtxSleep = src.dtxSleeping.load(std::memory_order_relaxed);
+                    if (!src.hasReceivedAudio.load(std::memory_order_acquire))
+                    {
+                        continue;
+                    }
+
+                    bool const dtxSleep = src.dtxSleeping.load(std::memory_order_acquire);
                     if (dtxSleep && src.ring.AvailableFrames() == 0u)
                     {
                         continue;
@@ -2930,7 +3028,7 @@ namespace AudioMixer
                         size_t const got = src.ring.ReadFrames(srcBuf.data(), toRender);
                         if (got < toRender)
                         {
-                            if (desiredGain > 0.0f)
+                            if (desiredGain > 0.0f && !dtxSleep)
                             {
                                 diagRenderUnderruns.fetch_add(1u, std::memory_order_relaxed);
                             }
@@ -3956,23 +4054,8 @@ namespace AudioMixer
                 float const targetMs = static_cast<float>(matchedPeer->sysJitter.TargetLevelMs());
                 bool const sleeping = matchedPeer->sysJitter.IsDtxSleeping();
 
-                // 更新各渲染槽中该对端源的目标水位与 DTX 状态
-                for (size_t i = 0; i < kMaxActiveRenderers; ++i)
-                {
-                    RenderSlot* slot = renderSlots[i].get();
-                    if (!slot || !slot->acceptingAudio.load(std::memory_order_acquire)) continue;
-                    for (size_t s = 1u; s < kMaxRenderSources; ++s)
-                    {
-                        if (slot->sources[s].active.load(std::memory_order_acquire)
-                            && slot->sources[s].sourceHostShortId.load(std::memory_order_relaxed) == srcShortId)
-                        {
-                            slot->sources[s].targetLevelMs.store(targetMs, std::memory_order_relaxed);
-                            slot->sources[s].dtxSleeping.store(sleeping, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                }
-
+                // 修复 H11：先将解码/唤醒帧扇出写入各渲染槽环形缓冲并置 hasReceivedAudio，再更新 dtxSleeping（release 语义），
+                // 杜绝渲染线程先看到 dtxSleeping=false 却撞上空环的唤醒首帧假欠载。
                 while (matchedPeer->sysTempRing.AvailableFrames() > 0u)
                 {
                     size_t const got = matchedPeer->sysTempRing.ReadFrames(fanoutScratch.data(), 480u);
@@ -3991,6 +4074,23 @@ namespace AudioMixer
                             remoteAecMono[i] = 0.5f * (fanoutScratch[i * 2u] + fanoutScratch[i * 2u + 1u]) * refGain;
                         }
                         (void)aecRenderRefRing->WriteFrames(remoteAecMono.data(), got);
+                    }
+                }
+
+                // 再更新各渲染槽中该对端源的目标水位与 DTX 状态
+                for (size_t i = 0; i < kMaxActiveRenderers; ++i)
+                {
+                    RenderSlot* slot = renderSlots[i].get();
+                    if (!slot || !slot->acceptingAudio.load(std::memory_order_acquire)) continue;
+                    for (size_t s = 1u; s < kMaxRenderSources; ++s)
+                    {
+                        if (slot->sources[s].active.load(std::memory_order_acquire)
+                            && slot->sources[s].sourceHostShortId.load(std::memory_order_relaxed) == srcShortId)
+                        {
+                            slot->sources[s].targetLevelMs.store(targetMs, std::memory_order_relaxed);
+                            slot->sources[s].dtxSleeping.store(sleeping, std::memory_order_release);
+                            break;
+                        }
                     }
                 }
 
@@ -4318,6 +4418,7 @@ namespace AudioMixer
         bool aecPref = true;
         bool wired = true;
         std::map<std::string, uint32_t> peerShortIds;
+        std::map<std::string, bool> micHwVolSupportedCopy;
 
         {
             std::lock_guard<std::mutex> lock(stateMutex);
@@ -4330,6 +4431,7 @@ namespace AudioMixer
             defRenderUid = defaultRenderPlatformUid;
             defRenderKindCopy = defaultRenderKind;
             vMicRenderUid = virtualMicRenderPlatformUid;
+            micHwVolSupportedCopy = localMicHardwareVolumeSupportedByUid;
             aecPref = autoSpeakerAecEnabled;
             wired = isWiredLink.load(std::memory_order_relaxed);
 
@@ -4433,9 +4535,17 @@ namespace AudioMixer
                 }
             }
         }
+        bool localMicHwVolSupported = false;
+        if (!desiredLocalMicUid.empty())
+        {
+            auto hwIt = micHwVolSupportedCopy.find(desiredLocalMicUid);
+            localMicHwVolSupported = (hwIt != micHwVolSupportedCopy.end() && hwIt->second);
+        }
         activeMicIsLocal.store(!desiredLocalMicUid.empty(), std::memory_order_release);
         activeMicMuted.store(micMutedNow, std::memory_order_release);
-        activeMicGain.store(static_cast<float>(std::clamp(micVolNow, 0, 100)) / 100.0f, std::memory_order_release);
+        activeMicGain.store(
+            ComputeMicSoftwareCaptureGain(micVolNow, micMutedNow, localMicHwVolSupported),
+            std::memory_order_release);
 
         bool const localRecvMic = [&]() {
             auto it = stateCopy.micReceivers.find(myHostId);
@@ -4501,7 +4611,9 @@ namespace AudioMixer
 
         bool const needLoopback = defaultPolicy.needLoopback;
         bool const needManagedRenderers = !bypass && !desiredRenderOutputs.empty();
+        // 修复 H9：闭麦时绝不启动物理麦采集线程
         bool const needMicCapture = !desiredLocalMicUid.empty()
+            && !micMutedNow
             && (anyPeerWantsActiveMic.load(std::memory_order_acquire) || (localRecvMic && !vMicRenderUid.empty()));
         bool const needVirtualMicRender = !vMicRenderUid.empty()
             && localRecvMic
@@ -4620,6 +4732,19 @@ namespace AudioMixer
                 if (slotIdx == kMaxActiveRenderers) break;
 
                 RenderSlot& slot = *renderSlots[slotIdx];
+                bool const slotFreshStart = !slot.inUse.load(std::memory_order_acquire);
+                if (slotFreshStart)
+                {
+                    for (size_t s = 0u; s < kMaxRenderSources; ++s)
+                    {
+                        slot.sources[s].active.store(false, std::memory_order_relaxed);
+                        slot.sources[s].hasReceivedAudio.store(false, std::memory_order_relaxed);
+                        slot.sources[s].dtxSleeping.store(false, std::memory_order_relaxed);
+                        slot.sources[s].ring.Reset();
+                        slot.sources[s].asrc.Reset(wired ? 10.0 : 22.0);
+                        slot.sources[s].appliedResetEpoch = slot.sources[s].resetEpoch.load(std::memory_order_relaxed);
+                    }
+                }
                 auto outStIt = stateCopy.outputDevices.find(outDesc.globalId);
                 int const outVol = (outStIt != stateCopy.outputDevices.end()) ? outStIt->second.volume : 50;
                 bool const outMuted = (outStIt != stateCopy.outputDevices.end()) ? outStIt->second.muted : false;
@@ -4628,16 +4753,35 @@ namespace AudioMixer
                 bool const isDefaultRenderSlot = (!defRenderUid.empty() && outDesc.platformUid == defRenderUid);
                 if (isDefaultRenderSlot && !defaultPolicy.defaultSlotUsesLocalLoopback)
                 {
+                    if (slot.sources[0].active.load(std::memory_order_relaxed))
+                    {
+                        slot.sources[0].hasReceivedAudio.store(false, std::memory_order_release);
+                        slot.sources[0].dtxSleeping.store(false, std::memory_order_release);
+                        slot.sources[0].resetEpoch.fetch_add(1u, std::memory_order_release);
+                    }
                     slot.sources[0].sourceHostShortId.store(0u, std::memory_order_relaxed);
                     slot.sources[0].targetDigitalGain.store(0.0f, std::memory_order_relaxed);
                     slot.sources[0].active.store(false, std::memory_order_release);
                 }
                 else
                 {
+                    bool const wasSrc0Active = slot.sources[0].active.load(std::memory_order_relaxed);
+                    bool const nowSrc0Active = (!localHostMuted && !outMuted);
                     auto const split = ComputeCascadeGainSplit(localHostVol, localHostMuted, outVol, outMuted, outDesc.gainMode);
                     slot.sources[0].sourceHostShortId.store(0u, std::memory_order_relaxed);
                     slot.sources[0].targetDigitalGain.store(split.digitalStreamMultiplier, std::memory_order_relaxed);
-                    slot.sources[0].active.store(!localHostMuted && !outMuted, std::memory_order_release);
+                    if (!wasSrc0Active && nowSrc0Active)
+                    {
+                        slot.sources[0].hasReceivedAudio.store(false, std::memory_order_release);
+                        slot.sources[0].dtxSleeping.store(false, std::memory_order_release);
+                        slot.sources[0].resetEpoch.fetch_add(1u, std::memory_order_release);
+                    }
+                    else if (wasSrc0Active && !nowSrc0Active)
+                    {
+                        slot.sources[0].hasReceivedAudio.store(false, std::memory_order_release);
+                        slot.sources[0].dtxSleeping.store(false, std::memory_order_release);
+                    }
+                    slot.sources[0].active.store(nowSrc0Active, std::memory_order_release);
                 }
 
                 // 槽位 1..7：各对端主机音源
@@ -4649,14 +4793,36 @@ namespace AudioMixer
                     int const hVol = (hIt != stateCopy.hostSources.end()) ? hIt->second.volume : 100;
                     bool const hMuted = (hIt != stateCopy.hostSources.end()) ? hIt->second.muted : false;
                     auto const split = ComputeCascadeGainSplit(hVol, hMuted, outVol, outMuted, outDesc.gainMode);
-                    slot.sources[remoteIdx].sourceHostShortId.store(shortId, std::memory_order_relaxed);
-                    slot.sources[remoteIdx].targetDigitalGain.store(split.digitalStreamMultiplier, std::memory_order_relaxed);
-                    slot.sources[remoteIdx].targetLevelMs.store(wired ? 10.0f : 22.0f, std::memory_order_relaxed);
-                    slot.sources[remoteIdx].active.store(!hMuted && !outMuted, std::memory_order_release);
+                    auto& rSrc = slot.sources[remoteIdx];
+                    bool const wasActive = rSrc.active.load(std::memory_order_relaxed);
+                    uint32_t const prevShortId = rSrc.sourceHostShortId.load(std::memory_order_relaxed);
+                    bool const nowActive = (!hMuted && !outMuted);
+                    bool const sourceChanged = (!wasActive && nowActive) || (prevShortId != shortId);
+                    rSrc.sourceHostShortId.store(shortId, std::memory_order_relaxed);
+                    rSrc.targetDigitalGain.store(split.digitalStreamMultiplier, std::memory_order_relaxed);
+                    rSrc.targetLevelMs.store(wired ? 10.0f : 22.0f, std::memory_order_relaxed);
+                    if (sourceChanged)
+                    {
+                        rSrc.hasReceivedAudio.store(false, std::memory_order_release);
+                        rSrc.dtxSleeping.store(false, std::memory_order_release);
+                        rSrc.resetEpoch.fetch_add(1u, std::memory_order_release);
+                    }
+                    else if (wasActive && !nowActive)
+                    {
+                        rSrc.hasReceivedAudio.store(false, std::memory_order_release);
+                        rSrc.dtxSleeping.store(false, std::memory_order_release);
+                    }
+                    rSrc.active.store(nowActive, std::memory_order_release);
                     ++remoteIdx;
                 }
                 for (size_t s = remoteIdx; s < kMaxRenderSources; ++s)
                 {
+                    if (slot.sources[s].active.load(std::memory_order_relaxed))
+                    {
+                        slot.sources[s].hasReceivedAudio.store(false, std::memory_order_release);
+                        slot.sources[s].dtxSleeping.store(false, std::memory_order_release);
+                        slot.sources[s].resetEpoch.fetch_add(1u, std::memory_order_release);
+                    }
                     slot.sources[s].active.store(false, std::memory_order_release);
                     slot.sources[s].targetDigitalGain.store(0.0f, std::memory_order_relaxed);
                 }
@@ -5786,6 +5952,19 @@ namespace AudioMixer
         std::string const platformUid = StripHostPrefix(endpointUid, m_impl->localHostId);
         auto it = m_impl->localOutputOsStatesByUid.find(platformUid);
         if (it == m_impl->localOutputOsStatesByUid.end())
+        {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    std::optional<LocalEndpointOsState> AudioMixerEngine::GetLocalMicOsState(std::string const& endpointUid) const
+    {
+        if (!m_impl || endpointUid.empty()) return std::nullopt;
+        std::lock_guard<std::mutex> lock(m_impl->stateMutex);
+        std::string const platformUid = StripHostPrefix(endpointUid, m_impl->localHostId);
+        auto it = m_impl->localMicOsStatesByUid.find(platformUid);
+        if (it == m_impl->localMicOsStatesByUid.end())
         {
             return std::nullopt;
         }

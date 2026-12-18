@@ -204,6 +204,7 @@ namespace AudioMixer
         double CurrentRatio() const noexcept { return m_ratio; }
         double CurrentRatioPpm() const noexcept { return (m_ratio - 1.0) * 1.0e6; }
         double EmaLevelMs() const noexcept { return m_emaLevelMs; }
+        bool IsPrimed() const noexcept { return m_primed; }
         uint64_t UnderrunCount() const noexcept { return m_underrunCount; }
 
         // 更新水位观测并解算新的重采样步长比 r[k]
@@ -249,30 +250,36 @@ namespace AudioMixer
             size_t outputFrames,
             bool updatePiControl = true) noexcept
         {
-            if (!outInterleaved || outputFrames == 0) return;
+            if (!outInterleaved || outputFrames == 0u) return;
 
             if (!m_primed)
             {
-                // 预装 4 帧历史窗口供 4 点三次 Hermite 插值使用
-                float tmp[2]{ 0.0f, 0.0f };
-                for (size_t i = 0; i < 4; ++i)
+                // 尚未收到有效首帧：填零输出、保持未 primed、不递增欠载计数、冻结 PI 积分器（ratio == 1.0）
+                if (ring.AvailableFrames() == 0u)
                 {
-                    if (ring.PopFrame(tmp))
-                    {
-                        m_hist[i][0] = tmp[0];
-                        m_hist[i][1] = (m_channels == 2) ? tmp[1] : tmp[0];
-                    }
-                    else
-                    {
-                        m_hist[i] = { 0.0f, 0.0f };
-                        ++m_underrunCount;
-                    }
+                    std::fill_n(outInterleaved, outputFrames * m_channels, 0.0f);
+                    return;
+                }
+                float firstFrame[2]{ 0.0f, 0.0f };
+                if (!ring.PopFrame(firstFrame))
+                {
+                    std::fill_n(outInterleaved, outputFrames * m_channels, 0.0f);
+                    return;
+                }
+                std::array<float, 2> const seed{
+                    firstFrame[0],
+                    (m_channels == 2u) ? firstFrame[1] : firstFrame[0]
+                };
+                for (size_t i = 0u; i < 4u; ++i)
+                {
+                    m_hist[i] = seed;
                 }
                 m_phase = 0.0;
                 m_primed = true;
             }
 
-            for (size_t n = 0; n < outputFrames; ++n)
+            bool hadUnderrun = false;
+            for (size_t n = 0u; n < outputFrames; ++n)
             {
                 while (m_phase >= 1.0)
                 {
@@ -285,17 +292,19 @@ namespace AudioMixer
                     if (ring.PopFrame(tmp))
                     {
                         m_hist[3][0] = tmp[0];
-                        m_hist[3][1] = (m_channels == 2) ? tmp[1] : tmp[0];
+                        m_hist[3][1] = (m_channels == 2u) ? tmp[1] : tmp[0];
                     }
                     else
                     {
-                        m_hist[3] = { 0.0f, 0.0f };
-                        ++m_underrunCount;
+                        // 真实欠载：尾音 0.95x 软衰减防爆音，按回调块记一次欠载（消除 48kHz 逐样本计数爆炸）
+                        m_hist[3][0] = m_hist[2][0] * 0.95f;
+                        m_hist[3][1] = m_hist[2][1] * 0.95f;
+                        hadUnderrun = true;
                     }
                 }
 
                 float const t = static_cast<float>(m_phase);
-                for (size_t ch = 0; ch < m_channels; ++ch)
+                for (size_t ch = 0u; ch < m_channels; ++ch)
                 {
                     outInterleaved[n * m_channels + ch] = Hermite4(
                         m_hist[0][ch],
@@ -306,6 +315,11 @@ namespace AudioMixer
                 }
 
                 m_phase += m_ratio;
+            }
+
+            if (hadUnderrun && updatePiControl)
+            {
+                ++m_underrunCount;
             }
 
             if (updatePiControl)

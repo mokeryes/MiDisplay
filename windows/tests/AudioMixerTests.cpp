@@ -1205,6 +1205,287 @@ namespace
         subDedup.Reset();
         EXPECT_TRUE(subDedup.ShouldEmit("peer=mac wantSys=1 wantMic=1"));
     }
+
+    // 21. RC-1 + H1/H2/H3：IPv6 Link-Local scope 格式化/强校验、切网热更新与订阅端口保留
+    void TestIpv6LinkLocalScopeFormattingAndValidation()
+    {
+        // 无 scope 的 fe80:: 必须被强拒绝（防止从错误网卡发往黑洞）
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress(""));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673"));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("FE80::1"));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673%0"));
+        EXPECT_TRUE(!AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673%"));
+
+        // 带有效 scope 的 IPv6 Link-Local、全局 IPv6 与 IPv4 必须通过
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("fe80::cd7:3884:9aec:e673%12"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("fe80::55db:c740:12e1:bf15%en8"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("2001:db8::1"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("192.168.3.64"));
+        EXPECT_TRUE(AudioMixer::ValidateUdpTargetAddress("169.254.12.34"));
+
+        // FormatScopedUdpTarget 仅对缺 scope 的 fe80:: 追加 %scopeId，IPv4 与已有 scope 原样保持
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("fe80::cd7:3884:9aec:e673", 12u),
+            "fe80::cd7:3884:9aec:e673%12");
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("fe80::cd7:3884:9aec:e673%7", 12u),
+            "fe80::cd7:3884:9aec:e673%7");
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("fe80::cd7:3884:9aec:e673", 0u),
+            "fe80::cd7:3884:9aec:e673");
+        EXPECT_EQ(AudioMixer::FormatScopedUdpTarget("192.168.3.64", 12u),
+            "192.168.3.64");
+
+        // H3 + H1：0x45 订阅先于 0x40 到达，随后 ConfigurePeerSession 与 UpdatePeerEndpoint 切网均保留 subscribedUdpPort
+        AudioMixer::AudioMixerEngine engine;
+        AudioMixer::DistributedAudioMixerState st{};
+        std::map<std::string, AudioMixer::AudioStreamSubscriptionPacket> subs;
+        AudioMixer::AudioStreamSubscriptionPacket sub{};
+        sub.subscriberHostId = "mac-peer";
+        sub.wantSystemAudio = true;
+        sub.wantActiveMic = false;
+        sub.targetUdpPort = 49535u;
+        subs["mac-peer"] = sub;
+        engine.ApplyDesiredRouting(st, {}, subs, true, true);
+
+        std::array<uint8_t, AudioMixer::kSessionKeyBytes> key{};
+        key.fill(0x5Au);
+        engine.ConfigurePeerSession("mac-peer", 0x12345678u, "192.168.3.64", 49530u, key);
+        auto target1 = engine.GetPeerSessionTarget("mac-peer");
+        EXPECT_TRUE(target1.has_value());
+        EXPECT_EQ(target1->peerIp, "192.168.3.64");
+        EXPECT_EQ(target1->peerUdpPort, 49530u);
+        EXPECT_EQ(target1->subscribedUdpPort, 49535u);
+
+        // 无缝切到有线 IPv6 Link-Local：仅更新 peerIp，保留已订阅端口 49535
+        engine.UpdatePeerEndpoint("mac-peer", "fe80::cd7:3884:9aec:e673%12");
+        auto target2 = engine.GetPeerSessionTarget("mac-peer");
+        EXPECT_TRUE(target2.has_value());
+        EXPECT_EQ(target2->peerIp, "fe80::cd7:3884:9aec:e673%12");
+        EXPECT_EQ(target2->subscribedUdpPort, 49535u);
+    }
+
+    // 22. RC-2 + H4：Windows 默认输出 12 组完整状态真值表（零回声 + 唯一权威静音 + 10->9 不断静）
+    void TestWindowsDefaultOutputRoutingAndSilenceTruthTable()
+    {
+        auto eval = [](
+            bool bypass,
+            bool defaultOn,
+            bool otherOn,
+            bool remoteSub,
+            bool remoteHosts,
+            bool localMuted,
+            bool wantAec = false,
+            bool defLoudspeaker = true) {
+            return AudioMixer::ComputeWindowsDefaultOutputPolicy(
+                bypass, defaultOn, otherOn, remoteSub, remoteHosts, localMuted, wantAec, defLoudspeaker);
+        };
+
+        // 1: D=ON, other=0, remoteSub=0, remoteHosts=0, local=100% -> bypass=true
+        {
+            auto d = eval(true, true, false, false, false, false);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+        }
+        // 2: D=ON, other=0, remoteSub=0, remoteHosts=0, local=<100% -> bypass=false, 零回声不建槽
+        {
+            auto d = eval(false, true, false, false, false, false);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+        }
+        // 3: D=ON, other=0, remoteSub=0, remoteHosts=0, local=MUTED -> 权威静音
+        {
+            auto d = eval(false, true, false, false, false, true);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+        }
+        // 4: D=ON, other=0, remoteSub=1, remoteHosts=0, local=open -> Loopback 推 UDP, 不建默认槽
+        {
+            auto d = eval(false, true, false, true, false, false);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+        }
+        // 5: D=ON, other=0, remoteSub=0/1, remoteHosts=1, local=open -> 建默认槽但永久禁用 sources[0]
+        {
+            auto dNoSub = eval(false, true, false, false, true, false);
+            EXPECT_TRUE(!dNoSub.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(dNoSub.needDefaultRenderSlot);
+            EXPECT_TRUE(!dNoSub.needLoopback);
+            EXPECT_TRUE(!dNoSub.shouldSilenceDefault);
+
+            auto dWithSub = eval(false, true, false, true, true, false);
+            EXPECT_TRUE(!dWithSub.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(dWithSub.needDefaultRenderSlot);
+            EXPECT_TRUE(dWithSub.needLoopback);
+            EXPECT_TRUE(!dWithSub.shouldSilenceDefault);
+        }
+        // 6: D=ON, other=1, remoteSub=0, remoteHosts=0, local=open -> D 0ms 直出, other 播 Loopback
+        {
+            auto d = eval(false, true, true, false, false, false);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+        }
+        // 7: D=ON, other=1, remoteSub=1, remoteHosts=1, local=open -> D 仅混远端(sources[0]=false), other 播 Win+Mac
+        {
+            auto d = eval(false, true, true, true, true, false);
+            EXPECT_TRUE(!d.defaultSlotUsesLocalLoopback);
+            EXPECT_TRUE(d.needDefaultRenderSlot);
+            EXPECT_TRUE(d.needLoopback);
+            EXPECT_TRUE(!d.shouldSilenceDefault);
+        }
+        // 8: D=OFF, other=0, remoteSub=0, remoteHosts=0, local=100% (无论 bypass=true/false 均权威静音, 不启探针)
+        {
+            auto dBypass = eval(true, false, false, false, false, false);
+            EXPECT_TRUE(!dBypass.needDefaultRenderSlot);
+            EXPECT_TRUE(!dBypass.needLoopback);
+            EXPECT_TRUE(dBypass.shouldSilenceDefault);
+            EXPECT_TRUE(!dBypass.armLoopbackProbe);
+        }
+        // 9: D=OFF, other=0, remoteSub=0, remoteHosts=0, local=80% (bypass=false) -> 必权威静音 RC-2B
+        {
+            auto d = eval(false, false, false, false, false, false);
+            EXPECT_TRUE(!d.needDefaultRenderSlot);
+            EXPECT_TRUE(!d.needLoopback);
+            EXPECT_TRUE(d.shouldSilenceDefault);
+            EXPECT_TRUE(!d.armLoopbackProbe);
+        }
+        // 10: D=OFF, other=1, remoteSub=0, remoteHosts=0, local=open -> 静音默认 + 60ms 探针
+        {
+            auto d10 = eval(false, false, true, false, false, false);
+            EXPECT_TRUE(!d10.needDefaultRenderSlot);
+            EXPECT_TRUE(d10.needLoopback);
+            EXPECT_TRUE(d10.shouldSilenceDefault);
+            EXPECT_TRUE(d10.armLoopbackProbe);
+
+            // 12: 场景 10 -> 场景 9（关闭竖屏 while 默认仍关）：shouldSilenceDefault 保持 true，仅停止探针不解除静音(H4)
+            auto d12 = eval(false, false, false, false, false, false);
+            EXPECT_TRUE(d12.shouldSilenceDefault);
+            EXPECT_TRUE(!d12.needLoopback);
+            EXPECT_TRUE(!d12.armLoopbackProbe);
+        }
+        // 11: D=OFF, other=0, remoteSub=1, remoteHosts=0, local=open -> 静音默认 + 60ms 探针 + Loopback 推远端
+        {
+            auto d11 = eval(false, false, false, true, false, false);
+            EXPECT_TRUE(!d11.needDefaultRenderSlot);
+            EXPECT_TRUE(d11.needLoopback);
+            EXPECT_TRUE(d11.shouldSilenceDefault);
+            EXPECT_TRUE(d11.armLoopbackProbe);
+        }
+        // 附加：单机默认外放开麦需要 AEC 参考流时启动 Loopback 旁路镜像
+        {
+            auto dAec = eval(false, true, false, false, false, false, true, true);
+            EXPECT_TRUE(dAec.needLocalAecRefFromDefault);
+            EXPECT_TRUE(dAec.needLoopback);
+            EXPECT_TRUE(!dAec.needDefaultRenderSlot);
+            EXPECT_TRUE(!dAec.shouldSilenceDefault);
+        }
+    }
+
+    // 23. RC-3：外接显示器绑定严格拒绝非本机物理直连的未插线屏
+    void TestBindDisplaySpeakersRejectsOffHostUnplugged()
+    {
+        // 场景 A：两台同型号 Redmi 27U 均 BLE 在线，[1] 竖屏接在对端（hasPhysicalDisplay=false），[2] 横屏接在本机（true）
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+        AudioMixer::AudioEndpointDescriptor hdmi{};
+        hdmi.globalId = "win::hdmi-1";
+        hdmi.hostId = "win";
+        hdmi.platformUid = "hdmi-1";
+        hdmi.displayName = "Mi Monitor (NVIDIA High Definition Audio)";
+        hdmi.isInput = false;
+        hdmi.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        hdmi.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+        outputs.push_back(hdmi);
+
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> displays = {
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-1", "竖屏", true, false, false },
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-2", "横屏", true, false, true },
+        };
+        EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, displays), 1u);
+        EXPECT_TRUE(outputs[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(*outputs[0].linkedDisplayKey, "mon-2");
+        EXPECT_EQ(outputs[0].displayName, "横屏");
+        EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::SmartMonitorBleAdb);
+
+        // 场景 B：全部目标均为 hasPhysicalDisplay=false -> 返回 0，绝不误绑他机显示器
+        std::vector<AudioMixer::AudioEndpointDescriptor> outputs2 = { hdmi };
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> allUnplugged = {
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-1", "竖屏", true, false, false },
+            AudioMixer::OnlineDisplaySpeakerTarget{ "mon-2", "横屏", true, false, false },
+        };
+        EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs2, allUnplugged), 0u);
+        EXPECT_TRUE(!outputs2[0].linkedDisplayKey.has_value());
+        EXPECT_EQ(outputs2[0].gainMode, AudioMixer::OutputGainControlMode::OsEndpointHardware);
+    }
+
+    // 24. P2 + H11：活跃门控 ASRC 欠载按块计数与未 primed/DTX 零欠载
+    void TestActiveGatedAsrcUnderrunAndBlockCounting()
+    {
+        AudioMixer::SpscAudioRingBuffer ring(4096u, 2u, 48000.0);
+        AudioMixer::PiAsrcResampler asrc(2u, 48000.0, 15.0);
+        std::vector<float> out(480u * 2u, 1.0f);
+
+        // 未 primed 空环拉取 1000 次：UnderrunCount 必须为 0、保持未 primed、ratio == 1.0、输出纯静音
+        for (int i = 0; i < 1000; ++i)
+        {
+            asrc.ProcessFromRing(ring, out.data(), 480u, true);
+        }
+        EXPECT_EQ(asrc.UnderrunCount(), 0u);
+        EXPECT_TRUE(!asrc.IsPrimed());
+        EXPECT_NEAR(asrc.CurrentRatio(), 1.0, 1e-12);
+        EXPECT_NEAR(out[0], 0.0f, 1e-6);
+        EXPECT_NEAR(out.back(), 0.0f, 1e-6);
+
+        // 喂入 480 帧有效音频并完整消费 1 块：完成 primed 且零欠载
+        std::vector<float> in(480u * 2u, 0.25f);
+        EXPECT_EQ(ring.WriteFrames(in.data(), 480u), 480u);
+        asrc.ProcessFromRing(ring, out.data(), 480u, true);
+        EXPECT_TRUE(asrc.IsPrimed());
+        EXPECT_EQ(asrc.UnderrunCount(), 0u);
+
+        // 消费完后继续从空环拉取 3 个 480 帧块（updatePiControl=true）：精确计 3 次而非 1440 次
+        for (int i = 0; i < 3; ++i)
+        {
+            asrc.ProcessFromRing(ring, out.data(), 480u, true);
+        }
+        EXPECT_EQ(asrc.UnderrunCount(), 3u);
+
+        // DTX 休眠期（updatePiControl=false）继续拉取 10 块：不递增欠载计数
+        for (int i = 0; i < 10; ++i)
+        {
+            asrc.ProcessFromRing(ring, out.data(), 480u, false);
+        }
+        EXPECT_EQ(asrc.UnderrunCount(), 3u);
+    }
+
+    // 25. RC-4：麦克风 OS 硬件静音策略（4 组真值）与防双重衰减软件增益
+    void TestMicHardwareMutePolicyAndAntiDoubleAttenuation()
+    {
+        // 全局闭麦（micMuted=true）下无论本机/远端是否收音，OS 物理麦一律静音
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, true, true));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, true, false));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, false, true));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, false, false));
+
+        // 未闭麦（micMuted=false）：仅当本机与远端均不收音时静音；!local && remote 必须保持非静音以维持跨机采集
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, true, true));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, true, false));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, false, true));
+        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(false, false, false));
+
+        // 防双重衰减：硬件输入音量生效时软件采集增益保持 1.0f（静音为 0.0f），硬件不可用时回退软件增益
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, false, true), 1.0f, 1e-6);
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(80, true, true), 0.0f, 1e-6);
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, false, false), 0.4f, 1e-6);
+        EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, true, false), 0.0f, 1e-6);
+    }
 } // namespace
 
 int main()
@@ -1230,6 +1511,11 @@ int main()
     RunTest("InPlaceDisplaySpeakerCatalogBinding", TestInPlaceDisplaySpeakerCatalogBinding);
     RunTest("TelemetryHeartbeatIdleSilentAndActiveDeltas", TestTelemetryHeartbeatIdleSilentAndActiveDeltas);
     RunTest("AudioPrefixAndChangeDedupHelper", TestAudioPrefixAndChangeDedupHelper);
+    RunTest("Ipv6LinkLocalScopeFormattingAndValidation", TestIpv6LinkLocalScopeFormattingAndValidation);
+    RunTest("WindowsDefaultOutputRoutingAndSilenceTruthTable", TestWindowsDefaultOutputRoutingAndSilenceTruthTable);
+    RunTest("BindDisplaySpeakersRejectsOffHostUnplugged", TestBindDisplaySpeakersRejectsOffHostUnplugged);
+    RunTest("ActiveGatedAsrcUnderrunAndBlockCounting", TestActiveGatedAsrcUnderrunAndBlockCounting);
+    RunTest("MicHardwareMutePolicyAndAntiDoubleAttenuation", TestMicHardwareMutePolicyAndAntiDoubleAttenuation);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
