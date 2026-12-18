@@ -1,5 +1,6 @@
 #include "CursorPortalOverlay.h"
 #include "HidKeyMap.h"
+#include "LocalSeamWarp.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
 #include "SoftKvmProtocol.h"
@@ -257,9 +258,13 @@ namespace
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
         EXPECT_TRUE(!lockedMove.sendCrossEnter.has_value());
 
-        // (b) 按住跨屏键 -> ArmedLocal，点亮 Jade 光环 + 2pt 边缝
-        auto armed = winSm.OnLocalTriggerHeldChanged(true, 1010);
+        // (b) 按 Toggle 开启跨屏通道 -> ArmedLocal，生成 0x34 crossing_mode_sync(true)
+        auto armed = winSm.ToggleCrossingMode(1010);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(armed.sendControlSync.has_value());
+        EXPECT_EQ(armed.sendControlSync->action, std::string("crossing_mode_sync"));
+        EXPECT_TRUE(armed.sendControlSync->crossingActive.has_value() && *armed.sendControlSync->crossingActive);
         EXPECT_TRUE(armed.updatePortalVisual.has_value());
         EXPECT_EQ(armed.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
         EXPECT_TRUE(armed.updatePortalVisual->showEdgeSeam);
@@ -279,50 +284,59 @@ namespace
         // 从 Win 左边跨入 Mac 右边：entryX 内缩 6 单位 -> 2560 - 1 - 6 = 2553.0
         EXPECT_NEAR(entered.sendCrossEnter->entryX, 2553.0, 0.5);
         EXPECT_NEAR(entered.sendCrossEnter->entryY, 720.0, 1.5);
-        // 零锁存：跨出瞬间快捷键仍按住，CrossingArmedOnRemote 立刻为 true
+        EXPECT_TRUE(winSm.IsCrossingToggleActive());
         EXPECT_TRUE(winSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(!entered.notifyCrossing.has_value());
 
-        // 跨屏中松开触发键保持 CrossedToPeer
-        auto releaseWhileCrossed = winSm.OnLocalTriggerHeldChanged(false, 1050);
+        // 跨屏中按 Toggle 关闭跨屏通道 -> 保持 CrossedToPeer，光标锁定在被控端不拉回！
+        auto lockOnPeer = winSm.ToggleCrossingMode(1050);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(!winSm.IsCrossingToggleActive());
         EXPECT_TRUE(!winSm.CrossingArmedOnRemote());
-        EXPECT_TRUE(!releaseWhileCrossed.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(winSm.IsCursorLockedOnPeer());
+        EXPECT_TRUE(!lockOnPeer.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(lockOnPeer.sendKeyUpSweep.has_value());
+        EXPECT_TRUE(lockOnPeer.sendControlSync.has_value());
+        EXPECT_TRUE(lockOnPeer.sendControlSync->cursorLockedOnPeer.value_or(false));
 
-        // 再次按住触发键 -> 通知对端亮起返回光环
-        winSm.OnLocalTriggerHeldChanged(true, 1080);
+        // 再次按 Toggle 重新解锁共享边可自由推回主控端
+        auto unlockOnPeer = winSm.ToggleCrossingMode(1080);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(winSm.IsCrossingToggleActive());
         EXPECT_TRUE(winSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(!winSm.IsCursorLockedOnPeer());
+        EXPECT_TRUE(unlockOnPeer.sendKeyUpSweep.has_value());
 
-        // 收到对端 0x31 KvmCrossLeave（仍按住触发键）-> 钳位至 6.0 并直入 ArmedLocal + 亮起 Jade 光环
+        // 收到对端 0x31 KvmCrossLeave（Toggle 仍开）-> 钳位至 6.0 并直入 ArmedLocal + 保持 toggleActive
         SoftKvm::KvmCrossLeaveMessage backMsg{ entered.sendCrossEnter->sessionId, "win-disp-1", 2.0, 1920.0, "edge_return" };
         auto left = winSm.OnRemoteCrossLeave(backMsg, 1090);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::ArmedLocal);
-        EXPECT_TRUE(!winSm.RequireTriggerReleaseAfterAbort());
+        EXPECT_TRUE(winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(!left.notifyCrossing.has_value());
         EXPECT_TRUE(left.setLocalCursorLocked.has_value() && !(*left.setLocalCursorLocked));
         EXPECT_TRUE(left.warpLocalCursor.has_value());
         EXPECT_NEAR(left.warpLocalCursor->first, 6.0, 0.1);
         EXPECT_NEAR(left.warpLocalCursor->second, 1920.0, 0.1);
-        EXPECT_TRUE(left.updatePortalVisual.has_value());
-        EXPECT_EQ(left.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
 
-        // 返回后松开触发键 -> 平滑退回 Locked
-        winSm.OnLocalTriggerHeldChanged(false, 1100);
+        // 返回后按 Toggle 关闭 -> 平滑退回 Locked
+        auto offFx = winSm.ToggleCrossingMode(1100);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(offFx.sendControlSync.has_value());
+        EXPECT_TRUE(!offFx.sendControlSync->crossingActive.value_or(true));
 
-        // (c) 对端无活跃屏（peerTopology.activeDisplayCount == 0）-> BlockedNoPeerDisplay，禁止滑入黑屏！
+        // (c) 对端无活跃屏（peerTopology.activeDisplayCount == 0）-> 保持 Locked 并返回明确拒绝原因 NoActivePeerDisplay！
         PeerProtocol::PeerHostTopology darkMacTopo = macTopo;
         darkMacTopo.activeDisplayCount = 0;
         darkMacTopo.displays[0].isActive = false;
         winSm.UpdateContext(true, winTopo, darkMacTopo, layout);
-        auto blocked = winSm.OnLocalTriggerHeldChanged(true, 2000);
-        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
-        EXPECT_TRUE(blocked.updatePortalVisual.has_value());
-        EXPECT_EQ(blocked.updatePortalVisual->mode, SoftKvm::PortalVisualMode::BlockedEmber);
-        EXPECT_TRUE(!blocked.updatePortalVisual->showEdgeSeam);
-        auto blockedMove = winSm.OnLocalCursorAt(0.0, 1920.0, -10, 0, 2010);
-        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
-        EXPECT_TRUE(!blockedMove.sendCrossEnter.has_value());
-        winSm.OnLocalTriggerHeldChanged(false, 2020);
+        auto blocked = winSm.ToggleCrossingMode(2000);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!winSm.IsCrossingToggleActive());
+        EXPECT_EQ(blocked.toggleRejectReason, SoftKvm::ToggleRejectReason::NoActivePeerDisplay);
+        auto blockedMove = winSm.OnLocalCursorAt(0.0, 1920.0, -10, 0, 2010);
+        EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!blockedMove.sendCrossEnter.has_value());
 
         // (d) Windows 受控端 (ControlledByPeer) 场景：Mac 控 Win，按住跨屏键推回左边缘返回 Mac
         winSm.OnAbortOrDisconnect("role_changed");
@@ -371,32 +385,35 @@ namespace
         EXPECT_EQ(wdExpired.sendControlSync->sessionId, 77u);
         EXPECT_EQ(wdExpired.sendControlSync->action, "emergency_reclaim");
 
-        // (f) 跨出态 3× Esc 紧急收回：解锁本地光标 + 发 0x33 Sweep + 发 0x34 emergency_reclaim（切回主控角色）
+        // (f) 跨出态 3× Esc 紧急收回：解锁本地光标 + 发 0x33 Sweep + 发 0x34 emergency_reclaim + crossing_mode_sync(false)
         cfg.role = SoftKvm::KvmRole::Controller;
         winSm.Configure(cfg, "win-host");
-        winSm.OnLocalTriggerHeldChanged(true, 5000);
+        winSm.ToggleCrossingMode(5000);
         winSm.OnLocalCursorAt(0.0, 1920.0, -4, 0, 5010);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
-        auto reclaimFx = winSm.OnEmergencyReclaim();
+        auto reclaimFx = winSm.OnEmergencyReclaim(5020);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!winSm.IsCrossingToggleActive());
         EXPECT_TRUE(reclaimFx.setLocalCursorLocked.has_value() && !(*reclaimFx.setLocalCursorLocked));
         EXPECT_TRUE(reclaimFx.sendKeyUpSweep.has_value());
         EXPECT_TRUE(reclaimFx.sendControlSync.has_value());
         EXPECT_EQ(reclaimFx.sendControlSync->action, "emergency_reclaim");
+        EXPECT_TRUE(reclaimFx.sendCrossingModeSync.has_value());
+        EXPECT_EQ(reclaimFx.sendCrossingModeSync->action, std::string("crossing_mode_sync"));
+        EXPECT_TRUE(!reclaimFx.sendCrossingModeSync->crossingActive.value_or(true));
 
-        // (g) SoftKvmConfig JSON 持久化往返
+        // (g) SoftKvmConfig JSON 持久化往返（自定义 Toggle 快捷键）
         SoftKvm::SoftKvmConfig customCfg{};
         customCfg.enabled = true;
-        customCfg.triggerPreset = SoftKvm::TriggerPreset::Custom;
-        customCfg.customModMask = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt;
-        customCfg.customVk = 0x20;
+        customCfg.toggleModMask = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt;
+        customCfg.toggleVk = 0x20; // Space
         customCfg.swapCmdCtrl = false;
         customCfg.followFocusOnInputSwitch = true;
         auto parsedCfg = SoftKvm::ParseSoftKvmConfigJson(SoftKvm::SerializeSoftKvmConfigJson(customCfg));
         EXPECT_TRUE(parsedCfg.has_value() && *parsedCfg == customCfg);
     }
 
-    // 5. 3× Esc (800ms) 紧急收回 + Trigger 预设评估 + 2.5ms 合并器 + 滚轮亚格累积器 + 450ms 看门狗 + schtasks 安全转义
+    // 5. 3× Esc (800ms) 紧急收回 + Toggle 快捷键匹配 + 热更新合并器 + 滚轮亚格累积器 + 1500ms 看门狗 + schtasks 安全转义
     void TestCoalescerWheelEscWatchdogAndSchtasks()
     {
         // 3× Esc 紧急收回（忽略 repeat；超过 800ms 不触发；800ms 内 3 次触发）
@@ -409,35 +426,17 @@ namespace
         EXPECT_TRUE(esc.RecordEscPress(2400, false));  // [1900, 2100, 2400] -> 500ms <= 800ms!
         EXPECT_TRUE(!esc.RecordEscPress(2500, false)); // 触发后已重置
 
-        // Trigger 预设检测
+        // Toggle 快捷键匹配基础校验
         SoftKvm::SoftKvmConfig cfg{};
-        SoftKvm::HeldTriggerInputs in{};
-        cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
-        in.leftCtrl = true;
-        EXPECT_TRUE(!SoftKvm::IsTriggerHeld(cfg, in));
-        in.leftAlt = true;
-        EXPECT_TRUE(SoftKvm::IsTriggerHeld(cfg, in));
+        EXPECT_EQ(cfg.toggleModMask, SoftKvm::kDefaultToggleModMask);
+        EXPECT_EQ(cfg.toggleVk, SoftKvm::kDefaultToggleVk);
+        EXPECT_TRUE(cfg.MatchesToggleHotkey(SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt, 0x4Bu));
+        EXPECT_TRUE(!cfg.MatchesToggleHotkey(SoftKvm::kTriggerModCtrl, 0x4Bu));
+        EXPECT_TRUE(!cfg.MatchesToggleHotkey(SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt, 0x4Cu));
+        EXPECT_EQ(SoftKvm::FormatToggleHotkeyUtf8(cfg), std::string("Ctrl + Alt + K"));
 
-        cfg.triggerPreset = SoftKvm::TriggerPreset::RightAlt;
-        EXPECT_TRUE(!SoftKvm::IsTriggerHeld(cfg, in));
-        in.rightAlt = true;
-        EXPECT_TRUE(SoftKvm::IsTriggerHeld(cfg, in));
-
-        cfg.triggerPreset = SoftKvm::TriggerPreset::MouseSideButton;
-        EXPECT_TRUE(!SoftKvm::IsTriggerHeld(cfg, in));
-        in.mouseX1 = true;
-        EXPECT_TRUE(SoftKvm::IsTriggerHeld(cfg, in));
-
-        cfg.triggerPreset = SoftKvm::TriggerPreset::Custom;
-        cfg.customModMask = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModShift;
-        cfg.customVk = 0x58; // 'X'
-        in.leftShift = true;
-        EXPECT_TRUE(!SoftKvm::IsTriggerHeld(cfg, in));
-        in.extraHeldVk = 0x58;
-        EXPECT_TRUE(SoftKvm::IsTriggerHeld(cfg, in));
-
-        // 前沿即时 2.5ms 鼠标增量合并器：首包 0ms 即发，窗口内高频位移累加至到期再吐出
-        SoftKvm::MouseDeltaCoalescer coalescer;
+        // 前沿即时鼠标增量合并器（支持动态窗口热更新）：首包 0ms 即发，窗口内高频位移累加至到期再吐出
+        SoftKvm::MouseDeltaCoalescer coalescer(2500ULL);
         coalescer.AddDelta(3, -2, 10000);
         EXPECT_TRUE(coalescer.ShouldFlush(10000));
         auto lead = coalescer.Flush(10000);
@@ -560,8 +559,8 @@ namespace
         // 至少解析出 2 条跨主机边缝：win-builtin 上缘 <-> mac-builtin 下缘，以及 win-portrait 右缘 <-> mac-landscape 左缘
         EXPECT_TRUE(sm.Geometries().size() >= 2u);
 
-        // 按住触发键并在 Win 竖屏右缘 (x = 1920 + 1440 - 1 = 3359, y = 1280) 向右推进 -> 精确跨入 mac-landscape！
-        auto armFx = sm.OnLocalTriggerHeldChanged(true, 100);
+        // 开启 Toggle 跨屏并在 Win 竖屏右缘 (x = 1920 + 1440 - 1 = 3359, y = 1280) 向右推进 -> 精确跨入 mac-landscape！
+        auto armFx = sm.ToggleCrossingMode(100);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         (void)armFx;
 
@@ -607,52 +606,48 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateContext(true, winTopo, macTopo, layout);
 
-        // 按住触发键并跨出至 Mac -> 零锁存，CrossingArmedOnRemote 立刻为 true，落点 inset = 6.0
-        sm.OnLocalTriggerHeldChanged(true, 100);
+        // 开启 Toggle 并跨出至 Mac -> CrossingArmedOnRemote 立刻为 true，落点 inset = 6.0
+        sm.ToggleCrossingMode(100);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         auto crossFx = sm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 110, 110);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
         EXPECT_NEAR(crossFx.sendCrossEnter->entryX, 6.0, 0.1);
         EXPECT_TRUE(sm.CrossingArmedOnRemote());
-        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
+        EXPECT_TRUE(sm.IsCrossingToggleActive());
 
-        // 保持触发键按下期间收到对端 0x31 KvmCrossLeave -> 直入 ArmedLocal + ArmedJade + 挂载防反弹门控
+        // Toggle 保持开启期间收到对端 0x31 KvmCrossLeave -> 直入 ArmedLocal + 挂载防反弹门控
         SoftKvm::KvmCrossLeaveMessage leaveMsg{ crossFx.sendCrossEnter->sessionId, "win-1", 1913.0, 540.0, "edge_return" };
         auto leaveFx = sm.OnRemoteCrossLeave(leaveMsg, 200);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
-        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
+        EXPECT_TRUE(sm.IsCrossingToggleActive());
         EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::ArmedJade);
         EXPECT_TRUE(leaveFx.setLocalCursorLocked.has_value() && !(*leaveFx.setLocalCursorLocked));
         EXPECT_TRUE(leaveFx.warpLocalCursor.has_value());
         EXPECT_NEAR(leaveFx.warpLocalCursor->first, 1913.0, 0.1);
         EXPECT_TRUE(sm.BounceGuard().active);
 
-        // 松开触发键 -> 平滑回到 Locked + Hidden
-        sm.OnLocalTriggerHeldChanged(false, 250);
+        // 按 Toggle 关闭 -> 平滑回到 Locked + Hidden
+        sm.ToggleCrossingMode(250);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!sm.IsCrossingToggleActive());
         EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::Hidden);
 
-        // 再次按下触发键跨出，触发本地 3xEsc OnEmergencyReclaim -> 回到 Locked 并锁存 RequireTriggerReleaseAfterAbort
-        sm.OnLocalTriggerHeldChanged(true, 300);
+        // 再次开启 Toggle 跨出，触发本地 3xEsc OnEmergencyReclaim -> 回到 Locked 并清空 toggleActive
+        sm.ToggleCrossingMode(300);
         auto crossFx2 = sm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 310, 310);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
         (void)crossFx2;
-        auto abortFx = sm.OnEmergencyReclaim();
+        auto abortFx = sm.OnEmergencyReclaim(320);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
-        EXPECT_TRUE(sm.RequireTriggerReleaseAfterAbort());
+        EXPECT_TRUE(!sm.IsCrossingToggleActive());
         EXPECT_TRUE(abortFx.sendControlSync.has_value());
+        EXPECT_TRUE(abortFx.sendCrossingModeSync.has_value());
 
-        // 未松开触发键前保持 Locked（防拒收死循环）
-        auto stillHeldFx = sm.OnLocalTriggerHeldChanged(true, 350);
-        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
-        EXPECT_TRUE(!stillHeldFx.updatePortalVisual.has_value());
-
-        // 松开后清除异常锁存，再按下恢复 ArmedLocal
-        sm.OnLocalTriggerHeldChanged(false, 380);
-        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
-        auto rearmFx = sm.OnLocalTriggerHeldChanged(true, 400);
+        // 再次按 Toggle 恢复 ArmedLocal
+        auto rearmFx = sm.ToggleCrossingMode(400);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(sm.IsCrossingToggleActive());
         EXPECT_TRUE(rearmFx.updatePortalVisual.has_value());
         EXPECT_EQ(rearmFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
     }
@@ -710,7 +705,7 @@ namespace
         EXPECT_EQ(sm.Geometries().size(), 2u);
 
         // (a) 从 Win Screen 1 (x=1910, y=500) 单帧跳过 1920 到达 (x=1935, y=525) -> 线性插值交点 y = 500 + (10/25)*25 = 510 -> Mac y = 510 * (1440/1080) = 680
-        sm.OnLocalTriggerHeldChanged(true, 100);
+        sm.ToggleCrossingMode(100);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
 
         auto preMove = sm.OnLocalCursorAt(1910.0, 500.0, 5, 0, 110);
@@ -726,8 +721,7 @@ namespace
 
         // 重置回 Locked 后测试反向穿越与防误触
         sm.OnAbortOrDisconnect("reset");
-        sm.OnLocalTriggerHeldChanged(false, 200);
-        sm.OnLocalTriggerHeldChanged(true, 210);
+        sm.ToggleCrossingMode(210);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
 
         // (b) 位于 Win Screen 2 左缘 (x=1920) 向右远离边缝 (1920 -> 1925) 绝不可误触发 Win Screen 1 的右缘！
@@ -800,7 +794,7 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateContext(true, winTopo, macTopo, layout);
 
-        auto armFx = sm.OnLocalTriggerHeldChanged(true, 100);
+        auto armFx = sm.ToggleCrossingMode(100);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(armFx.updatePortalVisual.has_value());
         EXPECT_EQ(armFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
@@ -866,12 +860,12 @@ namespace
         macSm.OnRemoteInputBatch(SoftKvm::KvmInputBatch{ 51, SoftKvm::kBatchFlagKeepalive, {} }, 1150);
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ControlledByPeer);
 
-        // 被控端严格单向：本机按下穿越快捷键被直接忽略，仍保持 ControlledByPeer，不发 emergency_reclaim
-        auto ignoredFx = macSm.OnLocalTriggerHeldChanged(true, 1160);
+        // 被控端严格单向：本机按下 Toggle 快捷键被直接忽略，仍保持 ControlledByPeer，不发 emergency_reclaim
+        auto ignoredFx = macSm.ToggleCrossingMode(1160);
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_EQ(ignoredFx.toggleRejectReason, SoftKvm::ToggleRejectReason::NotController);
         EXPECT_TRUE(!ignoredFx.sendControlSync.has_value());
         EXPECT_TRUE(!ignoredFx.updatePortalVisual.has_value());
-        macSm.OnLocalTriggerHeldChanged(false, 1165);
 
         // 角色切换为主控：先 OnAbortOrDisconnect("role_changed") 清理，再重载为 Controller
         auto abortFx = macSm.OnAbortOrDisconnect("role_changed");
@@ -879,7 +873,7 @@ namespace
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::Locked);
         cfg.role = SoftKvm::KvmRole::Controller;
         macSm.Configure(cfg, "mac-host");
-        auto preemptFx = macSm.OnLocalTriggerHeldChanged(true, 1170);
+        auto preemptFx = macSm.ToggleCrossingMode(1170);
         EXPECT_EQ(macSm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(preemptFx.updatePortalVisual.has_value());
         EXPECT_EQ(preemptFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
@@ -1162,8 +1156,9 @@ namespace
         cfg.role = SoftKvm::KvmRole::Controlled;
         winSm.Configure(cfg, "win-host");
         winSm.UpdateContext(true, winTopo, macTopo, layout);
-        auto trig = winSm.OnLocalTriggerHeldChanged(true, 10);
+        auto trig = winSm.ToggleCrossingMode(10);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(trig.toggleRejectReason, SoftKvm::ToggleRejectReason::NotController);
         EXPECT_TRUE(!trig.updatePortalVisual.has_value());
         auto edge = winSm.OnLocalCursorAt(0.0, 540.0, -5, 0, 20);
         EXPECT_TRUE(!edge.sendCrossEnter.has_value());
@@ -1172,7 +1167,6 @@ namespace
         EXPECT_TRUE(!handoff.sendCrossEnter.has_value());
         auto handoffSync = winSm.OnRemoteControlSync(SoftKvm::KvmControlSyncMessage{ 0, "switch_focus_handoff", "", "", 0 }, 40);
         EXPECT_TRUE(!handoffSync.sendCrossEnter.has_value());
-        winSm.OnLocalTriggerHeldChanged(false, 50);
 
         // (b) 被控端 ControlledByPeer + 对端武装返回边缝：OnLocalCursorAt 必须照常检测并发 CrossLeave
         auto entered = winSm.OnRemoteCrossEnter(SoftKvm::KvmCrossEnterMessage{ 9, "mac-host", "win-disp-1", 1500.0, 540.0, true, 100 }, 100);
@@ -1484,7 +1478,7 @@ namespace
     void TestV1HighSpeedStopZeroRebound()
     {
         DualHostTestFixture f;
-        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        f.winSm.ToggleCrossingMode(1000);
         auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 40, 0, 1000, 1000);
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(enterFx.sendCrossEnter.has_value());
@@ -1524,7 +1518,7 @@ namespace
     {
         DualHostTestFixture f;
         uint64_t t = 1000;
-        f.winSm.OnLocalTriggerHeldChanged(true, t);
+        f.winSm.ToggleCrossingMode(static_cast<int64_t>(t));
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
 
         for (int round = 0; round < 5; ++round)
@@ -1572,7 +1566,7 @@ namespace
     void TestV3ShallowCrossingOutwardPush10PxReturn()
     {
         DualHostTestFixture f;
-        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        f.winSm.ToggleCrossingMode(1000);
         auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 1000, 1000);
         EXPECT_TRUE(enterFx.sendCrossEnter.has_value());
 
@@ -1611,7 +1605,7 @@ namespace
     void TestV4TenThousandFrameJitterZeroFalseCross()
     {
         DualHostTestFixture f;
-        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        f.winSm.ToggleCrossingMode(1000);
         auto enterFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 1000, 1000);
         f.macSm.OnRemoteCrossEnter(*enterFx.sendCrossEnter, 1000);
         f.macSm.OnRemoteInputBatch(
@@ -1712,7 +1706,7 @@ namespace
         SoftKvm::SoftKvmConfig wCfg{}; wCfg.enabled = true; wCfg.role = SoftKvm::KvmRole::Controller;
         winSm.Configure(wCfg, "win-host");
         winSm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
-        winSm.OnLocalTriggerHeldChanged(true, 2000);
+        winSm.ToggleCrossingMode(2000);
         auto outFx = winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 2010, 2010);
         EXPECT_EQ(winSm.State(), SoftKvm::KvmState::CrossedToPeer);
         auto legacyRet = winSm.OnRemoteCrossLeave(
@@ -1727,7 +1721,7 @@ namespace
     void TestV6EmergencyReclaimStaleSessionFilterAndAbortLatch()
     {
         DualHostTestFixture f;
-        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        f.winSm.ToggleCrossingMode(1000);
         auto c1 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 1010, 1010);
         uint32_t sid1 = c1.sendCrossEnter->sessionId;
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
@@ -1747,19 +1741,14 @@ namespace
         EXPECT_EQ(f.winSm.ActiveSessionId(), sid2);
         EXPECT_TRUE(!staleFx.setLocalCursorLocked.has_value());
 
-        // 匹配当前会话 #2 的 emergency_reclaim -> 退回 Locked 并置 RequireTriggerReleaseAfterAbort
+        // 匹配当前会话 #2 的 emergency_reclaim -> 退回 Locked 并清除 toggleActive，再按 Toggle 恢复 ArmedLocal
         auto validFx = f.winSm.OnRemoteControlSync(
             SoftKvm::KvmControlSyncMessage{ sid2, "emergency_reclaim", "", "", 0 }, 1160);
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!f.winSm.IsCrossingToggleActive());
         EXPECT_TRUE(validFx.setLocalCursorLocked.has_value() && !(*validFx.setLocalCursorLocked));
-        EXPECT_TRUE(f.winSm.RequireTriggerReleaseAfterAbort());
 
-        // 按键未松前拒绝再次进入 ArmedLocal（防拒收死循环）；松手后解除
-        f.winSm.OnLocalTriggerHeldChanged(true, 1200);
-        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
-        f.winSm.OnLocalTriggerHeldChanged(false, 1210);
-        EXPECT_TRUE(!f.winSm.RequireTriggerReleaseAfterAbort());
-        f.winSm.OnLocalTriggerHeldChanged(true, 1220);
+        f.winSm.ToggleCrossingMode(1220);
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
     }
 
@@ -1768,12 +1757,13 @@ namespace
     {
         DualHostTestFixture f;
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
-        EXPECT_TRUE(!f.winSm.EffectiveTriggerHeld());
+        EXPECT_TRUE(!f.winSm.IsEffectiveCrossingOpen());
 
-        // 未按物理快捷键时开启校准模式 -> EffectiveTriggerHeld() 为 true 并直入 ArmedLocal
+        // 未开启 Toggle 时开启校准模式 -> IsEffectiveCrossingOpen() 为 true 并直入 ArmedLocal
         auto calOnFx = f.winSm.SetCalibrationFreeCross(true, 1000);
         EXPECT_TRUE(f.winSm.CalibrationFreeCross());
-        EXPECT_TRUE(f.winSm.EffectiveTriggerHeld());
+        EXPECT_TRUE(f.winSm.IsEffectiveCrossingOpen());
+        EXPECT_TRUE(!f.winSm.IsCrossingToggleActive());
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(calOnFx.updatePortalVisual.has_value());
         EXPECT_EQ(calOnFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
@@ -1798,7 +1788,7 @@ namespace
         // 关闭校准模式 -> 平滑退回 Locked + Hidden
         auto calOffFx = f.winSm.SetCalibrationFreeCross(false, 1200);
         EXPECT_TRUE(!f.winSm.CalibrationFreeCross());
-        EXPECT_TRUE(!f.winSm.EffectiveTriggerHeld());
+        EXPECT_TRUE(!f.winSm.IsEffectiveCrossingOpen());
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
         EXPECT_TRUE(calOffFx.updatePortalVisual.has_value());
         EXPECT_EQ(calOffFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::Hidden);
@@ -1809,7 +1799,7 @@ namespace
     {
         // (a) 物理外边拖拽阻尼
         DualHostTestFixture f;
-        f.winSm.OnLocalTriggerHeldChanged(true, 1000);
+        f.winSm.ToggleCrossingMode(1000);
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
 
         // 距离右缘 2px (1917，在常规 ±3px 带内但 > 1.0px) 拖拽外推 -> 必须拦截！
@@ -1871,7 +1861,7 @@ namespace
         sandSm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
         EXPECT_TRUE(sandSm.Geometries()[0].isInternalLocalSeam);
 
-        sandSm.OnLocalTriggerHeldChanged(true, 2000);
+        sandSm.ToggleCrossingMode(2000);
         sandSm.OnLocalCursorAt(1912.0, 500.0, 4, 0, 2010, 2010, true);
         // 越过 x=1920 仅 4px (1924.0 < 1926.0) -> 阻尼拦截
         auto innerSmall = sandSm.OnLocalCursorAt(1924.0, 500.0, 12, 0, 2020, 2020, true);
@@ -2154,7 +2144,7 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
 
-        auto armFx = sm.OnLocalTriggerHeldChanged(true, 1000);
+        auto armFx = sm.ToggleCrossingMode(1000);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(armFx.updatePortalVisual.has_value());
         EXPECT_EQ(armFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
@@ -2342,7 +2332,7 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
 
-        auto armFx = sm.OnLocalTriggerHeldChanged(true, 1000);
+        auto armFx = sm.ToggleCrossingMode(1000);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(armFx.updatePortalVisual.has_value());
         EXPECT_EQ(armFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
@@ -2955,8 +2945,8 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
 
-        // 主控端经触发键 + 推边跨入对端
-        auto armFx = sm.OnLocalTriggerHeldChanged(true, 1000);
+        // 主控端经 Toggle + 推边跨入对端
+        auto armFx = sm.ToggleCrossingMode(1000);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
         EXPECT_TRUE(armFx.updatePortalVisual.has_value());
 
@@ -2974,6 +2964,7 @@ namespace
         auto fx = sm.ReconcileActiveTopology(1200);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
         EXPECT_EQ(sm.ActiveSessionId(), 0u);
+        EXPECT_TRUE(!sm.IsCrossingToggleActive());
         EXPECT_TRUE(fx.setLocalCursorLocked.has_value());
         EXPECT_TRUE(!(*fx.setLocalCursorLocked));
         EXPECT_TRUE(fx.sendKeyUpSweep.has_value());
@@ -2982,7 +2973,8 @@ namespace
         EXPECT_TRUE(fx.sendControlSync.has_value());
         EXPECT_EQ(fx.sendControlSync->sessionId, sid);
         EXPECT_EQ(fx.sendControlSync->action, std::string("emergency_reclaim"));
-        EXPECT_TRUE(!sm.RequireTriggerReleaseAfterAbort());
+        EXPECT_TRUE(fx.sendCrossingModeSync.has_value());
+        EXPECT_TRUE(!fx.sendCrossingModeSync->crossingActive.value_or(true));
     }
 
     // 39. 主控端 CrossedToPeer 同物理屏全部回归本地（smartMonitorId 或 pnpId+serialNumber 重复）-> 自动收回
@@ -2998,7 +2990,7 @@ namespace
             sm.Configure(cfg, "win-host");
             sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
 
-            sm.OnLocalTriggerHeldChanged(true, 1000);
+            sm.ToggleCrossingMode(1000);
             sm.OnLocalCursorAt(2159.0, 1920.0, 20, 0, 1050, 1050, false);
             EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
             uint32_t const sid = sm.ActiveSessionId();
@@ -3043,7 +3035,7 @@ namespace
             sm.Configure(cfg, "win-host");
             sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
 
-            sm.OnLocalTriggerHeldChanged(true, 1000);
+            sm.ToggleCrossingMode(1000);
             sm.OnLocalCursorAt(2159.0, 1920.0, 20, 0, 1050, 1050, false);
             EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
 
@@ -3090,7 +3082,7 @@ namespace
         sm.Configure(cfg, "win-host");
         sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
 
-        sm.OnLocalTriggerHeldChanged(true, 1000);
+        sm.ToggleCrossingMode(1000);
         sm.OnLocalCursorAt(2159.0, 1920.0, 20, 0, 1050, 1050, false);
         EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
         uint32_t const sid = sm.ActiveSessionId();
@@ -3214,10 +3206,10 @@ namespace
         }
     }
 
-    // 42. ArmedLocal 对端活跃屏归 0 -> 触发键按住降级 BlockedNoPeerDisplay(BlockedEmber)，未按住降级 Locked(Hidden)
+    // 42. ArmedLocal 对端活跃屏归 0 -> 降级 Locked(Hidden) 并清零 toggleActive / 通知对端
     void TestReconcileArmedLocalZeroPeerDisplays()
     {
-        // 42a. 触发键按住 -> BlockedNoPeerDisplay + BlockedEmber
+        // 42a. Toggle 开启态 -> 降级 Locked + Hidden + crossing_mode_sync(false)
         {
             ZeroDisplayScenarioFixture fix{};
             SoftKvm::SoftKvmStateMachine sm;
@@ -3227,21 +3219,25 @@ namespace
             sm.Configure(cfg, "win-host");
             sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
 
-            sm.OnLocalTriggerHeldChanged(true, 1000);
+            sm.ToggleCrossingMode(1000);
             EXPECT_EQ(sm.State(), SoftKvm::KvmState::ArmedLocal);
+            EXPECT_TRUE(sm.IsCrossingToggleActive());
 
             for (auto& d : fix.macTopo.displays) d.isActive = false;
             fix.macTopo.activeDisplayCount = 0;
             sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
 
             auto fx = sm.ReconcileActiveTopology(1100);
-            EXPECT_EQ(sm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(!sm.IsCrossingToggleActive());
             EXPECT_TRUE(fx.updatePortalVisual.has_value());
-            EXPECT_EQ(fx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::BlockedEmber);
-            EXPECT_TRUE(!fx.updatePortalVisual->showEdgeSeam);
+            EXPECT_EQ(fx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::Hidden);
+            EXPECT_TRUE(fx.sendControlSync.has_value());
+            EXPECT_EQ(fx.sendControlSync->action, std::string("crossing_mode_sync"));
+            EXPECT_TRUE(!fx.sendControlSync->crossingActive.value_or(true));
         }
 
-        // 42b. 触发键未按住（如校准自由跨屏进入 ArmedLocal）-> Locked + Hidden
+        // 42b. 校准自由跨屏进入 ArmedLocal -> Locked + Hidden
         {
             ZeroDisplayScenarioFixture fix{};
             SoftKvm::SoftKvmStateMachine sm;
@@ -3265,7 +3261,7 @@ namespace
         }
     }
 
-    // 43. P1-1 回归：同物理屏（smartMonitorId 或 pnpId+serialNumber）双边均报 isActive=true 时，触发键拦截为 BlockedNoPeerDisplay，且 OnRemoteCrossLeave 不重入 ArmedLocal
+    // 43. P1-1 回归：同物理屏（smartMonitorId 或 pnpId+serialNumber）双边均报 isActive=true 时，Toggle 门禁拒绝为 NoActivePeerDisplay，且 OnRemoteCrossLeave 不重入 ArmedLocal
     void TestP1_1EntryGateBlocksDuplicatePhysicalDisplay()
     {
         // Case A: 同 smartMonitorId
@@ -3288,10 +3284,10 @@ namespace
             // 即便统一布局里残留了相切边缝（m_geometry.valid == true），门禁仍必须拦截
             EXPECT_TRUE(sm.Geometry().valid);
 
-            auto fx = sm.OnLocalTriggerHeldChanged(true, 1000);
-            EXPECT_EQ(sm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
-            EXPECT_TRUE(fx.updatePortalVisual.has_value());
-            EXPECT_EQ(fx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::BlockedEmber);
+            auto fx = sm.ToggleCrossingMode(1000);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(!sm.IsCrossingToggleActive());
+            EXPECT_EQ(fx.toggleRejectReason, SoftKvm::ToggleRejectReason::NoActivePeerDisplay);
         }
 
         // Case B: 同 pnpId + 非零 serialNumber（非智能 DDC/DP 屏），含 OnRemoteCrossLeave 门禁校验
@@ -3319,7 +3315,7 @@ namespace
 
             // 先以独立屏进入 CrossedToPeer，随后对端拓扑变为仅含重复物理屏，再收到 CrossLeave：绝不能重入 ArmedLocal
             sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
-            sm.OnLocalTriggerHeldChanged(true, 1000);
+            sm.ToggleCrossingMode(1000);
             sm.OnLocalCursorAt(2159.0, 1920.0, 20, 0, 1050, 1050, false);
             EXPECT_EQ(sm.State(), SoftKvm::KvmState::CrossedToPeer);
             uint32_t const sid = sm.ActiveSessionId();
@@ -3333,14 +3329,13 @@ namespace
             leave.reason = "edge_return";
             auto leaveFx = sm.OnRemoteCrossLeave(leave, 1100);
             EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(!sm.IsCrossingToggleActive());
             EXPECT_TRUE(leaveFx.setLocalCursorLocked.has_value() && !(*leaveFx.setLocalCursorLocked));
 
-            // 松开后再次按住触发键 -> 立即被门禁拦截为 BlockedNoPeerDisplay
-            sm.OnLocalTriggerHeldChanged(false, 1150);
-            auto trigFx = sm.OnLocalTriggerHeldChanged(true, 1200);
-            EXPECT_EQ(sm.State(), SoftKvm::KvmState::BlockedNoPeerDisplay);
-            EXPECT_TRUE(trigFx.updatePortalVisual.has_value());
-            EXPECT_EQ(trigFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::BlockedEmber);
+            // 再次按 Toggle -> 立即被门禁拦截为 NoActivePeerDisplay
+            auto trigFx = sm.ToggleCrossingMode(1200);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_EQ(trigFx.toggleRejectReason, SoftKvm::ToggleRejectReason::NoActivePeerDisplay);
         }
     }
 
@@ -3534,7 +3529,7 @@ namespace
         sm.UpdateContext(true, localTopo, peerWinTopo, layoutWin);
         EXPECT_TRUE(!sm.EffectiveOutboundSwapCmdCtrl());
 
-        sm.OnLocalTriggerHeldChanged(true, 100);
+        sm.ToggleCrossingMode(100);
         auto enterWinFx = sm.OnLocalCursorAt(1919.0, 540.0, 4, 0, 1000, 110);
         EXPECT_TRUE(enterWinFx.sendCrossEnter.has_value());
         EXPECT_TRUE(!enterWinFx.sendCrossEnter->swapCmdCtrl);
@@ -3547,7 +3542,7 @@ namespace
         sm.OnAbortOrDisconnect("switch");
         sm.UpdateContext(true, localTopo, peerMacTopo, layoutMac);
         EXPECT_TRUE(sm.EffectiveOutboundSwapCmdCtrl());
-        sm.OnLocalTriggerHeldChanged(true, 200);
+        sm.ToggleCrossingMode(200);
         auto enterMacFx = sm.OnLocalCursorAt(1919.0, 540.0, 4, 0, 2000, 210);
         EXPECT_TRUE(enterMacFx.sendCrossEnter.has_value());
         EXPECT_TRUE(enterMacFx.sendCrossEnter->swapCmdCtrl);
@@ -3711,52 +3706,91 @@ namespace
         EXPECT_EQ(SoftKvm::BuildRunElevatedTaskArgsUtf8(), std::string("/Run /TN \"MiDisplayElevated\""));
     }
 
-    // 48. P0-E1: ArmedLocalModifierNeutralizer 本地鼠标剥离修饰键且豁免 GetAsyncKeyState 误判松开
-    void TestArmedLocalModifierNeutralizerExemptionAndOrder()
+    // 48. Toggle 快捷键校验、匹配、格式化与历史老配置平滑迁移
+    void TestToggleHotkeyValidationAndLegacyConfigMigration()
     {
-        SoftKvm::ArmedLocalModifierNeutralizer neut;
-        SoftKvm::SoftKvmConfig cfg{};
-        cfg.enabled = true;
-        cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+        // 默认 Ctrl + Alt + K (VK_K = 0x4B)
+        SoftKvm::SoftKvmConfig defaults{};
+        EXPECT_EQ(defaults.toggleModMask, SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt);
+        EXPECT_EQ(defaults.toggleVk, 0x4Bu);
+        EXPECT_TRUE(SoftKvm::ValidateToggleHotkey(defaults.toggleModMask, defaults.toggleVk));
+        EXPECT_EQ(SoftKvm::FormatToggleHotkeyUtf8(defaults), std::string("Ctrl + Alt + K"));
 
-        SoftKvm::HeldTriggerInputs held{};
-        held.leftCtrl = true;
-        held.leftAlt = true;
+        // 禁止空 VK 与纯修饰键 VK（即使带有修饰掩码也必须拒绝）
+        EXPECT_TRUE(!SoftKvm::ValidateToggleHotkey(SoftKvm::kTriggerModCtrl, 0x00u));
+        EXPECT_EQ(SoftKvm::ValidateToggleHotkeyDetailed(0u, 0x00u), SoftKvm::ToggleHotkeyValidationError::EmptyKey);
+        uint16_t const modVks[] = { 0x10u, 0x11u, 0x12u, 0x14u, 0x5Bu, 0x5Cu, 0xA0u, 0xA1u, 0xA2u, 0xA3u, 0xA4u, 0xA5u };
+        for (uint16_t vk : modVks)
+        {
+            EXPECT_TRUE(!SoftKvm::ValidateToggleHotkey(0u, vk));
+            EXPECT_TRUE(!SoftKvm::ValidateToggleHotkey(SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt, vk));
+            EXPECT_EQ(SoftKvm::ValidateToggleHotkeyDetailed(SoftKvm::kTriggerModCtrl, vk),
+                SoftKvm::ToggleHotkeyValidationError::ModifierOnlyKey);
+        }
 
-        // 非 ArmedLocal 不生成剥离计划
-        auto lockedPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::Locked, cfg, held, 100);
-        EXPECT_TRUE(lockedPlan.Empty());
-        EXPECT_TRUE(!neut.IsActive());
+        // 禁止裸 Esc（保护 3xEsc 紧急收回），带修饰键的 Esc 允许
+        EXPECT_TRUE(!SoftKvm::ValidateToggleHotkey(0u, 0x1Bu));
+        EXPECT_EQ(SoftKvm::ValidateToggleHotkeyDetailed(0u, 0x1Bu),
+            SoftKvm::ToggleHotkeyValidationError::BareEscapeForbidden);
+        EXPECT_TRUE(SoftKvm::ValidateToggleHotkey(SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt, 0x1Bu));
 
-        // ArmedLocal 下本地点击/滚轮：生成先 Alt (0xE2) 后 Ctrl (0xE0) 的 KEYUP 序列，并将两键纳入豁免期
-        auto plan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 200);
-        EXPECT_TRUE(!plan.Empty());
-        EXPECT_EQ(plan.releaseCount, 2u);
-        EXPECT_EQ(plan.releaseHids[0], SoftKvm::HidUsage::kLeftAlt);
-        EXPECT_EQ(plan.releaseHids[1], SoftKvm::HidUsage::kLeftControl);
-        EXPECT_TRUE(neut.IsActive());
+        // 禁止无修饰键普通主键；允许 F1..F12 无修饰键或带修饰键
+        EXPECT_TRUE(!SoftKvm::ValidateToggleHotkey(0u, 0x4Bu)); // bare 'K'
+        EXPECT_EQ(SoftKvm::ValidateToggleHotkeyDetailed(0u, 0x4Bu),
+            SoftKvm::ToggleHotkeyValidationError::MissingModifier);
+        EXPECT_TRUE(!SoftKvm::ValidateToggleHotkey(0u, 0x20u)); // bare Space
+        for (uint16_t fvk = 0x70u; fvk <= 0x7Bu; ++fvk)
+        {
+            EXPECT_TRUE(SoftKvm::ValidateToggleHotkey(0u, fvk));
+            EXPECT_TRUE(SoftKvm::ValidateToggleHotkey(SoftKvm::kTriggerModCtrl, fvk));
+        }
+        EXPECT_EQ(SoftKvm::FormatToggleHotkeyUtf8(0u, 0x77u), std::string("F8"));
+        EXPECT_EQ(SoftKvm::FormatToggleHotkeyUtf8(SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModShift, 0x58u),
+            std::string("Ctrl + Shift + X"));
 
-        // 模拟 1ms 后下一帧 WM_MOUSEMOVE 触发 ReconcilePhysicalHeldInputsLocked：
-        // GetAsyncKeyState(LCtrl/LAlt) == 0 时因处于豁免期绝不被误判松开，未中和键（如 LShift）正常可对账
-        EXPECT_TRUE(neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl, SoftKvm::KvmState::ArmedLocal));
-        EXPECT_TRUE(neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLMenu, SoftKvm::KvmState::ArmedLocal));
-        EXPECT_TRUE(!neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLShift, SoftKvm::KvmState::ArmedLocal));
+        // MatchesToggleHotkey 精确比对 4 个标准修饰键并忽略高位无关位
+        EXPECT_TRUE(SoftKvm::MatchesToggleHotkey(defaults,
+            SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt | 0xF000u, 0x4Bu));
+        EXPECT_TRUE(!SoftKvm::MatchesToggleHotkey(defaults,
+            SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt | SoftKvm::kTriggerModShift, 0x4Bu));
+        EXPECT_TRUE(SoftKvm::MatchesToggleHotkey(0u, 0x77u, 0u, 0x77u));
+        EXPECT_TRUE(!SoftKvm::MatchesToggleHotkey(0u, 0x77u, SoftKvm::kTriggerModCtrl, 0x77u));
 
-        // 连续滚轮/拖拽不会重复生成冗余 KEYUP
-        auto secondPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 210);
-        EXPECT_TRUE(secondPlan.Empty());
+        // 老配置自动迁移为默认 Ctrl + Alt + K
+        auto legacyPreset = SoftKvm::ParseSoftKvmConfigJson(
+            "{\"enabled\":true,\"triggerPreset\":0,\"customModMask\":3,\"customVk\":0,\"swapCmdCtrl\":true}");
+        EXPECT_TRUE(legacyPreset.has_value());
+        EXPECT_EQ(legacyPreset->toggleModMask, SoftKvm::kDefaultToggleModMask);
+        EXPECT_EQ(legacyPreset->toggleVk, SoftKvm::kDefaultToggleVk);
 
-        // 物理松开 LAlt -> 解除 LAlt 豁免（返回 true 表示可吞掉冗余物理抬起），LCtrl 仍在豁免期
-        EXPECT_TRUE(neut.OnPhysicalKeyUp(SoftKvm::ArmedLocalModifierNeutralizer::kVkLMenu));
-        EXPECT_TRUE(!neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLMenu, SoftKvm::KvmState::ArmedLocal));
-        EXPECT_TRUE(neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl, SoftKvm::KvmState::ArmedLocal));
-        EXPECT_TRUE(neut.IsActive());
+        auto legacyNoToggle = SoftKvm::ParseSoftKvmConfigJson("{\"enabled\":false,\"triggerPreset\":2}");
+        EXPECT_TRUE(legacyNoToggle.has_value());
+        EXPECT_TRUE(!legacyNoToggle->enabled);
+        EXPECT_EQ(legacyNoToggle->toggleModMask, SoftKvm::kDefaultToggleModMask);
+        EXPECT_EQ(legacyNoToggle->toggleVk, SoftKvm::kDefaultToggleVk);
 
-        // 离开 ArmedLocal（例如跨入 CrossedToPeer 或退回 Locked）-> 自动清空所有豁免标记
-        EXPECT_TRUE(!neut.IsVkExemptFromAsyncReconcile(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl, SoftKvm::KvmState::Locked));
-        neut.OnStateChanged(SoftKvm::KvmState::CrossedToPeer);
-        EXPECT_TRUE(!neut.IsActive());
-        EXPECT_TRUE(!neut.IsVkNeutralized(SoftKvm::ArmedLocalModifierNeutralizer::kVkLControl));
+        auto invalidEscJson = SoftKvm::ParseSoftKvmConfigJson("{\"toggleModMask\":0,\"toggleVk\":27}");
+        EXPECT_TRUE(invalidEscJson.has_value());
+        EXPECT_EQ(invalidEscJson->toggleModMask, SoftKvm::kDefaultToggleModMask);
+        EXPECT_EQ(invalidEscJson->toggleVk, SoftKvm::kDefaultToggleVk);
+
+        auto invalidModOnlyJson = SoftKvm::ParseSoftKvmConfigJson("{\"toggleModMask\":3,\"toggleVk\":17}");
+        EXPECT_TRUE(invalidModOnlyJson.has_value());
+        EXPECT_EQ(invalidModOnlyJson->toggleModMask, SoftKvm::kDefaultToggleModMask);
+        EXPECT_EQ(invalidModOnlyJson->toggleVk, SoftKvm::kDefaultToggleVk);
+
+        // 自定义合法 Toggle 配置往返完整保留
+        SoftKvm::SoftKvmConfig customF8{};
+        customF8.toggleModMask = 0u;
+        customF8.toggleVk = 0x77u; // F8
+        auto f8Back = SoftKvm::ParseSoftKvmConfigJson(SoftKvm::SerializeSoftKvmConfigJson(customF8));
+        EXPECT_TRUE(f8Back.has_value() && *f8Back == customF8);
+
+        SoftKvm::SoftKvmConfig customCombo{};
+        customCombo.toggleModMask = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModShift;
+        customCombo.toggleVk = 0x58u; // X
+        auto comboBack = SoftKvm::ParseSoftKvmConfigJson(SoftKvm::SerializeSoftKvmConfigJson(customCombo));
+        EXPECT_TRUE(comboBack.has_value() && *comboBack == customCombo);
     }
 
     // 49. P0-E2: 第三方慢钩子阻塞 (>=300ms) 恢复队列折叠策略：保留按键/点击/定位，丢弃陈旧位移并衰减尾部最新位移
@@ -3821,110 +3855,520 @@ namespace
         EXPECT_TRUE(!ops2[0].down);
     }
 
-    // 50. M1: ArmedLocal 中和 KEYUP 与首次鼠标点击/侧键/滚轮严格 FIFO 保序重放（sessionId == 0 不被过滤）
-    void TestArmedLocalNeutralizeAndReplayFifoOrder()
+    // 50. 纯 Toggle 状态机完整 7 条转移（含被控端光标锁定、再次 Toggle 解锁推回、3xEsc 收回、断线复位）与 0x34 协议对称/乱序过滤
+    void TestToggleStateMachineSevenTransitionsAndControlSyncCodec()
     {
-        SoftKvm::SoftKvmConfig cfg{};
-        cfg.enabled = true;
-        cfg.triggerPreset = SoftKvm::TriggerPreset::CtrlAlt;
+        // (1) 0x34 crossing_mode_sync / crossing_mode_reject 字节级 JSON 键名与向后兼容
+        auto syncMsg = SoftKvm::MakeCrossingModeSyncMessage(42, false, true, 1765757009123LL, "toggle_lock_on_peer");
+        std::string syncJson = SoftKvm::SerializeKvmControlSync(syncMsg);
+        EXPECT_TRUE(syncJson.find("\"action\":\"crossing_mode_sync\"") != std::string::npos);
+        EXPECT_TRUE(syncJson.find("\"crossingActive\":false") != std::string::npos);
+        EXPECT_TRUE(syncJson.find("\"cursorLockedOnPeer\":true") != std::string::npos);
+        EXPECT_TRUE(syncJson.find("\"reason\":\"toggle_lock_on_peer\"") != std::string::npos);
+        EXPECT_TRUE(syncJson.find("\"epochMs\":1765757009123") != std::string::npos);
+        auto parsedSync = SoftKvm::ParseKvmControlSync(syncJson);
+        EXPECT_TRUE(parsedSync.has_value() && *parsedSync == syncMsg);
 
-        SoftKvm::HeldTriggerInputs held{};
-        held.leftCtrl = true;
-        held.leftAlt = true;
+        auto rejectMsg = SoftKvm::MakeCrossingModeRejectMessage(0, "peer_disabled", 1765757009500LL);
+        auto parsedReject = SoftKvm::ParseKvmControlSync(SoftKvm::SerializeKvmControlSync(rejectMsg));
+        EXPECT_TRUE(parsedReject.has_value() && *parsedReject == rejectMsg);
 
-        // 1) 首次左键按下：生成 [KEYUP(LAlt), KEYUP(LCtrl), MouseButton(Left, down=true)]，且全部 sessionId == 0
-        SoftKvm::ArmedLocalModifierNeutralizer neut;
-        auto leftPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 100);
-        auto leftOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
-            leftPlan,
-            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Left),
-            555000ULL);
-        EXPECT_EQ(leftOps.size(), 3u);
-        EXPECT_EQ(leftOps[0].kind, SoftKvm::PendingInjectKind::KeyHid);
-        EXPECT_TRUE(!leftOps[0].down && leftOps[0].code == SoftKvm::HidUsage::kLeftAlt && leftOps[0].sessionId == 0u);
-        EXPECT_EQ(leftOps[1].kind, SoftKvm::PendingInjectKind::KeyHid);
-        EXPECT_TRUE(!leftOps[1].down && leftOps[1].code == SoftKvm::HidUsage::kLeftControl && leftOps[1].sessionId == 0u);
-        EXPECT_EQ(leftOps[2].kind, SoftKvm::PendingInjectKind::MouseButton);
-        EXPECT_TRUE(leftOps[2].down
-            && leftOps[2].code == static_cast<uint16_t>(SoftKvm::MouseButtonCode::Left)
-            && leftOps[2].sessionId == 0u);
+        // 向后兼容：旧对端 JSON 缺失新字段时安全给默认值
+        auto legacySync = SoftKvm::ParseKvmControlSync("{\"sessionId\":5,\"action\":\"emergency_reclaim\",\"targetDisplayKey\":\"\"}");
+        EXPECT_TRUE(legacySync.has_value());
+        EXPECT_TRUE(!legacySync->crossingActive.has_value());
+        EXPECT_TRUE(!legacySync->cursorLockedOnPeer.has_value());
+        EXPECT_TRUE(legacySync->reason.empty());
+        EXPECT_EQ(legacySync->epochMs, 0);
 
-        // 重复动作（已中和）返回空计划与空队列，钩子直接放行不吞不重放
-        auto repeatPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 110);
-        auto repeatOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
-            repeatPlan,
-            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Left),
-            556000ULL);
-        EXPECT_TRUE(repeatPlan.Empty());
-        EXPECT_TRUE(repeatOps.empty());
-
-        // 2) 首次侧键 XBUTTON1 (Back) / XBUTTON2 (Forward) 按下精确映射
-        neut.Reset();
-        auto x1Plan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 200);
-        auto x1Ops = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
-            x1Plan,
-            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Back),
-            600000ULL);
-        EXPECT_EQ(x1Ops.size(), 3u);
-        EXPECT_EQ(x1Ops[2].kind, SoftKvm::PendingInjectKind::MouseButton);
-        EXPECT_TRUE(x1Ops[2].down && x1Ops[2].code == static_cast<uint16_t>(SoftKvm::MouseButtonCode::Back) && x1Ops[2].sessionId == 0u);
-
-        neut.Reset();
-        auto x2Plan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 210);
-        auto x2Ops = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
-            x2Plan,
-            SoftKvm::ArmedLocalMouseReplaySpec::MakeButtonDown(SoftKvm::MouseButtonCode::Forward),
-            610000ULL);
-        EXPECT_EQ(x2Ops.size(), 3u);
-        EXPECT_EQ(x2Ops[2].kind, SoftKvm::PendingInjectKind::MouseButton);
-        EXPECT_TRUE(x2Ops[2].down && x2Ops[2].code == static_cast<uint16_t>(SoftKvm::MouseButtonCode::Forward) && x2Ops[2].sessionId == 0u);
-
-        // 3) 首次垂直/水平滚轮：入队 RemoteInjectQueue 后严格位于 KEYUP 栅栏之后，且 PurgeStaleSessionOps 绝不误删 sessionId == 0
-        neut.Reset();
-        auto vWheelPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 300);
-        auto vWheelOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
-            vWheelPlan,
-            SoftKvm::ArmedLocalMouseReplaySpec::MakeWheel(0, -120),
-            700000ULL);
-        EXPECT_EQ(vWheelOps.size(), 3u);
-        EXPECT_EQ(vWheelOps[2].kind, SoftKvm::PendingInjectKind::MouseWheel);
-        EXPECT_EQ(vWheelOps[2].x, 0);
-        EXPECT_EQ(vWheelOps[2].y, -120);
-        EXPECT_EQ(vWheelOps[2].sessionId, 0u);
-
-        SoftKvm::RemoteInjectQueue q;
-        // 预先放入一条已过期的远端会话滚轮（sessionId = 42），验证与 sessionId = 0 的中和+重放互不合并、且清理旧会话后保序完整留存
-        q.Enqueue(SoftKvm::PendingInjectOp{ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 42, 0, 120, 690000ULL });
-        for (auto const& op : vWheelOps)
+        // (2) 前置校验全部 4 种拒绝枚举
+        DualHostTestFixture f;
         {
-            q.Enqueue(op);
-        }
-        q.PurgeStaleSessionOps(99);
-        auto drained = q.DrainAll();
-        EXPECT_EQ(drained.size(), 3u);
-        EXPECT_EQ(drained[0].kind, SoftKvm::PendingInjectKind::KeyHid);
-        EXPECT_EQ(drained[0].code, SoftKvm::HidUsage::kLeftAlt);
-        EXPECT_EQ(drained[1].kind, SoftKvm::PendingInjectKind::KeyHid);
-        EXPECT_EQ(drained[1].code, SoftKvm::HidUsage::kLeftControl);
-        EXPECT_EQ(drained[2].kind, SoftKvm::PendingInjectKind::MouseWheel);
-        EXPECT_EQ(drained[2].x, 0);
-        EXPECT_EQ(drained[2].y, -120);
-        EXPECT_EQ(drained[2].sessionId, 0u);
+            SoftKvm::SoftKvmStateMachine checkSm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            checkSm.Configure(cfg, "win-host");
+            checkSm.UpdateContext(false, f.winTopo, f.macTopo, f.layout);
+            auto r1 = checkSm.ToggleCrossingMode(100);
+            EXPECT_EQ(checkSm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_EQ(r1.toggleRejectReason, SoftKvm::ToggleRejectReason::PeerDisconnected);
 
-        neut.Reset();
-        auto hWheelPlan = neut.OnLocalMouseAction(SoftKvm::KvmState::ArmedLocal, cfg, held, 320);
-        auto hWheelOps = SoftKvm::BuildArmedLocalNeutralizeAndReplayOps(
-            hWheelPlan,
-            SoftKvm::ArmedLocalMouseReplaySpec::MakeWheel(240, 0),
-            720000ULL);
-        EXPECT_EQ(hWheelOps.size(), 3u);
-        EXPECT_EQ(hWheelOps[2].kind, SoftKvm::PendingInjectKind::MouseWheel);
-        EXPECT_EQ(hWheelOps[2].x, 240);
-        EXPECT_EQ(hWheelOps[2].y, 0);
-        EXPECT_EQ(hWheelOps[2].sessionId, 0u);
+            checkSm.UpdateContext(true, f.winTopo, f.macTopo, f.layout);
+            auto r2 = checkSm.ToggleCrossingMode(110, /*peerSoftKvmEnabled=*/false);
+            EXPECT_EQ(checkSm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_EQ(r2.toggleRejectReason, SoftKvm::ToggleRejectReason::PeerDisabled);
+
+            PeerProtocol::PeerHostTopology darkPeer = f.macTopo;
+            darkPeer.activeDisplayCount = 0;
+            darkPeer.displays[0].isActive = false;
+            checkSm.UpdateContext(true, f.winTopo, darkPeer, f.layout);
+            auto r3 = checkSm.ToggleCrossingMode(120, /*peerSoftKvmEnabled=*/true);
+            EXPECT_EQ(checkSm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_EQ(r3.toggleRejectReason, SoftKvm::ToggleRejectReason::NoActivePeerDisplay);
+
+            // 有活跃对端屏但无重叠边（相距 2000mm）
+            PeerProtocol::SharedPeerLayout farLayout = f.layout;
+            farLayout.adjacency.offsetMm = 2000.0;
+            checkSm.UpdateContext(true, f.winTopo, f.macTopo, farLayout);
+            auto r4 = checkSm.ToggleCrossingMode(130, true);
+            EXPECT_EQ(checkSm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_EQ(r4.toggleRejectReason, SoftKvm::ToggleRejectReason::NoOverlappingSeam);
+        }
+
+        // (3) 端到端 7 条状态转移联调：Win (Controller) <-> Mac (Controlled)
+        // 转移 1: Locked + Toggle -> ArmedLocal + 0x34 crossing_mode_sync(true)
+        auto t1 = f.winSm.ToggleCrossingMode(1000);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(t1.sendControlSync.has_value());
+        EXPECT_TRUE(t1.crossingActiveChanged.value_or(false));
+        EXPECT_TRUE(t1.notifyCrossing.has_value() && t1.notifyCrossing->kind == SoftKvm::CrossingNotificationKind::Activated);
+
+        auto peerT1 = f.macSm.OnRemoteControlSync(*t1.sendControlSync, 1000);
+        EXPECT_TRUE(f.macSm.IsRemoteCrossingActive());
+        EXPECT_EQ(f.macSm.LastCrossingSyncEpochMs(), 1000);
+        EXPECT_TRUE(peerT1.crossingActiveChanged.value_or(false));
+        EXPECT_TRUE(peerT1.notifyCrossing.has_value() && peerT1.notifyCrossing->kind == SoftKvm::CrossingNotificationKind::Activated);
+
+        // 转移 3: ArmedLocal + Toggle -> Locked + 0x34 crossing_mode_sync(false)
+        auto t3 = f.winSm.ToggleCrossingMode(1100);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(t3.sendControlSync.has_value());
+        EXPECT_TRUE(!t3.sendControlSync->crossingActive.value_or(true));
+        auto peerT3 = f.macSm.OnRemoteControlSync(*t3.sendControlSync, 1100);
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(peerT3.crossingActiveChanged.has_value() && !(*peerT3.crossingActiveChanged));
+
+        // 防乱序旧包：epochMs = 1050 < 1100 必须丢弃，不得误激活被控端
+        auto staleSync = SoftKvm::MakeCrossingModeSyncMessage(0, true, false, 1050, "stale");
+        auto stalePeerFx = f.macSm.OnRemoteControlSync(staleSync, 1110);
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(!stalePeerFx.crossingActiveChanged.has_value());
+
+        // 重新打开并跨入对端（转移 1 -> 转移 2）
+        auto t1b = f.winSm.ToggleCrossingMode(1200);
+        f.macSm.OnRemoteControlSync(*t1b.sendControlSync, 1200);
+        auto t2 = f.winSm.OnLocalCursorAt(1919.0, 540.0, 12, 0, 1210, 1210);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(f.winSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(!f.winSm.IsCursorLockedOnPeer());
+        EXPECT_TRUE(!t2.notifyCrossing.has_value());
+        f.macSm.OnRemoteCrossEnter(*t2.sendCrossEnter, 1210);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(f.macSm.CrossingArmedOnRemote());
+
+        // 转移 5: CrossedToPeer(开) + Toggle -> 保持 CrossedToPeer，光标锁定在被控端不拉回！发 0x33 Sweep + 0x34(false, locked=true)
+        auto t5 = f.winSm.ToggleCrossingMode(1300);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(!f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(!f.winSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(f.winSm.IsCursorLockedOnPeer());
+        EXPECT_TRUE(!t5.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(t5.sendKeyUpSweep.has_value());
+        EXPECT_TRUE(t5.sendControlSync.has_value());
+        EXPECT_TRUE(!t5.sendControlSync->crossingActive.value_or(true));
+        EXPECT_TRUE(t5.sendControlSync->cursorLockedOnPeer.value_or(false));
+        EXPECT_TRUE(t5.notifyCrossing.has_value()
+            && t5.notifyCrossing->kind == SoftKvm::CrossingNotificationKind::DeactivatedCursorLockedOnPeer);
+
+        auto peerT5 = f.macSm.OnRemoteControlSync(*t5.sendControlSync, 1300);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(!f.macSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(peerT5.notifyCrossing.has_value()
+            && peerT5.notifyCrossing->kind == SoftKvm::CrossingNotificationKind::DeactivatedCursorLockedOnPeer);
+
+        // 在途旧 0x32 带 kBatchFlagCrossingArmedOnRemote 绝不可覆写权威 0x34 锁定态
+        f.macSm.OnRemoteInputBatch(
+            SoftKvm::KvmInputBatch{ t2.sendCrossEnter->sessionId, SoftKvm::kBatchFlagCrossingArmedOnRemote, {} }, 1310);
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(!f.macSm.CrossingArmedOnRemote());
+
+        // 被控端锁定态推左边缘绝不触发 CrossLeave 返程
+        f.macSm.OnLocalCursorAt(40.0, 720.0, 34, 0, 1350, 1350);
+        auto lockedPush = f.macSm.OnLocalCursorAt(0.0, 720.0, -40, 0, 1360, 1360);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::ControlledByPeer);
+        EXPECT_TRUE(!lockedPush.sendCrossLeave.has_value());
+
+        // 转移 6: CrossedToPeer(锁定) + Toggle -> 保持 CrossedToPeer，重新解锁共享边！发 0x33 Sweep + 0x34(true, locked=false)
+        auto t6 = f.winSm.ToggleCrossingMode(1400);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
+        EXPECT_TRUE(f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(f.winSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(!f.winSm.IsCursorLockedOnPeer());
+        EXPECT_TRUE(t6.sendKeyUpSweep.has_value());
+        EXPECT_TRUE(t6.sendControlSync.has_value());
+        EXPECT_TRUE(t6.sendControlSync->crossingActive.value_or(false));
+        EXPECT_TRUE(!t6.sendControlSync->cursorLockedOnPeer.value_or(true));
+
+        auto peerT6 = f.macSm.OnRemoteControlSync(*t6.sendControlSync, 1400);
+        EXPECT_TRUE(f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(f.macSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(peerT6.crossingActiveChanged.value_or(false));
+
+        // 转移 4: 解锁后推左边缘返回主控端 -> 被控端 Locked 但保留 IsRemoteCrossingActive=true，主控端 ArmedLocal 无重复通知
+        auto retLeave = f.macSm.OnLocalCursorAt(0.0, 720.0, -40, 0, 1450, 1450);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(retLeave.sendCrossLeave.has_value());
+        auto ctrlReturn = f.winSm.OnRemoteCrossLeave(*retLeave.sendCrossLeave, 1450);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(!ctrlReturn.notifyCrossing.has_value());
+
+        // 转移 7: 被控端锁定态下触发 3xEsc 强制收回 -> 双端归 Locked 且全状态复位
+        f.winSm.OnLocalCursorAt(1880.0, 540.0, -33, 0, 1500, 1500);
+        auto reCross = f.winSm.OnLocalCursorAt(1919.0, 540.0, 39, 0, 1520, 1520);
+        f.macSm.OnRemoteCrossEnter(*reCross.sendCrossEnter, 1520);
+        auto lockAgain = f.winSm.ToggleCrossingMode(1550);
+        f.macSm.OnRemoteControlSync(*lockAgain.sendControlSync, 1550);
+        EXPECT_TRUE(f.winSm.IsCursorLockedOnPeer());
+
+        auto t7 = f.winSm.OnEmergencyReclaim(1600);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(!f.winSm.IsCursorLockedOnPeer());
+        EXPECT_TRUE(t7.setLocalCursorLocked.has_value() && !(*t7.setLocalCursorLocked));
+        EXPECT_TRUE(t7.sendKeyUpSweep.has_value());
+        EXPECT_TRUE(t7.sendControlSync.has_value() && t7.sendControlSync->action == "emergency_reclaim");
+        EXPECT_TRUE(t7.sendCrossingModeSync.has_value() && t7.sendCrossingModeSync->action == "crossing_mode_sync");
+        EXPECT_TRUE(!t7.sendCrossingModeSync->crossingActive.value_or(true));
+        EXPECT_TRUE(t7.notifyCrossing.has_value()
+            && t7.notifyCrossing->kind == SoftKvm::CrossingNotificationKind::DeactivatedReclaimedToController);
+
+        auto peerT7 = f.macSm.OnRemoteControlSync(*t7.sendControlSync, 1600);
+        EXPECT_EQ(f.macSm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_TRUE(peerT7.runLocalKeyUpSweep);
+
+        // 断线与 Reset 彻底清空 epochMs 与全部跨屏状态
+        auto discToggle = f.winSm.ToggleCrossingMode(1700);
+        f.macSm.OnRemoteControlSync(*discToggle.sendControlSync, 1700);
+        EXPECT_EQ(f.macSm.LastCrossingSyncEpochMs(), 1700);
+        f.winSm.OnAbortOrDisconnect("disconnect");
+        f.macSm.OnAbortOrDisconnect("disconnect");
+        EXPECT_TRUE(!f.winSm.IsCrossingToggleActive());
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_EQ(f.macSm.LastCrossingSyncEpochMs(), 0);
+        // 断线重连后较小 epochMs = 100 必须可再次正常接受
+        auto reconnectSync = SoftKvm::MakeCrossingModeSyncMessage(0, true, false, 100, "toggle_on");
+        f.macSm.OnRemoteControlSync(reconnectSync, 100);
+        EXPECT_TRUE(f.macSm.IsRemoteCrossingActive());
+        f.macSm.Reset();
+        EXPECT_TRUE(!f.macSm.IsRemoteCrossingActive());
+        EXPECT_EQ(f.macSm.LastCrossingSyncEpochMs(), 0);
     }
 
-    // 51. M7: 显式 peerOs 对同构/异构修饰键直通与互换的决定性行为（不依赖启发式猜测）
+    // 51. 12 DIP 边角防误触死区 + 纯函数窄带近边辉光判定曲线、4 DIP 滞回与多接缝最近选择
+    void TestCornerDeadzoneAndNarrowBandEdgeGlow()
+    {
+        DualHostTestFixture f;
+        auto const& geom = f.winSm.Geometry();
+        EXPECT_TRUE(geom.valid);
+        EXPECT_NEAR(geom.LocalSeamStart(), 0.0, 0.5);
+        EXPECT_NEAR(geom.LocalSeamEnd(), 1080.0, 0.5);
+
+        // (1) 长度 >= 60 DIP 时两端各留 12 DIP 死区（非校准模式）
+        EXPECT_TRUE(!SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 0.0, 6, 0, false, false).has_value());
+        EXPECT_TRUE(!SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 11.9, 6, 0, false, false).has_value());
+        EXPECT_TRUE(SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 12.0, 6, 0, false, false).has_value());
+        EXPECT_TRUE(SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 540.0, 6, 0, false, false).has_value());
+        EXPECT_TRUE(SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 1068.0, 6, 0, false, false).has_value());
+        EXPECT_TRUE(!SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 1068.1, 6, 0, false, false).has_value());
+        EXPECT_TRUE(!SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 1079.0, 6, 0, false, false).has_value());
+
+        // 校准模式绕过边角死区
+        EXPECT_TRUE(SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 5.0, 6, 0, false, true).has_value());
+        EXPECT_TRUE(SoftKvm::CheckSeamCrossing(geom, std::nullopt, 1919.0, 1075.0, 6, 0, false, true).has_value());
+
+        // 短边缝（< 60 DIP）不应用死区
+        SoftKvm::ResolvedCrossingGeometry shortGeom = geom;
+        shortGeom.seam.anchorStartLogical = 500.0;
+        shortGeom.seam.anchorEndLogical = 550.0;
+        EXPECT_TRUE(SoftKvm::CheckSeamCrossing(shortGeom, std::nullopt, 1919.0, 502.0, 6, 0, false, false).has_value());
+
+        // (2) 窄带近边辉光判定器（isGlowAllowed == false 恒隐）
+        auto offGlow = SoftKvm::EvaluateEdgeGlow(1919.0, 540.0, f.winSm.Geometries(), false, "");
+        EXPECT_TRUE(!offGlow.visible);
+        EXPECT_NEAR(offGlow.alpha, 0.0f, 1e-6f);
+
+        // smoothstep 曲线校验：dist = 0/4 -> 1.0, dist = 16 -> 0.5, dist = 10 -> 0.84375, dist = 22 -> 0.15625, dist = 28 -> 0.0
+        auto g0 = SoftKvm::EvaluateEdgeGlow(1919.0, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(g0.visible);
+        EXPECT_NEAR(g0.alpha, 1.0f, 1e-5f);
+        auto g4 = SoftKvm::EvaluateEdgeGlow(1915.0, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(g4.visible);
+        EXPECT_NEAR(g4.alpha, 1.0f, 1e-5f);
+        auto g10 = SoftKvm::EvaluateEdgeGlow(1909.0, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(g10.visible);
+        EXPECT_NEAR(g10.alpha, 0.84375f, 1e-5f);
+        auto g16 = SoftKvm::EvaluateEdgeGlow(1903.0, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(g16.visible);
+        EXPECT_NEAR(g16.alpha, 0.5f, 1e-5f);
+        auto g22 = SoftKvm::EvaluateEdgeGlow(1897.0, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(g22.visible);
+        EXPECT_NEAR(g22.alpha, 0.15625f, 1e-5f);
+        auto g28 = SoftKvm::EvaluateEdgeGlow(1891.0, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(g28.visible);
+        EXPECT_NEAR(g28.alpha, 0.0f, 1e-5f);
+
+        // 4 DIP 滞回：未激活时 28.5 不可进入；已激活同接缝时 30.0 保持可见、32.1 隐藏；不同接缝 ID 不享受滞回
+        auto gEnterMiss = SoftKvm::EvaluateEdgeGlow(1890.5, 540.0, f.winSm.Geometries(), true, "");
+        EXPECT_TRUE(!gEnterMiss.visible);
+        auto gHystKeep = SoftKvm::EvaluateEdgeGlow(1889.0, 540.0, f.winSm.Geometries(), true, g16.seamId);
+        EXPECT_TRUE(gHystKeep.visible);
+        EXPECT_EQ(gHystKeep.seamId, g16.seamId);
+        auto gHystExit = SoftKvm::EvaluateEdgeGlow(1886.9, 540.0, f.winSm.Geometries(), true, g16.seamId);
+        EXPECT_TRUE(!gHystExit.visible);
+        auto gWrongSeamHyst = SoftKvm::EvaluateEdgeGlow(1889.0, 540.0, f.winSm.Geometries(), true, "other-seam");
+        EXPECT_TRUE(!gWrongSeamHyst.visible);
+
+        // 平行段限制 [min - 8.0, max + 8.0]
+        SoftKvm::ResolvedCrossingGeometry partialGeom = geom;
+        partialGeom.seam.anchorStartLogical = 200.0;
+        partialGeom.seam.anchorEndLogical = 600.0;
+        std::vector<SoftKvm::ResolvedCrossingGeometry> partialVec{ partialGeom };
+        EXPECT_TRUE(SoftKvm::EvaluateEdgeGlow(1915.0, 192.0, partialVec, true, "").visible);
+        EXPECT_TRUE(!SoftKvm::EvaluateEdgeGlow(1915.0, 191.9, partialVec, true, "").visible);
+        EXPECT_TRUE(SoftKvm::EvaluateEdgeGlow(1915.0, 608.0, partialVec, true, "").visible);
+        EXPECT_TRUE(!SoftKvm::EvaluateEdgeGlow(1915.0, 608.1, partialVec, true, "").visible);
+
+        // 多接缝仅返回垂直距离最近的一条
+        SoftKvm::ResolvedCrossingGeometry topGeom = geom;
+        topGeom.localExitEdge = PeerLayout::AdjacencyEdge::Top;
+        topGeom.edgeOnAnchor = PeerLayout::AdjacencyEdge::Top;
+        topGeom.peerDisplay.displayKey = "mac-top";
+        topGeom.seam.anchorStartLogical = 0.0;
+        topGeom.seam.anchorEndLogical = 1920.0;
+        std::vector<SoftKvm::ResolvedCrossingGeometry> multiSeams{ geom, topGeom };
+        // 右上角 (1905, 6)：距 Right 边 14 DIP，距 Top 边 6 DIP -> 选中 Top 边
+        auto nearestTop = SoftKvm::EvaluateEdgeGlow(1905.0, 6.0, multiSeams, true, "");
+        EXPECT_TRUE(nearestTop.visible);
+        EXPECT_EQ(nearestTop.seam.edge, PeerLayout::AdjacencyEdge::Top);
+        // 右上角 (1914, 15)：距 Right 边 5 DIP，距 Top 边 15 DIP -> 选中 Right 边
+        auto nearestRight = SoftKvm::EvaluateEdgeGlow(1914.0, 15.0, multiSeams, true, "");
+        EXPECT_TRUE(nearestRight.visible);
+        EXPECT_EQ(nearestRight.seam.edge, PeerLayout::AdjacencyEdge::Right);
+
+        // 状态机便捷方法在被控端锁定时恒隐
+        auto onFx = f.winSm.ToggleCrossingMode(2000);
+        f.macSm.OnRemoteControlSync(*onFx.sendControlSync, 2000);
+        EXPECT_TRUE(f.winSm.EvaluateEdgeGlow(1915.0, 540.0).visible);
+        auto crossFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 2010, 2010);
+        EXPECT_TRUE(!f.winSm.EvaluateEdgeGlow(1915.0, 540.0).visible); // CrossedToPeer 原端辉光瞬间熄灭
+        f.macSm.OnRemoteCrossEnter(*crossFx.sendCrossEnter, 2010);
+        EXPECT_TRUE(f.macSm.EvaluateEdgeGlow(6.0, 720.0).visible);       // 被控端激活态落入 6 DIP 亮起
+        auto lockFx = f.winSm.ToggleCrossingMode(2050);
+        f.macSm.OnRemoteControlSync(*lockFx.sendControlSync, 2050);
+        EXPECT_TRUE(!f.macSm.EvaluateEdgeGlow(6.0, 720.0).visible);      // 被控端锁定态贴边绝不亮起
+    }
+
+    // 52. 全自动三档回报率决策器（有线直通/无线起步/慢升30s冷却/快降/150ms停顿切档/极端即时降档）+ Coalescer 热更新位移守恒
+    void TestAdaptivePollingRateControllerAndCoalescerHotSwap()
+    {
+        using SoftKvm::AdaptivePollingRateController;
+        using SoftKvm::LinkPollingInput;
+        using SoftKvm::PollingRateTier;
+
+        AdaptivePollingRateController ctrl;
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+        EXPECT_EQ(ctrl.ActiveWindowUs(), 4000ULL);
+        EXPECT_EQ(ctrl.ActiveTierLabel(), std::string_view("250Hz"));
+
+        // (1) 双端有线 -> Direct1000Hz (0us)
+        LinkPollingInput wired{};
+        wired.localWired = true;
+        wired.peerWired = true;
+        wired.nowMs = 1000;
+        auto dWired = ctrl.Evaluate(wired);
+        EXPECT_TRUE(dWired.activeChanged);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Direct1000Hz);
+        EXPECT_EQ(ctrl.ActiveWindowUs(), 0ULL);
+        EXPECT_EQ(ctrl.ActiveTierLabel(), std::string_view("1000Hz-direct"));
+
+        // 本机有线 + 对端未知但 LinkLocal -> 仍保持 Direct1000Hz
+        LinkPollingInput linkLocalWired{};
+        linkLocalWired.localWired = true;
+        linkLocalWired.peerWired = false;
+        linkLocalWired.peerUnknown = true;
+        linkLocalWired.isLinkLocal = true;
+        linkLocalWired.nowMs = 2000;
+        ctrl.Evaluate(linkLocalWired);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Direct1000Hz);
+
+        // (2) 切无线起步 (sampleCount < 6) -> Wifi250Hz
+        ctrl.Reset();
+        LinkPollingInput wifiWarmup{};
+        wifiWarmup.localWired = false;
+        wifiWarmup.peerWired = true;
+        wifiWarmup.rttStats = { 5, 3, 3, 5, 0 };
+        wifiWarmup.nowMs = 10000;
+        ctrl.Evaluate(wifiWarmup);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+
+        // (3) 优质 Wi-Fi (sampleCount >= 6, median <= 6, max <= 15, spikes == 0, RSSI >= -72)
+        //     鼠标正在活跃移动 (< 150ms) -> 挂起为 pendingTier，不打断当前滑动
+        ctrl.RecordMouseActivity(10950);
+        LinkPollingInput wifiGood = wifiWarmup;
+        wifiGood.hasWifiRssi = true;
+        wifiGood.wifiRssiDbm = -62;
+        wifiGood.rttStats = { 6, 4, 5, 12, 0 };
+        wifiGood.nowMs = 11000;
+        auto dStageUp = ctrl.Evaluate(wifiGood);
+        EXPECT_TRUE(!dStageUp.activeChanged);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+        EXPECT_TRUE(ctrl.PendingTier().has_value() && *ctrl.PendingTier() == PollingRateTier::Wifi500Hz);
+
+        // 鼠标停顿不足 150ms (11099 - 10950 = 149ms) 不生效；满 150ms (11100) 无感切至 500Hz！
+        EXPECT_TRUE(!ctrl.TryApplyPendingOnIdle(11099));
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+        EXPECT_TRUE(ctrl.TryApplyPendingOnIdle(11100));
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi500Hz);
+        EXPECT_EQ(ctrl.ActiveWindowUs(), 2000ULL);
+        EXPECT_EQ(ctrl.ActiveTierLabel(), std::string_view("500Hz"));
+        EXPECT_TRUE(!ctrl.PendingTier().has_value());
+
+        // (4) 常规快降信号（如 spikeCount >= 2 / 2.4GHz / AWDL / RSSI < -72 / median > 10）在滑动中先挂起，会话边界生效，并开启 30s 冷却
+        ctrl.RecordMouseActivity(12000);
+        LinkPollingInput wifiBad = wifiGood;
+        wifiBad.rttStats = { 8, 28, 8, 30, 2 }; // spikeCount >= 2
+        wifiBad.nowMs = 12050;
+        ctrl.Evaluate(wifiBad);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi500Hz);
+        EXPECT_TRUE(ctrl.PendingTier().has_value() && *ctrl.PendingTier() == PollingRateTier::Wifi250Hz);
+        EXPECT_TRUE(ctrl.ApplyPendingOnSessionBoundary());
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+
+        // 30s 冷却期内（12050 + 29999 = 42049）即使 RTT 恢复完美也不允许升档；满 30s (42050) 放行升档
+        wifiGood.nowMs = 42049;
+        ctrl.Evaluate(wifiGood);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+        wifiGood.nowMs = 42050;
+        ctrl.Evaluate(wifiGood);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi500Hz);
+
+        // (5) 物理层退化（RSSI < -72 / 2.4GHz / AWDL）降档
+        LinkPollingInput wifiWeakRssi = wifiGood;
+        wifiWeakRssi.wifiRssiDbm = -73;
+        wifiWeakRssi.nowMs = 50000;
+        ctrl.Evaluate(wifiWeakRssi);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+
+        // 重新升回 500Hz 测试极端止损即时降档（不等 150ms 停顿）
+        wifiGood.nowMs = 90000;
+        ctrl.Evaluate(wifiGood);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi500Hz);
+
+        // 极端 RTT 尖峰 (latestMs >= 40) 即便 10ms 前刚移动鼠标也必须即时降档
+        ctrl.RecordMouseActivity(90990);
+        LinkPollingInput extremeSpike = wifiGood;
+        extremeSpike.rttStats = { 10, 42, 6, 42, 1 };
+        extremeSpike.nowMs = 91000;
+        auto dExtreme = ctrl.Evaluate(extremeSpike);
+        EXPECT_TRUE(dExtreme.activeChanged);
+        EXPECT_TRUE(dExtreme.appliedImmediately);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+
+        // 再次升回 500Hz 测试 RecordSendDurationMs 1s 内连续 3 次 >= 8ms 即时降档
+        wifiGood.nowMs = 130000;
+        ctrl.Evaluate(wifiGood);
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi500Hz);
+        ctrl.RecordMouseActivity(131000);
+        // 非连续（中间插入一次 1.5ms）不触发
+        EXPECT_TRUE(!ctrl.RecordSendDurationMs(9.0, 131010));
+        EXPECT_TRUE(!ctrl.RecordSendDurationMs(8.5, 131020));
+        EXPECT_TRUE(!ctrl.RecordSendDurationMs(1.5, 131030));
+        EXPECT_TRUE(!ctrl.RecordSendDurationMs(9.0, 131040));
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi500Hz);
+        // 连续 3 次 >= 8ms 在 1s 内 -> 即时降档止损！
+        EXPECT_TRUE(!ctrl.RecordSendDurationMs(8.2, 131200));
+        EXPECT_TRUE(ctrl.RecordSendDurationMs(10.5, 131400));
+        EXPECT_EQ(ctrl.ActiveTier(), PollingRateTier::Wifi250Hz);
+
+        // (6) MouseDeltaCoalescer::SetWindowUs 热更新：0us 直通 + 切档过程累计位移 100% 守恒（绝不丢失挂起位移）
+        SoftKvm::MouseDeltaCoalescer coalescer(4000ULL);
+        int64_t totalAddedX = 0, totalAddedY = 0;
+        int64_t totalFlushedX = 0, totalFlushedY = 0;
+        auto push = [&](int32_t dx, int32_t dy, uint64_t nowUs) {
+            coalescer.AddDelta(dx, dy, nowUs);
+            totalAddedX += dx;
+            totalAddedY += dy;
+            if (coalescer.ShouldFlush(nowUs))
+            {
+                auto out = coalescer.Flush(nowUs);
+                EXPECT_TRUE(out.has_value());
+                totalFlushedX += out->first;
+                totalFlushedY += out->second;
+            }
+        };
+
+        push(5, -3, 10000);  // 首包即发 (lastEmit = 10000)
+        push(4, 2, 11000);   // 4000us 窗口内挂起
+        push(6, -1, 11500);  // 仍挂起 (pending = 10, 1)
+        EXPECT_TRUE(coalescer.HasPending());
+
+        // 中途热更新 4000us -> 2000us：不清空 pending，保留 lastEmit = 10000，在 t = 12000 立即满足 2000us 刷出！
+        coalescer.SetWindowUs(2000ULL);
+        EXPECT_TRUE(coalescer.HasPending());
+        EXPECT_TRUE(!coalescer.ShouldFlush(11999));
+        EXPECT_TRUE(coalescer.ShouldFlush(12000));
+        push(3, 5, 12000);
+
+        // 再次挂起后热更新为 0us（1000Hz 直通）：立刻就绪刷出且每一帧直接吐出
+        push(7, -4, 12500);
+        EXPECT_TRUE(coalescer.HasPending());
+        coalescer.SetWindowUs(0ULL);
+        EXPECT_TRUE(coalescer.ShouldFlush(12500));
+        auto directOut = coalescer.Flush(12500);
+        EXPECT_TRUE(directOut.has_value());
+        totalFlushedX += directOut->first;
+        totalFlushedY += directOut->second;
+        push(-2, 9, 12600); // 0us 直通立刻刷出
+        EXPECT_TRUE(!coalescer.HasPending());
+        EXPECT_EQ(totalFlushedX, totalAddedX);
+        EXPECT_EQ(totalFlushedY, totalAddedY);
+    }
+
+    // 53. LocalSeamWarp 门控精修：ArmedLocal 不再静音本机异构 PPI 多屏接缝重映射
+    void TestLocalSeamWarpNotSuppressedInArmedLocal()
+    {
+        EXPECT_TRUE(!LocalSeamWarp::IsSuppressedBySoftKvm(SoftKvm::KvmState::Locked));
+        EXPECT_TRUE(!LocalSeamWarp::IsSuppressedBySoftKvm(SoftKvm::KvmState::BlockedNoPeerDisplay));
+        EXPECT_TRUE(!LocalSeamWarp::IsSuppressedBySoftKvm(SoftKvm::KvmState::ArmedLocal));
+        EXPECT_TRUE(LocalSeamWarp::IsSuppressedBySoftKvm(SoftKvm::KvmState::CrossedToPeer));
+        EXPECT_TRUE(LocalSeamWarp::IsSuppressedBySoftKvm(SoftKvm::KvmState::ControlledByPeer));
+
+        // 端到端验证：ArmedLocal 常驻激活态下，本机两块异构 PPI 显示器之间正常触发本地重映射；
+        // 但 CrossedToPeer 或显式 isHittingCrossDeviceSeam=true 时立即让位
+        LocalSeamWarp::LocalSeamDisplay left{};
+        left.hostId = "win-local"; left.displayKey = "disp-27";
+        left.boundsX = 0.0; left.boundsY = 0.0; left.boundsW = 2560.0; left.boundsH = 1440.0;
+        left.xMm = 0.0; left.yMm = 0.0; left.widthMm = 597.0; left.heightMm = 336.0;
+        left.isActive = true;
+
+        LocalSeamWarp::LocalSeamDisplay right{};
+        right.hostId = "win-local"; right.displayKey = "disp-14";
+        right.boundsX = 2560.0; right.boundsY = 0.0; right.boundsW = 1920.0; right.boundsH = 1200.0;
+        right.xMm = 597.0; right.yMm = 70.0; right.widthMm = 302.0; right.heightMm = 189.0;
+        right.isActive = true;
+
+        LocalSeamWarp::LocalSeamWarpEngine engine("win-local", { left, right });
+        EXPECT_TRUE(!engine.ProcessCursorMove({ 2550.0, 720.0 }, 1000, SoftKvm::KvmState::ArmedLocal).has_value());
+        auto armedWarp = engine.ProcessCursorMove({ 2562.0, 720.0 }, 1010, SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(armedWarp.has_value());
+        EXPECT_EQ(armedWarp->sourceDisplayKey, std::string("disp-27"));
+        EXPECT_EQ(armedWarp->targetDisplayKey, std::string("disp-14"));
+
+        // 命中跨机共享边或 CrossedToPeer 时立即静音让位
+        EXPECT_TRUE(!engine.ProcessCursorMove({ 2550.0, 720.0 }, 1200, SoftKvm::KvmState::ArmedLocal, /*isHittingCrossDeviceSeam=*/true).has_value());
+        EXPECT_TRUE(!engine.ProcessCursorMove({ 2562.0, 720.0 }, 1210, SoftKvm::KvmState::CrossedToPeer).has_value());
+    }
+
+    // 54. M7: 显式 peerOs 对同构/异构修饰键直通与互换的决定性行为（不依赖启发式猜测）
     void TestExplicitPeerOsDeterminesModifierPassthrough()
     {
         // 显式 peerOs == "windows"（同构）：Alt/Win/Ctrl 全部原样透传
@@ -3971,10 +4415,10 @@ int main()
     RunTest("PeerMessageType 0x30..0x34 byte alignment", TestPeerMessageTypesAligned);
     RunTest("HidKeyMap full bidirectional round-trip & swapCmdCtrl", TestHidKeyMapFullBidirectionalRoundTrip);
     RunTest("KvmInputBatch 8B+12B big-endian & JSON codecs", TestBinaryBatchAndJsonCodecs);
-    RunTest("Hold-to-Cross state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
-    RunTest("3x Esc, triggers, 2.5ms coalescer, wheel accumulator, 1500ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
+    RunTest("Toggle state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
+    RunTest("3x Esc, toggle hotkey, coalescer, wheel accumulator, 1500ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
     RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);
-    RunTest("Continuous crossing (zero edge-latch) & abort release latch", TestContinuousCrossingAndAbortReleaseLatch);
+    RunTest("Continuous Toggle crossing & emergency reclaim reset", TestContinuousCrossingAndAbortReleaseLatch);
     RunTest("Line-segment traversal across internal multi-monitor seam", TestLineSegmentInternalSeamTraversal);
     RunTest("Dual XMI27B3 (isSmartMonitor=true, serialNumber=0) crossing allowed", TestDualSmartMonitorXMI27B3TopologyCrossingAllowed);
     RunTest("ControlledByPeer preemption (0ms trigger + 1.2s idle) & full-edge sandwich", TestControlledByPeerPreemptionAndFullEdgeSandwich);
@@ -4016,9 +4460,12 @@ int main()
     RunTest("P0-A: ApplyPeerModifierMap Win<->Win/Mac<->Mac passthrough vs cross-OS swap", TestApplyPeerModifierMapHomogeneousAndHeterogeneous);
     RunTest("P0-B: SecureDesktopEscapeDetector & OnControlledDesktopInaccessible (zero (0,0) warp)", TestSecureDesktopEscapeDetectorAndSafeReclaim);
     RunTest("P0-C: BuildElevatedTaskXmlUtf8 battery flags & XML entity escaping", TestBuildElevatedTaskXmlUtf8BatteriesAndEscaping);
-    RunTest("P0-E1: ArmedLocalModifierNeutralizer Alt-before-Ctrl & GetAsyncKeyState exemption", TestArmedLocalModifierNeutralizerExemptionAndOrder);
+    RunTest("Toggle hotkey validation, matching, formatting & legacy migration", TestToggleHotkeyValidationAndLegacyConfigMigration);
     RunTest("P0-E2: Slow-hook recovery queue collapse preserves keys & attenuates moves", TestSlowHookRecoveryQueueCollapseStrategy);
-    RunTest("M1: ArmedLocal neutralize KEYUP + mouse click/wheel FIFO replay (sessionId=0)", TestArmedLocalNeutralizeAndReplayFifoOrder);
+    RunTest("Toggle 7-transition state machine (peer lock/unlock, 3xEsc, disconnect) & 0x34 codec", TestToggleStateMachineSevenTransitionsAndControlSyncCodec);
+    RunTest("12 DIP corner deadzone & narrow-band edge glow smoothstep/hysteresis/nearest", TestCornerDeadzoneAndNarrowBandEdgeGlow);
+    RunTest("AdaptivePollingRateController (3 tiers, 30s cooldown, 150ms idle, extreme) & Coalescer hot-swap", TestAdaptivePollingRateControllerAndCoalescerHotSwap);
+    RunTest("LocalSeamWarp::IsSuppressedBySoftKvm(ArmedLocal) == false & cross-seam yield", TestLocalSeamWarpNotSuppressedInArmedLocal);
     RunTest("M7: Explicit peerOs deterministically controls homogeneous/heterogeneous modifier map", TestExplicitPeerOsDeterminesModifierPassthrough);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
