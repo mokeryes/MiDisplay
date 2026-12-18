@@ -214,7 +214,6 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Grid m_root{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_backdrop{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::Grid m_dragRegion{ nullptr };
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_headerTitle{ nullptr };
     LiquidGlass::SegmentedCapsule m_paneSegment{};
     winrt::Microsoft::UI::Xaml::Controls::Grid m_monitorsPaneHost{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer m_synergyPaneHost{ nullptr };

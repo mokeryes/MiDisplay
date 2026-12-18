@@ -265,13 +265,8 @@ struct SettingsView: View {
 
     private var topHeaderBar: some View {
         let p = palette
-        let headerTitle = activePane.title
-        return HStack(alignment: .center, spacing: 12) {
-            Text(headerTitle)
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(p.ink)
-
-            Spacer(minLength: 12)
+        return HStack(alignment: .center, spacing: 0) {
+            Spacer(minLength: 0)
 
             GlassSegmentedCapsule(
                 selection: activePaneBinding,
@@ -280,9 +275,11 @@ struct SettingsView: View {
             ) { pane in
                 pane.title
             }
-            .frame(width: 344)
+            .frame(width: 360)
+
+            Spacer(minLength: 0)
         }
-        .padding(.top, 28)
+        .padding(.top, 12)
         .padding(.bottom, 12)
         .padding(.horizontal, 20)
         .background {

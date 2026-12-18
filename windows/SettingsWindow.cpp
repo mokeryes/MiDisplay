@@ -642,41 +642,21 @@ void SettingsWindow::BuildUi()
     Grid::SetRow(m_dragRegion, 0);
     m_root.Children().Append(m_dragRegion);
 
-    // Level 2 · 顶部悬浮玻璃导航栏（透明底、无硬分割线）
+    // Level 2 · 顶部悬浮玻璃导航栏（居中分段胶囊，无重复纯文字标题）
     Grid topHeaderBar;
-    topHeaderBar.Padding(Thickness{ 20.0, 2.0, 20.0, 14.0 });
-    topHeaderBar.ColumnSpacing(12.0);
-    ColumnDefinition hCol0; hCol0.Width(GridLength{ 1.0, GridUnitType::Star });
-    ColumnDefinition hCol1; hCol1.Width(GridLength{ 0.0, GridUnitType::Auto });
-    topHeaderBar.ColumnDefinitions().Append(hCol0);
-    topHeaderBar.ColumnDefinitions().Append(hCol1);
-
-    m_headerTitle = TextBlock();
-    m_headerTitle.Text(L"显示器与排列");
-    m_headerTitle.FontSize(22.0);
-    m_headerTitle.FontWeight(FontWeights::Bold());
-    m_headerTitle.Foreground(Ui::Brush(m_palette.Ink));
-    m_headerTitle.VerticalAlignment(VerticalAlignment::Center);
-    Grid::SetColumn(m_headerTitle, 0);
-    topHeaderBar.Children().Append(m_headerTitle);
-
-    StackPanel topRightControls;
-    topRightControls.Orientation(Orientation::Horizontal);
-    topRightControls.Spacing(10.0);
-    topRightControls.VerticalAlignment(VerticalAlignment::Center);
+    topHeaderBar.Padding(Thickness{ 20.0, 4.0, 20.0, 12.0 });
 
     m_paneSegment = LiquidGlass::SegmentedCapsule(m_palette, 36.0, true);
     m_paneSegment.Root().Width(366.0);
+    m_paneSegment.Root().HorizontalAlignment(HorizontalAlignment::Center);
+    m_paneSegment.Root().VerticalAlignment(VerticalAlignment::Center);
     m_paneSegment.SetLabels({ L"显示器与排列", L"多机协同", L"通用与快捷键" }, 0);
     m_paneSegment.OnSelectionChanged([this](int idx) {
         if (idx == 0) SwitchPane(Pane::Monitors);
         else if (idx == 1) SwitchPane(Pane::Synergy);
         else SwitchPane(Pane::General);
     });
-    topRightControls.Children().Append(m_paneSegment.Root());
-
-    Grid::SetColumn(topRightControls, 1);
-    topHeaderBar.Children().Append(topRightControls);
+    topHeaderBar.Children().Append(m_paneSegment.Root());
 
     Grid::SetRow(topHeaderBar, 1);
     m_root.Children().Append(topHeaderBar);
@@ -810,10 +790,6 @@ void SettingsWindow::ApplyTheme()
     ApplyTitleBarTheme();
 
     LiquidGlass::ApplyAirBackdrop(m_backdrop, m_palette, false);
-    if (m_headerTitle)
-    {
-        m_headerTitle.Foreground(Ui::Brush(m_palette.Ink));
-    }
     m_paneSegment.ApplyPalette(m_palette);
     m_lastArrangeCanvasSig.clear();
     RebuildMonitorsPane();
@@ -886,24 +862,17 @@ void SettingsWindow::SwitchPane(Pane pane)
     }
 
     m_activePane = pane;
-    wchar_t const* headerText = L"显示器与排列";
     wchar_t const* winTitle = L"MiDisplay — 显示器与排列";
     int segIdx = 0;
     if (pane == Pane::Synergy)
     {
-        headerText = L"多机协同";
         winTitle = L"MiDisplay — 多机协同";
         segIdx = 1;
     }
     else if (pane == Pane::General)
     {
-        headerText = L"通用与快捷键";
         winTitle = L"MiDisplay — 通用与快捷键";
         segIdx = 2;
-    }
-    if (m_headerTitle)
-    {
-        m_headerTitle.Text(headerText);
     }
     if (m_window)
     {
