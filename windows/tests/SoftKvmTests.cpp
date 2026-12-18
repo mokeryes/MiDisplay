@@ -1,5 +1,6 @@
 #include "CursorPortalOverlay.h"
 #include "HidKeyMap.h"
+#include "InputServiceProtocol.h"
 #include "LocalSeamWarp.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
@@ -4407,6 +4408,247 @@ namespace
             SoftKvm::ApplyPeerModifierMap(SoftKvm::HidUsage::kLeftAlt, "windows", ""),
             SoftKvm::HidUsage::kLeftGui);
     }
+
+    // 55. InputServiceProtocol <-> SoftKvmProtocol 协议常量、热键策略与键鼠编解码协同验证
+    void TestInputServiceProtocolAndSoftKvmAlignment()
+    {
+        namespace IS = MiDisplay::InputService;
+
+        // 1. 自注入回环豁免魔数与修饰键掩码 100% 对齐
+        EXPECT_EQ(SoftKvm::kSelfInjectedExtraInfo, IS::kSelfInjectedExtraInfo);
+        EXPECT_EQ(SoftKvm::kTriggerModCtrl, IS::kModCtrl);
+        EXPECT_EQ(SoftKvm::kTriggerModAlt, IS::kModAlt);
+        EXPECT_EQ(SoftKvm::kTriggerModShift, IS::kModShift);
+        EXPECT_EQ(SoftKvm::kTriggerModWin, IS::kModWin);
+        EXPECT_EQ(SoftKvm::kTriggerModMask, IS::kModMask);
+        EXPECT_EQ(SoftKvm::kEmergencyEscWindowMs, IS::kEmergencyEscWindowMs);
+
+        // 2. SoftKvmConfig Toggle 快捷键下发至 ControllerHookPolicyEngine 后精确匹配且不泄漏按键
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        cfg.role = SoftKvm::KvmRole::Controller;
+        SoftKvm::NormalizeToggleHotkey(cfg);
+
+        IS::UpdateCapturePolicyPayload policy{};
+        policy.mode = IS::CaptureMode::Idle;
+        policy.hookRelayEnabled = true;
+        policy.toggleVk = cfg.toggleVk;
+        policy.toggleModifiersMask = cfg.toggleModMask & IS::kModMask;
+
+        IS::ControllerHookPolicyEngine hookPolicy;
+        hookPolicy.ApplyPolicy(policy);
+
+        // 模拟按下 Ctrl + Alt + K（默认 Toggle 快捷键）
+        IS::RawKeyInput kCtrl{};
+        kCtrl.vk = IS::kVkLControl;
+        kCtrl.isKeyDown = true;
+        kCtrl.timestampMs = 100;
+        EXPECT_TRUE(!hookPolicy.OnKey(kCtrl).emitEvent);
+
+        IS::RawKeyInput kAlt{};
+        kAlt.vk = IS::kVkLMenu;
+        kAlt.isKeyDown = true;
+        kAlt.timestampMs = 105;
+        EXPECT_TRUE(!hookPolicy.OnKey(kAlt).emitEvent);
+
+        IS::RawKeyInput kMain{};
+        kMain.vk = cfg.toggleVk;
+        kMain.isKeyDown = true;
+        kMain.timestampMs = 110;
+        auto const dec = hookPolicy.OnKey(kMain);
+        EXPECT_TRUE(dec.consume);
+        EXPECT_TRUE(dec.emitEvent);
+        EXPECT_EQ(dec.event.kind, IS::HookEventKind::ToggleHotkeyTriggered);
+        EXPECT_TRUE(cfg.MatchesToggleHotkey(dec.event.flags, static_cast<uint16_t>(dec.event.code)));
+
+        // 3. CrossedToPeer 下 HookEvent(KeyDown/KeyUp) <-> HidKeyMap <-> InjectBatchPayload 端到端往返
+        policy.mode = IS::CaptureMode::CrossedToPeer;
+        policy.clipEnabled = true;
+        hookPolicy.ApplyPolicy(policy);
+
+        // 扩展键 RightArrow (vk=0x27, scan=0x4D, extended=true)
+        IS::RawKeyInput rightArrow{};
+        rightArrow.vk = 0x27u;
+        rightArrow.scanCode = 0x4Du;
+        rightArrow.isKeyDown = true;
+        rightArrow.isExtended = true;
+        rightArrow.timestampMs = 200;
+        auto const keyDec = hookPolicy.OnKey(rightArrow);
+        EXPECT_TRUE(keyDec.consume);
+        EXPECT_TRUE(keyDec.emitEvent);
+        EXPECT_EQ(keyDec.event.kind, IS::HookEventKind::KeyDown);
+        EXPECT_TRUE((keyDec.event.flags & IS::kHookKeyFlagExtended) != 0u);
+
+        auto const hidOpt = SoftKvm::Win32ToHid(
+            static_cast<uint16_t>(keyDec.event.dx & 0xFFFF),
+            (keyDec.event.flags & IS::kHookKeyFlagExtended) != 0u,
+            static_cast<uint16_t>(keyDec.event.code));
+        EXPECT_TRUE(hidOpt.has_value());
+        EXPECT_EQ(*hidOpt, 0x004Fu); // RightArrow HID
+
+        IS::InjectBatchPayload batch{};
+        batch.sessionId = 42u;
+        batch.requestCursorSample = true;
+        batch.opCount = 2u;
+        batch.ops[0] = IS::InjectOp{ IS::InjectOpKind::MoveRelative, 12, -5, 0, 0u };
+        batch.ops[1] = IS::InjectOp{ IS::InjectOpKind::KeyHid, static_cast<int32_t>(*hidOpt), 1, 0, 1u };
+
+        std::vector<uint8_t> encoded;
+        EXPECT_TRUE(IS::EncodeInjectBatch(batch, encoded));
+        IS::InjectBatchPayload decoded{};
+        EXPECT_TRUE(IS::DecodeInjectBatch(encoded, decoded));
+        EXPECT_EQ(decoded, batch);
+
+        auto const winSpec = SoftKvm::HidToWin32(static_cast<uint16_t>(decoded.ops[1].param1));
+        EXPECT_TRUE(winSpec.has_value());
+        EXPECT_EQ(winSpec->scanCode, 0x4Du);
+        EXPECT_TRUE(winSpec->extended);
+    }
+
+    // 56. DesktopSwitchPolicy 与 SecureDesktopEscapeDetector 联动：服务在线抑制 UAC 误弹回，离线保留安全逃生
+    void TestInputServiceDesktopSwitchPolicyAndSecureDesktopCoordination()
+    {
+        namespace IS = MiDisplay::InputService;
+
+        SoftKvm::SecureDesktopEscapeDetector det;
+
+        // 场景 A：系统输入服务在线且已附着 Winlogon 桌面 -> 抑制旧版 secure_desktop_uac 检测
+        bool const allowWhenServiceAttached = IS::DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(
+            /*serviceConnected=*/true,
+            /*desktopAttached=*/true,
+            IS::DesktopKind::Winlogon);
+        EXPECT_TRUE(!allowWhenServiceAttached);
+        if (!allowWhenServiceAttached)
+        {
+            det.Reset();
+        }
+        EXPECT_EQ(det.ConsecutiveFailures(), 0u);
+
+        // 场景 B：系统输入服务已连接但尚未附着桌面（或服务离线）-> 允许旧版安全桌面逃生检测并触发
+        EXPECT_TRUE(IS::DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(true, false, IS::DesktopKind::Winlogon));
+        EXPECT_TRUE(IS::DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(false, false, IS::DesktopKind::Winlogon));
+
+        bool escaped = false;
+        for (uint64_t t = 1000; t <= 1120; t += 20)
+        {
+            if (IS::DesktopSwitchPolicy::ShouldAllowLegacySecureDesktopEscape(false, false, IS::DesktopKind::Winlogon))
+            {
+                if (det.Observe(SoftKvm::KvmState::ControlledByPeer, /*cursorOk=*/false, /*desktopOk=*/false, t))
+                {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        EXPECT_TRUE(escaped);
+    }
+
+    // 57. DesktopSwitchPolicy::EvaluateSessionLock 与 SoftKvmStateMachine 锁屏协同验证
+    void TestInputServiceSessionLockPolicyAndStateMachineCoordination()
+    {
+        namespace IS = MiDisplay::InputService;
+
+        PeerProtocol::PeerDisplayDescriptor macDisp{};
+        macDisp.displayKey = "mac-disp";
+        macDisp.isActive = true;
+        macDisp.boundsX = 0.0;
+        macDisp.boundsY = 0.0;
+        macDisp.boundsW = 2560.0;
+        macDisp.boundsH = 1440.0;
+        macDisp.orientedWidthMm = 597.0;
+        macDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor winDisp{};
+        winDisp.displayKey = "win-disp";
+        winDisp.isActive = true;
+        winDisp.boundsX = 0.0;
+        winDisp.boundsY = 0.0;
+        winDisp.boundsW = 1920.0;
+        winDisp.boundsH = 1080.0;
+        winDisp.orientedWidthMm = 597.0;
+        winDisp.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host";
+        winTopo.os = "windows";
+        winTopo.activeDisplayCount = 1;
+        winTopo.displays = { winDisp };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host";
+        macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macDisp };
+
+        auto layout = PeerLayout::MakeDefaultLayout("mac-host", macDisp, "win-host", winDisp, 1000);
+
+        // 1) 被控端 + 服务在线：锁屏仅清拖拽/校准并 KeyUpSweep，不中止受控会话（允许 Mac 跨入解锁 Windows）
+        SoftKvm::SoftKvmStateMachine controlledSm;
+        SoftKvm::SoftKvmConfig controlledCfg{};
+        controlledCfg.enabled = true;
+        controlledCfg.role = SoftKvm::KvmRole::Controlled;
+        controlledSm.Configure(controlledCfg, "win-host");
+        controlledSm.UpdateContext(true, winTopo, macTopo, layout);
+
+        SoftKvm::KvmCrossEnterMessage enter{};
+        enter.sessionId = 88u;
+        enter.fromHostId = "mac-host";
+        enter.targetDisplayKey = "win-disp";
+        enter.entryX = 12.0;
+        enter.entryY = 540.0;
+        (void)controlledSm.OnRemoteCrossEnter(enter, 1000u);
+        EXPECT_EQ(controlledSm.State(), SoftKvm::KvmState::ControlledByPeer);
+
+        auto const lockOnline = IS::DesktopSwitchPolicy::EvaluateSessionLock(
+            controlledSm.State() == SoftKvm::KvmState::CrossedToPeer,
+            controlledSm.State() == SoftKvm::KvmState::ControlledByPeer,
+            /*serviceConnected=*/true);
+        EXPECT_TRUE(!lockOnline.unlockAndAbortController);
+        EXPECT_TRUE(lockOnline.abortDragAndCalibration);
+        EXPECT_TRUE(lockOnline.sendKeyUpSweep);
+        EXPECT_TRUE(!lockOnline.abortControlledSession);
+        // 保持 ControlledByPeer 会话不中断
+        EXPECT_EQ(controlledSm.State(), SoftKvm::KvmState::ControlledByPeer);
+
+        // 2) 被控端 + 服务离线：锁屏必须中止受控会话回到 Locked
+        auto const lockOffline = IS::DesktopSwitchPolicy::EvaluateSessionLock(
+            controlledSm.State() == SoftKvm::KvmState::CrossedToPeer,
+            controlledSm.State() == SoftKvm::KvmState::ControlledByPeer,
+            /*serviceConnected=*/false);
+        EXPECT_TRUE(lockOffline.abortControlledSession);
+        if (lockOffline.abortControlledSession)
+        {
+            (void)controlledSm.OnAbortOrDisconnect("session_lock");
+        }
+        EXPECT_EQ(controlledSm.State(), SoftKvm::KvmState::Locked);
+
+        // 3) 主控端 CrossedToPeer + 服务在线：锁屏仍必须立刻解锁并退出 CrossedToPeer
+        SoftKvm::SoftKvmStateMachine controllerSm;
+        SoftKvm::SoftKvmConfig controllerCfg{};
+        controllerCfg.enabled = true;
+        controllerCfg.role = SoftKvm::KvmRole::Controller;
+        controllerSm.Configure(controllerCfg, "win-host");
+        controllerSm.UpdateContext(true, winTopo, macTopo, layout);
+        (void)controllerSm.ToggleCrossingMode(2000);
+        EXPECT_EQ(controllerSm.State(), SoftKvm::KvmState::ArmedLocal);
+        (void)controllerSm.OnLocalCursorAt(10.0, 540.0, -5, 0, 2010, 2010, false);
+        auto crossFx = controllerSm.OnLocalCursorAt(0.0, 540.0, -10, 0, 2020, 2020, false);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_EQ(controllerSm.State(), SoftKvm::KvmState::CrossedToPeer);
+
+        auto const lockController = IS::DesktopSwitchPolicy::EvaluateSessionLock(
+            controllerSm.State() == SoftKvm::KvmState::CrossedToPeer,
+            controllerSm.State() == SoftKvm::KvmState::ControlledByPeer,
+            /*serviceConnected=*/true);
+        EXPECT_TRUE(lockController.unlockAndAbortController);
+        if (lockController.unlockAndAbortController)
+        {
+            auto abortFx = controllerSm.OnAbortOrDisconnect("session_lock");
+            EXPECT_TRUE(abortFx.setLocalCursorLocked.has_value());
+            EXPECT_TRUE(!(*abortFx.setLocalCursorLocked));
+        }
+        EXPECT_EQ(controllerSm.State(), SoftKvm::KvmState::Locked);
+    }
 } // namespace
 
 int main()
@@ -4467,6 +4709,9 @@ int main()
     RunTest("AdaptivePollingRateController (3 tiers, 30s cooldown, 150ms idle, extreme) & Coalescer hot-swap", TestAdaptivePollingRateControllerAndCoalescerHotSwap);
     RunTest("LocalSeamWarp::IsSuppressedBySoftKvm(ArmedLocal) == false & cross-seam yield", TestLocalSeamWarpNotSuppressedInArmedLocal);
     RunTest("M7: Explicit peerOs deterministically controls homogeneous/heterogeneous modifier map", TestExplicitPeerOsDeterminesModifierPassthrough);
+    RunTest("InputServiceProtocol <-> SoftKvmProtocol constants, toggle policy & HID/InjectOp round-trip", TestInputServiceProtocolAndSoftKvmAlignment);
+    RunTest("DesktopSwitchPolicy <-> SecureDesktopEscapeDetector UAC/Winlogon suppression & fallback", TestInputServiceDesktopSwitchPolicyAndSecureDesktopCoordination);
+    RunTest("DesktopSwitchPolicy::EvaluateSessionLock <-> SoftKvmStateMachine lock-screen coordination", TestInputServiceSessionLockPolicyAndStateMachineCoordination);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
