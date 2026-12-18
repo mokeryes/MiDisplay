@@ -5564,6 +5564,369 @@ func runSoftKvmTests() {
         try kvmExpectEqual(Config.softKvmSwitchFocusFollow(in: defaults), true)
     }
 
+    test("对称合体全入口高水位 sessionId 同步与连续 10 次往返零撞号") {
+        let macId = "a1111111-1111-4111-8111-111111111111"
+        let winId = "b8c4e1a0-72f1-4d9a-9c10-001122334455"
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: winId, hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: macId, anchorDisplay: macDisp, peerHostId: winId, peerDisplay: winDisp, updatedAtMs: 1_000)
+
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: macId, peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout, localOs: "macos", peerOs: "windows")
+        let winCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: winId, peerHostName: "Mac", localTopology: winTopo, peerTopology: macTopo, sharedLayout: layout, localOs: "windows", peerOs: "macos")
+
+        // 1. Win 发起 0x34(#8) -> Win→Mac 0x30(#9) -> Mac→Win 推缝跨出，断言 Mac 分配 sid == #10 且 prevSessionId == 9
+        var macSM = SoftKvmStateMachine()
+        var winSM = SoftKvmStateMachine()
+        let winSync8 = KvmControlSyncPayload(
+            sessionId: 8,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "toggle_on",
+            epochMs: 2_000,
+            kvmSymVer: 2,
+            writerHostId: winId,
+            initiatorHostId: winId,
+            activeFocusHostId: winId
+        )
+        _ = macSM.handleIncomingControlSync(winSync8, context: macCtx, nowMs: 2_001, localCursor: CGPoint(x: 1200, y: 720))
+        try kvmExpectEqual(macSM.nextSessionId, 9, "0x34(#8) must advance nextSessionId watermark to 9")
+
+        let winEnter9 = KvmCrossEnterPayload(
+            sessionId: 9,
+            fromHostId: winId,
+            targetDisplayKey: "mac-1",
+            entryX: 2550,
+            entryY: 720,
+            swapCmdCtrl: true,
+            tsMs: 2_050,
+            unifiedTsUs: 2_050_000,
+            leaseOwnerHostId: winId,
+            prevSessionId: 8
+        )
+        _ = macSM.handleIncomingCrossEnter(winEnter9, context: macCtx, nowMs: 2_051)
+        try kvmExpectEqual(macSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(macSM.activeSessionId, 9)
+        try kvmExpectEqual(macSM.nextSessionId, 10, "0x30(#9) must advance nextSessionId watermark to 10")
+
+        // 跳过防反弹驻留窗（+40ms）后，Mac 推缝跨回 Win
+        _ = macSM.handleLocalCursorMove(to: CGPoint(x: 2520, y: 720), delta: CGVector(dx: -30, dy: 0), context: macCtx, nowMs: 2_090)
+        let macCrossFx = macSM.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 40, dy: 0),
+            context: macCtx,
+            nowMs: 2_100,
+            unifiedTsUs: 2_100_000,
+            leaseOwnerHostId: macId
+        )
+        guard let macEnter10 = macCrossFx.compactMap({ fx -> KvmCrossEnterPayload? in
+            if case .sendCrossEnter(let p) = fx { return p } else { return nil }
+        }).first else {
+            throw SoftKvmTestError(description: "Mac must emit 0x30 KvmCrossEnter")
+        }
+        try kvmExpectEqual(macEnter10.sessionId, 10, "Mac must allocate sid=10 strictly greater than peer sid=9")
+        try kvmExpectEqual(macEnter10.prevSessionId, 9, "Mac outbound 0x30 must carry prevSessionId=9")
+
+        // 2. 连续 10 次双向往返推缝，断言 sessionId 严格单调递增、零撞号且 prevSessionId 精确衔接
+        _ = winSM.handleIncomingCrossEnter(macEnter10, context: winCtx, nowMs: 2_102)
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        var lastSid: UInt32 = macEnter10.sessionId
+        var nowMs: Int64 = 2_200
+        for round in 0..<10 {
+            // Win -> Mac
+            _ = winSM.handleLocalCursorMove(to: CGPoint(x: 40, y: 720), delta: CGVector(dx: 34, dy: 0), context: winCtx, nowMs: nowMs)
+            nowMs += 40
+            let w2mFx = winSM.handleLocalCursorMove(
+                to: CGPoint(x: 0.5, y: 720),
+                delta: CGVector(dx: -40, dy: 0),
+                context: winCtx,
+                nowMs: nowMs,
+                unifiedTsUs: nowMs * 1_000,
+                leaseOwnerHostId: winId
+            )
+            guard let w2mEnter = w2mFx.compactMap({ fx -> KvmCrossEnterPayload? in
+                if case .sendCrossEnter(let p) = fx { return p } else { return nil }
+            }).first else {
+                throw SoftKvmTestError(description: "round \(round): Win->Mac must emit 0x30")
+            }
+            try kvmExpect(w2mEnter.sessionId > lastSid, "round \(round): Win->Mac sid must strictly increase")
+            try kvmExpectEqual(w2mEnter.prevSessionId, lastSid, "round \(round): Win->Mac prevSessionId must match lastSid")
+            _ = macSM.handleIncomingCrossEnter(w2mEnter, context: macCtx, nowMs: nowMs + 2)
+            try kvmExpectEqual(macSM.state, .pooledLocalFocus)
+            try kvmExpectEqual(macSM.activeSessionId, w2mEnter.sessionId)
+            lastSid = w2mEnter.sessionId
+
+            // Mac -> Win
+            nowMs += 40
+            _ = macSM.handleLocalCursorMove(to: CGPoint(x: 2520, y: 720), delta: CGVector(dx: -34, dy: 0), context: macCtx, nowMs: nowMs)
+            nowMs += 40
+            let m2wFx = macSM.handleLocalCursorMove(
+                to: CGPoint(x: 2559.5, y: 720),
+                delta: CGVector(dx: 40, dy: 0),
+                context: macCtx,
+                nowMs: nowMs,
+                unifiedTsUs: nowMs * 1_000,
+                leaseOwnerHostId: macId
+            )
+            guard let m2wEnter = m2wFx.compactMap({ fx -> KvmCrossEnterPayload? in
+                if case .sendCrossEnter(let p) = fx { return p } else { return nil }
+            }).first else {
+                throw SoftKvmTestError(description: "round \(round): Mac->Win must emit 0x30")
+            }
+            try kvmExpect(m2wEnter.sessionId > lastSid, "round \(round): Mac->Win sid must strictly increase")
+            try kvmExpectEqual(m2wEnter.prevSessionId, lastSid, "round \(round): Mac->Win prevSessionId must match lastSid")
+            _ = winSM.handleIncomingCrossEnter(m2wEnter, context: winCtx, nowMs: nowMs + 2)
+            try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+            try kvmExpectEqual(winSM.activeSessionId, m2wEnter.sessionId)
+            lastSid = m2wEnter.sessionId
+            nowMs += 40
+        }
+
+        // 3. LWW 同毫秒 Toggle 竞败包同样推进 nextSessionId
+        var lwwMac = SoftKvmStateMachine()
+        _ = lwwMac.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 500, y: 500), nowMs: 9_000)
+        let losingWinSync = KvmControlSyncPayload(
+            sessionId: 25,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "toggle_on",
+            epochMs: 9_000,
+            kvmSymVer: 2,
+            writerHostId: winId,
+            initiatorHostId: winId,
+            activeFocusHostId: winId
+        )
+        let lwwFx = lwwMac.handleIncomingControlSync(losingWinSync, context: macCtx, nowMs: 9_001)
+        try kvmExpect(lwwFx.isEmpty, "Mac must win same-ms LWW")
+        try kvmExpectEqual(lwwMac.nextSessionId, 26, "losing same-ms 0x34 must still advance nextSessionId watermark")
+
+        // 4. 0x31 / 0x32 / 0x33 全部入口高水位推进
+        _ = lwwMac.handleIncomingCrossLeave(
+            KvmCrossLeavePayload(sessionId: 30, returnDisplayKey: "mac-1", returnX: 2550, returnY: 720, reason: "edge_return"),
+            context: macCtx,
+            nowMs: 9_010
+        )
+        try kvmExpectEqual(lwwMac.nextSessionId, 31, "0x31 CrossLeave must advance nextSessionId watermark")
+
+        _ = lwwMac.handleIncomingInputBatch(
+            KvmInputBatch(sessionId: 35, flags: [.keepalive], events: []),
+            context: macCtx,
+            nowMs: 9_020
+        )
+        try kvmExpectEqual(lwwMac.nextSessionId, 36, "0x32 InputBatch must advance nextSessionId watermark")
+
+        _ = lwwMac.handleIncomingKeyUpSweep(KvmKeyUpSweepPayload(sessionId: 40, reason: "transition"))
+        try kvmExpectEqual(lwwMac.nextSessionId, 41, "0x33 KeyUpSweep must advance nextSessionId watermark")
+    }
+
+    test("有界 Glare 单次令牌消费、无 unifiedTsUs 零墙钟混用、<25ms 因果快返、>25ms 顺序返程不被丢弃") {
+        let macId = "a1111111-1111-4111-8111-111111111111"
+        let winId = "b8c4e1a0-72f1-4d9a-9c10-001122334455"
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: winId, hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: macId, anchorDisplay: macDisp, peerHostId: winId, peerDisplay: winDisp, updatedAtMs: 1_000)
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: macId, peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout, localOs: "macos", peerOs: "windows")
+
+        // (a) Mac Glare 胜出后单次消费 Glare 令牌：lastOutboundCrossUnifiedTsUs 与 lastOutboundCrossLocalMs 均归零
+        var smA = SoftKvmStateMachine()
+        _ = smA.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 10_000)
+        _ = smA.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0),
+            context: macCtx, nowMs: 10_010, unifiedTsUs: 10_010_000, leaseOwnerHostId: macId
+        )
+        try kvmExpect(smA.state.isPooledRemoteFocus)
+        try kvmExpectEqual(smA.ledger.lastOutboundCrossUnifiedTsUs, 10_010_000)
+        try kvmExpectEqual(smA.lastOutboundCrossLocalMs, 10_010)
+
+        let peerGlareLose = KvmCrossEnterPayload(
+            sessionId: 2, fromHostId: winId, targetDisplayKey: "mac-1",
+            entryX: 2550, entryY: 720, swapCmdCtrl: true, tsMs: 10_010,
+            unifiedTsUs: 10_010_100, leaseOwnerHostId: winId, prevSessionId: 1
+        )
+        let glareWinRes = smA.handleIncomingCrossEnter(peerGlareLose, context: macCtx, nowMs: 10_015, epsilonUs: 300)
+        try kvmExpect(glareWinRes.isEmpty, "Mac winning Glare must ignore concurrent peer 0x30")
+        try kvmExpect(smA.state.isPooledRemoteFocus)
+        try kvmExpectEqual(smA.ledger.lastOutboundCrossUnifiedTsUs, 0, "Glare winner must consume lastOutboundCrossUnifiedTsUs token")
+        try kvmExpectEqual(smA.lastOutboundCrossLocalMs, 0, "Glare winner must consume lastOutboundCrossLocalMs token")
+
+        // 令牌已消费后，即便在 25ms 窗内再收到新的合法 0x30 也绝不会再次被 Glare 误杀
+        let followUpEnter = KvmCrossEnterPayload(
+            sessionId: 3, fromHostId: winId, targetDisplayKey: "mac-1",
+            entryX: 2550, entryY: 720, swapCmdCtrl: true, tsMs: 10_018,
+            unifiedTsUs: 10_010_150, leaseOwnerHostId: winId
+        )
+        let followUpRes = smA.handleIncomingCrossEnter(followUpEnter, context: macCtx, nowMs: 10_018, epsilonUs: 300)
+        try kvmExpect(!followUpRes.isEmpty, "consumed Glare token must NOT drop a subsequent 0x30")
+        try kvmExpectEqual(smA.state, .pooledLocalFocus)
+
+        // (b) unifiedTsUs == nil 时绝不回退写入墙钟 nowMs * 1000
+        var smB = SoftKvmStateMachine()
+        _ = smB.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 20_000)
+        let crossNilFx = smB.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0),
+            context: macCtx, nowMs: 20_010, unifiedTsUs: nil, leaseOwnerHostId: macId
+        )
+        let crossNilEnter = crossNilFx.compactMap { fx -> KvmCrossEnterPayload? in
+            if case .sendCrossEnter(let p) = fx { return p } else { return nil }
+        }.first!
+        try kvmExpectEqual(crossNilEnter.unifiedTsUs, nil, "nil unifiedTsUs must stay nil on wire")
+        try kvmExpectEqual(smB.ledger.lastOutboundCrossUnifiedTsUs, 0, "nil unifiedTsUs must NOT fallback to nowMs * 1000")
+        try kvmExpectEqual(smB.lastOutboundCrossLocalMs, 20_010)
+        let peerEnterB = KvmCrossEnterPayload(
+            sessionId: 5, fromHostId: winId, targetDisplayKey: "mac-1",
+            entryX: 2550, entryY: 720, swapCmdCtrl: true, tsMs: 20_012,
+            unifiedTsUs: 20_010_050, leaseOwnerHostId: winId
+        )
+        let resB = smB.handleIncomingCrossEnter(peerEnterB, context: macCtx, nowMs: 20_012, epsilonUs: 300)
+        try kvmExpect(!resB.isEmpty, "without unifiedTsUs, Mac must NOT mix wall clock to drop peer 0x30")
+        try kvmExpectEqual(smB.state, .pooledLocalFocus)
+
+        // (c) 因果快返：prevSessionId == activeSessionId 在 10ms 内（<25ms）合法快返不被丢弃
+        var smC = SoftKvmStateMachine()
+        _ = smC.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 30_000)
+        let crossCFx = smC.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0),
+            context: macCtx, nowMs: 30_010, unifiedTsUs: 30_010_000, leaseOwnerHostId: macId
+        )
+        let macSidC = crossCFx.compactMap { fx -> UInt32? in
+            if case .sendCrossEnter(let p) = fx { return p.sessionId } else { return nil }
+        }.first!
+        let causalReturn10ms = KvmCrossEnterPayload(
+            sessionId: macSidC + 1, fromHostId: winId, targetDisplayKey: "mac-1",
+            entryX: 2550, entryY: 720, swapCmdCtrl: true, tsMs: 30_020,
+            unifiedTsUs: 30_010_100, // 故意给在 25_000us 内且晚于 Mac
+            leaseOwnerHostId: winId,
+            prevSessionId: macSidC
+        )
+        let resC = smC.handleIncomingCrossEnter(causalReturn10ms, context: macCtx, nowMs: 30_020, epsilonUs: 300)
+        try kvmExpect(!resC.isEmpty, "causal return with prevSessionId == activeSessionId within 10ms must bypass Glare")
+        try kvmExpectEqual(smC.state, .pooledLocalFocus)
+        try kvmExpectEqual(smC.activeSessionId, macSidC + 1)
+        try kvmExpectEqual(smC.ledger.lastOutboundCrossUnifiedTsUs, 0)
+        try kvmExpectEqual(smC.lastOutboundCrossLocalMs, 0)
+
+        // (d) 超过 25ms 单调窗（+26ms）的顺序返程，即使 unifiedTsUs 异常接近且无 prevSessionId 也绝不误触发 Glare 丢弃
+        var smD = SoftKvmStateMachine()
+        _ = smD.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 40_000)
+        _ = smD.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0),
+            context: macCtx, nowMs: 40_010, unifiedTsUs: 40_010_000, leaseOwnerHostId: macId
+        )
+        let lateReturn26ms = KvmCrossEnterPayload(
+            sessionId: 9, fromHostId: winId, targetDisplayKey: "mac-1",
+            entryX: 2550, entryY: 720, swapCmdCtrl: true, tsMs: 40_036,
+            unifiedTsUs: 40_010_100, // 异常接近 unifiedTsUs
+            leaseOwnerHostId: winId,
+            prevSessionId: nil
+        )
+        let resD = smD.handleIncomingCrossEnter(lateReturn26ms, context: macCtx, nowMs: 40_036, epsilonUs: 300)
+        try kvmExpect(!resD.isEmpty, "inbound 0x30 after >25ms local monotonic window must NEVER be dropped as Glare")
+        try kvmExpectEqual(smD.state, .pooledLocalFocus)
+        try kvmExpectEqual(smD.ledger.lastOutboundCrossUnifiedTsUs, 0)
+        try kvmExpectEqual(smD.lastOutboundCrossLocalMs, 0)
+    }
+
+    test("反例断言（用户决策 #2）：PooledRemoteFocus 收到非空 0x32 实帧（含 >500ms）绝不自动 emergency_reclaim") {
+        let macId = "a1111111-1111-4111-8111-111111111111"
+        let winId = "b8c4e1a0-72f1-4d9a-9c10-001122334455"
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: winId, hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: macId, anchorDisplay: macDisp, peerHostId: winId, peerDisplay: winDisp, updatedAtMs: 1_000)
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: macId, peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout, localOs: "macos", peerOs: "windows")
+
+        var macSM = SoftKvmStateMachine()
+        _ = macSM.toggleCrossingMode(context: macCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 50_000)
+        _ = macSM.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0),
+            context: macCtx, nowMs: 50_010, unifiedTsUs: 50_010_000, leaseOwnerHostId: macId
+        )
+        guard case .crossedToPeer(let activeSid) = macSM.state else {
+            throw SoftKvmTestError(description: "expected Mac in pooledRemoteFocus")
+        }
+
+        for ts in [Int64(50_020), Int64(50_600), Int64(51_200)] {
+            let batch = KvmInputBatch(
+                sessionId: activeSid + 1,
+                flags: [],
+                events: [.mouseMove(dx: 12, dy: -8)]
+            )
+            let (events, fx) = macSM.handleIncomingInputBatch(batch, context: macCtx, nowMs: ts)
+            try kvmExpect(events.isEmpty, "PooledRemoteFocus must not inject peer 0x32 events")
+            try kvmExpect(fx.isEmpty, "PooledRemoteFocus must NEVER emit emergency_reclaim on incoming 0x32 (even >500ms)")
+            try kvmExpectEqual(macSM.state, .pooledRemoteFocus(sessionId: activeSid), "state must remain pooledRemoteFocus")
+        }
+    }
+
+    test("KvmCrossEnterPayload prevSessionId 编解码与旧版 JSON 向后兼容") {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. 带 prevSessionId 的编码/解码往返一致
+        let withPrev = KvmCrossEnterPayload(
+            sessionId: 10,
+            fromHostId: "mac-host",
+            targetDisplayKey: "win-1",
+            entryX: 6.0,
+            entryY: 720.0,
+            swapCmdCtrl: true,
+            tsMs: 123_456,
+            unifiedTsUs: 123_456_000,
+            leaseOwnerHostId: "mac-host",
+            heldButtonsMask: 0,
+            prevSessionId: 9
+        )
+        let withPrevData = try encoder.encode(withPrev)
+        let withPrevJson = String(data: withPrevData, encoding: .utf8) ?? ""
+        try kvmExpect(withPrevJson.contains("\"prevSessionId\":9"), "encoded JSON must contain exact key \"prevSessionId\":9")
+        let decodedWithPrev = try decoder.decode(KvmCrossEnterPayload.self, from: withPrevData)
+        try kvmExpectEqual(decodedWithPrev, withPrev)
+        try kvmExpectEqual(decodedWithPrev.prevSessionId, 9)
+
+        // 2. prevSessionId == nil（及 0 归一化）时不序列化 "prevSessionId" 键
+        let withoutPrev = KvmCrossEnterPayload(
+            sessionId: 11,
+            fromHostId: "mac-host",
+            targetDisplayKey: "win-1",
+            entryX: 6.0,
+            entryY: 720.0,
+            swapCmdCtrl: true,
+            tsMs: 123_500,
+            prevSessionId: nil
+        )
+        let withoutPrevData = try encoder.encode(withoutPrev)
+        let withoutPrevJson = String(data: withoutPrevData, encoding: .utf8) ?? ""
+        try kvmExpect(!withoutPrevJson.contains("prevSessionId"), "nil prevSessionId must omit \"prevSessionId\" key in JSON")
+
+        let zeroPrev = KvmCrossEnterPayload(
+            sessionId: 12,
+            fromHostId: "mac-host",
+            targetDisplayKey: "win-1",
+            entryX: 6.0,
+            entryY: 720.0,
+            swapCmdCtrl: true,
+            tsMs: 123_550,
+            prevSessionId: 0
+        )
+        try kvmExpectEqual(zeroPrev.prevSessionId, nil, "0 prevSessionId must normalize to nil")
+        let zeroPrevJson = String(data: try encoder.encode(zeroPrev), encoding: .utf8) ?? ""
+        try kvmExpect(!zeroPrevJson.contains("prevSessionId"), "0 prevSessionId must omit \"prevSessionId\" key in JSON")
+
+        // 3. 旧版 JSON（无 prevSessionId 键）可正常解码为 nil
+        let legacyJson = Data(#"{"sessionId":42,"fromHostId":"win-old","targetDisplayKey":"mac-1","entryX":100,"entryY":200,"swapCmdCtrl":true,"tsMs":9999}"#.utf8)
+        let decodedLegacy = try decoder.decode(KvmCrossEnterPayload.self, from: legacyJson)
+        try kvmExpectEqual(decodedLegacy.sessionId, 42)
+        try kvmExpectEqual(decodedLegacy.prevSessionId, nil)
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
