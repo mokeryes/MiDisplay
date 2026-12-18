@@ -154,6 +154,11 @@ namespace PeerLink
         int64_t rttMedianMs{ 0 };
         int64_t rttMaxMs{ 0 };
         size_t rttSpikeCount{ 0 };
+        bool peerSupportsSymmetricV2{ false };
+        bool clockSynchronized{ false };
+        int64_t clockMinRttUs{ 4000 };
+        int64_t clockEpsilonUs{ 2000 };
+        int64_t clockPeerMinusLocalOffsetUs{ 0 };
         std::string localHostId;
         std::string localHostName;
         std::string peerHostId;
@@ -254,6 +259,11 @@ namespace PeerLink
 
         // 记录对端通过 TopologyHello 上报的连接介质（供 StateSnapshot 暴露给 SoftKvmEngine 自适应回报率控制器）
         void SetPeerTransport(TransportKind transport);
+
+        PeerProtocol::PeerClockSync ClockSyncSnapshot() const;
+        bool PeerSupportsSymmetricV2() const noexcept;
+        void TriggerClockSyncWarmupBurst(int count = 8);
+        void SetClockSyncHighRate(bool pooledActive) noexcept;
 
         StateSnapshot GetStateSnapshot() const;
 

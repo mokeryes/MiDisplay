@@ -27,6 +27,44 @@ namespace MiDisplay::InputService
 
         // HookThread 单例指针（DesktopWatcher 严格串行管理 HookThread 启停，任意时刻至多存在一个 HookThread）
         thread_local InputHelperRuntime* t_hookRuntime = nullptr;
+        thread_local uint64_t t_lastKeyHookUs = 0u;
+        thread_local uint64_t t_lastMouseHookUs = 0u;
+
+        // Symmetric KVM v2 捕获策略扩展标志位（由 FrameHeader::flags 传入，在 policyMutex_ 保护下同步至 HookThread）
+        std::atomic<uint16_t> g_latestPolicyFlags{ 0u };
+
+        uint64_t QpcNowUs(int64_t qpcFreq) noexcept
+        {
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            int64_t const freq = (qpcFreq > 0) ? qpcFreq : 1'000'000LL;
+            int64_t const ticks = static_cast<int64_t>(qpc.QuadPart);
+            if (ticks <= 0)
+            {
+                return 0u;
+            }
+            int64_t const sec = ticks / freq;
+            int64_t const rem = ticks % freq;
+            int64_t const us = sec * 1'000'000LL + (rem * 1'000'000LL) / freq;
+            return us > 0 ? static_cast<uint64_t>(us) : 0u;
+        }
+
+        uint64_t ComputeHookEventTimestampUs(int64_t qpcFreq, DWORD llHookTimeMs, uint64_t& lastMonoUs) noexcept
+        {
+            uint64_t const entryUs = QpcNowUs(qpcFreq);
+            int32_t const rawDwellMs = static_cast<int32_t>(GetTickCount() - llHookTimeMs);
+            uint64_t const dwellMs = (rawDwellMs > 0)
+                ? static_cast<uint64_t>((std::min)(rawDwellMs, 50))
+                : 0u;
+            uint64_t const dwellUs = dwellMs * 1000u;
+            uint64_t eventUs = (entryUs > dwellUs) ? (entryUs - dwellUs) : entryUs;
+            if (eventUs < lastMonoUs)
+            {
+                eventUs = lastMonoUs;
+            }
+            lastMonoUs = eventUs;
+            return eventUs;
+        }
 
         // 鼠标按键编码（与 SoftKvmProtocol.h MouseButtonCode 1..5 严格对齐）
         constexpr int32_t kMouseBtnLeft = 1;
@@ -901,8 +939,11 @@ namespace MiDisplay::InputService
         uint32_t seq,
         std::span<const uint8_t> payload)
     {
+        uint16_t const frameFlags = (type == MessageType::HookEventBatch)
+            ? kFrameFlagMicrosecondTimestamps
+            : 0u;
         std::vector<uint8_t> frame;
-        if (!EncodeFrame(type, seq, payload, frame))
+        if (!EncodeFrame(type, seq, payload, frame, frameFlags))
         {
             return;
         }
@@ -1008,9 +1049,12 @@ namespace MiDisplay::InputService
             }
             bool const wantHookRelay = policy.hookRelayEnabled;
             bool const wantClip = policy.clipEnabled;
+            uint16_t const policyFlags = static_cast<uint16_t>(
+                hdr.flags & (kPolicyFlagSwallowLocalKeysForMerge | kPolicyFlagSwallowLocalMouseForPeerLease));
             {
                 std::lock_guard<std::mutex> lock(policyMutex_);
                 latestPolicy_ = policy;
+                g_latestPolicyFlags.store(policyFlags, std::memory_order_release);
                 ++latestPolicyGen_;
             }
             desiredHookRelayEnabled_.store(wantHookRelay, std::memory_order_release);
@@ -1045,6 +1089,7 @@ namespace MiDisplay::InputService
                 std::lock_guard<std::mutex> lock(policyMutex_);
                 latestPolicy_.mode = CaptureMode::Idle;
                 latestPolicy_.clipEnabled = false;
+                g_latestPolicyFlags.store(0u, std::memory_order_release);
                 ++latestPolicyGen_;
             }
             emergencyUnlockPending_.store(true, std::memory_order_release);
@@ -1100,6 +1145,7 @@ namespace MiDisplay::InputService
             latestPolicy_.mode = CaptureMode::Idle;
             latestPolicy_.hookRelayEnabled = false;
             latestPolicy_.clipEnabled = false;
+            g_latestPolicyFlags.store(0u, std::memory_order_release);
             ++latestPolicyGen_;
         }
         desiredHookRelayEnabled_.store(false, std::memory_order_release);
@@ -2133,14 +2179,17 @@ namespace MiDisplay::InputService
     void InputHelperRuntime::ApplyLatestPolicyOnHookThread()
     {
         UpdateCapturePolicyPayload pol{};
+        uint16_t policyFlags = 0u;
         uint64_t gen = 0;
         {
             std::lock_guard<std::mutex> lock(policyMutex_);
             pol = latestPolicy_;
+            policyFlags = g_latestPolicyFlags.load(std::memory_order_acquire);
             gen = latestPolicyGen_;
         }
         hookAppliedPolicyGen_ = gen;
-        hookPolicyEngine_.ApplyPolicy(pol);
+        uint16_t const effectiveFlags = static_cast<uint16_t>(policyFlags | kFrameFlagMicrosecondTimestamps);
+        hookPolicyEngine_.ApplyPolicy(pol, effectiveFlags);
 
         if (pol.clipEnabled
             && pol.clipRect.left < pol.clipRect.right
@@ -2190,7 +2239,10 @@ namespace MiDisplay::InputService
         }
 
         t_hookRuntime = this;
+        t_lastKeyHookUs = 0u;
+        t_lastMouseHookUs = 0u;
         hookPolicyEngine_.ResetToIdle();
+        hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
         hookAppliedPolicyGen_ = 0u;
         hookClipActive_ = false;
 
@@ -2224,6 +2276,7 @@ namespace MiDisplay::InputService
                 {
                     emergencyUnlockPending_.store(false, std::memory_order_release);
                     hookPolicyEngine_.ResetToIdle();
+                    hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
                     ClipCursor(nullptr);
                     hookClipActive_ = false;
                 }
@@ -2288,6 +2341,7 @@ namespace MiDisplay::InputService
         if (emergencyUnlockPending_.exchange(false, std::memory_order_acq_rel))
         {
             hookPolicyEngine_.ResetToIdle();
+            hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
             ClipCursor(nullptr);
             hookClipActive_ = false;
         }
@@ -2300,13 +2354,15 @@ namespace MiDisplay::InputService
         }
 
         auto const& kb = *reinterpret_cast<KBDLLHOOKSTRUCT const*>(lParam);
+        uint64_t const eventUs = ComputeHookEventTimestampUs(qpcFreq_, kb.time, t_lastKeyHookUs);
         RawKeyInput in{};
         in.vk = static_cast<uint16_t>(kb.vkCode & 0xFFFFu);
         in.scanCode = static_cast<uint16_t>(kb.scanCode & 0xFFFFu);
         in.isKeyDown = isKeyDown;
         in.isExtended = (kb.flags & LLKHF_EXTENDED) != 0u;
+        in.isInjected = (kb.flags & LLKHF_INJECTED) != 0u;
         in.extraInfo = static_cast<uint64_t>(kb.dwExtraInfo);
-        in.timestampMs = GetTickCount64();
+        in.timestampMs = eventUs;
 
         HookDecision const decision = hookPolicyEngine_.OnKey(in);
 
@@ -2331,16 +2387,19 @@ namespace MiDisplay::InputService
         if (emergencyUnlockPending_.exchange(false, std::memory_order_acq_rel))
         {
             hookPolicyEngine_.ResetToIdle();
+            hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
             ClipCursor(nullptr);
             hookClipActive_ = false;
         }
 
         auto const& ms = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lParam);
+        uint64_t const eventUs = ComputeHookEventTimestampUs(qpcFreq_, ms.time, t_lastMouseHookUs);
         RawMouseInput in{};
         in.x = static_cast<int32_t>(ms.pt.x);
         in.y = static_cast<int32_t>(ms.pt.y);
+        in.isInjected = (ms.flags & LLMHF_INJECTED) != 0u;
         in.extraInfo = static_cast<uint64_t>(ms.dwExtraInfo);
-        in.timestampMs = GetTickCount64();
+        in.timestampMs = eventUs;
 
         switch (wParam)
         {
