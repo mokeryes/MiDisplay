@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "AlphaDimmingOverlay.h"
+#include "AudioMixerEngine.h"
+#include "AudioMixerProtocol.h"
 #include "AudioOutputMonitor.h"
 #include "BleClient.h"
 #include "BleProtocol.h"
@@ -121,6 +123,14 @@ public:
     // —— 面板模块可见性 ——
     void SetShowPictureControls(bool show);
     void SetShowDisplayCard(bool show);
+
+    // —— Phase 5 跨设备三栏音频混合器 ——
+    void StartAudioMixer();
+    void HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload const& payload);
+    void SetShowAudioMixerInPanel(bool show);
+    void SetAutoSpeakerAec(bool enabled);
+    void ToggleAllAudioHosts();
+    void SetAudioExpandedColumn(int column);
 
     void SwitchSource(int sourceId);
     void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
@@ -557,6 +567,23 @@ private:
     void HandlePeerPairingFailed(std::string const& error);
     void HandlePeerRemoteUnpaired();
     void ReconcilePeerDdcMatches();
+
+    // —— Phase 5 跨设备音频混合器内部协调 ——
+    AudioMixer::EntityVersionStamp NextAudioStamp();
+    std::string LocalAudioHostId() const;
+    std::string LocalAudioHostShortName() const;
+    std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
+    void EnsureAudioMixerDefaults();
+    void SyncAudioMixerRoutingAndHardware();
+    void SendAudioSessionHandshakeToPeer();
+    void SendAudioCatalogSyncToPeer();
+    void SendAudioStateSyncToPeer();
+    void SendAudioTileMutationToPeer(AudioMixer::AudioTileMutationPacket const& mut);
+    void SendAudioStreamSubscriptionToPeer();
+    void HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgType, std::string_view json);
+    void HandleAudioOutputDisconnected(std::string const& endpointGlobalId, bool isPersonalHeadphone);
+    void HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
+    void PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline = {});
     bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
     struct RelayPullBackCandidate
     {
@@ -721,4 +748,22 @@ private:
     bool m_inputServiceBusy{ false };
     bool m_firewallAllowed{ false };
     bool m_firewallBusy{ false };
+
+    // —— Phase 5 跨设备三栏音频混合器状态（托盘守护进程驻留）——
+    std::unique_ptr<AudioMixer::AudioMixerEngine> m_audioEngine;
+    AudioMixer::DistributedAudioMixerState m_audioState{};
+    AudioMixer::AudioCatalogSyncPacket m_localAudioCatalog{};
+    std::map<std::string, AudioMixer::AudioCatalogSyncPacket> m_remoteAudioCatalogs;
+    std::map<std::string, AudioMixer::AudioStreamSubscriptionPacket> m_remoteAudioSubscriptions;
+    std::array<uint8_t, AudioMixer::kSessionKeyBytes> m_localAudioSessionKey{};
+    std::string m_localAudioSessionKeyHex;
+    uint64_t m_audioLamportClock{ 1 };
+    uint64_t m_audioStateEpoch{ 1 };
+    uint64_t m_audioGlobalStepSeq{ 1 };
+    bool m_showAudioMixerInPanel{ true };
+    bool m_autoSpeakerAecEnabled{ true };
+    int m_audioExpandedColumn{ 0 };
+    bool m_lastSentWantSystemAudio{ false };
+    bool m_lastSentWantActiveMic{ false };
+    mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;
 };

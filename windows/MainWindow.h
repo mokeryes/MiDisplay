@@ -13,6 +13,7 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 
+#include "AudioMixerDeckControl.h"
 #include "LiquidGlass.h"
 #include "PanelPlacement.h"
 #include "TrayProtocol.h"
@@ -237,6 +238,9 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::Border m_dimmingTrack{ nullptr };
     std::vector<OptionPill> m_dimmingPills;
     bool m_expandPictureControls{ false };
+
+    // 6.5 跨设备三栏音频混合器卡片
+    std::unique_ptr<AudioMixerDeckControl> m_audioMixerDeck;
 
     // 7. 物理屏幕卡片
     winrt::Microsoft::UI::Xaml::Controls::Border m_displayCard{ nullptr };

@@ -263,6 +263,7 @@ namespace
                 }
             };
             state->StartPeerLink();
+            state->StartAudioMixer();
             state->StartClipboardAndFileSync(tray.Window());
             state->StartSoftKvm();
             Config::DebugLoggingEnabled(); // 同步诊断日志开关到 AppLogger
@@ -525,6 +526,14 @@ namespace
                     }
                     return TRUE;
                 }
+                if (cds->dwData == AudioMixerCommandId && cds->cbData == sizeof(AudioMixerCommandPayload))
+                {
+                    AudioMixerCommandPayload payload{};
+                    std::memcpy(&payload, cds->lpData, sizeof(payload));
+                    payload.targetId[std::size(payload.targetId) - 1] = '\0';
+                    host.state->HandleAudioMixerCommand(payload);
+                    return TRUE;
+                }
                 return FALSE;
             }
             if (msg >= UINT(Command::Refresh) && msg <= UINT(Command::Exit))
@@ -633,6 +642,10 @@ namespace
             case Command::SetInputServiceEnabled: state->SetInputServiceEnabled(value != 0); break;
             case Command::UpdateInputService: state->UpdateInputService(); break;
             case Command::AllowFirewallRules: state->AllowFirewallRules(); break;
+            case Command::SetShowAudioMixer: state->SetShowAudioMixerInPanel(value != 0); break;
+            case Command::SetAutoSpeakerAec: state->SetAutoSpeakerAec(value != 0); break;
+            case Command::ToggleAllAudioHosts: state->ToggleAllAudioHosts(); break;
+            case Command::SetAudioExpandedColumn: state->SetAudioExpandedColumn(value); break;
             case Command::Exit: PostQuitMessage(0); break;
             }
             return 1;
@@ -863,4 +876,43 @@ int RunTray()
     int result = TrayHost().Run();
     CloseHandle(instance);
     return result;
+}
+
+bool SendAudioMixerCommand(HWND trayHwnd, TrayProtocol::AudioMixerCommandPayload const& payload)
+{
+    HWND targetTray = trayHwnd;
+    if (!targetTray || !IsWindow(targetTray))
+    {
+        targetTray = FindWindowW(kTrayWindowClass, nullptr);
+    }
+    if (!targetTray) return false;
+
+    HWND endpoint = nullptr;
+    DWORD const selfPid = GetCurrentProcessId();
+    HWND iter = nullptr;
+    while ((iter = FindWindowExW(HWND_MESSAGE, iter, L"MiDisplayUiMessages", nullptr)) != nullptr)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(iter, &pid);
+        if (pid == selfPid)
+        {
+            endpoint = iter;
+            break;
+        }
+    }
+    if (!endpoint) return false;
+
+    COPYDATASTRUCT cds{};
+    cds.dwData = TrayProtocol::AudioMixerCommandId;
+    cds.cbData = static_cast<DWORD>(sizeof(payload));
+    cds.lpData = const_cast<TrayProtocol::AudioMixerCommandPayload*>(&payload);
+    DWORD_PTR result{};
+    return SendMessageTimeoutW(
+        targetTray,
+        WM_COPYDATA,
+        reinterpret_cast<WPARAM>(endpoint),
+        reinterpret_cast<LPARAM>(&cds),
+        SMTO_ABORTIFHUNG,
+        1000,
+        &result) != FALSE && result != 0;
 }

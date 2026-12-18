@@ -264,7 +264,6 @@ private:
     LiquidGlass::InkToggle m_bleToggle{};
     LiquidGlass::InkToggle m_extForceGammaToggle{};
     LiquidGlass::InkToggle m_extForceAlphaToggle{};
-    LiquidGlass::InkToggle m_extCaptureVolumeToggle{};
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_manualDiagField{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_manualDiagStatusText{ nullptr };
     winrt::Microsoft::UI::Xaml::Controls::TextBox m_ddcPortCodeField{ nullptr };
@@ -292,8 +291,8 @@ private:
 
     Hotkeys::HotkeyConfig m_hotkeyConfig{};
     LiquidGlass::SegmentedCapsule m_mediaTargetSegment{};
-    LiquidGlass::SegmentedCapsule m_audioRoutingSegment{};
-    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_audioActiveOutputText{ nullptr };
+    LiquidGlass::InkToggle m_autoSpeakerAecToggle{};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_virtualMicStatusText{ nullptr };
     LiquidGlass::InkToggle m_localSeamWarpToggle{};
     std::optional<Hotkeys::HotkeyAction> m_recordingAction;
     std::wstring m_recordingHint;

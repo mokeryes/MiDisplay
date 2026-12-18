@@ -130,6 +130,7 @@
     <ClInclude Include="AppLogger.h" />
     <ClInclude Include="AppState.h" />
     <ClInclude Include="AudioDspPipeline.h" />
+    <ClInclude Include="AudioMixerDeckControl.h" />
     <ClInclude Include="AudioMixerEngine.h" />
     <ClInclude Include="AudioMixerProtocol.h" />
     <ClInclude Include="AudioOutputMonitor.h" />
@@ -185,6 +186,7 @@
     <ClCompile Include="TrayHost.cpp" />
     <ClCompile Include="App.cpp" />
     <ClCompile Include="ContextMenuWindow.cpp" />
+    <ClCompile Include="AudioMixerDeckControl.cpp" />
     <ClCompile Include="MainWindow.cpp" />
     <ClCompile Include="SettingsWindow.cpp" />
     <ClCompile Include="VolumeHud.cpp" />

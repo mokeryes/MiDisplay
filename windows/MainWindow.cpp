@@ -13,6 +13,9 @@
 #include "ClipboardAndFileSync.h"
 #include "Device.h"
 #include "Log.h"
+#include "TrayIcon.h"
+
+bool SendAudioMixerCommand(HWND trayHwnd, TrayProtocol::AudioMixerCommandPayload const& payload);
 #include "TransferCapsuleHud.h"
 
 using namespace winrt;
@@ -497,6 +500,21 @@ void MainWindow::BuildUi()
 
     // 6. 画面与控光可折叠 AirCard
     m_contentStack.Children().Append(BuildPictureCard());
+
+    // 6.5 跨设备三栏音频混合器 AirCard（亮度/画质卡下方、物理屏幕卡上方）
+    m_audioMixerDeck = std::make_unique<AudioMixerDeckControl>(
+        m_palette,
+        [](TrayProtocol::AudioMixerCommandPayload const& payload) {
+            SendAudioMixerCommand(nullptr, payload);
+        },
+        [this](TrayProtocol::Command cmd, int value) {
+            if (m_send) m_send(cmd, value);
+        });
+    if (m_audioMixerDeck && m_audioMixerDeck->Root())
+    {
+        m_audioMixerDeck->Root().Visibility(m_state.showAudioMixerInPanel ? Visibility::Visible : Visibility::Collapsed);
+        m_contentStack.Children().Append(m_audioMixerDeck->Root());
+    }
 
     // 7. 物理屏幕与互换对应 AirCard
     m_contentStack.Children().Append(BuildDisplayCard());
@@ -1919,6 +1937,10 @@ void MainWindow::ApplyPalette()
     if (m_volumeLabel) m_volumeLabel.Foreground(Ui::Brush(m_palette.Titanium));
     m_backlightSlider.ApplyPalette(m_palette);
     m_volumeSlider.ApplyPalette(m_palette);
+    if (m_audioMixerDeck)
+    {
+        m_audioMixerDeck->ApplyPalette(m_palette);
+    }
     UpdateBacklightReadout();
     UpdateVolumeReadout();
     UpdateMuteButtonVisual();
@@ -2073,13 +2095,20 @@ void MainWindow::ApplyState()
             }
         }
     }
+    // 收编旧音量滑块：当三栏音频混合器在主面板显示时，隐藏显示器卡内的旧音量条
+    bool const showLegacyVolume = m_state.selectedSupportsVolume && !m_state.showAudioMixerInPanel;
     if (m_slidersDivider)
     {
-        m_slidersDivider.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
+        m_slidersDivider.Visibility(showLegacyVolume ? Visibility::Visible : Visibility::Collapsed);
     }
     if (m_volumeBlock)
     {
-        m_volumeBlock.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
+        m_volumeBlock.Visibility(showLegacyVolume ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (m_audioMixerDeck && m_audioMixerDeck->Root())
+    {
+        m_audioMixerDeck->Root().Visibility(m_state.showAudioMixerInPanel ? Visibility::Visible : Visibility::Collapsed);
+        m_audioMixerDeck->Update(m_state);
     }
 
     // 同步 P1 面板扩展控件状态（Tier 0 内屏调光 / VCP 0x12 对比度 / Alpha 遮罩一键切换 / 单屏物理软开关）

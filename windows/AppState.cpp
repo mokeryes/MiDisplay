@@ -386,6 +386,9 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
     }
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
+    m_showAudioMixerInPanel = Config::ShowAudioMixerInPanel();
+    m_autoSpeakerAecEnabled = Config::AutoSpeakerAecEnabled();
+    m_audioExpandedColumn = Config::GetAudioExpandedColumn();
     // 异机分屏自动软断开拓扑改为默认静默开启，不因历史注册表值关闭
     m_offHostAutoDisconnectEnabled = true;
     m_audioRoutingMode = Config::GetAudioVolumeRoutingMode();
@@ -437,6 +440,10 @@ AppState::~AppState()
     if (m_peerLink)
     {
         m_peerLink->Stop();
+    }
+    if (m_audioEngine)
+    {
+        m_audioEngine->Stop();
     }
     // 严格先停 SoftKvm 与 PeerLink，再销毁校准浮层线程，避免停机窗口期内在途回调重入浮层
     if (m_calibrationOverlay)
@@ -1422,6 +1429,161 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     }
     CopyWideTruncated(snap.diagnosticFeedback, std::size(snap.diagnosticFeedback), m_diagnosticFeedback);
 
+    // —— Phase 5 跨设备三栏音频混合器 POD 投影 ——
+    snap.showAudioMixerInPanel = m_showAudioMixerInPanel;
+    snap.autoSpeakerAecEnabled = m_autoSpeakerAecEnabled;
+    snap.aecCurrentlyActive = m_audioEngine ? m_audioEngine->IsAecCurrentlyActive() : false;
+    snap.audioExpandedColumn = std::clamp(m_audioExpandedColumn, -1, 2);
+
+    auto const combinedCatalog = BuildCombinedAudioCatalog();
+    std::string const localHostId = LocalAudioHostId();
+
+    // 1. 麦克风列表
+    int micIdx = 0;
+    for (auto const& d : combinedCatalog)
+    {
+        if (!d.isInput || !d.isOnline || micIdx >= TrayProtocol::MaxAudioMics) continue;
+        auto& slot = snap.audioMics[micIdx++];
+        CopyAsciiTruncated(slot.globalId, std::size(slot.globalId), d.globalId);
+        CopyAsciiTruncated(slot.hostId, std::size(slot.hostId), d.hostId);
+        CopyAsciiTruncated(slot.name, std::size(slot.name), d.displayName);
+        CopyAsciiTruncated(slot.hostShortName, std::size(slot.hostShortName), d.hostShortName);
+        slot.kind = static_cast<int>(d.kind);
+        slot.online = d.isOnline;
+        slot.isActive = m_audioState.activeMicGlobalId.has_value() && (*m_audioState.activeMicGlobalId == d.globalId);
+        if (auto it = m_audioState.micStates.find(d.globalId); it != m_audioState.micStates.end())
+        {
+            slot.volume = std::clamp(it->second.volume, 0, 100);
+            slot.muted = it->second.muted;
+        }
+        else
+        {
+            slot.volume = AudioMixer::kDefaultMicRestoreVolume;
+            slot.muted = false;
+        }
+    }
+    snap.audioMicCount = micIdx;
+
+    // 2. 在线电脑主机列表（本机 + 已连对端）
+    int hostIdx = 0;
+    auto pushHostSlot = [&](std::string const& hid, std::string const& fullName, std::string const& shortName,
+                            std::string const& osLabel, bool hasVirtualMic, bool isLocal, bool online) {
+        if (hid.empty() || hostIdx >= TrayProtocol::MaxAudioHosts) return;
+        auto& slot = snap.audioHosts[hostIdx++];
+        CopyAsciiTruncated(slot.hostId, std::size(slot.hostId), hid);
+        CopyAsciiTruncated(slot.name, std::size(slot.name), fullName);
+        CopyAsciiTruncated(slot.shortName, std::size(slot.shortName), shortName);
+        CopyAsciiTruncated(slot.osLabel, std::size(slot.osLabel), osLabel);
+        slot.hasVirtualMicSink = hasVirtualMic;
+        slot.isLocal = isLocal;
+        slot.online = online;
+        if (auto it = m_audioState.hostSources.find(hid); it != m_audioState.hostSources.end())
+        {
+            slot.volume = std::clamp(it->second.volume, 0, 100);
+            slot.muted = it->second.muted;
+        }
+        else
+        {
+            slot.volume = 100;
+            slot.muted = false;
+        }
+        if (auto it = m_audioState.micReceivers.find(hid); it != m_audioState.micReceivers.end())
+        {
+            slot.receivesActiveMic = it->second;
+        }
+        else
+        {
+            slot.receivesActiveMic = isLocal;
+        }
+    };
+
+    std::string const localName = Config::LocalComputerNameUtf8();
+    pushHostSlot(
+        localHostId,
+        localName.empty() ? std::string("Windows PC") : localName,
+        LocalAudioHostShortName(),
+        "Win 11",
+        m_localAudioCatalog.hasVirtualMicSink,
+        true,
+        true);
+
+    if (m_peerState.controlConnected && !m_peerState.peerHostId.empty())
+    {
+        bool remoteHasVirtual = false;
+        if (auto it = m_remoteAudioCatalogs.find(m_peerState.peerHostId); it != m_remoteAudioCatalogs.end())
+        {
+            remoteHasVirtual = it->second.hasVirtualMicSink;
+        }
+        std::string peerName = m_peerState.peerHostName.empty() ? std::string("Peer") : m_peerState.peerHostName;
+        std::string peerOs = (PeerProtocol::NormalizeOsTag(m_peerState.peerOs) == "mac") ? "macOS" : "Win 11";
+        pushHostSlot(
+            m_peerState.peerHostId,
+            peerName,
+            peerName,
+            peerOs,
+            remoteHasVirtual,
+            false,
+            true);
+    }
+    snap.audioHostCount = hostIdx;
+
+    // 3. 发声设备列表（稳定排序：开启置顶 -> 本机 -> 对端 -> 稳定序）
+    std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+    outputs.reserve(combinedCatalog.size());
+    for (auto const& d : combinedCatalog)
+    {
+        if (d.isInput) continue;
+        if (!d.isOnline && !d.isSuspendedByDisconnect) continue;
+        if (m_audioOutputSortRank.find(d.globalId) == m_audioOutputSortRank.end())
+        {
+            m_audioOutputSortRank[d.globalId] = m_audioOutputSortRank.size() + 1;
+        }
+        outputs.push_back(d);
+    }
+    std::stable_sort(outputs.begin(), outputs.end(), [&](auto const& a, auto const& b) {
+        auto isActiveOut = [&](AudioMixer::AudioEndpointDescriptor const& d) {
+            if (!d.isOnline || d.isSuspendedByDisconnect) return false;
+            auto it = m_audioState.outputDevices.find(d.globalId);
+            return it != m_audioState.outputDevices.end() && !it->second.muted;
+        };
+        bool const aActive = isActiveOut(a);
+        bool const bActive = isActiveOut(b);
+        if (aActive != bActive) return aActive > bActive;
+        bool const aLocal = (a.hostId == localHostId);
+        bool const bLocal = (b.hostId == localHostId);
+        if (aLocal != bLocal) return aLocal > bLocal;
+        auto const ra = m_audioOutputSortRank[a.globalId];
+        auto const rb = m_audioOutputSortRank[b.globalId];
+        if (ra != rb) return ra < rb;
+        return a.displayName < b.displayName;
+    });
+
+    int outIdx = 0;
+    for (auto const& d : outputs)
+    {
+        if (outIdx >= TrayProtocol::MaxAudioOutputs) break;
+        auto& slot = snap.audioOutputs[outIdx++];
+        CopyAsciiTruncated(slot.globalId, std::size(slot.globalId), d.globalId);
+        CopyAsciiTruncated(slot.hostId, std::size(slot.hostId), d.hostId);
+        CopyAsciiTruncated(slot.name, std::size(slot.name), d.displayName);
+        CopyAsciiTruncated(slot.hostShortName, std::size(slot.hostShortName), d.hostShortName);
+        slot.kind = static_cast<int>(d.kind);
+        slot.gainMode = static_cast<int>(d.gainMode);
+        slot.online = d.isOnline;
+        slot.suspendedByDisconnect = d.isSuspendedByDisconnect;
+        if (auto it = m_audioState.outputDevices.find(d.globalId); it != m_audioState.outputDevices.end())
+        {
+            slot.volume = std::clamp(it->second.volume, 0, 100);
+            slot.muted = it->second.muted;
+        }
+        else
+        {
+            slot.volume = 50;
+            slot.muted = true;
+        }
+    }
+    snap.audioOutputCount = outIdx;
+
     return snap;
 }
 
@@ -1511,6 +1673,9 @@ void AppState::ReloadProfiles()
     m_syncInputSwitch = Config::SyncInputSwitch();
     m_showPictureControls = Config::ShowPictureControlsInPanel();
     m_showDisplayCard = Config::ShowDisplayCardInPanel();
+    m_showAudioMixerInPanel = Config::ShowAudioMixerInPanel();
+    m_autoSpeakerAecEnabled = Config::AutoSpeakerAecEnabled();
+    m_audioExpandedColumn = Config::GetAudioExpandedColumn();
     m_offHostAutoDisconnectEnabled = true;
     auto profiles = Config::LoadMonitors();
     auto selectedId = Config::SelectedMonitorId();
@@ -3083,8 +3248,61 @@ void AppState::SetVolume(int target)
 
 void AppState::HandleVolumeKey(VolumeKeyAction action)
 {
-    // 按控制目标路由（鼠标所在屏幕 / 选中 / 固定 / 全部在线）；内置屏或未绑定屏幕时 targets 为空，直接放行
-    // 首次按下实时采样光标；长按连发（action.repeat）复用拓扑缓存，避免每秒 ~66 次 EnumerateActiveDisplays() 阻塞键盘钩子
+    // Phase 5 统一键盘音量键：同步步进第 3 栏所有当前开启的发声设备（保持第 2 栏音源比例不变）
+    auto const catalog = BuildCombinedAudioCatalog();
+    bool hasAnyOutput = false;
+    for (auto const& d : catalog)
+    {
+        if (!d.isInput && d.isOnline && !d.isSuspendedByDisconnect)
+        {
+            hasAnyOutput = true;
+            break;
+        }
+    }
+    if (m_audioEngine && hasAnyOutput)
+    {
+        std::string actionStr;
+        int deltaPct = 0;
+        if (action.key == VolumeKey::Mute)
+        {
+            m_volumeAccelerator.Reset();
+            actionStr = "mute";
+        }
+        else
+        {
+            int const direction = (action.key == VolumeKey::Up) ? 1 : -1;
+            double const now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            auto const step = m_volumeAccelerator.Next(direction, action.repeat, now);
+            if (!step) return;
+            actionStr = (direction > 0) ? "up" : "down";
+            deltaPct = *step;
+        }
+
+        AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            m_audioState,
+            catalog,
+            actionStr,
+            deltaPct,
+            NextAudioStamp());
+        SyncAudioMixerRoutingAndHardware();
+
+        if (m_peerLink && m_peerState.controlConnected)
+        {
+            AudioMixer::AudioGlobalVolumeStepPacket pkt{};
+            pkt.senderHostId = LocalAudioHostId();
+            pkt.action = actionStr;
+            pkt.deltaPct = deltaPct;
+            pkt.eventId = ++m_audioGlobalStepSeq;
+            m_peerLink->SendControlJson(
+                PeerProtocol::PeerMessageType::AudioGlobalVolumeStep,
+                AudioMixer::SerializeAudioGlobalVolumeStep(pkt));
+        }
+
+        PublishAudioMixerVolumeHud();
+        return;
+    }
+
+    // 兜底：若音频混合器尚未就绪，回退旧单屏路由
     auto route = ResolveTargetMonitor(m_hotkeyConfig.volumeTarget, /*liveCursor=*/!action.repeat);
     std::vector<std::shared_ptr<MonitorEntry>> targets;
     for (auto const& candidate : route.entries)
@@ -6966,6 +7184,10 @@ void AppState::PrepareForShutdown()
     {
         m_peerLink->Stop();
     }
+    if (m_audioEngine)
+    {
+        m_audioEngine->Stop();
+    }
     // 严格先停 SoftKvm 与 PeerLink，再销毁校准浮层线程，避免停机窗口期内在途回调重入浮层
     if (m_calibrationOverlay)
     {
@@ -7711,6 +7933,8 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         {
             m_softKvm->SendRoleSyncToPeer();
         }
+        // Phase 5 音频混合器握手（0x40 Hello + 0x41 Catalog + 0x42 StateSync）
+        SendAudioSessionHandshakeToPeer();
     }
     else if (linkMediumChanged)
     {
@@ -7732,6 +7956,15 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
             MiDisplay::LogCategory::Topology);
         m_peerTopology.reset();
         m_peerLearnedInputByDisplayKey.clear();
+        if (m_audioEngine && !m_peerState.peerHostId.empty())
+        {
+            m_audioEngine->RemovePeerSession(m_peerState.peerHostId);
+        }
+        m_remoteAudioCatalogs.clear();
+        m_remoteAudioSubscriptions.clear();
+        m_lastSentWantSystemAudio = false;
+        m_lastSentWantActiveMic = false;
+        SyncAudioMixerRoutingAndHardware();
         if (m_softKvm)
         {
             m_softKvm->SetKnownPeerInfo("", "");
@@ -8025,6 +8258,17 @@ void AppState::HandlePeerControlMessage(
         {
             m_clipSync->HandleControlMessage(msgType, streamId, payload);
         }
+        break;
+    }
+    case PeerProtocol::PeerMessageType::AudioSessionHello:
+    case PeerProtocol::PeerMessageType::AudioCatalogSync:
+    case PeerProtocol::PeerMessageType::AudioMixerStateSync:
+    case PeerProtocol::PeerMessageType::AudioTileMutation:
+    case PeerProtocol::PeerMessageType::AudioGlobalVolumeStep:
+    case PeerProtocol::PeerMessageType::AudioStreamSubscription:
+    case PeerProtocol::PeerMessageType::AudioDiagnosticStats:
+    {
+        HandlePeerAudioControlMessage(msgType, json);
         break;
     }
     default:
@@ -10860,6 +11104,15 @@ void AppState::RefreshVolumeHookCache()
 AppState::VolumeHookEvalResult AppState::EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept
 {
     VolumeHookEvalResult res{};
+    if (m_audioEngine && m_audioEngine->IsRunning())
+    {
+        // Phase 5 统一全局音量键：直接由混合器统一作用于第 3 栏激活发声设备（Alt+音量键仍由 VolumeKeyPolicy 透传）
+        res.routingMode = AudioVolumeRoutingMode::AlwaysControlCursorMonitor;
+        res.activeAudioCategory = AudioOutputCategory::Unknown;
+        res.cursorOnExternalMonitor = true;
+        res.monitorSupportsVolume = true;
+        return res;
+    }
     std::lock_guard<std::mutex> lock(m_volumeHookCacheMutex);
     res.routingMode = m_hookRoutingMode;
     res.activeAudioCategory = m_hookAudioCategory;
@@ -11408,4 +11661,892 @@ void AppState::ExportDiagnosticReportToFile()
         m_diagnosticFeedback = L"导出诊断报告失败";
     }
     Notify();
+}
+
+// =============================================================================
+// Phase 5 跨设备三栏音频混合器协调器（守护进程内驻留）
+// =============================================================================
+
+namespace
+{
+    std::string BytesToLowerHex(uint8_t const* data, size_t len)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(len * 2);
+        for (size_t i = 0; i < len; ++i)
+        {
+            out.push_back(kHex[(data[i] >> 4) & 0x0Fu]);
+            out.push_back(kHex[data[i] & 0x0Fu]);
+        }
+        return out;
+    }
+
+    bool HexToBytes16(std::string_view hex, std::array<uint8_t, AudioMixer::kSessionKeyBytes>& out) noexcept
+    {
+        if (hex.size() != AudioMixer::kSessionKeyBytes * 2) return false;
+        auto nibble = [](char c) noexcept -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < AudioMixer::kSessionKeyBytes; ++i)
+        {
+            int const hi = nibble(hex[i * 2]);
+            int const lo = nibble(hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        return true;
+    }
+} // namespace
+
+AudioMixer::EntityVersionStamp AppState::NextAudioStamp()
+{
+    ++m_audioLamportClock;
+    return AudioMixer::EntityVersionStamp{ m_audioLamportClock, LocalAudioHostId() };
+}
+
+std::string AppState::LocalAudioHostId() const
+{
+    if (!m_peerConfig.localHostId.empty())
+    {
+        return m_peerConfig.localHostId;
+    }
+    if (!m_peerState.localHostId.empty())
+    {
+        return m_peerState.localHostId;
+    }
+    return m_hostId.empty() ? std::string("win-local") : m_hostId;
+}
+
+std::string AppState::LocalAudioHostShortName() const
+{
+    std::string name = Config::LocalComputerNameUtf8();
+    if (name.empty()) return "Windows";
+    if (name.size() > 16) name.resize(16);
+    return name;
+}
+
+void AppState::StartAudioMixer()
+{
+    if (m_audioEngine && m_audioEngine->IsRunning())
+    {
+        return;
+    }
+
+    // 生成本会话 128-bit UDP 媒体鉴别密钥
+    {
+        std::random_device rd;
+        for (size_t i = 0; i < m_localAudioSessionKey.size(); ++i)
+        {
+            m_localAudioSessionKey[i] = static_cast<uint8_t>(rd() & 0xFFu);
+        }
+        m_localAudioSessionKeyHex = BytesToLowerHex(m_localAudioSessionKey.data(), m_localAudioSessionKey.size());
+    }
+
+    m_audioEngine = std::make_unique<AudioMixer::AudioMixerEngine>();
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+
+    AudioMixer::EngineCallbacks cbs{};
+    cbs.onLocalCatalogChanged = [weakSelf, dispatch](AudioMixer::AudioCatalogSyncPacket const& catalog) {
+        dispatch([weakSelf, catalog]() {
+            auto self = weakSelf.lock();
+            if (!self) return;
+            self->m_localAudioCatalog = catalog;
+            self->EnsureAudioMixerDefaults();
+            self->SyncAudioMixerRoutingAndHardware();
+            self->SendAudioCatalogSyncToPeer();
+            self->Notify();
+        });
+    };
+    cbs.onEndpointHardwareVolumeChanged = [weakSelf, dispatch](std::string const& endpointGlobalId, int volume0To100, bool muted) {
+        dispatch([weakSelf, endpointGlobalId, volume0To100, muted]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandleAudioHardwareVolumeChanged(endpointGlobalId, volume0To100, muted);
+            }
+        });
+    };
+    cbs.onOutputDeviceDisconnected = [weakSelf, dispatch](std::string const& endpointGlobalId, bool isPersonalHeadphone) {
+        dispatch([weakSelf, endpointGlobalId, isPersonalHeadphone]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->HandleAudioOutputDisconnected(endpointGlobalId, isPersonalHeadphone);
+            }
+        });
+    };
+    cbs.onDisplayHardwareMuteRequested = [weakSelf, dispatch](
+                                             std::string const& /*endpointGlobalId*/,
+                                             std::string const& linkedDisplayKey,
+                                             bool mute) {
+        dispatch([weakSelf, linkedDisplayKey, mute]() {
+            auto self = weakSelf.lock();
+            if (!self) return;
+            for (auto const& entry : self->m_monitors)
+            {
+                if (!entry) continue;
+                bool const match = (!linkedDisplayKey.empty()
+                    && (entry->profile.id == linkedDisplayKey
+                        || Util::WideToUtf8(entry->physicalDisplayKey) == linkedDisplayKey));
+                if (match && entry->muted != mute)
+                {
+                    self->ToggleMuteForEntry(entry);
+                    break;
+                }
+            }
+        });
+    };
+    cbs.onAntiEmbarrassmentMuteGuardTriggered = [weakSelf, dispatch](std::string const& /*fallbackId*/, bool /*muted*/) {
+        dispatch([weakSelf]() {
+            if (auto self = weakSelf.lock())
+            {
+                self->PublishAudioMixerVolumeHud(L"耳机已断开 · 已自动静音防外放");
+            }
+        });
+    };
+    cbs.onDiagnosticsUpdated = [weakSelf, dispatch](AudioMixer::AudioDiagnosticStatsPacket const& stats) {
+        dispatch([weakSelf, stats]() {
+            auto self = weakSelf.lock();
+            if (!self || !self->m_peerLink || !self->m_peerState.controlConnected) return;
+            self->m_peerLink->SendControlJson(
+                PeerProtocol::PeerMessageType::AudioDiagnosticStats,
+                AudioMixer::SerializeAudioDiagnosticStats(stats));
+        });
+    };
+
+    if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
+    {
+        m_localAudioCatalog = m_audioEngine->GetLocalCatalog();
+        EnsureAudioMixerDefaults();
+        SyncAudioMixerRoutingAndHardware();
+        if (m_peerState.controlConnected)
+        {
+            SendAudioSessionHandshakeToPeer();
+        }
+        Notify();
+    }
+}
+
+std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCatalog() const
+{
+    std::vector<AudioMixer::AudioEndpointDescriptor> out;
+    out.reserve(m_localAudioCatalog.mics.size() + m_localAudioCatalog.outputs.size() + m_monitors.size() + 8);
+
+    for (auto const& m : m_localAudioCatalog.mics) out.push_back(m);
+    for (auto const& o : m_localAudioCatalog.outputs) out.push_back(o);
+
+    // 投影本机在线智能屏（Redmi G Pro 27U BLE/ADB）与 DDC/外接显示器至第 3 栏 .DisplaySpeaker
+    std::string const localHostId = LocalAudioHostId();
+    std::string const localShort = LocalAudioHostShortName();
+    for (auto const& entry : m_monitors)
+    {
+        if (!entry || !IsEntryOnline(*entry)) continue;
+        std::string const syntheticGlobalId = AudioMixer::MakeDeviceGlobalId(localHostId, "display:" + entry->profile.id);
+        bool alreadyPresent = false;
+        for (auto const& existing : out)
+        {
+            if (existing.globalId == syntheticGlobalId
+                || (existing.linkedDisplayKey.has_value() && *existing.linkedDisplayKey == entry->profile.id))
+            {
+                alreadyPresent = true;
+                break;
+            }
+        }
+        if (alreadyPresent) continue;
+
+        AudioMixer::AudioEndpointDescriptor desc{};
+        desc.globalId = syntheticGlobalId;
+        desc.hostId = localHostId;
+        desc.hostShortName = localShort;
+        desc.platformUid = "display:" + entry->profile.id;
+        desc.displayName = Util::WideToUtf8(EntryName(*entry));
+        if (desc.displayName.empty()) desc.displayName = "外接显示器";
+        desc.isInput = false;
+        desc.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        if (entry->backendKind == SystemDisplay::DisplayBackendKind::Smart)
+        {
+            desc.gainMode = AudioMixer::OutputGainControlMode::SmartMonitorBleAdb;
+        }
+        else if (entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc && entry->ddcVolume.supported)
+        {
+            desc.gainMode = AudioMixer::OutputGainControlMode::DdcHardwareVcp62;
+        }
+        else
+        {
+            desc.gainMode = AudioMixer::OutputGainControlMode::PureSoftwareDigital;
+        }
+        desc.linkedDisplayKey = entry->profile.id;
+        desc.isOnline = true;
+        desc.isSuspendedByDisconnect = false;
+        out.push_back(std::move(desc));
+    }
+
+    for (auto const& [peerId, cat] : m_remoteAudioCatalogs)
+    {
+        (void)peerId;
+        for (auto const& m : cat.mics) out.push_back(m);
+        for (auto const& o : cat.outputs) out.push_back(o);
+    }
+    return out;
+}
+
+void AppState::EnsureAudioMixerDefaults()
+{
+    std::string const localHostId = LocalAudioHostId();
+    if (m_audioState.hostSources.find(localHostId) == m_audioState.hostSources.end())
+    {
+        m_audioState.hostSources[localHostId] = AudioMixer::VolumeMuteState{ 100, 100, false, NextAudioStamp() };
+    }
+    if (m_audioState.micReceivers.find(localHostId) == m_audioState.micReceivers.end())
+    {
+        m_audioState.micReceivers[localHostId] = true;
+        m_audioState.micReceiverStamps[localHostId] = NextAudioStamp();
+    }
+
+    auto const catalog = BuildCombinedAudioCatalog();
+    // 若当前无激活主麦，自动选择首只在线麦克风
+    bool activeMicOnline = false;
+    if (m_audioState.activeMicGlobalId.has_value())
+    {
+        for (auto const& d : catalog)
+        {
+            if (d.isInput && d.isOnline && d.globalId == *m_audioState.activeMicGlobalId)
+            {
+                activeMicOnline = true;
+                break;
+            }
+        }
+    }
+    if (!activeMicOnline)
+    {
+        for (auto const& d : catalog)
+        {
+            if (d.isInput && d.isOnline)
+            {
+                AudioMixer::StateReducer::SelectActiveMic(m_audioState, d.globalId, NextAudioStamp());
+                break;
+            }
+        }
+    }
+
+    // 为所有在线发声设备补全初始音量状态（默认第 1 台开启，其余默认静音等待多选点亮）
+    bool anyActiveOutput = false;
+    for (auto const& d : catalog)
+    {
+        if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
+        auto it = m_audioState.outputDevices.find(d.globalId);
+        if (it != m_audioState.outputDevices.end() && !it->second.muted)
+        {
+            anyActiveOutput = true;
+            break;
+        }
+    }
+    for (auto const& d : catalog)
+    {
+        if (d.isInput || !d.isOnline) continue;
+        if (m_audioState.outputDevices.find(d.globalId) == m_audioState.outputDevices.end())
+        {
+            bool const shouldUnmute = !anyActiveOutput && (d.hostId == localHostId);
+            if (shouldUnmute) anyActiveOutput = true;
+            m_audioState.outputDevices[d.globalId] = AudioMixer::VolumeMuteState{
+                50, 50, !shouldUnmute, NextAudioStamp()
+            };
+        }
+    }
+}
+
+void AppState::SyncAudioMixerRoutingAndHardware()
+{
+    if (!m_audioEngine) return;
+
+    std::string const localHostId = LocalAudioHostId();
+    int localHostVol = 100;
+    bool localHostMuted = false;
+    if (auto it = m_audioState.hostSources.find(localHostId); it != m_audioState.hostSources.end())
+    {
+        localHostVol = it->second.volume;
+        localHostMuted = it->second.muted;
+    }
+
+    auto const catalog = BuildCombinedAudioCatalog();
+    std::vector<AudioMixer::AudioEndpointDescriptor> remoteEndpoints;
+    for (auto const& d : catalog)
+    {
+        if (d.hostId != localHostId)
+        {
+            remoteEndpoints.push_back(d);
+            continue;
+        }
+        if (d.isInput || !d.isOnline) continue;
+
+        auto stIt = m_audioState.outputDevices.find(d.globalId);
+        int const outVol = (stIt != m_audioState.outputDevices.end()) ? stIt->second.volume : 50;
+        bool const outMuted = (stIt != m_audioState.outputDevices.end()) ? stIt->second.muted : true;
+
+        // 严格执行乘法级联硬件/数字防双重衰减拆分
+        auto const split = AudioMixer::ComputeCascadeGainSplit(
+            localHostVol, localHostMuted, outVol, outMuted, d.gainMode);
+
+        if (d.gainMode == AudioMixer::OutputGainControlMode::SmartMonitorBleAdb
+            || d.gainMode == AudioMixer::OutputGainControlMode::DdcHardwareVcp62)
+        {
+            if (d.linkedDisplayKey.has_value())
+            {
+                for (auto const& entry : m_monitors)
+                {
+                    if (!entry || entry->profile.id != *d.linkedDisplayKey) continue;
+                    if (entry->muted != split.hardwareMuted)
+                    {
+                        ToggleMuteForEntry(entry);
+                    }
+                    if (!split.hardwareMuted && static_cast<int>(std::lround(entry->volume)) != split.hardwareTargetPercent)
+                    {
+                        ApplyVolumeForEntry(entry, split.hardwareTargetPercent, std::chrono::milliseconds(60));
+                    }
+                    break;
+                }
+            }
+        }
+        else if (d.gainMode == AudioMixer::OutputGainControlMode::OsEndpointHardware)
+        {
+            m_audioEngine->SetEndpointHardwareVolume(d.globalId, split.hardwareTargetPercent, split.hardwareMuted);
+        }
+    }
+
+    bool const isWired = (m_peerState.activeLocalTransport == PeerLink::TransportKind::Wired
+        || m_peerState.activeIsLinkLocal);
+    m_audioEngine->ApplyDesiredRouting(
+        m_audioState,
+        remoteEndpoints,
+        m_remoteAudioSubscriptions,
+        m_autoSpeakerAecEnabled,
+        isWired);
+
+    SendAudioStreamSubscriptionToPeer();
+}
+
+void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload const& payload)
+{
+    std::string const targetId(payload.targetId);
+    auto const stamp = NextAudioStamp();
+    AudioMixer::AudioTileMutationPacket mut{};
+    mut.lamportSeq = stamp.lamportSeq;
+    mut.writerHostId = stamp.writerHostId;
+    bool sendFullSync = false;
+    bool sendTileMut = false;
+
+    switch (payload.op)
+    {
+    case TrayProtocol::AudioUiOp::SelectActiveMic:
+        if (!targetId.empty())
+        {
+            AudioMixer::StateReducer::SelectActiveMic(m_audioState, targetId, stamp);
+            sendFullSync = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::ToggleMicMute:
+        if (!targetId.empty())
+        {
+            AudioMixer::StateReducer::ToggleMicMute(m_audioState, targetId, stamp);
+            auto const& st = m_audioState.micStates[targetId];
+            mut.entityKind = "mic";
+            mut.entityId = targetId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::SetMicVolume:
+        if (!targetId.empty())
+        {
+            auto& st = m_audioState.micStates[targetId];
+            AudioMixer::StateReducer::SetVolume(st, payload.value, stamp);
+            mut.entityKind = "mic";
+            mut.entityId = targetId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::ToggleMicReceiver:
+        if (!targetId.empty())
+        {
+            bool const prev = m_audioState.micReceivers.contains(targetId)
+                ? m_audioState.micReceivers[targetId]
+                : (targetId == LocalAudioHostId());
+            m_audioState.micReceivers[targetId] = !prev;
+            m_audioState.micReceiverStamps[targetId] = stamp;
+            sendFullSync = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::ToggleHostMute:
+        if (!targetId.empty())
+        {
+            AudioMixer::StateReducer::ToggleHostMute(m_audioState, targetId, stamp);
+            auto const& st = m_audioState.hostSources[targetId];
+            mut.entityKind = "host";
+            mut.entityId = targetId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::SetHostVolume:
+        if (!targetId.empty())
+        {
+            auto& st = m_audioState.hostSources[targetId];
+            AudioMixer::StateReducer::SetVolume(st, payload.value, stamp);
+            mut.entityKind = "host";
+            mut.entityId = targetId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::ToggleOutputMute:
+        if (!targetId.empty())
+        {
+            AudioMixer::StateReducer::ToggleOutputMute(m_audioState, targetId, stamp);
+            auto const& st = m_audioState.outputDevices[targetId];
+            mut.entityKind = "output";
+            mut.entityId = targetId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    case TrayProtocol::AudioUiOp::SetOutputVolume:
+        if (!targetId.empty())
+        {
+            auto& st = m_audioState.outputDevices[targetId];
+            AudioMixer::StateReducer::SetVolume(st, payload.value, stamp);
+            mut.entityKind = "output";
+            mut.entityId = targetId;
+            mut.volume = st.volume;
+            mut.preMuteVolume = st.preMuteVolume;
+            mut.muted = st.muted;
+            sendTileMut = true;
+        }
+        break;
+    }
+
+    SyncAudioMixerRoutingAndHardware();
+    if (sendFullSync)
+    {
+        SendAudioStateSyncToPeer();
+    }
+    else if (sendTileMut)
+    {
+        SendAudioTileMutationToPeer(mut);
+    }
+    Notify();
+}
+
+void AppState::SetShowAudioMixerInPanel(bool show)
+{
+    m_showAudioMixerInPanel = show;
+    Config::SetShowAudioMixerInPanel(show);
+    Notify();
+}
+
+void AppState::SetAutoSpeakerAec(bool enabled)
+{
+    m_autoSpeakerAecEnabled = enabled;
+    Config::SetAutoSpeakerAecEnabled(enabled);
+    SyncAudioMixerRoutingAndHardware();
+    Notify();
+}
+
+void AppState::ToggleAllAudioHosts()
+{
+    std::vector<std::string> onlineHostIds;
+    onlineHostIds.push_back(LocalAudioHostId());
+    if (m_peerState.controlConnected && !m_peerState.peerHostId.empty())
+    {
+        onlineHostIds.push_back(m_peerState.peerHostId);
+    }
+
+    bool allUnmuted = true;
+    for (auto const& hid : onlineHostIds)
+    {
+        auto it = m_audioState.hostSources.find(hid);
+        if (it != m_audioState.hostSources.end() && (it->second.muted || it->second.volume <= 0))
+        {
+            allUnmuted = false;
+            break;
+        }
+    }
+
+    bool const targetMute = allUnmuted;
+    auto const stamp = NextAudioStamp();
+    for (auto const& hid : onlineHostIds)
+    {
+        auto& st = m_audioState.hostSources[hid];
+        if (targetMute)
+        {
+            if (st.volume > 0) st.preMuteVolume = st.volume;
+            st.muted = true;
+        }
+        else
+        {
+            st.muted = false;
+            if (st.volume <= 0)
+            {
+                st.volume = (st.preMuteVolume > 0) ? st.preMuteVolume : AudioMixer::kDefaultHostRestoreVolume;
+            }
+        }
+        st.stamp = stamp;
+    }
+
+    SyncAudioMixerRoutingAndHardware();
+    SendAudioStateSyncToPeer();
+    Notify();
+}
+
+void AppState::SetAudioExpandedColumn(int column)
+{
+    m_audioExpandedColumn = std::clamp(column, -1, 2);
+    Config::SetAudioExpandedColumn(m_audioExpandedColumn);
+    Notify();
+}
+
+void AppState::SendAudioSessionHandshakeToPeer()
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    if (!m_audioEngine) StartAudioMixer();
+
+    AudioMixer::AudioSessionHelloPacket hello{};
+    hello.v = 1;
+    hello.hostId = LocalAudioHostId();
+    hello.hostShortId = AudioMixer::DeriveHostShortId(hello.hostId);
+    hello.udpMediaPort = m_audioEngine ? m_audioEngine->GetBoundUdpPort() : PeerProtocol::kUdpAudioMediaPort;
+    hello.sessionKeyHex = m_localAudioSessionKeyHex;
+    hello.capabilities = { "pcm16_5ms", "dtx", "aec3" };
+    hello.osVersion = "Windows";
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioSessionHello,
+        AudioMixer::SerializeAudioSessionHello(hello));
+
+    SendAudioCatalogSyncToPeer();
+    SendAudioStateSyncToPeer();
+    SendAudioStreamSubscriptionToPeer();
+}
+
+void AppState::SendAudioCatalogSyncToPeer()
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    AudioMixer::AudioCatalogSyncPacket cat = m_localAudioCatalog;
+    cat.hostId = LocalAudioHostId();
+    // 将投影后的显示器扬声器一并同步给对端
+    auto const combined = BuildCombinedAudioCatalog();
+    cat.outputs.clear();
+    for (auto const& d : combined)
+    {
+        if (!d.isInput && d.hostId == cat.hostId)
+        {
+            cat.outputs.push_back(d);
+        }
+    }
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioCatalogSync,
+        AudioMixer::SerializeAudioCatalogSync(cat));
+}
+
+void AppState::SendAudioStateSyncToPeer()
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    AudioMixer::AudioMixerStateSyncPacket pkt{};
+    pkt.stateEpoch = ++m_audioStateEpoch;
+    pkt.writerHostId = LocalAudioHostId();
+    pkt.activeMicId = m_audioState.activeMicGlobalId;
+    pkt.activeMicSelectionStamp = m_audioState.activeMicSelectionStamp;
+    if (pkt.activeMicId.has_value())
+    {
+        if (auto it = m_audioState.micStates.find(*pkt.activeMicId); it != m_audioState.micStates.end())
+        {
+            pkt.micMuted = it->second.muted;
+            pkt.micVolume = it->second.volume;
+        }
+    }
+    pkt.micStates = m_audioState.micStates;
+    for (auto const& [hid, enabled] : m_audioState.micReceivers)
+    {
+        if (enabled) pkt.micReceiverHostIds.push_back(hid);
+    }
+    pkt.micReceivers = m_audioState.micReceivers;
+    pkt.micReceiverStamps = m_audioState.micReceiverStamps;
+    pkt.hostStates = m_audioState.hostSources;
+    pkt.outputStates = m_audioState.outputDevices;
+
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioMixerStateSync,
+        AudioMixer::SerializeAudioMixerStateSync(pkt));
+}
+
+void AppState::SendAudioTileMutationToPeer(AudioMixer::AudioTileMutationPacket const& mut)
+{
+    if (!m_peerLink || !m_peerState.controlConnected) return;
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioTileMutation,
+        AudioMixer::SerializeAudioTileMutation(mut));
+}
+
+void AppState::SendAudioStreamSubscriptionToPeer()
+{
+    if (!m_peerLink || !m_peerState.controlConnected || m_peerState.peerHostId.empty()) return;
+
+    std::string const localHostId = LocalAudioHostId();
+    auto const catalog = BuildCombinedAudioCatalog();
+
+    // 1. 是否需要拉取对端系统音源：本机有任意开启发声设备（或本机主麦开启 AEC3 需参考流），且对端音源未静音
+    bool localHasActiveOutput = false;
+    for (auto const& d : catalog)
+    {
+        if (d.isInput || d.hostId != localHostId || !d.isOnline || d.isSuspendedByDisconnect) continue;
+        auto it = m_audioState.outputDevices.find(d.globalId);
+        if (it != m_audioState.outputDevices.end() && !it->second.muted && it->second.volume > 0)
+        {
+            localHasActiveOutput = true;
+            break;
+        }
+    }
+    bool peerSourceUnmuted = true;
+    if (auto it = m_audioState.hostSources.find(m_peerState.peerHostId); it != m_audioState.hostSources.end())
+    {
+        peerSourceUnmuted = (!it->second.muted && it->second.volume > 0);
+    }
+    bool const wantSysAudio = localHasActiveOutput && peerSourceUnmuted;
+
+    // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、未闭麦，且本机勾选了接收收音
+    bool wantActiveMic = false;
+    if (m_audioState.activeMicGlobalId.has_value())
+    {
+        bool micOnPeer = false;
+        for (auto const& d : catalog)
+        {
+            if (d.isInput && d.globalId == *m_audioState.activeMicGlobalId && d.hostId == m_peerState.peerHostId)
+            {
+                micOnPeer = true;
+                break;
+            }
+        }
+        bool micMuted = false;
+        if (auto it = m_audioState.micStates.find(*m_audioState.activeMicGlobalId); it != m_audioState.micStates.end())
+        {
+            micMuted = it->second.muted || it->second.volume <= 0;
+        }
+        bool const localReceives = m_audioState.micReceivers.contains(localHostId)
+            ? m_audioState.micReceivers[localHostId]
+            : true;
+        wantActiveMic = micOnPeer && !micMuted && localReceives;
+    }
+
+    if (wantSysAudio == m_lastSentWantSystemAudio && wantActiveMic == m_lastSentWantActiveMic)
+    {
+        return;
+    }
+    m_lastSentWantSystemAudio = wantSysAudio;
+    m_lastSentWantActiveMic = wantActiveMic;
+
+    AudioMixer::AudioStreamSubscriptionPacket sub{};
+    sub.subscriberHostId = localHostId;
+    sub.wantSystemAudio = wantSysAudio;
+    sub.wantActiveMic = wantActiveMic;
+    sub.targetUdpPort = m_audioEngine ? m_audioEngine->GetBoundUdpPort() : PeerProtocol::kUdpAudioMediaPort;
+    m_peerLink->SendControlJson(
+        PeerProtocol::PeerMessageType::AudioStreamSubscription,
+        AudioMixer::SerializeAudioStreamSubscription(sub));
+}
+
+void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgType, std::string_view json)
+{
+    switch (msgType)
+    {
+    case PeerProtocol::PeerMessageType::AudioSessionHello:
+        if (auto pkt = AudioMixer::ParseAudioSessionHello(json))
+        {
+            std::array<uint8_t, AudioMixer::kSessionKeyBytes> key16{};
+            if (m_audioEngine && HexToBytes16(pkt->sessionKeyHex, key16))
+            {
+                m_audioEngine->ConfigurePeerSession(
+                    pkt->hostId,
+                    pkt->hostShortId != 0 ? pkt->hostShortId : AudioMixer::DeriveHostShortId(pkt->hostId),
+                    m_peerState.activePeerIp,
+                    pkt->udpMediaPort,
+                    key16);
+            }
+        }
+        break;
+
+    case PeerProtocol::PeerMessageType::AudioCatalogSync:
+        if (auto pkt = AudioMixer::ParseAudioCatalogSync(json))
+        {
+            m_remoteAudioCatalogs[pkt->hostId] = std::move(*pkt);
+            EnsureAudioMixerDefaults();
+            SyncAudioMixerRoutingAndHardware();
+            Notify();
+        }
+        break;
+
+    case PeerProtocol::PeerMessageType::AudioMixerStateSync:
+        if (auto pkt = AudioMixer::ParseAudioMixerStateSync(json))
+        {
+            AudioMixer::DistributedAudioMixerState remote{};
+            remote.activeMicGlobalId = pkt->activeMicId;
+            remote.activeMicSelectionStamp = pkt->activeMicSelectionStamp;
+            remote.micStates = pkt->micStates;
+            remote.micReceivers = pkt->micReceivers;
+            remote.micReceiverStamps = pkt->micReceiverStamps;
+            remote.hostSources = pkt->hostStates;
+            remote.outputDevices = pkt->outputStates;
+            if (pkt->stateEpoch > m_audioStateEpoch) m_audioStateEpoch = pkt->stateEpoch;
+            AudioMixer::StateReducer::MergeRemoteState(m_audioState, remote);
+            SyncAudioMixerRoutingAndHardware();
+            Notify();
+        }
+        break;
+
+    case PeerProtocol::PeerMessageType::AudioTileMutation:
+        if (auto pkt = AudioMixer::ParseAudioTileMutation(json))
+        {
+            if (pkt->lamportSeq > m_audioLamportClock) m_audioLamportClock = pkt->lamportSeq;
+            if (AudioMixer::StateReducer::ApplyTileMutation(m_audioState, *pkt))
+            {
+                SyncAudioMixerRoutingAndHardware();
+                Notify();
+            }
+        }
+        break;
+
+    case PeerProtocol::PeerMessageType::AudioGlobalVolumeStep:
+        if (auto pkt = AudioMixer::ParseAudioGlobalVolumeStep(json))
+        {
+            auto const catalog = BuildCombinedAudioCatalog();
+            AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+                m_audioState, catalog, pkt->action, pkt->deltaPct, NextAudioStamp());
+            SyncAudioMixerRoutingAndHardware();
+            Notify();
+        }
+        break;
+
+    case PeerProtocol::PeerMessageType::AudioStreamSubscription:
+        if (auto pkt = AudioMixer::ParseAudioStreamSubscription(json))
+        {
+            m_remoteAudioSubscriptions[pkt->subscriberHostId] = *pkt;
+            SyncAudioMixerRoutingAndHardware();
+        }
+        break;
+
+    case PeerProtocol::PeerMessageType::AudioDiagnosticStats:
+        if (auto pkt = AudioMixer::ParseAudioDiagnosticStats(json))
+        {
+            (void)pkt;
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+void AppState::HandleAudioOutputDisconnected(std::string const& endpointGlobalId, bool /*isPersonalHeadphone*/)
+{
+    auto const res = AudioMixer::StateReducer::HandleOutputDisconnected(
+        m_audioState,
+        m_localAudioCatalog.outputs,
+        endpointGlobalId,
+        NextAudioStamp());
+
+    if (res.shouldEngageLocalMuteGuard && m_audioEngine)
+    {
+        m_audioEngine->EngageAntiEmbarrassmentMuteGuard();
+        PublishAudioMixerVolumeHud(L"耳机已断开 · 已自动静音防外放");
+    }
+
+    SyncAudioMixerRoutingAndHardware();
+    SendAudioStateSyncToPeer();
+    Notify();
+}
+
+void AppState::HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted)
+{
+    auto const stamp = NextAudioStamp();
+    auto& st = m_audioState.outputDevices[endpointGlobalId];
+    st.volume = std::clamp(volume0To100, 0, 100);
+    if (st.volume > 0) st.preMuteVolume = st.volume;
+    st.muted = muted;
+    st.stamp = stamp;
+
+    AudioMixer::AudioTileMutationPacket mut{};
+    mut.entityKind = "output";
+    mut.entityId = endpointGlobalId;
+    mut.volume = st.volume;
+    mut.preMuteVolume = st.preMuteVolume;
+    mut.muted = st.muted;
+    mut.lamportSeq = stamp.lamportSeq;
+    mut.writerHostId = stamp.writerHostId;
+    SendAudioTileMutationToPeer(mut);
+    Notify();
+}
+
+void AppState::PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline)
+{
+    auto const catalog = BuildCombinedAudioCatalog();
+    int activeCount = 0;
+    int volSum = 0;
+    std::wstring singleName;
+
+    for (auto const& d : catalog)
+    {
+        if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
+        auto it = m_audioState.outputDevices.find(d.globalId);
+        if (it != m_audioState.outputDevices.end() && !it->second.muted)
+        {
+            ++activeCount;
+            volSum += std::clamp(it->second.volume, 0, 100);
+            if (activeCount == 1)
+            {
+                singleName = Util::Utf8ToWide(d.displayName);
+            }
+        }
+    }
+
+    HudPayload hud{};
+    hud.mode = TrayProtocol::HudMode::Volume;
+    hud.max = 100;
+    if (!overrideHeadline.empty())
+    {
+        hud.headline = overrideHeadline;
+        hud.value = 0;
+        hud.muted = true;
+    }
+    else if (activeCount == 0)
+    {
+        hud.headline = L"已静音";
+        hud.value = 0;
+        hud.muted = true;
+    }
+    else if (activeCount == 1)
+    {
+        hud.headline = singleName.empty() ? L"音频输出" : singleName;
+        hud.value = std::clamp(volSum, 0, 100);
+        hud.muted = (hud.value == 0);
+    }
+    else
+    {
+        hud.headline = L"混合输出 · " + std::to_wstring(activeCount) + L" 路";
+        hud.value = std::clamp(volSum / activeCount, 0, 100);
+        hud.muted = false;
+    }
+    FillHudTarget(hud, ActiveEntry(), CachedDisplayAtCursor());
+    m_hud = std::move(hud);
+    PublishHud();
 }
