@@ -529,6 +529,9 @@ func runAudioAecAndEngineTests() {
         )
         let (_, ringA) = try sink.acquireSlot(forSourceId: "host-a", targetGain: 1.0, targetLevelMs: 10.0)
         let (_, ringB) = try sink.acquireSlot(forSourceId: "host-b", targetGain: 1.0, targetLevelMs: 10.0)
+        try aaeExpect(sink.ringBuffer(forSourceId: "host-a") === ringA, "ringBuffer(forSourceId:) must return exact slot ring for host-a")
+        try aaeExpect(sink.ringBuffer(forSourceId: "host-b") === ringB, "ringBuffer(forSourceId:) must return exact slot ring for host-b")
+        try aaeExpect(sink.ringBuffer(forSourceId: "non-existent") == nil, "ringBuffer(forSourceId:) must return nil for unknown source")
 
         let frames = 240
         // Feed two loud stereo streams (L=0.8, R=0.4) and (L=0.6, R=0.8) -> summed L=1.4, R=1.2 -> limiter clamps <= 0.989
@@ -775,6 +778,210 @@ func runAudioAecAndEngineTests() {
         // Loss 5 (>4): pure silence 0.0
         try aaeExpectEqual(plcPeaks[4], 0.0, "PLC >4 consecutive losses must output pure silence")
         try aaeExpect(jb.packetLossPermille > 0, "packetLossPermille must reflect lost frames")
+    }
+
+    check("AudioUdpMediaEngine：非对称会话密钥双向 127.0.0.1 鉴权闭环与错钥必丢弃") {
+        let localKeyA = Data((0..<16).map { UInt8($0 * 11 + 5) })
+        let localKeyB = Data((0..<16).map { UInt8($0 * 13 + 9) })
+        try aaeExpect(localKeyA != localKeyB, "asymmetric test keys must differ")
+
+        let engineA = AudioUdpMediaEngine(localHostId: "host-asym-a", localHostShortId: 0x1122_3344)
+        let engineB = AudioUdpMediaEngine(localHostId: "host-asym-b", localHostShortId: 0x5566_7788)
+
+        let portA = try engineA.start(preferredPort: 59_610)
+        let portB = try engineB.start(preferredPort: portA)
+        defer {
+            engineA.stop()
+            engineB.stop()
+        }
+
+        // Peer inbound verification uses peer's advertised localSessionKey
+        try engineB.registerPeerSession(AudioUdpPeerSession(
+            hostId: engineA.localHostId,
+            hostShortId: engineA.localHostShortId,
+            sessionKey: localKeyA,
+            isWiredLink: true
+        ))
+        try engineA.registerPeerSession(AudioUdpPeerSession(
+            hostId: engineB.localHostId,
+            hostShortId: engineB.localHostShortId,
+            sessionKey: localKeyB,
+            isWiredLink: true
+        ))
+
+        // Outbound frames are signed with sender's own localSessionKey
+        try engineA.upsertSubscriber(AudioUdpSubscriber(
+            hostId: engineB.localHostId,
+            ip: "127.0.0.1",
+            port: portB,
+            sessionKey: localKeyA,
+            wantSystemAudio: true,
+            wantActiveMic: true
+        ))
+        try engineB.upsertSubscriber(AudioUdpSubscriber(
+            hostId: engineA.localHostId,
+            ip: "127.0.0.1",
+            port: portA,
+            sessionKey: localKeyB,
+            wantSystemAudio: true,
+            wantActiveMic: true
+        ))
+
+        let keyFromA = AudioStreamKey(sourceHostShortId: engineA.localHostShortId, streamKind: .hostSystemAudio)
+        let keyFromB = AudioStreamKey(sourceHostShortId: engineB.localHostShortId, streamKind: .hostSystemAudio)
+        let ringOnB = LockFreeAudioRingBuffer(requestedFrameCapacity: 4096, channels: 2, sampleRate: 48_000.0)
+        let ringOnA = LockFreeAudioRingBuffer(requestedFrameCapacity: 4096, channels: 2, sampleRate: 48_000.0)
+        engineB.addReceiveRingBuffer(ringOnB, for: keyFromA)
+        engineA.addReceiveRingBuffer(ringOnA, for: keyFromB)
+
+        let frameA: [Float] = (0..<(240 * 2)).map { i in
+            0.45 * sinf(2.0 * Float.pi * 800.0 * Float(i / 2) / 48_000.0)
+        }
+        let frameB: [Float] = (0..<(240 * 2)).map { i in
+            0.35 * cosf(2.0 * Float.pi * 1200.0 * Float(i / 2) / 48_000.0)
+        }
+
+        try aaeExpectEqual(engineA.sendSystemAudioFrame(interleavedStereo240: frameA), 1)
+        try aaeExpectEqual(engineB.sendSystemAudioFrame(interleavedStereo240: frameB), 1)
+
+        let biDeadline = Date().addingTimeInterval(0.5)
+        while Date() < biDeadline {
+            if ringOnB.availableToReadFrames >= 240 && ringOnA.availableToReadFrames >= 240 {
+                break
+            }
+            usleep(2_000)
+        }
+
+        try aaeExpectEqual(ringOnB.availableToReadFrames, 240, "Engine B must authenticate and decode A's frame using localKeyA")
+        try aaeExpectEqual(ringOnA.availableToReadFrames, 240, "Engine A must authenticate and decode B's frame using localKeyB")
+        try aaeExpectEqual(engineB.metricsSnapshot().droppedAuthFailures, 0)
+        try aaeExpectEqual(engineA.metricsSnapshot().droppedAuthFailures, 0)
+
+        // Drain valid frames
+        var drain = [Float](repeating: 0.0, count: 240 * 2)
+        drain.withUnsafeMutableBufferPointer { buf in
+            _ = ringOnB.read(into: buf.baseAddress!, frameCount: 240)
+            _ = ringOnA.read(into: buf.baseAddress!, frameCount: 240)
+        }
+
+        // Negative check: mis-signing with peer's key instead of sender's own localSessionKey MUST be rejected
+        try engineA.upsertSubscriber(AudioUdpSubscriber(
+            hostId: engineB.localHostId,
+            ip: "127.0.0.1",
+            port: portB,
+            sessionKey: localKeyB, // Wrong key!
+            wantSystemAudio: true,
+            wantActiveMic: false
+        ))
+        try engineB.upsertSubscriber(AudioUdpSubscriber(
+            hostId: engineA.localHostId,
+            ip: "127.0.0.1",
+            port: portA,
+            sessionKey: localKeyA, // Wrong key!
+            wantSystemAudio: true,
+            wantActiveMic: false
+        ))
+
+        try aaeExpectEqual(engineA.sendSystemAudioFrame(interleavedStereo240: frameA), 1)
+        try aaeExpectEqual(engineB.sendSystemAudioFrame(interleavedStereo240: frameB), 1)
+
+        let rejectDeadline = Date().addingTimeInterval(0.4)
+        while Date() < rejectDeadline {
+            if engineB.metricsSnapshot().droppedAuthFailures >= 1 && engineA.metricsSnapshot().droppedAuthFailures >= 1 {
+                break
+            }
+            usleep(2_000)
+        }
+
+        try aaeExpect(engineB.metricsSnapshot().droppedAuthFailures >= 1, "B must drop frame signed with wrong key")
+        try aaeExpect(engineA.metricsSnapshot().droppedAuthFailures >= 1, "A must drop frame signed with wrong key")
+        try aaeExpectEqual(ringOnB.availableToReadFrames, 0, "wrong-key frame must not enter B's ring buffer")
+        try aaeExpectEqual(ringOnA.availableToReadFrames, 0, "wrong-key frame must not enter A's ring buffer")
+    }
+
+    check("AudioUdpMediaEngine：多 Sink 并发扇出（相同 PCM 副本）与单 Sink 摘除隔离") {
+        let senderKey = Data((0..<16).map { UInt8($0 * 5 + 17) })
+        let sender = AudioUdpMediaEngine(localHostId: "host-fanout-tx", localHostShortId: 0xAA00_BB01)
+        let receiver = AudioUdpMediaEngine(localHostId: "host-fanout-rx", localHostShortId: 0xCC00_DD02)
+
+        let rxPort = try receiver.start(preferredPort: 59_640)
+        _ = try sender.start(preferredPort: rxPort)
+        defer {
+            sender.stop()
+            receiver.stop()
+        }
+
+        try receiver.registerPeerSession(AudioUdpPeerSession(
+            hostId: sender.localHostId,
+            hostShortId: sender.localHostShortId,
+            sessionKey: senderKey,
+            isWiredLink: true
+        ))
+        try sender.upsertSubscriber(AudioUdpSubscriber(
+            hostId: receiver.localHostId,
+            ip: "127.0.0.1",
+            port: rxPort,
+            sessionKey: senderKey,
+            wantSystemAudio: true,
+            wantActiveMic: false
+        ))
+
+        let streamKey = AudioStreamKey(sourceHostShortId: sender.localHostShortId, streamKind: .hostSystemAudio)
+        let ring1 = LockFreeAudioRingBuffer(requestedFrameCapacity: 4096, channels: 2, sampleRate: 48_000.0)
+        let ring2 = LockFreeAudioRingBuffer(requestedFrameCapacity: 4096, channels: 2, sampleRate: 48_000.0)
+        receiver.addReceiveRingBuffer(ring1, for: streamKey)
+        receiver.addReceiveRingBuffer(ring2, for: streamKey)
+
+        let frame1: [Float] = (0..<(240 * 2)).map { i in
+            0.5 * sinf(2.0 * Float.pi * 750.0 * Float(i / 2) / 48_000.0)
+        }
+        try aaeExpectEqual(sender.sendSystemAudioFrame(interleavedStereo240: frame1), 1)
+
+        let fanoutDeadline = Date().addingTimeInterval(0.5)
+        while Date() < fanoutDeadline {
+            if ring1.availableToReadFrames >= 240 && ring2.availableToReadFrames >= 240 {
+                break
+            }
+            usleep(2_000)
+        }
+
+        try aaeExpectEqual(ring1.availableToReadFrames, 240, "ring1 must receive fanned-out stereo frame")
+        try aaeExpectEqual(ring2.availableToReadFrames, 240, "ring2 must receive fanned-out stereo frame")
+
+        var out1 = [Float](repeating: 0.0, count: 240 * 2)
+        var out2 = [Float](repeating: 0.0, count: 240 * 2)
+        let r1 = out1.withUnsafeMutableBufferPointer { ring1.read(into: $0.baseAddress!, frameCount: 240) }
+        let r2 = out2.withUnsafeMutableBufferPointer { ring2.read(into: $0.baseAddress!, frameCount: 240) }
+        try aaeExpectEqual(r1, 240)
+        try aaeExpectEqual(r2, 240)
+        try aaeExpectEqual(out1, out2, "both fanned-out rings must receive identical decoded PCM samples")
+
+        var maxErr: Float = 0.0
+        for i in 0..<out1.count {
+            let err = abs(out1[i] - frame1[i])
+            if err > maxErr { maxErr = err }
+        }
+        try aaeExpect(maxErr < 0.001, "decoded fan-out PCM error too high: \(maxErr)")
+
+        // Remove ring1 -> only ring2 should continue receiving subsequent frames
+        receiver.removeReceiveRingBuffer(ring1, for: streamKey)
+
+        let frame2: [Float] = (0..<(240 * 2)).map { i in
+            0.4 * cosf(2.0 * Float.pi * 1100.0 * Float(i / 2) / 48_000.0)
+        }
+        try aaeExpectEqual(sender.sendSystemAudioFrame(interleavedStereo240: frame2), 1)
+
+        let secondDeadline = Date().addingTimeInterval(0.5)
+        while Date() < secondDeadline {
+            if ring2.availableToReadFrames >= 240 {
+                break
+            }
+            usleep(2_000)
+        }
+        usleep(20_000)
+
+        try aaeExpectEqual(ring1.availableToReadFrames, 0, "removed ring1 must stop receiving frames")
+        try aaeExpectEqual(ring2.availableToReadFrames, 240, "remaining ring2 must continue receiving frames")
     }
 
     if failed > 0 {

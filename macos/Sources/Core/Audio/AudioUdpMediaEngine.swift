@@ -501,9 +501,10 @@ public final class AudioUdpMediaEngine {
     private final class ReceiveStreamState {
         let key: AudioStreamKey
         let jitterBuffer: AudioAdaptiveJitterBuffer
-        var ringBuffer: LockFreeAudioRingBuffer
+        var attachedRings: [ObjectIdentifier: LockFreeAudioRingBuffer]
+        var primaryRingBuffer: LockFreeAudioRingBuffer?
 
-        init(key: AudioStreamKey, isWiredLink: Bool, ringBuffer: LockFreeAudioRingBuffer) {
+        init(key: AudioStreamKey, isWiredLink: Bool, initialRing: LockFreeAudioRingBuffer? = nil) {
             self.key = key
             let channels = (key.streamKind == .hostSystemAudio) ? 2 : 1
             let frameSamples = (key.streamKind == .hostSystemAudio)
@@ -514,7 +515,13 @@ public final class AudioUdpMediaEngine {
                 frameSamples: frameSamples,
                 isWiredLink: isWiredLink
             )
-            self.ringBuffer = ringBuffer
+            if let initialRing {
+                self.attachedRings = [ObjectIdentifier(initialRing): initialRing]
+                self.primaryRingBuffer = initialRing
+            } else {
+                self.attachedRings = [:]
+                self.primaryRingBuffer = nil
+            }
         }
     }
 
@@ -718,34 +725,86 @@ public final class AudioUdpMediaEngine {
         lock.unlock()
     }
 
-    /// 绑定或获取某远端音频流的无锁接收环形缓冲区（可直接绑定至 `CoreAudioDirectedOutputSink` 的音源槽）。
+    /// 为某远端音频流添加一个无锁接收环形缓冲区（支持多 Sink / AEC3 参考流并发扇出）。
     @discardableResult
-    public func attachReceiveRingBuffer(
+    public func addReceiveRingBuffer(
         _ ringBuffer: LockFreeAudioRingBuffer,
         for key: AudioStreamKey
     ) -> LockFreeAudioRingBuffer {
         lock.lock()
         defer { lock.unlock() }
+        let id = ObjectIdentifier(ringBuffer)
         if let existing = receiveStreams[key] {
-            existing.ringBuffer = ringBuffer
+            existing.attachedRings[id] = ringBuffer
+            if existing.primaryRingBuffer == nil {
+                existing.primaryRingBuffer = ringBuffer
+            }
             return ringBuffer
         }
         let wired = peersByShortId[key.sourceHostShortId]?.isWiredLink ?? true
-        let state = ReceiveStreamState(key: key, isWiredLink: wired, ringBuffer: ringBuffer)
+        let state = ReceiveStreamState(key: key, isWiredLink: wired, initialRing: ringBuffer)
         receiveStreams[key] = state
         return ringBuffer
+    }
+
+    /// 移除指定远端音频流上的某个已挂载接收环形缓冲区（销毁 Sink / 退出 AEC3 时防泄漏）。
+    public func removeReceiveRingBuffer(
+        _ ringBuffer: LockFreeAudioRingBuffer,
+        for key: AudioStreamKey
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = receiveStreams[key] else { return }
+        let id = ObjectIdentifier(ringBuffer)
+        existing.attachedRings.removeValue(forKey: id)
+        if let primary = existing.primaryRingBuffer, ObjectIdentifier(primary) == id {
+            existing.primaryRingBuffer = existing.attachedRings.values.first
+        }
+    }
+
+    /// 从所有远端音频流中移除指定接收环形缓冲区。
+    public func removeReceiveRingBuffer(_ ringBuffer: LockFreeAudioRingBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = ObjectIdentifier(ringBuffer)
+        for state in receiveStreams.values {
+            state.attachedRings.removeValue(forKey: id)
+            if let primary = state.primaryRingBuffer, ObjectIdentifier(primary) == id {
+                state.primaryRingBuffer = state.attachedRings.values.first
+            }
+        }
+    }
+
+    /// 绑定或获取某远端音频流的无锁接收环形缓冲区（向后兼容入口，等价于 `addReceiveRingBuffer`）。
+    @discardableResult
+    public func attachReceiveRingBuffer(
+        _ ringBuffer: LockFreeAudioRingBuffer,
+        for key: AudioStreamKey
+    ) -> LockFreeAudioRingBuffer {
+        addReceiveRingBuffer(ringBuffer, for: key)
     }
 
     public func receiveRingBuffer(for key: AudioStreamKey) -> LockFreeAudioRingBuffer {
         lock.lock()
         defer { lock.unlock() }
         if let existing = receiveStreams[key] {
-            return existing.ringBuffer
+            if let primary = existing.primaryRingBuffer {
+                return primary
+            }
+            if let anyRing = existing.attachedRings.values.first {
+                existing.primaryRingBuffer = anyRing
+                return anyRing
+            }
+            let channels = (key.streamKind == .hostSystemAudio) ? 2 : 1
+            let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: channels, sampleRate: 48_000.0)
+            existing.attachedRings[ObjectIdentifier(ring)] = ring
+            existing.primaryRingBuffer = ring
+            return ring
         }
         let channels = (key.streamKind == .hostSystemAudio) ? 2 : 1
         let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: channels, sampleRate: 48_000.0)
         let wired = peersByShortId[key.sourceHostShortId]?.isWiredLink ?? true
-        receiveStreams[key] = ReceiveStreamState(key: key, isWiredLink: wired, ringBuffer: ring)
+        receiveStreams[key] = ReceiveStreamState(key: key, isWiredLink: wired, initialRing: ring)
         return ring
     }
 
@@ -963,12 +1022,16 @@ public final class AudioUdpMediaEngine {
             targetStream = receiveStreams.values.first
         }
 
+        let ringLevelMs = targetStream?.primaryRingBuffer?.levelMs
+            ?? targetStream?.attachedRings.values.first?.levelMs
+            ?? 0.0
+
         return AudioDiagnosticStatsPacket(
             hostId: localHostId,
             jitterMs: targetStream?.jitterBuffer.jitterMs ?? 0.0,
             packetLossPermille: targetStream?.jitterBuffer.packetLossPermille ?? 0,
             asrcRatioPpm: asrcRatioPpm,
-            ringLevelMs: targetStream?.ringBuffer.levelMs ?? 0.0,
+            ringLevelMs: ringLevelMs,
             aecDelayMs: aecDelayMs,
             aecErleDb: aecErleDb
         )
@@ -1097,7 +1160,8 @@ public final class AudioUdpMediaEngine {
         )
 
         var readyFrames: [AudioAdaptiveJitterBuffer.PopOutput] = []
-        var targetRing: LockFreeAudioRingBuffer?
+        var targetRings: [LockFreeAudioRingBuffer] = []
+        var streamChannels = 1
         var heartbeatCb: ((AudioStreamKey, UInt32) -> Void)?
         var decodedCb: ((AudioStreamKey, UInt32, Int) -> Void)?
 
@@ -1106,9 +1170,7 @@ public final class AudioUdpMediaEngine {
         if let existing = receiveStreams[key] {
             streamState = existing
         } else {
-            let ch = (key.streamKind == .hostSystemAudio) ? 2 : 1
-            let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: ch, sampleRate: 48_000.0)
-            streamState = ReceiveStreamState(key: key, isWiredLink: peer.isWiredLink, ringBuffer: ring)
+            streamState = ReceiveStreamState(key: key, isWiredLink: peer.isWiredLink, initialRing: nil)
             receiveStreams[key] = streamState
         }
 
@@ -1129,25 +1191,28 @@ public final class AudioUdpMediaEngine {
         }
 
         readyFrames = streamState.jitterBuffer.drainReadyFrames()
-        targetRing = streamState.ringBuffer
+        targetRings = Array(streamState.attachedRings.values)
+        streamChannels = max(1, streamState.jitterBuffer.channels)
         heartbeatCb = _onHeartbeatReceived
         decodedCb = _onFrameDecoded
         lock.unlock()
 
-        if let targetRing {
-            for item in readyFrames {
-                switch item {
-                case .audio(let seq, let samples):
-                    _ = targetRing.write(interleavedSamples: samples)
-                    decodedCb?(key, seq, samples.count / targetRing.channels)
-                case .plc(let seq, _, let samples):
-                    _ = targetRing.write(interleavedSamples: samples)
-                    decodedCb?(key, seq, samples.count / targetRing.channels)
-                case .dtxSilence:
-                    heartbeatCb?(key, verifiedHeader.seq)
-                case .empty:
-                    break
+        for item in readyFrames {
+            switch item {
+            case .audio(let seq, let samples):
+                for ring in targetRings {
+                    _ = ring.write(interleavedSamples: samples)
                 }
+                decodedCb?(key, seq, samples.count / streamChannels)
+            case .plc(let seq, _, let samples):
+                for ring in targetRings {
+                    _ = ring.write(interleavedSamples: samples)
+                }
+                decodedCb?(key, seq, samples.count / streamChannels)
+            case .dtxSilence:
+                heartbeatCb?(key, verifiedHeader.seq)
+            case .empty:
+                break
             }
         }
     }

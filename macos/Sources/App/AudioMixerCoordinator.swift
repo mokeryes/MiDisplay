@@ -95,19 +95,28 @@ final class AudioMixerCoordinator: ObservableObject {
         let lock = NSLock()
         let processTapCapture: CoreAudioProcessTapCapture
         let udpEngine: AudioUdpMediaEngine
+        let virtualMicBridge: MacVirtualMicBridge
         let referenceMixer: LoudspeakerReferenceMixer
         let aecEngine: AcousticEchoCanceller
         var sinks: [CoreAudioDirectedOutputSink] = []
+        var localHostFeedRings: [LockFreeAudioRingBuffer] = []
         var aecEnabled: Bool = false
+        var remoteAecRefRing: LockFreeAudioRingBuffer?
+        var remotePeerAecWeight: Float = 0.0
+        var remoteLocalHostAecWeight: Float = 0.0
+        var remoteMicRing: LockFreeAudioRingBuffer?
+        var localReceivesMic: Bool = true
 
         init(
             processTapCapture: CoreAudioProcessTapCapture,
             udpEngine: AudioUdpMediaEngine,
+            virtualMicBridge: MacVirtualMicBridge,
             referenceMixer: LoudspeakerReferenceMixer,
             aecEngine: AcousticEchoCanceller
         ) {
             self.processTapCapture = processTapCapture
             self.udpEngine = udpEngine
+            self.virtualMicBridge = virtualMicBridge
             self.referenceMixer = referenceMixer
             self.aecEngine = aecEngine
             stopFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
@@ -122,7 +131,21 @@ final class AudioMixerCoordinator: ObservableObject {
         }
     }
 
+    private struct RemoteSinkRingAttachment {
+        let peerId: String
+        let key: AudioStreamKey
+        let ring: LockFreeAudioRingBuffer
+    }
+
+    private struct StreamRingAttachment {
+        let key: AudioStreamKey
+        let ring: LockFreeAudioRingBuffer
+    }
+
     private var localOutputSinks: [String: CoreAudioDirectedOutputSink] = [:] // key: globalId
+    private var sinkRemoteAttachments: [String: RemoteSinkRingAttachment] = [:] // key: output globalId
+    private var remoteAecRefAttachment: StreamRingAttachment?
+    private var remoteMicAttachment: StreamRingAttachment?
     private var pumpThread: Thread?
     private let pumpBox: PumpBox
 
@@ -185,6 +208,7 @@ final class AudioMixerCoordinator: ObservableObject {
         self.pumpBox = PumpBox(
             processTapCapture: self.processTapCapture,
             udpEngine: udp,
+            virtualMicBridge: self.virtualMicBridge,
             referenceMixer: self.referenceMixer,
             aecEngine: self.aecEngine
         )
@@ -228,13 +252,26 @@ final class AudioMixerCoordinator: ObservableObject {
         pendingThrottleMutations.removeAll()
 
         stopAudioPumpThread()
+        detachRemoteAecRefRing()
+        detachRemoteMicRing()
         processTapCapture.stop()
         micCaptureEngine.stop()
         virtualMicBridge.stop()
-        for sink in localOutputSinks.values {
+        for (id, sink) in localOutputSinks {
+            detachRemoteRing(forOutputGlobalId: id, sink: sink)
             sink.stop()
         }
         localOutputSinks.removeAll()
+        sinkRemoteAttachments.removeAll()
+        pumpBox.lock.lock()
+        pumpBox.sinks = []
+        pumpBox.localHostFeedRings = []
+        pumpBox.aecEnabled = false
+        pumpBox.remoteAecRefRing = nil
+        pumpBox.remotePeerAecWeight = 0.0
+        pumpBox.remoteLocalHostAecWeight = 0.0
+        pumpBox.remoteMicRing = nil
+        pumpBox.lock.unlock()
         udpEngine.stop()
         aecEngine.setEngaged(false)
     }
@@ -1047,6 +1084,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
         // 1. Immediately tear down bound AUHAL sink
         if let sink = localOutputSinks.removeValue(forKey: globalId) {
+            detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
             sink.stop()
         }
 
@@ -1098,9 +1136,12 @@ final class AudioMixerCoordinator: ObservableObject {
     // MARK: Pipeline Reconciliation (DirectHardwareBypass / ManagedMixerGraph / AEC3 / Subscriptions)
 
     private func reconcileAudioPipeline() {
+        syncUdpSubscribersFromCachedSubscriptions()
+
         let hostId = localHostId
         let defaultUid = CoreAudioEndpointCatalogReader().readDefaultOutputDeviceUid()
         let defaultGlobalId = defaultUid.map { AudioEndpointDescriptor.makeGlobalId(hostId: hostId, platformUid: $0) }
+        let peerId = (peerLink?.isConnected == true) ? peerLink?.connectedPeerHostId : nil
 
         let activeLocalOutputs = allEndpointsCatalog.filter { desc in
             !desc.isInput
@@ -1115,13 +1156,16 @@ final class AudioMixerCoordinator: ObservableObject {
                 && !desc.isSuspendedByDisconnect
                 && (mixerState.outputDevices[desc.globalId]?.muted == false)
         }
+        let remoteActiveLoudspeakers = activeAllOutputs.filter { desc in
+            desc.hostId != hostId && desc.isLoudspeakerOutput
+        }
 
-        let hasRemoteSubscribersToLocalSystemAudio = peerSubscriptionByHostId.values.contains { $0.wantSystemAudio }
-        let hasIncomingRemoteSystemAudio: Bool = {
-            guard peerLink?.isConnected == true,
-                  let peerId = peerLink?.connectedPeerHostId else { return false }
-            let peerHostOn = mixerState.hostSources[peerId]?.muted == false
-            return peerHostOn && !activeLocalOutputs.isEmpty
+        let isLocalActiveMic: Bool = {
+            guard let micId = mixerState.activeMicGlobalId,
+                  let micDesc = allEndpointsCatalog.first(where: { $0.globalId == micId && $0.isInput }) else {
+                return false
+            }
+            return micDesc.hostId == hostId
         }()
 
         let localHostState = mixerState.hostSources[hostId] ?? VolumeMuteState(volume: 100, muted: false)
@@ -1138,6 +1182,13 @@ final class AudioMixerCoordinator: ObservableObject {
             aecCurrentlyActive = shouldAec
         }
 
+        let hasRemoteSubscribersToLocalSystemAudio = peerSubscriptionByHostId.values.contains { $0.wantSystemAudio }
+        let hasIncomingRemoteSystemAudio: Bool = {
+            guard let peerId else { return false }
+            let peerHostOn = mixerState.hostSources[peerId]?.muted == false
+            return peerHostOn && (!activeLocalOutputs.isEmpty || (shouldAec && isLocalActiveMic))
+        }()
+
         let bypass = AudioBypassPolicy.shouldUseDirectHardwareBypass(
             hasIncomingRemoteStreams: hasIncomingRemoteSystemAudio,
             hasRemoteSubscribersToLocalSystemAudio: hasRemoteSubscribersToLocalSystemAudio,
@@ -1153,14 +1204,16 @@ final class AudioMixerCoordinator: ObservableObject {
         }
 
         if bypass {
-            stopAudioPumpThread()
             if processTapCapture.isRunning {
                 processTapCapture.stop()
             }
-            for sink in localOutputSinks.values {
+            for (id, sink) in localOutputSinks {
+                detachRemoteRing(forOutputGlobalId: id, sink: sink)
                 sink.stop()
             }
             localOutputSinks.removeAll()
+            sinkRemoteAttachments.removeAll()
+            detachRemoteAecRefRing()
         } else {
             // ManagedMixerGraph mode: start ProcessTap if supported and needed
             let needLocalCapture = (!localHostState.muted && (hasRemoteSubscribersToLocalSystemAudio || !activeLocalOutputs.isEmpty))
@@ -1178,18 +1231,101 @@ final class AudioMixerCoordinator: ObservableObject {
 
             reconcileLocalOutputSinks(activeLocalOutputs: activeLocalOutputs)
             applyDigitalGainsToLocalSinks()
-            ensureAudioPumpThreadRunning(aecActive: shouldAec)
+            reconcileRemoteAecRefRing(
+                shouldAec: shouldAec,
+                isLocalActiveMic: isLocalActiveMic,
+                peerId: peerId,
+                remoteActiveLoudspeakers: remoteActiveLoudspeakers
+            )
         }
 
-        reconcileMicPipeline()
-        sendStreamSubscriptionIfNeeded(activeLocalOutputs: activeLocalOutputs)
+        let needRemoteMicPump = reconcileMicPipeline()
+
+        // Compute cross-host remote loudspeaker AEC3 weights when mic is on Mac and Windows has active loudspeakers
+        let remotePeerAecWeight: Float = {
+            guard !bypass, shouldAec, isLocalActiveMic,
+                  let peerId,
+                  !remoteActiveLoudspeakers.isEmpty else { return 0.0 }
+            let peerHostState = mixerState.hostSources[peerId] ?? VolumeMuteState(volume: 80, muted: false)
+            guard !peerHostState.muted else { return 0.0 }
+            let hostGain = Float(max(0, min(100, peerHostState.volume))) / 100.0
+            var sum: Float = 0.0
+            for desc in remoteActiveLoudspeakers {
+                let outVol = mixerState.outputDevices[desc.globalId]?.volume ?? AudioMixerStateReducer.outputDefaultVolume
+                sum += hostGain * (Float(max(0, min(100, outVol))) / 100.0)
+            }
+            return min(2.0, sum)
+        }()
+
+        let remoteLocalHostAecWeight: Float = {
+            guard !bypass, shouldAec, isLocalActiveMic,
+                  !localHostState.muted,
+                  hasRemoteSubscribersToLocalSystemAudio,
+                  !remoteActiveLoudspeakers.isEmpty else { return 0.0 }
+            let hostGain = Float(max(0, min(100, localHostState.volume))) / 100.0
+            var sum: Float = 0.0
+            for desc in remoteActiveLoudspeakers {
+                let outVol = mixerState.outputDevices[desc.globalId]?.volume ?? AudioMixerStateReducer.outputDefaultVolume
+                sum += hostGain * (Float(max(0, min(100, outVol))) / 100.0)
+            }
+            return min(2.0, sum)
+        }()
+
+        let activeSinks = Array(localOutputSinks.values)
+        let localFeedRings = activeSinks.compactMap { $0.ringBuffer(forSourceId: hostId) }
+        let localReceivesMic = mixerState.micReceivers[hostId] ?? true
+
+        pumpBox.lock.lock()
+        pumpBox.sinks = activeSinks
+        pumpBox.localHostFeedRings = localFeedRings
+        pumpBox.aecEnabled = (!bypass && shouldAec)
+        pumpBox.remoteAecRefRing = remoteAecRefAttachment?.ring
+        pumpBox.remotePeerAecWeight = remotePeerAecWeight
+        pumpBox.remoteLocalHostAecWeight = remoteLocalHostAecWeight
+        pumpBox.remoteMicRing = remoteMicAttachment?.ring
+        pumpBox.localReceivesMic = localReceivesMic
+        pumpBox.lock.unlock()
+
+        if !bypass || needRemoteMicPump {
+            ensureAudioPumpThreadRunning()
+        } else {
+            stopAudioPumpThread()
+        }
+
+        sendStreamSubscriptionIfNeeded(
+            activeLocalOutputs: activeLocalOutputs,
+            shouldEnableAecForCurrentTopology: shouldAec,
+            isLocalActiveMic: isLocalActiveMic
+        )
+    }
+
+    private func detachRemoteRing(forOutputGlobalId globalId: String, sink: CoreAudioDirectedOutputSink? = nil) {
+        if let attachment = sinkRemoteAttachments.removeValue(forKey: globalId) {
+            udpEngine.removeReceiveRingBuffer(attachment.ring, for: attachment.key)
+            sink?.releaseSlot(forSourceId: attachment.peerId)
+        }
+    }
+
+    private func detachRemoteAecRefRing() {
+        if let attachment = remoteAecRefAttachment {
+            udpEngine.removeReceiveRingBuffer(attachment.ring, for: attachment.key)
+            remoteAecRefAttachment = nil
+        }
+    }
+
+    private func detachRemoteMicRing() {
+        if let attachment = remoteMicAttachment {
+            udpEngine.removeReceiveRingBuffer(attachment.ring, for: attachment.key)
+            remoteMicAttachment = nil
+        }
     }
 
     private func reconcileLocalOutputSinks(activeLocalOutputs: [AudioEndpointDescriptor]) {
         let activeIds = Set(activeLocalOutputs.map(\.globalId))
 
-        // Stop sinks no longer active
+        // Stop sinks no longer active and detach their UDP receive rings
         for (id, sink) in localOutputSinks where !activeIds.contains(id) {
+            detachRemoteRing(forOutputGlobalId: id, sink: sink)
             sink.stop()
             localOutputSinks.removeValue(forKey: id)
         }
@@ -1210,74 +1346,163 @@ final class AudioMixerCoordinator: ObservableObject {
                     self?.handleLocalHeadphoneDisconnected(deviceUid: uid, displayName: desc.displayName)
                 }
             }
-            // Acquire slots for local host & connected peer
+            // Acquire local host slot before starting AUHAL sink
             _ = try? sink.acquireSlot(forSourceId: localHostId, targetGain: 1.0, targetLevelMs: 10.0)
-            if let peerId = peerLink?.connectedPeerHostId,
-               let peerShortId = peerShortIdByHostId[peerId] {
-                if let (_, ring) = try? sink.acquireSlot(forSourceId: peerId, targetGain: 1.0, targetLevelMs: 10.0) {
-                    udpEngine.attachReceiveRingBuffer(
-                        ring,
-                        for: AudioStreamKey(sourceHostShortId: peerShortId, streamKind: .hostSystemAudio)
-                    )
-                }
-            }
             if (try? sink.start()) != nil {
                 localOutputSinks[desc.globalId] = sink
             }
         }
 
-        pumpBox.lock.lock()
-        pumpBox.sinks = Array(localOutputSinks.values)
-        pumpBox.lock.unlock()
+        // Ensure ALL active sinks (both newly created and pre-existing) have local + peer fan-out slots mounted
+        let peerId = (peerLink?.isConnected == true) ? peerLink?.connectedPeerHostId : nil
+        let peerShortId = peerId.flatMap { peerShortIdByHostId[$0] }
+
+        for (globalId, sink) in localOutputSinks {
+            if sink.ringBuffer(forSourceId: localHostId) == nil {
+                _ = try? sink.acquireSlot(forSourceId: localHostId, targetGain: 1.0, targetLevelMs: 10.0)
+            }
+
+            if let peerId, let peerShortId {
+                let targetKey = AudioStreamKey(sourceHostShortId: peerShortId, streamKind: .hostSystemAudio)
+                if let existing = sinkRemoteAttachments[globalId],
+                   existing.peerId == peerId,
+                   existing.key == targetKey,
+                   sink.ringBuffer(forSourceId: peerId) != nil {
+                    continue
+                }
+                detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
+                let initialPeerGain: Float = {
+                    guard let desc = allEndpointsCatalog.first(where: { $0.globalId == globalId }),
+                          let outState = mixerState.outputDevices[globalId] else {
+                        return 0.0
+                    }
+                    let peerHostState = mixerState.hostSources[peerId] ?? VolumeMuteState(volume: 80, muted: false)
+                    return AudioCascadeGainCalculator.compute(
+                        hostVolume: peerHostState.volume,
+                        hostMuted: peerHostState.muted,
+                        outputVolume: outState.volume,
+                        outputMuted: outState.muted,
+                        gainMode: desc.gainMode
+                    ).digitalStreamMultiplier
+                }()
+                if let (_, ring) = try? sink.acquireSlot(forSourceId: peerId, targetGain: initialPeerGain, targetLevelMs: 10.0) {
+                    udpEngine.addReceiveRingBuffer(ring, for: targetKey)
+                    sinkRemoteAttachments[globalId] = RemoteSinkRingAttachment(
+                        peerId: peerId,
+                        key: targetKey,
+                        ring: ring
+                    )
+                }
+            } else {
+                detachRemoteRing(forOutputGlobalId: globalId, sink: sink)
+            }
+        }
     }
 
-    private func reconcileMicPipeline() {
+    private func reconcileRemoteAecRefRing(
+        shouldAec: Bool,
+        isLocalActiveMic: Bool,
+        peerId: String?,
+        remoteActiveLoudspeakers: [AudioEndpointDescriptor]
+    ) {
+        guard shouldAec,
+              isLocalActiveMic,
+              !remoteActiveLoudspeakers.isEmpty,
+              let peerId,
+              let peerShortId = peerShortIdByHostId[peerId] else {
+            detachRemoteAecRefRing()
+            return
+        }
+
+        let targetKey = AudioStreamKey(sourceHostShortId: peerShortId, streamKind: .hostSystemAudio)
+        if let existing = remoteAecRefAttachment, existing.key == targetKey {
+            return
+        }
+        detachRemoteAecRefRing()
+        let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: 2, sampleRate: 48_000.0)
+        udpEngine.addReceiveRingBuffer(ring, for: targetKey)
+        remoteAecRefAttachment = StreamRingAttachment(key: targetKey, ring: ring)
+    }
+
+    @discardableResult
+    private func reconcileMicPipeline() -> Bool {
         let hostId = localHostId
         let localReceivesMic = mixerState.micReceivers[hostId] ?? true
+        let bridgeAvailable = virtualMicBridge.status.isAvailable
         virtualMicBridge.setLocalReceiveEnabled(localReceivesMic)
 
         guard let activeMicId = mixerState.activeMicGlobalId,
               let micDesc = allEndpointsCatalog.first(where: { $0.globalId == activeMicId && $0.isInput }) else {
             if micCaptureEngine.isRunning { micCaptureEngine.stop() }
-            return
+            detachRemoteMicRing()
+            if virtualMicBridge.isRunning { virtualMicBridge.stop() }
+            return false
         }
 
         let isLocalMic = (micDesc.hostId == hostId)
         let remoteWantsMic = peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
-        let needMicCapture = isLocalMic && !micMuted && (remoteWantsMic || (localReceivesMic && virtualMicStatus.isAvailable))
+        let needMicCapture = isLocalMic && !micMuted && (remoteWantsMic || (localReceivesMic && bridgeAvailable))
 
         micCaptureEngine.setSoftwareGain(volumePercent: micVolume, globalMuted: micMuted)
 
-        if needMicCapture {
-            if let ep = localEndpointsRaw.first(where: { $0.deviceUid == micDesc.platformUid && $0.isInput }) {
-                if !micCaptureEngine.isRunning {
-                    _ = try? micCaptureEngine.start(deviceId: ep.deviceId)
+        if isLocalMic {
+            detachRemoteMicRing()
+            if needMicCapture {
+                if let ep = localEndpointsRaw.first(where: { $0.deviceUid == micDesc.platformUid && $0.isInput }) {
+                    if !micCaptureEngine.isRunning {
+                        _ = try? micCaptureEngine.start(deviceId: ep.deviceId)
+                    }
+                }
+                if localReceivesMic && bridgeAvailable {
+                    if !virtualMicBridge.isRunning {
+                        _ = try? virtualMicBridge.start()
+                    }
+                } else if virtualMicBridge.isRunning {
+                    virtualMicBridge.stop()
+                }
+            } else {
+                if micCaptureEngine.isRunning {
+                    micCaptureEngine.stop()
+                }
+                if virtualMicBridge.isRunning {
+                    virtualMicBridge.stop()
                 }
             }
-            if localReceivesMic && virtualMicStatus.isAvailable {
-                _ = try? virtualMicBridge.start()
-            }
+            return false
         } else {
             if micCaptureEngine.isRunning {
                 micCaptureEngine.stop()
             }
-            if !isLocalMic && localReceivesMic && virtualMicStatus.isAvailable {
-                _ = try? virtualMicBridge.start()
+            let peerId = (peerLink?.isConnected == true) ? peerLink?.connectedPeerHostId : nil
+            let peerShortId = peerId.flatMap { peerShortIdByHostId[$0] }
+            let wantRemoteMicBridge = !micMuted && localReceivesMic && bridgeAvailable && (peerShortId != nil)
+
+            if wantRemoteMicBridge, let peerShortId {
+                let targetKey = AudioStreamKey(sourceHostShortId: peerShortId, streamKind: .globalActiveMic)
+                if remoteMicAttachment?.key != targetKey {
+                    detachRemoteMicRing()
+                    let ring = LockFreeAudioRingBuffer(requestedFrameCapacity: 8192, channels: 1, sampleRate: 48_000.0)
+                    udpEngine.addReceiveRingBuffer(ring, for: targetKey)
+                    remoteMicAttachment = StreamRingAttachment(key: targetKey, ring: ring)
+                }
+                if !virtualMicBridge.isRunning {
+                    _ = try? virtualMicBridge.start()
+                }
+                return true
             } else {
-                virtualMicBridge.stop()
+                detachRemoteMicRing()
+                if virtualMicBridge.isRunning {
+                    virtualMicBridge.stop()
+                }
+                return false
             }
         }
     }
 
-    // MARK: 5ms Audio Pump Thread (ProcessTap -> Local AUHAL Sinks + UDP + AEC3 Ref)
+    // MARK: 5ms Audio Pump Thread (ProcessTap -> Local AUHAL Sinks + UDP + Remote Mic Bridge + AEC3 Ref)
 
-    private func ensureAudioPumpThreadRunning(aecActive: Bool) {
-        pumpBox.lock.lock()
-        pumpBox.aecEnabled = aecActive
-        pumpBox.sinks = Array(localOutputSinks.values)
+    private func ensureAudioPumpThreadRunning() {
         let alreadyRunning = (pumpThread != nil && pumpThread?.isFinished == false)
-        pumpBox.lock.unlock()
-
         guard !alreadyRunning else { return }
 
         pumpBox.stopFlag.pointee = 0
@@ -1308,17 +1533,35 @@ final class AudioMixerCoordinator: ObservableObject {
     nonisolated private static func runAudioPumpLoop(box: PumpBox) {
         let processTapCapture = box.processTapCapture
         let udpEngine = box.udpEngine
+        let virtualMicBridge = box.virtualMicBridge
         let referenceMixer = box.referenceMixer
         let aecEngine = box.aecEngine
         let frameSamples = AudioUdpMediaEngine.systemAudioFrameSamples // 240 frames = 5ms @ 48kHz
+        let micChunkFrames = AudioUdpMediaEngine.systemAudioFrameSamples // 240 frames = 5ms mono slice
         var stereoBuf = [Float](repeating: 0.0, count: frameSamples * 2)
         var aecMonoScratch = [Float](repeating: 0.0, count: frameSamples)
+        var remoteAecDrainScratch = [Float](repeating: 0.0, count: frameSamples * 2)
+        var remoteMicMonoBuf = [Float](repeating: 0.0, count: micChunkFrames)
+        let silenceMonoBuf = [Float](repeating: 0.0, count: micChunkFrames)
 
         while true {
             OSMemoryBarrier()
             if box.stopFlag.pointee != 0 { break }
 
+            box.lock.lock()
+            let aecOn = box.aecEnabled
+            let sinks = box.sinks
+            let localHostFeedRings = box.localHostFeedRings
+            let remoteAecRefRing = box.remoteAecRefRing
+            let remotePeerAecWeight = box.remotePeerAecWeight
+            let remoteLocalHostAecWeight = box.remoteLocalHostAecWeight
+            let remoteMicRing = box.remoteMicRing
+            let localReceivesMic = box.localReceivesMic
+            box.lock.unlock()
+
             var didWork = false
+            var readLocalTapFrame = false
+
             if processTapCapture.isRunning,
                processTapCapture.ringBuffer.availableToReadFrames >= frameSamples {
                 let read = stereoBuf.withUnsafeMutableBufferPointer { ptr -> Int in
@@ -1327,14 +1570,37 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
                 if read == frameSamples {
                     didWork = true
+                    readLocalTapFrame = true
                     _ = udpEngine.sendSystemAudioFrame(interleavedStereo240: stereoBuf)
+                    for ring in localHostFeedRings {
+                        _ = ring.write(interleavedSamples: stereoBuf)
+                    }
                 }
             }
 
-            box.lock.lock()
-            let aecOn = box.aecEnabled
-            let sinks = box.sinks
-            box.lock.unlock()
+            if let remoteMicRing {
+                while remoteMicRing.availableToReadFrames >= micChunkFrames {
+                    let read = remoteMicMonoBuf.withUnsafeMutableBufferPointer { ptr -> Int in
+                        guard let base = ptr.baseAddress else { return 0 }
+                        return remoteMicRing.read(into: base, frameCount: micChunkFrames)
+                    }
+                    guard read > 0 else { break }
+                    didWork = true
+                    if localReceivesMic {
+                        remoteMicMonoBuf.withUnsafeBufferPointer { ptr in
+                            if let base = ptr.baseAddress {
+                                _ = virtualMicBridge.writeMonoMicFrame(base, frameCount: read)
+                            }
+                        }
+                    } else {
+                        silenceMonoBuf.withUnsafeBufferPointer { ptr in
+                            if let base = ptr.baseAddress {
+                                _ = virtualMicBridge.writeMonoMicFrame(base, frameCount: read)
+                            }
+                        }
+                    }
+                }
+            }
 
             if aecOn {
                 referenceMixer.beginFrame(frameCount: frameSamples)
@@ -1349,6 +1615,38 @@ final class AudioMixerCoordinator: ObservableObject {
                         didWork = true
                     }
                 }
+                if let remoteAecRefRing,
+                   remoteAecRefRing.availableToReadFrames >= frameSamples {
+                    if remotePeerAecWeight > 1e-6 {
+                        _ = referenceMixer.accumulate(
+                            from: remoteAecRefRing,
+                            frameCount: frameSamples,
+                            weight: remotePeerAecWeight,
+                            isPersonalHeadphone: false
+                        )
+                        didWork = true
+                    } else {
+                        remoteAecDrainScratch.withUnsafeMutableBufferPointer { ptr in
+                            if let base = ptr.baseAddress {
+                                _ = remoteAecRefRing.read(into: base, frameCount: frameSamples)
+                            }
+                        }
+                    }
+                }
+                if readLocalTapFrame && remoteLocalHostAecWeight > 1e-6 {
+                    stereoBuf.withUnsafeBufferPointer { ptr in
+                        if let base = ptr.baseAddress {
+                            referenceMixer.accumulate(
+                                base,
+                                frameCount: frameSamples,
+                                channels: 2,
+                                weight: remoteLocalHostAecWeight,
+                                isPersonalHeadphone: false
+                            )
+                        }
+                    }
+                    didWork = true
+                }
                 referenceMixer.finishAndFeed(into: aecEngine)
             } else {
                 // Drain unused AEC ref buffers to avoid overflow
@@ -1356,6 +1654,13 @@ final class AudioMixerCoordinator: ObservableObject {
                     aecMonoScratch.withUnsafeMutableBufferPointer { ptr in
                         if let base = ptr.baseAddress {
                             _ = sink.aecRenderRefRingBuffer.read(into: base, frameCount: frameSamples)
+                        }
+                    }
+                }
+                if let remoteAecRefRing, remoteAecRefRing.availableToReadFrames >= frameSamples {
+                    remoteAecDrainScratch.withUnsafeMutableBufferPointer { ptr in
+                        if let base = ptr.baseAddress {
+                            _ = remoteAecRefRing.read(into: base, frameCount: frameSamples)
                         }
                     }
                 }
@@ -1387,16 +1692,27 @@ final class AudioMixerCoordinator: ObservableObject {
         broadcastFullMixerState()
         startDiagTimerIfNeeded()
         publishViewState()
+        reconcileAudioPipeline()
     }
 
     private func handlePeerDisconnected() {
         diagTimer?.invalidate()
         diagTimer = nil
 
+        detachRemoteAecRefRing()
+        detachRemoteMicRing()
+        for (id, sink) in localOutputSinks {
+            detachRemoteRing(forOutputGlobalId: id, sink: sink)
+        }
+        sinkRemoteAttachments.removeAll()
+
         for shortId in peerShortIdByHostId.values {
             udpEngine.unregisterPeerSession(hostShortId: shortId)
         }
         for hostId in peerUdpPortByHostId.keys {
+            udpEngine.removeSubscriber(hostId: hostId)
+        }
+        for hostId in peerSubscriptionByHostId.keys {
             udpEngine.removeSubscriber(hostId: hostId)
         }
         peerUdpPortByHostId.removeAll()
@@ -1410,6 +1726,24 @@ final class AudioMixerCoordinator: ObservableObject {
         rebuildMergedCatalog()
         publishViewState()
         reconcileAudioPipeline()
+    }
+
+    private func syncUdpSubscribersFromCachedSubscriptions() {
+        guard let ip = peerLink?.connectedPeerIp, !ip.isEmpty else { return }
+        for (hostId, sub) in peerSubscriptionByHostId {
+            let port = sub.targetUdpPort > 0
+                ? sub.targetUdpPort
+                : (peerUdpPortByHostId[hostId] ?? AudioUdpMediaEngine.defaultPort)
+            let subscriber = AudioUdpSubscriber(
+                hostId: sub.subscriberHostId,
+                ip: ip,
+                port: port,
+                sessionKey: localSessionKey,
+                wantSystemAudio: sub.wantSystemAudio,
+                wantActiveMic: sub.wantActiveMic
+            )
+            _ = try? udpEngine.upsertSubscriber(subscriber)
+        }
     }
 
     private func handleIncomingAudioControlMessage(type: PeerMessageType, payload: Data) {
@@ -1508,18 +1842,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 return
             }
             peerSubscriptionByHostId[sub.subscriberHostId] = sub
-            if let ip = peerLink?.connectedPeerIp,
-               let key = peerSessionKeyByHostId[sub.subscriberHostId] {
-                let subscriber = AudioUdpSubscriber(
-                    hostId: sub.subscriberHostId,
-                    ip: ip,
-                    port: sub.targetUdpPort,
-                    sessionKey: key,
-                    wantSystemAudio: sub.wantSystemAudio,
-                    wantActiveMic: sub.wantActiveMic
-                )
-                _ = try? udpEngine.upsertSubscriber(subscriber)
-            }
+            syncUdpSubscribersFromCachedSubscriptions()
             reconcileAudioPipeline()
 
         case .audioDiagnosticStats:
@@ -1564,12 +1887,17 @@ final class AudioMixerCoordinator: ObservableObject {
         _ = peerLink?.sendAudioControlJSON(type: .audioMixerStateSync, value: packet)
     }
 
-    private func sendStreamSubscriptionIfNeeded(activeLocalOutputs: [AudioEndpointDescriptor]) {
+    private func sendStreamSubscriptionIfNeeded(
+        activeLocalOutputs: [AudioEndpointDescriptor],
+        shouldEnableAecForCurrentTopology: Bool,
+        isLocalActiveMic: Bool
+    ) {
         guard peerLink?.isConnected == true,
               let peerId = peerLink?.connectedPeerHostId else { return }
 
         let peerHostActive = mixerState.hostSources[peerId]?.muted == false
-        let wantRemoteSystemAudio = peerHostActive && !activeLocalOutputs.isEmpty
+        let wantRemoteSystemAudio = peerHostActive
+            && (!activeLocalOutputs.isEmpty || (shouldEnableAecForCurrentTopology && isLocalActiveMic))
 
         let activeMicOnRemote: Bool = {
             guard let micId = mixerState.activeMicGlobalId,

@@ -426,6 +426,14 @@ public final class CoreAudioDirectedOutputSink {
         return (freeSlot, slotRingBuffers[freeSlot])
     }
 
+    /// 线程安全只读查找已分配音源槽对应的无锁环形缓冲区（不分配新槽、不修改增益）。
+    public func ringBuffer(forSourceId sourceId: String) -> LockFreeAudioRingBuffer? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let slot = sourceIdToSlot[sourceId] else { return nil }
+        return slotRingBuffers[slot]
+    }
+
     /// 无锁更新某音源的目标数字乘子（由 `LinearGainRamp` 在渲染线程内 5ms 线性斜坡平滑过渡）。
     public func updateSourceGain(sourceId: String, targetGain: Float, freezeAsrc: Bool? = nil) {
         stateLock.lock()
@@ -1423,6 +1431,12 @@ public final class MacVirtualMicBridge {
         lock.lock()
         defer { lock.unlock() }
         return _localReceiveEnabled
+    }
+
+    public var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sink?.isRunning == true
     }
 
     public init() {
