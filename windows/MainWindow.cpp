@@ -145,6 +145,74 @@ namespace
         target.PointerCanceled(cancelPress);
         target.PointerCaptureLost(cancelPress);
     }
+
+    struct MainWindowP1Extras
+    {
+        // Tier 0 笔记本内屏调光卡片
+        Border builtinCard{ nullptr };
+        TextBlock builtinNameText{ nullptr };
+        Border builtinBadge{ nullptr };
+        TextBlock builtinBadgeText{ nullptr };
+        TextBlock builtinValueText{ nullptr };
+        TextBlock builtinUnitText{ nullptr };
+        FontIcon builtinDimIcon{ nullptr };
+        FontIcon builtinBrightIcon{ nullptr };
+        LiquidGlass::PrecisionSlider builtinSlider;
+        bool builtinDragging{ false };
+        ULONGLONG lastBuiltinSendTick{ 0 };
+        int lastBuiltinSentValue{ -1 };
+
+        // VCP 0x12 硬件对比度区块（位于 SlidersCard 内）
+        Border contrastDivider{ nullptr };
+        StackPanel contrastBlock{ nullptr };
+        TextBlock contrastLabel{ nullptr };
+        Border contrastBadge{ nullptr };
+        TextBlock contrastBadgeText{ nullptr };
+        TextBlock contrastValueText{ nullptr };
+        TextBlock contrastUnitText{ nullptr };
+        FontIcon contrastLowIcon{ nullptr };
+        FontIcon contrastHighIcon{ nullptr };
+        LiquidGlass::PrecisionSlider contrastSlider;
+        bool contrastDragging{ false };
+        ULONGLONG lastContrastSendTick{ 0 };
+        int lastContrastSentValue{ -1 };
+
+        // 快捷胶囊条（Tier 4 Alpha 遮罩一键切换 + 单屏物理软开关，位于 SlidersCard 底部）
+        Border quickCapsulesDivider{ nullptr };
+        StackPanel quickCapsulesRow{ nullptr };
+        Border alphaOverlayPill{ nullptr };
+        FontIcon alphaOverlayIcon{ nullptr };
+        TextBlock alphaOverlayText{ nullptr };
+        bool alphaOverlayHovered{ false };
+        bool alphaOverlayPressed{ false };
+
+        Border softDisconnectPill{ nullptr };
+        FontIcon softDisconnectIcon{ nullptr };
+        TextBlock softDisconnectText{ nullptr };
+        bool softDisconnectHovered{ false };
+        bool softDisconnectPressed{ false };
+
+        // 物理屏幕卡片头部：[校准排列] 快捷胶囊 + 全部识别按钮
+        Border calibratePill{ nullptr };
+        FontIcon calibrateIcon{ nullptr };
+        TextBlock calibrateText{ nullptr };
+        bool calibrateHovered{ false };
+        bool calibratePressed{ false };
+
+        Border identifyAllPill{ nullptr };
+        FontIcon identifyAllIcon{ nullptr };
+        TextBlock identifyAllText{ nullptr };
+        bool identifyAllHovered{ false };
+        bool identifyAllPressed{ false };
+
+        std::wstring lastDisplayP1Sig;
+    };
+
+    std::unordered_map<MainWindow const*, MainWindowP1Extras>& P1ExtrasMap()
+    {
+        static std::unordered_map<MainWindow const*, MainWindowP1Extras> s_map;
+        return s_map;
+    }
 }
 
 MainWindow::MainWindow(TrayProtocol::Snapshot const& state, SendCommand send)
@@ -176,6 +244,7 @@ MainWindow::MainWindow(TrayProtocol::Snapshot const& state, SendCommand send)
 MainWindow::~MainWindow()
 {
     *m_alive = false;
+    P1ExtrasMap().erase(this);
     if (m_hwnd) RemoveWindowSubclass(m_hwnd, &MainWindow::FrameSubclassProc, 1);
 }
 
@@ -290,8 +359,141 @@ void MainWindow::BuildUi()
     // 4. 信号源 AirCard
     m_contentStack.Children().Append(BuildSourceCard());
 
-    // 5. 背光与音量 AirCard
+    // 5. 背光、对比度与音量 AirCard
     m_contentStack.Children().Append(BuildSlidersCard());
+
+    // 5b. Tier 0 笔记本内屏调光 AirCard（检测到内置屏时自动展示）
+    {
+        auto& p1 = P1ExtrasMap()[this];
+        StackPanel builtinBody;
+        builtinBody.Spacing(8.0);
+
+        Grid head;
+        AddColumn(head, GridUnitType::Star, 1.0);
+        AddColumn(head, GridUnitType::Auto, 0.0);
+
+        StackPanel leftHead;
+        leftHead.Orientation(Orientation::Horizontal);
+        leftHead.Spacing(6.0);
+        leftHead.VerticalAlignment(VerticalAlignment::Bottom);
+        leftHead.Margin(Thickness{ 0.0, 0.0, 0.0, 2.0 });
+
+        p1.builtinNameText = TextBlock();
+        p1.builtinNameText.Text(L"内置屏幕");
+        p1.builtinNameText.FontSize(13.0);
+        p1.builtinNameText.FontWeight(FontWeights::Medium());
+        p1.builtinNameText.MaxLines(1);
+        p1.builtinNameText.TextTrimming(TextTrimming::CharacterEllipsis);
+        p1.builtinNameText.VerticalAlignment(VerticalAlignment::Center);
+        leftHead.Children().Append(p1.builtinNameText);
+
+        p1.builtinBadge = Border();
+        p1.builtinBadge.CornerRadius(LiquidGlass::UniformRadius(9.0));
+        p1.builtinBadge.Padding(Thickness{ 7.0, 2.0, 7.0, 2.0 });
+        p1.builtinBadge.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        p1.builtinBadge.VerticalAlignment(VerticalAlignment::Center);
+
+        p1.builtinBadgeText = TextBlock();
+        p1.builtinBadgeText.Text(L"内屏 WMI");
+        p1.builtinBadgeText.FontSize(10.5);
+        p1.builtinBadgeText.FontWeight(FontWeights::Medium());
+        p1.builtinBadge.Child(p1.builtinBadgeText);
+        leftHead.Children().Append(p1.builtinBadge);
+
+        Grid::SetColumn(leftHead, 0);
+        head.Children().Append(leftHead);
+
+        StackPanel numRow;
+        numRow.Orientation(Orientation::Horizontal);
+        numRow.Spacing(2.0);
+        numRow.VerticalAlignment(VerticalAlignment::Bottom);
+
+        p1.builtinValueText = TextBlock();
+        p1.builtinValueText.Text(L"100");
+        p1.builtinValueText.FontSize(22.0);
+        p1.builtinValueText.FontWeight(FontWeights::SemiBold());
+        p1.builtinValueText.VerticalAlignment(VerticalAlignment::Bottom);
+        LiquidGlass::SetTabularDigits(p1.builtinValueText);
+        numRow.Children().Append(p1.builtinValueText);
+
+        p1.builtinUnitText = TextBlock();
+        p1.builtinUnitText.Text(L"%");
+        p1.builtinUnitText.FontSize(11.5);
+        p1.builtinUnitText.FontWeight(FontWeights::Medium());
+        p1.builtinUnitText.VerticalAlignment(VerticalAlignment::Bottom);
+        p1.builtinUnitText.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
+        numRow.Children().Append(p1.builtinUnitText);
+
+        Grid::SetColumn(numRow, 1);
+        head.Children().Append(numRow);
+        builtinBody.Children().Append(head);
+
+        Grid sliderRow;
+        sliderRow.ColumnSpacing(8.0);
+        AddColumn(sliderRow, GridUnitType::Auto, 0.0);
+        AddColumn(sliderRow, GridUnitType::Star, 1.0);
+        AddColumn(sliderRow, GridUnitType::Auto, 0.0);
+
+        p1.builtinDimIcon = FontIcon();
+        p1.builtinDimIcon.FontFamily(LiquidGlass::IconFontFamily());
+        p1.builtinDimIcon.Glyph(L"\uE7F8");
+        p1.builtinDimIcon.FontSize(12.0);
+        p1.builtinDimIcon.Width(22.0);
+        p1.builtinDimIcon.HorizontalAlignment(HorizontalAlignment::Center);
+        p1.builtinDimIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(p1.builtinDimIcon, 0);
+        sliderRow.Children().Append(p1.builtinDimIcon);
+
+        p1.builtinSlider = LiquidGlass::PrecisionSlider(m_palette, 0.0, 100.0);
+        p1.builtinSlider.SetAccessibleName(L"内置屏幕亮度");
+        p1.builtinSlider.OnValueChanged([this](double value) {
+            auto it = P1ExtrasMap().find(this);
+            if (it == P1ExtrasMap().end()) return;
+            auto& ex = it->second;
+            int target = std::clamp(static_cast<int>(std::lround(value)), 0, 100);
+            if (ex.builtinValueText) ex.builtinValueText.Text(hstring(std::to_wstring(target)));
+            if (ex.builtinDragging)
+            {
+                ULONGLONG now = GetTickCount64();
+                if (target != ex.lastBuiltinSentValue && (now - ex.lastBuiltinSendTick) >= 60ULL)
+                {
+                    ex.lastBuiltinSendTick = now;
+                    ex.lastBuiltinSentValue = target;
+                    m_send(TrayProtocol::Command::SetBuiltinBrightness, target);
+                }
+            }
+        });
+        p1.builtinSlider.OnEditingChanged([this](bool editing) {
+            auto it = P1ExtrasMap().find(this);
+            if (it == P1ExtrasMap().end()) return;
+            auto& ex = it->second;
+            ex.builtinDragging = editing;
+            if (!editing)
+            {
+                int target = std::clamp(static_cast<int>(std::lround(ex.builtinSlider.Value())), 0, 100);
+                ex.lastBuiltinSendTick = GetTickCount64();
+                ex.lastBuiltinSentValue = target;
+                m_send(TrayProtocol::Command::SetBuiltinBrightness, target);
+            }
+        });
+        Grid::SetColumn(p1.builtinSlider.Root(), 1);
+        sliderRow.Children().Append(p1.builtinSlider.Root());
+
+        p1.builtinBrightIcon = FontIcon();
+        p1.builtinBrightIcon.FontFamily(LiquidGlass::IconFontFamily());
+        p1.builtinBrightIcon.Glyph(L"\uE706");
+        p1.builtinBrightIcon.FontSize(13.5);
+        p1.builtinBrightIcon.Width(22.0);
+        p1.builtinBrightIcon.HorizontalAlignment(HorizontalAlignment::Center);
+        p1.builtinBrightIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(p1.builtinBrightIcon, 2);
+        sliderRow.Children().Append(p1.builtinBrightIcon);
+
+        builtinBody.Children().Append(sliderRow);
+        p1.builtinCard = LiquidGlass::CreateAirCard(builtinBody, m_palette, Ui::kCardRadius, Ui::kCardPadding);
+        p1.builtinCard.Visibility(Visibility::Collapsed);
+        m_contentStack.Children().Append(p1.builtinCard);
+    }
 
     // 6. 画面与控光可折叠 AirCard
     m_contentStack.Children().Append(BuildPictureCard());
@@ -670,7 +872,14 @@ UIElement MainWindow::BuildSourceCard()
                 UpdateSourceTiles();
             },
             [this, sourceId] {
-                m_send(TrayProtocol::Command::SwitchSource, sourceId);
+                if (m_state.syncInputSwitch && m_state.monitorCount >= 2)
+                {
+                    m_send(TrayProtocol::Command::SwitchAllDisplaysInput, sourceId);
+                }
+                else
+                {
+                    m_send(TrayProtocol::Command::SwitchSource, sourceId);
+                }
             });
     }
 
@@ -954,6 +1163,240 @@ UIElement MainWindow::BuildSlidersCard()
     m_volumeBlock.Children().Append(volumeSliderRow);
     body.Children().Append(m_volumeBlock);
 
+    // —— 硬件对比度 (VCP 0x12) 区块（仅 Tier 2 DDC 且支持 0x12 时显示）——
+    {
+        auto& p1 = P1ExtrasMap()[this];
+        p1.contrastDivider = CreateHairlineDivider(m_palette);
+        p1.contrastDivider.Visibility(Visibility::Collapsed);
+        body.Children().Append(p1.contrastDivider);
+
+        p1.contrastBlock = StackPanel();
+        p1.contrastBlock.Spacing(8.0);
+        p1.contrastBlock.Visibility(Visibility::Collapsed);
+
+        Grid contrastHead;
+        AddColumn(contrastHead, GridUnitType::Star, 1.0);
+        AddColumn(contrastHead, GridUnitType::Auto, 0.0);
+
+        StackPanel cLeftHead;
+        cLeftHead.Orientation(Orientation::Horizontal);
+        cLeftHead.Spacing(6.0);
+        cLeftHead.VerticalAlignment(VerticalAlignment::Bottom);
+        cLeftHead.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
+
+        p1.contrastLabel = TextBlock();
+        p1.contrastLabel.Text(L"对比度");
+        p1.contrastLabel.FontSize(13.0);
+        p1.contrastLabel.FontWeight(FontWeights::Medium());
+        p1.contrastLabel.VerticalAlignment(VerticalAlignment::Center);
+        cLeftHead.Children().Append(p1.contrastLabel);
+
+        p1.contrastBadge = Border();
+        p1.contrastBadge.CornerRadius(LiquidGlass::UniformRadius(9.0));
+        p1.contrastBadge.Padding(Thickness{ 6.0, 2.0, 6.0, 2.0 });
+        p1.contrastBadge.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        p1.contrastBadge.VerticalAlignment(VerticalAlignment::Center);
+
+        p1.contrastBadgeText = TextBlock();
+        p1.contrastBadgeText.Text(L"VCP 0x12");
+        p1.contrastBadgeText.FontSize(10.0);
+        p1.contrastBadgeText.FontWeight(FontWeights::Medium());
+        p1.contrastBadge.Child(p1.contrastBadgeText);
+        cLeftHead.Children().Append(p1.contrastBadge);
+
+        Grid::SetColumn(cLeftHead, 0);
+        contrastHead.Children().Append(cLeftHead);
+
+        StackPanel cNumRow;
+        cNumRow.Orientation(Orientation::Horizontal);
+        cNumRow.Spacing(2.0);
+        cNumRow.VerticalAlignment(VerticalAlignment::Bottom);
+
+        p1.contrastValueText = TextBlock();
+        p1.contrastValueText.Text(L"50");
+        p1.contrastValueText.FontSize(22.0);
+        p1.contrastValueText.FontWeight(FontWeights::SemiBold());
+        p1.contrastValueText.VerticalAlignment(VerticalAlignment::Bottom);
+        LiquidGlass::SetTabularDigits(p1.contrastValueText);
+        cNumRow.Children().Append(p1.contrastValueText);
+
+        p1.contrastUnitText = TextBlock();
+        p1.contrastUnitText.Text(L"%");
+        p1.contrastUnitText.FontSize(11.5);
+        p1.contrastUnitText.FontWeight(FontWeights::Medium());
+        p1.contrastUnitText.VerticalAlignment(VerticalAlignment::Bottom);
+        p1.contrastUnitText.Margin(Thickness{ 0.0, 0.0, 0.0, 3.0 });
+        cNumRow.Children().Append(p1.contrastUnitText);
+
+        Grid::SetColumn(cNumRow, 1);
+        contrastHead.Children().Append(cNumRow);
+        p1.contrastBlock.Children().Append(contrastHead);
+
+        Grid contrastSliderRow;
+        contrastSliderRow.ColumnSpacing(8.0);
+        AddColumn(contrastSliderRow, GridUnitType::Auto, 0.0);
+        AddColumn(contrastSliderRow, GridUnitType::Star, 1.0);
+        AddColumn(contrastSliderRow, GridUnitType::Auto, 0.0);
+
+        p1.contrastLowIcon = FontIcon();
+        p1.contrastLowIcon.FontFamily(LiquidGlass::IconFontFamily());
+        p1.contrastLowIcon.Glyph(L"\uE793");
+        p1.contrastLowIcon.FontSize(11.5);
+        p1.contrastLowIcon.Width(22.0);
+        p1.contrastLowIcon.HorizontalAlignment(HorizontalAlignment::Center);
+        p1.contrastLowIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(p1.contrastLowIcon, 0);
+        contrastSliderRow.Children().Append(p1.contrastLowIcon);
+
+        p1.contrastSlider = LiquidGlass::PrecisionSlider(m_palette, 0.0, 100.0);
+        p1.contrastSlider.SetAccessibleName(L"硬件对比度");
+        p1.contrastSlider.OnValueChanged([this](double value) {
+            auto it = P1ExtrasMap().find(this);
+            if (it == P1ExtrasMap().end()) return;
+            auto& ex = it->second;
+            int target = std::clamp(static_cast<int>(std::lround(value)), 0, 100);
+            if (ex.contrastValueText) ex.contrastValueText.Text(hstring(std::to_wstring(target)));
+            if (ex.contrastDragging)
+            {
+                ULONGLONG now = GetTickCount64();
+                if (target != ex.lastContrastSentValue && (now - ex.lastContrastSendTick) >= 80ULL)
+                {
+                    ex.lastContrastSendTick = now;
+                    ex.lastContrastSentValue = target;
+                    m_send(TrayProtocol::Command::SetContrast, target);
+                }
+            }
+        });
+        p1.contrastSlider.OnEditingChanged([this](bool editing) {
+            auto it = P1ExtrasMap().find(this);
+            if (it == P1ExtrasMap().end()) return;
+            auto& ex = it->second;
+            ex.contrastDragging = editing;
+            if (editing)
+            {
+                ex.lastContrastSendTick = 0;
+                ex.lastContrastSentValue = -1;
+                m_send(TrayProtocol::Command::BeginContrastDrag, 0);
+            }
+            else
+            {
+                int target = std::clamp(static_cast<int>(std::lround(ex.contrastSlider.Value())), 0, 100);
+                ex.lastContrastSendTick = GetTickCount64();
+                ex.lastContrastSentValue = target;
+                m_send(TrayProtocol::Command::SetContrast, target);
+            }
+        });
+        Grid::SetColumn(p1.contrastSlider.Root(), 1);
+        contrastSliderRow.Children().Append(p1.contrastSlider.Root());
+
+        p1.contrastHighIcon = FontIcon();
+        p1.contrastHighIcon.FontFamily(LiquidGlass::IconFontFamily());
+        p1.contrastHighIcon.Glyph(L"\uE793");
+        p1.contrastHighIcon.FontSize(14.0);
+        p1.contrastHighIcon.Width(22.0);
+        p1.contrastHighIcon.HorizontalAlignment(HorizontalAlignment::Center);
+        p1.contrastHighIcon.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(p1.contrastHighIcon, 2);
+        contrastSliderRow.Children().Append(p1.contrastHighIcon);
+
+        p1.contrastBlock.Children().Append(contrastSliderRow);
+        body.Children().Append(p1.contrastBlock);
+
+        // —— 快捷控制胶囊条：Tier 4 Alpha 遮罩一键切换 + 单屏物理软开关 ——
+        p1.quickCapsulesDivider = CreateHairlineDivider(m_palette);
+        p1.quickCapsulesDivider.Visibility(Visibility::Collapsed);
+        body.Children().Append(p1.quickCapsulesDivider);
+
+        p1.quickCapsulesRow = StackPanel();
+        p1.quickCapsulesRow.Orientation(Orientation::Horizontal);
+        p1.quickCapsulesRow.Spacing(8.0);
+        p1.quickCapsulesRow.Visibility(Visibility::Collapsed);
+
+        auto buildQuickCapsule = [&](
+            Border& pill,
+            FontIcon& icon,
+            TextBlock& text,
+            wchar_t const* glyph,
+            wchar_t const* label,
+            wchar_t const* tooltip,
+            bool& hoveredFlag,
+            bool& pressedFlag,
+            std::function<void()> onClick)
+        {
+            pill = Border();
+            pill.Height(28.0);
+            pill.CornerRadius(LiquidGlass::UniformRadius(14.0));
+            pill.Padding(Thickness{ 10.0, 0.0, 10.0, 0.0 });
+            pill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+            pill.VerticalAlignment(VerticalAlignment::Center);
+
+            StackPanel inner;
+            inner.Orientation(Orientation::Horizontal);
+            inner.Spacing(5.0);
+            inner.VerticalAlignment(VerticalAlignment::Center);
+            inner.IsHitTestVisible(false);
+
+            icon = FontIcon();
+            icon.FontFamily(LiquidGlass::IconFontFamily());
+            icon.Glyph(hstring(glyph));
+            icon.FontSize(11.5);
+            icon.VerticalAlignment(VerticalAlignment::Center);
+            inner.Children().Append(icon);
+
+            text = TextBlock();
+            text.Text(hstring(label));
+            text.FontSize(11.5);
+            text.FontWeight(FontWeights::SemiBold());
+            text.VerticalAlignment(VerticalAlignment::Center);
+            inner.Children().Append(text);
+
+            pill.Child(inner);
+            Automation::AutomationProperties::SetName(pill, hstring(label));
+            ToolTipService::SetToolTip(pill, box_value(tooltip));
+
+            BindInteractiveBorder(
+                pill,
+                m_alive,
+                nullptr,
+                [this, &hoveredFlag, &pressedFlag](bool hovered, bool pressed) {
+                    hoveredFlag = hovered;
+                    pressedFlag = pressed;
+                    ApplyPalette();
+                },
+                std::move(onClick));
+        };
+
+        buildQuickCapsule(
+            p1.alphaOverlayPill,
+            p1.alphaOverlayIcon,
+            p1.alphaOverlayText,
+            L"\uE708",
+            L"Alpha 遮罩",
+            L"一键切换 Tier 4 点击穿透黑色遮罩调光（兼容 HDR / 虚拟屏）",
+            p1.alphaOverlayHovered,
+            p1.alphaOverlayPressed,
+            [this] {
+                m_send(TrayProtocol::Command::SetForceAlphaOverlay, m_state.selectedForceAlphaOverlay ? 0 : 1);
+            });
+        p1.quickCapsulesRow.Children().Append(p1.alphaOverlayPill);
+
+        buildQuickCapsule(
+            p1.softDisconnectPill,
+            p1.softDisconnectIcon,
+            p1.softDisconnectText,
+            L"\uE7E8",
+            L"物理软断开",
+            L"通过 CCD 临时软断开/恢复当前屏幕输出（保留系统多屏布局）",
+            p1.softDisconnectHovered,
+            p1.softDisconnectPressed,
+            [this] {
+                m_send(TrayProtocol::Command::ToggleDisplaySoftDisconnect, -1);
+            });
+        p1.quickCapsulesRow.Children().Append(p1.softDisconnectPill);
+
+        body.Children().Append(p1.quickCapsulesRow);
+    }
+
     m_slidersCard = LiquidGlass::CreateAirCard(body, m_palette, Ui::kCardRadius, Ui::kCardPadding);
     return m_slidersCard;
 }
@@ -1234,8 +1677,121 @@ UIElement MainWindow::BuildDisplayCard()
             m_send(TrayProtocol::Command::SwapDisplayBindings, 0);
         });
 
-    Grid::SetColumn(m_swapButtonBorder, 1);
-    header.Children().Append(m_swapButtonBorder);
+    StackPanel displayHeaderActions;
+    displayHeaderActions.Orientation(Orientation::Horizontal);
+    displayHeaderActions.Spacing(6.0);
+    displayHeaderActions.VerticalAlignment(VerticalAlignment::Center);
+
+    // 「[校准排列]」快捷胶囊 + 多屏识别按钮
+    {
+        auto& p1 = P1ExtrasMap()[this];
+
+        p1.identifyAllPill = Border();
+        p1.identifyAllPill.Height(24.0);
+        p1.identifyAllPill.CornerRadius(LiquidGlass::UniformRadius(12.0));
+        p1.identifyAllPill.Padding(Thickness{ 8.0, 0.0, 8.0, 0.0 });
+        p1.identifyAllPill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        p1.identifyAllPill.VerticalAlignment(VerticalAlignment::Center);
+
+        StackPanel idInner;
+        idInner.Orientation(Orientation::Horizontal);
+        idInner.Spacing(4.0);
+        idInner.VerticalAlignment(VerticalAlignment::Center);
+        idInner.IsHitTestVisible(false);
+
+        p1.identifyAllIcon = FontIcon();
+        p1.identifyAllIcon.FontFamily(LiquidGlass::IconFontFamily());
+        p1.identifyAllIcon.Glyph(L"\uE7F4");
+        p1.identifyAllIcon.FontSize(10.5);
+        p1.identifyAllIcon.VerticalAlignment(VerticalAlignment::Center);
+        idInner.Children().Append(p1.identifyAllIcon);
+
+        p1.identifyAllText = TextBlock();
+        p1.identifyAllText.Text(L"识别");
+        p1.identifyAllText.FontSize(11.0);
+        p1.identifyAllText.FontWeight(FontWeights::SemiBold());
+        p1.identifyAllText.VerticalAlignment(VerticalAlignment::Center);
+        idInner.Children().Append(p1.identifyAllText);
+
+        p1.identifyAllPill.Child(idInner);
+        Automation::AutomationProperties::SetName(p1.identifyAllPill, L"识别全部屏幕");
+        ToolTipService::SetToolTip(p1.identifyAllPill, box_value(L"在全部物理屏幕同时弹出独立识别卡"));
+        BindInteractiveBorder(
+            p1.identifyAllPill,
+            m_alive,
+            nullptr,
+            [this](bool hovered, bool pressed) {
+                if (auto it = P1ExtrasMap().find(this); it != P1ExtrasMap().end())
+                {
+                    it->second.identifyAllHovered = hovered;
+                    it->second.identifyAllPressed = pressed;
+                    UpdateSwapButtonVisual();
+                }
+            },
+            [this] {
+                m_send(TrayProtocol::Command::IdentifyMonitor, -1);
+            });
+        displayHeaderActions.Children().Append(p1.identifyAllPill);
+
+        p1.calibratePill = Border();
+        p1.calibratePill.Height(24.0);
+        p1.calibratePill.CornerRadius(LiquidGlass::UniformRadius(12.0));
+        p1.calibratePill.Padding(Thickness{ 9.0, 0.0, 9.0, 0.0 });
+        p1.calibratePill.BorderThickness(LiquidGlass::UniformThickness(1.0));
+        p1.calibratePill.VerticalAlignment(VerticalAlignment::Center);
+
+        StackPanel calInner;
+        calInner.Orientation(Orientation::Horizontal);
+        calInner.Spacing(4.0);
+        calInner.VerticalAlignment(VerticalAlignment::Center);
+        calInner.IsHitTestVisible(false);
+
+        p1.calibrateIcon = FontIcon();
+        p1.calibrateIcon.FontFamily(LiquidGlass::IconFontFamily());
+        p1.calibrateIcon.Glyph(L"\uE740");
+        p1.calibrateIcon.FontSize(10.5);
+        p1.calibrateIcon.VerticalAlignment(VerticalAlignment::Center);
+        calInner.Children().Append(p1.calibrateIcon);
+
+        p1.calibrateText = TextBlock();
+        p1.calibrateText.Text(L"校准排列");
+        p1.calibrateText.FontSize(11.0);
+        p1.calibrateText.FontWeight(FontWeights::SemiBold());
+        p1.calibrateText.VerticalAlignment(VerticalAlignment::Center);
+        calInner.Children().Append(p1.calibrateText);
+
+        p1.calibratePill.Child(calInner);
+        Automation::AutomationProperties::SetName(p1.calibratePill, L"校准排列");
+        ToolTipService::SetToolTip(p1.calibratePill, box_value(L"多屏实屏标尺校准，或在设置中调整屏幕排列"));
+        BindInteractiveBorder(
+            p1.calibratePill,
+            m_alive,
+            nullptr,
+            [this](bool hovered, bool pressed) {
+                if (auto it = P1ExtrasMap().find(this); it != P1ExtrasMap().end())
+                {
+                    it->second.calibrateHovered = hovered;
+                    it->second.calibratePressed = pressed;
+                    UpdateSwapButtonVisual();
+                }
+            },
+            [this] {
+                if (m_state.physicalDisplayCount >= 2 || m_state.peerControlConnected || m_state.screenCalibrationActive)
+                {
+                    HidePanel();
+                    m_send(TrayProtocol::Command::SetScreenCalibration, m_state.screenCalibrationActive ? 0 : 1);
+                }
+                else
+                {
+                    OpenSettings();
+                }
+            });
+        displayHeaderActions.Children().Append(p1.calibratePill);
+    }
+
+    displayHeaderActions.Children().Append(m_swapButtonBorder);
+    Grid::SetColumn(displayHeaderActions, 1);
+    header.Children().Append(displayHeaderActions);
     body.Children().Append(header);
 
     m_displayListPanel = StackPanel();
@@ -1367,6 +1923,67 @@ void MainWindow::ApplyPalette()
     UpdateVolumeReadout();
     UpdateMuteButtonVisual();
 
+    // P1 扩展控件调色（Tier 0 内屏卡 / VCP 0x12 对比度 / Alpha 遮罩与软断开快捷胶囊）
+    if (auto it = P1ExtrasMap().find(this); it != P1ExtrasMap().end())
+    {
+        auto& p1 = it->second;
+        LiquidGlass::ApplyAirCardPalette(p1.builtinCard, m_palette);
+        if (p1.builtinNameText) p1.builtinNameText.Foreground(Ui::Brush(m_palette.Ink));
+        if (p1.builtinBadge)
+        {
+            p1.builtinBadge.Background(Ui::Brush(m_palette.Tile));
+            p1.builtinBadge.BorderBrush(Ui::Brush(m_palette.Hairline));
+        }
+        if (p1.builtinBadgeText) p1.builtinBadgeText.Foreground(Ui::Brush(m_palette.Titanium));
+        if (p1.builtinValueText) p1.builtinValueText.Foreground(Ui::Brush(m_palette.Ink));
+        if (p1.builtinUnitText) p1.builtinUnitText.Foreground(Ui::Brush(m_palette.Titanium));
+        if (p1.builtinDimIcon) p1.builtinDimIcon.Foreground(Ui::Brush(m_palette.Titanium2));
+        if (p1.builtinBrightIcon) p1.builtinBrightIcon.Foreground(Ui::Brush(m_palette.Ink));
+        p1.builtinSlider.ApplyPalette(m_palette);
+
+        if (p1.contrastDivider) p1.contrastDivider.Background(Ui::Brush(m_palette.Hairline));
+        if (p1.contrastLabel) p1.contrastLabel.Foreground(Ui::Brush(m_palette.Titanium));
+        if (p1.contrastBadge)
+        {
+            p1.contrastBadge.Background(Ui::Brush(m_palette.Tile));
+            p1.contrastBadge.BorderBrush(Ui::Brush(m_palette.Hairline));
+        }
+        if (p1.contrastBadgeText) p1.contrastBadgeText.Foreground(Ui::Brush(m_palette.Titanium));
+        if (p1.contrastValueText) p1.contrastValueText.Foreground(Ui::Brush(m_state.online ? m_palette.Ink : m_palette.Titanium2));
+        if (p1.contrastUnitText) p1.contrastUnitText.Foreground(Ui::Brush(m_palette.Titanium));
+        if (p1.contrastLowIcon) p1.contrastLowIcon.Foreground(Ui::Brush(m_palette.Titanium2));
+        if (p1.contrastHighIcon) p1.contrastHighIcon.Foreground(Ui::Brush(m_state.online ? m_palette.Ink : m_palette.Titanium2));
+        p1.contrastSlider.ApplyPalette(m_palette);
+
+        if (p1.quickCapsulesDivider) p1.quickCapsulesDivider.Background(Ui::Brush(m_palette.Hairline));
+        bool const alphaOn = m_state.selectedForceAlphaOverlay
+            || (m_state.selectedTier == TrayProtocol::DisplayControlTier::Tier4AlphaOverlay);
+        if (p1.alphaOverlayPill)
+        {
+            p1.alphaOverlayPill.Background(Ui::Brush(alphaOn
+                ? m_palette.InkCapsuleFill
+                : (p1.alphaOverlayHovered ? m_palette.TileHover : m_palette.Tile)));
+            p1.alphaOverlayPill.BorderBrush(Ui::Brush(alphaOn ? m_palette.InkCapsuleFill : m_palette.Hairline));
+            p1.alphaOverlayPill.Opacity(p1.alphaOverlayPressed ? 0.78 : 1.0);
+        }
+        auto alphaFg = Ui::Brush(alphaOn ? m_palette.InkCapsuleText : m_palette.Ink);
+        if (p1.alphaOverlayIcon) p1.alphaOverlayIcon.Foreground(alphaFg);
+        if (p1.alphaOverlayText) p1.alphaOverlayText.Foreground(alphaFg);
+
+        bool const softDisc = m_state.selectedSoftDisconnected;
+        if (p1.softDisconnectPill)
+        {
+            p1.softDisconnectPill.Background(Ui::Brush(softDisc
+                ? m_palette.InkCapsuleFill
+                : (p1.softDisconnectHovered ? m_palette.TileHover : m_palette.Tile)));
+            p1.softDisconnectPill.BorderBrush(Ui::Brush(softDisc ? m_palette.InkCapsuleFill : m_palette.Hairline));
+            p1.softDisconnectPill.Opacity(p1.softDisconnectPressed ? 0.78 : 1.0);
+        }
+        auto sdFg = Ui::Brush(softDisc ? m_palette.InkCapsuleText : m_palette.Ink);
+        if (p1.softDisconnectIcon) p1.softDisconnectIcon.Foreground(sdFg);
+        if (p1.softDisconnectText) p1.softDisconnectText.Foreground(sdFg);
+    }
+
     // 画面与控光卡
     LiquidGlass::ApplyAirCardPalette(m_pictureCard, m_palette);
     if (m_pictureTitleText) m_pictureTitleText.Foreground(Ui::Brush(m_palette.Ink));
@@ -1442,7 +2059,19 @@ void MainWindow::ApplyState()
     }
     if (m_gammaModeBadge)
     {
-        m_gammaModeBadge.Visibility(isGamma ? Visibility::Visible : Visibility::Collapsed);
+        bool const isAlpha = (m_state.selectedTier == TrayProtocol::DisplayControlTier::Tier4AlphaOverlay);
+        m_gammaModeBadge.Visibility((isGamma || isAlpha) ? Visibility::Visible : Visibility::Collapsed);
+        if (m_gammaModeBadgeText)
+        {
+            if (isAlpha)
+            {
+                m_gammaModeBadgeText.Text(m_state.selectedHdrActive ? L"HDR Alpha 遮罩" : L"Alpha 遮罩模式");
+            }
+            else
+            {
+                m_gammaModeBadgeText.Text(L"软件调光模式");
+            }
+        }
     }
     if (m_slidersDivider)
     {
@@ -1451,6 +2080,94 @@ void MainWindow::ApplyState()
     if (m_volumeBlock)
     {
         m_volumeBlock.Visibility(m_state.selectedSupportsVolume ? Visibility::Visible : Visibility::Collapsed);
+    }
+
+    // 同步 P1 面板扩展控件状态（Tier 0 内屏调光 / VCP 0x12 对比度 / Alpha 遮罩一键切换 / 单屏物理软开关）
+    if (auto it = P1ExtrasMap().find(this); it != P1ExtrasMap().end())
+    {
+        auto& p1 = it->second;
+        if (p1.builtinCard)
+        {
+            p1.builtinCard.Visibility(m_state.hasBuiltinDisplay ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (m_state.hasBuiltinDisplay)
+        {
+            if (p1.builtinNameText)
+            {
+                p1.builtinNameText.Text(hstring(m_state.builtinDisplayName[0] != L'\0'
+                    ? std::wstring(m_state.builtinDisplayName) : std::wstring(L"内置屏幕")));
+            }
+            if (p1.builtinBadgeText)
+            {
+                p1.builtinBadgeText.Text(m_state.builtinBrightnessSupported ? L"Tier 0 WMI" : L"Alpha 遮罩");
+            }
+            p1.builtinSlider.SetEnabled(true);
+            if (!p1.builtinDragging)
+            {
+                int bv = std::clamp(m_state.builtinBrightness, 0, 100);
+                p1.builtinSlider.SetValue(static_cast<double>(bv));
+                if (p1.builtinValueText) p1.builtinValueText.Text(hstring(std::to_wstring(bv)));
+            }
+        }
+
+        bool const showContrast = configured && m_state.selectedSupportsContrast;
+        if (p1.contrastDivider) p1.contrastDivider.Visibility(showContrast ? Visibility::Visible : Visibility::Collapsed);
+        if (p1.contrastBlock) p1.contrastBlock.Visibility(showContrast ? Visibility::Visible : Visibility::Collapsed);
+        if (showContrast)
+        {
+            p1.contrastSlider.SetEnabled(m_state.online);
+            if (!p1.contrastDragging)
+            {
+                int cv = std::clamp(m_state.selectedContrast, 0, 100);
+                p1.contrastSlider.SetValue(static_cast<double>(cv));
+                if (p1.contrastValueText) p1.contrastValueText.Text(hstring(std::to_wstring(cv)));
+            }
+        }
+
+        bool const showAlphaPill = configured && !isSmart;
+        bool const showSoftDiscPill = configured && m_state.selectedCanSoftDisconnect;
+        bool const showQuickRow = showAlphaPill || showSoftDiscPill;
+        if (p1.quickCapsulesDivider) p1.quickCapsulesDivider.Visibility(showQuickRow ? Visibility::Visible : Visibility::Collapsed);
+        if (p1.quickCapsulesRow) p1.quickCapsulesRow.Visibility(showQuickRow ? Visibility::Visible : Visibility::Collapsed);
+        if (p1.alphaOverlayPill)
+        {
+            p1.alphaOverlayPill.Visibility(showAlphaPill ? Visibility::Visible : Visibility::Collapsed);
+            bool const alphaOn = m_state.selectedForceAlphaOverlay
+                || (m_state.selectedTier == TrayProtocol::DisplayControlTier::Tier4AlphaOverlay);
+            p1.alphaOverlayPill.Background(Ui::Brush(alphaOn
+                ? m_palette.InkCapsuleFill
+                : (p1.alphaOverlayHovered ? m_palette.TileHover : m_palette.Tile)));
+            p1.alphaOverlayPill.BorderBrush(Ui::Brush(alphaOn ? m_palette.InkCapsuleFill : m_palette.Hairline));
+            auto alphaFg = Ui::Brush(alphaOn ? m_palette.InkCapsuleText : m_palette.Ink);
+            if (p1.alphaOverlayIcon) p1.alphaOverlayIcon.Foreground(alphaFg);
+            if (p1.alphaOverlayText)
+            {
+                p1.alphaOverlayText.Foreground(alphaFg);
+                p1.alphaOverlayText.Text(m_state.selectedForceAlphaOverlay
+                    ? L"Alpha 遮罩 · 开"
+                    : (m_state.selectedTier == TrayProtocol::DisplayControlTier::Tier4AlphaOverlay ? L"Alpha 遮罩 · 自动" : L"Alpha 遮罩"));
+            }
+        }
+        if (p1.softDisconnectPill)
+        {
+            p1.softDisconnectPill.Visibility(showSoftDiscPill ? Visibility::Visible : Visibility::Collapsed);
+            bool const softDisc = m_state.selectedSoftDisconnected;
+            p1.softDisconnectPill.Background(Ui::Brush(softDisc
+                ? m_palette.InkCapsuleFill
+                : (p1.softDisconnectHovered ? m_palette.TileHover : m_palette.Tile)));
+            p1.softDisconnectPill.BorderBrush(Ui::Brush(softDisc ? m_palette.InkCapsuleFill : m_palette.Hairline));
+            auto sdFg = Ui::Brush(softDisc ? m_palette.InkCapsuleText : m_palette.Ink);
+            if (p1.softDisconnectIcon) p1.softDisconnectIcon.Foreground(sdFg);
+            if (p1.softDisconnectText)
+            {
+                p1.softDisconnectText.Foreground(sdFg);
+                p1.softDisconnectText.Text(softDisc ? L"恢复此屏输出" : L"软断开此屏");
+            }
+        }
+        if (p1.calibrateText)
+        {
+            p1.calibrateText.Text(m_state.screenCalibrationActive ? L"结束校准" : L"校准排列");
+        }
     }
 
     RebuildTransferBannerIfNeeded(false);
@@ -1477,7 +2194,7 @@ void MainWindow::ApplyState()
         }
         if (m_syncToggleBorder)
         {
-            m_syncToggleBorder.Visibility((isSmart && m_state.monitorCount >= 2) ? Visibility::Visible : Visibility::Collapsed);
+            m_syncToggleBorder.Visibility((m_state.monitorCount >= 2) ? Visibility::Visible : Visibility::Collapsed);
         }
         if (m_sourceGrid)
         {
@@ -1586,6 +2303,14 @@ std::wstring MainWindow::FormatShortChannelBadge() const
     if (m_state.activeChannel == TrayProtocol::TransportChannel::Ddc)
     {
         return L"DDC/CI";
+    }
+    if (m_state.activeChannel == TrayProtocol::TransportChannel::AlphaOverlay)
+    {
+        return L"Alpha 遮罩";
+    }
+    if (m_state.activeChannel == TrayProtocol::TransportChannel::BuiltinWmi)
+    {
+        return L"内屏 WMI";
     }
     if (m_state.activeChannel == TrayProtocol::TransportChannel::SoftwareGamma)
     {
@@ -2603,7 +3328,7 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
     for (int i = 0; i < count; ++i)
     {
         auto const& item = m_state.ddcInputs[i];
-        sig += L"|" + std::to_wstring(item.code) + L":" + std::wstring(item.label)
+        sig += L"|" + std::to_wstring(item.vcpOpcode) + L":" + std::to_wstring(item.code) + L":" + std::wstring(item.label)
             + (item.isLocalAnchored ? L"*A" : L"")
             + (item.isPeerAnchored ? L"*P" : L"")
             + (item.isCustom ? L"*C" : L"");
@@ -2631,7 +3356,7 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
     for (int i = 0; i < count; ++i)
     {
         auto const& item = m_state.ddcInputs[i];
-        uint8_t portCode = item.code;
+        int const encodedParam = TrayProtocol::EncodeDdcInputCommandParam(item.vcpOpcode, item.code);
         std::wstring labelStr = item.label[0] != L'\0' ? std::wstring(item.label) : L"输入";
         if (item.isPeerAnchored)
         {
@@ -2713,8 +3438,15 @@ void MainWindow::RebuildDdcSourceTilesIfNeeded(bool force)
                     tileCopy.Opacity(enabled ? (pressed ? 0.82 : 1.0) : 0.6);
                 }
             },
-            [this, portCode] {
-                m_send(TrayProtocol::Command::SwitchDdcInput, static_cast<int>(portCode));
+            [this, encodedParam] {
+                if (m_state.syncInputSwitch && m_state.monitorCount >= 2)
+                {
+                    m_send(TrayProtocol::Command::SwitchAllDisplaysInput, encodedParam);
+                }
+                else
+                {
+                    m_send(TrayProtocol::Command::SwitchDdcInput, encodedParam);
+                }
             });
 
         Grid::SetRow(tile, i / cols);
@@ -3031,17 +3763,28 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
         });
     }
 
-    if (!force && m_lastDisplayDark == m_dark && sig == m_lastDisplaySig)
+    std::wstring p1DisplaySig;
+    for (int i = 0; i < count; ++i)
+    {
+        auto const& slot = m_state.physicalDisplays[i];
+        p1DisplaySig += std::to_wstring(static_cast<int>(slot.controlTier))
+            + (slot.isSoftDisconnected ? L"D" : L"A") + L"|";
+    }
+    auto& p1Ref = P1ExtrasMap()[this];
+    if (!force && m_lastDisplayDark == m_dark && sig == m_lastDisplaySig && p1DisplaySig == p1Ref.lastDisplayP1Sig)
     {
         return;
     }
     m_lastDisplaySig = sig;
     m_lastDisplayDark = m_dark;
+    p1Ref.lastDisplayP1Sig = p1DisplaySig;
 
     m_displayListPanel.Children().Clear();
 
-    for (auto const& item : sig)
+    for (int idx = 0; idx < count; ++idx)
     {
+        auto const& item = sig[static_cast<size_t>(idx)];
+        auto const& physSlot = m_state.physicalDisplays[idx];
         Grid row;
         row.ColumnSpacing(10.0);
         AddColumn(row, GridUnitType::Auto, 0.0);
@@ -3089,13 +3832,26 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
         Grid::SetColumn(info, 1);
         row.Children().Append(info);
 
-        // 右侧已关联显示器名或非智能后端胶囊标签
+        // 右侧已关联显示器名或五级控制层胶囊 + 单屏软断开按钮
+        StackPanel rightBox;
+        rightBox.Orientation(Orientation::Horizontal);
+        rightBox.Spacing(6.0);
+        rightBox.VerticalAlignment(VerticalAlignment::Center);
+
         std::wstring rightBadgeText = item.boundMonitorName;
-        if (!item.isBuiltin && !item.isSmartMonitor)
+        if (item.isBuiltin)
         {
-            rightBadgeText = (item.backend == TrayProtocol::DisplayBackend::Ddc)
-                ? L"DDC/CI"
-                : L"软件调光";
+            rightBadgeText = (physSlot.controlTier == TrayProtocol::DisplayControlTier::Tier0BuiltinWmi)
+                ? L"Tier 0 WMI" : L"内置屏";
+        }
+        else if (!item.isSmartMonitor)
+        {
+            switch (physSlot.controlTier)
+            {
+            case TrayProtocol::DisplayControlTier::Tier2Ddc: rightBadgeText = L"DDC/CI"; break;
+            case TrayProtocol::DisplayControlTier::Tier4AlphaOverlay: rightBadgeText = L"Alpha 遮罩"; break;
+            default: rightBadgeText = L"软件调光"; break;
+            }
         }
         if (!rightBadgeText.empty())
         {
@@ -3109,16 +3865,51 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
 
             TextBlock badgeText;
             badgeText.Text(hstring(rightBadgeText));
-            badgeText.FontSize(11.5);
+            badgeText.FontSize(11.0);
             badgeText.FontWeight(FontWeights::SemiBold());
             badgeText.Foreground(Ui::Brush(m_palette.Ink));
             badgeText.MaxLines(1);
             badgeText.TextTrimming(TextTrimming::CharacterEllipsis);
             badge.Child(badgeText);
-
-            Grid::SetColumn(badge, 2);
-            row.Children().Append(badge);
+            rightBox.Children().Append(badge);
         }
+
+        if (!item.isBuiltin && (count >= 2 || physSlot.isSoftDisconnected))
+        {
+            Border sdBtn;
+            sdBtn.CornerRadius(LiquidGlass::UniformRadius(10.0));
+            sdBtn.Padding(Thickness{ 7.0, 3.0, 7.0, 3.0 });
+            sdBtn.Background(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleFill : m_palette.Tile));
+            sdBtn.BorderThickness(LiquidGlass::UniformThickness(1.0));
+            sdBtn.BorderBrush(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleFill : m_palette.Hairline));
+            sdBtn.VerticalAlignment(VerticalAlignment::Center);
+
+            TextBlock sdTxt;
+            sdTxt.Text(physSlot.isSoftDisconnected ? L"恢复" : L"断开");
+            sdTxt.FontSize(10.5);
+            sdTxt.FontWeight(FontWeights::SemiBold());
+            sdTxt.Foreground(Ui::Brush(physSlot.isSoftDisconnected ? m_palette.InkCapsuleText : m_palette.Titanium));
+            sdBtn.Child(sdTxt);
+            ToolTipService::SetToolTip(sdBtn, box_value(physSlot.isSoftDisconnected ? L"恢复此屏幕 CCD 输出" : L"临时软断开此屏幕（保留布局）"));
+
+            auto sdCopy = sdBtn;
+            bool isDisc = physSlot.isSoftDisconnected;
+            BindInteractiveBorder(
+                sdBtn,
+                m_alive,
+                nullptr,
+                [this, sdCopy, isDisc](bool hovered, bool pressed) {
+                    if (!isDisc) sdCopy.Background(Ui::Brush(hovered ? m_palette.TileHover : m_palette.Tile));
+                    sdCopy.Opacity(pressed ? 0.75 : 1.0);
+                },
+                [this, idx] {
+                    m_send(TrayProtocol::Command::ToggleDisplaySoftDisconnect, 100 + idx);
+                });
+            rightBox.Children().Append(sdBtn);
+        }
+
+        Grid::SetColumn(rightBox, 2);
+        row.Children().Append(rightBox);
 
         auto tile = LiquidGlass::CreateAirInnerTile(row, m_palette, Ui::kInnerTileRadius, 8.0, false, false);
         m_displayListPanel.Children().Append(tile);
@@ -3127,6 +3918,31 @@ void MainWindow::RebuildDisplayListIfNeeded(bool force)
 
 void MainWindow::UpdateSwapButtonVisual()
 {
+    if (auto it = P1ExtrasMap().find(this); it != P1ExtrasMap().end())
+    {
+        auto& p1 = it->second;
+        if (p1.identifyAllPill)
+        {
+            p1.identifyAllPill.Background(Ui::Brush(p1.identifyAllHovered ? m_palette.TileHover : m_palette.Tile));
+            p1.identifyAllPill.BorderBrush(Ui::Brush(m_palette.Hairline));
+            p1.identifyAllPill.Opacity(p1.identifyAllPressed ? 0.80 : 1.0);
+        }
+        if (p1.identifyAllIcon) p1.identifyAllIcon.Foreground(Ui::Brush(m_palette.Ink));
+        if (p1.identifyAllText) p1.identifyAllText.Foreground(Ui::Brush(m_palette.Ink));
+
+        bool const calActive = m_state.screenCalibrationActive;
+        if (p1.calibratePill)
+        {
+            p1.calibratePill.Background(Ui::Brush(calActive
+                ? m_palette.InkCapsuleFill
+                : (p1.calibrateHovered ? m_palette.TileHover : m_palette.Tile)));
+            p1.calibratePill.BorderBrush(Ui::Brush(calActive ? m_palette.InkCapsuleFill : m_palette.Hairline));
+            p1.calibratePill.Opacity(p1.calibratePressed ? 0.80 : 1.0);
+        }
+        auto calFg = Ui::Brush(calActive ? m_palette.InkCapsuleText : m_palette.Ink);
+        if (p1.calibrateIcon) p1.calibrateIcon.Foreground(calFg);
+        if (p1.calibrateText) p1.calibrateText.Foreground(calFg);
+    }
     if (!m_swapButtonBorder || !m_swapButtonIcon || !m_swapButtonText)
     {
         return;
